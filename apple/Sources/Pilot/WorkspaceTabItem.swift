@@ -2,11 +2,11 @@ import AppKit
 import UniformTypeIdentifiers
 
 @MainActor
-final class CockpitPaneTab: NSView, NSDraggingSource {
+final class PilotPaneTab: NSView, NSDraggingSource {
     /// Matches the inspector's Actions/Tasks/PRs/Usage picker, so pane
     /// headers and that picker share one row height across the window.
     static let baseHeight: CGFloat = 32
-    static var preferredHeight: CGFloat { max(baseHeight, 28 * CGFloat(CockpitUIZoomController.shared.factor) + 4) }
+    static var preferredHeight: CGFloat { max(baseHeight, 28 * CGFloat(PilotUIZoomController.shared.factor) + 4) }
 
     let pane: Pane
     var canClose = true { didSet { closeButton.isEnabled = canClose } }
@@ -125,7 +125,7 @@ final class CockpitPaneTab: NSView, NSDraggingSource {
         var displayTitle = pane.tabTitle
         if pane.terminalDestination.kind == .drone { displayTitle += " · " + (pane.terminalDroneNameRaw ?? "Drone") }
         let signature = ContentSignature(kind: pane.kind, isChoosingMode: pane.isChoosingMode, title: displayTitle,
-                                         isCollapsed: pane.isCollapsed, zoom: CockpitUIZoomController.shared.factor)
+                                         isCollapsed: pane.isCollapsed, zoom: PilotUIZoomController.shared.factor)
         setAccessibilityValue(pane.isCollapsed ? "Collapsed" : (isSelected ? "Selected" : ""))
         guard contentSignature != signature else { return }
         contentSignature = signature
@@ -143,8 +143,8 @@ final class CockpitPaneTab: NSView, NSDraggingSource {
             agentBadge = badge
         }
         agentBadge?.isHidden = pane.kind != .agentChat
-        title.font = CockpitTypography.font(size: 12)
-        status.font = CockpitTypography.font(size: 10)
+        title.font = PilotTypography.font(size: 12)
+        status.font = PilotTypography.font(size: 10)
         title.stringValue = displayTitle
         title.toolTip = displayTitle
         hideButton.image = NSImage(systemSymbolName: pane.isCollapsed ? "eye" : "eye.slash", accessibilityDescription: nil)
@@ -200,7 +200,7 @@ final class CockpitPaneTab: NSView, NSDraggingSource {
     override func layout() {
         // Keep the title and actions readable in a narrow split. Metadata stays
         // available through the pane tooltip and accessibility help.
-        let hideStatus = status.stringValue.isEmpty || bounds.width < 240 * CGFloat(CockpitUIZoomController.shared.factor)
+        let hideStatus = status.stringValue.isEmpty || bounds.width < 240 * CGFloat(PilotUIZoomController.shared.factor)
         if status.isHidden != hideStatus { status.isHidden = hideStatus }
         super.layout()
         let radius = min(bounds.width, bounds.height) / 2
@@ -257,13 +257,13 @@ final class CockpitPaneTab: NSView, NSDraggingSource {
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
         guard let payload = decode(sender) else { return [] }
         // A tab dragged over itself is not a destination worth announcing.
-        if payload.paneID != pane.id { CockpitMotion.setDropHighlight(true, on: self) }
+        if payload.paneID != pane.id { PilotMotion.setDropHighlight(true, on: self) }
         return .move
     }
-    override func draggingExited(_ sender: NSDraggingInfo?) { CockpitMotion.setDropHighlight(false, on: self) }
-    override func draggingEnded(_ sender: NSDraggingInfo) { CockpitMotion.setDropHighlight(false, on: self) }
+    override func draggingExited(_ sender: NSDraggingInfo?) { PilotMotion.setDropHighlight(false, on: self) }
+    override func draggingEnded(_ sender: NSDraggingInfo) { PilotMotion.setDropHighlight(false, on: self) }
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        CockpitMotion.setDropHighlight(false, on: self)
+        PilotMotion.setDropHighlight(false, on: self)
         guard let payload = decode(sender) else { return false }
         return onDrop?(payload) ?? false
     }

@@ -24,7 +24,7 @@ enum ACP {
 
     // MARK: Requests
 
-    /// Cockpit renders files and terminals from the agent's own tool calls, so
+    /// Pilot renders files and terminals from the agent's own tool calls, so
     /// it advertises no fs/terminal capabilities: the agent keeps using its
     /// built-in tools exactly as it does in the TUI. `subagents` opts into the
     /// subagents RFD so delegated work arrives as child sessions.
@@ -36,7 +36,7 @@ enum ACP {
                 "terminal": false,
                 "subagents": [:],
             ],
-            "clientInfo": ["name": "cockpit", "title": "Cockpit", "version": .string(clientVersion)],
+            "clientInfo": ["name": "cockpit", "title": "Pilot", "version": .string(clientVersion)],
         ]
     }
 
@@ -529,7 +529,7 @@ extension ACP {
         requestID(params["requestId"] ?? params["id"])
     }
 
-    /// A JSON-RPC request id Cockpit will answer: a string (≤ 256 B) or a number.
+    /// A JSON-RPC request id Pilot will answer: a string (≤ 256 B) or a number.
     static func requestID(_ value: JSONValue?) -> JSONValue? {
         switch value {
         case .string(let id)? where id.utf8.count <= ACPBounds.nameBytes: value

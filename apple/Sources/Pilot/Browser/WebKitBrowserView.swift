@@ -27,7 +27,7 @@ final class WebViewRepresentable: NSViewController {
     let targetTerminalPaneID: @MainActor () -> UUID?
     private lazy var coordinator = Coordinator(state: state, targetTerminalPaneID: targetTerminalPaneID)
     private var webView: WKWebView?
-    private var uiZoom: Double { CockpitUIZoomController.shared.factor }
+    private var uiZoom: Double { PilotUIZoomController.shared.factor }
     private var navigationRequestID: Int { state.navigationRequestID }
     private var inspectorToggleRequestID: Int { state.inspectorToggleRequestID }
     private var findRequestID: Int { state.findRequestID }
@@ -81,9 +81,8 @@ final class WebViewRepresentable: NSViewController {
         coordinator.lastFindRequestID = findRequestID
         coordinator.lastStopFindingRequestID = stopFindingRequestID
         coordinator.observeURL(of: webView)
-        // Behind a page that has not painted yet, match the window instead of
-        // flashing white in dark mode.
-        webView.underPageBackgroundColor = .windowBackgroundColor
+        // WebKit derives the under-page color from the document for the
+        // obscured area beneath the pane's glass drag bar.
         if let url = initialURL {
             webView.load(URLRequest(url: url))
         } else {
@@ -167,10 +166,12 @@ final class WebViewRepresentable: NSViewController {
         case .reload:
             // WebKit only reloads a committed page. After a load that never
             // committed (a dev server that was not up yet) or a web process
-            // that died, retry the address the user is looking at.
+            // that died, retry the address the user is looking at. Otherwise
+            // reload from origin, like Chromium: a dev server's rebuilt
+            // scripts and styles must not come back from the cache.
             if let url = coordinator.uncommittedURL ?? (webView.url == nil ? initialURL : nil) {
-                webView.load(URLRequest(url: url))
-            } else if webView.reload() == nil {
+                webView.load(URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData))
+            } else if webView.reloadFromOrigin() == nil {
                 state.isLoading = false
             }
         case .back:

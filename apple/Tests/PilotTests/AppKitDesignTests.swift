@@ -14,22 +14,22 @@ struct AppKitDesignTests {
         defer { window.close() }
         let content = try #require(window.contentView)
         var clicks = 0
-        let button = CockpitActionButton(title: "Select") { clicks += 1 }
+        let button = PilotActionButton(title: "Select") { clicks += 1 }
         content.addSubview(button)
         button.frame = NSRect(x: 20, y: 20, width: 100, height: 30)
-        CockpitMotion.reveal(content)
-        #expect(content.layer?.animation(forKey: CockpitMotion.contentAnimationKey) == nil)
+        PilotMotion.reveal(content)
+        #expect(content.layer?.animation(forKey: PilotMotion.contentAnimationKey) == nil)
         window.orderFront(nil)
-        for _ in 0..<5 { CockpitMotion.reveal(content) }
+        for _ in 0..<5 { PilotMotion.reveal(content) }
         #expect(content.alphaValue == 1)
         #expect(content.hitTest(NSPoint(x: 30, y: 30)) === button)
         button.performClick(nil)
         #expect(clicks == 1)
         if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            #expect(content.layer?.animationKeys()?.filter { $0 == CockpitMotion.contentAnimationKey }.count == 1)
+            #expect(content.layer?.animationKeys()?.filter { $0 == PilotMotion.contentAnimationKey }.count == 1)
         }
-        CockpitMotion.reveal(content, animated: false)
-        #expect(content.layer?.animation(forKey: CockpitMotion.contentAnimationKey) == nil)
+        PilotMotion.reveal(content, animated: false)
+        #expect(content.layer?.animation(forKey: PilotMotion.contentAnimationKey) == nil)
         #expect(content.alphaValue == 1)
     }
 
@@ -46,38 +46,38 @@ struct AppKitDesignTests {
         content.addSubview(toast)
 
         // Offscreen: no animation, immediate state.
-        CockpitMotion.present(toast)
+        PilotMotion.present(toast)
         #expect(!toast.isHidden && toast.alphaValue == 1)
-        #expect(toast.layer?.animation(forKey: CockpitMotion.presenceAnimationKey) == nil)
-        CockpitMotion.dismiss(toast)
+        #expect(toast.layer?.animation(forKey: PilotMotion.presenceAnimationKey) == nil)
+        PilotMotion.dismiss(toast)
         #expect(toast.isHidden && toast.alphaValue == 1)
 
         window.orderFront(nil)
-        for _ in 0..<3 { CockpitMotion.present(toast) }
+        for _ in 0..<3 { PilotMotion.present(toast) }
         #expect(!toast.isHidden && toast.alphaValue == 1)
         if !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            #expect(toast.layer?.animationKeys()?.filter { $0 == CockpitMotion.presenceAnimationKey }.count == 1)
+            #expect(toast.layer?.animationKeys()?.filter { $0 == PilotMotion.presenceAnimationKey }.count == 1)
         }
         // A present during the exit fade wins: the view stays shown at full alpha.
-        CockpitMotion.dismiss(toast)
-        CockpitMotion.present(toast)
-        try await Task.sleep(for: .seconds(CockpitMotion.presenceDuration + 0.2))
+        PilotMotion.dismiss(toast)
+        PilotMotion.present(toast)
+        try await Task.sleep(for: .seconds(PilotMotion.presenceDuration + 0.2))
         #expect(!toast.isHidden && toast.alphaValue == 1)
         // An uninterrupted exit hides and restores alpha for the next present.
-        CockpitMotion.dismiss(toast)
-        try await Task.sleep(for: .seconds(CockpitMotion.presenceDuration + 0.2))
+        PilotMotion.dismiss(toast)
+        try await Task.sleep(for: .seconds(PilotMotion.presenceDuration + 0.2))
         #expect(toast.isHidden && toast.alphaValue == 1)
     }
 
     @Test("Drop highlight adds one overlay and clears it")
     func dropHighlight() {
         let target = NSView(frame: NSRect(x: 0, y: 0, width: 80, height: 28))
-        for _ in 0..<3 { CockpitMotion.setDropHighlight(true, on: target) }
-        let overlays = target.layer?.sublayers?.filter { $0.name == CockpitMotion.dropHighlightName } ?? []
+        for _ in 0..<3 { PilotMotion.setDropHighlight(true, on: target) }
+        let overlays = target.layer?.sublayers?.filter { $0.name == PilotMotion.dropHighlightName } ?? []
         #expect(overlays.count == 1)
         #expect(overlays.first?.frame == target.layer?.bounds)
-        CockpitMotion.setDropHighlight(false, on: target)
-        #expect(target.layer?.sublayers?.contains { $0.name == CockpitMotion.dropHighlightName } != true)
+        PilotMotion.setDropHighlight(false, on: target)
+        #expect(target.layer?.sublayers?.contains { $0.name == PilotMotion.dropHighlightName } != true)
     }
 
     @Observable
@@ -95,7 +95,7 @@ struct AppKitDesignTests {
     func observationFencesDetachedGeneration() async throws {
         let model = Model()
         let owner = Owner(model: model)
-        let observation = CockpitObservation(owner: owner) {
+        let observation = PilotObservation(owner: owner) {
             $0.renderedValues.append($0.model.value)
         }
         observation.start()
@@ -121,7 +121,7 @@ struct AppKitDesignTests {
         let model = Model()
         var owner: Owner? = Owner(model: model)
         weak let releasedOwner = owner
-        let observation = CockpitObservation(owner: owner!) {
+        let observation = PilotObservation(owner: owner!) {
             $0.renderedValues.append($0.model.value)
         }
         observation.start()
@@ -137,7 +137,7 @@ struct AppKitDesignTests {
         let defaults = try #require(UserDefaults(suiteName: name))
         defer { defaults.removePersistentDomain(forName: name) }
         defaults.set(1.29, forKey: "ui.zoom")
-        let zoom = CockpitUIZoomController(defaults: defaults)
+        let zoom = PilotUIZoomController(defaults: defaults)
         #expect(zoom.factor == 1.3)
         zoom.increase()
         #expect(zoom.factor == 1.5)
@@ -150,7 +150,7 @@ struct AppKitDesignTests {
         #expect(zoom.factor == 0.85)
         zoom.reset()
         #expect(zoom.factor == UIZoomLadder.default)
-        #expect(CockpitTypography.font(size: 12, zoom: 1.5).pointSize == 18)
+        #expect(PilotTypography.font(size: 12, zoom: 1.5).pointSize == 18)
     }
 
     @Test("Native segmented controls dispatch typed selection once")
@@ -175,12 +175,12 @@ struct AppKitDesignTests {
     func toolbarSegmentedControl() {
         let picker = NSSegmentedControl(labels: ["Photo", "Video"], trackingMode: .selectOne, target: nil, action: nil)
         picker.controlSize = .small
-        let toolbar = CockpitToolbarGroups()
+        let toolbar = PilotToolbarGroups()
         toolbar.setGroups([[picker]])
         #expect(toolbar.arrangedSubviews == [picker])
         #expect(picker.controlSize == .extraLarge)
         #expect(picker.borderShape == .capsule)
-        #expect(picker.fittingSize.height == CockpitToolbarGroups.capsuleHeight)
+        #expect(picker.fittingSize.height == PilotToolbarGroups.capsuleHeight)
         if #available(macOS 27.0, *) { #expect(picker.role == .valueSelection) }
     }
 
@@ -208,9 +208,9 @@ struct AppKitDesignTests {
                               styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         defer { window.close() }
-        let buttons = (1...8).map { CockpitActionButton(title: "Development source \($0)", action: {}) }
-        let stack = CockpitUI.hStack(buttons)
-        let strip = CockpitTabStrip(stack: stack)
+        let buttons = (1...8).map { PilotActionButton(title: "Development source \($0)", action: {}) }
+        let stack = PilotUI.hStack(buttons)
+        let strip = PilotTabStrip(stack: stack)
         strip.scrollView.scrollerStyle = style
         let root = try #require(window.contentView)
         root.addSubview(strip)
@@ -246,11 +246,11 @@ struct AppKitDesignTests {
     @Test("Pane title and status share one line, and narrow panes preserve their actions",
            arguments: [0.85, 1.0, 2.0])
     func compactPaneHeader(zoom: Double) throws {
-        let previousZoom = CockpitUIZoomController.shared.factor
-        CockpitUIZoomController.shared.factor = zoom
-        defer { CockpitUIZoomController.shared.factor = previousZoom }
+        let previousZoom = PilotUIZoomController.shared.factor
+        PilotUIZoomController.shared.factor = zoom
+        defer { PilotUIZoomController.shared.factor = previousZoom }
         let pane = Pane(kind: .terminal)
-        let tab = CockpitPaneTab(pane: pane, payload: WorkspacePaneDragPayload(
+        let tab = PilotPaneTab(pane: pane, payload: WorkspacePaneDragPayload(
             paneID: pane.id, sourceWorkspaceID: UUID(), projectID: UUID(), sourceSurface: .main))
         tab.updateStatus(agentName: "Claude", isDirty: true)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 100),
@@ -265,7 +265,7 @@ struct AppKitDesignTests {
         tab.onClose = { closed += 1 }
         tab.onHide = { hidden += 1 }
         for width in [600.0, 160.0, 600.0] {
-            tab.frame = NSRect(x: 0, y: 0, width: width, height: CockpitPaneTab.preferredHeight)
+            tab.frame = NSRect(x: 0, y: 0, width: width, height: PilotPaneTab.preferredHeight)
             tab.needsLayout = true
             tab.layoutSubtreeIfNeeded()
             tab.layoutSubtreeIfNeeded()
@@ -288,7 +288,7 @@ struct AppKitDesignTests {
     @Test("Pane tabs retain symbols on no-op refreshes and update selection and mode")
     func paneTabRefreshSignature() throws {
         let pane = Pane(kind: .terminal)
-        let tab = CockpitPaneTab(pane: pane, payload: WorkspacePaneDragPayload(
+        let tab = PilotPaneTab(pane: pane, payload: WorkspacePaneDragPayload(
             paneID: pane.id, sourceWorkspaceID: UUID(), projectID: UUID(), sourceSurface: .main))
         func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
         let icon = try #require(descendants(tab).compactMap { $0 as? NSImageView }.first)
@@ -316,7 +316,7 @@ struct AppKitDesignTests {
         let pane = Pane(kind: .terminal)
         pane.isChoosingMode = true
         defer { pane.isChoosingMode = false }
-        let placeholder = CockpitNewTabView(pane: pane)
+        let placeholder = PilotNewTabView(pane: pane)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 400),
                               styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false

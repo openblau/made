@@ -99,6 +99,6 @@ private final class AgenticUseInsightRow: AgenticUseFlippedView {
     override func draw(_ dirtyRect: NSRect) {
         tint.withAlphaComponent(0.16).setFill()
         let size = 32 * AgenticUseLayout.zoom
-        NSBezierPath(roundedRect: NSRect(x: 0, y: 0, width: size, height: size), xRadius: 8, yRadius: 8).fill()
+        NSBezierPath(roundedRect: NSRect(x: 0, y: 0, width: size, height: size), xRadius: PilotPageCard.insetRadius, yRadius: PilotPageCard.insetRadius).fill()
     }
 }

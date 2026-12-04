@@ -7,7 +7,7 @@ enum InspectorNativeUI {
         .systemFont(ofSize: size * zoom(defaults: defaults), weight: weight)
     }
     static func zoom(defaults: UserDefaults) -> Double {
-        if defaults === UserDefaults.standard { return CockpitUIZoomController.shared.factor }
+        if defaults === UserDefaults.standard { return PilotUIZoomController.shared.factor }
         return UIZoomLadder.normalized(defaults.double(forKey: "ui.zoom"))
     }
     static func label(_ text: String, size: CGFloat = 12, weight: NSFont.Weight = .regular,
@@ -119,7 +119,7 @@ final class InspectorSectionHeader: NSView {
     /// Only shown for a header that loads without offering a refresh button;
     /// otherwise the refresh button swaps itself for a spinner in place.
     private let spinner = NSProgressIndicator()
-    private let refreshButton = CockpitRefreshButton(help: "Refresh", diameter: 26, action: {})
+    private let refreshButton = PilotRefreshButton(help: "Refresh", diameter: 26, action: {})
     /// GitHub's own Actions incident level; hidden unless something is wrong.
     let statusBadge = GitHubStatusBadge()
     var refresh: (() -> Void)?
@@ -132,7 +132,7 @@ final class InspectorSectionHeader: NSView {
         spinner.controlSize = .small
         spinner.isDisplayedWhenStopped = false
         spinner.isHidden = true
-        spinner.setAccessibilityLabel(CockpitRefreshButton.refreshingLabel)
+        spinner.setAccessibilityLabel(PilotRefreshButton.refreshingLabel)
         refreshButton.action = { [weak self] in self?.refresh?() }
         InspectorNativeUI.pin(InspectorNativeUI.horizontal([icon, titleField, NSView(), statusBadge, spinner, refreshButton]), in: self, inset: 8)
         NSLayoutConstraint.activate([
@@ -192,7 +192,7 @@ final class InspectorViewController: NSViewController {
     /// its own intrinsic height and is centered in that row. Forcing the glass
     /// capsule taller than AppKit sizes it drops it back to the flat,
     /// divided segment style.
-    private lazy var tabRowHeight = tabRow.heightAnchor.constraint(equalToConstant: CockpitPaneTab.preferredHeight)
+    private lazy var tabRowHeight = tabRow.heightAnchor.constraint(equalToConstant: PilotPaneTab.preferredHeight)
     private let tabRow = NSView()
 
     init(workspace: Workspace, usageStore: UsageStore, gitStore: RepositoryStore = RepositoryStore(),
@@ -212,7 +212,7 @@ final class InspectorViewController: NSViewController {
         view = NSView()
         // The same Liquid Glass picker as the sidebar's Workspaces/Inbox.
         tabs.controlSize = .large
-        tabs.applyCockpitGlassStyle()
+        tabs.applyPilotGlassStyle()
         // A narrow inspector truncates the labels instead of being held open
         // by the large control's intrinsic width.
         tabs.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -226,7 +226,9 @@ final class InspectorViewController: NSViewController {
         let inset = LiquidGlassMetrics.Spacing.xSmall
         // Same top inset and row height as the workspace pane headers, so the
         // picker and the pane bubbles line up in one row across the window.
-        tabRow.cockpitPinToEdges(of: tabHeader, insets: NSEdgeInsets(top: inset, left: inset, bottom: 0, right: inset))
+        // Pane headers sit inside the workspace canvas's page inset, so add it.
+        let top = PilotPageLayout.pageInsets.top + inset
+        tabRow.cockpitPinToEdges(of: tabHeader, insets: NSEdgeInsets(top: top, left: inset, bottom: 0, right: inset))
         tabs.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             tabs.leadingAnchor.constraint(equalTo: tabRow.leadingAnchor),
@@ -354,9 +356,9 @@ final class InspectorViewController: NSViewController {
         guard isViewLoaded else { return }
         let tab = workspace.inspectorTab
         let changingTab = displayedTab != nil && displayedTab != tab
-        defer { if changingTab { CockpitMotion.reveal(bodyHost) } }
+        defer { if changingTab { PilotMotion.reveal(bodyHost) } }
         tabs.selectedSegment = InspectorTab.allCases.firstIndex(of: tab) ?? 0
-        if tabRowHeight.constant != CockpitPaneTab.preferredHeight { tabRowHeight.constant = CockpitPaneTab.preferredHeight }
+        if tabRowHeight.constant != PilotPaneTab.preferredHeight { tabRowHeight.constant = PilotPaneTab.preferredHeight }
         tabs.font = InspectorNativeUI.font(NSFont.systemFontSize(for: .large), defaults: defaults)
         synchronizePolling(tab: tab, root: workspace.effectiveRootPath)
         statusStore.setPolling(isLive && isActive && tab == .actions, for: self)
@@ -487,6 +489,10 @@ private struct InspectorRepositoryRow: Equatable {
 
 @MainActor
 private final class InspectorRepositoryTableView: NSTableView {
+    static let inset = LiquidGlassMetrics.Spacing.xSmall
+    override func frameOfCell(atColumn column: Int, row: Int) -> NSRect {
+        super.frameOfCell(atColumn: column, row: row).insetBy(dx: Self.inset, dy: 0)
+    }
     override func keyDown(with event: NSEvent) {
         if event.keyCode == 36 || event.keyCode == 76, let doubleAction {
             NSApp.sendAction(doubleAction, to: target, from: self)
@@ -533,7 +539,10 @@ private final class InspectorRepositoryListView: NSView, NSTableViewDataSource, 
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
-        InspectorNativeUI.pin(scroll, in: self, inset: 8)
+        scroll.automaticallyAdjustsContentInsets = false
+        scroll.contentInsets = NSEdgeInsets(top: InspectorRepositoryTableView.inset, left: 0,
+                                           bottom: InspectorRepositoryTableView.inset, right: 0)
+        InspectorNativeUI.pin(scroll, in: self)
         empty.alignment = .centerX
         spinner.style = .spinning
         spinner.isDisplayedWhenStopped = false
@@ -581,7 +590,9 @@ private final class InspectorRepositoryListView: NSView, NSTableViewDataSource, 
         if loading { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
     }
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
-    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? { CockpitCardRowView() }
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        PilotCardRowView(horizontalInset: 4 + InspectorRepositoryTableView.inset)
+    }
     override func layout() {
         super.layout()
         let width = table.tableColumns.first?.width ?? 0
@@ -590,7 +601,7 @@ private final class InspectorRepositoryListView: NSView, NSTableViewDataSource, 
         table.noteHeightOfRows(withIndexesChanged: IndexSet(rows.indices))
     }
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-        InspectorRepositoryCell.preferredHeight(for: rows[row], width: table.tableColumns.first?.width ?? 0, defaults: defaults)
+        InspectorRepositoryCell.preferredHeight(for: rows[row], width: (table.tableColumns.first?.width ?? 0) - 2 * InspectorRepositoryTableView.inset, defaults: defaults)
     }
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         let id = NSUserInterfaceItemIdentifier("inspector.repository.row")

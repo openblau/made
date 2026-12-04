@@ -35,7 +35,7 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
     var onSelect: ((SidebarSelection) -> Void)?
     var onNewWorkspace: ((UUID?) -> Void)?
     var onDeleteWorkspace: ((Workspace) -> Void)?
-    private let table = CockpitSidebarTableView(frame: NSRect(x: 0, y: 0, width: 240, height: 1))
+    private let table = PilotSidebarTableView(frame: NSRect(x: 0, y: 0, width: 240, height: 1))
     private let scroll = NSScrollView()
     private var hasLaidOutRows = false
     private let branches = WorkspaceBranchStore()
@@ -49,6 +49,9 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
     private var lastZoom = 0.0
     private let defaults: UserDefaults
     let jobs = AgentJobTracker()
+    /// Whether the 2s status tick is refreshing `jobs` right now. It only
+    /// does while Pilot is frontmost with this sidebar on screen.
+    var isPollingJobs: Bool { isLive && monitoring && view.window?.isVisible == true && NSApp.isActive }
     private(set) var listMode: ListMode
     private let switcher = NSSegmentedControl(labels: ["Workspaces", "Inbox"], trackingMode: .selectOne, target: nil, action: nil)
 
@@ -64,6 +67,7 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
 
     override func loadView() {
         scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
         scroll.drawsBackground = false
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("workspace"))
         table.addTableColumn(column)
@@ -73,7 +77,7 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
         table.dataSource = self
         table.delegate = self
         table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
-        table.setAccessibilityLabel("Cockpit navigation")
+        table.setAccessibilityLabel("Pilot navigation")
         table.onDisclosureKey = { [weak self] expand in self?.discloseSelectedRow(expand: expand) ?? false }
         table.registerForDraggedTypes([NSPasteboard.PasteboardType(UTType.pilotWorkspace.identifier)])
         table.setDraggingSourceOperationMask(.move, forLocal: true)
@@ -85,7 +89,7 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
         switcher.target = self
         switcher.action = #selector(switchListMode)
         switcher.controlSize = .large
-        switcher.applyCockpitGlassStyle()
+        switcher.applyPilotGlassStyle()
         switcher.setAccessibilityIdentifier("sidebar.list-mode")
         switcher.setAccessibilityLabel("Sidebar list")
         refresh()
@@ -133,7 +137,7 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
         let workspaces = store.workspaces
         let selectedDisclosure: Row? = if table.window?.firstResponder === table,
             rows.indices.contains(table.selectedRow), isDisclosure(rows[table.selectedRow]) { rows[table.selectedRow] } else { nil }
-        let zoom = CockpitUIZoomController.shared.factor
+        let zoom = PilotUIZoomController.shared.factor
         let zoomChanged = lastZoom != zoom
         if zoomChanged {
             lastZoom = zoom
@@ -220,7 +224,7 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
         let generation = observationGeneration
         withObservationTracking {
             _ = store.changeCount
-            _ = CockpitUIZoomController.shared.factor
+            _ = PilotUIZoomController.shared.factor
             _ = store.selectedWorkspaceID
             _ = store.isWorkspaceDetailVisible
             _ = store.sidebarVisibility.hidden
@@ -259,7 +263,7 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
 
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-        let zoom = CGFloat(CockpitUIZoomController.shared.factor)
+        let zoom = CGFloat(PilotUIZoomController.shared.factor)
         guard rows.indices.contains(row) else { return 28 * zoom }
         switch rows[row] {
         case .workspace, .job: return 44 * zoom
@@ -327,7 +331,7 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
         button.setAccessibilityIdentifier(identifier)
         button.toolTip = (expanded ? "Collapse " : "Expand ") + title
         let label = shellLabel(title)
-        label.font = CockpitTypography.font(size: 12, weight: .semibold)
+        label.font = PilotTypography.font(size: 12, weight: .semibold)
         let folder = NSImageView(image: NSImage(systemSymbolName: expanded ? "folder.fill" : "folder",
                                                 accessibilityDescription: nil) ?? NSImage())
         folder.symbolConfiguration = .init(pointSize: 12, weight: .medium)
@@ -372,7 +376,7 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
     private func updateSwitcher(attention: Int) {
         switcher.setLabel(attention > 0 ? "Inbox (\(attention))" : "Inbox", forSegment: 1)
         switcher.selectedSegment = listMode == .inbox ? 1 : 0
-        switcher.font = CockpitTypography.font(size: 11)
+        switcher.font = PilotTypography.font(size: 11)
         switcher.toolTip = attention > 0
             ? "\(attention) agent \(attention == 1 ? "job needs" : "jobs need") your attention"
             : "Agent jobs across all workspaces"
@@ -420,7 +424,7 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
             return stack
         case .heading(let title):
             let label = shellLabel(title, secondary: true)
-            label.font = CockpitTypography.font(size: 11, weight: .semibold)
+            label.font = PilotTypography.font(size: 11, weight: .semibold)
             label.setAccessibilityIdentifier("sidebar.section." + title.lowercased().replacingOccurrences(of: " ", with: "-"))
             label.setAccessibilityRoleDescription("Section heading")
             return label
@@ -602,8 +606,8 @@ private final class WorkspaceSidebarCell: NSTableCellView {
 
     func configure(workspace: Workspace, branch: String?, openTaskCount: Int, indentation: CGFloat, store: WorkspaceStore) {
         if workspaceID != workspace.id { coldTicks = 2; workspaceID = workspace.id; gauge.started = 0; gauge.running = 0 }
-        name.font = CockpitTypography.font(size: 12)
-        self.branch.font = CockpitTypography.font(size: 10)
+        name.font = PilotTypography.font(size: 12)
+        self.branch.font = PilotTypography.font(size: 10)
         nameLeading?.constant = 4 + indentation
         name.stringValue = workspace.name
         self.branch.stringValue = branch.map { "⑂ \($0)" } ?? ""
@@ -700,8 +704,8 @@ final class AgentJobSidebarCell: NSTableCellView {
 
     func configure(job: AgentJob, workspaceName: String) {
         self.job = job
-        title.font = CockpitTypography.font(size: 12)
-        detail.font = CockpitTypography.font(size: 10)
+        title.font = PilotTypography.font(size: 12)
+        detail.font = PilotTypography.font(size: 10)
         // Jobs are agent terminals, so the pane's own title ("Terminal") says
         // nothing; the workspace names the job and the detail says who/what.
         title.stringValue = workspaceName.isEmpty ? job.title : workspaceName
@@ -726,7 +730,7 @@ final class AgentJobSidebarCell: NSTableCellView {
 }
 
 @MainActor
-private final class CockpitSidebarTableView: NSTableView {
+private final class PilotSidebarTableView: NSTableView {
     var onDisclosureKey: ((Bool?) -> Bool)?
     override func keyDown(with event: NSEvent) {
         guard event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { super.keyDown(with: event); return }

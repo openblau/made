@@ -1,7 +1,7 @@
 import Foundation
 import Testing
 
-@testable import Copilot
+@testable import Walkie
 
 @Suite("Trackpad move coalescing")
 struct TrackpadMoveCoalescerTests {

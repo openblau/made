@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 import XCTest
-@testable import Copilot
+@testable import Walkie
 
 final class BuildPresentationTests: XCTestCase {
     @MainActor

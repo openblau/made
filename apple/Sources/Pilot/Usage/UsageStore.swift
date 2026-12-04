@@ -6,6 +6,7 @@ enum UsageConsent {
     static let cursorKey = "usage.consent.cursor"
     static let grokKey = "usage.consent.grok"
     static let kimiKey = "usage.consent.kimi"
+    static let geminiKey = "usage.consent.gemini"
     static let changedNotification = Notification.Name("app.blau.pilot.usage-consent-changed")
 
     static func isClaudeEnabled(defaults: UserDefaults = .standard) -> Bool {
@@ -27,6 +28,10 @@ enum UsageConsent {
     static func isKimiEnabled(defaults: UserDefaults = .standard) -> Bool {
         defaults.bool(forKey: kimiKey)
     }
+
+    static func isGeminiEnabled(defaults: UserDefaults = .standard) -> Bool {
+        defaults.bool(forKey: geminiKey)
+    }
 }
 
 enum UsageDashboardSharing {
@@ -41,7 +46,9 @@ enum UsageDashboardSharing {
 /// Pulls **plan usage, reset windows, and credits** for Claude, Codex, Cursor,
 /// Grok, and Kimi by reusing the local CLI/app OAuth sessions (see
 /// `UsageSessions`) and calling each provider's own usage endpoint — no admin
-/// keys, no separate login.
+/// keys, no separate login. Gemini is the one provider whose credentials are
+/// never read: the Antigravity CLI reports its own limits (see
+/// `GeminiUsageAdapter`).
 ///
 /// The store owns consent, polling, spacing, and rate-limit backoff. The
 /// provider adapters in `Usage/Providers` own each request and its tolerant
@@ -55,9 +62,11 @@ final class UsageStore {
         let cursor: @Sendable () async -> ProviderFetch
         let grok: @Sendable () async -> ProviderFetch
         let kimi: @Sendable () async -> ProviderFetch
+        let gemini: @Sendable () async -> ProviderFetch
 
-        /// Each closure reads its CLI credential only when invoked, and the
-        /// store invokes it only for an opted-in provider.
+        /// Each closure reads its CLI credential (or, for Gemini, runs its
+        /// CLI) only when invoked, and the store invokes it only for an
+        /// opted-in provider.
         static let live = Fetchers(
             claude: { await ClaudeUsageAdapter.fetch(session: UsageSessions.ClaudeSession.load()) },
             codex: { await CodexUsageAdapter.fetch(session: UsageSessions.CodexSession.load()) },
@@ -76,7 +85,8 @@ final class UsageStore {
                     session: UsageSessions.KimiSession.load(),
                     refresh: KimiUsageAdapter.liveRefresh
                 )
-            }
+            },
+            gemini: { await GeminiUsageAdapter.fetch() }
         )
     }
 
@@ -85,6 +95,7 @@ final class UsageStore {
     private(set) var anysphere: ProviderState = .disabled
     private(set) var xAI: ProviderState = .disabled
     private(set) var moonshot: ProviderState = .disabled
+    private(set) var google: ProviderState = .disabled
     private(set) var isLoading = false
 
     private var loadTask: Task<Void, Never>?
@@ -109,7 +120,7 @@ final class UsageStore {
     private static let backoffBase: TimeInterval = 300           // 5 min
     private static let backoffCap: TimeInterval = 3600           // 1 hour
 
-    enum Provider: CaseIterable { case anthropic, openAI, anysphere, xAI, moonshot }
+    enum Provider: CaseIterable { case anthropic, openAI, anysphere, xAI, moonshot, google }
     /// When a provider was last actually hit (for min-spacing).
     private var lastAttempt: [Provider: Date] = [:]
     /// When a rate-limited provider may be hit again.
@@ -155,6 +166,12 @@ final class UsageStore {
                 name: AgenticProvider.kimi.displayName,
                 state: moonshot,
                 updatedAt: providerUpdatedAt[.moonshot]
+            ),
+            UsageProviderProjection(
+                id: AgenticProvider.gemini.rawValue,
+                name: AgenticProvider.gemini.displayName,
+                state: google,
+                updatedAt: providerUpdatedAt[.google]
             ),
         ]
     }
@@ -215,6 +232,7 @@ final class UsageStore {
             .anysphere: UsageConsent.isCursorEnabled(defaults: defaults),
             .xAI: UsageConsent.isGrokEnabled(defaults: defaults),
             .moonshot: UsageConsent.isKimiEnabled(defaults: defaults),
+            .google: UsageConsent.isGeminiEnabled(defaults: defaults),
         ]
         guard let deadline = blockedUntil
             .filter({ enabled[$0.key] == true && $0.value > current })
@@ -234,6 +252,7 @@ final class UsageStore {
         let cursorEnabled = UsageConsent.isCursorEnabled(defaults: defaults)
         let grokEnabled = UsageConsent.isGrokEnabled(defaults: defaults)
         let kimiEnabled = UsageConsent.isKimiEnabled(defaults: defaults)
+        let geminiEnabled = UsageConsent.isGeminiEnabled(defaults: defaults)
         if !claudeEnabled {
             anthropic = .disabled
             providerUpdatedAt[.anthropic] = nil
@@ -254,6 +273,10 @@ final class UsageStore {
             moonshot = .disabled
             providerUpdatedAt[.moonshot] = nil
         }
+        if !geminiEnabled {
+            google = .disabled
+            providerUpdatedAt[.google] = nil
+        }
 
         // Multiple view lifecycle events can request a refresh together when
         // the inspector is presented. Keep the in-flight load: cancelling it
@@ -266,6 +289,7 @@ final class UsageStore {
         let doCursor = cursorEnabled && mayFetch(.anysphere, now: now)
         let doGrok = grokEnabled && mayFetch(.xAI, now: now)
         let doKimi = kimiEnabled && mayFetch(.moonshot, now: now)
+        let doGemini = geminiEnabled && mayFetch(.google, now: now)
         if doAnthropic {
             lastAttempt[.anthropic] = now
             if anthropic.displayedUsage == nil { anthropic = .loading }
@@ -286,9 +310,13 @@ final class UsageStore {
             lastAttempt[.moonshot] = now
             if moonshot.displayedUsage == nil { moonshot = .loading }
         }
+        if doGemini {
+            lastAttempt[.google] = now
+            if google.displayedUsage == nil { google = .loading }
+        }
 
         // Nothing to do this tick — everything is spaced-out or backed-off.
-        guard doAnthropic || doOpenAI || doCursor || doGrok || doKimi else {
+        guard doAnthropic || doOpenAI || doCursor || doGrok || doKimi || doGemini else {
             isLoading = false
             scheduleRetry()
             return
@@ -301,6 +329,7 @@ final class UsageStore {
             doCursor ? Provider.anysphere : nil,
             doGrok ? Provider.xAI : nil,
             doKimi ? Provider.moonshot : nil,
+            doGemini ? Provider.google : nil,
         ].compactMap { $0 })
         let fetchers = fetchers
         loadTask = Task {
@@ -309,12 +338,14 @@ final class UsageStore {
             async let anysphereResult = Self.fetch(when: doCursor, using: fetchers.cursor)
             async let xAIResult = Self.fetch(when: doGrok, using: fetchers.grok)
             async let moonshotResult = Self.fetch(when: doKimi, using: fetchers.kimi)
-            let (aRes, oRes, cRes, xRes, kRes) = await (
+            async let googleResult = Self.fetch(when: doGemini, using: fetchers.gemini)
+            let (aRes, oRes, cRes, xRes, kRes, gRes) = await (
                 anthropicResult,
                 openAIResult,
                 anysphereResult,
                 xAIResult,
-                moonshotResult
+                moonshotResult,
+                googleResult
             )
             if Task.isCancelled { return }
             anthropic = UsageConsent.isClaudeEnabled(defaults: defaults)
@@ -331,6 +362,9 @@ final class UsageStore {
                 : .disabled
             moonshot = UsageConsent.isKimiEnabled(defaults: defaults)
                 ? resolve(.moonshot, previous: moonshot, result: kRes)
+                : .disabled
+            google = UsageConsent.isGeminiEnabled(defaults: defaults)
+                ? resolve(.google, previous: google, result: gRes)
                 : .disabled
             isLoading = false
             activeProviders.removeAll()

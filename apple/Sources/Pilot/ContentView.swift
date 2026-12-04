@@ -16,7 +16,7 @@ enum WorkspaceNumberShortcuts {
 
 /// A small value adapter retains the stale-selection guards used by the
 /// inspector without coupling the application model to SwiftUI.Binding.
-struct CockpitValueBinding<Value> {
+struct PilotValueBinding<Value> {
     let get: () -> Value
     let set: (Value) -> Void
     var wrappedValue: Value {
@@ -27,9 +27,9 @@ struct CockpitValueBinding<Value> {
 
 enum ContentView {
     @MainActor
-    static func makeInspectorPresentedBinding(for workspace: Workspace?, in store: WorkspaceStore) -> CockpitValueBinding<Bool> {
+    static func makeInspectorPresentedBinding(for workspace: Workspace?, in store: WorkspaceStore) -> PilotValueBinding<Bool> {
         let allowsPresentation = store.isWorkspaceDetailVisible
-        return CockpitValueBinding(get: {
+        return PilotValueBinding(get: {
             guard allowsPresentation, store.isWorkspaceDetailVisible, let workspace,
                   store.selectedWorkspace === workspace else { return false }
             return workspace.isInspectorPresented
@@ -41,7 +41,7 @@ enum ContentView {
     }
 }
 
-struct CockpitConnectionStatus: Equatable {
+struct PilotConnectionStatus: Equatable {
     let name: String
     let symbol: String
     let isConnected: Bool
@@ -49,11 +49,11 @@ struct CockpitConnectionStatus: Equatable {
 }
 
 @MainActor
-final class CockpitWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate {
+final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolbarDelegate {
     let store: WorkspaceStore
     let extensionController: ExtensionWorkspaceController
     let surface: WorkspacePaneSurface
-    let paneCache: CockpitPaneControllerCache
+    let paneCache: PilotPaneControllerCache
 
     /// Title for a window showing `workspaceName`. The main surface shows only the
     /// workspace name (the app name is redundant in its own window); the extension
@@ -70,21 +70,30 @@ final class CockpitWindowController: NSWindowController, NSWindowDelegate, NSToo
     var featureToolbarFactory: ((Pane) -> NSView?)? { didSet { lastToolbarPaneID = nil; refreshToolbar() } }
     var inspectorFactory: ((Workspace) -> NSViewController?)? { didSet { refreshInspector() } }
     var overlayFactory: (() -> NSViewController?)?
-    var remoteOverlayController: NSViewController? { didSet { bodyController.setRemoteOverlay(remoteOverlayController) } }
-    var statusItems: [CockpitConnectionStatus] = [] { didSet { sidebarContainer.statusBar.statusItems = statusItems } }
+    var remoteOverlayController: NSViewController? {
+        didSet {
+            oldValue?.view.removeFromSuperview()
+            layoutDrawingOverlay()
+        }
+    }
+    var statusItems: [PilotConnectionStatus] = [] { didSet { sidebarContainer.statusBar.statusItems = statusItems } }
     var isPeerRecording = false { didSet { sidebarContainer.statusBar.isRecording = isPeerRecording } }
     private(set) var isDrawingActive = false
     private let paneFactory: (Pane, String?) -> NSViewController
     private let globalFactory: (SidebarSelection) -> NSViewController?
-    private let splitController = CockpitSplitViewController()
-    private let bodyController = CockpitWindowBodyController()
+    private let splitController = PilotSplitViewController()
+    private let bodyController = PilotWindowBodyController()
     private var drawingOverlay: NSViewController?
     private let inspectorContainer = NSViewController()
-    private let sidebarContainer: CockpitSidebarContainer
+    private let sidebarContainer: PilotSidebarContainer
+    /// The Inbox's job tracker and whether the sidebar is polling it now.
+    var inboxJobs: (tracker: AgentJobTracker, isPolled: Bool) {
+        (sidebarContainer.sidebar.jobs, sidebarContainer.sidebar.isPollingJobs)
+    }
     private var sidebarItem: NSSplitViewItem?
     private var inspectorItem: NSSplitViewItem!
-    private var workspaceController: CockpitWorkspaceViewController?
-    private var workspaceControllers: [UUID: CockpitWorkspaceViewController] = [:]
+    private var workspaceController: PilotWorkspaceViewController?
+    private var workspaceControllers: [UUID: PilotWorkspaceViewController] = [:]
     private var globalControllers: [SidebarSelection: NSViewController] = [:]
     private var inspectorController: NSViewController?
     private var lastInspectorWorkspaceID: UUID?
@@ -115,7 +124,7 @@ final class CockpitWindowController: NSWindowController, NSWindowDelegate, NSToo
     var allPaneControllers: [NSViewController] { paneCache.allControllers }
 
     init(store: WorkspaceStore, extensionController: ExtensionWorkspaceController,
-         surface: WorkspacePaneSurface, defaults: UserDefaults = .standard, isLive: Bool = true, paneCache: CockpitPaneControllerCache = .shared,
+         surface: WorkspacePaneSurface, defaults: UserDefaults = .standard, isLive: Bool = true, paneCache: PilotPaneControllerCache = .shared,
          paneFactory: @escaping (Pane, String?) -> NSViewController,
          globalFactory: @escaping (SidebarSelection) -> NSViewController?) {
         self.store = store
@@ -124,12 +133,12 @@ final class CockpitWindowController: NSWindowController, NSWindowDelegate, NSToo
         self.paneCache = paneCache
         self.paneFactory = paneFactory
         self.globalFactory = globalFactory
-        sidebarContainer = CockpitSidebarContainer(store: store, defaults: defaults, isLive: isLive)
+        sidebarContainer = PilotSidebarContainer(store: store, defaults: defaults, isLive: isLive)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: surface == .main ? 1440 : 1000, height: 920),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
         let requestedFrame = window.frame
-        window.title = surface == .main ? "Cockpit" : PilotWindowID.extendoTitle
+        window.title = surface == .main ? "Pilot" : PilotWindowID.extendoTitle
         window.identifier = NSUserInterfaceItemIdentifier(surface == .main ? PilotWindowID.main : PilotWindowID.extendo)
         window.minSize = NSSize(width: surface == .main ? 760 : 560, height: 480)
         window.isReleasedWhenClosed = false
@@ -208,6 +217,7 @@ final class CockpitWindowController: NSWindowController, NSWindowDelegate, NSToo
 
     override func showWindow(_ sender: Any?) {
         super.showWindow(sender)
+        layoutDrawingOverlay()
         windowVisible = true
         closeApproved = false
         if surface == .extension { ExtensionWindowVisibility.shared.isVisible = true }
@@ -252,7 +262,7 @@ final class CockpitWindowController: NSWindowController, NSWindowDelegate, NSToo
         setDrawingActive(false)
         observedGeneration += 1
         workspaceController?.deactivate()
-        for controller in globalControllers.values { (controller as? CockpitPanePresenting)?.updatePresentation(isActive: false, isSelected: false) }
+        for controller in globalControllers.values { (controller as? PilotPanePresenting)?.updatePresentation(isActive: false, isSelected: false) }
         (inspectorController as? InspectorViewController)?.setPresentationActive(false)
         sidebarContainer.sidebar.stopMonitoring()
         sidebarContainer.statusBar.stop()
@@ -294,11 +304,11 @@ final class CockpitWindowController: NSWindowController, NSWindowDelegate, NSToo
         if let workspace = selectedWorkspace {
             if workspaceController?.workspace !== workspace {
                 workspaceController?.deactivate()
-                let controller: CockpitWorkspaceViewController
+                let controller: PilotWorkspaceViewController
                 if let cached = workspaceControllers[workspace.id] {
                     controller = cached
                 } else {
-                    controller = CockpitWorkspaceViewController(workspace: workspace,
+                    controller = PilotWorkspaceViewController(workspace: workspace,
                         projectID: surface == .extension ? (store.selectedWorkspaceID ?? workspace.id) : workspace.id,
                         surface: surface, cache: paneCache, factory: paneFactory,
                         onDrop: { [weak self, weak workspace] payload, target in
@@ -312,7 +322,7 @@ final class CockpitWindowController: NSWindowController, NSWindowDelegate, NSToo
                 workspaceController = controller
                 setDrawingActive(false)
             }
-            for controller in globalControllers.values { (controller as? CockpitPanePresenting)?.updatePresentation(isActive: false, isSelected: false) }
+            for controller in globalControllers.values { (controller as? PilotPanePresenting)?.updatePresentation(isActive: false, isSelected: false) }
             if let workspaceController {
                 bodyController.setContent(workspaceController, retainWhileHidden: true)
                 workspaceController.refresh(isActive: active)
@@ -326,25 +336,20 @@ final class CockpitWindowController: NSWindowController, NSWindowDelegate, NSToo
                 let controller = globalControllers[mode] ?? globalFactory(mode)
                 if let controller {
                     globalControllers[mode] = controller
-                    for (key, value) in globalControllers { (value as? CockpitPanePresenting)?.updatePresentation(isActive: active && key == mode, isSelected: key == mode) }
+                    for (key, value) in globalControllers { (value as? PilotPanePresenting)?.updatePresentation(isActive: active && key == mode, isSelected: key == mode) }
                     bodyController.setContent(controller, retainWhileHidden: true)
-                    (controller as? CockpitPageTitleProviding)?.onPageTitleChange = { [weak self] in self?.refreshGlobalWindowTitle() }
+                    (controller as? PilotPageTitleProviding)?.onPageTitleChange = { [weak self] in self?.refreshGlobalWindowTitle() }
                 }
             } else {
                 let empty = NSViewController()
-                let heading = shellLabel(store.workspaces.isEmpty ? "No Workspaces" : "No Workspace Selected")
-                heading.font = CockpitTypography.font(size: 20, weight: .semibold)
-                var controls: [NSView] = [heading, shellLabel("Select a workspace in the sidebar.", secondary: true)]
-                if store.workspaces.isEmpty { controls.append(ShellActionButton("New Workspace…") { [weak self] in self?.presentNewWorkspace() }) }
-                for target in PinnedQuickJumpTarget.targets(in: store.workspaces) {
-                    controls.append(ShellActionButton(target.name + "  ⌘\(target.shortcutNumber)") { [weak self] in self?.select(.workspace(target.id)) })
+                let targets = PinnedQuickJumpTarget.targets(in: store.workspaces)
+                empty.view = WorkspaceChooserView(targets: targets, hasWorkspaces: !store.workspaces.isEmpty) { [weak self] row in
+                    switch row.action {
+                    case .selectWorkspace(let id): self?.select(.workspace(id))
+                    case .createWorkspace: self?.presentNewWorkspace()
+                    default: break
+                    }
                 }
-                let stack = shellStack(controls, spacing: 12)
-                stack.alignment = .centerX
-                empty.view = NSView()
-                empty.view.addSubview(stack)
-                stack.translatesAutoresizingMaskIntoConstraints = false
-                NSLayoutConstraint.activate([stack.centerXAnchor.constraint(equalTo: empty.view.centerXAnchor), stack.centerYAnchor.constraint(equalTo: empty.view.centerYAnchor)])
                 bodyController.setContent(empty)
             }
             refreshGlobalWindowTitle()
@@ -365,7 +370,7 @@ final class CockpitWindowController: NSWindowController, NSWindowDelegate, NSToo
             _ = store.changeCount; _ = store.selectedWorkspaceID
             _ = store.isNotesMode; _ = store.isRemoteDesktopMode; _ = store.isDockerMode; _ = store.isAgenticUseMode; _ = store.isRunnersMode; _ = store.isMockupsMode
             _ = extensionController.selectedSourceID
-            _ = CockpitUIZoomController.shared.factor
+            _ = PilotUIZoomController.shared.factor
             for workspace in store.workspaces + extensionController.mountedWorkspaces.map(\.workspace) {
                 _ = workspace.name; _ = workspace.effectiveRootPath; _ = workspace.selectedPaneID
                 _ = workspace.isInspectorPresented; _ = workspace.inspectorTab; _ = workspace.axis
@@ -507,7 +512,19 @@ final class CockpitWindowController: NSWindowController, NSWindowDelegate, NSToo
         if !enabled, windowVisible { focusSelectedPane() }
     }
     private func layoutDrawingOverlay() {
-        guard let overlay = drawingOverlay, let frame = window?.contentView?.superview else { return }
+        guard let frame = window?.contentView?.superview else { return }
+        // The full-size split view covers the captured window. Keep the ink
+        // above its columns without registering it as another resizable pane.
+        let split = splitController.splitView
+        if let remote = remoteOverlayController?.view {
+            if remote.superview !== split {
+                split.arrangesAllSubviews = false
+                split.addSubview(remote, positioned: .above, relativeTo: nil)
+                remote.autoresizingMask = [.width, .height]
+            }
+            remote.frame = split.bounds
+        }
+        guard let overlay = drawingOverlay else { return }
         // Stay in this window (including its capture) and above native chrome.
         // A body child would stop at the sidebar, inspector, and toolbar edges.
         if overlay.view.superview !== frame {
@@ -633,13 +650,14 @@ final class CockpitWindowController: NSWindowController, NSWindowDelegate, NSToo
     private func refreshGlobalWindowTitle() {
         guard isWindowLoaded, selectedWorkspace == nil else { return }
         guard surface == .main else { setWindowTitle(PilotWindowID.extendoTitle); return }
-        let page = selectedGlobalMode.flatMap { globalControllers[$0] as? CockpitPageTitleProviding }?.pageTitle
-        setWindowTitle(page.map { $0 + " — Cockpit" } ?? "Cockpit")
+        let page = selectedGlobalMode.flatMap { globalControllers[$0] as? PilotPageTitleProviding }
+        setWindowTitle(page?.pageTitle.map { $0 + " — Pilot" } ?? "Pilot", subtitle: page?.pageSubtitle ?? "")
     }
 
-    private func setWindowTitle(_ title: String) {
-        guard let window, window.title != title else { return }
-        window.title = title
+    private func setWindowTitle(_ title: String, subtitle: String = "") {
+        guard let window else { return }
+        if window.title != title { window.title = title }
+        if window.subtitle != subtitle { window.subtitle = subtitle }
     }
 
     @objc private func newToolbarWorkspace(_ sender: Any?) { presentNewWorkspace() }
@@ -676,14 +694,14 @@ final class CockpitWindowController: NSWindowController, NSWindowDelegate, NSToo
         if pane?.id != lastToolbarPaneID || pane?.kind != lastToolbarKind || mode != lastToolbarGlobalMode {
             lastToolbarPaneID = pane?.id; lastToolbarKind = pane?.kind
             lastToolbarGlobalMode = mode
-            let page = mode.flatMap { globalControllers[$0] as? CockpitPageToolbarProviding }
+            let page = mode.flatMap { globalControllers[$0] as? PilotPageToolbarProviding }
             let feature = page?.pageToolbarView ?? pane.flatMap { featureToolbarFactory?($0) }
             toolbarFeature?.view = feature ?? NSView(frame: NSRect(x: 0, y: 0, width: 1, height: 28))
             // Grouped toolbars draw their own capsules; a shared bezel would merge them.
-            toolbarFeature?.isBordered = !(feature is CockpitToolbarGroups)
+            toolbarFeature?.isBordered = !(feature is PilotToolbarGroups)
             toolbarFeature?.isEnabled = feature != nil
             // A page with only trailing actions supplies an empty group.
-            toolbarFeature?.isHidden = feature == nil || (feature as? CockpitToolbarGroups)?.arrangedSubviews.isEmpty == true
+            toolbarFeature?.isHidden = feature == nil || (feature as? PilotToolbarGroups)?.arrangedSubviews.isEmpty == true
             toolbarFeature?.visibilityPriority = page == nil ? .standard : .high
             let actions = page?.pageToolbarTrailingView
             toolbarPageActions?.view = actions ?? NSView(frame: NSRect(x: 0, y: 0, width: 1, height: 28))
@@ -712,7 +730,7 @@ final class CockpitWindowController: NSWindowController, NSWindowDelegate, NSToo
 }
 
 @MainActor
-private final class CockpitSplitViewController: NSSplitViewController {
+private final class PilotSplitViewController: NSSplitViewController {
     var onToggleInspector: (() -> Void)?
 
     // AppKit retargets the standard inspector toolbar item to its owning
@@ -721,10 +739,9 @@ private final class CockpitSplitViewController: NSSplitViewController {
 }
 
 @MainActor
-private final class CockpitWindowBodyController: NSViewController {
+private final class PilotWindowBodyController: NSViewController {
     private weak var content: NSViewController?
     private var retainedControllers: Set<ObjectIdentifier> = []
-    private var remote: NSViewController?
     private let contentHost = NSView()
     override func loadView() {
         // Native sidebar/inspector items own their glass. Keep live content
@@ -768,7 +785,7 @@ private final class CockpitWindowBodyController: NSViewController {
         }
         controller.view.isHidden = false
         content = controller
-        if replacingContent { CockpitMotion.reveal(controller.view) }
+        if replacingContent { PilotMotion.reveal(controller.view) }
     }
     func release(_ controller: NSViewController) {
         retainedControllers.remove(ObjectIdentifier(controller))
@@ -776,46 +793,37 @@ private final class CockpitWindowBodyController: NSViewController {
         controller.view.removeFromSuperview()
         controller.removeFromParent()
     }
-    func setRemoteOverlay(_ controller: NSViewController?) { replaceOverlay(remote, with: controller); remote = controller }
-    private func replaceOverlay(_ old: NSViewController?, with next: NSViewController?) {
-        loadViewIfNeeded()
-        old?.view.removeFromSuperview(); old?.removeFromParent()
-        if let next {
-            next.view.removeFromSuperview(); next.removeFromParent(); addChild(next)
-            contentHost.addSubview(next.view)
-            next.view.frame = contentHost.bounds; next.view.autoresizingMask = [.width, .height]
-        }
-    }
+
 }
 
 @MainActor
-private final class CockpitSidebarContainer: NSViewController {
+private final class PilotSidebarContainer: NSViewController {
     let sidebar: WorkspaceSidebarViewController
-    let statusBar: CockpitStatusBar
+    let statusBar: PilotStatusBar
     init(store: WorkspaceStore, defaults: UserDefaults, isLive: Bool) {
         sidebar = WorkspaceSidebarViewController(store: store, defaults: defaults, isLive: isLive)
-        statusBar = CockpitStatusBar(isLive: isLive)
+        statusBar = PilotStatusBar(isLive: isLive)
         super.init(nibName: nil, bundle: nil)
     }
     required init?(coder: NSCoder) { nil }
     override func loadView() {
         view = NSView()
         addChild(sidebar)
-        // The list scrolls under the blurred status bar; its bottom inset keeps
-        // the last row reachable above the bar.
-        pinToSafeArea(sidebar.view, in: view)
-        if let scroll = sidebar.view as? NSScrollView {
-            scroll.automaticallyAdjustsContentInsets = false
-            scroll.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: CockpitStatusBar.height, right: 0)
-            scroll.scrollerInsets = NSEdgeInsets(top: 0, left: 0, bottom: CockpitStatusBar.height, right: 0)
-        }
+        let guide = view.safeAreaLayoutGuide
+        let inset = PilotPageLayout.pageInsets.bottom
+        sidebar.view.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(sidebar.view)
         statusBar.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(statusBar)
         NSLayoutConstraint.activate([
-            statusBar.leadingAnchor.constraint(equalTo: sidebar.view.leadingAnchor),
-            statusBar.trailingAnchor.constraint(equalTo: sidebar.view.trailingAnchor),
-            statusBar.bottomAnchor.constraint(equalTo: sidebar.view.bottomAnchor),
-            statusBar.heightAnchor.constraint(equalToConstant: CockpitStatusBar.height),
+            sidebar.view.leadingAnchor.constraint(equalTo: guide.leadingAnchor),
+            sidebar.view.trailingAnchor.constraint(equalTo: guide.trailingAnchor),
+            sidebar.view.topAnchor.constraint(equalTo: guide.topAnchor),
+            sidebar.view.bottomAnchor.constraint(equalTo: statusBar.topAnchor, constant: -inset),
+            statusBar.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: inset),
+            statusBar.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -inset),
+            statusBar.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: -inset),
+            statusBar.heightAnchor.constraint(equalToConstant: PilotStatusBar.height),
         ])
     }
 }
@@ -834,41 +842,30 @@ private func pinToSafeArea(_ child: NSView, in parent: NSView) {
 }
 
 @MainActor
-private final class CockpitStatusBar: NSView {
+private final class PilotStatusBar: NSView {
     static let height: CGFloat = 42
-    var statusItems: [CockpitConnectionStatus] = [] { didSet { if oldValue != statusItems { rebuild() } } }
+    var statusItems: [PilotConnectionStatus] = [] { didSet { if oldValue != statusItems { rebuild() } } }
     var isRecording = false { didSet { if oldValue != isRecording { rebuild() } } }
     private var stack: NSStackView?
     private weak var awakeButton: NSView?
-    private let blur = NSVisualEffectView()
+    private let surface = PilotGlassView(content: NSView(), cornerRadius: PilotPageCard.cornerRadius)
     private var popover: NSPopover?
-    private var awakeObservation: CockpitObservation?
+    private var awakeObservation: PilotObservation?
     private let isLive: Bool
     private var awakeController: AwakeSessionController? { isLive ? .shared : nil }
 
     init(isLive: Bool) {
         self.isLive = isLive
         super.init(frame: .zero)
-        blur.material = .headerView
-        blur.blendingMode = .withinWindow
-        blur.state = .followsWindowActiveState
-        shellPin(blur, to: self)
-        let divider = NSBox()
-        divider.boxType = .separator
-        divider.translatesAutoresizingMaskIntoConstraints = false
-        addSubview(divider)
-        NSLayoutConstraint.activate([
-            divider.leadingAnchor.constraint(equalTo: leadingAnchor),
-            divider.trailingAnchor.constraint(equalTo: trailingAnchor),
-            divider.topAnchor.constraint(equalTo: topAnchor),
-        ])
+        setAccessibilityIdentifier("sidebar.status-footer")
+        shellPin(surface, to: self)
         rebuild()
     }
     required init?(coder: NSCoder) { nil }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window != nil {
-            if awakeObservation == nil { awakeObservation = CockpitObservation(owner: self) { owner in _ = owner.awakeController?.isEnabled; owner.rebuild() } }
+            if awakeObservation == nil { awakeObservation = PilotObservation(owner: self) { owner in _ = owner.awakeController?.isEnabled; owner.rebuild() } }
             awakeObservation?.start()
         } else { stop() }
     }
@@ -925,9 +922,9 @@ private final class CockpitStatusBar: NSView {
         stack.distribution = .fill
         stack.edgeInsets = NSEdgeInsets(top: 4, left: 8, bottom: 4, right: 8)
         self.stack = stack
-        shellPin(stack, to: self)
+        shellPin(stack, to: surface.content)
     }
-    private func statusController(_ item: CockpitConnectionStatus) -> NSViewController {
+    private func statusController(_ item: PilotConnectionStatus) -> NSViewController {
         let controller = NSViewController()
         let stack = shellStack([shellLabel(item.name), shellLabel(item.isConnected ? "Connected" : "Not connected", secondary: true), shellLabel(item.detail ?? "", secondary: true)])
         stack.edgeInsets = NSEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
@@ -952,7 +949,7 @@ private final class CockpitStatusBar: NSView {
 @MainActor
 private final class AwakeSessionDetailsViewController: NSViewController {
     private let controller = AwakeSessionController.shared
-    private var observation: CockpitObservation?
+    private var observation: PilotObservation?
     private let status = shellLabel("", secondary: true)
     private let error = shellLabel("", secondary: true)
     private var checks: [NSButton] = []
@@ -967,7 +964,7 @@ private final class AwakeSessionDetailsViewController: NSViewController {
         stack.edgeInsets = NSEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)
         view = stack
         preferredContentSize = NSSize(width: 370, height: 220)
-        observation = CockpitObservation(owner: self) { owner in owner.refresh() }
+        observation = PilotObservation(owner: self) { owner in owner.refresh() }
     }
     override func viewDidAppear() { super.viewDidAppear(); observation?.start() }
     override func viewDidDisappear() { super.viewDidDisappear(); observation?.stop() }
@@ -986,5 +983,54 @@ private final class AwakeSessionDetailsViewController: NSViewController {
         case 2: controller.allowSystemSleepWhenDisplayClosed = value
         default: controller.allowScreenSaverAfter45Minutes = value
         }
+    }
+}
+
+@MainActor
+final class WorkspaceChooserView: NSView {
+    private let heading = PilotUI.label("", role: .sectionTitle)
+    private let list = NewTabPageView()
+    private let hint = PilotUI.label("", size: 11, color: .tertiaryLabelColor)
+    override var isFlipped: Bool { true }
+
+    init(targets: [PinnedQuickJumpTarget], hasWorkspaces: Bool, activate: @escaping (NewTabRow) -> Void) {
+        super.init(frame: .zero)
+        heading.stringValue = hasWorkspaces ? "Select a Workspace" : "No Workspaces"
+        heading.alignment = .center
+        hint.alignment = .center
+        hint.stringValue = targets.isEmpty ? (hasWorkspaces ? "Select a workspace in the sidebar." : "") : "Press ⌘ and a number to choose"
+        var rows = targets.map { target in
+            let shortcut = target.shortcutNumber <= PinnedQuickJumpTarget.highestShortcutNumber ? "⌘\(target.shortcutNumber)" : nil
+            return NewTabRow(id: target.id.uuidString, title: target.name, symbol: "folder",
+                             shortcut: shortcut, action: .selectWorkspace(target.id))
+        }
+        if !hasWorkspaces {
+            rows.append(NewTabRow(id: "create-workspace", title: "New Workspace…", symbol: "folder.badge.plus", action: .createWorkspace))
+        }
+        list.update(rows: rows, message: nil, highlightedID: nil)
+        list.onHover = { [weak list] id in list?.setHighlight(id) }
+        list.onActivate = activate
+        [heading, list, hint].forEach(addSubview)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        PilotCardStyle.fillColor.setFill()
+        dirtyRect.fill()
+    }
+
+    override func layout() {
+        super.layout()
+        let width = PilotChooserLayout.width(in: bounds.width)
+        let left = (bounds.width - width) / 2
+        let titleHeight = heading.intrinsicContentSize.height
+        let footerHeight = hint.stringValue.isEmpty ? 0 : hint.intrinsicContentSize.height + 16
+        let chrome = titleHeight + 20 + footerHeight
+        let height = min(list.preferredHeight(width: width), max(0, bounds.height - 24 - chrome))
+        let top = max(12, (bounds.height - chrome - height) / 2)
+        heading.frame = NSRect(x: left, y: top, width: width, height: titleHeight)
+        list.frame = NSRect(x: left, y: heading.frame.maxY + 20, width: width, height: height)
+        hint.frame = NSRect(x: left, y: list.frame.maxY + 16, width: width, height: max(0, footerHeight - 16))
     }
 }

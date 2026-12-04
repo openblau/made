@@ -3,8 +3,8 @@ import AppKit
 import WebKit
 
 @MainActor
-final class BrowserPaneViewController: NSViewController, CockpitPanePresenting, CockpitPaneInputFocusing, CockpitPaneClosing,
-    CockpitPaneHeaderUnderlaying {
+final class BrowserPaneViewController: NSViewController, PilotPanePresenting, PilotPaneInputFocusing, PilotPaneClosing,
+    PilotPaneHeaderUnderlaying {
     let pane: Pane
     let state: BrowserState
     var onSelect: () -> Void = {}
@@ -23,6 +23,8 @@ final class BrowserPaneViewController: NSViewController, CockpitPanePresenting, 
     /// draws its own error pages and runtime overlays).
     private var emptyOverlay: BrowserEmptyPageView?
     private let stack = NSStackView()
+    private let backdrop = NSBackgroundExtensionView()
+    private var contentTop: NSLayoutConstraint!
     private var dialogPresenter: BrowserJavaScriptDialogPresenter?
     private var zoomObserver: NSObjectProtocol?
     private var sheetObserver: NSObjectProtocol?
@@ -47,7 +49,17 @@ final class BrowserPaneViewController: NSViewController, CockpitPanePresenting, 
         stack.orientation = .vertical
         stack.spacing = 0
         stack.alignment = .leading
-        BrowserNativeUI.pin(stack, to: host)
+        BrowserNativeUI.pin(backdrop, to: host)
+        backdrop.automaticallyPlacesContentView = false
+        backdrop.contentView = stack
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        contentTop = stack.topAnchor.constraint(equalTo: backdrop.topAnchor)
+        NSLayoutConstraint.activate([
+            contentTop,
+            stack.leadingAnchor.constraint(equalTo: backdrop.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: backdrop.trailingAnchor),
+            stack.bottomAnchor.constraint(equalTo: backdrop.bottomAnchor),
+        ])
         view = host
     }
 
@@ -213,8 +225,12 @@ final class BrowserPaneViewController: NSViewController, CockpitPanePresenting, 
     /// below the header with the same padding instead.
     private func applyHeaderInset() {
         let webKit = startPage == nil && findBar == nil ? surface as? WebViewRepresentable : nil
-        let top = webKit == nil ? headerInset : 0
-        if stack.edgeInsets.top != top { stack.edgeInsets.top = top }
+        // Chromium has no obscured viewport inset. Extend its rendered top
+        // edge into the glass while keeping page controls below the drag bar.
+        let extensionHeight = startPage == nil && webKit == nil ? headerInset : 0
+        if contentTop.constant != extensionHeight { contentTop.constant = extensionHeight }
+        let startInset = startPage == nil ? 0 : headerInset
+        if stack.edgeInsets.top != startInset { stack.edgeInsets.top = startInset }
         (surface as? WebViewRepresentable)?.setObscuredTopInset(webKit == nil ? 0 : headerInset)
     }
 

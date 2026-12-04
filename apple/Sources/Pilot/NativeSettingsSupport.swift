@@ -4,8 +4,8 @@ import Observation
 @MainActor
 enum NativeSettingsUI {
     static func label(_ text: String, size: CGFloat = 13, weight: NSFont.Weight = .regular,
-                      color: NSColor = .labelColor, selectable: Bool = false) -> CockpitLabel {
-        let field = CockpitUI.label(text, size: size, weight: weight, color: color)
+                      color: NSColor = .labelColor, selectable: Bool = false) -> PilotLabel {
+        let field = PilotUI.label(text, size: size, weight: weight, color: color)
         field.isSelectable = selectable
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         return field
@@ -107,7 +107,7 @@ enum NativeSettingsUI {
     }
 
     static func section(_ title: String, _ views: [NSView]) -> NSView {
-        let contents = column([CockpitUI.label(title, role: .sectionTitle)] + views, spacing: 10)
+        let contents = column([PilotUI.label(title, role: .sectionTitle)] + views, spacing: 10)
         let box = NSBox()
         box.boxType = .custom
         box.borderWidth = 1
@@ -130,7 +130,7 @@ enum NativeSettingsUI {
     static func error(_ message: String, in window: NSWindow?) {
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "Cockpit"
+        alert.messageText = "Pilot"
         alert.informativeText = message
         alert.addButton(withTitle: "Dismiss")
         if let window { alert.beginSheetModal(for: window) } else { alert.runModal() }
@@ -151,7 +151,7 @@ enum NativeSettingsUI {
 /// tooltips, not in paragraphs on the page.
 @MainActor
 extension NativeSettingsUI {
-    static func pageTitle(_ text: String) -> CockpitLabel {
+    static func pageTitle(_ text: String) -> PilotLabel {
         label(text, size: 22, weight: .bold)
     }
 
@@ -245,7 +245,7 @@ extension NativeSettingsUI {
     }
 }
 
-/// A decorative row icon in a fixed-width column that follows Cockpit zoom.
+/// A decorative row icon in a fixed-width column that follows Pilot zoom.
 /// Accepts an SF Symbol name or an asset-catalog symbol name.
 @MainActor
 final class NativeSettingsIconView: NSImageView {
@@ -275,7 +275,7 @@ final class NativeSettingsIconView: NSImageView {
     required init?(coder: NSCoder) { nil }
 
     private func refreshScale() {
-        let zoom = CGFloat(CockpitUIZoomController.shared.factor)
+        let zoom = CGFloat(PilotUIZoomController.shared.factor)
         symbolConfiguration = .init(pointSize: Self.pointSize * zoom, weight: .regular)
         widthConstraint?.constant = Self.columnWidth * zoom
     }
@@ -353,9 +353,9 @@ final class NativeSettingsGroupView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let radius = CockpitCardStyle.cornerRadius
+        let radius = PilotCardStyle.cornerRadius
         let path = NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius)
-        CockpitCardStyle.fillColor.setFill()
+        PilotCardStyle.fillColor.setFill()
         path.fill()
         // Increase Contrast restores an edge the quiet fill alone cannot give.
         if NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast {
@@ -409,7 +409,7 @@ final class NativeSettingsButton: NSButton {
     }
 
     @objc private func refreshFont() {
-        font = CockpitTypography.font(size: NSFont.systemFontSize)
+        font = PilotTypography.font(size: NSFont.systemFontSize)
         invalidateIntrinsicContentSize()
     }
 }
@@ -431,7 +431,7 @@ final class NativeSettingsTextField: NSTextField {
 
     required init?(coder: NSCoder) { nil }
     @objc private func refreshFont() {
-        font = CockpitTypography.font(size: baseFontSize, monospaced: monospaced)
+        font = PilotTypography.font(size: baseFontSize, monospaced: monospaced)
         currentEditor()?.font = font
         invalidateIntrinsicContentSize()
     }
@@ -456,7 +456,7 @@ final class NativeSettingsTextView: NSTextView {
 
     required init?(coder: NSCoder) { nil }
     @objc private func refreshFont() {
-        font = CockpitTypography.font(size: 11, monospaced: true)
+        font = PilotTypography.font(size: 11, monospaced: true)
     }
 }
 

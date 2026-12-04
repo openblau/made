@@ -25,8 +25,9 @@ struct NativeRunnerPresentationTests {
         #expect(self.buttons(in: controller.pageToolbarView).allSatisfy { $0.accessibilityLabel() != "Refresh" })
         #expect(self.buttons(in: trailing).first { $0.accessibilityLabel() == "Refresh" }?.isEnabled == false)
         let refresh = try #require(self.buttons(in: trailing).first { $0.accessibilityLabel() == "Refresh" })
-        #expect((refresh.superview as? CockpitRefreshButton)?.isRefreshing == store.isRefreshing)
-        #expect(buttons.first { $0.title == "Add Source" }?.isEnabled == false)
+        #expect((refresh.superview as? PilotRefreshButton)?.isRefreshing == store.isRefreshing)
+        #expect(!buttons.contains { $0.title == "Add Source" })
+        #expect(self.buttons(in: trailing).first { $0.title == "Add Source" }?.isEnabled == false)
     }
 
     @Test("Unchanged source tabs survive redraws and presentation switches")

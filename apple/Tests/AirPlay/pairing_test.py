@@ -4,7 +4,7 @@
 # ///
 """Independent AirPlay client regression tests against the real receiver process.
 
-Run with: uv run apple/Tests/AirPlay/pairing_test.py --helper /path/to/CockpitAirPlayReceiver
+Run with: uv run apple/Tests/AirPlay/pairing_test.py --helper /path/to/PilotAirPlayReceiver
 No PINs, session keys, or authentication payloads are printed.
 """
 import argparse
@@ -30,7 +30,7 @@ spec = importlib.util.spec_from_file_location("receiver_check", APPLE / "bin/che
 check = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(check)
 parser = argparse.ArgumentParser()
-parser.add_argument("--helper", type=Path, default=APPLE / "Packages/AirPlayReceiver/.build/CockpitAirPlayReceiver")
+parser.add_argument("--helper", type=Path, default=APPLE / "Packages/AirPlayReceiver/.build/PilotAirPlayReceiver")
 options, remaining = parser.parse_known_args()
 
 
@@ -76,7 +76,7 @@ class PairingTests(unittest.TestCase):
     def setUpClass(cls):
         cls.directory = tempfile.TemporaryDirectory(prefix="cockpit-pairing-tests-")
         cls.addClassCleanup(cls.directory.cleanup)
-        name = "Cockpit-Pairing-Test-" + uuid.uuid4().hex[:8]
+        name = "Pilot-Pairing-Test-" + uuid.uuid4().hex[:8]
         cls.receiver = subprocess.Popen([str(options.helper.resolve()), "--receive", name,
                                          str(Path(cls.directory.name) / "pairing.pem")],
                                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)

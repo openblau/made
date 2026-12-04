@@ -6,20 +6,20 @@
  */
 import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
-import { createCockpitController, disposeCockpitResources } from './cockpit-lifecycle.js';
+import { createPilotController, disposePilotResources } from './cockpit-lifecycle.js';
 
-const activeCockpits = new WeakMap();
+const activePilots = new WeakMap();
 
 /**
  * Builds the scene inside `root` and starts its capped loop. Returns a scene
  * controller on success, or null when the canvases are missing or WebGL is
  * unavailable so the loader keeps the static fallback.
  */
-export function initCockpit(root = document, {
+export function initPilot(root = document, {
   Renderer = THREE.WebGLRenderer,
   EnvironmentGenerator = THREE.PMREMGenerator,
 } = {}) {
-  const existing = activeCockpits.get(root);
+  const existing = activePilots.get(root);
   if (existing) return existing;
   const sceneCanvas = root.querySelector('[data-cockpit-scene]');
   const hudCanvas = root.querySelector('[data-cockpit-hud]');
@@ -73,9 +73,9 @@ export function initCockpit(root = document, {
     for (const cleanup of listenerCleanups.splice(0)) cleanup();
     observer?.disconnect();
     disposeEnvironmentBuilder();
-    if (scene) disposeCockpitResources(scene, environmentTarget, renderer);
+    if (scene) disposePilotResources(scene, environmentTarget, renderer);
     else renderer?.dispose();
-    if (activeCockpits.get(root) === cockpit) activeCockpits.delete(root);
+    if (activePilots.get(root) === cockpit) activePilots.delete(root);
   }
   try {
     renderer = new Renderer({ canvas: sceneCanvas, antialias: true });
@@ -1386,7 +1386,7 @@ export function initCockpit(root = document, {
     drawHMD();
   }
 
-  renderController = createCockpitController({ render: frame });
+  renderController = createPilotController({ render: frame });
   let pageVisible = document.visibilityState !== 'hidden';
   let pageActive = true;
   let canvasInView = true;
@@ -1450,7 +1450,7 @@ export function initCockpit(root = document, {
     get running() { return renderController.running; },
     get disposed() { return disposed; },
   };
-  activeCockpits.set(root, cockpit);
+  activePilots.set(root, cockpit);
   if (reducedMotion) {
     paintLeft();
     paintRight();

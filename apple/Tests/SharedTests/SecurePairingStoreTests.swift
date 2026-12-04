@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import Copilot
+@testable import Walkie
 
 final class SecurePairingStoreTests: XCTestCase {
     private final class MemoryStorage: PairingSecretStoring {

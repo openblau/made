@@ -73,4 +73,4 @@ if "$build" --local; then
   exit 1
 fi
 assert_absent '^xcodebuild$'
-printf 'Cockpit build orchestration checks passed\n'
+printf 'Pilot build orchestration checks passed\n'

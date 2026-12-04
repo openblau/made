@@ -72,6 +72,7 @@ enum AgenticUsagePricing {
     /// https://developers.openai.com/api/docs/pricing
     /// https://docs.x.ai/developers/release-notes
     /// https://platform.kimi.ai/docs/pricing/chat
+    /// Gemini rows were added 2026-12-03 from the live catalog's Google rows.
     /// The live catalog adds models and updates rates without an app release.
     static let reviewedDate = "2026-10-01"
 
@@ -164,6 +165,18 @@ enum AgenticUsagePricing {
         "kimi-k2.6": AgenticModelRate(input: 0.95, output: 4, cacheRead: 0.16),
         "kimi-k2.7-code": AgenticModelRate(input: 0.95, output: 4, cacheRead: 0.19),
         "kimi-for-coding-highspeed": AgenticModelRate(input: 1.9, output: 8, cacheRead: 0.38),
+        // Gemini (Antigravity and Gemini CLI) at Gemini API-equivalent
+        // rates. Subscription quota is not an API invoice, and neither log
+        // reports cache writes.
+        "gemini-4-neon": AgenticModelRate(input: 3, output: 15, cacheRead: 0.15),
+        "gemini-4-carbon": AgenticModelRate(input: 4, output: 20, cacheRead: 0.20),
+        "gemini-4-argon": AgenticModelRate(input: 4, output: 20, cacheRead: 0.20),
+        "gemini-4-hydrogen": AgenticModelRate(input: 1.5, output: 7.5, cacheRead: 0.075),
+        "gemini-3.8-flash": AgenticModelRate(input: 0.75, output: 3.75),
+        "gemini-3.1-pro-preview": AgenticModelRate(
+            input: 2, output: 12,
+            contextTiers: [.init(threshold: 200_000, input: 4, output: 18, cacheRead: 0.40, cacheWrite: 4)]
+        ),
     ]
 
     static func rate(for model: String) -> AgenticModelRate? {
@@ -330,7 +343,7 @@ actor AgenticPricingCatalog {
               let providers = try JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { throw URLError(.cannotParseResponse) }
         var rates: [String: AgenticModelRate] = [:]
-        for provider in ["anthropic", "openai", "xai", "moonshotai"] {
+        for provider in ["anthropic", "openai", "xai", "moonshotai", "google"] {
             guard let entry = providers[provider] as? [String: Any],
                   let models = entry["models"] as? [String: [String: Any]] else { continue }
             for id in models.keys.sorted() {

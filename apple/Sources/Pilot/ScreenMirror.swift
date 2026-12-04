@@ -77,7 +77,7 @@ protocol ScreenMirrorCaptureSource: AnyObject {
 
 /// Captures Pilot's own main window with ScreenCaptureKit, encodes each frame
 /// to HEVC off the main thread, and hands it to a ``FrameSender`` for delivery
-/// to the Plotter (iPad) app.
+/// to the Copilot (iPad) app.
 ///
 /// The encoder default-safes to 4:2:0 chroma and only attempts 4:4:4 when the
 /// connected receiver advertises support via ``FrameSender/onCapability``. Any
@@ -233,7 +233,7 @@ final class ScreenMirror {
 
     private func beginCapture(generation: UInt64) async {
         // A companion connecting in the background must never trigger a system
-        // prompt. Request access explicitly in Set Up Cockpit instead.
+        // prompt. Request access explicitly in Set Up Pilot instead.
         guard captureSource.hasCaptureAccess() else {
             if isCurrent(generation) { isRunning = false }
             return
@@ -259,7 +259,7 @@ final class ScreenMirror {
         } catch {
             // Preflight already confirmed access, so a throw here is a transient
             // capture failure, not a permission problem — don't self-retry into
-            // the prompt loop. The next Plotter (re)connect starts cleanly.
+            // the prompt loop. The next Copilot (re)connect starts cleanly.
             if isCurrent(generation) { isRunning = false }
             return
         }
@@ -556,7 +556,7 @@ fileprivate final class StreamOutput: NSObject, SCStreamDelegate, SCStreamOutput
     /// Invoked when the stream stops unexpectedly so the owner can recover.
     var onStop: (() -> Void)?
 
-    // MARK: - Snapshot (low-rate JPEG still for Plotter's widget/Live Activity)
+    // MARK: - Snapshot (low-rate JPEG still for Copilot's widget/Live Activity)
     /// Reused CoreImage context for downscale + JPEG encode. CIContext is
     /// thread-safe, so `snapshotQueue` can render with it while `stateQueue`
     /// keeps encoding.
@@ -675,7 +675,7 @@ fileprivate final class StreamOutput: NSObject, SCStreamDelegate, SCStreamOutput
     }
 
     /// Every `snapshotGate.interval` seconds, downscale the captured frame to a
-    /// small JPEG and send it over the legacy `.jpeg` channel. Plotter stashes
+    /// small JPEG and send it over the legacy `.jpeg` channel. Copilot stashes
     /// it in the shared App Group container for its widget + Live Activity.
     /// This is independent of the HEVC video stream. Admission runs on
     /// `stateQueue`; the render itself runs on `snapshotQueue` so it never

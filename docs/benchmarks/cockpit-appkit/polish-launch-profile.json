@@ -4,8 +4,8 @@
     "arch": "arm64",
     "id": "229",
     "load-addr": "0x1000c4000",
-    "name": "Cockpit",
-    "path": "/private/tmp/cockpit-polish-benchmark/Build/Products/Debug/Cockpit.app/Contents/MacOS/Cockpit"
+    "name": "Pilot",
+    "path": "/private/tmp/cockpit-polish-benchmark/Build/Products/Debug/Pilot.app/Contents/MacOS/Pilot"
   },
   "inclusive_frame_sample_counts": {
     "-[NSAppleEventManager dispatchRawAppleEvent:withRawReply:handlerRefCon:]": 188,
@@ -32,8 +32,8 @@
     "@objc PilotAppDelegate.applicationDidFinishLaunching(_:)": 187,
     "AEProcessAppleEvent": 192,
     "AG::Graph::UpdateStack::update()": 48,
-    "CockpitWindowController.__allocating_init(store:extensionController:surface:defaults:isLive:paneCache:paneFactory:globalFactory:)": 111,
-    "CockpitWindowController.init(store:extensionController:surface:defaults:isLive:paneCache:paneFactory:globalFactory:)": 111,
+    "PilotWindowController.__allocating_init(store:extensionController:surface:defaults:isLive:paneCache:paneFactory:globalFactory:)": 111,
+    "PilotWindowController.init(store:extensionController:surface:defaults:isLive:paneCache:paneFactory:globalFactory:)": 111,
     "NSPerformVisuallyAtomicChange": 117,
     "PilotApp.makeWindow(surface:)": 113,
     "PilotApp.showInitialWindows()": 136,
@@ -59,14 +59,14 @@
     "_dispatch_client_callout": 60,
     "_dispatch_once_callout": 54,
     "aeProcessAppleEvent": 192,
-    "closure #1 in static CockpitMain.main()": 277,
+    "closure #1 in static PilotMain.main()": 277,
     "main": 302,
-    "specialized CockpitWindowController.init(store:extensionController:surface:defaults:isLive:paneCache:paneFactory:globalFactory:)": 111,
-    "specialized static CockpitMain.main()": 302,
+    "specialized PilotWindowController.init(store:extensionController:surface:defaults:isLive:paneCache:paneFactory:globalFactory:)": 111,
+    "specialized static PilotMain.main()": 302,
     "specialized withExtendedLifetime<A, B, C>(_:_:)": 277,
     "start": 317,
-    "static CockpitMain.$main()": 302,
-    "static CockpitMain.main()": 302,
+    "static PilotMain.$main()": 302,
+    "static PilotMain.main()": 302,
     "stepTransactionFlush": 49
   },
   "limitations": [

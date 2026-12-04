@@ -1,6 +1,6 @@
 # Drone installation and controlled rollout
 
-Drone is a per-user worker for running Cockpit terminals, builds, tests, and
+Drone is a per-user worker for running Pilot terminals, builds, tests, and
 provider-neutral tool calls on another Mac over a trusted LAN. It is not a
 GitHub Actions runner and does not use VNC, the rendezvous relay, or a cloud
 control plane. Drones remain disabled unless the worker owner explicitly
@@ -9,12 +9,12 @@ configures an authorized workspace and operation permissions.
 ## Prerequisites and installation
 
 - macOS 26 or later and `tmux` on both Macs.
-- A checkout of this repository and the pinned Xcode toolchain used for Apple
-  builds. Build `DroneTools` or use `apple/bin/build-drone.sh` for a signed
+- For a source build, use a checkout of this repository and the pinned Xcode
+  toolchain. Build `DroneTools` or use `apple/bin/build-drone.sh` for a signed
   universal package.
 - Direct TCP reachability between the Macs. Internet access is not required for
   LAN execution; provider and build traffic is separate and is never proxied by
-  Cockpit.
+  Pilot.
 
 ```bash
 apple/bin/install-xcodegen.sh generate --spec apple/project.yml --project apple
@@ -25,6 +25,13 @@ xcodebuild build -project apple/made.xcodeproj -scheme DroneTools \
   CODE_SIGNING_ALLOWED=YES CODE_SIGN_STYLE=Manual \
   CODE_SIGN_IDENTITY='Apple Development'
 
+```
+
+With the Homebrew release, install the tools on the worker using
+`brew install joeblau/hb/drone`. For either install
+method, configure the checkout and start the per-user worker:
+
+```bash
 export BLAU_DRONE_WORKSPACE='/absolute/path/to/authorized/checkout'
 export BLAU_DRONE_PERMISSIONS='terminal,jobs,files,git'
 drone install
@@ -45,24 +52,24 @@ prerequisite for broader rollout. Installation creates a per-user `app.blau.dron
 and two bounded log generations. It does not install a root daemon, cron job,
 or unmanaged shell loop.
 
-## Pairing Cockpit
+## Pairing Pilot
 
-1. Start `droned` on the worker and keep Cockpit on the same LAN.
-2. In Cockpit, open **Settings > Drones**. Select a Bonjour candidate or add a
+1. Start `droned` on the worker and keep Pilot on the same LAN.
+2. In Pilot, open **Settings > Drones**. Select a Bonjour candidate or add a
    hostname/IP and port manually. Discovery is only a reachability hint and is
    never authorization.
-3. Compare the verification code shown by Cockpit with the code printed by
+3. Compare the verification code shown by Pilot with the code printed by
    `drone pairings` on the worker. Approve on both sides: **Approve** in
-   Cockpit and `drone approve <request-id>` on the worker. Use `drone reject`
+   Pilot and `drone approve <request-id>` on the worker. Use `drone reject`
    or **Reject** for an unexpected identity. A changed key requires a fresh
    approval and never replaces the old pin implicitly.
 4. Confirm the worker shows Connected before selecting it in **New Terminal**.
    Offline, unauthorized, incompatible, and busy workers remain visible but
-   cannot be selected. Cockpit never substitutes Local or another Drone.
+   cannot be selected. Pilot never substitutes Local or another Drone.
 
-Each Cockpit/controller and worker has independent key material in
+Each Pilot/controller and worker has independent key material in
 Keychain-protected storage. No fleet-wide key exists. Private keys and provider credentials must not be copied between workers or to
-Cockpit. Registry and Bonjour metadata are separate from command output. Treat
+Pilot. Registry and Bonjour metadata are separate from command output. Treat
 job output and file/diff results as sensitive: arbitrary executed programs can
 print secrets, and bounded output is not automatic redaction.
 
@@ -146,7 +153,7 @@ restart.
 
 ## Execution and recovery semantics
 
-- Remote tmux sessions survive Cockpit disconnects and application restarts.
+- Remote tmux sessions survive Pilot disconnects and application restarts.
   Reattach uses stable terminal IDs and bounded output cursors. Detach is not
   terminate; **Close** is the explicit destructive action.
 - One-shot jobs are idempotent per controller/key. Accepted state is committed
@@ -188,7 +195,7 @@ Before a physical rollout, verify on at least two worker Macs:
   the selected worker, with no Local fallback.
 - Interactive shells, full-screen TUIs, Unicode, resize, mouse traffic, slow
   output, and several independent terminals.
-- Cockpit quit/relaunch, Drone restart, host reboot, sleep/wake, network
+- Pilot quit/relaunch, Drone restart, host reboot, sleep/wake, network
   changes, partitions, slow clients, cancellation, and reattach without
   duplicates or orphaned processes.
 - Wrong-key pairing, key change, revocation, stale endpoints, protocol
@@ -210,7 +217,7 @@ certification.
 
 ## Revocation, backup, rollback, and uninstall
 
-- **Forget and Revoke** in Cockpit removes the local pin and metadata. Revoke a
+- **Forget and Revoke** in Pilot removes the local pin and metadata. Revoke a
   controller on the worker when replacing or retiring it. Backup and restore
   identity directories only with equivalent Keychain material and file
   permissions; a files-only backup is not a portable identity backup.
@@ -226,5 +233,5 @@ certification.
 Provider-neutral tool calls use the same lease-bound filesystem, process, and
 Git operations as the durable job engine. A future provider adapter should map
 its tools to `DroneToolClient`; it must not copy provider credentials to
-Cockpit or another worker. Remote terminal agents use credentials already
+Pilot or another worker. Remote terminal agents use credentials already
 present on their selected Drone.

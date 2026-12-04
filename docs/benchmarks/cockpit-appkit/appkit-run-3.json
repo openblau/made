@@ -82,8 +82,8 @@
     "macos_build": "26B123",
     "memory_bytes": 137438953472,
     "product_sha256": {
-      "host/Cockpit": "e8dab2673eb7e9a5f4939cde5959dbe1954cf8a6f8a62fc8eef77444f2a82a8c",
-      "host/CockpitAirPlayReceiver": "c26b56eef26ba0bfc3b632c526d61d51c46f420ca7d018daa53b758ee8a89f59",
+      "host/Pilot": "e8dab2673eb7e9a5f4939cde5959dbe1954cf8a6f8a62fc8eef77444f2a82a8c",
+      "host/PilotAirPlayReceiver": "c26b56eef26ba0bfc3b632c526d61d51c46f420ca7d018daa53b758ee8a89f59",
       "tests/PilotTests": "091044c00fbb1a4d02efdc1f4a592d84b5e189f75e8fcecd0aca6d7436d2ebfe"
     },
     "result_bundle": "/private/tmp/made-appkit-build/Presentation-56962.xcresult",

@@ -15,7 +15,7 @@ final class AirPlayPackagingTests: XCTestCase {
         let app = Bundle.main.bundleURL
         let contents = app.appendingPathComponent("Contents")
         let info = contents.appendingPathComponent("Info.plist")
-        let helper = try XCTUnwrap(Bundle.main.url(forAuxiliaryExecutable: "CockpitAirPlayReceiver"))
+        let helper = try XCTUnwrap(Bundle.main.url(forAuxiliaryExecutable: "PilotAirPlayReceiver"))
         let inputs = try [info, helper].map {
             try XCTUnwrap($0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
         }
@@ -29,10 +29,10 @@ final class AirPlayPackagingTests: XCTestCase {
     }
 
     func testBundledReceiverStartsAndStopsWithoutBlocking() async throws {
-        let helper = try XCTUnwrap(Bundle.main.url(forAuxiliaryExecutable: "CockpitAirPlayReceiver"))
+        let helper = try XCTUnwrap(Bundle.main.url(forAuxiliaryExecutable: "PilotAirPlayReceiver"))
         let worker = AirPlayReceiverWorker()
         defer { worker.cancel() }
-        worker.run(executable: helper, arguments: ["--receive", "Cockpit Test \(UUID().uuidString.prefix(8))"],
+        worker.run(executable: helper, arguments: ["--receive", "Pilot Test \(UUID().uuidString.prefix(8))"],
                    consume: { _ in false })
         let deadline = ProcessInfo.processInfo.systemUptime + 5
         while worker.snapshot == .starting, ProcessInfo.processInfo.systemUptime < deadline {

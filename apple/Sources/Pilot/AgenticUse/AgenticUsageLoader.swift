@@ -8,7 +8,9 @@ import Foundation
 ///   `~/.codex/archived_sessions` (or `$CODEX_HOME`),
 /// - Grok session updates under `~/.grok/sessions` (or `$GROK_HOME`),
 /// - Kimi wire logs under `~/.kimi-code` and `~/.kimi`
-///   (or `$KIMI_DATA_DIR`).
+///   (or `$KIMI_DATA_DIR`),
+/// - Antigravity CLI transcripts under `~/.gemini/antigravity-cli/brain` and
+///   Gemini CLI chats under `~/.gemini/tmp` (or `$GEMINI_CLI_HOME/.gemini`).
 ///
 /// The corpus is large (thousands of files, gigabytes of append-only logs),
 /// so files parse in parallel off the main actor. The cache retains file
@@ -26,11 +28,30 @@ actor AgenticUsageLoader {
         /// Only files with this exact name are parsed; `nil` means every
         /// `.jsonl` file under the root.
         let fileName: String?
+        /// Only files below a directory with this name are parsed; `nil`
+        /// means anywhere under the root. Gemini CLI keeps chats in a
+        /// `chats` directory beside unrelated `.jsonl` logs.
+        let requiredAncestor: String?
+        /// When set, discovery does not walk the tree: it looks for this one
+        /// relative path inside each immediate child directory of the root,
+        /// and that child's name scopes the file's deduplication keys.
+        /// Antigravity keeps each conversation's transcript in a hidden
+        /// directory, which the walk skips, beside byte-split copies of the
+        /// same lines, which must never be scanned as well.
+        let childFilePath: String?
 
-        init(provider: AgenticProvider, rootDirectory: URL, fileName: String? = nil) {
+        init(
+            provider: AgenticProvider,
+            rootDirectory: URL,
+            fileName: String? = nil,
+            requiredAncestor: String? = nil,
+            childFilePath: String? = nil
+        ) {
             self.provider = provider
             self.rootDirectory = rootDirectory
             self.fileName = fileName
+            self.requiredAncestor = requiredAncestor
+            self.childFilePath = childFilePath
         }
     }
 
@@ -57,7 +78,7 @@ actor AgenticUsageLoader {
         var errorDescription: String? {
             switch self {
             case .directoryUnreadable(let path):
-                return "Can't read \(path). Check that Cockpit has access to your home folder."
+                return "Can't read \(path). Check that Pilot has access to your home folder."
             }
         }
     }
@@ -74,6 +95,9 @@ actor AgenticUsageLoader {
         let identity: FileIdentity?
         let size: Int
         let modificationDate: Date
+        /// Namespace for line identities that are only unique within one
+        /// file (Antigravity step indexes); empty when lines carry their own.
+        var scope = ""
     }
 
     private struct ParseOutcome: Sendable {
@@ -178,6 +202,10 @@ actor AgenticUsageLoader {
             return home.appendingPathComponent(defaultPath, isDirectory: true)
         }
         let codexHome = dir("CODEX_HOME", default: ".codex")
+        // `$GEMINI_CLI_HOME` replaces the home directory, not `~/.gemini`.
+        let geminiCLIHome = environment["GEMINI_CLI_HOME"].flatMap {
+            $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true)
+        } ?? home
         return [
             Source(
                 provider: .claude,
@@ -207,6 +235,17 @@ actor AgenticUsageLoader {
                 provider: .kimi,
                 rootDirectory: home.appendingPathComponent(".kimi", isDirectory: true),
                 fileName: "wire.jsonl"
+            ),
+            // Antigravity always writes below `~/.gemini`.
+            Source(
+                provider: .gemini,
+                rootDirectory: home.appendingPathComponent(".gemini/antigravity-cli/brain", isDirectory: true),
+                childFilePath: ".system_generated/logs/transcript.jsonl"
+            ),
+            Source(
+                provider: .gemini,
+                rootDirectory: geminiCLIHome.appendingPathComponent(".gemini/tmp", isDirectory: true),
+                requiredAncestor: "chats"
             ),
         ]
     }
@@ -479,6 +518,10 @@ actor AgenticUsageLoader {
             throw LoadError.directoryUnreadable(path: root.path)
         }
         let keys: [URLResourceKey] = [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey]
+        if let childFilePath = source.childFilePath {
+            try discoverChildFiles(in: source, relativePath: childFilePath, keys: keys, into: &jobs)
+            return
+        }
         guard let enumerator = fileManager.enumerator(
             at: root,
             includingPropertiesForKeys: keys,
@@ -496,20 +539,62 @@ actor AgenticUsageLoader {
             } else {
                 guard url.pathExtension == "jsonl" else { continue }
             }
-            guard let values = try? url.resourceValues(forKeys: Set(keys)),
-                  values.isRegularFile == true else { continue }
-            jobs.append(
-                FileJob(
-                    path: url.path,
-                    url: url,
-                    provider: source.provider,
-                    identity: Self.fileIdentity(at: url),
-                    size: values.fileSize ?? 0,
-                    modificationDate: values.contentModificationDate ?? .distantPast
-                )
-            )
+            if let ancestor = source.requiredAncestor {
+                // The enumerator's depth gives the path below the root
+                // without comparing prefixes that symlinks can spell twice.
+                let below = url.pathComponents.suffix(enumerator.level).dropLast()
+                guard below.contains(ancestor) else { continue }
+            }
+            if let job = Self.fileJob(at: url, provider: source.provider, keys: keys) { jobs.append(job) }
         }
         try Task.checkCancellation()
+    }
+
+    /// Probes one known path per child directory instead of walking the tree.
+    private func discoverChildFiles(
+        in source: Source,
+        relativePath: String,
+        keys: [URLResourceKey],
+        into jobs: inout [FileJob]
+    ) throws {
+        guard let children = try? FileManager.default.contentsOfDirectory(
+            at: source.rootDirectory,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            throw LoadError.directoryUnreadable(path: source.rootDirectory.path)
+        }
+        for (index, child) in children.enumerated() {
+            if index.isMultiple(of: 256) { try Task.checkCancellation() }
+            guard (try? child.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true else { continue }
+            let url = child.appendingPathComponent(relativePath, isDirectory: false)
+            if let job = Self.fileJob(
+                at: url, provider: source.provider, keys: keys, scope: child.lastPathComponent
+            ) {
+                jobs.append(job)
+            }
+        }
+        try Task.checkCancellation()
+    }
+
+    /// A job for a regular file; symbolic links and directories are skipped.
+    private nonisolated static func fileJob(
+        at url: URL,
+        provider: AgenticProvider,
+        keys: [URLResourceKey],
+        scope: String = ""
+    ) -> FileJob? {
+        guard let values = try? url.resourceValues(forKeys: Set(keys)),
+              values.isRegularFile == true else { return nil }
+        return FileJob(
+            path: url.path,
+            url: url,
+            provider: provider,
+            identity: fileIdentity(at: url),
+            size: values.fileSize ?? 0,
+            modificationDate: values.contentModificationDate ?? .distantPast,
+            scope: scope
+        )
     }
 
     private nonisolated static func fileIdentity(at url: URL) -> FileIdentity? {
@@ -571,6 +656,8 @@ actor AgenticUsageLoader {
         var oversizedLine = false
         var oversizedLineNeedsWarning = true
         var skippedLineCount = 0
+        /// See `FileJob.scope`.
+        var scope = ""
         let decoder = JSONDecoder()
     }
 
@@ -590,6 +677,7 @@ actor AgenticUsageLoader {
     private nonisolated static func parseJob(_ job: FileJob, cachedEntry: CacheEntry?) throws -> ParseOutcome {
         let resumed = cachedEntry?.canResume(job) == true ? cachedEntry : nil
         var state = ParseState()
+        state.scope = job.scope
         if let resumed {
             state.records = resumed.records
             state.codex = resumed.codex
@@ -643,8 +731,11 @@ actor AgenticUsageLoader {
 
     /// Streams large rollouts instead of dropping them at an arbitrary file
     /// size. Only one chunk and a bounded pending line reside in memory.
-    nonisolated static func parseFile(at url: URL, provider: AgenticProvider) -> [AgenticUsageRecord]? {
+    nonisolated static func parseFile(
+        at url: URL, provider: AgenticProvider, scope: String = ""
+    ) -> [AgenticUsageRecord]? {
         var state = ParseState()
+        state.scope = scope
         do {
             _ = try readFile(at: url, provider: provider, state: &state)
             finishLine(provider: provider, state: &state)
@@ -688,8 +779,11 @@ actor AgenticUsageLoader {
         return FileReadResult(committedOffset: committedOffset, bytesRead: bytesRead)
     }
 
-    nonisolated static func parse(data: Data, provider: AgenticProvider) -> [AgenticUsageRecord] {
+    nonisolated static func parse(
+        data: Data, provider: AgenticProvider, scope: String = ""
+    ) -> [AgenticUsageRecord] {
         var state = ParseState()
+        state.scope = scope
         do {
             _ = try consume(data, provider: provider, state: &state)
             finishLine(provider: provider, state: &state)
@@ -776,6 +870,10 @@ actor AgenticUsageLoader {
             decodeGrokRecords(from: line, decoder: state.decoder, into: &state.records)
         case .kimi:
             if let record = decodeKimiRecord(from: line, decoder: state.decoder) { state.records.append(record) }
+        case .gemini:
+            if let record = GeminiUsageLog.record(from: line, decoder: state.decoder, scope: state.scope) {
+                state.records.append(record)
+            }
         case .cursor:
             break // Cursor history comes from its dashboard, not JSONL logs.
         }
@@ -806,6 +904,7 @@ actor AgenticUsageLoader {
         case .codex: codexNeedles
         case .grok: grokNeedles
         case .kimi: kimiNeedles
+        case .gemini: GeminiUsageLog.lineNeedles
         case .cursor: []
         }
     }

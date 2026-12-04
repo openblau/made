@@ -6,7 +6,7 @@ extension ChatAgentSetupIssue: Error {}
 /// One agent chat pane's live conversation: the agent process, its ACP
 /// session, the rendered transcript, open permission requests, and usage.
 ///
-/// The agent owns the conversation and its context; Cockpit sends only each
+/// The agent owns the conversation and its context; Pilot sends only each
 /// new prompt, so the agent's own prompt caching, compaction, and subagents
 /// work exactly as in its TUI. `generation` fences every async callback so a
 /// stopped or replaced agent can never write into the current one's state.
@@ -672,7 +672,7 @@ final class AgentChatSession {
 
     /// Creates a session, completing a silent sign-in (such as Grok's cached
     /// token) if the agent asks for one. Interactive sign-in is left to the
-    /// user's terminal: Cockpit never opens a browser or switches billing.
+    /// user's terminal: Pilot never opens a browser or switches billing.
     private func newSession(
         _ connection: ACPConnection,
         info: ACPAgentInfo,
@@ -720,13 +720,13 @@ final class AgentChatSession {
             if method == ACP.Method.requestPermission {
                 receivePermission(id: id, params: params)
             } else {
-                // Cockpit advertises no fs/terminal capabilities, so agents
+                // Pilot advertises no fs/terminal capabilities, so agents
                 // should not send these; answer rather than leave them hanging.
                 let connection = connection
                 Task {
                     await connection?.respond(
                         to: id,
-                        error: ACPRemoteError(code: ACPRemoteError.methodNotFound, message: "Cockpit does not support \(method)")
+                        error: ACPRemoteError(code: ACPRemoteError.methodNotFound, message: "Pilot does not support \(method)")
                     )
                 }
             }

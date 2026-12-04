@@ -31,7 +31,7 @@ extension UsageSessions {
             var message: String {
                 switch self {
                 case .missingDatabase:
-                    "Cursor: open the Cursor desktop app and sign in once, then check again. Signing in on the website or in the agent CLI does not create the desktop session Cockpit uses."
+                    "Cursor: open the Cursor desktop app and sign in once, then check again. Signing in on the website or in the agent CLI does not create the desktop session Pilot uses."
                 case .missingToken:
                     "Cursor: no desktop session found. Open Cursor and sign in, then check again."
                 case .keychainUnavailable:

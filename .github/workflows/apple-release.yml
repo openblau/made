@@ -106,7 +106,7 @@ jobs:
             }
             jobs="$(gh api \
               "repos/$GITHUB_REPOSITORY/actions/runs/$SUCCESSFUL_MOBILE_RUN_ID/jobs?filter=latest&per_page=100")"
-            for name in 'TestFlight (Copilot)' 'TestFlight (Plotter)'; do
+            for name in 'TestFlight (Walkie)' 'TestFlight (Copilot)'; do
               jq -e --arg name "$name" \
                 '.jobs | any(.name == $name and .conclusion == "success")' \
                 <<< "$jobs" >/dev/null || {
@@ -123,7 +123,7 @@ jobs:
           printf 'build-number=%s.%s\n' \
             "$GITHUB_RUN_NUMBER" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       # The release becomes GitHub's latest release, which the website's
-      # download link and Cockpit's Sparkle feed (releases/latest) follow.
+      # download link and Pilot's Sparkle feed (releases/latest) follow.
       - name: Require a release above every published version
         shell: bash
         env:
@@ -612,12 +612,12 @@ jobs:
             MARKETING_VERSION="$RELEASE_VERSION" \
             CURRENT_PROJECT_VERSION="$RELEASE_BUILD_NUMBER"
           [[ "$(plutil -extract CFBundleShortVersionString raw \
-            "$archive/Products/Applications/Cockpit.app/Contents/Info.plist")" \
+            "$archive/Products/Applications/Pilot.app/Contents/Info.plist")" \
             == "$RELEASE_VERSION" ]]
           [[ "$(plutil -extract CFBundleVersion raw \
-            "$archive/Products/Applications/Cockpit.app/Contents/Info.plist")" \
+            "$archive/Products/Applications/Pilot.app/Contents/Info.plist")" \
             == "$RELEASE_BUILD_NUMBER" ]]
-      - name: Export Developer ID signed Cockpit
+      - name: Export Developer ID signed Pilot
         shell: bash
         run: |
           export_options="$RUNNER_TEMP/DeveloperIDExportOptions.plist"
@@ -634,7 +634,7 @@ jobs:
             -exportPath "$RUNNER_TEMP/Pilot-export" \
             -exportOptionsPlist "$export_options"
 
-          app="$RUNNER_TEMP/Pilot-export/Cockpit.app"
+          app="$RUNNER_TEMP/Pilot-export/Pilot.app"
           apple/bin/validate-chromium-archive.sh "$app"
           [[ "$(plutil -extract CFBundleShortVersionString raw \
             "$app/Contents/Info.plist")" == "$RELEASE_VERSION" ]]
@@ -643,7 +643,7 @@ jobs:
       - name: Notarize and staple Pilot
         shell: bash
         run: |
-          app="$RUNNER_TEMP/Pilot-export/Cockpit.app"
+          app="$RUNNER_TEMP/Pilot-export/Pilot.app"
           submission="$RUNNER_TEMP/Pilot-notarization.zip"
           ditto -c -k --keepParent "$app" "$submission"
           xcrun notarytool submit "$submission" \
@@ -661,7 +661,7 @@ jobs:
           asset="made-${RELEASE_VERSION}-macOS.zip"
           mkdir -p "$release_directory"
           ditto -c -k --keepParent \
-            "$RUNNER_TEMP/Pilot-export/Cockpit.app" \
+            "$RUNNER_TEMP/Pilot-export/Pilot.app" \
             "$release_directory/$asset"
           (
             cd "$release_directory"
@@ -712,9 +712,9 @@ jobs:
       - name: Package, sign, and notarize the disk image
         shell: bash
         run: |
-          image="$RUNNER_TEMP/apple-release/Cockpit.dmg"
+          image="$RUNNER_TEMP/apple-release/Pilot.dmg"
           apple/bin/package-macos-dmg.sh \
-            "$RUNNER_TEMP/Pilot-export/Cockpit.app" "$image"
+            "$RUNNER_TEMP/Pilot-export/Pilot.app" "$image"
           codesign --force --timestamp --sign "$MACOS_SIGNING_IDENTITY" "$image"
           codesign --verify --strict "$image"
           xcrun notarytool submit "$image" \
@@ -727,9 +727,30 @@ jobs:
           spctl --assess --type open --context context:primary-signature "$image"
           (
             cd "$RUNNER_TEMP/apple-release"
-            shasum -a 256 Cockpit.dmg > Cockpit.dmg.sha256
-            shasum -a 256 -c Cockpit.dmg.sha256
+            shasum -a 256 Pilot.dmg > Pilot.dmg.sha256
+            shasum -a 256 -c Pilot.dmg.sha256
           )
+      - name: Package and notarize the universal Drone tools
+        shell: bash
+        env:
+          BLAU_DRONE_DERIVED_DATA: ${{ runner.temp }}/drone-release
+          DRONE_CODE_SIGN_IDENTITY: ${{ env.MACOS_SIGNING_IDENTITY }}
+        run: |
+          apple/bin/build-drone.sh
+          package="$BLAU_DRONE_DERIVED_DATA/package"
+          for tool in drone droned; do
+            codesign --force --timestamp --options runtime --sign "$MACOS_SIGNING_IDENTITY" "$package/$tool"
+            codesign --verify --strict "$package/$tool"
+          done
+          cd "$RUNNER_TEMP/apple-release"
+          ditto -c -k "$package" Drone.zip
+          xcrun notarytool submit Drone.zip \
+            --key "$APP_STORE_CONNECT_KEY_PATH" \
+            --key-id "$APP_STORE_CONNECT_KEY_ID" \
+            --issuer "$APP_STORE_CONNECT_ISSUER_ID" \
+            --wait --timeout 45m --output-format json > "$RUNNER_TEMP/drone-notary.json"
+          jq -e '.status == "Accepted"' "$RUNNER_TEMP/drone-notary.json"
+          shasum -a 256 Drone.zip > Drone.zip.sha256
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-release-${{ needs.release-metadata.outputs.version }}
@@ -760,8 +781,8 @@ jobs:
       fail-fast: false
       matrix:
         scheme:
+          - Walkie
           - Copilot
-          - Plotter
     env:
       APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
       APP_STORE_CONNECT_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_ISSUER_ID }}
@@ -940,10 +961,11 @@ jobs:
           cd "$RUNNER_TEMP/apple-release"
           asset="made-${RELEASE_VERSION}-macOS.zip"
           [[ -f "$asset" && -f "$asset.sha256" && -f appcast.xml ]]
-          [[ -f Cockpit.dmg && -f Cockpit.dmg.sha256 ]]
-          [[ "$(find . -maxdepth 1 -type f | wc -l | tr -d ' ')" == 5 ]]
+          [[ -f Pilot.dmg && -f Pilot.dmg.sha256 && -f Drone.zip && -f Drone.zip.sha256 ]]
+          [[ "$(find . -maxdepth 1 -type f | wc -l | tr -d ' ')" == 7 ]]
           shasum -a 256 -c "$asset.sha256"
-          shasum -a 256 -c Cockpit.dmg.sha256
+          shasum -a 256 -c Pilot.dmg.sha256
+          shasum -a 256 -c Drone.zip.sha256
           grep -Fq 'sparkle:edSignature=' appcast.xml
       # Repeat the ordering check at publication: another tag's release may
       # have published since release-metadata ran. Keep this step identical
@@ -1109,12 +1131,12 @@ jobs:
           }
           notes="$RUNNER_TEMP/install-notes.md"
           cat > "$notes" <<'EOF'
-          Download **Cockpit.dmg**, open it, and drag **Cockpit.app** to **Applications**.
-          Launch Cockpit from Applications and follow the setup screen to approve
+          Download **Pilot.dmg**, open it, and drag **Pilot.app** to **Applications**.
+          Launch Pilot from Applications and follow the setup screen to approve
           permissions and configure optional developer tools.
 
           Requires **macOS 26 or later**. Includes Apple silicon and Intel support.
-          Existing installations can use **Cockpit > Check for Updates…**.
+          Existing installations can use **Pilot > Check for Updates…**.
           EOF
           gh release create "$RELEASE_TAG" \
             --repo "$GITHUB_REPOSITORY" \
@@ -1123,8 +1145,64 @@ jobs:
             --title "made $RELEASE_VERSION" \
             --generate-notes \
             --notes-file "$notes" \
-            "$RUNNER_TEMP/apple-release/Cockpit.dmg" \
-            "$RUNNER_TEMP/apple-release/Cockpit.dmg.sha256" \
+            "$RUNNER_TEMP/apple-release/Pilot.dmg" \
+            "$RUNNER_TEMP/apple-release/Pilot.dmg.sha256" \
+            "$RUNNER_TEMP/apple-release/Drone.zip" \
+            "$RUNNER_TEMP/apple-release/Drone.zip.sha256" \
             "$RUNNER_TEMP/apple-release/made-${RELEASE_VERSION}-macOS.zip" \
             "$RUNNER_TEMP/apple-release/made-${RELEASE_VERSION}-macOS.zip.sha256" \
             "$RUNNER_TEMP/apple-release/appcast.xml"
+
+  homebrew:
+    name: Update Homebrew tap
+    needs: [release-metadata, publish]
+    if: ${{ always() && needs.publish.result == 'success' }}
+    runs-on: [self-hosted, macOS, ARM64, macmini]
+    concurrency:
+      group: apple-release-homebrew
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: ${{ needs.release-metadata.outputs.commit }}
+          persist-credentials: false
+      - name: Verify the validated release commit
+        shell: bash
+        env:
+          RELEASE_COMMIT: ${{ needs.release-metadata.outputs.commit }}
+        run: |
+          [[ "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || {
+            printf 'Invalid validated release commit: %s\n' \
+              "$RELEASE_COMMIT" >&2
+            exit 1
+          }
+          head="$(git rev-parse HEAD)"
+          [[ "$head" == "$RELEASE_COMMIT" ]] || {
+            printf 'Checked out %s instead of validated release commit %s\n' \
+              "$head" "$RELEASE_COMMIT" >&2
+            exit 1
+          }
+      - name: Publish checksummed recipes for the latest release
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.release-metadata.outputs.tag }}
+        run: |
+          latest="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)"
+          [[ "$RELEASE_TAG" == "$latest" ]] || exit 0
+          assets="$(mktemp -d "$RUNNER_TEMP/brew-assets.XXXXXX")"
+          trap 'rm -rf "$assets"' EXIT
+          for file in Pilot.dmg Drone.zip; do
+            gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --dir "$assets" --pattern "$file" --pattern "$file.sha256"
+            (cd "$assets" && shasum -a 256 -c "$file.sha256")
+          done
+          git clone --depth 1 --branch main https://github.com/joeblau/homebrew-hb.git "$assets/tap"
+          packaging/homebrew/render.sh "${RELEASE_TAG#v}" "$assets" "$assets/tap"
+          cd "$assets/tap"
+          git add Casks/pilot.rb Formula/drone.rb
+          git diff --cached --quiet && exit 0
+          git -c user.name='github-actions[bot]' \
+            -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "Update Pilot and Drone to $RELEASE_TAG"
+          GH_TOKEN="$TAP_TOKEN" git -c credential.helper= -c 'credential.helper=!gh auth git-credential' push origin HEAD:main

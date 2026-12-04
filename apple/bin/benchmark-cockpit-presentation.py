@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure isolated Cockpit presentation fixtures in an optimized hosted test.
+"""Measure isolated Pilot presentation fixtures in an optimized hosted test.
 
 This runner measures panel construction/layout and repeated width changes. It
 does not label these samples application launch, input latency, frame time,
@@ -177,7 +177,7 @@ def main():
         result_bundle = derived / ("Presentation-" + str(os.getpid()) + ".xcresult")
         command(["xcodebuild", "test-without-building", "-quiet", "-xctestrun", str(configured),
                  "-destination", destination, "-parallel-testing-enabled", "NO",
-                 "-only-testing:PilotTests/CockpitPresentationPerformanceTests",
+                 "-only-testing:PilotTests/PilotPresentationPerformanceTests",
                  "-resultBundlePath", str(result_bundle)],
                 cwd=source, log=derived / "benchmark-test.log")
     finally:

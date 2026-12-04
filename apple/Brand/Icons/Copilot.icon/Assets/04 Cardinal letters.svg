@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <g transform="rotate(0 512 512) translate(512 282) scale(1.3)"><path fill="none" stroke="#F4F6F9" stroke-width="10" stroke-linecap="round" stroke-linejoin="round" d="M-20 28V-28L20 28V-28"/></g>
+  <g transform="rotate(90 512 512) translate(512 282) scale(1.3)"><path fill="none" stroke="#F4F6F9" stroke-width="10" stroke-linecap="round" stroke-linejoin="round" d="M20 -28H-18V28H20M-18 0H12"/></g>
+  <g transform="rotate(180 512 512) translate(512 282) scale(1.3)"><path fill="none" stroke="#F4F6F9" stroke-width="10" stroke-linecap="round" stroke-linejoin="round" d="M20 -18C20 -34 -20 -34 -20 -14C-20 2 20 -2 20 14C20 34 -20 34 -20 18"/></g>
+  <g transform="rotate(270 512 512) translate(512 282) scale(1.3)"><path fill="none" stroke="#F4F6F9" stroke-width="10" stroke-linecap="round" stroke-linejoin="round" d="M-30 -28L-15 28L0 -10L15 28L30 -28"/></g>
+</svg>

@@ -38,7 +38,7 @@ final class BuildPushCoordinator {
     func follow(_ request: BuildFollowRequest, available: [BuildWorkflowRun]) {
         guard request.capability.map(BuildActivityRelay.validCapability) ?? true,
               let peerKey = pairedPeerKey else { return }
-        // Only follow a run Cockpit actually advertised, never arbitrary peer-supplied URLs or commands.
+        // Only follow a run Pilot actually advertised, never arbitrary peer-supplied URLs or commands.
         guard let run = available.first(where: { $0.id == request.runKey })
                 ?? subscription?.run, run.id == request.runKey else { return }
         let expiresAt = subscription?.run.id == run.id ? subscription!.expiresAt : Date().addingTimeInterval(8 * 3600)

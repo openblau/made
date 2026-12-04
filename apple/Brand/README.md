@@ -1,55 +1,59 @@
 # App icon sources
 
-Cockpit, Kneeboard, and Walkie use distinct native **Icon Composer** documents.
-The fighter-flight family uses centered silhouettes, broad low-poly facets,
-cyan/cobalt glass, and coral/amber signals. The documents contain editable SVGs
-and native materials; lighting, shadows, refraction, and platform masks are
-rendered by Apple.
+Pilot, Copilot, Walkie, Drone, and Trigger use distinct native **Icon Composer**
+documents. The instrument-cluster family puts one flight instrument per product
+behind the same machined bezel on a graphite ground, with one signal color each.
+The documents contain editable SVGs and native materials; lighting, shadows,
+refraction, and platform masks are rendered by Apple.
 
-| Product | Xcode target | Source | Depth groups / SVG layers |
-| --- | --- | --- | --- |
-| Cockpit · macOS | `Pilot` | [Cockpit.icon](Icons/Cockpit.icon/) | 4 / 8 |
-| Kneeboard · iPadOS | `Plotter` | [Kneeboard.icon](Icons/Kneeboard.icon/) | 4 / 7 |
-| Walkie · iPhone | `Copilot` | [Walkie.icon](Icons/Walkie.icon/) | 4 / 5 |
-| Drone · worker | `droned` is a command-line tool | [Drone.icon](Icons/Drone.icon/) | 4 / 4 |
+| Product | Xcode target | Source | Instrument | Depth groups / SVG layers |
+| --- | --- | --- | --- | --- |
+| Pilot · macOS | `Pilot` | [Pilot.icon](Icons/Pilot.icon/) | Attitude indicator | 4 / 10 |
+| Copilot · iPadOS | `Copilot` | [Copilot.icon](Icons/Copilot.icon/) | Heading indicator | 4 / 7 |
+| Walkie · iPhone | `Walkie` | [Walkie.icon](Icons/Walkie.icon/) | Signal meter | 4 / 6 |
+| Drone · worker | `droned` is a command-line tool | [Drone.icon](Icons/Drone.icon/) | Radar scope | 4 / 8 |
+| Trigger · watchOS | `Wingman Watch App` | [Trigger.icon](Icons/Trigger.icon/) | Guarded push button | 4 / 5 |
 
-The first three targets include their `.icon` as a resource and select its name
+The four app targets include their `.icon` as a resource and select its name
 through `ASSETCATALOG_COMPILER_APPICON_NAME` in `apple/project.yml`. Xcode compiles
 the document for each platform and size. Drone has no application icon slot;
-its source is ready for future use. Trigger (`Wingman Watch App`) retains the
-legacy catalog icon. All four new sources support circular watchOS previews.
+its source is ready for future use. Every gauge stays inside the watchOS circle,
+so all five sources support circular previews.
 
 ## Layer structure
 
 Groups are listed from back to front here; Icon Composer serializes them in the
 opposite order. Every transparent SVG shares a 1024×1024 artboard and origin.
 
-| Icon | 01 · Structure | 02 · Facets | 03 · Glass / surface | 04 · Signals |
+| Icon | 01 · Housing | 02 | 03 | 04 |
 | --- | --- | --- | --- | --- |
-| Cockpit | Shell, canopy field | Canopy and frame | Instrument glass, HUD | Horizon, heading chevron, control stick |
-| Kneeboard | Board silhouette | Frame | Chart glass | Harness buckles, clip, navigation arcs, heading marker |
-| Walkie | Chassis and antenna | Housing | Display | Speaker grille, amber transmit key |
-| Drone | Aircraft silhouette | Wings and tail | Fuselage | Nose sensor |
+| Pilot | Bezel, dial face | Sky, ground, horizon and pitch ladder, ball shading | Bank marks, bank pointer | Aircraft reference, crystal |
+| Copilot | Bezel, dial face | Heading marks, cardinal letters | Heading bug | Aircraft, crystal |
+| Walkie | Bezel, dial face | Frequency marks | Signal glow | Signal bars, crystal |
+| Drone | Bezel, dial face | Range rings, bearing marks | Sweep trail, sweep beam | Contacts, crystal |
+| Trigger | Bezel, dial face | Hazard guard | Collar | Button |
 
-The background is a native gradient, with dark and monochrome overrides.
-Opaque structural layers preserve the silhouette. Glass is enabled on facets,
-screens, hardware, and signals where it helps separate surfaces. Fine markings
-such as the horizon, chart arcs, and grille stay solid. Per-group translucency,
-specular highlights, and restrained neutral shadows add depth without baking
-lighting into the SVGs. Per-layer monochrome fills preserve tonal separation.
+The background is a native graphite gradient, with dark and monochrome overrides.
+The bezel and dial face are identical in all five documents. Glass is enabled on
+the bezel, pointers, signals, the button, and the crystal, where native specular
+light reads as metal or a lens. Printed markings such as ticks, letters, range
+rings, and the horizon stay solid. SVG gradients carry only local color (brushed
+metal, sky, the button dome); per-group specular highlights and neutral shadows
+add depth without baking lighting into the SVGs. Per-layer monochrome fills
+preserve tonal separation, and the two translucent shading layers (crystal, ball
+shading) keep their own alpha in the monochrome appearance.
 
 ## Edit and regenerate
 
 Open a document directly in Apple's app, from the repository root:
 
 ```bash
-open -a "Icon Composer" apple/Brand/Icons/Cockpit.icon
+open -a "Icon Composer" apple/Brand/Icons/Pilot.icon
 ```
 
 The hand-authored geometry in [build-icon-layers.py](../bin/build-icon-layers.py)
-is the authoritative source for the 24 SVGs. It reconstructs the latest symmetry
-study as separate shapes; it is not a pixel-exact extraction of the concept PNGs.
-Edit that script to change shapes and regenerate:
+is the authoritative source for the 36 SVGs. Edit that script to change shapes and
+regenerate:
 
 ```bash
 python3 apple/bin/build-icon-layers.py
@@ -77,7 +81,7 @@ validation alongside the legacy catalog checks.
 
 Rendering uses Icon Composer's bundled `ictool` and exports default, dark,
 clear/light, clear/dark, tinted/light, tinted/dark, and watchOS previews for all
-four icons into `icons/composer/previews`. These previews and their layer manifest
+five icons into `icons/composer/previews`. These previews and their layer manifest
 feed the optional local layer gallery. Tinted previews use the renderer's sample
 purple tint; users choose their own system tint.
 
@@ -97,7 +101,7 @@ and [Say hello to Icon Composer](https://developer.apple.com/videos/play/wwdc202
 ## Legacy raster source
 
 `AppIconMaster.png` remains the authoritative 1024×1024 opaque sRGB source for
-Trigger and the retained, unselected `AppIcon` catalogs in the other three apps.
+the retained, unselected `AppIcon` catalogs in all four apps.
 Its SHA-256 is `43621e02055dce6da8352f2b7184d1f9d5aeb907511782d815ebb191e0c2662f`.
 
 Regenerate both the native SVG geometry and legacy catalog slots with:

@@ -1,0 +1,208 @@
+{
+  "fill-specializations": [
+    {
+      "value": {
+        "linear-gradient": [
+          "srgb:0.27059,0.29412,0.33333,1.00000",
+          "srgb:0.08627,0.09412,0.10980,1.00000"
+        ],
+        "orientation": {
+          "start": {
+            "x": 0.5,
+            "y": 0
+          },
+          "stop": {
+            "x": 0.5,
+            "y": 1
+          }
+        }
+      }
+    },
+    {
+      "appearance": "dark",
+      "value": {
+        "linear-gradient": [
+          "srgb:0.13725,0.14902,0.17255,1.00000",
+          "srgb:0.02353,0.02745,0.03137,1.00000"
+        ],
+        "orientation": {
+          "start": {
+            "x": 0.5,
+            "y": 0
+          },
+          "stop": {
+            "x": 0.5,
+            "y": 1
+          }
+        }
+      }
+    },
+    {
+      "appearance": "tinted",
+      "value": {
+        "solid": "srgb:0.11765,0.13333,0.16863,1.00000"
+      }
+    }
+  ],
+  "groups": [
+    {
+      "name": "04 Aircraft",
+      "layers": [
+        {
+          "name": "07 Crystal",
+          "image-name": "07 Crystal.svg",
+          "fill": "none",
+          "glass": true,
+          "opacity": 1
+        },
+        {
+          "name": "06 Aircraft",
+          "image-name": "06 Aircraft.svg",
+          "fill": "none",
+          "glass": true,
+          "opacity": 1,
+          "fill-specializations": [
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "srgb:1.00000,1.00000,1.00000,1.00000"
+              }
+            }
+          ]
+        }
+      ],
+      "specular": true,
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.3
+      },
+      "translucency": {
+        "enabled": true,
+        "value": 0.1
+      }
+    },
+    {
+      "name": "03 Heading bug",
+      "layers": [
+        {
+          "name": "05 Heading bug",
+          "image-name": "05 Heading bug.svg",
+          "fill": "none",
+          "glass": true,
+          "opacity": 1,
+          "fill-specializations": [
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "srgb:1.00000,1.00000,1.00000,1.00000"
+              }
+            }
+          ]
+        }
+      ],
+      "specular": true,
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.2
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      }
+    },
+    {
+      "name": "02 Compass card",
+      "layers": [
+        {
+          "name": "04 Cardinal letters",
+          "image-name": "04 Cardinal letters.svg",
+          "fill": "none",
+          "glass": false,
+          "opacity": 1,
+          "fill-specializations": [
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "srgb:1.00000,1.00000,1.00000,1.00000"
+              }
+            }
+          ]
+        },
+        {
+          "name": "03 Heading marks",
+          "image-name": "03 Heading marks.svg",
+          "fill": "none",
+          "glass": false,
+          "opacity": 1,
+          "fill-specializations": [
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "srgb:0.90196,0.92157,0.95686,1.00000"
+              }
+            }
+          ]
+        }
+      ],
+      "specular": false,
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.08
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      }
+    },
+    {
+      "name": "01 Housing",
+      "layers": [
+        {
+          "name": "02 Dial face",
+          "image-name": "02 Dial face.svg",
+          "fill": "none",
+          "glass": false,
+          "opacity": 1,
+          "fill-specializations": [
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "srgb:0.10588,0.12157,0.15686,1.00000"
+              }
+            }
+          ]
+        },
+        {
+          "name": "01 Bezel",
+          "image-name": "01 Bezel.svg",
+          "fill": "none",
+          "glass": true,
+          "opacity": 1,
+          "fill-specializations": [
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "srgb:0.68235,0.71373,0.76078,1.00000"
+              }
+            }
+          ]
+        }
+      ],
+      "specular": true,
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.24
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      }
+    }
+  ],
+  "supported-platforms": {
+    "squares": "shared",
+    "circles": [
+      "watchOS"
+    ]
+  }
+}

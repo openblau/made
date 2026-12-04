@@ -3,7 +3,7 @@ import Observation
 
 @MainActor
 class RRBackgroundView: NSView {
-    var fillColor: NSColor = .windowBackgroundColor
+    var fillColor: NSColor = PilotPageLayout.backgroundColor { didSet { needsDisplay = true } }
     override var isOpaque: Bool { true }
     override func draw(_ dirtyRect: NSRect) {
         fillColor.setFill()
@@ -20,9 +20,9 @@ final class RRDocumentView: NSView {
     override var isFlipped: Bool { true }
 }
 
-typealias RRButton = CockpitActionButton
+typealias RRButton = PilotActionButton
 
-extension CockpitActionButton {
+extension PilotActionButton {
     convenience init(_ title: String, symbol: String? = nil, action: @escaping () -> Void) {
         self.init(title: title, systemImage: symbol, action: action)
     }
@@ -96,18 +96,18 @@ final class RRZoomObservation {
 
 @MainActor
 enum RRUI {
-    static var zoom: CGFloat { CGFloat(CockpitUIZoomController.shared.factor) }
+    static var zoom: CGFloat { CGFloat(PilotUIZoomController.shared.factor) }
 
     static func zoomControls(in view: NSView) {
-        if let control = view as? NSControl, !(control is CockpitLabel), !(control is CockpitActionButton) {
-            control.font = CockpitTypography.font(size: 13)
+        if let control = view as? NSControl, !(control is PilotLabel), !(control is PilotActionButton) {
+            control.font = PilotTypography.font(size: 13)
         }
         for child in view.subviews { zoomControls(in: child) }
     }
 
     static func label(_ text: String, size: CGFloat = 13, weight: NSFont.Weight = .regular,
                       color: NSColor = .labelColor) -> NSTextField {
-        let field = CockpitUI.label(text, size: size, weight: weight, color: color)
+        let field = PilotUI.label(text, size: size, weight: weight, color: color)
         field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         return field
     }
@@ -122,14 +122,12 @@ enum RRUI {
     }
 
     static func pin(_ child: NSView, to parent: NSView, inset: CGFloat = 0) {
-        child.translatesAutoresizingMaskIntoConstraints = false
+        pin(child, to: parent, insets: NSEdgeInsets(top: inset, left: inset, bottom: inset, right: inset))
+    }
+
+    static func pin(_ child: NSView, to parent: NSView, insets: NSEdgeInsets) {
         parent.addSubview(child)
-        NSLayoutConstraint.activate([
-            child.leadingAnchor.constraint(equalTo: parent.leadingAnchor, constant: inset),
-            child.trailingAnchor.constraint(equalTo: parent.trailingAnchor, constant: -inset),
-            child.topAnchor.constraint(equalTo: parent.topAnchor, constant: inset),
-            child.bottomAnchor.constraint(equalTo: parent.bottomAnchor, constant: -inset),
-        ])
+        child.cockpitPinToEdges(of: parent, insets: insets)
     }
 
     static func clear(_ stack: NSStackView) {

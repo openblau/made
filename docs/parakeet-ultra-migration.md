@@ -50,7 +50,7 @@ their existing gates. SDK debug logging of transcript contents is disabled.
 ## Validation (2026-10-24)
 
 - Walkie's sources compile for the iOS simulator with FluidAudio 0.17.7.
-- 49 tests pass across `TranscriptionLifecycleTests` and `CopilotWalkieTalkieTests`,
+- 49 tests pass across `TranscriptionLifecycleTests` and `WalkieTalkieTests`,
   including cache isolation, incomplete bundles, buffer ownership, cancellation,
   finalization, live revisions, stale-preview suppression and reliable delivery.
 - A macOS smoke run loaded the actual Ultra weights with network access disabled

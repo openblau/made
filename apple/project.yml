@@ -78,13 +78,13 @@ schemes:
       targets:
         - name: PilotTests
           parallelizable: false
-  PlotterTests:
+  CopilotTests:
     build:
       targets:
-        PlotterTests: [test]
+        CopilotTests: [test]
     test:
       targets:
-        - name: PlotterTests
+        - name: CopilotTests
           parallelizable: false
   Pilot:
     build:
@@ -93,6 +93,15 @@ schemes:
     run:
       config: Chromium
   # App schemes wired to run their fastlane snapshot UI-test bundles.
+  Walkie:
+    build:
+      targets:
+        Walkie: [run, test, profile, analyze, archive]
+        WalkieUITests: [test]
+    test:
+      targets:
+        - name: WalkieUITests
+          parallelizable: false
   Copilot:
     build:
       targets:
@@ -101,15 +110,6 @@ schemes:
     test:
       targets:
         - name: CopilotUITests
-          parallelizable: false
-  Plotter:
-    build:
-      targets:
-        Plotter: [run, test, profile, analyze, archive]
-        PlotterUITests: [test]
-    test:
-      targets:
-        - name: PlotterUITests
           parallelizable: false
 
 targets:
@@ -194,10 +194,10 @@ targets:
   Pilot:
     type: application
     platform: macOS
-    productName: Cockpit
+    productName: Pilot
     sources:
       - Sources/Pilot
-      - path: Brand/Icons/Cockpit.icon
+      - path: Brand/Icons/Pilot.icon
         type: file
         buildPhase: resources
       - path: Sources/DashboardShared
@@ -205,7 +205,7 @@ targets:
           - "DashboardPresentation.swift"
           - "DashboardWidgets.swift"
       - path: Sources/Shared
-        # Audio capture + Parakeet transcription live on Copilot now —
+        # Audio capture + Parakeet transcription live on Walkie now —
         # Pilot just receives the finished text over the sync channel.
         excludes:
           - "TranscriptionService.swift"
@@ -243,14 +243,14 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.blau.pilot
-        PRODUCT_NAME: Cockpit
+        PRODUCT_NAME: Pilot
         # The Swift module keeps the Pilot name: tests and qualified references
-        # use it, and the app bundle/executable are named Cockpit.
+        # use it, and the app bundle/executable are named Pilot.
         PRODUCT_MODULE_NAME: Pilot
         MARKETING_VERSION: "1.0.0"
         CURRENT_PROJECT_VERSION: 1
         CLANG_CXX_LANGUAGE_STANDARD: "c++20"
-        ASSETCATALOG_COMPILER_APPICON_NAME: Cockpit
+        ASSETCATALOG_COMPILER_APPICON_NAME: Pilot
         CODE_SIGN_ENTITLEMENTS: Sources/Pilot/Pilot.entitlements
         # The Assemble Chromium Runtime script phase copies and signs
         # frameworks inside the built app bundle, which the user-script
@@ -299,7 +299,7 @@ targets:
         # Declare every embedded output so an incremental helper/source update
         # invalidates the app's resource seal and schedules CodeSign again.
         outputFiles:
-          - "$(TARGET_BUILD_DIR)/$(WRAPPER_NAME)/Contents/MacOS/CockpitAirPlayReceiver"
+          - "$(TARGET_BUILD_DIR)/$(WRAPPER_NAME)/Contents/MacOS/PilotAirPlayReceiver"
           - "$(TARGET_BUILD_DIR)/$(WRAPPER_NAME)/Contents/Resources/AirPlay/README.md"
           - "$(TARGET_BUILD_DIR)/$(WRAPPER_NAME)/Contents/Resources/AirPlay/LICENSE-UxPlay"
           - "$(TARGET_BUILD_DIR)/$(WRAPPER_NAME)/Contents/Resources/AirPlay/LICENSE-libplist"
@@ -399,33 +399,33 @@ targets:
           ARCHS: "arm64 x86_64"
           ONLY_ACTIVE_ARCH: false
 
-  Copilot:
+  Walkie:
     type: application
     platform: iOS
     sources:
-      - Sources/Copilot
+      - Sources/Walkie
       - path: Brand/Icons/Walkie.icon
         type: file
         buildPhase: resources
-      - Sources/CopilotShared
+      - Sources/WalkieShared
       - Sources/DashboardActivities
       - Sources/DashboardShared
       - Sources/Shared
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.blau.copilot
-        PRODUCT_NAME: Copilot
+        PRODUCT_NAME: Walkie
         MARKETING_VERSION: "1.0.0"
         CURRENT_PROJECT_VERSION: 1
         ASSETCATALOG_COMPILER_APPICON_NAME: Walkie
         GENERATE_INFOPLIST_FILE: false
-        INFOPLIST_FILE: Sources/Copilot/Info.plist
-        CODE_SIGN_ENTITLEMENTS: Sources/Copilot/Copilot.entitlements
+        INFOPLIST_FILE: Sources/Walkie/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Sources/Walkie/Walkie.entitlements
         APS_ENVIRONMENT: production
         BUILD_PUSH_ENVIRONMENT: production
         TARGETED_DEVICE_FAMILY: "1"
-        # Lets the shared SettingsView surface the Copilot-only secure
-        # messaging screen (issue #51) without leaking it into Pilot/Plotter.
+        # Lets the shared SettingsView surface the Walkie-only secure
+        # messaging screen (issue #51) without leaking it into Pilot/Copilot.
         # $(inherited) keeps the project's DEBUG condition in Debug builds.
         SWIFT_ACTIVE_COMPILATION_CONDITIONS:
           - "$(inherited)"
@@ -435,11 +435,65 @@ targets:
           APS_ENVIRONMENT: development
           BUILD_PUSH_ENVIRONMENT: sandbox
     dependencies:
-      - target: CopilotWidgets
+      - target: WalkieWidgets
         embed: true
       - target: Wingman Watch App
       - package: FluidAudio
         product: FluidAudio
+
+  WalkieWidgets:
+    type: app-extension
+    platform: iOS
+    sources:
+      - Sources/WalkieWidgets
+      - Sources/WalkieShared
+      - Sources/DashboardActivities
+      - Sources/DashboardShared
+      - Sources/Shared/BuildWorkflowRun.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.blau.copilot.widgets
+        PRODUCT_NAME: WalkieWidgets
+        MARKETING_VERSION: "1.0.0"
+        CURRENT_PROJECT_VERSION: 1
+        GENERATE_INFOPLIST_FILE: false
+        INFOPLIST_FILE: Sources/WalkieWidgets/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Sources/WalkieWidgets/WalkieWidgets.entitlements
+        TARGETED_DEVICE_FAMILY: "1"
+        SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
+        SKIP_INSTALL: true
+
+  Copilot:
+    type: application
+    platform: iOS
+    sources:
+      - Sources/Copilot
+      - path: Brand/Icons/Copilot.icon
+        type: file
+        buildPhase: resources
+      - Sources/CopilotShared
+      - Sources/DashboardActivities
+      - Sources/DashboardShared
+      - path: Sources/Shared
+        # Copilot mirrors + draws over the sync channel; it has no audio
+        # capture, so the Parakeet-backed transcription service is excluded.
+        excludes:
+          - "TranscriptionService.swift"
+    dependencies:
+      - target: CopilotWidgets
+        embed: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.blau.plotter
+        PRODUCT_NAME: Copilot
+        MARKETING_VERSION: "1.0.0"
+        CURRENT_PROJECT_VERSION: 1
+        ASSETCATALOG_COMPILER_APPICON_NAME: Copilot
+        GENERATE_INFOPLIST_FILE: false
+        INFOPLIST_FILE: Sources/Copilot/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Sources/Copilot/Copilot.entitlements
+        TARGETED_DEVICE_FAMILY: "2"
+        SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
 
   CopilotWidgets:
     type: app-extension
@@ -452,67 +506,13 @@ targets:
       - Sources/Shared/BuildWorkflowRun.swift
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: app.blau.copilot.widgets
+        PRODUCT_BUNDLE_IDENTIFIER: app.blau.plotter.widgets
         PRODUCT_NAME: CopilotWidgets
         MARKETING_VERSION: "1.0.0"
         CURRENT_PROJECT_VERSION: 1
         GENERATE_INFOPLIST_FILE: false
         INFOPLIST_FILE: Sources/CopilotWidgets/Info.plist
         CODE_SIGN_ENTITLEMENTS: Sources/CopilotWidgets/CopilotWidgets.entitlements
-        TARGETED_DEVICE_FAMILY: "1"
-        SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
-        SKIP_INSTALL: true
-
-  Plotter:
-    type: application
-    platform: iOS
-    sources:
-      - Sources/Plotter
-      - path: Brand/Icons/Kneeboard.icon
-        type: file
-        buildPhase: resources
-      - Sources/PlotterShared
-      - Sources/DashboardActivities
-      - Sources/DashboardShared
-      - path: Sources/Shared
-        # Plotter mirrors + draws over the sync channel; it has no audio
-        # capture, so the Parakeet-backed transcription service is excluded.
-        excludes:
-          - "TranscriptionService.swift"
-    dependencies:
-      - target: PlotterWidgets
-        embed: true
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: app.blau.plotter
-        PRODUCT_NAME: Plotter
-        MARKETING_VERSION: "1.0.0"
-        CURRENT_PROJECT_VERSION: 1
-        ASSETCATALOG_COMPILER_APPICON_NAME: Kneeboard
-        GENERATE_INFOPLIST_FILE: false
-        INFOPLIST_FILE: Sources/Plotter/Info.plist
-        CODE_SIGN_ENTITLEMENTS: Sources/Plotter/Plotter.entitlements
-        TARGETED_DEVICE_FAMILY: "2"
-        SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
-
-  PlotterWidgets:
-    type: app-extension
-    platform: iOS
-    sources:
-      - Sources/PlotterWidgets
-      - Sources/PlotterShared
-      - Sources/DashboardActivities
-      - Sources/DashboardShared
-      - Sources/Shared/BuildWorkflowRun.swift
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: app.blau.plotter.widgets
-        PRODUCT_NAME: PlotterWidgets
-        MARKETING_VERSION: "1.0.0"
-        CURRENT_PROJECT_VERSION: 1
-        GENERATE_INFOPLIST_FILE: false
-        INFOPLIST_FILE: Sources/PlotterWidgets/Info.plist
-        CODE_SIGN_ENTITLEMENTS: Sources/PlotterWidgets/PlotterWidgets.entitlements
         TARGETED_DEVICE_FAMILY: "2"
         SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
         SKIP_INSTALL: true
@@ -522,6 +522,9 @@ targets:
     platform: watchOS
     sources:
       - Sources/Wingman/Wingman Watch App
+      - path: Brand/Icons/Trigger.icon
+        type: file
+        buildPhase: resources
       - Sources/Shared/WingmanDeliveryState.swift
     settings:
       base:
@@ -529,7 +532,7 @@ targets:
         PRODUCT_NAME: Wingman
         MARKETING_VERSION: "1.0.0"
         CURRENT_PROJECT_VERSION: 1
-        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_APPICON_NAME: Trigger
         INFOPLIST_KEY_CFBundleDisplayName: Trigger
         INFOPLIST_KEY_WKCompanionAppBundleIdentifier: app.blau.copilot
         INFOPLIST_KEY_ITSAppUsesNonExemptEncryption: false
@@ -623,28 +626,28 @@ targets:
     platform: iOS
     sources:
       - Tests/SharedTests
-      - Sources/PlotterShared/PlotterGeometry.swift
+      - Sources/CopilotShared/CopilotGeometry.swift
     dependencies:
-      - target: Copilot
+      - target: Walkie
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.blau.copilot.tests
         GENERATE_INFOPLIST_FILE: true
-        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Copilot.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Copilot"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Walkie.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Walkie"
         BUNDLE_LOADER: "$(TEST_HOST)"
 
-  PlotterTests:
+  CopilotTests:
     type: bundle.unit-test
     platform: iOS
     sources:
-      - Tests/PlotterTests
+      - Tests/CopilotTests
     dependencies:
-      - target: Plotter
+      - target: Copilot
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.blau.plotter.tests
         GENERATE_INFOPLIST_FILE: true
-        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Plotter.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Plotter"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Copilot.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/Copilot"
         BUNDLE_LOADER: "$(TEST_HOST)"
 
   PilotTests:
@@ -670,13 +673,27 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.blau.pilot.tests
         GENERATE_INFOPLIST_FILE: true
-        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Cockpit.app/Contents/MacOS/Cockpit"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/Pilot.app/Contents/MacOS/Pilot"
         BUNDLE_LOADER: "$(TEST_HOST)"
       configs:
         Chromium:
           SWIFT_ACTIVE_COMPILATION_CONDITIONS:
             - "$(inherited)"
             - BLAU_CHROMIUM_REAL_ENGINE_TESTS
+
+  WalkieUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - Tests/WalkieUITests
+      - Tests/UITestSupport/SnapshotHelper.swift
+    dependencies:
+      - target: Walkie
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.blau.copilot.uitests
+        GENERATE_INFOPLIST_FILE: true
+        TEST_TARGET_NAME: Walkie
 
   CopilotUITests:
     type: bundle.ui-testing
@@ -688,20 +705,6 @@ targets:
       - target: Copilot
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: app.blau.copilot.uitests
-        GENERATE_INFOPLIST_FILE: true
-        TEST_TARGET_NAME: Copilot
-
-  PlotterUITests:
-    type: bundle.ui-testing
-    platform: iOS
-    sources:
-      - Tests/PlotterUITests
-      - Tests/UITestSupport/SnapshotHelper.swift
-    dependencies:
-      - target: Plotter
-    settings:
-      base:
         PRODUCT_BUNDLE_IDENTIFIER: app.blau.plotter.uitests
         GENERATE_INFOPLIST_FILE: true
-        TEST_TARGET_NAME: Plotter
+        TEST_TARGET_NAME: Copilot

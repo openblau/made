@@ -98,6 +98,7 @@ final class PilotSecureMessagingViewController: NSViewController, NSTextFieldDel
         let scroll = NSScrollView()
         scroll.documentView = log
         scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
         scroll.heightAnchor.constraint(equalToConstant: 180).isActive = true
         NativeSettingsUI.fillWidth(NativeSettingsUI.section("Session Log", [scroll]), in: body)
         view = NativeSettingsUI.scrolling(body)

@@ -1,4 +1,4 @@
-# Cockpit feature screenshots
+# Pilot feature screenshots
 
 The native capture harness renders a catalog of fictional, populated workspaces
 in light and dark mode. It is intended for landing-page feature images and design
@@ -120,18 +120,18 @@ must never fall through to a live client.
 ## Embed on the landing page
 
 After exporting to `workers/web/public/screenshots/cockpit`, use the reachable
-[`CockpitScreenshot`](../workers/web/src/components/CockpitScreenshot.astro)
+[`PilotScreenshot`](../workers/web/src/components/PilotScreenshot.astro)
 component from a feature section. The site requires every source component to be
-reachable from a page; [the example](examples/CockpitScreenshot.astro) mirrors
+reachable from a page; [the example](examples/PilotScreenshot.astro) mirrors
 the production component for reference:
 
 ```astro
 ---
-import CockpitScreenshot from './CockpitScreenshot.astro';
+import PilotScreenshot from './PilotScreenshot.astro';
 ---
-<CockpitScreenshot
+<PilotScreenshot
   scene="runners"
-  alt="Cockpit showing an eight-machine development runner fleet"
+  alt="Pilot showing an eight-machine development runner fleet"
 />
 ```
 

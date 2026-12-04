@@ -7,7 +7,7 @@ final class BrowserStartPageViewController: NSViewController, NSTableViewDataSou
     private let state: BrowserState
     private let table = BrowserStartPageTable()
     private let enginePicker = NSSegmentedControl()
-    private let shortcuts = BrowserNativeUI.label("S Safari · C Chrome · 1–9 Open", secondary: true)
+    private let shortcuts = BrowserNativeUI.label("Press 1–9 to open a server", secondary: true)
     private let heading = BrowserNativeUI.label("Local Servers")
     private let zoomObservation = BrowserNativeObservation()
     private let status = BrowserNativeUI.label("Looking for dev servers…", secondary: true)
@@ -36,23 +36,25 @@ final class BrowserStartPageViewController: NSViewController, NSTableViewDataSou
         table.onKey = stack.onKey
         stack.orientation = .vertical
         stack.spacing = 8
-        stack.alignment = .leading
-        stack.edgeInsets = NSEdgeInsets(top: 12, left: 12, bottom: 12, right: 12)
+        stack.alignment = .centerX
+        let header = RRUI.stack([heading, enginePicker, status], spacing: PilotPageLayout.controlGap)
+        header.alignment = .centerX
+        header.edgeInsets = NSEdgeInsets(top: 16, left: 16, bottom: 0, right: 16)
+        stack.addArrangedSubview(header)
+        header.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        status.alignment = .center
         status.isHidden = !hasScanned
+        shortcuts.isHidden = true
         enginePicker.segmentCount = 2
         enginePicker.setLabel("Safari", forSegment: 0)
         enginePicker.setLabel("Chrome", forSegment: 1)
         enginePicker.trackingMode = .selectOne
-        enginePicker.segmentStyle = .rounded
-        enginePicker.controlSize = .small
+        enginePicker.applyPilotGlassStyle()
+        enginePicker.controlSize = .large
         enginePicker.target = self
         enginePicker.action = #selector(engineChanged)
         enginePicker.setAccessibilityLabel("Browser engine")
         enginePicker.setToolTip("Press S for Safari", forSegment: 0)
-        stack.addArrangedSubview(enginePicker)
-        stack.addArrangedSubview(shortcuts)
-        stack.addArrangedSubview(heading)
-        stack.addArrangedSubview(status)
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("server"))
         column.resizingMask = .autoresizingMask
         table.addTableColumn(column)
@@ -61,6 +63,7 @@ final class BrowserStartPageViewController: NSViewController, NSTableViewDataSou
         table.rowHeight = 40
         table.intercellSpacing = NSSize(width: 0, height: 2)
         table.style = .fullWidth
+        table.backgroundColor = .clear
         table.dataSource = self
         table.delegate = self
         table.target = self
@@ -71,15 +74,16 @@ final class BrowserStartPageViewController: NSViewController, NSTableViewDataSou
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
+        scroll.automaticallyAdjustsContentInsets = false
+        scroll.contentInsets = NSEdgeInsets()
         scroll.documentView = table
         stack.addArrangedSubview(scroll)
-        scroll.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -24).isActive = true
-        status.widthAnchor.constraint(equalTo: scroll.widthAnchor).isActive = true
-        heading.widthAnchor.constraint(equalTo: scroll.widthAnchor).isActive = true
-        shortcuts.widthAnchor.constraint(equalTo: scroll.widthAnchor).isActive = true
-        shortcuts.lineBreakMode = .byWordWrapping
-        shortcuts.maximumNumberOfLines = 0
-        enginePicker.widthAnchor.constraint(lessThanOrEqualTo: scroll.widthAnchor).isActive = true
+        scroll.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        stack.addArrangedSubview(shortcuts)
+        shortcuts.alignment = .center
+        stack.edgeInsets.bottom = PilotPageLayout.controlGap
+        status.widthAnchor.constraint(lessThanOrEqualTo: header.widthAnchor, constant: -32).isActive = true
+        enginePicker.widthAnchor.constraint(lessThanOrEqualTo: header.widthAnchor, constant: -32).isActive = true
         enginePicker.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         status.maximumNumberOfLines = 0
@@ -93,11 +97,11 @@ final class BrowserStartPageViewController: NSViewController, NSTableViewDataSou
         super.viewDidLoad()
         zoomObservation.start { [weak self] in
             guard let self else { return }
-            self.enginePicker.font = CockpitTypography.font(size: 12)
-            self.shortcuts.font = CockpitTypography.font(size: 11)
-            self.heading.font = CockpitTypography.font(size: 13, weight: .semibold)
-            self.status.font = CockpitTypography.font(size: 12)
-            self.table.rowHeight = 40 * CockpitUIZoomController.shared.factor
+            self.enginePicker.font = PilotTypography.font(size: 12)
+            self.shortcuts.font = PilotTypography.font(size: 11)
+            self.heading.font = PilotTypography.font(size: 13, weight: .semibold)
+            self.status.font = PilotTypography.font(size: 12)
+            self.table.rowHeight = 40 * PilotUIZoomController.shared.factor
             self.table.reloadData()
         }
     }
@@ -185,23 +189,26 @@ final class BrowserStartPageViewController: NSViewController, NSTableViewDataSou
         scanningDelayTask?.cancel()
         scanningDelayTask = nil
         hasScanned = true
-        status.isHidden = false
+        status.isHidden = !discovered.isEmpty
+        shortcuts.isHidden = discovered.isEmpty
         servers = discovered
         status.stringValue = discovered.isEmpty
             ? "No dev servers found in this workspace. Start a local server, or enter a URL in the address bar."
-            : "Choose a server, or use its 1–9 shortcut."
+            : ""
         table.reloadData()
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int { servers.count }
 
-    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? { CockpitCardRowView(shape: .well) }
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        PilotCardRowView(shape: .well, horizontalInset: PilotChooserLayout.sideInset, maximumWidth: PilotChooserLayout.preferredWidth)
+    }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard servers.indices.contains(row) else { return nil }
         let server = servers[row]
         let name = BrowserNativeUI.label(server.name)
-        name.font = CockpitTypography.font(size: 13, weight: .medium)
+        name.font = PilotTypography.font(size: 13, weight: .medium)
         name.lineBreakMode = .byTruncatingTail
         name.maximumNumberOfLines = 1
         name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -231,7 +238,19 @@ final class BrowserStartPageViewController: NSViewController, NSTableViewDataSou
         content.edgeInsets = NSEdgeInsets(top: 6, left: 20, bottom: 6, right: 18)
         content.toolTip = server.url.absoluteString
         content.setAccessibilityLabel("\(server.name), \(server.displayURL), \(live ? "listening" : "not listening")")
-        return content
+        let cell = NSTableCellView()
+        content.translatesAutoresizingMaskIntoConstraints = false
+        cell.addSubview(content)
+        let preferred = content.widthAnchor.constraint(equalToConstant: PilotChooserLayout.preferredWidth)
+        preferred.priority = .defaultHigh
+        NSLayoutConstraint.activate([
+            preferred,
+            content.widthAnchor.constraint(lessThanOrEqualTo: cell.widthAnchor, constant: -2 * PilotChooserLayout.sideInset),
+            content.centerXAnchor.constraint(equalTo: cell.centerXAnchor),
+            content.topAnchor.constraint(equalTo: cell.topAnchor),
+            content.bottomAnchor.constraint(equalTo: cell.bottomAnchor),
+        ])
+        return cell
     }
 
     @objc private func openSelected() {
@@ -250,6 +269,11 @@ final class BrowserStartPageViewController: NSViewController, NSTableViewDataSou
 /// terminals, inspectors and loaded web apps receive normal text input.
 @MainActor
 private final class BrowserStartPageStack: NSStackView {
+    override func draw(_ dirtyRect: NSRect) {
+        PilotPageCard.fillColor.setFill()
+        dirtyRect.fill()
+    }
+
     var onKey: ((NSEvent) -> Bool)?
     override var acceptsFirstResponder: Bool { true }
     override func keyDown(with event: NSEvent) {
@@ -297,7 +321,7 @@ final class ServerPortBadge: NSView {
 
     init() {
         super.init(frame: .zero)
-        label.font = .monospacedDigitSystemFont(ofSize: 11 * CGFloat(CockpitUIZoomController.shared.factor), weight: .medium)
+        label.font = .monospacedDigitSystemFont(ofSize: 11 * CGFloat(PilotUIZoomController.shared.factor), weight: .medium)
         label.textColor = .secondaryLabelColor
         label.alignment = .right
         addSubview(label)
@@ -333,14 +357,14 @@ final class BrowserEmptyPageView: NSView {
     /// Whether keys typed here belong to this pane (it is shown and selected).
     var acceptsKeys: () -> Bool = { true }
     private let source: NewTabLiveSource
-    private let heading = CockpitUI.label("", role: .sectionTitle)
-    private let reason = CockpitUI.label("", size: 12, color: .secondaryLabelColor)
-    private let hint = CockpitUI.label("", size: 11, color: .tertiaryLabelColor)
+    private let heading = PilotUI.label("", role: .sectionTitle)
+    private let reason = PilotUI.label("", size: 12, color: .secondaryLabelColor)
+    private let hint = PilotUI.label("", size: 11, color: .tertiaryLabelColor)
     private let pageView = NewTabPageView()
     private var content = NewTabContent(rows: [])
     private var highlightedID: String?
     private var isLive = false
-    private lazy var observation = CockpitObservation(owner: self) { $0.render() }
+    private lazy var observation = PilotObservation(owner: self) { $0.render() }
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { !isHidden }
 
@@ -471,13 +495,13 @@ final class BrowserEmptyPageView: NSView {
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); updateBackground() }
     private func updateBackground() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+            layer?.backgroundColor = PilotPageCard.fillColor.cgColor
         }
     }
 
     override func layout() {
         super.layout()
-        let zoom = CGFloat(CockpitUIZoomController.shared.factor)
+        let zoom = CGFloat(PilotUIZoomController.shared.factor)
         let width = min(440 * zoom, max(0, bounds.width - 32))
         let left = (bounds.width - width) / 2
         let headingHeight = heading.intrinsicContentSize.height

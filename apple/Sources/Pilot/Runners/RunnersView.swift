@@ -2,27 +2,25 @@ import AppKit
 import Observation
 
 @MainActor
-final class RunnersViewController: NSViewController, CockpitPanePresenting, CockpitPageToolbarProviding, NSSearchFieldDelegate,
+final class RunnersViewController: NSViewController, PilotPanePresenting, PilotPageToolbarProviding, PilotPageTitleProviding, NSSearchFieldDelegate,
                                    NSCollectionViewDataSource, NSCollectionViewDelegateFlowLayout {
     let store: RunnersStore
     private let isLive: Bool
     private let defaults: UserDefaults
     private let observation = RRObservation()
     private let tabs = NSStackView()
-    private lazy var tabStrip = CockpitTabStrip(stack: tabs)
-    private let summary = RRUI.label("", size: 13, weight: .semibold)
-    private let updated = RRUI.label("", size: 11, color: .secondaryLabelColor)
+    private lazy var tabStrip = PilotTabStrip(stack: tabs)
+    private(set) var pageSubtitle: String?
+    var onPageTitleChange: (() -> Void)?
     private let error = RRUI.label("", size: 12, color: .systemOrange)
     private let search = NSSearchField(string: "")
     private let layoutPicker = NSSegmentedControl(labels: ["3D Fleet", "Compact", "Cards"], trackingMode: .selectOne, target: nil, action: nil)
-    private let refresh = CockpitRefreshButton(help: "Refresh", diameter: CockpitToolbarGroups.capsuleHeight,
+    private let refresh = PilotRefreshButton(help: "Refresh", diameter: PilotToolbarGroups.capsuleHeight,
                                                scalesWithZoom: false, action: {})
-    private let toolbar = NSStackView()
-    private let filters = CockpitToolbarGroups()
-    private let actions = CockpitToolbarGroups()
+    private let filters = PilotToolbarGroups()
+    private let actions = PilotToolbarGroups(trailingActions: true)
     var pageToolbarView: NSView { loadViewIfNeeded(); return filters }
     var pageToolbarTrailingView: NSView? { loadViewIfNeeded(); return actions }
-    private let toolbarSpacer = RRUI.spacer()
     private let body = NSView()
     private let collection = NSCollectionView()
     private let collectionScroll = NSScrollView()
@@ -32,7 +30,6 @@ final class RunnersViewController: NSViewController, CockpitPanePresenting, Cock
     private var rowSignatures: [String] = []
     private var active = false
     private var refreshTask: Task<Void, Never>?
-    private var footnoteTimer: Timer?
     private var previousScope: String?
     private struct TabSignature: Equatable {
         let scopes: [RunnerScope]
@@ -55,14 +52,13 @@ final class RunnersViewController: NSViewController, CockpitPanePresenting, Cock
 
     isolated deinit {
         refreshTask?.cancel()
-        footnoteTimer?.invalidate()
     }
 
     override func loadView() {
         view = RRBackgroundView()
         tabs.orientation = .horizontal
         tabs.alignment = .centerY
-        tabs.spacing = CockpitPageLayout.controlGap
+        tabs.spacing = PilotPageLayout.controlGap
         tabStrip.setAccessibilityIdentifier("runners.sources")
         search.placeholderString = "Filter runners"
         search.setAccessibilityLabel("Filter runners")
@@ -86,31 +82,36 @@ final class RunnersViewController: NSViewController, CockpitPanePresenting, Cock
         // toolbar's trailing edge.
         filters.setGroups([[layoutPicker]])
         actions.setAccessibilityIdentifier("runners.toolbar-actions")
-        actions.setGroups([[search]])
+        let add = RRButton("Add Source", symbol: "plus") { [weak self] in self?.addSource() }
+        add.isBordered = false
+        add.isEnabled = isLive
+        actions.setGroups([[add], [search]])
+        actions.spacing = PilotPageLayout.sectionGap
         // The refresh circle is its own glass surface; wrapping it in a group
         // capsule would stack two glass layers.
         actions.addArrangedSubview(refresh)
-        toolbar.orientation = .horizontal
-        toolbar.alignment = .centerY
-        toolbar.spacing = CockpitPageLayout.controlGap
-        for control in [summary, toolbarSpacer] { toolbar.addArrangedSubview(control) }
-        let footer = RRUI.stack([updated], axis: .horizontal)
-        let stack = RRUI.stack([tabStrip, toolbar, error, body, footer], spacing: CockpitPageLayout.sectionGap)
+        let insets = PilotPageLayout.listInsets
+        let header = RRUI.stack([tabStrip, error], spacing: PilotPageLayout.sectionGap)
+        header.edgeInsets = NSEdgeInsets(top: insets.top, left: insets.left, bottom: 0, right: insets.right)
+        RRUI.fillWidth(header)
+        let stack = RRUI.stack([header, body], spacing: PilotPageLayout.sectionGap)
         RRUI.fillWidth(stack)
-        RRUI.pin(stack, to: view, inset: CockpitPageLayout.margin)
+        RRUI.pin(stack, to: view)
+        collectionLayout.sectionInset = NSEdgeInsets(top: 0, left: insets.left, bottom: insets.bottom, right: insets.right)
         collection.collectionViewLayout = collectionLayout
         collection.dataSource = self
         collection.delegate = self
         collection.isSelectable = true
         collection.backgroundColors = [.clear]
         collection.register(RunnerCollectionItem.self, forItemWithIdentifier: RunnerCollectionItem.identifier)
-        collectionLayout.minimumInteritemSpacing = CockpitPageLayout.sectionGap
-        collectionLayout.minimumLineSpacing = CockpitPageLayout.sectionGap
+        collectionLayout.minimumInteritemSpacing = PilotPageLayout.sectionGap
+        collectionLayout.minimumLineSpacing = PilotPageLayout.sectionGap
         collectionScroll.contentView.postsFrameChangedNotifications = true
         NotificationCenter.default.addObserver(self, selector: #selector(updateCollectionSize),
                                                name: NSView.frameDidChangeNotification, object: collectionScroll.contentView)
         collectionScroll.documentView = collection
         collectionScroll.hasVerticalScroller = true
+        collectionScroll.autohidesScrollers = true
         collectionScroll.drawsBackground = false
         zoomObservation = RRZoomObservation { [weak self] in
             guard let self else { return }
@@ -146,18 +147,10 @@ final class RunnersViewController: NSViewController, CockpitPanePresenting, Cock
                 _ = self.store.searchText
             }, changed: { [weak self] in self?.render() })
             refreshSelected()
-            footnoteTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
-                MainActor.assumeIsolated {
-                    guard let self, self.active else { return }
-                    self.updateFootnote()
-                }
-            }
         } else {
             observation.stop()
             refreshTask?.cancel()
             refreshTask = nil
-            footnoteTimer?.invalidate()
-            footnoteTimer = nil
             if fleet.parent != nil { fleet.setPresentationActive(false) }
             for case let item as RunnerCollectionItem in collection.visibleItems() { item.stopHover() }
         }
@@ -168,13 +161,16 @@ final class RunnersViewController: NSViewController, CockpitPanePresenting, Cock
         renderTabs()
         let counts = store.snapshot.runners.reduce(into: [GitHubRunner.State: Int]()) { $0[$1.state, default: 0] += 1 }
         let runners = store.visibleRunners
-        summary.stringValue = "\(runners.count) of \(store.snapshot.runners.count) runners · \(counts[.idle, default: 0]) idle · \(counts[.busy, default: 0]) busy · \(counts[.offline, default: 0]) offline"
+        let status = "\(runners.count) of \(store.snapshot.runners.count) runners · \(counts[.idle, default: 0]) idle · \(counts[.busy, default: 0]) busy · \(counts[.offline, default: 0]) offline"
+        if pageSubtitle != status {
+            pageSubtitle = status
+            onPageTitleChange?()
+        }
         if search.stringValue != store.searchText { search.stringValue = store.searchText }
         refresh.isEnabled = isLive && !store.isRefreshing
         refresh.isRefreshing = store.isRefreshing
         error.stringValue = store.snapshot.error.map { $0 + (store.snapshot.updatedAt == nil ? "" : " Showing the last successful refresh.") } ?? ""
         error.isHidden = error.stringValue.isEmpty
-        updateFootnote()
         if previousScope != store.selectedScopeID {
             previousScope = store.selectedScopeID
             if active { refreshSelected() }
@@ -228,6 +224,7 @@ final class RunnersViewController: NSViewController, CockpitPanePresenting, Cock
             }
             button.setButtonType(.pushOnPushOff)
             button.state = scope.id == store.selectedScopeID ? .on : .off
+            button.applyPilotGlassStyle()
             let menu = NSMenu()
             menu.autoenablesItems = false
             if let url = scope.settingsURL {
@@ -241,14 +238,15 @@ final class RunnersViewController: NSViewController, CockpitPanePresenting, Cock
             tabs.addArrangedSubview(button)
             if scope.id == store.selectedScopeID {
                 let close = RRButton("", symbol: "xmark") { [weak self] in self?.remove(scope) }
+                close.applyPilotGlassStyle()
+                close.borderShape = .circle
+                close.widthAnchor.constraint(equalTo: close.heightAnchor).isActive = true
                 close.isEnabled = isLive
                 close.setAccessibilityLabel("Remove \(scope.name) source")
                 tabs.addArrangedSubview(close)
             }
         }
-        let add = RRButton("Add Source", symbol: "plus") { [weak self] in self?.addSource() }
-        add.isEnabled = isLive
-        tabs.addArrangedSubview(add)
+        tabStrip.isHidden = store.scopes.isEmpty
     }
 
     private func remove(_ scope: RunnerScope) {
@@ -257,17 +255,13 @@ final class RunnersViewController: NSViewController, CockpitPanePresenting, Cock
         render()
     }
 
-    private func updateFootnote() {
-        if let date = store.snapshot.updatedAt {
-            updated.stringValue = "Updated \(Date().timeIntervalSince(date) < 60 ? "just now" : RelativeTime.string(from: date))" + (isLive ? " · Refreshes every 30s" : "")
-        } else { updated.stringValue = "" }
-    }
-
     private func show(_ content: NSView) {
         guard currentContent !== content else { return }
         currentContent?.removeFromSuperview()
         currentContent = content
-        RRUI.pin(content, to: body)
+        var insets = content === collectionScroll ? NSEdgeInsets() : PilotPageLayout.listInsets
+        insets.top = 0
+        RRUI.pin(content, to: body, insets: insets)
     }
 
     private func showState(_ title: String, message: String, add: Bool = false) {
@@ -293,7 +287,7 @@ final class RunnersViewController: NSViewController, CockpitPanePresenting, Cock
     }
 
     @objc private func updateCollectionSize() {
-        let available = collectionScroll.contentSize.width
+        let available = collectionScroll.contentSize.width - collectionLayout.sectionInset.left - collectionLayout.sectionInset.right
         guard available > 0 else { return }
         let gap = collectionLayout.minimumInteritemSpacing
         let columns = max(1, floor((available + gap) / (layout.minimumWidth * RRUI.zoom + gap)))
@@ -484,6 +478,7 @@ final class RunnerDetailsViewController: NSViewController {
         let scroll = NSScrollView()
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
         let document = RRDocumentView()
         scroll.documentView = document
         document.translatesAutoresizingMaskIntoConstraints = false
@@ -517,8 +512,8 @@ private final class RunnerCardSurface: NSView {
     override var acceptsFirstResponder: Bool { true }
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        wantsLayer = true
-        layer?.cornerRadius = 14
+        PilotPageCard.round(self)
+        updateBackground(false)
     }
     required init?(coder: NSCoder) { nil }
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); updateBackground(false) }
@@ -541,7 +536,12 @@ private final class RunnerCardSurface: NSView {
         if event.keyCode == 36 { onDoubleClick() } else { super.keyDown(with: event) }
     }
     override func accessibilityPerformPress() -> Bool { onDoubleClick(); return true }
-    private func updateBackground(_ hovered: Bool) { layer?.backgroundColor = NSColor.secondaryLabelColor.withAlphaComponent(hovered ? 0.12 : 0.07).cgColor }
+    private func updateBackground(_ hovered: Bool) {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let fill = PilotPageCard.fillColor
+            layer?.backgroundColor = (hovered ? fill.blended(withFraction: 0.08, of: .labelColor) ?? fill : fill).cgColor
+        }
+    }
 }
 
 @MainActor
@@ -597,7 +597,7 @@ private final class RunnerPresentationForm: NSView {
         let stack = RRUI.stack([
             RRUI.label("Display name", weight: .medium), name,
             RRUI.label("Hardware", weight: .medium), hardware,
-            RRUI.label("Device names and images are saved in Cockpit. Runner labels come from GitHub.", size: 11, color: .secondaryLabelColor), reset,
+            RRUI.label("Device names and images are saved in Pilot. Runner labels come from GitHub.", size: 11, color: .secondaryLabelColor), reset,
         ], spacing: 8)
         RRUI.fillWidth(stack)
         RRUI.pin(stack, to: self)

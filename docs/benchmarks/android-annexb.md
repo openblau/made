@@ -41,7 +41,7 @@ apple/bin/benchmark-annexb.sh --typecheck "$baseline_dir/H264AnnexBAssembler.swi
 
 Xcode 27.2 / Swift 6.4.2 on a Mac15,8 (16 cores, AC power), nine runs per
 chunk size, median run shown. The host was contended (load average about 95
-from an Android emulator, two iOS simulators, and Cockpit), so wall time is
+from an Android emulator, two iOS simulators, and Pilot), so wall time is
 not a fair measurement. The harness therefore also reports thread CPU time,
 which excludes time spent descheduled; allocation counts are deterministic and
 independent of load.
@@ -78,7 +78,7 @@ apple/bin/check-annexb-parity.sh capture.h264 "$baseline_dir/H264AnnexBAssembler
 ```
 
 **Recording continuity and recovery.** `apple/bin/check-android-stream-live.sh`
-compiles Cockpit's own `AndroidScreenStream`, `H264AnnexBAssembler`,
+compiles Pilot's own `AndroidScreenStream`, `H264AnnexBAssembler`,
 `AndroidStreamRecorder`, `AndroidStreamPolicy`, and `AdbBridge` into a harness
 wired the way `AndroidDeviceSession` wires them. It records across three stream
 lifetimes on one connection epoch:

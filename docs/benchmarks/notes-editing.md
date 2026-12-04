@@ -83,7 +83,7 @@ ci_xcodebuild test "$MACOS_DERIVED_DATA" \
 Uncontended current-versus-baseline results remain needed. Before collection,
 the Apple M3 Max (128 GiB, arm64, macOS 27.2, Xcode 27.2) had load averages of
 7.96, 8.38, and 10.88, with active desktop, simulator, browser, and installed
-Cockpit processes. This does not meet an idle-machine bar, so no comparative
+Pilot processes. This does not meet an idle-machine bar, so no comparative
 latency claim is recorded.
 
 Both source revisions compiled successfully with the adapted optimized runner.

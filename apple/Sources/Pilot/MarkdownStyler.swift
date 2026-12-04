@@ -1,9 +1,18 @@
 import AppKit
 
+extension NSAttributedString.Key {
+    /// Marks an emphasis delimiter (`**`, `*`, `_`, `~~`) the editor may draw
+    /// as nothing while no selection touches its line. Presentation only: the
+    /// character stays in the storage, so the note still saves as Markdown.
+    static let markdownConcealableMarker = NSAttributedString.Key("markdownConcealableMarker")
+}
+
 /// Live GitHub-Flavored-Markdown styling for an `NSTextView`. The raw
 /// markdown stays in the text storage (and is what we persist) — this only
 /// layers visual attributes on top, in place, so `# Hello` renders at H1
-/// size, `**bold**` goes bold, etc., all in a single editable view.
+/// size, `**bold**` goes bold, etc., all in a single editable view. Emphasis
+/// delimiters are also tagged `.markdownConcealableMarker`, which
+/// `MarkdownMarkerConcealer` hides away from the caret's line.
 ///
 /// Hooked in as the text storage's delegate. A character edit restyles only
 /// the dirty region: the `\n`-delimited lines the edit touched, plus the lines
@@ -320,6 +329,7 @@ final class MarkdownStyler: NSObject, NSTextStorageDelegate {
         }
 
         let codeFont = bodyFont
+        let tableRows = Self.tableRows(in: region, of: ns)
 
         // --- Code (claim ranges first) ---------------------------------------
         for fence in structure.fences {
@@ -420,19 +430,20 @@ final class MarkdownStyler: NSObject, NSTextStorageDelegate {
         eachMatch(Self.bold) { match in
             guard !isProtected(match.range) else { return }
             addTrait(.bold, over: match.range, in: storage)
-            dimDelimiters(storage, span: match.range, markerLength: match.range(at: 1).length)
+            styleDelimiters(storage, span: match.range, markerLength: match.range(at: 1).length,
+                            in: ns, tableRows: tableRows)
         }
         for regex in [Self.italicStar, Self.italicUnderscore] {
             eachMatch(regex) { match in
                 guard !isProtected(match.range) else { return }
                 addTrait(.italic, over: match.range, in: storage)
-                dimDelimiters(storage, span: match.range, markerLength: 1)
+                styleDelimiters(storage, span: match.range, markerLength: 1, in: ns, tableRows: tableRows)
             }
         }
         eachMatch(Self.strikethrough) { match in
             guard !isProtected(match.range) else { return }
             storage.addAttribute(.strikethroughStyle, value: NSUnderlineStyle.single.rawValue, range: match.range)
-            dimDelimiters(storage, span: match.range, markerLength: 2)
+            styleDelimiters(storage, span: match.range, markerLength: 2, in: ns, tableRows: tableRows)
         }
         eachMatch(Self.link) { match in
             guard !isProtected(match.range) else { return }
@@ -448,7 +459,7 @@ final class MarkdownStyler: NSObject, NSTextStorageDelegate {
             storage.addAttributes(attrs, range: label)
             // Dim the brackets and the (url) tail surrounding the label.
             dim(storage, NSRange(location: match.range.location, length: label.location - match.range.location))
-            dim(storage, NSRange(location: NSMaxRange(label), length: NSMaxRange(match.range) - NSMaxRange(label)))
+            dimLiteral(storage, NSRange(location: NSMaxRange(label), length: NSMaxRange(match.range) - NSMaxRange(label)))
         }
 
         // Bare URLs (https://…, www.…) become clickable links.
@@ -470,6 +481,7 @@ final class MarkdownStyler: NSObject, NSTextStorageDelegate {
                 .underlineStyle: NSUnderlineStyle.single.rawValue,
                 .link: url,
             ], range: range)
+            storage.removeAttribute(.markdownConcealableMarker, range: range)
             protect(range)
         }
 
@@ -518,10 +530,77 @@ final class MarkdownStyler: NSObject, NSTextStorageDelegate {
         storage.addAttribute(.foregroundColor, value: NSColor.tertiaryLabelColor, range: range)
     }
 
-    private func dimDelimiters(_ storage: NSTextStorage, span: NSRange, markerLength: Int) {
+    /// Dims text that must stay readable as typed (a link's `](url)` tail):
+    /// emphasis matched inside it keeps its delimiters on screen.
+    private func dimLiteral(_ storage: NSTextStorage, _ range: NSRange) {
+        guard range.length > 0 else { return }
+        dim(storage, range)
+        storage.removeAttribute(.markdownConcealableMarker, range: range)
+    }
+
+    /// Dims an emphasis span's delimiters and, where hiding them cannot
+    /// misrepresent the text, marks them concealable.
+    private func styleDelimiters(_ storage: NSTextStorage, span: NSRange, markerLength: Int,
+                                 in ns: NSString, tableRows: IndexSet) {
         guard span.length >= markerLength * 2 else { return }
-        dim(storage, NSRange(location: span.location, length: markerLength))
-        dim(storage, NSRange(location: NSMaxRange(span) - markerLength, length: markerLength))
+        let opening = NSRange(location: span.location, length: markerLength)
+        let closing = NSRange(location: NSMaxRange(span) - markerLength, length: markerLength)
+        dim(storage, opening)
+        dim(storage, closing)
+        guard !tableRows.contains(span.location),
+              Self.canConcealDelimiters(of: span, markerLength: markerLength, in: ns) else { return }
+        storage.addAttribute(.markdownConcealableMarker, value: true, range: opening)
+        storage.addAttribute(.markdownConcealableMarker, value: true, range: closing)
+    }
+
+    /// Whether a matched span is unmistakably emphasis. The patterns above are
+    /// deliberately loose, which is harmless while a match only dims its
+    /// delimiters; hiding them is not. `2**10 = 2**20` would read as `210 =
+    /// 220`, `**/build/**` as `/build/`, and `__init__.py` as `init.py`. So a
+    /// delimiter must hug its content, stand clear of words and paths on the
+    /// outside, and not be the `__` that names identifiers. Everything here is
+    /// decided by the span's own line, like the patterns.
+    static func canConcealDelimiters(of span: NSRange, markerLength: Int, in ns: NSString) -> Bool {
+        let content = NSRange(location: span.location + markerLength, length: span.length - markerLength * 2)
+        guard content.length > 0, NSMaxRange(span) <= ns.length else { return false }
+        let underscore: unichar = 0x5F
+        if markerLength == 2, ns.character(at: span.location) == underscore { return false }
+
+        func isSpaceOrPath(_ unit: unichar) -> Bool {
+            unit == 0x2F || Unicode.Scalar(unit).map(CharacterSet.whitespacesAndNewlines.contains) ?? false
+        }
+        // Half of a surrogate pair is treated as a word: stay visible.
+        func isWordOrPath(_ unit: unichar) -> Bool {
+            unit == 0x2F || Unicode.Scalar(unit).map(CharacterSet.alphanumerics.contains) ?? true
+        }
+        if isSpaceOrPath(ns.character(at: content.location))
+            || isSpaceOrPath(ns.character(at: NSMaxRange(content) - 1)) { return false }
+        if span.location > 0, isWordOrPath(ns.character(at: span.location - 1)) { return false }
+        if NSMaxRange(span) < ns.length, isWordOrPath(ns.character(at: NSMaxRange(span))) { return false }
+        return true
+    }
+
+    /// The characters of every line in `region` that is a table row (its first
+    /// non-blank character is `|`). A table's columns are aligned by character
+    /// count, so its rows keep every delimiter on screen.
+    static func tableRows(in region: NSRange, of ns: NSString) -> IndexSet {
+        var rows = IndexSet()
+        let end = min(NSMaxRange(region), ns.length)
+        var lineStart = min(region.location, end)
+        guard ns.range(of: "|", options: .literal,
+                       range: NSRange(location: lineStart, length: end - lineStart)).location != NSNotFound else {
+            return rows
+        }
+        while lineStart < end {
+            let newline = ns.range(of: "\n", options: .literal,
+                                   range: NSRange(location: lineStart, length: end - lineStart))
+            let lineEnd = newline.location == NSNotFound ? end : newline.location + 1
+            var index = lineStart
+            while index < lineEnd, ns.character(at: index) == 0x20 || ns.character(at: index) == 0x09 { index += 1 }
+            if index < lineEnd, ns.character(at: index) == 0x7C { rows.insert(integersIn: lineStart..<lineEnd) }
+            lineStart = lineEnd
+        }
+        return rows
     }
 
     private func addParagraphSpacing(_ amount: CGFloat, to lineRange: NSRange, in storage: NSTextStorage) {
@@ -587,5 +666,192 @@ extension NSString {
             if next.location != NSNotFound { lineEnd = next.location + 1 }
         }
         return NSRange(location: lineStart, length: lineEnd - lineStart)
+    }
+}
+
+/// Draws concealable emphasis markers as nothing, so `**bold**` reads as bold
+/// text while the storage keeps the raw Markdown. Markers on a line a
+/// selection touches stay visible: the line being edited shows exactly what
+/// is typed, and the caret never sits beside a hidden character.
+///
+/// The editor's layout-manager delegate (`EnvMaskController`) asks this which
+/// characters to hide when it generates glyphs. What is revealed only changes
+/// in `refresh()`, which invalidates the glyphs it affects, and edits in
+/// between map the revealed ranges into the new text, so a glyph generated as
+/// revealed always lies inside `revealedRanges`.
+@MainActor
+final class MarkdownMarkerConcealer: NSObject {
+    weak var textView: NSTextView? {
+        didSet {
+            let center = NotificationCenter.default
+            center.removeObserver(self, name: NSTextStorage.didProcessEditingNotification, object: nil)
+            guard let storage = textView?.textStorage else { return }
+            center.addObserver(self, selector: #selector(storageDidProcessEditing(_:)),
+                               name: NSTextStorage.didProcessEditingNotification, object: storage)
+        }
+    }
+
+    /// Sorted, disjoint ranges in current text coordinates whose markers are
+    /// drawn: the lines the selection touched at the last `refresh()`,
+    /// stretched over any edit made since.
+    private(set) var revealedRanges: [NSRange] = []
+    /// Called after a refresh moved text by showing or hiding markers, for
+    /// whatever the owner positions from glyph rects.
+    var didChangePresentation: (() -> Void)?
+    private var isHoldingReveal = false
+    private var releaseTask: Task<Void, Never>?
+
+    /// Reveals the lines the selection now touches and conceals the rest.
+    func refresh() {
+        guard !isHoldingReveal, let textView, let storage = textView.textStorage,
+              let layoutManager = textView.layoutManager else { return }
+        // The storage's own string: `textView.string` would copy the note.
+        let ns: NSString = storage.mutableString
+        let lines = Self.lineRanges(touching: textView.selectedRanges.map(\.rangeValue), in: ns)
+        guard lines != revealedRanges else { return }
+        let changed = Self.indexes(revealedRanges).symmetricDifference(Self.indexes(lines))
+        revealedRanges = lines
+
+        // Only lines that hold a marker draw differently.
+        var stale = IndexSet()
+        for range in changed.rangeView {
+            let characters = NSRange(location: range.lowerBound, length: min(range.upperBound, ns.length) - range.lowerBound)
+            guard characters.length > 0 else { continue }
+            storage.enumerateAttribute(.markdownConcealableMarker, in: characters) { value, run, _ in
+                guard value != nil else { return }
+                let line = ns.newlineDelimitedLines(covering: run)
+                stale.insert(integersIn: line.location..<NSMaxRange(line))
+            }
+        }
+        guard !stale.isEmpty else { return }
+        for range in stale.rangeView {
+            let characters = NSRange(location: range.lowerBound, length: range.count)
+            layoutManager.invalidateGlyphs(forCharacterRange: characters, changeInLength: 0, actualCharacterRange: nil)
+            layoutManager.invalidateLayout(forCharacterRange: characters, actualCharacterRange: nil)
+        }
+        // Overlays the text view places from glyph positions follow.
+        textView.needsLayout = true
+        textView.needsDisplay = true
+        didChangePresentation?()
+    }
+
+    /// The marker characters within `range` to draw as nothing, as ranges.
+    /// This runs for every glyph run the layout manager generates, nearly all
+    /// of which hold no marker: that case is one attribute lookup.
+    func concealedRanges(in range: NSRange, of storage: NSTextStorage) -> [NSRange] {
+        var concealed: [NSRange] = []
+        let end = min(NSMaxRange(range), storage.length)
+        var location = range.location
+        while location < end {
+            var run = NSRange(location: location, length: 0)
+            let value = storage.attribute(
+                .markdownConcealableMarker, at: location, longestEffectiveRange: &run,
+                in: NSRange(location: location, length: end - location)
+            )
+            if value != nil { concealed.append(contentsOf: hidden(in: run)) }
+            location = max(NSMaxRange(run), location + 1)
+        }
+        return concealed
+    }
+
+    /// The parts of a marker run that no revealed range covers.
+    private func hidden(in run: NSRange) -> [NSRange] {
+        guard revealedRanges.contains(where: { NSIntersectionRange($0, run).length > 0 }) else { return [run] }
+        var indexes = IndexSet(integersIn: run.location..<NSMaxRange(run))
+        for revealed in revealedRanges where revealed.length > 0 {
+            indexes.remove(integersIn: revealed.location..<NSMaxRange(revealed))
+        }
+        return indexes.rangeView.map { NSRange(location: $0.lowerBound, length: $0.count) }
+    }
+
+    // MARK: - Pointer gestures
+
+    /// Keeps the revealed lines as they are for the length of a click
+    /// sequence. Revealing the pressed line at once would slide its text
+    /// under the pointer: the slightest drag would select the characters that
+    /// moved, and the second press of a double-click would land on another
+    /// word. Call before the press is tracked, then
+    /// `releaseRevealAfterClickSequence()` once the mouse is up.
+    func holdReveal() {
+        releaseTask?.cancel()
+        releaseTask = nil
+        isHoldingReveal = true
+    }
+
+    /// Reveals once another press can no longer extend the click sequence.
+    func releaseRevealAfterClickSequence() {
+        guard isHoldingReveal else { return }
+        releaseTask?.cancel()
+        releaseTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(NSEvent.doubleClickInterval))
+            guard !Task.isCancelled else { return }
+            self?.releaseReveal()
+        }
+    }
+
+    /// Ends a hold now: typing shows the caret's line without waiting.
+    func releaseReveal() {
+        guard isHoldingReveal else { return }
+        releaseTask?.cancel()
+        releaseTask = nil
+        isHoldingReveal = false
+        refresh()
+    }
+
+    // MARK: - Coordinates
+
+    @objc private func storageDidProcessEditing(_ notification: Notification) {
+        guard let storage = notification.object as? NSTextStorage,
+              storage.editedMask.contains(.editedCharacters) else { return }
+        // An edit ends a hold; the selection change that follows it refreshes.
+        releaseTask?.cancel()
+        releaseTask = nil
+        isHoldingReveal = false
+        guard !revealedRanges.isEmpty else { return }
+        let editedRange = storage.editedRange
+        let delta = storage.changeInLength
+        revealedRanges = Self.normalized(revealedRanges.map {
+            Self.mappedRange($0, editedRange: editedRange, delta: delta)
+        })
+    }
+
+    /// `range` after an edit, with `editedRange` in post-edit coordinates as
+    /// `NSTextStorage` reports it. A range the edit overlaps or touches grows
+    /// over the edited text: typing at the end of a revealed line belongs to
+    /// that line.
+    nonisolated static func mappedRange(_ range: NSRange, editedRange: NSRange, delta: Int) -> NSRange {
+        let editStart = editedRange.location
+        let newEditEnd = NSMaxRange(editedRange)
+        let oldEditEnd = newEditEnd - delta
+        if NSMaxRange(range) < editStart { return range }
+        if range.location > oldEditEnd {
+            return NSRange(location: range.location + delta, length: range.length)
+        }
+        let start = min(range.location, editStart)
+        let end = max(NSMaxRange(range) + delta, newEditEnd)
+        return NSRange(location: start, length: max(0, end - start))
+    }
+
+    /// The `\n`-delimited lines holding a caret or any selected character. A
+    /// selection that ends just after a line break does not reach the line
+    /// below it.
+    nonisolated static func lineRanges(touching selections: [NSRange], in ns: NSString) -> [NSRange] {
+        normalized(selections.map { selection in
+            let start = min(selection.location, ns.length)
+            let end = min(NSMaxRange(selection), ns.length)
+            return ns.newlineDelimitedLines(covering: NSRange(location: start, length: max(0, end - start - 1)))
+        })
+    }
+
+    private nonisolated static func normalized(_ ranges: [NSRange]) -> [NSRange] {
+        indexes(ranges).rangeView.map { NSRange(location: $0.lowerBound, length: $0.count) }
+    }
+
+    private nonisolated static func indexes(_ ranges: [NSRange]) -> IndexSet {
+        var indexes = IndexSet()
+        for range in ranges where range.length > 0 {
+            indexes.insert(integersIn: range.location..<NSMaxRange(range))
+        }
+        return indexes
     }
 }

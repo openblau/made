@@ -3,7 +3,7 @@ import AppKit
 /// Presentation ownership is separate from the pane's persistent terminal
 /// session. Detaching this controller never closes tmux or a Drone session.
 @MainActor
-final class TerminalPaneViewController: NSViewController, CockpitPanePresenting, CockpitPaneClosing, CockpitPaneInputFocusing {
+final class TerminalPaneViewController: NSViewController, PilotPanePresenting, PilotPaneClosing, PilotPaneInputFocusing {
     let pane: Pane
     var onSelect: (() -> Void)?
     private var terminalView: GhosttyMetalView?
@@ -33,7 +33,7 @@ final class TerminalPaneViewController: NSViewController, CockpitPanePresenting,
             install(controller.view)
         } else if case .local = pane.terminalSession.bootstrap(workingDirectory: pane.currentDirectory) {
             let runtime = GhosttyRuntime.shared
-            runtime.userZoomFactor = CockpitUIZoomController.shared.factor
+            runtime.userZoomFactor = PilotUIZoomController.shared.factor
             if let app = runtime.app {
                 let terminal = GhosttyMetalView(app: app, pane: pane)
                 terminalView = terminal

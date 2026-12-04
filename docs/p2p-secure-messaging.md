@@ -1,7 +1,7 @@
 # Peer-to-peer secure messaging (issue #51)
 
 End-to-end encrypted, peer-to-peer messaging between two paired devices —
-Copilot (iOS, the **initiator**) and Pilot (macOS, the **responder**). The two
+Walkie (iOS, the **initiator**) and Pilot (macOS, the **responder**). The two
 devices discover each other's public UDP endpoint through a tiny Cloudflare
 rendezvous Worker, punch a hole through their NATs, run a simplified Noise IK
 handshake to establish directional transport keys, and then exchange
@@ -23,7 +23,7 @@ This document describes what is actually implemented, file by file:
 | Rendezvous HTTP client | `apple/Sources/Shared/SecureChannel/SignalingClient.swift` |
 | Shared role-parameterized transport | `apple/Sources/Shared/SecureChannel/SecureChannelCore.swift` |
 | Deadlines + duplicate-msg1 recovery | `apple/Sources/Shared/SecureChannel/SecureChannelDeadline.swift` |
-| Pairing / key-sharing UI | `apple/Sources/Shared/SettingsView.swift`, `Sources/{Copilot,Pilot}/SecureMessaging/SecureMessagingView.swift` |
+| Pairing / key-sharing UI | `apple/Sources/Shared/SettingsView.swift`, `Sources/{Walkie,Pilot}/SecureMessaging/SecureMessagingView.swift` |
 | Rendezvous Worker | `workers/rendezvous/src/{index.ts,signaling.ts}`, `wrangler.jsonc` |
 
 ---
@@ -330,7 +330,7 @@ Timeout errors are surfaced as retryable failures.
 The Worker (`workers/rendezvous`) provides two unrelated services on one
 deployment:
 
-- **`ROOMS`** Durable Object — the existing Plotter WebSocket relay
+- **`ROOMS`** Durable Object — the existing Copilot WebSocket relay
   (`/room/<code>`).
 - **`SIGNALS`** Durable Object — the issue-#51 signaling server: one instance
   per pairing **token**, recording up to two peers' `{ publicKey, ip, port }` so
@@ -396,7 +396,7 @@ key in the Keychain (`DeviceIdentity.loadOrCreate`, accessible
 `AfterFirstUnlockThisDeviceOnly`, this-device-only). The base64 public key is
 surfaced in **Settings → Identity & Keys** (`SettingsView.swift`):
 
-- on iOS (Copilot), a `ShareLink` ("Share device key…");
+- on iOS (Walkie), a `ShareLink` ("Share device key…");
 - on macOS (Pilot), a "Copy device key" button (copies to `NSPasteboard`).
 
 ### Exchange procedure
@@ -414,7 +414,7 @@ surfaced in **Settings → Identity & Keys** (`SettingsView.swift`):
    (`SecureMessagingView`). It is parsed by
    `DeviceIdentity.parsePeerPublicKey` — base64, exactly 32 bytes, valid X25519,
    or it is rejected.
-5. Connect. Copilot (initiator) opens msg1 against the entered peer key; Pilot
+5. Connect. Walkie (initiator) opens msg1 against the entered peer key; Pilot
    (responder) authorizes the recovered initiator key against the peer key you
    entered there. If either side pasted the wrong key, the handshake aborts
    (`decryptFailed` on the initiator, `unauthorizedPeer` on the responder) and

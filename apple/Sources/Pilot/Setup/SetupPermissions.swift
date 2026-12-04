@@ -20,9 +20,9 @@ enum SetupPermission: String, CaseIterable, Identifiable {
     }
     var detail: String {
         switch self {
-        case .localNetwork: "Connect Walkie and Kneeboard, discover remote Macs, and share device screens."
+        case .localNetwork: "Connect Walkie and Copilot, discover remote Macs, and share device screens."
         case .accessibility: "Let Walkie's trackpad move and click the pointer on this Mac."
-        case .screenRecording: "Share the Cockpit window with Kneeboard on your iPad."
+        case .screenRecording: "Share the Pilot window with Copilot on your iPad."
         case .camera: "Preview a connected iPhone screen and allow camera use in browser previews."
         case .microphone: "Allow microphone use in browser previews. Walkie dictation records on your iPhone."
         }
@@ -145,7 +145,7 @@ final class SetupPermissions {
         access[.localNetwork] = .checking
         // Discover our own temporary service, so success does not require a
         // companion to be online. NWBrowser.ready alone is not proof of access.
-        let serviceName = "Cockpit-Setup-\(id.uuidString)"
+        let serviceName = "Pilot-Setup-\(id.uuidString)"
         do {
             let listener = try NWListener(using: .tcp)
             listener.service = NWListener.Service(name: serviceName, type: "_blau-sync._tcp")

@@ -417,7 +417,7 @@ struct AgentChatTests {
 
         await connection.respond(to: id, result: ACP.permissionResult(optionID: "yes"))
         guard case .notification("echo", let echoed)? = await iterator.next() else {
-            Issue.record("expected the agent to echo Cockpit's reply")
+            Issue.record("expected the agent to echo Pilot's reply")
             return
         }
         #expect(echoed["id"] == "p1")

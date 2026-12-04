@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check Cockpit's actual Xcode source membership for SwiftUI presentation.
+"""Check Pilot's actual Xcode source membership for SwiftUI presentation.
 
 Widget extensions and companion targets deliberately retain SwiftUI. This check
 examines Pilot's PBXSourcesBuildPhase instead of recursively rejecting those

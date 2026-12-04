@@ -129,12 +129,15 @@ final class AgentChatComposerCard: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        CockpitCardStyle.fillColor.setFill()
-        NSBezierPath(roundedRect: bounds, xRadius: 24, yRadius: 24).fill()
+        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 24, yRadius: 24)
+        NSColor.controlBackgroundColor.setFill()
+        path.fill()
         if receivingDrop {
             NSColor.controlAccentColor.withAlphaComponent(0.12).setFill()
-            NSBezierPath(roundedRect: bounds, xRadius: 24, yRadius: 24).fill()
+            path.fill()
         }
+        NSColor.separatorColor.setStroke()
+        path.stroke()
     }
 }
 
@@ -265,7 +268,7 @@ final class AgentChatComposerChip: NSView {
     /// `detail` (redacted) is the tooltip, e.g. the queued text.
     func update(text: String, detail: String?, removable: Bool) {
         label.stringValue = text
-        label.font = CockpitTypography.font(size: 11, weight: .medium)
+        label.font = PilotTypography.font(size: 11, weight: .medium)
         label.textColor = AgentChatPalette.color(.live)
         label.toolTip = detail
         removeButton.isHidden = !removable
@@ -337,7 +340,7 @@ final class AgentChatAutoApproveControl: NSView {
     }
 
     func updateFont() {
-        label.font = CockpitTypography.font(size: 11, weight: .medium)
+        label.font = PilotTypography.font(size: 11, weight: .medium)
     }
 
     @objc private func toggled() { onToggle(toggle.state == .on) }

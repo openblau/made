@@ -177,7 +177,7 @@ struct SidebarFeatureVisibilityTests {
         let oldWindowsMenu = NSApp.windowsMenu
         let oldServicesMenu = NSApp.servicesMenu
         defer { NSApp.mainMenu = oldMainMenu; NSApp.windowsMenu = oldWindowsMenu; NSApp.servicesMenu = oldServicesMenu }
-        let menus = CockpitMenuController(windowProvider: { nil }, showMain: {}, toggleExtendo: {}, showSettings: {},
+        let menus = PilotMenuController(windowProvider: { nil }, showMain: {}, toggleExtendo: {}, showSettings: {},
                                            showSetup: {}, checkForUpdates: {}, sidebarVisibility: fixture.store.sidebarVisibility)
         menus.install()
         let view = try #require(NSApp.mainMenu?.items.first { $0.title == "View" }?.submenu)
@@ -311,7 +311,7 @@ private final class Fixture {
     let defaults: UserDefaults
     let container: ModelContainer
     let store: WorkspaceStore
-    let cache = CockpitPaneControllerCache()
+    let cache = PilotPaneControllerCache()
 
     init() throws {
         defaults = UserDefaults(suiteName: defaultsName)!
@@ -321,8 +321,8 @@ private final class Fixture {
         store = WorkspaceStore(modelContext: container.mainContext, workspaceGroups: WorkspaceGroups(defaults: defaults), defaults: defaults)
     }
 
-    func window() -> CockpitWindowController {
-        CockpitWindowController(store: store, extensionController: ExtensionWorkspaceController(modelContext: container.mainContext),
+    func window() -> PilotWindowController {
+        PilotWindowController(store: store, extensionController: ExtensionWorkspaceController(modelContext: container.mainContext),
                                 surface: .main, defaults: defaults, isLive: false, paneCache: cache,
                                 paneFactory: { _, _ in NSViewController() }, globalFactory: { _ in nil })
     }

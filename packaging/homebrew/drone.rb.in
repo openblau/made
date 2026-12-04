@@ -1,0 +1,26 @@
+class Drone < Formula
+  desc "Per-user Mac worker for Pilot"
+  homepage "https://blau.app/made"
+  url "https://github.com/openblau/made/releases/download/v@VERSION@/Drone.zip"
+  version "@VERSION@"
+  sha256 "@SHA256@"
+
+  depends_on macos: :tahoe
+  depends_on "tmux"
+
+  def install
+    bin.install "drone", "droned"
+  end
+
+  def caveats
+    <<~EOS
+      Configure the worker workspace and permissions, then run drone install.
+      Run drone install again after upgrading to update the per-user service.
+      To remove the service, run drone uninstall before brew uninstall drone.
+    EOS
+  end
+
+  test do
+    assert_match "drone", shell_output("#{bin}/drone --version").downcase
+  end
+end

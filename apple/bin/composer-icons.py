@@ -12,10 +12,12 @@ APPLE = Path(__file__).resolve().parents[1]
 REPO = APPLE.parent
 BRAND = APPLE / 'Brand/Icons'
 APPS = {
-    'Cockpit': {'target': 'Pilot', 'platform': 'macosx', 'preview': 'macOS', 'device': 'mac'},
-    'Kneeboard': {'target': 'Plotter', 'platform': 'iphoneos', 'preview': 'iOS', 'device': 'ipad'},
-    'Walkie': {'target': 'Copilot', 'platform': 'iphoneos', 'preview': 'iOS', 'device': 'iphone'},
+    'Pilot': {'target': 'Pilot', 'platform': 'macosx', 'preview': 'macOS', 'device': 'mac'},
+    'Copilot': {'target': 'Copilot', 'platform': 'iphoneos', 'preview': 'iOS', 'device': 'ipad'},
+    'Walkie': {'target': 'Walkie', 'platform': 'iphoneos', 'preview': 'iOS', 'device': 'iphone'},
     'Drone': {'target': None, 'preview': 'macOS'},
+    'Trigger': {'target': 'Wingman Watch App', 'platform': 'watchos', 'preview': 'watchOS', 'device': 'watch',
+                'catalog': 'Sources/Wingman/Wingman Watch App/Assets.xcassets'},
 }
 APPEARANCES = ['Default', 'Dark', 'ClearLight', 'ClearDark', 'TintedLight', 'TintedDark']
 
@@ -95,7 +97,8 @@ def validate():
         references = [objects[objects[f]['fileRef']] for phase in resources for f in phase['files'] if 'fileRef' in objects[f]]
         if not any(r.get('path') == f'{name}.icon' and r.get('lastKnownFileType') == 'wrapper.icon' for r in references):
             raise RuntimeError(f'{metadata["target"]}: native .icon resource membership is missing')
-    print(f'Validated {len(APPS)} Icon Composer documents, {total} vector layers, and all 3 app target selections')
+    selections = sum(metadata['target'] is not None for metadata in APPS.values())
+    print(f'Validated {len(APPS)} Icon Composer documents, {total} vector layers, and all {selections} app target selections')
 
 
 def render(output):
@@ -125,7 +128,7 @@ def compile_icons(output):
         destination = output / name
         destination.mkdir(exist_ok=True)
         plist = destination / 'IconInfo.plist'
-        catalog = APPLE / 'Sources' / metadata['target'] / 'Assets.xcassets'
+        catalog = APPLE / metadata.get('catalog', f"Sources/{metadata['target']}/Assets.xcassets")
         result = run(['xcrun', 'actool', catalog, BRAND / f'{name}.icon', '--compile', destination,
                       '--platform', metadata['platform'], '--minimum-deployment-target', '26.0',
                       '--app-icon', name, '--output-partial-info-plist', plist,

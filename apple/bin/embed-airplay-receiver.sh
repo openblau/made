@@ -5,7 +5,7 @@ PACKAGE="$APPLE_ROOT/Packages/AirPlayReceiver"
 "$APPLE_ROOT/bin/build-airplay-receiver.sh"
 APP="$TARGET_BUILD_DIR/$WRAPPER_NAME"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/AirPlay/Sources"
-cp "$PACKAGE/.build/CockpitAirPlayReceiver" "$APP/Contents/MacOS/CockpitAirPlayReceiver"
+cp "$PACKAGE/.build/PilotAirPlayReceiver" "$APP/Contents/MacOS/PilotAirPlayReceiver"
 # Bundle complete corresponding source, including the local adapter/build recipe,
 # so recipients can rebuild or modify/relink the separately licensed helper.
 cp "$PACKAGE/.build/downloads/"* "$APP/Contents/Resources/AirPlay/Sources/"
@@ -23,7 +23,7 @@ if [[ "${CODE_SIGNING_ALLOWED:-YES}" != NO ]]; then
   if [[ "${BLAU_CHROMIUM_CODESIGN_TIMESTAMP:-NO}" == YES && "$identity" != - ]]; then
     signing+=(--timestamp)
   fi
-  codesign "${signing[@]}" "$APP/Contents/MacOS/CockpitAirPlayReceiver"
+  codesign "${signing[@]}" "$APP/Contents/MacOS/PilotAirPlayReceiver"
 fi
 # Incremental builds replace files without necessarily changing directory dates.
 # A reused bundle date lets macOS retain old NSBonjourServices declarations.

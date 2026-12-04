@@ -22,6 +22,17 @@ enum BrowserWebShortcutPolicy {
         (!hasShift && ["c", "v", "x", "a"].contains(characters))
             || characters == "z" // both ⌘Z and ⇧⌘Z (Redo)
     }
+
+    /// A bare Escape in the selected browser leaves Lasso (annotate) mode,
+    /// which also dismisses any open annotation box.
+    static func exitsAnnotation(
+        isPaneSelected: Bool,
+        annotateMode: Bool,
+        keyCode: UInt16,
+        hasModifiers: Bool
+    ) -> Bool {
+        isPaneSelected && annotateMode && keyCode == 53 && !hasModifiers
+    }
 }
 
 final class BrowserWebView: WKWebView, BrowserPaneContent {
@@ -100,9 +111,17 @@ final class BrowserWebView: WKWebView, BrowserPaneContent {
     private func installReloadKeyMonitor() {
         guard reloadKeyMonitor == nil else { return }
         reloadKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self,
-                  event.window === self.window,
-                  BrowserWebShortcutPolicy.handlesReload(
+            guard let self, event.window === self.window else { return event }
+            if BrowserWebShortcutPolicy.exitsAnnotation(
+                isPaneSelected: self.isPaneSelected,
+                annotateMode: self.browserState?.annotateMode == true,
+                keyCode: event.keyCode,
+                hasModifiers: !event.modifierFlags.isDisjoint(with: [.command, .option, .control, .shift])
+            ) {
+                self.browserState?.setAnnotateMode(false)
+                return nil
+            }
+            guard BrowserWebShortcutPolicy.handlesReload(
                       isPaneSelected: self.isPaneSelected,
                       hasCommand: event.modifierFlags.contains(.command),
                       hasControl: event.modifierFlags.contains(.control),

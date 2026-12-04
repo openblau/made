@@ -1,0 +1,14 @@
+cask "pilot" do
+  version "@VERSION@"
+  sha256 "@SHA256@"
+
+  url "https://github.com/openblau/made/releases/download/v#{version}/Pilot.dmg"
+  name "Pilot"
+  desc "Native workspace for coding agents, terminals, and previews"
+  homepage "https://blau.app/made"
+
+  auto_updates true
+  depends_on macos: :tahoe
+
+  app "Pilot.app"
+end

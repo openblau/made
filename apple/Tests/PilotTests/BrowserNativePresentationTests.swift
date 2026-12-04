@@ -218,6 +218,27 @@ struct BrowserNativePresentationTests {
         return nil
     }
 
+    @Test("WebKit uses the document background beneath the glass header")
+    func pageColoredHeader() async throws {
+        let controller = WebViewRepresentable(state: BrowserState(engine: .webKit), onSelect: {}, targetTerminalPaneID: { nil })
+        let window = makeWindow()
+        window.contentViewController = controller
+        defer { controller.close(); window.close() }
+        let webView = try #require(controller.view as? WKWebView)
+        controller.setObscuredTopInset(48)
+        #expect(webView.obscuredContentInsets.top == 48)
+        webView.isHidden = false
+        window.orderFront(nil)
+        webView.loadHTMLString("<html style='background:lime'><body>Page</body></html>", baseURL: nil)
+        func hasPageColor() -> Bool {
+            guard let rgb = webView.underPageBackgroundColor.usingColorSpace(.sRGB) else { return false }
+            return rgb.greenComponent > 0.9 && rgb.redComponent < 0.1 && rgb.blueComponent < 0.1
+        }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        while !hasPageColor(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(30)) }
+        #expect(hasPageColor())
+    }
+
     @Test("Closing a native WebKit controller detaches delegates and cancels its page dialog once")
     func webKitControllerClosesExactlyOnce() throws {
         let state = BrowserState(engine: .webKit)

@@ -17,7 +17,7 @@ usage() {
 Usage: deploy-mobile-app.sh <walkie|kneeboard> [options]
 
 Builds, installs, and launches a development-signed app on a physical device.
-Walkie builds the optimized Release configuration; Kneeboard builds Debug.
+Walkie builds the optimized Release configuration; Copilot builds Debug.
 
 Options:
   --device <name-or-id>  Select a device when more than one is available.
@@ -27,7 +27,7 @@ Options:
 
 Examples:
   bun walkie
-  bun kneeboard --device "My iPad"
+  bun copilot --device "My iPad"
 EOF
   exit "$status"
 }
@@ -39,16 +39,16 @@ shift
 case "$app" in
   walkie)
     display_name="Walkie"
-    scheme="Copilot"
-    product="Copilot"
+    scheme="Walkie"
+    product="Walkie"
     bundle_id="app.blau.copilot"
     device_type="iPhone"
     configuration="Release"
     ;;
-  kneeboard)
-    display_name="Kneeboard"
-    scheme="Plotter"
-    product="Plotter"
+  copilot)
+    display_name="Copilot"
+    scheme="Copilot"
+    product="Copilot"
     bundle_id="app.blau.plotter"
     device_type="iPad"
     configuration="Debug"

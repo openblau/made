@@ -42,10 +42,15 @@ enum NoteWordWrap: Int, CaseIterable {
 /// Native Notes presentation owns a small editor cache so switching recent
 /// notes preserves caret, scroll and undo without retaining every text view.
 @MainActor
-final class NotesViewController: NSViewController, CockpitPanePresenting {
+final class NotesViewController: NSViewController, PilotPanePresenting, PilotPageToolbarProviding {
     let store: WorkspaceStore
     private let defaults: UserDefaults
     private let canvas = NotesCanvasView()
+    private let centerControls = PilotToolbarGroups()
+    private let toolbarActions = PilotToolbarGroups(trailingActions: true)
+    private let wordWrapPopup = NSPopUpButton()
+    var pageToolbarView: NSView { centerControls }
+    var pageToolbarTrailingView: NSView? { loadViewIfNeeded(); return toolbarActions }
     /// Titles shown by the tab control, keyed by note.
     private var tabTitles: [UUID: String] = [:]
     /// The same Liquid Glass tab control as the Remote Desktop groups:
@@ -87,11 +92,17 @@ final class NotesViewController: NSViewController, CockpitPanePresenting {
         canvas.setTabControl(tabControl)
         canvas.emptyCreateButton.target = self
         canvas.emptyCreateButton.action = #selector(addNote)
-        canvas.wordWrapPopup.target = self
-        canvas.wordWrapPopup.action = #selector(changeWordWrap)
+        wordWrapPopup.applyPilotGlassStyle()
+        wordWrapPopup.controlSize = .large
+        wordWrapPopup.setAccessibilityLabel("Word Wrap")
+        wordWrapPopup.setAccessibilityIdentifier("notes.word-wrap")
+        wordWrapPopup.toolTip = "Word Wrap"
+        toolbarActions.addArrangedSubview(wordWrapPopup)
+        wordWrapPopup.target = self
+        wordWrapPopup.action = #selector(changeWordWrap)
         for option in NoteWordWrap.allCases {
-            canvas.wordWrapPopup.addItem(withTitle: option.title)
-            canvas.wordWrapPopup.lastItem?.tag = option.rawValue
+            wordWrapPopup.addItem(withTitle: "Word Wrap · " + option.title)
+            wordWrapPopup.lastItem?.tag = option.rawValue
         }
         installNotifications()
         refresh()
@@ -347,7 +358,7 @@ final class NotesViewController: NSViewController, CockpitPanePresenting {
     }
 
     private var zoom: Double {
-        if defaults === UserDefaults.standard { return CockpitUIZoomController.shared.factor }
+        if defaults === UserDefaults.standard { return PilotUIZoomController.shared.factor }
         let value = defaults.double(forKey: "ui.zoom")
         return UIZoomLadder.normalized(value)
     }
@@ -361,10 +372,10 @@ final class NotesViewController: NSViewController, CockpitPanePresenting {
 
     private func updatePreferences() {
         guard isViewLoaded else { return }
-        if canvas.wordWrapPopup.selectedTag() != selectedWordWrap.rawValue {
-            canvas.wordWrapPopup.selectItem(withTag: selectedWordWrap.rawValue)
-            canvas.wordWrapPopup.setAccessibilityValue(selectedWordWrap.title)
+        if wordWrapPopup.selectedTag() != selectedWordWrap.rawValue {
+            wordWrapPopup.selectItem(withTag: selectedWordWrap.rawValue)
         }
+        wordWrapPopup.setAccessibilityValue(selectedWordWrap.title)
         for editor in editors.values {
             editor.update(fontSize: fontSize, wordWrapColumns: selectedWordWrap.columnCount)
         }
@@ -381,7 +392,7 @@ final class NotesViewController: NSViewController, CockpitPanePresenting {
     }
 
     @objc private func changeWordWrap() {
-        defaults.set(canvas.wordWrapPopup.selectedTag(), forKey: "notes.wordWrap")
+        defaults.set(wordWrapPopup.selectedTag(), forKey: "notes.wordWrap")
         updatePreferences()
     }
 
@@ -395,12 +406,12 @@ final class NotesViewController: NSViewController, CockpitPanePresenting {
     private func flashCopiedToast() {
         guard presentationActive else { return }
         toastDismiss?.cancel()
-        CockpitMotion.present(canvas.toast)
+        PilotMotion.present(canvas.toast)
         NSAccessibility.post(element: canvas.toastLabel, notification: .announcementRequested,
                              userInfo: [.announcement: "Copied", .priority: NSAccessibilityPriorityLevel.medium.rawValue])
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            CockpitMotion.dismiss(self.canvas.toast)
+            PilotMotion.dismiss(self.canvas.toast)
         }
         toastDismiss = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
@@ -478,7 +489,10 @@ final class NoteTextView: NSView, NSTextViewDelegate {
         textView.isAutomaticDashSubstitutionEnabled = false
         textView.isAutomaticTextReplacementEnabled = false
         textView.isAutomaticSpellingCorrectionEnabled = false
-        textView.textContainerInset = NSSize(width: 28, height: 10)
+        textView.textContainerInset = NSSize(
+            width: LiquidGlassMetrics.Spacing.xLarge - (textView.textContainer?.lineFragmentPadding ?? 0),
+            height: PilotPageLayout.margin
+        )
         textView.drawsBackground = false
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
@@ -496,6 +510,7 @@ final class NoteTextView: NSView, NSTextViewDelegate {
         maskController.refresh(secretMatches: styler.secretMatches)
         scrollView.drawsBackground = false
         scrollView.hasVerticalScroller = true
+        scrollView.autohidesScrollers = true
         textView.setAccessibilityLabel("Note text")
         textView.setAccessibilityIdentifier("notes.editor")
         applyWordWrap(forceLayout: false)
@@ -520,6 +535,7 @@ final class NoteTextView: NSView, NSTextViewDelegate {
         update(fontSize: fontSize, wordWrapColumns: wordWrapColumns)
         guard textView.string != text, !textView.hasMarkedText() else { return }
         textView.string = text
+        textView.sizeToFit()
         maskController.refresh(secretMatches: styler.secretMatches)
     }
 
@@ -548,14 +564,19 @@ final class NoteTextView: NSView, NSTextViewDelegate {
             )
             textView.isHorizontallyResizable = false
             scrollView.hasHorizontalScroller = false
+            textView.setFrameSize(NSSize(width: scrollView.contentSize.width, height: textView.frame.height))
         } else {
             container.containerSize = NSSize(
                 width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude
             )
             textView.isHorizontallyResizable = true
+            textView.maxSize.width = .greatestFiniteMagnitude
             scrollView.hasHorizontalScroller = true
         }
-        if forceLayout { textView.layoutManager?.ensureLayout(for: container) }
+        if forceLayout {
+            textView.layoutManager?.ensureLayout(for: container)
+            textView.sizeToFit()
+        }
         textView.needsDisplay = true
     }
 
@@ -576,11 +597,7 @@ private final class NotesCanvasView: NSView {
     let tabScroll = NSScrollView()
     let tabDocument = NotesFlippedView()
     let newNoteButton = NSButton(title: "+", target: nil, action: nil)
-    let wordWrapLabel = NSTextField(labelWithString: "Word Wrap")
-    let wordWrapPopup = NSPopUpButton()
-    let disclosure = NSTextField(wrappingLabelWithString:
-        "Secret masking is visual only. Notes are stored locally as plaintext—do not use Notes as a secret manager.")
-    let editorContainer = NotesFlippedView()
+    let editorContainer = RRBackgroundView()
     let emptyLabel = NSTextField(labelWithString: "No Note")
     let emptyCreateButton = NSButton(title: "New Note", target: nil, action: nil)
     let toast = NSVisualEffectView()
@@ -595,19 +612,17 @@ private final class NotesCanvasView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         tabScroll.documentView = tabDocument
+        editorContainer.fillColor = PilotPageCard.fillColor
+        PilotPageCard.round(editorContainer)
         tabScroll.drawsBackground = false
         tabScroll.hasHorizontalScroller = true
         tabScroll.autohidesScrollers = true
         tabScroll.verticalScrollElasticity = .none
-        newNoteButton.applyCockpitGlassStyle()
+        newNoteButton.applyPilotGlassStyle()
         newNoteButton.borderShape = .circle
         newNoteButton.toolTip = "New Note"
         newNoteButton.setAccessibilityLabel("New Note")
         newNoteButton.setAccessibilityIdentifier("notes.new")
-        wordWrapPopup.setAccessibilityLabel("Word Wrap")
-        wordWrapPopup.setAccessibilityIdentifier("notes.word-wrap")
-        disclosure.textColor = .secondaryLabelColor
-        disclosure.setAccessibilityLabel("Security notice: secret masking is visual only. Notes are stored locally as plaintext.")
         emptyLabel.font = .systemFont(ofSize: 20, weight: .semibold)
         emptyCreateButton.bezelStyle = .rounded
         toast.material = .popover
@@ -618,7 +633,7 @@ private final class NotesCanvasView: NSView {
         toast.isHidden = true
         toastLabel.alignment = .center
         toast.addSubview(toastLabel)
-        [tabScroll, newNoteButton, wordWrapLabel, wordWrapPopup, disclosure, editorContainer, emptyLabel, emptyCreateButton, toast]
+        [tabScroll, newNoteButton, editorContainer, emptyLabel, emptyCreateButton, toast]
             .forEach(addSubview)
         NotificationCenter.default.addObserver(
             self, selector: #selector(scrollerStyleChanged),
@@ -671,9 +686,6 @@ private final class NotesCanvasView: NSView {
 
     func applyZoom(_ zoom: Double) {
         self.zoom = zoom
-        disclosure.font = .systemFont(ofSize: 11 * zoom)
-        wordWrapLabel.font = .systemFont(ofSize: 12 * zoom)
-        wordWrapPopup.font = .systemFont(ofSize: 12 * zoom)
         toastLabel.font = .systemFont(ofSize: 13 * zoom, weight: .semibold)
         newNoteButton.font = .systemFont(ofSize: 16 * zoom, weight: .medium)
         emptyLabel.font = .systemFont(ofSize: 20 * zoom, weight: .semibold)
@@ -682,20 +694,18 @@ private final class NotesCanvasView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.textBackgroundColor.setFill()
+        PilotPageLayout.backgroundColor.setFill()
         bounds.intersection(dirtyRect).fill()
     }
 
     override func layout() {
         super.layout()
-        let margin = CockpitPageLayout.margin
-        let gap = CockpitPageLayout.controlGap
+        let margin = PilotPageLayout.listInsets.left
+        let verticalMargin = PilotPageLayout.listInsets.top
+        let gap = PilotPageLayout.controlGap
         let innerWidth = max(0, bounds.width - 2 * margin)
         let tabHeight = max(32, 30 * zoom)
-        let wrapWidth = min(innerWidth, 230 * zoom)
-        let narrow = innerWidth < 470 * zoom
-        let tabAreaWidth = max(0, innerWidth - (narrow ? 0 : wrapWidth + gap))
-        let buttonX = margin + max(0, tabAreaWidth - tabHeight)
+        let buttonX = margin + max(0, innerWidth - tabHeight)
         let scrollWidth = max(0, buttonX - margin - gap)
         var x: CGFloat = 0
         if let tabControl {
@@ -711,21 +721,12 @@ private final class NotesCanvasView: NSView {
             verticalScrollerClass: nil, borderType: .noBorder,
             controlSize: tabScroll.horizontalScroller?.controlSize ?? .regular,
             scrollerStyle: tabScroll.scrollerStyle).height
-        tabScroll.frame = NSRect(x: margin, y: margin - 4, width: scrollWidth, height: stripHeight)
+        tabScroll.frame = NSRect(x: margin, y: verticalMargin - 4, width: scrollWidth, height: stripHeight)
         tabDocument.frame = NSRect(x: 0, y: 0, width: max(x + 2, scrollWidth), height: contentHeight)
         tabScroll.tile()
-        newNoteButton.frame = NSRect(x: buttonX, y: margin, width: tabHeight, height: tabHeight)
-        let wrapY = narrow ? tabScroll.frame.maxY + gap : margin
-        let wrapX = bounds.width - margin - wrapWidth
-        wordWrapLabel.frame = NSRect(x: wrapX, y: wrapY + 5, width: 76 * zoom, height: tabHeight)
-        wordWrapPopup.frame = NSRect(x: wrapX + 78 * zoom, y: wrapY, width: max(0, wrapWidth - 78 * zoom), height: tabHeight)
-        let noticeY = (narrow ? wrapY + tabHeight : tabScroll.frame.maxY) + gap
-        let noticeWidth = innerWidth
-        let noticeHeight = max(22, disclosure.cell?.cellSize(forBounds:
-            NSRect(x: 0, y: 0, width: noticeWidth, height: 1_000)).height ?? 22)
-        disclosure.frame = NSRect(x: margin, y: noticeY, width: noticeWidth, height: noticeHeight)
-        let editorY = noticeY + noticeHeight + CockpitPageLayout.sectionGap
-        editorContainer.frame = NSRect(x: margin, y: editorY, width: innerWidth, height: max(0, bounds.height - editorY - margin))
+        newNoteButton.frame = NSRect(x: buttonX, y: verticalMargin, width: tabHeight, height: tabHeight)
+        let editorY = tabScroll.frame.maxY + PilotPageLayout.sectionGap
+        editorContainer.frame = NSRect(x: margin, y: editorY, width: innerWidth, height: max(0, bounds.height - editorY - verticalMargin))
         editor?.frame = editorContainer.bounds
         emptyLabel.sizeToFit()
         emptyLabel.frame.origin = NSPoint(x: (bounds.width - emptyLabel.frame.width) / 2,

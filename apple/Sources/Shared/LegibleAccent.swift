@@ -6,14 +6,14 @@ import UIKit
 #endif
 
 /// The user's accent, darkened just enough that white label text on it stays
-/// legible: the fill behind the selected segment of Cockpit's segmented
+/// legible: the fill behind the selected segment of Pilot's segmented
 /// pickers and prominent controls, including the companion apps'
 /// `liquidGlassButtonStyle(prominent: true)`. White on
 /// the system blue measured 3.5:1 (light) and 3.2:1 (dark) on Walkie and
-/// Kneeboard's prominent glass, and 3.8–4.0:1 on Cockpit's, under TYPE-3's
+/// Copilot's prominent glass, and 3.8–4.0:1 on Pilot's, under TYPE-3's
 /// 4.5:1. A hue that already clears the floor is returned unchanged.
 enum LegibleAccent {
-    /// Above 4.5:1 because rendering lightens the fill a little: Cockpit's
+    /// Above 4.5:1 because rendering lightens the fill a little: Pilot's
     /// dark-appearance segmented bezel draws lighter than its fill (a 4.8:1
     /// fill measured 4.65:1 on screen). One floor for every use keeps the
     /// selected segment and the primary button the same shade.

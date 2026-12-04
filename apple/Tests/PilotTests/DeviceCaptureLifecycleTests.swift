@@ -78,7 +78,7 @@ final class DeviceCaptureLifecycleTests: XCTestCase {
         })
         var observedIDs: [String] = []
         var observedRefreshing = false
-        let observation = CockpitObservation {
+        let observation = PilotObservation {
             observedIDs = session.devices.map(\.id)
             observedRefreshing = session.isRefreshing
         }

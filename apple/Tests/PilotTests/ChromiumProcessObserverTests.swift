@@ -4,9 +4,9 @@ import Testing
 
 @Suite("Chromium process observation")
 struct ChromiumProcessObserverTests {
-    private static let bundle = "/Applications/Cockpit.app"
+    private static let bundle = "/Applications/Pilot.app"
     private static let scope = ChromiumProcessScope(
-        executablePath: "\(bundle)/Contents/MacOS/Cockpit",
+        executablePath: "\(bundle)/Contents/MacOS/Pilot",
         frameworksPath: "\(bundle)/Contents/Frameworks"
     )
     private static let frameworks = "\(bundle)/Contents/Frameworks/"
@@ -58,13 +58,13 @@ struct ChromiumProcessObserverTests {
     func scopesProcessesToThisApp() {
         let snapshot = Self.parse("""
               1   0:01.00   1000 /sbin/launchd
-            100   0:02.50  20000 \(Self.bundle)/Contents/MacOS/Cockpit -NSDocumentRevisionsDebugMode YES
+            100   0:02.50  20000 \(Self.bundle)/Contents/MacOS/Pilot -NSDocumentRevisionsDebugMode YES
             101   0:00.25  30000 \(Self.renderer)
             102   1:00.00  40000 \(Self.gpu)
             103   0:00.01    500 \(Self.signingCleanup)
             104   0:00.02    600 \(Self.crashpad)
             200   0:09.00   9000 /usr/bin/codesign --verify \(Self.frameworks)Pilot Helper.app
-            201   0:09.00   9000 \(Self.bundle)/Contents/MacOS/CockpitExtra
+            201   0:09.00   9000 \(Self.bundle)/Contents/MacOS/PilotExtra
             202   0:09.00   9000 /Applications/Other.app/Contents/Frameworks/Pilot Helper.app/Contents/MacOS/Pilot Helper --type=renderer
             """)
 

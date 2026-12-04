@@ -13,16 +13,18 @@ enum GhosttyMenuKeyEquivalentPolicy {
     /// Plain ⌘ editing/focus keys stay too. Every ⌥⌘ combo is a Pilot shortcut
     /// (⌥⌘E toggles Extendo, ⌥⌘D opens the web inspector, ⌥⌘0 is Actual Size) —
     /// terminal Meta input is Option *without* Command — so those must reach the
-    /// menu instead of being eaten by the terminal. `characters` is
-    /// `charactersIgnoringModifiers`, lowercased.
+    /// menu instead of being eaten by the terminal. ⇧⌘F (toggle pane focus) is
+    /// a Pilot shortcut even though plain ⌘F stays with the terminal.
+    /// `characters` is `charactersIgnoringModifiers`, lowercased.
     static func forwardsToMainMenu(
         hasCommand: Bool,
         hasControl: Bool,
         hasOption: Bool,
+        hasShift: Bool = false,
         characters: String
     ) -> Bool {
         guard hasCommand, !hasControl else { return false }
-        if hasOption { return true }
+        if hasOption || (hasShift && characters == "f") { return true }
         return !reservedPlainCommandKeys.contains(characters)
     }
 }

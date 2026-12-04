@@ -1,4 +1,4 @@
-# Cockpit presentation benchmark
+# Pilot presentation benchmark
 
 This report accompanies the AppKit migration in
 [#339](https://github.com/joeblau/made/issues/339).
@@ -81,7 +81,7 @@ The ordinary Debug suite on the isolated review checkout also passed the same
 1,041 tests after the subsequent formatting-only cleanup.
 Three fresh candidate runs used the same hardware, OS, Xcode, dimensions,
 fixtures, appearances and sampling counts as the baseline. Known competing
-builds were allowed to finish before each run. The installed Cockpit app and
+builds were allowed to finish before each run. The installed Pilot app and
 normal desktop services remained running, so this remains a development
 measurement rather than a controlled laboratory experiment. Two earlier
 attempts associated with external probe compiles were excluded.
@@ -343,7 +343,7 @@ source apple/bin/lib/xcodebuild-ci.sh
 TEST_RUNNER_MADE_INTERACTION_OUTPUT=/tmp/cockpit-interactions.json \
   ci_xcodebuild test /tmp/cockpit-interaction-derived -scheme PilotTests \
   -destination "$MACOS_DESTINATION" \
-  -only-testing:PilotTests/CockpitPresentationPerformanceTests/testInteractionWorkloads \
+  -only-testing:PilotTests/PilotPresentationPerformanceTests/testInteractionWorkloads \
   SWIFT_OPTIMIZATION_LEVEL=-O SWIFT_COMPILATION_MODE=wholemodule
 ```
 

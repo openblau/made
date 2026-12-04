@@ -96,7 +96,7 @@ OS, thermal state, and model folder after changing only the harness package URL
 and exact version to `https://github.com/argmaxinc/WhisperKit.git` `0.18.0` on a
 temporary baseline checkout. Keep the generated JSON reports as release
 artifacts; do not compare numbers from different machines. On iPhone, repeat
-the same command phrases in Copilot and capture model-load/first-result timings
+the same command phrases in Walkie and capture model-load/first-result timings
 with Instruments so Neural Engine behavior—not the macOS smoke harness—is the
 release gate.
 
@@ -105,7 +105,7 @@ release gate.
 - Package resolution: `argmax-oss-swift` `1.0.0` at tag commit
   `25c62997041c134b03ca82731ce2f6fd2cae1eb9`.
 - The macOS benchmark harness builds locally without downloading a model.
-- Copilot simulator build and SharedTests exercise compilation, consent policy,
+- Walkie simulator build and SharedTests exercise compilation, consent policy,
   cached/offline startup planning, cache migration, cancellation state, and
   duplicate-load exclusion.
 - Controlled same-machine before/after results are recorded above; physical-

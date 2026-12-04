@@ -1,7 +1,7 @@
-diff --git a/apple/Tests/PilotTests/Snapshots/CockpitPresentationPerformanceTests.swift b/apple/Tests/PilotTests/Snapshots/CockpitPresentationPerformanceTests.swift
+diff --git a/apple/Tests/PilotTests/Snapshots/PilotPresentationPerformanceTests.swift b/apple/Tests/PilotTests/Snapshots/PilotPresentationPerformanceTests.swift
 new file mode 100644
 --- /dev/null
-+++ b/apple/Tests/PilotTests/Snapshots/CockpitPresentationPerformanceTests.swift
++++ b/apple/Tests/PilotTests/Snapshots/PilotPresentationPerformanceTests.swift
 @@ -0,0 +1,104 @@
 +import AppKit
 +import Darwin
@@ -11,7 +11,7 @@ new file mode 100644
 +
 +/// Opt-in measurements of isolated production panels in the capture harness.
 +/// These are not whole-application launch, input latency, or GPU measurements.
-+final class CockpitPresentationPerformanceTests: XCTestCase {
++final class PilotPresentationPerformanceTests: XCTestCase {
 +    @MainActor
 +    func testPresentationWorkloads() async throws {
 +        guard let destination = ProcessInfo.processInfo.environment["MADE_PERFORMANCE_OUTPUT"] else {

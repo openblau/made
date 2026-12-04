@@ -44,7 +44,7 @@ struct DirectoryFinderTests {
         defer { try? FileManager.default.removeItem(at: root) }
         try makeDirectory("web/node_modules/left-pad", in: root)
         try makeDirectory("web/.git/objects", in: root)
-        try makeDirectory("app/Cockpit.app/Contents", in: root)
+        try makeDirectory("app/Pilot.app/Contents", in: root)
         try makeDirectory("app/Sources", in: root)
 
         let paths = Set(DirectoryFinder.buildIndex(root: root.path).map(\.relativePath))
@@ -53,7 +53,7 @@ struct DirectoryFinderTests {
         #expect(paths.contains("app/Sources"))
         #expect(!paths.contains { $0.contains("node_modules") })
         #expect(!paths.contains { $0.contains(".git") })
-        #expect(!paths.contains { $0.contains("Cockpit.app") })
+        #expect(!paths.contains { $0.contains("Pilot.app") })
     }
 
     @Test("The walk stops at the maximum depth")

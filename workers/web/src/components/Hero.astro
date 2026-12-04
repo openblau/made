@@ -1,48 +1,49 @@
 ---
 import { MACOS_RELEASE_URL } from '../data/downloads';
-import CockpitBackground from './CockpitBackground.astro';
-import CockpitScreenshot from './CockpitScreenshot.astro';
+import PilotBackground from './PilotBackground.astro';
 import AppleIcon from './ui/AppleIcon.astro';
 import Button from './ui/Button.astro';
+
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 ---
 
 <section class="hero" id="top" aria-labelledby="page-title" data-hero>
-  <CockpitBackground />
+  <PilotBackground />
   <div class="hero__grid" aria-hidden="true"></div>
   <div class="hero__content">
-    <p class="eyebrow hero__eyebrow"><span class="status-dot" aria-hidden="true"></span>MULTIMODAL AGENTIC DEVELOPMENT ENVIRONMENT</p>
+    <div class="hero__identity">
+      <img src={`${base}/apps/Pilot.webp`} alt="" width="80" height="80" />
+      <p class="eyebrow">Pilot for macOS</p>
+    </div>
     <h1 id="page-title">
-      <span class="hero__line"><span>Every agent.</span></span>
-      <span class="hero__line"><span>Every surface.</span></span>
-      <span class="hero__line hero__line--accent"><span>One cockpit.</span></span>
+      <span class="hero__line"><span>Your agent</span></span>
+      <span class="hero__line"><span>workspace</span></span>
+      <span class="hero__line hero__line--accent"><span>on Mac.</span></span>
     </h1>
-    <p class="hero__lede">made brings parallel agents, code, previews, devices, and delivery into one native Apple workspace.</p>
+    <p class="hero__lede">Run agents side by side in Pilot. Edit their changes, preview a build on a device, and follow its GitHub checks in the same window.</p>
     <div class="hero__actions">
       <Button
         rounded
         size="lg"
         href={MACOS_RELEASE_URL}
-        title="Download Cockpit for macOS 26 or later — Apple silicon and Intel"
+        title="Download Pilot for macOS 26 or later — Apple silicon and Intel"
       >
         <AppleIcon />
         <span>Download for macOS</span>
       </Button>
-      <a class="hero__explore" href="#workflows">Explore the cockpit <span aria-hidden="true">↓</span></a>
+      <a class="hero__explore" href="#workflows">Explore Pilot <span aria-hidden="true">↓</span></a>
     </div>
     <p class="hero__compatibility">macOS 26+ <span aria-hidden="true">·</span> Apple silicon &amp; Intel</p>
   </div>
   <div class="hero__stage" data-hero-stage>
     <div class="hero__stage-topline" aria-hidden="true">
-      <span><span class="status-dot"></span> COCKPIT / WORKSPACE</span>
-      <span>READY WHEN YOU ARE</span>
+      <span><span class="status-dot"></span> PILOT / WORKSPACE</span>
     </div>
-    <CockpitScreenshot
-      scene="workspace"
-      alt="Cockpit with two parallel agent terminals, project workspaces, and passing tests"
-      loading="eager"
-    />
+    <picture class="product-shot" data-theme-picture>
+      <source data-appearance="dark" media="(prefers-color-scheme: dark)" srcset={`${base}/apps/Pilot-workspace-dark.webp`} />
+      <img src={`${base}/apps/Pilot-workspace-light.webp`} width="1800" height="1200"
+        alt="Pilot showing an agent’s code changes and test results beside the project’s GitHub Actions runs"
+        fetchpriority="high" />
+    </picture>
   </div>
-  <a class="hero__scroll" href="#workflows" aria-label="Scroll to explore Cockpit workflows">
-    <span>SCROLL TO EXPLORE</span><span class="hero__scroll-line" aria-hidden="true"></span>
-  </a>
 </section>

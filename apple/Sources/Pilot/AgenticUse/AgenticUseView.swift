@@ -2,17 +2,17 @@ import AppKit
 import Observation
 
 @MainActor
-final class AgenticUseViewController: NSViewController, CockpitPanePresenting, CockpitPageToolbarProviding,
-    CockpitPageTitleProviding {
+final class AgenticUseViewController: NSViewController, PilotPanePresenting, PilotPageToolbarProviding,
+    PilotPageTitleProviding {
     let store: AgenticUsageStore
     private let isLive: Bool
     private let rangeControl = NSSegmentedControl()
-    private let refreshButton = CockpitRefreshButton(help: "Refresh usage and pricing", diameter: CockpitToolbarGroups.capsuleHeight,
+    private let refreshButton = PilotRefreshButton(help: "Refresh usage and pricing", diameter: PilotToolbarGroups.capsuleHeight,
                                                      scalesWithZoom: false, action: {})
     /// The time frames, centered in the window toolbar.
-    private let ranges = CockpitToolbarGroups()
+    private let ranges = PilotToolbarGroups()
     /// Refresh, at the toolbar's trailing edge.
-    private let actions = CockpitToolbarGroups()
+    private let actions = PilotToolbarGroups(trailingActions: true)
     var pageToolbarView: NSView { loadViewIfNeeded(); return ranges }
     var pageToolbarTrailingView: NSView? { loadViewIfNeeded(); return actions }
     /// The date range on screen; it heads the window title.
@@ -38,7 +38,7 @@ final class AgenticUseViewController: NSViewController, CockpitPanePresenting, C
     required init?(coder: NSCoder) { nil }
 
     override func loadView() {
-        view = AgenticUseFlippedView()
+        view = AgenticUsePageView()
         rangeControl.segmentCount = AgenticUseRange.allCases.count
         rangeControl.trackingMode = .selectOne
         if #available(macOS 27.0, *) { rangeControl.role = .tabs } else { rangeControl.segmentStyle = .capsule }
@@ -70,6 +70,7 @@ final class AgenticUseViewController: NSViewController, CockpitPanePresenting, C
         stateAction.target = self
         stateAction.action = #selector(performStateAction)
         scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
         scroll.drawsBackground = false
         for child in [warningLabel, warningDismiss,
                       freshnessLabel, scroll, stateTitle, stateDetail, stateAction, scanProgress] { view.addSubview(child) }
@@ -149,7 +150,7 @@ final class AgenticUseViewController: NSViewController, CockpitPanePresenting, C
             if let progress = store.scanProgress { scanProgress.doubleValue = progress } else { scanProgress.startAnimation(nil) }
         case .empty:
             stateTitle.stringValue = "No Usage Data"
-            stateDetail.stringValue = "No usage was found for Claude Code, Codex, Cursor, Grok, or Kimi.\nRun an agent session, or enable Cursor usage in Settings."
+            stateDetail.stringValue = "No usage was found for Claude Code, Codex, Cursor, Gemini, Grok, or Kimi.\nRun an agent session, or enable Cursor usage in Settings."
             stateAction.title = "Rescan"
         case .failed(let reason):
             stateTitle.stringValue = "Can't Read Usage Logs"
@@ -184,15 +185,15 @@ final class AgenticUseViewController: NSViewController, CockpitPanePresenting, C
         let zoom = AgenticUseLayout.zoom
         // The time frames, refresh and date range live in the window toolbar
         // and title, so the page starts at its content.
-        let margin = CockpitPageLayout.margin
-        let innerWidth = max(0, width - 2 * margin)
+        let margin = PilotPageLayout.pageInsets.top
+        let innerWidth = max(0, width - 2 * PilotPageLayout.pageInsets.left)
         let warningHeight: CGFloat = warningLabel.isHidden ? 0 : margin + 48 * zoom
         warningLabel.font = AgenticUseLayout.font(.body)
-        warningLabel.frame = NSRect(x: margin, y: margin, width: max(0, innerWidth - 28 - CockpitPageLayout.controlGap), height: max(0, warningHeight - margin))
-        warningDismiss.frame = NSRect(x: width - margin - 28, y: margin, width: 28, height: 26)
+        warningLabel.frame = NSRect(x: PilotPageLayout.pageInsets.left, y: margin, width: max(0, innerWidth - 28 - PilotPageLayout.controlGap), height: max(0, warningHeight - margin))
+        warningDismiss.frame = NSRect(x: width - PilotPageLayout.pageInsets.right - 28, y: margin, width: 28, height: 26)
         let footerHeight: CGFloat = freshnessLabel.stringValue.isEmpty ? 0 : 26 * zoom
         freshnessLabel.font = AgenticUseLayout.font(.meta)
-        freshnessLabel.frame = NSRect(x: margin, y: view.bounds.height - margin - footerHeight, width: innerWidth, height: footerHeight)
+        freshnessLabel.frame = NSRect(x: PilotPageLayout.pageInsets.left, y: view.bounds.height - margin - footerHeight, width: innerWidth, height: footerHeight)
         let top = warningHeight
         scroll.frame = NSRect(x: 0, y: top, width: width, height: max(0, view.bounds.height - top - footerHeight - (footerHeight > 0 ? margin : 0)))
         if let dashboard {
@@ -223,8 +224,7 @@ final class AgenticUseViewController: NSViewController, CockpitPanePresenting, C
 }
 
 enum AgenticUseLayout {
-    static let cardPadding: CGFloat = 16
-    static let cardRadius: CGFloat = 16
+    static let cardPadding = PilotPageLayout.margin
     static let gap: CGFloat = 8
     enum TextStyle {
         case display, title, body, meta, caption
@@ -238,9 +238,9 @@ enum AgenticUseLayout {
             }
         }
     }
-    @MainActor static var zoom: CGFloat { CockpitUIZoomController.shared.factor }
+    @MainActor static var zoom: CGFloat { PilotUIZoomController.shared.factor }
     @MainActor static func font(_ style: TextStyle, weight: NSFont.Weight = .regular, monospaced: Bool = false) -> NSFont {
-        CockpitTypography.font(size: style.size, weight: weight, monospaced: monospaced)
+        PilotTypography.font(size: style.size, weight: weight, monospaced: monospaced)
     }
     @MainActor static func label(_ text: String, style: TextStyle = .body, color: NSColor = .labelColor) -> NSTextField {
         let label = NSTextField(labelWithString: text)
@@ -256,11 +256,17 @@ class AgenticUseFlippedView: NSView {
 }
 
 @MainActor
+private final class AgenticUsePageView: RRBackgroundView {
+    override var isFlipped: Bool { true }
+}
+
+@MainActor
 class AgenticUseCardView: AgenticUseFlippedView {
     let titleLabel: NSTextField
     init(title: String) {
         titleLabel = AgenticUseLayout.label(title, style: .title)
         super.init(frame: .zero)
+        PilotPageCard.round(self, radius: LiquidGlassMetrics.Radius.panel)
         titleLabel.setAccessibilityRole(.staticText)
         titleLabel.setAccessibilityRoleDescription("Heading")
         addSubview(titleLabel)
@@ -273,8 +279,8 @@ class AgenticUseCardView: AgenticUseFlippedView {
         titleLabel.frame = NSRect(x: 16, y: 14, width: max(0, bounds.width - 32), height: 24 * AgenticUseLayout.zoom)
     }
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.quaternaryLabelColor.withAlphaComponent(0.09).setFill()
-        NSBezierPath(roundedRect: bounds, xRadius: AgenticUseLayout.cardRadius, yRadius: AgenticUseLayout.cardRadius).fill()
+        PilotPageCard.fillColor.setFill()
+        dirtyRect.fill()
     }
 }
 
@@ -329,7 +335,7 @@ final class AgenticUseDashboard: AgenticUseFlippedView {
     }
     required init?(coder: NSCoder) { nil }
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.windowBackgroundColor.setFill()
+        PilotPageLayout.backgroundColor.setFill()
         bounds.intersection(dirtyRect).fill()
     }
     func update(snapshot: AgenticUseSnapshot, pricingStatus: String) {
@@ -360,9 +366,9 @@ final class AgenticUseDashboard: AgenticUseFlippedView {
         needsLayout = true
     }
     func contentHeight(for width: CGFloat) -> CGFloat {
-        let margin = CockpitPageLayout.margin
-        let gap = CockpitPageLayout.sectionGap
-        let inner = max(0, width - 2 * margin)
+        let margin = PilotPageLayout.pageInsets.top
+        let gap = PilotPageLayout.sectionGap
+        let inner = max(0, width - 2 * PilotPageLayout.pageInsets.left)
         let top = kpis.preferredHeight(for: inner) + chart.preferredHeight(for: inner) + margin + 2 * gap
         let twoColumns = usesTwoColumns(for: width)
         let column = twoColumns ? (inner - gap) / 2 : inner
@@ -380,22 +386,22 @@ final class AgenticUseDashboard: AgenticUseFlippedView {
         let oldHeight = bounds.height
         layoutWidth = bounds.width
         layoutZoom = AgenticUseLayout.zoom
-        let margin = CockpitPageLayout.margin
-        let gap = CockpitPageLayout.sectionGap
-        let width = max(0, bounds.width - 2 * margin)
+        let margin = PilotPageLayout.pageInsets.top
+        let gap = PilotPageLayout.sectionGap
+        let width = max(0, bounds.width - 2 * PilotPageLayout.pageInsets.left)
         var y = margin
         func place(_ child: NSView, height: CGFloat) {
-            child.frame = NSRect(x: margin, y: y, width: width, height: height)
+            child.frame = NSRect(x: PilotPageLayout.pageInsets.left, y: y, width: width, height: height)
             y += height + gap
         }
         place(kpis, height: kpis.preferredHeight(for: width))
         place(chart, height: chart.preferredHeight(for: width))
         if usesTwoColumns(for: bounds.width) {
             let column = (width - gap) / 2
-            flow.frame = NSRect(x: margin, y: y, width: column, height: flow.preferredHeight(for: column))
-            insights.frame = NSRect(x: margin, y: flow.frame.maxY + gap, width: column, height: insights.preferredHeight(for: column))
-            breakdown.frame = NSRect(x: margin + gap + column, y: y, width: column, height: breakdown.preferredHeight(for: column))
-            models.frame = NSRect(x: margin + gap + column, y: breakdown.frame.maxY + gap, width: column, height: models.preferredHeight(for: column))
+            flow.frame = NSRect(x: PilotPageLayout.pageInsets.left, y: y, width: column, height: flow.preferredHeight(for: column))
+            insights.frame = NSRect(x: PilotPageLayout.pageInsets.left, y: flow.frame.maxY + gap, width: column, height: insights.preferredHeight(for: column))
+            breakdown.frame = NSRect(x: PilotPageLayout.pageInsets.left + gap + column, y: y, width: column, height: breakdown.preferredHeight(for: column))
+            models.frame = NSRect(x: PilotPageLayout.pageInsets.left + gap + column, y: breakdown.frame.maxY + gap, width: column, height: models.preferredHeight(for: column))
             y = max(insights.frame.maxY, models.frame.maxY) + gap
         } else {
             place(flow, height: flow.preferredHeight(for: width))
@@ -404,7 +410,7 @@ final class AgenticUseDashboard: AgenticUseFlippedView {
             place(insights, height: insights.preferredHeight(for: width))
         }
         footnote.font = AgenticUseLayout.font(.meta)
-        footnote.frame = NSRect(x: margin, y: y, width: width, height: 64 * AgenticUseLayout.zoom)
+        footnote.frame = NSRect(x: PilotPageLayout.pageInsets.left, y: y, width: width, height: 64 * AgenticUseLayout.zoom)
         if animate {
             let targets = subviews.map(\.frame)
             let targetHeight = contentHeight(for: bounds.width)
@@ -421,6 +427,6 @@ final class AgenticUseDashboard: AgenticUseFlippedView {
     }
 
     private func usesTwoColumns(for width: CGFloat) -> Bool {
-        (width - 2 * CockpitPageLayout.margin - CockpitPageLayout.sectionGap) / 2 >= models.minimumCardWidth
+        (width - 2 * PilotPageLayout.pageInsets.left - PilotPageLayout.sectionGap) / 2 >= models.minimumCardWidth
     }
 }

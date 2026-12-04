@@ -4,13 +4,13 @@
 development environment: four companion apps, a public website, and an optional
 rendezvous relay.
 
-- **Cockpit** (macOS, internal target `Pilot`) combines terminals, editing, browser previews, GitHub work,
+- **Pilot** (macOS, internal target `Pilot`) combines terminals, editing, browser previews, GitHub work,
   device capture, simulators, remote screens, local container control (see
   [the Docker section](docs/docker-section.md)), and device mock-ups (see
   [the Mock-ups section](docs/mockups.md)).
-- **Walkie** (iOS, internal target `Copilot`) supplies a trackpad, voice transcription, settings, and
+- **Walkie** (iOS, internal target `Walkie`) supplies a trackpad, voice transcription, settings, and
   secure peer messaging.
-- **Kneeboard** (iPadOS, internal target `Plotter`) mirrors a Cockpit window with low-latency HEVC and sends
+- **Copilot** (iPadOS, internal target `Copilot`) mirrors a Pilot window with low-latency HEVC and sends
   normalized PencilKit annotations. It supports rotation, Split View, and
   Stage Manager; see [the display policy](docs/plotter-display-policy.md).
 - **Trigger** (watchOS, internal target `Wingman`) sends live, short-lived terminal control gestures
@@ -33,8 +33,8 @@ Driving a wired iPhone from the Device pane over Bluetooth HID is described in
 
 The project is published as **made** — **Multimodal Agentic
 Development Environment** — from [joeblau/made](https://github.com/joeblau/made).
-The main macOS app is **Cockpit**, packaged as `Cockpit.app`.
-`bun cockpit` builds and installs it; `bun made` remains a compatibility alias.
+The main macOS app is **Pilot**, packaged as `Pilot.app`.
+`bun pilot` builds and installs it; `bun made` remains a compatibility alias.
 
 The internal Apple target names, `app.blau.*` bundle identifiers, stored-data
 keys, and peer protocol identifiers remain stable for existing installations.
@@ -44,12 +44,12 @@ names and checksums.
 
 ## Prerequisites
 
-To **use Cockpit**, download the macOS app from the
+To **use Pilot**, download the macOS app from the
 [latest release](https://github.com/joeblau/made/releases/latest), move
-`Cockpit.app` into Applications, and open it. macOS 26 or later is required;
+`Pilot.app` into Applications, and open it. macOS 26 or later is required;
 Apple silicon and Intel Macs are supported. First-run setup walks through
-permissions and optional developer tools. Reopen it from **Cockpit > Set Up
-Cockpit…**. The terminal, editor, notes, and browser are included.
+permissions and optional developer tools. Reopen it from **Pilot > Set Up
+Pilot…**. The terminal, editor, notes, and browser are included.
 
 The prerequisites below are for **building from source**.
 
@@ -119,7 +119,7 @@ bin/check-docs.sh
 
 `apple/bin/test.sh pilot` runs only the macOS suite,
 `apple/bin/test.sh shared` runs only the Walkie iOS Simulator suite,
-`apple/bin/test.sh plotter` runs only the Kneeboard iPad Simulator suite, and
+`apple/bin/test.sh plotter` runs only the Copilot iPad Simulator suite, and
 `apple/bin/test.sh drone` runs the protocol, lifecycle, durable-job, PTY, tool,
 and encrypted worker proofs. See the
 [Drone installation and controlled rollout guide](docs/drone-rollout.md) for
@@ -147,9 +147,9 @@ at the narrowest declaration and explain why; do not grow the baseline.
 
 ```bash
 # Build, install, and launch the desktop, phone, and tablet apps
-bun cockpit
+bun pilot
 bun walkie
-bun kneeboard
+bun copilot
 
 # Astro and rendezvous development servers through Turborepo
 bun run dev
@@ -165,7 +165,7 @@ fastlane snapshotAll
 ./bin/capture-wingman.sh
 ```
 
-`bun cockpit` uses a persistent `apple/.build/cockpit` cache, builds only the
+`bun pilot` uses a persistent `apple/.build/cockpit` cache, builds only the
 host architecture, and compiles Swift with whole-module optimization (`-O`,
 the same Swift codegen as release). Changing a file recompiles its whole
 module, so rebuilds are slower than incremental builds. It verifies and reuses the pinned Chromium runtime,
@@ -176,20 +176,20 @@ product. The standalone `apple/bin/build-pilot-chromium.sh` command retains
 optimized universal build settings; add `--local` for the development settings.
 Release archives retain their timestamped signing policy.
 
-`bun walkie` selects an available physical iPhone, and `bun kneeboard` selects
+`bun walkie` selects an available physical iPhone, and `bun copilot` selects
 an available physical iPad. Connect and unlock the device, enable Developer
 Mode, and let Xcode manage development signing. `bun walkie` (alias
 `bun copilot`) builds the optimized Release configuration with the APNs
-sandbox environment that development signing requires; `bun kneeboard` builds
+sandbox environment that development signing requires; `bun copilot` builds
 Debug. If multiple matching devices
 are connected, select one with `--device`, for example
-`bun kneeboard --device "My iPad"`. Set `BLAU_IOS_DEVICE` for the equivalent
+`bun copilot --device "My iPad"`. Set `BLAU_IOS_DEVICE` for the equivalent
 non-interactive selection.
 
 For populated desktop feature scenes in both appearances, run
-`bun run screenshots:cockpit`. It exports 28 native-panel mockups, a manifest,
+`bun run screenshots:pilot`. It exports 28 native-panel mockups, a manifest,
 and a review gallery to `apple/.build/snapshots/output/`. See the
-[Cockpit screenshot guide](docs/cockpit-snapshots.md) for scene selection,
+[Pilot screenshot guide](docs/cockpit-snapshots.md) for scene selection,
 fixture editing, and website embedding. The older mobile screenshot harness
 writes to `workers/web/public/screenshots/` and never requires a live peer. Both
 mobile UI-test targets compile the canonical Fastlane helper at
@@ -224,7 +224,7 @@ developer account, not checked-in certificates.
 
 ## Security
 
-Cockpit Notes is a local plaintext scratchpad. Its value masking is only a visual
+Pilot Notes is a local plaintext scratchpad. Its value masking is only a visual
 shoulder-surfing aid; it is not encryption or a password manager.
 
 Please report vulnerabilities privately using the process in
@@ -241,4 +241,4 @@ source line references to [TODOS.md](TODOS.md).
 
 ## Optional Chromium browser
 
-Cockpit's Chromium-backed browser panel is opt-in; clean Debug and Release builds continue to use WebKit without downloading CEF. Validate the immutable artifact lock with `bash apple/bin/package-chromiumkit.sh manifest`, then follow the [Chromium browser guide](docs/chromium-browser.md) and [ChromiumKit setup](apple/Packages/ChromiumKit/README.md) to install, build, run `apple/bin/test-chromium-runtime.sh`, sign, and validate the Chromium configuration.
+Pilot's Chromium-backed browser panel is opt-in; clean Debug and Release builds continue to use WebKit without downloading CEF. Validate the immutable artifact lock with `bash apple/bin/package-chromiumkit.sh manifest`, then follow the [Chromium browser guide](docs/chromium-browser.md) and [ChromiumKit setup](apple/Packages/ChromiumKit/README.md) to install, build, run `apple/bin/test-chromium-runtime.sh`, sign, and validate the Chromium configuration.

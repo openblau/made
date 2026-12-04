@@ -880,7 +880,7 @@ final class Pane {
 struct PaneRuntimeTeardown {
     let paneID: UUID
     let kind: PaneKind
-    fileprivate let terminalSession: (any CockpitTerminalSession)?
+    fileprivate let terminalSession: (any PilotTerminalSession)?
 
     @MainActor
     func perform() {

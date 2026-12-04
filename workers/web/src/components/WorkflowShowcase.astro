@@ -1,5 +1,5 @@
 ---
-import CockpitScreenshot from './CockpitScreenshot.astro';
+import PilotScreenshot from './PilotScreenshot.astro';
 
 const chapters = [
   {
@@ -11,7 +11,7 @@ const chapters = [
     features: ['Parallel agent terminals', 'Editor and test results', 'Notes and project files'],
     scene: 'workspace',
     caption: 'Two agents. One shared mission.',
-    alt: 'Cockpit running Claude Code and Codex side by side with project context and test output',
+    alt: 'Pilot running Claude Code and Codex side by side with project context and test output',
   },
   {
     id: 'previews',
@@ -22,7 +22,7 @@ const chapters = [
     features: ['Browser previews beside agents', 'Device capture and simulators', 'Remote screens in the same workspace'],
     scene: 'browser',
     caption: 'Code and feedback, side by side.',
-    alt: 'Cockpit showing a web preview beside an active agent terminal',
+    alt: 'Pilot showing a web preview beside an active agent terminal',
   },
   {
     id: 'delivery',
@@ -33,7 +33,7 @@ const chapters = [
     features: ['Tasks, pull requests, and Actions', 'macOS and Linux runner fleets', 'Docker and remote development'],
     scene: 'actions',
     caption: 'The whole pipeline, in frame.',
-    alt: 'Cockpit inspecting GitHub Actions workflow runs and a failing job',
+    alt: 'Pilot inspecting GitHub Actions workflow runs and a failing job',
   },
   {
     id: 'usage',
@@ -44,23 +44,23 @@ const chapters = [
     features: ['Provider cost and plan visibility', 'Token and cache analytics', 'Model and day breakdowns'],
     scene: 'agentic-use',
     caption: 'Usage you can act on.',
-    alt: 'Cockpit Agentic Use dashboard with provider costs, token totals, and cache savings',
+    alt: 'Pilot Agentic Use dashboard with provider costs, token totals, and cache savings',
   },
 ];
 ---
 
 <section class="workflow section" id="workflows" aria-labelledby="workflow-title" data-workflows>
   <div class="section-heading" data-reveal>
-    <p class="eyebrow">01 / INSIDE THE COCKPIT</p>
-    <h2 id="workflow-title">One workspace.<br /><span>Zero scattered context.</span></h2>
-    <p>From the first prompt to the final check, every part of the build has a place.</p>
+    <p class="eyebrow">INSIDE PILOT</p>
+    <h2 id="workflow-title">Follow a change<br /><span>through Pilot.</span></h2>
+    <p>Move between agent sessions, browser previews, workflow runs, and usage reports.</p>
   </div>
   <div class="workflow__scroll">
     <div class="workflow__stage">
       <div class="workflow__screen">
         {chapters.map((chapter, index) => (
           <figure class:list={['workflow__slide', index === 0 && 'is-active']} data-workflow-slide={index}>
-            <CockpitScreenshot scene={chapter.scene} alt={chapter.alt} />
+            <PilotScreenshot scene={chapter.scene} alt={chapter.alt} />
             <figcaption>
               <span>{chapter.caption}</span>
               <span>{chapter.number} / 04</span>
@@ -86,7 +86,7 @@ const chapters = [
       {chapters.map((chapter) => (
         <article class="workflow__chapter" id={`workflow-${chapter.id}`} data-workflow-chapter>
           <div class="workflow__chapter-mobile-shot">
-            <CockpitScreenshot scene={chapter.scene} alt={chapter.alt} />
+            <PilotScreenshot scene={chapter.scene} alt={chapter.alt} />
           </div>
           <div class="workflow__chapter-inner">
             <p class="eyebrow">{chapter.number} / {chapter.label}</p>

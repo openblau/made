@@ -113,7 +113,7 @@ final class MockupShadowPanel: NSStackView {
         for (control, label, action) in [(styleControl, "Shadow style", #selector(changeStyle)),
                                          (intensityControl, "Shadow intensity", #selector(changeIntensity))] {
             control.controlSize = .large
-            control.applyCockpitGlassStyle()
+            control.applyPilotGlassStyle()
             control.target = self
             control.action = action
             control.setAccessibilityLabel(label)
@@ -127,7 +127,7 @@ final class MockupShadowPanel: NSStackView {
             view.widthAnchor.constraint(equalTo: widthAnchor).isActive = true
         }
         lightPad.heightAnchor.constraint(equalToConstant: 150).isActive = true
-        resetButton.applyCockpitGlassStyle()
+        resetButton.applyPilotGlassStyle()
         refresh()
     }
     required init?(coder: NSCoder) { nil }

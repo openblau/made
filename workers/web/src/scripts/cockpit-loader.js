@@ -16,7 +16,7 @@ const SLOW_CONNECTIONS = new Set(['slow-2g', '2g']);
 /**
  * Returns why the scene should never be fetched on this visit, or null.
  * Cheap enough to run at module evaluation; the WebGL probe is not, so it
- * waits until after load (see startCockpit).
+ * waits until after load (see startPilot).
  */
 export function staticReason(env) {
   const connection = env.navigator?.connection;
@@ -56,11 +56,11 @@ export function afterLoadAndIdle(win = window) {
 
 /**
  * Loads and starts the scene unless this visit gets the static fallback.
- * `load` returns the scene module; its `initCockpit(root)` returns a truthy
+ * `load` returns the scene module; its `initPilot(root)` returns a truthy
  * value once the scene is running, or null when its canvases are missing or
  * WebGL turned out to be unavailable.
  */
-export async function startCockpit(root, env) {
+export async function startPilot(root, env) {
   const reason = staticReason(env);
   if (reason) {
     root.dataset.cockpitState = 'static';
@@ -75,8 +75,8 @@ export async function startCockpit(root, env) {
       root.dataset.cockpitState = 'static';
       return 'no-webgl';
     }
-    const { initCockpit } = await env.load();
-    const started = initCockpit(root);
+    const { initPilot } = await env.load();
+    const started = initPilot(root);
     root.dataset.cockpitState = started ? 'ready' : 'static';
     return started ? 'ready' : 'no-webgl';
   } catch (error) {
@@ -86,16 +86,16 @@ export async function startCockpit(root, env) {
   }
 }
 
-export function loadCockpitWhenIdle() {
+export function loadPilotWhenIdle() {
   const root = document.querySelector('.cockpit-bg');
   if (!(root instanceof HTMLElement)) return Promise.resolve('missing');
-  return startCockpit(root, {
+  return startPilot(root, {
     navigator,
     reducedMotion: () => matchMedia('(prefers-reduced-motion: reduce)').matches,
     hasWebGL: () => probeWebGL(document),
     whenReady: () => afterLoadAndIdle(window),
     load: () => import('./f35-cockpit.js'),
     // Decorative only: surface the failure for debugging, never to the user.
-    reportError: (error) => console.warn('Cockpit background unavailable', error),
+    reportError: (error) => console.warn('Pilot background unavailable', error),
   });
 }

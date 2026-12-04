@@ -582,7 +582,10 @@ void BrowserClient::Forward() {
                              "pilot://browser-command/forward", 1);
 }
 void BrowserClient::Reload() {
-    if (browser_ && !closing_) browser_->Reload();
+    // Pilot's browser mostly shows local dev servers, whose rebuilt scripts
+    // and styles often keep long or immutable cache lifetimes. A plain
+    // reload serves those from cache, so the page looks unchanged.
+    if (browser_ && !closing_) browser_->ReloadIgnoreCache();
 }
 void BrowserClient::Stop() {
     if (browser_ && !closing_) browser_->StopLoad();

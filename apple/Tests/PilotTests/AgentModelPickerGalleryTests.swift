@@ -10,13 +10,25 @@ import Testing
 struct AgentModelPickerGalleryTests {
     // MARK: - Gallery states
 
+    @Test("Three advertised speeds retain their wire values and keyboard navigation")
+    func advertisedSpeedTiers() {
+        var state = PickerFixtures.codex()
+        state.fast = ACPConfigOption(id: "service_tier", name: "Speed", category: .other("speed"),
+            currentID: "priority", choices: [.init(id: "default", name: "Standard"),
+                                             .init(id: "priority", name: "Fast"),
+                                             .init(id: "ultrafast", name: "Ultrafast")])
+        let (picker, recorder) = Picker.make(state, dark: true)
+        #expect(picker.fastToggle.segmentCount == 3)
+        #expect(picker.fastToggle.selectedSegment == 1)
+        picker.fastToggle.keyDown(with: Picker.key(124))
+        #expect(recorder.actions.last == .setFast("ultrafast"))
+    }
+
     @Test("Codex matches the reference: 6.1 Sol current, Low reasoning, Standard | Fast, Full access")
     func codexMatchesReference() throws {
         for dark in [false, true] {
             let (picker, recorder) = Picker.make(PickerFixtures.codex(), dark: dark)
             #expect(picker.visibleRows.map(\.name) == ["6.1 Sol", "6 Astra", "6.1 Terra", "6 Sol"])
-            #expect(picker.keycapCount == 4)
-            #expect(picker.rowViews.map(\.keycap.text) == ["⌘1", "⌘2", "⌘3", "⌘4"])
             #expect(picker.rowViews.map { !$0.check.isHidden } == [true, false, false, false])
             #expect(!picker.showMoreButton.isHidden)
             #expect(picker.isReasoningVisible && !picker.reasoningLabel.isHidden)
@@ -24,12 +36,12 @@ struct AgentModelPickerGalleryTests {
             #expect(picker.reasoningButtons.map(\.choice.name) == ["Low", "Medium", "High", "Extra High", "Max", "Ultra"])
             #expect(picker.reasoningButtons.map(\.choice.isCurrent) == [true, false, false, false, false, false])
             #expect(picker.isFooterVisible && !picker.fastToggle.isHidden && !picker.modeButton.isHidden)
-            #expect(picker.fastToggle.standard.isOn && !picker.fastToggle.fast.isOn)
+            #expect(picker.fastToggle.selectedSegment == 0)
             #expect(picker.modeButton.modeName == "Full access")
             #expect(picker.modeButton.shieldSymbol == "shield.slash")
             #expect(picker.railButtons.count == 1 + ChatAgent.allCases.count)
             #expect(picker.railButtons.filter(\.isSelectedTab).map(\.kind) == [.agent(.codex)])
-            #expect(picker.preferredContentSize == NSSize(width: 552, height: 396))
+            #expect(picker.preferredContentSize == NSSize(width: 600, height: 396))
             #expect(recorder.actions.isEmpty)
             try Picker.capture(Picker.scene(picker, trigger: ("6.1 Sol", "Low"), agent: .codex, dark: dark),
                                name: "codex-\(dark ? "dark" : "light")")
@@ -54,7 +66,6 @@ struct AgentModelPickerGalleryTests {
         for dark in [false, true] {
             let (picker, _) = Picker.make(PickerFixtures.grok(), dark: dark)
             #expect(picker.visibleRows.count == 4 && picker.showMoreButton.isHidden)
-            #expect(picker.keycapCount == 4)
             #expect(!picker.isFooterVisible && picker.fastToggle.isHidden && picker.modeButton.isHidden)
             #expect(picker.preferredContentSize.height == 350)
             #expect(picker.isReasoningVisible)
@@ -70,7 +81,7 @@ struct AgentModelPickerGalleryTests {
             #expect(!picker.isReasoningVisible && picker.reasoningLabel.isHidden && picker.reasoningButtons.isEmpty)
             #expect(picker.fastToggle.isHidden && !picker.modeButton.isHidden)
             let row = try #require(picker.rowViews.first)
-            #expect(row.frame.width > 552 - 46 - 192, "The middle column takes the reasoning column's width")
+            #expect(row.frame.width > 600 - 46 - 192, "The middle column takes the reasoning column's width")
             try Picker.capture(Picker.scene(picker, trigger: ("grok-4.7", nil), agent: .cursor, dark: dark),
                                name: "cursor-\(dark ? "dark" : "light")")
         }
@@ -82,21 +93,19 @@ struct AgentModelPickerGalleryTests {
             let (picker, _) = Picker.make(PickerFixtures.favorites(), dark: dark)
             #expect(picker.railButtons.filter(\.isSelectedTab).map(\.kind) == [.favorites])
             #expect(picker.visibleRows.map(\.agent) == [.codex, .claude, .grok, .kimi])
-            #expect(picker.keycapCount == 4)
             #expect(!picker.isReasoningVisible)
             try Picker.capture(Picker.scene(picker, trigger: ("6.1 Sol", "Low"), agent: .codex, dark: dark),
                                name: "favorites-\(dark ? "dark" : "light")")
             let (empty, _) = Picker.make(PickerFixtures.favorites(rows: []), dark: dark)
-            #expect(empty.visibleRows.isEmpty && !empty.emptyLabel.isHidden && empty.keycapCount == 0)
+            #expect(empty.visibleRows.isEmpty && !empty.emptyLabel.isHidden)
             #expect(empty.emptyLabel.stringValue == "Star a model to keep it here")
         }
     }
 
-    @Test("A provider without a cached catalog shows one placeholder row without keycaps")
+    @Test("A provider without a cached catalog shows one placeholder row")
     func placeholderTab() throws {
         let (picker, recorder) = Picker.make(PickerFixtures.placeholder(), dark: true)
         #expect(picker.visibleRows.count == 1 && picker.visibleRows[0].isPlaceholder)
-        #expect(picker.keycapCount == 0)
         picker.rowViews[0].setHovering(true)
         #expect(picker.rowViews[0].favoriteButton.isHidden)
         #expect(picker.rowViews[0].contextMenu() == nil)
@@ -111,7 +120,6 @@ struct AgentModelPickerGalleryTests {
             let (picker, recorder) = Picker.make(PickerFixtures.codex(), dark: dark)
             Picker.type("SÓL", into: picker)
             #expect(picker.visibleRows.map(\.name) == ["6.1 Sol", "6 Sol", "5.6 Sol"])
-            #expect(picker.keycapCount == 3)
             #expect(picker.showMoreButton.isHidden)
             #expect(picker.highlightedIndex == 0)
             try Picker.capture(Picker.scene(picker, trigger: ("6.1 Sol", "Low"), agent: .codex, dark: dark),
@@ -127,16 +135,13 @@ struct AgentModelPickerGalleryTests {
         #expect(AgentModelPickerViewController.filter(rows, query: "").count == rows.count)
     }
 
-    @Test("Show more expands to every model and keeps keycaps on the first four")
+    @Test("Show more expands to every model")
     func showMoreExpanded() throws {
         for dark in [false, true] {
             let (picker, _) = Picker.make(PickerFixtures.codex(), dark: dark)
             picker.showMoreButton.performClick(nil)
             #expect(picker.isExpanded)
             #expect(picker.visibleRows.count == 8)
-            #expect(picker.keycapCount == 4)
-            #expect(picker.rowViews.prefix(4).allSatisfy { !$0.keycap.isHidden })
-            #expect(picker.rowViews.dropFirst(4).allSatisfy { $0.keycap.isHidden })
             #expect(picker.showMoreButton.isHidden)
             try Picker.capture(Picker.scene(picker, trigger: ("6.1 Sol", "Low"), agent: .codex, dark: dark),
                                name: "show-more-\(dark ? "dark" : "light")")
@@ -160,12 +165,12 @@ struct AgentModelPickerGalleryTests {
         for dark in [false, true] {
             let (picker, recorder) = Picker.make(state, dark: dark)
             picker.rowViews[1].press()
-            _ = picker.handleKeyEquivalent(Picker.command("2"))
             picker.reasoningButtons[2].performClick(nil)
-            picker.fastToggle.fast.performClick(nil)
+            picker.fastToggle.selectedSegment = 1
+            _ = picker.fastToggle.sendAction(picker.fastToggle.action, to: picker.fastToggle.target)
             #expect(recorder.actions.isEmpty)
             #expect(picker.reasoningButtons.allSatisfy { !$0.isEnabled })
-            #expect(!picker.fastToggle.fast.isEnabled && !picker.modeButton.isEnabled)
+            #expect(!picker.fastToggle.isEnabled && !picker.modeButton.isEnabled)
             #expect(picker.rowViews.allSatisfy { $0.alphaValue < 1 })
             picker.railButtons[1].performClick(nil)
             #expect(recorder.actions == [.selectTab(.agent(.claude))])
@@ -194,7 +199,8 @@ struct AgentModelPickerGalleryTests {
         #expect(menu.items.map(\.title) == ["Add to Favorites"])
         menu.performActionForItem(at: 0)
         picker.reasoningButtons[3].performClick(nil)
-        picker.fastToggle.fast.performClick(nil)
+        picker.fastToggle.selectedSegment = 1
+        _ = picker.fastToggle.sendAction(picker.fastToggle.action, to: picker.fastToggle.target)
         let modes = picker.modeMenu()
         #expect(modes.items.map(\.title) == ["Read-only", "Workspace access", "Auto review", "Full access"])
         #expect(modes.items.map(\.state) == [.off, .off, .off, .on])
@@ -205,7 +211,7 @@ struct AgentModelPickerGalleryTests {
             .toggleFavorite(agent: .codex, modelID: "gpt-6.1-terra"),
             .toggleFavorite(agent: .codex, modelID: "gpt-6.1-terra"),
             .selectReasoning("xhigh"),
-            .setFast(true),
+            .setFast("on"),
             .selectMode("read-only"),
         ])
         let favorite = try #require(Picker.make(PickerFixtures.favorites(), dark: true).0.rowViews.first?.contextMenu())
@@ -235,20 +241,6 @@ struct AgentModelPickerGalleryTests {
         #expect(recorder.actions == [.selectModel(agent: .codex, modelID: "gpt-6-astra"), .dismiss])
     }
 
-    @Test("Command-1 through Command-4 pick the first four visible rows")
-    func commandShortcuts() throws {
-        let (picker, recorder) = Picker.make(PickerFixtures.codex(), dark: true, inWindow: true)
-        for number in 1...4 { #expect(picker.view.performKeyEquivalent(with: Picker.command("\(number)"))) }
-        #expect(!picker.view.performKeyEquivalent(with: Picker.command("5")))
-        #expect(recorder.actions == ["gpt-6.1-sol", "gpt-6-astra", "gpt-6.1-terra", "gpt-6-sol"].map {
-            .selectModel(agent: .codex, modelID: $0)
-        })
-        recorder.actions = []
-        Picker.type("luna", into: picker)
-        #expect(picker.view.performKeyEquivalent(with: Picker.command("2")))
-        #expect(recorder.actions == [.selectModel(agent: .codex, modelID: "gpt-5.6-luna")])
-    }
-
     @Test("Tab moves search → reasoning → footer → rail; arrows walk reasoning levels")
     func tabOrder() throws {
         let (picker, recorder) = Picker.make(PickerFixtures.codex(), dark: true, inWindow: true)
@@ -261,12 +253,12 @@ struct AgentModelPickerGalleryTests {
         #expect(window.firstResponder === picker.reasoningButtons[1])
         picker.reasoningButtons[1].keyDown(with: Picker.key(36, characters: "\r"))
         #expect(recorder.actions == [.selectReasoning("medium")])
-        #expect(picker.reasoningButtons[1].nextKeyView === picker.fastToggle.standard)
-        #expect(picker.fastToggle.standard.nextKeyView === picker.modeButton)
+        #expect(picker.reasoningButtons[1].nextKeyView === picker.fastToggle)
+        #expect(picker.fastToggle.nextKeyView === picker.modeButton)
         #expect(picker.modeButton.nextKeyView === picker.railButtons[0])
         #expect(picker.railButtons.last?.nextKeyView === picker.searchField)
-        picker.fastToggle.standard.keyDown(with: Picker.key(124))
-        #expect(recorder.actions.last == .setFast(true))
+        picker.fastToggle.keyDown(with: Picker.key(124))
+        #expect(recorder.actions.last == .setFast("on"))
     }
 
     // MARK: - Updates
@@ -327,7 +319,7 @@ struct AgentModelPickerGalleryTests {
         #expect(!picker.rowViews.contains { $0 === row })
     }
 
-    @Test("A disabled row ignores clicks and its shortcut and explains why")
+    @Test("A disabled row ignores clicks and explains why")
     func disabledRow() throws {
         var state = PickerFixtures.codex()
         state.rows[1].isEnabled = false
@@ -335,32 +327,12 @@ struct AgentModelPickerGalleryTests {
         let (picker, recorder) = Picker.make(state, dark: true)
         picker.rowViews[1].press()
         picker.select(rowAt: 1)
-        _ = picker.handleKeyEquivalent(Picker.command("2"))
         #expect(recorder.actions.isEmpty)
         #expect(picker.rowViews[1].alphaValue < 1 && picker.rowViews[1].toolTip == AgentModelPickerController.notOfferedReason)
         #expect(picker.rowViews[1].accessibilityHelp() == AgentModelPickerController.notOfferedReason)
         #expect(picker.rowViews[0].alphaValue == 1)
-        _ = picker.handleKeyEquivalent(Picker.command("1"))
+        picker.select(rowAt: 0)
         #expect(recorder.actions == [.selectModel(agent: .codex, modelID: "gpt-6.1-sol")])
-    }
-
-    @Test("Keycaps stay boxed on highlighted and hovered rows")
-    func keycapOnHighlight() throws {
-        let (picker, _) = Picker.make(PickerFixtures.codex(), dark: true)
-        Picker.type("sol", into: picker)
-        #expect(picker.highlightedIndex == 0)
-        #expect(picker.rowViews[0].keycap.onHighlight && !picker.rowViews[1].keycap.onHighlight)
-        picker.rowViews[1].setHovering(true)
-        #expect(picker.rowViews[1].keycap.onHighlight)
-        picker.rowViews[1].setHovering(false)
-        #expect(!picker.rowViews[1].keycap.onHighlight)
-        for dark in [false, true] {
-            let plain = AgentModelPickerKeycap.fill(onHighlight: false)
-            let raised = AgentModelPickerKeycap.fill(onHighlight: true)
-            #expect(AgentChatPalette.contrastRatio(plain, on: .pickerSurface, dark: dark) >= 1.1)
-            #expect(AgentChatPalette.contrastRatio(raised, on: .pickerHighlight, dark: dark) >= 1.1,
-                    "The keycap separates from the highlight (\(dark ? "dark" : "light"))")
-        }
     }
 
     @Test("The surface fills the whole popover; content sits inside the chrome's safe area at its measured size")
@@ -457,12 +429,6 @@ private enum Picker {
                                 characters: scalar, charactersIgnoringModifiers: scalar, isARepeat: false, keyCode: code)!
     }
 
-    static func command(_ character: String) -> NSEvent {
-        NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: .command, timestamp: 0, windowNumber: 0, context: nil,
-                         characters: character, charactersIgnoringModifiers: character, isARepeat: false,
-                         keyCode: UInt16(17 + (Int(character) ?? 0)))!
-    }
-
     /// The picker above the composer trigger, as in the reference.
     static func scene(_ picker: AgentModelPickerViewController, trigger title: (String, String?), agent: ChatAgent,
                       dark: Bool) -> NSView {
@@ -506,6 +472,9 @@ private enum Picker {
 /// (names and descriptions verbatim; "Xhigh" shown as "Extra High").
 @MainActor
 enum PickerFixtures {
+    static let speedOption = ACPConfigOption(id: "fast-mode", name: "Fast", category: .modelConfig,
+        currentID: "off", choices: [.init(id: "off", name: "Off"), .init(id: "on", name: "On")])
+
     typealias State = AgentModelPickerState
 
     static let tabs: [State.Tab] = [State.Tab(kind: .favorites, title: "Favorites")]
@@ -549,7 +518,7 @@ enum PickerFixtures {
                 ("max", "Max", "Maximum reasoning depth for the hardest problems"),
                 ("ultra", "Ultra", "Maximum reasoning with automatic task delegation"),
             ], current: "low"),
-            fast: false, modeName: "Full access",
+            fast: speedOption, modeName: "Full access",
             modeChoices: choices([
                 ("read-only", "Read-only", "Requires approval to edit files and access the internet."),
                 ("workspace-write", "Workspace access", "Edit workspace files; ask before writing outside the workspace."),
@@ -577,7 +546,7 @@ enum PickerFixtures {
             reasoningTitle: "Opus 5.5",
             reasoning: choices([("default", "Default", nil), ("low", "Low", nil), ("medium", "Medium", nil), ("high", "High", nil),
                                 ("xhigh", "Extra High", nil), ("max", "Max", nil)], current: "high"),
-            fast: false, modeName: "Auto",
+            fast: speedOption, modeName: "Auto",
             modeChoices: choices([
                 ("default", "Manual", "Always ask before making changes"),
                 ("acceptEdits", "Accept edits", "Automatically accept all file edits"),

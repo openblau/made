@@ -69,9 +69,22 @@ enum EnvSecret {
 /// (so the note still persists as plain text), only the rendered glyphs change.
 /// Values stay masked until the user unlocks them with the per-line lock; the
 /// caret never reveals them.
+///
+/// As the editor's one layout-manager delegate it also draws the emphasis
+/// markers `markerConcealer` hides as nothing.
 @MainActor
 final class EnvMaskController: NSObject, @preconcurrency NSLayoutManagerDelegate {
-    weak var textView: MultiCursorTextView?
+    weak var textView: MultiCursorTextView? {
+        didSet {
+            markerConcealer.textView = textView
+            // A reveal that lands after a click (not through `refresh`) can
+            // rewrap a paragraph and move the secrets below it.
+            markerConcealer.didChangePresentation = { [weak self] in
+                self?.textView?.updateSecretAffordances()
+            }
+        }
+    }
+    let markerConcealer = MarkdownMarkerConcealer()
     private(set) var maskedRanges: [NSRange] = []
     /// All secrets currently in the document (for hover/lock hit-testing).
     private(set) var secrets: [EnvSecret.Match] = []
@@ -110,6 +123,7 @@ final class EnvMaskController: NSObject, @preconcurrency NSLayoutManagerDelegate
     /// standalone reveal toggles can still request a fresh parse.
     func refresh(secretMatches: [EnvSecret.Match]? = nil) {
         guard let textView, let layoutManager = textView.layoutManager else { return }
+        markerConcealer.refresh()
         let matches = secretMatches ?? EnvSecret.matches(in: textView.string)
         secrets = matches
 
@@ -155,20 +169,38 @@ final class EnvMaskController: NSObject, @preconcurrency NSLayoutManagerDelegate
                        characterIndexes charIndexes: UnsafePointer<Int>,
                        font: NSFont,
                        forGlyphRange glyphRange: NSRange) -> Int {
-        guard !maskedRanges.isEmpty else { return 0 }
-
         let count = glyphRange.length
-        var anyMasked = false
-        for i in 0..<count where isMasked(charIndexes[i]) { anyMasked = true; break }
-        guard anyMasked else { return 0 }
+        guard count > 0 else { return 0 }
 
-        let bullet = Self.glyph(for: "•", font: font)
-        let substituted = UnsafeMutablePointer<CGGlyph>.allocate(capacity: count)
-        defer { substituted.deallocate() }
-        for i in 0..<count {
-            substituted[i] = isMasked(charIndexes[i]) ? bullet : glyphs[i]
+        var anyMasked = false
+        if !maskedRanges.isEmpty {
+            for i in 0..<count where isMasked(charIndexes[i]) { anyMasked = true; break }
         }
-        layoutManager.setGlyphs(substituted, properties: props, characterIndexes: charIndexes,
+        var concealed: [NSRange] = []
+        if let storage = layoutManager.textStorage {
+            let first = min(charIndexes[0], charIndexes[count - 1])
+            let last = max(charIndexes[0], charIndexes[count - 1])
+            concealed = markerConcealer.concealedRanges(
+                in: NSRange(location: first, length: last - first + 1), of: storage
+            )
+        }
+        guard anyMasked || !concealed.isEmpty else { return 0 }
+
+        let bullet = anyMasked ? Self.glyph(for: "•", font: font) : 0
+        let substituted = UnsafeMutablePointer<CGGlyph>.allocate(capacity: count)
+        let properties = UnsafeMutablePointer<NSLayoutManager.GlyphProperty>.allocate(capacity: count)
+        defer {
+            substituted.deallocate()
+            properties.deallocate()
+        }
+        for i in 0..<count {
+            let index = charIndexes[i]
+            substituted[i] = anyMasked && isMasked(index) ? bullet : glyphs[i]
+            // A null glyph takes no room and draws nothing; the character it
+            // stands for is still there to select, copy, and save.
+            properties[i] = concealed.contains { NSLocationInRange(index, $0) } ? .null : props[i]
+        }
+        layoutManager.setGlyphs(substituted, properties: properties, characterIndexes: charIndexes,
                                 font: font, forGlyphRange: glyphRange)
         return count
     }

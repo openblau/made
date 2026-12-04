@@ -1,7 +1,7 @@
 import Foundation
 import XCTest
 
-@testable import Copilot
+@testable import Walkie
 
 /// Unit tests for the pure, socket-free ``FrameProtocol`` value layer:
 /// packet roundtrips, HEVC configuration preservation, and stream budgets.
@@ -151,7 +151,7 @@ final class FrameProtocolTests: XCTestCase {
     }
 
     /// Issue #431: stroke width is normalized to the content rect's shorter
-    /// side, so the widths Plotter really produces must cross the wire.
+    /// side, so the widths Copilot really produces must cross the wire.
     func testAnnotationStrokeWidthIsNormalizedOnTheWire() {
         func stroke(width: Double) -> AnnotationStroke {
             AnnotationStroke(

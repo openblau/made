@@ -3,11 +3,11 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleDisplayName</key>
-	<string>Cockpit</string>
+	<string>Pilot</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
 	<key>CFBundleName</key>
-	<string>Cockpit</string>
+	<string>Pilot</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -22,8 +22,8 @@
 	<string>NSApplication</string>
 	<key>SUEnableAutomaticChecks</key>
 	<true/>
-	<!-- Isolate installer launchd calls from Cockpit's main thread. This is
-	     intentional even though Cockpit is not sandboxed: SMJobRemove can
+	<!-- Isolate installer launchd calls from Pilot's main thread. This is
+	     intentional even though Pilot is not sandboxed: SMJobRemove can
 	     wait indefinitely inside Sparkle's in-process installer launcher. -->
 	<key>SUEnableInstallerLauncherService</key>
 	<true/>
@@ -40,13 +40,13 @@
 	<key>LSUIElement</key>
 	<false/>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Cockpit uses the microphone when you allow audio capture in a browser preview.</string>
+	<string>Pilot uses the microphone when you allow audio capture in a browser preview.</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>Cockpit acts as a Bluetooth pointer and keyboard for your iPhone, so you can control it from the Device pane through AssistiveTouch.</string>
+	<string>Pilot acts as a Bluetooth pointer and keyboard for your iPhone, so you can control it from the Device pane through AssistiveTouch.</string>
 	<key>NSCameraUsageDescription</key>
-	<string>Cockpit accesses an attached iPhone camera feed so its Device pane can preview, capture, and record the device screen.</string>
+	<string>Pilot accesses an attached iPhone camera feed so its Device pane can preview, capture, and record the device screen.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Cockpit receives wireless iPhone and iPad screen sharing, connects to Walkie and Kneeboard, and discovers Macs over the local network.</string>
+	<string>Pilot receives wireless iPhone and iPad screen sharing, connects to Walkie and Copilot, and discovers Macs over the local network.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_blau-frames._tcp</string>
@@ -79,7 +79,7 @@
 				<string>public.data</string>
 			</array>
 			<key>UTTypeDescription</key>
-			<string>Cockpit Workspace</string>
+			<string>Pilot Workspace</string>
 			<key>UTTypeIdentifier</key>
 			<string>app.blau.pilot.workspace</string>
 		</dict>
@@ -89,7 +89,7 @@
 				<string>public.data</string>
 			</array>
 			<key>UTTypeDescription</key>
-			<string>Cockpit Workspace Pane</string>
+			<string>Pilot Workspace Pane</string>
 			<key>UTTypeIdentifier</key>
 			<string>app.blau.pilot.pane</string>
 		</dict>
@@ -99,7 +99,7 @@
 				<string>public.data</string>
 			</array>
 			<key>UTTypeDescription</key>
-			<string>Cockpit Note Tab</string>
+			<string>Pilot Note Tab</string>
 			<key>UTTypeIdentifier</key>
 			<string>app.blau.pilot.note-tab</string>
 		</dict>

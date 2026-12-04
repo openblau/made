@@ -3,7 +3,7 @@ import Foundation
 @preconcurrency import MultipeerConnectivity
 import XCTest
 
-@testable import Copilot
+@testable import Walkie
 
 final class PeerSyncAuthenticationTests: XCTestCase {
     @MainActor
@@ -65,7 +65,7 @@ final class PeerSyncAuthenticationTests: XCTestCase {
         let mcSession = MCSession(peer: peer)
         let service = PeerSyncService(
             role: .advertiser,
-            displayName: "Cockpit Rotation Test",
+            displayName: "Pilot Rotation Test",
             authenticator: PeerSyncAuthenticator(
                 localKey: pilotKey,
                 peerPublicKeyBase64: base64(copilotKey)
@@ -275,12 +275,12 @@ final class PeerSyncAuthenticationTests: XCTestCase {
         let replay = try XCTUnwrap(early.take(for: "copilot"))
         XCTAssertNil(early.take(for: "copilot"), "the early hello replays exactly once")
 
-        guard case .helloResponse(let readyForCopilot)? = pilot.open(replay),
+        guard case .helloResponse(let readyForWalkie)? = pilot.open(replay),
               case .helloResponse(let readyForPilot)? = copilot.open(pilotHello) else {
             return XCTFail("expected mutual hello responses after replaying the early hello")
         }
         XCTAssertEqual(pilot.open(readyForPilot), .authenticated)
-        XCTAssertEqual(copilot.open(readyForCopilot), .authenticated)
+        XCTAssertEqual(copilot.open(readyForWalkie), .authenticated)
         XCTAssertTrue(pilot.isAuthenticated)
         XCTAssertTrue(copilot.isAuthenticated)
     }
@@ -437,7 +437,7 @@ final class PeerSyncAuthenticationTests: XCTestCase {
         let mcSession: MCSession
     }
 
-    /// A Cockpit-role service pinned to the returned Walkie authenticator,
+    /// A Pilot-role service pinned to the returned Walkie authenticator,
     /// driven through its real MCSession delegate callbacks.
     private func makeServiceHarness(
         authenticationTimeout: TimeInterval,
@@ -449,7 +449,7 @@ final class PeerSyncAuthenticationTests: XCTestCase {
         return ServiceHarness(
             service: PeerSyncService(
                 role: .advertiser,
-                displayName: "Cockpit Handshake Test",
+                displayName: "Pilot Handshake Test",
                 authenticator: keys.pilot,
                 transport: transport,
                 authenticationTimeout: authenticationTimeout,
@@ -518,11 +518,11 @@ final class PeerSyncAuthenticationTests: XCTestCase {
         ))
 
         guard case .helloResponse(let readyForPilot)? = copilot.open(pilotHello),
-              case .helloResponse(let readyForCopilot)? = pilot.open(copilotHello) else {
+              case .helloResponse(let readyForWalkie)? = pilot.open(copilotHello) else {
             return XCTFail("expected mutual hello responses")
         }
         XCTAssertEqual(pilot.open(readyForPilot), .authenticated)
-        XCTAssertEqual(copilot.open(readyForCopilot), .authenticated)
+        XCTAssertEqual(copilot.open(readyForWalkie), .authenticated)
         XCTAssertTrue(pilot.isAuthenticated)
         XCTAssertTrue(copilot.isAuthenticated)
     }

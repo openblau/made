@@ -189,7 +189,7 @@ struct AdbBridgeParsingTests {
     /// #445: writing to an input shell whose adb already exited (device went
     /// offline, `adb kill-server`) must fail with a catchable EPIPE. Without
     /// F_SETNOSIGPIPE the write raises SIGPIPE, which kills the test host just
-    /// as it kills Cockpit.
+    /// as it kills Pilot.
     @Test
     func writesToDeadInputShellFailWithoutSIGPIPE() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

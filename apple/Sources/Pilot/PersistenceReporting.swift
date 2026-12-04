@@ -60,7 +60,7 @@ extension ModelContext {
     /// clear earlier work with `saveEarlierChangesBeforeDestructiveChange`.
     @discardableResult
     func saveReporting(
-        operation: String = "Saving Cockpit data",
+        operation: String = "Saving Pilot data",
         rollbackOnFailure: Bool = false,
         performSave: (ModelContext) throws -> Void = { try $0.save() }
     ) -> Bool {

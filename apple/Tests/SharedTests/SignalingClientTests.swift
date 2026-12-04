@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import XCTest
-@testable import Copilot
+@testable import Walkie
 
 final class SignalingClientTests: XCTestCase {
     private final class RequestProtocol: URLProtocol {

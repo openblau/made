@@ -155,7 +155,20 @@ final class MultiCursorTextView: NSTextView, NSViewToolTipOwner {
         if openLink(at: event) { return }
         if copySecret(at: event) { return }
         if toggleTaskCheckbox(at: event) { return }
+        // `super` tracks the press until the mouse is up. The pressed line's
+        // hidden emphasis markers stay hidden until the click sequence ends,
+        // so its text does not move under the pointer mid-gesture.
+        let concealer = maskController?.markerConcealer
+        concealer?.holdReveal()
         super.mouseDown(with: event)
+        concealer?.releaseRevealAfterClickSequence()
+    }
+
+    /// A key ends a click's hold on the hidden markers: the caret's line shows
+    /// its raw Markdown before the key acts on it.
+    override func keyDown(with event: NSEvent) {
+        maskController?.markerConcealer.releaseReveal()
+        super.keyDown(with: event)
     }
 
     /// Single-click on a link (bare URL or markdown link) opens it in the

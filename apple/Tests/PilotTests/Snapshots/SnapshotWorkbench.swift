@@ -180,16 +180,11 @@ final class SnapshotWorkbench: NSViewController {
                                 ? .controlAccentColor.withAlphaComponent(0.25) : .labelColor.withAlphaComponent(0.08),
                             inset: 8)
         }
-        tabs += [SnapshotUI.symbol("plus.circle.fill"), SnapshotUI.spacer(),
-                 SnapshotUI.label("Word Wrap  None ⌃", size: 12, color: .secondaryLabelColor)]
+        tabs += [SnapshotUI.spacer(), SnapshotUI.symbol("plus.circle.fill")]
         let header = SnapshotUI.stack(.horizontal, tabs, spacing: 8, padding: 12)
-        let warning = SnapshotUI.label(
-            "Secret masking is visual only. Notes are stored locally as plaintext—do not use Notes as a secret manager.",
-            size: 11, color: .secondaryLabelColor
-        )
         let editor = NoteTextView(text: SnapshotFixtures.releaseNote, fontSize: 13, wordWrapColumns: nil)
-        let content = SnapshotUI.stack(.vertical, [header, warning, editor], spacing: 6)
-        SnapshotUI.expand([header, warning, editor], in: content)
+        let content = SnapshotUI.stack(.vertical, [header, editor], spacing: 6)
+        SnapshotUI.expand([header, editor], in: content)
         return content
     }
 }

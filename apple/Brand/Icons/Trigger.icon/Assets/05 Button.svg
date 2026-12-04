@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs><radialGradient id="dome" cx="0.4" cy="0.32" r="0.72"><stop offset="0" stop-color="#FF9E90"/><stop offset="0.4" stop-color="#F23A2E"/><stop offset="1" stop-color="#8A0D09"/></radialGradient></defs>
+  <circle cx="512" cy="512" r="198" fill="url(#dome)"/>
+  <path fill-rule="evenodd" fill="#FFFFFF" fill-opacity="0.2" d="M362 512a150 150 0 1 0 300 0a150 150 0 1 0 -300 0ZM370 512a142 142 0 1 0 284 0a142 142 0 1 0 -284 0Z"/>
+</svg>

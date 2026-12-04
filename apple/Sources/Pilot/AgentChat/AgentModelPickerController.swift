@@ -80,9 +80,7 @@ final class AgentModelPickerController: NSObject, NSPopoverDelegate {
         )
         let popover = NSPopover()
         popover.behavior = .transient
-        // The surface paints under the arrow too, so the chrome never shows
-        // the lighter system material against the near-black body; content
-        // stays inside the safe area (see `AgentModelPickerSurfaceView`).
+        // Let the native popover material extend beneath the arrow.
         popover.hasFullSizeContent = true
         popover.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
         popover.contentViewController = picker
@@ -180,13 +178,16 @@ final class AgentModelPickerController: NSObject, NSPopoverDelegate {
                 let config = session.config
                 if session.phase != .ready || config?.thoughtLevel == nil || config?.model?.choice(modelID) == nil { close() }
             }
+        case .selectModelAndReasoning(let agent, let model, let level):
+            session.selectModel(model, on: agent, reasoning: level)
+            close()
         case .selectReasoning(let value):
             guard let option = session.config?.thoughtLevel else { return }
             session.selectConfigOption(option.id, value: value)
             close()
-        case .setFast(let on):
-            guard let option = session.config?.fast else { return }
-            session.selectConfigOption(option.id, value: on ? "on" : "off")
+        case .setFast(let value):
+            guard let option = session.config?.fast, option.choice(value) != nil else { return }
+            session.selectConfigOption(option.id, value: value)
         case .selectMode(let value):
             guard let option = session.config?.mode else { return }
             // Unrestricted modes wait for the confirmation sheet, which a
@@ -207,8 +208,8 @@ final class AgentModelPickerController: NSObject, NSPopoverDelegate {
 
     /// The picker's values for `selectedTab`. The running agent's tab lists
     /// the models its session advertises; other providers list their cached
-    /// catalog, loading status, or a retry row. Reasoning and the footer belong
-    /// to the running session and show only on its tab. A row of the running
+    /// catalog, loading status, or a retry row. The grid uses advertised effort
+    /// choices. Speed and permissions belong to the running session. A row of the running
     /// agent is enabled only while the session can change models and
     /// advertises that model, on every tab, so no click is silently dropped.
     static func state(session: AgentChatSession, catalog: AgentModelCatalog,
@@ -260,7 +261,7 @@ final class AgentModelPickerController: NSObject, NSPopoverDelegate {
                           isUnrestricted: false)
                 }
             }
-            state.fast = config?.fast.map { $0.currentID == "on" }
+            state.fast = config?.fast
             if let mode = config?.mode, !mode.choices.isEmpty {
                 state.modeName = mode.currentDisplayName
                 state.modeChoices = mode.choices.map {
@@ -284,6 +285,30 @@ final class AgentModelPickerController: NSObject, NSPopoverDelegate {
                 }
                 state.rows = [placeholder]
             }
+        }
+        if state.reasoning.isEmpty {
+            state.canSelectReasoningHeader = false
+            let providers = Set(state.rows.filter { !$0.isPlaceholder }.map(\.agent))
+            for agent in [running] + ChatAgent.allCases.filter({ $0 != running }) where providers.contains(agent) {
+                let snapshot = agent == running ? config.flatMap(AgentModelCatalog.snapshot(of:)) : catalog.snapshot(for: agent)
+                guard let snapshot else {
+                    for index in state.rows.indices where state.rows[index].agent == agent { state.rows[index].supportedLevels = [] }
+                    continue
+                }
+                var levels = snapshot.thoughtLevels.map { entry in
+                    AgentModelPickerState.Choice(id: entry.id, name: ACPConfigOption.displayName(choiceID: entry.id, name: entry.name,
+                        optionName: snapshot.thoughtLevelName ?? ""), detail: entry.detail,
+                        isCurrent: agent == running && entry.id == snapshot.currentThoughtLevelID, isUnrestricted: false)
+                }
+                if levels.isEmpty {
+                    levels = [.init(id: "", name: "Default", detail: nil, isCurrent: agent == running, isUnrestricted: false)]
+                }
+                for index in state.rows.indices where state.rows[index].agent == agent {
+                    state.rows[index].supportedLevels = Set(levels.map(\.id))
+                }
+                for level in levels where !state.reasoning.contains(where: { $0.id == level.id }) { state.reasoning.append(level) }
+            }
+            if !state.reasoning.isEmpty { state.reasoningTitle = "" }
         }
         return state
     }

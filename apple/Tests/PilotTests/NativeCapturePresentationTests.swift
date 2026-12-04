@@ -7,6 +7,22 @@ import XCTest
 
 @MainActor
 final class NativeCapturePresentationTests: XCTestCase {
+    func testInkEscapeFollowsToolPickerChildWindowsButNotUnrelatedWindows() {
+        let main = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 200),
+                            styleMask: [.titled], backing: .buffered, defer: true)
+        let palette = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 50, height: 50),
+                               styleMask: [.borderless], backing: .buffered, defer: true)
+        let other = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 50, height: 50),
+                             styleMask: [.titled], backing: .buffered, defer: true)
+        main.addChildWindow(palette, ordered: .above)
+        defer { main.removeChildWindow(palette) }
+
+        XCTAssertTrue(InkEscapePolicy.overlayOwnsKeyEvent(in: main, overlayWindow: main))
+        XCTAssertTrue(InkEscapePolicy.overlayOwnsKeyEvent(in: palette, overlayWindow: main))
+        XCTAssertFalse(InkEscapePolicy.overlayOwnsKeyEvent(in: other, overlayWindow: main))
+        XCTAssertFalse(InkEscapePolicy.overlayOwnsKeyEvent(in: nil, overlayWindow: main))
+    }
+
     func testAndroidDeviceChoiceUpdatesAnExistingSimulatorSession() {
         let pane = Pane(kind: .android)
         pane.isChoosingMode = true
@@ -113,7 +129,7 @@ final class NativeCapturePresentationTests: XCTestCase {
         let origin = scroll.contentView.bounds.origin
         XCTAssertGreaterThan(origin.y, 0)
         XCTAssertTrue(window.makeFirstResponder(table))
-        let refreshSlot = try XCTUnwrap(descendant(CockpitRefreshButton.self, in: picker))
+        let refreshSlot = try XCTUnwrap(descendant(PilotRefreshButton.self, in: picker))
         let slotFrame = refreshSlot.frame
 
         for refreshing in [true, false, true, false] {
@@ -328,6 +344,28 @@ final class NativeCapturePresentationTests: XCTestCase {
         }
     }
 
+    func testMountedRemoteOverlayReactsToFirstIncomingStroke() async throws {
+        let model = RemoteInkModel()
+        let controller = RemoteInkOverlayViewController(model: model)
+        let window = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 400, height: 300),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        let split = NSSplitView(frame: window.contentLayoutRect)
+        split.arrangesAllSubviews = false
+        window.contentView = split
+        split.addSubview(controller.view)
+        controller.view.frame = split.bounds
+        XCTAssertTrue(split.arrangedSubviews.isEmpty)
+        let undo = try XCTUnwrap(buttons(in: controller.view).first { $0.toolTip == "Undo last Copilot stroke" })
+        XCTAssertTrue(undo.isHiddenOrHasHiddenAncestor)
+        model.handle(.addStroke(AnnotationStroke(
+            color: AnnotationColor(red: 1, green: 0, blue: 0, alpha: 1), width: 0.01,
+            points: [AnnotationPoint(x: 0.1, y: 0.2), AnnotationPoint(x: 0.7, y: 0.8)]
+        )))
+        try await waitUntil("incoming ink controls to appear") { !undo.isHiddenOrHasHiddenAncestor }
+        model.handle(.clear)
+        try await waitUntil("cleared ink controls to disappear") { undo.isHiddenOrHasHiddenAncestor }
+    }
+
     func testRemoteUndoControlForwardsOneEditToTheAuthoritativePeer() {
         let model = RemoteInkModel()
         model.handle(.addStroke(AnnotationStroke(
@@ -338,7 +376,7 @@ final class NativeCapturePresentationTests: XCTestCase {
         var edits: [AnnotationMessage] = []
         model.onLocalEdit = { edits.append($0) }
         let controller = RemoteInkOverlayViewController(model: model)
-        let undo = buttons(in: controller.view).first { $0.toolTip == "Undo last Kneeboard stroke" }
+        let undo = buttons(in: controller.view).first { $0.toolTip == "Undo last Copilot stroke" }
         XCTAssertNotNil(undo)
         undo?.performClick(nil)
         XCTAssertEqual(edits, [.undo])
@@ -428,18 +466,18 @@ final class NativeCapturePresentationTests: XCTestCase {
         XCTAssertTrue(model.handle(.addStroke(small)))
     }
 
-    /// Issue #431, end to end: Plotter's ``AnnotationMirrorSync`` drives the
+    /// Issue #431, end to end: Copilot's ``AnnotationMirrorSync`` drives the
     /// real ``RemoteInkModel`` through the wire format, so every message is
     /// `FrameProtocol`-encoded (a refused encode is an undelivered send, as in
     /// `FrameReceiver.sendAnnotation`) and Pilot applies what it decodes.
-    /// Plotter enforces Pilot's ceilings before sending, so Pilot never
+    /// Copilot enforces Pilot's ceilings before sending, so Pilot never
     /// rejects. A drawing within the ceilings but over `maxAnnotationBytes`
     /// as one replacement is rebuilt as a clear plus one stroke per message;
     /// only past the ceilings, or for a single stroke too large to encode,
-    /// does Pilot show no ink while Plotter reports out of sync.
-    func testPlotterMirrorNeverSendsInkPilotRejects() {
+    /// does Pilot show no ink while Copilot reports out of sync.
+    func testCopilotMirrorNeverSendsInkPilotRejects() {
         let color = AnnotationColor(red: 1, green: 0, blue: 0, alpha: 1)
-        // The width Plotter's normalization produces for a 4 pt pen on an
+        // The width Copilot's normalization produces for a 4 pt pen on an
         // iPad-sized content rect.
         let width = AnnotationStroke.normalizedWidth(penWidth: 4, contentWidth: 1_024, contentHeight: 700)
         func stroke(_ id: Int, points: Int) -> AnnotationStroke {
@@ -590,7 +628,7 @@ final class NativeCapturePresentationTests: XCTestCase {
     /// refuses what it cannot encode; while disconnected `enqueueOutboundLocked`
     /// queues the packet but keeps only the newest 16; on authentication
     /// `didAuthenticatePilot` flushes that queue and then
-    /// `MirrorModel.onCockpitAuthenticated` makes the canvas call
+    /// `MirrorModel.onPilotAuthenticated` makes the canvas call
     /// `AnnotationMirrorSync.resync`. Pilot is the real ``RemoteInkModel``
     /// fed through `FrameProtocol` encode/decode.
     func testReconnectResyncRestoresStrokesDrawnWhileDisconnected() {

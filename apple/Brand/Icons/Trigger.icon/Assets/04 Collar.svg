@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs><linearGradient id="collar" x1="0.5" y1="0" x2="0.5" y2="1"><stop offset="0" stop-color="#F4F6F9"/><stop offset="0.5" stop-color="#8C939D"/><stop offset="1" stop-color="#33373E"/></linearGradient><linearGradient id="seat" x1="0.5" y1="0" x2="0.5" y2="1"><stop offset="0" stop-color="#0B0C0E"/><stop offset="1" stop-color="#5E656F"/></linearGradient></defs>
+  <path fill-rule="evenodd" fill="url(#collar)" d="M264 512a248 248 0 1 0 496 0a248 248 0 1 0 -496 0ZM308 512a204 204 0 1 0 408 0a204 204 0 1 0 -408 0Z"/>
+  <path fill-rule="evenodd" fill="url(#seat)" d="M306 512a206 206 0 1 0 412 0a206 206 0 1 0 -412 0ZM316 512a196 196 0 1 0 392 0a196 196 0 1 0 -392 0Z"/>
+</svg>

@@ -32,7 +32,7 @@ final class DroneSettingsViewController: NSViewController {
         NativeSettingsUI.fillWidth(errors, in: body)
         NativeSettingsUI.fillWidth(approvals, in: body)
         let savedSection = NativeSettingsUI.group(savedHeading, box: saved)
-        savedSection.toolTip = "Offline and unauthorized Drones stay listed. Cockpit never substitutes Local when a Drone is unavailable."
+        savedSection.toolTip = "Offline and unauthorized Drones stay listed. Pilot never substitutes Local when a Drone is unavailable."
         NativeSettingsUI.fillWidth(savedSection, in: body)
         let retry = NativeSettingsButton("Retry") { [weak self] in self?.store.discovery.retry() }
         retry.toolTip = "Retry Discovery"
@@ -192,10 +192,10 @@ final class DroneSettingsViewController: NSViewController {
         switch error as? DroneRegistryError {
         case .invalidName: "Enter a name between 1 and 80 UTF-8 bytes."
         case .invalidEndpoint: "Enter a valid hostname or IP address and a port from 1 to 65535."
-        case .registryFull: "Cockpit supports at most \(DroneLimits.maxPairedWorkers) saved Drones."
+        case .registryFull: "Pilot supports at most \(DroneLimits.maxPairedWorkers) saved Drones."
         case .duplicateDrone: "This discovered Drone is already saved."
         case .persistenceUnavailable: "The saved registry is read-only because it could not be loaded."
-        default: "Cockpit could not save the Drone registry. Check disk permissions and available space."
+        default: "Pilot could not save the Drone registry. Check disk permissions and available space."
         }
     }
 }
@@ -307,6 +307,7 @@ private final class DroneDiagnosticsViewController: NSViewController {
         text.textContainer?.widthTracksTextView = true
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
         scroll.documentView = text
         text.autoresizingMask = [.width]
         let copy = NativeSettingsButton("Copy Diagnostics") { [weak self] in

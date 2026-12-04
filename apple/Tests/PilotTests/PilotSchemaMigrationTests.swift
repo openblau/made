@@ -548,7 +548,7 @@ struct PilotSchemaMigrationTests {
 
     /// The launch path: backup, then the current schema with the full migration plan.
     private func makeCurrentContainer(at storeURL: URL) throws -> ModelContainer {
-        try CockpitPersistence.openStore(at: storeURL)
+        try PilotPersistence.openStore(at: storeURL)
     }
 
     private func canonicalWorkspace(in context: ModelContext, id: UUID) throws -> Workspace {

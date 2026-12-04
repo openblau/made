@@ -1,6 +1,6 @@
 # Runner fleet 3D assets
 
-Cockpit's **3D Fleet** runner layout draws each Mac runner with Apple's public
+Pilot's **3D Fleet** runner layout draws each Mac runner with Apple's public
 Mac mini AR model and labels the hub with the GitHub mark. Both files are
 checked in so the app never downloads assets at runtime.
 
@@ -20,7 +20,7 @@ hash matches. If Apple replaces the file,
 update the URL and hash together in one reviewed commit and re-run the fleet
 model tests.
 
-At runtime Cockpit merges the model's meshes by material into one shared
+At runtime Pilot merges the model's meshes by material into one shared
 template, so each runner costs about 19 draw calls instead of 74. SceneKit's
 `flattenedClone()` cannot do this: it returns an empty geometry for the file's
 multi-channel polygon elements. The aluminium is re-tuned (lighter, partly

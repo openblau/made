@@ -499,6 +499,8 @@ final class AgentInspectorViewController: NSViewController, NSMenuDelegate {
         zoomChanged()
         NotificationCenter.default.addObserver(self, selector: #selector(zoomChanged), name: .cockpitUIZoomDidChange, object: nil)
         textView.setAccessibilityIdentifier("agent-chat.inspector.text")
+        scrollView.automaticallyAdjustsContentInsets = false
+        scrollView.contentInsets = NSEdgeInsets(top: 0, left: 0, bottom: 12, right: 12)
         (scrollView.documentView, scrollView.drawsBackground) = (textView, false)
         (scrollView.hasVerticalScroller, scrollView.autohidesScrollers) = (true, true)
         [handle, titleLabel, agentLabel, actionsButton, closeButton, tabControl, nestedCard, scrollView].forEach(drawer.addSubview)
@@ -641,10 +643,10 @@ final class AgentInspectorViewController: NSViewController, NSMenuDelegate {
             (item.target, item.representedObject) = (self, action.rawValue)
         }
     }
-    /// CockpitTypography is zoom-aware; rebuilds fonts and chips when the UI zoom changes.
+    /// PilotTypography is zoom-aware; rebuilds fonts and chips when the UI zoom changes.
     @objc private func zoomChanged() {
-        (titleLabel.font, agentLabel.font) = (CockpitTypography.font(size: 13, weight: .semibold), CockpitTypography.font(size: 12))
-        (textView.font, chipSignature) = (CockpitTypography.font(size: 12, monospaced: true), [])
+        (titleLabel.font, agentLabel.font) = (PilotTypography.font(size: 13, weight: .semibold), PilotTypography.font(size: 12))
+        (textView.font, chipSignature) = (PilotTypography.font(size: 12, monospaced: true), [])
         page.map(updateChips)
         view.needsLayout = true
     }
@@ -790,7 +792,7 @@ final class AgentInspectorViewController: NSViewController, NSMenuDelegate {
             nestedCard.frame = NSRect(x: left, y: y, width: width, height: height)
             y = nestedCard.frame.maxY + 8
         }
-        scrollView.frame = NSRect(x: left - 4, y: y, width: width + 4, height: max(0, bounds.height - y - inset))
+        scrollView.frame = NSRect(x: left - 4, y: y, width: width + 4 + inset, height: max(0, bounds.height - y))
     }
     /// The agent's nested card opens only when it fits half the drawer; otherwise it shows its one-line receipt, never clipped.
     private func nestedExpands(_ group: AgentActivityGroup) -> Bool { view.bounds.height <= 0 || ActivityCardView.height(group: group, expandedOverride: true,
@@ -879,7 +881,7 @@ final class AgentInspectorChip: NSButton {
         super.init(frame: .zero)
         (isBordered, wantsLayer, refusesFirstResponder, toolTip) = (false, true, !interactive, help)
         let color = AgentChatPalette.color(interactive ? .live : .textMuted)
-        attributedTitle = NSAttributedString(string: title, attributes: [.font: CockpitTypography.font(size: 11, weight: .medium), .foregroundColor: color])
+        attributedTitle = NSAttributedString(string: title, attributes: [.font: PilotTypography.font(size: 11, weight: .medium), .foregroundColor: color])
         setAccessibilityLabel(title); setAccessibilityHelp(help); setAccessibilityIdentifier("agent-chat.inspector.chip.\(identifier)")
         if !interactive { setAccessibilityRole(.staticText) }
     }

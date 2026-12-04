@@ -1,6 +1,6 @@
 # Sidebar global modes
 
-Cockpit's sidebar lists full-detail global modes above the workspaces: Notes,
+Pilot's sidebar lists full-detail global modes above the workspaces: Notes,
 Remote Desktop, Docker, Agentic Use, Runners, and Mock-ups. At most one mode fills the
 detail area at a time; leaving a mode returns to the selected workspace.
 
@@ -29,9 +29,9 @@ mode checks visibility in one place:
 | Sidebar row | Not listed. |
 | View menu toggle and shortcut (⌘0, ⇧⌘0, ⌃⌘0) | The command is hidden, so its shortcut does not fire. |
 | The ⌘0 Notes key monitor in the main window | Passes the key through without toggling Notes. |
-| `cockpit://usage` and `cockpit://runners` widget links | Cockpit still comes forward, but the mode does not open. |
+| `cockpit://usage` and `cockpit://runners` widget links | Pilot still comes forward, but the mode does not open. |
 | Walkie workspace list and dictation | Remote Desktop is no longer offered as a tab, selecting a saved computer's tab is refused, and dictation is not delivered to a remote screen. |
-| Kneeboard/Walkie remote workspace selection | Selecting the Remote Desktop workspace does nothing. |
+| Copilot/Walkie remote workspace selection | Selecting the Remote Desktop workspace does nothing. |
 
 ## Adding a mode
 

@@ -174,7 +174,7 @@ final class InboxSectionHeaderView: NSView {
         chevron.contentTintColor = .tertiaryLabelColor
         chevron.widthAnchor.constraint(equalToConstant: 12).isActive = true
         let label = shellLabel(title, secondary: true)
-        label.font = CockpitTypography.font(size: 11, weight: .semibold)
+        label.font = PilotTypography.font(size: 11, weight: .semibold)
         badge.stringValue = WorkspaceOpenTaskBadgeView.displayText(for: count)
         badge.font = .monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
         badge.textColor = .secondaryLabelColor

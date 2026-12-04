@@ -204,9 +204,9 @@ struct AgentModelPickerIntegrationTests {
         #expect(view.state.rows.filter(\.isCurrent).map(\.modelID) == ["gpt-6-astra"])
         #expect(view.state.reasoningTitle == "6 Astra")
         #expect(view.state.reasoning.first { $0.isCurrent }?.name == "Extra High")
-        #expect(view.state.fast == false && view.state.modeName == "Auto review" && !view.state.modeIsUnrestricted)
+        #expect(view.state.fast?.currentID == "off" && view.state.modeName == "Auto review" && !view.state.modeIsUnrestricted)
         #expect(view.state.isEditable && view.isFooterVisible && view.isReasoningVisible)
-        #expect(view.visibleRows.count == AgentModelPickerMetrics.collapsedRowCount && view.keycapCount == 4)
+        #expect(view.visibleRows.count == AgentModelPickerMetrics.collapsedRowCount)
 
         // A refresh while open keeps the search text.
         view.searchField.stringValue = "sol"
@@ -230,7 +230,32 @@ struct AgentModelPickerIntegrationTests {
         #expect(harness.window.firstResponder === harness.composer, "Closing the picker returns focus to the composer")
     }
 
-    @Test("Model, ⌘1, reasoning, Fast and mode choices send set_config_option and show once acknowledged")
+    @Test("A glass grid cell applies its model before its effort and keeps providers on the right")
+    func selectModelAndEffort() async throws {
+        let harness = try Harness(.codex)
+        defer { harness.close() }
+        let codex = try ACPProbeFixtures.result(.codex)
+        try harness.files.reply(.codex, 1, options(codex, current: ["model": "gpt-6.1-sol"]))
+        try harness.files.reply(.codex, 2, options(codex, current: ["model": "gpt-6.1-sol", "reasoning_effort": "low"]))
+        try await harness.waitUntil { harness.session.phase == .ready }
+        harness.layout()
+        let picker = harness.controller.modelPicker
+        picker.show()
+        let view = try #require(picker.picker)
+        view.view.layoutSubtreeIfNeeded()
+        let row = try #require(view.visibleRows.firstIndex { $0.modelID == "gpt-6.1-sol" })
+        let column = try #require(view.state.reasoning.firstIndex { $0.id == "low" })
+        let cell = view.effortCells[row][column]
+        #expect(view.railButtons.allSatisfy { $0.frame.minX >= cell.convert(cell.bounds, to: view.root).maxX })
+        cell.performClick(nil)
+        try await harness.waitUntil { harness.session.config?.thoughtLevel?.currentID == "low" && !harness.session.isChangingModel }
+        #expect(harness.session.config?.model?.currentID == "gpt-6.1-sol")
+        #expect(try harness.requests(.codex).suffix(2) == [
+            ["configId": "model", "value": "gpt-6.1-sol"], ["configId": "reasoning_effort", "value": "low"]
+        ])
+    }
+
+    @Test("Model, reasoning, Fast and mode choices send set_config_option and show once acknowledged")
     func selectionsSendTheirRequests() async throws {
         let harness = try Harness(.codex)
         defer { harness.close() }
@@ -257,8 +282,7 @@ struct AgentModelPickerIntegrationTests {
         try await harness.waitUntil { picker.trigger.label.stringValue == "6 Luna Extra High" }
         #expect(picker.isShown && view.state.rows.first { $0.isCurrent }?.modelID == "gpt-6-luna")
 
-        // ⌘1 picks the first visible row.
-        #expect(view.view.performKeyEquivalent(with: try key(18, "1", flags: .command)))
+        view.select(rowAt: 0)
         try await harness.waitUntil { harness.session.modelName == "6.1 Sol" && !harness.session.isChangingModel }
         #expect(try harness.requests(.codex).last == ["configId": "model", "value": "gpt-6.1-sol"])
 
@@ -269,10 +293,10 @@ struct AgentModelPickerIntegrationTests {
         try await harness.waitUntil { picker.trigger.label.stringValue == "6.1 Sol Low" }
 
         picker.show()
-        picker.handle(.setFast(true))
+        picker.handle(.setFast("on"))
         try await harness.waitUntil { harness.session.config?.fast?.currentID == "on" && !harness.session.isChangingModel }
         #expect(try harness.requests(.codex).last == ["configId": "fast-mode", "value": "on"])
-        try await harness.waitUntil { picker.picker?.state.fast == true }
+        try await harness.waitUntil { picker.picker?.state.fast?.currentID == "on" }
 
         picker.handle(.selectMode("read-only"))
         try await harness.waitUntil { harness.session.config?.mode?.currentID == "read-only" && !harness.session.isChangingModel }
@@ -318,6 +342,7 @@ struct AgentModelPickerIntegrationTests {
         let codex = try ACPProbeFixtures.result(.codex)
         try #require(AgentModelCatalog(defaults: harness.defaults).record(try #require(ACPSessionConfig(codex)), for: .codex))
         try harness.files.reply(.codex, 1, options(codex, current: ["model": "gpt-6-luna"]))
+        try harness.files.reply(.codex, 2, options(codex, current: ["model": "gpt-6-luna", "reasoning_effort": "low"]))
         try await harness.waitUntil { harness.session.phase == .ready }
         harness.layout()
         let picker = harness.controller.modelPicker
@@ -325,18 +350,19 @@ struct AgentModelPickerIntegrationTests {
         let view = try #require(picker.picker)
         picker.handle(.selectTab(.agent(.codex)))
         #expect(view.state.rows.count == 8 && !view.state.rows.contains(where: \.isCurrent))
-        #expect(view.state.isEditable && view.state.reasoningTitle == nil)
+        #expect(view.state.isEditable && view.isReasoningVisible)
         picker.handle(.toggleFavorite(agent: .codex, modelID: "gpt-6-luna"))
         #expect(view.state.rows.first { $0.modelID == "gpt-6-luna" }?.isFavorite == true)
         picker.handle(.selectTab(.favorites))
         #expect(view.state.rows.map(\.name) == ["6 Luna"] && view.state.rows.first?.agent == .codex)
 
-        view.select(rowAt: 0)
+        let low = try #require(view.state.reasoning.firstIndex { $0.id == "low" })
+        view.effortCells[0][low].performClick(nil)
         #expect(harness.session.agent == .codex)
         try await harness.waitUntil { !picker.isShown }
-        try await harness.waitUntil { harness.session.modelName == "6 Luna" && !harness.session.isChangingModel }
-        #expect(try harness.requests(.codex) == [["configId": "model", "value": "gpt-6-luna"]])
-        try await harness.waitUntil { picker.trigger.agent == .codex && picker.trigger.label.stringValue == "6 Luna Extra High" }
+        try await harness.waitUntil { harness.session.config?.thoughtLevel?.currentID == "low" && harness.session.modelName == "6 Luna" && !harness.session.isChangingModel }
+        #expect(try harness.requests(.codex) == [["configId": "model", "value": "gpt-6-luna"], ["configId": "reasoning_effort", "value": "low"]])
+        try await harness.waitUntil { picker.trigger.agent == .codex && picker.trigger.label.stringValue == "6 Luna Low" }
     }
 
     @Test("A running-agent model is enabled only while the session can select it, on every tab")
@@ -361,7 +387,6 @@ struct AgentModelPickerIntegrationTests {
         #expect(view.state.rows.map(\.isEnabled) == [false, true])
         #expect(view.rowViews[0].alphaValue < 1 && view.rowViews[1].alphaValue == 1)
         view.select(rowAt: 0)
-        #expect(view.handleKeyEquivalent(try key(18, "1", flags: .command)))
         harness.session.changingConfigOptionID = nil
 
         // Live config without model choices: the cached rows are shown but inert, with a reason.
@@ -375,7 +400,6 @@ struct AgentModelPickerIntegrationTests {
         #expect(view.state.isEditable && view.state.rows.count == 8)
         #expect(view.state.rows.allSatisfy { !$0.isEnabled && $0.disabledReason == AgentModelPickerController.notOfferedReason })
         #expect(view.rowViews.first?.toolTip == AgentModelPickerController.notOfferedReason)
-        #expect(view.handleKeyEquivalent(try key(18, "1", flags: .command)))
         picker.handle(.selectTab(.favorites))
         #expect(view.state.rows.map(\.isEnabled) == [false, true])
         // A selection that still arrives is reported rather than dropped.

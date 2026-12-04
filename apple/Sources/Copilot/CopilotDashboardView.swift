@@ -1,172 +1,303 @@
 import SwiftUI
 
+@MainActor
 struct CopilotDashboardView: View {
-    @Bindable var model: CopilotDashboardModel
-    @ObservedObject var activities: DashboardActivityController
-    let connected: Bool
+    var mirror: MirrorModel
     @Binding var selectedFamily: DashboardFamily
+    @ObservedObject private var activities: DashboardActivityController
     @Environment(\.dismiss) private var dismiss
-    @State private var isUpdatingActivity = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isChangingActivity = false
+
+    init(mirror: MirrorModel, selectedFamily: Binding<DashboardFamily>) {
+        self.mirror = mirror
+        _selectedFamily = selectedFamily
+        _activities = ObservedObject(wrappedValue: mirror.dashboardActivities)
+    }
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                // Three groups, tight inside and apart between (LAY-5): the
-                // family picker, the snapshot with its data status, and the
-                // Live Activity control with its status and explanation.
+                // 24pt between groups, 12pt inside the header group (LAY-5).
                 VStack(alignment: .leading, spacing: LiquidGlassMetrics.Spacing.xLarge) {
-                    // System segmented picker: a capsule glass control on 26+.
-                    // Segment names come from the shared family titles, so they
-                    // match the card headers, widgets, and Kneeboard.
-                    Picker("Dashboard", selection: $selectedFamily) {
-                        ForEach(DashboardFamily.allCases, id: \.self) { family in
-                            Text(family.title).tag(family)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-
                     VStack(alignment: .leading, spacing: LiquidGlassMetrics.Spacing.small) {
-                        if !connected {
-                            // Orange glyph carries the caution; footnote copy
-                            // uses the legible secondary gray: the system
-                            // `.secondary` is 4.0:1 on the light sheet (TYPE-3).
-                            cautionLabel(Text("Cockpit disconnected · showing last-good data"), systemImage: "wifi.slash")
-                                .foregroundStyle(LegibleSecondaryText.color)
-                        }
-
-                        selectedCard
-                            .padding(LiquidGlassMetrics.Spacing.medium)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            // Content card, not a control: a quiet fill instead of a
-                            // material that would stack on the sheet's glass.
-                            .background(.fill.quaternary, in: RoundedRectangle(
-                                cornerRadius: LiquidGlassMetrics.Radius.card, style: .continuous
-                            ))
-                            .liquidGlassContainerShape()
-
-                        if let error = model.persistenceError {
-                            cautionLabel(Text(error), systemImage: "externaldrive.badge.exclamationmark")
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
+                        connectionStatus
+                        familyPicker
                     }
-
-                    VStack(alignment: .leading, spacing: LiquidGlassMetrics.Spacing.small) {
-                        activityControl
-
-                        if let error = activities.lastError {
-                            cautionLabel(Text(error), systemImage: "exclamationmark.triangle.fill", tint: .red)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-
-                        Text("Aggregate Live Activities update from Cockpit while connected. They do not use APNs or push notifications.")
-                            .font(.footnote)
-                            .foregroundStyle(LegibleSecondaryText.color)
-                            .fixedSize(horizontal: false, vertical: true)
+                    TimelineView(.periodic(from: .now, by: 60)) { context in
+                        dashboardPanel(at: context.date)
                     }
+                    activityControls
+                    errors
+                    Text("Live Activities show the latest aggregate received locally from Pilot. Keep Copilot connected for updates.")
+                        .font(.footnote)
+                        .foregroundStyle(LegibleSecondaryText.color)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .padding(LiquidGlassMetrics.Spacing.medium)
-                // Context transition: the frame stays, the card content
-                // cross-fades and the layout settles with a spring (MOT-1/MOT-4).
-                .animation(LiquidGlassMetrics.spring, value: selectedFamily)
+                .padding(LiquidGlassMetrics.Spacing.xLarge)
+                // Readable column when the sheet is resized wide (LAY-6).
+                .frame(maxWidth: 900)
+                .frame(maxWidth: .infinity)
+                // Switching family swaps the panel content and its height:
+                // animate that context change instead of a hard cut (MOT-1,
+                // MOT-4).
+                .animation(reduceMotion ? nil : LiquidGlassMetrics.spring, value: selectedFamily)
             }
+            .background(Color(.systemGroupedBackground))
             .navigationTitle("Dashboard")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
+                ToolbarItem(placement: .topBarTrailing) {
+                    // Neutral glass close control; the sheet's one prominent
+                    // action is Start Live Activity (BTN-1).
+                    Button(role: .close) { dismiss() }
                 }
             }
         }
+        .presentationDragIndicator(.visible)
+    }
+
+    private var connectionStatus: some View {
+        let connected = mirror.isPilotConnected || mirror.isDemoConnected
+        // Green marks only the state glyph; the sentence is the legible
+        // secondary gray (the system `.secondary` is 4.0:1 on the light
+        // grouped background, TYPE-3).
+        return Label {
+            Text(
+                connected
+                    ? "Connected to Pilot · Local aggregate updates"
+                    : "Local aggregate updates · Waiting for Pilot"
+            )
+            .foregroundStyle(LegibleSecondaryText.color)
+        } icon: {
+            Image(systemName: connected ? "laptopcomputer.and.arrow.down" : "laptopcomputer.slash")
+                .foregroundStyle(connected ? Color.green : Color.secondary)
+        }
+        .font(.subheadline)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityLabel(
+            connected
+                ? "Connected to Pilot. Local aggregate updates."
+                : "Waiting for Pilot. Local aggregate updates."
+        )
+    }
+
+    private var familyPicker: some View {
+        Picker("Dashboard", selection: $selectedFamily) {
+            ForEach(DashboardFamily.allCases, id: \.self) { family in
+                Text(family.title).tag(family)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
     }
 
     @ViewBuilder
-    private var selectedCard: some View {
-        switch selectedFamily {
-        case .actions:
-            ActionsDashboardWidgetView(snapshot: model.actions)
-        case .usage:
-            UsageDashboardWidgetView(snapshot: model.usage)
-        case .runners:
-            RunnersDashboardWidgetView(snapshot: model.runners)
+    private func dashboardPanel(at now: Date) -> some View {
+        VStack(alignment: .leading, spacing: LiquidGlassMetrics.Spacing.xSmall) {
+            switch selectedFamily {
+            case .actions:
+                if let snapshot = mirror.dashboardSnapshots.actions {
+                    ActionsDashboardActivityCard(
+                        projection: snapshot.activityProjection,
+                        isStale: snapshot.isStale(at: now.timeIntervalSince1970)
+                    )
+                    if snapshot.runs.isEmpty {
+                        Label("No runs reported", systemImage: "tray")
+                            .font(.subheadline)
+                            .foregroundStyle(LegibleSecondaryText.color)
+                            .padding([.horizontal, .bottom], LiquidGlassMetrics.Spacing.medium)
+                    }
+                } else {
+                    ContentUnavailableView {
+                        Label("No Actions yet", systemImage: "arrow.triangle.2.circlepath")
+                    } description: {
+                        Text("Runs from Pilot will appear here.")
+                            .foregroundStyle(LegibleSecondaryText.color)
+                    }
+                }
+            case .usage:
+                if let snapshot = mirror.dashboardSnapshots.usage {
+                    UsageDashboardActivityCard(
+                        projection: snapshot.activityProjection,
+                        isStale: snapshot.isStale(at: now.timeIntervalSince1970)
+                    )
+                    if snapshot.providers.isEmpty {
+                        Label("No provider summaries", systemImage: "tray")
+                            .font(.subheadline)
+                            .foregroundStyle(LegibleSecondaryText.color)
+                            .padding([.horizontal, .bottom], LiquidGlassMetrics.Spacing.medium)
+                    }
+                } else {
+                    ContentUnavailableView {
+                        Label("No AI usage yet", systemImage: "sparkles")
+                    } description: {
+                        Text("Aggregate cost, tokens, and plan utilization will appear here.")
+                            .foregroundStyle(LegibleSecondaryText.color)
+                    }
+                }
+            case .runners:
+                if let snapshot = mirror.dashboardSnapshots.runners {
+                    RunnersDashboardActivityCard(
+                        projection: snapshot.activityProjection,
+                        isStale: snapshot.isStale(at: now.timeIntervalSince1970)
+                    )
+                    if snapshot.runners.isEmpty {
+                        Label("No runners in the sample", systemImage: "tray")
+                            .font(.subheadline)
+                            .foregroundStyle(LegibleSecondaryText.color)
+                            .padding([.horizontal, .bottom], LiquidGlassMetrics.Spacing.medium)
+                    }
+                } else {
+                    ContentUnavailableView {
+                        Label("No runner data", systemImage: "server.rack")
+                    } description: {
+                        Text("Enterprise fleet status from Pilot will appear here.")
+                            .foregroundStyle(LegibleSecondaryText.color)
+                    }
+                }
+            }
         }
+        // The shared activity cards carry their own 16pt inset (they also
+        // render on the Lock Screen), so the panel adds only 4pt to land the
+        // content on the same 20pt edge as the Live Activity panel below.
+        .padding(LiquidGlassMetrics.Spacing.xxSmall)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Self.panelFill, in: Self.panelShape)
     }
 
-    private var activityControl: some View {
-        let isActive = activities.activeFamilies.contains(selectedFamily)
-        return VStack(alignment: .leading, spacing: LiquidGlassMetrics.Spacing.small) {
-            // The glyph carries the on/off color; the copy stays secondary so
-            // green text never has to pass contrast on its own (TYPE-3).
-            Label {
-                Text(isActive ? "Live Activity is on" : "Live Activity is off")
-                    .foregroundStyle(LegibleSecondaryText.color)
-            } icon: {
-                Image(systemName: isActive ? "livephoto" : "livephoto.slash")
-                    .foregroundStyle(isActive ? AnyShapeStyle(.green) : AnyShapeStyle(.secondary))
-                    .contentTransition(.symbolEffect(.replace))
-            }
-            .font(.subheadline)
+    /// Grouped-content surface: white over the gray grouped background in
+    /// light mode, an elevated gray over black in dark mode. Plain
+    /// `.background` is black-on-black in dark mode and the panels vanish.
+    /// Content, not controls, so a semantic fill rather than glass.
+    private static let panelFill = Color(.secondarySystemGroupedBackground)
 
-            Button {
-                updateActivity()
-            } label: {
+    /// The shared card radius token, so both panels match the rest of the
+    /// apps' content cards.
+    private static let panelShape = RoundedRectangle(
+        cornerRadius: LiquidGlassMetrics.Radius.card,
+        style: .continuous
+    )
+
+    private var activityControls: some View {
+        let isActive = activities.activeFamilies.contains(selectedFamily)
+        // Heading + description and button + helper are each tight groups,
+        // with a wider gap between them (LAY-5, FORM-5).
+        return VStack(alignment: .leading, spacing: LiquidGlassMetrics.Spacing.medium) {
+            VStack(alignment: .leading, spacing: LiquidGlassMetrics.Spacing.xSmall) {
+                HStack {
+                    Label("Live Activity", systemImage: "livephoto")
+                        .font(.headline)
+                    Spacer()
+                    // Green caption text on a pale green wash fails contrast
+                    // in light mode (TYPE-3); the green fill carries the "on"
+                    // signal and the copy stays primary text. The dark-mode
+                    // secondary label is translucent and blends with the
+                    // chip's own fill (4.4:1), so "Off" is primary too.
+                    Text(isActive ? "On" : "Off")
+                        .font(.caption)
+                        .fontWeight(.semibold)
+                        .foregroundStyle(Color.primary)
+                        .padding(.horizontal, LiquidGlassMetrics.Spacing.xSmall)
+                        .padding(.vertical, LiquidGlassMetrics.Spacing.xxSmall)
+                        .background(
+                            isActive ? AnyShapeStyle(Color.green.opacity(0.2)) : AnyShapeStyle(.fill.tertiary),
+                            in: Capsule()
+                        )
+                }
+                Text("Show \(selectedFamily.title) on the Lock Screen. Updates use local Pilot data.")
+                    .font(.subheadline)
+                    .foregroundStyle(LegibleSecondaryText.color)
+            }
+            VStack(alignment: .leading, spacing: LiquidGlassMetrics.Spacing.xSmall) {
+                liveActivityButton(isActive: isActive)
+                if !isActive && !hasSelectedSnapshot {
+                    Text("Start becomes available after the first \(selectedFamily.title) snapshot arrives.")
+                        .font(.caption)
+                        .foregroundStyle(LegibleSecondaryText.color)
+                        .transition(.opacity)
+                }
+            }
+        }
+        .padding(LiquidGlassMetrics.Spacing.large)
+        .background(Self.panelFill, in: Self.panelShape)
+        // On/Off, the button tier, and the helper line change together.
+        .animation(reduceMotion ? nil : LiquidGlassMetrics.spring, value: isActive)
+        .animation(LiquidGlassMetrics.stateChange, value: isChangingActivity)
+    }
+
+    private func liveActivityButton(isActive: Bool) -> some View {
+        Button {
+            Task { await toggleActivity() }
+        } label: {
+            HStack(spacing: LiquidGlassMetrics.Spacing.xSmall) {
+                if isChangingActivity {
+                    ProgressView()
+                        .controlSize(.small)
+                }
                 Text(isActive ? "Stop Live Activity" : "Start Live Activity")
                     .frame(maxWidth: .infinity)
             }
-            // Start is the sheet's one primary action (full-width prominent
-            // glass); Stop is a reversible toggle, so it drops to neutral
-            // glass, matching Kneeboard's dashboard (BTN-1, COL-4).
-            .liquidGlassButtonStyle(prominent: !isActive)
-            .buttonBorderShape(.capsule)
-            .controlSize(.large)
-            .disabled(isUpdatingActivity || (!isActive && !hasSelectedSnapshot))
+        }
+        // Start is the sheet's one primary action; Stop is a reversible,
+        // non-destructive toggle, so it drops to neutral glass, not red
+        // (BTN-1, COL-4). Full-width capsule tap target (BTN-4).
+        .liquidGlassButtonStyle(prominent: !isActive)
+        .buttonBorderShape(.capsule)
+        .controlSize(.large)
+        .disabled(isChangingActivity || (!isActive && !hasSelectedSnapshot))
+    }
 
-            if !isActive && !hasSelectedSnapshot {
-                Text("Start becomes available after the first Cockpit update.")
-                    .font(.caption)
-                    .foregroundStyle(LegibleSecondaryText.color)
-            }
+    @ViewBuilder
+    private var errors: some View {
+        if let dashboardError = mirror.dashboardError {
+            errorLabel(dashboardError)
+        }
+        if let activityError = activities.lastError {
+            errorLabel(activityError)
         }
     }
 
-    /// A footnote status line whose tinted glyph carries the caution or
-    /// error signal while the text keeps the caller's contrast-safe
-    /// foreground (TYPE-3; color is never the only signal, COL-4).
-    private func cautionLabel(_ title: Text, systemImage: String, tint: Color = .orange) -> some View {
+    /// The red signal lives on the glyph; footnote-size copy stays primary
+    /// text, since system red on the light grouped background falls below
+    /// small-text contrast (TYPE-3, COL-4).
+    private func errorLabel(_ message: String) -> some View {
         Label {
-            title
+            Text(message)
         } icon: {
-            Image(systemName: systemImage)
-                .foregroundStyle(tint)
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(.red)
         }
         .font(.footnote)
+        .fixedSize(horizontal: false, vertical: true)
     }
 
     private var hasSelectedSnapshot: Bool {
         switch selectedFamily {
-        case .actions: model.actions != nil
-        case .usage: model.usage != nil
-        case .runners: model.runners != nil
+        case .actions: mirror.dashboardSnapshots.actions != nil
+        case .usage: mirror.dashboardSnapshots.usage != nil
+        case .runners: mirror.dashboardSnapshots.runners != nil
         }
     }
 
-    private func updateActivity() {
-        guard !isUpdatingActivity else { return }
+    private func toggleActivity() async {
         let family = selectedFamily
-        isUpdatingActivity = true
-        Task {
-            defer { isUpdatingActivity = false }
-            if activities.activeFamilies.contains(family) {
-                await activities.stop(family)
-                return
-            }
+        isChangingActivity = true
+        defer { isChangingActivity = false }
+        do {
             switch family {
             case .actions:
-                if let snapshot = model.actions { try? await activities.startActions(snapshot) }
+                guard let snapshot = mirror.dashboardSnapshots.actions else { return }
+                try await activities.toggleActions(snapshot)
             case .usage:
-                if let snapshot = model.usage { try? await activities.startUsage(snapshot) }
+                guard let snapshot = mirror.dashboardSnapshots.usage else { return }
+                try await activities.toggleUsage(snapshot)
             case .runners:
-                if let snapshot = model.runners { try? await activities.startRunners(snapshot) }
+                guard let snapshot = mirror.dashboardSnapshots.runners else { return }
+                try await activities.toggleRunners(snapshot)
             }
+        } catch {
+            // DashboardActivityController publishes the actionable error.
         }
     }
 }

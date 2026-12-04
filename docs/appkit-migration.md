@@ -1,4 +1,4 @@
-# Cockpit AppKit migration
+# Pilot AppKit migration
 
 The migration tracker is [#339](https://github.com/joeblau/made/issues/339).
 The baseline is commit `513715f6fe218f11d3cf1829d038da0588931268`.
@@ -34,9 +34,9 @@ Passing the source scan alone does not establish runtime or feature parity.
 `build-ci.sh` and the `pilot`/`all` lanes of `test.sh` run the source-membership
 boundary check before compiling. CI regenerates the project and verifies that
 checked-in source membership is in sync before running `build-ci.sh`.
-Companion smoke coverage builds Pilot (including PilotWidgets), Copilot
-(including CopilotWidgets and Wingman Watch App), and Plotter (including
-PlotterWidgets), then runs SharedTests and PlotterTests through `test.sh shared`
+Companion smoke coverage builds Pilot (including PilotWidgets), Walkie
+(including WalkieWidgets and Wingman Watch App), and Copilot (including
+CopilotWidgets), then runs SharedTests and CopilotTests through `test.sh shared`
 and `test.sh plotter`. These builds preserve the separate SwiftUI apps and
 extensions; paired-device Main/Extendo capture, ink, input, reconnect and deep
 links still require recorded hardware validation.
@@ -141,7 +141,7 @@ results rather than from the presence of replacement files.
 
 ### Verification record — 2026-11-05
 
-The implementation replaces Cockpit's application entry point, native windows,
+The implementation replaces Pilot's application entry point, native windows,
 menus, pane controllers, all feature presentation, auxiliary windows and
 snapshot infrastructure. The generated Pilot sources phase contains 249 Swift
 files and passes the AppKit boundary check. The editor dependency is a local
@@ -149,10 +149,10 @@ adaptation of pinned CodeEditSourceEditor 0.15.2; its provenance, license and
 native presentation changes are documented in
 [UPSTREAM.md](../apple/Packages/CodeEditSourceEditor/UPSTREAM.md).
 
-The affected companion lane passed on Xcode 27.2: Copilot (including widgets
-and the Wingman watch app) and Plotter (including widgets) built for iOS
+The affected companion lane passed on Xcode 27.2: Walkie (including widgets
+and the Wingman watch app) and Copilot (including widgets) built for iOS
 Simulator. SharedTests passed 256 tests (286 parameterized executions), and
-PlotterTests passed 4 tests (6 executions), with no failures, skips or runtime
+CopilotTests passed 4 tests (6 executions), with no failures, skips or runtime
 warnings. DroneTools built and DroneTests passed all 8 tests, including the
 protocol, lifecycle, jobs, PTY, tools and encrypted worker proofs. These results
 validate the shared code and automated contracts; they do not replace pairing
@@ -253,7 +253,7 @@ and findings. Release publication still requires these gates to be reviewed.
 - [ ] Verify wired iPhone capture, wireless AirPlay, iOS Simulator and Android
   device/emulator streaming, input, recording, screenshot and reconnect after
   disconnect. Record the device/OS/connection and permission state used.
-- [ ] Verify Walkie voice/input, Kneeboard mirror/rotation/ink, Trigger
+- [ ] Verify Walkie voice/input, Copilot mirror/rotation/ink, Trigger
   gestures, widget deep links and background dashboard updates against the
   candidate. Pair and revoke a real Drone; confirm execution destinations and
   reconnect behavior remain correct.

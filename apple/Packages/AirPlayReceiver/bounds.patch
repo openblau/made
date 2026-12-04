@@ -4,12 +4,12 @@
  
      char *data;
      int datalen;
-+    size_t header_bytes; // Cockpit: bound all header fragments together.
++    size_t header_bytes; // Pilot: bound all header fragments together.
  
      int complete;
  };
  
-+// Cockpit: never read past the current URL fragment to guess the protocol.
++// Pilot: never read past the current URL fragment to guess the protocol.
 +static int
 +on_protocol(llhttp_t *parser, const char *at, size_t length)
 +{
@@ -92,7 +92,7 @@
  
              /*packet[0:3] contains the payload size */
              int payload_size = byteutils_get_int(packet, 0);
-+            // Cockpit: reject hostile lengths before allocating/decrypting.
++            // Pilot: reject hostile lengths before allocating/decrypting.
 +            if (payload_size < 0 || payload_size > 8 * 1024 * 1024) {
 +                conn_reset = true;
 +                break;

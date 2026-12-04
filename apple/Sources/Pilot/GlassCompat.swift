@@ -24,7 +24,7 @@ extension NSSegmentedControl {
     /// The app's Liquid Glass picker (Workspaces/Inbox, Remote Desktop
     /// groups, Notes): a capsule track whose selected segment is a glass
     /// pill that slides between equal-width segments.
-    func applyCockpitGlassStyle() {
+    func applyPilotGlassStyle() {
         segmentStyle = .capsule
         segmentDistribution = .fillEqually
         selectedSegmentBezelColor = LegibleAccent.nsColor
@@ -35,7 +35,7 @@ extension NSSegmentedControl {
 
 extension NSButton {
     /// A Liquid Glass capsule for push buttons and pop-up menus.
-    func applyCockpitGlassStyle() {
+    func applyPilotGlassStyle() {
         isBordered = true
         bezelStyle = .glass
         borderShape = .capsule
@@ -241,7 +241,7 @@ final class PilotSegmentedControl<Value: Hashable>: NSView {
         super.init(frame: .zero)
         control.controlSize = controlSize
         control.liftsOnPress = liftsOnPress
-        control.applyCockpitGlassStyle()
+        control.applyPilotGlassStyle()
         control.trackingMode = .selectOne
         control.setAccessibilityLabel(accessibilityLabel)
         actionTarget.action = { [weak self] sender in
@@ -276,7 +276,7 @@ final class PilotSegmentedControl<Value: Hashable>: NSView {
     func refresh() { configure() }
 
     private func refreshFont() {
-        control.font = CockpitTypography.font(size: NSFont.systemFontSize(for: control.controlSize))
+        control.font = PilotTypography.font(size: NSFont.systemFontSize(for: control.controlSize))
         control.invalidateIntrinsicContentSize()
         invalidateIntrinsicContentSize()
     }

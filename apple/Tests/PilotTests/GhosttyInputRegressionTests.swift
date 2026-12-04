@@ -12,6 +12,14 @@ struct GhosttyInputRegressionTests {
         #expect(lines.contains("mouse-shift-capture = never"))
     }
 
+    @Test("Ghostty renders the same dark background as the workspace panel")
+    func terminalPanelBackground() throws {
+        let color = try #require(PilotPageCard.darkFillColor.usingColorSpace(.sRGB))
+        let hex = String(format: "#%02x%02x%02x", Int((color.redComponent * 255).rounded()),
+                         Int((color.greenComponent * 255).rounded()), Int((color.blueComponent * 255).rounded()))
+        #expect(GhosttyRuntime.terminalOverrideConfig.split(separator: "\n").contains(Substring("background = " + hex)))
+    }
+
     @Test(
         "Scroll metadata uses Ghostty's precision/momentum bit layout",
         arguments: [
@@ -123,6 +131,13 @@ struct GhosttyInputRegressionTests {
                 hasCommand: true, hasControl: false, hasOption: false, characters: reserved
             ))
         }
+    }
+
+    @Test("⇧⌘F reaches Pilot's menu to toggle pane focus")
+    func shiftCommandFForwardsToMenu() {
+        #expect(GhosttyMenuKeyEquivalentPolicy.forwardsToMainMenu(
+            hasCommand: true, hasControl: false, hasOption: false, hasShift: true, characters: "f"
+        ))
     }
 
     @Test("Control combos and non-Command keys never leave the terminal")

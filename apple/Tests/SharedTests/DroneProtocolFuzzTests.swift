@@ -1,6 +1,6 @@
 import Foundation
 import XCTest
-@testable import Copilot
+@testable import Walkie
 
 final class DroneProtocolFuzzTests: XCTestCase {
     func testMalformedAndOversizedInputsStayBounded() {

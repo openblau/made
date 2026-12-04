@@ -27,7 +27,7 @@ download openssl.tar.gz c6b94124bb76ac5f8aa80de121e0f922a93d3bbf1be478bd50ebc36a
   https://codeload.github.com/openssl/openssl/tar.gz/refs/tags/openssl-3.6.4
 
 fingerprint="$(cat "$0" "$PACKAGE/main.cpp" "$PACKAGE/bounds.patch" "$PACKAGE/tests.cpp" | shasum -a 256 | awk '{print $1}')-$(xcrun --sdk macosx --show-sdk-version)"
-if [[ -x "$CACHE/CockpitAirPlayReceiver" && -f "$CACHE/fingerprint" && "$(cat "$CACHE/fingerprint")" == "$fingerprint" ]]; then
+if [[ -x "$CACHE/PilotAirPlayReceiver" && -f "$CACHE/fingerprint" && "$(cat "$CACHE/fingerprint")" == "$fingerprint" ]]; then
   exit 0
 fi
 sdk="$(xcrun --sdk macosx --show-sdk-path)"
@@ -76,7 +76,7 @@ for architecture in arm64 x86_64; do
   xcrun clang++ -std=c++17 -O2 -arch "$architecture" -isysroot "$sdk" -mmacosx-version-min=15.0 \
     -I"$upstream/lib" "$PACKAGE/main.cpp" "${objects[@]}" \
     "$prefix/lib/libplist-2.0.a" "$prefix/lib/libcrypto.a" -lpthread \
-    -o "$work/CockpitAirPlayReceiver"
+    -o "$work/PilotAirPlayReceiver"
   if [[ "$architecture" == "$(uname -m)" ]]; then
     xcrun clang++ -std=c++17 -O2 -arch "$architecture" -isysroot "$sdk" \
       -I"$upstream/lib" "$PACKAGE/tests.cpp" "$work/objects/http_request.c.o" \
@@ -85,6 +85,6 @@ for architecture in arm64 x86_64; do
     "$work/parser-tests"
   fi
 done
-xcrun lipo -create "$CACHE/arm64/CockpitAirPlayReceiver" "$CACHE/x86_64/CockpitAirPlayReceiver" \
-  -output "$CACHE/CockpitAirPlayReceiver"
+xcrun lipo -create "$CACHE/arm64/PilotAirPlayReceiver" "$CACHE/x86_64/PilotAirPlayReceiver" \
+  -output "$CACHE/PilotAirPlayReceiver"
 printf '%s\n' "$fingerprint" > "$CACHE/fingerprint"

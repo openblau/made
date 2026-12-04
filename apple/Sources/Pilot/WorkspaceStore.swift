@@ -284,7 +284,7 @@ final class WorkspaceStore {
 
     /// Called by `WorkspaceActionWatcher` when a GitHub Action run completes
     /// for a background workspace. Bumps its badge and refreshes observers +
-    /// the Copilot summaries.
+    /// the Walkie summaries.
     func badgeActionCompletion(workspaceID: UUID) {
         guard let workspace = workspaces.first(where: { $0.id == workspaceID }) else { return }
         workspace.incrementActionBadge()
@@ -591,7 +591,7 @@ final class WorkspaceStore {
         }
     }
 
-    /// Map a workspace's panes to Copilot tab summaries, numbering panes of
+    /// Map a workspace's panes to Walkie tab summaries, numbering panes of
     /// the same kind ("Terminal 1", "Terminal 2") so duplicates are tellable
     /// apart on the phone.
     private static func tabSummaries(for workspace: Workspace) -> [TabSummary] {
@@ -971,7 +971,7 @@ enum DemoReviewFixture {
     static func plotterPairingRequest() -> FrameLinkPairingRequest? {
         guard let kind = pairingPrompt, kind.hasPrefix("kneeboard") else { return nil }
         return FrameLinkPairingRequest(
-            id: UUID(), displayName: "Kneeboard on iPad", fingerprint: fingerprint,
+            id: UUID(), displayName: "Copilot on iPad", fingerprint: fingerprint,
             publicKey: "", isKeyChange: kind.hasSuffix("KeyChange")
         )
     }

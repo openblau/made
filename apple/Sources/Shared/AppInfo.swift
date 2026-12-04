@@ -4,7 +4,7 @@ import Foundation
 /// maps these to `PRODUCT_NAME` / `MARKETING_VERSION` / `CURRENT_PROJECT_VERSION`.
 enum AppInfo {
     static var name: String {
-        bundleString("CFBundleDisplayName") ?? bundleString("CFBundleName") ?? "Cockpit"
+        bundleString("CFBundleDisplayName") ?? bundleString("CFBundleName") ?? "Pilot"
     }
     static var version: String { bundleString("CFBundleShortVersionString") ?? "—" }
     static var build: String { bundleString("CFBundleVersion") ?? "—" }

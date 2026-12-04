@@ -81,22 +81,22 @@ final class ChromiumRealEngineSmokeTests: XCTestCase {
         let budgets = try performanceBudgets()
         let runtimeBudget = budgets.runtime.current
 
-        XCTAssertEqual(report.firstJavaScriptTitle, "Cockpit Chromium probe first")
-        XCTAssertEqual(report.secondJavaScriptTitle, "Cockpit Chromium probe second")
-        XCTAssertEqual(report.survivingBrowserTitle, "Cockpit Chromium probe survivor")
+        XCTAssertEqual(report.firstJavaScriptTitle, "Pilot Chromium probe first")
+        XCTAssertEqual(report.secondJavaScriptTitle, "Pilot Chromium probe second")
+        XCTAssertEqual(report.survivingBrowserTitle, "Pilot Chromium probe survivor")
         XCTAssertEqual(report.historyBackURL, server.baseURL)
         XCTAssertEqual(
             report.historyForwardURL,
             server.baseURL.appendingPathComponent("second-page.html")
         )
-        XCTAssertEqual(report.restoredBrowserTitle, "Cockpit Chromium probe restored")
+        XCTAssertEqual(report.restoredBrowserTitle, "Pilot Chromium probe restored")
         XCTAssertEqual(
             report.policy.blockedNavigationURL,
             URL(fileURLWithPath: "/etc/passwd")
         )
         XCTAssertEqual(
             report.policy.blockedScriptPopupTitle,
-            "Cockpit Chromium script popup blocked"
+            "Pilot Chromium script popup blocked"
         )
         XCTAssertEqual(
             report.policy.interceptedPopupURL,
@@ -135,15 +135,15 @@ final class ChromiumRealEngineSmokeTests: XCTestCase {
         )
         XCTAssertEqual(
             report.policy.approvedCertificatePageTitle,
-            "Cockpit Chromium approved certificate"
+            "Pilot Chromium approved certificate"
         )
         XCTAssertEqual(
             report.policy.hostileMessageSurvivorTitle,
-            "Cockpit Chromium hostile messages ignored"
+            "Pilot Chromium hostile messages ignored"
         )
         XCTAssertEqual(
             report.rendererRecoveryTitle,
-            "Cockpit Chromium probe renderer recovered"
+            "Pilot Chromium probe renderer recovered"
         )
         XCTAssertGreaterThanOrEqual(report.rendererTerminationStatus, 0)
         XCTAssertEqual(report.peakBrowserCount, 2)

@@ -278,6 +278,65 @@ struct MarkdownStylerIncrementalTests {
         #expect(regionalPasses >= 200, "only \(regionalPasses) of 400 edits styled regionally")
     }
 
+    /// The text with every concealable delimiter removed: what the editor
+    /// draws on a line no selection touches.
+    private static func concealed(_ text: String) -> String {
+        let storage = NSTextStorage(string: text)
+        MarkdownStyler(baseSize: 13).style(storage)
+        let ns = text as NSString
+        return (0..<ns.length)
+            .filter { storage.attribute(.markdownConcealableMarker, at: $0, effectiveRange: nil) == nil }
+            .map { ns.substring(with: NSRange(location: $0, length: 1)) }
+            .joined()
+    }
+
+    @Test("Emphasis delimiters are concealable", arguments: [
+        ("- **Regime**: A period", "- Regime: A period"),
+        ("**b** *i* _u_ ~~s~~", "b i u s"),
+        ("# **Title** here", "# Title here"),
+        ("**bold *both* done**", "bold both done"),
+        ("(**Why:** because)", "(Why: because)"),
+        ("[**label**](https://example.com)", "[label](https://example.com)"),
+        ("- [x] ~~**done**~~", "- [x] done"),
+    ])
+    func concealableDelimiters(text: String, drawn: String) {
+        #expect(Self.concealed(text) == drawn)
+    }
+
+    @Test("Delimiters that could be the text itself are never concealable", arguments: [
+        "2**10 = 1024 and 2**20",
+        "ignore **/build/** and src/**/*.ts",
+        "__init__.py and __bold__",
+        "** spaced ** and ~~ spaced ~~",
+        "un**believ**able a~~b~~c",
+        "| **cell** | *x* |",
+        "  | **cell** | ~~y~~ |",
+        "`**code**` and `*code*`",
+        "see https://example.com/?q=**a** now",
+        "[x](notes/?q=**a**)",
+        "API_TOKEN=\"secret*value*\"",
+        "```\n**fenced**\n```",
+    ])
+    func literalDelimiters(text: String) {
+        #expect(Self.concealed(text) == text)
+    }
+
+    @Test("Turning a line into a table row restyles its delimiters regionally")
+    func tableRowConcealment() {
+        let live = Live("**a** b\n" + String(repeating: "plain prose line\n", count: 20))
+        func marked() -> [Int] {
+            (0..<7).filter { live.storage.attribute(.markdownConcealableMarker, at: $0, effectiveRange: nil) != nil }
+        }
+        #expect(marked() == [0, 1, 3, 4])
+        live.replace(NSRange(location: 0, length: 0), with: "| ")
+        #expect(!live.styler.lastPass.isFullPass)
+        #expect(marked().isEmpty)
+        Self.expectMatchesFullPass(live, "prefix a pipe")
+        live.replace(NSRange(location: 0, length: 2), with: "")
+        #expect(marked() == [0, 1, 3, 4])
+        Self.expectMatchesFullPass(live, "remove the pipe")
+    }
+
     @Test("Changed-range diff maps unaffected ranges through the edit")
     func changedRangeMapping() {
         let old = [NSRange(location: 0, length: 5), NSRange(location: 20, length: 5), NSRange(location: 40, length: 5)]

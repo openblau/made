@@ -5,7 +5,7 @@ import AppKit
 @MainActor
 struct PilotWalkieDelivery {
     typealias Target = PilotWalkieInputState.Target
-    typealias TerminalSessionResolver = @MainActor (UUID) -> (any CockpitTerminalSession)?
+    typealias TerminalSessionResolver = @MainActor (UUID) -> (any PilotTerminalSession)?
     typealias InsertText = @MainActor (Target, String) async -> Bool
     typealias SendEnter = @MainActor (Target) async -> Bool
 
@@ -148,7 +148,7 @@ struct PilotWalkieDelivery {
         }
     }
 
-    private func liveSession(for target: Target, paneID: UUID) -> (any CockpitTerminalSession)? {
+    private func liveSession(for target: Target, paneID: UUID) -> (any PilotTerminalSession)? {
         guard let identity = target.terminalIdentity, identity.paneID == paneID,
               let session = terminalSession(paneID), session.identity == identity,
               session.destination.isValid else { return nil }

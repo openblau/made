@@ -133,7 +133,7 @@ final class WatchSessionDelegate: NSObject, WCSessionDelegate, @unchecked Sendab
             }
         }, errorHandler: { [weak self] _ in
             // Retry once immediately over the live path, reusing the same ID.
-            // Copilot acknowledges the duplicate without pressing Enter twice.
+            // Walkie acknowledges the duplicate without pressing Enter twice.
             Task { @MainActor in
                 self?.retryOrFail(
                     payload,

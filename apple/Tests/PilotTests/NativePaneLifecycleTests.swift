@@ -9,8 +9,8 @@ final class NativePaneLifecycleTests: XCTestCase {
     @MainActor
     func testRetiredWorkspaceCanFinishLayoutAfterItsModelIsDeleted() throws {
         let (container, workspace, _) = try singlePaneFixture()
-        let cache = CockpitPaneControllerCache()
-        let presentation = CockpitWorkspaceViewController(
+        let cache = PilotPaneControllerCache()
+        let presentation = PilotWorkspaceViewController(
             workspace: workspace, projectID: workspace.id, surface: .main, cache: cache,
             factory: { _, _ in LifecyclePaneController() }, onDrop: { _, _ in false })
         presentation.refresh(isActive: true)
@@ -52,9 +52,9 @@ final class NativePaneLifecycleTests: XCTestCase {
         terminal.workspace = workspace
         editor.workspace = workspace
         workspace.selectedPaneID = editor.id
-        let cache = CockpitPaneControllerCache()
+        let cache = PilotPaneControllerCache()
         defer { cache.closeAll() }
-        let presentation = CockpitWorkspaceViewController(
+        let presentation = PilotWorkspaceViewController(
             workspace: workspace, projectID: workspace.id, surface: .main, cache: cache,
             factory: { _, _ in LifecyclePaneController() }, onDrop: { _, _ in false })
         workspace.collapsePane(terminal)
@@ -75,10 +75,10 @@ final class NativePaneLifecycleTests: XCTestCase {
 
         // The strip keeps the pane's header bubble, which carries the same
         // selection callback a click on the strip runs.
-        var tab: CockpitPaneTab?
+        var tab: PilotPaneTab?
         stack = [strip]
         while let view = stack.popLast() {
-            if let found = view as? CockpitPaneTab { tab = found }
+            if let found = view as? PilotPaneTab { tab = found }
             stack.append(contentsOf: view.subviews)
         }
         try XCTUnwrap(tab).onSelect?()
@@ -103,9 +103,9 @@ final class NativePaneLifecycleTests: XCTestCase {
         terminal.workspace = workspace
         editor.workspace = workspace
         workspace.selectedPaneID = editor.id
-        let cache = CockpitPaneControllerCache()
+        let cache = PilotPaneControllerCache()
         defer { cache.closeAll() }
-        let presentation = CockpitWorkspaceViewController(
+        let presentation = PilotWorkspaceViewController(
             workspace: workspace, projectID: workspace.id, surface: .main, cache: cache,
             factory: { _, _ in LifecyclePaneController() }, onDrop: { _, _ in false })
         workspace.collapsePane(terminal)
@@ -341,7 +341,7 @@ final class NativePaneLifecycleTests: XCTestCase {
 
     @MainActor
     func testCacheRetainsIdentityAndUpdatesContextWithoutRecreatingPane() {
-        let cache = CockpitPaneControllerCache()
+        let cache = PilotPaneControllerCache()
         let pane = Pane(kind: .editor, sortOrder: 0)
         let controller = LifecyclePaneController()
         var creations = 0
@@ -362,14 +362,14 @@ final class NativePaneLifecycleTests: XCTestCase {
 
     @MainActor
     func testModeSwitchRetainsBothControllersAndClosesEveryModeOnEviction() throws {
-        let cache = CockpitPaneControllerCache()
+        let cache = PilotPaneControllerCache()
         let pane = Pane(kind: .terminal)
         let workspace = Workspace(name: "Modes")
         workspace.panes = [pane]
         pane.workspace = workspace
         workspace.selectedPaneID = pane.id
         var controllers: [PaneKind: LifecyclePaneController] = [:]
-        let presentation = CockpitWorkspaceViewController(
+        let presentation = PilotWorkspaceViewController(
             workspace: workspace, projectID: workspace.id, surface: .main, cache: cache,
             factory: { pane, _ in
                 let controller = LifecyclePaneController()
@@ -408,7 +408,7 @@ final class NativePaneLifecycleTests: XCTestCase {
             (.simulator, ["\u{1b}", "t", "r"], .terminal),
         ]
         for (start, keys, expected) in cases {
-            let cache = CockpitPaneControllerCache()
+            let cache = PilotPaneControllerCache()
             defer { cache.closeAll() }
             let workspace = Workspace(name: "Opening choice")
             workspace.rootPath = "/tmp"
@@ -420,12 +420,12 @@ final class NativePaneLifecycleTests: XCTestCase {
             workspace.selectedPaneID = pane.id
             var created: [PaneKind] = []
             let child = LifecyclePaneController()
-            let presentation = CockpitWorkspaceViewController(
+            let presentation = PilotWorkspaceViewController(
                 workspace: workspace, projectID: workspace.id, surface: .main, cache: cache,
                 factory: { pane, _ in created.append(pane.kind); return child }, onDrop: { _, _ in false })
             presentation.refresh(isActive: true)
             func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
-            let placeholder = try XCTUnwrap(descendants(presentation.view).compactMap { $0 as? CockpitNewTabView }.first)
+            let placeholder = try XCTUnwrap(descendants(presentation.view).compactMap { $0 as? PilotNewTabView }.first)
             XCTAssertTrue(created.isEmpty, "No session should start before the opening choice")
             for key in keys {
                 if key == "\u{1b}" { XCTAssertTrue(placeholder.pop()) } else { XCTAssertTrue(placeholder.press(key), "\(keys)") }
@@ -433,11 +433,12 @@ final class NativePaneLifecycleTests: XCTestCase {
             XCTAssertEqual(created, [expected])
             XCTAssertFalse(pane.isChoosingMode)
             XCTAssertNil(placeholder.superview)
-            XCTAssertFalse(descendants(presentation.view).contains { $0 is CockpitNewTabView })
+            XCTAssertFalse(descendants(presentation.view).contains { $0 is PilotNewTabView })
             let host = try XCTUnwrap(child.view.superview)
+            let slot = try XCTUnwrap(host.superview)
             XCTAssertEqual(host.bounds.height,
-                           presentation.view.bounds.height - CockpitPaneTab.preferredHeight - LiquidGlassMetrics.Spacing.xSmall,
-                           accuracy: 1, "Only the pane header and its top inset should consume vertical space")
+                           slot.bounds.height - PilotPaneTab.preferredHeight - LiquidGlassMetrics.Spacing.xSmall,
+                           accuracy: 1, "The selected mode fills the panel below its header")
             XCTAssertFalse(placeholder.press("t"))
             presentation.deactivate()
             presentation.refresh(isActive: true)
@@ -449,8 +450,52 @@ final class NativePaneLifecycleTests: XCTestCase {
     }
 
     @MainActor
+    func testPaneBackgroundsAreConcentricWithHeadersAndHaveAResizableGutter() throws {
+        let first = Pane(kind: .terminal, sortOrder: 0)
+        let second = Pane(kind: .editor, sortOrder: 1)
+        let workspace = Workspace(name: "Panel geometry")
+        workspace.panes = [first, second]
+        first.workspace = workspace
+        second.workspace = workspace
+        workspace.selectedPaneID = first.id
+        let cache = PilotPaneControllerCache()
+        defer { cache.closeAll() }
+        let presentation = PilotWorkspaceViewController(
+            workspace: workspace, projectID: workspace.id, surface: .main, cache: cache,
+            factory: { _, _ in LifecyclePaneController() }, onDrop: { _, _ in false })
+        presentation.view.frame = NSRect(x: 0, y: 0, width: 1200, height: 700)
+        presentation.refresh(isActive: true)
+        presentation.view.layoutSubtreeIfNeeded()
+
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        let headers = descendants(presentation.view).compactMap { $0 as? PilotPaneTab }.sorted {
+            $0.convert($0.bounds, to: presentation.view).minX < $1.convert($1.bounds, to: presentation.view).minX
+        }
+        XCTAssertEqual(headers.count, 2)
+        let slots = try headers.map { try XCTUnwrap($0.superview) }
+        let leading = slots[0].convert(slots[0].bounds, to: presentation.view)
+        let trailing = slots[1].convert(slots[1].bounds, to: presentation.view)
+        XCTAssertEqual(leading.minX, PilotPageLayout.pageInsets.left, accuracy: 0.1)
+        XCTAssertEqual(presentation.view.bounds.maxX - trailing.maxX, PilotPageLayout.pageInsets.right, accuracy: 0.1)
+        XCTAssertEqual(trailing.minX - leading.maxX, 6, accuracy: 0.1)
+        let divider = try XCTUnwrap(descendants(presentation.view).first { $0.accessibilityRole() == .splitter })
+        let target = divider.convert(divider.bounds, to: presentation.view)
+        XCTAssertEqual(target.width, 8, accuracy: 0.1)
+        XCTAssertEqual(target.midX, (leading.maxX + trailing.minX) / 2, accuracy: 0.1)
+        XCTAssertTrue(divider.accessibilityPerformIncrement())
+        XCTAssertGreaterThan(slots[0].frame.width, leading.width)
+        let expectedRadius = PilotPaneTab.preferredHeight / 2 + LiquidGlassMetrics.Spacing.xSmall
+        for slot in slots {
+            let layer = try XCTUnwrap(slot.layer)
+            XCTAssertTrue(layer.masksToBounds)
+            XCTAssertEqual(layer.cornerRadius, expectedRadius, accuracy: 0.1)
+            XCTAssertNotNil(layer.backgroundColor)
+        }
+    }
+
+    @MainActor
     func testCollapsedPaneRevealStaysAtTheTopInBothOrientations() throws {
-        let cache = CockpitPaneControllerCache()
+        let cache = PilotPaneControllerCache()
         defer { cache.closeAll() }
         let workspace = Workspace(name: "Reveal")
         let pane = Pane(kind: .editor)
@@ -458,7 +503,7 @@ final class NativePaneLifecycleTests: XCTestCase {
         workspace.panes = [pane]
         workspace.selectedPaneID = pane.id
         let child = LifecyclePaneController()
-        let presentation = CockpitWorkspaceViewController(
+        let presentation = PilotWorkspaceViewController(
             workspace: workspace, projectID: workspace.id, surface: .main, cache: cache,
             factory: { _, _ in child }, onDrop: { _, _ in false })
         presentation.refresh(isActive: true)
@@ -473,14 +518,14 @@ final class NativePaneLifecycleTests: XCTestCase {
             })
             // The strip is the pane's glass bubble, inset like an expanded
             // header; the eye sits inside it at the top or trailing end.
-            let bubble = try XCTUnwrap(descendants(presentation.view).compactMap { $0 as? CockpitPaneTab }.first)
+            let bubble = try XCTUnwrap(descendants(presentation.view).compactMap { $0 as? PilotPaneTab }.first)
             let strip = try XCTUnwrap(bubble.superview)
             XCTAssertTrue(strip.isFlipped)
             XCTAssertFalse(bubble.isHidden)
             XCTAssertEqual(bubble.isCompact, !horizontal)
             XCTAssertEqual(bubble.frame.minX, 8, accuracy: 0.1)
             XCTAssertEqual(bubble.frame.minY, 8, accuracy: 0.1)
-            XCTAssertEqual(horizontal ? bubble.frame.height : bubble.frame.width, CockpitPaneTab.preferredHeight, accuracy: 0.1)
+            XCTAssertEqual(horizontal ? bubble.frame.height : bubble.frame.width, PilotPaneTab.preferredHeight, accuracy: 0.1)
             let eyeFrame = reveal.convert(reveal.bounds, to: strip)
             XCTAssertTrue(bubble.frame.insetBy(dx: -0.5, dy: -0.5).contains(eyeFrame))
             XCTAssertLessThan(horizontal ? bubble.frame.maxX - eyeFrame.maxX : eyeFrame.minY - bubble.frame.minY, 8)
@@ -490,14 +535,14 @@ final class NativePaneLifecycleTests: XCTestCase {
             XCTAssertFalse(pane.isCollapsed)
             XCTAssertTrue(child.parent === presentation)
             XCTAssertEqual(child.closeCount, 0)
-            let header = try XCTUnwrap(descendants(presentation.view).compactMap { $0 as? CockpitPaneTab }.first)
+            let header = try XCTUnwrap(descendants(presentation.view).compactMap { $0 as? PilotPaneTab }.first)
             XCTAssertEqual(header.frame.minY, 8, accuracy: 0.1)
         }
     }
 
     @MainActor
     func testWorkspaceDetachAndCollapseKeepTheSessionUntilMembershipEviction() {
-        let cache = CockpitPaneControllerCache()
+        let cache = PilotPaneControllerCache()
         let pane = Pane(kind: .editor, sortOrder: 0)
         let workspace = Workspace(name: "Fixture")
         workspace.panes = [pane]
@@ -505,7 +550,7 @@ final class NativePaneLifecycleTests: XCTestCase {
         workspace.selectedPaneID = pane.id
         let controller = LifecyclePaneController()
         var creations = 0
-        let presentation = CockpitWorkspaceViewController(
+        let presentation = PilotWorkspaceViewController(
             workspace: workspace, projectID: workspace.id, surface: .main,
             cache: cache, factory: { _, _ in
                 creations += 1
@@ -542,7 +587,7 @@ final class NativePaneLifecycleTests: XCTestCase {
 
     @MainActor
     func testSourceDetachDoesNotDeactivateControllerAlreadyTransferredToTarget() {
-        let cache = CockpitPaneControllerCache()
+        let cache = PilotPaneControllerCache()
         let pane = Pane(kind: .editor, sortOrder: 0)
         let source = Workspace(name: "Source")
         let target = Workspace(name: "Target")
@@ -552,11 +597,11 @@ final class NativePaneLifecycleTests: XCTestCase {
         pane.workspace = source
         let controller = LifecyclePaneController()
         let makePane: (Pane, String?) -> NSViewController = { _, _ in controller }
-        let sourceView = CockpitWorkspaceViewController(
+        let sourceView = PilotWorkspaceViewController(
             workspace: source, projectID: source.id, surface: .main,
             cache: cache, factory: makePane, onDrop: { _, _ in false }
         )
-        let targetView = CockpitWorkspaceViewController(
+        let targetView = PilotWorkspaceViewController(
             workspace: target, projectID: source.id, surface: .extension,
             cache: cache, factory: makePane, onDrop: { _, _ in false }
         )
@@ -578,7 +623,7 @@ final class NativePaneLifecycleTests: XCTestCase {
 
     @MainActor
     func testEvictionClosesOnlyRemovedPaneAndDoesNotRepeatClose() {
-        let cache = CockpitPaneControllerCache()
+        let cache = PilotPaneControllerCache()
         let first = Pane(kind: .editor, sortOrder: 0)
         let second = Pane(kind: .editor, sortOrder: 1)
         let removed = LifecyclePaneController()
@@ -602,7 +647,7 @@ final class NativePaneLifecycleTests: XCTestCase {
         let first = LifecyclePaneController()
         let second = LifecyclePaneController()
         var outcomes: [Bool] = []
-        CockpitPaneControllerCache.validate([first, second]) { outcomes.append($0) }
+        PilotPaneControllerCache.validate([first, second]) { outcomes.append($0) }
         XCTAssertEqual(first.validationCount, 1)
         XCTAssertEqual(second.validationCount, 0)
         XCTAssertTrue(outcomes.isEmpty)
@@ -620,7 +665,7 @@ final class NativePaneLifecycleTests: XCTestCase {
         let second = LifecyclePaneController()
         var outcomes: [Bool] = []
         var rejected: NSViewController?
-        CockpitPaneControllerCache.validate([first, second], onFailure: { rejected = $0 }) { outcomes.append($0) }
+        PilotPaneControllerCache.validate([first, second], onFailure: { rejected = $0 }) { outcomes.append($0) }
         first.resolveClose(true)
         XCTAssertEqual(second.validationCount, 1)
         first.isReadyToClose = false
@@ -633,7 +678,7 @@ final class NativePaneLifecycleTests: XCTestCase {
 
     @MainActor
     func testFinalReadinessRevealsEditsMadeAfterAsyncPreflight() {
-        let cache = CockpitPaneControllerCache()
+        let cache = PilotPaneControllerCache()
         let pane = Pane(kind: .editor, sortOrder: 0)
         let controller = LifecyclePaneController()
         _ = cache.controller(for: pane, rootPath: nil) { _, _ in controller }
@@ -651,7 +696,7 @@ final class NativePaneLifecycleTests: XCTestCase {
     @MainActor
     func testDeferredPaneRemovalRechecksReadinessBeforeDeleting() async throws {
         let (container, workspace, pane) = try singlePaneFixture()
-        let cache = CockpitPaneControllerCache()
+        let cache = PilotPaneControllerCache()
         let controller = LifecyclePaneController()
         _ = cache.controller(for: pane, rootPath: nil) { _, _ in controller }
         defer { cache.closeAll() }
@@ -679,7 +724,7 @@ final class NativePaneLifecycleTests: XCTestCase {
         defer { defaults.removePersistentDomain(forName: defaultsName) }
         let store = WorkspaceStore(modelContext: container.mainContext,
                                    workspaceGroups: WorkspaceGroups(defaults: defaults), defaults: defaults)
-        let cache = CockpitPaneControllerCache()
+        let cache = PilotPaneControllerCache()
         let controller = LifecyclePaneController()
         _ = cache.controller(for: pane, rootPath: nil) { _, _ in controller }
         defer { cache.closeAll() }
@@ -701,7 +746,7 @@ final class NativePaneLifecycleTests: XCTestCase {
 
     @MainActor
     func testTargetedValidationWaitsForConsentAndDoesNotEvict() async {
-        let cache = CockpitPaneControllerCache()
+        let cache = PilotPaneControllerCache()
         let first = Pane(kind: .editor, sortOrder: 0)
         let second = Pane(kind: .editor, sortOrder: 1)
         let selected = LifecyclePaneController()
@@ -762,7 +807,7 @@ final class NativePaneLifecycleTests: XCTestCase {
 
 @MainActor
 private final class LifecyclePaneController: NSViewController,
-    CockpitPanePresenting, CockpitPaneClosing, CockpitPaneContextUpdating, CockpitPaneCloseValidating {
+    PilotPanePresenting, PilotPaneClosing, PilotPaneContextUpdating, PilotPaneCloseValidating {
     struct Presentation: Equatable {
         let active: Bool
         let selected: Bool

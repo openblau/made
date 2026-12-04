@@ -180,9 +180,9 @@ final class InkOverlayViewController: NSViewController, @MainActor PaperMarkupVi
         }), iconOnly: true)
         clearButton = clear
         let done = CaptureActionButton(CapturePaneAction(title: "Done", symbol: "checkmark", perform: { [weak self] in self?.dismissInk() }))
-        let actions = CockpitUI.hStack([undo, clear, done], spacing: 5)
-        let actionGlass = CockpitGlassView(content: actions, cornerRadius: 18)
-        let controls = CockpitUI.vStack([toolPicker.view, actionGlass], spacing: 8)
+        let actions = PilotUI.hStack([undo, clear, done], spacing: 5)
+        let actionGlass = PilotGlassView(content: actions, cornerRadius: 18)
+        let controls = PilotUI.vStack([toolPicker.view, actionGlass], spacing: 8)
         controls.alignment = .centerX
         controls.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(controls)
@@ -218,13 +218,14 @@ final class InkOverlayViewController: NSViewController, @MainActor PaperMarkupVi
         view.window?.makeFirstResponder(markupController)
     }
 
-    // Cockpit mounts the canvas directly above the window chrome. Track the
+    // Pilot mounts the canvas directly above the window chrome. Track the
     // actual attachment even when controller appearance callbacks do not run.
     private func updateKeyMonitor(for window: NSWindow?) {
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor); self.keyMonitor = nil }
         guard let window else { return }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self, weak window] event in
-            guard let self, let window, (event.window ?? NSApp.keyWindow) === window,
+            guard let self, let window,
+                  InkEscapePolicy.overlayOwnsKeyEvent(in: event.window ?? NSApp.keyWindow, overlayWindow: window),
                   event.keyCode == 53,
                   event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty else { return event }
             self.dismissInk()
@@ -291,6 +292,28 @@ final class InkOverlayViewController: NSViewController, @MainActor PaperMarkupVi
     }
 }
 
+/// Escape must close the drawing tools even after a PaperKit tool is picked:
+/// the tool picker shows its pen and color options in a popover or floating
+/// panel, so the key event's window is not the overlay's own window.
+@MainActor
+enum InkEscapePolicy {
+    static func overlayOwnsKeyEvent(in eventWindow: NSWindow?, overlayWindow: NSWindow) -> Bool {
+        var candidate = eventWindow
+        while let window = candidate {
+            if window === overlayWindow { return true }
+            // A sheet owns its own Escape (Cancel); never dismiss ink under it.
+            if window.isSheet { return false }
+            if let parent = window.parent {
+                candidate = parent
+            } else {
+                // Unparented popover/palette panels from the tool picker.
+                return window is NSPanel && overlayWindow.isMainWindow
+            }
+        }
+        return false
+    }
+}
+
 @MainActor
 private final class InkAnnotationView: NSView {
     var annotationUndoManager: UndoManager?
@@ -315,7 +338,7 @@ final class RemoteInkOverlayViewController: NSViewController {
     let model: RemoteInkModel
     private let canvas = RemoteInkCanvasNSView()
     private var controls: NSView?
-    private lazy var observation = CockpitObservation(owner: self) { $0.refresh() }
+    private lazy var observation = PilotObservation(owner: self) { $0.refresh() }
 
     init(model: RemoteInkModel) {
         self.model = model
@@ -336,8 +359,8 @@ final class RemoteInkOverlayViewController: NSViewController {
             canvas.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         ])
         let row = NSStackView(views: [
-            CaptureActionButton(CapturePaneAction(title: "Undo last Kneeboard stroke", symbol: "arrow.uturn.backward", perform: { [weak self] in self?.model.undo() }), iconOnly: true),
-            CaptureActionButton(CapturePaneAction(title: "Clear Kneeboard annotations", symbol: "trash", perform: { [weak self] in self?.model.clear() }), iconOnly: true),
+            CaptureActionButton(CapturePaneAction(title: "Undo last Copilot stroke", symbol: "arrow.uturn.backward", perform: { [weak self] in self?.model.undo() }), iconOnly: true),
+            CaptureActionButton(CapturePaneAction(title: "Clear Copilot annotations", symbol: "trash", perform: { [weak self] in self?.model.clear() }), iconOnly: true),
         ])
         row.spacing = 5
         let backdrop = inkControlsBackdrop(row)
@@ -347,17 +370,7 @@ final class RemoteInkOverlayViewController: NSViewController {
             backdrop.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -16),
         ])
         controls = backdrop
-        refresh()
-    }
-
-    override func viewDidAppear() {
-        super.viewDidAppear()
         observation.start()
-    }
-
-    override func viewWillDisappear() {
-        observation.stop()
-        super.viewWillDisappear()
     }
 
     private func refresh() {
@@ -405,13 +418,21 @@ final class RemoteInkCanvasNSView: NSView {
         super.draw(dirtyRect)
         guard let model else { return }
 
-        for stroke in model.strokes where stroke.points.count > 1 {
+        for stroke in model.strokes {
+            guard let start = stroke.points.first else { continue }
+            let first = denormalize(start)
+            let width = max(1.5, stroke.width * min(bounds.width, bounds.height))
+            if stroke.points.allSatisfy({ $0 == start }) {
+                stroke.color.setFill()
+                NSBezierPath(ovalIn: CGRect(x: first.x - width / 2, y: first.y - width / 2,
+                                            width: width, height: width)).fill()
+                continue
+            }
             let path = NSBezierPath()
-            path.lineWidth = max(1.5, stroke.width * min(bounds.width, bounds.height))
+            path.lineWidth = width
             path.lineCapStyle = .round
             path.lineJoinStyle = .round
 
-            let first = denormalize(stroke.points[0])
             path.move(to: first)
             for point in stroke.points.dropFirst() {
                 path.line(to: denormalize(point))

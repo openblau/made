@@ -8,7 +8,7 @@ import os
 let frameLinkLog = Logger(subsystem: "app.blau.framelink", category: "FrameLink")
 
 /// High-bandwidth, one-way media channel used to live-mirror the Pilot (macOS)
-/// window to the Plotter (iPad) app.
+/// window to the Copilot (iPad) app.
 ///
 /// Wire protocol: each packet is a 4-byte big-endian `UInt32` length prefix
 /// followed by a typed media payload. The channel only carries opaque `Data`,
@@ -175,6 +175,9 @@ public final class FrameSender: @unchecked Sendable {
     public var onTransportMetrics: ((FrameProtocol.TransportMetrics) -> Void)?
     /// Invoked when a client advertises its decode capabilities (handshake).
     public var onCapability: ((FrameLink.Capability) -> Void)?
+    /// A replica command from the authenticated Copilot. Untrusted: the
+    /// handler validates every identifier against Pilot's own state.
+    public var onCopilotCommand: ((CopilotSync.Command) -> Void)?
 
     public convenience init(usesEphemeralIdentity: Bool = false) {
         self.init(usesEphemeralIdentity: usesEphemeralIdentity, identityChanges: nil)
@@ -281,7 +284,7 @@ public final class FrameSender: @unchecked Sendable {
     }
 
     /// Proves `key` from now on (issue #429). Clients authenticated with the
-    /// rotated-out key are disconnected; the listener stays up, so Plotter
+    /// rotated-out key are disconnected; the listener stays up, so Copilot
     /// reconnects and must approve the key change before frames flow again.
     private func adoptLocalIdentityLocked(_ key: Curve25519.KeyAgreement.PrivateKey) {
         guard key.publicKey.rawRepresentation != localKey.publicKey.rawRepresentation else { return }
@@ -576,7 +579,7 @@ public final class FrameSender: @unchecked Sendable {
         state: ConnectionState
     ) {
         for record in records {
-            guard let opened = state.security.receive(record, displayName: "Kneeboard") else {
+            guard let opened = state.security.receive(record, displayName: "Copilot") else {
                 rejectConnection(id, state: state)
                 return
             }
@@ -624,6 +627,8 @@ public final class FrameSender: @unchecked Sendable {
                 ))
             case .capability(let capability):
                 onCapability?(capability)
+            case .kneeboardCommand(let command):
+                onCopilotCommand?(command)
             case .pong(let nonce):
                 if let startedAt = state.probes.removeValue(forKey: nonce) {
                     let sample = max(
@@ -678,7 +683,7 @@ public final class FrameSender: @unchecked Sendable {
         guard connections[id] === state else { return }
         state.authenticationDeadline?.cancel()
         state.authenticationDeadline = nil
-        frameLinkLog.log("FrameSender: Kneeboard identity authenticated")
+        frameLinkLog.log("FrameSender: Copilot identity authenticated")
         onClientCountChanged?(1)
         // A freshly authenticated client needs a keyframe to decode.
         onClientConnected?()
@@ -720,7 +725,7 @@ public final class FrameSender: @unchecked Sendable {
                   let state,
                   self.connections[id] === state,
                   !state.security.isAuthenticated else { return }
-            frameLinkLog.error("FrameSender: expiring unauthenticated Kneeboard candidate")
+            frameLinkLog.error("FrameSender: expiring unauthenticated Copilot candidate")
             self.rejectConnection(id, state: state, recordInvalid: false)
         }
         state.authenticationDeadline = work
@@ -770,7 +775,7 @@ public final class FrameSender: @unchecked Sendable {
     }
 }
 
-// MARK: - Receiver (iOS / Plotter)
+// MARK: - Receiver (iOS / Copilot)
 
 /// Browses for a ``FrameLink`` Bonjour service, connects to the first result,
 /// and reassembles the length-prefixed media stream. Recovers automatically
@@ -971,6 +976,16 @@ public final class FrameReceiver: @unchecked Sendable {
         )))
     }
 
+    /// Sends a replica command to Pilot. Returns `false` when the command is
+    /// out of bounds and was not sent.
+    @discardableResult
+    public func sendCopilotCommand(_ command: CopilotSync.Command) -> Bool {
+        let packet = FrameLink.encode(.kneeboardCommand(command))
+        guard !packet.isEmpty else { return false }
+        enqueueOutbound(packet)
+        return true
+    }
+
     /// Asks the sender for a fresh keyframe over TCP, with single-outstanding
     /// + time-throttled semantics so a burst of loss yields at most one
     /// in-flight request.
@@ -1029,7 +1044,7 @@ public final class FrameReceiver: @unchecked Sendable {
             guard self.browser === browser else { return }
             switch state {
             case .ready:
-                self.updateStatus("Browsing for Cockpit frame stream")
+                self.updateStatus("Browsing for Pilot frame stream")
             case .failed, .cancelled:
                 self.updateStatus("Frame browser stopped")
                 self.browser = nil
@@ -1047,7 +1062,7 @@ public final class FrameReceiver: @unchecked Sendable {
             guard self.browser === browser else { return }
             self.discoveredEndpoints = results.map(\.endpoint)
             if self.discoveredEndpoints.isEmpty {
-                self.updateStatus("No Cockpit frame stream found")
+                self.updateStatus("No Pilot frame stream found")
                 return
             }
             self.connectIfPossible()
@@ -1075,7 +1090,7 @@ public final class FrameReceiver: @unchecked Sendable {
               let endpoint = discoveredEndpoints.first else { return }
         connectionRetryWork?.cancel()
         connectionRetryWork = nil
-        updateStatus("Found Cockpit frame stream")
+        updateStatus("Found Pilot frame stream")
         connect(to: endpoint)
     }
 
@@ -1095,7 +1110,7 @@ public final class FrameReceiver: @unchecked Sendable {
 
     private func connect(to endpoint: NWEndpoint) {
         let connection = NWConnection(to: endpoint, using: FrameLink.tcpParameters())
-        updateStatus("Connecting to Cockpit frame stream")
+        updateStatus("Connecting to Pilot frame stream")
         connection.stateUpdateHandler = { [weak self] state in
             guard let self else { return }
             guard self.connection === connection else { return }
@@ -1105,7 +1120,7 @@ public final class FrameReceiver: @unchecked Sendable {
                     self.teardownConnection(connection)
                     return
                 }
-                self.updateStatus("Authenticating Cockpit frame stream")
+                self.updateStatus("Authenticating Pilot frame stream")
                 self.sendRecord(hello)
                 self.scheduleConnectionDeadline(for: connection, after: 60)
                 self.receiveNext(from: connection)
@@ -1136,7 +1151,7 @@ public final class FrameReceiver: @unchecked Sendable {
                   self.running,
                   self.connection === connection,
                   !self.security.isAuthenticated else { return }
-            self.updateStatus("Cockpit frame connection timed out; retrying")
+            self.updateStatus("Pilot frame connection timed out; retrying")
             self.teardownConnection(connection)
         }
         connectionDeadlineWork = work
@@ -1206,7 +1221,7 @@ public final class FrameReceiver: @unchecked Sendable {
 
     private func processSecureRecords(_ records: [Data], from connection: NWConnection) {
         for record in records {
-            guard let opened = security.receive(record, displayName: "Cockpit") else {
+            guard let opened = security.receive(record, displayName: "Pilot") else {
                 recordInvalidPacket()
                 updateStatus("Rejected unauthenticated frame stream")
                 teardownConnection(connection)
@@ -1223,7 +1238,7 @@ public final class FrameReceiver: @unchecked Sendable {
                 }
                 pairingRequest = request
                 onPairingRequestChanged?(request)
-                updateStatus("Approval required to pair Cockpit")
+                updateStatus("Approval required to pair Pilot")
                 scheduleConnectionDeadline(for: connection, after: 60)
 
             case .waiting:
@@ -1245,7 +1260,7 @@ public final class FrameReceiver: @unchecked Sendable {
         guard approved,
               let approval = security.approvePending(publicKey: request.publicKey) else {
             security.rejectPending()
-            updateStatus("Cockpit pairing rejected")
+            updateStatus("Pilot pairing rejected")
             teardownConnection(retry: false)
             return
         }
@@ -1315,7 +1330,7 @@ public final class FrameReceiver: @unchecked Sendable {
     private func countReceivedFrame() {
         framesReceived += 1
         if framesReceived == 1 {
-            updateStatus("Receiving Cockpit frames")
+            updateStatus("Receiving Pilot frames")
         }
         onFrameCountChanged?(framesReceived)
     }

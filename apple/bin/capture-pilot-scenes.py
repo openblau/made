@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render the native Cockpit scene catalog without desktop capture permissions."""
+"""Render the native Pilot scene catalog without desktop capture permissions."""
 
 import argparse
 import html
@@ -101,12 +101,12 @@ def write_gallery(directory, manifest):
                      f'width="{asset["width"]}" height="{asset["height"]}" loading="lazy" alt="{alt}"></a>'
                      f'<figcaption>{html.escape(asset["scene"])} · {asset["appearance"]}</figcaption></figure>')
     (directory / "index.html").write_text('''<!doctype html><html lang="en"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1"><title>Cockpit captures</title>
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Pilot captures</title>
 <style>body{font:15px system-ui;margin:32px;background:#18191c;color:#eee}h1{font-size:28px}
 nav{display:flex;gap:12px;margin:24px 0}button{font:inherit;padding:8px 16px;cursor:pointer}
 main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(560px,100%),1fr));gap:24px}
 figure{margin:0}img{display:block;width:100%;height:auto;border-radius:10px}figcaption{padding:12px 0;color:#aaa}
-[hidden]{display:none}</style><h1>Cockpit captures</h1><p>Native panels · fictional project data · light and dark</p>
+[hidden]{display:none}</style><h1>Pilot captures</h1><p>Native panels · fictional project data · light and dark</p>
 <nav aria-label="Appearance"><button onclick="filter('all')">Both</button><button onclick="filter('light')">Light</button>
 <button onclick="filter('dark')">Dark</button></nav><main>''' + "\n".join(cards) + '''</main>
 <script>function filter(theme){document.querySelectorAll('figure').forEach(card=>{

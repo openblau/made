@@ -119,9 +119,7 @@ final class MockupStageView: NSView {
     init(document: MockupDocument) {
         self.document = document
         super.init(frame: .zero)
-        wantsLayer = true
-        layer?.cornerRadius = 14
-        layer?.masksToBounds = true
+        PilotPageCard.round(self)
         scnView.scene = scene
         scnView.antialiasingMode = .multisampling4X
         scnView.backgroundColor = .clear

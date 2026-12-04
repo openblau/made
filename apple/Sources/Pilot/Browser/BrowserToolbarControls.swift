@@ -218,7 +218,7 @@ final class BrowserToolbarView: NSView, NSTextFieldDelegate {
     }
 
     private func synchronize() {
-        field.font = CockpitTypography.font(size: 13)
+        field.font = PilotTypography.font(size: 13)
         if field.currentEditor() == nil, !state.isAddressEditing { field.stringValue = state.urlText }
         back.isEnabled = state.supports(.navigation) && state.canGoBack
         forward.isEnabled = state.supports(.navigation) && state.canGoForward

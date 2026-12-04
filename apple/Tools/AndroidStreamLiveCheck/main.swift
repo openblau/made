@@ -1,7 +1,7 @@
 // Live Android mirror recording check (GitHub issue #265).
 //
 // Build and run with apple/bin/check-android-stream-live.sh against a real,
-// unlocked device. Drives Cockpit's own AndroidScreenStream (adb exec-out
+// unlocked device. Drives Pilot's own AndroidScreenStream (adb exec-out
 // screenrecord -> H264AnnexBAssembler -> CMSampleBuffer) and
 // AndroidStreamRecorder exactly as AndroidDeviceSession wires them, through
 // three stream lifetimes on one connection epoch:

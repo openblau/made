@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-@testable import Copilot
+@testable import Walkie
 
 @Suite("Build monitoring")
 struct BuildWorkflowRunTests {

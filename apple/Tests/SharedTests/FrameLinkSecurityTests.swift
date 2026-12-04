@@ -3,7 +3,7 @@ import Foundation
 import Network
 import XCTest
 
-@testable import Copilot
+@testable import Walkie
 
 final class FrameLinkSecurityTests: XCTestCase {
     func testFirstPairingRequiresApprovalThenEncryptsBothDirections() throws {
@@ -14,7 +14,7 @@ final class FrameLinkSecurityTests: XCTestCase {
 
         let pilotHello = try XCTUnwrap(pilot.begin(random: { Data(repeating: 1, count: $0) }))
         let plotterHello = try XCTUnwrap(plotter.begin(random: { Data(repeating: 2, count: $0) }))
-        let plotterRequest = try pairingRequest(pilot.receive(plotterHello, displayName: "Plotter"))
+        let plotterRequest = try pairingRequest(pilot.receive(plotterHello, displayName: "Copilot"))
         let pilotRequest = try pairingRequest(plotter.receive(pilotHello, displayName: "Pilot"))
         // `localPublicKeyBase64` reports the key the hello actually carries.
         XCTAssertEqual(pilotRequest.publicKey, pilot.localPublicKeyBase64)
@@ -41,11 +41,11 @@ final class FrameLinkSecurityTests: XCTestCase {
 
     func testWrongKeyRequiresKeyChangeApprovalAndCannotSendPlaintext() throws {
         let pilotKey = Curve25519.KeyAgreement.PrivateKey()
-        let trustedPlotter = Curve25519.KeyAgreement.PrivateKey()
+        let trustedCopilot = Curve25519.KeyAgreement.PrivateKey()
         let rogue = Curve25519.KeyAgreement.PrivateKey()
         var pilot = FrameLinkSecureSession(
             localKey: pilotKey,
-            trustedPeerPublicKey: trustedPlotter.publicKey.rawRepresentation.base64EncodedString()
+            trustedPeerPublicKey: trustedCopilot.publicKey.rawRepresentation.base64EncodedString()
         )
         var rogueSession = FrameLinkSecureSession(localKey: rogue)
         _ = try XCTUnwrap(pilot.begin(random: { Data(repeating: 3, count: $0) }))
@@ -107,17 +107,17 @@ final class FrameLinkSecurityTests: XCTestCase {
         var pilot = FrameLinkSecureSession(localKey: pilotKey)
         var plotter = FrameLinkSecureSession(localKey: plotterKey)
 
-        // First connection: Pilot approves, Plotter buffers the proof and
+        // First connection: Pilot approves, Copilot buffers the proof and
         // never answers before the connection is torn down.
         let firstPilotHello = try XCTUnwrap(pilot.begin(random: { Data(repeating: 7, count: $0) }))
-        let firstPlotterHello = try XCTUnwrap(plotter.begin(random: { Data(repeating: 8, count: $0) }))
-        let plotterRequest = try pairingRequest(pilot.receive(firstPlotterHello))
+        let firstCopilotHello = try XCTUnwrap(plotter.begin(random: { Data(repeating: 8, count: $0) }))
+        let plotterRequest = try pairingRequest(pilot.receive(firstCopilotHello))
         _ = try pairingRequest(plotter.receive(firstPilotHello))
         let firstApproval = try XCTUnwrap(pilot.approvePending(publicKey: plotterRequest.publicKey))
         XCTAssertEqual(plotter.receive(firstApproval.proof), .waiting)
         plotter.resetSession()
 
-        // Reconnect: Pilot already trusts Plotter and sends its proof at once.
+        // Reconnect: Pilot already trusts Copilot and sends its proof at once.
         let pilotHello = try XCTUnwrap(pilot.begin(random: { Data(repeating: 9, count: $0) }))
         let plotterHello = try XCTUnwrap(plotter.begin(random: { Data(repeating: 10, count: $0) }))
         guard case .send(let pilotProof)? = pilot.receive(plotterHello) else {
@@ -158,10 +158,10 @@ final class FrameLinkSecurityTests: XCTestCase {
         let senderKey = await sender.localIdentityPublicKeyBase64()
         let receiverKey = await receiver.localIdentityPublicKeyBase64()
         XCTAssertEqual(senderKey, rotated, "Pilot's FrameLink must prove the stored key")
-        XCTAssertEqual(receiverKey, rotated, "Plotter's FrameLink must prove the stored key")
+        XCTAssertEqual(receiverKey, rotated, "Copilot's FrameLink must prove the stored key")
     }
 
-    /// #429 with a handshake in flight: Kneeboard is waiting on Cockpit's
+    /// #429 with a handshake in flight: Copilot is waiting on Pilot's
     /// pairing approval when the identity rotates. The approval request and
     /// the connection handshaking with the old key must both be dropped.
     func testIdentityRotationDropsTheSenderConnectionAndPendingPairing() async throws {
@@ -174,9 +174,9 @@ final class FrameLinkSecurityTests: XCTestCase {
         let endpoint = try await kneeboardSocket.endpoint()
         sender.adoptForTesting(NWConnection(to: endpoint, using: FrameLink.tcpParameters()))
 
-        // Cockpit's hello arrives first; Kneeboard answers with an identity
-        // Cockpit has not pinned, so Cockpit asks the user to pair.
-        try await waitUntil("Cockpit hello") { kneeboardSocket.receivedByteCount > 0 }
+        // Pilot's hello arrives first; Copilot answers with an identity
+        // Pilot has not pinned, so Pilot asks the user to pair.
+        try await waitUntil("Pilot hello") { kneeboardSocket.receivedByteCount > 0 }
         var kneeboard = FrameLinkSecureSession(localKey: Curve25519.KeyAgreement.PrivateKey())
         let kneeboardHello = try XCTUnwrap(kneeboard.begin())
         kneeboardSocket.send(FrameLink.frame(kneeboardHello))
@@ -190,7 +190,7 @@ final class FrameLinkSecurityTests: XCTestCase {
         XCTAssertEqual(senderKey, try base64(vault.loadOrCreate()))
     }
 
-    /// #429 with Plotter's stream connected and awaiting pairing approval:
+    /// #429 with Copilot's stream connected and awaiting pairing approval:
     /// the rotation tears that connection down instead of letting it keep
     /// proving the old key.
     func testIdentityRotationTearsDownTheReceiverConnection() async throws {
@@ -203,7 +203,7 @@ final class FrameLinkSecurityTests: XCTestCase {
         let endpoint = try await cockpitSocket.endpoint()
         receiver.connectForTesting(to: endpoint)
 
-        try await waitUntil("Kneeboard hello") { cockpitSocket.receivedByteCount > 0 }
+        try await waitUntil("Copilot hello") { cockpitSocket.receivedByteCount > 0 }
         var cockpit = FrameLinkSecureSession(localKey: Curve25519.KeyAgreement.PrivateKey())
         let cockpitHello = try XCTUnwrap(cockpit.begin())
         cockpitSocket.send(FrameLink.frame(cockpitHello))
@@ -252,11 +252,11 @@ final class FrameLinkSecurityTests: XCTestCase {
             random: { Data(repeating: plotterNonce, count: $0) }
         ))
         guard case .send(let proofForPilot)? = plotter.receive(pilotHello),
-              case .send(let proofForPlotter)? = pilot.receive(plotterHello) else {
+              case .send(let proofForCopilot)? = pilot.receive(plotterHello) else {
             return XCTFail("expected proofs from trusted peers")
         }
         XCTAssertEqual(pilot.receive(proofForPilot), .authenticated)
-        XCTAssertEqual(plotter.receive(proofForPlotter), .authenticated)
+        XCTAssertEqual(plotter.receive(proofForCopilot), .authenticated)
     }
 
     private func pairingRequest(

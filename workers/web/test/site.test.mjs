@@ -11,7 +11,7 @@ test('the built landing page renders every product section and download', async 
   assert.equal(homepage, html, 'the homepage serves the same landing page');
   assert.match(html, /<link rel="canonical" href="https:\/\/blau\.app\/made">/);
   assert.match(html, /<meta property="og:url" content="https:\/\/blau\.app\/made">/);
-  assert.match(html, /<title>made — One cockpit for every agent<\/title>/);
+  assert.match(html, /<title>made — Pilot and its companion apps<\/title>/);
   assert.match(html, /<meta property="og:image" content="https:\/\/blau\.app\/made\/og\.jpg">/);
   assert.match(html, /<meta name="twitter:card" content="summary_large_image">/);
   assert.ok((await stat(`${dist}og.jpg`)).size > 0, 'og.jpg ships in dist');
@@ -20,14 +20,13 @@ test('the built landing page renders every product section and download', async 
   assert.match(html, /<canvas data-cockpit-scene>/);
   assert.match(html, /<canvas data-cockpit-hud>/);
   assert.match(html, /<h1 id="page-title">/);
-  assert.match(html, /Every agent\./);
-  assert.match(html, /MULTIMODAL AGENTIC DEVELOPMENT ENVIRONMENT/);
+  for (const product of ['Pilot', 'Copilot', 'Walkie', 'Trigger']) {
+    assert.ok(html.includes(`src="/made/apps/${product}.webp"`));
+    assert.ok((await stat(`${dist}apps/${product}.webp`)).size > 0);
+  }
   for (const id of ['workflows', 'capabilities', 'companions', 'security', 'download']) {
     assert.match(html, new RegExp(`id="${id}"`), `missing #${id}`);
   }
-  assert.match(html, /IPHONE \/ WALKIE/);
-  assert.match(html, /WATCH \/ TRIGGER/);
-  assert.match(html, /IPAD \/ KNEEBOARD/);
   assert.match(html, />Download for macOS<\/span>/);
   assert.match(html, />Download for iOS<\/span>/);
   assert.match(html, />Download for iPad<\/span>/);

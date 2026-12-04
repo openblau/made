@@ -6,6 +6,24 @@ import Testing
 @Suite struct MockupRenderingTests {
     private static let backdrop = MockupColor(red: 0, green: 1, blue: 0.24, space: .displayP3)
 
+    @Test("Layout thumbnails are inset inside an edge-to-edge scroll view")
+    func layoutGalleryInsets() throws {
+        let suite = "MockupGallery.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let controller = MockupsViewController(defaults: defaults)
+        controller.view.frame = NSRect(x: 0, y: 0, width: 1200, height: 850)
+        controller.view.layoutSubtreeIfNeeded()
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        let scroll = try #require(descendants(controller.view).compactMap { $0 as? NSScrollView }
+            .first { $0.accessibilityIdentifier() == "mockups.layouts" })
+        let card = try #require(scroll.superview?.superview as? PilotCardView)
+        #expect(abs(scroll.convert(scroll.bounds, to: card).maxX - card.bounds.maxX) < 1)
+        let gallery = try #require(scroll.documentView as? NSStackView)
+        let thumbnail = try #require(gallery.arrangedSubviews.first { $0 is MockupLayoutButton })
+        #expect(abs(gallery.bounds.maxX - thumbnail.frame.maxX - PilotPageLayout.margin) < 1)
+    }
+
     private func stage(background: MockupBackground) -> MockupStageView {
         let document = MockupDocument()
         document.device = .iPhone17

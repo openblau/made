@@ -228,7 +228,7 @@ final class AgenticUseKPICard: AgenticUseCardView {
         let zoom = AgenticUseLayout.zoom
         guard measuredZoom != zoom else { return }
         measuredZoom = zoom
-        let valueFont = CockpitTypography.font(.metric)
+        let valueFont = PilotTypography.font(.metric)
         let deltaFont = AgenticUseLayout.font(.caption, weight: .semibold)
         measuredValueWidth = ceil(max((metric.value as NSString).size(withAttributes: [.font: valueFont]).width,
                                      valueLabel.transitionWidth)) + 6
@@ -238,7 +238,7 @@ final class AgenticUseKPICard: AgenticUseCardView {
         self.metric = metric
         displayedNumber = metric.number
         super.init(title: metric.title)
-        valueLabel.font = CockpitTypography.font(.metric)
+        valueLabel.font = PilotTypography.font(.metric)
         for child in [valueLabel, deltaLabel, caption, sparkline] { addSubview(child) }
         update(metric: metric)
     }
@@ -277,7 +277,7 @@ final class AgenticUseKPICard: AgenticUseCardView {
         titleLabel.font = AgenticUseLayout.font(.body, weight: .medium)
         titleLabel.textColor = .secondaryLabelColor
         titleLabel.frame = NSRect(x: inset, y: 10 * zoom, width: width, height: 18 * zoom)
-        let valueFont = CockpitTypography.font(.metric)
+        let valueFont = PilotTypography.font(.metric)
         valueLabel.font = valueFont
         let valueWidth = min(width, measuredValueWidth)
         valueLabel.frame = NSRect(x: inset, y: 31 * zoom, width: valueWidth, height: 28 * zoom)
@@ -317,7 +317,7 @@ final class AgenticUseNumericTextField: NSTextField {
     private(set) var renderedGlyphs: [Glyph] = []
     private var targetGlyphs: [Glyph] = []
     private var transitionWidthInFontUnits: CGFloat = 0
-    var transitionWidth: CGFloat { transitionWidthInFontUnits * (font?.pointSize ?? CockpitTypography.font(.metric).pointSize) }
+    var transitionWidth: CGFloat { transitionWidthInFontUnits * (font?.pointSize ?? PilotTypography.font(.metric).pointSize) }
     private(set) var isTransitioning = false
     private let rollTransition = AgenticUseDataTransition()
 
@@ -352,7 +352,7 @@ final class AgenticUseNumericTextField: NSTextField {
         guard text != stringValue || isTransitioning else { return }
         let source = isTransitioning ? renderedGlyphs : glyphs(for: stringValue)
         targetGlyphs = glyphs(for: text)
-        let font = font ?? CockpitTypography.font(.metric)
+        let font = font ?? PilotTypography.font(.metric)
         transitionWidthInFontUnits = (source + targetGlyphs).map {
             $0.x + ($0.text as NSString).size(withAttributes: [.font: font]).width / font.pointSize
         }.max() ?? 0
@@ -406,7 +406,7 @@ final class AgenticUseNumericTextField: NSTextField {
         let decimal = characters.firstIndex { String($0) == (Locale.current.decimalSeparator ?? ".") } ?? characters.count
         let firstDigit = characters.firstIndex(where: \.isNumber) ?? 0
         let lastDigit = characters.lastIndex(where: \.isNumber) ?? 0
-        let font = font ?? CockpitTypography.font(.metric)
+        let font = font ?? PilotTypography.font(.metric)
         // Glyph x is measured from the field's text anchor (leading, centre,
         // or trailing edge) so right-aligned values roll in place.
         let total = characters.reduce(CGFloat(0)) { $0 + (String($1) as NSString).size(withAttributes: [.font: font]).width / font.pointSize }

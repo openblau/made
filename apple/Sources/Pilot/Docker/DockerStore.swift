@@ -463,7 +463,7 @@ final class DockerStore {
             case .ECONNREFUSED:
                 return "The Docker socket is there, but no engine is answering on it."
             case .EACCES, .EPERM:
-                return "Cockpit doesn't have permission to open the Docker socket."
+                return "Pilot doesn't have permission to open the Docker socket."
             default:
                 break
             }

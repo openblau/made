@@ -1,7 +1,7 @@
 import AppKit
 
 @MainActor
-final class MockupTimelineView: NSView {
+final class MockupTimelineView: RRBackgroundView {
     private let document: MockupDocument
     private let trackView: MockupTimelineTrackView
     private lazy var playButton = RRButton("", symbol: "play.fill") { [weak self] in self?.document.togglePlayback() }
@@ -19,9 +19,8 @@ final class MockupTimelineView: NSView {
         self.document = document
         trackView = MockupTimelineTrackView(document: document)
         super.init(frame: .zero)
-        wantsLayer = true
-        layer?.backgroundColor = NSColor(white: 0.11, alpha: 1).cgColor
-        layer?.cornerRadius = 10
+        fillColor = PilotPageCard.fillColor
+        PilotPageCard.round(self)
         setAccessibilityIdentifier("mockups.timeline")
         setAccessibilityLabel("Animation timeline")
 
@@ -47,14 +46,14 @@ final class MockupTimelineView: NSView {
         let transport = RRUI.stack([
             playButton, previousButton, nextButton, addButton, deleteButton,
             timeLabel, RRUI.spacer(), RRUI.label("Preset", size: 11, color: .secondaryLabelColor), motionPopup,
-        ], axis: .horizontal, spacing: CockpitPageLayout.controlGap)
+        ], axis: .horizontal, spacing: PilotPageLayout.controlGap)
         let transition = RRUI.stack([
             RRUI.label("Transition", size: 11, color: .secondaryLabelColor), easingPopup,
             RRUI.label("Duration", size: 11, color: .secondaryLabelColor), durationSlider, durationLabel,
             RRUI.spacer(),
-        ], axis: .horizontal, spacing: CockpitPageLayout.controlGap)
-        let stack = RRUI.stack([transport, transition, trackView], spacing: CockpitPageLayout.controlGap)
-        stack.edgeInsets = NSEdgeInsets(top: 0, left: CockpitPageLayout.margin, bottom: CockpitPageLayout.margin, right: CockpitPageLayout.margin)
+        ], axis: .horizontal, spacing: PilotPageLayout.controlGap)
+        let stack = RRUI.stack([transport, transition, trackView], spacing: PilotPageLayout.controlGap)
+        stack.edgeInsets = NSEdgeInsets(top: 0, left: PilotPageLayout.margin, bottom: PilotPageLayout.margin, right: PilotPageLayout.margin)
         RRUI.pin(stack, to: self, inset: 0)
         trackView.heightAnchor.constraint(equalToConstant: 88).isActive = true
         heightAnchor.constraint(equalToConstant: 170).isActive = true

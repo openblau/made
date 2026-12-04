@@ -155,7 +155,7 @@ enum MockupDeviceLibrary {
         }
 
         """
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("CockpitMockups", isDirectory: true)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("PilotMockups", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let name = url.deletingPathExtension().lastPathComponent + "-" +
             variants.sorted { $0.key < $1.key }.map { "\($0.key)_\($0.value)" }.joined(separator: "-") + ".usda"
@@ -542,7 +542,7 @@ private extension simd_float4x4 {
 
 /// Apple's rigged iPhone Duo (`V68.usdz`) from the user's own Xcode install.
 /// It folds through a 31-joint skeleton whose authored animation includes a
-/// symmetric fold (frames 260 flat → 380 closed, 24 fps). Cockpit never ships
+/// symmetric fold (frames 260 flat → 380 closed, 24 fps). Pilot never ships
 /// or copies the file: it loads it in place, only when the bytes match the
 /// pinned version (node names are version-specific), and otherwise falls back
 /// to the bundled AR model with its fixed Landscape pose.

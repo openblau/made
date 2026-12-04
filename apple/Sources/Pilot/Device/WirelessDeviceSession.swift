@@ -13,15 +13,15 @@ final class WirelessDeviceSession {
 
     init(paneID: UUID) {
         // Unique Bonjour name for simultaneous Device panes, under 63 UTF-8 bytes.
-        receiverName = "Cockpit \(paneID.uuidString.prefix(4))"
+        receiverName = "Pilot \(paneID.uuidString.prefix(4))"
     }
 
     func start() {
         stop()
         isEnabled = true
-        guard let executable = Bundle.main.url(forAuxiliaryExecutable: "CockpitAirPlayReceiver"),
+        guard let executable = Bundle.main.url(forAuxiliaryExecutable: "PilotAirPlayReceiver"),
               FileManager.default.isExecutableFile(atPath: executable.path) else {
-            status = .failed("This build is missing the wireless receiver. Rebuild or update Cockpit.")
+            status = .failed("This build is missing the wireless receiver. Rebuild or update Pilot.")
             return
         }
         let renderer = AirPlayVideoRenderer()
@@ -67,7 +67,7 @@ final class WirelessDeviceView: NSView {
         appearance = NSAppearance(named: .darkAqua)
         let header = NSStackView()
         header.spacing = 8
-        let title = CockpitUI.label("Wireless Device", size: 13, weight: .semibold)
+        let title = PilotUI.label("Wireless Device", size: 13, weight: .semibold)
         title.lineBreakMode = .byTruncatingTail
         title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         header.addArrangedSubview(title)
@@ -111,7 +111,7 @@ final class WirelessInstructionsView: NSView {
     private var probeWidth: CGFloat = 0
 
     init(session: WirelessDeviceSession) {
-        receiverName = CockpitUI.label(session.receiverName, size: 20, weight: .bold)
+        receiverName = PilotUI.label(session.receiverName, size: 20, weight: .bold)
         receiverName.isSelectable = true
         receiverName.alignment = .center
         receiverName.lineBreakMode = .byTruncatingTail
@@ -136,7 +136,7 @@ final class WirelessInstructionsView: NSView {
             fullLabels.append(receiverName)
             if case .pairing(let code) = session.status {
                 addLabel("Enter this code on your device")
-                let codeLabel = CockpitUI.label(code, size: 25, weight: .medium)
+                let codeLabel = PilotUI.label(code, size: 25, weight: .medium)
                 codeLabel.usesMonospacedFont = true
                 codeLabel.isSelectable = true
                 codeLabel.setAccessibilityLabel("Pairing code \(code)")
@@ -169,7 +169,7 @@ final class WirelessInstructionsView: NSView {
     required init?(coder: NSCoder) { nil }
 
     private func addLabel(_ text: String, headline: Bool = false) {
-        let label = CockpitUI.label(text, size: headline ? 15 : 12, weight: headline ? .semibold : .regular)
+        let label = PilotUI.label(text, size: headline ? 15 : 12, weight: headline ? .semibold : .regular)
         label.alignment = .center
         content.addArrangedSubview(label)
         label.widthAnchor.constraint(lessThanOrEqualTo: content.widthAnchor).isActive = true

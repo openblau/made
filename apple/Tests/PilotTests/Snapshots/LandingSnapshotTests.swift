@@ -55,9 +55,9 @@ final class LandingSnapshotTests: XCTestCase {
             fixtures.container.mainContext.insert(RemoteDesktopConnection(
                 host: "mini-m4-0\(index).example.test", nickname: "Build Mac \(index)", username: "developer", sortOrder: index))
         }
-        let cache = CockpitPaneControllerCache()
+        let cache = PilotPaneControllerCache()
         defer { cache.closeAll() }
-        let shell = CockpitWindowController(
+        let shell = PilotWindowController(
             store: fixtures.workspace, extensionController: ExtensionWorkspaceController(modelContext: fixtures.container.mainContext),
             surface: .main, defaults: fixtures.defaults, isLive: false, paneCache: cache,
             paneFactory: { _, _ in
@@ -109,7 +109,7 @@ final class LandingSnapshotTests: XCTestCase {
             shell.select(selection)
             if scene == "workspace" {
                 shell.toggleInspector()
-                for tab in descendants(try XCTUnwrap(window.contentView)).compactMap({ $0 as? CockpitPaneTab }) {
+                for tab in descendants(try XCTUnwrap(window.contentView)).compactMap({ $0 as? PilotPaneTab }) {
                     tab.updateStatus(agentName: nil, isDirty: true)
                 }
             }
@@ -160,13 +160,13 @@ final class LandingSnapshotTests: XCTestCase {
         shell.featureToolbarFactory = nil
         let opening = workspace.addPane(kind: .terminal, side: .right, chooseModeOnOpen: true)
         shell.refresh()
-        let picker = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? CockpitNewTabView }.first)
+        let picker = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? PilotNewTabView }.first)
         try capture(picker, name: "new-tab-placeholder")
         _ = workspace.removePane(opening)
         shell.refresh()
 
         let number = AgenticUseNumericTextField(labelWithString: "")
-        number.font = CockpitTypography.font(.metric)
+        number.font = PilotTypography.font(.metric)
         number.frame = NSRect(x: 20, y: 30, width: 360, height: 32)
         let numberWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 100),
                                     styleMask: [.borderless], backing: .buffered, defer: false)
@@ -251,7 +251,7 @@ final class LandingSnapshotTests: XCTestCase {
                 add(attachment)
                 assets.append(SnapshotAsset(scene: scene.rawValue, appearance: appearance, file: name,
                                             width: options.width * options.scale, height: options.height * options.scale,
-                                            scale: options.scale, alt: "Cockpit — \(scene.caption.lowercased()) (\(appearance) mode)"))
+                                            scale: options.scale, alt: "Pilot — \(scene.caption.lowercased()) (\(appearance) mode)"))
             }
         }
         let encoder = JSONEncoder()

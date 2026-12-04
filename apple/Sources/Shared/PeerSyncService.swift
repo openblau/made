@@ -311,7 +311,7 @@ final class PeerSyncService: NSObject, @unchecked Sendable {
             adv.startAdvertisingPeer()
 
         case .browser:
-            updateStatus(restarting ? "Restarting Cockpit discovery" : "Browsing for Cockpit sync service")
+            updateStatus(restarting ? "Restarting Pilot discovery" : "Browsing for Pilot sync service")
             browser?.stopBrowsingForPeers()
             browser = nil
             guard discoversPeers else { return }
@@ -373,7 +373,7 @@ final class PeerSyncService: NSObject, @unchecked Sendable {
             try transport.send(envelope, toPeers: [activePeer], with: mode)
             return true
         } catch {
-            updateStatus("Could not send to Cockpit: \(error.localizedDescription)")
+            updateStatus("Could not send to Pilot: \(error.localizedDescription)")
             return false
         }
     }
@@ -681,7 +681,7 @@ extension PeerSyncService: MCNearbyServiceBrowserDelegate {
             guard let self, self.browser === browser else { return }
             self.clearPendingPairing(
                 for: peerID,
-                status: "Lost Cockpit sync peer \(peerID.displayName)"
+                status: "Lost Pilot sync peer \(peerID.displayName)"
             )
             self.scheduleReconnect()
         }
@@ -756,7 +756,7 @@ private extension PeerSyncService {
             trusted: authenticator.peerPublicKeyBase64
         ) {
         case .trusted:
-            updateStatus("Inviting trusted Cockpit sync peer \(peerID.displayName)")
+            updateStatus("Inviting trusted Pilot sync peer \(peerID.displayName)")
             browser.invitePeer(
                 peerID,
                 to: session,
@@ -782,7 +782,7 @@ private extension PeerSyncService {
             }
 
         case .reject:
-            updateStatus("Ignored Cockpit sync service without a valid identity")
+            updateStatus("Ignored Pilot sync service without a valid identity")
         }
     }
 }

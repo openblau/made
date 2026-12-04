@@ -107,19 +107,19 @@ extension DroneConnectionIssue {
     var recoveryInstruction: String {
         switch self {
         case .transportUnavailable:
-            "Secure transport is unavailable. Check the worker installation, then retry. Cockpit will not use Local as a substitute."
+            "Secure transport is unavailable. Check the worker installation, then retry. Pilot will not use Local as a substitute."
         case .connectionFailed, .timedOut, .disconnected, .heartbeatTimedOut:
             "Check that droned is running and the Mac is on this network, then retry."
         case .pairingRequired:
             "Approve this Drone in the pairing ceremony, then retry."
         case .unauthorized:
-            "Approve Cockpit on the Drone again. No work was sent."
+            "Approve Pilot on the Drone again. No work was sent."
         case .revoked:
             "Pair again to create a new approval. The old pin remains revoked."
         case .identityMismatch:
             "The endpoint presented a different identity. Verify the Mac before pairing again; the saved pin was not replaced."
         case .incompatible:
-            "Update Cockpit or droned so they share a protocol version, then retry."
+            "Update Pilot or droned so they share a protocol version, then retry."
         case .busy:
             "The Drone is at its connection or job limit. Retry after existing work finishes."
         case .remoteRejected:

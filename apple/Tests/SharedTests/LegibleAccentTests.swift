@@ -1,9 +1,9 @@
 import SwiftUI
 import Testing
 import UIKit
-@testable import Copilot
+@testable import Walkie
 
-/// The iOS legible accent behind Walkie's and Kneeboard's prominent buttons
+/// The iOS legible accent behind Walkie's and Copilot's prominent buttons
 /// (`liquidGlassButtonStyle(prominent: true)`). White on the plain system
 /// blue measured 3.5:1 (light) and 3.2:1 (dark) on screen, under TYPE-3.
 @Suite("Legible accent fill (iOS)")

@@ -138,7 +138,7 @@ actor AndroidInputInjector {
         child.standardError = errors
         // Invariant (#445): a write to a shell that already exited must fail
         // with a catchable EPIPE, never raise SIGPIPE — whose default action
-        // terminates Cockpit with every open pane and agent. `isRunning` can't
+        // terminates Pilot with every open pane and agent. `isRunning` can't
         // guard this: adb may exit between the check and the write. Refuse to
         // launch rather than hand out a descriptor that could kill the app.
         guard fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else {

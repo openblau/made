@@ -21,7 +21,7 @@ final class TerminalFastCommandToolbarField: NSView, NSTextFieldDelegate {
         super.init(frame: NSRect(x: 0, y: 0, width: 360, height: 28))
         field.stringValue = TerminalFastCommandStore.command(for: pane.id)
         field.placeholderString = "Fast Command"
-        field.font = CockpitTypography.font(size: 13, weight: .medium, monospaced: true)
+        field.font = PilotTypography.font(size: 13, weight: .medium, monospaced: true)
         field.delegate = self
         field.target = self
         field.action = #selector(run)
@@ -49,7 +49,7 @@ final class TerminalFastCommandToolbarField: NSView, NSTextFieldDelegate {
     }
 
     @objc private func updateFont() {
-        field.font = CockpitTypography.font(size: 13, weight: .medium, monospaced: true)
+        field.font = PilotTypography.font(size: 13, weight: .medium, monospaced: true)
     }
 
     @objc private func run() {

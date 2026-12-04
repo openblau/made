@@ -132,7 +132,7 @@ struct LegibleAccentTests {
     }
 
     /// The prominent-button and segmented fill as AppKit draws it, in every
-    /// appearance Cockpit runs in, plus the system red a destructive fill
+    /// appearance Pilot runs in, plus the system red a destructive fill
     /// would use (white on it is under 4.5:1 until darkened).
     @Test(arguments: [NSAppearance.Name.aqua, .darkAqua, .accessibilityHighContrastAqua, .accessibilityHighContrastDarkAqua])
     func resolvedColorClearsTheFloor(_ name: NSAppearance.Name) throws {

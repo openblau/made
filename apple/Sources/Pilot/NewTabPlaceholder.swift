@@ -100,6 +100,8 @@ struct NewTabRow: Equatable {
     enum Action: Equatable {
         case push(NewTabPage)
         case open(NewTabChoice)
+        case selectWorkspace(UUID)
+        case createWorkspace
         case revealInFinder
         case refresh
         /// A non-interactive group heading inside a long list.
@@ -547,7 +549,7 @@ final class NewTabLiveSource: NewTabContentSource {
         if session.isCameraPermissionDenied {
             return NewTabContent(rows: [openPaneRow(.device, nil, title: "Open Camera Setup"), wireless],
                                  message: NewTabMessage(title: "Camera Access Required",
-                                                        detail: "Cockpit needs camera permission to mirror the iPhone screen."))
+                                                        detail: "Pilot needs camera permission to mirror the iPhone screen."))
         }
         let rows = session.devices.map { device in
             NewTabRow(id: device.id, title: device.name, detail: device.detail, symbol: "apps.iphone", action: .open(.appleDevice(device)))
@@ -642,18 +644,18 @@ final class NewTabLiveSource: NewTabContentSource {
 /// type a path such as T A (agentic terminal) or S A 1 (first Apple simulator)
 /// without waiting for the slide transition to finish.
 @MainActor
-final class CockpitNewTabView: NSView {
+final class PilotNewTabView: NSView {
     let pane: Pane
     var onChange: (() -> Void)?
     private let source: NewTabContentSource
     private let backButton = NSButton()
-    private let heading = CockpitUI.label("", role: .sectionTitle)
-    private let hint = CockpitUI.label("", size: 11, color: .tertiaryLabelColor)
+    private let heading = PilotUI.label("", role: .sectionTitle)
+    private let hint = PilotUI.label("", size: 11, color: .tertiaryLabelColor)
     private let pageHost = NSView()
     private var pageView: NewTabPageView?
     private var content = NewTabContent(rows: [])
     private var highlightedID: String?
-    private lazy var observation = CockpitObservation(owner: self) { $0.renderContent() }
+    private lazy var observation = PilotObservation(owner: self) { $0.renderContent() }
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { pane.isChoosingMode }
 
@@ -759,7 +761,7 @@ final class CockpitNewTabView: NSView {
             if let rootPath { NSWorkspace.shared.open(URL(fileURLWithPath: rootPath)) }
         case .refresh:
             (source as? NewTabLiveSource)?.refresh(currentPage, rootPath: rootPath)
-        case .header:
+        case .header, .selectWorkspace, .createWorkspace:
             break
         }
     }
@@ -861,8 +863,7 @@ final class CockpitNewTabView: NSView {
 
     override func layout() {
         super.layout()
-        let zoom = CGFloat(CockpitUIZoomController.shared.factor)
-        let width = min(440 * zoom, max(0, bounds.width - 32))
+        let width = PilotChooserLayout.width(in: bounds.width)
         let left = (bounds.width - width) / 2
         let headingHeight = heading.intrinsicContentSize.height
         let hintHeight = hint.intrinsicContentSize.height
@@ -908,12 +909,12 @@ final class NewTabPageView: NSScrollView {
 
     required init?(coder: NSCoder) { nil }
 
-    private var rowHeight: CGFloat { 36 * CGFloat(CockpitUIZoomController.shared.factor) }
-    private var headerHeight: CGFloat { 26 * CGFloat(CockpitUIZoomController.shared.factor) }
+    private var rowHeight: CGFloat { 36 * CGFloat(PilotUIZoomController.shared.factor) }
+    private var headerHeight: CGFloat { 26 * CGFloat(PilotUIZoomController.shared.factor) }
 
     private func height(for row: NewTabRow) -> CGFloat {
         if row.isHeader { return headerHeight }
-        return row.serverIsLive == nil ? rowHeight : 40 * CGFloat(CockpitUIZoomController.shared.factor)
+        return row.serverIsLive == nil ? rowHeight : 40 * CGFloat(PilotUIZoomController.shared.factor)
     }
 
     private func spacing(after row: NewTabRow) -> CGFloat {
@@ -993,8 +994,8 @@ final class NewTabPageView: NSScrollView {
 @MainActor
 private final class NewTabMessageView: NSView {
     private let spinner = NSProgressIndicator()
-    private let title = CockpitUI.label("", size: 12, weight: .medium, color: .secondaryLabelColor)
-    private let detail = CockpitUI.label("", size: 11, color: .tertiaryLabelColor)
+    private let title = PilotUI.label("", size: 12, weight: .medium, color: .secondaryLabelColor)
+    private let detail = PilotUI.label("", size: 11, color: .tertiaryLabelColor)
     private var isLoading = false
     override var isFlipped: Bool { true }
 
@@ -1054,8 +1055,8 @@ private final class NewTabRowView: NSView {
     private(set) var row: NewTabRow?
     var isHighlighted = false { didSet { if isHighlighted != oldValue { updateAppearance() } } }
     private let icon = NSImageView()
-    private let title = CockpitUI.label("", size: 13)
-    private let detail = CockpitUI.label("", size: 11, color: .secondaryLabelColor)
+    private let title = PilotUI.label("", size: 13)
+    private let detail = PilotUI.label("", size: 11, color: .secondaryLabelColor)
     private let chevron = NSImageView()
     private let badge = NewTabKeyBadge()
     private let serverIndicator = NSView()
@@ -1088,7 +1089,7 @@ private final class NewTabRowView: NSView {
 
     func configure(_ row: NewTabRow, highlighted: Bool) {
         self.row = row
-        let zoom = CGFloat(CockpitUIZoomController.shared.factor)
+        let zoom = CGFloat(PilotUIZoomController.shared.factor)
         title.baseFontSize = row.isHeader ? 11 : 13
         title.fontWeight = row.isHeader ? .semibold : (row.serverIsLive == nil ? .regular : .medium)
         title.textColor = row.isHeader ? .secondaryLabelColor : .labelColor
@@ -1109,7 +1110,10 @@ private final class NewTabRowView: NSView {
         portBadge.isHidden = row.serverIsLive == nil || row.port == nil
         // The port badge replaces the address line on server rows.
         if row.serverIsLive != nil, row.port != nil { detail.isHidden = true }
-        if case .push = row.action { chevron.isHidden = false } else { chevron.isHidden = true }
+        switch row.action {
+        case .push, .selectWorkspace: chevron.isHidden = false
+        default: chevron.isHidden = true
+        }
         badge.key = row.shortcut
         badge.isHidden = row.shortcut == nil || row.isHeader
         alphaValue = row.isEnabled ? 1 : 0.4
@@ -1135,7 +1139,7 @@ private final class NewTabRowView: NSView {
 
     override func layout() {
         super.layout()
-        let zoom = CGFloat(CockpitUIZoomController.shared.factor)
+        let zoom = CGFloat(PilotUIZoomController.shared.factor)
         let height = bounds.height
         highlightGlass?.frame = bounds
         layer?.cornerRadius = height / 2
@@ -1166,7 +1170,7 @@ private final class NewTabRowView: NSView {
         }
         let iconSize = 20 * zoom
         icon.frame = NSRect(x: 10, y: (height - iconSize) / 2, width: iconSize, height: iconSize)
-        let badgeSize = NSSize(width: 24 * zoom, height: 24 * zoom)
+        let badgeSize = NSSize(width: max(24 * zoom, badge.preferredWidth), height: 24 * zoom)
         badge.frame = NSRect(x: bounds.width - 8 - badgeSize.width, y: (height - badgeSize.height) / 2,
                              width: badgeSize.width, height: badgeSize.height)
         let chevronWidth: CGFloat = chevron.isHidden ? 0 : 12
@@ -1254,14 +1258,14 @@ extension NewTabRowView {
 
 @MainActor
 final class NewTabKeyBadge: NSView {
-    private let label = CockpitUI.label("", size: 12, weight: .semibold, color: .labelColor)
+    private let label = PilotUI.label("", size: 12, weight: .semibold, color: .labelColor)
+    var preferredWidth: CGFloat { label.intrinsicContentSize.width + 10 * CGFloat(PilotUIZoomController.shared.factor) }
     var key: String? { didSet { label.stringValue = key?.uppercased() ?? ""; needsLayout = true } }
 
     init() {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = 6
-        layer?.borderWidth = 1
         label.alignment = .center
         addSubview(label)
         setAccessibilityElement(false)
@@ -1285,7 +1289,6 @@ final class NewTabKeyBadge: NSView {
     override func updateLayer() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
-            layer?.borderColor = NSColor.separatorColor.cgColor
         }
     }
 }

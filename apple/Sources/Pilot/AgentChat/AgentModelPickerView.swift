@@ -18,13 +18,14 @@ struct AgentModelPickerState: Equatable {
         var group: String?
         var isCurrent: Bool
         var isFavorite: Bool
-        /// Loading/retry status: no keycap or favorite toggle.
+        /// Loading/retry status: no favorite toggle.
         var isPlaceholder: Bool
-        /// false dims the row and ignores clicks and ⌘N even when the picker
+        /// false dims the row and ignores clicks even when the picker
         /// is editable (a running-agent model the session cannot select now).
         var isEnabled = true
         /// Tooltip for a disabled row, in place of `detail`.
         var disabledReason: String?
+        var supportedLevels: Set<String>?
 
         var identity: String { "\(agent.rawValue)\u{1F}\(modelID)" }
     }
@@ -45,8 +46,9 @@ struct AgentModelPickerState: Equatable {
     var reasoningTitle: String?
     /// Empty hides the column.
     var reasoning: [Choice]
-    /// nil hides Standard | Fast.
-    var fast: Bool?
+    var canSelectReasoningHeader = true
+    /// Includes the speed choices advertised for the active model.
+    var fast: ACPConfigOption?
     /// nil hides the mode button.
     var modeName: String?
     var modeChoices: [Choice]
@@ -60,7 +62,8 @@ enum AgentModelPickerAction: Equatable {
     case selectModel(agent: ChatAgent, modelID: String)
     case toggleFavorite(agent: ChatAgent, modelID: String)
     case selectReasoning(String)
-    case setFast(Bool)
+    case selectModelAndReasoning(agent: ChatAgent, model: String, level: String)
+    case setFast(String)
     case selectMode(String)
     case dismiss
 }
@@ -68,7 +71,7 @@ enum AgentModelPickerAction: Equatable {
 /// Layout of the popover in points at 1× UI zoom, measured from the reference.
 struct AgentModelPickerMetrics {
     var scale: CGFloat
-    var width: CGFloat { 552 * scale }
+    var width: CGFloat { 600 * scale }
     var rail: CGFloat { 46 * scale }
     var reasoning: CGFloat { 192 * scale }
     var header: CGFloat { 46 * scale }
@@ -76,10 +79,11 @@ struct AgentModelPickerMetrics {
     var footer: CGFloat { 46 * scale }
     var row: CGFloat { 34 * scale }
     var groupHeader: CGFloat { 26 * scale }
+    /// Reasoning level titles: tall enough for "Extra high" on two lines.
+    var levelHeader: CGFloat { 34 * scale }
     var inset: CGFloat { 12 * scale }
     var listTop: CGFloat { 10 * scale }
     static let collapsedRowCount = 4
-    static let shortcutCount = 4
 
     func height(footer visible: Bool) -> CGFloat { header + body + (visible ? footer : 0) }
 }
@@ -120,8 +124,7 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
 
     private let listScroll = NSScrollView()
     private let listDocument = AgentModelPickerFlippedView()
-    private let reasoningScroll = NSScrollView()
-    private let reasoningDocument = AgentModelPickerFlippedView()
+    private(set) var effortCells: [[AgentModelEffortCell]] = []
     private var surface: AgentModelPickerSurfaceView { view as! AgentModelPickerSurfaceView }
     /// Hosts every control, inset from the surface by the popover's safe area.
     var root: AgentModelPickerRootView { surface.content }
@@ -134,11 +137,10 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
 
     required init?(coder: NSCoder) { nil }
 
-    var metrics: AgentModelPickerMetrics { AgentModelPickerMetrics(scale: CGFloat(CockpitUIZoomController.shared.factor)) }
+    var metrics: AgentModelPickerMetrics { AgentModelPickerMetrics(scale: CGFloat(PilotUIZoomController.shared.factor)) }
     var query: String { searchField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines) }
     var isReasoningVisible: Bool { state.reasoningTitle != nil && !state.reasoning.isEmpty }
     var isFooterVisible: Bool { state.fast != nil || state.modeName != nil }
-    var keycapCount: Int { rowViews.filter { !$0.keycap.isHidden }.count }
 
     override func loadView() {
         let surface = AgentModelPickerSurfaceView()
@@ -148,23 +150,22 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
         surface.setAccessibilityLabel("Model picker")
         view = surface
         configureSearchField()
-        for scroll in [listScroll, reasoningScroll] {
-            scroll.drawsBackground = false
-            scroll.hasVerticalScroller = true
-            scroll.autohidesScrollers = true
-            scroll.scrollerStyle = .overlay
-            scroll.horizontalScrollElasticity = .none
-        }
+        listScroll.drawsBackground = false
+        listScroll.hasVerticalScroller = true
+        listScroll.autohidesScrollers = true
+        listScroll.scrollerStyle = .overlay
+        listScroll.horizontalScrollElasticity = .none
         listScroll.documentView = listDocument
-        reasoningScroll.documentView = reasoningDocument
+        listScroll.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(scrollPositionChanged),
+                                               name: NSView.boundsDidChangeNotification, object: listScroll.contentView)
         listScroll.setAccessibilityIdentifier("agent-model-picker.models")
-        reasoningScroll.setAccessibilityIdentifier("agent-model-picker.reasoning-list")
         showMoreButton.onPress = { [weak self] in self?.expand() }
         showMoreButton.setAccessibilityIdentifier("agent-model-picker.show-more")
         reasoningLabel.setAccessibilityIdentifier("agent-model-picker.reasoning-title")
         fastToggle.onChange = { [weak self] value in self?.perform(.setFast(value), editing: true) }
         modeButton.onPress = { [weak self] in self?.showModeMenu() }
-        for subview in [searchField, listScroll, reasoningLabel, reasoningTitleLabel, reasoningScroll, fastToggle, modeButton] as [NSView] {
+        for subview in [searchField, listScroll, reasoningLabel, reasoningTitleLabel, fastToggle, modeButton] as [NSView] {
             root.addSubview(subview)
         }
         listDocument.addSubview(showMoreButton)
@@ -279,6 +280,10 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
         let filtered = Self.filter(state.rows, query: query)
         let collapsible = query.isEmpty && !isExpanded && filtered.count > AgentModelPickerMetrics.collapsedRowCount
         visibleRows = collapsible ? Array(filtered.prefix(AgentModelPickerMetrics.collapsedRowCount)) : filtered
+        if collapsible, isReasoningVisible, let current = filtered.first(where: \.isCurrent),
+           !visibleRows.contains(current) {
+            visibleRows.append(current)
+        }
         entries = []
         var lastGroup: String?
         for (index, row) in visibleRows.enumerated() {
@@ -287,12 +292,6 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
             entries.append(.row(index))
         }
         groupLabels.forEach { $0.removeFromSuperview() }
-        var shortcut = 0
-        let shortcuts: [Int?] = visibleRows.map { row in
-            guard !row.isPlaceholder, shortcut < AgentModelPickerMetrics.shortcutCount else { return nil }
-            shortcut += 1
-            return shortcut
-        }
         // Same rows in the same order (a favorite toggled, a model selected,
         // editability flipped): reconfigure in place so hover, the visible
         // star and VoiceOver focus survive. Anything else rebuilds.
@@ -300,13 +299,13 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
             && rowViews.allSatisfy { $0.scale == metrics.scale }
         if reusable {
             for (index, view) in rowViews.enumerated() {
-                view.configure(row: visibleRows[index], shortcut: shortcuts[index], enabled: isEnabled(visibleRows[index]))
+                view.configure(row: visibleRows[index], enabled: isEnabled(visibleRows[index]))
             }
         } else {
             rowViews.forEach { $0.removeFromSuperview() }
             hoveredIndex = nil
             rowViews = visibleRows.enumerated().map { index, row in
-                let view = AgentModelPickerRowView(row: row, shortcut: shortcuts[index], enabled: isEnabled(row), scale: metrics.scale)
+                let view = AgentModelPickerRowView(row: row, enabled: isEnabled(row), scale: metrics.scale)
                 view.callbacks = .init(
                     select: { [weak self] in self?.select(rowAt: index) },
                     toggleFavorite: { [weak self] in self?.onAction(.toggleFavorite(agent: row.agent, modelID: row.modelID)) },
@@ -326,7 +325,7 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
         }
         if let highlightedIndex, highlightedIndex >= visibleRows.count { self.highlightedIndex = nil }
         applyHighlight()
-        showMoreButton.isHidden = !collapsible
+        showMoreButton.isHidden = visibleRows.count == filtered.count
         showMoreButton.setLinkStyle("Show more", size: 15, color: .textMuted)
         showMoreButton.attributedTitle = NSAttributedString(string: "Show more", attributes: [
             .font: AgentChatText.font(15), .foregroundColor: AgentChatPalette.color(.textMuted),
@@ -341,23 +340,40 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
         reasoningButtons.forEach { $0.removeFromSuperview() }
         let visible = isReasoningVisible
         for label in [reasoningLabel, reasoningTitleLabel] { label.isHidden = !visible }
-        reasoningScroll.isHidden = !visible
+        for cells in effortCells { cells.forEach { $0.removeFromSuperview() } }
+        effortCells = []
         AgentChatText.apply(reasoningLabel, text: "Reasoning", font: AgentChatText.font(15), color: .textMuted)
         AgentChatText.apply(reasoningTitleLabel, text: state.reasoningTitle ?? "", font: AgentChatText.font(13), color: .textMuted)
         reasoningTitleLabel.alignment = .right
         guard visible else { reasoningButtons = []; return }
         reasoningButtons = state.reasoning.enumerated().map { index, choice in
-            let button = AgentModelPickerChoiceButton(choice: choice, enabled: state.isEditable, scale: metrics.scale)
+            let button = AgentModelPickerChoiceButton(choice: choice, enabled: state.isEditable && state.canSelectReasoningHeader, scale: metrics.scale)
             button.onPress = { [weak self] in self?.perform(.selectReasoning(choice.id), editing: true) }
             button.onArrow = { [weak self] step in self?.focusReasoning(index + step) }
-            reasoningDocument.addSubview(button)
+            listDocument.addSubview(button)
             return button
+        }
+        effortCells = visibleRows.map { row in
+            guard !row.isPlaceholder else { return [] }
+            return state.reasoning.map { choice in
+                let cell = AgentModelEffortCell(model: row.name, level: choice.name,
+                                                selected: row.isCurrent && choice.isCurrent)
+                cell.isHidden = row.supportedLevels?.contains(choice.id) == false
+                cell.isEnabled = !cell.isHidden && isEnabled(row)
+                cell.onPick = { [weak self] in
+                    let action: AgentModelPickerAction = choice.id.isEmpty ? .selectModel(agent: row.agent, modelID: row.modelID)
+                        : .selectModelAndReasoning(agent: row.agent, model: row.modelID, level: choice.id)
+                    self?.perform(action, editing: true)
+                }
+                listDocument.addSubview(cell)
+                return cell
+            }
         }
     }
 
     private func renderFooter() {
         fastToggle.isHidden = state.fast == nil
-        fastToggle.configure(fast: state.fast ?? false, enabled: state.isEditable, scale: metrics.scale)
+        fastToggle.configure(option: state.fast, enabled: state.isEditable)
         modeButton.isHidden = state.modeName == nil
         modeButton.scale = metrics.scale
         modeButton.modeName = state.modeName ?? ""
@@ -365,7 +381,6 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
         modeButton.isEnabled = state.isEditable && !state.modeChoices.isEmpty
         modeButton.toolTip = state.modeChoices.first { $0.isCurrent }?.detail
         root.showsFooter = isFooterVisible
-        root.showsReasoning = isReasoningVisible
     }
 
     // MARK: - Layout
@@ -375,36 +390,27 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
         let m = metrics
         let bounds = root.bounds
         let footerTop = isFooterVisible ? bounds.height - m.footer : bounds.height
-        let middleMaxX = isReasoningVisible ? bounds.width - m.reasoning : bounds.width
+        let railX = bounds.width - m.rail
         root.metrics = m
-        // Rail: ★ above a hairline, then one tab per provider.
         let tab = 36 * m.scale
         for (index, button) in railButtons.enumerated() {
             let center = index == 0 ? 26 * m.scale : 71 * m.scale + CGFloat(index - 1) * 40 * m.scale
-            button.frame = NSRect(x: 0, y: center - tab / 2, width: m.rail, height: tab)
+            button.frame = NSRect(x: railX, y: center - tab / 2, width: m.rail, height: tab)
         }
-        // Middle column: search, hairline, rows.
+        let listWidth = railX
+        let effortWidth = isReasoningVisible ? max(m.reasoning, min(listWidth * 0.57, CGFloat(reasoningButtons.count) * 56 * m.scale)) : 0
+        let modelWidth = listWidth - effortWidth
         let searchHeight = ceil(searchField.intrinsicContentSize.height)
-        searchField.frame = NSRect(x: m.rail + m.inset - 4 * m.scale, y: (m.header - searchHeight) / 2,
-                                   width: middleMaxX - m.rail - m.inset * 2 + 4 * m.scale, height: searchHeight)
-        listScroll.frame = NSRect(x: m.rail, y: m.header, width: middleMaxX - m.rail, height: max(0, footerTop - m.header))
-        layoutList(width: middleMaxX - m.rail)
-        // Reasoning column.
-        let columnX = bounds.width - m.reasoning
+        searchField.frame = NSRect(x: m.inset, y: (m.header - searchHeight) / 2,
+                                   width: modelWidth - 2 * m.inset, height: searchHeight)
         let labelHeight = AgentModelPickerDrawing.fit(reasoningLabel).height
-        reasoningLabel.frame = NSRect(x: columnX + 13 * m.scale, y: (m.header - labelHeight) / 2,
+        reasoningLabel.frame = NSRect(x: modelWidth, y: (m.header - labelHeight) / 2,
                                       width: AgentModelPickerDrawing.fit(reasoningLabel).width, height: labelHeight)
-        let titleHeight = AgentModelPickerDrawing.fit(reasoningTitleLabel).height
         let titleX = reasoningLabel.frame.maxX + 8 * m.scale
-        reasoningTitleLabel.frame = NSRect(x: titleX, y: (m.header - titleHeight) / 2,
-                                           width: max(0, bounds.width - 11 * m.scale - titleX), height: titleHeight)
-        reasoningScroll.frame = NSRect(x: columnX, y: m.header, width: m.reasoning, height: max(0, footerTop - m.header))
-        var y = m.listTop
-        for button in reasoningButtons {
-            button.frame = NSRect(x: 8 * m.scale, y: y, width: m.reasoning - 16 * m.scale, height: m.row)
-            y += m.row
-        }
-        reasoningDocument.frame = NSRect(x: 0, y: 0, width: m.reasoning, height: max(y + m.listTop, reasoningScroll.contentSize.height))
+        reasoningTitleLabel.frame = NSRect(x: titleX, y: (m.header - labelHeight) / 2,
+                                           width: max(0, railX - m.inset - titleX), height: labelHeight)
+        listScroll.frame = NSRect(x: 0, y: m.header, width: listWidth, height: max(0, footerTop - m.header))
+        layoutList(width: listScroll.contentSize.width, effortWidth: effortWidth)
         // Footer.
         let fastSize = fastToggle.preferredSize
         fastToggle.frame = NSRect(x: 14 * m.scale, y: footerTop + (m.footer - fastSize.height) / 2,
@@ -414,10 +420,17 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
                                   width: modeSize.width, height: modeSize.height)
     }
 
-    private func layoutList(width: CGFloat) {
+    private func layoutList(width: CGFloat, effortWidth: CGFloat) {
         let m = metrics
-        let rowWidth = width - m.inset * 2
+        let modelWidth = width - effortWidth
+        let rowWidth = modelWidth - m.inset * 2
+        let step = (effortWidth - m.inset) / CGFloat(max(1, reasoningButtons.count))
         var y = m.listTop
+        for (index, button) in reasoningButtons.enumerated() {
+            button.frame = NSRect(x: modelWidth + CGFloat(index) * step, y: y, width: step, height: m.levelHeader)
+        }
+        if !reasoningButtons.isEmpty { y += m.levelHeader }
+
         var groupIndex = 0
         for entry in entries {
             switch entry {
@@ -431,6 +444,11 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
             case .row(let index):
                 rowViews[index].frame = NSRect(x: m.inset, y: y, width: rowWidth, height: m.row)
                 rowViews[index].needsLayout = true
+                if effortCells.indices.contains(index) {
+                    for (column, cell) in effortCells[index].enumerated() {
+                        cell.frame = NSRect(x: modelWidth + CGFloat(column) * step, y: y, width: step, height: m.row)
+                    }
+                }
                 y += m.row
             }
         }
@@ -462,13 +480,6 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
 
     func isEnabled(_ row: AgentModelPickerState.Row) -> Bool { state.isEditable && row.isEnabled }
 
-    /// ⌘1–⌘4: the Nth non-placeholder visible row.
-    func selectShortcut(_ number: Int) -> Bool {
-        guard let index = rowViews.firstIndex(where: { $0.keycap.text == "⌘\(number)" && !$0.keycap.isHidden }) else { return false }
-        select(rowAt: index)
-        return true
-    }
-
     func expand() {
         guard !isExpanded else { return }
         isExpanded = true
@@ -495,9 +506,21 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
     }
 
     private func hover(_ index: Int, inside: Bool) {
+        if inside, let previous = hoveredIndex, previous != index, rowViews.indices.contains(previous) {
+            rowViews[previous].setHovering(false)
+        }
         hoveredIndex = inside ? index : (hoveredIndex == index ? nil : hoveredIndex)
         if inside { highlightedIndex = index }
         applyHighlight()
+    }
+
+    @objc private func scrollPositionChanged() {
+        if let old = hoveredIndex, rowViews.indices.contains(old) {
+            rowViews[old].setHovering(false)
+            if highlightedIndex == old { highlightedIndex = nil; applyHighlight() }
+        }
+        hoveredIndex = nil
+        restoreHoverUnderPointer()
     }
 
     /// A rebuilt row gets no `mouseEntered` while the pointer rests on it,
@@ -594,8 +617,8 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
     /// Search → reasoning levels → footer → rail → search.
     private func updateKeyViewLoop() {
         var chain: [NSView] = [searchField]
-        chain += reasoningButtons.prefix(1).map { $0 as NSView }
-        if !fastToggle.isHidden { chain.append(fastToggle.isFastOn ? fastToggle.fast : fastToggle.standard) }
+        if let first = reasoningButtons.first, first.isEnabled { chain.append(first) }
+        if !fastToggle.isHidden { chain.append(fastToggle) }
         if !modeButton.isHidden { chain.append(modeButton) }
         chain += railButtons
         for (index, view) in chain.enumerated() { view.nextKeyView = chain[(index + 1) % chain.count] }
@@ -603,17 +626,6 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
             button.nextKeyView = reasoningButtons.first?.nextKeyView
         }
     }
-
-    func handleKeyEquivalent(_ event: NSEvent) -> Bool {
-        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-        guard flags == .command, let characters = event.charactersIgnoringModifiers,
-              let number = Int(characters), (1...AgentModelPickerMetrics.shortcutCount).contains(number) else { return false }
-        return selectShortcut(number)
-    }
-}
-
-extension AgentModelPickerFastToggle {
-    var isFastOn: Bool { fast.isOn }
 }
 
 /// The popover's content view: paints the picker surface edge to edge,
@@ -622,10 +634,20 @@ extension AgentModelPickerFastToggle {
 @MainActor
 final class AgentModelPickerSurfaceView: NSView {
     let content = AgentModelPickerRootView()
+    private let material = NSGlassEffectView()
+    private let scrim = AgentModelPickerScrimView()
     var onSafeAreaChange: (NSEdgeInsets) -> Void = { _ in }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
+        material.style = .regular
+        material.setAccessibilityElement(false)
+        material.autoresizingMask = [.width, .height]
+        material.frame = bounds
+        addSubview(material)
+        scrim.autoresizingMask = [.width, .height]
+        scrim.frame = bounds
+        addSubview(scrim)
         addSubview(content)
     }
 
@@ -647,31 +669,34 @@ final class AgentModelPickerSurfaceView: NSView {
     /// Esc anywhere in the popover dismisses through the picker, never the
     /// popover window's own handling.
     override func cancelOperation(_ sender: Any?) { content.cancelOperation(sender) }
+}
+
+/// Dims the glass toward the picker surface so text, level marks and
+/// hairlines stay legible when the popover floats over a bright page.
+@MainActor
+final class AgentModelPickerScrimView: NSView {
+    static let opacity: CGFloat = 0.72
+
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func draw(_ dirtyRect: NSRect) {
-        AgentChatPalette.color(.pickerSurface).setFill()
+        AgentChatPalette.color(.pickerSurface).withAlphaComponent(Self.opacity).setFill()
         bounds.fill()
     }
 }
 
-/// Draws the surface and hairlines; routes ⌘1–⌘4 and Esc.
+/// Draws the surface and hairlines; routes Esc.
 @MainActor
 final class AgentModelPickerRootView: NSView {
     weak var controller: AgentModelPickerViewController?
     var metrics = AgentModelPickerMetrics(scale: 1) { didSet { needsDisplay = true } }
     var showsFooter = true { didSet { needsDisplay = true } }
-    var showsReasoning = true { didSet { needsDisplay = true } }
 
     override var isFlipped: Bool { true }
 
     override func layout() {
         super.layout()
         controller?.layoutContent()
-    }
-
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if controller?.handleKeyEquivalent(event) == true { return true }
-        return super.performKeyEquivalent(with: event)
     }
 
     override func keyDown(with event: NSEvent) {
@@ -682,24 +707,13 @@ final class AgentModelPickerRootView: NSView {
     override func cancelOperation(_ sender: Any?) { controller?.dismiss() }
 
     override func draw(_ dirtyRect: NSRect) {
-        AgentChatPalette.color(.pickerSurface).setFill()
-        bounds.fill()
-        let m = metrics
-        let footerTop = showsFooter ? bounds.height - m.footer : bounds.height
-        let hairline = AgentChatPalette.color(.pickerHairline)
-        hairline.setFill()
-        let line: CGFloat = 1
-        // Column dividers.
-        NSRect(x: m.rail - line, y: 0, width: line, height: footerTop).fill()
-        let middleMaxX = showsReasoning ? bounds.width - m.reasoning : bounds.width
-        if showsReasoning { NSRect(x: middleMaxX, y: 0, width: line, height: footerTop).fill() }
+        let railX = bounds.width - metrics.rail
+        let footerTop = showsFooter ? bounds.height - metrics.footer : bounds.height
+        let line = 1 / (window?.backingScaleFactor ?? 2)
+        NSColor.separatorColor.setFill()
+        NSRect(x: railX, y: 0, width: line, height: footerTop).fill()
+        NSRect(x: metrics.inset, y: metrics.header - line, width: railX - 2 * metrics.inset, height: line).fill()
         if showsFooter { NSRect(x: 0, y: footerTop, width: bounds.width, height: line).fill() }
-        // Under the search field, the reasoning header and the ★ tab.
-        NSRect(x: m.rail + m.inset, y: m.header - line, width: middleMaxX - m.rail - m.inset * 2, height: line).fill()
-        if showsReasoning {
-            NSRect(x: middleMaxX + m.inset, y: m.header - line, width: m.reasoning - m.inset - 11 * m.scale, height: line).fill()
-        }
-        NSRect(x: 6 * m.scale, y: 48 * m.scale, width: m.rail - 12 * m.scale, height: line).fill()
     }
 }
 
@@ -745,7 +759,7 @@ final class AgentModelTriggerButton: NSButton {
         needsDisplay = true
     }
 
-    private var scale: CGFloat { CGFloat(CockpitUIZoomController.shared.factor) }
+    private var scale: CGFloat { CGFloat(PilotUIZoomController.shared.factor) }
 
     override var intrinsicContentSize: NSSize {
         let height = 28 * scale

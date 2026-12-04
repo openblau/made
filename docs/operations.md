@@ -24,7 +24,7 @@ jobs still deploy before deleting the old token.
 Every job in every workflow (CI, deploy, release, the ChromiumKit monitor, and
 the GhosttyKit and ChromiumKit bootstraps) runs on the Blau enterprise's
 **Mini Cluster** runner group, labels `[self-hosted, macOS, ARM64, macmini]`,
-except CI's `apple-chromium-smoke`. That job ad-hoc signs Cockpit, and Xcode
+except CI's `apple-chromium-smoke`. That job ad-hoc signs Pilot, and Xcode
 27.2 on the minis requires a provisioning profile for its
 `group.app.blau.pilot` App Group, so it stays on GitHub-hosted `xcode-27` for
 now. The repository must be selected in that group, and because

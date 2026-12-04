@@ -1,7 +1,7 @@
 {
   "assets" : [
     {
-      "alt" : "Cockpit — two agents building orbit in parallel (light mode)",
+      "alt" : "Pilot — two agents building orbit in parallel (light mode)",
       "appearance" : "light",
       "file" : "cockpit-workspace-light.png",
       "height" : 1920,
@@ -10,7 +10,7 @@
       "width" : 2880
     },
     {
-      "alt" : "Cockpit — two agents building orbit in parallel (dark mode)",
+      "alt" : "Pilot — two agents building orbit in parallel (dark mode)",
       "appearance" : "dark",
       "file" : "cockpit-workspace-dark.png",
       "height" : 1920,
@@ -19,7 +19,7 @@
       "width" : 2880
     },
     {
-      "alt" : "Cockpit — atlas api source beside its test output (light mode)",
+      "alt" : "Pilot — atlas api source beside its test output (light mode)",
       "appearance" : "light",
       "file" : "cockpit-editor-light.png",
       "height" : 1920,
@@ -28,7 +28,7 @@
       "width" : 2880
     },
     {
-      "alt" : "Cockpit — atlas api source beside its test output (dark mode)",
+      "alt" : "Pilot — atlas api source beside its test output (dark mode)",
       "appearance" : "dark",
       "file" : "cockpit-editor-dark.png",
       "height" : 1920,
@@ -37,7 +37,7 @@
       "width" : 2880
     },
     {
-      "alt" : "Cockpit — orbit browser preview beside a running agent (light mode)",
+      "alt" : "Pilot — orbit browser preview beside a running agent (light mode)",
       "appearance" : "light",
       "file" : "cockpit-browser-light.png",
       "height" : 1920,
@@ -46,7 +46,7 @@
       "width" : 2880
     },
     {
-      "alt" : "Cockpit — orbit browser preview beside a running agent (dark mode)",
+      "alt" : "Pilot — orbit browser preview beside a running agent (dark mode)",
       "appearance" : "dark",
       "file" : "cockpit-browser-dark.png",
       "height" : 1920,
@@ -55,7 +55,7 @@
       "width" : 2880
     },
     {
-      "alt" : "Cockpit — orbit preview on the web and an iphone (light mode)",
+      "alt" : "Pilot — orbit preview on the web and an iphone (light mode)",
       "appearance" : "light",
       "file" : "cockpit-device-light.png",
       "height" : 1920,
@@ -64,7 +64,7 @@
       "width" : 2880
     },
     {
-      "alt" : "Cockpit — orbit preview on the web and an iphone (dark mode)",
+      "alt" : "Pilot — orbit preview on the web and an iphone (dark mode)",
       "appearance" : "dark",
       "file" : "cockpit-device-dark.png",
       "height" : 1920,
@@ -73,7 +73,7 @@
       "width" : 2880
     },
     {
-      "alt" : "Cockpit — workflow results alongside the project (light mode)",
+      "alt" : "Pilot — workflow results alongside the project (light mode)",
       "appearance" : "light",
       "file" : "cockpit-actions-light.png",
       "height" : 1920,
@@ -82,7 +82,7 @@
       "width" : 2880
     },
     {
-      "alt" : "Cockpit — workflow results alongside the project (dark mode)",
+      "alt" : "Pilot — workflow results alongside the project (dark mode)",
       "appearance" : "dark",
       "file" : "cockpit-actions-dark.png",
       "height" : 1920,
@@ -91,7 +91,7 @@
       "width" : 2880
     },
     {
-      "alt" : "Cockpit — a mixed fleet of idle, busy, and offline runners (light mode)",
+      "alt" : "Pilot — a mixed fleet of idle, busy, and offline runners (light mode)",
       "appearance" : "light",
       "file" : "cockpit-runners-light.png",
       "height" : 1920,
@@ -100,7 +100,7 @@
       "width" : 2880
     },
     {
-      "alt" : "Cockpit — a mixed fleet of idle, busy, and offline runners (dark mode)",
+      "alt" : "Pilot — a mixed fleet of idle, busy, and offline runners (dark mode)",
       "appearance" : "dark",
       "file" : "cockpit-runners-dark.png",
       "height" : 1920,
@@ -109,7 +109,7 @@
       "width" : 2880
     },
     {
-      "alt" : "Cockpit — agent cost, token history, and cache savings (light mode)",
+      "alt" : "Pilot — agent cost, token history, and cache savings (light mode)",
       "appearance" : "light",
       "file" : "cockpit-agentic-use-light.png",
       "height" : 1920,
@@ -118,7 +118,7 @@
       "width" : 2880
     },
     {
-      "alt" : "Cockpit — agent cost, token history, and cache savings (dark mode)",
+      "alt" : "Pilot — agent cost, token history, and cache savings (dark mode)",
       "appearance" : "dark",
       "file" : "cockpit-agentic-use-dark.png",
       "height" : 1920,
@@ -127,7 +127,7 @@
       "width" : 2880
     },
     {
-      "alt" : "Cockpit — local application stacks and container status (light mode)",
+      "alt" : "Pilot — local application stacks and container status (light mode)",
       "appearance" : "light",
       "file" : "cockpit-docker-light.png",
       "height" : 1920,
@@ -136,7 +136,7 @@
       "width" : 2880
     },
     {
-      "alt" : "Cockpit — local application stacks and container status (dark mode)",
+      "alt" : "Pilot — local application stacks and container status (dark mode)",
       "appearance" : "dark",
       "file" : "cockpit-docker-dark.png",
       "height" : 1920,
@@ -145,7 +145,7 @@
       "width" : 2880
     },
     {
-      "alt" : "Cockpit — a four-machine remote development workspace (light mode)",
+      "alt" : "Pilot — a four-machine remote development workspace (light mode)",
       "appearance" : "light",
       "file" : "cockpit-remote-desktop-light.png",
       "height" : 1920,
@@ -154,7 +154,7 @@
       "width" : 2880
     },
     {
-      "alt" : "Cockpit — a four-machine remote development workspace (dark mode)",
+      "alt" : "Pilot — a four-machine remote development workspace (dark mode)",
       "appearance" : "dark",
       "file" : "cockpit-remote-desktop-dark.png",
       "height" : 1920,
@@ -163,7 +163,7 @@
       "width" : 2880
     },
     {
-      "alt" : "Cockpit — project tasks alongside an agent session (light mode)",
+      "alt" : "Pilot — project tasks alongside an agent session (light mode)",
       "appearance" : "light",
       "file" : "cockpit-tasks-light.png",
       "height" : 1920,
@@ -172,7 +172,7 @@
       "width" : 2880
     },
     {
-      "alt" : "Cockpit — project tasks alongside an agent session (dark mode)",
+      "alt" : "Pilot — project tasks alongside an agent session (dark mode)",
       "appearance" : "dark",
       "file" : "cockpit-tasks-dark.png",
       "height" : 1920,
