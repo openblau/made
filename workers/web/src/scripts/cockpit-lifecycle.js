@@ -3,7 +3,7 @@ export const COCKPIT_FRAME_INTERVAL_MS = 1000 / 30;
 const MAX_FRAME_DELTA_MS = 50;
 const FRAME_EPSILON_MS = 0.01;
 
-export function createCockpitController({
+export function createPilotController({
   render,
   requestFrame = requestAnimationFrame,
   cancelFrame = cancelAnimationFrame,
@@ -66,7 +66,7 @@ export function createCockpitController({
   };
 }
 
-export function disposeCockpitResources(scene, environmentTarget, renderer) {
+export function disposePilotResources(scene, environmentTarget, renderer) {
   const geometries = new Set();
   const materials = new Set();
   const textures = new Set();

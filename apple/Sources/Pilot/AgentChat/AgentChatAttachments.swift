@@ -244,7 +244,7 @@ private final class AgentChatAttachmentChip: NSView {
     init(attachment: AgentChatAttachment) {
         super.init(frame: .zero)
         name.stringValue = attachment.name
-        name.font = CockpitTypography.font(size: 12)
+        name.font = PilotTypography.font(size: 12)
         name.lineBreakMode = .byTruncatingMiddle
         preview.image = attachment.thumbnail.flatMap(NSImage.init(data:))
             ?? NSImage(systemSymbolName: attachment.isImage ? "photo" : "film", accessibilityDescription: nil)

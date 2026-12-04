@@ -223,14 +223,14 @@ final class AgenticUseProviderModelsController: NSViewController, NSTableViewDat
         let rowCount = min(rowsPerPage, models.count)
         let footerHeight: CGFloat = pageCount > 1 ? 40 : 0
         view = AgenticUseFlippedView(frame: NSRect(
-            x: 0, y: 0, width: min(maximumSize.width, 440 * z), height: (54 + CGFloat(rowCount) * 28 + footerHeight) * z))
+            x: 0, y: 0, width: min(maximumSize.width, 360 * z), height: (54 + CGFloat(rowCount) * 28 + footerHeight) * z))
         let heading = AgenticUseLayout.label(provider.displayName, style: .title)
-        heading.frame = NSRect(x: 14, y: 12 * z, width: view.bounds.width - 28, height: 24 * z)
+        heading.frame = NSRect(x: 16 * z, y: 12 * z, width: view.bounds.width - 32 * z, height: 24 * z)
         view.addSubview(heading)
         table.style = .plain
         table.intercellSpacing = .zero
         let column = NSTableColumn(identifier: .init("model"))
-        column.width = view.bounds.width - 24
+        column.width = view.bounds.width - 32 * z
         table.addTableColumn(column)
         table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
         table.headerView = nil
@@ -238,10 +238,11 @@ final class AgenticUseProviderModelsController: NSViewController, NSTableViewDat
         table.dataSource = self
         table.rowHeight = 28 * z
         table.selectionHighlightStyle = .none
+        table.focusRingType = .none
         table.backgroundColor = .clear
         table.setAccessibilityLabel("\(provider.displayName) models, estimated cost, and tokens")
         // A fitted table has no nested scrolling or reserved scroller gutter.
-        table.frame = NSRect(x: 12, y: 42 * z, width: view.bounds.width - 24, height: CGFloat(rowCount) * table.rowHeight)
+        table.frame = NSRect(x: 16 * z, y: 42 * z, width: view.bounds.width - 32 * z, height: CGFloat(rowCount) * table.rowHeight)
         view.addSubview(table)
         if pageCount > 1 {
             let y = table.frame.maxY + 8 * z
@@ -249,7 +250,8 @@ final class AgenticUseProviderModelsController: NSViewController, NSTableViewDat
                 (previous, "chevron.left", "Previous models", #selector(previousPage)),
                 (next, "chevron.right", "Next models", #selector(nextPage))
             ] {
-                button.bezelStyle = .rounded
+                button.applyPilotGlassStyle()
+                button.borderShape = .circle
                 button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
                 button.setAccessibilityLabel(label)
                 button.toolTip = label

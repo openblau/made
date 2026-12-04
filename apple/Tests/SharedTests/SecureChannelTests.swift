@@ -3,7 +3,7 @@ import XCTest
 import CryptoKit
 import Network
 
-@testable import Copilot
+@testable import Walkie
 
 /// Unit tests for the pure, socket-free secure-channel value layer (issue #51):
 /// the Noise IK handshake, packet AEAD codec, replay window, connection state

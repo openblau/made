@@ -48,12 +48,12 @@ if [[ "$action" == build-for-testing ]]; then
 fi
 if [[ "$action" != test-without-building ]]; then
   case "$scheme" in
-    Pilot|PilotTests|Copilot|SharedTests|DroneTests) printf 'SwiftCompile normal arm64 %s.swift\n' "$scheme" ;;
+    Pilot|PilotTests|Walkie|SharedTests|DroneTests) printf 'SwiftCompile normal arm64 %s.swift\n' "$scheme" ;;
   esac
   case "$scheme" in
-    Pilot|DroneTools|Copilot|SharedTests|PlotterTests|DroneTests) printf 'CompileC %s.c\n' "$scheme" ;;
+    Pilot|DroneTools|Walkie|SharedTests|CopilotTests|DroneTests) printf 'CompileC %s.c\n' "$scheme" ;;
   esac
-  [[ "$scheme" == Plotter ]] && printf 'SwiftCompile normal arm64 Plotter.swift\n'
+  [[ "$scheme" == Copilot ]] && printf 'SwiftCompile normal arm64 Copilot.swift\n'
 fi
 [[ "$scheme" == "${CI_TEST_SLEEP_SCHEME:-}" ]] && sleep 1
 exit 0
@@ -314,21 +314,21 @@ expect_calls 1 "^xcodebuild DISABLE_SWIFTLINT=1 build .*${macos}.*-scheme Pilot 
 expect_calls 1 "^xcodebuild DISABLE_SWIFTLINT=1 build .*${macos}.*-scheme DroneTools -destination platform=macOS,arch=$(uname -m) "
 expect_calls 1 "^xcodebuild DISABLE_SWIFTLINT=1 test .*${macos}.*-scheme PilotTests -destination platform=macOS,arch=$(uname -m) "
 expect_calls 1 "^xcodebuild DISABLE_SWIFTLINT=1 test .*${macos}.*-scheme DroneTests -destination platform=macOS,arch=$(uname -m) "
+expect_calls 1 "^xcodebuild DISABLE_SWIFTLINT=1 build .*${simulator}.*-scheme Walkie ${generic} "
 expect_calls 1 "^xcodebuild DISABLE_SWIFTLINT=1 build .*${simulator}.*-scheme Copilot ${generic} "
-expect_calls 1 "^xcodebuild DISABLE_SWIFTLINT=1 build .*${simulator}.*-scheme Plotter ${generic} "
 expect_calls 1 "^xcodebuild DISABLE_SWIFTLINT=1 build-for-testing .*${simulator}.*-scheme SharedTests ${generic} "
 expect_calls 1 "^xcodebuild DISABLE_SWIFTLINT=1 test-without-building .*${simulator}.*-scheme SharedTests -destination platform=iOS Simulator,id=$IOS_SIMULATOR_UDID "
-expect_calls 1 "^xcodebuild DISABLE_SWIFTLINT=1 build-for-testing .*${simulator}.*-scheme PlotterTests ${generic} "
-expect_calls 1 "^xcodebuild DISABLE_SWIFTLINT=1 test-without-building .*${simulator}.*-scheme PlotterTests -destination platform=iOS Simulator,id=$IPAD_SIMULATOR_UDID "
+expect_calls 1 "^xcodebuild DISABLE_SWIFTLINT=1 build-for-testing .*${simulator}.*-scheme CopilotTests ${generic} "
+expect_calls 1 "^xcodebuild DISABLE_SWIFTLINT=1 test-without-building .*${simulator}.*-scheme CopilotTests -destination platform=iOS Simulator,id=$IPAD_SIMULATOR_UDID "
 expect_actions 'build Pilot
 build DroneTools
+build Walkie
 build Copilot
-build Plotter
 test PilotTests
 build-for-testing SharedTests
 test-without-building SharedTests
-build-for-testing PlotterTests
-test-without-building PlotterTests
+build-for-testing CopilotTests
+test-without-building CopilotTests
 test DroneTests'
 expect_calls 0 '^xcrun xcresulttool'
 
@@ -348,10 +348,10 @@ test-without-building SharedTests'
 reset_log
 "$work/apple/bin/test.sh" plotter
 expect_calls 2 '^xcodebuild '
-expect_actions 'build-for-testing PlotterTests
-test-without-building PlotterTests'
-[[ "$(find "$root/ios-simulator-debug/Build/Products" -name 'PlotterTests_*.xctestrun' | wc -l | tr -d ' ')" == 1 ]] ||
-  fail "expected one current PlotterTests test-run description"
+expect_actions 'build-for-testing CopilotTests
+test-without-building CopilotTests'
+[[ "$(find "$root/ios-simulator-debug/Build/Products" -name 'CopilotTests_*.xctestrun' | wc -l | tr -d ' ')" == 1 ]] ||
+  fail "expected one current CopilotTests test-run description"
 
 # A failed build-for-testing never falls through to test-without-building,
 # and a stale description from an earlier run is not left to be executed.
@@ -384,14 +384,14 @@ expect_calls 0 '^xcodebuild '
 # A presentation regression fails before any application or hosted-test build.
 reset_log
 if CI_TEST_BOUNDARY_FAILURE=1 "$work/apple/bin/build-ci.sh"; then
-  fail "a failed Cockpit boundary check must fail build-ci.sh"
+  fail "a failed Pilot boundary check must fail build-ci.sh"
 fi
 expect_calls 1 '^cockpit-ui-boundary$'
 expect_calls 0 '^xcodebuild '
 expect_calls 0 '^icons '
 reset_log
 if CI_TEST_BOUNDARY_FAILURE=1 "$work/apple/bin/test.sh" pilot; then
-  fail "a failed Cockpit boundary check must fail the hosted Pilot test lane"
+  fail "a failed Pilot boundary check must fail the hosted Pilot test lane"
 fi
 expect_calls 1 '^cockpit-ui-boundary$'
 expect_calls 0 '^xcodebuild '
@@ -465,13 +465,13 @@ canonical_evidence="$(cd "$evidence" && pwd)"
   fail "benchmark did not isolate DerivedData: $(cat "$CI_TEST_LOG")"
 expect_actions 'build Pilot
 build DroneTools
+build Walkie
 build Copilot
-build Plotter
 test PilotTests
 build-for-testing SharedTests
 test-without-building SharedTests
-build-for-testing PlotterTests
-test-without-building PlotterTests
+build-for-testing CopilotTests
+test-without-building CopilotTests
 test DroneTests'
 awk -F '\t' '
   $1 == "build" {
@@ -489,7 +489,7 @@ awk -F '\t' '
 ' "$evidence/steps.tsv" || fail "incorrect complete-step wall times: $(cat "$evidence/steps.tsv")"
 awk -F '\t' '
   NR > 1 && $8 != 0 { exit 1 }
-  $2 == "test-without-building" && ($3 == "SharedTests" || $3 == "PlotterTests") && $6 == 0 { mobile += 1 }
+  $2 == "test-without-building" && ($3 == "SharedTests" || $3 == "CopilotTests") && $6 == 0 { mobile += 1 }
   END { exit mobile != 2 }
 ' "$evidence/commands.tsv" || fail "mobile test-without-building benchmark records are incorrect"
 while IFS=$'\t' read -r phase _ _ _ _ _ _ status log; do
@@ -518,7 +518,7 @@ awk -F '\t' '$1 == "build" { exit $7 == 1 ? 0 : 1 }' "$failed_evidence/totals.ts
   fail "failed benchmark phase total was not recorded"
 
 # The Apple Release ordering guard (issue #421): GitHub's latest release, which
-# the website and Cockpit's Sparkle feed follow, must be the highest semantic
+# the website and Pilot's Sparkle feed follow, must be the highest semantic
 # version with the highest build. Run the workflow's own step body against a
 # stubbed `gh`. release-metadata and publish must carry the identical check.
 release_workflow="$APPLE_ROOT/../.github/workflows/apple-release.yml"
@@ -784,13 +784,13 @@ mkdir -p "$project/xcshareddata/xcschemes" "$project/project.xcworkspace" "$proj
 printf 'objects\n' > "$project/project.pbxproj"
 printf 'workspace\n' > "$project/project.xcworkspace/contents.xcworkspacedata"
 printf 'Pilot\n' > "$project/xcshareddata/xcschemes/Pilot.xcscheme"
-printf 'Copilot\n' > "$project/xcshareddata/xcschemes/Copilot.xcscheme"
+printf 'Walkie\n' > "$project/xcshareddata/xcschemes/Walkie.xcscheme"
 # Per-user state is gitignored and never counts as drift.
 printf 'local\n' > "$project/xcuserdata/state.plist"
 case "${CI_TEST_XCODEGEN_DRIFT:-}" in
   new-scheme) printf 'Wingman\n' > "$project/xcshareddata/xcschemes/Wingman.xcscheme" ;;
   modified) printf 'changed\n' >> "$project/project.pbxproj" ;;
-  removed-scheme) rm "$project/xcshareddata/xcschemes/Copilot.xcscheme" ;;
+  removed-scheme) rm "$project/xcshareddata/xcschemes/Walkie.xcscheme" ;;
   '') ;;
   *) exit 64 ;;
 esac

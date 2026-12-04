@@ -102,13 +102,15 @@ final class AgenticUseDailyChartPanel: AgenticUseCardView {
         super.init(title: "Daily Cost")
         metricPicker.segmentCount = Metric.allCases.count
         metricPicker.trackingMode = .selectOne
-        metricPicker.segmentStyle = .rounded
+        metricPicker.applyPilotGlassStyle()
         metricPicker.controlSize = .small
         metricPicker.selectedSegment = 0
         for (index, metric) in Metric.allCases.enumerated() { metricPicker.setLabel(metric.rawValue, forSegment: index) }
         metricPicker.target = self
         metricPicker.action = #selector(metricChanged)
         metricPicker.setAccessibilityLabel("Chart metric")
+        granularityPicker.applyPilotGlassStyle()
+        stylePicker.applyPilotGlassStyle()
         granularityPicker.addItems(withTitles: Granularity.allCases.map(\.rawValue))
         granularityPicker.target = self
         granularityPicker.action = #selector(granularityChanged)
@@ -176,6 +178,7 @@ final class AgenticUseDailyChartPanel: AgenticUseCardView {
                     self.plot.clearSelection()
                     self.rebuild(animated: true)
                 }
+                button.applyPilotGlassStyle()
                 button.setButtonType(.pushOnPushOff)
                 button.image = AgenticUseModelPalette.providerMarker(for: provider)
                 button.imagePosition = .imageLeading
@@ -280,18 +283,18 @@ final class AgenticUseStackedPlot: AgenticUseFlippedView {
     private var weekly = false
     private var selected: Int?
     private var tracking: NSTrackingArea?
-    private let tooltip = NSTextField(wrappingLabelWithString: "")
+    private let tooltipLabel = NSTextField(wrappingLabelWithString: "")
+    private lazy var tooltip: PilotGlassView = {
+        let content = NSView()
+        RRUI.pin(tooltipLabel, to: content, inset: PilotPageLayout.sectionGap)
+        return PilotGlassView(content: content, cornerRadius: LiquidGlassMetrics.Radius.card)
+    }()
     override var acceptsFirstResponder: Bool { true }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         tooltip.isHidden = true
-        tooltip.drawsBackground = true
-        tooltip.backgroundColor = .windowBackgroundColor
-        tooltip.wantsLayer = true
-        tooltip.layer?.cornerRadius = 8
-        tooltip.layer?.borderWidth = 1
-        tooltip.layer?.borderColor = NSColor.separatorColor.cgColor
+        tooltipLabel.setAccessibilityElement(false)
         tooltip.setAccessibilityElement(false)
         addSubview(tooltip)
         setAccessibilityElement(true)
@@ -451,12 +454,22 @@ final class AgenticUseStackedPlot: AgenticUseFlippedView {
         let entries = zip(providers, values[selected]).sorted { $0.1 > $1.1 }
         let lines = [dateLabel(buckets[selected]), "Total: " + formatted(values[selected].reduce(0, +))]
             + entries.map { $0.0.displayName + ": " + formatted($0.1) }
-        tooltip.stringValue = lines.joined(separator: "\n")
-        tooltip.font = AgenticUseLayout.font(.meta)
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = 3 * AgenticUseLayout.zoom
+        let text = NSMutableAttributedString(string: lines.joined(separator: "\n"), attributes: [
+            .font: AgenticUseLayout.font(.meta), .foregroundColor: NSColor.labelColor, .paragraphStyle: paragraph,
+        ])
+        text.addAttribute(.font, value: AgenticUseLayout.font(.meta, weight: .semibold),
+                          range: NSRange(location: 0, length: (lines[0] as NSString).length))
+        tooltipLabel.attributedStringValue = text
         tooltip.isHidden = false
-        let width: CGFloat = min(240, max(140, bounds.width - 70))
+        let padding = PilotPageLayout.sectionGap * 2
+        let width = min(bounds.width, ceil(text.size().width) + padding + 4)
+        let textHeight = tooltipLabel.cell?.cellSize(forBounds: NSRect(x: 0, y: 0,
+            width: max(1, width - padding), height: .greatestFiniteMagnitude)).height ?? text.size().height
         let xx = x(selected) < plotRect.midX ? x(selected) + 10 : x(selected) - width - 10
-        tooltip.frame = NSRect(x: min(max(0, xx), max(0, bounds.width - width)), y: 8, width: width, height: CGFloat(lines.count) * 18 * AgenticUseLayout.zoom + 10)
+        tooltip.frame = NSRect(x: min(max(0, xx), max(0, bounds.width - width)), y: 8,
+                               width: width, height: ceil(textHeight) + padding)
         setAccessibilityValue(lines.joined(separator: ", "))
     }
     override func layout() { super.layout(); updateTooltip() }

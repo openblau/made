@@ -133,12 +133,12 @@ struct PilotWalkieDeliveryTests {
         }
     }
 
-    @Test("Local dictation and Enter use the captured Cockpit terminal session")
+    @Test("Local dictation and Enter use the captured Pilot terminal session")
     func localDeliveryUsesSession() async throws {
         try await verifySessionDelivery(destination: .local)
     }
 
-    @Test("Drone dictation and Enter use the captured Cockpit terminal session")
+    @Test("Drone dictation and Enter use the captured Pilot terminal session")
     func droneDeliveryUsesSession() async throws {
         try await verifySessionDelivery(destination: .drone(droneID: UUID()))
     }
@@ -383,7 +383,7 @@ private final class WalkieSessionSlot {
     init(session: WalkieRecordingSession) { self.session = session }
 }
 
-private final class WalkieRecordingSession: CockpitTerminalSession, @unchecked Sendable {
+private final class WalkieRecordingSession: PilotTerminalSession, @unchecked Sendable {
     let identity: TerminalSessionIdentity
     let destination: TerminalDestination
     private let lock = NSLock()

@@ -359,6 +359,16 @@ struct AppKitEditorTests {
         pane.updatePresentation(isActive: true, isSelected: true)
         let table = try #require(descendants(pane.view).compactMap { $0 as? NSTableView }.first)
         let search = try #require(descendants(pane.view).compactMap { $0 as? NSSearchField }.first)
+        let palette = try #require(search.superview)
+        for width in [CGFloat(320), 900] {
+            let paneWidth = pane.view.widthAnchor.constraint(equalToConstant: width)
+            paneWidth.isActive = true
+            defer { paneWidth.isActive = false }
+            pane.view.frame.size = NSSize(width: width, height: 600)
+            pane.view.layoutSubtreeIfNeeded()
+            #expect(abs(palette.frame.width - PilotChooserLayout.width(in: width)) < 1)
+            #expect(abs(palette.frame.midX - pane.view.bounds.midX) < 1)
+        }
         func name(at row: Int) -> String? {
             guard row >= 0, let cell = pane.tableView(table, viewFor: table.tableColumns.first, row: row) else { return nil }
             return descendants(cell).compactMap { ($0 as? NSTextField)?.stringValue }.first

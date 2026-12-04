@@ -47,8 +47,8 @@ final class IOSCaptureServiceRestarter {
 
         var prompt: String {
             switch self {
-            case .captureService: "Cockpit wants to restart the iPhone screen capture service."
-            case .usbAndCaptureServices: "Cockpit wants to restart the USB device and iPhone screen capture services."
+            case .captureService: "Pilot wants to restart the iPhone screen capture service."
+            case .usbAndCaptureServices: "Pilot wants to restart the USB device and iPhone screen capture services."
             }
         }
     }

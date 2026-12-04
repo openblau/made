@@ -204,7 +204,7 @@ actor ACPConnection {
     private var stderrTail = Data()
     /// The agent's process group, when it leads its own (Foundation spawns
     /// children that way). Signalling it also reaches the agent's tool
-    /// subprocesses and MCP servers; it is never Cockpit's own group.
+    /// subprocesses and MCP servers; it is never Pilot's own group.
     private var processGroup: pid_t?
     /// Started by `close(with:)`: every close, for any reason, ends with the
     /// agent's process group gone, escalating from SIGTERM to SIGKILL.
@@ -236,7 +236,7 @@ actor ACPConnection {
         process.standardOutput = output
         process.standardError = errors
         // A write to an agent that already exited must surface as EPIPE,
-        // not a SIGPIPE that terminates Cockpit.
+        // not a SIGPIPE that terminates Pilot.
         _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
 
         let (stdoutChunks, stdoutSink) = AsyncStream.makeStream(of: Data.self)

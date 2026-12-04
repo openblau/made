@@ -7,7 +7,7 @@ import OSLog
 
 private let phoneControlLog = Logger(subsystem: "app.blau.pilot", category: "PhoneControl")
 
-/// Drives the iPhone shown in a wired Device pane from this Mac: Cockpit
+/// Drives the iPhone shown in a wired Device pane from this Mac: Pilot
 /// becomes a Bluetooth pointer + keyboard and AssistiveTouch turns the
 /// pointer into touches. No Developer Mode and nothing installed on the
 /// phone. See docs/iphone-control.md for the setup flow and threat model.
@@ -352,9 +352,9 @@ final class PhoneControl {
     private static func checkBluetoothPermission() throws {
         switch CBManager.authorization {
         case .notDetermined, .allowedAlways: return
-        case .denied: throw PhoneControlError("Bluetooth access is off for Cockpit. Allow it in System Settings › Privacy & Security › Bluetooth, then try again.")
+        case .denied: throw PhoneControlError("Bluetooth access is off for Pilot. Allow it in System Settings › Privacy & Security › Bluetooth, then try again.")
         case .restricted: throw PhoneControlError("Bluetooth is restricted on this Mac.")
-        @unknown default: throw PhoneControlError("macOS couldn't confirm Bluetooth access for Cockpit.")
+        @unknown default: throw PhoneControlError("macOS couldn't confirm Bluetooth access for Pilot.")
         }
     }
 }

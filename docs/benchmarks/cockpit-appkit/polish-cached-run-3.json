@@ -82,8 +82,8 @@
     "macos_build": "26B123",
     "memory_bytes": 137438953472,
     "product_sha256": {
-      "host/Cockpit": "0805452877ec52660b58ea415a527c17745508be97e0b086f1a81a715d778279",
-      "host/CockpitAirPlayReceiver": "c26b56eef26ba0bfc3b632c526d61d51c46f420ca7d018daa53b758ee8a89f59",
+      "host/Pilot": "0805452877ec52660b58ea415a527c17745508be97e0b086f1a81a715d778279",
+      "host/PilotAirPlayReceiver": "c26b56eef26ba0bfc3b632c526d61d51c46f420ca7d018daa53b758ee8a89f59",
       "tests/PilotTests": "0fee2c321824620204f12ccd38969575069f8e5f7c805b275606c16d7afaa195"
     },
     "result_bundle": "/private/tmp/cockpit-polish-benchmark/Presentation-49860.xcresult",

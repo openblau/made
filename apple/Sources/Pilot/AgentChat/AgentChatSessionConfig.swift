@@ -6,7 +6,7 @@ import Foundation
 ///
 /// A change is shown only once the agent acknowledges it or reports it in
 /// an update; a rejected change keeps the previous value and reports the
-/// failure in `composerError`. Cockpit never selects an unrestricted mode on
+/// failure in `composerError`. Pilot never selects an unrestricted mode on
 /// its own: the user confirms each one through `confirmUnrestrictedMode`.
 extension AgentChatSession {
     /// A model chosen on a provider that is not running; selected once that
@@ -14,6 +14,7 @@ extension AgentChatSession {
     struct PendingModel: Equatable, Sendable {
         var agent: ChatAgent
         var modelID: String
+        var reasoning: String? = nil
     }
 
     var modelState: ACPConfigOption? { config?.model }
@@ -35,14 +36,16 @@ extension AgentChatSession {
     /// running agent before its session is ready, the choice replaces any
     /// pending one, so the latest pick is the one applied; once ready, a model
     /// the session no longer advertises is reported instead of dropped.
-    func selectModel(_ id: String, on target: ChatAgent) {
+    func selectModel(_ id: String, on target: ChatAgent, reasoning: String? = nil) {
         guard target != agent else {
             switch phase {
             case .idle, .starting:
-                pendingModel = PendingModel(agent: target, modelID: id)
+                pendingModel = PendingModel(agent: target, modelID: id, reasoning: reasoning)
             default:
                 if canChangeConfiguration, config?.model?.choice(id) == nil {
                     composerError = "\(agent.displayName) no longer offers the selected model."
+                } else if let reasoning {
+                    selectModel(id, reasoning: reasoning)
                 } else {
                     selectModel(id)
                 }
@@ -51,7 +54,7 @@ extension AgentChatSession {
         }
         switchAgent(to: target)
         guard agent == target else { return }
-        pendingModel = PendingModel(agent: target, modelID: id)
+        pendingModel = PendingModel(agent: target, modelID: id, reasoning: reasoning)
     }
 
     /// Asks the agent to set `optionID` to `value`. Ignored unless the option
@@ -121,15 +124,29 @@ extension AgentChatSession {
     func applyPendingModel() {
         guard let pending = pendingModel else { return }
         pendingModel = nil
-        guard pending.agent == agent, config?.model?.currentID != pending.modelID else { return }
+        guard pending.agent == agent else { return }
         guard let model = config?.model, model.choice(pending.modelID) != nil else {
             composerError = "\(agent.displayName) no longer offers the selected model."
             return
         }
-        selectConfigOption(model.id, value: pending.modelID)
+        if let reasoning = pending.reasoning { selectModel(pending.modelID, reasoning: reasoning) }
+        else { selectConfigOption(model.id, value: pending.modelID) }
     }
 
-    private func sendConfigChange(optionID: String, value: String) {
+    func selectModel(_ id: String, reasoning: String) {
+        guard canChangeConfiguration, let model = config?.model, model.choice(id) != nil else { return }
+        if model.currentID == id {
+            guard let level = config?.thoughtLevel, level.choice(reasoning) != nil else {
+                composerError = "The selected model does not offer that reasoning level."
+                return
+            }
+            selectConfigOption(level.id, value: reasoning)
+        } else {
+            sendConfigChange(optionID: model.id, value: id, followingReasoning: reasoning)
+        }
+    }
+
+    private func sendConfigChange(optionID: String, value: String, followingReasoning: String? = nil) {
         guard canChangeConfiguration, let connection, let rootSessionID, let option = config?.option(id: optionID),
               let request = option.request(sessionID: rootSessionID, value: value) else { return }
         changingConfigOptionID = optionID
@@ -158,7 +175,15 @@ extension AgentChatSession {
                 guard generation == self.generation else { return }
                 composerError = "Could not change \(noun): " + redactInline(error.localizedDescription)
             }
-            if generation == self.generation { changingConfigOptionID = nil }
+            guard generation == self.generation else { return }
+            changingConfigOptionID = nil
+            if let followingReasoning, composerError == nil, config?.model?.currentID == value {
+                guard let level = config?.thoughtLevel, level.choice(followingReasoning) != nil else {
+                    composerError = "The selected model does not offer that reasoning level."
+                    return
+                }
+                selectConfigOption(level.id, value: followingReasoning)
+            }
         }
     }
 

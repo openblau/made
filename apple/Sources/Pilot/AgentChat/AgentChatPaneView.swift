@@ -7,8 +7,8 @@ import UniformTypeIdentifiers
 /// (`AgentChatTimelineTable`), the Inspector overlay, the docked approval
 /// card, and the composer with Stop / Steer / Queue.
 @MainActor
-final class AgentChatPaneViewController: NSViewController, CockpitPanePresenting, CockpitPaneClosing, CockpitPaneContextUpdating,
-    CockpitPaneInputFocusing, NSTextViewDelegate {
+final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, PilotPaneClosing, PilotPaneContextUpdating,
+    PilotPaneInputFocusing, NSTextViewDelegate {
     let pane: Pane
     let session: AgentChatSession
     var onSelect: (() -> Void)?
@@ -128,7 +128,7 @@ final class AgentChatPaneViewController: NSViewController, CockpitPanePresenting
         failureStack.spacing = 8
         failureStack.isHidden = true
         approvalCard.isHidden = true
-        composerStatus.font = CockpitTypography.font(size: 11)
+        composerStatus.font = PilotTypography.font(size: 11)
         composerStatus.isHidden = true
         let lower = NSStackView(views: [failureStack, approvalCard, composerStatus, composerCard])
         lower.orientation = .vertical
@@ -198,7 +198,7 @@ final class AgentChatPaneViewController: NSViewController, CockpitPanePresenting
         modelPicker.onClose = { [weak self] responder in self?.modelPickerDidClose(responderAtOpen: responder) }
         modelPicker.onChange = { [weak self] in self?.renderAndObserve() }
         refreshConversationMenu()
-        modelLabel.font = CockpitTypography.font(size: 11)
+        modelLabel.font = PilotTypography.font(size: 11)
         modelLabel.lineBreakMode = .byTruncatingTail
         modelLabel.textColor = .secondaryLabelColor
         modelLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -287,7 +287,7 @@ final class AgentChatPaneViewController: NSViewController, CockpitPanePresenting
     }
 
     private func configureSetup() {
-        emptyPrompt.font = CockpitTypography.font(size: 17, weight: .medium)
+        emptyPrompt.font = PilotTypography.font(size: 17, weight: .medium)
         emptyPrompt.textColor = .secondaryLabelColor
         emptyPrompt.alignment = .center
         setupStack.orientation = .vertical
@@ -310,7 +310,7 @@ final class AgentChatPaneViewController: NSViewController, CockpitPanePresenting
         composer.onPasteMedia = { [weak self] pasteboard in self?.attach(from: pasteboard) ?? false }
         composerCard.onPasteMedia = { [weak self] pasteboard in self?.attach(from: pasteboard) ?? false }
         composer.delegate = self
-        composer.font = CockpitTypography.font(size: 14)
+        composer.font = PilotTypography.font(size: 14)
         composer.isRichText = false
         composer.allowsUndo = true
         composer.textContainerInset = NSSize(width: 4, height: 6)
@@ -446,7 +446,7 @@ final class AgentChatPaneViewController: NSViewController, CockpitPanePresenting
     }
 
     private func updateComposerLayout() {
-        let scale = CGFloat(CockpitUIZoomController.shared.factor)
+        let scale = CGFloat(PilotUIZoomController.shared.factor)
         // Keep the provider and send action usable in narrow split panes.
         let compact = composerCard.bounds.width < 240 * scale
         composerSpacer.isHidden = compact
@@ -499,7 +499,7 @@ final class AgentChatPaneViewController: NSViewController, CockpitPanePresenting
     private func render() {
         let changingAgent = displayedAgent != nil && displayedAgent != session.agent
         displayedAgent = session.agent
-        defer { if changingAgent { CockpitMotion.reveal(view) } }
+        defer { if changingAgent { PilotMotion.reveal(view) } }
         refreshConversationMenu()
         modelPicker.refresh()
         modelLabel.stringValue = session.modelName == nil ? "" : session.agent.displayName
@@ -678,7 +678,7 @@ final class AgentChatPaneViewController: NSViewController, CockpitPanePresenting
                                                            moreCount: max(0, queued - 1), unredactedInput: model.unredactedInput,
                                                            maskedInput: model.maskedInput)
         approvalCard.isHidden = false
-        if arriving { CockpitMotion.reveal(approvalCard) }
+        if arriving { PilotMotion.reveal(approvalCard) }
     }
 
     // MARK: Inspector and keyboard
@@ -784,9 +784,9 @@ final class AgentChatPaneViewController: NSViewController, CockpitPanePresenting
     @objc private func restart() { session.restart() }
 
     @objc private func zoomChanged() {
-        composer.font = CockpitTypography.font(size: 14)
-        emptyPrompt.font = CockpitTypography.font(size: 17, weight: .medium)
-        modelLabel.font = CockpitTypography.font(size: 11)
+        composer.font = PilotTypography.font(size: 14)
+        emptyPrompt.font = PilotTypography.font(size: 17, weight: .medium)
+        modelLabel.font = PilotTypography.font(size: 11)
         autoApproveControl.updateFont()
         modelPicker.zoomChanged()
         previousPhase = nil
@@ -817,7 +817,7 @@ final class AgentChatPaneViewController: NSViewController, CockpitPanePresenting
 
     private func label(_ text: String, size: CGFloat, monospaced: Bool = false) -> NSTextField {
         let field = NSTextField(wrappingLabelWithString: text)
-        field.font = CockpitTypography.font(size: size, monospaced: monospaced)
+        field.font = PilotTypography.font(size: size, monospaced: monospaced)
         field.isSelectable = true
         return field
     }

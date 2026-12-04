@@ -78,6 +78,28 @@ struct NativeNotesTests {
         #expect(editor.textView.selectedRanges == selection)
     }
 
+    @Test("Note scrollbars appear only on overflowing axes")
+    func editorScrollbars() throws {
+        let editor = NoteTextView(text: "Short note", fontSize: 13, wordWrapColumns: nil)
+        let window = window(containing: editor)
+        defer { window.close() }
+        editor.scrollView.scrollerStyle = .legacy
+        for (note, columns, horizontal, vertical) in [
+            ("Short note", nil as Int?, false, false),
+            (String(repeating: "A", count: 400), nil, true, false),
+            (String(repeating: "Line\n", count: 160), 80, false, true),
+            ("Short again", nil, false, false),
+        ] {
+            editor.update(text: note, fontSize: 13, wordWrapColumns: columns)
+            let container = try #require(editor.textView.textContainer)
+            editor.textView.layoutManager?.ensureLayout(for: container)
+            editor.layoutSubtreeIfNeeded()
+            editor.scrollView.tile()
+            #expect((editor.scrollView.horizontalScroller?.isHidden == false && editor.scrollView.hasHorizontalScroller) == horizontal)
+            #expect((editor.scrollView.verticalScroller?.isHidden == false) == vertical)
+        }
+    }
+
     @Test("Separate native editors have independent undo histories")
     func independentUndo() {
         let first = NoteTextView(text: "First", fontSize: 13, wordWrapColumns: 80)
@@ -174,7 +196,7 @@ struct NativeNotesTests {
         controller.commitPendingEdits()
         #expect(!editor.textView.hasMarkedText())
         #expect(note.body == "日本語")
-        #expect(fixture.container.mainContext.saveReporting(operation: "Saving Cockpit before quit"))
+        #expect(fixture.container.mainContext.saveReporting(operation: "Saving Pilot before quit"))
         #expect(!fixture.container.mainContext.hasChanges)
     }
 

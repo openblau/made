@@ -72,7 +72,7 @@ struct NativeInspectorTests {
         // A forced height past the intrinsic one renders the flat divided style.
         #expect(abs(picker.frame.height - picker.intrinsicContentSize.height) < 0.5)
         let row = try #require(picker.superview)
-        #expect(abs(row.frame.height - CockpitPaneTab.preferredHeight) < 0.5)
+        #expect(abs(row.frame.height - PilotPaneTab.preferredHeight) < 0.5)
         #expect(abs(picker.frame.midY - row.bounds.midY) < 0.5)
     }
 
@@ -97,6 +97,11 @@ struct NativeInspectorTests {
         controller.selectTab(.pullRequests)
         controller.view.layoutSubtreeIfNeeded()
         let table = try #require(descendants(controller.view).compactMap { $0 as? NSTableView }.first)
+        let scroll = try #require(table.enclosingScrollView)
+        let viewport = scroll.convert(scroll.bounds, to: controller.view)
+        #expect(abs(viewport.maxX - controller.view.bounds.maxX) < 1)
+        #expect(abs(scroll.frame.height - (scroll.superview?.bounds.height ?? 0)) < 1)
+        #expect(table.frameOfCell(atColumn: 0, row: 0).minX >= LiquidGlassMetrics.Spacing.xSmall)
         let shortHeight = table.rect(ofRow: 0).height
 
         repository.pullRequests = [pullRequest(String(repeating: "A much longer pull request title ", count: 8))]
@@ -240,7 +245,7 @@ struct NativeInspectorTests {
         badge.performClick(nil)
         #expect(opened?.absoluteString == "https://www.githubstatus.com/incidents/xyz")
         controller.view.layoutSubtreeIfNeeded()
-        let refresh = try #require(descendants(controller.view).first { $0 is CockpitRefreshButton && !$0.isHiddenOrHasHiddenAncestor })
+        let refresh = try #require(descendants(controller.view).first { $0 is PilotRefreshButton && !$0.isHiddenOrHasHiddenAncestor })
         #expect(badge.convert(badge.bounds, to: nil).maxX <= refresh.convert(refresh.bounds, to: nil).minX,
                 "the badge sits before the refresh button")
 

@@ -4,7 +4,7 @@ import Network
 import Observation
 
 /// One role-parameterized secure-channel transport used by both Pilot and
-/// Copilot. Socket lifecycle, deadlines, reliability, replay protection,
+/// Walkie. Socket lifecycle, deadlines, reliability, replay protection,
 /// diagnostics, and cleanup live here; only Noise handshake direction and
 /// directional transport keys vary by role.
 @MainActor

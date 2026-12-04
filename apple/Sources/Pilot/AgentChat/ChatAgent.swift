@@ -45,8 +45,8 @@ enum ChatAgent: String, CaseIterable, Identifiable, Sendable {
         var installCommand: String
     }
 
-    /// Adapter versions are the ones Cockpit was verified against; the user
-    /// installs them, Cockpit never downloads code.
+    /// Adapter versions are the ones Pilot was verified against; the user
+    /// installs them, Pilot never downloads code.
     var launchPlan: LaunchPlan {
         switch self {
         case .claude:
@@ -105,7 +105,7 @@ enum ChatAgentSetupIssue: Equatable, Sendable {
 
     var message: String {
         switch self {
-        case .missingExecutable(let name, _): "Cockpit couldn't find `\(name)` on your shell's PATH."
+        case .missingExecutable(let name, _): "Pilot couldn't find `\(name)` on your shell's PATH."
         case .loginRequired: "This agent needs you to sign in from a terminal first."
         case .noWorkingDirectory: "Set a workspace root folder so the agent knows where to work."
         }
@@ -122,7 +122,7 @@ enum ChatAgentSetupIssue: Equatable, Sendable {
 
 enum ChatAgentLauncher {
     /// Variables a parent Claude Code session exports to its children. If
-    /// Cockpit itself was launched from one, passing them on would make the
+    /// Pilot itself was launched from one, passing them on would make the
     /// nested `claude` believe it is a subprocess of that session. User
     /// configuration such as `CLAUDE_CODE_USE_BEDROCK` is deliberately kept.
     static let inheritedSessionVariables: Set<String> = [

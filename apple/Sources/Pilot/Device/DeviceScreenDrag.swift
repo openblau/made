@@ -95,7 +95,7 @@ enum DeviceScreenDragFiles {
 
     static var defaultDirectory: URL {
         FileManager.default.temporaryDirectory
-            .appendingPathComponent("CockpitDeviceDrags", isDirectory: true)
+            .appendingPathComponent("PilotDeviceDrags", isDirectory: true)
     }
 
     static func write(

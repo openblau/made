@@ -27,15 +27,18 @@ struct WorkspacePaneDragPayload: Codable, Hashable, Transferable {
 /// glass shows what scrolls beneath it. The slot gives the content the full
 /// pane and reports how much of its top the header covers, padding included.
 @MainActor
-protocol CockpitPaneHeaderUnderlaying: AnyObject {
+protocol PilotPaneHeaderUnderlaying: AnyObject {
     func setHeaderInset(_ inset: CGFloat)
 }
 
 private enum PaneLayoutMetrics {
-    static let dividerLineThickness: CGFloat = 1
-    static let dividerHitThickness: CGFloat = 6
+    static let dividerHitThickness = LiquidGlassMetrics.Spacing.xSmall
+    static let paneSpacing: CGFloat = 6
+    @MainActor static var panelCornerRadius: CGFloat {
+        PilotPaneTab.preferredHeight / 2 + LiquidGlassMetrics.Spacing.xSmall
+    }
     @MainActor static var collapsedPaneThickness: CGFloat {
-        CockpitPaneTab.preferredHeight + 2 * LiquidGlassMetrics.Spacing.xSmall
+        PilotPaneTab.preferredHeight + 2 * LiquidGlassMetrics.Spacing.xSmall
     }
 }
 
@@ -111,8 +114,8 @@ enum PaneSizing {
 /// Retains each visited mode of a pane, including its input and session state.
 /// Transfers and mode changes detach views; deletion closes every retained mode.
 @MainActor
-final class CockpitPaneControllerCache {
-    static let shared = CockpitPaneControllerCache()
+final class PilotPaneControllerCache {
+    static let shared = PilotPaneControllerCache()
     private struct Key: Hashable {
         let paneID: UUID
         let kind: PaneKind
@@ -125,18 +128,18 @@ final class CockpitPaneControllerCache {
     func controller(for pane: Pane, rootPath: String?, factory: (Pane, String?) -> NSViewController) -> NSViewController {
         let key = Key(paneID: pane.id, kind: pane.kind)
         if let previous = currentKeys[pane.id], previous != key, let controller = controllers[previous] {
-            (controller as? CockpitPanePresenting)?.updatePresentation(isActive: false, isSelected: false)
+            (controller as? PilotPanePresenting)?.updatePresentation(isActive: false, isSelected: false)
             controller.view.removeFromSuperview()
             controller.removeFromParent()
         }
         currentKeys[pane.id] = key
         if let controller = controllers[key] {
-            (controller as? CockpitPaneContextUpdating)?.updateContext(rootPath: rootPath)
+            (controller as? PilotPaneContextUpdating)?.updateContext(rootPath: rootPath)
             return controller
         }
         let controller = factory(pane, rootPath)
         controllers[key] = controller
-        (controller as? CockpitPaneContextUpdating)?.updateContext(rootPath: rootPath)
+        (controller as? PilotPaneContextUpdating)?.updateContext(rootPath: rootPath)
         return controller
     }
 
@@ -146,8 +149,8 @@ final class CockpitPaneControllerCache {
         PaneOpeningChoices.retainOnly(ids)
         for key in controllers.keys.filter({ !ids.contains($0.paneID) }) {
             guard let controller = controllers.removeValue(forKey: key) else { continue }
-            (controller as? CockpitPanePresenting)?.updatePresentation(isActive: false, isSelected: false)
-            (controller as? CockpitPaneClosing)?.closePane()
+            (controller as? PilotPanePresenting)?.updatePresentation(isActive: false, isSelected: false)
+            (controller as? PilotPaneClosing)?.closePane()
             controller.view.removeFromSuperview()
             controller.removeFromParent()
         }
@@ -176,7 +179,7 @@ final class CockpitPaneControllerCache {
     }
 
     private static func closeReadinessFailure(in controllers: [NSViewController]) -> NSViewController? {
-        controllers.first { ($0 as? CockpitPaneCloseValidating)?.isReadyToClose == false }
+        controllers.first { ($0 as? PilotPaneCloseValidating)?.isReadyToClose == false }
     }
 
     static func validate(_ controllers: [NSViewController], onFailure: ((NSViewController) -> Void)? = nil,
@@ -194,7 +197,7 @@ final class CockpitPaneControllerCache {
                                      completion: @escaping @MainActor (Bool) -> Void) {
         guard let controller = controllers.first else { completion(true); return }
         let remaining = Array(controllers.dropFirst())
-        guard let validating = controller as? CockpitPaneCloseValidating else {
+        guard let validating = controller as? PilotPaneCloseValidating else {
             validateNext(remaining, onFailure: onFailure, completion: completion); return
         }
         validating.prepareToClose { allowed in
@@ -209,21 +212,21 @@ final class CockpitPaneControllerCache {
 }
 
 @MainActor
-final class CockpitWorkspaceViewController: NSViewController {
+final class PilotWorkspaceViewController: NSViewController {
     let workspace: Workspace
     let projectID: UUID
     let surface: WorkspacePaneSurface
-    private let cache: CockpitPaneControllerCache
+    private let cache: PilotPaneControllerCache
     private let factory: (Pane, String?) -> NSViewController
     private let onDrop: (WorkspacePaneDragPayload, Pane) -> Bool
     var onSelectionChange: (() -> Void)?
     var onClosePane: ((Pane) -> Void)?
-    private var panes: [UUID: CockpitPaneSlot] = [:]
+    private var panes: [UUID: PilotPaneSlot] = [:]
     private var active = false
-    private let layoutView = CockpitPaneLayoutView(frame: NSRect(x: 0, y: 0, width: 1000, height: 700))
+    private let layoutView = PilotPaneLayoutView(frame: NSRect(x: 0, y: 0, width: 1000, height: 700))
 
     init(workspace: Workspace, projectID: UUID, surface: WorkspacePaneSurface,
-         cache: CockpitPaneControllerCache, factory: @escaping (Pane, String?) -> NSViewController,
+         cache: PilotPaneControllerCache, factory: @escaping (Pane, String?) -> NSViewController,
          onDrop: @escaping (WorkspacePaneDragPayload, Pane) -> Bool) {
         self.workspace = workspace
         self.projectID = projectID
@@ -247,7 +250,12 @@ final class CockpitWorkspaceViewController: NSViewController {
     required init?(coder: NSCoder) { nil }
     isolated deinit { returnObserver.map(NotificationCenter.default.removeObserver) }
     private var returnObserver: NSObjectProtocol?
-    override func loadView() { view = layoutView; layoutView.workspace = workspace }
+    override func loadView() {
+        let canvas = RRBackgroundView(frame: layoutView.frame)
+        view = canvas
+        layoutView.workspace = workspace
+        RRUI.pin(layoutView, to: canvas, inset: PilotPageLayout.pageInsets.left)
+    }
 
     func refresh(isActive: Bool) {
         loadViewIfNeeded()
@@ -258,13 +266,13 @@ final class CockpitWorkspaceViewController: NSViewController {
         for id in panes.keys.filter({ !ids.contains($0) }) {
             panes.removeValue(forKey: id)?.detach()
         }
-        var slots: [CockpitPaneSlot] = []
+        var slots: [PilotPaneSlot] = []
         for pane in sorted {
-            let slot: CockpitPaneSlot
+            let slot: PilotPaneSlot
             if let existing = panes[pane.id] { slot = existing } else {
                 let payload = WorkspacePaneDragPayload(paneID: pane.id, sourceWorkspaceID: workspace.id,
                                                        projectID: projectID, sourceSurface: surface)
-                slot = CockpitPaneSlot(pane: pane, payload: payload)
+                slot = PilotPaneSlot(pane: pane, payload: payload)
                 slot.onSelect = { [weak self, weak pane] in
                     guard let self, let pane else { return }
                     // A hidden pane stays hidden: only its eye button reveals
@@ -346,7 +354,7 @@ final class CockpitWorkspaceViewController: NSViewController {
                     addChild(controller)
                 }
                 slot.attach(controller)
-                (controller as? CockpitPanePresenting)?.updatePresentation(isActive: isActive, isSelected: isActive && workspace.selectedPaneID == pane.id)
+                (controller as? PilotPanePresenting)?.updatePresentation(isActive: isActive, isSelected: isActive && workspace.selectedPaneID == pane.id)
             }
         }
     }
@@ -369,7 +377,7 @@ final class CockpitWorkspaceViewController: NSViewController {
         }
         if pane.isChoosingMode { panes[pane.id]?.focusOpeningChoice(); return }
         guard let controller = cache.existingController(for: pane.id) else { return }
-        if let focusing = controller as? CockpitPaneInputFocusing { focusing.focusPaneInput(); return }
+        if let focusing = controller as? PilotPaneInputFocusing { focusing.focusPaneInput(); return }
         func responder(in view: NSView) -> NSView? {
             guard !view.isHiddenOrHasHiddenAncestor else { return nil }
             if let control = view as? NSControl, !control.isEnabled { return nil }
@@ -404,18 +412,18 @@ final class CockpitWorkspaceViewController: NSViewController {
 }
 
 @MainActor
-private final class CockpitPaneSlot: NSView {
+private final class PilotPaneSlot: NSView {
     let pane: Pane
     let paneID: UUID
     private(set) var isCollapsed: Bool
-    let tab: CockpitPaneTab
+    let tab: PilotPaneTab
     var onSelect: (() -> Void)?
     /// The eye button: the only thing that shows a hidden pane again.
     var onReveal: (() -> Void)?
     var onFocus: (() -> Void)?
     var onModeChange: (() -> Void)?
     private let content = NSView()
-    private var modePicker: CockpitNewTabView?
+    private var modePicker: PilotNewTabView?
     private weak var controller: NSViewController?
     private let reveal = ShellActionButton("Show Pane", symbol: "eye", perform: {})
     /// A hidden terminal keeps its Fast Command controls in the strip, so a
@@ -427,14 +435,17 @@ private final class CockpitPaneSlot: NSView {
         self.pane = pane
         paneID = pane.id
         isCollapsed = pane.isCollapsed
-        tab = CockpitPaneTab(pane: pane, payload: payload)
+        tab = PilotPaneTab(pane: pane, payload: payload)
         super.init(frame: .zero)
         wantsLayer = true
         layer?.masksToBounds = true
+        layer?.cornerRadius = PaneLayoutMetrics.panelCornerRadius
+        layer?.cornerCurve = .continuous
+        refreshAppearance()
         // The header contains Auto Layout controls. Give it a valid initial
         // size before the first split-view layout resolves its actual frame.
         tab.frame = NSRect(x: 0, y: 0, width: PaneSizing.minimumPaneLength,
-                           height: CockpitPaneTab.preferredHeight)
+                           height: PilotPaneTab.preferredHeight)
         // The header sits above the content so underlaying content shows
         // through its glass.
         addSubview(content); addSubview(tab)
@@ -451,6 +462,17 @@ private final class CockpitPaneSlot: NSView {
     }
     required init?(coder: NSCoder) { nil }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshAppearance()
+    }
+
+    private func refreshAppearance() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = PilotPageCard.fillColor.cgColor
+        }
+    }
+
     func refreshOpeningChoice() {
         isCollapsed = pane.isCollapsed
         if !pane.isChoosingMode {
@@ -465,11 +487,11 @@ private final class CockpitPaneSlot: NSView {
         reveal.removeFromSuperview()
         collapsedActions?.removeFromSuperview()
         if modePicker == nil {
-            let picker = CockpitNewTabView(pane: pane)
+            let picker = PilotNewTabView(pane: pane)
             picker.onChange = { [weak self] in
                 guard let self else { return }
                 self.onModeChange?()
-                CockpitMotion.reveal(self.content)
+                PilotMotion.reveal(self.content)
             }
             modePicker = picker
         }
@@ -498,7 +520,7 @@ private final class CockpitPaneSlot: NSView {
         }
         controller.view.frame = content.bounds
         controller.view.autoresizingMask = [.width, .height]
-        if switchingMode { CockpitMotion.reveal(content) }
+        if switchingMode { PilotMotion.reveal(content) }
     }
     func detach() {
         tab.setActive(false)
@@ -506,7 +528,7 @@ private final class CockpitPaneSlot: NSView {
         // The destination window may already have reparented this retained
         // controller. A late source refresh must not deactivate its new host.
         if controller.view.superview === content {
-            (controller as? CockpitPanePresenting)?.updatePresentation(isActive: false, isSelected: false)
+            (controller as? PilotPanePresenting)?.updatePresentation(isActive: false, isSelected: false)
             controller.view.removeFromSuperview()
             controller.removeFromParent()
         }
@@ -537,6 +559,7 @@ private final class CockpitPaneSlot: NSView {
             // with the eye at the top and Fast Commands below it.
             let padding = min(inset, min(bounds.width, bounds.height) / 2)
             let bubble = bounds.insetBy(dx: padding, dy: padding)
+            layer?.cornerRadius = min(bubble.width, bubble.height) / 2 + padding
             let vertical = bounds.height >= bounds.width
             let actions = collapsedActions.flatMap { $0.superview === self ? $0 : nil }
             let gap = TerminalFastCommandToolbarActions.glassSpacing
@@ -571,14 +594,15 @@ private final class CockpitPaneSlot: NSView {
         tab.isCompact = false
         tab.trailingAccessoryWidth = 0
         let top = min(inset, bounds.height)
-        let height = min(CockpitPaneTab.preferredHeight, max(0, bounds.height - top))
+        let height = min(PilotPaneTab.preferredHeight, max(0, bounds.height - top))
         tab.isHidden = height == 0
         if height > 0 {
             tab.frame = NSRect(x: inset, y: top, width: max(0, bounds.width - 2 * inset), height: height)
         }
+        layer?.cornerRadius = min(bounds.width / 2, height / 2 + top)
         let contentTop = top + height
         // Layout must not read the SwiftData model: a deleted pane traps.
-        if modePicker == nil, let underlay = controller as? CockpitPaneHeaderUnderlaying {
+        if modePicker == nil, let underlay = controller as? PilotPaneHeaderUnderlaying {
             content.frame = bounds
             underlay.setHeaderInset(min(bounds.height, contentTop + inset))
         } else {
@@ -594,16 +618,16 @@ private final class CockpitPaneSlot: NSView {
 }
 
 @MainActor
-private final class CockpitPaneLayoutView: NSView {
+private final class PilotPaneLayoutView: NSView {
     weak var workspace: Workspace?
-    private var slots: [CockpitPaneSlot] = []
-    private var dividers: [CockpitPaneDivider] = []
+    private var slots: [PilotPaneSlot] = []
+    private var dividers: [PilotPaneDivider] = []
     private var isVertical = true
     private var expandedFractions: [UUID: Double] = [:]
     private let empty = NSTextField(labelWithString: "Add a pane using the toolbar.")
     override var isFlipped: Bool { true }
 
-    func setSlots(_ next: [CockpitPaneSlot]) {
+    func setSlots(_ next: [PilotPaneSlot]) {
         let changed = slots.map(ObjectIdentifier.init) != next.map(ObjectIdentifier.init)
         if changed {
             for slot in slots { slot.removeFromSuperview() }
@@ -613,7 +637,7 @@ private final class CockpitPaneLayoutView: NSView {
             for slot in slots { addSubview(slot) }
             if slots.count > 1 {
                 for index in 0..<(slots.count - 1) {
-                    let divider = CockpitPaneDivider(frame: .zero)
+                    let divider = PilotPaneDivider(frame: .zero)
                     divider.onResize = { [weak self] delta in
                         guard let self, let workspace = self.workspace else { return }
                         let expanded = self.expandedLength
@@ -643,7 +667,8 @@ private final class CockpitPaneLayoutView: NSView {
     private var expandedLength: CGFloat {
         let total = isVertical ? bounds.width : bounds.height
         let collapsed = slots.filter(\.isCollapsed).count
-        return max(0, total - CGFloat(max(0, slots.count - 1)) * 6 - CGFloat(collapsed) * PaneLayoutMetrics.collapsedPaneThickness)
+        let spacing = CGFloat(max(0, slots.count - 1)) * PaneLayoutMetrics.paneSpacing
+        return max(0, total - spacing - CGFloat(collapsed) * PaneLayoutMetrics.collapsedPaneThickness)
     }
 
     override func layout() {
@@ -653,7 +678,8 @@ private final class CockpitPaneLayoutView: NSView {
         // owning model context, and do not need to query SwiftData every frame.
         let fractions = PaneSizing.flooredFractions(expandedFractions, expandedSize: Double(expandedLength))
         let collapsedCount = slots.filter(\.isCollapsed).count
-        let available = max(0, total - CGFloat(max(0, slots.count - 1)) * 6)
+        let spacing = CGFloat(max(0, slots.count - 1)) * PaneLayoutMetrics.paneSpacing
+        let available = max(0, total - spacing)
         let collapsedSize = collapsedCount > 0 ? min(PaneLayoutMetrics.collapsedPaneThickness, available / CGFloat(max(1, slots.count))) : 0
         let expanded = max(0, available - CGFloat(collapsedCount) * collapsedSize)
         var position: CGFloat = 0
@@ -665,9 +691,11 @@ private final class CockpitPaneLayoutView: NSView {
             if dividers.indices.contains(index) {
                 let divider = dividers[index]
                 divider.isVertical = isVertical
-                divider.frame = isVertical ? NSRect(x: position, y: 0, width: 6, height: bounds.height)
-                                          : NSRect(x: 0, y: position, width: bounds.width, height: 6)
-                position += 6
+                let hitInset = (PaneLayoutMetrics.dividerHitThickness - PaneLayoutMetrics.paneSpacing) / 2
+                divider.frame = isVertical
+                    ? NSRect(x: position - hitInset, y: 0, width: PaneLayoutMetrics.dividerHitThickness, height: bounds.height)
+                    : NSRect(x: 0, y: position - hitInset, width: bounds.width, height: PaneLayoutMetrics.dividerHitThickness)
+                position += PaneLayoutMetrics.paneSpacing
             }
         }
         empty.sizeToFit()
@@ -676,7 +704,7 @@ private final class CockpitPaneLayoutView: NSView {
 }
 
 @MainActor
-private final class CockpitPaneDivider: NSView {
+private final class PilotPaneDivider: NSView {
     var isVertical = true { didSet { setAccessibilityLabel(isVertical ? "Resize panels horizontally" : "Resize panels vertically") } }
     var isEnabled = true { didSet { setAccessibilityEnabled(isEnabled) } }
     var onResize: ((CGFloat) -> Void)?
@@ -703,12 +731,6 @@ private final class CockpitPaneDivider: NSView {
         case 124, 125: _ = resizeByKeyboard(12)
         default: super.keyDown(with: event)
         }
-    }
-    override func draw(_ dirtyRect: NSRect) {
-        NSColor.separatorColor.setFill()
-        let line = isVertical ? NSRect(x: bounds.midX - 0.5, y: 0, width: 1, height: bounds.height)
-                              : NSRect(x: 0, y: bounds.midY - 0.5, width: bounds.width, height: 1)
-        line.fill()
     }
     override func resetCursorRects() { if isEnabled { addCursorRect(bounds, cursor: isVertical ? .resizeLeftRight : .resizeUpDown) } }
     override func mouseDown(with event: NSEvent) { if isEnabled { previous = event.locationInWindow } }

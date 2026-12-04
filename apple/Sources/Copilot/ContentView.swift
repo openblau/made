@@ -1,1100 +1,1109 @@
+import AVFoundation
+import PencilKit
 import SwiftUI
-
-enum CopilotVolumeHoldAction: Equatable, Sendable {
-    case record(workspaceID: UUID?)
-    case send(workspaceID: UUID?)
-
-    init?(direction: VolumeDirection, selectedWorkspaceID: UUID?) {
-        switch direction {
-        case .down:
-            self = .record(workspaceID: selectedWorkspaceID)
-        case .up:
-            self = .send(workspaceID: selectedWorkspaceID)
-        case .none:
-            return nil
-        }
-    }
-}
+import UIKit
 
 struct ContentView: View {
-    let syncService: PeerSyncService
-    let watchDelegate: PhoneSessionDelegate
-    let buildMonitor: BuildActivityController
-    @ObservedObject var dashboardActivities: DashboardActivityController
-    @State private var dashboard: CopilotDashboardModel
-    @State private var showBuildMonitor = false
-    @State private var showDashboard = false
+    var mirror: MirrorModel
+    @State private var showsDashboard = false
+    @State private var showsSettings = false
     @State private var dashboardFamily = DashboardFamily.actions
-    /// When true, the view seeds representative fixture content and skips
-    /// the live sync/transcription setup so screenshots render without a
-    /// Pilot peer. Defaults to the launch-arg-driven UserDefaults flag.
-    var demoMode: Bool = UserDefaults.standard.bool(forKey: "demoMode")
-
-    @State private var workspaces: [WorkspaceSummary] = []
-    @State private var selectedID: UUID?
-    @State private var selectionState = CopilotWorkspaceSelectionState()
-    @State private var transcription: TranscriptionService
-    @State private var walkie: CopilotWalkieTalkie
-    @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var showModelDownloadConfirmation = false
-    @State private var showSpeechStorage = false
-    /// The error that sent the user to the storage sheet ("Manage Storage"),
-    /// kept after the alert clears `modelErrorMessage` so the sheet can still
-    /// say why the download stopped (FORM-4).
-    @State private var storageErrorMessage: String?
-    @AppStorage("transcription.allowRestrictedNetwork") private var allowRestrictedNetwork = false
-    /// Auto-generated identity key, auto-exchanged with Pilot over the
-    /// encrypted channel (issue #51). Drives the Settings "Identity & Keys".
-    @State private var secureIdentity = SecureIdentity(role: .copilot)
-    #if DEBUG
-    /// Screenshot fixture for the pairing alert (`-demoScenario pairAlert`).
-    @State private var demoPairingRequest: PeerSyncPairingRequest?
-    #endif
-
-    init(syncService: PeerSyncService, watchDelegate: PhoneSessionDelegate,
-         buildMonitor: BuildActivityController = BuildActivityController(),
-         dashboardActivities: DashboardActivityController,
-         demoMode: Bool = UserDefaults.standard.bool(forKey: "demoMode")) {
-        self.syncService = syncService
-        self.watchDelegate = watchDelegate
-        self.buildMonitor = buildMonitor
-        self.dashboardActivities = dashboardActivities
-        self.demoMode = demoMode
-        _dashboard = State(initialValue: CopilotDashboardModel(activities: dashboardActivities))
-        let transcription = TranscriptionService()
-        _transcription = State(initialValue: transcription)
-        _walkie = State(initialValue: CopilotWalkieTalkie(
-            start: { await transcription.start(allowRestrictedNetwork: $0) },
-            finish: {
-                await transcription.stop()
-                return transcription.combinedText
-            },
-            send: { await syncService.sendReliably($0) },
-            isConnected: { syncService.isConnected }
-        ))
-    }
-
-    /// In demo mode we treat the peer as connected so the populated
-    /// workspace list and trackpad inset render. The live `isConnected`
-    /// is untouched on the normal path.
-    private var isPeerConnected: Bool {
-        (demoMode && !CopilotDemoScenario.forcesDisconnected) || syncService.isConnected
-    }
-
-    /// The pending pairing approval: the live request, or in DEBUG demo
-    /// builds a fixture request so the alert can be reviewed without a peer.
-    private var pairingRequest: PeerSyncPairingRequest? {
-        #if DEBUG
-        if let demoPairingRequest { return demoPairingRequest }
-        #endif
-        return syncService.pairingRequest
-    }
-
-    private func resolvePairingRequest(approved: Bool) {
-        #if DEBUG
-        // A fixture prompt only dismisses itself. It must never resolve a
-        // live request whose fingerprint it was hiding (as in Cockpit).
-        if demoPairingRequest != nil { demoPairingRequest = nil; return }
-        #endif
-        syncService.resolvePairingRequest(approved: approved)
-    }
-
-    var body: some View {
-        NavigationStack {
-            mainContent
-            // Connecting swaps the placeholder for the list: crossfade it.
-            // Keyed on emptiness, never on `workspaces` (it syncs each second).
-            .animation(LiquidGlassMetrics.stateChange, value: isPeerConnected)
-            .animation(LiquidGlassMetrics.stateChange, value: workspaces.isEmpty)
-            .toolbar {
-                deviceToolbar
-                // Settings/storage and the two dashboards are separate groups
-                // on the shared glass toolbar background.
-                ToolbarSpacer(.fixed, placement: .topBarLeading)
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("Dashboard", systemImage: "square.grid.2x2") { showDashboard = true }
-                }
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("Builds", systemImage: "hammer") { showBuildMonitor = true }
-                }
-            }
-            .safeAreaInset(edge: .bottom) {
-                // Mirrors the top inset: the controls rise from the bottom
-                // edge when Cockpit connects and leave the same way.
-                VStack(spacing: 0) { trackpadInset }
-                    .animation(LiquidGlassMetrics.spring, value: isPeerConnected)
-            }
-            .safeAreaInset(edge: .top) {
-                // Below the toolbar, never over it: the download banner and
-                // the walkie HUD push the list down instead of covering the
-                // Settings/Dashboard glass groups (glass on glass).
-                VStack(spacing: 0) {
-                    if transcription.isModelLoading {
-                        modelLoadingBanner
-                            .transition(.move(edge: .top).combined(with: .opacity))
-                    }
-                    walkieStatus
-                }
-                .animation(LiquidGlassMetrics.spring, value: transcription.isModelLoading)
-                .animation(LiquidGlassMetrics.spring, value: walkie.phase)
-                // An idle status message alone also shows/hides the HUD.
-                .animation(LiquidGlassMetrics.spring, value: walkie.statusMessage)
-            }
-        }
-        .environment(secureIdentity)
-        .sheet(isPresented: $showBuildMonitor) {
-            BuildMonitorView(monitor: buildMonitor, connected: isPeerConnected)
-        }
-        .sheet(isPresented: $showDashboard) {
-            CopilotDashboardView(
-                model: dashboard,
-                activities: dashboardActivities,
-                connected: isPeerConnected,
-                selectedFamily: $dashboardFamily
-            )
-        }
-        .onOpenURL { url in
-            switch CopilotDeepLink(url: url) {
-            case .build:
-                showDashboard = false
-                showBuildMonitor = true
-            case .dashboard(let family):
-                dashboardFamily = family
-                showBuildMonitor = false
-                showDashboard = true
-            case nil:
-                break
-            }
-        }
-        .task {
-            dashboard.restoreActivities()
-            guard !demoMode else {
-                seedDemoState()
-                return
-            }
-            setupSync()
-        }
-        .onChange(of: watchDelegate.isWatchReachable) {
-            sendDeviceStatus()
-        }
-        .onChange(of: syncService.isConnected) {
-            guard syncService.isConnected else {
-                walkie.interrupt()
-                return
-            }
-            sendDeviceStatus()
-            buildMonitor.connected()
-            secureIdentity.refreshPeer()
-            // Confirm the already-approved pin to the authenticated peer.
-            secureIdentity.announce()
-        }
-        .onChange(of: scenePhase) {
-            if scenePhase != .active { walkie.interrupt() }
-            if scenePhase == .active {
-                buildMonitor.connected()
-                dashboard.restoreActivities()
-            }
-        }
-        .onDisappear { walkie.interrupt() }
-        .alert("Download Speech Model?", isPresented: $showModelDownloadConfirmation) {
-            Button("Not Now", role: .cancel) {
-            }
-            // The recommended path is the alert's one emphasized action (BTN-1).
-            Button("Download on Wi-Fi", role: .confirm) {
-                prepareSpeechModel(allowRestrictedNetwork: false)
-            }
-            .keyboardShortcut(.defaultAction)
-            Button("Use Cellular") {
-                allowRestrictedNetwork = true
-                prepareSpeechModel(allowRestrictedNetwork: true)
-            }
-        } message: {
-            Text("On-device transcription requires Parakeet v3 Ultra (about 630 MB). It is downloaded only once and cached on this iPhone. After it finishes, hold Volume Down again to record.")
-        }
-        .alert("Transcription Unavailable", isPresented: Binding(
-            get: { transcription.modelErrorMessage != nil },
-            set: { if !$0 { transcription.modelErrorMessage = nil } }
-        )) {
-            Button("Retry", role: .confirm) {
-                transcription.modelErrorMessage = nil
-                prepareSpeechModel(allowRestrictedNetwork: allowRestrictedNetwork)
-            }
-            .keyboardShortcut(.defaultAction)
-            Button("Use Cellular") {
-                transcription.modelErrorMessage = nil
-                allowRestrictedNetwork = true
-                prepareSpeechModel(allowRestrictedNetwork: true)
-            }
-            Button("Manage Storage") {
-                storageErrorMessage = transcription.modelErrorMessage
-                transcription.modelErrorMessage = nil
-                showSpeechStorage = true
-            }
-            Button("Not Now", role: .cancel) { transcription.modelErrorMessage = nil }
-        } message: {
-            Text(transcription.modelErrorMessage ?? "")
-        }
-        .sheet(isPresented: $showSpeechStorage, onDismiss: { storageErrorMessage = nil }) {
-            SpeechModelStorageView(
-                transcription: transcription,
-                errorMessage: $storageErrorMessage,
-                onCancelLoad: cancelModelLoad
-            )
-        }
-        .alert(
-            pairingRequest?.isKeyChange == true
-                ? "Trust New Cockpit Identity?"
-                : "Pair with Cockpit?",
-            isPresented: Binding(
-                get: { pairingRequest != nil },
-                set: { if !$0 { resolvePairingRequest(approved: false) } }
-            )
-        ) {
-            Button("Reject", role: .cancel) {
-                resolvePairingRequest(approved: false)
-            }
-            Button(pairingRequest?.isKeyChange == true ? "Trust New Key" : "Pair") {
-                resolvePairingRequest(approved: true)
-            }
-        } message: {
-            let request = pairingRequest
-            Text("Verify this fingerprint on \(request?.displayName ?? "the other device") before approving:\n\n\(request?.fingerprint ?? "")")
-        }
-    }
-
-    /// Floating download status with its Cancel control beside it: two
-    /// sibling glass shapes in one container, never glass stacked on glass.
-    private var modelLoadingBanner: some View {
-        // Container spacing below the stack gap: the two shapes render
-        // together but stay distinct instead of blending into one blob.
-        GlassEffectContainer(spacing: LiquidGlassMetrics.Spacing.xSmall) {
-            if dynamicTypeSize.isAccessibilitySize {
-                // Accessibility sizes: one column, so the status wraps by
-                // words at full width and Cancel never hyphenates (TYPE-4).
-                VStack(spacing: LiquidGlassMetrics.Spacing.xSmall) {
-                    VStack(alignment: .leading, spacing: LiquidGlassMetrics.Spacing.xSmall) {
-                        modelLoadingProgressIndicator
-                        modelLoadingStatusText
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(LiquidGlassMetrics.Spacing.medium)
-                    .glassEffect(.regular, in: RoundedRectangle(
-                        cornerRadius: LiquidGlassMetrics.Radius.panel, style: .continuous
-                    ))
-                    modelLoadingCancelButton(fullWidth: true)
-                }
-            } else {
-                HStack(spacing: LiquidGlassMetrics.Spacing.small) {
-                    HStack(spacing: LiquidGlassMetrics.Spacing.small) {
-                        modelLoadingProgressIndicator
-                            .frame(width: transcription.modelLoadingFraction == nil ? nil : 56)
-                        modelLoadingStatusText
-                        Spacer(minLength: 0)
-                    }
-                    // Capsule ends are half the height wide; the larger side
-                    // inset keeps the progress bar off the curve.
-                    .padding(.horizontal, LiquidGlassMetrics.Spacing.large)
-                    .padding(.vertical, LiquidGlassMetrics.Spacing.xSmall)
-                    .frame(maxHeight: .infinity)
-                    .glassEffect(.regular, in: Capsule())
-
-                    modelLoadingCancelButton(fullWidth: false)
-                }
-                // Both capsules take the taller one's height, so the status and
-                // its Cancel read as one row of matching shapes (LAY-4).
-                .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .padding(.horizontal, LiquidGlassMetrics.Spacing.medium)
-        .padding(.bottom, LiquidGlassMetrics.Spacing.xSmall)
-    }
-
-    @ViewBuilder
-    private var modelLoadingProgressIndicator: some View {
-        if let fraction = transcription.modelLoadingFraction {
-            ProgressView(value: fraction)
-        } else {
-            ProgressView()
-        }
-    }
-
-    private var modelLoadingStatusText: some View {
-        Text(transcription.modelLoadingProgress)
-            .font(.footnote)
-            .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private func modelLoadingCancelButton(fullWidth: Bool) -> some View {
-        Button(action: cancelModelLoad) {
-            // Full width below the status at accessibility sizes; beside it,
-            // the label stretches to the status capsule's height.
-            Text("Cancel")
-                .frame(maxWidth: fullWidth ? .infinity : nil, maxHeight: fullWidth ? nil : .infinity)
-        }
-        .liquidGlassButtonStyle()
-        .buttonBorderShape(.capsule)
-    }
-
-    /// Shared by the banner's Cancel and the storage sheet's, which covers
-    /// the banner: a walkie cycle waiting on the model ends with the load.
-    private func cancelModelLoad() {
-        transcription.cancelModelLoad()
-        walkie.interrupt()
-    }
-
-    @ViewBuilder
-    private var mainContent: some View {
-        if !isPeerConnected && workspaces.isEmpty {
-            ContentUnavailableView {
-                Label("Looking for Cockpit…", systemImage: "antenna.radiowaves.left.and.right")
-                    .symbolEffect(.variableColor.iterative, options: .repeating)
-            } description: {
-                Text("Make sure Cockpit is running on your Mac.")
-                    .foregroundStyle(LegibleSecondaryText.color)
-            }
-            // The pulsing antenna is the one loading motion, as in
-            // Kneeboard's Searching overlay; a spinner beside it competed
-            // with it (MOT-3, MOT-5).
-        } else if workspaces.isEmpty {
-            ContentUnavailableView(
-                "No Workspaces",
-                systemImage: "rectangle.on.rectangle.slash",
-                description: Text("Create a workspace in Cockpit.")
-                    .foregroundStyle(LegibleSecondaryText.color)
-            )
-        } else {
-            workspaceList
-        }
-    }
-
-    private var workspaceList: some View {
-        VolumeScrollListView(
-            sections: workspaceSections,
-            selectedID: $selectedID,
-            onHighlightChanged: { workspace in
-                selectionState.select(workspace.id)
-                syncService.send(.selectWorkspace(SelectWorkspace(workspaceID: workspace.id)))
-            },
-            onVolumeHoldStart: { direction in
-                switch CopilotVolumeHoldAction(direction: direction, selectedWorkspaceID: selectedID) {
-                case .record(let workspaceID):
-                    if transcription.isModelLoaded || transcription.hasCachedModel {
-                        walkie.beginRecording(workspaceID: workspaceID, allowRestrictedNetwork: allowRestrictedNetwork)
-                    } else {
-                        walkie.recordingUnavailable(workspaceID: workspaceID)
-                        showModelDownloadConfirmation = true
-                    }
-                case .send(let workspaceID):
-                    walkie.execute(workspaceID: workspaceID)
-                case nil:
-                    break
-                }
-            },
-            onVolumeHoldEnd: { direction in
-                guard direction == .down else { return }
-                walkie.endRecording()
-            },
-            rearmToken: walkie.rearmToken
-        ) { workspace, isHighlighted in
-            workspaceRow(workspace, isHighlighted: isHighlighted)
-        }
-    }
-
-    @ViewBuilder
-    private var walkieStatus: some View {
-        if !demoMode || CopilotDemoScenario.showsWalkieHUD, walkie.phase != .idle || walkie.statusMessage != nil {
-            // The HUD panel and its Share button are sibling glass shapes in
-            // one container, like the download banner and its Cancel: the
-            // button gets real glass without stacking it on the panel's.
-            GlassEffectContainer(spacing: LiquidGlassMetrics.Spacing.xSmall) {
-                VStack(alignment: .leading, spacing: LiquidGlassMetrics.Spacing.xSmall) {
-                    walkieStatusPanel
-                    if walkie.phase == .idle, !walkie.transcript.isEmpty {
-                        ShareLink("Copy or Share Transcript", item: walkie.transcript)
-                            .font(.footnote)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .liquidGlassButtonStyle()
-                            .buttonBorderShape(.capsule)
-                            .controlSize(.small)
-                    }
-                }
-            }
-            .padding(.horizontal, LiquidGlassMetrics.Spacing.medium)
-            .padding(.bottom, LiquidGlassMetrics.Spacing.xSmall)
-            .transition(.move(edge: .top).combined(with: .opacity))
-        }
-    }
-
-    private var walkieStatusPanel: some View {
-        VStack(alignment: .leading, spacing: LiquidGlassMetrics.Spacing.xSmall) {
-            Group {
-            switch walkie.phase {
-            case .preparing:
-                Label("Preparing microphone…", systemImage: "mic")
-            case .recording:
-                // The pulsing red glyph carries the recording signal
-                // (COL-4); the footnote copy stays primary so it keeps
-                // contrast on the glass HUD (TYPE-3).
-                Label {
-                    Text("Recording — release Volume Down to send")
-                } icon: {
-                    Image(systemName: "mic.fill")
-                        .foregroundStyle(.red)
-                        .symbolEffect(.pulse, options: .repeating)
-                }
-            case .finishing:
-                Label("Finishing transcription…", systemImage: "waveform")
-            case .idle:
-                if let message = walkie.statusMessage { Text(message) }
-            }
-            }
-            // Status lines wrap rather than truncate; under pressure the
-            // transcript below gives up height first (TYPE-4).
-            .fixedSize(horizontal: false, vertical: true)
-            let text = walkie.displayedTranscript(liveText: transcription.combinedText)
-            if !text.isEmpty || walkie.phase == .recording {
-                WalkieTranscriptView(text: text, isRecording: walkie.phase == .recording)
-            }
-        }
-        .font(.footnote)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(LiquidGlassMetrics.Spacing.medium)
-        // Transient HUD floating over the list, not a full-bleed slab
-        // under the (already glass) navigation bar.
-        .glassEffect(.regular, in: RoundedRectangle(
-            cornerRadius: LiquidGlassMetrics.Radius.panel, style: .continuous
-        ))
-    }
-
-    private func prepareSpeechModel(allowRestrictedNetwork: Bool) {
-        Task {
-            _ = await transcription.loadModel(allowRestrictedNetwork: allowRestrictedNetwork)
-        }
-    }
-
-    @ViewBuilder
-    private func workspaceRow(_ workspace: WorkspaceSummary, isHighlighted: Bool) -> some View {
-        HStack {
-            Text(workspace.name)
-                .fontWeight(isHighlighted ? .semibold : .regular)
-            Spacer()
-            // Count sits trailing, like system list badges, so names share
-            // one leading edge and counts share one trailing edge.
-            if workspace.badgeCount > 0 {
-                Text("\(workspace.badgeCount)")
-                    .font(.caption.weight(.bold))
-                    .monospacedDigit()
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, LiquidGlassMetrics.Spacing.xSmall)
-                    .padding(.vertical, 2)
-                    .background(.red, in: Capsule())
-            }
-        }
-        .padding(.vertical, LiquidGlassMetrics.Spacing.xxSmall)
-    }
-
-    private var workspaceSections: [VolumeScrollSection<WorkspaceSummary>] {
-        let pinned = workspaces.filter(\.isPinned)
-        let unpinned = workspaces.filter { !$0.isPinned }
-
-        var sections: [VolumeScrollSection<WorkspaceSummary>] = []
-        if !pinned.isEmpty {
-            sections.append(VolumeScrollSection(id: "pinned", title: "Pinned", items: pinned))
-        }
-        if !unpinned.isEmpty {
-            sections.append(VolumeScrollSection(id: "workspaces", title: "Workspaces", items: unpinned))
-        }
-        return sections
-    }
-
-    @ToolbarContentBuilder
-    private var deviceToolbar: some ToolbarContent {
-        // "•••" settings entry, top-left.
-        ToolbarItem(placement: .topBarLeading) {
-            SettingsButton()
-        }
-        ToolbarItem(placement: .topBarLeading) {
-            // Titled like its neighbors; the toolbar shows the symbol only
-            // and the title stays the VoiceOver name.
-            Button("Speech Model Storage", systemImage: "waveform.badge.magnifyingglass") {
-                showSpeechStorage = true
-            }
-        }
-        // Device connection status, top-right.
-        // Status glyphs, not controls: keep them off the glass control layer
-        // so they don't read as tappable buttons.
-        ToolbarItemGroup(placement: .topBarTrailing) {
-            ForEach(connectedDevices) { device in
-                deviceIcon(device)
-            }
-        }
-        .sharedBackgroundVisibility(.hidden)
-    }
-
-    @ViewBuilder
-    private func deviceIcon(_ device: ConnectedDevice) -> some View {
-        Image(systemName: device.kind.systemImageName)
-            .symbolVariant(device.kind.usesFillVariant ? .fill : .none)
-            .foregroundStyle(device.isConnected ? .green : .secondary)
-            .help(device.name ?? device.kind.displayName)
-    }
-
-    @ViewBuilder
-    private var trackpadInset: some View {
-        if isPeerConnected {
-            GlassEffectContainer(spacing: LiquidGlassMetrics.Spacing.small) {
-                VStack(spacing: LiquidGlassMetrics.Spacing.small) {
-                    // Always rendered (fixed height) so the bottom doesn't flash
-                    // in/out as workspace state syncs each second; degrades to a
-                    // disabled state when the selection has no tabs.
-                    TabSwitcherBar(workspace: selectedWorkspace) { workspaceID, tabID in
-                        syncService.send(.selectTab(SelectTab(workspaceID: workspaceID, tabID: tabID)))
-                    }
-                    TrackpadView(syncService: syncService)
-                }
-            }
-            .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
-        }
-    }
-
-    private var selectedWorkspace: WorkspaceSummary? {
-        workspaces.first { $0.id == selectedID }
-    }
-
-    private var localDeviceStatus: DeviceStatus {
-        DeviceStatus(
-            isWatchConnected: demoMode ? true : watchDelegate.isWatchReachable
-        )
-    }
-
-    private var connectedDevices: [ConnectedDevice] {
-        ConnectedDeviceCatalog.devices(
-            for: .copilot,
-            peerConnected: isPeerConnected,
-            deviceStatus: localDeviceStatus
-        )
-    }
-
-    private func setupSync() {
-        buildMonitor.send = { syncService.send($0) }
-        buildMonitor.restore()
-        secureIdentity.send = { syncService.send($0) }
-        syncService.onReceive = { message in
-            switch message {
-            case .workspaceState(let state):
-                workspaces = state.workspaces
-                selectedID = selectionState.receive(state)
-                buildMonitor.receive(state.workflowRuns ?? [])
-                dashboard.receive(
-                    actions: state.actionsDashboard,
-                    usage: state.usageDashboard,
-                    runners: state.runnersDashboard
-                )
-            case .buildRunUpdate(let run):
-                buildMonitor.receive(run)
-            case .deviceKey(let announce):
-                secureIdentity.receive(announce)
-            case .selectWorkspace, .selectTab, .deviceStatus, .mouseMove, .mouseClick,
-                 .voiceRecord, .transcribedSpeech, .terminalInput, .executeTranscript, .followBuild, .unfollowBuild:
-                break
-            }
-        }
-        syncService.start()
-    }
-
-    /// Populates the workspace list with representative fixture content
-    /// for screenshots/UITests. No network, no transcription model load.
-    private func seedDemoState() {
-        let demoTabs: [TabSummary] = [
-            TabSummary(id: UUID(), title: "Terminal 1", systemImageName: "terminal"),
-            TabSummary(id: UUID(), title: "Terminal 2", systemImageName: "terminal"),
-            TabSummary(id: UUID(), title: "Browser", systemImageName: "safari")
-        ]
-        let demo: [WorkspaceSummary] = [
-            WorkspaceSummary(id: UUID(), name: "made", isPinned: true, badgeCount: 0,
-                             tabs: demoTabs, selectedTabID: demoTabs.first?.id),
-            WorkspaceSummary(id: UUID(), name: "web", badgeCount: 2),
-            WorkspaceSummary(id: UUID(), name: "infra", badgeCount: 0),
-            WorkspaceSummary(id: UUID(), name: "api", badgeCount: 5)
-        ]
-        workspaces = demo
-        selectedID = demo.first?.id
-        #if DEBUG
-        if let scenario = CopilotDemoScenario.current { applyDemoScenario(scenario) }
-        #endif
-    }
-
-    #if DEBUG
-    /// Puts the real views into one fixture state for screenshot review.
-    /// Reached only through `-demoMode YES -demoScenario <name>`.
-    private func applyDemoScenario(_ scenario: CopilotDemoScenario) {
-        let transcript = "Run the release checklist and open a pull request for the widget fixes"
-        switch scenario {
-        case .searching, .noWorkspaces:
-            workspaces = []
-            selectedID = nil
-        case .disconnected:
-            break
-        case .preparing:
-            walkie.applyDemoState(phase: .preparing)
-        case .listening:
-            walkie.applyDemoState(phase: .recording)
-        case .recording:
-            transcription.partialText = transcript
-            walkie.applyDemoState(phase: .recording)
-        case .finishing:
-            transcription.partialText = transcript
-            walkie.applyDemoState(phase: .finishing)
-        case .sent:
-            walkie.applyDemoState(
-                phase: .idle,
-                transcript: transcript,
-                statusMessage: "Sent to Cockpit. Hold Volume Up to execute."
-            )
-        case .modelLoading:
-            transcription.isModelLoading = true
-            transcription.modelLoadingFraction = 0.42
-            transcription.isLoadingFromCache = false
-            transcription.modelLoadingProgress = "Downloading speech model… 42%"
-        case .modelLoadingCached:
-            transcription.isModelLoading = true
-            transcription.modelLoadingFraction = nil
-            transcription.isLoadingFromCache = true
-            transcription.modelLoadingProgress = "Loading cached speech model…"
-            // A cached load has a stored model; without this the sheet's
-            // Stored row reads "Not downloaded" beside it.
-            transcription.applyDemoStoredModel(bytes: 632_000_000)
-        case .storageSheetError:
-            storageErrorMessage = "The speech-model download stopped because the network became "
-                + "unavailable or restricted."
-            showSpeechStorage = true
-        case .downloadAlert:
-            showModelDownloadConfirmation = true
-        case .transcriptionError:
-            transcription.modelErrorMessage = "The speech-model download stopped because the network became "
-                + "unavailable or restricted. Connect to Wi-Fi or choose Use Cellular to retry."
-        case .pairAlert, .keyChangeAlert:
-            demoPairingRequest = PeerSyncPairingRequest(
-                id: UUID(),
-                displayName: "Studio Mac",
-                fingerprint: "3F:A9:12:C7:5E:08:B4:D1",
-                isKeyChange: scenario == .keyChangeAlert
-            )
-        case .storageError:
-            dashboard.applyDemoPersistenceError()
-        case .activityError:
-            dashboardActivities.applyDemoActivitiesDisabledError()
-        }
-    }
-    #endif
-
-    private func sendDeviceStatus() {
-        guard !demoMode else { return }
-        syncService.send(.deviceStatus(localDeviceStatus))
-    }
-}
-
-/// DEBUG-only fixture states for screenshot review. Honored only together
-/// with `-demoMode YES` (`-demoScenario <name>`); release builds always see
-/// `nil`, so their behavior is unchanged.
-enum CopilotDemoScenario: String {
-    case searching, noWorkspaces, disconnected
-    case preparing, listening, recording, finishing, sent
-    case modelLoading, modelLoadingCached, storageSheetError
-    case downloadAlert, transcriptionError, pairAlert, keyChangeAlert
-    case storageError, activityError
-
-    static var current: CopilotDemoScenario? {
-        #if DEBUG
-        guard UserDefaults.standard.bool(forKey: "demoMode") else { return nil }
-        return UserDefaults.standard.string(forKey: "demoScenario").flatMap(Self.init(rawValue:))
-        #else
-        return nil
-        #endif
-    }
-
-    /// Demo mode normally fakes a connected Cockpit; these show the
-    /// disconnected states instead.
-    static var forcesDisconnected: Bool {
-        current == .searching || current == .disconnected
-    }
-
-    /// Demo mode hides the walkie HUD unless a HUD fixture is selected.
-    static var showsWalkieHUD: Bool {
-        switch current {
-        case .preparing, .listening, .recording, .finishing, .sent: true
-        default: false
-        }
-    }
-}
-
-/// Which storage controls the speech sheet offers. While a load runs, the
-/// sheet covers the main banner, so it offers that banner's Cancel instead
-/// of download actions a tap would silently join.
-struct SpeechStorageControls: Equatable {
-    /// The Cancel title while a load runs, else `nil`.
-    let cancelTitle: String?
-    /// Remove Download, for a stored (possibly partial) or loaded model.
-    let showsRemove: Bool
-    let removeEnabled: Bool
-    /// Download on Wi-Fi / Use Cellular: only with nothing stored and idle.
-    let showsDownload: Bool
-
-    /// `isCachedLoad` comes from the service's load preparation, not from a
-    /// missing fraction: cancelling or an indeterminate download also clears
-    /// the fraction, and must keep reading "Cancel Download".
-    init(isLoading: Bool, isCachedLoad: Bool, hasStoredModel: Bool, isLoaded: Bool) {
-        let stored = hasStoredModel || isLoaded
-        cancelTitle = isLoading ? (isCachedLoad ? "Cancel Loading" : "Cancel Download") : nil
-        showsRemove = stored
-        removeEnabled = stored && !isLoading
-        showsDownload = !stored && !isLoading
-    }
-
-    /// The live service error wins; otherwise the one carried in from the
-    /// "Transcription Unavailable" alert.
-    static func displayedError(service: String?, carried: String?) -> String? {
-        service ?? carried
-    }
-}
-
-private struct SpeechModelStorageView: View {
-    @Environment(\.dismiss) private var dismiss
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
-    @Bindable var transcription: TranscriptionService
-    /// The error carried in from "Manage Storage"; cleared by the next action.
-    @Binding var errorMessage: String?
-    let onCancelLoad: () -> Void
-
-    private var controls: SpeechStorageControls {
-        SpeechStorageControls(
-            isLoading: transcription.isModelLoading,
-            isCachedLoad: transcription.isLoadingFromCache,
-            hasStoredModel: transcription.hasStoredModel,
-            isLoaded: transcription.isModelLoaded
-        )
-    }
-
-    var body: some View {
-        NavigationStack {
-            Form {
-                Section {
-                    if let message = SpeechStorageControls.displayedError(
-                        service: transcription.modelErrorMessage, carried: errorMessage
-                    ) {
-                        Label(message, systemImage: "exclamationmark.triangle.fill")
-                            .symbolRenderingMode(.multicolor)
-                            .font(.footnote)
-                            // Separator starts at the glyph, like every other row.
-                            .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
-                    }
-                    valueRow("Model", SpeechModelCache.displayName)
-                    valueRow("Download size", SpeechModelCache.downloadSize)
-                    valueRow("Stored", transcription.cachedModelSize)
-                    if transcription.isModelLoading {
-                        loadingRow
-                    }
-                    storageControls
-                } header: {
-                    Text("On-device Speech Model")
-                        .foregroundStyle(LegibleSecondaryText.color)
-                } footer: {
-                    Text("The model stays on this iPhone and transcription audio is processed on-device.")
-                        .foregroundStyle(LegibleSecondaryText.color)
-                }
-                Section {
-                    Text("Parakeet Ultra by Moondream, based on NVIDIA Parakeet v3. Core ML conversion and quantization by Fluid Inference.")
-                    Link("Model and attribution", destination: URL(string: "https://huggingface.co/FluidInference/parakeet-ultra-coreml")!)
-                    Link("CC BY 4.0 license", destination: URL(string: "https://creativecommons.org/licenses/by/4.0/")!)
-                } header: {
-                    Text("Model Credits")
-                        .foregroundStyle(LegibleSecondaryText.color)
-                }
-            }
-            .navigationTitle("Speech Storage")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("Done") { dismiss() }
-                }
-            }
-        }
-    }
-
-    /// A value row whose value stays secondary under its label but in the
-    /// legible gray. Every secondary gray in this sheet measured under 4.5:1
-    /// in light mode: values (138,138,142) 3.5:1 on the white row, section
-    /// headers and footer (133,133,139) 3.3:1 on the grouped background, the
-    /// loading status (127,127,127) 4.0:1 (TYPE-3).
-    private func valueRow(_ title: LocalizedStringKey, _ value: String) -> some View {
-        LabeledContent(title) {
-            Text(value).foregroundStyle(LegibleSecondaryText.color)
-        }
-    }
-
-    /// Designed loading state while the sheet covers the main screen's
-    /// download banner (MOT-5). Like the banner, it becomes one column at
-    /// accessibility sizes so the status wraps by words at full width
-    /// instead of squeezing beside a fixed-width bar (TYPE-4).
-    private var loadingRow: some View {
-        let layout = dynamicTypeSize.isAccessibilitySize
-            ? AnyLayout(VStackLayout(alignment: .leading, spacing: LiquidGlassMetrics.Spacing.small))
-            : AnyLayout(HStackLayout(spacing: LiquidGlassMetrics.Spacing.small))
-        return layout {
-            if let fraction = transcription.modelLoadingFraction {
-                ProgressView(value: fraction)
-                    .frame(width: dynamicTypeSize.isAccessibilitySize ? nil : 72)
-            } else {
-                ProgressView()
-            }
-            // Secondary under the row labels, in the legible gray (`valueRow`).
-            Text(transcription.modelLoadingProgress)
-                .font(.footnote)
-                .foregroundStyle(LegibleSecondaryText.color)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        // The separator below starts under the bar or spinner, the row's
-        // leading edge, not under the status text.
-        .alignmentGuide(.listRowSeparatorLeading) { _ in 0 }
-    }
-
-    @ViewBuilder
-    private var storageControls: some View {
-        let controls = controls
-        if let cancelTitle = controls.cancelTitle {
-            // Plain, like the main banner's Cancel: stopping a download
-            // keeps what is stored, so it is not destructive.
-            Button(cancelTitle) {
-                errorMessage = nil
-                onCancelLoad()
-            }
-        }
-        if controls.showsRemove {
-            Button("Remove Download", role: .destructive) {
-                errorMessage = nil
-                Task { await transcription.removeCachedModel() }
-            }
-            .disabled(!controls.removeEnabled)
-        }
-        if controls.showsDownload {
-            Button("Download on Wi-Fi") {
-                errorMessage = nil
-                Task { _ = await transcription.loadModel(allowRestrictedNetwork: false) }
-            }
-            Button("Use Cellular") {
-                errorMessage = nil
-                Task { _ = await transcription.loadModel(allowRestrictedNetwork: true) }
-            }
-        }
-    }
-}
-
-/// Tab switcher above the trackpad: the left half is "previous", the right
-/// half is "next" (big tap targets), with the active tab's name floating in
-/// the middle. Tracks Pilot's selection as state syncs back.
-private struct TabSwitcherBar: View {
-    let workspace: WorkspaceSummary?
-    /// (workspaceID, tabID)
-    let onSelectTab: (UUID, UUID) -> Void
-
-    /// Same feel as volume up/down list navigation (VolumeObserver.tapHaptic).
-    private let selectHaptic = UIImpactFeedbackGenerator(style: .medium)
-
-    /// A capsule of this height has the trackpad's corner radius
-    /// (height / 2 = 32) so the pair reads as one control group.
-    private let barHeight: CGFloat = 64
-
-    private var tabs: [TabSummary] { workspace?.tabs ?? [] }
-
-    private var currentIndex: Int {
-        if let id = workspace?.selectedTabID,
-           let i = tabs.firstIndex(where: { $0.id == id }) {
-            return i
-        }
-        return 0
-    }
-
-    private var current: TabSummary? {
-        tabs.indices.contains(currentIndex) ? tabs[currentIndex] : tabs.first
-    }
+    /// How far the corner-adapted safe area reaches past the plain safe area
+    /// on each edge, measured by the UIKit mirror view. When the app runs in
+    /// a resizable window, the leading value clears the iPadOS window
+    /// controls (close, minimize, tile) at top-leading.
+    @State private var cornerInsets = EdgeInsets()
 
     var body: some View {
         ZStack {
-            // Two full-height tap halves drive prev/next.
-            HStack(spacing: 0) {
-                half(title: "Previous Tab", systemImage: "chevron.left", delta: -1, alignment: .leading)
-                half(title: "Next Tab", systemImage: "chevron.right", delta: 1, alignment: .trailing)
-            }
-            // Centered label sits on top but passes touches through to the
-            // halves below.
-            centerLabel
-                .padding(.horizontal, 56)
-                .allowsHitTesting(false)
-        }
-        .frame(height: barHeight)
-        // The halves are full rectangles (every point of the bar stays a
-        // tap target); clipping to the capsule makes each pressed wash
-        // exactly one half of the glass shape (concentric by construction,
-        // LAY-4).
-        .clipShape(Capsule())
-        // Floating control: interactive Liquid Glass capsule (height 64,
-        // radius 32 — the trackpad's radius) sharing the trackpad's
-        // horizontal insets so the two controls line up as a pair.
-        .glassEffect(.regular.interactive(), in: Capsule())
-        .padding(.horizontal, LiquidGlassMetrics.Spacing.medium)
-        // A fixed-height control: past AX1 the tab name truncated to a few
-        // letters ("Termi…"), so its text stops growing there (TYPE-4).
-        .dynamicTypeSize(...DynamicTypeSize.accessibility1)
-    }
+            Color.black
+                .ignoresSafeArea()
 
-    @ViewBuilder
-    private var centerLabel: some View {
-        if let current {
-            HStack(spacing: LiquidGlassMetrics.Spacing.xSmall) {
-                Image(systemName: current.systemImageName)
-                    .font(.subheadline)
-                Text(current.title)
-                    .font(.callout.weight(.semibold))
-                    .lineLimit(1)
-            }
-        } else {
-            // Regular weight (a tab title is semibold) but primary color:
-            // secondary on the glass bar measured about 2.9:1 (TYPE-3).
-            Text("No tabs")
-                .font(.callout)
-        }
-    }
+            // A single transformable container holds BOTH the video layer and
+            // the PencilKit canvas, so pinch-zoom/pan moves them together and
+            // annotation strokes stay pixel-aligned with the mirrored window.
+            // The PencilKit tool picker is a system palette above the app's
+            // windows; hide it while a sheet covers the mirror so it never
+            // floats over (and clips) the sheet's content.
+            ZoomableMirrorView(
+                mirror: mirror,
+                isCovered: showsDashboard || showsSettings,
+                onCornerInsetsChange: { cornerInsets = $0 }
+            )
+            .ignoresSafeArea()
 
-    @ViewBuilder
-    private func half(title: LocalizedStringKey, systemImage: String, delta: Int, alignment: Alignment) -> some View {
-        let target = currentIndex + delta
-        let enabled = tabs.indices.contains(target)
-        Button {
-            guard let workspace, tabs.indices.contains(target) else { return }
-            selectHaptic.impactOccurred()
-            onSelectTab(workspace.id, tabs[target].id)
-        } label: {
-            Color.clear
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .overlay(alignment: alignment) {
-                    Image(systemName: systemImage)
-                        .font(.body.weight(.semibold))
-                        .padding(.horizontal, LiquidGlassMetrics.Spacing.xLarge)
-                        // Monochrome on glass; tint is reserved for state (COL-4).
-                        .foregroundStyle(enabled ? AnyShapeStyle(.primary) : AnyShapeStyle(.tertiary))
-                }
+            // Frame-count / status reads live in their own view so the 60fps
+            // diagnostic ticks don't re-render the canvas or video reps.
+            SearchingOverlay(mirror: mirror)
+
+            AnnotationMirrorWarning(mirror: mirror)
         }
-        // Each half is a segment of the glass capsule: a rectangular pressed
-        // wash, clipped to the capsule by the bar, instead of a dead plain
-        // style (BTN-5). A rounded wash here would also round the hit shape
-        // and leave dead corners at the bar's center.
-        .buttonStyle(.liquidGlassPressable(cornerRadius: 0))
-        .disabled(!enabled)
-        .accessibilityLabel(Text(title))
+        // Settings + Dashboard + Pilot (Mac) connection status, top-left. Clears
+        // the annotation toolbar (undo/clear/reset), which sits top-trailing.
+        // Both float over the mirror as Liquid Glass controls; the container
+        // lets the neighboring glass shapes blend into one cluster.
+        .overlay(alignment: .topLeading) {
+            FloatingControlCluster(
+                mirror: mirror,
+                showsSettings: $showsSettings,
+                showsDashboard: $showsDashboard
+            )
+            // Floating chrome over the mirror grows with Dynamic Type up to
+            // AX2, in step with the UIKit annotation toolbar (which clamps at
+            // the same category). Past that, the two clusters would collide
+            // on an iPad mini in portrait (TYPE-4).
+            .dynamicTypeSize(...FloatingChromeMetrics.maximumDynamicTypeSize)
+            // The mirror stage is always black, so its floating chrome stays
+            // dark in both appearances (like `SearchingOverlay`). Light glass
+            // over black renders as flat gray disks that wash out the green
+            // connected glyph (COL-2 dark-mode parity, contrast on glass).
+            // Sheets are presented from the ZStack, so they keep the system
+            // appearance.
+            .environment(\.colorScheme, .dark)
+            .padding(FloatingChromeMetrics.clusterPadding(cornerInsets: cornerInsets))
+        }
+        .sheet(isPresented: $showsSettings) {
+            SettingsScreen()
+        }
+        .sheet(isPresented: $showsDashboard) {
+            CopilotDashboardView(mirror: mirror, selectedFamily: $dashboardFamily)
+        }
+        .onOpenURL { url in
+            guard let route = CopilotDashboardRoute(url: url) else { return }
+            dashboardFamily = route.family
+            showsDashboard = true
+        }
+        .alert(
+            mirror.pairingRequest?.isKeyChange == true
+                ? "Trust New Pilot Identity?"
+                : "Pair with Pilot?",
+            isPresented: Binding(
+                get: { mirror.pairingRequest != nil },
+                set: { if !$0 { mirror.resolvePairingRequest(approved: false) } }
+            )
+        ) {
+            Button("Reject", role: .cancel) {
+                mirror.resolvePairingRequest(approved: false)
+            }
+            Button(mirror.pairingRequest?.isKeyChange == true ? "Trust New Key" : "Pair") {
+                mirror.resolvePairingRequest(approved: true)
+            }
+        } message: {
+            Text("Verify this fingerprint on Pilot before approving:\n\n\(mirror.pairingRequest?.fingerprint ?? "")")
+        }
     }
 }
 
-#Preview {
-    ContentView(
-        syncService: PeerSyncService(role: .browser, displayName: "Preview"),
-        watchDelegate: PhoneSessionDelegate(),
-        dashboardActivities: DashboardActivityController(urlScheme: "walkie")
-    )
+/// Dynamic Type sizing shared by both floating clusters over the mirror: the
+/// SwiftUI Settings/Dashboard/status cluster and the UIKit annotation toolbar.
+/// Both scale the same 48pt base relative to `.title3` (SwiftUI's
+/// `@ScaledMetric` and `UIFontMetrics` produce identical values) and stop
+/// growing at the same size, so the two clusters always share one height.
+enum FloatingChromeMetrics {
+    /// The control circle (and toolbar capsule height) at the default size.
+    static let baseControlSide: CGFloat = 48
+    /// Width of one annotation-toolbar button at the default size.
+    static let baseToolbarButtonWidth: CGFloat = 44
+    /// The regular `.glass` circle's padding around its label on each side.
+    /// Fixed by the system across Dynamic Type sizes (measured on the 27.2
+    /// iPadOS simulator: a 34pt label is a 48pt circle at every size).
+    static let glassButtonPadding: CGFloat = 7
+    /// The largest size the floating chrome grows to (SwiftUI side).
+    static let maximumDynamicTypeSize = DynamicTypeSize.accessibility2
+    /// The same limit for the UIKit side.
+    static let maximumContentSizeCategory = UIContentSizeCategory.accessibilityLarge
+
+    /// Circles in the leading SwiftUI cluster (Settings, Dashboard, status).
+    static let clusterControlCount = 3
+
+    /// Width of the leading SwiftUI cluster for a given circle size; the
+    /// UIKit toolbar uses it to tell whether both clusters fit on one row.
+    static func clusterWidth(controlSide: CGFloat) -> CGFloat {
+        let count = CGFloat(clusterControlCount)
+        return count * controlSide + (count - 1) * LiquidGlassMetrics.Spacing.xSmall
+    }
+
+    /// The leading cluster's inset from the safe area. Normally the 12pt that
+    /// matches the UIKit annotation toolbar on the trailing side, so both
+    /// clusters share one edge (LAY-3). Where the corner-adapted safe area
+    /// reaches farther in (a resizable window's controls at top-leading),
+    /// the cluster starts at that region's edge instead, exactly as the
+    /// toolbar does on its side. Full screen, the region only rounds off the
+    /// display corner (about 9pt), which the 12pt already clears, so the
+    /// cluster stays put.
+    ///
+    /// SwiftUI's `containerCornerOffset` / `containerCornerInsets` do not
+    /// report the window controls here, so `cornerInsets` comes from UIKit
+    /// (``ZoomableMirrorUIView/cornerInsets``).
+    static func clusterPadding(cornerInsets: EdgeInsets) -> EdgeInsets {
+        let inset = LiquidGlassMetrics.Spacing.small
+        return EdgeInsets(
+            top: max(inset, cornerInsets.top),
+            leading: max(inset, cornerInsets.leading),
+            bottom: inset,
+            trailing: inset
+        )
+    }
+
+    /// `value` scaled like `.title3` for `traits`, rounded to whole points
+    /// so circle edges stay crisp. Matches `@ScaledMetric(relativeTo: .title3)`
+    /// rounded the same way.
+    static func scaled(_ value: CGFloat, for traits: UITraitCollection) -> CGFloat {
+        UIFontMetrics(forTextStyle: .title3).scaledValue(for: value, compatibleWith: traits).rounded()
+    }
 }
 
-/// Keeps the newest words visible without expanding the workspace list inset.
-struct WalkieTranscriptView: View {
-    let text: String
-    let isRecording: Bool
-    @ScaledMetric(relativeTo: .body) private var scaledTranscriptHeight = 96.0
+/// Settings + Dashboard + connection status. Owns the one `@ScaledMetric`
+/// that sizes every circle in the cluster, so the buttons and the badge stay
+/// identical at every Dynamic Type size (TYPE-4). It lives below the
+/// caller's `dynamicTypeSize` clamp so the metric honors it.
+private struct FloatingControlCluster: View {
+    var mirror: MirrorModel
+    @Binding var showsSettings: Bool
+    @Binding var showsDashboard: Bool
 
-    /// About four lines by default; at accessibility sizes it stops at
-    /// 160pt (three lines at AX3) so the HUD never pushes the list and the
-    /// trackpad off screen or slides under the toolbar.
-    private var transcriptHeight: CGFloat { min(scaledTranscriptHeight, 160) }
+    @ScaledMetric(relativeTo: .title3) private var scaledControlSide = FloatingChromeMetrics.baseControlSide
 
     var body: some View {
-        if isRecording {
-            // A stable box while words stream in, so the HUD never jitters.
-            scrollingTranscript
-                .frame(height: transcriptHeight)
-        } else {
-            // A finished transcript takes only the height it needs, up to
-            // the same cap, so a short result leaves no empty band between
-            // it and Share (LAY-1); a long one scrolls.
-            CappedHeightLayout(maxHeight: transcriptHeight) {
-                scrollingTranscript
-            }
-        }
-    }
-
-    private var transcriptText: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if text.isEmpty && isRecording {
-                // A glyph, not a dimmed color, marks the placeholder:
-                // secondary text on the glass HUD measured 2.9:1 (TYPE-3).
-                Label {
-                    Text("Listening…")
-                } icon: {
-                    Image(systemName: "waveform")
-                        .symbolEffect(.variableColor.iterative, options: .repeating)
+        let controlSide = scaledControlSide.rounded()
+        GlassEffectContainer(spacing: LiquidGlassMetrics.Spacing.xSmall) {
+            // `FloatingChromeMetrics.clusterWidth` mirrors this row (count
+            // and spacing) so the UIKit toolbar can make room for it.
+            HStack(spacing: LiquidGlassMetrics.Spacing.xSmall) {
+                // Same "•••" entry as the shared `SettingsButton`, but the
+                // sheet is presented outside this cluster's pinned-dark
+                // environment so Settings follows the system appearance.
+                Button {
+                    showsSettings = true
+                } label: {
+                    Image(systemName: "ellipsis")
                 }
-            } else {
-                Text(text)
-                    .textSelection(.enabled)
-                    .accessibilityIdentifier("walkie.transcript")
-            }
-            Color.clear.frame(height: 1).id("transcriptEnd")
-        }
-        .font(.body)
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var scrollingTranscript: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                transcriptText
-            }
-            .defaultScrollAnchor(.bottom)
-            .defaultScrollAnchor(.top, for: .alignment)
-            // Earlier words scrolled past the top fade out over a 8pt band
-            // instead of a half-clipped line butting against the status
-            // above. The matching top margin keeps unscrolled text clear of
-            // the fade.
-            .contentMargins(.top, LiquidGlassMetrics.Spacing.xSmall, for: .scrollContent)
-            .mask {
-                VStack(spacing: 0) {
-                    LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
-                        .frame(height: LiquidGlassMetrics.Spacing.xSmall)
-                    Color.black
+                .accessibilityLabel("Settings")
+                Button {
+                    showsDashboard = true
+                } label: {
+                    // A titled Label keeps the spoken name with the glyph
+                    // (IMG-1); only the symbol is drawn.
+                    Label("Dashboard", systemImage: "square.grid.2x2")
+                        .labelStyle(.iconOnly)
                 }
+                .help("Dashboard")
+                .accessibilityLabel("Dashboard")
+                ConnectionStatusBadge(mirror: mirror, diameter: controlSide)
             }
-            // The fade band sits in the HUD's existing 8pt gap above, so
-            // the status-to-transcript spacing stays 8pt (LAY-5).
-            .padding(.top, -LiquidGlassMetrics.Spacing.xSmall)
-            .onChange(of: text) {
-                proxy.scrollTo("transcriptEnd", anchor: .bottom)
-            }
+            .font(.title3)
+            .buttonStyle(GlassCircleButtonStyle(diameter: controlSide))
         }
     }
 }
 
-/// Sizes its single child to the child's ideal height, capped at `maxHeight`
-/// (a scroll view's ideal height is its content's), and fills the offered
-/// width.
-private struct CappedHeightLayout: Layout {
-    let maxHeight: CGFloat
+/// System `.glass` circle buttons with a fixed glyph box, so symbols of
+/// different heights (the ellipsis vs. the grid) produce identical circles.
+/// A primitive style, so it wraps every button in the cluster uniformly.
+private struct GlassCircleButtonStyle: PrimitiveButtonStyle {
+    /// The rendered circle; the connection badge uses the same value so every
+    /// circle in the cluster is identical. 48pt at the default size, matching
+    /// the UIKit annotation toolbar capsule.
+    let diameter: CGFloat
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        guard let child = subviews.first else { return .zero }
-        let ideal = child.sizeThatFits(ProposedViewSize(width: proposal.width, height: nil))
-        let height = min(ideal.height, maxHeight, proposal.height ?? .infinity)
-        return CGSize(width: proposal.width ?? ideal.width, height: height)
+    /// The label box: the circle minus the system's regular glass padding.
+    private var glyphSide: CGFloat {
+        max(diameter - 2 * FloatingChromeMetrics.glassButtonPadding, 0)
     }
 
-    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(bounds.size))
+    func makeBody(configuration: Configuration) -> some View {
+        Button(role: configuration.role) {
+            configuration.trigger()
+        } label: {
+            configuration.label
+                .frame(width: glyphSide, height: glyphSide)
+        }
+        .buttonStyle(.glass)
+        .buttonBorderShape(.circle)
+    }
+}
+
+/// Laptop (Pilot/Mac) connection indicator: green once we're receiving the
+/// mirror, dim otherwise. Isolated into its own view so the per-frame
+/// `frameCount` updates only re-render this small badge — not the video or
+/// PencilKit canvas siblings.
+private struct ConnectionStatusBadge: View {
+    var mirror: MirrorModel
+    /// Shared with `GlassCircleButtonStyle` so the badge matches its
+    /// neighbors at every Dynamic Type size.
+    let diameter: CGFloat
+
+    var body: some View {
+        let connected = mirror.frameCount > 0
+        // A status readout, not a button: same circular glass footprint as the
+        // neighboring controls, with green reserved for the connected signal.
+        Image(systemName: connected ? "laptopcomputer" : "laptopcomputer.slash")
+            .foregroundStyle(connected ? Color.green : Color.secondary)
+            // The glyph morphs between states instead of hard-swapping (MOT-4).
+            .contentTransition(.symbolEffect(.replace))
+            .frame(width: diameter, height: diameter)
+            // The whole circle is the long-press target, not just the glyph.
+            .contentShape(Circle())
+            // Long-press / secondary-click lifts a circle, not a squared-off
+            // rectangle, for the context menu preview.
+            .contentShape(.contextMenuPreview, Circle())
+            // Attached inside the glass: with the menu outside it, the glass
+            // layer took the long press and the menu never opened, leaving
+            // Forget Paired Pilot unreachable.
+            .contextMenu {
+                Button("Forget Paired Pilot", role: .destructive) {
+                    mirror.forgetPilot()
+                }
+            }
+            .glassEffect(.regular.interactive(), in: Circle())
+            .animation(LiquidGlassMetrics.stateChange, value: connected)
+            .help(connected ? "Connected to Pilot" : "Searching for Pilot")
+            .accessibilityLabel(connected ? "Connected to Pilot" : "Not connected to Pilot")
+    }
+}
+
+/// Shown while the drawing cannot be mirrored to Pilot (issue #431): it is
+/// over Pilot's total stroke/point ceilings, or one stroke is too large to
+/// send on its own. A drawing that is merely too large for one replacement is
+/// still mirrored, one stroke per message. Pilot then shows no ink instead
+/// of ink that no longer matches, until an undo or erase removes the excess.
+private struct AnnotationMirrorWarning: View {
+    var mirror: MirrorModel
+
+    var body: some View {
+        let isOutOfSync = mirror.isAnnotationMirrorOutOfSync
+        VStack {
+            if isOutOfSync {
+                Label("Drawing too large to show on Pilot", systemImage: "exclamationmark.triangle")
+                    .font(.footnote)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .glassEffect(.regular, in: Capsule())
+                    .environment(\.colorScheme, .dark)
+                    .accessibilityHint("Undo or erase strokes, or one very long stroke, to resume mirroring.")
+                    .transition(.opacity)
+            }
+            Spacer()
+        }
+        // Below the floating clusters (48pt circles, 12pt inset, 8pt gap).
+        .padding(.top, 72)
+        .allowsHitTesting(false)
+        .animation(LiquidGlassMetrics.stateChange, value: isOutOfSync)
+    }
+}
+
+/// The "searching for Pilot" placeholder. Isolated into its own view so the
+/// per-frame `frameCount` updates only re-render this text — not the video or
+/// PencilKit canvas siblings.
+private struct SearchingOverlay: View {
+    var mirror: MirrorModel
+
+    var body: some View {
+        let isSearching = mirror.frameCount == 0
+        ZStack {
+            if isSearching {
+                // At large accessibility sizes the message is taller than
+                // the band between the floating clusters (top) and the
+                // PencilKit palette (bottom): it scrolls inside that band
+                // instead of running under both (TYPE-4).
+                ViewThatFits(in: .vertical) {
+                    placeholder
+                    ScrollView { placeholder }
+                }
+                .padding(.top, Self.topClearance)
+                .padding(.bottom, Self.bottomClearance)
+                // The mirror stage is always black (a video surface), so the
+                // placeholder must stay light-on-dark regardless of system mode.
+                .environment(\.colorScheme, .dark)
+                .transition(.opacity)
+            }
+        }
+        // Fade the placeholder out as the first frame lands instead of a hard
+        // cut (MOT-1 context transition). Keyed on the Bool, so per-frame
+        // `frameCount` ticks never start an animation.
+        .animation(LiquidGlassMetrics.stateChange, value: isSearching)
+    }
+
+    /// Below the floating clusters (48pt circles, 12pt inset, 8pt gap).
+    private static let topClearance: CGFloat = 72
+    /// Above the PencilKit tool palette docked at the bottom edge.
+    private static let bottomClearance: CGFloat = 104
+
+    private var placeholder: some View {
+        ContentUnavailableView {
+            Label {
+                Text("Searching for Pilot")
+            } icon: {
+                // The antenna pulses outward while searching: the one
+                // designed loading motion (MOT-5, MOT-3), replacing a
+                // second competing spinner. Opacity-only, so it stays
+                // calm with Reduce Motion.
+                Image(systemName: "antenna.radiowaves.left.and.right")
+                    .symbolEffect(.variableColor.iterative)
+            }
+        } description: {
+            Text("Make sure Pilot is running on your Mac, and that both devices are on the same Wi-Fi network with Local Network access enabled for Copilot.")
+        }
+        // A readable measure on a wide iPad stage: the centered
+        // description wraps to a few short lines instead of one
+        // 110-character line (LAY-6, TYPE-1).
+        .frame(maxWidth: 560)
+    }
+}
+
+// MARK: - Zoomable container
+
+/// Bridges the UIKit ``ZoomableMirrorUIView`` (which owns the video layer, the
+/// PencilKit canvas, and the pinch/pan gestures) into SwiftUI.
+private struct ZoomableMirrorView: UIViewRepresentable {
+    var mirror: MirrorModel
+    /// True while a sheet is presented over the mirror.
+    var isCovered = false
+    /// Receives how far the corner-adapted safe area extends past the plain
+    /// safe area on each edge (see ``ZoomableMirrorUIView/cornerInsets``).
+    var onCornerInsetsChange: (EdgeInsets) -> Void = { _ in }
+
+    func makeUIView(context: Context) -> ZoomableMirrorUIView {
+        let view = ZoomableMirrorUIView()
+        mirror.attach(view.sampleBufferDisplayLayer)
+        view.onAnnotation = { message in
+            mirror.sendAnnotation(message)
+        }
+        view.onMirrorOutOfSyncChange = { outOfSync in
+            mirror.setAnnotationMirrorOutOfSync(outOfSync)
+        }
+        view.onCornerInsetsChange = onCornerInsetsChange
+        // Apply undo/clear commands that originate on Pilot to this canvas (the
+        // authoritative drawing); the resulting drawing echoes back to Pilot.
+        mirror.onRemoteAnnotation = { [weak view] message in
+            view?.applyRemoteCommand(message)
+        }
+        // Every (re)authenticated Pilot session starts from the full drawing:
+        // packets queued while disconnected can be dropped, and Pilot may hold
+        // ink from an earlier session (issue #431).
+        mirror.onPilotAuthenticated = { [weak view] in
+            view?.resyncPilot()
+        }
+        view.videoSize = mirror.videoSize
+        // Demo mode: show a representative still in place of the live video
+        // layer and seed a couple of annotation strokes so the feature reads in
+        // screenshots. A normal launch leaves the live decode path untouched.
+        if mirror.isDemoMode {
+            view.applyDemoContent(image: mirror.demoImage)
+        }
+        return view
+    }
+
+    func updateUIView(_ uiView: ZoomableMirrorUIView, context: Context) {
+        uiView.onCornerInsetsChange = onCornerInsetsChange
+        uiView.setToolPickerHidden(isCovered)
+        if mirror.isDemoMode {
+            uiView.videoSize = mirror.videoSize
+            uiView.applyDemoContent(image: mirror.demoImage)
+            return
+        }
+        mirror.attach(uiView.sampleBufferDisplayLayer)
+        uiView.videoSize = mirror.videoSize
+    }
+
+    /// Maps PencilKit strokes (in the canvas's own, un-zoomed coordinate space)
+    /// into normalized [0,1] coordinates relative to the un-zoomed video
+    /// content rect, so Pilot maps them back correctly regardless of how the
+    /// iPad has locally zoomed/panned.
+    static func annotationDrawing(
+        from drawing: PKDrawing,
+        contentRect: CGRect,
+        appearance: UIUserInterfaceStyle
+    ) -> AnnotationDrawing {
+        AnnotationDrawing(strokes: drawing.strokes.compactMap {
+            annotationStroke(from: $0, contentRect: contentRect, appearance: appearance)
+        })
+    }
+
+    /// Normalizes a single PencilKit stroke to the video content rect, or nil if
+    /// it has too few in-bounds points to be meaningful.
+    static func annotationStroke(from stroke: PKStroke, contentRect: CGRect, appearance: UIUserInterfaceStyle) -> AnnotationStroke? {
+        let drawRect = contentRect
+        let points = stroke.path.compactMap { point -> AnnotationPoint? in
+            guard let normalized = CopilotGeometry.normalizedPoint(point.location.applying(stroke.transform), in: drawRect) else {
+                return nil
+            }
+            return AnnotationPoint(
+                x: normalized.x,
+                y: normalized.y
+            )
+        }
+        guard !points.isEmpty else { return nil }
+
+        // PencilKit stores light-appearance ink. Pilot draws literal RGBA.
+        let color = PKInkingTool.convertColor(stroke.ink.color, from: .light, to: appearance)
+        let rgba = color.rgbaComponents
+        let averageWidth = stroke.path.reduce(CGFloat(0)) { partial, point in
+            partial + max(point.size.width, point.size.height)
+        } / CGFloat(max(1, stroke.path.count))
+
+        return AnnotationStroke(
+            // Wide-gamut ink reports extended-sRGB components outside 0...1,
+            // which the wire format refuses (issue #431).
+            color: AnnotationColor.normalized(red: rgba.red, green: rgba.green, blue: rgba.blue, alpha: rgba.alpha),
+            width: AnnotationStroke.normalizedWidth(
+                penWidth: Double(averageWidth),
+                contentWidth: Double(drawRect.width),
+                contentHeight: Double(drawRect.height)
+            ),
+            points: points
+        )
+    }
+}
+
+/// Owns the mirrored video layer and the PencilKit canvas inside a single
+/// `contentView`, applies a shared affine transform for local pinch-zoom + pan,
+/// and reports annotation drawings in normalized coordinates relative to the
+/// un-zoomed video content rect.
+final class ZoomableMirrorUIView: UIView, PKCanvasViewDelegate, UIGestureRecognizerDelegate {
+    /// Everything that should zoom/pan together lives in here.
+    private let contentView = UIView()
+    private let videoView = SampleBufferVideoView()
+    let canvasView = PKCanvasView()
+    private let toolbar = UIStackView()
+    /// Liquid Glass platter the annotation toolbar floats on.
+    private let toolbarGlass = UIVisualEffectView()
+    /// Size constraints of the toolbar buttons, rescaled when Dynamic Type
+    /// changes (see `updateToolbarButtonSizes()`).
+    private var toolbarButtonWidthConstraints: [NSLayoutConstraint] = []
+    private var toolbarButtonHeightConstraints: [NSLayoutConstraint] = []
+    /// The toolbar's preferred top (12pt below the safe area, level with the
+    /// SwiftUI cluster); moved down a row by `updateToolbarRow()` when the
+    /// window is too narrow for both clusters side by side.
+    private var toolbarTopConstraint: NSLayoutConstraint?
+
+    /// Shown above the (empty) video layer only in demo mode; rides the same
+    /// zoom/pan transform so seeded annotation strokes stay aligned.
+    private let demoImageView = UIImageView()
+    private var isDemoMode = false
+    private var hasSeededDemoStrokes = false
+
+    /// Whether ``setToolPickerHidden(_:)`` currently has the picker hidden.
+    private var isToolPickerCovered = false
+
+    /// Sends the message that keeps Pilot's ink identical, stroke for stroke,
+    /// to this canvas: `.addStroke` / `.undo` only for a provable append or
+    /// last-stroke removal (so each line is a discrete entry on Pilot's undo
+    /// stack), `.clear`, or a full `.replaceDrawing` for anything else.
+    /// Returns `false` when the message could not be handed to the link, so
+    /// Pilot is not assumed to hold it.
+    var onAnnotation: ((AnnotationMessage) -> Bool)?
+    /// Pilot's ink stopped (`true`) or resumed (`false`) mirroring this canvas.
+    var onMirrorOutOfSyncChange: ((Bool) -> Void)?
+    /// The corner-adapted safe area changed; receives ``cornerInsets``.
+    var onCornerInsetsChange: ((EdgeInsets) -> Void)?
+
+    /// The safe area adapted (horizontally) to the window's corners, so
+    /// floating controls clear the iPadOS window controls in a resizable
+    /// window. The annotation toolbar is constrained inside it.
+    private static let cornerAdaptedSafeArea = UIView.LayoutRegion.safeArea(cornerAdaptation: .horizontal)
+    /// Last value delivered to `onCornerInsetsChange`, to report only changes.
+    private var reportedCornerInsets: EdgeInsets?
+
+    /// The normalized strokes Pilot holds after every message delivered so
+    /// far. Each change is diffed against this (not just the stroke count), so
+    /// an eraser removing a middle stroke or an undone erase restoring one
+    /// resends the whole drawing instead of being misreported as undo / add,
+    /// and a message that cannot be delivered or would exceed Pilot's ink
+    /// ceilings marks the mirror out of sync instead (issue #431).
+    private var pilotMirror = AnnotationMirrorSync()
+
+    /// Native size of the mirrored window; used to compute the aspect-fit
+    /// content rect that annotations normalize against.
+    var videoSize: CGSize = .zero {
+        didSet {
+            guard videoSize != oldValue else { return }
+            // Bounds may be unchanged, so explicitly request the layout pass
+            // that compares the prior and current aspect-fit rects.
+            setNeedsLayout()
+        }
+    }
+
+    /// The aspect-fit rect used by the drawing in its current canvas coordinate
+    /// space. Tracking the rect (rather than just `videoSize`) also catches
+    /// rotation, Split View, Stage Manager, and other bounds-only changes.
+    private var drawingContentRect: CGRect?
+
+    /// True while we mutate `canvasView.drawing` programmatically so the
+    /// delegate doesn't echo a redundant add/undo/resync message.
+    private var isApplyingProgrammaticChange = false
+
+    // Pinch/pan transform state.
+    private var scale: CGFloat = 1.0
+    private var translation: CGPoint = .zero
+    private let minScale: CGFloat = 1.0
+    private let maxScale: CGFloat = 4.0
+    private var gestureStartScale: CGFloat = 1.0
+    private var gestureStartTranslation: CGPoint = .zero
+
+    var sampleBufferDisplayLayer: AVSampleBufferDisplayLayer {
+        videoView.sampleBufferDisplayLayer
+    }
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .black
+        setupContent()
+        setupCanvas()
+        setupToolbar()
+        setupGestures()
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (view: ZoomableMirrorUIView, _) in
+            if !view.canvasView.drawing.strokes.isEmpty { view.resyncPilot() }
+        }
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override func layoutSubviews() {
+        // Before the constraint pass, so the toolbar lands in its row now.
+        updateToolbarRow()
+        super.layoutSubviews()
+        // The content view fills us; the affine transform handles zoom/pan.
+        contentView.frame = bounds
+        videoView.frame = contentView.bounds
+        demoImageView.frame = contentView.bounds
+        canvasView.frame = contentView.bounds
+        remapDrawingForCurrentLayoutIfNeeded()
+        applyTransform()
+        reportCornerInsetsIfChanged()
+        // Seed demo strokes once we actually have a non-zero canvas to map
+        // them into (layout has run and videoSize is known).
+        if isDemoMode, !hasSeededDemoStrokes, videoSize != .zero,
+           canvasView.bounds.width > 0 {
+            seedDemoStrokes()
+            hasSeededDemoStrokes = true
+        }
+    }
+
+    override func safeAreaInsetsDidChange() {
+        super.safeAreaInsetsDidChange()
+        setNeedsLayout()
+    }
+
+    /// How far the corner-adapted safe area extends past the plain safe area
+    /// on each edge, in layout direction. The SwiftUI cluster already honors
+    /// the plain safe area, so it only needs this difference: about 66pt at
+    /// top-leading in a resizable window (the window controls), and only the
+    /// ~9pt display-corner rounding when the window fills the screen.
+    var cornerInsets: EdgeInsets {
+        let adapted = directionalEdgeInsets(for: Self.cornerAdaptedSafeArea)
+        let plain = NSDirectionalEdgeInsets(
+            top: safeAreaInsets.top,
+            leading: effectiveUserInterfaceLayoutDirection == .rightToLeft ? safeAreaInsets.right : safeAreaInsets.left,
+            bottom: safeAreaInsets.bottom,
+            trailing: effectiveUserInterfaceLayoutDirection == .rightToLeft ? safeAreaInsets.left : safeAreaInsets.right
+        )
+        return EdgeInsets(
+            top: max(0, adapted.top - plain.top),
+            leading: max(0, adapted.leading - plain.leading),
+            bottom: max(0, adapted.bottom - plain.bottom),
+            trailing: max(0, adapted.trailing - plain.trailing)
+        )
+    }
+
+    /// Delivers ``cornerInsets`` after a layout pass that changed them. The
+    /// callback updates SwiftUI state, so it is deferred out of layout.
+    private func reportCornerInsetsIfChanged() {
+        guard window != nil else { return }
+        let insets = cornerInsets
+        guard insets != reportedCornerInsets else { return }
+        reportedCornerInsets = insets
+        DispatchQueue.main.async { [weak self] in
+            self?.onCornerInsetsChange?(insets)
+        }
+    }
+
+    private func setupContent() {
+        addSubview(contentView)
+        contentView.backgroundColor = .clear
+        contentView.addSubview(videoView)
+        demoImageView.contentMode = .scaleAspectFit
+        demoImageView.isHidden = true
+        contentView.addSubview(demoImageView)
+        contentView.addSubview(canvasView)
+    }
+
+    // MARK: Demo mode
+
+    /// Renders the representative still in place of the live video layer.
+    /// Idempotent so it is safe to call from `updateUIView`.
+    func applyDemoContent(image: UIImage?) {
+        isDemoMode = true
+        demoImageView.image = image
+        demoImageView.isHidden = (image == nil)
+        setNeedsLayout()
+    }
+
+    /// Draws a couple of representative PencilKit strokes over the demo still so
+    /// the annotation feature is visible in screenshots.
+    private func seedDemoStrokes() {
+        let rect = CopilotGeometry.aspectFitRect(contentSize: videoSize, in: canvasView.bounds)
+        guard rect.width > 0, rect.height > 0 else { return }
+
+        func point(_ nx: CGFloat, _ ny: CGFloat) -> CGPoint {
+            CGPoint(x: rect.minX + nx * rect.width, y: rect.minY + ny * rect.height)
+        }
+
+        var strokes: [PKStroke] = []
+
+        // A red circle-ish loop highlighting a region.
+        let loop = stride(from: 0.0, through: 1.0, by: 0.04).map { t -> PKStrokePoint in
+            let angle = t * 2 * .pi
+            let p = point(0.62 + 0.10 * CGFloat(cos(angle)),
+                          0.40 + 0.14 * CGFloat(sin(angle)))
+            return PKStrokePoint(
+                location: p, timeOffset: t * 0.5, size: CGSize(width: 8, height: 8),
+                opacity: 1, force: 1, azimuth: 0, altitude: 0
+            )
+        }
+        strokes.append(PKStroke(
+            ink: PKInk(.pen, color: .systemRed),
+            path: PKStrokePath(controlPoints: loop, creationDate: Date())
+        ))
+
+        // An underline beneath a line of "code".
+        let underline = [point(0.38, 0.62), point(0.66, 0.62)].enumerated().map { idx, p in
+            PKStrokePoint(
+                location: p, timeOffset: Double(idx) * 0.1, size: CGSize(width: 7, height: 7),
+                opacity: 1, force: 1, azimuth: 0, altitude: 0
+            )
+        }
+        strokes.append(PKStroke(
+            ink: PKInk(.pen, color: .systemYellow),
+            path: PKStrokePath(controlPoints: underline, creationDate: Date())
+        ))
+
+        canvasView.drawing = PKDrawing(strokes: strokes)
+        pilotMirror.assumeMirrored(normalizedStrokes())
+        updateCanvasAccessibilityValue()
+    }
+
+    private func setupCanvas() {
+        canvasView.delegate = self
+        canvasView.drawingPolicy = .anyInput
+        canvasView.backgroundColor = .clear
+        canvasView.isOpaque = false
+        canvasView.isAccessibilityElement = true
+        canvasView.accessibilityIdentifier = "AnnotationCanvas"
+        canvasView.accessibilityLabel = "Annotation canvas"
+        canvasView.tool = PKInkingTool(.pen, color: .systemRed, width: 4)
+        // PencilKit ships its own pan/zoom scroll behaviour; disable it so our
+        // gestures drive the shared transform and strokes never desync.
+        canvasView.isScrollEnabled = false
+        canvasView.minimumZoomScale = 1
+        canvasView.maximumZoomScale = 1
+        updateCanvasAccessibilityValue()
+        installToolPicker(for: canvasView)
+    }
+
+    /// Hides the tool picker while SwiftUI presents a sheet over the mirror,
+    /// and restores it (with the canvas as first responder) afterwards. Acts
+    /// only on cover/uncover transitions, so routine `updateUIView` passes
+    /// never fight the picker's own state.
+    func setToolPickerHidden(_ hidden: Bool) {
+        guard hidden != isToolPickerCovered else { return }
+        isToolPickerCovered = hidden
+        canvasView.pencilKitResponderState.toolPickerVisibility = hidden ? .inactive : .visible
+        if !hidden { canvasView.becomeFirstResponder() }
+    }
+
+    private func installToolPicker(for canvasView: PKCanvasView) {
+        let picker = PKToolPicker()
+        picker.addObserver(canvasView)
+        canvasView.pencilKitResponderState.activeToolPicker = picker
+        canvasView.pencilKitResponderState.toolPickerVisibility = .visible
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil, !isToolPickerCovered { canvasView.becomeFirstResponder() }
+    }
+
+    private func setupToolbar() {
+        toolbar.axis = .horizontal
+        toolbar.spacing = 0
+        toolbar.alignment = .center
+        toolbar.translatesAutoresizingMaskIntoConstraints = false
+        toolbar.isLayoutMarginsRelativeArrangement = true
+        // No vertical margin: the buttons themselves are the capsule height
+        // (48pt at the default size, on the 4pt grid), which keeps the
+        // toolbar level with the SwiftUI cluster's 48pt circles.
+        toolbar.directionalLayoutMargins = NSDirectionalEdgeInsets(
+            top: 0,
+            leading: LiquidGlassMetrics.Spacing.xxSmall,
+            bottom: 0,
+            trailing: LiquidGlassMetrics.Spacing.xxSmall
+        )
+
+        // Floating controls over the mirror use interactive Liquid Glass in a
+        // capsule, matching the SwiftUI settings cluster on the leading side.
+        let glass = UIGlassEffect(style: .regular)
+        glass.isInteractive = true
+        toolbarGlass.effect = glass
+        toolbarGlass.cornerConfiguration = .capsule()
+        // Pinned dark like the SwiftUI cluster: the mirror stage behind it is
+        // always black, and `.label` glyphs then resolve light on dark glass.
+        toolbarGlass.overrideUserInterfaceStyle = .dark
+        // Same Dynamic Type ceiling as the SwiftUI cluster, so both clusters
+        // stop growing together; the glyphs' text-style symbol configuration
+        // honors it too.
+        toolbarGlass.maximumContentSizeCategory = FloatingChromeMetrics.maximumContentSizeCategory
+        toolbarGlass.translatesAutoresizingMaskIntoConstraints = false
+        toolbarGlass.contentView.addSubview(toolbar)
+
+        let undoButton = button(systemName: "arrow.uturn.backward", label: "Undo") { [weak self] in
+            self?.canvasView.undoManager?.undo()
+        }
+        let clearButton = button(systemName: "trash", label: "Clear Annotations") { [weak self] in
+            self?.clearCanvas()
+        }
+        // Close: clears the canvas and dismisses the drawing pane on Pilot. The
+        // remote-ink overlay on Pilot is shown only while ink is present, so the
+        // `.clear` that `clearCanvas()` sends both empties and closes it.
+        let closeButton = button(systemName: "xmark", label: "Close Drawing") { [weak self] in
+            self?.clearCanvas()
+        }
+        let resetZoomButton = button(systemName: "arrow.up.left.and.arrow.down.right", label: "Reset Zoom") { [weak self] in
+            self?.resetZoom()
+        }
+        toolbar.addArrangedSubview(resetZoomButton)
+        toolbar.addArrangedSubview(undoButton)
+        toolbar.addArrangedSubview(clearButton)
+        toolbar.addArrangedSubview(closeButton)
+
+        // The toolbar stays fixed (not inside the transformable content view).
+        addSubview(toolbarGlass)
+        let cornerSafeArea = layoutGuide(for: Self.cornerAdaptedSafeArea)
+        let toolbarTop = toolbarGlass.topAnchor.constraint(equalTo: safeAreaLayoutGuide.topAnchor, constant: LiquidGlassMetrics.Spacing.small)
+        toolbarTopConstraint = toolbarTop
+        let toolbarTrailing = toolbarGlass.trailingAnchor.constraint(equalTo: safeAreaLayoutGuide.trailingAnchor, constant: -LiquidGlassMetrics.Spacing.small)
+        toolbarTop.priority = .defaultHigh
+        toolbarTrailing.priority = .defaultHigh
+        NSLayoutConstraint.activate([
+            toolbar.topAnchor.constraint(equalTo: toolbarGlass.contentView.topAnchor),
+            toolbar.bottomAnchor.constraint(equalTo: toolbarGlass.contentView.bottomAnchor),
+            toolbar.leadingAnchor.constraint(equalTo: toolbarGlass.contentView.leadingAnchor),
+            toolbar.trailingAnchor.constraint(equalTo: toolbarGlass.contentView.trailingAnchor),
+            // 12pt inside the safe area, matching the SwiftUI cluster, but
+            // never outside the corner-adapted safe area: if a window corner
+            // ever carries chrome on this side, the toolbar moves clear of it
+            // (the same rule as `FloatingChromeMetrics.clusterPadding`). The
+            // window controls sit top-leading today, so this side normally
+            // only sees the ~9pt corner rounding, which the 12pt clears.
+            toolbarTop,
+            toolbarTrailing,
+            toolbarGlass.topAnchor.constraint(greaterThanOrEqualTo: safeAreaLayoutGuide.topAnchor, constant: LiquidGlassMetrics.Spacing.small),
+            toolbarGlass.topAnchor.constraint(greaterThanOrEqualTo: cornerSafeArea.topAnchor),
+            toolbarGlass.trailingAnchor.constraint(lessThanOrEqualTo: safeAreaLayoutGuide.trailingAnchor, constant: -LiquidGlassMetrics.Spacing.small),
+            toolbarGlass.trailingAnchor.constraint(lessThanOrEqualTo: cornerSafeArea.trailingAnchor)
+        ])
+
+        updateToolbarButtonSizes()
+        toolbarGlass.registerForTraitChanges(
+            [UITraitPreferredContentSizeCategory.self]
+        ) { [weak self] (_: UIVisualEffectView, _: UITraitCollection) in
+            self?.updateToolbarButtonSizes()
+            self?.setNeedsLayout()
+        }
+    }
+
+    /// Scales the toolbar buttons with Dynamic Type exactly like the SwiftUI
+    /// cluster's `@ScaledMetric`, using the glass view's (clamped) traits.
+    private func updateToolbarButtonSizes() {
+        let traits = toolbarGlass.traitCollection
+        let width = FloatingChromeMetrics.scaled(FloatingChromeMetrics.baseToolbarButtonWidth, for: traits)
+        let height = FloatingChromeMetrics.scaled(FloatingChromeMetrics.baseControlSide, for: traits)
+        toolbarButtonWidthConstraints.forEach { $0.constant = width }
+        toolbarButtonHeightConstraints.forEach { $0.constant = height }
+    }
+
+    /// Keeps the annotation toolbar level with the SwiftUI cluster when both
+    /// fit across the window, and otherwise drops it to a second row just
+    /// below the cluster. A narrow resizable window at the larger Dynamic
+    /// Type sizes cannot hold both rows side by side, and the cluster also
+    /// steps in past the window controls there; without this the two
+    /// clusters overlap.
+    private func updateToolbarRow() {
+        guard let toolbarTopConstraint else { return }
+        let traits = toolbarGlass.traitCollection
+        let side = FloatingChromeMetrics.scaled(FloatingChromeMetrics.baseControlSide, for: traits)
+        let buttonWidth = FloatingChromeMetrics.scaled(FloatingChromeMetrics.baseToolbarButtonWidth, for: traits)
+        let toolbarWidth = CGFloat(toolbar.arrangedSubviews.count) * buttonWidth
+            + toolbar.directionalLayoutMargins.leading + toolbar.directionalLayoutMargins.trailing
+        let clusterPadding = FloatingChromeMetrics.clusterPadding(cornerInsets: cornerInsets)
+        let spacing = LiquidGlassMetrics.Spacing.small
+        let needed = clusterPadding.leading + FloatingChromeMetrics.clusterWidth(controlSide: side)
+            + spacing + toolbarWidth + spacing
+        let available = bounds.width - safeAreaInsets.left - safeAreaInsets.right
+        let top = needed <= available
+            ? spacing
+            : clusterPadding.top + side + LiquidGlassMetrics.Spacing.xSmall
+        if toolbarTopConstraint.constant != top {
+            toolbarTopConstraint.constant = top
+        }
+    }
+
+    /// Empties this canvas and tells Pilot to clear too (sends a single
+    /// `.clear`). Used by both the trash and close buttons; the latter relies on
+    /// the clear to also dismiss Pilot's ink overlay, which is ink-gated.
+    private func clearCanvas() {
+        // Suppress the diff handler so we send a single `.clear` rather than an
+        // empty resync as well.
+        isApplyingProgrammaticChange = true
+        canvasView.drawing = PKDrawing()
+        updateCanvasAccessibilityValue()
+        isApplyingProgrammaticChange = false
+        updatePilotMirror { mirror, send in mirror.clear(send: send) }
+    }
+
+    /// An icon button for the glass toolbar (44 x 48pt at the default size,
+    /// scaled by `updateToolbarButtonSizes()`): Dynamic Type symbol sizing, a
+    /// label-colored glyph that adapts with the glass, a spoken name, and
+    /// pointer hover on iPad trackpads.
+    private func button(systemName: String, label: String, action: @escaping () -> Void) -> UIButton {
+        let button = UIButton(type: .system)
+        button.setImage(UIImage(systemName: systemName), for: .normal)
+        button.setPreferredSymbolConfiguration(UIImage.SymbolConfiguration(textStyle: .title3), forImageIn: .normal)
+        button.tintColor = .label
+        button.accessibilityLabel = label
+        button.isPointerInteractionEnabled = true
+        button.addAction(UIAction { _ in action() }, for: .touchUpInside)
+        let width = button.widthAnchor.constraint(equalToConstant: FloatingChromeMetrics.baseToolbarButtonWidth)
+        let height = button.heightAnchor.constraint(equalToConstant: FloatingChromeMetrics.baseControlSide)
+        NSLayoutConstraint.activate([width, height])
+        toolbarButtonWidthConstraints.append(width)
+        toolbarButtonHeightConstraints.append(height)
+        return button
+    }
+
+    // MARK: Gestures
+
+    private func setupGestures() {
+        let pinch = UIPinchGestureRecognizer(target: self, action: #selector(handlePinch(_:)))
+        pinch.delegate = self
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+        pan.delegate = self
+        // Two fingers so single-finger drawing on the canvas isn't hijacked.
+        pan.minimumNumberOfTouches = 2
+        pan.maximumNumberOfTouches = 2
+        addGestureRecognizer(pinch)
+        addGestureRecognizer(pan)
+    }
+
+    /// Allow pinch + pan to run simultaneously for a natural zoom/pan feel.
+    func gestureRecognizer(
+        _ gestureRecognizer: UIGestureRecognizer,
+        shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
+    ) -> Bool {
+        (gestureRecognizer is UIPinchGestureRecognizer || gestureRecognizer is UIPanGestureRecognizer)
+            && (other is UIPinchGestureRecognizer || other is UIPanGestureRecognizer)
+    }
+
+    @objc private func handlePinch(_ recognizer: UIPinchGestureRecognizer) {
+        switch recognizer.state {
+        case .began:
+            gestureStartScale = scale
+        case .changed:
+            scale = clampedScale(gestureStartScale * recognizer.scale)
+            translation = clampedTranslation(translation)
+            applyTransform()
+        case .ended, .cancelled, .failed:
+            applyTransform()
+        default:
+            break
+        }
+    }
+
+    @objc private func handlePan(_ recognizer: UIPanGestureRecognizer) {
+        switch recognizer.state {
+        case .began:
+            gestureStartTranslation = translation
+        case .changed:
+            let delta = recognizer.translation(in: self)
+            translation = clampedTranslation(CGPoint(
+                x: gestureStartTranslation.x + delta.x,
+                y: gestureStartTranslation.y + delta.y
+            ))
+            applyTransform()
+        case .ended, .cancelled, .failed:
+            applyTransform()
+        default:
+            break
+        }
+    }
+
+    private func resetZoom() {
+        scale = 1
+        translation = .zero
+        UIView.animate(withDuration: 0.2) { self.applyTransform() }
+    }
+
+    private func clampedScale(_ value: CGFloat) -> CGFloat {
+        min(maxScale, max(minScale, value))
+    }
+
+    /// Clamps the pan so the zoomed content can't be dragged off-screen: the
+    /// max offset is half the overflow on each axis.
+    private func clampedTranslation(_ value: CGPoint) -> CGPoint {
+        let maxX = max(0, (bounds.width * scale - bounds.width) / 2)
+        let maxY = max(0, (bounds.height * scale - bounds.height) / 2)
+        return CGPoint(
+            x: min(maxX, max(-maxX, value.x)),
+            y: min(maxY, max(-maxY, value.y))
+        )
+    }
+
+    private func applyTransform() {
+        // Scale about the center, then translate. Both the video and the canvas
+        // ride the same transform, so strokes stay aligned with the picture.
+        let transform = CGAffineTransform(translationX: translation.x, y: translation.y)
+            .scaledBy(x: scale, y: scale)
+        contentView.transform = transform
+    }
+
+    // MARK: Drawing -> normalized annotation
+
+    func canvasViewDrawingDidChange(_ canvasView: PKCanvasView) {
+        updateCanvasAccessibilityValue()
+        // Programmatic changes (remote command / layout remap) send their own
+        // full resync once the mutation is complete.
+        guard !isApplyingProgrammaticChange else { return }
+        syncPilot()
+    }
+
+    /// Applies an annotation command sent by Pilot to this (authoritative)
+    /// canvas, then echoes the resulting drawing. Pilot already changed its
+    /// copy optimistically, but the canvas undo may not remove the newest
+    /// stroke (it can undo an erase), and a stroke from this canvas may have
+    /// crossed the command in flight, so only a full resync converges.
+    func applyRemoteCommand(_ message: AnnotationMessage) {
+        isApplyingProgrammaticChange = true
+        switch message {
+        case .undo:
+            canvasView.undoManager?.undo()
+        case .clear:
+            canvasView.drawing = PKDrawing()
+        case .addStroke, .replaceDrawing:
+            // Pilot only sends undo / clear commands to the canvas.
+            isApplyingProgrammaticChange = false
+            return
+        }
+        updateCanvasAccessibilityValue()
+        isApplyingProgrammaticChange = false
+        resyncPilot()
+    }
+
+    /// The canvas drawing in Pilot's normalized annotation coordinates.
+    private func normalizedStrokes() -> [AnnotationStroke] {
+        let contentRect = CopilotGeometry.aspectFitRect(contentSize: videoSize, in: canvasView.bounds)
+        return ZoomableMirrorView.annotationDrawing(from: canvasView.drawing, contentRect: contentRect,
+                                                   appearance: canvasView.traitCollection.userInterfaceStyle).strokes
+    }
+
+    /// Sends the one message that makes Pilot's ink match this canvas, if any.
+    private func syncPilot() {
+        let current = normalizedStrokes()
+        updatePilotMirror { mirror, send in mirror.sync(to: current, send: send) }
+    }
+
+    /// Replaces Pilot's ink with this canvas's full drawing, unconditionally.
+    /// Used after Pilot authenticates, after Pilot-originated edits, and after
+    /// a layout re-anchor.
+    func resyncPilot() {
+        let current = normalizedStrokes()
+        updatePilotMirror { mirror, send in mirror.resync(to: current, send: send) }
+    }
+
+    /// Runs one ``AnnotationMirrorSync`` step against the link and reports a
+    /// change in whether Pilot still mirrors this canvas.
+    private func updatePilotMirror(
+        _ step: (inout AnnotationMirrorSync, (AnnotationMessage) -> Bool) -> Void
+    ) {
+        let wasOutOfSync = pilotMirror.isOutOfSync
+        let send = onAnnotation ?? { _ in false }
+        step(&pilotMirror, send)
+        if pilotMirror.isOutOfSync != wasOutOfSync {
+            onMirrorOutOfSyncChange?(pilotMirror.isOutOfSync)
+        }
+    }
+
+    /// Re-anchors existing strokes whenever the aspect-fit rect changes. This
+    /// runs after the canvas receives its new bounds, and records the new rect
+    /// before assigning the drawing to prevent nested layout/delegate feedback
+    /// from applying the same transform twice.
+    private func remapDrawingForCurrentLayoutIfNeeded() {
+        guard videoSize.width > 0,
+              videoSize.height > 0,
+              canvasView.bounds.width > 0,
+              canvasView.bounds.height > 0 else { return }
+
+        let currentRect = CopilotGeometry.aspectFitRect(
+            contentSize: videoSize,
+            in: canvasView.bounds
+        )
+        guard let previousRect = drawingContentRect else {
+            drawingContentRect = currentRect
+            return
+        }
+
+        // Commit the layout state before changing PencilKit. The drawing setter
+        // can synchronously invoke its delegate and cause another layout pass.
+        drawingContentRect = currentRect
+        guard previousRect != currentRect,
+              !canvasView.drawing.strokes.isEmpty,
+              let transform = CopilotGeometry.drawingTransform(
+                  from: previousRect,
+                  to: currentRect
+              ) else { return }
+
+        isApplyingProgrammaticChange = true
+        let undoManager = canvasView.undoManager
+        let wasUndoRegistrationEnabled = undoManager?.isUndoRegistrationEnabled == true
+        if wasUndoRegistrationEnabled {
+            undoManager?.disableUndoRegistration()
+        }
+        canvasView.drawing = canvasView.drawing.transformed(using: transform)
+        if wasUndoRegistrationEnabled {
+            undoManager?.enableUndoRegistration()
+        }
+        updateCanvasAccessibilityValue()
+        isApplyingProgrammaticChange = false
+
+        // Pilot stores normalized drawing data. Send exactly one replacement
+        // after a real canvas mapping so both sides remain authoritative.
+        resyncPilot()
+    }
+
+    private func updateCanvasAccessibilityValue() {
+        let count = canvasView.drawing.strokes.count
+        canvasView.accessibilityValue = "\(count) annotation strokes"
+    }
+}
+
+private extension UIColor {
+    var rgbaComponents: (red: Double, green: Double, blue: Double, alpha: Double) {
+        var red: CGFloat = 0
+        var green: CGFloat = 0
+        var blue: CGFloat = 0
+        var alpha: CGFloat = 0
+        getRed(&red, green: &green, blue: &blue, alpha: &alpha)
+        return (Double(red), Double(green), Double(blue), Double(alpha))
+    }
+}
+
+private final class SampleBufferVideoView: UIView {
+    override class var layerClass: AnyClass {
+        AVSampleBufferDisplayLayer.self
+    }
+
+    var sampleBufferDisplayLayer: AVSampleBufferDisplayLayer {
+        layer as! AVSampleBufferDisplayLayer
     }
 }

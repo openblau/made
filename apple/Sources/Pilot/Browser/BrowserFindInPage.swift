@@ -166,8 +166,8 @@ final class BrowserFindBar: NSView, NSSearchFieldDelegate {
     }
 
     func synchronize() {
-        field.font = CockpitTypography.font(size: 13)
-        summary.font = CockpitTypography.font(size: 12)
+        field.font = PilotTypography.font(size: 13)
+        summary.font = PilotTypography.font(size: 12)
         if field.currentEditor() == nil { field.stringValue = state.findBarText }
         summary.stringValue = BrowserFindSummary.text(query: state.findQuery, matchCount: state.findMatchCount,
             activeOrdinal: state.activeFindMatchOrdinal, countsMatches: state.findCountsMatches)

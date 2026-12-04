@@ -146,7 +146,7 @@ struct TerminalSessionRuntime: Sendable {
     let cursorVisible: Bool
 }
 
-protocol CockpitTerminalSession: Sendable {
+protocol PilotTerminalSession: Sendable {
     var identity: TerminalSessionIdentity { get }
     var destination: TerminalDestination { get }
     var hasRuntimeSnapshot: Bool { get }
@@ -170,7 +170,7 @@ protocol CockpitTerminalSession: Sendable {
     func setOutputHandler(_ handler: @escaping @Sendable (String) -> Void) async
 }
 
-extension CockpitTerminalSession {
+extension PilotTerminalSession {
     func resize(columns: UInt16, rows: UInt16) async -> Bool { false }
     func setOutputHandler(_ handler: @escaping @Sendable (String) -> Void) async {}
 
@@ -192,7 +192,7 @@ extension CockpitTerminalSession {
     }
 }
 
-struct LocalTerminalSession: CockpitTerminalSession {
+struct LocalTerminalSession: PilotTerminalSession {
     typealias CompanionInput = @MainActor (TerminalSessionInput) async -> Bool
 
     let identity: TerminalSessionIdentity
@@ -425,7 +425,7 @@ final class DroneTerminalResumeState: @unchecked Sendable {
     }
 }
 
-final class DroneTerminalSession: CockpitTerminalSession, @unchecked Sendable {
+final class DroneTerminalSession: PilotTerminalSession, @unchecked Sendable {
     let identity: TerminalSessionIdentity
     private let client: any DroneTerminalClient
     private let lock = NSLock()
@@ -698,7 +698,7 @@ final class DroneTerminalSession: CockpitTerminalSession, @unchecked Sendable {
 
 }
 
-struct UnavailableTerminalSession: CockpitTerminalSession {
+struct UnavailableTerminalSession: PilotTerminalSession {
     let identity: TerminalSessionIdentity
     let destination: TerminalDestination
     let failure: TerminalSessionFailure
@@ -736,7 +736,7 @@ final class TerminalSessionProvider: @unchecked Sendable {
 
     private struct Record {
         let destination: TerminalDestination
-        let session: any CockpitTerminalSession
+        let session: any PilotTerminalSession
         let workingDirectory: String?
     }
 
@@ -789,7 +789,7 @@ final class TerminalSessionProvider: @unchecked Sendable {
             return next
         }
         let identity = TerminalSessionIdentity(paneID: paneID, ownership: record.destination.ownership, generation: generation)
-        let replacement: any CockpitTerminalSession
+        let replacement: any PilotTerminalSession
         if let client, client.droneID == record.destination.droneID {
             replacement = DroneTerminalSession(identity: identity, remoteSessionID: record.destination.remoteSessionID,
                                                client: client, resumeState: lock.withLock { resumeStates[paneID] },
@@ -809,7 +809,7 @@ final class TerminalSessionProvider: @unchecked Sendable {
         lock.withLock { self.droneClientResolver = droneClientResolver }
     }
 
-    func session(for pane: Pane) -> any CockpitTerminalSession {
+    func session(for pane: Pane) -> any PilotTerminalSession {
         let destination = pane.terminalDestination
         if let record = lock.withLock({ records[pane.id] }) {
             guard record.destination.ownership == destination.ownership,
@@ -846,7 +846,7 @@ final class TerminalSessionProvider: @unchecked Sendable {
         return makeSession(for: pane, destination: destination, generation: generation(for: pane.id))
     }
 
-    func existingSession(for pane: Pane) -> (any CockpitTerminalSession)? {
+    func existingSession(for pane: Pane) -> (any PilotTerminalSession)? {
         let destination = pane.terminalDestination
         return lock.withLock {
             guard destination.isValid, let record = records[pane.id],
@@ -857,7 +857,7 @@ final class TerminalSessionProvider: @unchecked Sendable {
         }
     }
 
-    func reconnect(pane: Pane) -> any CockpitTerminalSession {
+    func reconnect(pane: Pane) -> any PilotTerminalSession {
         let destination = pane.terminalDestination
         _ = lock.withLock {
             if let record = records[pane.id], record.destination.ownership != destination.ownership {
@@ -884,7 +884,7 @@ final class TerminalSessionProvider: @unchecked Sendable {
 
     /// Keyed by identifier so a deletion can invalidate the session after its
     /// save has already deleted the pane model.
-    func invalidate(paneID: UUID, session: any CockpitTerminalSession) {
+    func invalidate(paneID: UUID, session: any PilotTerminalSession) {
         lock.withLock {
             guard records[paneID]?.session.identity == session.identity else { return }
             (session as? DroneTerminalSession)?.retire()
@@ -917,7 +917,7 @@ final class TerminalSessionProvider: @unchecked Sendable {
         _ remoteSessionID: UUID?,
         restoration: TerminalSessionRestoration,
         pane: Pane,
-        session: any CockpitTerminalSession
+        session: any PilotTerminalSession
     ) throws {
         guard isCurrent(restoration.identity, for: pane) else {
             throw TerminalSessionFailure.staleGeneration
@@ -941,13 +941,13 @@ final class TerminalSessionProvider: @unchecked Sendable {
         for pane: Pane,
         destination: TerminalDestination,
         generation: UInt64
-    ) -> any CockpitTerminalSession {
+    ) -> any PilotTerminalSession {
         let identity = TerminalSessionIdentity(
             paneID: pane.id,
             ownership: destination.ownership,
             generation: generation
         )
-        let session: any CockpitTerminalSession
+        let session: any PilotTerminalSession
         if !destination.isValid {
             session = UnavailableTerminalSession(
                 identity: identity,
@@ -1013,7 +1013,7 @@ extension Pane {
         )
     }
 
-    var terminalSession: any CockpitTerminalSession {
+    var terminalSession: any PilotTerminalSession {
         TerminalSessionProvider.shared.session(for: self)
     }
 

@@ -53,7 +53,7 @@ The URLs are versioned HTTPS assets. Floating branches, `latest` aliases, and
 unverified mirrors are not accepted.
 
 The app assembly copies the artifact's exact `LICENSE.txt` and `CREDITS.html`
-to `Cockpit.app/Contents/Resources/Chromium/CEF`. Archive validation rejects a
+to `Pilot.app/Contents/Resources/Chromium/CEF`. Archive validation rejects a
 missing or modified legal-notice copy.
 
 ## Validate without downloading
@@ -142,7 +142,7 @@ It selects an installed Xcode 26 when `xcode-select` points elsewhere, refuses
 to install a bundle without the embedded framework, helper bundles, or a valid
 signature, and swaps the destination atomically so an interrupted copy cannot
 replace a working app with a partial one. The destination defaults to
-`/Applications/Cockpit.app` and is overridable with `--destination` or
+`/Applications/Pilot.app` and is overridable with `--destination` or
 `BLAU_PILOT_INSTALL_PATH`. Local installation uses host-only, incremental
 development builds cached in `apple/.build/cockpit` (override with
 `BLAU_PILOT_DERIVED_DATA`), and reuses the runtime after verifying its receipt
@@ -238,7 +238,7 @@ After notarization and stapling, require Gatekeeper and stapler validation:
 ```sh
 apple/bin/validate-chromium-archive.sh \
   --require-notarization \
-  path/to/Cockpit.app
+  path/to/Pilot.app
 ```
 
 Nested code is signed inside-out: framework Mach-O files and dylibs, the

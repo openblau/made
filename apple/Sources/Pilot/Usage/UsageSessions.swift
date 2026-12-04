@@ -442,7 +442,7 @@ enum UsageSessions {
         ///
         /// xAI **rotates refresh tokens on every grant**, so the write-back is
         /// not optional: once the exchange succeeds, the token in the file is
-        /// dead and only the rotated pair keeps both Cockpit and the `grok`
+        /// dead and only the rotated pair keeps both Pilot and the `grok`
         /// CLI signed in. The entry is rewritten in place (atomic rename,
         /// owner-only permissions) with every unrelated field preserved. If
         /// the grant fails — typically because the CLI refreshed concurrently

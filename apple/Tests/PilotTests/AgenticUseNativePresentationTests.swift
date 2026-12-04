@@ -8,7 +8,7 @@ struct AgenticUseNativePresentationTests {
     @Test("Numeric text rolls changed digits, retains punctuation, and retargets from its visible glyphs")
     func numericTextTransitions() throws {
         let field = AgenticUseNumericTextField(labelWithString: "")
-        field.font = CockpitTypography.font(.metric)
+        field.font = PilotTypography.font(.metric)
         field.prepareTransition(to: "$188,919.28", countsDown: false)
         field.prepareTransition(to: "$288,919.38", countsDown: false)
         #expect(field.stringValue == "$288,919.38", "Accessibility exposes the exact new amount throughout the transition")
@@ -51,9 +51,9 @@ struct AgenticUseNativePresentationTests {
 
     @Test("Provider popovers fit every visible row without scrolling and keep long lists accessible", arguments: [0.85, 1.0, 2.0])
     func providerPopoverFits(zoom: Double) throws {
-        let oldZoom = CockpitUIZoomController.shared.factor
-        CockpitUIZoomController.shared.factor = zoom
-        defer { CockpitUIZoomController.shared.factor = oldZoom }
+        let oldZoom = PilotUIZoomController.shared.factor
+        PilotUIZoomController.shared.factor = zoom
+        defer { PilotUIZoomController.shared.factor = oldZoom }
         for count in [10, 60] {
             let models = snapshot(count: count).modelTotals.filter { $0.provider == .claude }
             let controller = AgenticUseProviderModelsController(provider: .claude, models: models,
@@ -89,9 +89,9 @@ struct AgenticUseNativePresentationTests {
 
     @Test("Token Flow fits its card at narrow widths and all supported zoom levels", arguments: [0.85, 1.0, 2.0])
     func tokenFlowHasNoNestedScrolling(zoom: Double) throws {
-        let oldZoom = CockpitUIZoomController.shared.factor
-        CockpitUIZoomController.shared.factor = zoom
-        defer { CockpitUIZoomController.shared.factor = oldZoom }
+        let oldZoom = PilotUIZoomController.shared.factor
+        PilotUIZoomController.shared.factor = zoom
+        defer { PilotUIZoomController.shared.factor = oldZoom }
         let panel = AgenticUseTokenFlowPanel(snapshot: snapshot(count: 150))
         for width in [320.0, 520.0, 650.0, 1200.0] {
             panel.frame = NSRect(x: 0, y: 0, width: width, height: panel.preferredHeight(for: width))
@@ -178,9 +178,9 @@ struct AgenticUseNativePresentationTests {
     @Test("Compact metrics remain readable and model columns fit whenever the dashboard splits",
            arguments: [0.85, 1.0, 2.0], [NSScroller.Style.legacy, .overlay])
     func dashboardDensity(zoom: Double, style: NSScroller.Style) throws {
-        let oldZoom = CockpitUIZoomController.shared.factor
-        CockpitUIZoomController.shared.factor = zoom
-        defer { CockpitUIZoomController.shared.factor = oldZoom }
+        let oldZoom = PilotUIZoomController.shared.factor
+        PilotUIZoomController.shared.factor = zoom
+        defer { PilotUIZoomController.shared.factor = oldZoom }
         let dashboard = AgenticUseDashboard(snapshot: snapshot(), pricingStatus: "Fixture")
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1440, height: 960),
                               styleMask: [.borderless], backing: .buffered, defer: false)
@@ -208,7 +208,7 @@ struct AgenticUseNativePresentationTests {
                     #expect(card.bounds.contains(label.frame))
                 }
             }
-            if models.frame.minX > CockpitPageLayout.margin {
+            if models.frame.minX > PilotPageLayout.margin {
                 let columns = table.tableColumns.reduce(CGFloat(0)) { $0 + $1.width }
                     + CGFloat(table.numberOfColumns) * table.intercellSpacing.width
                 #expect(columns <= scroll.contentSize.width + 1)

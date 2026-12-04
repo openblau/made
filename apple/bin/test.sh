@@ -29,7 +29,7 @@ report_failure() {
 }
 trap report_failure EXIT
 
-# Builds Cockpit as the test host incrementally: after build-ci.sh only the test
+# Builds Pilot as the test host incrementally: after build-ci.sh only the test
 # bundle compiles.
 pilot() {
   python3 "$APPLE_ROOT/bin/check-cockpit-ui-boundary.py"
@@ -79,7 +79,7 @@ plotter() {
     ')"
   fi
   [[ -n "$udid" ]] || { echo "No available iPad simulator; set IPAD_SIMULATOR_UDID." >&2; exit 1; }
-  hosted_test PlotterTests "$udid"
+  hosted_test CopilotTests "$udid"
 }
 
 drone_lifecycle() {

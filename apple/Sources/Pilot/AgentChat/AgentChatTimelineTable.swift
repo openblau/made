@@ -635,7 +635,7 @@ final class AgentChatTimelineTable: NSObject, NSTableViewDataSource, NSTableView
     }
 
     private func heightKey(_ row: AgentTimelineRow, width: CGFloat) -> HeightKey {
-        let zoom = CockpitUIZoomController.shared.factor
+        let zoom = PilotUIZoomController.shared.factor
         switch row {
         case .activity(let group):
             var hasher = Hasher()

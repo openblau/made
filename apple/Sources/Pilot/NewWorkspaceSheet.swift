@@ -12,11 +12,11 @@ final class NewWorkspaceSheet: NSWindowController, NSSearchFieldDelegate, NSTabl
     private let onCreate: (URL?) -> Void
     private let search = NSSearchField()
     private let table = NSTableView()
-    private let selectedName = CockpitUI.label("Home Folder", role: .sectionTitle)
-    private let selectedPath = CockpitUI.label("~", role: .caption, color: .secondaryLabelColor)
+    private let selectedName = PilotUI.label("Home Folder", role: .sectionTitle)
+    private let selectedPath = PilotUI.label("~", role: .caption, color: .secondaryLabelColor)
     private let resultsHost = NSView()
     private let scroll = NSScrollView()
-    private let status = CockpitUI.label("", role: .caption, color: .secondaryLabelColor)
+    private let status = PilotUI.label("", role: .caption, color: .secondaryLabelColor)
     private var contentStack: NSStackView!
     private var resultsHeight: NSLayoutConstraint!
     private var zoomObserver: NSObjectProtocol?
@@ -33,8 +33,8 @@ final class NewWorkspaceSheet: NSWindowController, NSSearchFieldDelegate, NSTabl
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.title = "New Workspace"
         super.init(window: window)
-        let title = CockpitUI.label("New Workspace", role: .windowTitle)
-        let subtitle = CockpitUI.label("Choose where your workspace starts.", role: .body, color: .secondaryLabelColor)
+        let title = PilotUI.label("New Workspace", role: .windowTitle)
+        let subtitle = PilotUI.label("Choose where your workspace starts.", role: .body, color: .secondaryLabelColor)
         let icon = NSImageView(image: NSImage(systemSymbolName: "folder.badge.plus", accessibilityDescription: nil) ?? NSImage())
         icon.symbolConfiguration = .init(pointSize: 32, weight: .regular)
         icon.contentTintColor = .controlAccentColor
@@ -50,7 +50,7 @@ final class NewWorkspaceSheet: NSWindowController, NSSearchFieldDelegate, NSTabl
         // to Create made a pause mid-query create the first match. Typing only
         // filters; Return (handled in doCommandBy) confirms the highlighted row.
         search.sendsWholeSearchString = true
-        let fieldLabel = CockpitUI.label("Starting folder", role: .caption)
+        let fieldLabel = PilotUI.label("Starting folder", role: .caption)
         let searchGroup = shellStack([fieldLabel, search], spacing: 6)
         search.widthAnchor.constraint(equalTo: searchGroup.widthAnchor).isActive = true
         let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("folder"))
@@ -82,7 +82,7 @@ final class NewWorkspaceSheet: NSWindowController, NSSearchFieldDelegate, NSTabl
             status.widthAnchor.constraint(lessThanOrEqualTo: resultsHost.widthAnchor, constant: -24),
         ])
         resultsHost.isHidden = true
-        let choose = CockpitActionButton(title: "Browse…") { [weak self] in self?.chooseDirectory() }
+        let choose = PilotActionButton(title: "Browse…") { [weak self] in self?.chooseDirectory() }
         choose.controlSize = .small
         choose.setContentHuggingPriority(.required, for: .horizontal)
         let folderIcon = NSImageView(image: NSImage(systemSymbolName: "folder.fill", accessibilityDescription: nil) ?? NSImage())
@@ -97,9 +97,9 @@ final class NewWorkspaceSheet: NSWindowController, NSSearchFieldDelegate, NSTabl
         }
         let selectedRow = shellStack([folderIcon, labels, choose], orientation: .horizontal, spacing: 12)
         selectedRow.distribution = .fill
-        let selection = CockpitCardView(content: selectedRow, padding: 12)
+        let selection = PilotCardView(content: selectedRow, padding: 12)
         selection.setAccessibilityIdentifier("workspace.selected-folder")
-        let home = CockpitActionButton(title: "Use Home Folder") { [weak self] in
+        let home = PilotActionButton(title: "Use Home Folder") { [weak self] in
             guard let self else { return }
             self.directory = nil
             self.search.stringValue = ""
@@ -110,15 +110,15 @@ final class NewWorkspaceSheet: NSWindowController, NSSearchFieldDelegate, NSTabl
         home.isBordered = false
         home.contentTintColor = .controlAccentColor
         home.controlSize = .small
-        let cancel = CockpitActionButton(title: "Cancel") { [weak self] in self?.finish(create: false) }
+        let cancel = PilotActionButton(title: "Cancel") { [weak self] in self?.finish(create: false) }
         cancel.keyEquivalent = "\u{1b}"
-        let create = CockpitActionButton(title: "Create") { [weak self] in self?.finish(create: true) }
+        let create = PilotActionButton(title: "Create") { [weak self] in self?.finish(create: true) }
         create.keyEquivalent = "\r"
         cancel.controlSize = .large
         create.controlSize = .large
         let actions = shellStack([home, NSView(), cancel, create], orientation: .horizontal, spacing: 8)
         actions.distribution = .fill
-        let stack = shellStack([heading, searchGroup, resultsHost, selection, CockpitUI.divider(), actions], spacing: 16)
+        let stack = shellStack([heading, searchGroup, resultsHost, selection, PilotUI.divider(), actions], spacing: 16)
         contentStack = stack
         let root = NSView()
         root.addSubview(stack)
@@ -157,8 +157,8 @@ final class NewWorkspaceSheet: NSWindowController, NSSearchFieldDelegate, NSTabl
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard finder.results.indices.contains(row) else { return nil }
         let item = finder.results[row]
-        let name = CockpitUI.label(item.name, role: .body)
-        let path = CockpitUI.label((item.path as NSString).abbreviatingWithTildeInPath,
+        let name = PilotUI.label(item.name, role: .body)
+        let path = PilotUI.label((item.path as NSString).abbreviatingWithTildeInPath,
                                    role: .caption, color: .secondaryLabelColor)
         name.lineBreakMode = .byTruncatingTail
         path.lineBreakMode = .byTruncatingMiddle
@@ -198,9 +198,9 @@ final class NewWorkspaceSheet: NSWindowController, NSSearchFieldDelegate, NSTabl
 
     private func updateSize() {
         guard let window else { return }
-        let zoom = CockpitUIZoomController.shared.factor
+        let zoom = PilotUIZoomController.shared.factor
         table.rowHeight = 44 * zoom
-        search.font = CockpitTypography.font(.body)
+        search.font = PilotTypography.font(.body)
         resultsHeight.constant = min(240, max(88, CGFloat(max(1, finder.results.count)) * table.rowHeight + 8))
         // Size to the controls instead of fixed dialog heights: zoomed text and
         // native button metrics can grow independently of the results viewport.

@@ -52,6 +52,24 @@ struct NotesEditingSmokeTests {
             textView.applyAutomaticReflows()
         }
 
+        func textViewDidChangeSelection(_ notification: Notification) {
+            mask.refresh(secretMatches: styler.secretMatches)
+        }
+
+        /// The text as drawn: every character whose glyph is not null.
+        func drawnText() throws -> String {
+            let layoutManager = try #require(textView.layoutManager)
+            let ns = textView.string as NSString
+            return (0..<ns.length)
+                .filter { !layoutManager.propertyForGlyph(at: layoutManager.glyphIndexForCharacter(at: $0)).contains(.null) }
+                .map { ns.substring(with: NSRange(location: $0, length: 1)) }
+                .joined()
+        }
+
+        func placeCaret(at location: Int) {
+            textView.setSelectedRange(NSRange(location: location, length: 0))
+        }
+
         /// One user-visible edit inside its own undo group.
         func type(_ string: String, replacing range: NSRange) {
             undo.beginUndoGrouping()
@@ -420,6 +438,135 @@ struct NotesEditingSmokeTests {
             harness.type(replacement, replacing: range(harness.textView.string as NSString))
             #expect(try bulletIndexes() == expectedIndexes(), "\(name)")
         }
+    }
+
+    @Test("Emphasis markers are drawn only on lines the selection touches")
+    func markersHideOffTheCaretLine() throws {
+        let text = "plain\n- **Regime**: a *b* ~~c~~\n- **Other**: x\n| **cell** |"
+        let ns = text as NSString
+        let harness = try Harness(text)
+        harness.placeCaret(at: 0)
+        harness.mask.refresh()
+        #expect(try harness.drawnText() == "plain\n- Regime: a b c\n- Other: x\n| **cell** |")
+
+        harness.placeCaret(at: ns.range(of: "Regime").location)
+        #expect(try harness.drawnText() == "plain\n- **Regime**: a *b* ~~c~~\n- Other: x\n| **cell** |")
+
+        // The end of a line still belongs to it; the start of the next does not.
+        harness.placeCaret(at: ns.range(of: "\n- **Other").location)
+        #expect(try harness.drawnText() == "plain\n- **Regime**: a *b* ~~c~~\n- Other: x\n| **cell** |")
+        harness.placeCaret(at: ns.range(of: "- **Other").location)
+        #expect(try harness.drawnText() == "plain\n- Regime: a b c\n- **Other**: x\n| **cell** |")
+
+        // A selection reveals every line it covers, so what is highlighted is
+        // what a copy takes.
+        harness.textView.setSelectedRange(NSUnionRange(ns.range(of: "a *b*"), ns.range(of: "Other")))
+        #expect(try harness.drawnText() == text)
+        harness.textView.selectAll(nil)
+        #expect(try harness.drawnText() == text)
+
+        harness.placeCaret(at: 0)
+        #expect(try harness.drawnText() == "plain\n- Regime: a b c\n- Other: x\n| **cell** |")
+        // Hiding is presentation only.
+        #expect(harness.textView.string == text)
+    }
+
+    @Test("Hidden markers follow typing, line breaks, and undo")
+    func markersFollowEdits() throws {
+        let harness = try Harness("top\n**a** x\n**b** y")
+        func end() -> Int { (harness.textView.string as NSString).length }
+
+        // Typing emphasis shows the raw Markdown until the caret leaves.
+        harness.type(" and **c**", replacing: NSRange(location: end(), length: 0))
+        #expect(try harness.drawnText() == "top\na x\n**b** y and **c**")
+        harness.type("\n", replacing: NSRange(location: end(), length: 0))
+        #expect(try harness.drawnText() == "top\na x\nb y and c\n")
+
+        // A long edit far above a revealed line, undone while the caret sits
+        // on that line: the undo moves the caret away and every offset below
+        // it, and the line it left must still be concealed.
+        harness.type(String(repeating: "z", count: 60), replacing: NSRange(location: 0, length: 0))
+        harness.placeCaret(at: end() - 2)
+        #expect(try harness.drawnText().hasSuffix("top\na x\n**b** y and **c**\n"))
+        harness.undo.undo()
+        #expect(harness.textView.string == "top\n**a** x\n**b** y and **c**\n")
+        #expect(harness.caret <= 3)
+        #expect(try harness.drawnText() == "top\na x\nb y and c\n")
+    }
+
+    @Test("A click sequence holds the revealed lines until it ends or a key is typed")
+    func clickSequenceHoldsReveal() throws {
+        let text = "one\n**two** x"
+        let harness = try Harness(text)
+        let concealer = harness.mask.markerConcealer
+        harness.placeCaret(at: 0)
+        harness.mask.refresh()
+        #expect(try harness.drawnText() == "one\ntwo x")
+
+        // Pressing into the second line leaves its text where the pointer
+        // found it; the markers appear when the hold is released.
+        concealer.holdReveal()
+        harness.placeCaret(at: 6)
+        #expect(try harness.drawnText() == "one\ntwo x")
+        concealer.releaseReveal()
+        #expect(try harness.drawnText() == text)
+
+        // An edit ends a hold by itself.
+        concealer.holdReveal()
+        harness.type("!", replacing: NSRange(location: 0, length: 0))
+        #expect(try harness.drawnText() == "!one\ntwo x")
+    }
+
+    @Test("A line left revealed by a hold is concealed again after an edit far above moves it")
+    func heldRevealSurvivesDistantEdit() throws {
+        let filler = String(repeating: "plain prose line\n", count: 200)
+        let harness = try Harness("top\n" + filler + "**a** x\n**b** y")
+        let concealer = harness.mask.markerConcealer
+        let concealed = "top\n" + filler + "a x\nb y"
+        harness.placeCaret(at: (harness.textView.string as NSString).length)
+        #expect(try harness.drawnText() == "top\n" + filler + "a x\n**b** y")
+
+        // The press lands on the first line while the last is still revealed;
+        // the edit there shifts every offset below it before the reveal moves.
+        concealer.holdReveal()
+        harness.placeCaret(at: 0)
+        let inserted = String(repeating: "z", count: 60)
+        harness.type(inserted, replacing: NSRange(location: 0, length: 0))
+        #expect(try harness.drawnText() == inserted + concealed)
+    }
+
+    @Test("Revealed lines are the selection's lines and move with edits")
+    func revealedLineBookkeeping() {
+        func lines(_ text: String, _ selection: NSRange) -> [NSRange] {
+            MarkdownMarkerConcealer.lineRanges(touching: [selection], in: text as NSString)
+        }
+        let text = "ab\ncd\nef"
+        #expect(lines(text, NSRange(location: 0, length: 0)) == [NSRange(location: 0, length: 3)])
+        #expect(lines(text, NSRange(location: 2, length: 0)) == [NSRange(location: 0, length: 3)])
+        #expect(lines(text, NSRange(location: 3, length: 0)) == [NSRange(location: 3, length: 3)])
+        #expect(lines(text, NSRange(location: 8, length: 0)) == [NSRange(location: 6, length: 2)])
+        // A whole line with its line break does not reach the next line.
+        #expect(lines(text, NSRange(location: 0, length: 3)) == [NSRange(location: 0, length: 3)])
+        #expect(lines(text, NSRange(location: 1, length: 3)) == [NSRange(location: 0, length: 6)])
+        // The empty last line after a trailing break holds nothing to reveal.
+        #expect(lines("ab\n", NSRange(location: 3, length: 0)).isEmpty)
+        #expect(MarkdownMarkerConcealer.lineRanges(
+            touching: [NSRange(location: 0, length: 0), NSRange(location: 4, length: 0)], in: text as NSString
+        ) == [NSRange(location: 0, length: 6)])
+
+        func mapped(_ range: NSRange, edit: NSRange, delta: Int) -> NSRange {
+            MarkdownMarkerConcealer.mappedRange(range, editedRange: edit, delta: delta)
+        }
+        let line = NSRange(location: 6, length: 2)
+        // Typing at the end of the last line grows it.
+        #expect(mapped(line, edit: NSRange(location: 8, length: 1), delta: 1) == NSRange(location: 6, length: 3))
+        // Edits above shift it; edits below leave it alone.
+        #expect(mapped(line, edit: NSRange(location: 0, length: 5), delta: 5) == NSRange(location: 11, length: 2))
+        #expect(mapped(line, edit: NSRange(location: 0, length: 0), delta: -3) == NSRange(location: 3, length: 2))
+        #expect(mapped(NSRange(location: 0, length: 3), edit: NSRange(location: 5, length: 1), delta: 1)
+            == NSRange(location: 0, length: 3))
+        // Replacing text that spans its start keeps the replacement revealed.
+        #expect(mapped(line, edit: NSRange(location: 4, length: 1), delta: -3) == NSRange(location: 4, length: 1))
     }
 
     @Test("Reflows replace only the differing span, keeping surrogate pairs whole")

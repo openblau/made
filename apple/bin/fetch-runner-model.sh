@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reproduce or verify the Mac mini model shown in Cockpit's 3D runner fleet.
+# Reproduce or verify the Mac mini model shown in Pilot's 3D runner fleet.
 #
 #   apple/bin/fetch-runner-model.sh verify   # check the checked-in file (CI)
 #   apple/bin/fetch-runner-model.sh fetch    # re-download Apple's file and pin-check it

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reproduce or verify the Apple AR Quick Look device models used by Cockpit's
+# Reproduce or verify the Apple AR Quick Look device models used by Pilot's
 # Mock-ups studio.
 #
 #   apple/bin/fetch-mockup-models.sh verify   # check the checked-in files (CI)

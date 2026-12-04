@@ -4,8 +4,8 @@
     "arch": "arm64",
     "id": "77",
     "load-addr": "0x1044dc000",
-    "name": "Cockpit",
-    "path": "/private/tmp/cockpit-polish-benchmark/Build/Products/Debug/Cockpit.app/Contents/MacOS/Cockpit"
+    "name": "Pilot",
+    "path": "/private/tmp/cockpit-polish-benchmark/Build/Products/Debug/Pilot.app/Contents/MacOS/Pilot"
   },
   "limitations": [
     "Samples are not exact CPU durations or frame times.",
@@ -15,7 +15,7 @@
   "main_thread_sample_rows": 5002,
   "selected_inclusive_frame_samples": {
     "AgentChatPaneViewController.applyRows(_:)": 586,
-    "CockpitWindowBodyController.setContent(_:retainWhileHidden:)": 151,
+    "PilotWindowBodyController.setContent(_:retainWhileHidden:)": 151,
     "InspectorViewController.selectTab(_:)": 182,
     "WorkspaceSidebarViewController.refresh()": 98,
     "closure #1 in AgentChatPaneViewController.applyRows(_:)": 4,

@@ -104,7 +104,7 @@ enum BrowserCertificateWarning {
         alert.alertStyle = .warning
         alert.messageText = "This connection is not private"
         alert.informativeText = """
-        Cockpit can’t verify the certificate for \(identity.origin.serialized).
+        Pilot can’t verify the certificate for \(identity.origin.serialized).
 
         If you trust this site, choose Visit Website to continue.
         """

@@ -24,6 +24,6 @@ build() {
 
 build Pilot "$MACOS_DESTINATION" "$MACOS_DERIVED_DATA"
 build DroneTools "$MACOS_DESTINATION" "$MACOS_DERIVED_DATA"
-# Copilot embeds the Wingman watch app; Plotter embeds its widget extension.
+# Walkie embeds the Wingman watch app; Copilot embeds its widget extension.
+build Walkie "$IOS_SIMULATOR_BUILD_DESTINATION" "$IOS_SIMULATOR_DERIVED_DATA"
 build Copilot "$IOS_SIMULATOR_BUILD_DESTINATION" "$IOS_SIMULATOR_DERIVED_DATA"
-build Plotter "$IOS_SIMULATOR_BUILD_DESTINATION" "$IOS_SIMULATOR_DERIVED_DATA"

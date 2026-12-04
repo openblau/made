@@ -3,7 +3,7 @@ import AppKit
 /// The existing Drone transcript/command interface, hosted directly by AppKit.
 /// Remote execution stays owned by the pane's terminal session provider.
 @MainActor
-final class DroneTerminalViewController: NSViewController, CockpitPanePresenting, CockpitPaneClosing, NSTextFieldDelegate {
+final class DroneTerminalViewController: NSViewController, PilotPanePresenting, PilotPaneClosing, NSTextFieldDelegate {
     let pane: Pane
     var onSelect: (() -> Void)?
     private let statusLabel = NSTextField(labelWithString: "Connecting…")
@@ -33,8 +33,8 @@ final class DroneTerminalViewController: NSViewController, CockpitPanePresenting
         let container = NSView()
         view = container
         nameLabel.stringValue = pane.terminalDestination.droneName ?? "Drone"
-        nameLabel.font = CockpitTypography.font(size: 12, weight: .semibold)
-        statusLabel.font = CockpitTypography.font(size: 11)
+        nameLabel.font = PilotTypography.font(size: 12, weight: .semibold)
+        statusLabel.font = PilotTypography.font(size: 11)
         statusLabel.textColor = .secondaryLabelColor
         let spacer = NSView()
         let header = NSStackView(views: [nameLabel, spacer, statusLabel, retryButton])
@@ -45,7 +45,7 @@ final class DroneTerminalViewController: NSViewController, CockpitPanePresenting
         retryButton.isHidden = true
         output.isEditable = false
         output.isSelectable = true
-        output.font = CockpitTypography.font(size: 13, monospaced: true)
+        output.font = PilotTypography.font(size: 13, monospaced: true)
         output.backgroundColor = .black
         output.textColor = .white
         output.textContainerInset = NSSize(width: 12, height: 12)
@@ -56,10 +56,11 @@ final class DroneTerminalViewController: NSViewController, CockpitPanePresenting
         output.setAccessibilityLabel("Remote terminal output")
         scroll.documentView = output
         scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
         scroll.drawsBackground = true
         scroll.backgroundColor = .black
         input.placeholderString = "Remote command"
-        input.font = CockpitTypography.font(size: 13, monospaced: true)
+        input.font = PilotTypography.font(size: 13, monospaced: true)
         input.delegate = self
         input.target = self
         input.action = #selector(send)
@@ -92,12 +93,12 @@ final class DroneTerminalViewController: NSViewController, CockpitPanePresenting
     }
 
     @objc private func updateFonts() {
-        nameLabel.font = CockpitTypography.font(size: 12, weight: .semibold)
-        statusLabel.font = CockpitTypography.font(size: 11)
-        output.font = CockpitTypography.font(size: 13, monospaced: true)
-        input.font = CockpitTypography.font(size: 13, monospaced: true)
-        sendButton.font = CockpitTypography.font(size: 13)
-        retryButton.font = CockpitTypography.font(size: 13)
+        nameLabel.font = PilotTypography.font(size: 12, weight: .semibold)
+        statusLabel.font = PilotTypography.font(size: 11)
+        output.font = PilotTypography.font(size: 13, monospaced: true)
+        input.font = PilotTypography.font(size: 13, monospaced: true)
+        sendButton.font = PilotTypography.font(size: 13)
+        retryButton.font = PilotTypography.font(size: 13)
     }
 
     func updatePresentation(isActive: Bool, isSelected: Bool) {
@@ -175,7 +176,7 @@ final class DroneTerminalViewController: NSViewController, CockpitPanePresenting
         if latestOutput.utf16.starts(with: previous.utf16), let storage = output.textStorage {
             let suffix = (latestOutput as NSString).substring(from: previous.utf16.count)
             storage.append(NSAttributedString(string: suffix, attributes: [
-                .font: output.font ?? CockpitTypography.font(size: 13, monospaced: true),
+                .font: output.font ?? PilotTypography.font(size: 13, monospaced: true),
                 .foregroundColor: NSColor.white,
             ]))
         } else {

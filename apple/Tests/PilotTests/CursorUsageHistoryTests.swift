@@ -117,7 +117,9 @@ struct CursorUsageHistoryTests {
         )
         #expect(try await disabled.load(enabled: false, range: .month).records.isEmpty)
         let missing = CursorUsageHistory(transport: { await stub.respond($0) }, session: { nil })
-        #expect(try await missing.load(enabled: true, range: .month).warning != nil)
+        let result = try await missing.load(enabled: true, range: .month)
+        #expect(result.warning == nil)
+        #expect(result.records.isEmpty)
         #expect(await stub.requests.isEmpty)
     }
 

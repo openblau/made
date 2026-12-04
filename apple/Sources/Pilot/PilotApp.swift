@@ -26,6 +26,14 @@ final class PilotApp {
     let runnersStore: RunnersStore
     let droneStore: DroneStore
     let dashboardPublisher: DashboardPublisher
+    private(set) lazy var kneeboardPublisher = CopilotReplicaPublisher(
+        store: store,
+        send: { [frameSender] in frameSender.send($0) },
+        jobTracker: { [weak self] in self?.mainWindow?.inboxJobs },
+        terminalView: { [weak self] in self?.terminalView(for: $0) }
+    )
+    /// False once the connected Copilot said it does not show the mirror.
+    private var kneeboardWantsMirror = true
     let buildPush = BuildPushCoordinator()
     let secureIdentity: SecureIdentity
     let pairingPrompts = PairingPromptCoordinator()
@@ -40,26 +48,26 @@ final class PilotApp {
     var didSetupSync = false
     var didStartServices = false
     var syncTimer: Timer?
-    var mainWindow: CockpitWindowController?
-    var extensionWindow: CockpitWindowController?
+    var mainWindow: PilotWindowController?
+    var extensionWindow: PilotWindowController?
     private var settingsWindow: NSWindowController?
     private var setupWindow: NSWindowController?
     private var messagingWindow: NSWindowController?
-    private var menuController: CockpitMenuController?
+    private var menuController: PilotMenuController?
     private var globalControllers: [SidebarSelection: NSViewController] = [:]
-    private var observation: CockpitObservation?
+    private var observation: PilotObservation?
     private var notificationTokens: [NSObjectProtocol] = []
     private var lastCompanionsEnabled = false
     private var lastPeerConnected = false
     private var presentedWalkieID: UUID?
-    private var presentedPlotterID: UUID?
+    private var presentedCopilotID: UUID?
     private var appearanceReporter: AppearanceReporter?
     private var lastAudioDescription = ""
     private var pendingSaveFailure: String?
     private var saveFailureAlert: NSAlert?
     #if DEBUG
     private var demoWalkiePairing = DemoReviewFixture.walkiePairingRequest()
-    private var demoPlotterPairing = DemoReviewFixture.plotterPairingRequest()
+    private var demoCopilotPairing = DemoReviewFixture.plotterPairingRequest()
     #endif
     var companionsEnabled: Bool { preferences.bool(forKey: SetupProgress.companionsKey) }
 
@@ -69,17 +77,17 @@ final class PilotApp {
         setupProgress = SetupProgress(defaults: preferences, bypass: isolated)
         updaterController = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: nil, userDriverDelegate: nil)
         if isolated {
-            modelContainer = try! CockpitPersistence.openInMemoryStore()
+            modelContainer = try! PilotPersistence.openInMemoryStore()
         } else {
-            CockpitPersistence.yieldToExistingInstanceIfNeeded()
-            let url = CockpitPersistence.persistentStoreURL()
+            PilotPersistence.yieldToExistingInstanceIfNeeded()
+            let url = PilotPersistence.persistentStoreURL()
             do {
-                modelContainer = try CockpitPersistence.openStore(at: url)
+                modelContainer = try PilotPersistence.openStore(at: url)
             } catch {
                 let alert = NSAlert()
                 alert.alertStyle = .critical
                 alert.messageText = "Saved workspaces could not be opened"
-                alert.informativeText = "Your workspace database has been kept in place. Cockpit will quit so it can be recovered.\n\n\(error.localizedDescription)"
+                alert.informativeText = "Your workspace database has been kept in place. Pilot will quit so it can be recovered.\n\n\(error.localizedDescription)"
                 alert.addButton(withTitle: "Quit")
                 alert.addButton(withTitle: "Show Database in Finder")
                 if alert.runModal() == .alertSecondButtonReturn {
@@ -96,7 +104,7 @@ final class PilotApp {
             onMembershipChange: { workspaceStore.extensionWorkspaceMembershipDidChange() })
         if isolated {
             store.isNotesMode = true
-            store.selectedNote?.body = "# Cockpit native fixture\n\nThis note uses an isolated in-memory store.\n\n- [ ] Verify native editing\n- [x] Preserve the user's workspace\n"
+            store.selectedNote?.body = "# Pilot native fixture\n\nThis note uses an isolated in-memory store.\n\n- [ ] Verify native editing\n- [x] Preserve the user's workspace\n"
         }
         if UserDefaults.standard.bool(forKey: "demoMode") { store.seedDemoWorkspacesIfNeeded() }
         syncService = PeerSyncService(role: .advertiser, displayName: Host.current().localizedName ?? "Mac",
@@ -117,7 +125,7 @@ final class PilotApp {
     }
 
     func start() {
-        CockpitPaneControllerCache.shared.onCloseValidationFailure = { [weak self] id in
+        PilotPaneControllerCache.shared.onCloseValidationFailure = { [weak self] id in
             guard let self else { return }
             if self.mainWindow?.revealPane(withID: id) != true {
                 self.showMain()
@@ -127,7 +135,7 @@ final class PilotApp {
         installMenus()
         installNotifications()
         if setupProgress.needsInitialSetup { showSetup() } else { showInitialWindows(); startServices() }
-        observation = CockpitObservation { [weak self] in self?.refreshObservedState() }
+        observation = PilotObservation { [weak self] in self?.refreshObservedState() }
         observation?.start()
         #if DEBUG
         if DemoReviewFixture.flag("demoSecureMessaging") { showMessaging() }
@@ -135,11 +143,11 @@ final class PilotApp {
         #endif
     }
 
-    var activeWindowController: CockpitWindowController? {
+    var activeWindowController: PilotWindowController? {
         remoteInputSurface() == .main ? mainWindow : extensionWindow
     }
 
-    var keyWindowController: CockpitWindowController? {
+    var keyWindowController: PilotWindowController? {
         if mainWindow?.window?.isKeyWindow == true { return mainWindow }
         if extensionWindow?.window?.isKeyWindow == true { return extensionWindow }
         return nil
@@ -172,8 +180,8 @@ final class PilotApp {
         }
     }
 
-    private func makeWindow(surface: WorkspacePaneSurface) -> CockpitWindowController {
-        let controller = CockpitWindowController(
+    private func makeWindow(surface: WorkspacePaneSurface) -> PilotWindowController {
+        let controller = PilotWindowController(
             store: store, extensionController: extensionWorkspaceController, surface: surface,
             defaults: preferences, isLive: !isIsolated,
             paneFactory: { [weak self] pane, path in self?.makePane(pane, rootPath: path) ?? NSViewController() },
@@ -304,7 +312,7 @@ final class PilotApp {
                 showInitialWindows()
                 startServices()
             }
-            setupWindow = auxiliaryWindow(content: content, title: "Set Up Cockpit", identifier: "setup",
+            setupWindow = auxiliaryWindow(content: content, title: "Set Up Pilot", identifier: "setup",
                                           size: SetupViewController.windowSize)
         }
         setupWindow?.showWindow(nil)
@@ -337,7 +345,7 @@ final class PilotApp {
     }
 
     private func installMenus() {
-        let menus = CockpitMenuController(windowProvider: { [weak self] in self?.keyWindowController },
+        let menus = PilotMenuController(windowProvider: { [weak self] in self?.keyWindowController },
             showMain: { [weak self] in self?.showMain() }, toggleExtendo: { [weak self] in self?.toggleExtendo() },
             showSettings: { [weak self] in self?.showSettings() }, showSetup: { [weak self] in self?.showSetup() },
             checkForUpdates: { [weak self] in self?.updaterController.updater.checkForUpdates() },
@@ -361,7 +369,7 @@ final class PilotApp {
         })
         notificationTokens.append(center.addObserver(forName: .cockpitUIZoomDidChange, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated {
-                GhosttyRuntime.shared.userZoomFactor = CockpitUIZoomController.shared.factor
+                GhosttyRuntime.shared.userZoomFactor = PilotUIZoomController.shared.factor
             }
         })
         notificationTokens.append(center.addObserver(forName: .pilotSendIssuePrompt, object: nil, queue: .main) { [weak self] notification in
@@ -405,7 +413,7 @@ final class PilotApp {
             guard let self else { return }
             self.saveFailureAlert = nil
             if response == .alertFirstButtonReturn {
-                _ = self.modelContainer.mainContext.saveReporting(operation: "Retrying Cockpit data save")
+                _ = self.modelContainer.mainContext.saveReporting(operation: "Retrying Pilot data save")
             }
             self.presentPendingSaveFailure()
         }
@@ -416,7 +424,7 @@ final class PilotApp {
     }
 
     func validateCloseReadiness() -> Bool {
-        CockpitPaneControllerCache.shared.validateCloseReadiness()
+        PilotPaneControllerCache.shared.validateCloseReadiness()
     }
 
     /// Runs on the final synchronous termination decision, after any async
@@ -424,7 +432,7 @@ final class PilotApp {
     func saveForFinalTermination() -> Bool {
         guard validateCloseReadiness() else { return false }
         commitPendingEdits()
-        return modelContainer.mainContext.saveReporting(operation: "Saving Cockpit before quit")
+        return modelContainer.mainContext.saveReporting(operation: "Saving Pilot before quit")
     }
 
     func startServices() {
@@ -449,8 +457,15 @@ final class PilotApp {
                 guard let self, self.companionsEnabled else { return }
                 let hadClients = self.plotterClientCount > 0
                 self.plotterClientCount = count
-                if count > 0, !hadClients { self.screenMirror.start() }
-                if count == 0, hadClients { self.screenMirror.stop() }
+                if count > 0, !hadClients {
+                    if self.kneeboardWantsMirror { self.screenMirror.start() }
+                    self.kneeboardPublisher.start()
+                }
+                if count == 0, hadClients {
+                    self.screenMirror.stop()
+                    self.kneeboardPublisher.stop()
+                    self.kneeboardWantsMirror = true
+                }
                 self.refreshPresentations()
             }
         }
@@ -467,6 +482,17 @@ final class PilotApp {
             }
         }
         remoteInkModel.onLocalEdit = { [weak self] in self?.frameSender.sendAnnotation($0) }
+        frameSender.onCopilotCommand = { [weak self] command in
+            Task { @MainActor in
+                guard let self, self.companionsEnabled else { return }
+                if case .setMirroring(let enabled) = command {
+                    self.kneeboardWantsMirror = enabled
+                    if enabled, self.plotterClientCount > 0 { self.screenMirror.start() } else { self.screenMirror.stop() }
+                    return
+                }
+                self.kneeboardPublisher.handle(command)
+            }
+        }
         lastCompanionsEnabled = companionsEnabled
         if companionsEnabled { setupSync(); frameSender.start(); buildPush.restore() }
     }
@@ -476,6 +502,7 @@ final class PilotApp {
             lastCompanionsEnabled = companionsEnabled
             if companionsEnabled { setupSync(); frameSender.start(); buildPush.restore() } else {
                 buildPush.stop(); syncService.stop(); frameSender.stop(); screenMirror.stop()
+                kneeboardPublisher.stop(); kneeboardWantsMirror = true
                 plotterClientCount = 0; walkieDeliveryQueue.reset(); pairingPrompts.cancelAll()
             }
         }
@@ -499,10 +526,10 @@ final class PilotApp {
     func refreshPresentations() {
         let audio = headphoneDetector.audioOutput
         let devices = [
-            CockpitConnectionStatus(name: "Walkie", symbol: "iphone", isConnected: syncService.isConnected, detail: syncService.statusText),
-            CockpitConnectionStatus(name: "Kneeboard", symbol: "ipad", isConnected: plotterClientCount > 0, detail: nil),
-            CockpitConnectionStatus(name: "Trigger", symbol: "applewatch", isConnected: peerDeviceStatus.isWatchConnected, detail: nil),
-            CockpitConnectionStatus(name: audio?.name ?? "Audio", symbol: audio?.kind.systemImageName ?? "headphones", isConnected: audio != nil, detail: nil)
+            PilotConnectionStatus(name: "Walkie", symbol: "iphone", isConnected: syncService.isConnected, detail: syncService.statusText),
+            PilotConnectionStatus(name: "Copilot", symbol: "ipad", isConnected: plotterClientCount > 0, detail: nil),
+            PilotConnectionStatus(name: "Trigger", symbol: "applewatch", isConnected: peerDeviceStatus.isWatchConnected, detail: nil),
+            PilotConnectionStatus(name: audio?.name ?? "Audio", symbol: audio?.kind.systemImageName ?? "headphones", isConnected: audio != nil, detail: nil)
         ]
         mainWindow?.statusItems = devices
         extensionWindow?.statusItems = devices
@@ -520,7 +547,7 @@ final class PilotApp {
         var plotter = plotterPairingRequest
         #if DEBUG
         walkie = demoWalkiePairing ?? walkie
-        plotter = demoPlotterPairing ?? plotter
+        plotter = demoCopilotPairing ?? plotter
         #endif
         let owner = [activeWindowController?.window, mainWindow?.window, extensionWindow?.window]
             .compactMap { $0 }.first { $0.isVisible }
@@ -540,16 +567,16 @@ final class PilotApp {
                     }
             }
         }
-        if presentedPlotterID != plotter?.id {
-            if let previous = presentedPlotterID { pairingPrompts.cancel(id: previous) }
-            presentedPlotterID = plotter?.id
+        if presentedCopilotID != plotter?.id {
+            if let previous = presentedCopilotID { pairingPrompts.cancel(id: previous) }
+            presentedCopilotID = plotter?.id
             if let request = plotter {
-                pairingPrompts.present(id: request.id, title: request.isKeyChange ? "Trust New Kneeboard Identity?" : "Pair with Kneeboard?",
+                pairingPrompts.present(id: request.id, title: request.isKeyChange ? "Trust New Copilot Identity?" : "Pair with Copilot?",
                     message: "Verify this fingerprint on \(request.displayName) before approving:\n\n\(request.fingerprint)",
                     window: owner) { [weak self] approved in
-                        guard let self, presentedPlotterID == request.id else { return }
+                        guard let self, presentedCopilotID == request.id else { return }
                         #if DEBUG
-                        if demoPlotterPairing?.id == request.id { demoPlotterPairing = nil; return }
+                        if demoCopilotPairing?.id == request.id { demoCopilotPairing = nil; return }
                         #endif
                         guard plotterPairingRequest?.id == request.id else { return }
                         frameSender.resolvePairingRequest(approved: approved)
@@ -574,6 +601,6 @@ final class PilotApp {
         dashboardPublisher.stop(); actionWatcher.stop(); usageStore.stop()
         agenticUseStore.stop(); runnersStore.stop(); droneStore.stop()
         headphoneDetector.stop(); syncService.stop(); frameSender.stop(); screenMirror.stop()
-        _ = modelContainer.mainContext.saveReporting(operation: "Saving Cockpit before quit")
+        _ = modelContainer.mainContext.saveReporting(operation: "Saving Pilot before quit")
     }
 }

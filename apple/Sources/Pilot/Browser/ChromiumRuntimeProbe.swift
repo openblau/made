@@ -76,7 +76,7 @@ enum ChromiumRuntimeProbeError: LocalizedError {
         case let .invalidLifecycle(message):
             "The Chromium runtime lifecycle was invalid: \(message)"
         case let .processObservationFailed(operation, reason):
-            "The Chromium runtime probe could not observe Cockpit processes while \(operation): \(reason)"
+            "The Chromium runtime probe could not observe Pilot processes while \(operation): \(reason)"
         }
     }
 }
@@ -211,7 +211,7 @@ enum ChromiumRuntimeProbe {
                     && !secondHost.isLoading
             }
             logger.notice("Surviving browser navigation observed")
-            let survivingTitle = "Cockpit Chromium probe survivor"
+            let survivingTitle = "Pilot Chromium probe survivor"
             guard secondHost.executeJavaScript(
                 "document.title = '\(survivingTitle)';",
                 sourceURL: secondURL,
@@ -321,8 +321,8 @@ enum ChromiumRuntimeProbe {
         sourceURL: URL,
         timeout: TimeInterval
     ) async throws -> (first: String, second: String) {
-        let firstTitle = "Cockpit Chromium probe first"
-        let secondTitle = "Cockpit Chromium probe second"
+        let firstTitle = "Pilot Chromium probe first"
+        let secondTitle = "Pilot Chromium probe second"
         guard firstHost.executeJavaScript(
             "document.title = '\(firstTitle)';",
             sourceURL: sourceURL,
@@ -456,7 +456,7 @@ enum ChromiumRuntimeProbe {
                     && delegate.lastTitle?.contains("[ready]") == true
                     && !host.isLoading
             }
-            let restoredTitle = "Cockpit Chromium probe restored"
+            let restoredTitle = "Pilot Chromium probe restored"
             guard host.executeJavaScript(
                 "document.title = '\(restoredTitle)';",
                 sourceURL: restoredURL,
@@ -502,7 +502,7 @@ enum ChromiumRuntimeProbe {
                     && delegate.lastTitle?.contains("[ready]") == true
                     && !host.isLoading
             }
-            let recoveryTitle = "Cockpit Chromium probe renderer recovered"
+            let recoveryTitle = "Pilot Chromium probe renderer recovered"
             guard host.executeJavaScript(
                 "document.title = '\(recoveryTitle)';",
                 sourceURL: recoveryURL,
@@ -578,7 +578,7 @@ enum ChromiumRuntimeProbe {
             to: popupPageURL,
             timeout: timeout
         )
-        let blockedScriptPopupTitle = "Cockpit Chromium script popup blocked"
+        let blockedScriptPopupTitle = "Pilot Chromium script popup blocked"
         guard host.executeJavaScript(
             """
             document.title =
@@ -624,7 +624,7 @@ enum ChromiumRuntimeProbe {
             to: permissionPageURL,
             timeout: timeout
         )
-        let permissionDeniedTitle = "Cockpit Chromium permission denied"
+        let permissionDeniedTitle = "Pilot Chromium permission denied"
         guard host.executeJavaScript(
             """
             navigator.mediaDevices.getUserMedia({audio: true})
@@ -710,7 +710,7 @@ enum ChromiumRuntimeProbe {
             to: hostileURL,
             timeout: timeout
         )
-        let survivorTitle = "Cockpit Chromium hostile messages ignored"
+        let survivorTitle = "Pilot Chromium hostile messages ignored"
         guard host.executeJavaScript(
             """
             document.querySelector('#send').click();
@@ -763,7 +763,7 @@ enum ChromiumRuntimeProbe {
         sourceURL: URL,
         timeout: TimeInterval
     ) async throws {
-        let titlePrefix = "Cockpit Chromium click location:"
+        let titlePrefix = "Pilot Chromium click location:"
         guard host.executeJavaScript(
             """
             (() => {
@@ -1160,7 +1160,7 @@ private enum ChromiumRuntimeCertificateProbe {
             delegate.approvedCertificateURLs.contains(url)
                 && delegate.lastURL == url && !host.isLoading
         }
-        let title = "Cockpit Chromium approved certificate"
+        let title = "Pilot Chromium approved certificate"
         // OpenSSL's -www fixture responds with its s_server status page.
         // Requiring its body prevents a Chromium error page from passing.
         guard host.executeJavaScript(

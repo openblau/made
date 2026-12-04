@@ -2,7 +2,7 @@ import CryptoKit
 import Foundation
 import XCTest
 
-@testable import Copilot
+@testable import Walkie
 
 final class DroneProtocolTests: XCTestCase {
     func testCreateAndOutputRoundtripWithTypedIdentifiers() throws {

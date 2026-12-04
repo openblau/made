@@ -25,7 +25,7 @@ public enum FrameProtocol {
     public static let maxAnnotationStrokes = 4_096
     public static let maxAnnotationPoints = 100_000
     /// Accepted `AnnotationStroke.width`, which is normalized: a fraction of
-    /// the shorter side of the video content rect (Plotter divides the pen
+    /// the shorter side of the video content rect (Copilot divides the pen
     /// width by it; Pilot multiplies it back by its overlay's shorter side).
     /// The floor sits below a 1.5 pt pen on an 8K-wide rect; the ceiling is a
     /// stroke as wide as the whole short side.
@@ -136,11 +136,11 @@ public enum FrameProtocol {
         case linkFeedback(LinkFeedback)
         /// Receiver -> sender: decode capabilities (handshake).
         case capability(Capability)
-        /// Client (Plotter) -> sender annotation update, sequence-tagged.
+        /// Client (Copilot) -> sender annotation update, sequence-tagged.
         case annotation(seq: UInt32, message: AnnotationMessage)
         /// Sender -> client acknowledgement of an accepted annotation.
         case annotationAck(seq: UInt32)
-        /// Sender -> client: Pilot's current appearance, so a connected Plotter
+        /// Sender -> client: Pilot's current appearance, so a connected Copilot
         /// can match the Mac's light/dark mode instead of its own.
         case appearance(isDark: Bool)
         /// Sender-to-receiver liveness/RTT probe. The receiver immediately
@@ -148,6 +148,13 @@ public enum FrameProtocol {
         case ping(UInt64)
         case pong(UInt64)
         case dashboard(DashboardSnapshotEnvelope)
+        /// Sender -> client: the workspaces, sidebar layout and inbox the
+        /// native Copilot replica renders.
+        case kneeboardState(CopilotSync.State)
+        /// Sender -> client: repository lists for the subscribed workspace.
+        case kneeboardInspector(CopilotSync.Inspector)
+        /// Client -> sender: a replica command.
+        case kneeboardCommand(CopilotSync.Command)
         /// Legacy JPEG frame. Decoded for backward compatibility only.
         case jpeg(Data)
     }
@@ -166,6 +173,9 @@ public enum FrameProtocol {
         case ping = 9
         case pong = 10
         case dashboard = 11
+        case kneeboardState = 12
+        case kneeboardInspector = 13
+        case kneeboardCommand = 14
         // Note: there is no tag for jpeg. A tagless / unknown-tag payload is
         // treated as a legacy raw JPEG by ``decode(_:)``.
     }
@@ -250,6 +260,15 @@ public enum FrameProtocol {
             var payload = Data([Kind.dashboard.rawValue])
             payload.append(encoded)
             return payload
+        case .kneeboardState(let state):
+            guard let encoded = CopilotSync.encode(state) else { return Data() }
+            return Data([Kind.kneeboardState.rawValue]) + encoded
+        case .kneeboardInspector(let inspector):
+            guard let encoded = CopilotSync.encode(inspector) else { return Data() }
+            return Data([Kind.kneeboardInspector.rawValue]) + encoded
+        case .kneeboardCommand(let command):
+            guard let encoded = CopilotSync.encode(command) else { return Data() }
+            return Data([Kind.kneeboardCommand.rawValue]) + encoded
         case .jpeg(let jpeg):
             return jpeg.count <= maxJPEGBytes ? jpeg : Data()
         }
@@ -344,6 +363,12 @@ public enum FrameProtocol {
                     from: slice(payload, 1, payload.count)
                   ) else { return nil }
             return .dashboard(envelope)
+        case .kneeboardState:
+            return CopilotSync.decodeState(slice(payload, 1, payload.count)).map(Packet.kneeboardState)
+        case .kneeboardInspector:
+            return CopilotSync.decodeInspector(slice(payload, 1, payload.count)).map(Packet.kneeboardInspector)
+        case .kneeboardCommand:
+            return CopilotSync.decodeCommand(slice(payload, 1, payload.count)).map(Packet.kneeboardCommand)
         }
     }
 

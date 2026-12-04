@@ -5,7 +5,7 @@ import SwiftData
 /// Four stable screen slots per saved group. The controller owns presentation;
 /// RemoteDesktopSessionManager continues to own connections across navigation.
 @MainActor
-final class RemoteDesktopViewController: NSViewController, CockpitPanePresenting, CockpitPageToolbarProviding {
+final class RemoteDesktopViewController: NSViewController, PilotPanePresenting, PilotPageToolbarProviding {
     let store: WorkspaceStore
     let sessions: RemoteDesktopSessionManager
     let groups: RemoteDesktopGroups
@@ -35,8 +35,8 @@ final class RemoteDesktopViewController: NSViewController, CockpitPanePresenting
         self.showPicker(groupID: group.id, slot: nil)
     }
     /// Nothing is centered for this page; Add Computer sits at the trailing edge.
-    private let centerControls = CockpitToolbarGroups()
-    private let actions = CockpitToolbarGroups()
+    private let centerControls = PilotToolbarGroups()
+    private let actions = PilotToolbarGroups(trailingActions: true)
     var pageToolbarView: NSView { loadViewIfNeeded(); return centerControls }
     var pageToolbarTrailingView: NSView? { loadViewIfNeeded(); return actions }
     private let grid = RemoteDesktopGridView()
@@ -77,7 +77,7 @@ final class RemoteDesktopViewController: NSViewController, CockpitPanePresenting
         view = RRBackgroundView(frame: NSRect(x: 0, y: 0, width: 1000, height: 800))
         header.orientation = .horizontal
         header.alignment = .centerY
-        header.spacing = CockpitPageLayout.controlGap
+        header.spacing = PilotPageLayout.controlGap
         groupTabs.setAccessibilityIdentifier("remote.groups")
         groupTabs.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         groupTabs.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -98,6 +98,12 @@ final class RemoteDesktopViewController: NSViewController, CockpitPanePresenting
                   let raw = pasteboard.string(forType: .string) else { return false }
             return self.move(raw, group: self.groups.groups[index].id)
         }
+        newGroup.applyPilotGlassStyle()
+        newGroup.borderShape = .circle
+        NSLayoutConstraint.activate([
+            newGroup.widthAnchor.constraint(equalToConstant: PilotToolbarGroups.capsuleHeight),
+            newGroup.heightAnchor.constraint(equalTo: newGroup.widthAnchor),
+        ])
         newGroup.toolTip = "New Group"
         newGroup.setAccessibilityLabel("New Group")
         newGroup.setAccessibilityIdentifier("remote.new-group")
@@ -107,9 +113,9 @@ final class RemoteDesktopViewController: NSViewController, CockpitPanePresenting
         addComputer.setAccessibilityIdentifier("remote.add-computer")
         actions.setAccessibilityIdentifier("remote.toolbar-actions")
         actions.setGroups([[addComputer]])
-        let stack = RRUI.stack([header, grid], spacing: CockpitPageLayout.sectionGap)
+        let stack = RRUI.stack([header, grid], spacing: PilotPageLayout.sectionGap)
         RRUI.fillWidth(stack)
-        RRUI.pin(stack, to: view, inset: CockpitPageLayout.margin)
+        RRUI.pin(stack, to: view, insets: PilotPageLayout.listInsets)
         zoomObservation = RRZoomObservation { [weak self] in
             if let self {
                 RRUI.zoomControls(in: self.view)
@@ -342,7 +348,7 @@ private final class RemoteDesktopGridView: NSView {
     /// Frame-managed cards need usable dimensions before their child constraints
     /// are installed, including while the controller is loaded offscreen.
     func frameForCell(at index: Int) -> NSRect {
-        let gap = CockpitPageLayout.sectionGap
+        let gap = PilotPageLayout.sectionGap
         let width = max(0, (bounds.width > 0 ? bounds.width : 1000) - gap) / 2
         let height = max(0, (bounds.height > 0 ? bounds.height : 748) - gap) / 2
         return NSRect(x: CGFloat(index % 2) * (width + gap),
@@ -371,8 +377,8 @@ private final class RemoteDesktopDropView: NSView {
         guard showsEmptySurface else { return }
         wantsLayer = true
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.cornerRadius = 12
-            layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
+            PilotPageCard.round(self, radius: RemoteConnectionHeader.cornerRadius)
+            layer?.backgroundColor = PilotPageCard.fillColor.cgColor
             layer?.borderColor = NSColor.separatorColor.cgColor
             layer?.borderWidth = 1
         }
@@ -403,6 +409,7 @@ private final class RemoteConnectionViewController: NSViewController, NSTextFiel
     private let highPerformance = RRSwitch("High Performance")
     private let clipboard = RemoteTabStopCheckbox(checkboxWithTitle: "Share clipboard", target: nil, action: nil)
     private let reconnect = RRButton("Reconnect", action: {})
+    private weak var signInSymbol: NSImageView?
     private var viewer: RemoteDesktopViewer?
     private var visible = false
     private var restored = false
@@ -426,14 +433,13 @@ private final class RemoteConnectionViewController: NSViewController, NSTextFiel
         let surface = RemoteConnectionSurface(frame: NSRect(x: 0, y: 0, width: 486, height: 360))
         surface.onActivate = { [weak self] in self?.onActivate() }
         view = surface
-        view.wantsLayer = true
-        view.layer?.cornerRadius = 12
-        view.layer?.masksToBounds = true
+        surface.fillColor = PilotPageCard.fillColor
+        PilotPageCard.round(surface, radius: RemoteConnectionHeader.cornerRadius)
         let header = RemoteConnectionHeader(id: connection.id, title: connection.displayTitle)
         header.setAccessibilityIdentifier("remote.card.header")
         header.onActivate = { [weak self] in self?.onActivate() }
         header.menuProvider = { [weak self] in self?.makeMenu() ?? NSMenu() }
-        let headerHeight = header.heightAnchor.constraint(equalToConstant: 30)
+        let headerHeight = header.heightAnchor.constraint(equalToConstant: RemoteConnectionHeader.height)
         headerHeight.isActive = true
         username.stringValue = connection.username
         username.setAccessibilityLabel("Username")
@@ -464,7 +470,7 @@ private final class RemoteConnectionViewController: NSViewController, NSTextFiel
         reconnect.perform = { [weak self] in self?.reconnectSession() }
         let footer = RRUI.stack([clipboard, RRUI.spacer(), status, reconnect], axis: .horizontal)
         footer.setAccessibilityIdentifier("remote.card.footer")
-        footer.edgeInsets = NSEdgeInsets(top: 6, left: 10, bottom: 6, right: 10)
+        footer.edgeInsets = NSEdgeInsets(top: 6, left: PilotPageLayout.margin, bottom: 6, right: PilotPageLayout.margin)
         content.setAccessibilityIdentifier("remote.card.content")
         let divider = NSBox()
         divider.boxType = .separator
@@ -491,7 +497,7 @@ private final class RemoteConnectionViewController: NSViewController, NSTextFiel
             footerHeight,
         ])
         zoomObservation = RRZoomObservation { [weak self] in
-            headerHeight.constant = 30 * RRUI.zoom
+            headerHeight.constant = RemoteConnectionHeader.height
             footerHeight.constant = 32 * RRUI.zoom
             if let self { RRUI.zoomControls(in: self.view) }
         }
@@ -604,6 +610,12 @@ private final class RemoteConnectionViewController: NSViewController, NSTextFiel
         setSelected(selected)
     }
 
+    override func viewDidLayout() {
+        super.viewDidLayout()
+        // Give the credentials the available height in a compact grid cell.
+        signInSymbol?.isHidden = content.bounds.height < 310 * RRUI.zoom
+    }
+
     private func showForm(error: String?) {
         viewer?.detach()
         viewer = nil
@@ -611,6 +623,8 @@ private final class RemoteConnectionViewController: NSViewController, NSTextFiel
         // options, then one primary action. It stays narrow and centered
         // however wide the card is.
         let symbol = NSImageView(image: NSImage(systemSymbolName: "display", accessibilityDescription: nil) ?? NSImage())
+        signInSymbol = symbol
+        symbol.isHidden = content.bounds.height < 310 * RRUI.zoom
         symbol.symbolConfiguration = .init(pointSize: 26 * RRUI.zoom, weight: .regular)
         symbol.contentTintColor = .secondaryLabelColor
         let heading = RRUI.label("Sign in to screen sharing", size: 15, weight: .semibold)
@@ -631,7 +645,7 @@ private final class RemoteConnectionViewController: NSViewController, NSTextFiel
         ], spacing: LiquidGlassMetrics.Spacing.xxSmall)
         RRUI.fillWidth(usernameGroup)
         RRUI.fillWidth(passwordGroup)
-        let options = RRUI.stack([save.row, automatic.row, highPerformance.row], spacing: 0)
+        let options = RRUI.stack([save.row, automatic.row, highPerformance.row], spacing: 6)
         RRUI.fillWidth(options)
         let form = RRUI.stack([identity, usernameGroup, passwordGroup, options], spacing: 10)
         form.setCustomSpacing(10, after: identity)
@@ -766,6 +780,10 @@ private final class RemoteConnectionSurface: RRBackgroundView {
 
 @MainActor
 private final class RemoteConnectionHeader: NSView, NSDraggingSource {
+    static let buttonSide = LiquidGlassMetrics.Spacing.xLarge
+    static let cornerRadius = buttonSide / 2 + PilotPageLayout.controlGap
+    static var height: CGFloat { max(buttonSide, 20 * RRUI.zoom) + 2 * PilotPageLayout.controlGap }
+
     let id: UUID
     var onActivate: () -> Void = {}
     var menuProvider: () -> NSMenu = { NSMenu() }
@@ -776,21 +794,21 @@ private final class RemoteConnectionHeader: NSView, NSDraggingSource {
         let titleField = RRUI.label(title, size: 12, weight: .medium)
         titleField.maximumNumberOfLines = 1
         let options = RRButton("", symbol: "ellipsis") { }
-        // A Liquid Glass capsule, matching the pane header's close/hide buttons.
         options.imagePosition = .imageOnly
         options.bezelStyle = .glass
-        options.borderShape = .capsule
+        options.borderShape = .circle
         options.controlSize = .small
         options.symbolConfiguration = .init(pointSize: 11, weight: .medium)
-        options.widthAnchor.constraint(equalToConstant: 32).isActive = true
-        options.heightAnchor.constraint(equalToConstant: 20).isActive = true
+        options.widthAnchor.constraint(equalToConstant: Self.buttonSide).isActive = true
+        options.heightAnchor.constraint(equalTo: options.widthAnchor).isActive = true
         options.setAccessibilityLabel("Options for \(title)")
         options.perform = { [weak self, weak options] in
             guard let self, let options else { return }
             self.menuProvider().popUp(positioning: nil, at: NSPoint(x: 0, y: options.bounds.maxY), in: options)
         }
         let stack = RRUI.stack([titleField, RRUI.spacer(), options], axis: .horizontal)
-        RRUI.pin(stack, to: self, inset: 4)
+        stack.edgeInsets = NSEdgeInsets(top: 0, left: PilotPageLayout.margin, bottom: 0, right: PilotPageLayout.controlGap)
+        RRUI.pin(stack, to: self)
         setAccessibilityRole(.button)
         setAccessibilityLabel(title)
     }
@@ -803,7 +821,7 @@ private final class RemoteConnectionHeader: NSView, NSDraggingSource {
         let item = NSDraggingItem(pasteboardWriter: id.uuidString as NSString)
         let image = NSImage(size: bounds.size)
         image.lockFocus()
-        NSColor.controlBackgroundColor.setFill()
+        PilotPageCard.fillColor.setFill()
         bounds.fill()
         image.unlockFocus()
         item.setDraggingFrame(bounds, contents: image)
@@ -841,6 +859,7 @@ private final class RemoteComputerPickerController: NSViewController, NSTableVie
         table.setAccessibilityLabel("Discovered computers")
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
         scroll.documentView = table
         scroll.heightAnchor.constraint(equalToConstant: 190).isActive = true
         host.placeholderString = "Host, IP address, or MagicDNS name"
@@ -859,7 +878,7 @@ private final class RemoteComputerPickerController: NSViewController, NSTableVie
         }
         let content = RRUI.stack([
             title, stateLabel, scroll, pick,
-            RRUI.label("Enable Screen Sharing on the target Mac and allow Cockpit Local Network access. You can also enter a host address below.", size: 11, color: .secondaryLabelColor),
+            RRUI.label("Enable Screen Sharing on the target Mac and allow Pilot Local Network access. You can also enter a host address below.", size: 11, color: .secondaryLabelColor),
             settings, RRUI.label("Host Address", weight: .medium), host,
             RRUI.stack([RRUI.spacer(), cancel, connectButton], axis: .horizontal),
         ], spacing: 10)
@@ -910,7 +929,7 @@ private final class RemoteComputerPickerController: NSViewController, NSTableVie
         table.reloadData()
         switch discovery.browseState {
         case .needsPermission(let detail), .failed(let detail):
-            stateLabel.stringValue = "Cockpit can't browse the local network. \(detail)"
+            stateLabel.stringValue = "Pilot can't browse the local network. \(detail)"
         default:
             stateLabel.stringValue = discovery.services.isEmpty ? "Looking for computers with Screen Sharing enabled…" : "Select a computer or enter a host address."
         }

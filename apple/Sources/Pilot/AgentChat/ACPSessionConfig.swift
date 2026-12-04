@@ -2,7 +2,7 @@ import Foundation
 
 /// One select-type session configuration option an agent advertises
 /// (`configOptions`), or a legacy `models` / `modes` list adapted to the same
-/// shape. Every field is bounded and sanitized before it is kept; Cockpit
+/// shape. Every field is bounded and sanitized before it is kept; Pilot
 /// never invents option IDs or values.
 struct ACPConfigOption: Equatable, Sendable {
     enum Category: Equatable, Sendable {
@@ -192,13 +192,15 @@ struct ACPSessionConfig: Equatable, Sendable {
     }
     var thoughtLevel: ACPConfigOption? { options.first { $0.category == .thoughtLevel } }
     var mode: ACPConfigOption? { options.first { $0.category == .mode } ?? legacyModes }
-    /// A `model_config` on/off switch named "fast" (Claude `fast`, Codex `fast-mode`).
+    /// Speed is a dedicated category in newer adapters and a model setting in older ones.
     var fast: ACPConfigOption? {
         options.first { option in
-            option.category == .modelConfig
-                && (option.id.range(of: "fast", options: .caseInsensitive) != nil
-                    || option.name.range(of: "fast", options: .caseInsensitive) != nil)
-                && option.choice("on") != nil && option.choice("off") != nil
+            guard !option.choices.isEmpty else { return false }
+            if option.category == .other("speed") { return true }
+            guard option.category == .modelConfig else { return false }
+            let id = option.id.lowercased().replacingOccurrences(of: "_", with: "-")
+            return ["fast", "fast-mode", "speed", "service-tier"].contains(id)
+                || option.name.localizedCaseInsensitiveContains("fast")
         }
     }
 

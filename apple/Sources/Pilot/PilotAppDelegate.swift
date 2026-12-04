@@ -14,7 +14,7 @@ enum ChromiumTerminationPolicy: Equatable {
     case alreadyPending
 
     /// Bounds the wait so a browser that never finishes closing cannot leave
-    /// Cockpit unable to quit. Exiting without `CefShutdown` is what an
+    /// Pilot unable to quit. Exiting without `CefShutdown` is what an
     /// unclean exit does anyway; helper processes exit when the browser
     /// process goes away.
     static let shutdownTimeout: Duration = .seconds(5)
@@ -28,7 +28,7 @@ enum ChromiumTerminationPolicy: Equatable {
     ///   - shutdownFinished: that shutdown completed or timed out, so the
     ///     follow-up quit must go through even if the engine is still closing.
     ///   - systemPoweringOff: logout, restart or shutdown is in progress.
-    ///     Cancelling a quit then would abort the logout, so Cockpit exits
+    ///     Cancelling a quit then would abort the logout, so Pilot exits
     ///     without the clean CEF shutdown, as it would on any unclean exit.
     static func decision(
         engineState: ChromiumEngineState,
@@ -151,7 +151,7 @@ final class PilotAppDelegate: NSObject, NSApplicationDelegate {
     /// Chromium blocks that thread itself. Observed in the macOS 27 VM: with
     /// the GPU helper stopped, closing a pane's browser (`DoClose` removing
     /// its view) waits in a synchronous Mach message to the GPU process, and
-    /// Cockpit never quit. This off-main check ends the process only when the
+    /// Pilot never quit. This off-main check ends the process only when the
     /// main thread has not answered for `mainThreadResponseTimeout` after the
     /// shutdown timeout, which is a hung quit by definition; a responsive main
     /// thread is left to finish (or cancel) the quit normally.
@@ -217,7 +217,7 @@ final class PilotAppDelegate: NSObject, NSApplicationDelegate {
         let finish: @MainActor (Bool) -> Void = { approved in
             guard approved else { completion(false); return }
             application.commitPendingEdits()
-            completion(application.modelContainer.mainContext.saveReporting(operation: "Saving Cockpit before quit"))
+            completion(application.modelContainer.mainContext.saveReporting(operation: "Saving Pilot before quit"))
         }
         let prepareExtension: @MainActor (Bool) -> Void = { approved in
             guard approved else { completion(false); return }

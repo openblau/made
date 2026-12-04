@@ -62,7 +62,7 @@ struct WingmanDeliveryState {
         return .retry(attempt: nextAttempt)
     }
 
-    /// Accepted replies prove that Copilot executed this command and may finish
+    /// Accepted replies prove that Walkie executed this command and may finish
     /// it even if they arrive from an earlier attempt. Rejected replies carry
     /// no such proof and may finish only the attempt that is still current.
     mutating func finish(commandID: UUID, attempt: Int, accepted: Bool) -> Bool {

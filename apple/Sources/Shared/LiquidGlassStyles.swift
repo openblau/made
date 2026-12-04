@@ -1,7 +1,7 @@
 import SwiftUI
 
-// Cross-platform Liquid Glass building blocks shared by Cockpit (Pilot,
-// macOS), Walkie (Copilot, iOS), and Kneeboard (Plotter, iPadOS).
+// Cross-platform Liquid Glass building blocks shared by Pilot (macOS),
+// Walkie (iOS), and Copilot (iPadOS).
 //
 // Rules of thumb (zandesign checks in parentheses):
 // - Glass is the control/navigation layer floating over content. Never put it

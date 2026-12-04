@@ -3,8 +3,8 @@
     {
       "value": {
         "linear-gradient": [
-          "srgb:0.03529,0.05098,0.20784,1.00000",
-          "srgb:0.09804,0.10980,0.60784,1.00000"
+          "srgb:0.27059,0.29412,0.33333,1.00000",
+          "srgb:0.08627,0.09412,0.10980,1.00000"
         ],
         "orientation": {
           "start": {
@@ -22,8 +22,8 @@
       "appearance": "dark",
       "value": {
         "linear-gradient": [
-          "srgb:0.01569,0.03137,0.11765,1.00000",
-          "srgb:0.06275,0.09020,0.27451,1.00000"
+          "srgb:0.13725,0.14902,0.17255,1.00000",
+          "srgb:0.02353,0.02745,0.03137,1.00000"
         ],
         "orientation": {
           "start": {
@@ -40,17 +40,24 @@
     {
       "appearance": "tinted",
       "value": {
-        "solid": "srgb:0.13725,0.16471,0.23137,1.00000"
+        "solid": "srgb:0.11765,0.13333,0.16863,1.00000"
       }
     }
   ],
   "groups": [
     {
-      "name": "04 Nose sensor",
+      "name": "04 Contacts",
       "layers": [
         {
-          "name": "04 Amber sensor",
-          "image-name": "04 Amber sensor.svg",
+          "name": "08 Crystal",
+          "image-name": "08 Crystal.svg",
+          "fill": "none",
+          "glass": true,
+          "opacity": 1
+        },
+        {
+          "name": "07 Contacts",
+          "image-name": "07 Contacts.svg",
           "fill": "none",
           "glass": true,
           "opacity": 1,
@@ -67,77 +74,19 @@
       "specular": true,
       "shadow": {
         "kind": "neutral",
-        "opacity": 0.1
+        "opacity": 0.2
       },
       "translucency": {
         "enabled": true,
-        "value": 0.22
+        "value": 0.1
       }
     },
     {
-      "name": "03 Airframe glass",
+      "name": "03 Radar sweep",
       "layers": [
         {
-          "name": "03 Fuselage facets",
-          "image-name": "03 Fuselage facets.svg",
-          "fill": "none",
-          "glass": true,
-          "opacity": 1,
-          "fill-specializations": [
-            {
-              "appearance": "tinted",
-              "value": {
-                "solid": "srgb:0.92941,0.94902,0.98039,1.00000"
-              }
-            }
-          ]
-        }
-      ],
-      "specular": true,
-      "shadow": {
-        "kind": "neutral",
-        "opacity": 0.18
-      },
-      "translucency": {
-        "enabled": true,
-        "value": 0.12
-      }
-    },
-    {
-      "name": "02 Swept wings",
-      "layers": [
-        {
-          "name": "02 Wing and tail facets",
-          "image-name": "02 Wing and tail facets.svg",
-          "fill": "none",
-          "glass": true,
-          "opacity": 1,
-          "fill-specializations": [
-            {
-              "appearance": "tinted",
-              "value": {
-                "solid": "srgb:0.77255,0.82353,0.90196,1.00000"
-              }
-            }
-          ]
-        }
-      ],
-      "specular": true,
-      "shadow": {
-        "kind": "neutral",
-        "opacity": 0.12
-      },
-      "translucency": {
-        "enabled": false,
-        "value": 0
-      }
-    },
-    {
-      "name": "01 Wingman structure",
-      "layers": [
-        {
-          "name": "01 Aircraft silhouette",
-          "image-name": "01 Aircraft silhouette.svg",
+          "name": "06 Sweep beam",
+          "image-name": "06 Sweep beam.svg",
           "fill": "none",
           "glass": false,
           "opacity": 1,
@@ -145,7 +94,22 @@
             {
               "appearance": "tinted",
               "value": {
-                "solid": "srgb:0.37647,0.44314,0.54510,1.00000"
+                "solid": "srgb:1.00000,1.00000,1.00000,1.00000"
+              }
+            }
+          ]
+        },
+        {
+          "name": "05 Sweep trail",
+          "image-name": "05 Sweep trail.svg",
+          "fill": "none",
+          "glass": false,
+          "opacity": 1,
+          "fill-specializations": [
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "srgb:0.55686,0.60392,0.69020,1.00000"
               }
             }
           ]
@@ -154,7 +118,95 @@
       "specular": false,
       "shadow": {
         "kind": "neutral",
-        "opacity": 0.12
+        "opacity": 0
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      }
+    },
+    {
+      "name": "02 Range rings",
+      "layers": [
+        {
+          "name": "04 Bearing marks",
+          "image-name": "04 Bearing marks.svg",
+          "fill": "none",
+          "glass": false,
+          "opacity": 1,
+          "fill-specializations": [
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "srgb:0.90196,0.92157,0.95686,1.00000"
+              }
+            }
+          ]
+        },
+        {
+          "name": "03 Range rings",
+          "image-name": "03 Range rings.svg",
+          "fill": "none",
+          "glass": false,
+          "opacity": 1,
+          "fill-specializations": [
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "srgb:0.46667,0.51373,0.60392,1.00000"
+              }
+            }
+          ]
+        }
+      ],
+      "specular": false,
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.06
+      },
+      "translucency": {
+        "enabled": false,
+        "value": 0
+      }
+    },
+    {
+      "name": "01 Housing",
+      "layers": [
+        {
+          "name": "02 Dial face",
+          "image-name": "02 Dial face.svg",
+          "fill": "none",
+          "glass": false,
+          "opacity": 1,
+          "fill-specializations": [
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "srgb:0.10588,0.12157,0.15686,1.00000"
+              }
+            }
+          ]
+        },
+        {
+          "name": "01 Bezel",
+          "image-name": "01 Bezel.svg",
+          "fill": "none",
+          "glass": true,
+          "opacity": 1,
+          "fill-specializations": [
+            {
+              "appearance": "tinted",
+              "value": {
+                "solid": "srgb:0.68235,0.71373,0.76078,1.00000"
+              }
+            }
+          ]
+        }
+      ],
+      "specular": true,
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.24
       },
       "translucency": {
         "enabled": false,

@@ -4,7 +4,7 @@ import Testing
 import UIKit
 #endif
 
-@testable import Copilot
+@testable import Walkie
 
 @Suite("SyncMessage Encoding")
 struct SyncMessagesTests {
@@ -416,7 +416,7 @@ struct DeviceKindPropertyTests {
     }
 }
 
-/// Issue #431: Pilot's mirrored ink must match Plotter's drawing index for
+/// Issue #431: Pilot's mirrored ink must match Copilot's drawing index for
 /// index, so `.addStroke` / `.undo` may only describe a provable append or
 /// last-stroke removal.
 @Suite("Annotation mirror sync")
@@ -565,7 +565,7 @@ struct AnnotationMirrorSyncTests {
         #expect(sent == [message])
 
         #if canImport(UIKit)
-        // The premise, with the real UIKit conversion Plotter uses: Display P3
+        // The premise, with the real UIKit conversion Copilot uses: Display P3
         // red is outside 0...1 in extended sRGB, and normalizes to a stroke
         // the wire accepts.
         var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0, alpha: CGFloat = 0

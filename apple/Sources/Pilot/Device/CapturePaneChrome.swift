@@ -15,9 +15,9 @@ struct CapturePaneAction {
     let perform: () -> Void
 }
 
-typealias CaptureActionButton = CockpitActionButton
+typealias CaptureActionButton = PilotActionButton
 
-extension CockpitActionButton {
+extension PilotActionButton {
     convenience init(_ captureAction: CapturePaneAction, iconOnly: Bool = false) {
         self.init(title: iconOnly ? "" : captureAction.title, systemImage: captureAction.symbol, action: captureAction.perform)
         controlSize = .small
@@ -87,7 +87,7 @@ private extension NSStackView {
 /// Shared ownership for native capture presentation. The registry owns the
 /// stream; this controller owns only attached views, observation and UI tasks.
 @MainActor
-class CapturePaneController: NSViewController, CockpitPanePresenting, CapturePaneToolbarProviding {
+class CapturePaneController: NSViewController, PilotPanePresenting, CapturePaneToolbarProviding {
     let paneID: UUID
     private(set) var isPresentationActive = false
     private(set) var isPaneSelected = false
@@ -253,14 +253,14 @@ struct CapturePickerItem {
 }
 
 @MainActor
-final class CaptureDevicePicker: NSView, NSTableViewDataSource, NSTableViewDelegate {
+final class CaptureDevicePicker: RRBackgroundView, NSTableViewDataSource, NSTableViewDelegate {
     private var items: [CapturePickerItem] = []
     private let table = CapturePickerTable()
     private let scroll = NSScrollView()
     private let content = NSView()
-    private let titleLabel = CockpitUI.label("", size: 12, weight: .semibold)
-    private let detailLabel = CockpitUI.label("", size: 12, color: .secondaryLabelColor)
-    private let refreshButton = CockpitRefreshButton(help: "Refresh", diameter: 26, action: {})
+    private let titleLabel = PilotUI.label("", size: 12, weight: .semibold)
+    private let detailLabel = PilotUI.label("", size: 12, color: .secondaryLabelColor)
+    private let refreshButton = PilotRefreshButton(help: "Refresh", diameter: 26, action: {})
     private var refreshAction: () -> Void = {}
     private let actions = NSStackView()
     private var message: NSView?
@@ -268,7 +268,7 @@ final class CaptureDevicePicker: NSView, NSTableViewDataSource, NSTableViewDeleg
     init() {
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+        fillColor = PilotPageCard.fillColor
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.maximumNumberOfLines = 1
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -295,6 +295,8 @@ final class CaptureDevicePicker: NSView, NSTableViewDataSource, NSTableViewDeleg
         table.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
         table.headerView = nil
         table.style = .inset
+        // Let the card fill show through instead of the table's gray control background.
+        table.backgroundColor = .clear
         table.rowHeight = 48
         table.dataSource = self
         table.delegate = self
@@ -411,13 +413,13 @@ final class CaptureDevicePicker: NSView, NSTableViewDataSource, NSTableViewDeleg
     func tableView(_ tableView: NSTableView, isGroupRow row: Int) -> Bool { items.indices.contains(row) && items[row].group }
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat { items.indices.contains(row) && items[row].group ? 26 : 44 }
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
-        items.indices.contains(row) && !items[row].group ? CockpitCardRowView(shape: .well) : nil
+        items.indices.contains(row) && !items[row].group ? PilotCardRowView(shape: .well) : nil
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard items.indices.contains(row) else { return nil }
         let item = items[row]
-        let title = CockpitUI.label(item.title, size: item.group ? 11 : 13, weight: item.group ? .semibold : .regular)
+        let title = PilotUI.label(item.title, size: item.group ? 11 : 13, weight: item.group ? .semibold : .regular)
         title.textColor = item.enabled ? .labelColor : .secondaryLabelColor
         title.lineBreakMode = .byTruncatingTail
         title.maximumNumberOfLines = 1
@@ -430,7 +432,7 @@ final class CaptureDevicePicker: NSView, NSTableViewDataSource, NSTableViewDeleg
         spacer.setContentHuggingPriority(.init(1), for: .horizontal)
         var views: [NSView] = [icon, title, spacer]
         if let detail = item.detail {
-            let status = CockpitUI.label(detail, size: 11, weight: .medium, color: .secondaryLabelColor)
+            let status = PilotUI.label(detail, size: 11, weight: .medium, color: .secondaryLabelColor)
             status.lineBreakMode = .byTruncatingTail
             status.maximumNumberOfLines = 1
             status.setContentHuggingPriority(.required, for: .horizontal)
@@ -507,8 +509,8 @@ final class CapturePaneMessage: NSView {
     init(_ title: String, symbol: String, detail: String? = nil, loading: Bool = false, dark: Bool = false, actions: [CapturePaneAction] = []) {
         contentKey = ([title, symbol, detail ?? "", "\(loading)", "\(dark)"]
             + actions.map { "\($0.title)|\($0.symbol)|\($0.enabled)|\($0.selected)" }).joined(separator: "\u{1F}")
-        titleLabel = CockpitUI.label(title, size: 17, weight: .semibold)
-        detailLabel = CockpitUI.label(detail ?? "", size: 12, color: .secondaryLabelColor)
+        titleLabel = PilotUI.label(title, size: 17, weight: .semibold)
+        detailLabel = PilotUI.label(detail ?? "", size: 12, color: .secondaryLabelColor)
         titleLabel.alignment = .center
         detailLabel.alignment = .center
         detailLabel.textColor = .secondaryLabelColor
@@ -571,7 +573,7 @@ final class DevicePaneToast: NSView {
         layer?.cornerRadius = 18
         let icon = NSImageView(image: NSImage(systemSymbolName: symbol, accessibilityDescription: nil) ?? NSImage())
         icon.contentTintColor = tint
-        let label = CockpitUI.label(text, size: 13, weight: .semibold, color: tint)
+        let label = PilotUI.label(text, size: 13, weight: .semibold, color: tint)
         label.lineBreakMode = .byTruncatingTail
         let row = NSStackView(views: [icon, label])
         row.spacing = 8

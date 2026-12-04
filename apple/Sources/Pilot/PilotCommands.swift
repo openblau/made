@@ -4,13 +4,13 @@ import Observation
 /// A single native menu routes every command through the window that owns the
 /// active pane. The responder chain continues to own text editing and Undo.
 @MainActor
-final class CockpitMenuController: NSObject, NSMenuDelegate {
+final class PilotMenuController: NSObject, NSMenuDelegate {
     var copyAction: (() -> Void)?
     var pasteAction: (() -> Void)?
     var cutAction: (() -> Void)?
     var canCheckForUpdates: () -> Bool = { true }
     var isMobileDeviceConnected: () -> Bool = { false }
-    private let windowProvider: () -> CockpitWindowController?
+    private let windowProvider: () -> PilotWindowController?
     private let keyWindowProvider: () -> NSWindow?
     private let showMain: () -> Void
     private let toggleExtendo: () -> Void
@@ -25,7 +25,7 @@ final class CockpitMenuController: NSObject, NSMenuDelegate {
     private weak var addLeftMenu: NSMenu?
     private weak var addRightMenu: NSMenu?
 
-    init(windowProvider: @escaping () -> CockpitWindowController?,
+    init(windowProvider: @escaping () -> PilotWindowController?,
          showMain: @escaping () -> Void, toggleExtendo: @escaping () -> Void,
          showSettings: @escaping () -> Void, showSetup: @escaping () -> Void,
          checkForUpdates: @escaping () -> Void, keyWindowProvider: @escaping () -> NSWindow? = { NSApp.keyWindow },
@@ -43,8 +43,8 @@ final class CockpitMenuController: NSObject, NSMenuDelegate {
 
     func install() {
         let main = NSMenu()
-        let app = submenu("Cockpit", in: main)
-        app.addItem(ShellMenuItem("About Cockpit") { NSApp.orderFrontStandardAboutPanel(nil) })
+        let app = submenu("Pilot", in: main)
+        app.addItem(ShellMenuItem("About Pilot") { NSApp.orderFrontStandardAboutPanel(nil) })
         app.addItem(ShellMenuItem("Check for Updates…", enabledWhen: { [weak self] in self?.canCheckForUpdates() ?? false }, perform: checkForUpdates))
         app.addItem(ShellMenuItem("Setup…", perform: showSetup))
         app.addItem(.separator())
@@ -52,11 +52,11 @@ final class CockpitMenuController: NSObject, NSMenuDelegate {
         let services = submenu("Services", in: app)
         NSApp.servicesMenu = services
         app.addItem(.separator())
-        app.addItem(responder("Hide Cockpit", #selector(NSApplication.hide(_:)), key: "h"))
+        app.addItem(responder("Hide Pilot", #selector(NSApplication.hide(_:)), key: "h"))
         app.addItem(responder("Hide Others", #selector(NSApplication.hideOtherApplications(_:)), key: "h", modifiers: [.command, .option]))
         app.addItem(responder("Show All", #selector(NSApplication.unhideAllApplications(_:))))
         app.addItem(.separator())
-        app.addItem(responder("Quit Cockpit", #selector(NSApplication.terminate(_:)), key: "q"))
+        app.addItem(responder("Quit Pilot", #selector(NSApplication.terminate(_:)), key: "q"))
 
         let file = submenu("File", in: main)
         file.addItem(ShellMenuItem("Show Main Window", key: "n", perform: showMain))
@@ -117,7 +117,7 @@ final class CockpitMenuController: NSObject, NSMenuDelegate {
         observeSidebarVisibility()
         view.addItem(.separator())
         let layout = submenu("Layout", in: view)
-        layout.addItem(command("Focus or Restore Selected Pane", requiresPane: true) { window in
+        layout.addItem(command("Focus or Restore Selected Pane", key: "f", modifiers: [.command, .shift], requiresPane: true) { window in
             if let pane = window.selectedPane { window.selectedWorkspace?.focusPane(pane); window.refresh(); window.focusSelectedPane() }
         })
         layout.addItem(command("Hide Selected Pane", requiresPane: true) { window in
@@ -141,9 +141,9 @@ final class CockpitMenuController: NSObject, NSMenuDelegate {
         layout.addItem(command("Reset Pane Sizes", requiresWorkspace: true) { $0.selectedWorkspace?.resetPaneSizes(); $0.refresh() })
         view.addItem(command("Toggle Drawing", key: "d", modifiers: [.command, .shift], requiresWorkspace: true) { $0.toggleDrawing() })
         view.addItem(.separator())
-        view.addItem(ShellMenuItem("Increase Text Size", key: "=") { CockpitUIZoomController.shared.increase() })
-        view.addItem(ShellMenuItem("Decrease Text Size", key: "-") { CockpitUIZoomController.shared.decrease() })
-        view.addItem(ShellMenuItem("Actual Size", key: "0", modifiers: [.command, .option]) { CockpitUIZoomController.shared.reset() })
+        view.addItem(ShellMenuItem("Increase Text Size", key: "=") { PilotUIZoomController.shared.increase() })
+        view.addItem(ShellMenuItem("Decrease Text Size", key: "-") { PilotUIZoomController.shared.decrease() })
+        view.addItem(ShellMenuItem("Actual Size", key: "0", modifiers: [.command, .option]) { PilotUIZoomController.shared.reset() })
         view.addItem(responder("Enter Full Screen", #selector(NSWindow.toggleFullScreen(_:)), key: "f", modifiers: [.command, .control]))
 
         let browser = submenu("Browser", in: main)
@@ -217,7 +217,7 @@ final class CockpitMenuController: NSObject, NSMenuDelegate {
         return item
     }
     private func command(_ title: String, key: String = "", modifiers: NSEvent.ModifierFlags = .command,
-                         requiresWorkspace: Bool = false, requiresPane: Bool = false, action: @escaping (CockpitWindowController) -> Void) -> NSMenuItem {
+                         requiresWorkspace: Bool = false, requiresPane: Bool = false, action: @escaping (PilotWindowController) -> Void) -> NSMenuItem {
         ShellMenuItem(title, key: key, modifiers: modifiers, enabledWhen: { [weak self] in
             guard let window = self?.windowProvider() else { return false }
             return (!requiresWorkspace || window.selectedWorkspace != nil) && (!requiresPane || window.selectedPane != nil)

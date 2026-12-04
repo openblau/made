@@ -38,9 +38,9 @@ extension Notification.Name {
 /// their hierarchy or disturbing a field editor's selection.
 @MainActor
 @Observable
-final class CockpitUIZoomController {
+final class PilotUIZoomController {
     static let storageKey = "ui.zoom"
-    static let shared = CockpitUIZoomController(defaults: sharedDefaults())
+    static let shared = PilotUIZoomController(defaults: sharedDefaults())
 
     var factor: Double {
         didSet {
@@ -97,7 +97,7 @@ final class CockpitUIZoomController {
 }
 
 @MainActor
-enum CockpitTypography {
+enum PilotTypography {
     enum Role {
         case body, caption, sectionTitle, windowTitle, metric
 
@@ -129,7 +129,7 @@ enum CockpitTypography {
         monospaced: Bool = false,
         zoom: Double? = nil
     ) -> NSFont {
-        let pointSize = size * CGFloat(zoom ?? CockpitUIZoomController.shared.factor)
+        let pointSize = size * CGFloat(zoom ?? PilotUIZoomController.shared.factor)
         return monospaced
             ? NSFont.monospacedSystemFont(ofSize: pointSize, weight: weight)
             : NSFont.systemFont(ofSize: pointSize, weight: weight)

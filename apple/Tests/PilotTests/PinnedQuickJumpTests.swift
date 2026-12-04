@@ -1,4 +1,4 @@
-import Foundation
+import AppKit
 import SwiftData
 import Testing
 @testable import Pilot
@@ -63,6 +63,21 @@ struct PinnedQuickJumpTests {
 
         let target = try #require(PinnedQuickJumpTarget.targets(in: fixture.store.workspaces).first)
         #expect(target.name == "Untitled Workspace")
+    }
+
+    @Test("Workspace chooser uses New Tab rows with the matching command shortcut")
+    func chooserSelectsWorkspace() throws {
+        let id = UUID()
+        var selected: NewTabRow.Action?
+        let view = WorkspaceChooserView(targets: [.init(id: id, name: "Studio", shortcutNumber: 2)],
+                                        hasWorkspaces: true) { selected = $0.action }
+        let list = try #require(view.subviews.compactMap { $0 as? NewTabPageView }.first)
+        let row = try #require(list.rows.first)
+        #expect(row.title == "Studio")
+        #expect(row.shortcut == "⌘2")
+        let control = try #require(list.documentView?.subviews.first)
+        #expect(control.accessibilityPerformPress())
+        #expect(selected == .selectWorkspace(id))
     }
 
     private func makeFixture(names: [String]) throws -> (

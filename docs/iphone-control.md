@@ -6,16 +6,16 @@ phone. It needs no Developer Mode and installs nothing on the phone.
 
 ## How it works
 
-Cockpit publishes a Bluetooth HID device (an absolute pointer plus a
+Pilot publishes a Bluetooth HID device (an absolute pointer plus a
 keyboard). With AssistiveTouch on, iOS treats that pointer as a finger.
 
-1. **USB setup.** Over the trusted USB connection, Cockpit reads the phone's
+1. **USB setup.** Over the trusted USB connection, Pilot reads the phone's
    Bluetooth address and turns AssistiveTouch on by writing
    `com.apple.Accessibility / AssistiveTouchEnabledByiTunes` through
    MobileDevice.framework.
-2. **Bluetooth service.** Cockpit publishes the HID SDP record and accepts the
+2. **Bluetooth service.** Pilot publishes the HID SDP record and accepts the
    HID control (PSM 0x11) and interrupt (PSM 0x13) L2CAP channels. If the phone
-   is already paired with this Mac, Cockpit asks it to reconnect.
+   is already paired with this Mac, Pilot asks it to reconnect.
 3. **First pairing.** Otherwise the pane shows the one-time step: on the phone,
    open Settings › Accessibility › Touch › AssistiveTouch › Devices ›
    Bluetooth Devices and choose this Mac. Later sessions reconnect without it.
@@ -76,5 +76,5 @@ Bluetooth settings on both devices until removed.
 - Portrait-first: pointer coordinates follow the mirrored frame, which matches
   the phone's portrait screen. Landscape apps may need calibration.
 - Multi-touch (pinch, rotate) is not available through a single pointer.
-- Typing uses US key codes; ⌘ shortcuts that Cockpit's menus claim stay on
+- Typing uses US key codes; ⌘ shortcuts that Pilot's menus claim stay on
   the Mac.

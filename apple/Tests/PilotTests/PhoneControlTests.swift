@@ -57,7 +57,7 @@ struct PhoneControlTests {
     }
 
     @Test("SDP record is well-formed and advertises a HID pointer + keyboard", arguments: [
-        "Cockpit", "Joe’s Mac", String(repeating: "M", count: 300),
+        "Pilot", "Joe’s Mac", String(repeating: "M", count: 300),
     ])
     func serviceRecord(name: String) throws {
         var reader = Reader(bytes: Array(PhoneHIDServiceRecord.makeRecord(serviceName: name)))

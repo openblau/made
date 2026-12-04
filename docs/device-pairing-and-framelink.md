@@ -4,11 +4,11 @@ Pilot accepts remote-control commands and mirrored-screen clients only after an
 explicit device pairing. A nearby service name is never an authorization
 credential.
 
-## iPhone/iPad → Cockpit Device pane
+## iPhone/iPad → Pilot Device pane
 
 In a Device pane, choose **Share Wirelessly…**. On the same Wi-Fi network, open
 **Control Center → Screen Mirroring** on the iPhone or iPad, select the
-**Cockpit XXXX** name shown in the pane, then enter its four-digit pairing code.
+**Pilot XXXX** name shown in the pane, then enter its four-digit pairing code.
 No companion app or Bluetooth pairing is required. USB capture remains available
 through **Use USB**. Wireless sharing currently displays video only; the existing
 USB recording and screenshot controls are disabled for wireless sessions.
@@ -17,7 +17,7 @@ This path uses a separately packaged AirPlay receiver, independent of FrameLink
 and control sync. It advertises `_airplay._tcp` and `_raop._tcp` only after the
 user starts sharing. Each start creates a new identity and a private temporary
 pairing key. The on-screen PIN authorizes access; peer registrations live only
-for that receiver process. **Stop**, hiding/closing the pane, or quitting Cockpit
+for that receiver process. **Stop**, hiding/closing the pane, or quitting Pilot
 ends the receiver. Starting again requires pairing again. Temporary keys are
 deleted when the worker finishes; a process crash can leave a private temporary
 directory for the OS to clean up.
@@ -32,18 +32,18 @@ and feedback keeps a static mirrored screen connected.
 Registration and local-network permission failures show distinct recovery
 messages. Build/install steps refresh bundle directory dates so macOS discards
 obsolete Bonjour declarations after an update. Alongside unit tests, run
-`python3 apple/bin/check-airplay-receiver.py /Applications/Cockpit.app` against
+`python3 apple/bin/check-airplay-receiver.py /Applications/Pilot.app` against
 the signed installation to check real discovery, pairing startup and shutdown.
 This smoke check does not replace physical-device screen-mirroring validation.
 It authenticates the displayed PIN with an independent SRP client; the additional
-`uv run apple/Tests/AirPlay/pairing_test.py --helper /Applications/Cockpit.app/Contents/MacOS/CockpitAirPlayReceiver`
+`uv run apple/Tests/AirPlay/pairing_test.py --helper /Applications/Pilot.app/Contents/MacOS/PilotAirPlayReceiver`
 suite checks encrypted key exchange, signature verification, retries and reconnects.
 
 The receiver build pins UxPlay, libplist and OpenSSL by SHA-256, builds both Mac
 architectures, and bundles licenses and complete corresponding source. See
 [AirPlay receiver build and protocol notes](../apple/Packages/AirPlayReceiver/README.md).
 
-## Copilot ↔ Pilot control sync
+## Walkie ↔ Pilot control sync
 
 `PeerSyncService` advertises a public Curve25519 identity and includes the same
 identity in its invitation context. On first contact, both apps show the same
@@ -62,7 +62,7 @@ Only one peer is authorized at a time. A changed public key produces a separate
 **Trust New Key** confirmation; a `.deviceKey` message cannot create or replace
 the stored pin.
 
-## Pilot ↔ Plotter FrameLink
+## Pilot ↔ Copilot FrameLink
 
 FrameLink has one supported production transport: the `_blau-frames._tcp`
 Bonjour service. The retired UDP and standalone annotation services have been
@@ -70,7 +70,7 @@ removed. Annotation commands and screen frames share the same authenticated
 TCP connection.
 
 Bonjour metadata contains no identity or other sensitive identifier. Once the
-direct TCP connection is open, Pilot and Plotter exchange a public key and a
+direct TCP connection is open, Pilot and Copilot exchange a public key and a
 fresh 32-byte nonce. Unknown or changed keys require the same verification-code
 approval described above. The peers then prove possession of their pinned
 X25519 keys with a transcript-bound HMAC.
@@ -87,7 +87,7 @@ immediately. Packet kinds also enforce video-dimension, parameter-set, sample,
 JPEG, and annotation ceilings. Diagnostics expose only aggregate invalid/drop
 counters, never payload contents.
 
-Kneeboard ink is mirrored stroke for stroke (issue #431). Plotter sends
+Copilot ink is mirrored stroke for stroke (issue #431). Copilot sends
 `.addStroke` / `.undo` only for a provable append or last-stroke removal, and a
 full rebuild otherwise and after every Pilot authentication, Pilot-originated
 undo or clear, and layout re-anchor. A rebuild is one `.replaceDrawing` when it
@@ -95,18 +95,51 @@ fits in `maxAnnotationBytes`; a drawing within Pilot's ceilings that does not
 (about 23k full-precision points) is rebuilt as `.clear` followed by one
 `.addStroke` per stroke, and counts as delivered only if every message was;
 that rebuild starts only after every stroke is checked to encode on its own. An
-annotation that cannot be encoded is refused, never queued. Plotter clamps ink
+annotation that cannot be encoded is refused, never queued. Copilot clamps ink
 colors into the wire's `0...1` range (wide-gamut ink reports extended-sRGB
-components outside it). Plotter enforces Pilot's total stroke/point ceilings
+components outside it). Copilot enforces Pilot's total stroke/point ceilings
 before sending; when a drawing is over them, or one of its strokes is too large
-to encode on its own, Plotter sends Pilot a single `.clear` (never a partial
+to encode on its own, Copilot sends Pilot a single `.clear` (never a partial
 rebuild), shows that the drawing is too large to mirror, and sends only full
 rebuilds until one succeeds. Pilot, after rejecting a message, refuses
 incremental messages until a replacement or clear arrives.
 
+### Copilot workspace replica
+
+Copilot renders Pilot's workspaces, Inbox and inspector lists natively.
+That state travels on the same authenticated FrameLink session as three
+additional packet kinds, defined in `apple/Sources/Shared/CopilotSync.swift`;
+there is no second connection and no change to pairing.
+
+- **Pilot → Copilot:** `kneeboardState` (workspaces, panes, sidebar
+  groups, agent jobs) and `kneeboardInspector` (workflow runs, issues and pull
+  requests for the one workspace Copilot subscribed to). Pilot rebuilds
+  them once a second while a Copilot is authenticated and sends only a
+  changed value.
+- **Copilot → Pilot:** `kneeboardCommand`. Pilot is the source of truth:
+  a command names a workspace or pane by identifier, and Pilot looks it up
+  in its own store and ignores it if it is gone. Commands can rename or pin a
+  workspace, open a terminal or Agent Chat pane, request a pane close (which
+  keeps Pilot's own confirmation), mark an Inbox job seen, choose which
+  repository lists to poll, and paste the fixed "implement issue #N" prompt
+  into a workspace's terminal. No command carries free text to a shell.
+- **Bounds:** each kind has its own byte ceiling (512 KiB, 256 KiB and 4 KiB)
+  plus row, pane and string limits. Initializers clamp what is sent; the
+  decoder rejects any value that would not survive the same clamping, so
+  out-of-range input is dropped rather than trimmed.
+- **Selection is local.** Which workspace, pane and inspector section are
+  showing, and whether the sidebar or inspector is visible, are stored on the
+  iPad and never sent as Pilot state.
+- **Links:** Copilot opens a run, issue or pull request address only when
+  it is an `https` URL.
+- **Video:** the replica does not show the window mirror, so Copilot sends
+  `setMirroring(false)` on every authentication and Pilot stops capturing.
+  The last state is cached in Copilot's Application Support directory so
+  the lists remain readable while Pilot is unreachable.
+
 ## Revocation and key rotation
 
-- Plotter can revoke its Pilot pin by long-pressing the connection badge and
+- Copilot can revoke its Pilot pin by long-pressing the connection badge and
   choosing **Forget Paired Pilot**. The active connection is closed immediately
   and the next connection requires approval.
 - The transport objects also expose `revokePairing()` for Pilot-side settings

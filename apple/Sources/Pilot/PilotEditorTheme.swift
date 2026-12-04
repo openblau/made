@@ -19,7 +19,7 @@ enum PilotEditorTheme {
             text: .init(color: srgb(0.86, 0.86, 0.86)),                 // near-white foreground
             insertionPoint: srgb(0.86, 0.86, 0.86),
             invisibles: .init(color: srgb(0.35, 0.35, 0.35)),
-            background: srgb(0.13, 0.13, 0.14),                          // editor canvas
+            background: PilotPageCard.darkFillColor,                          // editor canvas
             lineHighlight: srgb(0.18, 0.18, 0.20),                      // current-line band
             selection: srgb(0.25, 0.31, 0.42),
             keywords: .init(color: srgb(0.98, 0.42, 0.71), bold: true),  // magenta/pink keywords

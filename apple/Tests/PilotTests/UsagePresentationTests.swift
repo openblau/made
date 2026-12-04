@@ -15,21 +15,23 @@ struct UsagePresentationTests {
         UsageAccount.allCases.forEach { defaults.set(true, forKey: $0.consentKey) }
         let weekly = UsageWindow(id: "weekly", name: "Weekly", utilization: 0.81, resetsAt: Date().addingTimeInterval(86_400))
         let budget = CreditInfo(balance: 9.11, unit: .currency("USD"), used: 12.5, limit: 50)
+        let fiveHour = UsageWindow(id: "5h", name: "5-hour", utilization: 0.25, resetsAt: Date().addingTimeInterval(7_200))
         let store = UsageStore(defaults: defaults, fetchers: .init(
             claude: { .success(ProviderUsage(planLabel: "Max", windows: [weekly], credits: budget)) },
             codex: { .success(ProviderUsage(planLabel: "Pro", windows: [weekly], credits: CreditInfo(balance: 37_703.18))) },
             cursor: { .success(ProviderUsage(planLabel: "Ultra", windows: [weekly], credits: budget)) },
             grok: { .success(ProviderUsage(planLabel: "SuperGrok", windows: [weekly], credits: budget)) },
-            kimi: { .success(ProviderUsage(planLabel: "Vivace", windows: [weekly], credits: budget)) }
+            kimi: { .success(ProviderUsage(planLabel: "Vivace", windows: [weekly], credits: budget)) },
+            gemini: { .success(ProviderUsage(windows: [weekly, fiveHour])) }
         ))
         store.reload()
         await store.waitForCurrentLoad()
         let controller = UsageViewController(store: store, defaults: defaults)
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 1_350), styleMask: [.titled], backing: .buffered, defer: false)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 1_600), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentViewController = controller
-        window.setContentSize(NSSize(width: 400, height: 1_350))
-        controller.view.frame = NSRect(x: 0, y: 0, width: 400, height: 1_350)
+        window.setContentSize(NSSize(width: 400, height: 1_600))
+        controller.view.frame = NSRect(x: 0, y: 0, width: 400, height: 1_600)
         defer { window.orderOut(nil); window.close() }
         for appearance in [NSAppearance.Name.darkAqua, .aqua] {
             window.appearance = NSAppearance(named: appearance)
@@ -49,7 +51,7 @@ struct UsagePresentationTests {
         }
     }
 
-    @Test("Settings switches hide subscriptions and the inspector links back to their controls")
+    @Test("Settings switches control subscription visibility in the inspector")
     func subscriptionVisibility() async throws {
         let suite = "UsagePresentationTests.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: suite))
@@ -60,7 +62,8 @@ struct UsagePresentationTests {
         ], credits: CreditInfo(balance: 9.11, unit: .currency("USD"), used: 12.5, limit: 50))
         let store = UsageStore(defaults: defaults, fetchers: .init(
             claude: { .notSignedIn }, codex: { .notSignedIn }, cursor: { .notSignedIn },
-            grok: { .notSignedIn }, kimi: { .success(usage) }
+            grok: { .notSignedIn }, kimi: { .success(usage) },
+            gemini: { .notSignedIn }
         ))
         store.start()
         defer { store.stop() }
@@ -69,16 +72,26 @@ struct UsagePresentationTests {
         let kimi = try #require(view("usage.card.kimi", in: controller.view))
         let cursor = try #require(view("usage.card.cursor", in: controller.view))
         #expect(!kimi.isHidden && cursor.isHidden)
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 380, height: 600),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentViewController = controller
+        window.orderFront(nil)
+        defer { window.close() }
+        for (name, light) in [(NSAppearance.Name.aqua, true), (.darkAqua, false), (.aqua, true)] {
+            window.appearance = NSAppearance(named: name)
+            window.contentView?.layoutSubtreeIfNeeded()
+            window.displayIfNeeded()
+            kimi.displayIfNeeded()
+            let fill = try #require(kimi.layer?.backgroundColor.flatMap { NSColor(cgColor: $0)?.usingColorSpace(.sRGB) })
+            #expect(light ? fill.redComponent > 0.7 : fill.redComponent < 0.2)
+        }
         let bars = descendants(kimi).compactMap { $0 as? UsageProgressBar }
         #expect(bars.count == 2, "Subscription and extra spending have independent bars")
         let credits = try #require(view("usage.credits.kimi", in: kimi))
         #expect(credits.accessibilityValue() as? String == "25% used")
 
-        var opened = false
-        controller.onOpenSettings = { opened = true }
-        let manage = try #require(view("usage.manage-subscriptions", in: controller.view) as? NSButton)
-        manage.performClick(nil)
-        #expect(opened && defaults.string(forKey: SettingsTab.storageKey) == SettingsTab.usage)
+        #expect(view("usage.manage-subscriptions", in: controller.view) == nil)
 
         let settings = UsageSettingsViewController(defaults: defaults, detector: { _ in .available })
         let toggle = try #require(view("usage.consent.kimi", in: settings.view) as? NSSwitch)

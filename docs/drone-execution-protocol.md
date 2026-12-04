@@ -14,7 +14,7 @@ the tool contract and implementation limits below and the
 
 ## Decision and roles
 
-Cockpit is the **controller**. A Drone worker (`drone`, with persistent process
+Pilot is the **controller**. A Drone worker (`drone`, with persistent process
 `droned`) owns execution. The controller initiates one direct TCP connection to
 a selected worker; that connection owns requests and streams until it fails or
 is replaced. A worker accepts multiple authenticated controller connections,
@@ -30,7 +30,7 @@ never identity or authorization.
 
 The worker runs as the checkout-owning user, never root. It alone maps opaque
 workspace IDs to registered local roots and owns terminal/job/session state.
-Remote sessions survive controller disconnect. Cockpit never treats transport
+Remote sessions survive controller disconnect. Pilot never treats transport
 loss as permission to terminate execution.
 
 ## Trust boundary and reusable security pieces
@@ -136,7 +136,7 @@ allocating attacker-selected buffers.
 ## v1 identifiers and schemas
 
 `DroneSessionID` identifies a persistent remote terminal session and is also
-the terminal ID exposed to Cockpit. `DroneJobID` independently identifies a
+the terminal ID exposed to Pilot. `DroneJobID` independently identifies a
 typed job; a later job API must not overload terminal IDs. Request IDs are
 UUIDs used for correlation. Create requests also carry a 16–128 byte ASCII
 idempotency key, unique within one controller/worker pairing. Session/job IDs
@@ -236,7 +236,7 @@ TCP retransmission and replay-window rejection are not execution idempotency:
 both layers are required. Requests other than create either are naturally
 idempotent state reads/transitions or carry request IDs so implementations can
 suppress duplicate side effects. Input is not blindly retried after an
-ambiguous send; Cockpit must reattach and reconcile terminal state first.
+ambiguous send; Pilot must reattach and reconcile terminal state first.
 
 Cancellation targets the current job/process group owned by the session. It is
 not SIGHUP to only the shell's immediate child, not detach, and not close.
@@ -336,7 +336,7 @@ report ambiguous outcomes instead of starting replacement work, and keep source,
 stdout, stderr, and diffs out of diagnostics. `diagnosticSummary` reports counts
 and statuses only. Provider authentication remains with the agent's host;
 remote terminal agents use credentials already on their Drone. This interface
-does not authorize copying credentials to Cockpit or another worker.
+does not authorize copying credentials to Pilot or another worker.
 
 Worker-local approval issues non-tool permission grants and bounded tool leases
 to an authenticated controller. `BLAU_DRONE_PERMISSIONS` limits what the owner

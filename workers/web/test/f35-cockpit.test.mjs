@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { initCockpit } from '../src/scripts/f35-cockpit.js';
+import { initPilot } from '../src/scripts/f35-cockpit.js';
 
 class TrackedEventTarget extends EventTarget {
   constructor() {
@@ -315,15 +315,15 @@ test('mid-initialization render failures roll back the real scene and permit rep
 
   for (let attempt = 1; attempt <= 2; attempt++) {
     assert.throws(
-      () => initCockpit(browser.root, dependencies),
+      () => initPilot(browser.root, dependencies),
       /induced initial render failure/,
     );
     assertFailedSceneRolledBack(browser, state, attempt);
   }
 
-  const cockpit = initCockpit(browser.root, dependencies);
+  const cockpit = initPilot(browser.root, dependencies);
   assert.ok(cockpit);
-  assert.equal(initCockpit(browser.root, dependencies), cockpit);
+  assert.equal(initPilot(browser.root, dependencies), cockpit);
   assert.equal(state.renderers.length, 3);
   assert.equal(state.renderers[2].contextLosses, 0);
   assert.equal(cockpit.running, false);
@@ -369,7 +369,7 @@ test('environment failure after output allocation uses a fresh canvas on retry',
   const dependencies = sceneDependencies(state);
 
   assert.throws(
-    () => initCockpit(root, dependencies),
+    () => initPilot(root, dependencies),
     /induced environment generation failure/,
   );
   const renderer = state.renderers[0];
@@ -395,7 +395,7 @@ test('environment failure after output allocation uses a fresh canvas on retry',
   assert.equal(browser.frames.size, 0);
   browser.assertListenersRemoved();
 
-  const cockpit = initCockpit(root, dependencies);
+  const cockpit = initPilot(root, dependencies);
   assert.ok(cockpit);
   assert.equal(state.renderers.length, 2);
   assert.equal(state.renderers[1].canvas, retryCanvas);

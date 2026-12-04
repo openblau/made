@@ -3,13 +3,13 @@ import AppKit
 @MainActor
 final class ShellActionButton: NSButton {
     var perform: () -> Void
-    private var zoomObservation: CockpitObservation?
+    private var zoomObservation: PilotObservation?
 
     init(_ title: String, symbol: String? = nil, perform: @escaping () -> Void) {
         self.perform = perform
         super.init(frame: .zero)
         self.title = title
-        font = CockpitTypography.font(size: 13)
+        font = PilotTypography.font(size: 13)
         if let symbol { image = NSImage(systemSymbolName: symbol, accessibilityDescription: title) }
         imagePosition = symbol == nil ? .noImage : .imageLeading
         bezelStyle = .rounded
@@ -23,7 +23,7 @@ final class ShellActionButton: NSButton {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window != nil {
-            if zoomObservation == nil { zoomObservation = CockpitObservation(owner: self) { $0.font = CockpitTypography.font(size: 13) } }
+            if zoomObservation == nil { zoomObservation = PilotObservation(owner: self) { $0.font = PilotTypography.font(size: 13) } }
             zoomObservation?.start()
         } else { zoomObservation?.stop() }
     }
@@ -61,7 +61,7 @@ func shellStack(_ views: [NSView], orientation: NSUserInterfaceLayoutOrientation
 @MainActor
 func shellLabel(_ string: String, secondary: Bool = false) -> NSTextField {
     let field = NSTextField(labelWithString: string)
-    field.font = CockpitTypography.font(size: 13)
+    field.font = PilotTypography.font(size: 13)
     field.textColor = secondary ? .secondaryLabelColor : .labelColor
     field.lineBreakMode = .byTruncatingTail
     return field

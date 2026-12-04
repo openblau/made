@@ -1,6 +1,6 @@
 # Agent Chat pane
 
-Cockpit's **Agent Chat** pane drives a coding agent — Claude Code, Codex, Kimi
+Pilot's **Agent Chat** pane drives a coding agent — Claude Code, Codex, Kimi
 Code, or Grok Build — through a native chat UI instead of the agent's terminal
 UI. It speaks the [Agent Client Protocol](https://agentclientprotocol.com)
 (ACP, v1): JSON-RPC 2.0, one message per line, over the agent's stdin/stdout.
@@ -18,9 +18,9 @@ Source: `apple/Sources/Pilot/AgentChat/`. Tests: `AgentChatTests`,
 | Kimi   | `kimi acp`             | Native ACP. |
 | Grok   | `grok agent stdio`     | Native ACP. |
 
-Cockpit never downloads or bundles the adapters. When one is missing, the pane
+Pilot never downloads or bundles the adapters. When one is missing, the pane
 shows the exact pinned install command (`@agentclientprotocol/claude-agent-acp@0.101.0`,
-`@agentclientprotocol/codex-acp@2.5.0`, the versions Cockpit was verified
+`@agentclientprotocol/codex-acp@2.5.0`, the versions Pilot was verified
 against). Pointing each adapter at the installed CLI keeps the chat on the same
 CLI version, configuration, and login as the user's terminal.
 
@@ -61,26 +61,26 @@ Agent stdout and stderr are untrusted input:
   are evicted (running steps never are) and the Inspector says
   "Detail evicted".
 - Writes to stdin use `F_SETNOSIGPIPE`, so an exited agent surfaces as a write
-  error rather than a `SIGPIPE` that terminates Cockpit.
+  error rather than a `SIGPIPE` that terminates Pilot.
 
-Cockpit advertises **no** `fs` or `terminal` client capabilities. Agents use
+Pilot advertises **no** `fs` or `terminal` client capabilities. Agents use
 their own built-in file and shell tools under their own permission rules,
-exactly as in their TUI; Cockpit never reads or writes files on an agent's
+exactly as in their TUI; Pilot never reads or writes files on an agent's
 behalf. Requests for those methods are answered `Method not found`.
 
 Permission requests are shown to the user and never auto-approved (see
 [Approvals](#approvals)). Cancelling a turn first answers every open request
 `cancelled`, as ACP requires.
 
-Sign-in is never initiated from Cockpit. If an agent reports `auth_required`,
-Cockpit completes only a silent method the agent itself marks as cached (Grok's
+Sign-in is never initiated from Pilot. If an agent reports `auth_required`,
+Pilot completes only a silent method the agent itself marks as cached (Grok's
 `cached_token`); otherwise the pane shows the CLI's login command to run in a
-terminal. Cockpit never opens a browser or selects API-key auth, which could
+terminal. Pilot never opens a browser or selects API-key auth, which could
 change how the user is billed.
 
 ## Context, prompt caching, and usage
 
-The agent owns the conversation. Cockpit sends only each new prompt
+The agent owns the conversation. Pilot sends only each new prompt
 (`session/prompt`), so the agent builds every model request with its own prompt
 caching, compaction, and context management. To keep caching intact, a pane
 keeps one long-lived agent process per session, passes no extra MCP servers
@@ -237,14 +237,14 @@ Full reasoning text is only shown in the Inspector's **Reasoning** tab. It is
 never copyable from the thread, and in the Inspector it is selectable only
 when reasoning export is allowed (see [Inspector](#inspector)).
 
-Cockpit does not enable Claude's thinking summaries; it does not set
+Pilot does not enable Claude's thinking summaries; it does not set
 `CLAUDE_CODE_THINKING_DISPLAY`. Claude Code sends no thought chunks by
 default, so for Claude the live line normally shows the running step's verb
 or "Working…" and never claims a thought.
 
 ## Subagents
 
-Cockpit opts into ACP's subagents RFD (`clientCapabilities.subagents`):
+Pilot opts into ACP's subagents RFD (`clientCapabilities.subagents`):
 
 - Claude and Codex announce each subagent with `subagent_update` and run it as
   a child session.
@@ -408,7 +408,7 @@ Control and bidirectional characters are escaped so the input reads exactly as
 it will run, and secrets are masked behind **Reveal secrets**.
 
 - The card shows one button per option the agent sent, in the agent's order,
-  with the agent's own names (single-line redacted). Cockpit keeps no
+  with the agent's own names (single-line redacted). Pilot keeps no
   allowlist and never answers on the user's behalf unless the user turned on
   [Auto-approve](#auto-approve) for the session.
 - Only the first option can be the default, and never when it is
@@ -426,7 +426,7 @@ The record stays in the timeline after its group as "Approved · <option>"
 ("Approved · Allow · Run git push origin main"); the raw request title is
 only its tooltip. An agent can withdraw an open request with
 `$/cancel_request`. The id must match exactly (a string never matches a
-number), and Cockpit answers the withdrawn request with error `-32800`.
+number), and Pilot answers the withdrawn request with error `-32800`.
 Stopping a turn, a closed connection, or a restart records open requests as
 "Stopped".
 
@@ -444,7 +444,7 @@ setup, or failed.
   automatically?"; Cancel is the default). Cancel leaves it off. Turning it
   off needs no confirmation and applies to every later request.
 - While on, a `session/request_permission` is answered with the agent's
-  `allow_once` option. Cockpit never chooses `allow_always` or a reject
+  `allow_once` option. Pilot never chooses `allow_always` or a reject
   option on its own. A request with no `allow_once` option, a `switch_mode`
   request (such as leaving plan mode), or an `exit-plan` option is left for
   the user on the normal approval card, so the agent's mode never changes
@@ -502,7 +502,7 @@ above itself with:
 - a rail with a Favorites tab and one tab per agent, starting on the running
   agent;
 - a searchable model list (case- and diacritic-insensitive, on name and ID)
-  showing four rows with ⌘1–⌘4 until **Show more**, grouped options under
+  showing four rows until **Show more**, grouped options under
   section headers, and a ☆/★ favorite toggle on hover or in the context menu;
 - a Reasoning column for the running agent's `thought_level` option;
 - a footer with Standard | Fast (a `model_config` on/off option named "fast")
@@ -517,7 +517,7 @@ choice or a model on another provider closes the popover; a model choice on
 the running agent keeps it open when a reasoning column follows it, because
 Codex re-advertises reasoning levels per model.
 
-Every option comes from the agent. Cockpit prefers `configOptions` (model,
+Every option comes from the agent. Pilot prefers `configOptions` (model,
 `thought_level`, `mode`, `model_config` categories) and changes them through
 `session/set_config_option`, applying the full option list the reply carries;
 older adapters advertising `models` or `modes` lists use `session/set_model`
@@ -554,7 +554,7 @@ shield.
 `bypassPermissions`, Codex `agent-full-access`, Kimi `yolo`, or any name with
 "bypass", "full access", "yolo", or "danger") is sent only after the user
 confirms a sheet on the pane's window, "Allow <Agent> to run without
-asking?", whose default button is Cancel. The popover closes first. Cockpit
+asking?", whose default button is Cancel. The popover closes first. Pilot
 never selects such a mode by itself, including on restore; a mode the agent
 switches to on its own is only displayed. Configuration changes, mode
 included, require an idle session.
@@ -570,7 +570,7 @@ ID. Discovery uses the chat launcher and existing authentication, supports
 advertised silent authentication, bounds requests to 45 seconds each, and
 closes its process on success, failure, timeout, or cancellation. Interactive
 sign-in remains in the terminal. The cache stores only what the agent
-advertised; Cockpit does not maintain a hard-coded catalog or modify
+advertised; Pilot does not maintain a hard-coded catalog or modify
 authentication to select a model, and the agent may still refuse a cached
 model. Favorites live under `agentChat.favoriteModels` as an ordered list of
 `{agent, model}` (at most 50) and show with each agent's cached name, falling

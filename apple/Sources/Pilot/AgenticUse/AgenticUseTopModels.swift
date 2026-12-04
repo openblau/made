@@ -51,6 +51,8 @@ final class AgenticUseTopModels: AgenticUseCardView, NSTableViewDataSource, NSTa
         table.usesAlternatingRowBackgroundColors = false
         table.allowsMultipleSelection = false
         table.setAccessibilityLabel("Models ranked by estimated cost")
+        scroll.automaticallyAdjustsContentInsets = false
+        scroll.contentInsets = NSEdgeInsets(top: 0, left: 12, bottom: 12, right: 12)
         scroll.documentView = table
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
@@ -120,7 +122,7 @@ final class AgenticUseTopModels: AgenticUseCardView, NSTableViewDataSource, NSTa
         toggle.frame.origin = NSPoint(x: max(16, bounds.width - toggle.frame.width - 16), y: compact ? 43 * z : 12 * z)
         titleLabel.frame.size.width = compact ? max(0, bounds.width - 32) : max(0, toggle.frame.minX - 24)
         let top: CGFloat = (compact ? 80 : 48) * z
-        scroll.frame = NSRect(x: 12, y: top, width: max(1, bounds.width - 24), height: max(1, bounds.height - top - 12))
+        scroll.frame = NSRect(x: 0, y: top, width: bounds.width, height: max(1, bounds.height - top))
         let typographyChanged = laidOutZoom != z
         laidOutZoom = z
         if table.rowHeight != 32 * z { table.rowHeight = 32 * z }
@@ -128,7 +130,7 @@ final class AgenticUseTopModels: AgenticUseCardView, NSTableViewDataSource, NSTa
         // Reserve the legacy gutter before AppKit tiles the scroll view. Its
         // scrollers can appear after columns change, otherwise feeding a
         // horizontal/vertical scrollbar feedback loop at narrow widths.
-        let availableWidth = min(scroll.contentSize.width, scroll.bounds.width - verticalScrollerAllowance)
+        let availableWidth = min(scroll.contentSize.width, scroll.bounds.width - verticalScrollerAllowance) - 24
         let widths: [CGFloat] = availableWidth < 650 * z
             ? Self.compactWidths : [26, 170, 75, 68, 70, 65, 100]
         let otherWidth = widths.enumerated().filter { $0.offset != 1 }.reduce(CGFloat(0)) { $0 + $1.element }

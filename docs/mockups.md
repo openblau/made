@@ -1,6 +1,6 @@
 # Mock-ups section
 
-Cockpit's **Mock-ups** sidebar section (below Runners) is a studio for device
+Pilot's **Mock-ups** sidebar section (below Runners) is a studio for device
 mock-ups built on Apple's own 3D device models. Photo and Video share one
 document: the background, the canvas aspect ratio, the device and its finish,
 the layout, the pose, and a separate screenshot for each device in the layout.
@@ -62,7 +62,7 @@ are used.
 
 **More layouts** separately offers Responsive Design (phone + MacBook),
 adapted from the reference's template gallery. It uses the selected iPhone,
-or iPhone 18 Pro when an iPad/Mac is selected. The iPad retains Cockpit's
+or iPhone 18 Pro when an iPad/Mac is selected. The iPad retains Pilot's
 bundled Magic Keyboard and Pencil. Android, desktop displays, watches, TVs,
 and unbundled model generations are not added to the device catalog.
 
@@ -146,7 +146,7 @@ How the loader (`MockupDeviceLibrary`) handles these files:
   continuous fold comes from the rigged Duo model inside Xcode
   (`DeviceKit.framework/…/CoreDevicePopDeviceKitExtension.devicekitplugin/Contents/Resources/V68.usdz`).
   It has a 31-joint skeleton with a hinge chain under the inner screen.
-  Cockpit never ships or copies this file. `DuoRig` loads it in place from the
+  Pilot never ships or copies this file. `DuoRig` loads it in place from the
   newest `/Applications/Xcode*.app` or `~/Applications/Xcode*.app`, and only
   if its SHA-256 matches the pinned version
   (`fd315e57c38fde5666d50de6e19b444e3d145450008126e85838119b682b7940`). The pin

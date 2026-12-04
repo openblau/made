@@ -63,7 +63,10 @@ public struct UsageDashboardProviderSummary: Codable, Hashable, Sendable {
 
 public struct UsageDashboardSnapshot: Codable, Hashable, Sendable {
     public static let schemaVersion = 1
-    public static let maxProviders = 5
+    /// One row per provider Pilot tracks (Claude, Codex, Cursor, Grok, Kimi,
+    /// Gemini). Decoding truncates rather than rejects, so a companion built
+    /// with a smaller bound still reads a newer snapshot.
+    public static let maxProviders = 6
 
     public let version: Int
     public let updatedAt: Double

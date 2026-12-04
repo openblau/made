@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { afterLoadAndIdle, startCockpit, staticReason } from '../src/scripts/cockpit-loader.js';
+import { afterLoadAndIdle, startPilot, staticReason } from '../src/scripts/cockpit-loader.js';
 
 function environment(overrides = {}) {
   const calls = { load: 0, init: 0 };
@@ -12,7 +12,7 @@ function environment(overrides = {}) {
     whenReady: async () => {},
     load: async () => {
       calls.load++;
-      return { initCockpit: () => { calls.init++; return true; } };
+      return { initPilot: () => { calls.init++; return true; } };
     },
     ...overrides,
   };
@@ -28,7 +28,7 @@ test('constrained devices keep the static fallback without fetching the scene', 
     const env = environment(overrides);
     const root = { dataset: {} };
     assert.equal(staticReason(env), reason === 'no-webgl' ? null : reason);
-    assert.equal(await startCockpit(root, env), reason);
+    assert.equal(await startPilot(root, env), reason);
     assert.equal(root.dataset.cockpitState, 'static');
     assert.equal(env.calls.load, 0, 'the deferred chunk is never requested');
   }
@@ -38,7 +38,7 @@ test('reduced motion initializes a static scene that can resume later', async ()
   const env = environment({ reducedMotion: () => true });
   const root = { dataset: {} };
   assert.equal(staticReason(env), null);
-  assert.equal(await startCockpit(root, env), 'ready');
+  assert.equal(await startPilot(root, env), 'ready');
   assert.equal(root.dataset.cockpitState, 'ready');
   assert.deepEqual(env.calls, { load: 1, init: 1 });
 });
@@ -53,7 +53,7 @@ test('the scene loads only after the page is ready and reveals on success', asyn
     hasWebGL: () => { probes++; return true; },
   });
   const root = { dataset: {} };
-  const started = startCockpit(root, env);
+  const started = startPilot(root, env);
   await Promise.resolve();
   assert.equal(root.dataset.cockpitState, 'pending');
   assert.equal(env.calls.load, 0, 'nothing is fetched before load + idle');
@@ -71,21 +71,21 @@ test('a failed chunk or initializer leaves the static fallback in place', async 
     reportError: (error) => errors.push(error),
   });
   const root = { dataset: {} };
-  assert.equal(await startCockpit(root, failedLoad), 'failed');
+  assert.equal(await startPilot(root, failedLoad), 'failed');
   assert.equal(root.dataset.cockpitState, 'static');
   assert.equal(errors.length, 1);
 
-  const noContext = environment({ load: async () => ({ initCockpit: () => null }) });
+  const noContext = environment({ load: async () => ({ initPilot: () => null }) });
   const second = { dataset: {} };
-  assert.equal(await startCockpit(second, noContext), 'no-webgl');
+  assert.equal(await startPilot(second, noContext), 'no-webgl');
   assert.equal(second.dataset.cockpitState, 'static');
 
   const failedInit = environment({
-    load: async () => ({ initCockpit: () => { throw new Error('GPU initialization failed'); } }),
+    load: async () => ({ initPilot: () => { throw new Error('GPU initialization failed'); } }),
     reportError: (error) => errors.push(error),
   });
   const third = { dataset: {} };
-  assert.equal(await startCockpit(third, failedInit), 'failed');
+  assert.equal(await startPilot(third, failedInit), 'failed');
   assert.equal(third.dataset.cockpitState, 'static');
   assert.equal(errors.length, 2);
 });

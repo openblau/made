@@ -36,7 +36,7 @@ enum UsageRetryCountdown {
 
 /// Shared UI metadata, never credential contents.
 enum UsageAccount: Int, CaseIterable, Sendable {
-    case claude, codex, kimi, grok, cursor
+    case claude, codex, kimi, grok, cursor, gemini
     var title: String {
         switch self {
         case .claude: "Claude"
@@ -44,9 +44,16 @@ enum UsageAccount: Int, CaseIterable, Sendable {
         case .kimi: "Kimi"
         case .grok: "Grok"
         case .cursor: "Cursor"
+        case .gemini: "Gemini"
         }
     }
-    var displayName: String { self == .claude || self == .kimi ? title + " Code" : title }
+    var displayName: String {
+        switch self {
+        case .claude, .kimi: title + " Code"
+        case .gemini: "the Antigravity CLI"
+        default: title
+        }
+    }
     var creditTitle: String {
         switch self {
         case .claude: "Extra usage"
@@ -54,6 +61,7 @@ enum UsageAccount: Int, CaseIterable, Sendable {
         case .kimi: "Booster credits"
         case .grok: "Prepaid & on-demand"
         case .cursor: "On-demand usage"
+        case .gemini: "AI credits"
         }
     }
     var consentKey: String {
@@ -63,6 +71,7 @@ enum UsageAccount: Int, CaseIterable, Sendable {
         case .kimi: UsageConsent.kimiKey
         case .grok: UsageConsent.grokKey
         case .cursor: UsageConsent.cursorKey
+        case .gemini: UsageConsent.geminiKey
         }
     }
     var symbol: String {
@@ -72,6 +81,7 @@ enum UsageAccount: Int, CaseIterable, Sendable {
         case .kimi: "BrandMoonshot"
         case .grok: "BrandGrok"
         case .cursor: "BrandCursor"
+        case .gemini: "BrandGemini"
         }
     }
     var tint: NSColor {
@@ -79,15 +89,31 @@ enum UsageAccount: Int, CaseIterable, Sendable {
         case .claude: .systemOrange
         case .codex: .systemGreen
         case .kimi: .systemPurple
-        case .grok: .systemRed
+        case .grok: .systemYellow
         case .cursor: .systemBlue
+        case .gemini: .systemTeal
+        }
+    }
+    /// What enabling the card permits, shown on the card before opt-in.
+    var consentPrompt: String {
+        switch self {
+        case .gemini: "Allow Pilot to run the Antigravity CLI and read the plan usage it reports."
+        default: "Allow Pilot to read this CLI's credentials and request plan usage."
         }
     }
     var signInMessage: String {
         switch self {
         case .cursor: UsageSessions.CursorSession.LoadError.missingToken.message
+        case .gemini: "Antigravity CLI not found or not signed in. Install it, run agy in a terminal to sign in, then refresh."
         case .kimi: "Not signed in. Run kimi login in a terminal to log in, then refresh."
         default: "Not signed in. Run \(title.lowercased()) in a terminal to log in, then refresh."
+        }
+    }
+    var apiUsageDashboard: URL? {
+        switch self {
+        case .claude: URL(string: "https://platform.claude.com/usage")
+        case .codex: URL(string: "https://platform.openai.com/usage")
+        default: nil
         }
     }
     var documentationURL: URL {
@@ -98,21 +124,24 @@ enum UsageAccount: Int, CaseIterable, Sendable {
         case .kimi: string = "https://www.kimi.ai/help/kimi-code/cli-getting-started"
         case .grok: string = "https://docs.x.ai/build/overview"
         case .cursor: string = "https://cursor.com/docs"
+        case .gemini: string = "https://antigravity.google/docs/cli"
         }
         return URL(string: string)!
     }
     var disclosure: String {
         switch self {
         case .claude:
-            "When enabled, Cockpit reads Claude Code's credential file or Keychain item and sends its bearer token only to Anthropic's usage endpoint. Keychain access may prompt once."
+            "When enabled, Pilot reads Claude Code's credential file or Keychain item and sends its bearer token only to Anthropic's usage endpoint. Keychain access may prompt once."
         case .codex:
-            "When enabled, Cockpit reads ~/.codex/auth.json and sends its bearer token only to ChatGPT's Codex usage endpoint."
+            "When enabled, Pilot reads ~/.codex/auth.json and sends its bearer token only to ChatGPT's Codex usage endpoint."
         case .kimi:
-            "When enabled, Cockpit reads Kimi Code's credential file under $KIMI_CODE_HOME (or ~/.kimi-code), with legacy ~/.kimi fallback, and sends its bearer token only to Kimi's usage and sign-in endpoints. Kimi's fifteen-minute tokens rotate on refresh, so when the stored token has expired Cockpit refreshes it and saves the rotated token back to Kimi Code's own credential file — keeping both Cockpit and the kimi CLI signed in."
+            "When enabled, Pilot reads Kimi Code's credential file under $KIMI_CODE_HOME (or ~/.kimi-code), with legacy ~/.kimi fallback, and sends its bearer token only to Kimi's usage and sign-in endpoints. Kimi's fifteen-minute tokens rotate on refresh, so when the stored token has expired Pilot refreshes it and saves the rotated token back to Kimi Code's own credential file — keeping both Pilot and the kimi CLI signed in."
         case .grok:
-            "When enabled, Cockpit reads $GROK_HOME/auth.json (or ~/.grok/auth.json) and sends its bearer token only to xAI's usage and sign-in endpoints. Grok's six-hour tokens rotate on refresh, so when the stored token has expired Cockpit refreshes it and saves the rotated token back to auth.json — keeping both Cockpit and the grok CLI signed in."
+            "When enabled, Pilot reads $GROK_HOME/auth.json (or ~/.grok/auth.json) and sends its bearer token only to xAI's usage and sign-in endpoints. Grok's six-hour tokens rotate on refresh, so when the stored token has expired Pilot refreshes it and saves the rotated token back to auth.json — keeping both Pilot and the grok CLI signed in."
         case .cursor:
-            "When enabled, Cockpit reads the Cursor desktop app's session and its Cursor Safe Storage Keychain item. macOS may ask for access. The session is sent only to cursor.com's usage endpoints; Cockpit never rewrites it. Website and agent CLI logins are separate."
+            "When enabled, Pilot reads the Cursor desktop app's session and its Cursor Safe Storage Keychain item. macOS may ask for access. The session is sent only to cursor.com's usage endpoints; Pilot never rewrites it. Website and agent CLI logins are separate."
+        case .gemini:
+            "When enabled, Pilot runs the Antigravity CLI's own agy usage command and reads the limits it prints. Pilot never reads your Google sign-in: the CLI keeps it in its own Keychain item and contacts Google itself."
         }
     }
     @MainActor func state(in store: UsageStore) -> ProviderState {
@@ -122,6 +151,7 @@ enum UsageAccount: Int, CaseIterable, Sendable {
         case .kimi: store.moonshot
         case .grok: store.xAI
         case .cursor: store.anysphere
+        case .gemini: store.google
         }
     }
 }
@@ -165,13 +195,6 @@ final class UsageViewController: NSViewController {
             cards[account] = card
             stack.addArrangedSubview(card)
         }
-        let manage = InspectorActionButton("Manage Subscriptions", symbol: "slider.horizontal.3") { [weak self] in
-            guard let self else { return }
-            self.defaults.set(SettingsTab.usage, forKey: SettingsTab.storageKey)
-            self.onOpenSettings?()
-        }
-        manage.identifier = .init("usage.manage-subscriptions")
-        stack.addArrangedSubview(manage)
         InspectorNativeUI.scrollDocument(stack, in: scroll, inset: 8)
         let layout = InspectorNativeUI.vertical([header, scroll], spacing: 0)
         layout.fillsWidth = true
@@ -260,15 +283,23 @@ private final class NativeProviderUsageCard: NSView {
         self.defaults = defaults
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.cornerRadius = CockpitCardStyle.cornerRadius
+        layer?.cornerRadius = PilotCardStyle.cornerRadius
         stack.fillsWidth = true
         InspectorNativeUI.pin(stack, in: self, inset: 10)
         setAccessibilityElement(false)
     }
     required init?(coder: NSCoder) { nil }
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            layer?.backgroundColor = PilotCardStyle.fillColor.cgColor
+        }
+    }
+
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        layer?.backgroundColor = CockpitCardStyle.fillColor.cgColor
+        needsDisplay = true
     }
     func update(state newState: ProviderState, force: Bool) {
         guard force || state != newState else { return }
@@ -288,7 +319,7 @@ private final class NativeProviderUsageCard: NSView {
         stack.addArrangedSubview(heading)
         switch newState {
         case .disabled:
-            stack.addArrangedSubview(label("Allow Cockpit to read this CLI's credentials and request plan usage.", color: .secondaryLabelColor))
+            stack.addArrangedSubview(label(account.consentPrompt, color: .secondaryLabelColor))
             stack.addArrangedSubview(InspectorActionButton("Enable Usage", symbol: "checkmark.circle") { [weak self] in self?.enable?() })
         case .loading:
             let spinner = NSProgressIndicator()
@@ -306,8 +337,24 @@ private final class NativeProviderUsageCard: NSView {
                 "Usage updates temporarily rate limited. Showing last available usage.", color: .secondaryLabelColor))
             appendCountdown(deadline, retry: true)
         }
+        if let dashboard = account.apiUsageDashboard, newState != .disabled {
+            let button = InspectorActionButton("API usage", symbol: "arrow.up.forward") {
+                NSWorkspace.shared.open(dashboard)
+            }
+            button.isBordered = false
+            button.toolTip = "Open the organization’s API usage dashboard"
+            var links: [NSView] = [button]
+            if account == .claude, let billing = URL(string: "https://platform.claude.com/settings/billing") {
+                let credits = InspectorActionButton("API credits", symbol: "arrow.up.forward") {
+                    NSWorkspace.shared.open(billing)
+                }
+                credits.isBordered = false
+                credits.toolTip = "View purchased credits, promotional credits, and expiration dates in Claude Console"
+                links.append(credits)
+            }
+            stack.addArrangedSubview(InspectorNativeUI.horizontal(links + [NSView()]))
+        }
         updateCountdowns(now: Date())
-        layer?.backgroundColor = CockpitCardStyle.fillColor.cgColor
     }
     func updateCountdowns(now: Date) {
         for item in countdowns {
@@ -343,7 +390,6 @@ private final class NativeProviderUsageCard: NSView {
             if let reset = window.resetsAt { appendCountdown(reset, retry: false) }
         }
         if let credits = usage.credits, !credits.isEmpty {
-            stack.addArrangedSubview(label(account.creditTitle, size: 11, weight: .semibold, color: .secondaryLabelColor))
             appendCredits(credits)
         }
     }
@@ -374,8 +420,6 @@ private final class NativeProviderUsageCard: NSView {
             level.setAccessibilityLabel(account.creditTitle)
             level.setAccessibilityValue("\(Int((fraction * 100).rounded()))% used")
             stack.addArrangedSubview(level)
-        } else if credits.balance != nil, !hasMonthly {
-            stack.addArrangedSubview(label("Remaining balance · total allowance not reported", size: 10, color: .secondaryLabelColor))
         }
     }
     private func creditLine(_ title: String, _ value: String) {

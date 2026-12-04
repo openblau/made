@@ -85,7 +85,7 @@ final class ChromiumBrowserView: NSViewController {
     private lazy var coordinator = Coordinator(state: state, onSelect: onSelect)
     private var container: ChromiumBrowserContainerView?
     private weak var nativeHost: PilotChromiumBrowserHostView?
-    private var uiZoom: Double { CockpitUIZoomController.shared.factor }
+    private var uiZoom: Double { PilotUIZoomController.shared.factor }
     private var navigationRequestID: Int { state.navigationRequestID }
     private var inspectorToggleRequestID: Int { state.inspectorToggleRequestID }
     private var findRequestID: Int { state.findRequestID }
@@ -651,7 +651,7 @@ final class ChromiumBrowserView: NSViewController {
             alert.alertStyle = .informational
             alert.messageText = "Allow \(names) access?"
             alert.informativeText =
-                "\(origin.serialized) is requesting access. This decision applies only to this origin for this Cockpit session."
+                "\(origin.serialized) is requesting access. This decision applies only to this origin for this Pilot session."
             alert.addButton(withTitle: "Allow")
             alert.addButton(withTitle: "Deny")
             return alert.runModal() == .alertFirstButtonReturn ? .allow : .deny
@@ -1318,7 +1318,7 @@ final class ChromiumBrowserContainerView: NSView {
     }
 
     /// A layer's `CGColor` is resolved once, so re-resolve the semantic
-    /// window color whenever the appearance flips (COL-2: dark-mode parity).
+    /// pane color whenever the appearance flips (COL-2: dark-mode parity).
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         updateBackgroundColor()
@@ -1326,7 +1326,7 @@ final class ChromiumBrowserContainerView: NSView {
 
     private func updateBackgroundColor() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
+            layer?.backgroundColor = PilotPageCard.fillColor.cgColor
         }
     }
 

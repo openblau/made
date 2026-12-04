@@ -39,7 +39,7 @@ enum PilotWindowLaunchPolicy {
 }
 
 /// Resolves remote terminal input without baking Main-window ownership into the
-/// transport protocol. Walkie knows the canonical project ID, while Cockpit is
+/// transport protocol. Walkie knows the canonical project ID, while Pilot is
 /// the only process that knows which local window and pane are active.
 @MainActor
 enum PilotRemoteInputRoutingPolicy {

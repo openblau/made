@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-@testable import Copilot
+@testable import Walkie
 
 @Suite("Walkie volume-button gestures")
 struct VolumeButtonGestureTests {
@@ -20,23 +20,23 @@ struct VolumeButtonGestureTests {
     func holdActionMapping() {
         let workspaceID = UUID()
 
-        #expect(CopilotVolumeHoldAction(
+        #expect(WalkieVolumeHoldAction(
             direction: .down,
             selectedWorkspaceID: workspaceID
         ) == .record(workspaceID: workspaceID))
-        #expect(CopilotVolumeHoldAction(
+        #expect(WalkieVolumeHoldAction(
             direction: .up,
             selectedWorkspaceID: workspaceID
         ) == .send(workspaceID: workspaceID))
-        #expect(CopilotVolumeHoldAction(
+        #expect(WalkieVolumeHoldAction(
             direction: .none,
             selectedWorkspaceID: workspaceID
         ) == nil)
-        #expect(CopilotVolumeHoldAction(
+        #expect(WalkieVolumeHoldAction(
             direction: .down,
             selectedWorkspaceID: nil
         ) == .record(workspaceID: nil))
-        #expect(CopilotVolumeHoldAction(
+        #expect(WalkieVolumeHoldAction(
             direction: .up,
             selectedWorkspaceID: nil
         ) == .send(workspaceID: nil))

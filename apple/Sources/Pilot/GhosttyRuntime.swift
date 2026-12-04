@@ -6,13 +6,8 @@ import GhosttyKit
 /// Manages the global Ghostty app instance. One per process.
 final class GhosttyRuntime: @unchecked Sendable {
     static let shared = GhosttyRuntime()
-    static let terminalBackgroundColor = NSColor(
-        srgbRed: 0x1C / 255.0,
-        green: 0x1C / 255.0,
-        blue: 0x1C / 255.0,
-        alpha: 1.0
-    )
-    static let terminalBackgroundHex = "#1c1c1c"
+    static let terminalBackgroundColor = PilotPageCard.darkFillColor
+    static let terminalBackgroundHex = "#" + String(repeating: String(format: "%02x", PilotPageCard.darkFillChannel), count: 3)
     static var terminalOverrideConfig: String {
         """
         background = \(terminalBackgroundHex)

@@ -50,8 +50,8 @@ revisions are:
 The immediate parent is the closest available pre-reuse checkout on the current
 toolchain. However, #335 also adds DroneTools/DroneTests and preflight checks.
 Whole-lane totals therefore compare the actual revisions, not reuse alone. Use
-`commands.tsv` to aggregate Pilot/PilotTests, Copilot/SharedTests, and
-Plotter/PlotterTests across both phases for the like-for-like host evidence;
+`commands.tsv` to aggregate Pilot/PilotTests, Walkie/SharedTests, and
+Copilot/CopilotTests across both phases for the like-for-like host evidence;
 do not attribute the whole-lane delta solely to reuse.
 
 These revisions have identical SwiftPM lock and pinned binary-artifact inputs.
@@ -102,8 +102,8 @@ them from the historical Xcode 26 results below.
 | Like-for-like compile units across build + test | Baseline | Reuse |
 | --- | ---: | ---: |
 | Pilot + PilotTests | — | — |
-| Copilot + SharedTests (iOS host) | — | — |
-| Plotter + PlotterTests (iPadOS host) | — | — |
+| Walkie + SharedTests (iOS host) | — | — |
+| Copilot + CopilotTests (iPadOS host) | — | — |
 
 ## Historical clean-run compile counts and local wall time
 

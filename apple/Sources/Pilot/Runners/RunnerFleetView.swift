@@ -28,6 +28,8 @@ final class RunnerFleetViewController: NSViewController {
 
     override func loadView() {
         let container = NSView()
+        let inset = PilotPageLayout.margin
+        PilotPageCard.round(container, radius: RunnerMapControls.side / 2 + inset)
         let scene = FleetSCNView(frame: .zero, options: nil)
         scene.fleet = fleet
         scene.scene = fleet.scene
@@ -66,10 +68,10 @@ final class RunnerFleetViewController: NSViewController {
         controls.setAccessibilityElement(false)
         for child in [legend, controls] { child.translatesAutoresizingMaskIntoConstraints = false; container.addSubview(child) }
         NSLayoutConstraint.activate([
-            legend.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 16),
-            legend.topAnchor.constraint(equalTo: container.topAnchor, constant: 16),
-            controls.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -16),
-            controls.topAnchor.constraint(equalTo: container.topAnchor, constant: 16),
+            legend.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: inset),
+            legend.topAnchor.constraint(equalTo: container.topAnchor, constant: inset),
+            controls.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -inset),
+            controls.topAnchor.constraint(equalTo: container.topAnchor, constant: inset),
         ])
         view = container
         applyContent()
@@ -315,11 +317,11 @@ enum RunnerMapControls {
         let action: () -> Void
     }
 
-    static func capsule(_ items: [Item]) -> CockpitGlassView {
+    static func capsule(_ items: [Item]) -> PilotGlassView {
         let stack = NSStackView(views: items.map(button))
         stack.orientation = .vertical
         stack.spacing = 0
-        let capsule = CockpitGlassView(content: stack, cornerRadius: side / 2, interactive: true)
+        let capsule = PilotGlassView(content: stack, cornerRadius: side / 2, interactive: true)
         capsule.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
             capsule.widthAnchor.constraint(equalToConstant: side),

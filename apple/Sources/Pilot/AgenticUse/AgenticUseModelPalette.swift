@@ -4,7 +4,8 @@ import AppKit
 /// hero list, and breakdown table.
 ///
 /// Each provider uses a standard system color — Claude orange, Codex green,
-/// Kimi purple, Grok red, Cursor blue — and each model gets its own shade.
+/// Kimi purple, Grok yellow, Cursor blue, Gemini teal — and each model gets
+/// its own shade.
 /// The flagship uses the system accent; adjacent models alternate lightness. Color
 /// follows the canonical model id — never chart order — so a model keeps its
 /// shade when the range filter changes which series are visible. Gray is
@@ -34,14 +35,16 @@ enum AgenticUseModelPalette {
         case .claude: .systemOrange
         case .codex: .systemGreen
         case .kimi: .systemPurple
-        case .grok: .systemRed
+        case .grok: .systemYellow
         case .cursor: .systemBlue
+        case .gemini: .systemTeal
         }
     }
 
     /// Which provider's hue family a canonical model id belongs to.
     static func provider(for canonicalModel: String) -> AgenticProvider? {
         if canonicalModel.hasPrefix("cursor/") { return .cursor }
+        if canonicalModel.hasPrefix("gemini-") || canonicalModel.hasPrefix("antigravity/") { return .gemini }
         if canonicalModel.hasPrefix("claude-") { return .claude }
         if canonicalModel.hasPrefix("gpt-") { return .codex }
         if canonicalModel.hasPrefix("grok") { return .grok }

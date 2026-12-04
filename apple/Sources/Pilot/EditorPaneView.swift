@@ -49,8 +49,8 @@ enum EditorFindPanelHitTestingPolicy {
 
 /// Owns the native editor and its document independently of attachment to a workspace window.
 @MainActor
-final class EditorPaneViewController: NSViewController, CockpitPanePresenting, CockpitPaneClosing, CockpitPaneContextUpdating, CockpitPaneInputFocusing,
-    CockpitPaneCloseValidating, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate,
+final class EditorPaneViewController: NSViewController, PilotPanePresenting, PilotPaneClosing, PilotPaneContextUpdating, PilotPaneInputFocusing,
+    PilotPaneCloseValidating, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate,
     NSUserInterfaceValidations {
     let session: EditorDocumentSession
     let state: EditorState
@@ -80,14 +80,15 @@ final class EditorPaneViewController: NSViewController, CockpitPanePresenting, C
     private let editorHost = NSView()
     private let emptyView = NSStackView()
     private let errorRow = NSStackView()
-    private let errorLabel = CockpitUI.label("")
+    private let errorLabel = PilotUI.label("")
     private let palette = NSVisualEffectView()
     private let searchField = NSSearchField()
     /// Back to New Tab, offered until the first file opens.
     private let backButton = NSButton()
     private let results = NSTableView()
     private let resultsScroll = NSScrollView()
-    private let finderStatus = CockpitUI.label("", color: .secondaryLabelColor)
+    private let finderStatus = PilotUI.label("", color: .secondaryLabelColor)
+    private lazy var paletteWidth = palette.widthAnchor.constraint(equalToConstant: PilotChooserLayout.preferredWidth)
     private var paletteHeight: NSLayoutConstraint!
     private var searchLeading: NSLayoutConstraint!
 
@@ -300,7 +301,7 @@ final class EditorPaneViewController: NSViewController, CockpitPanePresenting, C
     }
 
     private func configuration() -> SourceEditorConfiguration {
-        let zoom = CockpitUIZoomController.shared.factor
+        let zoom = PilotUIZoomController.shared.factor
         return SourceEditorConfiguration(
             appearance: .init(
                 theme: PilotEditorTheme.theme(for: view.effectiveAppearance),
@@ -314,12 +315,13 @@ final class EditorPaneViewController: NSViewController, CockpitPanePresenting, C
 
     private func updateAppearance() {
         guard isViewLoaded else { return }
+        paletteWidth.constant = PilotChooserLayout.preferredWidth
         view.effectiveAppearance.performAsCurrentDrawingAppearance {
-            view.layer?.backgroundColor = NSColor.textBackgroundColor.cgColor
+            view.layer?.backgroundColor = PilotPageCard.fillColor.cgColor
             errorRow.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
         }
-        searchField.font = CockpitTypography.font(size: NSFont.systemFontSize)
-        results.rowHeight = 42 * CockpitUIZoomController.shared.factor
+        searchField.font = PilotTypography.font(size: NSFont.systemFontSize)
+        results.rowHeight = 42 * PilotUIZoomController.shared.factor
         refreshFinder()
         guard let editor else { return }
         let newConfiguration = configuration()
@@ -445,9 +447,9 @@ final class EditorPaneViewController: NSViewController, CockpitPanePresenting, C
     }
 
     private func buildEmptyView() {
-        let title = CockpitUI.label("No File Open", size: 20, weight: .semibold)
-        let hint = CockpitUI.label("⌘P to find a file", color: .secondaryLabelColor)
-        let button = CockpitActionButton(title: "Find File…") { [weak self] in self?.openDocument(nil) }
+        let title = PilotUI.label("No File Open", size: 20, weight: .semibold)
+        let hint = PilotUI.label("⌘P to find a file", color: .secondaryLabelColor)
+        let button = PilotActionButton(title: "Find File…") { [weak self] in self?.openDocument(nil) }
         emptyView.orientation = .vertical
         emptyView.spacing = 10
         [title, hint, button].forEach(emptyView.addArrangedSubview)
@@ -526,8 +528,11 @@ final class EditorPaneViewController: NSViewController, CockpitPanePresenting, C
         results.action = #selector(openSelected)
         results.setAccessibilityLabel("Matching files")
         results.setAccessibilityIdentifier("editor.quick-open.results")
+        resultsScroll.automaticallyAdjustsContentInsets = false
+        resultsScroll.contentInsets = NSEdgeInsets(top: 0, left: 6, bottom: 6, right: 6)
         resultsScroll.documentView = results
         resultsScroll.hasVerticalScroller = true
+        resultsScroll.autohidesScrollers = true
         resultsScroll.drawsBackground = false
         resultsScroll.translatesAutoresizingMaskIntoConstraints = false
         palette.addSubview(resultsScroll)
@@ -535,11 +540,10 @@ final class EditorPaneViewController: NSViewController, CockpitPanePresenting, C
         finderStatus.translatesAutoresizingMaskIntoConstraints = false
         palette.addSubview(finderStatus)
         paletteHeight = palette.heightAnchor.constraint(equalToConstant: 120)
-        let width = palette.widthAnchor.constraint(equalToConstant: 520)
-        width.priority = .defaultHigh
+        paletteWidth.priority = .defaultHigh
         NSLayoutConstraint.activate([
-            width, paletteHeight,
-            palette.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, constant: -16),
+            paletteWidth, paletteHeight,
+            palette.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, constant: -2 * PilotChooserLayout.sideInset),
             palette.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             palette.topAnchor.constraint(equalTo: view.topAnchor, constant: 48),
             searchField.topAnchor.constraint(equalTo: palette.topAnchor, constant: 10),
@@ -549,9 +553,9 @@ final class EditorPaneViewController: NSViewController, CockpitPanePresenting, C
             backButton.widthAnchor.constraint(equalToConstant: 24),
             searchField.trailingAnchor.constraint(equalTo: palette.trailingAnchor, constant: -10),
             resultsScroll.topAnchor.constraint(equalTo: searchField.bottomAnchor, constant: 8),
-            resultsScroll.leadingAnchor.constraint(equalTo: palette.leadingAnchor, constant: 6),
-            resultsScroll.trailingAnchor.constraint(equalTo: palette.trailingAnchor, constant: -6),
-            resultsScroll.bottomAnchor.constraint(equalTo: palette.bottomAnchor, constant: -6),
+            resultsScroll.leadingAnchor.constraint(equalTo: palette.leadingAnchor),
+            resultsScroll.trailingAnchor.constraint(equalTo: palette.trailingAnchor),
+            resultsScroll.bottomAnchor.constraint(equalTo: palette.bottomAnchor),
             finderStatus.centerXAnchor.constraint(equalTo: resultsScroll.centerXAnchor),
             finderStatus.centerYAnchor.constraint(equalTo: resultsScroll.centerYAnchor),
             finderStatus.widthAnchor.constraint(lessThanOrEqualTo: palette.widthAnchor, constant: -24)
@@ -723,8 +727,8 @@ private final class NativeEditorTextCoordinator: NSObject, @preconcurrency TextV
 
 @MainActor
 private final class NativeEditorFileCell: NSTableCellView {
-    let name = CockpitUI.label("", size: 13)
-    let directory = CockpitUI.label("", size: 11, color: .secondaryLabelColor)
+    let name = PilotUI.label("", size: 13)
+    let directory = PilotUI.label("", size: 11, color: .secondaryLabelColor)
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         name.maximumNumberOfLines = 1

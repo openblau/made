@@ -40,7 +40,8 @@ final class SnapshotFixtures {
             codex: { .success(Self.plan("Pro", fraction: 0.24, balance: 128.00)) },
             cursor: { .success(Self.plan("Ultra", fraction: 0.47, balance: 75.00)) },
             grok: { .success(Self.plan("SuperGrok", fraction: 0.16, balance: 30.00)) },
-            kimi: { .success(Self.plan("Allegretto", fraction: 0.61, balance: 18.75)) }
+            kimi: { .success(Self.plan("Allegretto", fraction: 0.61, balance: 18.75)) },
+            gemini: { .notSignedIn }
         ), now: { Self.date })
         history = Self.makeHistory()
         seedWorkspace()

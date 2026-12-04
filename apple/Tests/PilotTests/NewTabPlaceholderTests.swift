@@ -85,7 +85,7 @@ struct NewTabPlaceholderTests {
             NewTabRow(id: "group", title: "iOS 26.0", action: .header),
             NewTabRow(id: device.id, title: device.name, action: .open(.pane(.simulator, nil))),
         ]))
-        let view = CockpitNewTabView(pane: pane, source: source)
+        let view = PilotNewTabView(pane: pane, source: source)
         var changes = 0
         view.onChange = { changes += 1 }
 
@@ -112,7 +112,7 @@ struct NewTabPlaceholderTests {
         pane.isChoosingMode = true
         defer { pane.isChoosingMode = false; NewTabProbes.release(paneID: pane.id, keeping: nil) }
         let source = ObservableNewTabSource()
-        let view = CockpitNewTabView(pane: pane, source: source)
+        let view = PilotNewTabView(pane: pane, source: source)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 400),
                               styleMask: [.titled], backing: .buffered, defer: true)
         window.isReleasedWhenClosed = false
@@ -143,7 +143,7 @@ struct NewTabPlaceholderTests {
         // Known workspace: the list is cached, so only liveness arrives after the page renders.
         _ = await catalog.refresh(rootPath: try #require(workspace.effectiveRootPath))
         let source = NewTabLiveSource(paneID: pane.id, serverCatalog: catalog, serverProbe: { $0 == 3000 })
-        let view = CockpitNewTabView(pane: pane, source: source)
+        let view = PilotNewTabView(pane: pane, source: source)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 600, height: 400),
                               styleMask: [.titled], backing: .buffered, defer: true)
         window.isReleasedWhenClosed = false
@@ -200,7 +200,7 @@ struct NewTabPlaceholderTests {
         let pane = Pane(kind: .terminal)
         pane.isChoosingMode = true
         defer { pane.isChoosingMode = false; NewTabProbes.release(paneID: pane.id, keeping: nil) }
-        let view = CockpitNewTabView(pane: pane, source: FakeNewTabSource())
+        let view = PilotNewTabView(pane: pane, source: FakeNewTabSource())
         var notified = 0
         let observer = NotificationCenter.default.addObserver(forName: .paneOpeningPathDidChange, object: nil, queue: nil) { note in
             if (note.object as? UUID) == pane.id { notified += 1 }
@@ -255,7 +255,7 @@ struct NewTabPlaceholderTests {
             NewTabRow(id: server.id, title: server.name, detail: server.displayURL, shortcut: "1",
                       serverIsLive: true, action: .open(.browser(.webKit, server.url))),
         ])
-        let view = CockpitNewTabView(pane: pane, source: source)
+        let view = PilotNewTabView(pane: pane, source: source)
         #expect(view.press("b") && view.press("s"))
         #expect(view.currentPage == .browserServers(.webKit))
         #expect(source.activatedRoots.last == workspace.effectiveRootPath)
@@ -348,7 +348,7 @@ struct NewTabPlaceholderTests {
         source.contents[.browserServers(.webKit)] = NewTabContent(rows: NewTabMenu.numbered((0..<30).map {
             NewTabRow(id: "server-\($0)", title: "server \($0)", action: .open(.terminal))
         }))
-        let view = CockpitNewTabView(pane: pane, source: source)
+        let view = PilotNewTabView(pane: pane, source: source)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 500, height: 420), styleMask: [.titled],
                               backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -404,7 +404,7 @@ struct NewTabPlaceholderTests {
             NewTabRow(id: name, title: name, detail: "localhost:\(3000 + index)", serverIsLive: index < 2, port: 3000 + index,
                       action: .open(.browser(.webKit, URL(string: "http://localhost:\(3000 + index)"))))
         }), message: NewTabMessage(title: "Choose a server, or use its 1–9 shortcut."))
-        let view = CockpitNewTabView(pane: pane, source: source)
+        let view = PilotNewTabView(pane: pane, source: source)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 620),
                               styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false

@@ -246,9 +246,9 @@ enum ChromiumIdleResourceError: LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .noProcesses:
-            "No Cockpit Chromium processes were available to sample."
+            "No Pilot Chromium processes were available to sample."
         case .processSetChanged:
-            "The Cockpit Chromium process set changed during idle sampling."
+            "The Pilot Chromium process set changed during idle sampling."
         case .invalidWindow:
             "The Chromium idle sampling interval was not positive."
         }
@@ -320,7 +320,7 @@ enum ChromiumProcessObservationError: LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case let .launchFailed(message):
-            "Cockpit could not run /bin/ps: \(message)"
+            "Pilot could not run /bin/ps: \(message)"
         case let .timedOut(limit):
             "/bin/ps did not finish within \(limit)."
         case let .exited(.exit(code)):

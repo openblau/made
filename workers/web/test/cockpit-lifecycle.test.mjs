@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   COCKPIT_FRAME_INTERVAL_MS,
-  createCockpitController,
-  disposeCockpitResources,
+  createPilotController,
+  disposePilotResources,
 } from '../src/scripts/cockpit-lifecycle.js';
 
 function frameQueue() {
@@ -27,7 +27,7 @@ function frameQueue() {
 
 function controlledController(render = () => {}) {
   const queue = frameQueue();
-  const controller = createCockpitController({
+  const controller = createPilotController({
     render,
     requestFrame: queue.request,
     cancelFrame: queue.cancel,
@@ -103,7 +103,7 @@ test('resource disposal releases shared GPU resources exactly once', () => {
   };
   const renderer = resource('renderer');
 
-  disposeCockpitResources(scene, environmentTarget, renderer);
+  disposePilotResources(scene, environmentTarget, renderer);
 
   assert.deepEqual(disposed.sort(), [
     'clear', 'emissive', 'environment', 'geometry', 'map', 'material',
@@ -139,7 +139,7 @@ test('scene disposal releases instanced buffers before disposing the renderer', 
   let materialDisposals = 0;
   geometry.addEventListener('dispose', () => geometryDisposals++);
   material.addEventListener('dispose', () => materialDisposals++);
-  disposeCockpitResources(scene, { dispose() {} }, {
+  disposePilotResources(scene, { dispose() {} }, {
     dispose() {
       assert.deepEqual(released, meshes);
       assert.deepEqual(removed, meshes.flatMap((mesh) => [mesh.instanceMatrix, mesh.instanceColor]));

@@ -59,7 +59,7 @@ enum AgentProseRenderer {
     /// `.agentProseDidRender` is posted when the new rendering is cached.
     static func rendered(for item: AgentChatItem) -> Rendered {
         guard case .assistant(let raw) = item.content else { return Rendered(text: NSAttributedString(), copyText: "", blocks: []) }
-        let key = "\(item.key)#\(item.revision)#\(CockpitUIZoomController.shared.factor)#\(raw.utf16.count)"
+        let key = "\(item.key)#\(item.revision)#\(PilotUIZoomController.shared.factor)#\(raw.utf16.count)"
         if let cached = cache[item.key], cached.key == key { return cached.rendered }
         guard raw.utf8.count > AgentRedactionPolicy.offMainThresholdBytes else {
             let result = render(raw)
@@ -472,7 +472,7 @@ final class ProseCellView: NSTableCellView {
     static func height(item: AgentChatItem, width: CGFloat) -> CGFloat {
         let rendered = AgentProseRenderer.rendered(for: item)
         let textWidth = textWidth(for: width)
-        let zoom = CockpitUIZoomController.shared.factor
+        let zoom = PilotUIZoomController.shared.factor
         let textHeight: CGFloat
         if let cached = ProseMeasure.heights[item.key], cached.width == textWidth, cached.zoom == zoom,
            cached.generation == rendered.generation {

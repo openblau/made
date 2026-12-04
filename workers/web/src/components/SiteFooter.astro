@@ -2,18 +2,43 @@
 import { GITHUB_URL, MACOS_RELEASE_URL, X_URL } from '../data/downloads';
 import AppleIcon from './ui/AppleIcon.astro';
 import Button from './ui/Button.astro';
+
+const packages = [
+  { name: 'Pilot', command: 'brew install --cask joeblau/hb/pilot' },
+  { name: 'Drone', command: 'brew install joeblau/hb/drone' },
+];
 ---
 
 <footer class="site-footer" id="download">
   <div class="site-footer__cta" data-reveal>
-    <p class="eyebrow">YOUR NEXT SESSION</p>
-    <h2>Ready for<br /><span>takeoff?</span></h2>
-    <p>One native cockpit for every agent, surface, and next move.</p>
-    <Button rounded size="lg" href={MACOS_RELEASE_URL} title="Download Cockpit for macOS 26 or later — Apple silicon and Intel">
+    <p class="eyebrow">PILOT FOR MACOS</p>
+    <h2>Open your first<br /><span>workspace.</span></h2>
+    <p>Start with a project folder and open a terminal, editor, or browser alongside your agent.</p>
+    <Button rounded size="lg" href={MACOS_RELEASE_URL} title="Download Pilot for macOS 26 or later — Apple silicon and Intel">
       <AppleIcon /><span>Download for macOS</span>
     </Button>
     <small>macOS 26+ · Apple silicon &amp; Intel</small>
   </div>
+  <section class="brew-install" aria-labelledby="brew-heading">
+    <h3 id="brew-heading">Install with Homebrew</h3>
+    <div class="brew-install__commands">
+      {packages.map(({ name, command }) => (
+        <div class="brew-install__block">
+          <code>{command}</code>
+          <button type="button" class="brew-install__copy" data-copy-command hidden
+            aria-label={`Copy ${name} install command`} title={`Copy ${name} install command`}>
+            <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" fill="none"
+              stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round">
+              <g class="brew-install__glyph"><rect x="8" y="8" width="12" height="13" rx="2.5" /><path d="M15.5 5V4.5A1.5 1.5 0 0 0 14 3H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2" /></g>
+              <path class="brew-install__check" d="m5 12 4.5 4.5L19 7" />
+            </svg>
+          </button>
+        </div>
+      ))}
+    </div>
+    <p>Available with the next packaged release.</p>
+    <span class="sr-only" role="status" data-copy-status></span>
+  </section>
   <div class="site-footer__meta">
     <a class="brand" href="#top" aria-label="made home">made<span aria-hidden="true">.</span></a>
     <p>Multimodal Agentic Development Environment</p>

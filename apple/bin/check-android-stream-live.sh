@@ -3,7 +3,7 @@
 #
 # Usage: apple/bin/check-android-stream-live.sh [--typecheck] [serial]
 #
-# Needs a real, unlocked Android device on adb. Compiles Cockpit's own
+# Needs a real, unlocked Android device on adb. Compiles Pilot's own
 # AndroidScreenStream, H264AnnexBAssembler, AndroidStreamRecorder,
 # AndroidStreamPolicy, and AdbBridge into a small harness, records across an
 # in-place restart and a device-side screenrecord kill, then decodes every

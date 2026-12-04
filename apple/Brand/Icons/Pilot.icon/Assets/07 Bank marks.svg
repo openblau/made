@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <rect x="508" y="180" width="8" height="40" rx="4" fill="#F4F6F9" transform="rotate(-60 512 512)"/>
+  <rect x="509.5" y="180" width="5" height="24" rx="2.5" fill="#F4F6F9" transform="rotate(-45 512 512)"/>
+  <rect x="508" y="180" width="8" height="40" rx="4" fill="#F4F6F9" transform="rotate(-30 512 512)"/>
+  <rect x="509.5" y="180" width="5" height="24" rx="2.5" fill="#F4F6F9" transform="rotate(-20 512 512)"/>
+  <rect x="509.5" y="180" width="5" height="24" rx="2.5" fill="#F4F6F9" transform="rotate(-10 512 512)"/>
+  <rect x="508" y="180" width="8" height="40" rx="4" fill="#F4F6F9"/>
+  <rect x="509.5" y="180" width="5" height="24" rx="2.5" fill="#F4F6F9" transform="rotate(10 512 512)"/>
+  <rect x="509.5" y="180" width="5" height="24" rx="2.5" fill="#F4F6F9" transform="rotate(20 512 512)"/>
+  <rect x="508" y="180" width="8" height="40" rx="4" fill="#F4F6F9" transform="rotate(30 512 512)"/>
+  <rect x="509.5" y="180" width="5" height="24" rx="2.5" fill="#F4F6F9" transform="rotate(45 512 512)"/>
+  <rect x="508" y="180" width="8" height="40" rx="4" fill="#F4F6F9" transform="rotate(60 512 512)"/>
+</svg>

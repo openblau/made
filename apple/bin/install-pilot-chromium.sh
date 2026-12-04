@@ -10,7 +10,7 @@ set -euo pipefail
 # notarized release workflow and validate-chromium-archive.sh.
 
 APPLE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-DESTINATION="${BLAU_PILOT_INSTALL_PATH:-/Applications/Cockpit.app}"
+DESTINATION="${BLAU_PILOT_INSTALL_PATH:-/Applications/Pilot.app}"
 SKIP_BUILD=0
 QUIT_RUNNING=0
 export BLAU_PILOT_DERIVED_DATA="${BLAU_PILOT_DERIVED_DATA:-$APPLE_ROOT/.build/cockpit}"
@@ -23,10 +23,10 @@ fail() {
 usage() {
   printf '%s\n' \
     'Usage: install-pilot-chromium.sh [--skip-build] [--quit-running]' \
-    '                                 [--destination <Cockpit.app>]' \
+    '                                 [--destination <Pilot.app>]' \
     '' \
     'Builds the Chromium configuration and installs it to a stable location.' \
-    'Destination defaults to /Applications/Cockpit.app and can also be set with' \
+    'Destination defaults to /Applications/Pilot.app and can also be set with' \
     'BLAU_PILOT_INSTALL_PATH.' \
     '' \
     '--quit-running asks a copy already running from the destination to quit' \
@@ -114,7 +114,7 @@ fi
 # The local build uses an explicit DerivedData directory. Avoid a second Xcode
 # invocation (and package-graph evaluation) just to rediscover this path.
 BUILT_PRODUCTS_DIR="$BLAU_PILOT_DERIVED_DATA/Build/Products/Chromium"
-SOURCE_APP="$BUILT_PRODUCTS_DIR/Cockpit.app"
+SOURCE_APP="$BUILT_PRODUCTS_DIR/Pilot.app"
 [[ -d "$SOURCE_APP" ]] || fail "no built app at $SOURCE_APP (run without --skip-build)"
 
 # Refuse to install something that would not actually run Chromium: the whole

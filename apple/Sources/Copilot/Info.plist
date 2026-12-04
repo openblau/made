@@ -2,23 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-    <key>NSSupportsLiveActivities</key>
-    <true/>
-    <key>BuildPushEnvironment</key>
-    <string>$(BUILD_PUSH_ENVIRONMENT)</string>
-    <key>CFBundleURLTypes</key>
-    <array>
-        <dict>
-            <key>CFBundleURLName</key>
-            <string>app.blau.copilot.build</string>
-            <key>CFBundleURLSchemes</key>
-            <array><string>walkie</string></array>
-        </dict>
-    </array>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleDisplayName</key>
-	<string>Walkie</string>
+	<string>Copilot</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -26,7 +13,18 @@
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
-	<string>Walkie</string>
+	<string>Copilot</string>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>app.blau.plotter.dashboard</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>kneeboard</string>
+			</array>
+		</dict>
+	</array>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -35,32 +33,30 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
 	<false/>
-	<key>LSRequiresIPhoneOS</key>
-	<true/>
-	<key>MinimumOSVersion</key>
-	<string>$(IPHONEOS_DEPLOYMENT_TARGET)</string>
 	<key>NSBonjourServices</key>
 	<array>
+		<string>_blau-frames._tcp</string>
+		<string>_blau-annotate._tcp</string>
 		<string>_blau-sync._tcp</string>
 		<string>_blau-sync._udp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Walkie uses the local network to sync with Cockpit.</string>
-	<key>NSMicrophoneUsageDescription</key>
-	<string>Walkie uses the microphone for push-to-talk audio to Cockpit.</string>
-	<key>UILaunchScreen</key>
+	<string>Copilot connects to your Mac running Pilot over the local network to sync your workspaces, inbox and repository activity.</string>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
+	<key>UIApplicationSceneManifest</key>
 	<dict>
-		<key>UILaunchScreen</key>
-		<dict/>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<false/>
 	</dict>
-	<key>UIRequiredDeviceCapabilities</key>
-	<array>
-		<string>arm64</string>
-	</array>
+	<key>UILaunchScreen</key>
+	<dict/>
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>
 		<string>UIInterfaceOrientationPortraitUpsideDown</string>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
 </dict>
 </plist>

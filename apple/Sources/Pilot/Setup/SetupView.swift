@@ -42,7 +42,7 @@ final class SetupViewController: NSViewController {
     override func loadView() {
         view = NSView(frame: NSRect(origin: .zero, size: Self.windowSize))
         let sidebar = NativeSettingsUI.column(spacing: 16)
-        sidebar.addArrangedSubview(NativeSettingsUI.label("Cockpit", size: 22, weight: .bold))
+        sidebar.addArrangedSubview(NativeSettingsUI.label("Pilot", size: 22, weight: .bold))
         sidebar.addArrangedSubview(NativeSettingsUI.label("Your development environment, ready for takeoff.", color: .secondaryLabelColor))
         for step in SetupStep.allCases {
             let button = NativeSettingsButton("\(step.rawValue + 1)   \(step.title)") { [weak self] in
@@ -56,7 +56,7 @@ final class SetupViewController: NSViewController {
             NativeSettingsUI.fillWidth(button, in: sidebar)
             stepButtons[step] = button
         }
-        sidebar.addArrangedSubview(NativeSettingsUI.label("You can return to setup from the Cockpit menu at any time.", size: 11, color: .secondaryLabelColor))
+        sidebar.addArrangedSubview(NativeSettingsUI.label("You can return to setup from the Pilot menu at any time.", size: 11, color: .secondaryLabelColor))
         let sidebarContainer = NSVisualEffectView()
         sidebarContainer.material = .sidebar
         sidebarContainer.blendingMode = .behindWindow
@@ -157,7 +157,7 @@ final class SetupViewController: NSViewController {
         }
         renderNavigation()
         restoreFocusedAction(focusedAction)
-        if stepChanged { CockpitMotion.reveal(pages) }
+        if stepChanged { PilotMotion.reveal(pages) }
     }
 
     @discardableResult
@@ -194,7 +194,7 @@ final class SetupViewController: NSViewController {
 
     private var pageTitle: String {
         switch progress.step {
-        case .welcome: "Welcome to Cockpit"
+        case .welcome: "Welcome to Pilot"
         case .permissions: "A few permissions. Fewer interruptions."
         case .tools: "Bring your tools along."
         case .ready: "Your workspace is ready."
@@ -205,7 +205,7 @@ final class SetupViewController: NSViewController {
         case .welcome: "Set up the features you use before you start building. Everything here is optional; the terminal and editor are built in."
         case .permissions: "Approve each feature you want to use. macOS asks for each permission separately, and you stay in control."
         case .tools: "We check what is already installed. Use the instructions below to add missing tools, then check again."
-        case .ready: "Review your choices, then open Cockpit. Skipped features can be configured later from Set Up Cockpit."
+        case .ready: "Review your choices, then open Pilot. Skipped features can be configured later from Set Up Pilot."
         }
     }
     private func section(_ title: String, _ views: [NSView]) {
@@ -219,7 +219,7 @@ final class SetupViewController: NSViewController {
         let path = Bundle.main.bundleURL.path
         if !path.hasPrefix("/Applications/"), !path.hasPrefix(NSHomeDirectory() + "/Applications/") {
             section("Install in Applications", [NativeSettingsUI.label(
-                "For reliable updates, drag Cockpit into Applications and open it there before setting up permissions.", color: .secondaryLabelColor
+                "For reliable updates, drag Pilot into Applications and open it there before setting up permissions.", color: .secondaryLabelColor
             )])
         }
         NativeSettingsUI.fillWidth(NativeSettingsUI.label(
@@ -250,7 +250,7 @@ final class SetupViewController: NSViewController {
         identify(companions, "setup.companions")
         pages.addArrangedSubview(companions)
         NativeSettingsUI.fillWidth(NativeSettingsUI.label(
-            "Enable Local Network first. Turning this off keeps Walkie and Kneeboard discovery off at launch.", size: 11, color: .secondaryLabelColor
+            "Enable Local Network first. Turning this off keeps Walkie and Copilot discovery off at launch.", size: 11, color: .secondaryLabelColor
         ), in: pages)
         let refresh = NativeSettingsButton("Refresh Status") { [weak self] in self?.permissions.refresh() }
         let verify = NativeSettingsButton("Check Local Network") { [weak self] in self?.permissions.verifyLocalNetwork() }
@@ -260,7 +260,7 @@ final class SetupViewController: NSViewController {
         identify(verify, "setup.permissions.verifyNetwork")
         pages.addArrangedSubview(NativeSettingsUI.row([refresh, verify]))
         NativeSettingsUI.fillWidth(NativeSettingsUI.label(
-            "If access is already denied, enable Cockpit in System Settings → Privacy & Security. Screen recording may require reopening the app. Website access and new device pairing still ask for your approval.",
+            "If access is already denied, enable Pilot in System Settings → Privacy & Security. Screen recording may require reopening the app. Website access and new device pairing still ask for your approval.",
             size: 11, color: .secondaryLabelColor
         ), in: pages)
     }
@@ -323,7 +323,7 @@ final class SetupViewController: NSViewController {
             refresh, homebrew
         ]))
         NativeSettingsUI.fillWidth(NativeSettingsUI.label(
-            "Run copied commands in Terminal. Install and sign in to your preferred coding agents there as well. Cockpit uses your existing accounts; it does not install tools or change credentials automatically.",
+            "Run copied commands in Terminal. Install and sign in to your preferred coding agents there as well. Pilot uses your existing accounts; it does not install tools or change credentials automatically.",
             size: 11, color: .secondaryLabelColor
         ), in: pages)
     }
@@ -360,7 +360,7 @@ final class SetupViewController: NSViewController {
             checkbox: "Check for updates automatically", checked: updater.automaticallyChecksForUpdates
         ) { [weak self] enabled in self?.updater.automaticallyChecksForUpdates = enabled }, "setup.updates.automatic"))
         NativeSettingsUI.fillWidth(NativeSettingsUI.label(
-            "Updates are verified before installation. You can also use Cockpit → Check for Updates.", size: 11, color: .secondaryLabelColor
+            "Updates are verified before installation. You can also use Pilot → Check for Updates.", size: 11, color: .secondaryLabelColor
         ), in: pages)
         NativeSettingsUI.fillWidth(NativeSettingsUI.label(
             "When connecting a companion, compare the fingerprint on both devices and approve the pairing. Approve USB trust or debugging on each phone you connect.",
@@ -388,7 +388,7 @@ final class SetupViewController: NSViewController {
             }
             identify(next, "setup.navigation.continue")
         } else {
-            next = NativeSettingsButton("Open Cockpit") { [weak self] in
+            next = NativeSettingsButton("Open Pilot") { [weak self] in
                 guard let self, !self.hasFinished else { return }
                 self.hasFinished = true
                 self.permissions.stopProbe()

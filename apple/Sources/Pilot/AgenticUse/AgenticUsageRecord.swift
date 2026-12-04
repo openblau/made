@@ -8,6 +8,8 @@ enum AgenticProvider: String, Sendable, CaseIterable, Codable {
     case cursor
     case grok
     case kimi
+    /// Google's agent CLIs: Antigravity (`agy`) and Gemini CLI.
+    case gemini
 
     var displayName: String {
         switch self {
@@ -16,6 +18,7 @@ enum AgenticProvider: String, Sendable, CaseIterable, Codable {
         case .cursor: "Cursor"
         case .grok: "Grok"
         case .kimi: "Kimi"
+        case .gemini: "Gemini"
         }
     }
 
@@ -27,13 +30,14 @@ enum AgenticProvider: String, Sendable, CaseIterable, Codable {
         case .cursor: "BrandCursor"
         case .grok: "BrandGrok"
         case .kimi: "BrandMoonshot"
+        case .gemini: "BrandGemini"
         }
     }
 }
 
 /// One priced agent-CLI API call, parsed from a local usage log
-/// (`~/.claude/projects`, `~/.codex/sessions`, `~/.grok/sessions`, or
-/// `~/.kimi-code`).
+/// (`~/.claude/projects`, `~/.codex/sessions`, `~/.grok/sessions`,
+/// `~/.kimi-code`, or `~/.gemini`).
 ///
 /// The same call can be replayed into several log files (Claude Code replays
 /// assistant messages; Codex replays session history on resume), so records
@@ -75,9 +79,10 @@ struct AgenticUsageRecord: Sendable, Equatable, Codable {
     var serviceTier: String? = nil
     var inferenceGeo: String? = nil
 
-    /// Cursor uses its own series identity while sharing underlying API rates.
+    /// Cursor and Antigravity resell other providers' models: those keep
+    /// their own series identity while sharing the underlying API rates.
     var pricingModel: String {
-        model.hasPrefix("cursor/") ? String(model.dropFirst("cursor/".count)) : model
+        AgenticModel.resoldModel(model)?.model ?? model
     }
 
     /// Every token the API processed for this call.
@@ -104,6 +109,37 @@ enum AgenticModel {
         return strippingDateSuffix(model)
     }
 
+    /// Canonicalizes a model id logged by the Antigravity CLI. Its ids carry
+    /// the session's reasoning effort ("gemini-4-neon-high"), which selects
+    /// a thinking budget rather than a separately priced model. Claude and
+    /// GPT models it serves are namespaced, like Cursor's, so they chart as
+    /// Antigravity usage instead of merging into Claude Code's or Codex's
+    /// series.
+    static func canonicalizeAntigravity(_ raw: String) -> String {
+        var model = raw
+        for suffix in antigravityEffortSuffixes where model.hasSuffix(suffix) {
+            model = String(model.dropLast(suffix.count))
+            break
+        }
+        return model.hasPrefix("gemini-") ? model : antigravityPrefix + model
+    }
+
+    private static let antigravityEffortSuffixes = ["-minimal", "-low", "-medium", "-xhigh", "-high", "-max"]
+    private static let cursorPrefix = "cursor/"
+    private static let antigravityPrefix = "antigravity/"
+
+    /// Splits a namespaced id ("cursor/gpt-6-sol") into the reseller's name
+    /// and the underlying model, or returns `nil` for a first-party id.
+    static func resoldModel(_ canonical: String) -> (reseller: String, model: String)? {
+        if canonical.hasPrefix(cursorPrefix) {
+            return ("Cursor", String(canonical.dropFirst(cursorPrefix.count)))
+        }
+        if canonical.hasPrefix(antigravityPrefix) {
+            return ("Antigravity", String(canonical.dropFirst(antigravityPrefix.count)))
+        }
+        return nil
+    }
+
     /// Bare aliases occasionally logged in place of full identifiers.
     private static let aliases: [String: String] = [
         "fable": "claude-fable-5",
@@ -127,12 +163,18 @@ enum AgenticModel {
         return String(model.dropLast(9))
     }
 
-    /// Human name for a canonical id: "claude-opus-4-8" -> "Opus 4.8".
-    /// Non-Claude ids are already presentable ("gpt-5.6-sol", "k3") and pass
-    /// through unchanged, as do unrecognized shapes, so nothing renders blank.
+    /// Human name for a canonical id: "claude-opus-4-8" -> "Opus 4.8",
+    /// "gemini-4-neon" -> "Gemini 4 Neon". Other ids are already presentable
+    /// ("gpt-5.6-sol", "k3") and pass through unchanged, as do unrecognized
+    /// shapes, so nothing renders blank.
     static func displayName(for canonical: String) -> String {
-        if canonical.hasPrefix("cursor/") {
-            return "Cursor · " + displayName(for: String(canonical.dropFirst("cursor/".count)))
+        if let resold = resoldModel(canonical) {
+            return resold.reseller + " · " + displayName(for: resold.model)
+        }
+        if canonical.hasPrefix("gemini-") {
+            return canonical.split(separator: "-")
+                .map { $0.prefix(1).uppercased() + $0.dropFirst() }
+                .joined(separator: " ")
         }
         guard canonical.hasPrefix("claude-") else { return canonical }
         let parts = canonical.dropFirst("claude-".count).split(separator: "-")
@@ -190,6 +232,12 @@ enum AgenticModel {
         "moonshot-ai/kimi-k3",
         "kimi-for-coding",
         "kimi-for-coding-highspeed",
+        "gemini-4-neon",
+        "gemini-4-carbon",
+        "gemini-4-argon",
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemini-3.1-pro-preview",
     ]
 
     /// Sort key into `presentationOrder`; unknown models share the tail slot.

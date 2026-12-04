@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-@testable import Copilot
+@testable import Walkie
 
 @Suite("Dashboard snapshot store", .serialized)
 struct DashboardSnapshotStoreTests {

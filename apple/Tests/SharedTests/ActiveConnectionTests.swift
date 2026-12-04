@@ -1,5 +1,5 @@
 import XCTest
-@testable import Copilot
+@testable import Walkie
 
 final class ActiveConnectionTests: XCTestCase {
     private final class Connection {

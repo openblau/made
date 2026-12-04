@@ -225,7 +225,7 @@ final class AgentChatActionButton: NSButton {
         super.init(frame: .zero)
         self.title = title
         bezelStyle = .rounded
-        font = CockpitTypography.font(size: 13)
+        font = PilotTypography.font(size: 13)
         target = self
         self.action = #selector(performAction)
     }
@@ -264,7 +264,7 @@ final class AgentChatBackgroundView: NSView {
 
     private func updateBackground() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = NSColor.textBackgroundColor.cgColor
+            layer?.backgroundColor = PilotPageCard.fillColor.cgColor
         }
     }
 }
@@ -282,7 +282,7 @@ final class AgentChatTabBadge: NSView {
     init(paneID: UUID) {
         self.paneID = paneID
         super.init(frame: .zero)
-        label.font = CockpitTypography.font(size: 10, weight: .semibold)
+        label.font = PilotTypography.font(size: 10, weight: .semibold)
         spinner.style = .spinning
         spinner.controlSize = .mini
         spinner.isDisplayedWhenStopped = false
@@ -339,7 +339,7 @@ final class AgentChatTabBadge: NSView {
         }
     }
 
-    @objc private func updateFont() { label.font = CockpitTypography.font(size: 10, weight: .semibold) }
+    @objc private func updateFont() { label.font = PilotTypography.font(size: 10, weight: .semibold) }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()

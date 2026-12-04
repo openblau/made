@@ -20,7 +20,7 @@ final class PilotSettingsViewController: NSViewController, NSTableViewDataSource
         Section(id: SettingsTab.drones, title: "Drones", symbol: "antenna.radiowaves.left.and.right",
                 searchTerms: "Drones remote workers pairing Bonjour"),
         Section(id: SettingsTab.usage, title: "Usage", symbol: "chart.bar",
-                searchTerms: "Usage subscriptions API credits billing Claude Codex Kimi Grok Cursor setup sign in")
+                searchTerms: "Usage subscriptions API credits billing Claude Codex Kimi Grok Cursor Gemini Antigravity setup sign in")
     ]
     private let updater: SPUUpdater
     private let droneStore: DroneStore
@@ -154,7 +154,7 @@ final class PilotSettingsViewController: NSViewController, NSTableViewDataSource
         separator.heightAnchor.constraint(equalToConstant: 16).isActive = true
         let navigation = NativeSettingsUI.row([backButton, separator, forwardButton], spacing: 1)
         navigation.edgeInsets = NSEdgeInsets(top: 1, left: 3, bottom: 1, right: 3)
-        let capsule = CockpitGlassView(content: navigation, cornerRadius: 15, interactive: true)
+        let capsule = PilotGlassView(content: navigation, cornerRadius: 15, interactive: true)
         capsule.setAccessibilityElement(false)
         pageTitle.maximumNumberOfLines = 1
         pageTitle.lineBreakMode = .byTruncatingTail
@@ -335,7 +335,7 @@ final class PilotSettingsViewController: NSViewController, NSTableViewDataSource
         field.maximumNumberOfLines = 1
         field.lineBreakMode = .byTruncatingTail
         let icon = NSImageView(image: NSImage(systemSymbolName: section.symbol, accessibilityDescription: nil) ?? NSImage())
-        let zoom = CGFloat(CockpitUIZoomController.shared.factor)
+        let zoom = CGFloat(PilotUIZoomController.shared.factor)
         icon.symbolConfiguration = .init(pointSize: 16 * zoom, weight: .regular)
         icon.contentTintColor = .controlAccentColor
         icon.setAccessibilityElement(false)
@@ -360,10 +360,10 @@ final class PilotSettingsViewController: NSViewController, NSTableViewDataSource
     func controlTextDidChange(_ notification: Notification) { updateFilter() }
 
     @objc private func refreshTypography() {
-        search.font = CockpitTypography.font(size: NSFont.systemFontSize)
+        search.font = PilotTypography.font(size: NSFont.systemFontSize)
         search.currentEditor()?.font = search.font
         search.invalidateIntrinsicContentSize()
-        let font = CockpitTypography.font(size: 13)
+        let font = PilotTypography.font(size: 13)
         table.rowHeight = max(28, font.ascender - font.descender + 13)
         if isViewLoaded { table.reloadData(); reselectCurrentRow() }
     }
@@ -380,7 +380,7 @@ final class PilotSettingsViewController: NSViewController, NSTableViewDataSource
     private func updateSidebarEmphasis() {
         for row in 0..<table.numberOfRows {
             guard let cell = table.view(atColumn: 0, row: row, makeIfNecessary: false) as? NSTableCellView,
-                  let field = cell.textField as? CockpitLabel, filtered.indices.contains(row) else { continue }
+                  let field = cell.textField as? PilotLabel, filtered.indices.contains(row) else { continue }
             field.fontWeight = filtered[row].id == currentSection ? .semibold : .regular
         }
     }

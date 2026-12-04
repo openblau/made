@@ -383,7 +383,7 @@ final class AgentStatusDotView: NSView {
 @MainActor
 enum AgentChatText {
     static func font(_ size: CGFloat, _ weight: NSFont.Weight = .regular, monospaced: Bool = false) -> NSFont {
-        CockpitTypography.font(size: size, weight: weight, monospaced: monospaced)
+        PilotTypography.font(size: size, weight: weight, monospaced: monospaced)
     }
 
     /// A non-editable label. Single-line labels truncate their tail; wrapping
@@ -520,7 +520,7 @@ final class AgentChatClosureButton: NSButton {
 
     /// Cached cell size of a `link` button titled `title` (static layouts).
     static func linkSize(_ title: String, size: CGFloat = 12) -> NSSize {
-        let key = "\(title)#\(size)#\(CockpitUIZoomController.shared.factor)"
+        let key = "\(title)#\(size)#\(PilotUIZoomController.shared.factor)"
         if let cached = linkSizes[key] { return cached }
         let value = link(title, size: size).cellSize
         if linkSizes.count > 256 { linkSizes.removeAll(keepingCapacity: true) }

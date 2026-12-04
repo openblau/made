@@ -49,7 +49,7 @@ actor CursorUsageHistory {
         let covered = coveredStart.map { $0 <= start } ?? false
         if covered, let fetchedAt, end.timeIntervalSince(fetchedAt) < 600 { return cached }
         guard let session = session(), !session.isExpired(at: end) else {
-            cached = Result(warning: "Cursor history unavailable. Sign in to Cursor, then refresh.")
+            cached = Result()
             coveredStart = nil
             fetchedAt = nil
             retryAt = end.addingTimeInterval(120)

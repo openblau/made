@@ -2,7 +2,7 @@ import Foundation
 @testable import Pilot
 
 /// Stable asset names are the contract with the website. Keep fixtures in the
-/// test bundle; none of this data ships in Cockpit or touches a real workspace.
+/// test bundle; none of this data ships in Pilot or touches a real workspace.
 enum SnapshotScene: String, CaseIterable, Codable {
     case workspace
     case editor

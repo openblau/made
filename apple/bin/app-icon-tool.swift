@@ -34,8 +34,8 @@ private let masterURL = appleRoot.appendingPathComponent("Brand/AppIconMaster.pn
 
 private let macCatalog = "Sources/Pilot/Assets.xcassets/AppIcon.appiconset"
 private let iOSCatalogs = [
+    "Sources/Walkie/Assets.xcassets/AppIcon.appiconset",
     "Sources/Copilot/Assets.xcassets/AppIcon.appiconset",
-    "Sources/Plotter/Assets.xcassets/AppIcon.appiconset",
 ]
 private let watchCatalog = "Sources/Wingman/Wingman Watch App/Assets.xcassets/AppIcon.appiconset"
 
@@ -286,7 +286,7 @@ private func validateProjectSelection() throws {
     }
     let targets = String(project[targetSection.upperBound...])
     let selections = [
-        "Pilot": "Cockpit", "Copilot": "Walkie", "Plotter": "Kneeboard", "Wingman Watch App": "AppIcon"
+        "Pilot": "Pilot", "Walkie": "Walkie", "Copilot": "Copilot", "Wingman Watch App": "Trigger"
     ]
     for (target, icon) in selections {
         let escaped = NSRegularExpression.escapedPattern(for: target)

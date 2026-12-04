@@ -46,6 +46,7 @@ BRANDS = [
     ("moonshotai.svg", "BrandMoonshot", "moonshot", None, "Moonshot AI logomark. " + SIMPLE),
     ("grok.svg", "BrandGrok", "grok", "evenodd", "Grok logomark. " + LOBE),
     ("cursor.svg", "BrandCursor", "cursor", None, "Cursor logomark. " + SIMPLE),
+    ("googlegemini.svg", "BrandGemini", "gemini", None, "Google Gemini logomark. " + SIMPLE),
 ]
 
 # ---- minimal SVG path parsing (absolute+relative, with arcs) ----

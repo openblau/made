@@ -291,7 +291,7 @@ struct AgentRedactionTests {
             "commit 3f9c1a2b7d4e5f60718293a4b5c6d7e8f9012345",
             "git checkout 3f9c1a2",
             "/Users/me/src/made/apple/Sources/Pilot/AgentChat/AgentTranscript.swift",
-            "~/Library/Application Support/Cockpit/sessions.json",
+            "~/Library/Application Support/Pilot/sessions.json",
             "pip install scikit-learn sk-learn",
             "The token is invalid; please sign in again.",
             "key: ArrowUp",

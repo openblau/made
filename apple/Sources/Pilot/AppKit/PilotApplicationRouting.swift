@@ -4,9 +4,9 @@ import AppKit
 extension PilotApp {
     func remoteInputSurface() -> WorkspacePaneSurface {
         // A sheet or Settings can be key while its parent workspace window is
-        // still AppKit's main window, so consult both while Cockpit is active.
+        // still AppKit's main window, so consult both while Pilot is active.
         // Once the phone takes focus, rely on activation events remembered by
-        // `CockpitWindowController`; AppKit may no longer expose a key window.
+        // `PilotWindowController`; AppKit may no longer expose a key window.
         var activeWindows = [NSApp.keyWindow].compactMap { $0 }
         if NSApp.isActive, let mainWindow = NSApp.mainWindow {
             activeWindows.append(mainWindow)
@@ -182,14 +182,14 @@ extension PilotApp {
             defer { self.refreshPresentations() }
             switch message {
             case .selectWorkspace(let sel):
-                // Workspace selection follows the active Cockpit window.
+                // Workspace selection follows the active Pilot window.
                 selectRemoteWorkspace(sel.workspaceID, on: remoteInputSurface())
             case .selectTab(let sel):
                 if sel.workspaceID == WorkspaceStore.remoteDesktopWorkspaceID {
                     _ = store.selectRemoteDesktopTab(sel.tabID)
                     return
                 }
-                // Focus the workspace and tab selected on Copilot.
+                // Focus the workspace and tab selected on Walkie.
                 store.selectWorkspace(sel.workspaceID)
                 if let workspace = store.workspaces.first(where: { $0.id == sel.workspaceID }),
                    workspace.panes.contains(where: { $0.id == sel.tabID }) {
@@ -230,14 +230,14 @@ extension PilotApp {
             case .terminalInput(.enter):
                 walkieDeliveryQueue.enterSelection()
             case .deviceKey(let announce):
-                // Auto-exchange device keys with Copilot (issue #51).
+                // Auto-exchange device keys with Walkie (issue #51).
                 secureIdentity.receive(announce)
             }
         }
         syncService.start()
 
         // Re-broadcast workspace state only when it actually changed; the 1s
-        // tick otherwise encoded + sent an identical payload to Copilot every
+        // tick otherwise encoded + sent an identical payload to Walkie every
         // second for the whole session. Reset on disconnect so a reconnecting
         // peer always gets a fresh snapshot.
         @MainActor final class LastBroadcast {

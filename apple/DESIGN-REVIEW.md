@@ -1,6 +1,6 @@
-# Cockpit AppKit design review
+# Pilot AppKit design review
 
-Reviewed November 5, 2026, using `b:zandesign`, adapted to native macOS. Scope: the Cockpit presentation in `Sources/Pilot`, shared glass metrics, and its native test fixtures. This is a review of the current migration checkout; the recommendations below are not an assertion that every item has been implemented.
+Reviewed November 5, 2026, using `b:zandesign`, adapted to native macOS. Scope: the Pilot presentation in `Sources/Pilot`, shared glass metrics, and its native test fixtures. This is a review of the current migration checkout; the recommendations below are not an assertion that every item has been implemented.
 
 ## Verdict
 
@@ -19,7 +19,7 @@ Severity follows the skill catalog; P0 here means a blocking usability finding f
 | F05 · Resolved | HIER-1 | `AgenticUse/AgenticUseKPICards.swift:29`; `agentic-use-1000-dark.png` | Five 140 pt KPI cards become two tall rows in a narrower window, delaying the main chart and model detail. The supplied SwiftUI reference is much denser. | Introduce a compact 96 pt KPI layout with a 22 pt value, 12 pt inset, and delta/caption on one line; wrap columns when values would truncate. |
 | F06 · Resolved | LAY-1 | `PullRequestListView.swift:482`, `Docker/DockerView.swift:285`; `workspace-1440-dark.png`, `docker-1440-dark.png` | Each inspector item and container is a large filled card, making ordinary lists visually heavy. Inspector rows reserve 88 pt even for short text. | Keep the native tables; use content-sized, approximately 60–64 pt inspector rows and 56 pt container rows. Reserve strong fill for selection/hover, retaining group headings and status symbols. |
 | F07 · Resolved | LAY-6 | `AgenticUse/AgenticUseView.swift:350`, `AgenticUse/AgenticUseTopModels.swift:93` | The two-column dashboard begins at 1,080 pt, where the model card can be narrower than its compact table. Horizontal scrolling is then needed despite the surrounding desktop layout. | Derive the two-column breakpoint from both cards' minimum useful widths and use the same calculation for height and layout. |
-| F08 · Resolved | TYPE-4 | `UIZoom.swift:108`, `NewWorkspaceSheet.swift:30`, `NativeSettingsSupport.swift:5` | Zoom is centralized, but typography roles are not. Multiple helpers accept arbitrary sizes, and some dialog fonts bypass zoom. | Add named `body`, `caption`, `sectionTitle`, `windowTitle`, and `metric` roles to `CockpitTypography`; keep system control sizes where AppKit owns the control geometry. [Source](https://x.com/zander_supafast/status/1803372068186083545). |
+| F08 · Resolved | TYPE-4 | `UIZoom.swift:108`, `NewWorkspaceSheet.swift:30`, `NativeSettingsSupport.swift:5` | Zoom is centralized, but typography roles are not. Multiple helpers accept arbitrary sizes, and some dialog fonts bypass zoom. | Add named `body`, `caption`, `sectionTitle`, `windowTitle`, and `metric` roles to `PilotTypography`; keep system control sizes where AppKit owns the control geometry. [Source](https://x.com/zander_supafast/status/1803372068186083545). |
 
 ### F01 — Keep chart colors separate from text colors
 
@@ -70,7 +70,7 @@ Retain native secure entry, Return-to-connect, focus rings, and field accessibil
 
 Evidence: compare the empty slot in [light](.build/design-review/remote-desktop-1440-light.png) and [dark](.build/design-review/remote-desktop-1440-dark.png). `RemoteDesktopDropView` is a plain `NSView`; its background and border `CGColor`s are assigned once while building the grid. The mode-switch sequence leaves the dark fill behind. This is supported by both source and capture, unlike the sidebar vibrancy capture limitation described below. [COL-2 source](https://x.com/zander_supafast/status/1875103802082382115).
 
-Move the layer color assignments from the controller into the drop view and use the pattern already present in `CockpitCardView`:
+Move the layer color assignments from the controller into the drop view and use the pattern already present in `PilotCardView`:
 
 ```swift
 override func viewDidChangeEffectiveAppearance() {
@@ -135,8 +135,8 @@ Also account for a non-overlay vertical scroller when calculating the final mini
 ## Systemic recommendations
 
 1. **Keep the native glass boundary.** `NSToolbar`, `NSSplitViewItem(sidebarWithViewController:)`, `NSSplitViewItem(inspectorWithViewController:)`, `NSGlassEffectView`, and PaperKit supply the chrome. Keep document, terminal, chart and table surfaces opaque and readable. Avoid adding full-window blur layers to imitate the reference.
-2. **Extend the existing tokens.** Build on `LiquidGlassMetrics` and `CockpitTypography`; introduce density and semantic type roles rather than a second theme system. Apply tokens to app-authored layout, not undocumented native control internals.
-3. **Centralize appearance-aware surfaces and labelled fields.** The shared `CockpitCardView` already refreshes layer colors correctly. Reuse that approach in remote, runner and inspector surfaces. A reusable labelled-field wrapper can retain native focus and secure-entry behavior.
+2. **Extend the existing tokens.** Build on `LiquidGlassMetrics` and `PilotTypography`; introduce density and semantic type roles rather than a second theme system. Apply tokens to app-authored layout, not undocumented native control internals.
+3. **Centralize appearance-aware surfaces and labelled fields.** The shared `PilotCardView` already refreshes layer colors correctly. Reuse that approach in remote, runner and inspector surfaces. A reusable labelled-field wrapper can retain native focus and secure-entry behavior.
 4. **Keep layout and data work separate.** Preserve native table/collection reuse, retained editors, model identity and visibility-scoped observation. Appearance changes should update colors/fonts and layout without restarting sessions, rescanning history, or replacing the editor.
 5. **Use native motion and feedback.** Keep normal split-view collapse, native button states and sheet transitions. Do not add delays to tab/sidebar selection to make the app feel animated. The 100–500 ms waits used for screenshots and animation assertions remain test-only.
 
@@ -147,7 +147,7 @@ Verified clean in the sampled flows: explicit action labels and destructive conf
 These are native macOS observations and fixes, not invented catalog checks.
 
 - **Hidden-sidebar blur fixed.** The native animated hide reproduced a 180 pt stale left inset before any resize. The body used `NSBackgroundExtensionView` plus automatic split-item safe-area adjustment, allowing mirrored/blurred content to occupy that space. The body now uses a plain native host pinned to its safe area; the native sidebar and inspector retain their materials. The regression test checks both content edges immediately after hiding and again after resizing.
-- **Drawing covers the full window.** The PaperKit overlay is retained by `CockpitWindowController` and placed above the window content's enclosing view. It covers the toolbar, sidebar, working content and inspector, follows window resizing, and is removed on Done/Escape or window close. It stays in the same window as the content so it belongs to that window's capture. Tests verify bounds, PaperKit canvas size, and hit testing in all three chrome regions.
+- **Drawing covers the full window.** The PaperKit overlay is retained by `PilotWindowController` and placed above the window content's enclosing view. It covers the toolbar, sidebar, working content and inspector, follows window resizing, and is removed on Done/Escape or window close. It stays in the same window as the content so it belongs to that window's capture. Tests verify bounds, PaperKit canvas size, and hit testing in all three chrome regions.
 - **Toolbar placement has a width tradeoff.** Keeping the launcher group and annotation control on the inspector side currently reserves at least 440 pt for that column. At narrower widths this reduces working area. Treat a future compact toolbar/overflow treatment as a deliberate design decision, with the inspector toggle always reachable.
 - **AppKit is preserved.** The presentation boundary check covers 249 Pilot Swift sources and finds no app-owned SwiftUI imports/hosting views. Native AppKit controls may use Apple's own internal hosting implementation; that is outside the app's presentation boundary.
 - **Performance evidence has limits.** The existing [panel benchmark](../docs/benchmarks/cockpit-appkit.md) records faster resize/layout in all nine measured AppKit fixtures, but mixed construction costs and outstanding Notes/Usage/Actions concerns. The later consistency follow-up repeated the optimized comparison and found mixed, noisy results; it does not claim a whole-app speedup. The [migration contract](../docs/appkit-migration.md) still governs launch, input latency, streaming, hidden sessions and GPU profiling.

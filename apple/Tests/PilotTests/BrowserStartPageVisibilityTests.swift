@@ -325,6 +325,22 @@ struct BrowserLassoTests {
     }
 
     @Test
+    func escapeExitsLassoOnlyInTheSelectedAnnotatingBrowser() {
+        #expect(BrowserWebShortcutPolicy.exitsAnnotation(
+            isPaneSelected: true, annotateMode: true, keyCode: 53, hasModifiers: false
+        ))
+        #expect(!BrowserWebShortcutPolicy.exitsAnnotation(
+            isPaneSelected: true, annotateMode: false, keyCode: 53, hasModifiers: false
+        ))
+        #expect(!BrowserWebShortcutPolicy.exitsAnnotation(
+            isPaneSelected: false, annotateMode: true, keyCode: 53, hasModifiers: false
+        ))
+        #expect(!BrowserWebShortcutPolicy.exitsAnnotation(
+            isPaneSelected: true, annotateMode: true, keyCode: 53, hasModifiers: true
+        ))
+    }
+
+    @Test
     func reloadShortcutTargetsOnlyTheSelectedBrowser() {
         #expect(BrowserWebShortcutPolicy.handlesReload(
             isPaneSelected: true,

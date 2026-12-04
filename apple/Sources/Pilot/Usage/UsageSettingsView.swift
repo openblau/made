@@ -66,15 +66,15 @@ final class UsageSettingsViewController: NSViewController {
             statuses[account] = status
         }
         let providers = NativeSettingsUI.group("Subscriptions", providerRows)
-        providers.toolTip = "All providers are disabled by default. Cockpit does not read auth files, query Keychain, or make usage requests until you enable that provider. Cockpit keeps no token store of its own; the only credentials it ever writes are Grok's and Kimi's rotated tokens, back into each CLI's own credential file."
+        providers.toolTip = "All providers are disabled by default. Pilot does not read auth files, query Keychain, run a provider's CLI, or make usage requests until you enable that provider. Pilot keeps no token store of its own; the only credentials it ever writes are Grok's and Kimi's rotated tokens, back into each CLI's own credential file."
         stack.addArrangedSubview(providers)
         let guide = InspectorNativeUI.label(
-            "Enable the subscriptions you use. Turning one off hides its card and stops Cockpit from reading its credentials or requesting its usage.",
+            "Enable the subscriptions you use. Turning one off hides its card and stops Pilot from reading its credentials or requesting its usage.",
             size: 11, color: .secondaryLabelColor, defaults: defaults
         )
         stack.addArrangedSubview(guide)
         let cursorHelp = InspectorNativeUI.label(
-            "Cockpit uses your Cursor desktop session. Open Cursor and sign in there, even if cursor.com or the agent CLI already says you’re connected. macOS may ask to unlock Cursor’s saved session. Updating the agent CLI is not required.",
+            "Pilot uses your Cursor desktop session. Open Cursor and sign in there, even if cursor.com or the agent CLI already says you’re connected. macOS may ask to unlock Cursor’s saved session. Updating the agent CLI is not required.",
             size: 11, color: .secondaryLabelColor, defaults: defaults
         )
         let openCursor = InspectorActionButton("Open Cursor", symbol: "arrow.up.forward.app") {
@@ -187,8 +187,8 @@ final class UsageSettingsViewController: NSViewController {
     }
 
     private func resizeFonts(in view: NSView, ratio: Double) {
-        // Cockpit labels and settings buttons follow zoom on their own.
-        if let control = view as? NSControl, !(control is CockpitLabel), !(control is NativeSettingsButton), let font = control.font {
+        // Pilot labels and settings buttons follow zoom on their own.
+        if let control = view as? NSControl, !(control is PilotLabel), !(control is NativeSettingsButton), let font = control.font {
             control.font = NSFontManager.shared.convert(font, toSize: font.pointSize * ratio)
         }
         view.subviews.forEach { resizeFonts(in: $0, ratio: ratio) }
@@ -203,7 +203,11 @@ final class UsageSettingsViewController: NSViewController {
         } else if let value = signedIn[account] {
             switch value {
             case .available:
-                status?.stringValue = account == .cursor ? "Desktop session ready" : "Credentials found"
+                status?.stringValue = switch account {
+                case .cursor: "Desktop session ready"
+                case .gemini: "Antigravity CLI found"
+                default: "Credentials found"
+                }
                 status?.textColor = .systemGreen
             case .needsSetup(let message):
                 status?.stringValue = message
@@ -263,6 +267,10 @@ final class UsageSettingsViewController: NSViewController {
                 }
             case .kimi:
                 found = UsageSessions.KimiSession.load().map { !$0.isExpired || $0.canRefresh } ?? false
+            case .gemini:
+                // Finding the CLI is all that can be known without running
+                // it; the card reports a signed-out CLI when it does.
+                found = await GeminiUsageAdapter.locateExecutable() != nil
             }
             return found ? .available : .needsSetup(account.signInMessage)
         }.value

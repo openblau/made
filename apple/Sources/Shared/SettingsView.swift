@@ -1,6 +1,6 @@
 import SwiftUI
 
-// A shared, extensible Settings surface for Copilot, Pilot, and Plotter.
+// A shared, extensible Settings surface for Walkie, Pilot, and Copilot.
 //
 // `SettingsSections` is the cross-platform body (a set of `Section`s meant to
 // live inside a `Form`); it's the container we add to over time. It currently
@@ -9,14 +9,14 @@ import SwiftUI
 // and an About section.
 //
 // Identity & Keys only appears when a `SecureIdentity` is in the environment
-// (Copilot, Pilot); Plotter, which doesn't pair keys, shows just About.
+// (Walkie, Pilot); Copilot, which doesn't pair keys, shows just About.
 //
 // The iOS apps present it as a sheet via `SettingsButton`/`SettingsScreen`;
 // Pilot drops `SettingsSections` into a macOS `Settings { }` scene.
 
 /// The settings sections shared across all three apps. Place inside a `Form`.
 struct SettingsSections: View {
-    /// Provided by Copilot/Pilot; absent on Plotter (which doesn't pair keys).
+    /// Provided by Walkie/Pilot; absent on Copilot (which doesn't pair keys).
     @Environment(SecureIdentity.self) private var identity: SecureIdentity?
 
     var body: some View {
@@ -123,7 +123,7 @@ private extension View {
 }
 
 #if os(iOS)
-/// Self-contained "•••" button for the iOS apps (Copilot, Plotter): tapping it
+/// Self-contained "•••" button for the iOS apps (Walkie, Copilot): tapping it
 /// presents the shared settings in a sheet. Owns its own presentation state, so
 /// a host only needs to drop it into a toolbar or overlay.
 struct SettingsButton: View {

@@ -5,12 +5,12 @@ import UniformTypeIdentifiers
 /// Mock-ups studio: canvas, device, and layouts on the left; the shared 3D
 /// artboard with its position controls beneath; backdrop and shadow on the right.
 @MainActor
-final class MockupsViewController: NSViewController, CockpitPanePresenting, CockpitPageToolbarProviding {
+final class MockupsViewController: NSViewController, PilotPanePresenting, PilotPageToolbarProviding {
     let document = MockupDocument()
     private let defaults: UserDefaults
     private let observation = RRObservation()
-    private let filters = CockpitToolbarGroups()
-    private let actions = CockpitToolbarGroups()
+    private let filters = PilotToolbarGroups()
+    private let actions = PilotToolbarGroups(trailingActions: true)
     var pageToolbarView: NSView { loadViewIfNeeded(); return filters }
     var pageToolbarTrailingView: NSView? { loadViewIfNeeded(); return actions }
 
@@ -94,9 +94,7 @@ final class MockupsViewController: NSViewController, CockpitPanePresenting, Cock
     required init?(coder: NSCoder) { nil }
 
     override func loadView() {
-        let root = RRBackgroundView()
-        root.fillColor = NSColor(white: 0.07, alpha: 1)
-        view = root
+        view = RRBackgroundView()
         view.setAccessibilityIdentifier("mockups.root")
 
         // Photo and Video are two views of the page, so they read as tabs.
@@ -130,15 +128,20 @@ final class MockupsViewController: NSViewController, CockpitPanePresenting, Cock
         stage.onLoadFailure = { [weak self] in self?.status.stringValue = $0 }
         stage.onTimeUpdate = { [weak self] _ in self?.timeline.updatePlayhead() }
 
-        let rail = buildRail()
-        let inspector = buildInspector()
-        let position = buildPositionPanel()
-        let centerColumn = RRUI.stack([center, position, timeline], spacing: CockpitPageLayout.sectionGap)
+        let rail = PilotCardView(content: buildRail(), padding: 0)
+        let inspector = PilotCardView(content: buildInspector(), padding: 0)
+        let position = PilotCardView(content: buildPositionPanel(), padding: 0)
+        for card in [rail, inspector, position] {
+            card.fillColor = PilotPageCard.fillColor
+            card.cornerRadius = LiquidGlassMetrics.Radius.panel
+            PilotPageCard.round(card, radius: card.cornerRadius)
+        }
+        let centerColumn = RRUI.stack([center, position, timeline], spacing: PilotPageLayout.sectionGap)
         centerColumn.alignment = .centerX
         for item in [center, position, timeline] { item.widthAnchor.constraint(equalTo: centerColumn.widthAnchor).isActive = true }
         center.setContentHuggingPriority(.defaultLow, for: .vertical)
 
-        let columns = RRUI.stack([rail, centerColumn, inspector], axis: .horizontal, spacing: 0)
+        let columns = RRUI.stack([rail, centerColumn, inspector], axis: .horizontal, spacing: PilotPageLayout.sectionGap)
         columns.alignment = .top
         columns.distribution = .fill
         for column in [rail, centerColumn, inspector] {
@@ -146,7 +149,7 @@ final class MockupsViewController: NSViewController, CockpitPanePresenting, Cock
         }
         rail.widthAnchor.constraint(equalToConstant: 220).isActive = true
         inspector.widthAnchor.constraint(equalToConstant: 280).isActive = true
-        RRUI.pin(columns, to: view)
+        RRUI.pin(columns, to: view, insets: PilotPageLayout.pageInsets)
         refreshControls()
     }
 
@@ -202,10 +205,11 @@ final class MockupsViewController: NSViewController, CockpitPanePresenting, Cock
         devicePopup.setAccessibilityLabel("Device model")
         devicePopup.setAccessibilityIdentifier("mockups.device-picker")
         finishRow.orientation = .horizontal
-        finishRow.spacing = CockpitPageLayout.controlGap
+        finishRow.spacing = PilotPageLayout.controlGap
         gallery.orientation = .vertical
         gallery.alignment = .centerX
-        gallery.spacing = CockpitPageLayout.controlGap
+        gallery.spacing = PilotPageLayout.controlGap
+        gallery.edgeInsets = PilotPageLayout.panelInsets
         let scroll = Self.scrolling(gallery)
         scroll.setAccessibilityIdentifier("mockups.layouts")
         screenPopup.controlSize = .small
@@ -215,10 +219,10 @@ final class MockupsViewController: NSViewController, CockpitPanePresenting, Cock
         screenPopup.setAccessibilityIdentifier("mockups.screen-picker")
         let clear = RRButton("Clear", symbol: "xmark") { [weak self] in self?.document.screenshot = nil }
         chooseScreenshot.title = "Choose…"
-        for button in [chooseScreenshot, clear] { button.applyCockpitGlassStyle() }
+        for button in [chooseScreenshot, clear] { button.applyPilotGlassStyle() }
         for popup in [aspectPopup, devicePopup, screenPopup] {
             popup.controlSize = .regular
-            popup.applyCockpitGlassStyle()
+            popup.applyPilotGlassStyle()
         }
         chooseScreenshot.toolTip = "Choose a screenshot, or drop or paste an image onto the canvas"
         let stack = RRUI.stack([
@@ -226,13 +230,16 @@ final class MockupsViewController: NSViewController, CockpitPanePresenting, Cock
             RRUI.label("Device", size: 15, weight: .semibold), devicePopup, finishRow,
             RRUI.label("Screen", size: 15, weight: .semibold), screenPopup,
             RRUI.stack([chooseScreenshot, clear], axis: .horizontal),
-            RRUI.label("Layouts", size: 15, weight: .semibold), scroll,
-        ], spacing: CockpitPageLayout.controlGap)
-        stack.edgeInsets = CockpitPageLayout.panelInsets
-        for child in [aspectPopup, devicePopup, screenPopup, scroll] {
-            child.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -2 * CockpitPageLayout.margin).isActive = true
+            RRUI.label("Layouts", size: 15, weight: .semibold),
+        ], spacing: PilotPageLayout.controlGap)
+        stack.edgeInsets = PilotPageLayout.panelInsets
+        stack.edgeInsets.bottom = 0
+        for child in [aspectPopup, devicePopup, screenPopup] {
+            child.widthAnchor.constraint(equalTo: stack.widthAnchor, constant: -2 * PilotPageLayout.margin).isActive = true
         }
-        return stack
+        let rail = RRUI.stack([stack, scroll], spacing: 0)
+        RRUI.fillWidth(rail)
+        return rail
     }
 
     /// Device pose controls in a strip under the canvas, three to a row.
@@ -260,7 +267,7 @@ final class MockupsViewController: NSViewController, CockpitPanePresenting, Cock
             row([Self.labeled("Move X", positionX), Self.labeled("Move Y", positionY), Self.labeled("Size", scale)]),
             row([openRow, status, NSView()]),
         ], spacing: 8)
-        stack.edgeInsets = NSEdgeInsets(top: 0, left: CockpitPageLayout.margin, bottom: 0, right: CockpitPageLayout.margin)
+        stack.edgeInsets = PilotPageLayout.panelInsets
         stack.setAccessibilityIdentifier("mockups.position")
         RRUI.fillWidth(stack)
         stack.setContentHuggingPriority(.required, for: .vertical)
@@ -268,16 +275,13 @@ final class MockupsViewController: NSViewController, CockpitPanePresenting, Cock
     }
 
     private static func scrolling(_ content: NSView) -> NSScrollView {
-        let scroll = CockpitUI.scrollView(documentView: content)
+        let scroll = PilotUI.scrollView(documentView: content)
         // A flipped clip view anchors short and tall columns at the top;
         // AppKit's default clip view starts a scroll view at the bottom.
         let clip = MockupFlippedClipView()
         clip.drawsBackground = false
         scroll.contentView = clip
         scroll.documentView = content
-        // Swatch height depends on the viewport width. Reserve the legacy
-        // scrollbar gutter so showing it cannot change whether it is needed.
-        scroll.autohidesScrollers = false
         scroll.automaticallyAdjustsContentInsets = false
         content.translatesAutoresizingMaskIntoConstraints = false
         NSLayoutConstraint.activate([
@@ -291,14 +295,14 @@ final class MockupsViewController: NSViewController, CockpitPanePresenting, Cock
 
     private func buildInspector() -> NSView {
         styleControl.controlSize = .large
-        styleControl.applyCockpitGlassStyle()
+        styleControl.applyPilotGlassStyle()
         styleControl.target = self
         styleControl.action = #selector(changeStyle)
         styleControl.setAccessibilityLabel("Background style")
         swatches.onSelect = { [weak self] index in self?.selectSwatch(index) }
         for format in MockupColorFormat.allCases { colorFormatPopup.addItem(withTitle: format.rawValue) }
         colorFormatPopup.controlSize = .regular
-        colorFormatPopup.applyCockpitGlassStyle()
+        colorFormatPopup.applyPilotGlassStyle()
         colorFormatPopup.target = self
         colorFormatPopup.action = #selector(changeColorFormat)
         colorFormatPopup.setAccessibilityLabel("Color format")
@@ -315,7 +319,7 @@ final class MockupsViewController: NSViewController, CockpitPanePresenting, Cock
         displayP3Toggle.action = #selector(toggleDisplayP3)
         displayP3Toggle.setAccessibilityLabel("Display P3")
         displayP3Toggle.toolTip = "Pick backdrop colors in the wide Display P3 gamut instead of sRGB"
-        chooseBackground.applyCockpitGlassStyle()
+        chooseBackground.applyPilotGlassStyle()
         let stack = RRUI.stack([
             RRUI.label("Backdrop", size: 15, weight: .semibold),
             styleControl,
@@ -324,8 +328,8 @@ final class MockupsViewController: NSViewController, CockpitPanePresenting, Cock
             chooseBackground,
             shadowPanel,
             RRUI.spacer(),
-        ], spacing: CockpitPageLayout.sectionGap)
-        stack.edgeInsets = CockpitPageLayout.panelInsets
+        ], spacing: PilotPageLayout.sectionGap)
+        stack.edgeInsets = PilotPageLayout.panelInsets
         RRUI.fillWidth(stack)
         return Self.scrolling(stack)
     }
@@ -350,7 +354,7 @@ final class MockupsViewController: NSViewController, CockpitPanePresenting, Cock
                 self?.document.selectLayout(layout)
             }
             gallery.addArrangedSubview(button)
-            button.widthAnchor.constraint(equalTo: gallery.widthAnchor).isActive = true
+            button.widthAnchor.constraint(equalTo: gallery.widthAnchor, constant: -2 * PilotPageLayout.margin).isActive = true
             layoutButtons.append(button)
         }
         gallery.layoutSubtreeIfNeeded()
@@ -622,7 +626,7 @@ final class MockupCenterView: NSView {
     override func layout() {
         super.layout()
         guard let document else { return }
-        stage?.frame = MockupAspectRatio.fit(ratio: document.aspect.ratio, in: bounds, inset: CockpitPageLayout.margin)
+        stage?.frame = MockupAspectRatio.fit(ratio: document.aspect.ratio, in: bounds, inset: PilotPageLayout.margin)
     }
 }
 
@@ -641,20 +645,22 @@ final class MockupSwatchGrid: NSView {
     private let spacing: CGFloat = 8
 
     override var isFlipped: Bool { true }
-    private var cell: CGFloat { max(16, (bounds.width - spacing * CGFloat(columns - 1)) / CGFloat(columns)) }
+    // A fixed row height keeps the overflow threshold stable when a legacy
+    // scroller narrows the viewport. Swatches still fit the available width.
+    private let rowSide: CGFloat = 36
+    private var cell: CGFloat { min(rowSide, max(16, (bounds.width - spacing * CGFloat(columns - 1)) / CGFloat(columns))) }
     override var intrinsicContentSize: NSSize {
         let rows = (items.count + columns - 1) / columns
-        let side: CGFloat = bounds.width > 0 ? cell : 36
-        return NSSize(width: NSView.noIntrinsicMetric, height: CGFloat(rows) * (side + spacing))
+        return NSSize(width: NSView.noIntrinsicMetric, height: CGFloat(rows) * (rowSide + spacing))
     }
     override func setFrameSize(_ newSize: NSSize) {
         let widthChanged = frame.width != newSize.width
         super.setFrameSize(newSize)
-        if widthChanged { invalidateIntrinsicContentSize() }
+        if widthChanged { needsDisplay = true }
     }
 
     private func rect(_ index: Int) -> CGRect {
-        CGRect(x: CGFloat(index % columns) * (cell + spacing), y: CGFloat(index / columns) * (cell + spacing), width: cell, height: cell)
+        CGRect(x: CGFloat(index % columns) * (cell + spacing), y: CGFloat(index / columns) * (rowSide + spacing) + (rowSide - cell) / 2, width: cell, height: cell)
     }
 
     override func draw(_ dirtyRect: NSRect) {

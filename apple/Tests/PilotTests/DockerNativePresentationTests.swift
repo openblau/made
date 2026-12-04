@@ -45,7 +45,7 @@ struct DockerNativePresentationTests {
         #expect(!refresh.isEnabled)
         // The refresh circle owns its spinner slot and sits directly in the
         // toolbar rather than inside another glass capsule.
-        let slot = try #require(refresh.superview as? CockpitRefreshButton)
+        let slot = try #require(refresh.superview as? PilotRefreshButton)
         #expect(slot.superview === controller.pageToolbarView)
         #expect(slot.isRefreshing == (store.isRefreshing || store.engine == .checking))
         #expect(!descendants(controller.view).contains { $0 is NSProgressIndicator && $0.superview === controller.view })
@@ -72,6 +72,12 @@ struct DockerNativePresentationTests {
         #expect(await eventually { store.containers.count == 2 })
         let table = try #require(descendants(controller.view).compactMap { $0 as? NSTableView }.first)
         #expect(await eventually { table.numberOfRows == 4 })
+        let scroll = try #require(table.enclosingScrollView)
+        #expect(scroll.frame.minX == 0 && scroll.frame.maxX == controller.view.bounds.maxX)
+        #expect(scroll.frame.maxY == controller.view.bounds.maxY)
+        #expect(scroll.autohidesScrollers)
+        let containerCell = try #require(table.view(atColumn: 0, row: 1, makeIfNecessary: true))
+        #expect(containerCell.convert(containerCell.bounds, to: table).minX >= PilotPageLayout.listInsets.left - 1)
         let search = try #require(descendants(controller.pageToolbarView).compactMap { $0 as? NSSearchField }.first)
         search.stringValue = "alpha"
         controller.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: search))

@@ -1,0 +1,111 @@
+import Foundation
+import Testing
+@testable import Copilot
+
+@Suite("Copilot replica store", .serialized)
+@MainActor
+struct CopilotStoreTests {
+    private func makeStore() -> (CopilotStore, MirrorModel, UserDefaults) {
+        let suite = "kneeboard-store-tests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defaults.removePersistentDomain(forName: suite)
+        let link = MirrorModel(receiver: FrameReceiver())
+        return (CopilotStore(link: link, defaults: defaults, cacheURL: nil), link, defaults)
+    }
+
+    private func state(_ workspaces: [CopilotSync.Workspace], cockpit: UUID? = nil) -> CopilotSync.State {
+        CopilotSync.State(workspaces: workspaces, cockpitWorkspaceID: cockpit)
+    }
+
+    @Test("The native replica turns the video mirror off")
+    func mirroringIsOff() {
+        let (_, link, _) = makeStore()
+        #expect(!link.wantsMirroring)
+    }
+
+    @Test("Selection is Copilot's own: Pilot changing workspace does not move it")
+    func selectionIsIndependent() {
+        let (store, link, _) = makeStore()
+        let first = CopilotSync.Workspace(id: UUID(), name: "one")
+        let second = CopilotSync.Workspace(id: UUID(), name: "two")
+        link.onCopilotState?(state([first, second], cockpit: second.id))
+        #expect(store.selectedWorkspaceID == second.id, "With nothing chosen yet, start where Pilot is")
+
+        store.selectWorkspace(first.id)
+        link.onCopilotState?(state([first, second], cockpit: second.id))
+        link.onCopilotState?(state([second, first], cockpit: second.id))
+        #expect(store.selectedWorkspaceID == first.id)
+    }
+
+    @Test("A workspace deleted on Pilot hands the selection to one that exists")
+    func selectionSurvivesDeletion() {
+        let (store, link, _) = makeStore()
+        let first = CopilotSync.Workspace(id: UUID(), name: "one")
+        let second = CopilotSync.Workspace(id: UUID(), name: "two")
+        link.onCopilotState?(state([first, second]))
+        store.selectWorkspace(first.id)
+        link.onCopilotState?(state([second]))
+        #expect(store.selectedWorkspaceID == second.id)
+        link.onCopilotState?(state([]))
+        #expect(store.selectedWorkspaceID == nil)
+    }
+
+    @Test("A locally selected pane wins over Pilot's until that pane closes")
+    func paneSelection() {
+        let (store, link, _) = makeStore()
+        let a = CopilotSync.Pane(id: UUID(), kind: .terminal, title: "a")
+        let b = CopilotSync.Pane(id: UUID(), kind: .agentChat, title: "b")
+        var workspace = CopilotSync.Workspace(id: UUID(), name: "one", panes: [a, b], selectedPaneID: a.id)
+        link.onCopilotState?(state([workspace]))
+        #expect(store.selectedPaneID(in: workspace) == a.id)
+        store.selectPane(b.id, in: workspace.id)
+        #expect(store.selectedPaneID(in: workspace) == b.id)
+        workspace = CopilotSync.Workspace(id: workspace.id, name: "one", panes: [a], selectedPaneID: a.id)
+        link.onCopilotState?(state([workspace]))
+        #expect(store.selectedPaneID(in: workspace) == a.id)
+    }
+
+    @Test("Inspector lists for another workspace are never shown for the selected one")
+    func inspectorIsScopedToTheSelection() {
+        let (store, link, _) = makeStore()
+        let first = CopilotSync.Workspace(id: UUID(), name: "one", hasRepository: true)
+        let second = CopilotSync.Workspace(id: UUID(), name: "two", hasRepository: true)
+        link.onCopilotState?(state([first, second]))
+        store.selectWorkspace(first.id)
+        link.onCopilotInspector?(CopilotSync.Inspector(workspaceID: second.id, repositoryName: "two"))
+        #expect(store.currentInspector == nil)
+        link.onCopilotInspector?(CopilotSync.Inspector(workspaceID: first.id, repositoryName: "one"))
+        #expect(store.currentInspector?.repositoryName == "one")
+    }
+
+    @Test("List mode, inspector section and collapsed groups persist across launches")
+    func localPreferencesPersist() {
+        let (store, link, defaults) = makeStore()
+        let group = UUID()
+        store.setListMode(.inbox)
+        store.setInspectorTab(.pullRequests)
+        store.setGroup(group, collapsed: true)
+        let restored = CopilotStore(link: link, defaults: defaults, cacheURL: nil)
+        #expect(restored.listMode == .inbox)
+        #expect(restored.inspectorTab == .pullRequests)
+        #expect(restored.collapsedGroups == [group])
+    }
+
+    @Test("The last state from Pilot is restored from disk while offline")
+    func cachedStateRestores() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("kneeboard-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let suite = "kneeboard-store-tests-\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        let link = MirrorModel(receiver: FrameReceiver())
+        let store = CopilotStore(link: link, defaults: defaults, cacheURL: url)
+        let workspace = CopilotSync.Workspace(id: UUID(), name: "one")
+        link.onCopilotState?(state([workspace]))
+        #expect(store.state.workspaces == [workspace])
+
+        let offline = CopilotStore(link: MirrorModel(receiver: FrameReceiver()), defaults: defaults, cacheURL: url)
+        #expect(offline.state.workspaces == [workspace])
+        #expect(offline.selectedWorkspaceID == workspace.id)
+        #expect(!offline.isConnected)
+    }
+}

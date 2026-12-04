@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import Testing
-@testable import Copilot
+@testable import Walkie
 
 /// An empty, whitespace-only, or malformed stored pin must mean "unpaired"
 /// everywhere, and build monitoring must never bind to such a value.
@@ -174,7 +174,7 @@ struct PairedPeerKeyTests {
         await controller.follow(run, connected: true)
 
         #expect(controller.followedRun == nil)
-        #expect(controller.message == "Pair Walkie with Cockpit to follow a build.")
+        #expect(controller.message == "Pair Walkie with Pilot to follow a build.")
         #expect(sent.isEmpty)
     }
 }

@@ -3,12 +3,12 @@
 The `Apple Release` GitHub Actions workflow turns a `vMAJOR.MINOR.PATCH` tag
 on `main` into one coordinated Apple release:
 
-- Cockpit (the `Pilot` target) is built as a universal Chromium-enabled macOS
+- Pilot (the `Pilot` target) is built as a universal Chromium-enabled macOS
   app, signed with Developer ID, notarized, stapled, and attached to a GitHub
   Release as a disk image and ZIP, each with a SHA-256 checksum, and a signed
   Sparkle appcast. The disk image is separately signed, notarized, and stapled.
 - Walkie, including Trigger, is uploaded to App Store Connect for TestFlight.
-- Kneeboard, including Kneeboard widgets, is uploaded to App Store Connect for
+- Copilot, including Copilot widgets, is uploaded to App Store Connect for
   TestFlight.
 - The public GitHub Release is created only after the notarized macOS artifact
   and both TestFlight uploads succeed.
@@ -16,6 +16,26 @@ on `main` into one coordinated Apple release:
 The semantic version comes from the tag. `GITHUB_RUN_NUMBER` and
 `GITHUB_RUN_ATTEMPT` form the Apple build number, so retrying a workflow does
 not reuse a build number that App Store Connect may already have accepted.
+
+## Homebrew distribution
+
+The macOS job also signs the universal `drone` and `droned` executables and
+submits their ZIP to Apple for notarization. After publication, the Homebrew
+job downloads the release assets, verifies their checksums, and updates the
+Pilot cask and Drone formula together in `joeblau/homebrew-hb`. Configure
+`HOMEBREW_TAP_TOKEN` as a fine-grained token with Contents write access to
+that tap. If the tap update fails, rerun the failed job after correcting access.
+
+Once the first release containing both assets is published and the tap updates:
+
+```sh
+brew install --cask joeblau/hb/pilot
+brew install joeblau/hb/drone
+```
+
+Pilot installs in Applications. Drone installs the CLI, its sibling daemon,
+and tmux. To activate the worker or update its installed service, follow the
+[Drone installation guide](drone-rollout.md).
 
 ## One-time Apple setup
 
@@ -26,20 +46,20 @@ Identifiers & Profiles before the first release:
 - `app.blau.copilot.watchkitapp`
 - `app.blau.plotter`
 - `app.blau.plotter.widgets`
-- the `group.app.blau.plotter` App Group, assigned to Plotter and
-  PlotterWidgets
+- the `group.app.blau.plotter` App Group, assigned to Copilot and
+  CopilotWidgets
 
 ## Installation and first launch
 
 The website's macOS download button opens the latest public app release. It
 remains usable before the first disk-image release; older releases supply a
-ZIP. Each new release includes `Cockpit.dmg`, containing `Cockpit.app`, an
+ZIP. Each new release includes `Pilot.dmg`, containing `Pilot.app`, an
 Applications shortcut, and installation instructions. The stable direct URL is
-`https://github.com/joeblau/made/releases/latest/download/Cockpit.dmg` once the
+`https://github.com/joeblau/made/releases/latest/download/Pilot.dmg` once the
 first release with this asset is published. Never point the website at an
 asset that has not been published yet.
 
-Cockpit requires **macOS 26 or later** and ships for Apple silicon and Intel.
+Pilot requires **macOS 26 or later** and ships for Apple silicon and Intel.
 Users drag the app to Applications, launch it there, and eject the disk image.
 End users do not need the repository, Bun, Homebrew, or Xcode to use the built-in
 terminal, editor, notes, and browser.
@@ -47,13 +67,13 @@ terminal, editor, notes, and browser.
 First launch presents setup before restoring workspace views or starting
 companion discovery and automatic updates. Progress survives relaunches.
 Permissions and tools are optional; finishing with skipped items is remembered.
-**Cockpit > Set Up Cockpit…** and **Settings > General > Setup** reopen the flow.
+**Pilot > Set Up Pilot…** and **Settings > General > Setup** reopen the flow.
 
 | Setup item | Behavior |
 | --- | --- |
 | Local Network | Explicit Bonjour probe, with denial and timeout states. Companion discovery starts only after setup completes and the user enables it. |
 | Accessibility | Explicit request for Walkie's mouse control; status refreshes on return from System Settings. |
-| Screen Recording | Explicit request for Kneeboard mirroring; background connections never request it. A relaunch may be needed. |
+| Screen Recording | Explicit request for Copilot mirroring; background connections never request it. A relaunch may be needed. |
 | Camera and microphone | Current authorization is read without prompting; requests occur only on Enable. Denied access links to System Settings; restricted access stays disabled. |
 | Developer tools | Bounded checks for Git/CLT, tmux, authenticated GitHub CLI, installed iOS simulators, Android tools, and a running Docker engine. Missing tools have copyable commands and official instructions. |
 | Project folder | Native folder picker grants access up front and creates a workspace in that folder when setup finishes. |
@@ -74,14 +94,14 @@ Apple silicon and Intel artifacts in the release gates. Local unsigned tests
 cannot validate Gatekeeper or persistent TCC grants.
 
 For a packaging-only smoke test, run
-`apple/bin/package-macos-dmg.sh /path/to/Cockpit.app /tmp/Cockpit.dmg`, then
+`apple/bin/package-macos-dmg.sh /path/to/Pilot.app /tmp/Pilot.dmg`, then
 mount the image read-only and check the app, Applications link, and instructions.
 This does not sign or notarize a local build; the release workflow does both.
 
 ## App Store Connect records
 
 Create App Store Connect app records for Walkie (`app.blau.copilot`) and
-Kneeboard (`app.blau.plotter`). Apple must know those top-level apps before a
+Copilot (`app.blau.plotter`). Apple must know those top-level apps before a
 CI upload can be associated with TestFlight.
 
 Create a team App Store Connect API key under **Users and Access >
@@ -91,7 +111,7 @@ and `notarytool` are authorized. The private `.p8` file can only be downloaded
 once. Individual API keys do not support the provisioning endpoints or
 `notarytool`, so they cannot replace the team key in this workflow.
 
-Create a **Developer ID Application** certificate for Cockpit. Export the
+Create a **Developer ID Application** certificate for Pilot. Export the
 certificate and its private key from Keychain Access as a password-protected
 `.p12`. An Apple Distribution certificate is not stored in GitHub: Xcode uses
 the team API key and Apple's cloud-managed distribution signing for the App
@@ -128,7 +148,7 @@ base64 -i DeveloperIDApplication.p12 | pbcopy
 ```
 
 The Sparkle private key is distinct from every Apple credential. Its matching
-public key is committed as `SUPublicEDKey` in Cockpit's Info.plist. Keep an
+public key is committed as `SUPublicEDKey` in Pilot's Info.plist. Keep an
 encrypted backup of the private key outside GitHub; GitHub secrets cannot be
 read back after creation.
 
@@ -163,25 +183,27 @@ runtime from its locked upstream archives. Later releases reuse the immutable
 `chromiumkit-<release-id>` GitHub Release when one exists and verify its
 release attestation and asset bytes before installation.
 
-## Cockpit updates
+## Pilot updates
 
-Cockpit uses Sparkle 2 for updates outside the Mac App Store. Each semantic app
+Pilot uses Sparkle 2 for updates outside the Mac App Store. Each semantic app
 release is explicitly marked as GitHub's latest release and publishes:
 
 - `made-<version>-macOS.zip`
 - `made-<version>-macOS.zip.sha256`
-- `Cockpit.dmg`
-- `Cockpit.dmg.sha256`
+- `Pilot.dmg`
+- `Pilot.dmg.sha256`
+- `Drone.zip`
+- `Drone.zip.sha256`
 - `appcast.xml`
 
 The appcast points at the immutable, versioned GitHub Release URL rather than a
 mutable asset URL. The release workflow signs both the update enclosure and the
-feed with `SPARKLE_PRIVATE_KEY`; Cockpit verifies them with its embedded public
+feed with `SPARKLE_PRIVATE_KEY`; Pilot verifies them with its embedded public
 key and verifies the Developer ID signature before installation. ChromiumKit
 support releases are explicitly prevented from replacing the semantic app
 release as GitHub's latest release.
 
-Because the website and Cockpit's feed both follow GitHub's latest release, a
+Because the website and Pilot's feed both follow GitHub's latest release, a
 release must be the highest published semantic version. Before any build and
 again immediately before publication, the workflow refuses a tag that is not
 above every published (non-draft) `vMAJOR.MINOR.PATCH` release, and refuses a
@@ -199,12 +221,12 @@ steps and the minimum macOS version.
 
 The first release containing Sparkle must still be installed manually. Once
 that version is running, later semantic releases appear automatically and can
-also be requested from **Cockpit > Check for Updates…**.
+also be requested from **Pilot > Check for Updates…**.
 
-Cockpit enables `SUEnableInstallerLauncherService` and embeds Sparkle's signed
+Pilot enables `SUEnableInstallerLauncherService` and embeds Sparkle's signed
 `Installer.xpc`. This is intentional for our unsandboxed app: Sparkle 2.9.5's
 in-process launcher dispatches synchronous `SMJobRemove` calls to the main
-queue. A live hang captured on macOS 27 showed Cockpit indefinitely waiting
+queue. A live hang captured on macOS 27 showed Pilot indefinitely waiting
 there. Running the launcher in its XPC service keeps that wait outside the UI
 process. Keep the service enabled when updating Sparkle or changing packaging;
 the normal recommendation to remove XPC services from unsandboxed apps does
@@ -232,10 +254,10 @@ Apple finishes processing it. Assigning tester groups, completing export
 compliance, submitting an external beta for review, and promoting a build to
 the App Store remain explicit App Store Connect operations.
 
-If both TestFlight jobs succeed but Cockpit fails, merge the Cockpit fix and run
+If both TestFlight jobs succeed but Pilot fails, merge the Pilot fix and run
 **Apple Release** manually from `main`. Supply the unchanged release tag and
 the failed release run ID. The workflow verifies that both TestFlight jobs in
-that run succeeded for the exact tagged commit, then runs only Cockpit and
+that run succeeded for the exact tagged commit, then runs only Pilot and
 publishes the GitHub Release. This recovery path never moves the tag or uploads
 the mobile builds again.
 

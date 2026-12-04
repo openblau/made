@@ -56,7 +56,7 @@ struct ChromiumApplicationIntegrationTests {
         #expect(ChromiumTerminationPolicy.decision(
             engineState: .shuttingDown, shutdownPending: false, shutdownFinished: true
         ) == .terminateNow)
-        // A logout must not be cancelled by Cockpit waiting on CEF.
+        // A logout must not be cancelled by Pilot waiting on CEF.
         #expect(ChromiumTerminationPolicy.decision(
             engineState: .running, shutdownPending: false, systemPoweringOff: true
         ) == .terminateNow)

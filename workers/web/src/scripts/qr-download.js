@@ -7,7 +7,7 @@
  */
 const APPS = {
   walkie: { name: 'Walkie', device: 'iPhone' },
-  kneeboard: { name: 'Kneeboard', device: 'iPad' },
+  copilot: { name: 'Copilot', device: 'iPad' },
 };
 
 export function initQrDownload() {

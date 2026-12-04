@@ -270,7 +270,7 @@ final class GitHubStatusBadge: NSButton {
         setAccessibilityLabel("GitHub Actions status: \(health.label)\(detail)")
         setAccessibilityHelp("Opens GitHub's status page")
         isHidden = false
-        if wasHidden { CockpitMotion.present(self) }
+        if wasHidden { PilotMotion.present(self) }
     }
 
     override var intrinsicContentSize: NSSize {

@@ -36,7 +36,7 @@ final class AppearanceReporter: NSView {
 
     func report(force: Bool = false) {
         guard isConnected else { return }
-        let dark = CockpitAppearance.isDark(effectiveAppearance)
+        let dark = PilotAppearance.isDark(effectiveAppearance)
         guard force || dark != lastReportedDark else { return }
         lastReportedDark = dark
         send(dark)
@@ -44,7 +44,7 @@ final class AppearanceReporter: NSView {
 }
 
 @MainActor
-enum CockpitAppearance {
+enum PilotAppearance {
     static func isDark(_ appearance: NSAppearance) -> Bool {
         let names: [NSAppearance.Name] = [
             .aqua, .darkAqua, .vibrantLight, .vibrantDark,

@@ -30,8 +30,8 @@
     },
     "memory_bytes": 137438953472,
     "product_sha256": {
-      "host/Cockpit": "8d49453c88db09d886cf64dd2be37dc418221e07812a60035f08fd56c478cff9",
-      "host/CockpitAirPlayReceiver": "c26b56eef26ba0bfc3b632c526d61d51c46f420ca7d018daa53b758ee8a89f59",
+      "host/Pilot": "8d49453c88db09d886cf64dd2be37dc418221e07812a60035f08fd56c478cff9",
+      "host/PilotAirPlayReceiver": "c26b56eef26ba0bfc3b632c526d61d51c46f420ca7d018daa53b758ee8a89f59",
       "tests/PilotTests": "d6b9470e7191ba93b4af1a7d57dbc8e35a571eab634b02830a1fd6f1782d6dfa"
     },
     "result_bundle": "/private/tmp/cockpit-polish-benchmark/Presentation-44756.xcresult",

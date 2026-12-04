@@ -5,13 +5,13 @@ struct WorkspaceSummary: Identifiable, Codable, Sendable, Hashable {
     var name: String
     var isPinned: Bool = false
     var badgeCount: Int = 0
-    /// The workspace's panes, surfaced to Copilot as selectable tabs.
+    /// The workspace's panes, surfaced to Walkie as selectable tabs.
     var tabs: [TabSummary] = []
     /// The pane currently focused in Pilot for this workspace.
     var selectedTabID: UUID? = nil
 }
 
-/// One pane within a workspace, shown as a tab in Copilot's tab selector.
+/// One pane within a workspace, shown as a tab in Walkie's tab selector.
 struct TabSummary: Identifiable, Codable, Sendable, Hashable {
     let id: UUID
     var title: String
@@ -28,7 +28,7 @@ struct VoiceRecordCommand: Codable, Sendable {
     var recordingID: UUID? = nil
 }
 
-/// Final transcript produced on Copilot (iPhone). Sent to Pilot at the
+/// Final transcript produced on Walkie (iPhone). Sent to Pilot at the
 /// end of a push-to-talk hold so the Mac can paste it into the workspace
 /// whose volume button was held — no audio bytes ever cross the wire.
 struct TranscribedSpeech: Codable, Sendable {
@@ -155,7 +155,7 @@ public struct AnnotationDrawing: Codable, Sendable, Hashable {
 public enum AnnotationMessage: Codable, Sendable, Hashable {
     /// Full-drawing resync (used on connect / non-incremental changes).
     case replaceDrawing(AnnotationDrawing)
-    /// One completed stroke appended incrementally, so each Plotter line is a
+    /// One completed stroke appended incrementally, so each Copilot line is a
     /// discrete entry on Pilot's undo stack.
     case addStroke(AnnotationStroke)
     case clear
@@ -164,14 +164,14 @@ public enum AnnotationMessage: Codable, Sendable, Hashable {
     case undo
 }
 
-/// Keeps Pilot's mirrored ink identical, index for index, to Plotter's drawing
+/// Keeps Pilot's mirrored ink identical, index for index, to Copilot's drawing
 /// (issue #431). Pilot applies `.addStroke` as an append and `.undo` as "drop
 /// the last stroke", so those incremental messages are only correct when the
 /// change provably is exactly that. PencilKit's eraser, undoing an erase, and
 /// stroke splits change the drawing in the middle, so any change that is not a
 /// provable append or last-stroke removal resends the whole drawing.
 ///
-/// An instance is Plotter's record of what Pilot holds. It advances only when
+/// An instance is Copilot's record of what Pilot holds. It advances only when
 /// every message of a change was actually handed to the link (`send` returned
 /// `true`), and it never sends a message that Pilot's `RemoteInkModel` would
 /// reject for its total stroke/point ceilings.

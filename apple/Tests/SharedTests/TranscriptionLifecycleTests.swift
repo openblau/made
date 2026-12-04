@@ -1,7 +1,7 @@
 import Foundation
 @preconcurrency import AVFoundation
 import Testing
-@testable import Copilot
+@testable import Walkie
 
 @Suite("Transcription model lifecycle", .serialized)
 @MainActor

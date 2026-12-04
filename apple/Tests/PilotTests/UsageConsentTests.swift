@@ -82,6 +82,7 @@ struct UsageConsentTests {
         #expect(!UsageConsent.isCursorEnabled(defaults: defaults))
         #expect(!UsageConsent.isGrokEnabled(defaults: defaults))
         #expect(!UsageConsent.isKimiEnabled(defaults: defaults))
+        #expect(!UsageConsent.isGeminiEnabled(defaults: defaults))
     }
 
     @Test("Reload performs zero provider access before opt-in")
@@ -96,7 +97,8 @@ struct UsageConsentTests {
                 codex: { await probe.record("Codex") },
                 cursor: { await probe.record("Cursor") },
                 grok: { await probe.record("Grok") },
-                kimi: { await probe.record("Kimi") }
+                kimi: { await probe.record("Kimi") },
+                gemini: { await probe.record("Gemini") }
             )
         )
 
@@ -109,6 +111,7 @@ struct UsageConsentTests {
         #expect(store.anysphere == .disabled)
         #expect(store.xAI == .disabled)
         #expect(store.moonshot == .disabled)
+        #expect(store.google == .disabled)
     }
 
     @Test("A repeated reload keeps the active request and reports loading")
@@ -124,7 +127,8 @@ struct UsageConsentTests {
                 codex: { await suspendedFetch.run() },
                 cursor: { .notSignedIn },
                 grok: { .notSignedIn },
-                kimi: { .notSignedIn }
+                kimi: { .notSignedIn },
+                gemini: { .notSignedIn }
             )
         )
 
@@ -154,7 +158,8 @@ struct UsageConsentTests {
                 codex: { await probe.record("Codex") },
                 cursor: { await probe.record("Cursor") },
                 grok: { await probe.record("Grok") },
-                kimi: { await probe.record("Kimi") }
+                kimi: { await probe.record("Kimi") },
+                gemini: { await probe.record("Gemini") }
             )
         )
 
@@ -185,7 +190,8 @@ struct UsageConsentTests {
                 },
                 cursor: { .notSignedIn },
                 grok: { .notSignedIn },
-                kimi: { .notSignedIn }
+                kimi: { .notSignedIn },
+                gemini: { .notSignedIn }
             ),
             now: { clock }
         )
@@ -223,7 +229,8 @@ struct UsageConsentTests {
         var clock = Date(timeIntervalSince1970: 1_790_000_000)
         let store = UsageStore(defaults: defaults, fetchers: .init(
             claude: { await sequence.next() }, codex: { .notSignedIn },
-            cursor: { .notSignedIn }, grok: { .notSignedIn }, kimi: { .notSignedIn }
+            cursor: { .notSignedIn }, grok: { .notSignedIn }, kimi: { .notSignedIn },
+            gemini: { .notSignedIn }
         ), now: { clock })
 
         for (index, delay) in [300.0, 600.0, 120.0, 7200.0].enumerated() {
@@ -258,7 +265,8 @@ struct UsageConsentTests {
                 requests.continuation.yield(())
                 return result
             },
-            codex: { .notSignedIn }, cursor: { .notSignedIn }, grok: { .notSignedIn }, kimi: { .notSignedIn }
+            codex: { .notSignedIn }, cursor: { .notSignedIn }, grok: { .notSignedIn }, kimi: { .notSignedIn },
+            gemini: { .notSignedIn }
         ), now: { clock })
         defer { store.stop() }
         store.start()
@@ -289,7 +297,8 @@ struct UsageConsentTests {
         var clock = Date(timeIntervalSince1970: 1_790_000_000)
         let store = UsageStore(defaults: defaults, fetchers: .init(
             claude: { await sequence.next() }, codex: { .notSignedIn },
-            cursor: { .notSignedIn }, grok: { .notSignedIn }, kimi: { .notSignedIn }
+            cursor: { .notSignedIn }, grok: { .notSignedIn }, kimi: { .notSignedIn },
+            gemini: { .notSignedIn }
         ), now: { clock })
 
         for delay in [300.0, 600.0, 1200.0, 2400.0, 3600.0, 3600.0] {
@@ -322,7 +331,8 @@ struct UsageConsentTests {
         var clock = Date(timeIntervalSince1970: 1_790_000_000)
         let store = UsageStore(defaults: defaults, fetchers: .init(
             claude: { await sequence.next() }, codex: { await codex.record("Codex") },
-            cursor: { .notSignedIn }, grok: { .notSignedIn }, kimi: { .notSignedIn }
+            cursor: { .notSignedIn }, grok: { .notSignedIn }, kimi: { .notSignedIn },
+            gemini: { .notSignedIn }
         ), now: { clock })
         defer { store.stop() }
 
@@ -367,7 +377,8 @@ struct UsageConsentTests {
                 codex: { await probe.record("Codex") },
                 cursor: { await probe.record("Cursor") },
                 grok: { await probe.record("Grok") },
-                kimi: { await probe.record("Kimi") }
+                kimi: { await probe.record("Kimi") },
+                gemini: { await probe.record("Gemini") }
             )
         )
 
@@ -394,7 +405,8 @@ struct UsageConsentTests {
                 codex: { await probe.record("Codex") },
                 cursor: { await probe.record("Cursor") },
                 grok: { await probe.record("Grok") },
-                kimi: { await probe.record("Kimi") }
+                kimi: { await probe.record("Kimi") },
+                gemini: { await probe.record("Gemini") }
             )
         )
 
@@ -406,5 +418,35 @@ struct UsageConsentTests {
         store.reload()
         await store.waitForCurrentLoad()
         #expect(store.anysphere == .disabled)
+    }
+
+    @Test("The Antigravity CLI is only run for Gemini after opt-in, and revoking stops it")
+    func geminiConsentIsIndependentAndRevocable() async throws {
+        let (defaults, suiteName) = try makeDefaults()
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(true, forKey: UsageConsent.geminiKey)
+        let probe = FetchProbe()
+        let store = UsageStore(
+            defaults: defaults,
+            fetchers: .init(
+                claude: { await probe.record("Claude") },
+                codex: { await probe.record("Codex") },
+                cursor: { await probe.record("Cursor") },
+                grok: { await probe.record("Grok") },
+                kimi: { await probe.record("Kimi") },
+                gemini: { await probe.record("Gemini") }
+            )
+        )
+
+        store.reload()
+        await store.waitForCurrentLoad()
+
+        #expect(await probe.recordedProviders() == ["Gemini"])
+        #expect(store.google == .notSignedIn)
+        #expect(store.dashboardProviders.map(\.id).contains(AgenticProvider.gemini.rawValue))
+        defaults.set(false, forKey: UsageConsent.geminiKey)
+        store.reload()
+        await store.waitForCurrentLoad()
+        #expect(store.google == .disabled)
     }
 }

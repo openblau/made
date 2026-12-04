@@ -614,6 +614,7 @@ class GhosttyMetalView: NSView, CALayerDelegate {
             hasCommand: event.modifierFlags.contains(.command),
             hasControl: event.modifierFlags.contains(.control),
             hasOption: event.modifierFlags.contains(.option),
+            hasShift: event.modifierFlags.contains(.shift),
             characters: event.charactersIgnoringModifiers?.lowercased() ?? ""
         ), NSApp.mainMenu?.performKeyEquivalent(with: event) == true {
             return true
@@ -631,6 +632,7 @@ class GhosttyMetalView: NSView, CALayerDelegate {
         if event.modifierFlags.contains(.command),
            !event.modifierFlags.contains(.control),
            !event.modifierFlags.contains(.option),
+           !event.modifierFlags.contains(.shift),
            event.charactersIgnoringModifiers?.lowercased() == "f" {
             pane.workspace?.focusPane(pane)
             return true

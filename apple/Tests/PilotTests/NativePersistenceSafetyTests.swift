@@ -12,7 +12,7 @@ final class NativePersistenceSafetyTests: XCTestCase {
                      "-wal": Data("uncheckpointed note edits".utf8),
                      "-shm": Data("shared memory fixture".utf8)]
         try fixture.write(bytes)
-        CockpitPersistence.backUpStore(at: fixture.store, fileManager: .default)
+        PilotPersistence.backUpStore(at: fixture.store, fileManager: .default)
         let backup = try XCTUnwrap(fixture.backups().first)
         for (suffix, expected) in bytes {
             XCTAssertEqual(try Data(contentsOf: fixture.file(suffix)), expected)
@@ -32,10 +32,10 @@ final class NativePersistenceSafetyTests: XCTestCase {
         let originalWAL = Data("old uncheckpointed edits".utf8)
         let updatedWAL = Data("new uncheckpointed edits containing another note".utf8)
         try fixture.write(["": Data("unchanged base".utf8), "-wal": originalWAL, "-shm": Data([1, 2, 3])])
-        CockpitPersistence.backUpStore(at: fixture.store, fileManager: .default)
+        PilotPersistence.backUpStore(at: fixture.store, fileManager: .default)
         let originalBackup = try XCTUnwrap(fixture.backups().first)
         try updatedWAL.write(to: fixture.file("-wal"), options: .atomic)
-        CockpitPersistence.backUpStore(at: fixture.store, fileManager: .default)
+        PilotPersistence.backUpStore(at: fixture.store, fileManager: .default)
         let backups = try fixture.backups()
         XCTAssertEqual(backups.count, 2, "SQLite may update its WAL without changing the base database")
         XCTAssertEqual(try Data(contentsOf: originalBackup.appendingPathComponent("default.store-wal")), originalWAL)
@@ -51,7 +51,7 @@ final class NativePersistenceSafetyTests: XCTestCase {
         let versions = (1...5).map { Data(String(repeating: "fixture version \($0) ", count: $0).utf8) }
         for version in versions {
             try fixture.write(["": version, "-wal": version + Data(" WAL".utf8), "-shm": Data([1])])
-            CockpitPersistence.backUpStore(at: fixture.store, fileManager: .default)
+            PilotPersistence.backUpStore(at: fixture.store, fileManager: .default)
         }
         let stored = try fixture.backups().map { try Data(contentsOf: $0.appendingPathComponent("default.store")) }
         XCTAssertEqual(stored.count, versions.count, "Multiple launches in one second must not reuse a backup directory")
@@ -64,17 +64,17 @@ final class NativePersistenceSafetyTests: XCTestCase {
         defer { fixture.remove() }
         let original = Data("previous recoverable database".utf8)
         try fixture.write(["": original, "-wal": Data("original WAL".utf8)])
-        CockpitPersistence.backUpStore(at: fixture.store, fileManager: .default)
+        PilotPersistence.backUpStore(at: fixture.store, fileManager: .default)
         let first = try XCTUnwrap(fixture.backups().first)
         let updated = Data("updated database with additional rows".utf8)
         let updatedWAL = Data("updated WAL".utf8)
         try fixture.write(["": updated, "-wal": updatedWAL])
-        CockpitPersistence.backUpStore(at: fixture.store, fileManager: RejectWALCopyFileManager())
+        PilotPersistence.backUpStore(at: fixture.store, fileManager: RejectWALCopyFileManager())
         XCTAssertEqual(try fixture.backups(), [first])
         XCTAssertEqual(try Data(contentsOf: first.appendingPathComponent("default.store")), original)
         XCTAssertEqual(try Data(contentsOf: fixture.store), updated)
 
-        CockpitPersistence.backUpStore(at: fixture.store, fileManager: .default)
+        PilotPersistence.backUpStore(at: fixture.store, fileManager: .default)
         let retried = try XCTUnwrap(fixture.backups().last)
         XCTAssertEqual(try fixture.backups().count, 2)
         XCTAssertEqual(try Data(contentsOf: retried.appendingPathComponent("default.store")), updated)
@@ -90,7 +90,7 @@ final class NativePersistenceSafetyTests: XCTestCase {
         let original = Data("unreadable SQLite database: irreplaceable recovery fixture".utf8)
         try original.write(to: fixture.store)
         for _ in 0..<2 {
-            XCTAssertThrowsError(try CockpitPersistence.makeModelContainer(
+            XCTAssertThrowsError(try PilotPersistence.makeModelContainer(
                 schema: schema, migrationPlan: PilotMigrationPlan.self, configuration: configuration))
             XCTAssertEqual(try Data(contentsOf: fixture.store), original)
             XCTAssertTrue(try fixture.quarantines().isEmpty)

@@ -40,7 +40,7 @@
   ],
   // Durable Objects:
   //  - ROOMS: one instance per pairing code holds both peers' WebSocket
-  //    sockets and relays messages between them (Plotter live relay).
+  //    sockets and relays messages between them (Copilot live relay).
   //  - SIGNALS: one instance per pairing token records the <=2 peers'
   //    public key + observed IP + UDP port so the two devices can learn
   //    each other's endpoint and hole-punch.

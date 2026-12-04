@@ -5,21 +5,21 @@ import Observation
 /// never own an Engine client, so row reuse cannot duplicate container actions.
 @MainActor
 final class DockerViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate,
-    NSSearchFieldDelegate, CockpitPanePresenting, CockpitPageToolbarProviding {
+    NSSearchFieldDelegate, PilotPanePresenting, PilotPageToolbarProviding {
     let store: DockerStore
     private let isLive: Bool
     private let status = NSTextField(labelWithString: "")
     private let search = NSSearchField()
     private let stopped = NSSwitch()
     private let stoppedLabel = NSTextField(labelWithString: "Show stopped")
-    private let refreshButton = CockpitRefreshButton(help: "Refresh containers", diameter: CockpitToolbarGroups.capsuleHeight,
+    private let refreshButton = PilotRefreshButton(help: "Refresh containers", diameter: PilotToolbarGroups.capsuleHeight,
                                                      scalesWithZoom: false, action: {})
-    private let toolbarControls = CockpitToolbarGroups()
+    private let toolbarControls = PilotToolbarGroups()
     private var searchWidth: NSLayoutConstraint?
     var pageToolbarView: NSView { loadViewIfNeeded(); return toolbarControls }
     private let errorText = NSTextField(wrappingLabelWithString: "")
     private let dismissError = NSButton()
-    private let table = NSTableView()
+    private let table = DockerTableView()
     private let scroll = NSScrollView()
     private let emptyTitle = NSTextField(labelWithString: "")
     private let emptyDetail = NSTextField(wrappingLabelWithString: "")
@@ -105,12 +105,16 @@ final class DockerViewController: NSViewController, NSTableViewDataSource, NSTab
         table.dataSource = self
         table.delegate = self
         table.style = .plain
+        table.backgroundColor = .clear
         table.selectionHighlightStyle = .regular
         table.intercellSpacing = NSSize(width: 0, height: 4)
         table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
         table.setAccessibilityLabel("Docker containers")
         scroll.documentView = table
         scroll.hasVerticalScroller = true
+        scroll.autohidesScrollers = true
+        scroll.automaticallyAdjustsContentInsets = false
+        scroll.contentInsets.bottom = PilotPageLayout.listInsets.bottom
         scroll.drawsBackground = false
         for child in [status, errorText, dismissError,
                       scroll, emptyTitle, emptyDetail, retry, openDocker] {
@@ -243,7 +247,7 @@ final class DockerViewController: NSViewController, NSTableViewDataSource, NSTab
             emptyDetail.stringValue = ""
         case .unavailable(let reason):
             emptyTitle.stringValue = "No Container Engine"
-            emptyDetail.stringValue = reason + "\nCockpit uses the engine you already run: Docker Desktop, Colima, Rancher Desktop, or Podman's Docker-compatible service."
+            emptyDetail.stringValue = reason + "\nPilot uses the engine you already run: Docker Desktop, Colima, Rancher Desktop, or Podman's Docker-compatible service."
             retry.isHidden = false
             openDocker.isHidden = !FileManager.default.fileExists(atPath: "/Applications/Docker.app")
         case .connected:
@@ -268,25 +272,25 @@ final class DockerViewController: NSViewController, NSTableViewDataSource, NSTab
     override func viewDidLayout() {
         super.viewDidLayout()
         let width = view.bounds.width
-        let zoom = CockpitUIZoomController.shared.factor
-        let margin = CockpitPageLayout.margin
+        let zoom = PilotUIZoomController.shared.factor
+        let margin = PilotPageLayout.listInsets.left
         let innerWidth = max(0, width - 2 * margin)
-        let headerHeight = margin + 24 * zoom + CockpitPageLayout.sectionGap
-        status.frame = NSRect(x: margin, y: margin, width: innerWidth, height: 24 * zoom)
+        let headerHeight = PilotPageLayout.listInsets.top + 24 * zoom + PilotPageLayout.sectionGap
+        status.frame = NSRect(x: margin, y: PilotPageLayout.listInsets.top, width: innerWidth, height: 24 * zoom)
         searchWidth?.constant = 180 * zoom
-        search.font = CockpitTypography.font(size: 12)
-        status.font = CockpitTypography.font(size: 12)
-        stoppedLabel.font = CockpitTypography.font(size: 12)
-        errorText.font = CockpitTypography.font(size: 12)
+        search.font = PilotTypography.font(size: 12)
+        status.font = PilotTypography.font(size: 12)
+        stoppedLabel.font = PilotTypography.font(size: 12)
+        errorText.font = PilotTypography.font(size: 12)
         let errorHeight: CGFloat = errorText.isHidden ? 0 : 52 * zoom
-        errorText.frame = NSRect(x: margin, y: headerHeight, width: max(0, innerWidth - 28 - CockpitPageLayout.controlGap), height: errorHeight)
+        errorText.frame = NSRect(x: margin, y: headerHeight, width: max(0, innerWidth - 28 - PilotPageLayout.controlGap), height: errorHeight)
         dismissError.frame = NSRect(x: width - margin - 28, y: headerHeight + 8, width: 28, height: 24)
         let top = headerHeight + errorHeight
-        scroll.frame = NSRect(x: margin, y: top, width: innerWidth, height: max(0, view.bounds.height - top - margin))
+        scroll.frame = NSRect(x: 0, y: top, width: width, height: max(0, view.bounds.height - top))
         table.tableColumns.first?.width = scroll.contentSize.width
         let centerY = top + max(0, view.bounds.height - top - 170) / 2
-        emptyTitle.font = CockpitTypography.font(size: 20, weight: .semibold)
-        emptyDetail.font = CockpitTypography.font(size: 13)
+        emptyTitle.font = PilotTypography.font(size: 20, weight: .semibold)
+        emptyDetail.font = PilotTypography.font(size: 13)
         emptyTitle.frame = NSRect(x: 24, y: centerY, width: max(0, width - 48), height: 34 * zoom)
         emptyDetail.frame = NSRect(x: 32, y: centerY + 42 * zoom, width: max(0, width - 64), height: 90 * zoom)
         retry.frame = NSRect(x: max(16, width / 2 - 125), y: centerY + 135 * zoom, width: 80, height: 28)
@@ -296,13 +300,13 @@ final class DockerViewController: NSViewController, NSTableViewDataSource, NSTab
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
 
     func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-        if case .group = rows[row] { return 28 * CockpitUIZoomController.shared.factor }
-        return 64 * CockpitUIZoomController.shared.factor
+        if case .group = rows[row] { return 28 * PilotUIZoomController.shared.factor }
+        return 64 * PilotUIZoomController.shared.factor
     }
 
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
         guard rows.indices.contains(row), case .container = rows[row] else { return nil }
-        return CockpitCardRowView()
+        return PilotCardRowView(shape: .pageCard)
     }
 
     func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
@@ -318,10 +322,10 @@ final class DockerViewController: NSViewController, NSTableViewDataSource, NSTab
             let label = cell.textField ?? NSTextField(labelWithString: "")
             if label.superview == nil { cell.addSubview(label); cell.textField = label }
             label.stringValue = title
-            label.font = CockpitTypography.font(size: 12, weight: .semibold)
+            label.font = PilotTypography.font(size: 12, weight: .semibold)
             label.textColor = .secondaryLabelColor
-            let zoom = CockpitUIZoomController.shared.factor
-            label.frame = NSRect(x: 8, y: 4 * zoom, width: max(0, tableView.bounds.width - 16), height: 22 * zoom)
+            let zoom = PilotUIZoomController.shared.factor
+            label.frame = NSRect(x: 0, y: 4 * zoom, width: max(0, tableView.bounds.width - 2 * PilotPageLayout.listInsets.left), height: 22 * zoom)
             label.setAccessibilityRole(.staticText)
             label.setAccessibilityRoleDescription("Heading")
             return cell
@@ -394,10 +398,16 @@ final class DockerViewController: NSViewController, NSTableViewDataSource, NSTab
     }
 }
 
+private final class DockerTableView: NSTableView {
+    override func frameOfCell(atColumn column: Int, row: Int) -> NSRect {
+        super.frameOfCell(atColumn: column, row: row).insetBy(dx: PilotPageLayout.listInsets.left, dy: 0)
+    }
+}
+
 private final class DockerRootView: NSView {
     override var isFlipped: Bool { true }
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.windowBackgroundColor.setFill()
+        PilotPageLayout.backgroundColor.setFill()
         bounds.intersection(dirtyRect).fill()
     }
 }
@@ -508,10 +518,10 @@ private final class DockerContainerCell: NSTableCellView, NSMenuDelegate {
     override func layout() {
         super.layout()
         let width = bounds.width
-        let zoom = CockpitUIZoomController.shared.factor
-        nameLabel.font = CockpitTypography.font(size: 13, weight: .medium)
-        details.font = CockpitTypography.font(size: 11)
-        ports.font = CockpitTypography.font(size: 11, monospaced: true)
+        let zoom = PilotUIZoomController.shared.factor
+        nameLabel.font = PilotTypography.font(size: 13, weight: .medium)
+        details.font = PilotTypography.font(size: 11)
+        ports.font = PilotTypography.font(size: 11, monospaced: true)
         dot.frame = NSRect(x: 12, y: bounds.midY - 4, width: 8, height: 8)
         let actionsWidth: CGFloat = 112 * zoom
         let portWidth: CGFloat = width > 740 * zoom ? 190 * zoom : 0

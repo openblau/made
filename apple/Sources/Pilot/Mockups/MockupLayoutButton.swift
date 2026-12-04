@@ -30,13 +30,18 @@ final class MockupLayoutButton: NSButton {
 
     override func draw(_ dirtyRect: NSRect) {
         let card = bounds.insetBy(dx: 2, dy: 2)
-        let previewBounds = CGRect(x: card.minX + 3, y: card.minY + 24, width: card.width - 6, height: card.height - 27)
+        let inset: CGFloat = 3
+        let radius = PilotPageCard.insetRadius
+        let previewRadius = LiquidGlassMetrics.Radius.inner(outer: radius, padding: inset)
+        let previewBounds = CGRect(x: card.minX + inset, y: card.minY + 24, width: card.width - 2 * inset, height: card.height - 24 - inset)
         let preview = MockupAspectRatio.fit(ratio: document.aspect.ratio, in: previewBounds)
         let selected = document.layout == layout
-        NSColor(white: selected ? 0.18 : 0.11, alpha: 1).setFill()
-        NSBezierPath(roundedRect: card, xRadius: 9, yRadius: 9).fill()
+        let base = PilotPageCard.fillColor
+        let tint = selected ? NSColor.controlAccentColor : .black
+        (base.blended(withFraction: selected ? 0.12 : 0.06, of: tint) ?? base).setFill()
+        NSBezierPath(roundedRect: card, xRadius: radius, yRadius: radius).fill()
         NSGraphicsContext.saveGraphicsState()
-        NSBezierPath(roundedRect: preview, xRadius: 6, yRadius: 6).addClip()
+        NSBezierPath(roundedRect: preview, xRadius: previewRadius, yRadius: previewRadius).addClip()
         MockupRenderer.drawBackground(document.background, in: preview)
         let devices = layout.devices(for: document.device)
         let sizes = devices.map(Self.silhouetteSize)
@@ -63,7 +68,7 @@ final class MockupLayoutButton: NSButton {
         label.draw(at: CGPoint(x: card.midX - label.size().width / 2, y: card.minY + 5))
         if selected || isHighlighted {
             NSColor.controlAccentColor.setStroke()
-            let ring = NSBezierPath(roundedRect: card, xRadius: 9, yRadius: 9)
+            let ring = NSBezierPath(roundedRect: card, xRadius: radius, yRadius: radius)
             ring.lineWidth = 2
             ring.stroke()
         }
