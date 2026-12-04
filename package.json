@@ -11,12 +11,13 @@
     "@emnapi/core": "1.11.3",
     "@emnapi/runtime": "1.11.3",
     "brace-expansion": "5.0.12",
+    "cross-spawn": "7.1.2",
     "devalue": "5.9.4",
     "esbuild": "0.28.2",
     "fast-uri": "3.1.9",
     "http-cache-semantics": "4.3.0",
     "js-yaml": "4.3.2",
-    "minimatch": "11.0.3",
+    "minimatch": "11.0.10",
     "postcss": "8.5.31",
     "qr": "0.5.5",
     "sharp": "0.35.5",
@@ -25,6 +26,7 @@
     "svgo": "4.1.0",
     "undici": "7.30.1",
     "vite": "8.3.5",
+    "ws": "8.23.1",
     "zod": "4.6.7"
   },
   "scripts": {

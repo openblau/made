@@ -5,25 +5,6 @@ import XCTest
 
 final class NativePilotWindowTests: XCTestCase {
     @MainActor
-    func testCopilotOverlayCoversCapturedWindowWithoutAddingASplitPane() throws {
-        let fixture = try Fixture()
-        defer { fixture.cleanUp() }
-        let shell = fixture.window()
-        let window = try XCTUnwrap(shell.window)
-        let split = try XCTUnwrap((window.contentViewController as? NSSplitViewController)?.splitView)
-        let columns = split.arrangedSubviews
-        let overlay = RemoteInkOverlayViewController(model: RemoteInkModel())
-        shell.remoteOverlayController = overlay
-        shell.showWindow(nil)
-        defer { window.orderOut(nil); shell.windowWillClose(Notification(name: NSWindow.willCloseNotification)) }
-        window.contentView?.layoutSubtreeIfNeeded()
-        XCTAssertTrue(overlay.view.superview === split)
-        XCTAssertEqual(overlay.view.frame, split.bounds)
-        XCTAssertEqual(split.arrangedSubviews, columns)
-        XCTAssertNil(overlay.view.hitTest(CGPoint(x: 10, y: 10)))
-    }
-
-    @MainActor
     func testGlobalPageControlsUseTheCenteredToolbarAndRetainFiltersAcrossPages() throws {
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
@@ -1045,7 +1026,10 @@ final class NativePilotWindowTests: XCTestCase {
         try invoke("Reset Pane Sizes")
         XCTAssertEqual(first.sizeFraction, second.sizeFraction, accuracy: 0.001)
     }
+}
 
+// Navigation and Inbox tests live in an extension to keep the class body within the lint limit.
+extension NativePilotWindowTests {
     @MainActor
     func testMicrophoneStatusRemainsAnAccessibleNativeAction() throws {
         let fixture = try Fixture()
@@ -1086,10 +1070,7 @@ final class NativePilotWindowTests: XCTestCase {
     private func flattened(_ menu: NSMenu) -> [NSMenuItem] {
         menu.items.flatMap { [$0] + ($0.submenu.map(flattened) ?? []) }
     }
-}
 
-// Navigation and Inbox tests live in an extension to keep the class body within the lint limit.
-extension NativePilotWindowTests {
     @MainActor
     func testExplicitPaneInputFocusWinsOverGenericDescendantSearch() {
         let cache = PilotPaneControllerCache()
@@ -1141,7 +1122,9 @@ extension NativePilotWindowTests {
         XCTAssertEqual(creations, 1)
         XCTAssertEqual(inspector.workspace.id, second.id)
     }
+}
 
+extension NativePilotWindowTests {
     @MainActor
     func testWorkspaceShellIsRetainedWhileGlobalPageIsVisible() throws {
         let fixture = try Fixture()
@@ -1169,6 +1152,25 @@ extension NativePilotWindowTests {
         controller.refresh()
         XCTAssertNil(workspaceView.superview)
         XCTAssertNil(workspaceController.parent)
+    }
+
+    @MainActor
+    func testCopilotOverlayCoversCapturedWindowWithoutAddingASplitPane() throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        let shell = fixture.window()
+        let window = try XCTUnwrap(shell.window)
+        let split = try XCTUnwrap((window.contentViewController as? NSSplitViewController)?.splitView)
+        let columns = split.arrangedSubviews
+        let overlay = RemoteInkOverlayViewController(model: RemoteInkModel())
+        shell.remoteOverlayController = overlay
+        shell.showWindow(nil)
+        defer { window.orderOut(nil); shell.windowWillClose(Notification(name: NSWindow.willCloseNotification)) }
+        window.contentView?.layoutSubtreeIfNeeded()
+        XCTAssertTrue(overlay.view.superview === split)
+        XCTAssertEqual(overlay.view.frame, split.bounds)
+        XCTAssertEqual(split.arrangedSubviews, columns)
+        XCTAssertNil(overlay.view.hitTest(CGPoint(x: 10, y: 10)))
     }
 
     @MainActor

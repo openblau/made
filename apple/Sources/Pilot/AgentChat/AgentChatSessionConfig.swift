@@ -129,8 +129,11 @@ extension AgentChatSession {
             composerError = "\(agent.displayName) no longer offers the selected model."
             return
         }
-        if let reasoning = pending.reasoning { selectModel(pending.modelID, reasoning: reasoning) }
-        else { selectConfigOption(model.id, value: pending.modelID) }
+        if let reasoning = pending.reasoning {
+            selectModel(pending.modelID, reasoning: reasoning)
+        } else {
+            selectConfigOption(model.id, value: pending.modelID)
+        }
     }
 
     func selectModel(_ id: String, reasoning: String) {
