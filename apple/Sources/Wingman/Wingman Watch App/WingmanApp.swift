@@ -216,10 +216,15 @@ struct WingmanApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView(sessionDelegate: sessionDelegate)
+                .onAppear {
+                    StartupBenchmarkProbe.shared.mark("root_appear")
+                    StartupBenchmarkProbe.shared.markFirstFrame(app: "Wingman")
+                }
         }
     }
 
     init() {
+        StartupBenchmarkProbe.shared.mark("app_init")
         let delegate = WatchSessionDelegate()
         _sessionDelegate = State(initialValue: delegate)
 

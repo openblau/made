@@ -501,8 +501,7 @@ final class BrowserEmptyPageView: NSView {
 
     override func layout() {
         super.layout()
-        let zoom = CGFloat(PilotUIZoomController.shared.factor)
-        let width = min(440 * zoom, max(0, bounds.width - 32))
+        let width = PilotChooserLayout.width(in: bounds.width)
         let left = (bounds.width - width) / 2
         let headingHeight = heading.intrinsicContentSize.height
         let reasonHeight = reason.isHidden ? 0 : ceil(reason.sizeThatFits(NSSize(width: width, height: .greatestFiniteMagnitude)).height)
@@ -515,7 +514,8 @@ final class BrowserEmptyPageView: NSView {
         top += headingHeight + reasonGap
         reason.frame = NSRect(x: left, y: top, width: width, height: reasonHeight)
         top += reasonHeight + 20
-        pageView.frame = NSRect(x: left, y: top, width: width, height: listHeight)
+        // Full width: the page view centers its rows and keeps its scroller at the pane edge.
+        pageView.frame = NSRect(x: 0, y: top, width: bounds.width, height: listHeight)
         top += listHeight + 16
         hint.frame = NSRect(x: left, y: top, width: width, height: hintHeight)
     }

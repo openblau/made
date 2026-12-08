@@ -60,6 +60,14 @@ struct TerminalAgentTests {
         #expect(agent == .aider)
     }
 
+    @Test
+    func matchesGoogleAgents() {
+        #expect(TerminalAgent.match(executablePath: "/Users/j/.local/bin/agy", arguments: ["agy"]) == .agy)
+        #expect(TerminalAgent.match(executablePath: "/usr/local/bin/node", arguments: [
+            "node", "/usr/local/lib/node_modules/@google/gemini-cli/bundle/gemini.js",
+        ]) == .gemini)
+    }
+
     // MARK: - Kimi
 
     /// Kimi installs to `~/.kimi-code/bin/kimi` but execs with argv[0]
@@ -158,6 +166,24 @@ struct TerminalAgentTests {
 
 @Suite("Terminal foreground activity")
 struct TerminalProcessActivityTests {
+    @Test
+    func detectsGoogleAgentProgressWithVisibleComposer() {
+        #expect(TerminalAgent.agy.needsVisibleTerminalContentsForActivity)
+        #expect(TerminalAgent.gemini.needsVisibleTerminalContentsForActivity)
+        #expect(TerminalAgent.agy.activity(
+            cursorVisible: true, visibleTerminalContents: "esc to cancel      auto · Gemini"
+        ) == .running)
+        #expect(TerminalAgent.agy.activity(
+            cursorVisible: false, visibleTerminalContents: "Type a message"
+        ) == .idle)
+        #expect(TerminalAgent.gemini.activity(
+            cursorVisible: true, visibleTerminalContents: "Working (esc to cancel, 12s)"
+        ) == .running)
+        #expect(TerminalAgent.gemini.activity(
+            cursorVisible: true, visibleTerminalContents: "(Press Enter to submit, Esc to cancel)"
+        ) == .idle)
+    }
+
     @Test("Interactive shells are idle")
     func classifiesInteractiveShellsAsIdle() {
         #expect(TerminalProcessActivity.classify(currentCommand: "zsh") == .idle)

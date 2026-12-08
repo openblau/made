@@ -185,14 +185,17 @@ final class PilotAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Hosted tests construct isolated stores/controllers themselves.
         guard ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil else { return }
+        StartupBenchmarkProbe.shared.mark("did_finish_launching")
         let isolated = ProcessInfo.processInfo.environment["BLAU_COCKPIT_FIXTURE"] != nil
             || UserDefaults.standard.bool(forKey: "demoMode")
         application = PilotApp(isolated: isolated)
+        StartupBenchmarkProbe.shared.mark("app_init")
         application?.start()
         if !isolated { MobileDeviceCache.shared.warmUp() }
         let urls = pendingURLs
         pendingURLs.removeAll()
         urls.forEach { application?.openDashboard($0) }
+        StartupBenchmarkProbe.shared.markFirstFrame(app: "Pilot")
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

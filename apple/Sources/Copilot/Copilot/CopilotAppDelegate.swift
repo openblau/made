@@ -10,6 +10,7 @@ final class CopilotAppDelegate: UIResponder, UIApplicationDelegate {
 
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        StartupBenchmarkProbe.shared.mark("did_finish_launching")
         Self.link.start()
         return true
     }
@@ -28,12 +29,16 @@ final class CopilotSceneDelegate: UIResponder, UIWindowSceneDelegate {
 
     func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
         guard let scene = scene as? UIWindowScene else { return }
-        let root = CopilotSplitViewController(store: CopilotAppDelegate.store)
+        let store = CopilotAppDelegate.store
+        StartupBenchmarkProbe.shared.mark("store_ready")
+        let root = CopilotSplitViewController(store: store)
         let window = UIWindow(windowScene: scene)
         window.rootViewController = root
         window.makeKeyAndVisible()
         self.window = window
         self.root = root
+        StartupBenchmarkProbe.shared.mark("window_created")
+        StartupBenchmarkProbe.shared.markFirstFrame(app: "Copilot")
         if let url = connectionOptions.urlContexts.first?.url { root.open(url) }
     }
 

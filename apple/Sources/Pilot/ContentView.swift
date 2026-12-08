@@ -1030,7 +1030,8 @@ final class WorkspaceChooserView: NSView {
         let height = min(list.preferredHeight(width: width), max(0, bounds.height - 24 - chrome))
         let top = max(12, (bounds.height - chrome - height) / 2)
         heading.frame = NSRect(x: left, y: top, width: width, height: titleHeight)
-        list.frame = NSRect(x: left, y: heading.frame.maxY + 20, width: width, height: height)
+        // Full width: the list centers its rows and keeps its scroller at the pane edge.
+        list.frame = NSRect(x: 0, y: heading.frame.maxY + 20, width: bounds.width, height: height)
         hint.frame = NSRect(x: left, y: list.frame.maxY + 16, width: width, height: max(0, footerHeight - 16))
     }
 }

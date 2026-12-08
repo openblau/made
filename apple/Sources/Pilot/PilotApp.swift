@@ -98,6 +98,7 @@ final class PilotApp {
         }
         store = WorkspaceStore(modelContext: modelContainer.mainContext,
                                workspaceGroups: WorkspaceGroups(defaults: preferences), defaults: preferences)
+        StartupBenchmarkProbe.shared.mark("store_ready")
         let workspaceStore = store
         extensionWorkspaceController = ExtensionWorkspaceController(
             modelContext: modelContainer.mainContext,
@@ -135,6 +136,7 @@ final class PilotApp {
         installMenus()
         installNotifications()
         if setupProgress.needsInitialSetup { showSetup() } else { showInitialWindows(); startServices() }
+        StartupBenchmarkProbe.shared.mark("window_created")
         observation = PilotObservation { [weak self] in self?.refreshObservedState() }
         observation?.start()
         #if DEBUG

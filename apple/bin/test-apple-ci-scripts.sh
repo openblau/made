@@ -78,6 +78,10 @@ cat > "$work/apple/bin/benchmark-annexb.sh" <<'TOOL'
 #!/bin/bash
 printf 'benchmark-annexb %s\n' "$*" >> "$CI_TEST_LOG"
 TOOL
+cat > "$work/apple/bin/benchmark-core.sh" <<'TOOL'
+#!/bin/bash
+printf 'benchmark-core %s\n' "$*" >> "$CI_TEST_LOG"
+TOOL
 cat > "$work/apple/bin/check-annexb-parity.sh" <<'TOOL'
 #!/bin/bash
 printf 'annexb-parity %s\n' "$*" >> "$CI_TEST_LOG"
@@ -290,6 +294,7 @@ reset_log
 expect_calls 1 '^icons validate$'
 expect_calls 1 '^brand-symbols --check$'
 expect_calls 1 '^benchmark-annexb --typecheck$'
+expect_calls 1 '^benchmark-core --typecheck$'
 expect_calls 1 '^annexb-parity --typecheck$'
 expect_calls 1 '^android-stream-live --typecheck$'
 expect_calls 1 '^runner-model verify$'
