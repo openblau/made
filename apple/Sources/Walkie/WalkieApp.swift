@@ -246,10 +246,15 @@ struct WalkieApp: App {
             .task {
                 phoneSessionDelegate.syncService = syncService
             }
+            .onAppear {
+                StartupBenchmarkProbe.shared.mark("root_appear")
+                StartupBenchmarkProbe.shared.markFirstFrame(app: "Walkie")
+            }
         }
     }
 
     init() {
+        StartupBenchmarkProbe.shared.mark("app_init")
         _dashboardActivities = StateObject(
             wrappedValue: DashboardActivityController(urlScheme: "walkie")
         )

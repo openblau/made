@@ -366,7 +366,11 @@ struct NewTabPlaceholderTests {
         try await Task.sleep(for: .milliseconds(400))
         view.layoutSubtreeIfNeeded()
         let list = try #require(scrollViews().first { $0.hasVerticalScroller }, "The long list scrolls")
+        #expect(abs(list.frame.width - view.bounds.width) < 0.5, "The scroll view spans the pane, so its scroller sits at the edge")
         let scroller = try #require(list.verticalScroller)
+        for row in list.documentView?.subviews ?? [] where row.frame.height > 0 {
+            #expect(row.frame.width <= PilotChooserLayout.preferredWidth + 0.5, "Rows keep the chooser width")
+        }
         let scrollerLeft = list.convert(scroller.frame, from: scroller.superview).minX
         for row in list.documentView?.subviews ?? [] where row.frame.height > 0 {
             let right = list.convert(row.frame, from: row.superview).maxX

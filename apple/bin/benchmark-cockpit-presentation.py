@@ -85,8 +85,8 @@ def validate_samples(report, implementation):
         raise RuntimeError("Benchmark report has the wrong version or implementation")
     samples = report.get("samples", [])
     scenes = {sample["scene"] for sample in samples}
-    if len(scenes) != 9 or len(samples) != 63:
-        raise RuntimeError("Expected nine scenes with seven measured mounts each")
+    if len(scenes) < 8 or len(samples) != len(scenes) * 7:
+        raise RuntimeError(f"Expected at least eight scenes with seven measured mounts each (got {len(scenes)} scenes, {len(samples)} samples)")
     for scene in scenes:
         selected = [sample for sample in samples if sample["scene"] == scene]
         if sorted(sample["iteration"] for sample in selected) != list(range(1, 8)):

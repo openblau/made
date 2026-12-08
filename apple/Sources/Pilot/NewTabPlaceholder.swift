@@ -876,7 +876,8 @@ final class PilotNewTabView: NSView {
         backButton.frame = NSRect(x: left - 4, y: top + (headingHeight - backSize) / 2, width: backSize, height: backSize)
         heading.frame = NSRect(x: left + backSize, y: top, width: max(0, width - backSize * 2), height: headingHeight)
         top += headingHeight + 20
-        pageHost.frame = NSRect(x: left, y: top, width: width, height: listHeight)
+        // Full width: the page view centers its rows and keeps its scroller at the pane edge.
+        pageHost.frame = NSRect(x: 0, y: top, width: bounds.width, height: listHeight)
         pageView?.frame = pageHost.bounds
         top += listHeight + 16
         hint.frame = NSRect(x: left, y: top, width: width, height: hintHeight)
@@ -971,20 +972,23 @@ final class NewTabPageView: NSScrollView {
             hasVerticalScroller = overflows
             tile()
         }
-        // A scrolling list reserves the scroller's width as an equal gutter on
-        // both sides, so rows stay centered and never sit under the scroller
-        // (legacy or overlay).
+        // The scroll view spans its host's full width so the scroller sits at
+        // the pane edge; rows keep the chooser width, centered, and shrink in
+        // narrow panes. The side inset is at least the scroller's width, so
+        // rows never sit under it (legacy or overlay).
         let gutter = overflows ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: scrollerStyle) + 4 : 0
-        let width = max(0, bounds.width - 2 * gutter)
+        let inset = max(PilotChooserLayout.sideInset, gutter)
+        let width = min(PilotChooserLayout.preferredWidth, max(0, bounds.width - 2 * inset))
+        let left = (bounds.width - width) / 2
         var top: CGFloat = 0
         if let messageView {
-            messageView.frame = NSRect(x: gutter, y: 0, width: width, height: messageView.preferredHeight)
+            messageView.frame = NSRect(x: left, y: 0, width: width, height: messageView.preferredHeight)
             top = messageHeight
         }
         for view in rowViews {
             guard let row = view.row else { continue }
             let height = height(for: row)
-            view.frame = NSRect(x: gutter, y: top, width: width, height: height)
+            view.frame = NSRect(x: left, y: top, width: width, height: height)
             top += height + spacing(after: row)
         }
         document.frame = NSRect(x: 0, y: 0, width: contentSize.width, height: overflows ? top : contentSize.height)

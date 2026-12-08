@@ -8,6 +8,7 @@ enum TerminalAgent: String, CaseIterable, Sendable {
     case claude
     case codex
     case gemini
+    case agy
     case aider
     case kimi
     case grok
@@ -17,6 +18,7 @@ enum TerminalAgent: String, CaseIterable, Sendable {
         case .claude: "Claude"
         case .codex: "Codex"
         case .gemini: "Gemini"
+        case .agy: "Antigravity"
         case .aider: "Aider"
         case .kimi: "Kimi"
         case .grok: "Grok"
@@ -32,6 +34,7 @@ enum TerminalAgent: String, CaseIterable, Sendable {
         case .claude: ["claude-code", "claude"]
         case .codex: ["codex-cli", "codex"]
         case .gemini: ["gemini-cli", "gemini"]
+        case .agy: ["agy"]
         case .aider: ["aider"]
         // Installs to `~/.kimi-code/bin/kimi` but execs with argv[0]
         // `kimi-code`, so neither name alone covers both halves.
@@ -54,12 +57,10 @@ enum TerminalAgent: String, CaseIterable, Sendable {
     /// wrappers like `env`, `npx`, or a nested shell.
     private static let maxDepth = 4
 
-    /// Claude can leave its composer cursor visible while delegated work is
-    /// active, while Kimi and Grok keep the native cursor hidden even when
-    /// idle. Those agents therefore also need status text near the bottom of
-    /// the viewport to distinguish an active turn from an open, idle TUI.
+    /// These agents can leave the cursor visible during a turn or hidden
+    /// while idle. Read their status text to identify ongoing work.
     var needsVisibleTerminalContentsForActivity: Bool {
-        self == .claude || self == .grok || self == .kimi
+        self == .claude || self == .grok || self == .kimi || self == .agy || self == .gemini
     }
 
     func activity(
@@ -104,7 +105,16 @@ enum TerminalAgent: String, CaseIterable, Sendable {
                     || line.contains("thinking…")
             }
             return isActive ? .running : .idle
-        case .codex, .gemini, .aider:
+        case .agy:
+            // The left side of Antigravity's footer shows this shortcut throughout a turn.
+            let isActive = statusLines.suffix(4).contains { line in
+                line == "esc to cancel" || line.hasPrefix("esc to cancel  ")
+            }
+            return isActive ? .running : .idle
+        case .gemini:
+            let isResponding = statusLines.contains { $0.contains("(esc to cancel, ") }
+            return !cursorVisible || isResponding ? .running : .idle
+        case .codex, .aider:
             return cursorVisible ? .idle : .running
         }
     }

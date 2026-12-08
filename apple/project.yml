@@ -526,6 +526,7 @@ targets:
         type: file
         buildPhase: resources
       - Sources/Shared/WingmanDeliveryState.swift
+      - Sources/Shared/StartupBenchmarkProbe.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.blau.copilot.watchkitapp

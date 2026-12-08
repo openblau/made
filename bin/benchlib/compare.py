@@ -1,0 +1,372 @@
+"""Baseline comparison/diff engine and Markdown scorecard generator."""
+
+from __future__ import annotations
+
+from collections import defaultdict
+
+from .common import format_bytes, format_metric_value, round_metric
+
+
+def compare_reports(baseline: dict, candidate: dict, *, threshold_pct: float = 5.0) -> dict:
+    base_metrics = baseline.get("metrics", {})
+    cand_metrics = candidate.get("metrics", {})
+    all_keys = sorted(set(base_metrics) | set(cand_metrics))
+
+    rows: list[dict] = []
+    improved: list[dict] = []
+    regressed: list[dict] = []
+    unchanged = 0
+    added: list[str] = []
+    removed: list[str] = []
+
+    for key in all_keys:
+        if key not in base_metrics:
+            added.append(key)
+            continue
+        if key not in cand_metrics:
+            removed.append(key)
+            continue
+        b = base_metrics[key]
+        c = cand_metrics[key]
+        b_val = float(b["value"])
+        c_val = float(c["value"])
+        delta = c_val - b_val
+        if abs(b_val) > 1e-12:
+            delta_pct = (delta / abs(b_val)) * 100.0
+        else:
+            delta_pct = 0.0 if abs(c_val) <= 1e-12 else 100.0
+
+        direction = c.get("direction", b.get("direction", "lower_is_better"))
+        if abs(delta_pct) < threshold_pct:
+            status = "unchanged"
+            unchanged += 1
+        else:
+            is_better = (delta < 0) if direction == "lower_is_better" else (delta > 0)
+            status = "improved" if is_better else "regressed"
+
+        row = {
+            "key": key,
+            "suite": c.get("suite", b.get("suite", "")),
+            "category": c.get("category", b.get("category", "")),
+            "unit": c.get("unit", b.get("unit", "")),
+            "direction": direction,
+            "baseline": round_metric(b_val),
+            "candidate": round_metric(c_val),
+            "delta": round_metric(delta),
+            "delta_pct": round_metric(delta_pct),
+            "status": status,
+        }
+        rows.append(row)
+        if status == "improved":
+            improved.append(row)
+        elif status == "regressed":
+            regressed.append(row)
+
+    improved.sort(key=lambda r: abs(r["delta_pct"]), reverse=True)
+    regressed.sort(key=lambda r: abs(r["delta_pct"]), reverse=True)
+
+    return {
+        "threshold_pct": threshold_pct,
+        "baseline_rev": baseline.get("environment", {}).get("git_short_revision", "unknown"),
+        "candidate_rev": candidate.get("environment", {}).get("git_short_revision", "unknown"),
+        "summary": {
+            "compared": len(rows),
+            "improved": len(improved),
+            "regressed": len(regressed),
+            "unchanged": unchanged,
+            "added": len(added),
+            "removed": len(removed),
+        },
+        "top_improvements": improved[:15],
+        "top_regressions": regressed[:15],
+        "added": added,
+        "removed": removed,
+        "rows": rows,
+    }
+
+
+def render_comparison_markdown(diff: dict) -> str:
+    s = diff["summary"]
+    lines = [
+        "# Benchmark Comparison",
+        "",
+        f"- Baseline: `{diff['baseline_rev']}`",
+        f"- Candidate: `{diff['candidate_rev']}`",
+        f"- Significance threshold: `±{diff['threshold_pct']:.1f}%`",
+        f"- Summary: **{s['improved']} improved**, **{s['regressed']} regressed**, "
+        f"{s['unchanged']} unchanged ({s['compared']} compared; {s['added']} added, {s['removed']} removed)",
+        "",
+    ]
+
+    def append_table(title: str, items: list[dict]) -> None:
+        if not items:
+            return
+        lines.extend([
+            f"## {title}",
+            "",
+            "| Metric | Baseline | Candidate | Delta | Change |",
+            "| --- | ---: | ---: | ---: | ---: |",
+        ])
+        for row in items:
+            sign = "+" if row["delta"] > 0 else ""
+            pct_sign = "+" if row["delta_pct"] > 0 else ""
+            lines.append(
+                f"| `{row['key']}` | {format_metric_value(row['baseline'], row['unit'])} "
+                f"| {format_metric_value(row['candidate'], row['unit'])} "
+                f"| {sign}{row['delta']:,.2f} {row['unit']} | **{pct_sign}{row['delta_pct']:.1f}%** |"
+            )
+        lines.append("")
+
+    append_table("Top Improvements", diff["top_improvements"])
+    append_table("Top Regressions", diff["top_regressions"])
+
+    by_suite: dict[str, list[dict]] = defaultdict(list)
+    for row in diff["rows"]:
+        by_suite[row["suite"]].append(row)
+
+    lines.append("## All Compared Metrics")
+    lines.append("")
+    for suite in sorted(by_suite):
+        lines.extend([
+            f"### `{suite}`",
+            "",
+            "| Metric | Baseline | Candidate | Change | Status |",
+            "| --- | ---: | ---: | ---: | --- |",
+        ])
+        for row in by_suite[suite]:
+            pct_sign = "+" if row["delta_pct"] > 0 else ""
+            lines.append(
+                f"| `{row['key']}` | {format_metric_value(row['baseline'], row['unit'])} "
+                f"| {format_metric_value(row['candidate'], row['unit'])} "
+                f"| {pct_sign}{row['delta_pct']:.1f}% | {row['status']} |"
+            )
+        lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _highlight_hotspots(metrics: dict[str, dict]) -> list[tuple[str, str, str]]:
+    """Surface high-leverage optimization targets directly from measured numbers."""
+    findings: list[tuple[str, str, str]] = []
+
+    def get(key: str) -> dict | None:
+        return metrics.get(key)
+
+    if (m := get("artifacts.pilot.bundle_total_bytes")) is not None:
+        parts = []
+        if (cef := get("artifacts.pilot.cef_lproj_locales_bytes")):
+            parts.append(f"CEF `.lproj` locales: {format_bytes(cef['value'])}")
+        if (ap := get("artifacts.pilot.airplay_sources_bytes")):
+            parts.append(f"embedded AirPlay sources (`openssl.tar.gz`): {format_bytes(ap['value'])}")
+        if (usdz := get("artifacts.pilot.usdz_models_bytes")):
+            parts.append(f"12 uncompressed `.usdz` models: {format_bytes(usdz['value'])}")
+        if (const := get("artifacts.pilot.main_macho_const_section_bytes")):
+            parts.append(f"Pilot `__TEXT,__const`: {format_bytes(const['value'])}")
+        if (cred := get("artifacts.pilot.cef_credits_html_bytes")):
+            parts.append(f"uncompressed `CREDITS.html`: {format_bytes(cred['value'])}")
+        findings.append((
+            "Pilot.app Bundle Size",
+            format_bytes(m["value"]),
+            "; ".join(parts) if parts else "Full macOS app bundle footprint.",
+        ))
+
+    if (m := get("packets.activitykit.actions_worst_utf8")) is not None and m["value"] > 4096:
+        findings.append((
+            "ActivityKit 4 KB Hard Limit Overflow (UTF-8)",
+            f"{int(m['value']):,} B (> 4,096 B)",
+            "`DashboardBound.string` clamps by grapheme count rather than UTF-8 bytes; emoji/CJK runs exceed Apple's 4,096 B ActivityKit limit.",
+        ))
+
+    if (m := get("packets.peersync.mouse_move")) is not None:
+        bw = get("packets.bandwidth.trackpad_125hz_kbps")
+        bw_note = f" ({bw['value']:.1f} KB/s @ 125 Hz)" if bw else ""
+        findings.append((
+            "PeerSync Trackpad Wire Bloat",
+            f"{int(m['value'])} B / event{bw_note}",
+            "Double-JSON + base64 wrapping expands 8 B of `(dx, dy)` floats by >3,000% on the 125 Hz Walkie trackpad channel.",
+        ))
+
+    if (m := get("packets.drone.pty_output_64kb")) is not None:
+        overhead = m.get("details", {}).get("overhead_pct", 33.6)
+        findings.append((
+            "Drone Binary-in-JSON Base64 Overhead",
+            f"{int(m['value']):,} B (+{overhead:.1f}%)",
+            "64 KiB PTY chunks and 512 KiB tool file reads pay +33.6% wire expansion from base64 inside JSON envelopes.",
+        ))
+
+    if (m := get("protocols.replay_window.w4096_advancing_us")) is not None:
+        findings.append((
+            "ReplayWindow O(W) Set.filter Hot Path",
+            f"{m['value']:.2f} us / packet",
+            "`ReplayWindow(size: 4096)` copies and filters a `Set<UInt64>` on every advancing packet across FrameLink, PeerSync, SecureChannel, and Drone; an RFC 6479 bitmask cuts this to O(1).",
+        ))
+
+    if (m := get("protocols.drone_job_store.persist_50_chunks_ms")) is not None:
+        per_chunk = m.get("details", {}).get("ms_per_chunk", 0)
+        findings.append((
+            "DroneJobStore O(N^2) JSON + fsync",
+            f"{m['value']:.2f} ms / 50 chunks ({per_chunk:.2f} ms/chunk)",
+            "`appendOutput` re-encodes the full job JSON and calls `fsync()` on every single output chunk.",
+        ))
+
+    if (m := get("files.fuzzy_search.200k_single_char_ms")) is not None:
+        findings.append((
+            "FileFinder 200k Single-Char & Multi-Term Latency",
+            f"{m['value']:.1f} ms (1-char)",
+            "Broad single-character queries at the 200k-file ceiling exceed 1 s; multi-term queries take ~600 ms.",
+        ))
+
+    if (m := get("files.redaction.output_clean_64kb_ms")) is not None:
+        findings.append((
+            "Agent Output Redaction Cost on Clean Text",
+            f"{m['value']:.1f} ms / 64 KiB clean",
+            "`redactOutput` spends tens of milliseconds scanning 64 KiB logs containing zero secrets; a fast byte/substring pre-check can skip regex passes.",
+        ))
+
+    if (m := get("web.transfer.full_scroll_dark_brotli_bytes")) is not None:
+        png = get("web.media.cockpit_screenshots_raw_bytes")
+        dead = get("web.js.unreferenced_raw_bytes")
+        html = get("web.html.page_raw_bytes")
+        notes = []
+        if png:
+            notes.append(f"20 PNG screenshots = {format_bytes(png['value'])} (WebP/AVIF candidate)")
+        if html:
+            svg_pct = html.get("details", {}).get("inline_svg_share_pct", 0)
+            notes.append(f"inline QR SVGs are {svg_pct:.0f}% of HTML")
+        if dead:
+            notes.append(f"dead unreferenced React JS = {format_bytes(dead['value'])}")
+        findings.append((
+            "Web Full-Scroll Transfer & Media Footprint",
+            f"{format_bytes(m['value'])} Brotli",
+            "; ".join(notes),
+        ))
+
+    return findings
+
+
+def render_report_markdown(report: dict) -> str:
+    env = report.get("environment", {})
+    metrics: dict[str, dict] = report.get("metrics", {})
+    suites_run = report.get("suites_run", [])
+
+    mem_gib = env.get("memory_bytes", 0) / (1024 ** 3)
+    lines = [
+        "# Full Project Performance Benchmark Baseline",
+        "",
+        "Generated by `python3 bin/benchmark.py` and backed by raw structured data in",
+        "[baseline.json](full-benchmark/baseline.json). Rerun at any time and diff against",
+        "this baseline while optimizing:",
+        "",
+        "```bash",
+        "# Fast loop (~15-30s): artifacts, packets, protocols, files, notes, web, rendezvous",
+        "bun run benchmark:fast",
+        "",
+        "# Standard full suite (adds macOS / iOS / iPadOS / watchOS / Drone cold starts + Pilot UI)",
+        "bun run benchmark",
+        "",
+        "# Compare any new run against the stored baseline",
+        "python3 bin/benchmark.py compare docs/benchmarks/full-benchmark/baseline.json .build/benchmarks/latest.json",
+        "",
+        "# Refresh the checked-in baseline after landing optimizations",
+        "bun run benchmark:baseline",
+        "```",
+        "",
+        "## Environment & Scope",
+        "",
+        f"- **Recorded (UTC)**: `{env.get('timestamp_utc', 'unknown')}`",
+        f"- **Revision**: `{env.get('git_revision', 'unknown')}` (`{env.get('git_branch', 'unknown')}`"
+        + (", dirty worktree" if env.get("git_dirty") else ", clean") + ")",
+        f"- **Hardware**: `{env.get('hardware_model', 'unknown')}` — {env.get('cpu', 'unknown')} "
+        f"({env.get('cpu_cores', 0)} cores, {mem_gib:.0f} GiB RAM, `{env.get('architecture', 'unknown')}`)",
+        f"- **OS / Xcode / Swift**: macOS `{env.get('macos_version', 'unknown')}` (`{env.get('macos_build', 'unknown')}`), "
+        f"`{env.get('xcode', 'unknown')}`, `{env.get('swift', 'unknown')}`",
+        f"- **Web / Workers**: Bun `{env.get('bun', 'unknown')}`, Node `{env.get('node', 'unknown')}`, Python `{env.get('python', 'unknown')}`",
+        f"- **Suites executed**: {', '.join(f'`{s}`' for s in suites_run)}",
+        f"- **Total metrics captured**: **{len(metrics)}**",
+        f"- **Host load average (before -> after)**: `{env.get('load_avg_before')}` -> `{env.get('load_avg_after')}`",
+        "",
+    ]
+
+    hotspots = _highlight_hotspots(metrics)
+    if hotspots:
+        lines.extend([
+            "## Priority Optimization Opportunities (From Measured Baseline)",
+            "",
+            "| Area | Measured Baseline | Why It Matters |",
+            "| --- | ---: | --- |",
+        ])
+        for area, measured, note in hotspots:
+            lines.append(f"| **{area}** | `{measured}` | {note} |")
+        lines.append("")
+
+    suite_order = ["coldstart", "artifacts", "packets", "protocols", "files", "notes", "ui", "web", "rendezvous", "build"]
+    suite_titles = {
+        "coldstart": "1. Cold Start (macOS, iOS, iPadOS, watchOS, Drone)",
+        "artifacts": "2. Bundle, Binary, Framework & Resource Sizes",
+        "packets": "3. Wire Packet Sizes, Protocol Overhead, Bandwidth & ActivityKit 4 KB Audit",
+        "protocols": "4. Protocol, Crypto, Serialization & Storage Throughput",
+        "files": "5. File Loading, Indexing, Fuzzy Search, Parsing, Redaction & Git",
+        "notes": "6. Notes Editor Keystroke & Layout Latency",
+        "ui": "7. Pilot AppKit UI Presentation, Interaction & Main-Actor Stalls",
+        "web": "8. Web Landing Page (`workers/web`) Assets, Compression & Transfer Budgets",
+        "rendezvous": "9. Rendezvous Worker & Durable Objects (`workers/rendezvous`)",
+        "build": "10. Apple CI Clean Build & Test Reuse",
+    }
+
+    grouped: dict[str, dict[str, list[tuple[str, dict]]]] = defaultdict(lambda: defaultdict(list))
+    for key in sorted(metrics):
+        entry = metrics[key]
+        grouped[entry.get("suite", "other")][entry.get("category", "General")].append((key, entry))
+
+    ordered_suites = [s for s in suite_order if s in grouped] + [s for s in sorted(grouped) if s not in suite_order]
+
+    for suite in ordered_suites:
+        lines.append(f"## {suite_titles.get(suite, suite.title())}")
+        lines.append("")
+        for category in sorted(grouped[suite]):
+            lines.append(f"### {category}")
+            lines.append("")
+            lines.append("| Metric Key | Value | Key Details |")
+            lines.append("| --- | ---: | --- |")
+            for key, entry in grouped[suite][category]:
+                val_str = format_metric_value(entry["value"], entry["unit"])
+                detail_str = _compact_details(entry)
+                lines.append(f"| `{key}` | {val_str} | {detail_str} |")
+            lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def _compact_details(entry: dict) -> str:
+    d = entry.get("details") or {}
+    bits: list[str] = []
+    if "p95" in d and entry["unit"] in {"ms", "us"}:
+        bits.append(f"p95 {d['p95']:.2f} {entry['unit']}")
+    if "throughput_mb_s" in d and d["throughput_mb_s"]:
+        bits.append(f"{d['throughput_mb_s']:.1f} MB/s")
+    if "allocations_per_op" in d and d["allocations_per_op"] > 0:
+        bits.append(f"{d['allocations_per_op']:,.0f} allocs/op")
+    if "overhead_pct" in d and "payload_bytes" in d:
+        bits.append(f"payload {d['payload_bytes']:,} B, overhead +{d['overhead_pct']:.1f}%")
+    if "zlib_savings_pct" in d:
+        bits.append(f"zlib -{d['zlib_savings_pct']:.0f}%")
+    if "exceeds_4096_limit" in d:
+        flag = "EXCEEDS 4 KB LIMIT" if d["exceeds_4096_limit"] else f"{d.get('utilization_pct', 0):.1f}% of 4 KB"
+        bits.append(flag)
+    if "budget_utilization_pct" in d:
+        bits.append(f"{d['budget_utilization_pct']:.1f}% of budget")
+    if "gzip" in d and "brotli" in d and entry["unit"] == "bytes":
+        bits.append(f"gzip {format_bytes(d['gzip'])}, br {format_bytes(d['brotli'])}")
+    if "inline_svg_share_pct" in d:
+        bits.append(f"{d['inline_svg_count']} inline SVGs ({d['inline_svg_share_pct']:.1f}% of HTML)")
+    if "simulator" in d:
+        bits.append(d["simulator"])
+    if "physical_device" in d:
+        bits.append(d["physical_device"])
+    if "openssl_tar_gz_bytes" in d and d["openssl_tar_gz_bytes"]:
+        bits.append(f"openssl.tar.gz {format_bytes(d['openssl_tar_gz_bytes'])}")
+    if "lproj_count" in d and d["lproj_count"]:
+        bits.append(f"{d['lproj_count']} `.lproj` dirs")
+    if not bits:
+        return entry.get("description", "")
+    return "; ".join(bits)

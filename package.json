@@ -43,6 +43,11 @@
     "walkie": "apple/bin/deploy-mobile-app.sh walkie",
     "copilot": "apple/bin/deploy-mobile-app.sh copilot",
     "ci": "bun run lint && bun run check && bun run test && bun run build && bun run audit",
+    "benchmark": "python3 bin/benchmark.py run --profile standard",
+    "benchmark:fast": "python3 bin/benchmark.py run --profile fast",
+    "benchmark:full": "python3 bin/benchmark.py run --profile full",
+    "benchmark:compare": "python3 bin/benchmark.py compare",
+    "benchmark:baseline": "python3 bin/benchmark.py run --profile standard --save-baseline",
     "preview": "turbo run preview",
     "deploy": "turbo run deploy"
   },
