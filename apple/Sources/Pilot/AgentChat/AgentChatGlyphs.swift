@@ -5,21 +5,40 @@ import QuartzCore
 /// LegibleAccent as a foreground. Dot fills may use system colors.
 enum AgentChatPalette {
     /// sRGB hex values, 0xRRGGBB, for each appearance.
-    struct Token: Equatable, Sendable {
+    struct Token: Equatable, Hashable, Sendable {
         var light: UInt32
         var dark: UInt32
     }
 
+    private static let colorLock = NSLock()
+    private nonisolated(unsafe) static var colorCache: [Token: NSColor] = [:]
+
     static func color(_ token: Token) -> NSColor {
-        NSColor(name: nil) { appearance in
-            let hex = isDark(appearance) ? token.dark : token.light
-            return NSColor(
-                srgbRed: CGFloat((hex >> 16) & 0xFF) / 255,
-                green: CGFloat((hex >> 8) & 0xFF) / 255,
-                blue: CGFloat(hex & 0xFF) / 255,
-                alpha: 1
-            )
+        colorLock.lock()
+        if let cached = colorCache[token] {
+            colorLock.unlock()
+            return cached
         }
+        colorLock.unlock()
+        let light = NSColor(
+            srgbRed: CGFloat((token.light >> 16) & 0xFF) / 255,
+            green: CGFloat((token.light >> 8) & 0xFF) / 255,
+            blue: CGFloat(token.light & 0xFF) / 255,
+            alpha: 1
+        )
+        let dark = NSColor(
+            srgbRed: CGFloat((token.dark >> 16) & 0xFF) / 255,
+            green: CGFloat((token.dark >> 8) & 0xFF) / 255,
+            blue: CGFloat(token.dark & 0xFF) / 255,
+            alpha: 1
+        )
+        let dynamic = NSColor(name: nil) { appearance in
+            isDark(appearance) ? dark : light
+        }
+        colorLock.lock()
+        colorCache[token] = dynamic
+        colorLock.unlock()
+        return dynamic
     }
 
     static func isDark(_ appearance: NSAppearance) -> Bool {
@@ -294,11 +313,6 @@ final class AgentStatusDotView: NSView {
         setAccessibilityLabel(status.accessibilityName)
         setAccessibilityValue(status.accessibilityName)
         updatePulse()
-    }
-
-    /// Removes the pulse (reuse); `configure` adds it back while running.
-    func removeAnimations() {
-        layer?.removeAllAnimations()
     }
 
     override func viewDidMoveToWindow() {

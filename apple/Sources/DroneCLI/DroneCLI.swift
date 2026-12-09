@@ -3,8 +3,25 @@ import Foundation
 @main
 enum DroneCLIMain {
     static func main() {
+        let arguments = Array(CommandLine.arguments.dropFirst())
+        if arguments.isEmpty {
+            print(DroneCLI.usage)
+            return
+        }
+        if arguments.count == 1 {
+            switch arguments[0] {
+            case "version", "--version":
+                print(DroneVersion.report)
+                return
+            case "help", "--help", "-h":
+                print(DroneCLI.usage)
+                return
+            default:
+                break
+            }
+        }
         do {
-            try DroneCLI().run(arguments: Array(CommandLine.arguments.dropFirst()))
+            try DroneCLI().run(arguments: arguments)
         } catch let error as DroneCLIUsageError {
             FileHandle.standardError.write(Data("drone: \(error.rawValue)\n\(DroneCLI.usage)\n".utf8))
             exit(64)

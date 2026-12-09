@@ -68,7 +68,14 @@ final class UsageStore {
         /// CLI) only when invoked, and the store invokes it only for an
         /// opted-in provider.
         static let live = Fetchers(
-            claude: { await ClaudeUsageAdapter.fetch(session: UsageSessions.ClaudeSession.load()) },
+            claude: {
+                let session = await UsageSessions.ClaudeSession.loadAsync()
+                let result = await ClaudeUsageAdapter.fetch(session: session)
+                if case .failure(let message) = result, message.contains("session expired") {
+                    await UsageSessions.ClaudeSession.invalidateKeychainCache()
+                }
+                return result
+            },
             codex: { await CodexUsageAdapter.fetch(session: UsageSessions.CodexSession.load()) },
             cursor: { await CursorUsageAdapter.fetchLive() },
             grok: {
@@ -80,12 +87,7 @@ final class UsageStore {
                     refresh: GrokUsageAdapter.liveRefresh
                 )
             },
-            kimi: {
-                await KimiUsageAdapter.fetch(
-                    session: UsageSessions.KimiSession.load(),
-                    refresh: KimiUsageAdapter.liveRefresh
-                )
-            },
+            kimi: { await KimiUsageAdapter.fetchLive() },
             gemini: { await GeminiUsageAdapter.fetch() }
         )
     }
@@ -254,6 +256,9 @@ final class UsageStore {
         let kimiEnabled = UsageConsent.isKimiEnabled(defaults: defaults)
         let geminiEnabled = UsageConsent.isGeminiEnabled(defaults: defaults)
         if !claudeEnabled {
+            if anthropic != .disabled {
+                Task { await UsageSessions.ClaudeSession.invalidateKeychainCache() }
+            }
             anthropic = .disabled
             providerUpdatedAt[.anthropic] = nil
         }
@@ -262,6 +267,9 @@ final class UsageStore {
             providerUpdatedAt[.openAI] = nil
         }
         if !cursorEnabled {
+            if anysphere != .disabled {
+                Task { await UsageSessions.CursorSession.invalidateCache() }
+            }
             anysphere = .disabled
             providerUpdatedAt[.anysphere] = nil
         }

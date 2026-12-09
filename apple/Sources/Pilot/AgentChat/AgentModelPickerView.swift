@@ -326,7 +326,6 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
         if let highlightedIndex, highlightedIndex >= visibleRows.count { self.highlightedIndex = nil }
         applyHighlight()
         showMoreButton.isHidden = visibleRows.count == filtered.count
-        showMoreButton.setLinkStyle("Show more", size: 15, color: .textMuted)
         showMoreButton.attributedTitle = NSAttributedString(string: "Show more", attributes: [
             .font: AgentChatText.font(15), .foregroundColor: AgentChatPalette.color(.textMuted),
         ])
@@ -337,36 +336,81 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
     }
 
     private func renderReasoning() {
-        reasoningButtons.forEach { $0.removeFromSuperview() }
         let visible = isReasoningVisible
         for label in [reasoningLabel, reasoningTitleLabel] { label.isHidden = !visible }
-        for cells in effortCells { cells.forEach { $0.removeFromSuperview() } }
-        effortCells = []
         AgentChatText.apply(reasoningLabel, text: "Reasoning", font: AgentChatText.font(15), color: .textMuted)
         AgentChatText.apply(reasoningTitleLabel, text: state.reasoningTitle ?? "", font: AgentChatText.font(13), color: .textMuted)
         reasoningTitleLabel.alignment = .right
-        guard visible else { reasoningButtons = []; return }
-        reasoningButtons = state.reasoning.enumerated().map { index, choice in
-            let button = AgentModelPickerChoiceButton(choice: choice, enabled: state.isEditable && state.canSelectReasoningHeader, scale: metrics.scale)
+        guard visible else {
+            reasoningButtons.forEach { $0.removeFromSuperview() }
+            reasoningButtons = []
+            for cells in effortCells { cells.forEach { $0.removeFromSuperview() } }
+            effortCells = []
+            return
+        }
+        let headerEnabled = state.isEditable && state.canSelectReasoningHeader
+        let scale = metrics.scale
+        // Reuse reasoning header buttons in place instead of destroying/recreating on every update.
+        while reasoningButtons.count > state.reasoning.count {
+            reasoningButtons.removeLast().removeFromSuperview()
+        }
+        for (index, choice) in state.reasoning.enumerated() {
+            let button: AgentModelPickerChoiceButton
+            if index < reasoningButtons.count {
+                button = reasoningButtons[index]
+                button.configure(choice: choice, enabled: headerEnabled, scale: scale)
+            } else {
+                button = AgentModelPickerChoiceButton(choice: choice, enabled: headerEnabled, scale: scale)
+                listDocument.addSubview(button)
+                reasoningButtons.append(button)
+            }
             button.onPress = { [weak self] in self?.perform(.selectReasoning(choice.id), editing: true) }
             button.onArrow = { [weak self] step in self?.focusReasoning(index + step) }
-            listDocument.addSubview(button)
-            return button
         }
-        effortCells = visibleRows.map { row in
-            guard !row.isPlaceholder else { return [] }
-            return state.reasoning.map { choice in
-                let cell = AgentModelEffortCell(model: row.name, level: choice.name,
-                                                selected: row.isCurrent && choice.isCurrent)
-                cell.isHidden = row.supportedLevels?.contains(choice.id) == false
-                cell.isEnabled = !cell.isHidden && isEnabled(row)
+        // Reuse effort grid cells in place.
+        while effortCells.count > visibleRows.count {
+            effortCells.removeLast().forEach { $0.removeFromSuperview() }
+        }
+        for (rowIndex, row) in visibleRows.enumerated() {
+            if row.isPlaceholder {
+                if rowIndex < effortCells.count {
+                    effortCells[rowIndex].forEach { $0.removeFromSuperview() }
+                    effortCells[rowIndex] = []
+                } else {
+                    effortCells.append([])
+                }
+                continue
+            }
+            var rowCells = rowIndex < effortCells.count ? effortCells[rowIndex] : []
+            while rowCells.count > state.reasoning.count {
+                rowCells.removeLast().removeFromSuperview()
+            }
+            let rowEnabled = isEnabled(row)
+            for (colIndex, choice) in state.reasoning.enumerated() {
+                let hidden = row.supportedLevels?.contains(choice.id) == false
+                let cellEnabled = !hidden && rowEnabled
+                let selected = row.isCurrent && choice.isCurrent
+                let cell: AgentModelEffortCell
+                if colIndex < rowCells.count {
+                    cell = rowCells[colIndex]
+                    cell.configure(model: row.name, level: choice.name, selected: selected, hidden: hidden, enabled: cellEnabled)
+                } else {
+                    cell = AgentModelEffortCell(model: row.name, level: choice.name, selected: selected)
+                    cell.isHidden = hidden
+                    cell.isEnabled = cellEnabled
+                    listDocument.addSubview(cell)
+                    rowCells.append(cell)
+                }
                 cell.onPick = { [weak self] in
                     let action: AgentModelPickerAction = choice.id.isEmpty ? .selectModel(agent: row.agent, modelID: row.modelID)
                         : .selectModelAndReasoning(agent: row.agent, model: row.modelID, level: choice.id)
                     self?.perform(action, editing: true)
                 }
-                listDocument.addSubview(cell)
-                return cell
+            }
+            if rowIndex < effortCells.count {
+                effortCells[rowIndex] = rowCells
+            } else {
+                effortCells.append(rowCells)
             }
         }
     }
@@ -403,12 +447,12 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
         let searchHeight = ceil(searchField.intrinsicContentSize.height)
         searchField.frame = NSRect(x: m.inset, y: (m.header - searchHeight) / 2,
                                    width: modelWidth - 2 * m.inset, height: searchHeight)
-        let labelHeight = AgentModelPickerDrawing.fit(reasoningLabel).height
-        reasoningLabel.frame = NSRect(x: modelWidth, y: (m.header - labelHeight) / 2,
-                                      width: AgentModelPickerDrawing.fit(reasoningLabel).width, height: labelHeight)
+        let labelFit = AgentModelPickerDrawing.fit(reasoningLabel)
+        reasoningLabel.frame = NSRect(x: modelWidth, y: (m.header - labelFit.height) / 2,
+                                      width: labelFit.width, height: labelFit.height)
         let titleX = reasoningLabel.frame.maxX + 8 * m.scale
-        reasoningTitleLabel.frame = NSRect(x: titleX, y: (m.header - labelHeight) / 2,
-                                           width: max(0, railX - m.inset - titleX), height: labelHeight)
+        reasoningTitleLabel.frame = NSRect(x: titleX, y: (m.header - labelFit.height) / 2,
+                                           width: max(0, railX - m.inset - titleX), height: labelFit.height)
         listScroll.frame = NSRect(x: 0, y: m.header, width: listWidth, height: max(0, footerTop - m.header))
         layoutList(width: listScroll.contentSize.width, effortWidth: effortWidth)
         // Footer.

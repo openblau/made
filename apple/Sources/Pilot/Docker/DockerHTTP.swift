@@ -117,6 +117,8 @@ struct DockerHTTPResponseParser {
     let maxBodyBytes: Int
 
     private var pending: [UInt8] = []
+    private var readOffset = 0
+    private var headerScanOffset = 0
     private var bodyBytesDelivered = 0
     private var remainingFixedBytes = 0
     private var remainingChunkBytes = 0
@@ -125,6 +127,7 @@ struct DockerHTTPResponseParser {
     /// A chunk-size line is a hex count plus optional extensions. Anything long
     /// past that is a framing bug or a hostile daemon, not a real chunk header.
     private static let maxChunkHeaderBytes = 1024
+    private static let compactionThreshold = 64 * 1024
 
     init(maxHeaderBytes: Int = 64 * 1024, maxBodyBytes: Int = 8 * 1024 * 1024) {
         self.maxHeaderBytes = maxHeaderBytes
@@ -134,30 +137,42 @@ struct DockerHTTPResponseParser {
     /// Feed bytes read from the socket; returns any body bytes they completed.
     mutating func consume(_ data: Data) throws -> Data {
         guard !isBodyComplete else { return Data() }
-        pending.append(contentsOf: data)
+        compactPendingIfNeeded()
+        if !data.isEmpty {
+            pending.append(contentsOf: data)
+        }
 
         if statusCode == nil {
-            guard let headEnd = Self.firstIndex(of: Self.headTerminator, in: pending) else {
-                if pending.count > maxHeaderBytes {
+            let searchFrom = max(readOffset, headerScanOffset)
+            guard let headEnd = Self.firstIndex(of: Self.headTerminator, in: pending, from: searchFrom) else {
+                if pending.count - readOffset > maxHeaderBytes {
                     throw DockerTransportError.responseTooLarge(maxHeaderBytes)
                 }
+                headerScanOffset = max(readOffset, pending.count - 3)
                 return Data()
             }
-            let head = Array(pending[..<headEnd])
-            pending.removeFirst(headEnd + Self.headTerminator.count)
-            try parseHead(head)
+            if headEnd - readOffset > maxHeaderBytes {
+                throw DockerTransportError.responseTooLarge(maxHeaderBytes)
+            }
+            let headSlice = pending[readOffset..<headEnd]
+            readOffset = headEnd + Self.headTerminator.count
+            headerScanOffset = 0
+            try parseHead(headSlice)
         }
 
+        let result: Data
         switch framing {
         case .chunked:
-            return try consumeChunked()
+            result = try consumeChunked()
         case .contentLength:
-            return consumeFixedLength()
+            result = consumeFixedLength()
         case .untilClose:
-            return consumeUntilClose()
+            result = try consumeUntilClose()
         case nil:
-            return Data()
+            result = Data()
         }
+        compactPendingIfNeeded()
+        return result
     }
 
     /// The socket closed. Legal only for `untilClose` bodies (or one already
@@ -175,71 +190,96 @@ struct DockerHTTPResponseParser {
 
     // MARK: - Framing
 
+    private mutating func compactPendingIfNeeded() {
+        guard readOffset > 0 else { return }
+        if readOffset >= pending.count {
+            pending.removeAll(keepingCapacity: true)
+            readOffset = 0
+        } else if readOffset >= Self.compactionThreshold {
+            pending.removeFirst(readOffset)
+            readOffset = 0
+        }
+    }
+
     private mutating func consumeFixedLength() -> Data {
-        let take = min(remainingFixedBytes, pending.count)
+        let available = pending.count - readOffset
+        let take = min(remainingFixedBytes, available)
         guard take > 0 else {
             if remainingFixedBytes == 0 { isBodyComplete = true }
             return Data()
         }
-        let out = Data(pending[..<take])
-        pending.removeFirst(take)
+        let out = Data(pending[readOffset..<(readOffset + take)])
+        readOffset += take
         remainingFixedBytes -= take
         bodyBytesDelivered += take
         if remainingFixedBytes == 0 { isBodyComplete = true }
         return out
     }
 
-    private mutating func consumeUntilClose() -> Data {
-        guard !pending.isEmpty else { return Data() }
-        let out = Data(pending)
-        bodyBytesDelivered += pending.count
+    private mutating func consumeUntilClose() throws -> Data {
+        let available = pending.count - readOffset
+        guard available > 0 else { return Data() }
+        guard bodyBytesDelivered + available <= maxBodyBytes else {
+            throw DockerTransportError.responseTooLarge(maxBodyBytes)
+        }
+        let out = Data(pending[readOffset..<pending.count])
+        bodyBytesDelivered += available
+        try enforceBodyCeiling()
         pending.removeAll(keepingCapacity: true)
+        readOffset = 0
         return out
     }
 
     private mutating func consumeChunked() throws -> Data {
         var out = Data()
         while true {
+            let available = pending.count - readOffset
             if isInsideChunkBody {
                 if remainingChunkBytes == 0 {
                     // Every chunk body is followed by its own CRLF.
-                    guard pending.count >= 2 else { return out }
-                    guard pending[0] == Self.cr, pending[1] == Self.lf else {
+                    guard available >= 2 else { return out }
+                    guard pending[readOffset] == Self.cr, pending[readOffset + 1] == Self.lf else {
                         throw DockerTransportError.malformedResponse("missing chunk terminator")
                     }
-                    pending.removeFirst(2)
+                    readOffset += 2
                     isInsideChunkBody = false
                     continue
                 }
-                let take = min(remainingChunkBytes, pending.count)
+                let take = min(remainingChunkBytes, available)
                 guard take > 0 else { return out }
-                out.append(contentsOf: pending[..<take])
-                pending.removeFirst(take)
+                guard bodyBytesDelivered + take <= maxBodyBytes else {
+                    throw DockerTransportError.responseTooLarge(maxBodyBytes)
+                }
+                if out.isEmpty {
+                    out.reserveCapacity(min(available, maxBodyBytes - bodyBytesDelivered))
+                }
+                pending.withUnsafeBytes { raw in
+                    guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+                    out.append(base + readOffset, count: take)
+                }
+                readOffset += take
                 remainingChunkBytes -= take
                 bodyBytesDelivered += take
                 try enforceBodyCeiling()
                 continue
             }
 
-            guard let lineEnd = Self.firstIndex(of: Self.crlf, in: pending) else {
-                if pending.count > Self.maxChunkHeaderBytes {
+            guard let lineEnd = Self.firstIndex(of: Self.crlf, in: pending, from: readOffset) else {
+                if available > Self.maxChunkHeaderBytes {
                     throw DockerTransportError.malformedResponse("chunk header too long")
                 }
                 return out
             }
-            let line = String(decoding: pending[..<lineEnd], as: UTF8.self)
-            pending.removeFirst(lineEnd + Self.crlf.count)
+            let headerStart = readOffset
+            readOffset = lineEnd + Self.crlf.count
 
-            // `size[;extension]` — extensions are legal and always ignorable.
-            let sizeToken = line.split(separator: ";", maxSplits: 1).first.map(String.init) ?? line
-            guard let size = Int(sizeToken.trimmingCharacters(in: .whitespaces), radix: 16), size >= 0 else {
-                throw DockerTransportError.malformedResponse("unparseable chunk size “\(sizeToken)”")
-            }
+            let size = try Self.parseChunkSize(pending[headerStart..<lineEnd])
             if size == 0 {
                 // Terminal chunk. Any trailers that follow are dropped with the
                 // rest of the buffer — the Engine API never sends meaningful ones.
                 isBodyComplete = true
                 pending.removeAll(keepingCapacity: false)
+                readOffset = 0
                 return out
             }
             guard size <= maxBodyBytes else {
@@ -250,6 +290,48 @@ struct DockerHTTPResponseParser {
         }
     }
 
+    private static func parseChunkSize(_ slice: ArraySlice<UInt8>) throws -> Int {
+        // `size[;extension]` — extensions are legal and always ignorable.
+        var start = slice.startIndex
+        var end = slice.endIndex
+        for idx in slice.indices where slice[idx] == 0x3B {  // ';'
+            end = idx
+            break
+        }
+        while start < end, slice[start] == 0x20 || slice[start] == 0x09 {
+            start += 1
+        }
+        while end > start, slice[end - 1] == 0x20 || slice[end - 1] == 0x09 {
+            end -= 1
+        }
+        guard start < end else {
+            throw DockerTransportError.malformedResponse("unparseable chunk size “”")
+        }
+        var value = 0
+        for idx in start..<end {
+            let byte = slice[idx]
+            let digit: Int
+            if byte >= 0x30 && byte <= 0x39 {
+                digit = Int(byte - 0x30)
+            } else if byte >= 0x41 && byte <= 0x46 {
+                digit = Int(byte - 0x41) + 10
+            } else if byte >= 0x61 && byte <= 0x66 {
+                digit = Int(byte - 0x61) + 10
+            } else {
+                let token = String(decoding: slice[start..<end], as: UTF8.self)
+                throw DockerTransportError.malformedResponse("unparseable chunk size “\(token)”")
+            }
+            let (shifted, overflowMul) = value.multipliedReportingOverflow(by: 16)
+            let (added, overflowAdd) = shifted.addingReportingOverflow(digit)
+            guard !overflowMul, !overflowAdd else {
+                let token = String(decoding: slice[start..<end], as: UTF8.self)
+                throw DockerTransportError.malformedResponse("unparseable chunk size “\(token)”")
+            }
+            value = added
+        }
+        return value
+    }
+
     private func enforceBodyCeiling() throws {
         guard bodyBytesDelivered <= maxBodyBytes else {
             throw DockerTransportError.responseTooLarge(maxBodyBytes)
@@ -258,7 +340,7 @@ struct DockerHTTPResponseParser {
 
     // MARK: - Head
 
-    private mutating func parseHead(_ head: [UInt8]) throws {
+    private mutating func parseHead(_ head: ArraySlice<UInt8>) throws {
         let text = String(decoding: head, as: UTF8.self)
         var lines = text.components(separatedBy: "\r\n")
         guard !lines.isEmpty else {
@@ -306,10 +388,10 @@ struct DockerHTTPResponseParser {
     private static let crlf: [UInt8] = [0x0D, 0x0A]
     private static let headTerminator: [UInt8] = [0x0D, 0x0A, 0x0D, 0x0A]
 
-    private static func firstIndex(of pattern: [UInt8], in bytes: [UInt8]) -> Int? {
-        guard !pattern.isEmpty, bytes.count >= pattern.count else { return nil }
+    private static func firstIndex(of pattern: [UInt8], in bytes: [UInt8], from start: Int = 0) -> Int? {
+        guard !pattern.isEmpty, bytes.count - start >= pattern.count else { return nil }
         let limit = bytes.count - pattern.count
-        var index = 0
+        var index = start
         while index <= limit {
             if bytes[index] == pattern[0] {
                 var offset = 1
@@ -328,9 +410,46 @@ struct DockerHTTPResponseParser {
 /// outside Pilot (image authors, compose files, the daemon itself). Strip control
 /// characters and bound the length before any of it reaches a `Text`.
 enum UntrustedText {
+    private static let controlCharacters = CharacterSet.controlCharacters
+
     static func sanitized(_ raw: String, limit: Int) -> String {
+        guard !raw.isEmpty else { return raw }
+        var hasControl = false
+        var hasNonASCII = false
+        for byte in raw.utf8 {
+            if byte >= 0x80 {
+                hasNonASCII = true
+                break
+            }
+            if byte < 0x20 || byte == 0x7F {
+                hasControl = true
+            }
+        }
+        if !hasNonASCII {
+            if !hasControl {
+                let utf8 = raw.utf8
+                if utf8.first != 0x20 && utf8.last != 0x20 {
+                    return utf8.count <= limit ? raw : String(raw.prefix(limit)) + "…"
+                }
+            }
+            var bytes: [UInt8] = []
+            bytes.reserveCapacity(raw.utf8.count)
+            for byte in raw.utf8 where byte >= 0x20 && byte != 0x7F {
+                bytes.append(byte)
+            }
+            var start = 0
+            var end = bytes.count
+            while start < end, bytes[start] == 0x20 { start += 1 }
+            while end > start, bytes[end - 1] == 0x20 { end -= 1 }
+            let count = end - start
+            if count <= limit {
+                return String(decoding: bytes[start..<end], as: UTF8.self)
+            }
+            return String(decoding: bytes[start..<(start + limit)], as: UTF8.self) + "…"
+        }
+
         let cleaned = raw.unicodeScalars
-            .filter { !CharacterSet.controlCharacters.contains($0) }
+            .filter { !controlCharacters.contains($0) }
             .reduce(into: "") { $0.unicodeScalars.append($1) }
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return cleaned.count <= limit ? cleaned : String(cleaned.prefix(limit)) + "…"

@@ -51,19 +51,6 @@ struct GitAction: Identifiable {
     }
 }
 
-struct GitRun: Identifiable {
-    let id: Int
-    let name: String
-    let title: String
-    let branch: String
-    let elapsed: String
-    let status: Status
-
-    enum Status: String {
-        case success, failure, inProgress, queued, unknown
-    }
-}
-
 /// Which GitHub-backed lists the inspector's 30s refresh tick fetches, derived
 /// from the visible inspector tab so a hidden tab spends no `gh` spawns or API
 /// round-trips. Workflow runs stay badged for every workspace by
@@ -90,7 +77,6 @@ enum RepositoryPolledResources: Equatable {
 final class RepositoryStore {
     var pullRequests: [GitPullRequest] = []
     var actions: [GitAction] = []
-    var runs: [GitRun] = []
     var repoPath: String = ""
     var isLoading = false
     /// Whether a pull-request read has finished for this repo since it was
@@ -111,6 +97,10 @@ final class RepositoryStore {
     private var refreshTimer: Timer?
     private var polledResources: RepositoryPolledResources = .both
 
+    isolated deinit {
+        refreshTimer?.invalidate()
+    }
+
     var repositoryName: String {
         guard !repoPath.isEmpty else { return "Repository" }
         let name = URL(fileURLWithPath: repoPath, isDirectory: true).lastPathComponent
@@ -127,7 +117,6 @@ final class RepositoryStore {
         pullRequests = []
         hasLoadedPullRequests = false
         actions = []
-        runs = []
         isLoadingWorkflowRuns = false
         hasLoadedWorkflowRuns = false
         pullRequestError = nil
@@ -164,9 +153,13 @@ final class RepositoryStore {
         refreshTimer?.invalidate()
         refreshTimer = nil
         guard polledResources != .none, !repoPath.isEmpty else { return }
-        refreshTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { _ in
-            Task { @MainActor in
-                self.fetchPolledResources()
+        refreshTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] timer in
+            guard let self else {
+                timer.invalidate()
+                return
+            }
+            Task { @MainActor [weak self] in
+                self?.fetchPolledResources()
             }
         }
     }
@@ -177,7 +170,6 @@ final class RepositoryStore {
         repoPath = ""
         pullRequests = []
         actions = []
-        runs = []
         pullRequestError = nil
         workflowError = nil
         isLoading = false
@@ -208,8 +200,9 @@ final class RepositoryStore {
         isLoading = true
         let dir = repoPath
 
-        Task {
+        Task { [weak self] in
             let (result, error) = await Self.fetchPullRequestData(directory: dir, policy: policy)
+            guard let self else { return }
             // Drop stale results: the user may have switched workspaces while
             // the shell command ran, and these would clobber the new repo's data.
             guard self.repoPath == dir else { return }
@@ -221,19 +214,17 @@ final class RepositoryStore {
         }
     }
 
-    /// Actions and runs both come from `gh run list`; one invocation (one
-    /// GitHub API round-trip) feeds both instead of two per refresh tick.
     func fetchWorkflowRuns(policy: RepositoryRefreshPolicy = .automatic) {
         guard !repoPath.isEmpty else { return }
         isLoadingWorkflowRuns = true
         let dir = repoPath
 
-        Task {
-            let (actions, runs, error) = await Self.fetchWorkflowData(directory: dir, policy: policy)
+        Task { [weak self] in
+            let (actions, error) = await Self.fetchWorkflowData(directory: dir, policy: policy)
+            guard let self else { return }
             guard self.repoPath == dir else { return }
             if error == nil {
                 self.actions = actions
-                self.runs = runs
             }
             self.workflowError = error
             self.isLoadingWorkflowRuns = false
@@ -274,19 +265,19 @@ final class RepositoryStore {
     private nonisolated static func fetchWorkflowData(
         directory: String,
         policy: RepositoryRefreshPolicy
-    ) async -> ([GitAction], [GitRun], String?) {
+    ) async -> ([GitAction], String?) {
         let data: Data
         do {
             data = try await GitHubCLIFailure.read(.workflowRuns, in: directory, policy: policy)
         } catch {
-            return ([], [], GitHubCLIFailure.message(for: error, reading: "workflow runs"))
+            return ([], GitHubCLIFailure.message(for: error, reading: "workflow runs"))
         }
         guard let items = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
-            return ([], [], "Couldn\u{2019}t read the workflow runs returned by GitHub.")
+            return ([], "Couldn\u{2019}t read the workflow runs returned by GitHub.")
         }
 
         var actions: [GitAction] = []
-        var runs: [GitRun] = []
+        actions.reserveCapacity(min(items.count, 20))
         for item in items.prefix(20) {
             guard let databaseID = item["databaseId"] as? Int else { continue }
             let name = item["name"] as? String ?? ""
@@ -313,49 +304,25 @@ final class RepositoryStore {
                 url: item["url"] as? String ?? "",
                 actor: item["actor"] as? String ?? ""
             ))
-
-            let status: GitRun.Status
-            if conclusionStr == "success" {
-                status = .success
-            } else if conclusionStr == "failure" {
-                status = .failure
-            } else if statusStr == "in_progress" {
-                status = .inProgress
-            } else if statusStr == "queued" {
-                status = .queued
-            } else {
-                status = .unknown
-            }
-
-            let updatedAt = item["updatedAt"] as? String ?? ""
-            runs.append(GitRun(
-                id: databaseID,
-                name: name,
-                title: title,
-                branch: branch,
-                elapsed: Self.relativeTime(from: updatedAt),
-                status: status
-            ))
         }
-        return (actions, runs, nil)
+        return (actions, nil)
     }
 
     private nonisolated static func relativeTime(from iso: String) -> String {
         RelativeTime.string(fromISO: iso)
     }
 
-    private nonisolated static func relativeTime(from date: Date) -> String {
-        RelativeTime.string(from: date)
-    }
-
-    private nonisolated static func parseISODate(_ value: String) -> Date? {
-        RelativeTime.parseISODate(value)
-    }
-
     nonisolated static func findGitRoot(from directory: String) -> String? {
+        if let root = GitStatus.findWorkTreeRoot(from: directory) {
+            return URL(fileURLWithPath: root, isDirectory: true)
+                .resolvingSymlinksInPath().standardizedFileURL.path
+        }
+        if GitStatus.isOnLocalVolume(path: directory) {
+            return nil
+        }
         let invocation = ProcessInvocation.developerTool(
             "git",
-            arguments: ["rev-parse", "--show-toplevel"],
+            arguments: ["--no-optional-locks", "rev-parse", "--show-toplevel"],
             currentDirectoryURL: URL(fileURLWithPath: directory, isDirectory: true),
             timeout: .seconds(10),
             standardOutputLimit: 64 * 1_024

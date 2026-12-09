@@ -135,34 +135,45 @@ enum TerminalAgent: String, CaseIterable, Sendable {
     }
 
     private static func agent(ofPID pid: pid_t) -> TerminalAgent? {
-        match(executablePath: executablePath(of: pid), arguments: processArguments(of: pid))
+        let execPath = executablePath(of: pid)
+        if let execPath, let direct = matchCandidate(execPath) {
+            return direct
+        }
+        return match(executablePath: nil, arguments: processArguments(of: pid))
     }
 
     /// The agent identified by a process's executable path and argument vector,
     /// or `nil` for anything else. Pure and side-effect free so the matching
     /// rules can be tested without live processes.
     static func match(executablePath: String?, arguments: [String]) -> TerminalAgent? {
-        var candidates: [String] = []
-        if let executablePath { candidates.append(executablePath) }
-
+        if let executablePath, let matched = matchCandidate(executablePath) {
+            return matched
+        }
         if let argv0 = arguments.first {
-            candidates.append(argv0)
+            if let matched = matchCandidate(argv0) {
+                return matched
+            }
             // A script runtime's own name never identifies the agent, but the
             // script it was handed does. Restricting argv inspection to these
             // keeps `vim /tmp/claude.md` from reading as the agent itself.
-            if scriptRuntimes.contains(basename(argv0).lowercased()), arguments.count > 1 {
-                candidates.append(arguments[1])
+            if scriptRuntimes.contains(basename(argv0).lowercased()), arguments.count > 1,
+               let matched = matchCandidate(arguments[1]) {
+                return matched
             }
         }
+        return nil
+    }
 
-        for candidate in candidates.map({ $0.lowercased() }) {
-            let name = basename(candidate)
-            // Match whole path components so `claude` hits `…/claude-code/cli.js`
-            // and `…/share/claude/versions/2.1.215`, but not `…/notclaude/run.js`.
-            let components = candidate.split(separator: "/").map(String.init)
-            for agent in TerminalAgent.allCases {
-                if name == agent.rawValue { return agent }
-                if agent.pathFragments.contains(where: components.contains) { return agent }
+    private static func matchCandidate(_ rawCandidate: String) -> TerminalAgent? {
+        let candidate = rawCandidate.lowercased()
+        let components = candidate.split(separator: "/")
+        let name = components.last ?? Substring(candidate)
+        // Match whole path components so `claude` hits `…/claude-code/cli.js`
+        // and `…/share/claude/versions/2.1.215`, but not `…/notclaude/run.js`.
+        for agent in TerminalAgent.allCases {
+            if name == agent.rawValue { return agent }
+            if agent.pathFragments.contains(where: { fragment in components.contains(where: { $0 == fragment }) }) {
+                return agent
             }
         }
         return nil
@@ -187,11 +198,11 @@ enum TerminalAgent: String, CaseIterable, Sendable {
         guard sizeHint > 0 else { return [] }
         let capacity = Int(sizeHint) / MemoryLayout<pid_t>.size + 32
         var pids = [pid_t](repeating: 0, count: capacity)
-        let count = pids.withUnsafeMutableBufferPointer {
+        let pidCount = pids.withUnsafeMutableBufferPointer {
             proc_listchildpids(pid, $0.baseAddress, Int32($0.count * MemoryLayout<pid_t>.size))
         }
-        guard count > 0 else { return [] }
-        return Array(pids.prefix(min(Int(count), capacity))).filter { $0 > 0 }
+        guard pidCount > 0 else { return [] }
+        return Array(pids.prefix(min(Int(pidCount), capacity))).filter { $0 > 0 }
     }
 
     /// Reads a process's argument vector via `KERN_PROCARGS2`. The buffer holds
@@ -213,11 +224,16 @@ enum TerminalAgent: String, CaseIterable, Sendable {
         while index < size, buffer[index] == 0 { index += 1 }
 
         var arguments: [String] = []
+        arguments.reserveCapacity(2)
+        var maxNeeded = 1
         var start = index
-        while index < size, arguments.count < Int(argc) {
+        while index < size, arguments.count < min(Int(argc), maxNeeded) {
             if buffer[index] == 0 {
                 if index > start, let argument = String(bytes: buffer[start..<index], encoding: .utf8) {
                     arguments.append(argument)
+                    if arguments.count == 1, scriptRuntimes.contains(basename(argument).lowercased()) {
+                        maxNeeded = 2
+                    }
                 }
                 start = index + 1
             }

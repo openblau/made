@@ -36,38 +36,33 @@ enum EncodedVideoSample {
         timing: CMSampleTimingInfo,
         attachments: Attachments
     ) throws(Failure) -> CMSampleBuffer {
-        let count = payload.count
-        guard count > 0 else { throw .emptyPayload }
+        guard !payload.isEmpty else { throw .emptyPayload }
+        let byteCount = payload.count
+
+        guard let memoryBlock = CFAllocatorAllocate(kCFAllocatorDefault, byteCount, 0) else {
+            throw .blockBuffer(kCMBlockBufferBlockAllocationFailedErr)
+        }
+        payload.copyBytes(to: memoryBlock.assumingMemoryBound(to: UInt8.self), count: byteCount)
 
         var blockBuffer: CMBlockBuffer?
         let blockStatus = CMBlockBufferCreateWithMemoryBlock(
             allocator: kCFAllocatorDefault,
-            memoryBlock: nil,
-            blockLength: count,
+            memoryBlock: memoryBlock,
+            blockLength: byteCount,
             blockAllocator: kCFAllocatorDefault,
             customBlockSource: nil,
             offsetToData: 0,
-            dataLength: count,
+            dataLength: byteCount,
             flags: 0,
             blockBufferOut: &blockBuffer
         )
         guard blockStatus == kCMBlockBufferNoErr, let blockBuffer else {
+            CFAllocatorDeallocate(kCFAllocatorDefault, memoryBlock)
             throw .blockBuffer(blockStatus)
         }
 
-        let copyStatus = payload.withUnsafeBytes { rawBuffer in
-            // Non-empty Data always has a base address.
-            CMBlockBufferReplaceDataBytes(
-                with: rawBuffer.baseAddress!,
-                blockBuffer: blockBuffer,
-                offsetIntoDestination: 0,
-                dataLength: count
-            )
-        }
-        guard copyStatus == kCMBlockBufferNoErr else { throw .copy(copyStatus) }
-
         var timing = timing
-        var sampleSize = count
+        var sampleSize = byteCount
         var sampleBuffer: CMSampleBuffer?
         let sampleStatus = CMSampleBufferCreateReady(
             allocator: kCFAllocatorDefault,

@@ -26,6 +26,10 @@ enum EnvSecret {
     static func matches(in string: String, range: NSRange? = nil) -> [Match] {
         let ns = string as NSString
         let scanRange = range ?? NSRange(location: 0, length: ns.length)
+        guard scanRange.length > 0,
+              ns.range(of: "=", options: .literal, range: scanRange).location != NSNotFound else {
+            return []
+        }
         var result: [Match] = []
 
         line.enumerateMatches(
@@ -37,10 +41,12 @@ enum EnvSecret {
             guard valueRange.location != NSNotFound, valueRange.length > 0 else { return }
 
             // Strip a matching pair of surrounding quotes from what we mask/copy.
-            let raw = ns.substring(with: valueRange)
-            if raw.count >= 2, let first = raw.first, let last = raw.last,
-               (first == "\"" && last == "\"") || (first == "'" && last == "'") {
-                valueRange = NSRange(location: valueRange.location + 1, length: valueRange.length - 2)
+            if valueRange.length >= 2 {
+                let first = ns.character(at: valueRange.location)
+                let last = ns.character(at: NSMaxRange(valueRange) - 1)
+                if (first == 0x22 && last == 0x22) || (first == 0x27 && last == 0x27) {
+                    valueRange = NSRange(location: valueRange.location + 1, length: valueRange.length - 2)
+                }
             }
             guard valueRange.length > 0 else { return }
 
@@ -76,20 +82,43 @@ enum EnvSecret {
 final class EnvMaskController: NSObject, @preconcurrency NSLayoutManagerDelegate {
     weak var textView: MultiCursorTextView? {
         didSet {
+            let center = NotificationCenter.default
+            center.removeObserver(self, name: NSTextStorage.didProcessEditingNotification, object: nil)
             markerConcealer.textView = textView
             // A reveal that lands after a click (not through `refresh`) can
             // rewrap a paragraph and move the secrets below it.
             markerConcealer.didChangePresentation = { [weak self] in
-                self?.textView?.updateSecretAffordances()
+                self?.textView?.markSecretAffordancesDirty()
+            }
+            hasRefreshedOnce = false
+            textChangedSinceRefresh = true
+            maskedRanges = []
+            secrets = []
+            if let storage = textView?.textStorage {
+                center.addObserver(
+                    self,
+                    selector: #selector(storageDidProcessEditing(_:)),
+                    name: NSTextStorage.didProcessEditingNotification,
+                    object: storage
+                )
             }
         }
     }
     let markerConcealer = MarkdownMarkerConcealer()
+    /// Sorted, disjoint masked secret value ranges in current storage coordinates.
     private(set) var maskedRanges: [NSRange] = []
     /// All secrets currently in the document (for hover/lock hit-testing).
     private(set) var secrets: [EnvSecret.Match] = []
     /// Keys the user has explicitly unlocked via the per-line lock toggle.
     private var revealedKeys: Set<String> = []
+    private var hasRefreshedOnce = false
+    private var textChangedSinceRefresh = true
+    private var revealStateChanged = false
+    private var bulletGlyphCache: [NSFont: CGGlyph] = [:]
+
+    isolated deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
 
     func isRevealed(_ key: String) -> Bool { revealedKeys.contains(key) }
 
@@ -103,64 +132,125 @@ final class EnvMaskController: NSObject, @preconcurrency NSLayoutManagerDelegate
         } else {
             revealedKeys.insert(key)
         }
+        revealStateChanged = true
         refresh()
         if let textView {
             NSAccessibility.post(element: textView, notification: .valueChanged)
         }
     }
 
-    /// The secret whose value sits on the same line as `charIndex`, if any.
-    func secret(atLine charIndex: Int) -> EnvSecret.Match? {
-        guard let textView else { return nil }
-        let ns = textView.string as NSString
-        guard charIndex <= ns.length else { return nil }
-        let line = ns.lineRange(for: NSRange(location: min(charIndex, max(0, ns.length - 1)), length: 0))
-        return secrets.first { NSIntersectionRange(line, $0.valueRange).length > 0 || NSLocationInRange($0.keyRange.location, line) }
+    @objc private func storageDidProcessEditing(_ notification: Notification) {
+        guard let storage = notification.object as? NSTextStorage,
+              storage.editedMask.contains(.editedCharacters) else { return }
+        textChangedSinceRefresh = true
+        guard !maskedRanges.isEmpty else { return }
+        maskedRanges = Self.mappedMaskedRanges(
+            maskedRanges,
+            editedRange: storage.editedRange,
+            delta: storage.changeInLength
+        )
     }
 
-    /// Recompute which secret values should be masked and re-lay-out if that
-    /// set changed. The editor supplies the styler's index on text changes;
-    /// standalone reveal toggles can still request a fresh parse.
+    /// Maps previously masked ranges into post-edit coordinates so keystrokes
+    /// above secrets shift them cleanly without triggering glyph invalidation.
+    /// Any portion overlapping the edited span is dropped so `refresh()` treats
+    /// the edited span as changed if it is still (or newly) masked.
+    private nonisolated static func mappedMaskedRanges(
+        _ ranges: [NSRange], editedRange: NSRange, delta: Int
+    ) -> [NSRange] {
+        let editStart = editedRange.location
+        let newEditEnd = NSMaxRange(editedRange)
+        let oldEditEnd = newEditEnd - delta
+        var mapped: [NSRange] = []
+        mapped.reserveCapacity(ranges.count)
+        for range in ranges {
+            let rangeEnd = NSMaxRange(range)
+            if rangeEnd <= editStart {
+                mapped.append(range)
+            } else if range.location >= oldEditEnd {
+                mapped.append(NSRange(location: range.location + delta, length: range.length))
+            } else {
+                if range.location < editStart {
+                    mapped.append(NSRange(location: range.location, length: editStart - range.location))
+                }
+                if rangeEnd > oldEditEnd {
+                    let tailLength = rangeEnd - oldEditEnd
+                    if tailLength > 0 {
+                        mapped.append(NSRange(location: newEditEnd, length: tailLength))
+                    }
+                }
+            }
+        }
+        return mapped
+    }
+
+    /// Recompute which secret values should be masked and re-lay-out only the
+    /// symmetric difference of truly changed ranges. The editor supplies the
+    /// styler's index on text changes; standalone reveal toggles can still
+    /// request a fresh parse.
     func refresh(secretMatches: [EnvSecret.Match]? = nil) {
         guard let textView, let layoutManager = textView.layoutManager else { return }
         markerConcealer.refresh()
+
+        let editedSinceRefresh = textChangedSinceRefresh
+        let revealChanged = revealStateChanged
+        if hasRefreshedOnce, !editedSinceRefresh, !revealChanged {
+            if let secretMatches {
+                if secretMatches.count == secrets.count,
+                   secretMatches.elementsEqual(secrets, by: { $0.valueRange == $1.valueRange && $0.key == $1.key }) {
+                    return
+                }
+            } else {
+                return
+            }
+        }
+        hasRefreshedOnce = true
+        textChangedSinceRefresh = false
+        revealStateChanged = false
+
         let matches = secretMatches ?? EnvSecret.matches(in: textView.string)
         secrets = matches
 
         // Locked by default: a value is only visible when the user explicitly
         // unlocks its key. Caret position / hover never reveal it, so clicking
         // into or mousing over a secret line keeps the value hidden.
-        let newMasked = matches
-            .filter { !revealedKeys.contains($0.key) }
-            .map(\.valueRange)
-
-        // Affordance rects (lock/tooltip) may move even when the masked set is
-        // unchanged, so refresh them before the early-out.
-        textView.updateSecretAffordances()
-
-        guard newMasked != maskedRanges else { return }
-        var invalidated = IndexSet()
-        let length = (textView.string as NSString).length
-        for range in maskedRanges + newMasked {
-            let start = min(range.location, length)
-            let end = min(NSMaxRange(range), length)
-            if end > start { invalidated.insert(integersIn: start..<end) }
+        var newMasked: [NSRange] = []
+        newMasked.reserveCapacity(matches.count)
+        for match in matches where !revealedKeys.contains(match.key) {
+            newMasked.append(match.valueRange)
         }
-        maskedRanges = newMasked
 
-        for range in invalidated.rangeView {
-            let characters = NSRange(location: range.lowerBound, length: range.count)
-            layoutManager.invalidateGlyphs(
-                forCharacterRange: characters, changeInLength: 0, actualCharacterRange: nil
-            )
-            layoutManager.invalidateLayout(forCharacterRange: characters, actualCharacterRange: nil)
+        if newMasked != maskedRanges {
+            let length = textView.textStorage?.length ?? (textView.string as NSString).length
+            var oldSet = IndexSet()
+            for range in maskedRanges {
+                let start = min(range.location, length)
+                let end = min(NSMaxRange(range), length)
+                if end > start { oldSet.insert(integersIn: start..<end) }
+            }
+            var newSet = IndexSet()
+            for range in newMasked {
+                let start = min(range.location, length)
+                let end = min(NSMaxRange(range), length)
+                if end > start { newSet.insert(integersIn: start..<end) }
+            }
+            let invalidated = oldSet.symmetricDifference(newSet)
+            maskedRanges = newMasked
+
+            for range in invalidated.rangeView {
+                let characters = NSRange(location: range.lowerBound, length: range.count)
+                layoutManager.invalidateGlyphs(
+                    forCharacterRange: characters, changeInLength: 0, actualCharacterRange: nil
+                )
+                layoutManager.invalidateLayout(forCharacterRange: characters, actualCharacterRange: nil)
+            }
+            textView.needsDisplay = true
+            textView.markSecretAffordancesDirty()
+        } else if editedSinceRefresh || revealChanged {
+            // Affordance rects (lock/tooltip/gutter/chips) may shift on edits
+            // even when masked glyph sets are unchanged; coalesce into layout().
+            textView.markSecretAffordancesDirty()
         }
-        textView.needsDisplay = true
-        textView.updateSecretAffordances()
-    }
-
-    private func isMasked(_ charIndex: Int) -> Bool {
-        maskedRanges.contains { NSLocationInRange(charIndex, $0) }
     }
 
     func layoutManager(_ layoutManager: NSLayoutManager,
@@ -169,44 +259,108 @@ final class EnvMaskController: NSObject, @preconcurrency NSLayoutManagerDelegate
                        characterIndexes charIndexes: UnsafePointer<Int>,
                        font: NSFont,
                        forGlyphRange glyphRange: NSRange) -> Int {
-        let count = glyphRange.length
-        guard count > 0 else { return 0 }
+        let glyphCount = glyphRange.length
+        guard glyphCount > 0 else { return 0 }
 
-        var anyMasked = false
-        if !maskedRanges.isEmpty {
-            for i in 0..<count where isMasked(charIndexes[i]) { anyMasked = true; break }
+        var first = charIndexes[0]
+        var last = first
+        if glyphCount > 1 {
+            for i in 1..<glyphCount {
+                let idx = charIndexes[i]
+                if idx < first { first = idx }
+                if idx > last { last = idx }
+            }
         }
+
+        // O(log S) binary search over sorted `maskedRanges` for ranges overlapping [first, last].
+        let rangeCount = maskedRanges.count
+        var maskedStart = rangeCount
+        var maskedEnd = rangeCount
+        if !maskedRanges.isEmpty {
+            var lo = 0
+            var hi = rangeCount
+            while lo < hi {
+                let mid = (lo + hi) >> 1
+                let r = maskedRanges[mid]
+                if r.location + r.length <= first {
+                    lo = mid + 1
+                } else {
+                    hi = mid
+                }
+            }
+            maskedStart = lo
+            var end = lo
+            while end < rangeCount && maskedRanges[end].location <= last {
+                end += 1
+            }
+            maskedEnd = end
+        }
+        let anyMasked = maskedStart < maskedEnd
+
         var concealed: [NSRange] = []
         if let storage = layoutManager.textStorage {
-            let first = min(charIndexes[0], charIndexes[count - 1])
-            let last = max(charIndexes[0], charIndexes[count - 1])
             concealed = markerConcealer.concealedRanges(
                 in: NSRange(location: first, length: last - first + 1), of: storage
             )
         }
-        guard anyMasked || !concealed.isEmpty else { return 0 }
+        let anyConcealed = !concealed.isEmpty
+        guard anyMasked || anyConcealed else { return 0 }
 
-        let bullet = anyMasked ? Self.glyph(for: "•", font: font) : 0
-        let substituted = UnsafeMutablePointer<CGGlyph>.allocate(capacity: count)
-        let properties = UnsafeMutablePointer<NSLayoutManager.GlyphProperty>.allocate(capacity: count)
-        defer {
-            substituted.deallocate()
-            properties.deallocate()
+        let bullet = anyMasked ? bulletGlyph(for: font) : 0
+        withUnsafeTemporaryAllocation(of: CGGlyph.self, capacity: glyphCount) { substituted in
+            withUnsafeTemporaryAllocation(of: NSLayoutManager.GlyphProperty.self, capacity: glyphCount) { properties in
+                guard let subBase = substituted.baseAddress,
+                      let propBase = properties.baseAddress else { return }
+                for i in 0..<glyphCount {
+                    let index = charIndexes[i]
+                    var masked = false
+                    if anyMasked {
+                        for m in maskedStart..<maskedEnd {
+                            let r = maskedRanges[m]
+                            if index >= r.location && index < r.location + r.length {
+                                masked = true
+                                break
+                            }
+                        }
+                    }
+                    subBase[i] = masked ? bullet : glyphs[i]
+
+                    var isConcealed = false
+                    if anyConcealed {
+                        for r in concealed where index >= r.location && index < r.location + r.length {
+                            isConcealed = true
+                            break
+                        }
+                    }
+                    // A null glyph takes no room and draws nothing; the character it
+                    // stands for is still there to select, copy, and save.
+                    propBase[i] = isConcealed ? .null : props[i]
+                }
+                layoutManager.setGlyphs(subBase, properties: propBase, characterIndexes: charIndexes,
+                                        font: font, forGlyphRange: glyphRange)
+            }
         }
-        for i in 0..<count {
-            let index = charIndexes[i]
-            substituted[i] = anyMasked && isMasked(index) ? bullet : glyphs[i]
-            // A null glyph takes no room and draws nothing; the character it
-            // stands for is still there to select, copy, and save.
-            properties[i] = concealed.contains { NSLocationInRange(index, $0) } ? .null : props[i]
-        }
-        layoutManager.setGlyphs(substituted, properties: properties, characterIndexes: charIndexes,
-                                font: font, forGlyphRange: glyphRange)
-        return count
+        return glyphCount
+    }
+
+    private func bulletGlyph(for font: NSFont) -> CGGlyph {
+        if let cached = bulletGlyphCache[font] { return cached }
+        let glyph = Self.glyph(for: "•", font: font)
+        if bulletGlyphCache.count >= 16 { bulletGlyphCache.removeAll(keepingCapacity: true) }
+        bulletGlyphCache[font] = glyph
+        return glyph
     }
 
     private static func glyph(for character: Character, font: NSFont) -> CGGlyph {
-        var chars = Array(String(character).utf16)
+        let utf16 = character.utf16
+        guard let first = utf16.first else { return 0 }
+        if utf16.count == 1 {
+            var char: UniChar = first
+            var glyph: CGGlyph = 0
+            CTFontGetGlyphsForCharacters(font as CTFont, &char, &glyph, 1)
+            return glyph
+        }
+        var chars = Array(utf16)
         var glyphs = [CGGlyph](repeating: 0, count: chars.count)
         CTFontGetGlyphsForCharacters(font as CTFont, &chars, &glyphs, chars.count)
         return glyphs.first ?? 0

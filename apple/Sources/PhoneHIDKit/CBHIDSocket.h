@@ -9,6 +9,9 @@ NS_ASSUME_NONNULL_BEGIN
                                        onClose:(void (^)(NSError * _Nullable error))onClose
                                          error:(NSError **)error;
 - (BOOL)writePacket:(NSData *)packet maximumSize:(NSUInteger)maximumSize error:(NSError **)error;
+- (void)writePacket:(NSData *)packet
+        maximumSize:(NSUInteger)maximumSize
+         completion:(void (^ _Nullable)(NSError * _Nullable error))completion;
 - (void)close;
 @end
 

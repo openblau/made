@@ -77,13 +77,23 @@ enum DashboardProjection {
         guard let scope, scope.kind == .enterprise,
               let snapshot, let updatedAt = snapshot.updatedAt else { return nil }
         let runners = snapshot.runners
+        var idleCount = 0
+        var busyCount = 0
+        var offlineCount = 0
+        for runner in runners {
+            switch runner.state {
+            case .idle: idleCount += 1
+            case .busy: busyCount += 1
+            case .offline: offlineCount += 1
+            }
+        }
         return RunnersDashboardSnapshot(
             enterpriseID: scope.id,
             enterpriseName: scope.name,
             totalCount: runners.count,
-            idleCount: runners.count(where: { $0.state == .idle }),
-            busyCount: runners.count(where: { $0.state == .busy }),
-            offlineCount: runners.count(where: { $0.state == .offline }),
+            idleCount: idleCount,
+            busyCount: busyCount,
+            offlineCount: offlineCount,
             runners: runners.prefix(RunnersDashboardSnapshot.maxRunners).map {
                 RunnersDashboardRunner(
                     id: $0.id,
@@ -132,6 +142,8 @@ final class DashboardPublisher {
 
     private var isRunning = false
     private var observationGeneration = 0
+    private var usageObservationGeneration = 0
+    private var suppressEnvelopeNotification = false
     private var sharingObserver: NSObjectProtocol?
     private var initializedFamilies: Set<DashboardFamily> = []
     private var persistedActions: ActionsDashboardSnapshot?
@@ -176,28 +188,77 @@ final class DashboardPublisher {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.publish() }
+            Task { @MainActor in self?.handleUsageSharingChanged() }
         }
-        observe()
+        let previousEnvelope = envelope
+        suppressEnvelopeNotification = true
+        observeActions()
+        observeUsage()
+        observeRunners()
+        suppressEnvelopeNotification = false
+        if envelope != previousEnvelope {
+            onEnvelopeChange?(envelope)
+        }
     }
 
     func stop() {
         isRunning = false
         observationGeneration += 1
+        usageObservationGeneration += 1
         if let sharingObserver {
             notificationCenter.removeObserver(sharingObserver)
         }
         sharingObserver = nil
     }
 
-    private func observe() {
+    private func handleUsageSharingChanged() {
+        if isRunning {
+            usageObservationGeneration += 1
+            observeUsage()
+        } else {
+            publishUsage()
+        }
+    }
+
+    private func observeActions() {
         let generation = observationGeneration
         withObservationTracking {
-            publish()
+            publishActions()
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, self.isRunning, self.observationGeneration == generation else { return }
-                self.observe()
+                self.observeActions()
+            }
+        }
+    }
+
+    private func observeUsage() {
+        let generation = observationGeneration
+        let usageGeneration = usageObservationGeneration
+        if UsageDashboardSharing.isEnabled(defaults: defaults) {
+            withObservationTracking {
+                publishUsage()
+            } onChange: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self, self.isRunning,
+                          self.observationGeneration == generation,
+                          self.usageObservationGeneration == usageGeneration else { return }
+                    self.observeUsage()
+                }
+            }
+        } else {
+            publishUsage()
+        }
+    }
+
+    private func observeRunners() {
+        let generation = observationGeneration
+        withObservationTracking {
+            publishRunners()
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.isRunning, self.observationGeneration == generation else { return }
+                self.observeRunners()
             }
         }
     }
@@ -207,52 +268,91 @@ final class DashboardPublisher {
     }
 
     func publish() {
-        let next = DashboardSnapshotEnvelope(
-            actions: DashboardProjection.actions(
-                runs: actionWatcher.recentRuns,
-                fallbackUpdatedAt: actionWatcher.lastSuccessfulFetchAt
-            ),
-            usage: UsageDashboardSharing.isEnabled(defaults: defaults)
-                ? DashboardProjection.usage(
-                    agenticSnapshot: agenticUsageStore.snapshot,
-                    agenticUpdatedAt: agenticUsageStore.lastUpdatedAt,
-                    providers: usageStore.dashboardProviders
-                )
-                : nil,
-            runners: runnersStore.dashboardSnapshot
-        )
-        persist(next)
-        guard next != envelope else { return }
-        envelope = next
-        onEnvelopeChange?(next)
+        let previousEnvelope = envelope
+        suppressEnvelopeNotification = true
+        publishActions()
+        publishUsage()
+        publishRunners()
+        suppressEnvelopeNotification = false
+        if envelope != previousEnvelope {
+            onEnvelopeChange?(envelope)
+        }
     }
 
-    private func persist(_ next: DashboardSnapshotEnvelope) {
-        if !initializedFamilies.contains(.actions) || persistedActions != next.actions,
-           persistValue(next.actions, for: .actions) {
-            persistedActions = next.actions
+    private func publishActions() {
+        let nextActions = DashboardProjection.actions(
+            runs: actionWatcher.recentRuns,
+            fallbackUpdatedAt: actionWatcher.lastSuccessfulFetchAt
+        )
+        if !initializedFamilies.contains(.actions) || persistedActions != nextActions,
+           persistValue(nextActions, for: .actions) {
+            persistedActions = nextActions
             initializedFamilies.insert(.actions)
         }
-        if !initializedFamilies.contains(.usage) || persistedUsage != next.usage,
-           persistValue(next.usage, for: .usage) {
-            persistedUsage = next.usage
+        guard nextActions != envelope.actions else { return }
+        envelope = DashboardSnapshotEnvelope(
+            actions: nextActions,
+            usage: envelope.usage,
+            runners: envelope.runners
+        )
+        if !suppressEnvelopeNotification {
+            onEnvelopeChange?(envelope)
+        }
+    }
+
+    private func publishUsage() {
+        let nextUsage: UsageDashboardSnapshot? = UsageDashboardSharing.isEnabled(defaults: defaults)
+            ? DashboardProjection.usage(
+                agenticSnapshot: agenticUsageStore.snapshot,
+                agenticUpdatedAt: agenticUsageStore.lastUpdatedAt,
+                providers: usageStore.dashboardProviders
+            )
+            : nil
+        if !initializedFamilies.contains(.usage) || persistedUsage != nextUsage,
+           persistValue(nextUsage, for: .usage) {
+            persistedUsage = nextUsage
             initializedFamilies.insert(.usage)
         }
-        if !initializedFamilies.contains(.runners) || persistedRunners != next.runners,
-           persistValue(next.runners, for: .runners) {
-            persistedRunners = next.runners
+        guard nextUsage != envelope.usage else { return }
+        envelope = DashboardSnapshotEnvelope(
+            actions: envelope.actions,
+            usage: nextUsage,
+            runners: envelope.runners
+        )
+        if !suppressEnvelopeNotification {
+            onEnvelopeChange?(envelope)
+        }
+    }
+
+    private func publishRunners() {
+        let nextRunners = runnersStore.dashboardSnapshot
+        if !initializedFamilies.contains(.runners) || persistedRunners != nextRunners,
+           persistValue(nextRunners, for: .runners) {
+            persistedRunners = nextRunners
             initializedFamilies.insert(.runners)
+        }
+        guard nextRunners != envelope.runners else { return }
+        envelope = DashboardSnapshotEnvelope(
+            actions: envelope.actions,
+            usage: envelope.usage,
+            runners: nextRunners
+        )
+        if !suppressEnvelopeNotification {
+            onEnvelopeChange?(envelope)
         }
     }
 
     private func persistValue<Snapshot: Encodable>(_ snapshot: Snapshot?, for family: DashboardFamily) -> Bool {
         do {
+            let changed: Bool
             if let snapshot {
-                try snapshotStore.write(snapshot, for: family)
+                changed = try snapshotStore.writeIfChanged(snapshot, for: family)
             } else {
-                try snapshotStore.clear(family)
+                changed = try snapshotStore.clearIfPresent(family)
             }
-            reloadTimelines(family)
+            if changed {
+                reloadTimelines(family)
+            }
             return true
         } catch {
             return false

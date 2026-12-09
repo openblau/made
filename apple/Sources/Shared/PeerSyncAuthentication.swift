@@ -1,5 +1,7 @@
+import Compression
 import CryptoKit
 import Foundation
+import Security
 
 struct PeerSyncPairingRequest: Identifiable, Equatable, Sendable {
     let id: UUID
@@ -15,7 +17,7 @@ struct PeerSyncPairingRequest: Identifiable, Equatable, Sendable {
 /// before they are retained, one per peer for a few peers, and are replayed
 /// only through `PeerSyncAuthenticator.open`, which still verifies each one.
 struct PeerSyncEarlyFrameBuffer<Peer: Hashable> {
-    /// A sealed hello is a few hundred bytes of JSON; nothing larger is a hello.
+    /// A sealed hello is at most a few hundred bytes; nothing larger is a hello.
     static var maxFrameBytes: Int { 4_096 }
     static var maxPeers: Int { 4 }
 
@@ -75,27 +77,64 @@ struct PeerSyncAuthenticator {
         let tag: Data
     }
 
+    private final class CoderPool: @unchecked Sendable {
+        static let shared = CoderPool()
+        private let lock = NSLock()
+        private let encoder = JSONEncoder()
+        private let decoder = JSONDecoder()
+
+        func encode<T: Encodable>(_ value: T) throws -> Data {
+            try lock.withLock { try encoder.encode(value) }
+        }
+
+        func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+            try lock.withLock { try decoder.decode(type, from: data) }
+        }
+    }
+
     static let maxMessageBytes = 2 * 1_024 * 1_024
-    private static let version: UInt8 = 1
+    private static let v1Version: UInt8 = 1
+    private static let v2Version: UInt8 = 2
+    private static let v2HeaderBytes = 1 + 1 + 8
+    private static let v2CompressedFlag: UInt8 = 0x80
+    private static let v2KindMask: UInt8 = 0x0F
+    private static let v2ReservedMask: UInt8 = 0x70
+    private static let compressionThresholdBytes = 512
     private static let nonceBytes = 32
     private static let tagBytes = 32
+    private static let v2FixedOverhead = v2HeaderBytes + tagBytes
+
+    private static let v1EnvelopeDomain = Data("blau-peer-sync-envelope-v1".utf8)
+    private static let v2EnvelopeDomain = Data("blau-peer-sync-envelope-v2".utf8)
+    private static let readyPayload = Data("blau-sync-ready-v1".utf8)
+    private static let authInfoPrefix = Data("blau-peer-sync-auth-v1".utf8)
+    private static let authSalt = Data("blau-peer-sync-salt-v1".utf8)
+    private static let sessionPrefix = Data("blau-peer-sync-session-v1".utf8)
+    private static let pairingCodePrefix = Data("blau-pairing-code-v1".utf8)
+    private static let emptyData = Data()
+    private static let hexTable = Array("0123456789ABCDEF".utf8)
 
     private let localKey: Curve25519.KeyAgreement.PrivateKey
+    private let localPublicKeyRaw: Data
+    private let localPublicKeyBase64Cached: String
     private var peerKey: Curve25519.KeyAgreement.PublicKey?
+    private var peerPublicKeyRaw: Data?
+    private var peerPublicKeyBase64Cached: String?
     private var authenticationKey: SymmetricKey?
     private var localNonce: Data?
     private var peerNonce: Data?
     private var sessionID: Data?
     private var outboundSequence: UInt64 = 0
     private var replay = ReplayWindow(size: 4_096)
+    private var peerUsesV1 = false
     private(set) var isAuthenticated = false
 
     var localPublicKeyBase64: String {
-        localKey.publicKey.rawRepresentation.base64EncodedString()
+        localPublicKeyBase64Cached
     }
 
     var peerPublicKeyBase64: String? {
-        peerKey?.rawRepresentation.base64EncodedString()
+        peerPublicKeyBase64Cached
     }
 
     init(
@@ -103,10 +142,16 @@ struct PeerSyncAuthenticator {
         peerPublicKeyBase64: String? = nil
     ) {
         self.localKey = localKey
+        let localRaw = localKey.publicKey.rawRepresentation
+        self.localPublicKeyRaw = localRaw
+        self.localPublicKeyBase64Cached = localRaw.base64EncodedString()
         if let peerPublicKeyBase64,
            let peer = DeviceIdentity.parsePeerPublicKey(peerPublicKeyBase64) {
-            peerKey = peer
-            authenticationKey = Self.deriveKey(local: localKey, peer: peer)
+            let peerRaw = peer.rawRepresentation
+            self.peerKey = peer
+            self.peerPublicKeyRaw = peerRaw
+            self.peerPublicKeyBase64Cached = peerRaw.base64EncodedString()
+            self.authenticationKey = Self.deriveKey(local: localKey, localRaw: localRaw, peer: peer, peerRaw: peerRaw)
         }
     }
 
@@ -114,20 +159,25 @@ struct PeerSyncAuthenticator {
     /// No session state carries over: a handshake proven with the old key can
     /// never authorize traffic sealed by the new one (issue #429).
     func replacingLocalKey(_ key: Curve25519.KeyAgreement.PrivateKey) -> PeerSyncAuthenticator {
-        PeerSyncAuthenticator(localKey: key, peerPublicKeyBase64: peerPublicKeyBase64)
+        PeerSyncAuthenticator(localKey: key, peerPublicKeyBase64: peerPublicKeyBase64Cached)
     }
 
     mutating func trust(peerPublicKeyBase64: String) -> Bool {
-        guard let peer = DeviceIdentity.parsePeerPublicKey(peerPublicKeyBase64),
-              peer.rawRepresentation != localKey.publicKey.rawRepresentation else { return false }
+        guard let peer = DeviceIdentity.parsePeerPublicKey(peerPublicKeyBase64) else { return false }
+        let peerRaw = peer.rawRepresentation
+        guard peerRaw != localPublicKeyRaw else { return false }
         peerKey = peer
-        authenticationKey = Self.deriveKey(local: localKey, peer: peer)
+        peerPublicKeyRaw = peerRaw
+        peerPublicKeyBase64Cached = peerRaw.base64EncodedString()
+        authenticationKey = Self.deriveKey(local: localKey, localRaw: localPublicKeyRaw, peer: peer, peerRaw: peerRaw)
         resetSession()
         return true
     }
 
     mutating func revokePeer() {
         peerKey = nil
+        peerPublicKeyRaw = nil
+        peerPublicKeyBase64Cached = nil
         authenticationKey = nil
         resetSession()
     }
@@ -138,7 +188,7 @@ struct PeerSyncAuthenticator {
         let nonce = random(Self.nonceBytes)
         guard nonce.count == Self.nonceBytes else { return nil }
         localNonce = nonce
-        return seal(kind: .hello, sessionID: Data(), payload: nonce, sequence: 0)
+        return seal(kind: .hello, sessionID: Self.emptyData, payload: nonce, sequence: 0)
     }
 
     mutating func sealMessage(_ payload: Data) -> Data? {
@@ -150,17 +200,247 @@ struct PeerSyncAuthenticator {
     }
 
     mutating func open(_ data: Data) -> Opened? {
-        guard data.count <= Self.maxMessageBytes + 1_024,
-              let envelope = try? JSONDecoder().decode(Envelope.self, from: data),
-              envelope.version == Self.version,
-              envelope.senderPublicKey == peerKey?.rawRepresentation,
-              envelope.tag.count == Self.tagBytes,
+        guard let first = data.first,
+              data.count <= Self.maxMessageBytes + 1_024 else { return nil }
+        if first == Self.v2Version {
+            return openV2(data)
+        }
+        if first == 0x7B {
+            return openV1(data)
+        }
+        return nil
+    }
+
+    mutating func resetSession() {
+        localNonce = nil
+        peerNonce = nil
+        sessionID = nil
+        outboundSequence = 0
+        replay.reset()
+        peerUsesV1 = false
+        isAuthenticated = false
+    }
+
+    /// Symmetric short code shown on both devices during first pairing. Unlike
+    /// a one-sided fingerprint, this produces the same value regardless of
+    /// which peer computes it, so users can compare the two alerts directly.
+    static func pairingCode(local: String, peer: String) -> String? {
+        guard let localKey = DeviceIdentity.parsePeerPublicKey(local),
+              let peerKey = DeviceIdentity.parsePeerPublicKey(peer) else { return nil }
+        let localRaw = localKey.rawRepresentation
+        let peerRaw = peerKey.rawRepresentation
+        var hasher = SHA256()
+        hasher.update(data: pairingCodePrefix)
+        if localRaw.lexicographicallyPrecedes(peerRaw) {
+            hasher.update(data: localRaw)
+            hasher.update(data: peerRaw)
+        } else {
+            hasher.update(data: peerRaw)
+            hasher.update(data: localRaw)
+        }
+        let digest = hasher.finalize()
+        return digest.withUnsafeBytes { raw in
+            var ascii = [UInt8]()
+            ascii.reserveCapacity(23) // 8 * 2 hex chars + 7 colons
+            for index in 0..<8 {
+                if index > 0 { ascii.append(0x3A) } // ':'
+                let byte = raw[index]
+                ascii.append(hexTable[Int(byte >> 4)])
+                ascii.append(hexTable[Int(byte & 0x0F)])
+            }
+            return String(decoding: ascii, as: UTF8.self)
+        }
+    }
+
+    // MARK: - Wire v2 (compact binary + optional LZFSE) & v1 (legacy JSON)
+
+    private func seal(
+        kind: WireKind,
+        sessionID: Data,
+        payload: Data,
+        sequence: UInt64
+    ) -> Data? {
+        if peerUsesV1 {
+            return sealV1(kind: kind, sessionID: sessionID, payload: payload, sequence: sequence)
+        }
+        return sealV2(kind: kind, sessionID: sessionID, payload: payload, sequence: sequence)
+    }
+
+    private func sealV2(
+        kind: WireKind,
+        sessionID: Data,
+        payload: Data,
+        sequence: UInt64
+    ) -> Data? {
+        guard let authenticationKey else { return nil }
+        var flagsAndKind = kind.rawValue
+        var wireBody = payload
+
+        if kind == .message,
+           payload.count > Self.compressionThresholdBytes,
+           let compressedBody = Self.compressPayload(payload) {
+            flagsAndKind |= Self.v2CompressedFlag
+            wireBody = compressedBody
+        }
+
+        let mac = Self.computeV2MAC(
+            key: authenticationKey,
+            flagsAndKind: flagsAndKind,
+            senderPublicKey: localPublicKeyRaw,
+            sequence: sequence,
+            sessionID: sessionID,
+            body: wireBody
+        )
+
+        var frame = Data(capacity: Self.v2FixedOverhead + wireBody.count)
+        frame.append(Self.v2Version)
+        frame.append(flagsAndKind)
+        var encodedSequence = sequence.bigEndian
+        withUnsafeBytes(of: &encodedSequence) { frame.append(contentsOf: $0) }
+        frame.append(wireBody)
+        mac.withUnsafeBytes { frame.append(contentsOf: $0) }
+        return frame
+    }
+
+    private mutating func openV2(_ data: Data) -> Opened? {
+        guard data.count >= Self.v2FixedOverhead,
               let authenticationKey,
-              HMAC<SHA256>.isValidAuthenticationCode(
-                  envelope.tag,
-                  authenticating: authenticatedBytes(for: envelope),
-                  using: authenticationKey
-              ) else { return nil }
+              let peerPublicKeyRaw else { return nil }
+        let base = data.startIndex
+        let flagsAndKind = data[base + 1]
+        guard (flagsAndKind & Self.v2ReservedMask) == 0,
+              let kind = WireKind(rawValue: flagsAndKind & Self.v2KindMask) else { return nil }
+        let isCompressed = (flagsAndKind & Self.v2CompressedFlag) != 0
+        guard !isCompressed || kind == .message else { return nil }
+
+        let sequence = Self.readUInt64(data, offset: 2)
+        let bodyStart = base + Self.v2HeaderBytes
+        let tagStart = data.endIndex - Self.tagBytes
+        let body = data[bodyStart..<tagStart]
+        let tag = data[tagStart..<data.endIndex]
+
+        let expectedSessionID: Data
+        switch kind {
+        case .hello:
+            guard sequence == 0,
+                  body.count == Self.nonceBytes,
+                  peerNonce == nil,
+                  localNonce != nil else { return nil }
+            expectedSessionID = Self.emptyData
+        case .ready:
+            guard sequence == 0,
+                  !isAuthenticated,
+                  let currentSessionID = sessionID else { return nil }
+            expectedSessionID = currentSessionID
+        case .message:
+            guard isAuthenticated,
+                  let currentSessionID = sessionID,
+                  replay.canAccept(sequence) else { return nil }
+            expectedSessionID = currentSessionID
+        }
+
+        let mac = Self.computeV2MAC(
+            key: authenticationKey,
+            flagsAndKind: flagsAndKind,
+            senderPublicKey: peerPublicKeyRaw,
+            sequence: sequence,
+            sessionID: expectedSessionID,
+            body: body
+        )
+        guard Self.constantTimeEqual(mac, to: tag) else { return nil }
+
+        switch kind {
+        case .hello:
+            guard let localNonce else { return nil }
+            let nonce = Data(body)
+            peerNonce = nonce
+            peerUsesV1 = false
+            let session = Self.makeSessionID(
+                localPublicKey: localPublicKeyRaw,
+                localNonce: localNonce,
+                peerPublicKey: peerPublicKeyRaw,
+                peerNonce: nonce
+            )
+            sessionID = session
+            replay.reset()
+            outboundSequence = 1
+            guard let response = sealV2(
+                kind: .ready,
+                sessionID: session,
+                payload: Self.readyPayload,
+                sequence: 0
+            ) else { return nil }
+            return .helloResponse(response)
+
+        case .ready:
+            guard body == Self.readyPayload else { return nil }
+            isAuthenticated = true
+            return .authenticated
+
+        case .message:
+            let payload: Data
+            if isCompressed {
+                guard let decompressed = Self.decompressPayload(body) else { return nil }
+                payload = decompressed
+            } else {
+                guard body.count <= Self.maxMessageBytes else { return nil }
+                payload = body
+            }
+            guard replay.accept(sequence) else { return nil }
+            return .message(payload)
+        }
+    }
+
+    private func sealV1(
+        kind: WireKind,
+        sessionID: Data,
+        payload: Data,
+        sequence: UInt64
+    ) -> Data? {
+        guard let authenticationKey else { return nil }
+        let mac = Self.computeV1MAC(
+            key: authenticationKey,
+            version: Self.v1Version,
+            senderPublicKey: localPublicKeyRaw,
+            sequence: sequence,
+            kind: kind,
+            sessionID: sessionID,
+            payload: payload
+        )
+        let envelope = Envelope(
+            version: Self.v1Version,
+            senderPublicKey: localPublicKeyRaw,
+            sequence: sequence,
+            kind: kind,
+            sessionID: sessionID,
+            payload: payload,
+            tag: Data(mac)
+        )
+        return try? CoderPool.shared.encode(envelope)
+    }
+
+    private mutating func openV1(_ data: Data) -> Opened? {
+        guard let envelope = try? CoderPool.shared.decode(Envelope.self, from: data),
+              envelope.version == Self.v1Version,
+              let peerPublicKeyRaw,
+              envelope.senderPublicKey == peerPublicKeyRaw,
+              envelope.tag.count == Self.tagBytes,
+              let authenticationKey else { return nil }
+
+        if envelope.kind == .message, !isAuthenticated || !replay.canAccept(envelope.sequence) {
+            return nil
+        }
+
+        let mac = Self.computeV1MAC(
+            key: authenticationKey,
+            version: envelope.version,
+            senderPublicKey: envelope.senderPublicKey,
+            sequence: envelope.sequence,
+            kind: envelope.kind,
+            sessionID: envelope.sessionID,
+            payload: envelope.payload
+        )
+        guard Self.constantTimeEqual(mac, to: envelope.tag) else { return nil }
 
         switch envelope.kind {
         case .hello:
@@ -170,19 +450,20 @@ struct PeerSyncAuthenticator {
                   peerNonce == nil,
                   let localNonce else { return nil }
             peerNonce = envelope.payload
+            peerUsesV1 = true
             let session = Self.makeSessionID(
-                localPublicKey: localKey.publicKey.rawRepresentation,
+                localPublicKey: localPublicKeyRaw,
                 localNonce: localNonce,
                 peerPublicKey: envelope.senderPublicKey,
                 peerNonce: envelope.payload
             )
             sessionID = session
-            replay = ReplayWindow(size: 4_096)
+            replay.reset()
             outboundSequence = 1
-            guard let response = seal(
+            guard let response = sealV1(
                 kind: .ready,
                 sessionID: session,
-                payload: Data("blau-sync-ready-v1".utf8),
+                payload: Self.readyPayload,
                 sequence: 0
             ) else { return nil }
             return .helloResponse(response)
@@ -190,7 +471,7 @@ struct PeerSyncAuthenticator {
         case .ready:
             guard envelope.sequence == 0,
                   envelope.sessionID == sessionID,
-                  envelope.payload == Data("blau-sync-ready-v1".utf8),
+                  envelope.payload == Self.readyPayload,
                   !isAuthenticated else { return nil }
             isAuthenticated = true
             return .authenticated
@@ -204,104 +485,170 @@ struct PeerSyncAuthenticator {
         }
     }
 
-    mutating func resetSession() {
-        localNonce = nil
-        peerNonce = nil
-        sessionID = nil
-        outboundSequence = 0
-        replay = ReplayWindow(size: 4_096)
-        isAuthenticated = false
-    }
+    // MARK: - Streaming HMAC & Compression
 
-    static func fingerprint(of publicKeyBase64: String) -> String? {
-        guard let key = DeviceIdentity.parsePeerPublicKey(publicKeyBase64) else { return nil }
-        let digest = SHA256.hash(data: key.rawRepresentation)
-        return digest.prefix(8).map { String(format: "%02X", $0) }
-            .joined(separator: ":")
-    }
-
-    /// Symmetric short code shown on both devices during first pairing. Unlike
-    /// a one-sided fingerprint, this produces the same value regardless of
-    /// which peer computes it, so users can compare the two alerts directly.
-    static func pairingCode(local: String, peer: String) -> String? {
-        guard let localKey = DeviceIdentity.parsePeerPublicKey(local),
-              let peerKey = DeviceIdentity.parsePeerPublicKey(peer) else { return nil }
-        let keys = [localKey.rawRepresentation, peerKey.rawRepresentation].sorted {
-            $0.lexicographicallyPrecedes($1)
-        }
-        var input = Data("blau-pairing-code-v1".utf8)
-        input.append(keys[0])
-        input.append(keys[1])
-        let digest = SHA256.hash(data: input)
-        return digest.prefix(8).map { String(format: "%02X", $0) }
-            .joined(separator: ":")
-    }
-
-    private func seal(
+    private static func computeV1MAC(
+        key: SymmetricKey,
+        version: UInt8,
+        senderPublicKey: Data,
+        sequence: UInt64,
         kind: WireKind,
         sessionID: Data,
-        payload: Data,
-        sequence: UInt64
-    ) -> Data? {
-        guard let authenticationKey else { return nil }
-        let unsigned = Envelope(
-            version: Self.version,
-            senderPublicKey: localKey.publicKey.rawRepresentation,
-            sequence: sequence,
-            kind: kind,
-            sessionID: sessionID,
-            payload: payload,
-            tag: Data()
-        )
-        let tag = Data(HMAC<SHA256>.authenticationCode(
-            for: authenticatedBytes(for: unsigned),
-            using: authenticationKey
-        ))
-        let envelope = Envelope(
-            version: unsigned.version,
-            senderPublicKey: unsigned.senderPublicKey,
-            sequence: unsigned.sequence,
-            kind: unsigned.kind,
-            sessionID: unsigned.sessionID,
-            payload: unsigned.payload,
-            tag: tag
-        )
-        return try? JSONEncoder().encode(envelope)
+        payload: Data
+    ) -> HMAC<SHA256>.MAC {
+        var hmac = HMAC<SHA256>(key: key)
+        hmac.update(data: v1EnvelopeDomain)
+        var ver = version
+        withUnsafeBytes(of: &ver) { hmac.update(data: $0) }
+        hmac.update(data: senderPublicKey)
+        var seqBE = sequence.bigEndian
+        withUnsafeBytes(of: &seqBE) { hmac.update(data: $0) }
+        var kindByte = kind.rawValue
+        withUnsafeBytes(of: &kindByte) { hmac.update(data: $0) }
+        var sessionLenBE = UInt64(sessionID.count).bigEndian
+        withUnsafeBytes(of: &sessionLenBE) { hmac.update(data: $0) }
+        hmac.update(data: sessionID)
+        var payloadLenBE = UInt64(payload.count).bigEndian
+        withUnsafeBytes(of: &payloadLenBE) { hmac.update(data: $0) }
+        hmac.update(data: payload)
+        return hmac.finalize()
     }
 
-    private func authenticatedBytes(for envelope: Envelope) -> Data {
-        var bytes = Data("blau-peer-sync-envelope-v1".utf8)
-        bytes.append(envelope.version)
-        bytes.append(envelope.senderPublicKey)
-        var sequence = envelope.sequence.bigEndian
-        bytes.append(Data(bytes: &sequence, count: 8))
-        bytes.append(envelope.kind.rawValue)
-        appendLength(envelope.sessionID.count, to: &bytes)
-        bytes.append(envelope.sessionID)
-        appendLength(envelope.payload.count, to: &bytes)
-        bytes.append(envelope.payload)
-        return bytes
+    private static func computeV2MAC(
+        key: SymmetricKey,
+        flagsAndKind: UInt8,
+        senderPublicKey: Data,
+        sequence: UInt64,
+        sessionID: Data,
+        body: Data
+    ) -> HMAC<SHA256>.MAC {
+        var hmac = HMAC<SHA256>(key: key)
+        hmac.update(data: v2EnvelopeDomain)
+        var headerBytes: (UInt8, UInt8) = (v2Version, flagsAndKind)
+        withUnsafeBytes(of: &headerBytes) { hmac.update(data: $0) }
+        hmac.update(data: senderPublicKey)
+        var seqBE = sequence.bigEndian
+        withUnsafeBytes(of: &seqBE) { hmac.update(data: $0) }
+        var sessionLenBE = UInt64(sessionID.count).bigEndian
+        withUnsafeBytes(of: &sessionLenBE) { hmac.update(data: $0) }
+        hmac.update(data: sessionID)
+        var bodyLenBE = UInt64(body.count).bigEndian
+        withUnsafeBytes(of: &bodyLenBE) { hmac.update(data: $0) }
+        hmac.update(data: body)
+        return hmac.finalize()
     }
 
-    private func appendLength(_ count: Int, to data: inout Data) {
-        var value = UInt64(count).bigEndian
-        data.append(Data(bytes: &value, count: 8))
+    private static func constantTimeEqual(_ mac: HMAC<SHA256>.MAC, to tag: Data) -> Bool {
+        guard tag.count == tagBytes else { return false }
+        return mac.withUnsafeBytes { expected in
+            tag.withUnsafeBytes { actual in
+                var diff: UInt8 = 0
+                for index in 0..<tagBytes {
+                    diff |= expected[index] ^ actual[index]
+                }
+                return diff == 0
+            }
+        }
+    }
+
+    private static func compressPayload(_ payload: Data) -> Data? {
+        guard payload.count > 4,
+              let uncompressedLength = UInt32(exactly: payload.count) else { return nil }
+        let maxCompressedBytes = payload.count - 4
+        var scratch = Data(count: maxCompressedBytes)
+        let written = payload.withUnsafeBytes { srcRaw -> Int in
+            guard let srcBase = srcRaw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+            return scratch.withUnsafeMutableBytes { dstRaw -> Int in
+                guard let dstBase = dstRaw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                return compression_encode_buffer(
+                    dstBase,
+                    maxCompressedBytes,
+                    srcBase,
+                    payload.count,
+                    nil,
+                    COMPRESSION_LZFSE
+                )
+            }
+        }
+        guard written > 0, written < maxCompressedBytes else { return nil }
+        var result = Data(capacity: 4 + written)
+        var encodedLength = uncompressedLength.bigEndian
+        withUnsafeBytes(of: &encodedLength) { result.append(contentsOf: $0) }
+        scratch.withUnsafeBytes { raw in
+            result.append(contentsOf: raw.prefix(written))
+        }
+        return result
+    }
+
+    private static func decompressPayload(_ body: Data) -> Data? {
+        guard body.count > 4 else { return nil }
+        let rawLength = readUInt32(body, offset: 0)
+        guard rawLength > 0,
+              let expectedLength = Int(exactly: rawLength),
+              expectedLength <= maxMessageBytes else { return nil }
+        let compressed = body[(body.startIndex + 4)..<body.endIndex]
+        // Allocate one extra byte so `compression_decode_buffer` cannot silently
+        // truncate a stream whose true output exceeds `expectedLength`.
+        let capacity = expectedLength + 1
+        var output = Data(count: capacity)
+        let decoded = compressed.withUnsafeBytes { srcRaw -> Int in
+            guard let srcBase = srcRaw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+            return output.withUnsafeMutableBytes { dstRaw -> Int in
+                guard let dstBase = dstRaw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                return compression_decode_buffer(
+                    dstBase,
+                    capacity,
+                    srcBase,
+                    compressed.count,
+                    nil,
+                    COMPRESSION_LZFSE
+                )
+            }
+        }
+        guard decoded == expectedLength else { return nil }
+        output.count = expectedLength
+        return output
+    }
+
+    private static func readUInt32(_ data: Data, offset: Int) -> UInt32 {
+        data.withUnsafeBytes { raw in
+            var value: UInt32 = 0
+            withUnsafeMutableBytes(of: &value) { dst in
+                dst.copyMemory(from: UnsafeRawBufferPointer(rebasing: raw[offset..<(offset + 4)]))
+            }
+            return UInt32(bigEndian: value)
+        }
+    }
+
+    private static func readUInt64(_ data: Data, offset: Int) -> UInt64 {
+        data.withUnsafeBytes { raw in
+            var value: UInt64 = 0
+            withUnsafeMutableBytes(of: &value) { dst in
+                dst.copyMemory(from: UnsafeRawBufferPointer(rebasing: raw[offset..<(offset + 8)]))
+            }
+            return UInt64(bigEndian: value)
+        }
     }
 
     private static func deriveKey(
         local: Curve25519.KeyAgreement.PrivateKey,
-        peer: Curve25519.KeyAgreement.PublicKey
+        localRaw: Data,
+        peer: Curve25519.KeyAgreement.PublicKey,
+        peerRaw: Data
     ) -> SymmetricKey? {
         guard let secret = try? local.sharedSecretFromKeyAgreement(with: peer) else { return nil }
-        let keys = [local.publicKey.rawRepresentation, peer.rawRepresentation].sorted {
-            $0.lexicographicallyPrecedes($1)
+        var info = Data(capacity: authInfoPrefix.count + localRaw.count + peerRaw.count)
+        info.append(authInfoPrefix)
+        if localRaw.lexicographicallyPrecedes(peerRaw) {
+            info.append(localRaw)
+            info.append(peerRaw)
+        } else {
+            info.append(peerRaw)
+            info.append(localRaw)
         }
-        var info = Data("blau-peer-sync-auth-v1".utf8)
-        info.append(keys[0])
-        info.append(keys[1])
         return secret.hkdfDerivedSymmetricKey(
             using: SHA256.self,
-            salt: Data("blau-peer-sync-salt-v1".utf8),
+            salt: authSalt,
             sharedInfo: info,
             outputByteCount: 32
         )
@@ -313,18 +660,29 @@ struct PeerSyncAuthenticator {
         peerPublicKey: Data,
         peerNonce: Data
     ) -> Data {
-        let pairs = [(localPublicKey, localNonce), (peerPublicKey, peerNonce)].sorted {
-            $0.0.lexicographicallyPrecedes($1.0)
+        var hasher = SHA256()
+        hasher.update(data: sessionPrefix)
+        if localPublicKey.lexicographicallyPrecedes(peerPublicKey) {
+            hasher.update(data: localPublicKey)
+            hasher.update(data: localNonce)
+            hasher.update(data: peerPublicKey)
+            hasher.update(data: peerNonce)
+        } else {
+            hasher.update(data: peerPublicKey)
+            hasher.update(data: peerNonce)
+            hasher.update(data: localPublicKey)
+            hasher.update(data: localNonce)
         }
-        var input = Data("blau-peer-sync-session-v1".utf8)
-        input.append(pairs[0].0)
-        input.append(pairs[0].1)
-        input.append(pairs[1].0)
-        input.append(pairs[1].1)
-        return Data(SHA256.hash(data: input))
+        return Data(hasher.finalize())
     }
 
     private static func randomBytes(count: Int) -> Data {
+        var data = Data(count: count)
+        let status = data.withUnsafeMutableBytes { buffer -> OSStatus in
+            guard let base = buffer.baseAddress else { return errSecParam }
+            return SecRandomCopyBytes(kSecRandomDefault, count, base)
+        }
+        if status == errSecSuccess { return data }
         var generator = SystemRandomNumberGenerator()
         return Data((0 ..< count).map { _ in UInt8.random(in: .min ... .max, using: &generator) })
     }

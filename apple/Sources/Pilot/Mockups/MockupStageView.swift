@@ -29,6 +29,12 @@ enum MockupRenderer {
     /// backdrop stays transparent.
     static func composite(devices: CGImage, over background: MockupBackground, shadow: MockupShadow = MockupShadow(style: .none),
                           size: CGSize, colorSpace: CGColorSpace) -> NSImage? {
+        compositeCGImage(devices: devices, over: background, shadow: shadow, size: size, colorSpace: colorSpace)
+            .map { NSImage(cgImage: $0, size: size) }
+    }
+
+    static func compositeCGImage(devices: CGImage, over background: MockupBackground, shadow: MockupShadow = MockupShadow(style: .none),
+                                 size: CGSize, colorSpace: CGColorSpace) -> CGImage? {
         let width = Int(size.width.rounded()), height = Int(size.height.rounded())
         guard width > 0, height > 0,
               let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
@@ -44,7 +50,7 @@ enum MockupRenderer {
         context.interpolationQuality = .high
         if shadow.isVisible { shadow.apply(to: context, canvas: size) }
         context.draw(devices, in: rect)
-        return context.makeImage().map { NSImage(cgImage: $0, size: size) }
+        return context.makeImage()
     }
 
     static let sRGB = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
@@ -96,8 +102,10 @@ final class MockupStageView: NSView {
     /// The live shadow, between the backdrop and the scene. It is rebuilt
     /// from a small render of the scene so it matches the exported shadow.
     private let shadowView = NSImageView()
+    private static let sharedMetalDevice: MTLDevice? = MTLCreateSystemDefaultDevice()
     private var shadowPending = false
-    private lazy var shadowRenderer = MTLCreateSystemDefaultDevice().map { SCNRenderer(device: $0, options: nil) }
+    private lazy var shadowRenderer = Self.sharedMetalDevice.map { SCNRenderer(device: $0, options: nil) }
+    private lazy var offscreenRenderer = Self.sharedMetalDevice.map { SCNRenderer(device: $0, options: nil) }
     private struct DeviceEntry {
         let key: MockupDeviceLibrary.MockupFinishKey
         let model: MockupDeviceModel
@@ -308,7 +316,7 @@ final class MockupStageView: NSView {
         onTimeUpdate?(document.playhead)
     }
 
-    func apply(_ pose: MockupPose) {
+    func apply(_ pose: MockupPose, scheduleShadow: Bool = true) {
         currentPose = pose
         let placements = document.layout.placements(for: document.device, in: canvasSize, sizes: entries.map(\.size))
         for (entry, placement) in zip(entries, placements) {
@@ -321,7 +329,7 @@ final class MockupStageView: NSView {
             entry.pivot.scale = SCNVector3(scale, scale, scale)
             entry.model.setOpen(pose.open)
         }
-        setNeedsShadow()
+        if scheduleShadow { setNeedsShadow() }
     }
 
     // MARK: - Offscreen rendering (export)
@@ -330,23 +338,29 @@ final class MockupStageView: NSView {
     /// gets the static pose. A `.none` background renders transparent. Stills
     /// pass Display P3 so a wide-gamut backdrop keeps its full saturation.
     func render(size: CGSize, time: Double?, colorSpace: CGColorSpace = MockupRenderer.sRGB) -> NSImage? {
+        renderCGImage(size: size, time: time, colorSpace: colorSpace).map { NSImage(cgImage: $0, size: size) }
+    }
+
+    /// Reuses a single `MTLDevice` and `SCNRenderer` across frames (avoiding
+    /// per-frame Metal pipeline recompilation during multi-second MP4 exports)
+    /// and suppresses redundant live-shadow passes while posing for export.
+    func renderCGImage(size: CGSize, time: Double?, colorSpace: CGColorSpace = MockupRenderer.sRGB) -> CGImage? {
         guard entries.count == document.devices.count, size.width > 0, size.height > 0,
-              let device = MTLCreateSystemDefaultDevice() else { return nil }
-        let renderer = SCNRenderer(device: device, options: nil)
+              let renderer = offscreenRenderer else { return nil }
         let previousPose = currentPose
         let previousCanvas = canvasSize
         defer {
-            frameCamera(aspect: previousCanvas.width / previousCanvas.height)
-            apply(previousPose)
+            frameCamera(aspect: previousCanvas.width / max(previousCanvas.height, 1))
+            apply(previousPose, scheduleShadow: false)
         }
         frameCamera(aspect: size.width / max(size.height, 1))
-        apply(time.map { document.timeline.pose(at: $0) } ?? document.basePose)
-        renderer.scene = scene
-        renderer.pointOfView = cameraNode
+        apply(time.map { document.timeline.pose(at: $0) } ?? document.basePose, scheduleShadow: false)
+        if renderer.scene !== scene { renderer.scene = scene }
+        if renderer.pointOfView !== cameraNode { renderer.pointOfView = cameraNode }
         let snapshot = renderer.snapshot(atTime: time ?? 0, with: size, antialiasingMode: .multisampling4X)
         guard let devices = snapshot.cgImage(forProposedRect: nil, context: nil, hints: nil) else { return nil }
-        return MockupRenderer.composite(devices: devices, over: document.background, shadow: document.shadow,
-                                        size: size, colorSpace: colorSpace)
+        return MockupRenderer.compositeCGImage(devices: devices, over: document.background, shadow: document.shadow,
+                                               size: size, colorSpace: colorSpace)
     }
 
     // MARK: - Screenshot import

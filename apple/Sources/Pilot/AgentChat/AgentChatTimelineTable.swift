@@ -272,6 +272,15 @@ final class AgentChatTimelineTable: NSObject, NSTableViewDataSource, NSTableView
     /// member is the same group. Returns true when an acknowledgement moved.
     private func migrateRenamedGroups(in next: [AgentTimelineRow]) -> Bool {
         renamedGroups = [:]
+        // Fast path: identical row IDs (normal streaming) cannot have renamed groups.
+        if rows.count == next.count {
+            var sameIDs = true
+            for i in rows.indices where rows[i].id != next[i].id {
+                sameIDs = false
+                break
+            }
+            if sameIDs { return false }
+        }
         let known = Set(rows.map(\.id))
         let added = next.compactMap { row -> AgentActivityGroup? in
             if case .activity(let group) = row, !known.contains(group.id) { group } else { nil }
@@ -365,17 +374,51 @@ final class AgentChatTimelineTable: NSObject, NSTableViewDataSource, NSTableView
     }
 
     func applyRows(_ next: [AgentTimelineRow], now: Date) {
-        guard rows != next else { return }
-        let follow = followsOutput
         let old = rows
+        // Fast path for identical IDs: compute diffs in a single pass instead of
+        // comparing all rows twice (`rows != next` + per-pair `old[i] != next[i]`).
+        var identicalIDs = old.count == next.count
+        if identicalIDs {
+            for i in old.indices where old[i].id != next[i].id {
+                identicalIDs = false
+                break
+            }
+        }
+        if identicalIDs {
+            var changed = IndexSet()
+            for i in old.indices where old[i] != next[i] {
+                changed.insert(i)
+            }
+            guard !changed.isEmpty else { return }
+            let follow = followsOutput
+            rows = next
+            lastApplyPath = .reconfigure
+            var reconfigured: [Int] = []
+            var collapsing = IndexSet()
+            for i in changed {
+                if Self.kind(old[i]) != Self.kind(next[i]) {
+                    tableView.reloadData(forRowIndexes: [i], columnIndexes: [0])
+                } else if reconfigure(i) {
+                    reconfigured.append(i)
+                }
+                if case .activity(let before) = old[i], case .activity(let after) = next[i],
+                   before.isLive, after.animatesSettle {
+                    collapsing.insert(i)
+                }
+            }
+            lastReconfiguredRows = reconfigured
+            noteHeights(changed.subtracting(collapsing), animated: false)
+            noteHeights(collapsing, animated: true)
+            finishApply(follow: follow)
+            return
+        }
+
+        let follow = followsOutput
         let oldIDs = old.map(\.id)
         let newIDs = next.map(\.id)
         rows = next
         var pairs: [(old: Int, new: Int)] = []
-        if oldIDs == newIDs {
-            lastApplyPath = .reconfigure
-            pairs = old.indices.map { ($0, $0) }
-        } else if newIDs.count >= oldIDs.count, newIDs[..<oldIDs.count].elementsEqual(oldIDs) {
+        if newIDs.count >= oldIDs.count, newIDs[..<oldIDs.count].elementsEqual(oldIDs) {
             lastApplyPath = .insert
             pairs = old.indices.map { ($0, $0) }
             tableView.insertRows(at: IndexSet(integersIn: old.count..<next.count), withAnimation: [])
@@ -404,7 +447,7 @@ final class AgentChatTimelineTable: NSObject, NSTableViewDataSource, NSTableView
             finishApply(follow: follow)
             return
         }
-        if lastApplyPath != .reconfigure { prune(Set(newIDs)) }
+        prune(Set(newIDs))
         var reconfigured: [Int] = []
         var changed = IndexSet()
         var collapsing = IndexSet()

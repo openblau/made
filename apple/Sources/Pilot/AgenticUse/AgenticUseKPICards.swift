@@ -4,8 +4,9 @@ import AppKit
 final class AgenticUseKPICards: AgenticUseFlippedView {
     private var snapshot: AgenticUseSnapshot
     private var cards: [AgenticUseKPICard] = []
+    private var laidOutZoom: CGFloat = 0
 
-    init(snapshot: AgenticUseSnapshot, columns: Int = 5) {
+    init(snapshot: AgenticUseSnapshot) {
         self.snapshot = snapshot
         super.init(frame: .zero)
         rebuild()
@@ -38,12 +39,20 @@ final class AgenticUseKPICards: AgenticUseFlippedView {
     }
     override func layout() {
         super.layout()
+        let zoom = AgenticUseLayout.zoom
+        let zoomChanged = laidOutZoom != zoom
+        laidOutZoom = zoom
         let count = columns(for: bounds.width)
         let width = max(0, (bounds.width - CGFloat(count - 1) * 8) / CGFloat(count))
-        let height = 96 * AgenticUseLayout.zoom
+        let height = 96 * zoom
         for (index, card) in cards.enumerated() {
-            card.frame = NSRect(x: CGFloat(index % count) * (width + 8), y: CGFloat(index / count) * (height + 8), width: width, height: height)
-            card.needsLayout = true
+            let nextFrame = NSRect(x: CGFloat(index % count) * (width + 8), y: CGFloat(index / count) * (height + 8), width: width, height: height)
+            if card.frame != nextFrame {
+                card.frame = nextFrame
+                card.needsLayout = true
+            } else if zoomChanged {
+                card.needsLayout = true
+            }
         }
     }
 
@@ -220,6 +229,7 @@ final class AgenticUseKPICard: AgenticUseCardView {
     private var measuredZoom: CGFloat?
     private var measuredValueWidth: CGFloat = 0
     private var measuredDeltaWidth: CGFloat = 0
+    private var hasMounted = false
     var minimumWidth: CGFloat {
         measureTextIfNeeded()
         return measuredValueWidth + 24 * AgenticUseLayout.zoom
@@ -248,11 +258,17 @@ final class AgenticUseKPICard: AgenticUseCardView {
         measuredZoom = nil
         titleLabel.stringValue = metric.title
         let from = displayedNumber
-        valueLabel.prepareTransition(to: metric.value, countsDown: metric.number < from)
-        transition.start(in: self, animated: from != metric.number) { [weak self] progress in
-            guard let self else { return }
-            self.displayedNumber = AgenticUseDataTransition.mix(from, metric.number, progress)
-            self.valueLabel.setTransitionProgress(progress)
+        if hasMounted {
+            valueLabel.prepareTransition(to: metric.value, countsDown: metric.number < from)
+            transition.start(in: self, animated: from != metric.number) { [weak self] progress in
+                guard let self else { return }
+                self.displayedNumber = AgenticUseDataTransition.mix(from, metric.number, progress)
+                self.valueLabel.setTransitionProgress(progress)
+            }
+        } else {
+            hasMounted = true
+            displayedNumber = metric.number
+            valueLabel.roll(to: metric.value, animated: false)
         }
         if let delta = metric.delta {
             deltaLabel.roll(to: (delta.isFlat ? "− " : delta.change > 0 ? "↑ " : "↓ ") + delta.text)
@@ -321,14 +337,32 @@ final class AgenticUseNumericTextField: NSTextField {
     private(set) var isTransitioning = false
     private let rollTransition = AgenticUseDataTransition()
 
+    private struct GlyphCacheKey: Hashable {
+        let fontName: String
+        let pointSize: CGFloat
+        let character: Character
+    }
+    private static var glyphAdvanceCache: [GlyphCacheKey: CGFloat] = [:]
+
+    private static func advanceInFontUnits(for character: Character, font: NSFont) -> CGFloat {
+        let key = GlyphCacheKey(fontName: font.fontName, pointSize: font.pointSize, character: character)
+        if let cached = glyphAdvanceCache[key] { return cached }
+        let width = (String(character) as NSString).size(withAttributes: [.font: font]).width / font.pointSize
+        if glyphAdvanceCache.count < 512 { glyphAdvanceCache[key] = width }
+        return width
+    }
+
     /// Self-driven numeric transition for labels that aren't animated by an
     /// enclosing card. Direction follows the numeric value when both parse.
     func roll(to text: String, animated: Bool = true) {
         guard text != stringValue || isTransitioning else { return }
         guard animated, !stringValue.isEmpty else {
             rollTransition.cancel()
-            prepareTransition(to: text, countsDown: false)
-            setTransitionProgress(1)
+            isTransitioning = false
+            movements.removeAll(keepingCapacity: true)
+            renderedGlyphs.removeAll(keepingCapacity: true)
+            targetGlyphs.removeAll(keepingCapacity: true)
+            transitionWidthInFontUnits = 0
             stringValue = text
             return
         }
@@ -353,9 +387,16 @@ final class AgenticUseNumericTextField: NSTextField {
         let source = isTransitioning ? renderedGlyphs : glyphs(for: stringValue)
         targetGlyphs = glyphs(for: text)
         let font = font ?? PilotTypography.font(.metric)
-        transitionWidthInFontUnits = (source + targetGlyphs).map {
-            $0.x + ($0.text as NSString).size(withAttributes: [.font: font]).width / font.pointSize
-        }.max() ?? 0
+        var maxWidth: CGFloat = 0
+        for g in source {
+            let adv = g.text.first.map { Self.advanceInFontUnits(for: $0, font: font) } ?? 0
+            maxWidth = max(maxWidth, g.x + adv)
+        }
+        for g in targetGlyphs {
+            let adv = g.text.first.map { Self.advanceInFontUnits(for: $0, font: font) } ?? 0
+            maxWidth = max(maxWidth, g.x + adv)
+        }
+        transitionWidthInFontUnits = maxWidth
         let direction: CGFloat = countsDown ? 1 : -1
         movements = []
         var remaining = source
@@ -402,16 +443,26 @@ final class AgenticUseNumericTextField: NSTextField {
     }
 
     private func glyphs(for text: String) -> [Glyph] {
+        guard !text.isEmpty else { return [] }
         let characters = Array(text)
-        let decimal = characters.firstIndex { String($0) == (Locale.current.decimalSeparator ?? ".") } ?? characters.count
+        let decimalSep = Locale.current.decimalSeparator ?? "."
+        let decimal = characters.firstIndex { String($0) == decimalSep } ?? characters.count
         let firstDigit = characters.firstIndex(where: \.isNumber) ?? 0
         let lastDigit = characters.lastIndex(where: \.isNumber) ?? 0
         let font = font ?? PilotTypography.font(.metric)
-        // Glyph x is measured from the field's text anchor (leading, centre,
-        // or trailing edge) so right-aligned values roll in place.
-        let total = characters.reduce(CGFloat(0)) { $0 + (String($1) as NSString).size(withAttributes: [.font: font]).width / font.pointSize }
+        var advances: [CGFloat] = []
+        advances.reserveCapacity(characters.count)
+        var total: CGFloat = 0
+        for character in characters {
+            let adv = Self.advanceInFontUnits(for: character, font: font)
+            advances.append(adv)
+            total += adv
+        }
         var x: CGFloat = alignment == .right ? -total : alignment == .center ? -total / 2 : 0
-        return characters.enumerated().map { index, character in
+        var result: [Glyph] = []
+        result.reserveCapacity(characters.count)
+        for index in characters.indices {
+            let character = characters[index]
             let key: String
             if character.isNumber {
                 key = index < decimal
@@ -424,10 +475,10 @@ final class AgenticUseNumericTextField: NSTextField {
             } else {
                 key = "separator:\(characters[(index + 1)...].filter(\.isNumber).count):\(character)"
             }
-            let glyph = Glyph(key: key, text: String(character), x: x)
-            x += (String(character) as NSString).size(withAttributes: [.font: font]).width / font.pointSize
-            return glyph
+            result.append(Glyph(key: key, text: String(character), x: x))
+            x += advances[index]
         }
+        return result
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -445,15 +496,5 @@ final class AgenticUseNumericTextField: NSTextField {
                                                          .foregroundColor: (textColor ?? .labelColor).withAlphaComponent(glyph.opacity)])
         }
         NSGraphicsContext.restoreGraphicsState()
-    }
-}
-
-enum AgenticUseTone {
-    static func color(_ tone: AgenticUseInsight.Tone) -> NSColor {
-        switch tone {
-        case .positive: .systemGreen
-        case .negative: .systemRed
-        case .neutral: .secondaryLabelColor
-        }
     }
 }

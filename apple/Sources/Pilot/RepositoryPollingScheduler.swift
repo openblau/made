@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import Network
 
@@ -7,13 +8,59 @@ struct CanonicalRepository: Hashable, Sendable {
     let rootURL: URL
     let remote: String?
 
+    private static let maximumGitConfigBytes = 256 * 1_024
+
     static func resolve(directory: String) async -> CanonicalRepository? {
         let trimmed = directory.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
+
+        if GitStatus.isOnLocalVolume(path: trimmed) {
+            let standardized = GitStatus.standardizedPath(trimmed)
+            var dirInfo = stat()
+            guard stat(standardized, &dirInfo) == 0,
+                  (dirInfo.st_mode & S_IFMT) == S_IFDIR else {
+                return nil
+            }
+            guard let workTreeRoot = GitStatus.findWorkTreeRoot(from: standardized) else {
+                return nil
+            }
+            let rootURL = URL(fileURLWithPath: workTreeRoot, isDirectory: true)
+                .resolvingSymlinksInPath().standardizedFileURL
+
+            if let gitDir = GitStatus.resolveGitDir(forWorkTreeRoot: workTreeRoot) {
+                let commonDir = GitStatus.resolveCommonGitDir(forGitDir: gitDir)
+                let configPath = commonDir == "/" ? "/config" : (commonDir + "/config")
+                switch parseOriginRemote(fromConfigAt: configPath) {
+                case .found(let rawRemote):
+                    if let normalizedRemote = normalizeRemote(rawRemote) {
+                        return CanonicalRepository(
+                            id: normalizedRemote,
+                            rootURL: rootURL,
+                            remote: normalizedRemote
+                        )
+                    }
+                    // Unrecognized URL form (e.g. global ~/.gitconfig insteadOf alias):
+                    // fall back to `git remote get-url origin`.
+                case .missing:
+                    return CanonicalRepository(
+                        id: "local:\(rootURL.path.lowercased())",
+                        rootURL: rootURL,
+                        remote: nil
+                    )
+                case .fallback:
+                    break
+                }
+            }
+
+            let normalizedRemote = await resolveOriginRemoteViaGit(rootURL: rootURL)
+            let identity = normalizedRemote ?? "local:\(rootURL.path.lowercased())"
+            return CanonicalRepository(id: identity, rootURL: rootURL, remote: normalizedRemote)
+        }
+
         let directoryURL = URL(fileURLWithPath: trimmed, isDirectory: true).standardizedFileURL
         let rootInvocation = ProcessInvocation.developerTool(
             "git",
-            arguments: ["-C", directoryURL.path, "rev-parse", "--show-toplevel"],
+            arguments: ["--no-optional-locks", "-C", directoryURL.path, "rev-parse", "--show-toplevel"],
             timeout: .seconds(10),
             standardOutputLimit: 64 * 1_024
         )
@@ -23,17 +70,141 @@ struct CanonicalRepository: Hashable, Sendable {
         let rootURL = URL(fileURLWithPath: rawRoot, isDirectory: true)
             .resolvingSymlinksInPath().standardizedFileURL
 
+        let normalizedRemote = await resolveOriginRemoteViaGit(rootURL: rootURL)
+        let identity = normalizedRemote ?? "local:\(rootURL.path.lowercased())"
+        return CanonicalRepository(id: identity, rootURL: rootURL, remote: normalizedRemote)
+    }
+
+    private static func resolveOriginRemoteViaGit(rootURL: URL) async -> String? {
         let remoteInvocation = ProcessInvocation.developerTool(
             "git",
-            arguments: ["-C", rootURL.path, "remote", "get-url", "origin"],
+            arguments: ["--no-optional-locks", "-C", rootURL.path, "remote", "get-url", "origin"],
             timeout: .seconds(10),
             standardOutputLimit: 64 * 1_024
         )
         let remote = try? await ProcessRunner.run(remoteInvocation).standardOutputString
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedRemote = remote.flatMap(normalizeRemote)
-        let identity = normalizedRemote ?? "local:\(rootURL.path.lowercased())"
-        return CanonicalRepository(id: identity, rootURL: rootURL, remote: normalizedRemote)
+        return remote.flatMap(normalizeRemote)
+    }
+
+    private enum ConfigRemoteOutcome {
+        case found(String)
+        case missing
+        case fallback
+    }
+
+    /// Parses `[remote "origin"]` -> `url = ...` directly from a bounded
+    /// `.git/config` file (`<= 256 KiB`). Falls back to `git` if config
+    /// directives (`[include]`, `[includeIf ...]`, `[url ...]`, or
+    /// `extensions.worktreeconfig`) could rewrite or override remote URLs.
+    private static func parseOriginRemote(fromConfigAt path: String) -> ConfigRemoteOutcome {
+        guard let data = GitStatus.readBoundedFile(at: path, maxBytes: maximumGitConfigBytes),
+              !data.contains(0) else {
+            return .fallback
+        }
+        let text = String(decoding: data, as: UTF8.self)
+        var inOriginRemoteSection = false
+        var inExtensionsSection = false
+        var originURL: String?
+
+        for rawLine in text.split(omittingEmptySubsequences: false, whereSeparator: { $0 == "\n" || $0 == "\r" }) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") || trimmed.hasPrefix(";") {
+                continue
+            }
+
+            if trimmed.hasPrefix("[") {
+                guard let closing = trimmed.firstIndex(of: "]") else { return .fallback }
+                let header = trimmed[trimmed.index(after: trimmed.startIndex)..<closing]
+                    .trimmingCharacters(in: .whitespaces)
+                let lowerHeader = header.lowercased()
+                if lowerHeader == "include"
+                    || lowerHeader.hasPrefix("include ")
+                    || lowerHeader.hasPrefix("include\t")
+                    || lowerHeader.hasPrefix("includeif ")
+                    || lowerHeader.hasPrefix("includeif\t")
+                    || lowerHeader.hasPrefix("url ")
+                    || lowerHeader.hasPrefix("url\t")
+                    || lowerHeader.hasPrefix("remote.") {
+                    return .fallback
+                }
+                inExtensionsSection = (lowerHeader == "extensions")
+                inOriginRemoteSection = isOriginRemoteHeader(header)
+                continue
+            }
+
+            if inExtensionsSection {
+                if let (key, value) = splitConfigKeyValue(trimmed) {
+                    if key.lowercased() == "worktreeconfig" && value.lowercased() == "true" {
+                        return .fallback
+                    }
+                } else if trimmed.hasSuffix("\\") {
+                    return .fallback
+                }
+                continue
+            }
+
+            if inOriginRemoteSection, originURL == nil {
+                if trimmed.hasSuffix("\\") {
+                    return .fallback
+                }
+                if let (key, value) = splitConfigKeyValue(trimmed),
+                   key.lowercased() == "url" {
+                    originURL = value
+                }
+            }
+        }
+
+        if let originURL, !originURL.isEmpty {
+            return .found(originURL)
+        }
+        return .missing
+    }
+
+    private static func isOriginRemoteHeader(_ header: String) -> Bool {
+        // Matches `[remote "origin"]` with case-insensitive section name and
+        // exact subsection `"origin"`.
+        guard let firstQuote = header.firstIndex(of: "\""),
+              let lastQuote = header.lastIndex(of: "\""),
+              firstQuote < lastQuote else {
+            return false
+        }
+        let sectionName = header[..<firstQuote].trimmingCharacters(in: .whitespaces).lowercased()
+        guard sectionName == "remote" else { return false }
+        let subsection = header[header.index(after: firstQuote)..<lastQuote]
+        return subsection == "origin"
+    }
+
+    private static func splitConfigKeyValue(_ line: String) -> (String, String)? {
+        guard let equals = line.firstIndex(of: "=") else { return nil }
+        let key = line[..<equals].trimmingCharacters(in: .whitespaces)
+        var rawValue = String(line[line.index(after: equals)...]).trimmingCharacters(in: .whitespaces)
+        // Strip unquoted trailing comments and surrounding quotes.
+        var unquoted = ""
+        unquoted.reserveCapacity(rawValue.count)
+        var inQuotes = false
+        var escaped = false
+        for char in rawValue {
+            if escaped {
+                unquoted.append(char)
+                escaped = false
+                continue
+            }
+            if char == "\\" {
+                escaped = true
+                continue
+            }
+            if char == "\"" {
+                inQuotes.toggle()
+                continue
+            }
+            if !inQuotes && (char == "#" || char == ";") {
+                break
+            }
+            unquoted.append(char)
+        }
+        rawValue = unquoted.trimmingCharacters(in: .whitespaces)
+        return (key, rawValue)
     }
 
     /// Normalizes HTTPS, SSH URL, and scp-style remotes to one host/owner/repo.
@@ -141,6 +312,9 @@ actor RepositoryPollingScheduler {
         var retryAt: Date
     }
 
+    private static let maximumResolvedRepositories = 256
+    private static let negativeResolutionTTL: TimeInterval = 30
+
     private let executor: CommandExecutor
     private let now: Now
     private let jitter: Jitter
@@ -149,6 +323,7 @@ actor RepositoryPollingScheduler {
     private var failures: [CacheKey: FailureState] = [:]
     private var inFlight: [CacheKey: Task<Data, Error>] = [:]
     private var resolvedRepositories: [String: CanonicalRepository] = [:]
+    private var missingRepositories: [String: Date] = [:]
     private var repositoryResolutions: [String: Task<CanonicalRepository?, Never>] = [:]
     private var applicationActive = true
     private var networkAvailable = true
@@ -172,14 +347,30 @@ actor RepositoryPollingScheduler {
     }
 
     func repository(for directory: String) async -> CanonicalRepository? {
-        let key = URL(fileURLWithPath: directory, isDirectory: true).standardizedFileURL.path
+        let key = GitStatus.standardizedPath(directory)
         if let cached = resolvedRepositories[key] { return cached }
+        if let expiresAt = missingRepositories[key], now() < expiresAt { return nil }
         if let task = repositoryResolutions[key] { return await task.value }
         let task = Task { await CanonicalRepository.resolve(directory: key) }
         repositoryResolutions[key] = task
         let repository = await task.value
         repositoryResolutions[key] = nil
-        if let repository { resolvedRepositories[key] = repository }
+        if let repository {
+            missingRepositories[key] = nil
+            if resolvedRepositories.count >= Self.maximumResolvedRepositories {
+                resolvedRepositories.removeAll(keepingCapacity: true)
+            }
+            resolvedRepositories[key] = repository
+        } else {
+            if missingRepositories.count >= Self.maximumResolvedRepositories {
+                let current = now()
+                missingRepositories = missingRepositories.filter { current < $0.value }
+                if missingRepositories.count >= Self.maximumResolvedRepositories {
+                    missingRepositories.removeAll(keepingCapacity: true)
+                }
+            }
+            missingRepositories[key] = now().addingTimeInterval(Self.negativeResolutionTTL)
+        }
         return repository
     }
 

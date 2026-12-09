@@ -49,18 +49,35 @@ enum EmulatorBridge {
 
     // MARK: - Listing
 
-    /// Installed AVD names from `emulator -list-avds`, validated and bounded.
-    static func listAVDs() throws -> [String] {
-        guard let url = resolveEmulatorURL() else { throw EmulatorError.toolingMissing }
-        let invocation = ProcessInvocation(
+    private static let avdNameAllowedCharacters = CharacterSet.alphanumerics
+        .union(CharacterSet(charactersIn: "._-"))
+
+    private static func makeListAVDsInvocation(url: URL) -> ProcessInvocation {
+        ProcessInvocation(
             executableURL: url,
             arguments: ["-list-avds"],
             timeout: .seconds(15),
             standardOutputLimit: 256 * 1_024,
             standardErrorLimit: 64 * 1_024
         )
+    }
+
+    /// Installed AVD names from `emulator -list-avds`, validated and bounded.
+    static func listAVDs() throws -> [String] {
+        guard let url = resolveEmulatorURL() else { throw EmulatorError.toolingMissing }
         do {
-            let data = try ProcessRunner.runBlocking(invocation).standardOutput
+            let data = try ProcessRunner.runBlocking(makeListAVDsInvocation(url: url)).standardOutput
+            return parseAVDList(String(decoding: data, as: UTF8.self))
+        } catch let error as ProcessRunnerError {
+            let message = error.result?.standardErrorString ?? error.localizedDescription
+            throw EmulatorError.commandFailed(message.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+    }
+
+    static func listAVDsAsync() async throws -> [String] {
+        guard let url = resolveEmulatorURL() else { throw EmulatorError.toolingMissing }
+        do {
+            let data = try await ProcessRunner.run(makeListAVDsInvocation(url: url)).standardOutput
             return parseAVDList(String(decoding: data, as: UTF8.self))
         } catch let error as ProcessRunnerError {
             let message = error.result?.standardErrorString ?? error.localizedDescription
@@ -88,8 +105,7 @@ enum EmulatorBridge {
     /// must not be able to smuggle a flag or shell metacharacter into either.
     static func isValidAVDName(_ name: String) -> Bool {
         guard (1...128).contains(name.count), !name.hasPrefix("-") else { return false }
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
-        return name.unicodeScalars.allSatisfy { allowed.contains($0) }
+        return name.unicodeScalars.allSatisfy { avdNameAllowedCharacters.contains($0) }
     }
 
     /// Human-facing label: the AVD id with underscores relaxed back to spaces

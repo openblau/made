@@ -62,34 +62,15 @@ private actor MarkdownImageLoader {
         var request = URLRequest(url: url)
         request.timeoutInterval = 20
         request.cachePolicy = .returnCacheDataElseLoad
-        let (bytes, response) = try await URLSession.shared.bytes(for: request)
-        if let http = response as? HTTPURLResponse,
-           !(200..<300).contains(http.statusCode) {
-            throw URLError(.badServerResponse)
-        }
-        if response.expectedContentLength > Int64(maximumDownloadBytes) {
-            throw URLError(.dataLengthExceedsMaximum)
-        }
-
-        var data = Data()
-        if response.expectedContentLength > 0 {
-            data.reserveCapacity(min(Int(response.expectedContentLength), maximumDownloadBytes))
-        }
-        var chunk: [UInt8] = []
-        chunk.reserveCapacity(streamChunkBytes)
-        for try await byte in bytes {
-            try Task.checkCancellation()
-            guard data.count + chunk.count < maximumDownloadBytes else {
-                throw URLError(.dataLengthExceedsMaximum)
+        let maxBytes = maximumDownloadBytes
+        let delegate = BoundedDownloadDelegate(maximumBytes: maxBytes)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                delegate.start(request: request, continuation: continuation)
             }
-            chunk.append(byte)
-            if chunk.count == streamChunkBytes {
-                data.append(contentsOf: chunk)
-                chunk.removeAll(keepingCapacity: true)
-            }
+        } onCancel: {
+            delegate.cancel()
         }
-        data.append(contentsOf: chunk)
-        return data
     }
 
     private func boundedFileData(from url: URL) throws -> Data {
@@ -114,11 +95,137 @@ private actor MarkdownImageLoader {
     }
 }
 
+/// Streams remote image responses chunk-by-chunk via `URLSessionDataDelegate`,
+/// enforcing the byte ceiling before buffering each chunk instead of awaiting
+/// one byte at a time.
+private final class BoundedDownloadDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let maximumBytes: Int
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Data, any Error>?
+    private var task: URLSessionDataTask?
+    private var buffer = Data()
+    private var finished = false
+    private var cancelled = false
+
+    init(maximumBytes: Int) {
+        self.maximumBytes = maximumBytes
+        super.init()
+    }
+
+    func start(request: URLRequest, continuation: CheckedContinuation<Data, any Error>) {
+        let shouldCancel = lock.withLock { () -> Bool in
+            if cancelled {
+                finished = true
+                return true
+            }
+            self.continuation = continuation
+            let dataTask = URLSession.shared.dataTask(with: request)
+            dataTask.delegate = self
+            self.task = dataTask
+            return false
+        }
+        if shouldCancel {
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+        lock.withLock { task }?.resume()
+    }
+
+    func cancel() {
+        let (activeTask, activeContinuation) = lock.withLock { () -> (URLSessionDataTask?, CheckedContinuation<Data, any Error>?) in
+            cancelled = true
+            let t = task
+            task = nil
+            if finished { return (t, nil) }
+            finished = true
+            let c = continuation
+            continuation = nil
+            buffer.removeAll(keepingCapacity: false)
+            return (t, c)
+        }
+        activeTask?.cancel()
+        activeContinuation?.resume(throwing: CancellationError())
+    }
+
+    private func finish(with result: Result<Data, any Error>) {
+        let activeContinuation = lock.withLock { () -> CheckedContinuation<Data, any Error>? in
+            guard !finished else { return nil }
+            finished = true
+            task = nil
+            let c = continuation
+            continuation = nil
+            return c
+        }
+        activeContinuation?.resume(with: result)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        if let http = response as? HTTPURLResponse,
+           !(200..<300).contains(http.statusCode) {
+            completionHandler(.cancel)
+            finish(with: .failure(URLError(.badServerResponse)))
+            return
+        }
+        if response.expectedContentLength > Int64(maximumBytes) {
+            completionHandler(.cancel)
+            finish(with: .failure(URLError(.dataLengthExceedsMaximum)))
+            return
+        }
+        if response.expectedContentLength > 0 {
+            let reserve = min(Int(response.expectedContentLength), maximumBytes)
+            lock.withLock {
+                if !finished { buffer.reserveCapacity(reserve) }
+            }
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let exceeded = lock.withLock { () -> Bool in
+            guard !finished else { return false }
+            if buffer.count + data.count > maximumBytes {
+                buffer.removeAll(keepingCapacity: false)
+                return true
+            }
+            buffer.append(data)
+            return false
+        }
+        if exceeded {
+            dataTask.cancel()
+            finish(with: .failure(URLError(.dataLengthExceedsMaximum)))
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+        if let error {
+            let isCancel = (error as? URLError)?.code == .cancelled
+            finish(with: .failure(isCancel ? CancellationError() : error))
+            return
+        }
+        let payload = lock.withLock { () -> Data in
+            let data = buffer
+            buffer.removeAll(keepingCapacity: false)
+            return data
+        }
+        finish(with: .success(payload))
+    }
+}
+
 /// Async image preview used by the live Markdown editor. Loading and failure
 /// states stay visible in the reserved area; only a successful decode calls
 /// `onRender`, which enables the matching gutter copy button.
 final class MarkdownImagePreviewView: NSView {
-    private static let cache = NSCache<NSURL, NSImage>()
+    private static let cache: NSCache<NSURL, NSImage> = {
+        let cache = NSCache<NSURL, NSImage>()
+        cache.countLimit = 64
+        cache.totalCostLimit = 64 * 1_024 * 1_024
+        return cache
+    }()
 
     private let imageView = NSImageView()
     private let statusLabel = NSTextField(labelWithString: "")
@@ -232,16 +339,19 @@ final class MarkdownImagePreviewView: NSView {
                 let decoded = try await MarkdownImageLoader.shared.image(from: url)
                 try Task.checkCancellation()
                 let image: NSImage
+                let cacheCost: Int
                 switch decoded {
                 case .raster(let cgImage):
                     image = NSImage(cgImage: cgImage, size: .zero)
+                    cacheCost = max(1, cgImage.bytesPerRow * cgImage.height)
                 case .svg(let data):
                     guard let svgImage = NSImage(data: data) else {
                         throw URLError(.cannotDecodeContentData)
                     }
                     image = svgImage
+                    cacheCost = max(1, data.count)
                 }
-                Self.cache.setObject(image, forKey: url as NSURL)
+                Self.cache.setObject(image, forKey: url as NSURL, cost: cacheCost)
                 show(image)
             } catch is CancellationError {
                 return
@@ -274,21 +384,39 @@ final class MarkdownImagePreviewView: NSView {
 }
 
 extension MultiCursorTextView {
-    /// Places a fixed-height, aspect-fit preview below every Markdown image
-    /// line. `MarkdownStyler` reserves the matching paragraph space, so these
-    /// subviews never cover editable source or surrounding text.
-    func layoutMarkdownImages() {
+    /// Places a fixed-height, aspect-fit preview below every visible Markdown
+    /// image line. `MarkdownStyler` reserves the matching paragraph space, so
+    /// these subviews never cover editable source or surrounding text, and
+    /// offscreen images stay unloaded until scrolled near the viewport.
+    func layoutMarkdownImages(visibleChars: NSRange? = nil) {
         guard let layoutManager, let textContainer else { return }
-        let ns = string as NSString
+        let ns = storageNSString
         let matches = markdownImages()
-        renderedImageURLs.formIntersection(Set(matches.map(\.urlString)))
+        if !renderedImageURLs.isEmpty {
+            renderedImageURLs.formIntersection(Set(matches.map(\.urlString)))
+        }
+        guard !matches.isEmpty else {
+            if !imagePreviews.isEmpty {
+                imagePreviews.values.forEach { $0.removeFromSuperview() }
+                imagePreviews.removeAll()
+                imagePreviewSignature = ""
+            }
+            return
+        }
 
+        let visible = visibleChars ?? visibleOverlayCharacterRange()
+        let slice = Self.visibleSliceBounds(in: matches, visibleRange: visible) { $0.range }
         let origin = textContainerOrigin
         let padding = textContainer.lineFragmentPadding
         let availableWidth = max(80, textContainer.containerSize.width - padding * 2)
         let previewWidth = min(720, availableWidth)
         var indicesByLine: [Int: Int] = [:]
         var occurrencesByURL: [String: Int] = [:]
+        if slice.lowerBound > 0 {
+            for idx in 0..<slice.lowerBound {
+                occurrencesByURL[matches[idx].urlString, default: 0] += 1
+            }
+        }
 
         struct Spec {
             let key: String
@@ -296,7 +424,9 @@ extension MultiCursorTextView {
             let frame: NSRect
         }
         var specs: [Spec] = []
-        for match in matches {
+        specs.reserveCapacity(slice.count)
+        for idx in slice {
+            let match = matches[idx]
             guard NSMaxRange(match.range) <= ns.length else { continue }
             let lineRange = ns.lineRange(for: NSRange(location: match.range.location, length: 0))
             let lineIndex = indicesByLine[lineRange.location, default: 0]
@@ -352,6 +482,9 @@ extension MultiCursorTextView {
     }
 
     func markdownImages() -> [MarkdownImage.Match] {
+        if let stylerMatches = activeMarkdownStyler?.imageMatches {
+            return stylerMatches
+        }
         if let cachedMarkdownImageMatches { return cachedMarkdownImageMatches }
         let matches = MarkdownImage.matches(in: string)
         cachedMarkdownImageMatches = matches

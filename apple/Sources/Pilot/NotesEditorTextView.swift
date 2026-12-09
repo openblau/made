@@ -60,6 +60,10 @@ final class MultiCursorTextView: NSTextView, NSViewToolTipOwner {
     /// Reflows owed wherever the next edit lands: a table left unaligned
     /// because the caret was inside it, or text replaced wholesale.
     var carriedReflowScope: ReflowScope = .all
+    /// Specific post-edit UTF-16 ranges for `carriedReflowScope` when known
+    /// (e.g. a single table skipped under the caret); `nil` requests a
+    /// whole-document pass for `carriedReflowScope`.
+    var carriedReflowRanges: [NSRange]?
     /// Installed gutter buttons by spec key plus occurrence, so a change to
     /// one affordance (e.g. typing inside one code block) replaces only that
     /// button rather than every button in the gutter.
@@ -71,10 +75,17 @@ final class MultiCursorTextView: NSTextView, NSViewToolTipOwner {
     /// eventually aborts with an NSGenericException. We only touch the subview
     /// tree when this signature actually changes.
     var gutterSignature = ""
-    /// Color swatches placed after inline-code colors, with their own
-    /// churn-guard signature (same rationale as `gutterSignature`).
-    private var colorChips: [NSButton] = []
-    private var colorChipSignature = ""
+    /// Color swatches placed after inline-code colors, reused in place across
+    /// layout passes to avoid subview churn.
+    private var colorChips: [ColorChipButton] = []
+    private struct ColorChipLayoutKey: Equatable {
+        let value: String
+        let frame: NSRect
+    }
+    private var colorChipLayoutKeys: [ColorChipLayoutKey] = []
+    private var lastSecretToolTipRects: [NSRect] = []
+    private var needsSecretAffordanceUpdate = false
+    private var clipViewBoundsObserver: NSObjectProtocol?
     /// Inline previews keyed by URL occurrence, so layout changes can move an
     /// in-flight view without cancelling and restarting its download.
     var imagePreviews: [String: MarkdownImagePreviewView] = [:]
@@ -83,14 +94,51 @@ final class MultiCursorTextView: NSTextView, NSViewToolTipOwner {
     /// offered after that point, so broken/loading previews don't imply a
     /// successful render.
     var renderedImageURLs: Set<String> = []
-    /// Layout-pass scan caches: `layout()` runs on every scroll/resize pass
-    /// and previously re-ran the fenced-block and color-chip regexes over the
-    /// whole document each time. The scans depend only on the text, so they
-    /// hold until it changes — typing and the programmatic reflows both funnel
-    /// through `didChangeText()`, and external model updates push via `string`.
-    var cachedFencedBlocks: [(range: NSRange, content: String)]?
+    /// Fallback scan caches used only when no `MarkdownStyler` is attached as
+    /// `textStorage.delegate`. When a styler is active, overlays read directly
+    /// from its incrementally maintained structure index.
+    var cachedFencedBlockRanges: [NSRange]?
     private var cachedColorChipMatches: [ColorChip.Match]?
     var cachedMarkdownImageMatches: [MarkdownImage.Match]?
+
+    isolated deinit {
+        if let clipViewBoundsObserver {
+            NotificationCenter.default.removeObserver(clipViewBoundsObserver)
+        }
+    }
+
+    override func viewDidMoveToSuperview() {
+        super.viewDidMoveToSuperview()
+        layoutManager?.allowsNonContiguousLayout = true
+        if let clipViewBoundsObserver {
+            NotificationCenter.default.removeObserver(clipViewBoundsObserver)
+            self.clipViewBoundsObserver = nil
+        }
+        guard let clipView = enclosingScrollView?.contentView else { return }
+        clipView.postsBoundsChangedNotifications = true
+        clipViewBoundsObserver = NotificationCenter.default.addObserver(
+            forName: NSView.boundsDidChangeNotification,
+            object: clipView,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.needsLayout = true
+            }
+        }
+    }
+
+    var activeMarkdownStyler: MarkdownStyler? {
+        guard let styler = textStorage?.delegate as? MarkdownStyler,
+              styler.structureLength == textStorage?.length else {
+            return nil
+        }
+        return styler
+    }
+
+    /// Direct non-copying view of the backing storage string when available.
+    var storageNSString: NSString {
+        textStorage?.mutableString ?? (string as NSString)
+    }
 
     /// Keep the editable storage plaintext while exposing the controller's
     /// redacted presentation to assistive technologies. Calling
@@ -101,14 +149,16 @@ final class MultiCursorTextView: NSTextView, NSViewToolTipOwner {
     }
 
     private func invalidateTextScanCaches() {
-        cachedFencedBlocks = nil
+        cachedFencedBlockRanges = nil
         cachedColorChipMatches = nil
         cachedMarkdownImageMatches = nil
     }
 
     override func didChangeText() {
         super.didChangeText()
-        invalidateTextScanCaches()
+        if activeMarkdownStyler == nil {
+            invalidateTextScanCaches()
+        }
     }
 
     override var string: String {
@@ -119,6 +169,7 @@ final class MultiCursorTextView: NSTextView, NSViewToolTipOwner {
             // Programmatic replacement bypasses `shouldChangeText`; settle
             // everything on the next edit.
             carriedReflowScope = .all
+            carriedReflowRanges = nil
         }
     }
 
@@ -201,32 +252,105 @@ final class MultiCursorTextView: NSTextView, NSViewToolTipOwner {
 
     override func layout() {
         super.layout()
-        layoutMarkdownImages()
-        layoutGutterIcons()
-        layoutColorChips()
+        layoutManager?.allowsNonContiguousLayout = true
+        let visibleChars = visibleOverlayCharacterRange()
+        needsSecretAffordanceUpdate = false
+        updateSecretToolTipsAndCursorRects(visibleChars: visibleChars)
+        layoutMarkdownImages(visibleChars: visibleChars)
+        layoutGutterIcons(visibleChars: visibleChars)
+        layoutColorChips(visibleChars: visibleChars)
     }
 
-    /// Places a clickable color swatch just after each inline-code span whose
-    /// content is a color (e.g. `#00FF3F`, `rgb(...)`, `oklch(...)`, `cmyk(...)`).
-    /// Clicking the swatch copies the color string. Same signature-guard
-    /// discipline as the gutter icons so repeated layout passes don't churn the
-    /// subview tree.
-    private func layoutColorChips() {
+    /// UTF-16 character range overlapping the current viewport (plus vertical
+    /// overscan), avoiding forced layout of offscreen sections.
+    func visibleOverlayCharacterRange() -> NSRange {
+        guard let layoutManager, let textContainer else { return NSRange(location: 0, length: 0) }
+        let length = storageNSString.length
+        guard length > 0 else { return NSRange(location: 0, length: 0) }
+
+        let viewRect: NSRect
+        if !visibleRect.isEmpty {
+            viewRect = visibleRect
+        } else if let clipBounds = enclosingScrollView?.contentView.bounds, !clipBounds.isEmpty {
+            viewRect = clipBounds
+        } else {
+            return NSRange(location: 0, length: 0)
+        }
+
+        let origin = textContainerOrigin
+        let expanded = viewRect.insetBy(dx: 0, dy: -300)
+        let containerRect = NSRect(
+            x: max(0, expanded.origin.x - origin.x),
+            y: max(0, expanded.origin.y - origin.y),
+            width: max(1, expanded.width),
+            height: max(1, expanded.height)
+        )
+        var glyphs = layoutManager.glyphRange(
+            forBoundingRectWithoutAdditionalLayout: containerRect,
+            in: textContainer
+        )
+        if glyphs.length == 0, layoutManager.allowsNonContiguousLayout {
+            glyphs = layoutManager.glyphRange(forBoundingRect: containerRect, in: textContainer)
+        }
+        guard glyphs.length > 0 else { return NSRange(location: 0, length: 0) }
+        return layoutManager.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
+    }
+
+    /// Binary-searches a sorted array for the slice overlapping `visibleRange`.
+    static func visibleSliceBounds<T>(
+        in items: [T],
+        visibleRange: NSRange,
+        rangeOf: (T) -> NSRange
+    ) -> Range<Int> {
+        guard !items.isEmpty, visibleRange.length > 0 else { return 0..<0 }
+        let visStart = visibleRange.location
+        let visEnd = NSMaxRange(visibleRange)
+        var lo = 0
+        var hi = items.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            if NSMaxRange(rangeOf(items[mid])) <= visStart {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        var end = lo
+        while end < items.count && rangeOf(items[end]).location < visEnd {
+            end += 1
+        }
+        return lo..<end
+    }
+
+    private func colorChipMatches() -> [ColorChip.Match] {
+        if let stylerMatches = activeMarkdownStyler?.colorChipMatches {
+            return stylerMatches
+        }
+        if let cachedColorChipMatches { return cachedColorChipMatches }
+        let matches = ColorChip.matches(in: string)
+        cachedColorChipMatches = matches
+        return matches
+    }
+
+    /// Places a clickable color swatch just after each visible inline-code span
+    /// whose content is a color. Reuses existing `ColorChipButton` subviews in
+    /// place to avoid churn across scroll and edit passes.
+    private func layoutColorChips(visibleChars: NSRange? = nil) {
         guard let layoutManager, let textContainer else { return }
-        let ns = string as NSString
+        let ns = storageNSString
+        let visible = visibleChars ?? visibleOverlayCharacterRange()
+        let matches = colorChipMatches()
+        let slice = Self.visibleSliceBounds(in: matches, visibleRange: visible) { $0.range }
         let chipSize: CGFloat = 12
         let origin = textContainerOrigin
 
         struct Spec { let value: String; let color: NSColor; let frame: NSRect }
         var specs: [Spec] = []
-        let matches: [ColorChip.Match]
-        if let cachedColorChipMatches {
-            matches = cachedColorChipMatches
-        } else {
-            matches = ColorChip.matches(in: ns as String)
-            cachedColorChipMatches = matches
-        }
-        for match in matches {
+        var layoutKeys: [ColorChipLayoutKey] = []
+        specs.reserveCapacity(slice.count)
+        layoutKeys.reserveCapacity(slice.count)
+        for idx in slice {
+            let match = matches[idx]
             guard NSMaxRange(match.range) <= ns.length else { continue }
             let glyphs = layoutManager.glyphRange(forCharacterRange: match.range, actualCharacterRange: nil)
             let rect = layoutManager.boundingRect(forGlyphRange: glyphs, in: textContainer)
@@ -235,17 +359,26 @@ final class MultiCursorTextView: NSTextView, NSViewToolTipOwner {
                                y: rect.midY + origin.y - chipSize / 2,
                                width: chipSize, height: chipSize)
             specs.append(Spec(value: match.value, color: match.color, frame: frame))
+            layoutKeys.append(ColorChipLayoutKey(value: match.value, frame: frame))
         }
 
-        let signature = specs.map { "\($0.value)@\(NSStringFromRect($0.frame))" }
-            .joined(separator: ";")
-        guard signature != colorChipSignature else { return }
-        colorChipSignature = signature
+        guard layoutKeys != colorChipLayoutKeys else { return }
+        colorChipLayoutKeys = layoutKeys
 
-        colorChips.forEach { $0.removeFromSuperview() }
-        colorChips.removeAll()
-        for spec in specs {
-            let chip = ColorChipButton(frame: spec.frame)
+        // Reuse existing ColorChipButton instances instead of nuking and rebuilding.
+        while colorChips.count > specs.count {
+            colorChips.removeLast().removeFromSuperview()
+        }
+        for (index, spec) in specs.enumerated() {
+            let chip: ColorChipButton
+            if index < colorChips.count {
+                chip = colorChips[index]
+                if chip.frame != spec.frame { chip.frame = spec.frame }
+            } else {
+                chip = ColorChipButton(frame: spec.frame)
+                addSubview(chip)
+                colorChips.append(chip)
+            }
             chip.swatch = spec.color
             chip.toolTip = "Copy \(spec.value)"
             chip.setAccessibilityLabel("Copy \(spec.value)")
@@ -256,37 +389,61 @@ final class MultiCursorTextView: NSTextView, NSViewToolTipOwner {
                 pasteboard.setString(value, forType: .string)
                 self?.onCopySecret?()
             }
-            addSubview(chip)
-            colorChips.append(chip)
         }
     }
 
     // MARK: - Env secret copy + hover affordances
 
-    /// View-space rects of the currently masked secret values.
-    private func secretRects() -> [NSRect] {
-        guard let maskController, let layoutManager, let textContainer else { return [] }
+    /// View-space rects of currently visible masked secret values.
+    private func secretRects(in visibleRange: NSRange? = nil) -> [NSRect] {
+        guard let maskController, !maskController.maskedRanges.isEmpty,
+              let layoutManager, let textContainer else { return [] }
+        let length = storageNSString.length
+        let visible = visibleRange ?? visibleOverlayCharacterRange()
+        let slice = Self.visibleSliceBounds(in: maskController.maskedRanges, visibleRange: visible) { $0 }
+        guard !slice.isEmpty else { return [] }
         let origin = textContainerOrigin
-        return maskController.maskedRanges.compactMap { range in
-            guard NSMaxRange(range) <= (string as NSString).length else { return nil }
+        var rects: [NSRect] = []
+        rects.reserveCapacity(slice.count)
+        for idx in slice {
+            let range = maskController.maskedRanges[idx]
+            guard NSMaxRange(range) <= length else { continue }
             let glyphs = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
             var rect = layoutManager.boundingRect(forGlyphRange: glyphs, in: textContainer)
             rect.origin.x += origin.x
             rect.origin.y += origin.y
-            return rect
+            rects.append(rect)
         }
+        return rects
     }
 
-    /// Refresh the pointing-hand cursor rects and "Click to copy" tooltips over
-    /// the masked secrets. Called by `EnvMaskController` when the set changes.
-    func updateSecretAffordances() {
+    /// Marks secret tooltips, cursor rects, and overlay views dirty so AppKit
+    /// coalesces their refresh into the next single `layout()` pass.
+    func markSecretAffordancesDirty() {
+        needsSecretAffordanceUpdate = true
+        needsLayout = true
+    }
+
+    private func updateSecretToolTipsAndCursorRects(visibleChars: NSRange) {
+        let rects = secretRects(in: visibleChars)
+        guard rects != lastSecretToolTipRects else { return }
+        lastSecretToolTipRects = rects
         removeAllToolTips()
-        for rect in secretRects() {
+        for rect in rects {
             addToolTip(rect, owner: self, userData: nil)
         }
         window?.invalidateCursorRects(for: self)
-        layoutGutterIcons()
-        layoutColorChips()
+    }
+
+    /// Refresh the pointing-hand cursor rects, tooltips, and gutter/chip overlays
+    /// for visible secrets.
+    func updateSecretAffordances() {
+        layoutManager?.allowsNonContiguousLayout = true
+        let visibleChars = visibleOverlayCharacterRange()
+        needsSecretAffordanceUpdate = false
+        updateSecretToolTipsAndCursorRects(visibleChars: visibleChars)
+        layoutGutterIcons(visibleChars: visibleChars)
+        layoutColorChips(visibleChars: visibleChars)
     }
 
     override func resetCursorRects() {
@@ -304,12 +461,32 @@ final class MultiCursorTextView: NSTextView, NSViewToolTipOwner {
     private func copySecret(at event: NSEvent) -> Bool {
         guard let maskController, !maskController.maskedRanges.isEmpty,
               let layoutManager, let textContainer else { return false }
-        let ns = string as NSString
+        let ns = storageNSString
         let viewPoint = convert(event.locationInWindow, from: nil)
         let origin = textContainerOrigin
         let containerPoint = NSPoint(x: viewPoint.x - origin.x, y: viewPoint.y - origin.y)
 
-        for range in maskController.maskedRanges {
+        // Narrow candidate secrets via O(log S) lookup around the clicked character.
+        let ranges = maskController.maskedRanges
+        var fraction: CGFloat = 0
+        let glyphIndex = layoutManager.glyphIndex(
+            for: containerPoint, in: textContainer, fractionOfDistanceThroughGlyph: &fraction
+        )
+        let charIndex = layoutManager.characterIndexForGlyph(at: glyphIndex)
+        var lo = 0
+        var hi = ranges.count
+        while lo < hi {
+            let mid = (lo + hi) >> 1
+            if NSMaxRange(ranges[mid]) <= charIndex {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        let checkStart = max(0, lo - 1)
+        let checkEnd = min(ranges.count, lo + 2)
+        for idx in checkStart..<checkEnd {
+            let range = ranges[idx]
             guard NSMaxRange(range) <= ns.length else { continue }
             let glyphs = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
             let rect = layoutManager.boundingRect(forGlyphRange: glyphs, in: textContainer)

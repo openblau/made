@@ -25,6 +25,11 @@ settings:
     SWIFT_VERSION: "6.0"
     ENABLE_USER_SCRIPT_SANDBOXING: true
     DEVELOPMENT_TEAM: K78G42H4U2
+  configs:
+    Release:
+      DEAD_CODE_STRIPPING: true
+    Chromium:
+      DEAD_CODE_STRIPPING: true
 
 packages:
   GhosttyKit:
@@ -202,21 +207,26 @@ targets:
         buildPhase: resources
       - path: Sources/DashboardShared
         excludes:
+          - "DashboardColors.xcassets"
           - "DashboardPresentation.swift"
           - "DashboardWidgets.swift"
       - path: Sources/Shared
         # Audio capture + Parakeet transcription live on Walkie now —
         # Pilot just receives the finished text over the sync channel.
+        # Daemon-only PTY/tmux/driver code and watchOS retry state stay out of Pilot.
         excludes:
-          - "TranscriptionService.swift"
-          - "SettingsView.swift"
+          - "DroneAgentDriver.swift"
+          - "DronePTY.swift"
+          - "DroneTerminalEngine.swift"
+          - "DroneTmux.swift"
           - "LiquidGlassStyles.swift"
+          - "SettingsView.swift"
+          - "TranscriptionService.swift"
+          - "WingmanDeliveryState.swift"
     dependencies:
       - target: PilotWidgets
         embed: true
       - package: GhosttyKit
-      - package: Sparkle
-        product: Sparkle
       - target: ChromiumKit
         embed: false
       - target: PhoneHIDKit
@@ -258,7 +268,24 @@ targets:
         ENABLE_USER_SCRIPT_SANDBOXING: false
         GENERATE_INFOPLIST_FILE: false
         INFOPLIST_FILE: Sources/Pilot/Info.plist
-        OTHER_LDFLAGS: ["-lc++", "-framework", "Metal", "-framework", "MetalKit", "-framework", "QuartzCore", "-framework", "CoreText", "-framework", "IOKit", "-framework", "IOSurface", "-framework", "CoreGraphics", "-framework", "Foundation", "-framework", "Carbon", "-framework", "CoreFoundation", "-framework", "AppKit", "-framework", "CoreServices", "-framework", "AVFoundation", "-framework", "CoreMedia", "-framework", "CoreMediaIO"]
+        # Linker flags required by the static GhosttyKit library (repeated in
+        # Chromium below because XcodeGen per-config OTHER_LDFLAGS replaces
+        # settings.base rather than merging with it).
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lc++"
+          - "-framework"
+          - "Carbon"
+          - "-framework"
+          - "CoreText"
+          - "-framework"
+          - "IOSurface"
+          - "-framework"
+          - "Metal"
+          - "-framework"
+          - "QuartzCore"
+          - "-framework"
+          - "CoreVideo"
       configs:
         # Debug signs with the stable Apple Development identity (team from the
         # project-level base settings), NOT ad-hoc. macOS keys TCC grants —
@@ -290,6 +317,19 @@ targets:
             - "$(PROJECT_DIR)/Packages/ChromiumKit/Artifacts/CEF/lib"
           OTHER_LDFLAGS:
             - "$(inherited)"
+            - "-lc++"
+            - "-framework"
+            - "Carbon"
+            - "-framework"
+            - "CoreText"
+            - "-framework"
+            - "IOSurface"
+            - "-framework"
+            - "Metal"
+            - "-framework"
+            - "QuartzCore"
+            - "-framework"
+            - "CoreVideo"
             - "-lcef_dll_wrapper"
     postBuildScripts:
       - name: Embed AirPlay Receiver
@@ -377,7 +417,9 @@ targets:
     platform: macOS
     sources:
       - Sources/PilotWidgets
-      - Sources/DashboardShared
+      - path: Sources/DashboardShared
+        excludes:
+          - "DashboardSnapshotEnvelope.swift"
       - Sources/Shared/BuildWorkflowRun.swift
     settings:
       base:
@@ -408,9 +450,24 @@ targets:
         type: file
         buildPhase: resources
       - Sources/WalkieShared
-      - Sources/DashboardActivities
-      - Sources/DashboardShared
-      - Sources/Shared
+      - path: Sources/DashboardActivities
+        excludes:
+          - "DashboardLiveActivities.swift"
+      - path: Sources/DashboardShared
+        excludes:
+          - "DashboardWidgets.swift"
+      - path: Sources/Shared
+        # Exclude daemon/terminal/video-sample sources unused by Walkie and
+        # its SharedTests host bundle (also drops CoreMedia direct import).
+        excludes:
+          - "DroneAgentDriver.swift"
+          - "DronePTY.swift"
+          - "DroneTerminal.swift"
+          - "DroneTerminalEngine.swift"
+          - "DroneTmux.swift"
+          - "DroneToolClient.swift"
+          - "EncodedVideoSample.swift"
+          - "SecureChannel/SecureChannelResponder.swift"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.blau.copilot
@@ -424,12 +481,6 @@ targets:
         APS_ENVIRONMENT: production
         BUILD_PUSH_ENVIRONMENT: production
         TARGETED_DEVICE_FAMILY: "1"
-        # Lets the shared SettingsView surface the Walkie-only secure
-        # messaging screen (issue #51) without leaking it into Pilot/Copilot.
-        # $(inherited) keeps the project's DEBUG condition in Debug builds.
-        SWIFT_ACTIVE_COMPILATION_CONDITIONS:
-          - "$(inherited)"
-          - COPILOT
       configs:
         Debug:
           APS_ENVIRONMENT: development
@@ -447,8 +498,14 @@ targets:
     sources:
       - Sources/WalkieWidgets
       - Sources/WalkieShared
-      - Sources/DashboardActivities
-      - Sources/DashboardShared
+      - path: Sources/DashboardActivities
+        # Widget extensions render Live Activities but do not run the host
+        # ActivityKit lifecycle controller (also drops Combine.framework).
+        excludes:
+          - "DashboardActivityController.swift"
+      - path: Sources/DashboardShared
+        excludes:
+          - "DashboardSnapshotEnvelope.swift"
       - Sources/Shared/BuildWorkflowRun.swift
     settings:
       base:
@@ -472,13 +529,39 @@ targets:
         type: file
         buildPhase: resources
       - Sources/CopilotShared
-      - Sources/DashboardActivities
-      - Sources/DashboardShared
-      - path: Sources/Shared
-        # Copilot mirrors + draws over the sync channel; it has no audio
-        # capture, so the Parakeet-backed transcription service is excluded.
+      - path: Sources/DashboardActivities
         excludes:
+          - "DashboardLiveActivities.swift"
+      - path: Sources/DashboardShared
+        excludes:
+          - "DashboardWidgets.swift"
+      - path: Sources/Shared
+        # Copilot mirrors + draws over FrameLink; exclude audio transcription,
+        # MultipeerConnectivity peer sync, Drone daemon/client code, and the
+        # standalone SecureChannel transport stack.
+        excludes:
+          - "BuildActivityRelay.swift"
+          - "DroneAgentDriver.swift"
+          - "DroneLANTransport.swift"
+          - "DronePTY.swift"
+          - "DronePairing.swift"
+          - "DroneProtocol.swift"
+          - "DroneSecureChannel.swift"
+          - "DroneTerminal.swift"
+          - "DroneTerminalEngine.swift"
+          - "DroneTmux.swift"
+          - "DroneToolClient.swift"
+          - "DroneToolProtocol.swift"
+          - "PeerSyncReliableSend.swift"
+          - "PeerSyncService.swift"
+          - "SecureChannel/ActiveConnection.swift"
+          - "SecureChannel/ReliableMessenger.swift"
+          - "SecureChannel/SecureChannelCore.swift"
+          - "SecureChannel/SecureChannelDeadline.swift"
+          - "SecureChannel/SecureChannelResponder.swift"
+          - "SecureChannel/SignalingClient.swift"
           - "TranscriptionService.swift"
+          - "WingmanDeliveryState.swift"
     dependencies:
       - target: CopilotWidgets
         embed: true
@@ -500,8 +583,14 @@ targets:
     platform: iOS
     sources:
       - Sources/CopilotWidgets
-      - Sources/CopilotShared
-      - Sources/DashboardActivities
+      - path: Sources/CopilotShared
+        excludes:
+          - "CopilotGeometry.swift"
+      - path: Sources/DashboardActivities
+        # Widget extensions render Live Activities but do not run the host
+        # ActivityKit lifecycle controller (also drops Combine.framework).
+        excludes:
+          - "DashboardActivityController.swift"
       - Sources/DashboardShared
       - Sources/Shared/BuildWorkflowRun.swift
     settings:
@@ -546,7 +635,9 @@ targets:
     productName: droned
     sources:
       - Sources/Droned
-      - Sources/DroneSupport
+      - path: Sources/DroneSupport
+        excludes:
+          - "DroneLaunchd.swift"
       - Sources/Drone/JobEngine
       - Sources/Shared/DroneProtocol.swift
       - Sources/Shared/DroneSecureChannel.swift

@@ -20,8 +20,8 @@ public struct ActionsDashboardWidgetView: View {
         ) {
             if let snapshot, !snapshot.runs.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
-                    let activeCount = snapshot.runs.filter(\.isActive).count
-                    let failedCount = snapshot.runs.filter(\.isFailure).count
+                    let activeCount = snapshot.runs.count(where: \.isActive)
+                    let failedCount = snapshot.runs.count(where: \.isFailure)
                     // Totals stay neutral; a state color appears only when that
                     // state is present, and matches the run-row glyph colors.
                     let runs = DashboardMetric(value: snapshot.runs.count, label: "Runs")
@@ -66,6 +66,7 @@ public struct ActionsDashboardWidgetView: View {
 
 public struct UsageDashboardWidgetView: View {
     @Environment(\.widgetFamily) private var family
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     private let snapshot: UsageDashboardSnapshot?
 
     public init(snapshot: UsageDashboardSnapshot?) {
@@ -136,7 +137,8 @@ public struct UsageDashboardWidgetView: View {
     /// up, and those rows keep their one-line summary, so nothing clips.
     @ViewBuilder
     private func largeBody(_ snapshot: UsageDashboardSnapshot) -> some View {
-        if snapshot.inputTokens > 0 || snapshot.outputTokens > 0 {
+        let hasTokenSplit = snapshot.inputTokens > 0 || snapshot.outputTokens > 0
+        if hasTokenSplit {
             DashboardMetricColumns(spacing: 8) {
                 DashboardTextMetric(value: DashboardFormat.tokens(snapshot.inputTokens), label: "Input")
                 DashboardTextMetric(value: DashboardFormat.tokens(snapshot.outputTokens), label: "Output")
@@ -146,23 +148,66 @@ public struct UsageDashboardWidgetView: View {
             Divider()
         }
         let providers = Array(snapshot.providers.prefix(rowLimit))
-        ViewThatFits(in: .vertical) {
-            ForEach((0...providers.count).reversed(), id: \.self) { metered in
-                providerList(providers, meteredCount: metered)
+        let meteredCount = Self.meteredProviderCount(
+            for: providers,
+            hasTokenSplit: hasTokenSplit,
+            isAccessibilitySize: dynamicTypeSize.isAccessibilitySize
+        )
+        if meteredCount > 0 {
+            let now = Date()
+            let formattedMeters: [[DashboardFormattedMeter]] = providers.enumerated().map { index, provider in
+                guard index < meteredCount else { return [] }
+                return provider.meters.map { meter in
+                    DashboardFormattedMeter(
+                        meter: meter,
+                        valueText: DashboardUtilizationMeter.formatValue(meter, now: now)
+                    )
+                }
             }
+            ViewThatFits(in: .vertical) {
+                providerList(providers, formattedMeters: formattedMeters, meteredCount: meteredCount)
+                providerList(providers, formattedMeters: [], meteredCount: 0)
+            }
+        } else {
+            providerList(providers, formattedMeters: [], meteredCount: 0)
         }
     }
 
-    private func providerList(_ providers: [UsageDashboardProviderSummary], meteredCount: Int) -> some View {
+    private static func meteredProviderCount(
+        for providers: [UsageDashboardProviderSummary],
+        hasTokenSplit: Bool,
+        isAccessibilitySize: Bool
+    ) -> Int {
+        guard !isAccessibilitySize, !providers.isEmpty else { return 0 }
+        var remainingSlots = (hasTokenSplit ? 14 : 16) - providers.count * 2
+        var count = 0
+        for provider in providers {
+            let metersNeeded = (provider.window?.utilization != nil ? 1 : 0)
+                + (provider.plan?.utilization != nil ? 1 : 0)
+            if metersNeeded > remainingSlots {
+                break
+            }
+            remainingSlots -= metersNeeded
+            count += 1
+        }
+        return count
+    }
+
+    private func providerList(
+        _ providers: [UsageDashboardProviderSummary],
+        formattedMeters: [[DashboardFormattedMeter]],
+        meteredCount: Int
+    ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach(Array(providers.enumerated()), id: \.element.id) { index, provider in
-                if index < meteredCount, !provider.meters.isEmpty {
+                let meters = index < meteredCount && index < formattedMeters.count ? formattedMeters[index] : []
+                if !meters.isEmpty {
                     VStack(alignment: .leading, spacing: 4) {
                         DashboardProviderRow(provider: provider, detail: .stacked, showsUtilization: false)
                         // A grid so a provider's bars start on one edge.
                         Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 4) {
-                            ForEach(provider.meters, id: \.name) { meter in
-                                DashboardUtilizationMeter(meter: meter)
+                            ForEach(meters, id: \.meter.name) { formatted in
+                                DashboardUtilizationMeter(formatted: formatted)
                             }
                         }
                     }
@@ -540,6 +585,7 @@ private struct DashboardWidgetFrame<Content: View>: View {
     @ViewBuilder var content: Content
 
     var body: some View {
+        let footer = isStale ? "" : footerText
         VStack(alignment: .leading, spacing: 8) {
             if family == .systemSmall {
                 titleLabel
@@ -553,18 +599,18 @@ private struct DashboardWidgetFrame<Content: View>: View {
                     HStack(spacing: 4) {
                         titleLabel
                         Spacer(minLength: 8)
-                        freshness
+                        freshnessView(footer)
                     }
                     VStack(alignment: .leading, spacing: 2) {
                         titleLabel
-                        freshness
+                        freshnessView(footer)
                     }
                 }
             }
             content
             Spacer(minLength: 0)
             if family == .systemSmall {
-                freshness
+                freshnessView(footer)
             }
         }
     }
@@ -585,11 +631,11 @@ private struct DashboardWidgetFrame<Content: View>: View {
     /// Staleness is reported once, in place of the timestamp, rather than in
     /// both the header and the footer.
     @ViewBuilder
-    private var freshness: some View {
+    private func freshnessView(_ text: String) -> some View {
         if isStale {
             DashboardWarningLabel(text: "Updates delayed", systemImage: "wifi.slash")
         } else {
-            Text(footerText)
+            Text(text)
                 .font(.caption2)
                 .dashboardSecondaryForeground()
                 .lineLimit(1)
@@ -664,9 +710,9 @@ private struct DashboardMetricColumns: Layout {
         }
     }
 
-    private func columnWidth(in width: CGFloat, count: Int) -> CGFloat {
-        guard count > 0 else { return 0 }
-        return max(0, (width - spacing * CGFloat(count - 1)) / CGFloat(count))
+    private func columnWidth(in width: CGFloat, count columnCount: Int) -> CGFloat {
+        guard columnCount > 0 else { return 0 }
+        return max(0, (width - spacing * CGFloat(columnCount - 1)) / CGFloat(columnCount))
     }
 }
 
@@ -832,24 +878,29 @@ extension UsageDashboardProviderSummary {
     }
 }
 
+private struct DashboardFormattedMeter {
+    let meter: DashboardUtilizationMeterModel
+    let valueText: String
+}
+
 private struct DashboardUtilizationMeter: View {
     @Environment(\.widgetRenderingMode) private var renderingMode
-    let meter: DashboardUtilizationMeterModel
+    let formatted: DashboardFormattedMeter
     @ScaledMetric(relativeTo: .caption2) private var barHeight: CGFloat = 4
 
     var body: some View {
         GridRow {
-            Text(meter.name)
+            Text(formatted.meter.name)
                 .dashboardSecondaryForeground()
                 .lineLimit(1)
                 .layoutPriority(1)
             DashboardMeterBar(
-                fraction: meter.utilization,
-                tint: DashboardTone.utilization(meter.utilization).color(for: renderingMode)
+                fraction: formatted.meter.utilization,
+                tint: DashboardTone.utilization(formatted.meter.utilization).color(for: renderingMode)
             )
             .frame(minWidth: 40, maxWidth: .infinity)
             .frame(height: barHeight)
-            Text(valueText)
+            Text(formatted.valueText)
                 .monospacedDigit()
                 .dashboardSecondaryForeground()
                 .lineLimit(1)
@@ -858,14 +909,14 @@ private struct DashboardUtilizationMeter: View {
         }
         .font(.caption2)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(meter.name), \(valueText)")
+        .accessibilityLabel("\(formatted.meter.name), \(formatted.valueText)")
     }
 
-    private var valueText: String {
+    static func formatValue(_ meter: DashboardUtilizationMeterModel, now: Date) -> String {
         let percent = DashboardFormat.percent(meter.utilization)
         guard let resetAt = meter.resetAt else { return percent }
         let reset = Date(timeIntervalSince1970: resetAt)
-        guard reset > Date() else { return percent }
+        guard reset > now else { return percent }
         let relative = reset.formatted(.relative(presentation: .numeric, unitsStyle: .abbreviated))
         return "\(percent) · resets \(relative)"
     }
@@ -878,16 +929,28 @@ private struct DashboardMeterBar: View {
     let tint: Color
 
     var body: some View {
-        GeometryReader { proxy in
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(Color.primary.opacity(0.12))
-                Capsule()
-                    .fill(tint)
-                    .frame(width: proxy.size.width * min(max(fraction, 0), 1))
-                    .widgetAccentable()
-            }
+        ZStack(alignment: .leading) {
+            Capsule()
+                .fill(Color.primary.opacity(0.12))
+            DashboardMeterFillShape(fraction: min(max(fraction, 0), 1))
+                .fill(tint)
+                .widgetAccentable()
         }
+    }
+}
+
+private struct DashboardMeterFillShape: Shape {
+    let fraction: Double
+
+    func path(in rect: CGRect) -> Path {
+        guard fraction > 0, rect.width > 0, rect.height > 0 else { return Path() }
+        let fillRect = CGRect(
+            x: rect.minX,
+            y: rect.minY,
+            width: rect.width * fraction,
+            height: rect.height
+        )
+        return Capsule().path(in: fillRect)
     }
 }
 
@@ -1025,20 +1088,42 @@ private struct DashboardStaleLabel: View {
 
 enum DashboardFormat {
     static func cost(_ value: Double) -> String {
-        value >= 100 ? String(format: "$%.0f", value) : String(format: "$%.2f", value)
+        guard value.isFinite else { return "$0.00" }
+        if value >= 100 {
+            let rounded = value.rounded(.toNearestOrEven)
+            return rounded <= Double(Int64.max / 2) ? "$\(Int64(rounded))" : "$\(Int64.max)"
+        }
+        if value <= -100 {
+            let rounded = (-value).rounded(.toNearestOrEven)
+            return rounded <= Double(Int64.max / 2) ? "$-\(Int64(rounded))" : "$-\(Int64.max)"
+        }
+        let cents = Int((abs(value) * 100).rounded(.toNearestOrEven))
+        let dollars = cents / 100
+        let remainder = cents % 100
+        let sign = value < 0 && cents > 0 ? "-" : ""
+        return remainder < 10 ? "$\(sign)\(dollars).0\(remainder)" : "$\(sign)\(dollars).\(remainder)"
     }
 
     static func tokens(_ value: Int) -> String {
         switch value {
-        case 1_000_000_000...: return String(format: "%.1fB", Double(value) / 1_000_000_000)
-        case 1_000_000...: return String(format: "%.1fM", Double(value) / 1_000_000)
-        case 1_000...: return String(format: "%.1fK", Double(value) / 1_000)
+        case 1_000_000_000...: return scaledDecimal(value, step: 100_000_000, suffix: "B")
+        case 1_000_000...: return scaledDecimal(value, step: 100_000, suffix: "M")
+        case 1_000...: return scaledDecimal(value, step: 100, suffix: "K")
         default: return "\(value)"
         }
     }
 
     static func percent(_ value: Double) -> String {
-        "\(Int((value * 100).rounded()))%"
+        guard value.isFinite else { return "0%" }
+        return "\(Int((value * 100).rounded()))%"
+    }
+
+    private static func scaledDecimal(_ value: Int, step: Int, suffix: String) -> String {
+        let quotient = value / step
+        let remainder = value % step
+        let half = step / 2
+        let tenths = (remainder > half || (remainder == half && (quotient & 1) != 0)) ? quotient + 1 : quotient
+        return "\(tenths / 10).\(tenths % 10)\(suffix)"
     }
 }
 

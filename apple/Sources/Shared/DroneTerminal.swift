@@ -163,12 +163,27 @@ protocol DroneTerminalServicing: Actor {
 }
 
 struct DroneTerminalOutputBuffer {
-    private(set) var chunks: [DroneOutputBody] = []
+    private var storage: [DroneOutputBody?] = []
+    private var head = 0
+    private var chunkCount = 0
     private(set) var baseCursor: DroneTerminalCursor
     private(set) var endCursor: DroneTerminalCursor
     private(set) var byteCount = 0
     let maximumBytes: Int
     let maximumRecords: Int
+
+    var chunks: [DroneOutputBody] {
+        guard chunkCount > 0 else { return [] }
+        var ordered: [DroneOutputBody] = []
+        ordered.reserveCapacity(chunkCount)
+        let mask = storage.count - 1
+        for offset in 0 ..< chunkCount {
+            if let chunk = storage[(head + offset) & mask] {
+                ordered.append(chunk)
+            }
+        }
+        return ordered
+    }
 
     init(
         baseCursor: DroneTerminalCursor = .zero,
@@ -193,30 +208,76 @@ struct DroneTerminalOutputBuffer {
             data: data,
             isFinal: isFinal
         )
-        chunks.append(output)
+        if chunkCount == storage.count {
+            growStorage()
+        }
+        let mask = storage.count - 1
+        storage[(head + chunkCount) & mask] = output
+        chunkCount += 1
         byteCount += data.count
         endCursor = DroneTerminalCursor(output: output)
         trim()
     }
 
     func replay(after cursor: DroneTerminalCursor) throws -> [DroneOutputBody] {
+        try replay(after: cursor, maximumChunks: chunkCount)
+    }
+
+    func replay(after cursor: DroneTerminalCursor, maximumChunks: Int) throws -> [DroneOutputBody] {
         if cursor == endCursor { return [] }
-        guard let index = chunks.firstIndex(where: {
-            $0.sequence == cursor.sequence && $0.offset == cursor.offset
-        }) else { throw DroneTerminalError.outputGap }
-        return Array(chunks[index...])
+        guard let start = logicalIndex(for: cursor) else { throw DroneTerminalError.outputGap }
+        let limit = min(chunkCount - start, max(0, maximumChunks))
+        guard limit > 0 else { return [] }
+        var result: [DroneOutputBody] = []
+        result.reserveCapacity(limit)
+        let mask = storage.count - 1
+        for offset in 0 ..< limit {
+            if let chunk = storage[(head + start + offset) & mask] {
+                result.append(chunk)
+            }
+        }
+        return result
     }
 
     func contains(_ cursor: DroneTerminalCursor) -> Bool {
-        cursor == endCursor || chunks.contains {
-            $0.sequence == cursor.sequence && $0.offset == cursor.offset
+        cursor == endCursor || logicalIndex(for: cursor) != nil
+    }
+
+    private func logicalIndex(for cursor: DroneTerminalCursor) -> Int? {
+        guard chunkCount > 0, cursor.sequence >= baseCursor.sequence else { return nil }
+        let delta = cursor.sequence - baseCursor.sequence
+        guard delta < UInt64(chunkCount) else { return nil }
+        let index = Int(delta)
+        let slot = (head + index) & (storage.count - 1)
+        guard let chunk = storage[slot],
+              chunk.sequence == cursor.sequence,
+              chunk.offset == cursor.offset
+        else { return nil }
+        return index
+    }
+
+    private mutating func growStorage() {
+        let newCapacity = max(16, storage.count * 2)
+        var newStorage = [DroneOutputBody?](repeating: nil, count: newCapacity)
+        if chunkCount > 0 {
+            let oldMask = storage.count - 1
+            for offset in 0 ..< chunkCount {
+                newStorage[offset] = storage[(head + offset) & oldMask]
+            }
         }
+        storage = newStorage
+        head = 0
     }
 
     private mutating func trim() {
-        while chunks.count > 1,
-              byteCount > maximumBytes || chunks.count > maximumRecords {
-            let removed = chunks.removeFirst()
+        guard chunkCount > 1 else { return }
+        let mask = storage.count - 1
+        while chunkCount > 1,
+              byteCount > maximumBytes || chunkCount > maximumRecords {
+            guard let removed = storage[head] else { break }
+            storage[head] = nil
+            head = (head + 1) & mask
+            chunkCount -= 1
             byteCount -= removed.data.count
             baseCursor = DroneTerminalCursor(
                 sequence: removed.sequence + 1,

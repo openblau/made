@@ -25,26 +25,6 @@ struct VolumeScrollListView<Item: Identifiable, RowContent: View>: View {
     @State private var volumeObserver = VolumeObserver()
 
     init(
-        items: [Item],
-        selectedID: Binding<Item.ID?>,
-        onHighlightChanged: ((Item) -> Void)? = nil,
-        onVolumeHoldStart: ((VolumeDirection) -> Void)? = nil,
-        onVolumeHoldEnd: ((VolumeDirection) -> Void)? = nil,
-        rearmToken: Int = 0,
-        @ViewBuilder rowContent: @escaping (Item, Bool) -> RowContent
-    ) {
-        self.sections = [
-            VolumeScrollSection(id: "workspaces", title: "Workspaces", items: items)
-        ]
-        self._selectedID = selectedID
-        self.onHighlightChanged = onHighlightChanged
-        self.onVolumeHoldStart = onVolumeHoldStart
-        self.onVolumeHoldEnd = onVolumeHoldEnd
-        self.rearmToken = rearmToken
-        self.rowContent = rowContent
-    }
-
-    init(
         sections: [VolumeScrollSection<Item>],
         selectedID: Binding<Item.ID?>,
         onHighlightChanged: ((Item) -> Void)? = nil,
@@ -82,10 +62,11 @@ struct VolumeScrollListView<Item: Identifiable, RowContent: View>: View {
             .onChange(of: volumeObserver.tapEventID) {
                 let directions = volumeObserver.consumeTapDirections()
                 let items = items
-                guard !items.isEmpty else { return }
+                guard !items.isEmpty, !directions.isEmpty else { return }
                 var currentIndex = selectedID.flatMap { id in
                     items.firstIndex(where: { $0.id == id })
                 }
+                var finalIndex: Int?
                 for direction in directions {
                     guard let newIndex = VolumeListNavigation.nextIndex(
                         from: currentIndex,
@@ -93,11 +74,13 @@ struct VolumeScrollListView<Item: Identifiable, RowContent: View>: View {
                         itemCount: items.count
                     ) else { continue }
                     currentIndex = newIndex
-                    selectedID = items[newIndex].id
-                    onHighlightChanged?(items[newIndex])
-                    withAnimation(LiquidGlassMetrics.spring) {
-                        proxy.scrollTo(items[newIndex].id, anchor: .center)
-                    }
+                    finalIndex = newIndex
+                }
+                guard let targetIndex = finalIndex else { return }
+                let target = items[targetIndex]
+                if selectedID != target.id {
+                    selectedID = target.id
+                    onHighlightChanged?(target)
                 }
             }
             .onChange(of: selectedID) {
@@ -412,32 +395,35 @@ struct VolumeHoldReleaseProbe: Sendable {
 final class VolumeObserver {
     private(set) var tapEventID = 0
 
-    var onHoldStart: ((VolumeDirection) -> Void)?
-    var onHoldEnd: ((VolumeDirection) -> Void)?
+    @ObservationIgnored var onHoldStart: ((VolumeDirection) -> Void)?
+    @ObservationIgnored var onHoldEnd: ((VolumeDirection) -> Void)?
 
-    private var cancellable: AnyCancellable?
-    private var previousVolume: Float?
-    private var pendingProgrammaticVolume: Float?
-    private var resetTask: Task<Void, Never>?
-    private var holdDetectTask: Task<Void, Never>?
-    private var releaseTestTask: Task<Void, Never>?
-    private var releaseProbe = VolumeHoldReleaseProbe()
-    private var gestureClassifier = VolumeGestureClassifier()
-    private var observationGeneration = 0
-    private var pendingTapDirections: [VolumeDirection] = []
-    private weak var volumeView: MPVolumeView?
-    private let session = AVAudioSession.sharedInstance()
-    private let clock = ContinuousClock()
-    private let midpointVolume: Float = 0.5
+    @ObservationIgnored private var isStarted = false
+    @ObservationIgnored private var cancellable: AnyCancellable?
+    @ObservationIgnored private var previousVolume: Float?
+    @ObservationIgnored private var pendingProgrammaticVolume: Float?
+    @ObservationIgnored private var resetTask: Task<Void, Never>?
+    @ObservationIgnored private var holdDetectTask: Task<Void, Never>?
+    @ObservationIgnored private var releaseTestTask: Task<Void, Never>?
+    @ObservationIgnored private var releaseProbe = VolumeHoldReleaseProbe()
+    @ObservationIgnored private var gestureClassifier = VolumeGestureClassifier()
+    @ObservationIgnored private var observationGeneration = 0
+    @ObservationIgnored private var pendingTapDirections: [VolumeDirection] = []
+    @ObservationIgnored private weak var volumeView: MPVolumeView?
+    @ObservationIgnored private weak var volumeSlider: UISlider?
+    @ObservationIgnored private let session = AVAudioSession.sharedInstance()
+    @ObservationIgnored private let clock = ContinuousClock()
+    @ObservationIgnored private let midpointVolume: Float = 0.5
 
-    private let tapHaptic = UIImpactFeedbackGenerator(style: .medium)
-    private let holdHaptic = UINotificationFeedbackGenerator()
+    @ObservationIgnored private let tapHaptic = UIImpactFeedbackGenerator(style: .medium)
+    @ObservationIgnored private let holdHaptic = UINotificationFeedbackGenerator()
 
     private var isVolumeHeld: Bool { gestureClassifier.isHolding }
 
     func attach(volumeView: MPVolumeView) {
         guard self.volumeView !== volumeView else { return }
         self.volumeView = volumeView
+        self.volumeSlider = Self.findSlider(in: volumeView)
         guard !isVolumeHeld else { return }
         guard cancellable != nil else {
             previousVolume = session.outputVolume
@@ -447,21 +433,23 @@ final class VolumeObserver {
     }
 
     func start() {
-        guard cancellable == nil else { return }
-        activateVolumeObservationSession()
-        previousVolume = session.outputVolume
-        if !isVolumeHeld { setVolumeMidpoint() }
-
-        subscribeToVolumeChanges()
-    }
-
-    private func subscribeToVolumeChanges() {
+        guard !isStarted else { return }
+        isStarted = true
         observationGeneration &+= 1
         let generation = observationGeneration
+        activateAndSubscribe(
+            generation: generation,
+            resetMidpointWhenIdle: !isVolumeHeld,
+            preserveHoldReleaseTest: false
+        )
+    }
+
+    private func subscribeToVolumeChanges(generation: Int) {
         cancellable = session.publisher(for: \.outputVolume)
             .sink { @Sendable [weak self] newVolume in
                 Task { @MainActor [weak self] in
                     guard let self,
+                          self.isStarted,
                           self.cancellable != nil,
                           self.observationGeneration == generation else { return }
                     self.handleVolumeChange(newVolume)
@@ -473,24 +461,55 @@ final class VolumeObserver {
     /// another subsystem deactivated it. Transcription sets `.playAndRecord`
     /// then calls `setActive(false)` on stop; without re-arming here the
     /// hardware volume buttons stop driving `outputVolume` and the observer
-    /// goes silent after the first recording (works-exactly-once bug). The
+    /// goes silent after the first recording (works-exactly-once bug).
     /// Refresh KVO as well so queued updates from the previous audio route
     /// cannot be mistaken for a new gesture. Call after transcription stops.
     func rearm() {
         // stop() may have run while transcription was finalizing. A late
         // completion must not reactivate monitoring after this view left.
-        guard cancellable != nil else { return }
+        guard isStarted else { return }
         cancellable?.cancel()
+        cancellable = nil
         resetTask?.cancel()
         resetTask = nil
         pendingProgrammaticVolume = nil
-        activateVolumeObservationSession()
-        previousVolume = session.outputVolume
-        setVolumeMidpoint()
-        subscribeToVolumeChanges()
-        // Preserve a gesture that began while the previous recording was
-        // finalizing, including an Up hold that must execute only once.
-        if isVolumeHeld { scheduleReleaseTest() }
+        observationGeneration &+= 1
+        let generation = observationGeneration
+        activateAndSubscribe(
+            generation: generation,
+            resetMidpointWhenIdle: true,
+            preserveHoldReleaseTest: true
+        )
+    }
+
+    private func activateAndSubscribe(
+        generation: Int,
+        resetMidpointWhenIdle: Bool,
+        preserveHoldReleaseTest: Bool
+    ) {
+        // Transcription temporarily owns this process-wide session. Restore an
+        // output-capable category off `@MainActor` so `mediaserverd` IPC never
+        // stalls launch, foreground, or rearm frames.
+        WalkieAudioSessionQueue.runAsync { [weak self] in
+            let audioSession = AVAudioSession.sharedInstance()
+            try? audioSession.setCategory(.ambient, mode: .default)
+            try? audioSession.setActive(true)
+            Task { @MainActor [weak self] in
+                guard let self,
+                      self.isStarted,
+                      self.observationGeneration == generation else { return }
+                self.previousVolume = self.session.outputVolume
+                if resetMidpointWhenIdle {
+                    self.setVolumeMidpoint()
+                }
+                self.subscribeToVolumeChanges(generation: generation)
+                // Preserve a gesture that began while the previous recording
+                // was finalizing, including an Up hold that must execute once.
+                if preserveHoldReleaseTest, self.isVolumeHeld {
+                    self.scheduleReleaseTest()
+                }
+            }
+        }
     }
 
     func consumeTapDirections() -> [VolumeDirection] {
@@ -608,7 +627,7 @@ final class VolumeObserver {
     /// reset, this is allowed during a hold because resumed auto-repeat is
     /// what proves that the user is still pressing the button.
     private func setReleaseProbeVolume() -> Bool {
-        guard let slider = volumeView?.subviews.compactMap({ $0 as? UISlider }).first else {
+        guard let slider = resolvedVolumeSlider() else {
             return false
         }
         let currentVolume = session.outputVolume
@@ -650,7 +669,7 @@ final class VolumeObserver {
         // A reset scheduled by an earlier tap must not interfere with the
         // initial-repeat cadence of the next gesture.
         guard !isVolumeHeld, gestureClassifier.pendingResolution == nil else { return }
-        guard let slider = volumeView?.subviews.compactMap({ $0 as? UISlider }).first else {
+        guard let slider = resolvedVolumeSlider() else {
             return
         }
         guard abs(session.outputVolume - midpointVolume) >= 0.001 else {
@@ -664,15 +683,25 @@ final class VolumeObserver {
         slider.sendActions(for: .valueChanged)
     }
 
-    private func activateVolumeObservationSession() {
-        // Transcription temporarily owns this process-wide session. Restore an
-        // output-capable category before observing hardware volume again;
-        // leaving the record-only category active makes outputVolume silent.
-        try? session.setCategory(.ambient, mode: .default)
-        try? session.setActive(true)
+    private func resolvedVolumeSlider() -> UISlider? {
+        if let volumeSlider { return volumeSlider }
+        guard let volumeView else { return nil }
+        let slider = Self.findSlider(in: volumeView)
+        volumeSlider = slider
+        return slider
+    }
+
+    private static func findSlider(in volumeView: MPVolumeView) -> UISlider? {
+        for subview in volumeView.subviews {
+            if let slider = subview as? UISlider {
+                return slider
+            }
+        }
+        return nil
     }
 
     func stop() {
+        isStarted = false
         let interruptedDirection = gestureClassifier.reset()
         cancellable?.cancel()
         resetTask?.cancel()
@@ -732,7 +761,7 @@ private struct PreviewItem: Identifiable {
     ]
 
     VolumeScrollListView(
-        items: items,
+        sections: [VolumeScrollSection(id: "workspaces", title: "Workspaces", items: items)],
         selectedID: $selectedID
     ) { item, isHighlighted in
         HStack {

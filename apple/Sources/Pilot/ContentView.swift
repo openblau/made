@@ -1,5 +1,4 @@
 import AppKit
-import SwiftData
 import Observation
 
 struct WorkspaceNumberShortcut: Identifiable, Equatable {
@@ -76,8 +75,8 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
             layoutDrawingOverlay()
         }
     }
-    var statusItems: [PilotConnectionStatus] = [] { didSet { sidebarContainer.statusBar.statusItems = statusItems } }
-    var isPeerRecording = false { didSet { sidebarContainer.statusBar.isRecording = isPeerRecording } }
+    var statusItems: [PilotConnectionStatus] = [] { didSet { sidebarContainer?.statusBar.statusItems = statusItems } }
+    var isPeerRecording = false { didSet { sidebarContainer?.statusBar.isRecording = isPeerRecording } }
     private(set) var isDrawingActive = false
     private let paneFactory: (Pane, String?) -> NSViewController
     private let globalFactory: (SidebarSelection) -> NSViewController?
@@ -85,10 +84,10 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
     private let bodyController = PilotWindowBodyController()
     private var drawingOverlay: NSViewController?
     private let inspectorContainer = NSViewController()
-    private let sidebarContainer: PilotSidebarContainer
+    private let sidebarContainer: PilotSidebarContainer?
     /// The Inbox's job tracker and whether the sidebar is polling it now.
-    var inboxJobs: (tracker: AgentJobTracker, isPolled: Bool) {
-        (sidebarContainer.sidebar.jobs, sidebarContainer.sidebar.isPollingJobs)
+    var inboxJobs: (tracker: AgentJobTracker, isPolled: Bool)? {
+        sidebarContainer.map { ($0.sidebar.jobs, $0.sidebar.isPollingJobs) }
     }
     private var sidebarItem: NSSplitViewItem?
     private var inspectorItem: NSSplitViewItem!
@@ -106,6 +105,7 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
     private var closeApproved = false
     private var closePending = false
     private var isRefreshing = false
+    private var isShowingWindow = false
     private var newWorkspaceSheet: NewWorkspaceSheet?
     private lazy var workspaceDirectoryFinder = DirectoryFinder()
     private var observers: [NSObjectProtocol] = []
@@ -113,6 +113,13 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
     private weak var toolbarDraw: NSToolbarItem?
     private var toolbarFeature: NSToolbarItem?
     private var toolbarPageActions: NSToolbarItem?
+    private var cachedLauncherItem: NSToolbarItem?
+    private var cachedDrawItem: NSToolbarItem?
+    private var cachedInspectorItem: NSToolbarItem?
+    private let emptyFeaturePlaceholder = NSView(frame: NSRect(x: 0, y: 0, width: 1, height: 28))
+    private let emptyActionsPlaceholder = NSView(frame: NSRect(x: 0, y: 0, width: 1, height: 28))
+    private static let drawInactiveImage = NSImage(systemSymbolName: "pencil.tip.crop.circle", accessibilityDescription: "Annotate")
+    private static let drawActiveImage = NSImage(systemSymbolName: "pencil.tip.crop.circle.fill", accessibilityDescription: "Annotate")
     private var launcher: WorkspacePaneLauncher?
     private var windowVisible = false
 
@@ -133,7 +140,7 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
         self.paneCache = paneCache
         self.paneFactory = paneFactory
         self.globalFactory = globalFactory
-        sidebarContainer = PilotSidebarContainer(store: store, defaults: defaults, isLive: isLive)
+        sidebarContainer = surface == .main ? PilotSidebarContainer(store: store, defaults: defaults, isLive: isLive) : nil
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: surface == .main ? 1440 : 1000, height: 920),
                               styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
                               backing: .buffered, defer: false)
@@ -150,7 +157,7 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
         // v2: the inspector narrowed to 330–450pt; a fresh key keeps a
         // width saved under the old 440pt floor from overriding it.
         if isLive { splitController.splitView.autosaveName = surface == .main ? "cockpit-main-columns-v2" : "cockpit-extendo-columns-v2" }
-        if surface == .main {
+        if surface == .main, let sidebarContainer {
             let sidebar = NSSplitViewItem(sidebarWithViewController: sidebarContainer)
             // The sidebar's toolbar region holds the window controls, the sidebar
             // toggle, and New Workspace, which need 184pt. Any narrower and AppKit
@@ -191,13 +198,13 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
             if !window.setFrameUsingName(frameName) { window.center() }
         } else { window.center() }
         if isLive { window.setFrameAutosaveName(frameName) }
-        sidebarContainer.sidebar.onSelect = { [weak self] in self?.select($0) }
-        sidebarContainer.sidebar.onNewWorkspace = { [weak self] in self?.presentNewWorkspace(groupID: $0) }
-        sidebarContainer.sidebar.onDeleteWorkspace = { [weak self] in self?.deleteWorkspace($0) }
+        sidebarContainer?.sidebar.onSelect = { [weak self] in self?.select($0) }
+        sidebarContainer?.sidebar.onNewWorkspace = { [weak self] in self?.presentNewWorkspace(groupID: $0) }
+        sidebarContainer?.sidebar.onDeleteWorkspace = { [weak self] in self?.deleteWorkspace($0) }
         observers.append(NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.windowVisible else { return }
-                self.refresh()
+                self.scheduleRefresh()
             }
         })
         observers.append(NotificationCenter.default.addObserver(forName: .cockpitUIZoomDidChange, object: nil, queue: .main) { [weak self] _ in
@@ -224,19 +231,22 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
         refresh()
         observe()
         installNotesKeyMonitor()
-        sidebarContainer.sidebar.startMonitoring()
-        sidebarContainer.statusBar.start()
+        sidebarContainer?.sidebar.startMonitoring()
+        sidebarContainer?.statusBar.start()
+        isShowingWindow = true
         window?.makeKeyAndOrderFront(sender)
+        isShowingWindow = false
         onWindowIDChange?(window.map { CGWindowID($0.windowNumber) })
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
         guard windowVisible else { return }
-        onWindowActivate?(); refresh()
+        onWindowActivate?()
+        if !isShowingWindow { refresh() }
     }
     func windowDidChangeOcclusionState(_ notification: Notification) {
         guard windowVisible else { return }
-        refresh()
+        scheduleRefresh()
     }
     func windowDidResize(_ notification: Notification) {
         bodyController.view.needsLayout = true
@@ -264,8 +274,8 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
         workspaceController?.deactivate()
         for controller in globalControllers.values { (controller as? PilotPanePresenting)?.updatePresentation(isActive: false, isSelected: false) }
         (inspectorController as? InspectorViewController)?.setPresentationActive(false)
-        sidebarContainer.sidebar.stopMonitoring()
-        sidebarContainer.statusBar.stop()
+        sidebarContainer?.sidebar.stopMonitoring()
+        sidebarContainer?.statusBar.stop()
         if let notesKeyMonitor { NSEvent.removeMonitor(notesKeyMonitor); self.notesKeyMonitor = nil }
         if surface == .extension { ExtensionWindowVisibility.shared.isVisible = false }
         onWindowIDChange?(nil)
@@ -354,7 +364,7 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
             }
             refreshGlobalWindowTitle()
         }
-        sidebarContainer.sidebar.refresh()
+        sidebarContainer?.sidebar.refresh()
         refreshInspector()
         refreshToolbar()
         onSelectionChange?(selectedWorkspace, selectedPane)
@@ -373,7 +383,7 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
             _ = PilotUIZoomController.shared.factor
             for workspace in store.workspaces + extensionController.mountedWorkspaces.map(\.workspace) {
                 _ = workspace.name; _ = workspace.effectiveRootPath; _ = workspace.selectedPaneID
-                _ = workspace.isInspectorPresented; _ = workspace.inspectorTab; _ = workspace.axis
+                _ = workspace.isInspectorPresented; _ = workspace.axis
                 for pane in workspace.panes { _ = pane.id; _ = pane.kind; _ = pane.isCollapsed; _ = pane.sizeFraction; _ = pane.sortOrder; _ = pane.displayTitle }
             }
         } onChange: { [weak self] in
@@ -595,14 +605,34 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
     func toolbarAllowedItemIdentifiers(_ toolbar: NSToolbar) -> [NSToolbarItem.Identifier] { toolbarDefaultItemIdentifiers(toolbar) }
     func toolbar(_ toolbar: NSToolbar, itemForItemIdentifier identifier: NSToolbarItem.Identifier, willBeInsertedIntoToolbar flag: Bool) -> NSToolbarItem? {
         if identifier == ToolbarID.launcher {
-            let launcher = WorkspacePaneLauncher(workspace: selectedWorkspace)
-            launcher.onCreate = { [weak self] in
-                self?.refresh()
-                self?.observe()
-                self?.focusSelectedPane()
+            let launcher: WorkspacePaneLauncher
+            if flag, let existing = self.launcher {
+                existing.workspace = selectedWorkspace
+                launcher = existing
+            } else {
+                let created = WorkspacePaneLauncher(workspace: selectedWorkspace)
+                created.onCreate = { [weak self] in
+                    self?.refresh()
+                    self?.observe()
+                    self?.focusSelectedPane()
+                }
+                if flag { self.launcher = created }
+                launcher = created
             }
-            self.launcher = launcher
-            return launcher.makeToolbarItem(identifier: identifier)
+            if flag, let cached = cachedLauncherItem, cached.toolbar == nil {
+                return cached
+            }
+            let item = launcher.makeToolbarItem(identifier: identifier)
+            if flag { cachedLauncherItem = item }
+            return item
+        }
+        if flag, identifier == ToolbarID.draw, let cached = cachedDrawItem, cached.toolbar == nil {
+            toolbarDraw = cached
+            updateDrawingToolbarImage()
+            return cached
+        }
+        if flag, identifier == ToolbarID.inspector, let cached = cachedInspectorItem, cached.toolbar == nil {
+            return cached
         }
         let item = NSToolbarItem(itemIdentifier: identifier)
         item.target = self
@@ -610,33 +640,37 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
         item.isBordered = true
         switch identifier {
         case ToolbarID.feature:
-            toolbarFeature = item
+            if flag { toolbarFeature = item }
             item.label = "Controls"
-            item.view = NSView(frame: NSRect(x: 0, y: 0, width: 1, height: 28))
+            item.view = flag ? emptyFeaturePlaceholder : NSView(frame: NSRect(x: 0, y: 0, width: 1, height: 28))
             item.isHidden = true
         case ToolbarID.pageActions:
-            toolbarPageActions = item
+            if flag { toolbarPageActions = item }
             item.label = "Actions"
-            item.view = NSView(frame: NSRect(x: 0, y: 0, width: 1, height: 28))
+            item.view = flag ? emptyActionsPlaceholder : NSView(frame: NSRect(x: 0, y: 0, width: 1, height: 28))
             item.isBordered = false
             item.isHidden = true
         case ToolbarID.sidebar:
             item.label = "Sidebar"
-            item.image = NSImage(systemSymbolName: "sidebar.left", accessibilityDescription: item.label)
+            item.image = PilotSymbolCache.image(named: "sidebar.left", accessibilityDescription: item.label)
             item.target = splitController
             item.action = #selector(NSSplitViewController.toggleSidebar(_:))
         case ToolbarID.newWorkspace:
             item.label = "New Workspace"
-            item.image = NSImage(systemSymbolName: "plus", accessibilityDescription: item.label)
+            item.image = PilotSymbolCache.image(named: "plus", accessibilityDescription: item.label)
             item.action = #selector(newToolbarWorkspace(_:))
         case ToolbarID.draw:
-            toolbarDraw = item
+            if flag {
+                toolbarDraw = item
+                cachedDrawItem = item
+            }
             item.label = "Annotate"
-            updateDrawingToolbarImage()
+            item.image = isDrawingActive ? Self.drawActiveImage : Self.drawInactiveImage
             item.action = #selector(toggleToolbarDrawing(_:))
         case ToolbarID.inspector:
+            if flag { cachedInspectorItem = item }
             item.label = "Inspector"
-            item.image = NSImage(systemSymbolName: "sidebar.trailing", accessibilityDescription: item.label)
+            item.image = PilotSymbolCache.image(named: "sidebar.trailing", accessibilityDescription: item.label)
             item.target = splitController
             item.action = #selector(NSSplitViewController.toggleInspector(_:))
         default: return nil
@@ -676,7 +710,6 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
                 }
             } else if hasPaneTools && !showsPaneTools {
                 for index in (regionStart..<toolbar.items.count).reversed() { toolbar.removeItem(at: index) }
-                launcher = nil
             }
             // Track the inspector divider only while it occupies horizontal space.
             // A collapsed inspector leaves the trailing tools in the content region.
@@ -696,7 +729,7 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
             lastToolbarGlobalMode = mode
             let page = mode.flatMap { globalControllers[$0] as? PilotPageToolbarProviding }
             let feature = page?.pageToolbarView ?? pane.flatMap { featureToolbarFactory?($0) }
-            toolbarFeature?.view = feature ?? NSView(frame: NSRect(x: 0, y: 0, width: 1, height: 28))
+            toolbarFeature?.view = feature ?? emptyFeaturePlaceholder
             // Grouped toolbars draw their own capsules; a shared bezel would merge them.
             toolbarFeature?.isBordered = !(feature is PilotToolbarGroups)
             toolbarFeature?.isEnabled = feature != nil
@@ -704,7 +737,7 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
             toolbarFeature?.isHidden = feature == nil || (feature as? PilotToolbarGroups)?.arrangedSubviews.isEmpty == true
             toolbarFeature?.visibilityPriority = page == nil ? .standard : .high
             let actions = page?.pageToolbarTrailingView
-            toolbarPageActions?.view = actions ?? NSView(frame: NSRect(x: 0, y: 0, width: 1, height: 28))
+            toolbarPageActions?.view = actions ?? emptyActionsPlaceholder
             toolbarPageActions?.isEnabled = actions != nil
             toolbarPageActions?.isHidden = actions == nil
             toolbarPageActions?.visibilityPriority = .high
@@ -712,8 +745,10 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
     }
 
     private func updateDrawingToolbarImage() {
-        let symbol = isDrawingActive ? "pencil.tip.crop.circle.fill" : "pencil.tip.crop.circle"
-        toolbarDraw?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Annotate")
+        let target = isDrawingActive ? Self.drawActiveImage : Self.drawInactiveImage
+        if toolbarDraw?.image !== target {
+            toolbarDraw?.image = target
+        }
     }
 
     private func installNotesKeyMonitor() {

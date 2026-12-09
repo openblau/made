@@ -4,15 +4,29 @@ import UIKit
 @main
 final class CopilotAppDelegate: UIResponder, UIApplicationDelegate {
     /// The paired, encrypted link to Pilot. One per process: FrameLink is
-    /// one-to-one, so every scene shares it.
-    static let link = MirrorModel()
-    static let store = CopilotStore(link: link)
+    /// one-to-one, so every scene shares it. Mirroring is disabled before the
+    /// link ever starts.
+    static let link = MirrorModel(wantsMirroring: false)
+    static let store = CopilotStore(
+        link: link,
+        deferInitialCacheLoad: true,
+        persistenceDebounce: .milliseconds(300)
+    )
+    private static var didStartAfterFirstFrame = false
 
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         StartupBenchmarkProbe.shared.mark("did_finish_launching")
-        Self.link.start()
         return true
+    }
+
+    /// Starts cached state hydration and the encrypted Pilot link right after
+    /// the first frame commits, keeping Keychain and disk I/O off cold launch.
+    static func startAfterFirstFrame() {
+        guard !didStartAfterFirstFrame else { return }
+        didStartAfterFirstFrame = true
+        store.loadCachedStateIfNeeded()
+        link.start()
     }
 
     func application(_ application: UIApplication, configurationForConnecting connectingSceneSession: UISceneSession,
@@ -39,12 +53,23 @@ final class CopilotSceneDelegate: UIResponder, UIWindowSceneDelegate {
         self.root = root
         StartupBenchmarkProbe.shared.mark("window_created")
         StartupBenchmarkProbe.shared.markFirstFrame(app: "Copilot")
+        DispatchQueue.main.async {
+            CopilotAppDelegate.startAfterFirstFrame()
+        }
         if let url = connectionOptions.urlContexts.first?.url { root.open(url) }
     }
 
     func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
         guard let url = URLContexts.first?.url else { return }
         root?.open(url)
+    }
+
+    func sceneWillResignActive(_ scene: UIScene) {
+        CopilotAppDelegate.store.flushPersistence()
+    }
+
+    func sceneDidEnterBackground(_ scene: UIScene) {
+        CopilotAppDelegate.store.flushPersistence()
     }
 }
 
@@ -56,8 +81,10 @@ final class CopilotSplitViewController: UISplitViewController, UISplitViewContro
     private let sidebar: CopilotSidebarViewController
     private let workspace: CopilotWorkspaceViewController
     private let inspector: CopilotInspectorViewController
+    private var hasCompactController = false
+    private var hasAppliedInitialInspectorVisibility = false
     private var presentedPairingRequestID: UUID?
-    private var observer: NSObjectProtocol?
+    private var observer: (any NSObjectProtocol)?
 
     private static let inspectorVisibleKey = "kneeboard.inspectorVisible"
 
@@ -78,9 +105,11 @@ final class CopilotSplitViewController: UISplitViewController, UISplitViewContro
         setViewController(UINavigationController(rootViewController: sidebar), for: .primary)
         setViewController(UINavigationController(rootViewController: workspace), for: .secondary)
         setViewController(UINavigationController(rootViewController: inspector), for: .inspector)
-        // A compact window shows one column at a time, starting on the list.
-        setViewController(UINavigationController(rootViewController: CopilotSidebarViewController(store: store, isCompact: true)),
-                          for: .compact)
+        // Configure initial inspector visibility before first layout rather
+        // than triggering a second layout pass in viewDidAppear.
+        if Self.wantsInspectorVisible {
+            show(.inspector)
+        }
         workspace.onToggleInspector = { [weak self] in self?.toggleInspector() }
         sidebar.onPresentSettings = { [weak self] in self?.presentSettings() }
         sidebar.onPresentDashboard = { [weak self] in self?.presentDashboard(.actions) }
@@ -89,24 +118,72 @@ final class CopilotSplitViewController: UISplitViewController, UISplitViewContro
     @available(*, unavailable)
     required init?(coder: NSCoder) { nil }
 
+    isolated deinit {
+        if let observer {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+
+    private static var wantsInspectorVisible: Bool {
+        UserDefaults.standard.object(forKey: inspectorVisibleKey) as? Bool ?? true
+    }
+
     override func viewDidLoad() {
         super.viewDidLoad()
         view.accessibilityIdentifier = "kneeboard.root"
-        observer = NotificationCenter.default.addObserver(forName: CopilotStore.didChange, object: store, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.storeChanged() }
+        if traitCollection.horizontalSizeClass == .compact || isCollapsed {
+            installCompactViewControllerIfNeeded()
         }
-        storeChanged()
+        observer = NotificationCenter.default.addObserver(forName: CopilotStore.didChange, object: store, queue: .main) { [weak self] notification in
+            let changes = CopilotStore.changes(from: notification)
+            MainActor.assumeIsolated { self?.storeChanged(changes) }
+        }
+        storeChanged([.appearance, .pairing])
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        if traitCollection.horizontalSizeClass == .compact || isCollapsed {
+            installCompactViewControllerIfNeeded()
+        }
+        if !hasAppliedInitialInspectorVisibility {
+            hasAppliedInitialInspectorVisibility = true
+            if Self.wantsInspectorVisible, !isCollapsed, !isInspectorVisible {
+                show(.inspector)
+            }
+        }
+        applyAppearance()
+        applyInspectorVisibility()
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        let wantsInspector = UserDefaults.standard.object(forKey: Self.inspectorVisibleKey) as? Bool ?? true
-        if wantsInspector, !isCollapsed { show(.inspector) }
         syncInspectorVisibility()
-        storeChanged()
+        if store.link.pairingRequest != nil {
+            presentPairingRequestIfNeeded()
+        }
+    }
+
+    override func willTransition(to newCollection: UITraitCollection, with coordinator: any UIViewControllerTransitionCoordinator) {
+        if newCollection.horizontalSizeClass == .compact {
+            installCompactViewControllerIfNeeded()
+        }
+        super.willTransition(to: newCollection, with: coordinator)
     }
 
     var isInspectorVisible: Bool { !isCollapsed && viewController(for: .inspector)?.viewIfLoaded?.window != nil }
+
+    /// Lazily builds the compact sidebar navigation stack only when the scene
+    /// actually enters a compact width, avoiding an unused VC hierarchy on
+    /// regular full-screen iPad launches.
+    private func installCompactViewControllerIfNeeded() {
+        guard !hasCompactController else { return }
+        hasCompactController = true
+        let compactSidebar = CopilotSidebarViewController(store: store, isCompact: true)
+        compactSidebar.onPresentSettings = { [weak self] in self?.presentSettings() }
+        compactSidebar.onPresentDashboard = { [weak self] in self?.presentDashboard(.actions) }
+        setViewController(UINavigationController(rootViewController: compactSidebar), for: .compact)
+    }
 
     private func toggleInspector() {
         let show = !isInspectorVisible
@@ -127,6 +204,14 @@ final class CopilotSplitViewController: UISplitViewController, UISplitViewContro
         workspace.setInspectorVisible(isInspectorVisible)
     }
 
+    func splitViewController(
+        _ svc: UISplitViewController,
+        topColumnForCollapsingToProposedTopColumn proposedTopColumn: UISplitViewController.Column
+    ) -> UISplitViewController.Column {
+        installCompactViewControllerIfNeeded()
+        return proposedTopColumn
+    }
+
     func splitViewController(_ svc: UISplitViewController, didShow column: UISplitViewController.Column) {
         if column == .inspector { applyInspectorVisibility() }
     }
@@ -138,15 +223,25 @@ final class CopilotSplitViewController: UISplitViewController, UISplitViewContro
     func splitViewControllerDidCollapse(_ svc: UISplitViewController) { applyInspectorVisibility() }
     func splitViewControllerDidExpand(_ svc: UISplitViewController) { applyInspectorVisibility() }
 
-    private func storeChanged() {
+    private func storeChanged(_ changes: CopilotStore.Change) {
+        if changes.contains(.appearance) {
+            applyAppearance()
+        }
+        if changes.contains(.pairing) {
+            presentPairingRequestIfNeeded()
+        }
+    }
+
+    private func applyAppearance() {
         // While connected, follow Pilot's light or dark appearance.
         let style: UIUserInterfaceStyle = switch store.link.pilotColorScheme {
         case .dark?: .dark
         case .light?: .light
         default: .unspecified
         }
-        if view.window?.overrideUserInterfaceStyle != style { view.window?.overrideUserInterfaceStyle = style }
-        presentPairingRequestIfNeeded()
+        if view.window?.overrideUserInterfaceStyle != style {
+            view.window?.overrideUserInterfaceStyle = style
+        }
     }
 
     // MARK: - Pairing

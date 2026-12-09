@@ -111,6 +111,7 @@ final class ExtensionWorkspaceController {
     private let onMembershipChange: @MainActor () -> Void
     private let performSave: (ModelContext) throws -> Void
     private var workspacesBySourceID: [UUID: Workspace] = [:]
+    @ObservationIgnored private var lastReconciledSourceIDs: Set<UUID>?
     private(set) var selectedSourceID: UUID?
 
     init(
@@ -152,19 +153,31 @@ final class ExtensionWorkspaceController {
 
         let workspace: Workspace
         var runtimeTeardowns: [PaneRuntimeTeardown] = []
+        var didMutate = false
         if let existing = workspacesBySourceID[source.id] {
             workspace = existing
         } else {
             let persisted = persistedWorkspace(for: source.id)
             runtimeTeardowns = persisted.runtimeTeardowns
-            workspace = persisted.workspace ?? makePersistedWorkspace(from: source)
+            if let existingPersisted = persisted.workspace {
+                workspace = existingPersisted
+                didMutate = !runtimeTeardowns.isEmpty || persisted.didDeleteDuplicates
+            } else {
+                workspace = makePersistedWorkspace(from: source)
+                didMutate = true
+            }
             workspacesBySourceID[source.id] = workspace
         }
 
-        synchronizeMetadata(from: source, to: workspace)
+        if synchronizeMetadata(from: source, to: workspace) {
+            didMutate = true
+        }
         // An Extendo workspace whose panes were all closed earlier shows New Tab.
-        workspace.ensureNewTabWhenEmpty()
+        if workspace.ensureNewTabWhenEmpty() != nil {
+            didMutate = true
+        }
         selectedSourceID = source.id
+        guard didMutate else { return }
         guard modelContext.saveReporting(
             operation: "Saving Extendo workspace",
             rollbackOnFailure: !runtimeTeardowns.isEmpty,
@@ -193,7 +206,11 @@ final class ExtensionWorkspaceController {
             // the potentially invalidated cached model without touching it.
             workspacesBySourceID.removeValue(forKey: sourceID)
         }
-        deleteOrphanedLinks(excluding: validSourceIDs)
+        if lastReconciledSourceIDs != validSourceIDs {
+            if deleteOrphanedLinks(excluding: validSourceIDs) {
+                lastReconciledSourceIDs = validSourceIDs
+            }
+        }
         if let selectedSourceID, !validSourceIDs.contains(selectedSourceID) {
             self.selectedSourceID = nil
         }
@@ -228,7 +245,7 @@ final class ExtensionWorkspaceController {
 
     private func persistedWorkspace(
         for sourceWorkspaceID: UUID
-    ) -> (workspace: Workspace?, runtimeTeardowns: [PaneRuntimeTeardown]) {
+    ) -> (workspace: Workspace?, runtimeTeardowns: [PaneRuntimeTeardown], didDeleteDuplicates: Bool) {
         let matchingLinks = links().filter { $0.sourceWorkspaceID == sourceWorkspaceID }
         let retainedLink = matchingLinks.first { $0.workspace != nil }
         // #437: duplicate cleanup may be rolled back; it must not take earlier
@@ -237,32 +254,36 @@ final class ExtensionWorkspaceController {
             operation: "Saving Extendo workspace",
             performSave: performSave
         ) else {
-            return (retainedLink?.workspace, [])
+            return (retainedLink?.workspace, [], false)
         }
         var runtimeTeardowns: [PaneRuntimeTeardown] = []
+        var deletedAny = false
         for duplicate in matchingLinks where duplicate !== retainedLink {
             if let workspace = duplicate.workspace {
                 runtimeTeardowns += prepareForDeletion(workspace)
             }
             modelContext.delete(duplicate)
+            deletedAny = true
         }
         if matchingLinks.count > 1 {
             onMembershipChange()
         }
-        return (retainedLink?.workspace, runtimeTeardowns)
+        return (retainedLink?.workspace, runtimeTeardowns, deletedAny)
     }
 
     private func links() -> [ExtensionWorkspaceLink] {
         (try? modelContext.fetch(FetchDescriptor<ExtensionWorkspaceLink>())) ?? []
     }
 
-    private func deleteOrphanedLinks(excluding validSourceIDs: Set<UUID>) {
+    @discardableResult
+    private func deleteOrphanedLinks(excluding validSourceIDs: Set<UUID>) -> Bool {
         let orphanedLinks = links().filter { !validSourceIDs.contains($0.sourceWorkspaceID) }
+        guard !orphanedLinks.isEmpty else { return true }
         // #437: a rollback below must discard only this cleanup.
-        guard !orphanedLinks.isEmpty, modelContext.saveEarlierChangesBeforeDestructiveChange(
+        guard modelContext.saveEarlierChangesBeforeDestructiveChange(
             operation: "Deleting orphaned Extendo workspaces",
             performSave: performSave
-        ) else { return }
+        ) else { return false }
         var deletedLink = false
         var runtimeTeardowns: [PaneRuntimeTeardown] = []
         for link in orphanedLinks {
@@ -279,28 +300,35 @@ final class ExtensionWorkspaceController {
                 performSave: performSave
             ) else {
                 onMembershipChange()
-                return
+                return false
             }
             performRuntimeTeardowns(runtimeTeardowns)
             onMembershipChange()
         }
+        return true
     }
 
-    private func synchronizeMetadata(from source: Workspace, to workspace: Workspace) {
-        workspace.name = source.name
+    private func synchronizeMetadata(from source: Workspace, to workspace: Workspace) -> Bool {
+        var didMutate = false
+        if workspace.name != source.name {
+            workspace.name = source.name
+            didMutate = true
+        }
 
         let previousRootPath = workspace.rootPath
         let nextRootPath = source.effectiveRootPath ?? ""
-        guard previousRootPath != nextRootPath else { return }
+        guard previousRootPath != nextRootPath else { return didMutate }
 
         workspace.rootPath = nextRootPath
         workspace.rootPathSource = .manual
+        didMutate = true
         for pane in workspace.panes where pane.kind == .terminal {
             let currentDirectory = pane.currentDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
             if currentDirectory.isEmpty || currentDirectory == previousRootPath {
                 pane.currentDirectory = nextRootPath
             }
         }
+        return didMutate
     }
 
     /// Captures, without destroying, the runtime of every pane in a workspace

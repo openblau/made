@@ -107,7 +107,7 @@ struct BuildMonitorView: View {
             // Following/unfollowing and new runs reflow the list with a
             // settle instead of an instant swap (MOT-4).
             .animation(LiquidGlassMetrics.spring, value: monitor.followedRun?.id)
-            .animation(LiquidGlassMetrics.spring, value: monitor.runs.map(\.id))
+            .animation(LiquidGlassMetrics.spring, value: monitor.runIDs)
             .navigationTitle("Builds")
             // Inline like Walkie's other sheets (Dashboard, Settings, Speech
             // Storage) so every sheet shares one header treatment.

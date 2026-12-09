@@ -10,8 +10,8 @@ final class DronePTY: @unchecked Sendable {
     private let source: DispatchSourceRead
     private let onOutput: @Sendable (DronePTY, Data) -> Void
     private let onExit: @Sendable () -> Void
+    private var readBuffer = [UInt8](repeating: 0, count: DroneLimits.maxOutputChunkBytes)
     private var sourceSuspended = true
-    private var flowBlocked = false
     private var closed = false
     /// Set from the moment a read starts until the receiver reports, through
     /// `completeOutputDelivery(resumeReading:)`, that it appended the chunk.
@@ -38,6 +38,18 @@ final class DronePTY: @unchecked Sendable {
             ws_xpixel: 0,
             ws_ypixel: 0
         )
+        // Prepare C string arrays before forkpty() so the forked child only
+        // executes async-signal-safe calls before execve().
+        let executablePointer = strdup(executable)
+        let argumentPointers = ([executable] + arguments).map { strdup($0) }
+        var argv = argumentPointers + [nil]
+        let environmentPointers = environment.map { strdup("\($0.key)=\($0.value)") }
+        var envp = environmentPointers + [nil]
+        defer {
+            free(executablePointer)
+            for pointer in argumentPointers { free(pointer) }
+            for pointer in environmentPointers { free(pointer) }
+        }
         let child = forkpty(&master, nil, nil, &window)
         if child == 0 {
             // A forked child keeps the calling thread's signal mask and any
@@ -52,11 +64,6 @@ final class DronePTY: @unchecked Sendable {
             for signalNumber in 1..<NSIG where signalNumber != SIGKILL && signalNumber != SIGSTOP {
                 signal(signalNumber, SIG_DFL)
             }
-            let executablePointer = strdup(executable)
-            let argumentPointers = ([executable] + arguments).map { strdup($0) }
-            var argv = argumentPointers + [nil]
-            let environmentPointers = environment.map { strdup("\($0.key)=\($0.value)") }
-            var envp = environmentPointers + [nil]
             execve(executablePointer, &argv, &envp)
             _exit(127)
         }
@@ -93,12 +100,12 @@ final class DronePTY: @unchecked Sendable {
             var written = 0
             while written < data.count {
                 if isClosed() { throw DroneTerminalError.invalidState }
-                let count = Darwin.write(master, base.advanced(by: written), data.count - written)
-                if count > 0 {
-                    written += count
-                } else if count < 0, errno == EINTR {
+                let bytesWritten = Darwin.write(master, base.advanced(by: written), data.count - written)
+                if bytesWritten > 0 {
+                    written += bytesWritten
+                } else if bytesWritten < 0, errno == EINTR {
                     continue
-                } else if count < 0, errno == EAGAIN || errno == EWOULDBLOCK {
+                } else if bytesWritten < 0, errno == EAGAIN || errno == EWOULDBLOCK {
                     guard Date() < deadline else { throw DroneTerminalError.resourceLimit }
                     var descriptor = pollfd(fd: master, events: Int16(POLLOUT), revents: 0)
                     _ = poll(&descriptor, 1, 10)
@@ -118,7 +125,9 @@ final class DronePTY: @unchecked Sendable {
 
     func pauseReading() {
         lock.withLock {
-            flowBlocked = true
+            guard !closed, !sourceSuspended else { return }
+            sourceSuspended = true
+            source.suspend()
         }
     }
 
@@ -127,7 +136,6 @@ final class DronePTY: @unchecked Sendable {
     func resumeReading() {
         lock.withLock {
             guard !closed, !chunkInFlight else { return }
-            flowBlocked = false
             if sourceSuspended {
                 sourceSuspended = false
                 source.resume()
@@ -141,15 +149,17 @@ final class DronePTY: @unchecked Sendable {
     func completeOutputDelivery(resumeReading shouldResume: Bool) {
         lock.withLock {
             chunkInFlight = false
+            if shouldResume, !closed, sourceSuspended {
+                sourceSuspended = false
+                source.resume()
+            }
         }
-        if shouldResume { resumeReading() }
     }
 
     func close() {
         let shouldReap = lock.withLock { () -> Bool in
             guard !closed else { return false }
             closed = true
-            flowBlocked = true
             source.cancel()
             if sourceSuspended {
                 source.resume()
@@ -178,11 +188,17 @@ final class DronePTY: @unchecked Sendable {
             return true
         }
         guard shouldRead else { return }
-        var bytes = [UInt8](repeating: 0, count: DroneLimits.maxOutputChunkBytes)
-        let count = Darwin.read(master, &bytes, bytes.count)
-        if count > 0 {
-            onOutput(self, Data(bytes.prefix(count)))
-        } else if count < 0, errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK {
+        let bytesRead = readBuffer.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return -1 }
+            return Darwin.read(master, base, raw.count)
+        }
+        if bytesRead > 0 {
+            let chunk = readBuffer.withUnsafeBytes { raw -> Data in
+                guard let base = raw.baseAddress else { return Data() }
+                return Data(bytes: base, count: bytesRead)
+            }
+            onOutput(self, chunk)
+        } else if bytesRead < 0, errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK {
             completeOutputDelivery(resumeReading: true)
         } else {
             // End of output: the gate stays claimed so nothing resumes reading

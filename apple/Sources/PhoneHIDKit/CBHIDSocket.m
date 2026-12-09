@@ -17,6 +17,7 @@ static NSError *CBHIDSocketError(NSInteger code, NSString *message) {
     dispatch_queue_t _queue;
     dispatch_queue_t _callbackQueue;
     dispatch_source_t _reader;
+    uint8_t *_readBuffer;
     void (^_onPacket)(NSData *);
     void (^_onClose)(NSError *);
 }
@@ -49,6 +50,13 @@ static NSError *CBHIDSocketError(NSInteger code, NSString *message) {
         return nil;
     }
     _descriptor = duplicated;
+    _readBuffer = malloc(UINT16_MAX);
+    if (!_readBuffer) {
+        close(duplicated);
+        _descriptor = -1;
+        if (error) *error = CBHIDSocketError(ENOMEM, @"Could not allocate the Bluetooth HID read buffer.");
+        return nil;
+    }
     _callbackQueue = callbackQueue;
     _onPacket = [onPacket copy];
     _onClose = [onClose copy];
@@ -64,6 +72,10 @@ static NSError *CBHIDSocketError(NSInteger code, NSString *message) {
 
 - (void)dealloc {
     if (_reader) dispatch_source_cancel(_reader);
+    if (_readBuffer) {
+        free(_readBuffer);
+        _readBuffer = NULL;
+    }
 }
 
 - (void)finishWithError:(NSError *)error {
@@ -84,11 +96,11 @@ static NSError *CBHIDSocketError(NSInteger code, NSString *message) {
 }
 
 - (void)readAvailablePackets {
-    uint8_t bytes[UINT16_MAX];
+    if (!_readBuffer) return;
     while (!_closed) {
-        ssize_t count = recv(_descriptor, bytes, sizeof(bytes), MSG_DONTWAIT);
+        ssize_t count = recv(_descriptor, _readBuffer, UINT16_MAX, MSG_DONTWAIT);
         if (count > 0) {
-            NSData *packet = [NSData dataWithBytes:bytes length:(NSUInteger)count];
+            NSData *packet = [NSData dataWithBytes:_readBuffer length:(NSUInteger)count];
             void (^callback)(NSData *) = _onPacket;
             if (callback) dispatch_async(_callbackQueue, ^{ callback(packet); });
         } else if (count == 0) {
@@ -105,6 +117,48 @@ static NSError *CBHIDSocketError(NSInteger code, NSString *message) {
     }
 }
 
+- (NSError *)writePacketOnQueue:(NSData *)packet {
+    if (_closed) {
+        return CBHIDSocketError(4, @"The Bluetooth HID channel has closed.");
+    }
+    struct iovec vector = { .iov_base = (void *)packet.bytes, .iov_len = packet.length };
+    struct cmsghdr boundary = { .cmsg_len = sizeof(struct cmsghdr), .cmsg_level = SOL_SOCKET, .cmsg_type = SCM_RIGHTS };
+    struct msghdr message = { .msg_iov = &vector, .msg_iovlen = 1,
+        .msg_control = &boundary, .msg_controllen = sizeof(boundary) };
+    uint64_t deadline = clock_gettime_nsec_np(CLOCK_MONOTONIC) + 100 * NSEC_PER_MSEC;
+    NSError *failure = nil;
+    for (;;) {
+        ssize_t count = sendmsg(_descriptor, &message, MSG_DONTWAIT);
+        if (count == (ssize_t)packet.length) return nil;
+        if (count >= 0) {
+            failure = CBHIDSocketError(5, @"Bluetooth accepted only part of a HID transaction.");
+            break;
+        }
+        int savedError = errno;
+        if (savedError == EINTR) continue;
+        if (savedError != EAGAIN && savedError != EWOULDBLOCK) {
+            failure = CBHIDSocketError(savedError,
+                [NSString stringWithFormat:@"Bluetooth HID write failed: %s", strerror(savedError)]);
+            break;
+        }
+        uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        if (now >= deadline) {
+            failure = CBHIDSocketError(6, @"Bluetooth HID remained busy past its write deadline.");
+            break;
+        }
+        struct pollfd descriptor = { .fd = _descriptor, .events = POLLOUT };
+        int timeout = (int)((deadline - now + NSEC_PER_MSEC - 1) / NSEC_PER_MSEC);
+        int result = poll(&descriptor, 1, timeout);
+        if (result < 0 && errno == EINTR) continue;
+        if (result <= 0 || (descriptor.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+            failure = CBHIDSocketError(6, @"Bluetooth HID could not finish writing before the channel deadline.");
+            break;
+        }
+    }
+    [self finishWithError:failure];
+    return failure;
+}
+
 - (BOOL)writePacket:(NSData *)packet maximumSize:(NSUInteger)maximumSize error:(NSError **)error {
     if (packet.length == 0 || packet.length > UINT16_MAX || (maximumSize > 0 && packet.length > maximumSize)) {
         if (error) *error = CBHIDSocketError(3, @"The HID transaction is empty or exceeds the channel packet limit.");
@@ -112,49 +166,28 @@ static NSError *CBHIDSocketError(NSInteger code, NSString *message) {
     }
     __block NSError *failure = nil;
     void (^work)(void) = ^{
-        if (self->_closed) {
-            failure = CBHIDSocketError(4, @"The Bluetooth HID channel has closed.");
-            return;
-        }
-        struct iovec vector = { .iov_base = (void *)packet.bytes, .iov_len = packet.length };
-        struct cmsghdr boundary = { .cmsg_len = sizeof(struct cmsghdr), .cmsg_level = SOL_SOCKET, .cmsg_type = SCM_RIGHTS };
-        struct msghdr message = { .msg_iov = &vector, .msg_iovlen = 1,
-            .msg_control = &boundary, .msg_controllen = sizeof(boundary) };
-        uint64_t deadline = clock_gettime_nsec_np(CLOCK_MONOTONIC) + 100 * NSEC_PER_MSEC;
-        for (;;) {
-            ssize_t count = sendmsg(self->_descriptor, &message, MSG_DONTWAIT);
-            if (count == (ssize_t)packet.length) return;
-            if (count >= 0) {
-                failure = CBHIDSocketError(5, @"Bluetooth accepted only part of a HID transaction.");
-                break;
-            }
-            int savedError = errno;
-            if (savedError == EINTR) continue;
-            if (savedError != EAGAIN && savedError != EWOULDBLOCK) {
-                failure = CBHIDSocketError(savedError,
-                    [NSString stringWithFormat:@"Bluetooth HID write failed: %s", strerror(savedError)]);
-                break;
-            }
-            uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-            if (now >= deadline) {
-                failure = CBHIDSocketError(6, @"Bluetooth HID remained busy past its write deadline.");
-                break;
-            }
-            struct pollfd descriptor = { .fd = self->_descriptor, .events = POLLOUT };
-            int timeout = (int)((deadline - now + NSEC_PER_MSEC - 1) / NSEC_PER_MSEC);
-            int result = poll(&descriptor, 1, timeout);
-            if (result < 0 && errno == EINTR) continue;
-            if (result <= 0 || (descriptor.revents & (POLLERR | POLLHUP | POLLNVAL))) {
-                failure = CBHIDSocketError(6, @"Bluetooth HID could not finish writing before the channel deadline.");
-                break;
-            }
-        }
-        [self finishWithError:failure];
+        failure = [self writePacketOnQueue:packet];
     };
     if (dispatch_get_specific(CBHIDSocketQueueKey) == (__bridge void *)self) work();
     else dispatch_sync(_queue, work);
     if (error && failure) *error = failure;
     return failure == nil;
+}
+
+- (void)writePacket:(NSData *)packet
+        maximumSize:(NSUInteger)maximumSize
+         completion:(void (^ _Nullable)(NSError * _Nullable error))completion {
+    if (packet.length == 0 || packet.length > UINT16_MAX || (maximumSize > 0 && packet.length > maximumSize)) {
+        if (completion) {
+            completion(CBHIDSocketError(3, @"The HID transaction is empty or exceeds the channel packet limit."));
+        }
+        return;
+    }
+    NSData *copiedPacket = [packet copy];
+    dispatch_async(_queue, ^{
+        NSError *failure = [self writePacketOnQueue:copiedPacket];
+        if (completion) completion(failure);
+    });
 }
 
 @end

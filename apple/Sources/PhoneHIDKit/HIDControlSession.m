@@ -1,27 +1,30 @@
 #import <PhoneHIDKit/PhoneHIDKit.h>
+#import <string.h>
 
 static NSData *HIDBytes(const uint8_t *bytes, NSUInteger count) {
     return [NSData dataWithBytes:bytes length:count];
 }
 static NSData *HIDHandshake(uint8_t status) { return HIDBytes(&status, 1); }
 @implementation HIDControlSession {
-    NSMutableDictionary<NSNumber *, NSData *> *_inputReports;
+    uint8_t _keyboardReport[9];
+    uint8_t _pointerReport[9];
     uint8_t _keyboardLEDs;
 }
 - (instancetype)init {
     if ((self = [super init])) {
-        _inputReports = [NSMutableDictionary dictionary];
-        for (uint8_t reportID = 1; reportID <= 2; reportID++) {
-            uint8_t report[9] = {reportID};
-            _inputReports[@(reportID)] = HIDBytes(report, sizeof(report));
-        }
+        _keyboardReport[0] = 1;
+        _pointerReport[0] = 2;
     }
     return self;
 }
 - (void)recordInput:(NSData *)packet {
+    if (packet.length != 10) return;
     const uint8_t *bytes = packet.bytes;
-    if (packet.length == 10 && bytes[0] == 0xA1 && (bytes[1] == 1 || bytes[1] == 2)) {
-        _inputReports[@(bytes[1])] = [packet subdataWithRange:NSMakeRange(1, 9)];
+    if (bytes[0] != 0xA1) return;
+    if (bytes[1] == 1) {
+        memcpy(_keyboardReport, bytes + 1, 9);
+    } else if (bytes[1] == 2) {
+        memcpy(_pointerReport, bytes + 1, 9);
     }
 }
 - (NSData *)responseToPacket:(NSData *)packet {
@@ -40,19 +43,25 @@ static NSData *HIDHandshake(uint8_t status) { return HIDBytes(&status, 1); }
             BOOL sized = (parameter & 8) != 0;
             if ((parameter & 4) || packet.length != (sized ? 4 : 2)) return HIDHandshake(4);
             uint8_t type = parameter & 3, reportID = bytes[1];
-            NSData *report;
-            if (type == 1) report = _inputReports[@(reportID)];
-            else if (type == 2 && reportID == 1) {
-                uint8_t output[] = {1, _keyboardLEDs};
-                report = HIDBytes(output, sizeof(output));
-            } else if (type == 0) return HIDHandshake(4);
-            if (!report) return HIDHandshake(2);
-            NSUInteger length = report.length;
+            const uint8_t *reportBytes = NULL;
+            NSUInteger reportLength = 0;
+            uint8_t output[2] = {1, _keyboardLEDs};
+            if (type == 1) {
+                if (reportID == 1) { reportBytes = _keyboardReport; reportLength = sizeof(_keyboardReport); }
+                else if (reportID == 2) { reportBytes = _pointerReport; reportLength = sizeof(_pointerReport); }
+            } else if (type == 2 && reportID == 1) {
+                reportBytes = output;
+                reportLength = sizeof(output);
+            } else if (type == 0) {
+                return HIDHandshake(4);
+            }
+            if (!reportBytes) return HIDHandshake(2);
+            NSUInteger length = reportLength;
             if (sized) length = MIN(length, (NSUInteger)(bytes[2] | (bytes[3] << 8)));
-            uint8_t responseHeader = 0xA0 | type;
-            NSMutableData *response = [HIDBytes(&responseHeader, 1) mutableCopy];
-            [response appendData:[report subdataWithRange:NSMakeRange(0, length)]];
-            return response;
+            uint8_t buffer[10];
+            buffer[0] = (uint8_t)(0xA0 | type);
+            memcpy(buffer + 1, reportBytes, length);
+            return [NSData dataWithBytes:buffer length:1 + length];
         }
         case 5:
             if (parameter != 2 || packet.length < 2) return HIDHandshake(4);

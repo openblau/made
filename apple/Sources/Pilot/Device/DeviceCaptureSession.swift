@@ -3,8 +3,10 @@ import AppKit
 import AudioToolbox
 import CoreMediaIO
 import Foundation
+import ImageIO
 import OSLog
 import Observation
+import UniformTypeIdentifiers
 
 enum DeviceConnectionStatus: Sendable, Equatable {
     case picking
@@ -175,6 +177,15 @@ final class DeviceCaptureSession: NSObject {
         let options: [IOSCaptureDevice]
     }
 
+    private struct DeviceLookupResult: @unchecked Sendable {
+        let device: AVCaptureDevice?
+    }
+
+    nonisolated private static let discoveryQueue = DispatchQueue(
+        label: "app.blau.pilot.device.discovery",
+        qos: .userInitiated
+    )
+
     init(
         paneID: UUID,
         defaults: UserDefaults = .standard,
@@ -210,10 +221,6 @@ final class DeviceCaptureSession: NSObject {
         }
         observeConnections()
         observeSessionRuntime()
-    }
-
-    override convenience init() {
-        self.init(paneID: UUID())
     }
 
     deinit {
@@ -310,22 +317,28 @@ final class DeviceCaptureSession: NSObject {
     func connect(_ option: IOSCaptureDevice) {
         discoveryGeneration &+= 1
         isRefreshing = false
-        guard let device = Self.attachedScreenCaptureDevices().first(where: { $0.uniqueID == option.id }) else {
-            status = .picking
-            refreshDevices()
-            lastError = "That device is no longer available. Reconnect it, then refresh the list."
-            return
-        }
-
-        isStarted = true
         lifecycleGeneration &+= 1
+        let generation = lifecycleGeneration
         cancelRecovery()
-        preferredDeviceUniqueID = option.id
-        preferredDeviceName = option.name
-        selectionDefaults.set(option.id, forKey: selectionPreferenceKey)
-        selectionDefaults.set(option.name, forKey: selectionPreferenceNameKey)
+        status = .connecting
         lastError = nil
-        attach(device)
+        Task { [weak self] in
+            let lookup = await Self.findAttachedDevice(uniqueID: option.id)
+            guard let self, generation == self.lifecycleGeneration else { return }
+            guard let device = lookup.device else {
+                self.status = .picking
+                self.refreshDevices()
+                self.lastError = "That device is no longer available. Reconnect it, then refresh the list."
+                return
+            }
+            self.isStarted = true
+            self.preferredDeviceUniqueID = option.id
+            self.preferredDeviceName = option.name
+            self.selectionDefaults.set(option.id, forKey: self.selectionPreferenceKey)
+            self.selectionDefaults.set(option.name, forKey: self.selectionPreferenceNameKey)
+            self.lastError = nil
+            self.attach(device)
+        }
     }
 
     func chooseAnotherDevice() {
@@ -408,7 +421,13 @@ final class DeviceCaptureSession: NSObject {
             do {
                 let cgImage = try await self.coordinator.nextFrame()
                 let url = Self.timestampedURL(folder: "Desktop", name: "iPhone Screenshot", ext: "png")
-                self.write(cgImage: cgImage, to: url)
+                let errorMessage = await Self.writePNGOffMain(cgImage: cgImage, to: url)
+                if let errorMessage {
+                    self.lastError = errorMessage
+                    self.logger.error("save screenshot failed: \(errorMessage)")
+                } else {
+                    self.lastError = nil
+                }
             } catch {
                 self.lastError = error.localizedDescription
             }
@@ -425,6 +444,7 @@ final class DeviceCaptureSession: NSObject {
             guard let self else { return }
             do {
                 let cgImage = try await self.coordinator.nextFrame()
+                let pngData = await Self.encodePNGOffMain(cgImage: cgImage)
                 let image = NSImage(
                     cgImage: cgImage,
                     size: NSSize(width: cgImage.width, height: cgImage.height)
@@ -435,8 +455,7 @@ final class DeviceCaptureSession: NSObject {
                 // it, and add an explicit PNG representation for clients that
                 // ask for raw bytes (Slack, browsers, etc.).
                 var wroteAny = pasteboard.writeObjects([image])
-                let bitmap = NSBitmapImageRep(cgImage: cgImage)
-                if let pngData = bitmap.representation(using: .png, properties: [:]) {
+                if let pngData {
                     pasteboard.setData(pngData, forType: .png)
                     wroteAny = true
                 }
@@ -452,19 +471,37 @@ final class DeviceCaptureSession: NSObject {
         }
     }
 
-    private func write(cgImage: CGImage, to url: URL) {
-        let bitmap = NSBitmapImageRep(cgImage: cgImage)
-        guard let data = bitmap.representation(using: .png, properties: [:]) else {
-            lastError = "Couldn't encode screenshot as PNG."
-            return
-        }
-        do {
-            try data.write(to: url, options: .withoutOverwriting)
-            lastError = nil
-        } catch {
-            lastError = "Couldn't save screenshot: \(error.localizedDescription)"
-            logger.error("save screenshot failed: \(error.localizedDescription)")
-        }
+    nonisolated private static func encodePNGOffMain(cgImage: CGImage) async -> Data? {
+        await Task.detached(priority: .userInitiated) {
+            encodePNGData(cgImage)
+        }.value
+    }
+
+    nonisolated private static func writePNGOffMain(cgImage: CGImage, to url: URL) async -> String? {
+        await Task.detached(priority: .userInitiated) {
+            guard let data = encodePNGData(cgImage) else {
+                return "Couldn't encode screenshot as PNG."
+            }
+            do {
+                try data.write(to: url, options: .withoutOverwriting)
+                return nil
+            } catch {
+                return "Couldn't save screenshot: \(error.localizedDescription)"
+            }
+        }.value
+    }
+
+    nonisolated private static func encodePNGData(_ cgImage: CGImage) -> Data? {
+        let data = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            data,
+            UTType.png.identifier as CFString,
+            1,
+            nil
+        ) else { return nil }
+        CGImageDestinationAddImage(destination, cgImage, nil)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return data as Data
     }
 
     static func timestampedURL(
@@ -474,13 +511,7 @@ final class DeviceCaptureSession: NSObject {
         date: Date = Date(),
         uniqueID: UUID = UUID()
     ) -> URL {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss.SSS"
-        let stamp = formatter.string(from: date)
-        let unique = uniqueID.uuidString.lowercased()
-        let home = URL(fileURLWithPath: NSHomeDirectory())
-        return home.appendingPathComponent(folder).appendingPathComponent("\(name) \(stamp)-\(unique).\(ext)")
+        CaptureTimestampFormatter.mediaURL(folder: folder, name: name, ext: ext, date: date, uniqueID: uniqueID)
     }
 
     // MARK: - CMIO toggle
@@ -532,14 +563,20 @@ final class DeviceCaptureSession: NSObject {
                 // `stop()`/`detach()`/`attach()`) clears it, so a tick queued
                 // before the pane closed can't fire a stray attach() and
                 // resurrect a torn-down session.
-                guard let self, self.rescanActive, self.deviceUniqueID == nil else {
+                guard let self, self.rescanActive, self.deviceUniqueID == nil,
+                      let targetID = self.preferredDeviceUniqueID else {
                     self?.rescanActive = false
                     return
                 }
-                if let device = self.preferredAttachedScreenCaptureDevice() {
-                    self.attach(device)
-                } else {
-                    self.rescanTick()
+                Task { [weak self] in
+                    let lookup = await Self.findAttachedDevice(uniqueID: targetID)
+                    guard let self, self.rescanActive, self.deviceUniqueID == nil,
+                          self.preferredDeviceUniqueID == targetID else { return }
+                    if let device = lookup.device {
+                        self.attach(device)
+                    } else {
+                        self.rescanTick()
+                    }
                 }
             }
         }
@@ -571,26 +608,44 @@ final class DeviceCaptureSession: NSObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.failedRescanInterval) { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, self.failedRescanActive,
-                      generation == self.failedRescanGeneration else { return }
-                if let device = self.preferredAttachedScreenCaptureDevice() {
-                    // The device is discoverable again. Treat this like a physical
-                    // replug: clear the thrash count so the reconnect gets a real
-                    // chance instead of instantly re-tripping the quick-failure cap
-                    // and bouncing straight back to `.failed`.
-                    self.consecutiveQuickFailures = 0
-                    self.attach(device)  // attach() calls stopFailedRescan()
-                } else {
-                    self.failedRescanTick(generation: generation)
+                      generation == self.failedRescanGeneration,
+                      let targetID = self.preferredDeviceUniqueID else { return }
+                Task { [weak self] in
+                    let lookup = await Self.findAttachedDevice(uniqueID: targetID)
+                    guard let self, self.failedRescanActive,
+                          generation == self.failedRescanGeneration,
+                          self.preferredDeviceUniqueID == targetID else { return }
+                    if let device = lookup.device {
+                        // The device is discoverable again. Treat this like a physical
+                        // replug: clear the thrash count so the reconnect gets a real
+                        // chance instead of instantly re-tripping the quick-failure cap
+                        // and bouncing straight back to `.failed`.
+                        self.consecutiveQuickFailures = 0
+                        self.attach(device)  // attach() calls stopFailedRescan()
+                    } else {
+                        self.failedRescanTick(generation: generation)
+                    }
                 }
             }
         }
     }
 
     static func loadDevices() async -> DiscoveryResult {
-        await Task.detached(priority: .userInitiated) {
-            let attached = attachedScreenCaptureDevices()
-            return DiscoveryResult(attached: attached, options: sortedOptions(from: attached))
-        }.value
+        await withCheckedContinuation { continuation in
+            discoveryQueue.async {
+                let attached = attachedScreenCaptureDevices()
+                continuation.resume(returning: DiscoveryResult(attached: attached, options: sortedOptions(from: attached)))
+            }
+        }
+    }
+
+    nonisolated private static func findAttachedDevice(uniqueID: String) async -> DeviceLookupResult {
+        await withCheckedContinuation { continuation in
+            discoveryQueue.async {
+                let device = attachedScreenCaptureDevices().first { $0.uniqueID == uniqueID }
+                continuation.resume(returning: DeviceLookupResult(device: device))
+            }
+        }
     }
 
     nonisolated private static func attachedScreenCaptureDevices() -> [AVCaptureDevice] {
@@ -638,11 +693,6 @@ final class DeviceCaptureSession: NSObject {
             let nameOrder = $0.name.localizedCaseInsensitiveCompare($1.name)
             return nameOrder == .orderedSame ? $0.id < $1.id : nameOrder == .orderedAscending
         }
-    }
-
-    private func preferredAttachedScreenCaptureDevice() -> AVCaptureDevice? {
-        guard let preferredDeviceUniqueID else { return nil }
-        return Self.attachedScreenCaptureDevices().first { $0.uniqueID == preferredDeviceUniqueID }
     }
 
     nonisolated private static func isEligibleIOSScreenCaptureDevice(_ device: AVCaptureDevice) -> Bool {
@@ -830,15 +880,24 @@ final class DeviceCaptureSession: NSObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.reattachDelay) { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, self.recovering, generation == self.recoveryGeneration else { return }
-                if let device = self.preferredAttachedScreenCaptureDevice() {
+                guard let targetID = self.preferredDeviceUniqueID else {
                     self.recovering = false
-                    self.attach(device)
-                } else if attempt >= Self.maxReattachAttempts {
-                    self.logger.error("capture recovery gave up: device never re-enumerated")
-                    self.recovering = false
-                    self.failRecovery("Lost the iPhone video feed. Restart the capture service, or unplug the device and reconnect it.")
-                } else {
-                    self.scheduleReattach(generation: generation, attempt: attempt + 1)
+                    return
+                }
+                Task { [weak self] in
+                    let lookup = await Self.findAttachedDevice(uniqueID: targetID)
+                    guard let self, self.recovering, generation == self.recoveryGeneration,
+                          self.preferredDeviceUniqueID == targetID else { return }
+                    if let device = lookup.device {
+                        self.recovering = false
+                        self.attach(device)
+                    } else if attempt >= Self.maxReattachAttempts {
+                        self.logger.error("capture recovery gave up: device never re-enumerated")
+                        self.recovering = false
+                        self.failRecovery("Lost the iPhone video feed. Restart the capture service, or unplug the device and reconnect it.")
+                    } else {
+                        self.scheduleReattach(generation: generation, attempt: attempt + 1)
+                    }
                 }
             }
         }
@@ -1200,38 +1259,39 @@ final class CaptureCoordinator: NSObject,
         }
     }
 
-    func latestFrame() -> CGImage? {
-        guard let imageBuffer = lock.withLock({ latestImageBuffer }) else { return nil }
+    private func cgImage(from imageBuffer: CVImageBuffer) -> CGImage? {
         let ciImage = CIImage(cvImageBuffer: imageBuffer)
         return ciContext.createCGImage(ciImage, from: ciImage.extent)
     }
 
+    func latestFrame() -> CGImage? {
+        lock.withLock { latestImageBuffer }.flatMap(cgImage(from:))
+    }
+
     func cancelPendingFrames(reason: CaptureFrameError) {
-        lock.lock()
-        let continuations = Array(pending.values)
-        pending.removeAll()
-        lock.unlock()
+        let continuations = lock.withLock {
+            let list = Array(pending.values)
+            pending.removeAll()
+            return list
+        }
         continuations.forEach { $0.resume(throwing: reason) }
     }
 
     private func resolveFrameRequest(_ id: UUID, result: Result<CGImage, Error>) {
-        lock.lock()
-        let continuation = pending.removeValue(forKey: id)
-        lock.unlock()
-        continuation?.resume(with: result)
+        lock.withLock { pending.removeValue(forKey: id) }?.resume(with: result)
     }
 
     // MARK: Recording control
 
     @discardableResult
     func startRecording(to url: URL) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        guard writer == nil, !armed, !finishing else { return false }
-        recordingURL = url
-        armed = true
-        finishing = false
-        return true
+        lock.withLock {
+            guard writer == nil, !armed, !finishing else { return false }
+            recordingURL = url
+            armed = true
+            finishing = false
+            return true
+        }
     }
 
     func stopRecording(reason: String? = nil) {
@@ -1275,12 +1335,7 @@ final class CaptureCoordinator: NSObject,
     ) {
         lock.lock()
         let message = writer?.status == .failed ? writer?.error?.localizedDescription : nil
-        writer = nil
-        videoInput = nil
-        audioInput = nil
-        recordingURL = nil
-        armed = false
-        finishing = false
+        resetRecordingStateLocked()
         lock.unlock()
         callback?(url, message)
     }
@@ -1302,23 +1357,15 @@ final class CaptureCoordinator: NSObject,
     }
 
     private func serveScreenshot(_ sampleBuffer: CMSampleBuffer) {
-        lock.lock()
-        guard !pending.isEmpty else {
-            lock.unlock()
-            return
+        let continuations = lock.withLock { () -> [CheckedContinuation<CGImage, Error>] in
+            guard !pending.isEmpty else { return [] }
+            let list = Array(pending.values)
+            pending.removeAll()
+            return list
         }
-        let continuations = Array(pending.values)
-        pending.removeAll()
-        lock.unlock()
-        guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
-            continuations.forEach {
-                $0.resume(throwing: CaptureFrameError.timedOut)
-            }
-            return
-        }
-        let ciImage = CIImage(cvImageBuffer: imageBuffer)
-        let image = ciContext.createCGImage(ciImage, from: ciImage.extent)
-        guard let image else {
+        guard !continuations.isEmpty else { return }
+        guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
+              let image = cgImage(from: imageBuffer) else {
             continuations.forEach { $0.resume(throwing: CaptureFrameError.timedOut) }
             return
         }
@@ -1327,33 +1374,25 @@ final class CaptureCoordinator: NSObject,
 
     private func appendVideo(_ sampleBuffer: CMSampleBuffer) {
         lock.lock()
-        if armed, writer == nil {
-            buildWriter(from: sampleBuffer)
-        }
+        if armed, writer == nil { buildWriter(from: sampleBuffer) }
         guard let writer, let videoInput, !finishing else {
             lock.unlock()
             return
         }
         if writer.status == .unknown {
             guard writer.startWriting() else {
-                let failure = takeRecordingFailureLocked(
-                    writer.error?.localizedDescription ?? "The recording writer could not start."
-                )
+                let failure = takeRecordingFailureLocked(writer.error?.localizedDescription ?? "The recording writer could not start.")
                 lock.unlock()
                 notifyRecordingFailure(failure)
                 return
             }
             writer.startSession(atSourceTime: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
         }
-        if writer.status == .writing, videoInput.isReadyForMoreMediaData {
-            guard videoInput.append(sampleBuffer) else {
-                let failure = takeRecordingFailureLocked(
-                    writer.error?.localizedDescription ?? "The recording writer rejected a video frame."
-                )
-                lock.unlock()
-                notifyRecordingFailure(failure)
-                return
-            }
+        if writer.status == .writing, videoInput.isReadyForMoreMediaData, !videoInput.append(sampleBuffer) {
+            let failure = takeRecordingFailureLocked(writer.error?.localizedDescription ?? "The recording writer rejected a video frame.")
+            lock.unlock()
+            notifyRecordingFailure(failure)
+            return
         }
         lock.unlock()
     }
@@ -1367,10 +1406,8 @@ final class CaptureCoordinator: NSObject,
             lock.unlock()
             return
         }
-        guard audioInput.append(sampleBuffer) else {
-            let failure = takeRecordingFailureLocked(
-                writer.error?.localizedDescription ?? "The recording writer rejected an audio frame."
-            )
+        if !audioInput.append(sampleBuffer) {
+            let failure = takeRecordingFailureLocked(writer.error?.localizedDescription ?? "The recording writer rejected an audio frame.")
             lock.unlock()
             notifyRecordingFailure(failure)
             return
@@ -1383,18 +1420,12 @@ final class CaptureCoordinator: NSObject,
     private func buildWriter(from sampleBuffer: CMSampleBuffer) {
         guard let url = recordingURL else { return }
         guard let formatDescription = CMSampleBufferGetFormatDescription(sampleBuffer) else {
-            let callback = onFinish
-            armed = false
-            recordingURL = nil
-            DispatchQueue.global(qos: .userInitiated).async {
-                callback?(url, "Could not read the first video frame's format.")
-            }
+            failBuildWriterLocked(url: url, message: "Could not read the first video frame's format.")
             return
         }
         let dimensions = CMVideoFormatDescriptionGetDimensions(formatDescription)
         do {
             let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
-
             let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
                 AVVideoCodecKey: AVVideoCodecType.h264,
                 AVVideoWidthKey: Int(dimensions.width),
@@ -1409,7 +1440,6 @@ final class CaptureCoordinator: NSObject,
                 )
             }
             writer.add(videoInput)
-
             let audioInput = AVAssetWriterInput(mediaType: .audio, outputSettings: [
                 AVFormatIDKey: kAudioFormatMPEG4AAC,
                 AVNumberOfChannelsKey: 2,
@@ -1418,50 +1448,43 @@ final class CaptureCoordinator: NSObject,
             ])
             audioInput.expectsMediaDataInRealTime = true
             if writer.canAdd(audioInput) { writer.add(audioInput) }
-
             self.writer = writer
             self.videoInput = videoInput
             self.audioInput = audioInput
         } catch {
-            let callback = onFinish
-            let failedURL = recordingURL
-            armed = false
-            recordingURL = nil
-            if let failedURL {
-                DispatchQueue.global(qos: .userInitiated).async {
-                    callback?(failedURL, "Could not create recording: \(error.localizedDescription)")
-                }
-            }
+            failBuildWriterLocked(url: url, message: "Could not create recording: \(error.localizedDescription)")
         }
     }
 
-    private typealias RecordingFailure = (
-        url: URL,
-        callback: @Sendable (URL, String?) -> Void,
-        message: String
-    )
+    private func failBuildWriterLocked(url: URL, message: String) {
+        let callback = onFinish
+        armed = false
+        recordingURL = nil
+        DispatchQueue.global(qos: .userInitiated).async { callback?(url, message) }
+    }
 
-    /// Takes and clears recording state while `lock` is held. The callback is
-    /// always invoked after unlocking so UI work can never re-enter the writer.
-    private func takeRecordingFailureLocked(_ message: String) -> RecordingFailure? {
-        guard let url = recordingURL ?? writer?.outputURL, let callback = onFinish else {
-            writer?.cancelWriting()
-            writer = nil
-            videoInput = nil
-            audioInput = nil
-            recordingURL = nil
-            armed = false
-            finishing = false
-            return nil
-        }
-        writer?.cancelWriting()
+    private typealias RecordingFailure = (url: URL, callback: @Sendable (URL, String?) -> Void, message: String)
+
+    private func resetRecordingStateLocked() {
         writer = nil
         videoInput = nil
         audioInput = nil
         recordingURL = nil
         armed = false
         finishing = false
-        return (url, callback, message)
+    }
+
+    /// Takes and clears recording state while `lock` is held. The callback is
+    /// always invoked after unlocking so UI work can never re-enter the writer.
+    private func takeRecordingFailureLocked(_ message: String) -> RecordingFailure? {
+        let failure: RecordingFailure? = if let url = recordingURL ?? writer?.outputURL, let callback = onFinish {
+            (url, callback, message)
+        } else {
+            nil
+        }
+        writer?.cancelWriting()
+        resetRecordingStateLocked()
+        return failure
     }
 
     private func notifyRecordingFailure(_ failure: RecordingFailure?) {

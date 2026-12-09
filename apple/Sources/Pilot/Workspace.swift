@@ -224,6 +224,7 @@ enum PersistentTerminalSession {
         guard let tmuxPath = tmuxExecutablePath() else { return false }
         runtimeCache.invalidate(runtimeCacheKey)
         contentsCache.invalidate(sessionName)
+        clearCachedActivity(sessionName: sessionName)
         do {
             let result = try await ProcessRunner.run(ProcessInvocation(
                 executableURL: URL(fileURLWithPath: tmuxPath),
@@ -239,6 +240,7 @@ enum PersistentTerminalSession {
     struct PaneRuntime: Sendable {
         let shellPID: pid_t
         let cursorVisible: Bool
+        var currentCommand: String?
     }
 
     /// Runtime state reported by tmux for the pane. `#{pane_pid}` stays the
@@ -263,11 +265,11 @@ enum PersistentTerminalSession {
             executableURL: executable,
             arguments: [
                 "list-panes", "-a", "-F",
-                "#{session_name}\\t#{pane_pid}\\t#{cursor_flag}\\t#{window_active}\\t#{pane_active}",
+                "#{session_name}\\t#{pane_pid}\\t#{cursor_flag}\\t#{window_active}\\t#{pane_active}\\t#{pane_current_command}",
             ],
             timeout: .seconds(1), standardOutputLimit: 256 * 1_024, standardErrorLimit: 4096
         )) else { return nil }
-        return parsePaneRuntimes(result.standardOutputString)
+        return parsePaneRuntimes(result.standardOutputString, allowCurrentCommand: true)
     }
 
     /// Parses batched `list-panes -a` output into per-session runtimes. The
@@ -277,12 +279,17 @@ enum PersistentTerminalSession {
     /// several panes; the active pane of the active window wins, matching the
     /// pane that `display-message -t session` used to target.
     static func parsePaneRuntimes(_ output: String) -> [String: PaneRuntime] {
+        parsePaneRuntimes(output, allowCurrentCommand: false)
+    }
+
+    private static func parsePaneRuntimes(_ output: String, allowCurrentCommand: Bool) -> [String: PaneRuntime] {
         var runtimes: [String: PaneRuntime] = [:]
         var resolved: Set<String> = []
         for line in output.split(separator: "\n") {
             let delimiter = line.contains("\\t") ? "\\t" : "\t"
             let fields = line.components(separatedBy: delimiter)
-            guard fields.count == 5 else { continue }
+            let expectedFields = allowCurrentCommand ? 6 : 5
+            guard fields.count == expectedFields else { continue }
             let session = String(fields[0])
             let isActive = fields[3] == "1" && fields[4] == "1"
             guard session.hasPrefix("pilot-"),
@@ -291,7 +298,12 @@ enum PersistentTerminalSession {
                   let pid = pid_t(fields[1]),
                   pid > 0 else { continue }
             if runtimes[session] == nil, runtimes.count >= 512 { break }
-            runtimes[session] = PaneRuntime(shellPID: pid, cursorVisible: fields[2] == "1")
+            let command = fields.count == 6 ? fields[5].trimmingCharacters(in: .whitespacesAndNewlines) : nil
+            runtimes[session] = PaneRuntime(
+                shellPID: pid,
+                cursorVisible: fields[2] == "1",
+                currentCommand: command?.isEmpty == false ? command : nil
+            )
             if isActive { resolved.insert(session) }
         }
         return runtimes
@@ -336,29 +348,12 @@ enum PersistentTerminalSession {
         return try? await ProcessRunner.run(invocation).standardOutputString
     }
 
-    static func foregroundActivity(
-        sessionName: String,
-        unavailableActivity: TerminalProcessActivity = .idle
-    ) async -> TerminalProcessActivity {
-        guard let tmuxPath = tmuxExecutablePath() else { return unavailableActivity }
-        guard let result = try? await ProcessRunner.run(ProcessInvocation(
-            executableURL: URL(fileURLWithPath: tmuxPath),
-            arguments: ["display-message", "-p", "-t", sessionName, "#{pane_current_command}"],
-            timeout: .seconds(1), standardOutputLimit: 4096, standardErrorLimit: 4096
-        )) else { return .running }
-        guard result.termination == .exit(0),
-              !result.standardOutputString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return unavailableActivity
-        }
-        return TerminalProcessActivity.classify(currentCommand: result.standardOutputString)
-    }
-
     /// Interrupts the foreground process group and waits until tmux reports
     /// that the pane's interactive shell owns the terminal again.
     static func stopForegroundCommand(sessionName: String) async -> Bool {
         guard let tmuxPath = tmuxExecutablePath() else { return false }
 
-        if await foregroundActivity(sessionName: sessionName) == .idle {
+        if await liveForegroundActivity(sessionName: sessionName) == .idle {
             return true
         }
 
@@ -368,13 +363,15 @@ enum PersistentTerminalSession {
             guard await sendKeys(["C-c"], to: sessionName, using: tmuxPath) else {
                 return false
             }
+            runtimeCache.invalidate(runtimeCacheKey)
             for _ in 0..<5 {
                 do {
                     try await Task.sleep(for: .milliseconds(100))
                 } catch {
                     return false
                 }
-                if await foregroundActivity(sessionName: sessionName) == .idle {
+                if await liveForegroundActivity(sessionName: sessionName) == .idle {
+                    runtimeCache.invalidate(runtimeCacheKey)
                     return true
                 }
             }
@@ -434,7 +431,7 @@ enum PersistentTerminalSession {
         }
     }
 
-    private static func tmuxExecutablePath() -> String? {
+    static func tmuxExecutablePath() -> String? {
         tmuxCandidates.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
@@ -1138,10 +1135,11 @@ final class Workspace {
         _ = modelContext?.saveReporting()
     }
 
+    @MainActor
     func setInspectorTab(_ tab: InspectorTab) {
         guard inspectorTab != tab else { return }
         inspectorTab = tab
-        _ = modelContext?.saveReporting()
+        modelContext?.saveReportingDebounced()
     }
 
     /// Returns normalized size fractions for sorted panes, ensuring they sum to 1.0.

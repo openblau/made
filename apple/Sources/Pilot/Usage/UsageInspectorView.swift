@@ -157,6 +157,15 @@ enum UsageAccount: Int, CaseIterable, Sendable {
 }
 
 @MainActor
+private final class UsageInspectorRootView: NSView {
+    var onWindowChange: (() -> Void)?
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        onWindowChange?()
+    }
+}
+
+@MainActor
 final class UsageViewController: NSViewController {
     let store: UsageStore
     let defaults: UserDefaults
@@ -167,8 +176,12 @@ final class UsageViewController: NSViewController {
     private var isActive = false
     private var generation = 0
     private var timer: Timer?
+    private var timerInterval: TimeInterval = 0
     private var preferencesObserver: NSObjectProtocol?
     private var zoomObserver: NSObjectProtocol?
+    private var lastConsentMask: UInt8 = 0
+    private var lastZoom: Double = 0
+
     init(store: UsageStore, defaults: UserDefaults = .standard) {
         self.store = store
         self.defaults = defaults
@@ -176,7 +189,9 @@ final class UsageViewController: NSViewController {
     }
     required init?(coder: NSCoder) { nil }
     override func loadView() {
-        view = NSView()
+        let root = UsageInspectorRootView()
+        root.onWindowChange = { [weak self] in self?.syncCountdownTimer() }
+        view = root
         let scroll = NSScrollView()
         stack.fillsWidth = true
         for account in UsageAccount.allCases {
@@ -201,6 +216,8 @@ final class UsageViewController: NSViewController {
         InspectorNativeUI.pin(layout, in: view)
         scroll.setContentHuggingPriority(.defaultLow, for: .vertical)
         header.refresh = { [weak self] in self?.store.reload() }
+        lastConsentMask = currentConsentMask()
+        lastZoom = InspectorNativeUI.zoom(defaults: defaults)
         render()
     }
     override func viewDidAppear() { super.viewDidAppear(); setPresentationActive(true) }
@@ -213,30 +230,61 @@ final class UsageViewController: NSViewController {
         generation += 1
         if active {
             _ = view
+            lastConsentMask = currentConsentMask()
+            lastZoom = InspectorNativeUI.zoom(defaults: defaults)
             preferencesObserver = NotificationCenter.default.addObserver(
                 forName: UserDefaults.didChangeNotification, object: defaults, queue: .main
             ) { [weak self] _ in
-                Task { @MainActor [weak self] in self?.render(force: true) }
+                Task { @MainActor [weak self] in self?.handleDefaultsChanged() }
             }
             zoomObserver = NotificationCenter.default.addObserver(
                 forName: .cockpitUIZoomDidChange, object: nil, queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
                     guard let self, self.isActive else { return }
+                    let zoom = InspectorNativeUI.zoom(defaults: self.defaults)
+                    guard zoom != self.lastZoom else { return }
+                    self.lastZoom = zoom
                     self.render(force: true)
                 }
             }
             observe(generation: generation)
         } else {
-            timer?.invalidate()
-            timer = nil
+            stopCountdownTimer()
             if let preferencesObserver { NotificationCenter.default.removeObserver(preferencesObserver) }
             preferencesObserver = nil
             if let zoomObserver { NotificationCenter.default.removeObserver(zoomObserver) }
             zoomObserver = nil
         }
     }
-    func refresh() { if isViewLoaded { render() } }
+
+    func refresh() {
+        if isViewLoaded {
+            lastConsentMask = currentConsentMask()
+            lastZoom = InspectorNativeUI.zoom(defaults: defaults)
+            render()
+        }
+    }
+
+    private func currentConsentMask() -> UInt8 {
+        var mask: UInt8 = 0
+        for account in UsageAccount.allCases where defaults.bool(forKey: account.consentKey) {
+            mask |= (1 << UInt8(account.rawValue))
+        }
+        return mask
+    }
+
+    private func handleDefaultsChanged() {
+        guard isActive else { return }
+        let mask = currentConsentMask()
+        let zoom = InspectorNativeUI.zoom(defaults: defaults)
+        let zoomChanged = zoom != lastZoom
+        guard mask != lastConsentMask || zoomChanged else { return }
+        lastConsentMask = mask
+        lastZoom = zoom
+        render(force: zoomChanged)
+    }
+
     private func observe(generation: Int) {
         guard isActive, generation == self.generation else { return }
         withObservationTracking { render() } onChange: { [weak self] in
@@ -246,50 +294,128 @@ final class UsageViewController: NSViewController {
             }
         }
     }
+
     private func render(force: Bool = false) {
         guard isViewLoaded else { return }
         header.update(title: "Usage & Credits", symbol: "chart.bar.xaxis", loading: store.isLoading,
                       refreshHelp: "Refresh usage", defaults: defaults)
         for account in UsageAccount.allCases {
+            let enabled = defaults.bool(forKey: account.consentKey)
+            guard let card = cards[account] else { continue }
+            card.isHidden = !enabled
+            // Skip building hidden/disabled cards until the user enables them.
+            guard enabled else { continue }
             let state = account.state(in: store)
-            let card = cards[account]
-            card?.isHidden = !defaults.bool(forKey: account.consentKey)
-            card?.update(state: state, force: force)
+            card.update(state: state, force: force)
         }
-        let needsTimer = isActive && cards.values.contains { $0.hasCountdown }
-        if needsTimer, timer == nil {
-            timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+        syncCountdownTimer()
+    }
+
+    private func syncCountdownTimer() {
+        guard isActive, isViewLoaded, view.window != nil else {
+            stopCountdownTimer()
+            return
+        }
+        let now = Date()
+        var nearestRemaining: TimeInterval?
+        for card in cards.values where !card.isHidden {
+            if let rem = card.nearestCountdownRemaining(now: now) {
+                nearestRemaining = nearestRemaining.map { min($0, rem) } ?? rem
+            }
+        }
+        guard let nearestRemaining else {
+            stopCountdownTimer()
+            return
+        }
+        // Only tick at 1 Hz when a visible countdown displays seconds (< 1 hour).
+        let desiredInterval: TimeInterval = nearestRemaining < 3_600 ? 1 : 30
+        if timer == nil || timerInterval != desiredInterval {
+            stopCountdownTimer()
+            timerInterval = desiredInterval
+            let scheduled = Timer.scheduledTimer(withTimeInterval: desiredInterval, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    guard let self, self.isActive else { return }
-                    self.cards.values.forEach { $0.updateCountdowns(now: Date()) }
+                    guard let self, self.isActive, self.view.window != nil else { return }
+                    let tickNow = Date()
+                    for card in self.cards.values where !card.isHidden {
+                        card.updateCountdowns(now: tickNow)
+                    }
+                    self.syncCountdownTimer()
                 }
             }
-        } else if !needsTimer { timer?.invalidate(); timer = nil }
+            if desiredInterval > 1 { scheduled.tolerance = 5 }
+            timer = scheduled
+        }
+    }
+
+    private func stopCountdownTimer() {
+        timer?.invalidate()
+        timer = nil
+        timerInterval = 0
     }
 }
 
 @MainActor
 private final class NativeProviderUsageCard: NSView {
+    private enum Row {
+        case heading(icon: NSImageView, title: NSTextField, plan: NSTextField?)
+        case singleLine(NSTextField)
+        case wrapping(NSTextField)
+        case pair(left: NSTextField, right: NSTextField)
+        case spinner(NSProgressIndicator, NSTextField)
+        case bar(UsageProgressBar)
+        case action(NSButton)
+        case links([NSButton])
+    }
+
     let account: UsageAccount
     let defaults: UserDefaults
     var enable: (() -> Void)?
     var openSettings: (() -> Void)?
-    private let stack = InspectorNativeUI.vertical()
+
     private var state: ProviderState?
+    private var rows: [Row] = []
     private var countdowns: [(field: NSTextField, deadline: Date, retry: Bool)] = []
-    var hasCountdown: Bool { !countdowns.isEmpty }
+    private var laidOutWidth: CGFloat = 0
+    private var computedHeight: CGFloat = 0
+    private lazy var heightConstraint: NSLayoutConstraint = {
+        let constraint = heightAnchor.constraint(equalToConstant: 0)
+        constraint.priority = .defaultHigh
+        constraint.isActive = true
+        return constraint
+    }()
+
+    private static var iconCache: [UsageAccount: NSImage] = [:]
+    private static let creditsNumberStyle = FloatingPointFormatStyle<Double>.number
+        .grouping(.automatic).precision(.fractionLength(0...2))
+    private static var currencyStyles: [String: FloatingPointFormatStyle<Double>.Currency] = [:]
+
+    private static func brandIcon(for account: UsageAccount) -> NSImage {
+        if let cached = iconCache[account] { return cached }
+        let image = NSImage(named: account.symbol) ?? NSImage()
+        iconCache[account] = image
+        return image
+    }
+
+    private static func currencyStyle(for code: String) -> FloatingPointFormatStyle<Double>.Currency {
+        if let cached = currencyStyles[code] { return cached }
+        let style = FloatingPointFormatStyle<Double>.Currency(code: code).precision(.fractionLength(2))
+        currencyStyles[code] = style
+        return style
+    }
+
+    override var isFlipped: Bool { true }
+    override var wantsUpdateLayer: Bool { true }
+    override var intrinsicContentSize: NSSize { NSSize(width: NSView.noIntrinsicMetric, height: computedHeight) }
+
     init(account: UsageAccount, defaults: UserDefaults) {
         self.account = account
         self.defaults = defaults
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = PilotCardStyle.cornerRadius
-        stack.fillsWidth = true
-        InspectorNativeUI.pin(stack, in: self, inset: 10)
         setAccessibilityElement(false)
     }
     required init?(coder: NSCoder) { nil }
-    override var wantsUpdateLayer: Bool { true }
 
     override func updateLayer() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
@@ -301,49 +427,70 @@ private final class NativeProviderUsageCard: NSView {
         super.viewDidChangeEffectiveAppearance()
         needsDisplay = true
     }
+
+    func nearestCountdownRemaining(now: Date) -> TimeInterval? {
+        var nearest: TimeInterval?
+        for item in countdowns {
+            let remaining = item.deadline.timeIntervalSince(now)
+            nearest = nearest.map { min($0, remaining) } ?? remaining
+        }
+        return nearest
+    }
+
     func update(state newState: ProviderState, force: Bool) {
         guard force || state != newState else { return }
         state = newState
-        stack.arrangedSubviews.forEach { stack.removeArrangedSubview($0); $0.removeFromSuperview() }
-        countdowns.removeAll()
-        let icon = NSImageView(image: NSImage(named: account.symbol) ?? NSImage())
+        subviews.forEach { $0.removeFromSuperview() }
+        rows.removeAll(keepingCapacity: true)
+        countdowns.removeAll(keepingCapacity: true)
+
+        let icon = NSImageView(image: Self.brandIcon(for: account))
         icon.contentTintColor = account.tint
         icon.symbolConfiguration = .init(pointSize: 14, weight: .medium)
         icon.setAccessibilityElement(false)
-        icon.widthAnchor.constraint(equalToConstant: 18).isActive = true
-        icon.heightAnchor.constraint(equalToConstant: 18).isActive = true
-        let heading = InspectorNativeUI.horizontal([icon, label(account.title, weight: .semibold)])
-        if let plan = newState.displayedUsage?.planLabel {
-            heading.addArrangedSubview(label(plan, size: 10, color: .secondaryLabelColor))
+        let titleField = singleLineLabel(account.title, weight: .semibold)
+        let planField = newState.displayedUsage?.planLabel.map {
+            singleLineLabel($0, size: 10, color: .secondaryLabelColor)
         }
-        stack.addArrangedSubview(heading)
+        addSubview(icon)
+        addSubview(titleField)
+        if let planField { addSubview(planField) }
+        rows.append(.heading(icon: icon, title: titleField, plan: planField))
+
         switch newState {
         case .disabled:
-            stack.addArrangedSubview(label(account.consentPrompt, color: .secondaryLabelColor))
-            stack.addArrangedSubview(InspectorActionButton("Enable Usage", symbol: "checkmark.circle") { [weak self] in self?.enable?() })
+            appendWrapping(account.consentPrompt, color: .secondaryLabelColor)
+            appendAction(InspectorActionButton("Enable Usage", symbol: "checkmark.circle") { [weak self] in self?.enable?() })
         case .loading:
             let spinner = NSProgressIndicator()
             spinner.style = .spinning
             spinner.controlSize = .small
             spinner.startAnimation(nil)
             spinner.setAccessibilityLabel("Loading usage")
-            stack.addArrangedSubview(InspectorNativeUI.horizontal([spinner, label("Loading usage…", color: .secondaryLabelColor)]))
+            let text = singleLineLabel("Loading usage…", color: .secondaryLabelColor)
+            addSubview(spinner)
+            addSubview(text)
+            rows.append(.spinner(spinner, text))
         case .notSignedIn: setup(account.signInMessage)
         case .error(let message): setup(message)
         case .usage(let usage): appendUsage(usage)
         case .rateLimited(let deadline, let usage):
             if let usage { appendUsage(usage) }
-            stack.addArrangedSubview(label(usage == nil ? "Usage updates temporarily rate limited." :
-                "Usage updates temporarily rate limited. Showing last available usage.", color: .secondaryLabelColor))
+            appendWrapping(
+                usage == nil ? "Usage updates temporarily rate limited."
+                    : "Usage updates temporarily rate limited. Showing last available usage.",
+                color: .secondaryLabelColor
+            )
             appendCountdown(deadline, retry: true)
         }
+
         if let dashboard = account.apiUsageDashboard, newState != .disabled {
             let button = InspectorActionButton("API usage", symbol: "arrow.up.forward") {
                 NSWorkspace.shared.open(dashboard)
             }
             button.isBordered = false
             button.toolTip = "Open the organization’s API usage dashboard"
-            var links: [NSView] = [button]
+            var links: [NSButton] = [button]
             if account == .claude, let billing = URL(string: "https://platform.claude.com/settings/billing") {
                 let credits = InspectorActionButton("API credits", symbol: "arrow.up.forward") {
                     NSWorkspace.shared.open(billing)
@@ -352,53 +499,203 @@ private final class NativeProviderUsageCard: NSView {
                 credits.toolTip = "View purchased credits, promotional credits, and expiration dates in Claude Console"
                 links.append(credits)
             }
-            stack.addArrangedSubview(InspectorNativeUI.horizontal(links + [NSView()]))
+            links.forEach(addSubview)
+            rows.append(.links(links))
         }
         updateCountdowns(now: Date())
+        laidOutWidth = 0
+        layoutRows(width: bounds.width > 0 ? bounds.width : 320)
+        needsLayout = true
     }
+
+    override func layout() {
+        super.layout()
+        let width = bounds.width > 0 ? bounds.width : 320
+        if abs(laidOutWidth - width) > 0.25 {
+            layoutRows(width: width)
+        }
+    }
+
+    private func layoutRows(width: CGFloat) {
+        laidOutWidth = width
+        let inset: CGFloat = 10
+        let spacing: CGFloat = 8
+        let inner = max(1, width - inset * 2)
+        var y = inset
+
+        for (index, row) in rows.enumerated() {
+            if index > 0 { y += spacing }
+            switch row {
+            case .heading(let icon, let title, let plan):
+                let titleSize = title.fittingSize
+                let planSize = plan?.fittingSize ?? .zero
+                let rowH = max(18, titleSize.height, planSize.height)
+                icon.frame = NSRect(x: inset, y: y + (rowH - 18) / 2, width: 18, height: 18)
+                let titleX = inset + 18 + 8
+                let titleW = min(ceil(titleSize.width) + 2, max(0, width - inset - titleX))
+                title.frame = NSRect(x: titleX, y: y + (rowH - titleSize.height) / 2, width: titleW, height: titleSize.height)
+                if let plan {
+                    let planX = title.frame.maxX + 8
+                    let planW = max(0, width - inset - planX)
+                    plan.frame = NSRect(x: planX, y: y + (rowH - planSize.height) / 2, width: planW, height: planSize.height)
+                }
+                y += rowH
+
+            case .singleLine(let field):
+                let h = ceil(field.fittingSize.height)
+                field.frame = NSRect(x: inset, y: y, width: inner, height: h)
+                y += h
+
+            case .wrapping(let field):
+                let h = ceil(field.sizeThatFits(NSSize(width: inner, height: .greatestFiniteMagnitude)).height)
+                field.frame = NSRect(x: inset, y: y, width: inner, height: h)
+                y += h
+
+            case .pair(let left, let right):
+                let leftSize = left.fittingSize
+                let rightSize = right.fittingSize
+                let rowH = ceil(max(leftSize.height, rightSize.height))
+                let rightW = min(ceil(rightSize.width) + 2, inner)
+                let leftW = max(0, inner - rightW - 8)
+                left.frame = NSRect(x: inset, y: y + (rowH - leftSize.height) / 2, width: leftW, height: leftSize.height)
+                right.frame = NSRect(x: inset + inner - rightW, y: y + (rowH - rightSize.height) / 2, width: rightW, height: rightSize.height)
+                y += rowH
+
+            case .spinner(let indicator, let label):
+                let indSize = indicator.fittingSize
+                let labelSize = label.fittingSize
+                let rowH = ceil(max(indSize.height, labelSize.height))
+                indicator.frame = NSRect(x: inset, y: y + (rowH - indSize.height) / 2, width: indSize.width, height: indSize.height)
+                let lx = inset + indSize.width + 8
+                label.frame = NSRect(x: lx, y: y + (rowH - labelSize.height) / 2, width: max(0, width - inset - lx), height: labelSize.height)
+                y += rowH
+
+            case .bar(let bar):
+                bar.frame = NSRect(x: inset, y: y, width: inner, height: UsageProgressBar.height)
+                y += UsageProgressBar.height
+
+            case .action(let button):
+                let size = button.fittingSize
+                button.frame = NSRect(x: inset, y: y, width: min(inner, ceil(size.width)), height: ceil(size.height))
+                y += ceil(size.height)
+
+            case .links(let buttons):
+                var x = inset
+                var rowH: CGFloat = 0
+                for button in buttons {
+                    let size = button.fittingSize
+                    rowH = max(rowH, ceil(size.height))
+                    button.frame = NSRect(x: x, y: y, width: ceil(size.width), height: ceil(size.height))
+                    x += ceil(size.width) + 8
+                }
+                y += rowH
+            }
+        }
+
+        let total = y + inset
+        if abs(computedHeight - total) > 0.25 {
+            computedHeight = total
+            heightConstraint.constant = total
+            invalidateIntrinsicContentSize()
+        }
+    }
+
     func updateCountdowns(now: Date) {
         for item in countdowns {
-            item.field.stringValue = item.retry ? UsageRetryCountdown.text(until: item.deadline, now: now)
+            let next = item.retry ? UsageRetryCountdown.text(until: item.deadline, now: now)
                 : UsageResetCountdown.text(until: item.deadline, now: now)
+            if item.field.stringValue != next {
+                item.field.stringValue = next
+            }
         }
     }
-    private func label(_ text: String, size: CGFloat = 12, weight: NSFont.Weight = .regular,
-                       color: NSColor = .labelColor) -> NSTextField {
-        InspectorNativeUI.label(text, size: size, weight: weight, color: color, defaults: defaults)
+
+    private func singleLineLabel(
+        _ text: String,
+        size: CGFloat = 12,
+        weight: NSFont.Weight = .regular,
+        color: NSColor = .labelColor
+    ) -> NSTextField {
+        let field = NSTextField(labelWithString: text)
+        field.font = InspectorNativeUI.font(size, weight: weight, defaults: defaults)
+        field.textColor = color
+        field.maximumNumberOfLines = 1
+        field.lineBreakMode = .byTruncatingTail
+        return field
     }
+
+    private func appendSingleLine(
+        _ text: String,
+        size: CGFloat = 12,
+        weight: NSFont.Weight = .regular,
+        color: NSColor = .labelColor
+    ) {
+        let field = singleLineLabel(text, size: size, weight: weight, color: color)
+        addSubview(field)
+        rows.append(.singleLine(field))
+    }
+
+    private func appendWrapping(
+        _ text: String,
+        size: CGFloat = 12,
+        weight: NSFont.Weight = .regular,
+        color: NSColor = .labelColor
+    ) {
+        let field = NSTextField(wrappingLabelWithString: text)
+        field.font = InspectorNativeUI.font(size, weight: weight, defaults: defaults)
+        field.textColor = color
+        addSubview(field)
+        rows.append(.wrapping(field))
+    }
+
+    private func appendAction(_ button: NSButton) {
+        addSubview(button)
+        rows.append(.action(button))
+    }
+
     private func setup(_ message: String) {
-        stack.addArrangedSubview(label(message, color: .secondaryLabelColor))
-        stack.addArrangedSubview(InspectorActionButton("Set Up", symbol: "arrow.up.forward") { [weak self] in self?.openSettings?() })
+        appendWrapping(message, color: .secondaryLabelColor)
+        appendAction(InspectorActionButton("Set Up", symbol: "arrow.up.forward") { [weak self] in self?.openSettings?() })
     }
+
     private func appendUsage(_ usage: ProviderUsage) {
         if usage.windows.isEmpty && usage.credits == nil {
-            stack.addArrangedSubview(label("No usage reported for this window.", color: .secondaryLabelColor))
+            appendSingleLine("No usage reported for this window.", color: .secondaryLabelColor)
         }
         if !usage.windows.isEmpty {
-            stack.addArrangedSubview(label("Subscription", size: 11, weight: .semibold, color: .secondaryLabelColor))
+            appendSingleLine("Subscription", size: 11, weight: .semibold, color: .secondaryLabelColor)
         }
         for window in usage.windowsInDisplayOrder {
-            let value = label("\(Int((window.utilization * 100).rounded()))%", weight: .semibold,
-                              color: window.utilization >= 0.9 ? .systemRed : .labelColor)
-            value.setContentHuggingPriority(.required, for: .horizontal)
-            stack.addArrangedSubview(InspectorNativeUI.horizontal([label(window.name, weight: .medium), NSView(), value]))
+            let nameField = singleLineLabel(window.name, weight: .medium)
+            let pctText = "\(Int((window.utilization * 100).rounded()))%"
+            let valueField = singleLineLabel(pctText, weight: .semibold,
+                                             color: window.utilization >= 0.9 ? .systemRed : .labelColor)
+            valueField.alignment = .right
+            addSubview(nameField)
+            addSubview(valueField)
+            rows.append(.pair(left: nameField, right: valueField))
+
             let level = UsageProgressBar(fraction: window.utilization,
                                          tint: window.utilization >= 0.9 ? .systemRed : account.tint)
             level.setAccessibilityLabel(window.name)
-            level.setAccessibilityValue(value.stringValue)
-            stack.addArrangedSubview(level)
+            level.setAccessibilityValue(pctText)
+            addSubview(level)
+            rows.append(.bar(level))
             if let reset = window.resetsAt { appendCountdown(reset, retry: false) }
         }
         if let credits = usage.credits, !credits.isEmpty {
             appendCredits(credits)
         }
     }
+
     private func appendCountdown(_ deadline: Date, retry: Bool) {
-        let field = label("", color: .secondaryLabelColor)
+        let field = singleLineLabel("", color: .secondaryLabelColor)
         field.font = .monospacedDigitSystemFont(ofSize: InspectorNativeUI.font(defaults: defaults).pointSize, weight: .regular)
         countdowns.append((field, deadline, retry))
-        stack.addArrangedSubview(field)
+        addSubview(field)
+        rows.append(.singleLine(field))
     }
+
     private func appendCredits(_ credits: CreditInfo) {
         let hasMonthly = credits.unlimited || credits.used != nil || credits.limit != nil || credits.utilization != nil
         if let balance = credits.balance { creditLine(hasMonthly ? "Balance" : "Credits", amount(balance, unit: credits.unit)) }
@@ -419,17 +716,25 @@ private final class NativeProviderUsageCard: NSView {
             level.identifier = .init("usage.credits.\(account.title.lowercased())")
             level.setAccessibilityLabel(account.creditTitle)
             level.setAccessibilityValue("\(Int((fraction * 100).rounded()))% used")
-            stack.addArrangedSubview(level)
+            addSubview(level)
+            rows.append(.bar(level))
         }
     }
+
     private func creditLine(_ title: String, _ value: String) {
-        stack.addArrangedSubview(InspectorNativeUI.horizontal([label(title, weight: .medium, color: .secondaryLabelColor), NSView(), label(value)]))
+        let left = singleLineLabel(title, weight: .medium, color: .secondaryLabelColor)
+        let right = singleLineLabel(value)
+        right.alignment = .right
+        addSubview(left)
+        addSubview(right)
+        rows.append(.pair(left: left, right: right))
     }
+
     private func amount(_ value: Double, unit: CreditUnit) -> String {
         guard value.isFinite else { return "Unavailable" }
         return switch unit {
-        case .credits: "\(value.formatted(.number.grouping(.automatic).precision(.fractionLength(0...2)))) credits"
-        case .currency(let code): value.formatted(.currency(code: code).precision(.fractionLength(2)))
+        case .credits: "\(value.formatted(Self.creditsNumberStyle)) credits"
+        case .currency(let code): value.formatted(Self.currencyStyle(for: code))
         }
     }
 }
@@ -445,8 +750,6 @@ final class UsageProgressBar: NSView {
         self.fraction = min(max(fraction, 0), 1)
         self.tint = tint
         super.init(frame: .zero)
-        translatesAutoresizingMaskIntoConstraints = false
-        heightAnchor.constraint(equalToConstant: Self.height).isActive = true
         setAccessibilityElement(true)
         setAccessibilityRole(.progressIndicator)
     }

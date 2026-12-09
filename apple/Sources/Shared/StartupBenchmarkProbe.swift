@@ -1,6 +1,9 @@
 import Darwin
 import Foundation
 import MachO
+#if canImport(QuartzCore) && !os(watchOS)
+import QuartzCore
+#endif
 
 /// Opt-in cold-start instrumentation for Apple app targets.
 ///
@@ -38,6 +41,7 @@ final class StartupBenchmarkProbe {
     private var milestones: [String: Double] = [:]
     private var sinceEntry: [String: Double] = [:]
     private var didFinish = false
+    private var didWriteReport = false
 
     private init() {
         let env = ProcessInfo.processInfo.environment
@@ -78,13 +82,51 @@ final class StartupBenchmarkProbe {
         guard outputTarget != nil, !didFinish else { return }
         didFinish = true
         if entryInstant == nil { mark("entry") }
-        DispatchQueue.main.async { [weak self] in
+        Self.afterCurrentFrameCommit { [weak self] in
             self?.finish(app: app)
         }
     }
 
+    /// Suspends until the current frame commits (after `markFirstFrame` records
+    /// first-frame metrics), so non-essential launch work runs after Frame 1
+    /// renders without delaying cold start.
+    static func waitForFirstFrameCommit() async {
+        await withCheckedContinuation { continuation in
+            afterCurrentFrameCommit {
+                DispatchQueue.main.async {
+                    continuation.resume()
+                }
+            }
+        }
+    }
+
+    private static func afterCurrentFrameCommit(_ completion: @escaping @MainActor @Sendable () -> Void) {
+        #if canImport(QuartzCore) && !os(watchOS)
+        DispatchQueue.main.async {
+            CATransaction.begin()
+            CATransaction.setCompletionBlock {
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated {
+                        completion()
+                    }
+                } else {
+                    DispatchQueue.main.async {
+                        completion()
+                    }
+                }
+            }
+            CATransaction.commit()
+        }
+        #else
+        DispatchQueue.main.async {
+            completion()
+        }
+        #endif
+    }
+
     private func finish(app: String) {
-        guard let outputTarget else { return }
+        guard let outputTarget, !didWriteReport else { return }
+        didWriteReport = true
         mark("first_frame")
         let totalMs = milestones["first_frame"] ?? preMainMilliseconds
         let sinceRunnerMs: Double?

@@ -1,4 +1,5 @@
 import CommonCrypto
+import Darwin
 import Foundation
 import SQLite3
 
@@ -23,6 +24,21 @@ extension UsageSessions {
         /// Load from the IDE's state database (read-only).
         static func load() -> CursorSession? {
             try? loadChecked()
+        }
+
+        /// Async cached loader for live polling & Cursor history: avoids
+        /// blocking cooperative threads on `/usr/bin/security` and caches the
+        /// derived AES key + decoded session keyed by `state.vscdb` fingerprint.
+        static func loadAsync(databaseURL: URL = stateDatabaseURL()) async -> CursorSession? {
+            try? await loadCheckedAsync(databaseURL: databaseURL)
+        }
+
+        static func loadCheckedAsync(databaseURL: URL = stateDatabaseURL()) async throws -> CursorSession {
+            try await CursorSessionCache.shared.loadChecked(databaseURL: databaseURL)
+        }
+
+        static func invalidateCache() async {
+            await CursorSessionCache.shared.invalidate()
         }
 
         enum LoadError: Error, Equatable {
@@ -137,24 +153,29 @@ extension UsageSessions {
 enum CursorSafeStorage {
     static let prefix = "cursor-safe-storage:v1:"
 
+    private static let passwordInvocation = ProcessInvocation(
+        executableURL: URL(fileURLWithPath: "/usr/bin/security"),
+        arguments: ["find-generic-password", "-s", "Cursor Safe Storage", "-w"],
+        timeout: .seconds(30), standardOutputLimit: 4_096, standardErrorLimit: 4_096
+    )
+
     static func password() -> String? {
-        let invocation = ProcessInvocation(
-            executableURL: URL(fileURLWithPath: "/usr/bin/security"),
-            arguments: ["find-generic-password", "-s", "Cursor Safe Storage", "-w"],
-            timeout: .seconds(30), standardOutputLimit: 4_096, standardErrorLimit: 4_096
-        )
-        guard let result = try? ProcessRunner.runBlocking(invocation),
+        guard let result = try? ProcessRunner.runBlocking(passwordInvocation),
               result.termination == .exit(0),
               let value = String(data: result.standardOutput, encoding: .utf8)?
                 .trimmingCharacters(in: .newlines), !value.isEmpty else { return nil }
         return value
     }
 
-    static func decrypt(_ stored: String, password: String) -> String? {
-        guard stored.hasPrefix(prefix), stored.utf8.count <= 65_536,
-              let data = Data(base64Encoded: String(stored.dropFirst(prefix.count))),
-              data.starts(with: Data("v10".utf8)), data.count > 3,
-              (data.count - 3).isMultiple(of: kCCBlockSizeAES128) else { return nil }
+    static func passwordAsync() async -> String? {
+        guard let result = try? await ProcessRunner.run(passwordInvocation),
+              result.termination == .exit(0),
+              let value = String(data: result.standardOutput, encoding: .utf8)?
+                .trimmingCharacters(in: .newlines), !value.isEmpty else { return nil }
+        return value
+    }
+
+    static func deriveKey(password: String) -> [UInt8]? {
         let salt = Array("saltysalt".utf8)
         var key = [UInt8](repeating: 0, count: kCCKeySizeAES128)
         let derived = password.withCString { bytes in
@@ -163,7 +184,21 @@ enum CursorSafeStorage {
                                 1_003, &key, key.count)
         }
         guard derived == kCCSuccess else { return nil }
+        return key
+    }
+
+    static func decrypt(_ stored: String, password: String) -> String? {
+        guard var key = deriveKey(password: password) else { return nil }
         defer { _ = key.withUnsafeMutableBytes { $0.initializeMemory(as: UInt8.self, repeating: 0) } }
+        return decrypt(stored, key: key)
+    }
+
+    static func decrypt(_ stored: String, key: [UInt8]) -> String? {
+        guard stored.hasPrefix(prefix), stored.utf8.count <= 65_536,
+              key.count == kCCKeySizeAES128,
+              let data = Data(base64Encoded: String(stored.dropFirst(prefix.count))),
+              data.starts(with: Data("v10".utf8)), data.count > 3,
+              (data.count - 3).isMultiple(of: kCCBlockSizeAES128) else { return nil }
         let ciphertext = Array(data.dropFirst(3))
         let iv = [UInt8](repeating: 32, count: kCCBlockSizeAES128)
         var plaintext = [UInt8](repeating: 0, count: ciphertext.count + kCCBlockSizeAES128)
@@ -173,5 +208,86 @@ enum CursorSafeStorage {
         defer { _ = plaintext.withUnsafeMutableBytes { $0.initializeMemory(as: UInt8.self, repeating: 0) } }
         guard result == kCCSuccess else { return nil }
         return String(bytes: plaintext.prefix(count), encoding: .utf8)
+    }
+}
+
+private actor CursorSessionCache {
+    static let shared = CursorSessionCache()
+
+    private struct FileFingerprint: Equatable {
+        let path: String
+        let dev: Int32
+        let ino: UInt64
+        let size: Int64
+        let mtimeSec: Int
+        let mtimeNsec: Int
+    }
+
+    private var derivedKey: [UInt8]?
+    private var cachedFingerprint: FileFingerprint?
+    private var cachedSession: UsageSessions.CursorSession?
+
+    func loadChecked(databaseURL: URL) async throws -> UsageSessions.CursorSession {
+        var st = stat()
+        guard lstat(databaseURL.path, &st) == 0 else {
+            throw UsageSessions.CursorSession.LoadError.missingDatabase
+        }
+        let fingerprint = FileFingerprint(
+            path: databaseURL.path,
+            dev: st.st_dev,
+            ino: st.st_ino,
+            size: st.st_size,
+            mtimeSec: st.st_mtimespec.tv_sec,
+            mtimeNsec: st.st_mtimespec.tv_nsec
+        )
+        if let cachedSession, cachedFingerprint == fingerprint, !cachedSession.isExpired {
+            return cachedSession
+        }
+        guard let stored = UsageSessions.CursorSession.readStateItem(
+            key: "cursorAuth/accessToken",
+            databaseURL: databaseURL
+        ) else {
+            throw UsageSessions.CursorSession.LoadError.missingToken
+        }
+
+        let token: String
+        if stored.hasPrefix(CursorSafeStorage.prefix) {
+            if let key = derivedKey, let decrypted = CursorSafeStorage.decrypt(stored, key: key) {
+                token = decrypted
+            } else {
+                guard let password = await CursorSafeStorage.passwordAsync(), !password.isEmpty else {
+                    throw UsageSessions.CursorSession.LoadError.keychainUnavailable
+                }
+                guard let key = CursorSafeStorage.deriveKey(password: password),
+                      let decrypted = CursorSafeStorage.decrypt(stored, key: key) else {
+                    throw UsageSessions.CursorSession.LoadError.unreadableToken
+                }
+                zeroKey()
+                derivedKey = key
+                token = decrypted
+            }
+        } else {
+            token = stored
+        }
+
+        guard let session = UsageSessions.CursorSession.parse(token: token) else {
+            throw UsageSessions.CursorSession.LoadError.unreadableToken
+        }
+        cachedFingerprint = fingerprint
+        cachedSession = session
+        return session
+    }
+
+    func invalidate() {
+        zeroKey()
+        cachedFingerprint = nil
+        cachedSession = nil
+    }
+
+    private func zeroKey() {
+        if var key = derivedKey {
+            _ = key.withUnsafeMutableBytes { $0.initializeMemory(as: UInt8.self, repeating: 0) }
+        }
+        derivedKey = nil
     }
 }

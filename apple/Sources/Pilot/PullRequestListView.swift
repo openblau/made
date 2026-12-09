@@ -66,27 +66,46 @@ enum InspectorNativeUI {
 /// fill its available column and allow wrapping labels to measure correctly.
 @MainActor
 final class InspectorVerticalStack: NSStackView {
-    var fillsWidth = false { didSet { synchronizeWidths() } }
+    var fillsWidth = false {
+        didSet {
+            guard fillsWidth != oldValue else { return }
+            synchronizeWidths()
+        }
+    }
     private var widthConstraints: [ObjectIdentifier: NSLayoutConstraint] = [:]
+
     override func addArrangedSubview(_ view: NSView) {
         super.addArrangedSubview(view)
-        synchronizeWidths()
+        if fillsWidth { attachWidthConstraint(to: view) }
     }
+
+    override func insertArrangedSubview(_ view: NSView, at index: Int) {
+        super.insertArrangedSubview(view, at: index)
+        if fillsWidth { attachWidthConstraint(to: view) }
+    }
+
     override func removeArrangedSubview(_ view: NSView) {
         widthConstraints.removeValue(forKey: ObjectIdentifier(view))?.isActive = false
         super.removeArrangedSubview(view)
     }
+
+    private func attachWidthConstraint(to child: NSView) {
+        let key = ObjectIdentifier(child)
+        guard widthConstraints[key] == nil else { return }
+        child.translatesAutoresizingMaskIntoConstraints = false
+        let constraint = child.widthAnchor.constraint(equalTo: widthAnchor)
+        constraint.isActive = true
+        widthConstraints[key] = constraint
+    }
+
     private func synchronizeWidths() {
         if fillsWidth {
-            for child in arrangedSubviews where widthConstraints[ObjectIdentifier(child)] == nil {
-                child.translatesAutoresizingMaskIntoConstraints = false
-                let constraint = child.widthAnchor.constraint(equalTo: widthAnchor)
-                constraint.isActive = true
-                widthConstraints[ObjectIdentifier(child)] = constraint
+            for child in arrangedSubviews {
+                attachWidthConstraint(to: child)
             }
         } else {
             widthConstraints.values.forEach { $0.isActive = false }
-            widthConstraints.removeAll()
+            widthConstraints.removeAll(keepingCapacity: true)
         }
     }
 }
@@ -123,11 +142,16 @@ final class InspectorSectionHeader: NSView {
     /// GitHub's own Actions incident level; hidden unless something is wrong.
     let statusBadge = GitHubStatusBadge()
     var refresh: (() -> Void)?
+    private var lastTitle: String?
+    private var lastSymbol: String?
+    private var lastZoom: Double = -1
     override init(frame: NSRect) {
         super.init(frame: frame)
         icon.symbolConfiguration = .init(pointSize: 12, weight: .medium)
         icon.contentTintColor = .secondaryLabelColor
         icon.setAccessibilityElement(false)
+        titleField.lineBreakMode = .byTruncatingMiddle
+        titleField.maximumNumberOfLines = 1
         spinner.style = .spinning
         spinner.controlSize = .small
         spinner.isDisplayedWhenStopped = false
@@ -143,19 +167,28 @@ final class InspectorSectionHeader: NSView {
     required init?(coder: NSCoder) { nil }
     func update(title: String, symbol: String, loading: Bool = false, refreshHelp: String? = nil,
                 refreshEnabled: Bool = true, defaults: UserDefaults = .standard) {
-        titleField.stringValue = title
-        titleField.font = InspectorNativeUI.font(12, weight: .medium, defaults: defaults)
-        titleField.lineBreakMode = .byTruncatingMiddle
-        titleField.maximumNumberOfLines = 1
-        titleField.toolTip = title
-        icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        if lastTitle != title {
+            lastTitle = title
+            titleField.stringValue = title
+            titleField.toolTip = title
+        }
+        let zoom = InspectorNativeUI.zoom(defaults: defaults)
+        if lastZoom != zoom {
+            lastZoom = zoom
+            titleField.font = InspectorNativeUI.font(12, weight: .medium, defaults: defaults)
+        }
+        if lastSymbol != symbol {
+            lastSymbol = symbol
+            icon.image = PilotSymbolCache.image(named: symbol)
+        }
         let showsRefresh = refreshHelp != nil
-        refreshButton.isHidden = !showsRefresh
-        refreshButton.help = refreshHelp ?? "Refresh"
-        refreshButton.isEnabled = refreshEnabled
+        if refreshButton.isHidden != !showsRefresh { refreshButton.isHidden = !showsRefresh }
+        let nextHelp = refreshHelp ?? "Refresh"
+        if refreshButton.help != nextHelp { refreshButton.help = nextHelp }
+        if refreshButton.isEnabled != refreshEnabled { refreshButton.isEnabled = refreshEnabled }
         refreshButton.isRefreshing = showsRefresh && loading
         let showsPlainSpinner = !showsRefresh && loading
-        spinner.isHidden = !showsPlainSpinner
+        if spinner.isHidden != !showsPlainSpinner { spinner.isHidden = !showsPlainSpinner }
         if showsPlainSpinner { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
     }
     func update(githubStatus: GitHubActionsStatus?, defaults: UserDefaults = .standard) {
@@ -182,6 +215,7 @@ final class InspectorViewController: NSViewController {
     private var zoomObserver: NSObjectProtocol?
     private var ageTimer: Timer?
     private var displayedTab: InspectorTab?
+    private var lastTabZoom: Double = -1
     private let bodyHost = NSView()
     private let header = InspectorSectionHeader()
     private let tabs = NSSegmentedControl(labels: InspectorTab.allCases.map(\.rawValue),
@@ -357,9 +391,14 @@ final class InspectorViewController: NSViewController {
         let tab = workspace.inspectorTab
         let changingTab = displayedTab != nil && displayedTab != tab
         defer { if changingTab { PilotMotion.reveal(bodyHost) } }
-        tabs.selectedSegment = InspectorTab.allCases.firstIndex(of: tab) ?? 0
+        let selectedIndex = InspectorTab.allCases.firstIndex(of: tab) ?? 0
+        if tabs.selectedSegment != selectedIndex { tabs.selectedSegment = selectedIndex }
         if tabRowHeight.constant != PilotPaneTab.preferredHeight { tabRowHeight.constant = PilotPaneTab.preferredHeight }
-        tabs.font = InspectorNativeUI.font(NSFont.systemFontSize(for: .large), defaults: defaults)
+        let zoom = InspectorNativeUI.zoom(defaults: defaults)
+        if lastTabZoom != zoom {
+            lastTabZoom = zoom
+            tabs.font = InspectorNativeUI.font(NSFont.systemFontSize(for: .large), defaults: defaults)
+        }
         synchronizePolling(tab: tab, root: workspace.effectiveRootPath)
         statusStore.setPolling(isLive && isActive && tab == .actions, for: self)
         header.update(githubStatus: tab == .actions ? statusStore.status : nil, defaults: defaults)
@@ -562,7 +601,8 @@ private final class InspectorRepositoryListView: NSView, NSTableViewDataSource, 
         let newZoom = InspectorNativeUI.zoom(defaults: defaults)
         let oldRows = rows
         rows = next
-        if oldRows.map(\.id) != next.map(\.id) || zoom != newZoom {
+        let idsUnchanged = oldRows.count == next.count && zip(oldRows, next).allSatisfy { $0.id == $1.id }
+        if !idsUnchanged || zoom != newZoom {
             let selected = oldRows.indices.contains(table.selectedRow) ? oldRows[table.selectedRow].id : nil
             let origin = scroll.contentView.bounds.origin
             zoom = newZoom
@@ -589,9 +629,15 @@ private final class InspectorRepositoryListView: NSView, NSTableViewDataSource, 
         retry.isHidden = action == nil
         if loading { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
     }
+    private static let rowViewIdentifier = NSUserInterfaceItemIdentifier("inspector.repository.card-row")
     func numberOfRows(in tableView: NSTableView) -> Int { rows.count }
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
-        PilotCardRowView(horizontalInset: 4 + InspectorRepositoryTableView.inset)
+        if let reused = tableView.makeView(withIdentifier: Self.rowViewIdentifier, owner: self) as? PilotCardRowView {
+            return reused
+        }
+        let rowView = PilotCardRowView(horizontalInset: 4 + InspectorRepositoryTableView.inset)
+        rowView.identifier = Self.rowViewIdentifier
+        return rowView
     }
     override func layout() {
         super.layout()
@@ -683,6 +729,7 @@ private final class InspectorRepositoryCell: NSTableCellView {
         let zoom: Double
     }
     private static var heights: [HeightKey: CGFloat] = [:]
+    private static var fourDigitChipWidths: [Int: CGFloat] = [:]
 
     private let icon = NSImageView()
     private let spinner = NSProgressIndicator()
@@ -696,6 +743,8 @@ private final class InspectorRepositoryCell: NSTableCellView {
     private var leadingFirstLineCenter: NSLayoutConstraint!
     private var chipHeight: NSLayoutConstraint!
     private var confirmationTask: Task<Void, Never>?
+    private var lastConfiguredZoom: Double = -1
+    private var lastSymbolName: String?
 
     /// Exact row height for `width`, measured with the same views and fonts the
     /// visible cell uses so wrapping and truncation never disagree.
@@ -796,42 +845,77 @@ private final class InspectorRepositoryCell: NSTableCellView {
     func configure(_ row: InspectorRepositoryRow, defaults: UserDefaults, open: @escaping () -> Void, implement: @escaping () -> Void) {
         confirmationTask?.cancel()
         confirmationTask = nil
+        let zoom = InspectorNativeUI.zoom(defaults: defaults)
         let font = InspectorNativeUI.font(defaults: defaults)
-        let lineHeight = ceil(font.ascender - font.descender + font.leading)
-        leadingFirstLineCenter.constant = lineHeight / 2
+        let zoomChanged = lastConfiguredZoom != zoom
+        if zoomChanged {
+            lastConfiguredZoom = zoom
+            let lineHeight = ceil(font.ascender - font.descender + font.leading)
+            leadingFirstLineCenter.constant = lineHeight / 2
+            title.font = font
+            let secondaryFont = InspectorNativeUI.font(11, defaults: defaults)
+            detail.font = secondaryFont
+            metadata.font = secondaryFont
+            icon.symbolConfiguration = .init(pointSize: min(16, font.pointSize + 1), weight: .medium)
+        }
 
-        title.stringValue = row.title
-        title.font = font
+        if title.stringValue != row.title { title.stringValue = row.title }
         title.handler = row.url.isEmpty ? nil : open
-        title.toolTip = row.url.isEmpty ? nil : "Open on GitHub"
+        let titleToolTip = row.url.isEmpty ? nil : "Open on GitHub"
+        if title.toolTip != titleToolTip { title.toolTip = titleToolTip }
         title.setAccessibilityLabel(row.title)
-        detail.stringValue = row.detail
-        detail.isHidden = row.detail.isEmpty
-        metadata.stringValue = row.metadata
-        metadata.isHidden = row.metadata.isEmpty
-        metadata.toolTip = [row.detail, row.metadata].filter { !$0.isEmpty }.joined(separator: " · ")
-        detail.font = InspectorNativeUI.font(11, defaults: defaults)
-        metadata.font = InspectorNativeUI.font(11, defaults: defaults)
+        if detail.stringValue != row.detail { detail.stringValue = row.detail }
+        let hideDetail = row.detail.isEmpty
+        if detail.isHidden != hideDetail { detail.isHidden = hideDetail }
+        if metadata.stringValue != row.metadata { metadata.stringValue = row.metadata }
+        let hideMetadata = row.metadata.isEmpty
+        if metadata.isHidden != hideMetadata { metadata.isHidden = hideMetadata }
+        let combinedToolTip = if row.detail.isEmpty {
+            row.metadata
+        } else if row.metadata.isEmpty {
+            row.detail
+        } else {
+            "\(row.detail) · \(row.metadata)"
+        }
+        if metadata.toolTip != combinedToolTip { metadata.toolTip = combinedToolTip }
 
-        icon.image = NSImage(systemSymbolName: row.symbol, accessibilityDescription: row.symbol)
-        icon.symbolConfiguration = .init(pointSize: min(16, font.pointSize + 1), weight: .medium)
+        if lastSymbolName != row.symbol {
+            lastSymbolName = row.symbol
+            icon.image = PilotSymbolCache.image(named: row.symbol, accessibilityDescription: row.symbol)
+        }
         icon.contentTintColor = row.color
-        icon.isHidden = row.issueNumber != nil || row.busy
+        let hideIcon = row.issueNumber != nil || row.busy
+        if icon.isHidden != hideIcon { icon.isHidden = hideIcon }
         if row.busy { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
 
-        number.isHidden = row.issueNumber == nil
+        let hideNumber = row.issueNumber == nil
+        if number.isHidden != hideNumber { number.isHidden = hideNumber }
         guard let issue = row.issueNumber else {
-            leadingWidth.constant = 16
+            if leadingWidth.constant != 16 { leadingWidth.constant = 16 }
             return
         }
         let chipFont = NSFont.monospacedSystemFont(ofSize: font.pointSize - 1, weight: .semibold)
-        number.font = chipFont
-        number.title = "#\(issue)"
+        if zoomChanged || number.font != chipFont { number.font = chipFont }
+        let issueText = "#\(issue)"
+        if number.title != issueText { number.title = issueText }
         // Reserve room for four digits so titles line up across the list.
-        let textWidth = max(("#0000" as NSString).size(withAttributes: [.font: chipFont]).width,
-                            ("#\(issue)" as NSString).size(withAttributes: [.font: chipFont]).width)
-        leadingWidth.constant = ceil(textWidth + 12)
-        chipHeight.constant = ceil(chipFont.ascender - chipFont.descender) + 4
+        let sizeKey = Int((chipFont.pointSize * 10).rounded())
+        let baseWidth: CGFloat
+        if let cached = Self.fourDigitChipWidths[sizeKey] {
+            baseWidth = cached
+        } else {
+            let measured = ("#0000" as NSString).size(withAttributes: [.font: chipFont]).width
+            if Self.fourDigitChipWidths.count >= 32 { Self.fourDigitChipWidths.removeAll(keepingCapacity: true) }
+            Self.fourDigitChipWidths[sizeKey] = measured
+            baseWidth = measured
+        }
+        let textWidth = issue >= 10_000
+            ? max(baseWidth, (issueText as NSString).size(withAttributes: [.font: chipFont]).width)
+            : baseWidth
+        let nextLeadingWidth = ceil(textWidth + 12)
+        if leadingWidth.constant != nextLeadingWidth { leadingWidth.constant = nextLeadingWidth }
+        let nextChipHeight = ceil(chipFont.ascender - chipFont.descender) + 4
+        if chipHeight.constant != nextChipHeight { chipHeight.constant = nextChipHeight }
         number.setAccessibilityLabel("Implement issue \(issue)")
         number.toolTip = "Run an implement #\(issue) task in the active terminal"
         number.handler = { [weak self] in

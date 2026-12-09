@@ -14,6 +14,7 @@ struct ACPLineFramer {
 
     let maxLineBytes: Int
     private var buffer = Data()
+    private var readOffset = 0
     private var scanOffset = 0
 
     init(maxLineBytes: Int) {
@@ -21,26 +22,59 @@ struct ACPLineFramer {
     }
 
     mutating func append(_ chunk: Data) throws -> [Data] {
+        guard !chunk.isEmpty else { return [] }
+        if readOffset == buffer.count {
+            buffer.removeAll(keepingCapacity: true)
+            readOffset = 0
+            scanOffset = 0
+        }
         buffer.append(chunk)
         var lines: [Data] = []
-        var lineStart = buffer.startIndex
-        var searchFrom = buffer.startIndex + scanOffset
-        while let newline = buffer[searchFrom...].firstIndex(of: 0x0A) {
-            var line = buffer[lineStart..<newline]
-            if line.last == 0x0D { line = line.dropLast() }
-            guard line.count <= maxLineBytes else { throw Failure.lineTooLong(limit: maxLineBytes) }
-            if line.contains(where: { !Self.isWhitespace($0) }) {
-                lines.append(Data(line))
+        let total = buffer.count
+        var curLineStart = readOffset
+        var curScan = scanOffset
+
+        try buffer.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            while curScan < total {
+                guard let found = memchr(base + curScan, 0x0A, total - curScan) else { break }
+                let nl = UnsafeRawPointer(base).distance(to: found)
+                var lineEnd = nl
+                if lineEnd > curLineStart && base[lineEnd - 1] == 0x0D { lineEnd -= 1 }
+                let len = lineEnd - curLineStart
+                guard len <= maxLineBytes else { throw Failure.lineTooLong(limit: maxLineBytes) }
+                var hasNonSpace = false
+                var p = curLineStart
+                while p < lineEnd {
+                    if !Self.isWhitespace(base[p]) { hasNonSpace = true; break }
+                    p &+= 1
+                }
+                if hasNonSpace {
+                    lines.append(Data(bytes: base + curLineStart, count: len))
+                }
+                curLineStart = nl + 1
+                curScan = curLineStart
             }
-            lineStart = buffer.index(after: newline)
-            searchFrom = lineStart
         }
-        buffer = Data(buffer[lineStart...])
-        scanOffset = buffer.count
-        guard buffer.count <= maxLineBytes else { throw Failure.lineTooLong(limit: maxLineBytes) }
+
+        readOffset = curLineStart
+        let remaining = total - readOffset
+        if remaining == 0 {
+            buffer.removeAll(keepingCapacity: true)
+            readOffset = 0
+            scanOffset = 0
+        } else {
+            if readOffset >= 4_096 && readOffset * 2 >= total {
+                buffer.removeSubrange(0..<readOffset)
+                readOffset = 0
+            }
+            scanOffset = buffer.count
+            guard remaining <= maxLineBytes else { throw Failure.lineTooLong(limit: maxLineBytes) }
+        }
         return lines
     }
 
+    @inline(__always)
     private static func isWhitespace(_ byte: UInt8) -> Bool {
         byte == 0x20 || byte == 0x09 || byte == 0x0D
     }

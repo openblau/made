@@ -1,5 +1,3 @@
-import Foundation
-
 /// Per-direction anti-replay sliding window over the monotonic packet counter,
 /// modelled on the RFC 6479 / IPsec ESP scheme.
 ///
@@ -7,24 +5,46 @@ import Foundation
 /// recent `size` counters. A packet is rejected if its counter is at or below
 /// the bottom of the window (too old) or if its bit is already set (replayed).
 /// Accepting a packet advances the window and sets its bit.
-struct ReplayWindow {
+struct ReplayWindow: Sendable {
 
     /// Window size in counters. The protocol spec mandates 1024.
     static let defaultSize: UInt64 = 1024
+    /// Safe upper bound for the dense bitmap (1 Mi counters = 128 KiB).
+    static let maxSize: UInt64 = 1 << 20
 
     private let size: UInt64
+    private let ringMask: UInt64
+    private let isExactRingSize: Bool
     /// Highest counter accepted so far; `nil` until the first accept.
     private var highest: UInt64?
-    /// Set of accepted counters within `[highest - size + 1, highest]`.
-    private var seen: Set<UInt64> = []
-
-    /// Number of counters retained for replay decisions. This never exceeds
-    /// the configured window size and is useful for bounded-memory diagnostics.
-    var retainedCount: Int { seen.count }
+    private var bits: [UInt64]
+    private(set) var retainedCount = 0
 
     init(size: UInt64 = ReplayWindow.defaultSize) {
-        precondition(size > 0 && size <= UInt64.max / 2)
+        precondition(size > 0 && size <= ReplayWindow.maxSize)
         self.size = size
+        var ringCapacity = 64
+        while UInt64(ringCapacity) < size {
+            ringCapacity &<<= 1
+        }
+        ringMask = UInt64(ringCapacity - 1)
+        isExactRingSize = UInt64(ringCapacity) == size
+        bits = [UInt64](repeating: 0, count: ringCapacity &>> 6)
+    }
+
+    /// Returns `true` if `accept(_:)` would accept `counter`, without mutating
+    /// window state. Callers can reject replayed or too-old packets before
+    /// AEAD decryption, then call `accept(_:)` only after authentication passes.
+    func canAccept(_ counter: UInt64) -> Bool {
+        guard let high = highest else { return true }
+        if counter == high { return false }
+
+        let forwardDistance = counter &- high
+        if forwardDistance < (UInt64.max / 2 + 1) { return true }
+
+        let age = high &- counter
+        if age >= size { return false }
+        return !containsBit(at: Int(counter & ringMask))
     }
 
     /// Returns `true` and records the counter if it is fresh; returns `false`
@@ -32,7 +52,7 @@ struct ReplayWindow {
     mutating func accept(_ counter: UInt64) -> Bool {
         guard let high = highest else {
             highest = counter
-            seen = [counter]
+            setBit(at: Int(counter & ringMask))
             return true
         }
 
@@ -43,20 +63,100 @@ struct ReplayWindow {
         // of half the sequence space or more is treated as old.
         let forwardDistance = counter &- high
         if forwardDistance < (UInt64.max / 2 + 1) {
+            let slot = Int(counter & ringMask)
+            if forwardDistance == 1 {
+                if !isExactRingSize {
+                    clearBit(at: Int((counter &- size) & ringMask))
+                }
+                let word = slot &>> 6
+                let mask = UInt64(1) &<< (slot & 63)
+                if bits[word] & mask == 0 {
+                    bits[word] |= mask
+                    retainedCount += 1
+                }
+                highest = counter
+                return true
+            }
+
+            if forwardDistance >= size {
+                for index in bits.indices {
+                    bits[index] = 0
+                }
+                retainedCount = 0
+            } else {
+                let evictStart = Int((high &- size &+ 1) & ringMask)
+                clearRange(startingAt: evictStart, count: Int(forwardDistance))
+            }
             highest = counter
-            seen.insert(counter)
-            seen = seen.filter { counter &- $0 < size }
+            setBit(at: slot)
             return true
         }
 
         // Behind the window bottom -> too old.
-        if high &- counter >= size { return false }
+        let age = high &- counter
+        if age >= size { return false }
 
-        // Inside the window: reject if already seen.
-        if seen.contains(counter) { return false }
-        seen.insert(counter)
+        let slot = Int(counter & ringMask)
+        let word = slot &>> 6
+        let mask = UInt64(1) &<< (slot & 63)
+        if bits[word] & mask != 0 { return false }
+        bits[word] |= mask
+        retainedCount += 1
         return true
     }
 
-    func contains(_ counter: UInt64) -> Bool { seen.contains(counter) }
+    func contains(_ counter: UInt64) -> Bool {
+        guard let high = highest else { return false }
+        if counter == high { return true }
+        if counter &- high < (UInt64.max / 2 + 1) { return false }
+        let age = high &- counter
+        return age < size && containsBit(at: Int(counter & ringMask))
+    }
+
+    /// Clears all recorded counters in place without reallocating the bitmap.
+    mutating func reset() {
+        highest = nil
+        retainedCount = 0
+        for index in bits.indices {
+            bits[index] = 0
+        }
+    }
+
+    private func containsBit(at slot: Int) -> Bool {
+        bits[slot &>> 6] & (UInt64(1) &<< (slot & 63)) != 0
+    }
+
+    private mutating func setBit(at slot: Int) {
+        bits[slot &>> 6] |= UInt64(1) &<< (slot & 63)
+        retainedCount += 1
+    }
+
+    private mutating func clearBit(at slot: Int) {
+        let word = slot &>> 6
+        let mask = UInt64(1) &<< (slot & 63)
+        guard bits[word] & mask != 0 else { return }
+        bits[word] &= ~mask
+        retainedCount -= 1
+    }
+
+    private mutating func clearRange(startingAt startSlot: Int, count: Int) {
+        var remaining = count
+        var slot = startSlot
+        let wordMask = bits.count - 1
+        while remaining > 0 {
+            let wordIndex = (slot &>> 6) & wordMask
+            let bitOffset = slot & 63
+            let bitsInWord = min(remaining, 64 - bitOffset)
+            let mask: UInt64 = bitsInWord == 64
+                ? ~UInt64(0)
+                : ((UInt64(1) &<< bitsInWord) &- 1) &<< bitOffset
+            let cleared = bits[wordIndex] & mask
+            if cleared != 0 {
+                bits[wordIndex] &= ~mask
+                retainedCount -= cleared.nonzeroBitCount
+            }
+            slot &+= bitsInWord
+            remaining -= bitsInWord
+        }
+    }
 }

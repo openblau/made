@@ -140,6 +140,10 @@ final class DroneJobEngine: @unchecked Sendable {
         )
     }
 
+    func waitForChange(id: DroneJobID, controllerID: UUID, afterSequence: UInt64) async {
+        await store.waitForChange(id: id, controllerID: controllerID, afterSequence: afterSequence)
+    }
+
     func cancelJob(id: DroneJobID, controllerID: UUID) throws -> DroneJobSnapshot {
         let snapshot = try store.requestCancellation(id: id, controllerID: controllerID)
         controlsLock.lock()
@@ -202,12 +206,9 @@ final class DroneJobEngine: @unchecked Sendable {
                 controlsLock.unlock()
             }
             do {
-                try store.markRunning(id: id)
-                if try store.snapshot(
-                    id: id,
-                    controllerID: controllerID(for: id)
-                ).cancellationRequested { control.cancel() }
-                let outcome = try execute(id: id, control: control)
+                let snapshot = try store.beginExecution(id: id)
+                if snapshot.cancellationRequested { control.cancel() }
+                let outcome = try execute(job: snapshot, control: control)
                 // The runner has already killed the group and waited for it
                 // to disappear; a survivor is recorded on the job (#441).
                 try store.finish(
@@ -233,11 +234,11 @@ final class DroneJobEngine: @unchecked Sendable {
         }
     }
 
-    private func execute(id: DroneJobID, control: DroneProcessGroupControl) throws -> ExecutionOutcome {
+    private func execute(job: DroneJobSnapshot, control: DroneProcessGroupControl) throws -> ExecutionOutcome {
         if control.requestedStop != nil {
             return ExecutionOutcome(state: .cancelled, result: nil, failure: nil)
         }
-        let job = try store.snapshot(id: id, controllerID: controllerID(for: id))
+        let id = job.id
         let environment = try DroneJobEnvironment.make(requested: job.request.environment)
         switch job.request.operation {
         case .process(let operation):
@@ -345,11 +346,14 @@ final class DroneJobEngine: @unchecked Sendable {
             },
             onOutput: { [store, limits] stream, data in
                 let chunkSize = min(DroneLimits.maxOutputChunkBytes, limits.maximumHistoryOutputBytes)
-                var remainder = data
-                while !remainder.isEmpty {
-                    let chunk = remainder.prefix(chunkSize)
-                    try store.appendOutput(id: id, stream: stream, data: Data(chunk))
-                    remainder.removeFirst(chunk.count)
+                var offset = data.startIndex
+                while offset < data.endIndex {
+                    let end = min(offset + chunkSize, data.endIndex)
+                    let chunk = (offset == data.startIndex && end == data.endIndex)
+                        ? data
+                        : Data(data[offset ..< end])
+                    try store.appendOutput(id: id, stream: stream, data: chunk)
+                    offset = end
                 }
             },
             onTruncated: { [store] stream in
@@ -425,10 +429,6 @@ final class DroneJobEngine: @unchecked Sendable {
                 )
             }
         }
-    }
-
-    private func controllerID(for id: DroneJobID) throws -> UUID {
-        try store.controllerID(for: id)
     }
 
     private func operationKind(for id: DroneJobID) -> DroneJobOperation? {

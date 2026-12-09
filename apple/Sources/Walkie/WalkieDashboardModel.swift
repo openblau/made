@@ -1,24 +1,107 @@
-import Foundation
 import Observation
 import WidgetKit
+
+/// Runs App Group container resolution and dashboard snapshot disk I/O off
+/// `@MainActor` so launch and workspace syncs never block UI rendering.
+private actor DashboardPersistenceWorker {
+    private var store: DashboardSnapshotStore?
+    private let appGroup: String
+
+    init(store: DashboardSnapshotStore?, appGroup: String) {
+        self.store = store
+        self.appGroup = appGroup
+    }
+
+    private func resolvedStore() -> DashboardSnapshotStore {
+        if let store { return store }
+        let created = DashboardSnapshotStore(appGroup: appGroup)
+        store = created
+        return created
+    }
+
+    func readAll() -> (
+        actions: ActionsDashboardSnapshot?,
+        usage: UsageDashboardSnapshot?,
+        runners: RunnersDashboardSnapshot?
+    ) {
+        let activeStore = resolvedStore()
+        return (
+            activeStore.read(ActionsDashboardSnapshot.self, for: .actions),
+            activeStore.read(UsageDashboardSnapshot.self, for: .usage),
+            activeStore.read(RunnersDashboardSnapshot.self, for: .runners)
+        )
+    }
+
+    func persistBatch(
+        actions: ActionsDashboardSnapshot?,
+        usage: UsageDashboardSnapshot?,
+        runners: RunnersDashboardSnapshot?
+    ) -> (written: [DashboardFamily], failed: Bool) {
+        let activeStore = resolvedStore()
+        var written: [DashboardFamily] = []
+        var failed = false
+
+        if let actions {
+            do {
+                if try activeStore.writeIfChanged(actions, for: .actions) {
+                    written.append(.actions)
+                }
+            } catch {
+                failed = true
+            }
+        }
+        if let usage {
+            do {
+                if try activeStore.writeIfChanged(usage, for: .usage) {
+                    written.append(.usage)
+                }
+            } catch {
+                failed = true
+            }
+        }
+        if let runners {
+            do {
+                if try activeStore.writeIfChanged(runners, for: .runners) {
+                    written.append(.runners)
+                }
+            } catch {
+                failed = true
+            }
+        }
+        return (written, failed)
+    }
+}
 
 @MainActor
 @Observable
 final class WalkieDashboardModel {
     static let appGroup = "group.app.blau.copilot"
 
+    private static let persistenceErrorMessage =
+        "Some dashboard data could not be saved for relaunch. Last-good data remains available."
+
     private(set) var actions: ActionsDashboardSnapshot?
     private(set) var usage: UsageDashboardSnapshot?
     private(set) var runners: RunnersDashboardSnapshot?
     private(set) var persistenceError: String?
 
-    @ObservationIgnored private let store: DashboardSnapshotStore
+    @ObservationIgnored private var store: DashboardSnapshotStore?
+    @ObservationIgnored private let persistenceWorker: DashboardPersistenceWorker
+    @ObservationIgnored private let persistAsynchronously: Bool
     @ObservationIgnored private weak var activities: DashboardActivityController?
     @ObservationIgnored private let reloadTimeline: (DashboardFamily) -> Void
+    @ObservationIgnored private var hasLoadedInitialSnapshots = false
+    @ObservationIgnored private var initialLoadTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingPersistActions: ActionsDashboardSnapshot?
+    @ObservationIgnored private var pendingPersistUsage: UsageDashboardSnapshot?
+    @ObservationIgnored private var pendingPersistRunners: RunnersDashboardSnapshot?
+    @ObservationIgnored private var persistTask: Task<Void, Never>?
 
     init(
-        store: DashboardSnapshotStore = DashboardSnapshotStore(appGroup: WalkieDashboardModel.appGroup),
+        store: DashboardSnapshotStore? = nil,
         activities: DashboardActivityController? = nil,
+        deferInitialLoad: Bool = false,
+        persistAsynchronously: Bool = false,
         reloadTimeline: @escaping (DashboardFamily) -> Void = { family in
             let kind: String
             switch family {
@@ -29,12 +112,53 @@ final class WalkieDashboardModel {
             WidgetCenter.shared.reloadTimelines(ofKind: kind)
         }
     ) {
-        self.store = store
         self.activities = activities
         self.reloadTimeline = reloadTimeline
-        actions = store.read(ActionsDashboardSnapshot.self, for: .actions)
-        usage = store.read(UsageDashboardSnapshot.self, for: .usage)
-        runners = store.read(RunnersDashboardSnapshot.self, for: .runners)
+        self.persistAsynchronously = persistAsynchronously
+        if deferInitialLoad {
+            self.store = store
+            self.persistenceWorker = DashboardPersistenceWorker(store: store, appGroup: Self.appGroup)
+        } else {
+            let resolvedStore = store ?? DashboardSnapshotStore(appGroup: Self.appGroup)
+            self.store = resolvedStore
+            self.persistenceWorker = DashboardPersistenceWorker(store: resolvedStore, appGroup: Self.appGroup)
+            actions = resolvedStore.read(ActionsDashboardSnapshot.self, for: .actions)
+            usage = resolvedStore.read(UsageDashboardSnapshot.self, for: .usage)
+            runners = resolvedStore.read(RunnersDashboardSnapshot.self, for: .runners)
+            hasLoadedInitialSnapshots = true
+        }
+    }
+
+    func attachActivities(_ activities: DashboardActivityController) {
+        self.activities = activities
+        updateActivities(for: DashboardFamily.allCases)
+    }
+
+    func loadInitialSnapshotsIfNeeded() {
+        guard !hasLoadedInitialSnapshots, initialLoadTask == nil else { return }
+        let worker = persistenceWorker
+        initialLoadTask = Task { [weak self] in
+            let loaded = await worker.readAll()
+            guard let self else { return }
+            self.initialLoadTask = nil
+            self.hasLoadedInitialSnapshots = true
+            var restoredFamilies: [DashboardFamily] = []
+            if self.actions == nil, let loadedActions = loaded.actions {
+                self.actions = loadedActions
+                restoredFamilies.append(.actions)
+            }
+            if self.usage == nil, let loadedUsage = loaded.usage {
+                self.usage = loadedUsage
+                restoredFamilies.append(.usage)
+            }
+            if self.runners == nil, let loadedRunners = loaded.runners {
+                self.runners = loadedRunners
+                restoredFamilies.append(.runners)
+            }
+            if !restoredFamilies.isEmpty {
+                self.updateActivities(for: restoredFamilies)
+            }
+        }
     }
 
     func receive(
@@ -42,62 +166,160 @@ final class WalkieDashboardModel {
         usage: UsageDashboardSnapshot?,
         runners: RunnersDashboardSnapshot?
     ) {
-        var received: [DashboardFamily] = []
+        var changed: [DashboardFamily] = []
+        var changedActions: ActionsDashboardSnapshot?
+        var changedUsage: UsageDashboardSnapshot?
+        var changedRunners: RunnersDashboardSnapshot?
+
+        if let actions, actions != self.actions {
+            self.actions = actions
+            changed.append(.actions)
+            changedActions = actions
+        }
+        if let usage, usage != self.usage {
+            self.usage = usage
+            changed.append(.usage)
+            changedUsage = usage
+        }
+        if let runners, runners != self.runners {
+            self.runners = runners
+            changed.append(.runners)
+            changedRunners = runners
+        }
+
+        guard !changed.isEmpty else { return }
+
+        if persistAsynchronously {
+            enqueueBackgroundPersist(
+                actions: changedActions,
+                usage: changedUsage,
+                runners: changedRunners
+            )
+            updateActivities(for: changed)
+            return
+        }
+
+        let activeStore = resolvedSyncStore()
+        var written: [DashboardFamily] = []
         var persistenceFailed = false
 
-        if let actions {
-            self.actions = actions
-            received.append(.actions)
-            persistenceFailed = !persist(actions, for: .actions) || persistenceFailed
+        if let changedActions {
+            switch persistSync(changedActions, for: .actions, in: activeStore) {
+            case .wrote: written.append(.actions)
+            case .unchanged: break
+            case .failed: persistenceFailed = true
+            }
         }
-        if let usage {
-            self.usage = usage
-            received.append(.usage)
-            persistenceFailed = !persist(usage, for: .usage) || persistenceFailed
+        if let changedUsage {
+            switch persistSync(changedUsage, for: .usage, in: activeStore) {
+            case .wrote: written.append(.usage)
+            case .unchanged: break
+            case .failed: persistenceFailed = true
+            }
         }
-        if let runners {
-            self.runners = runners
-            received.append(.runners)
-            persistenceFailed = !persist(runners, for: .runners) || persistenceFailed
+        if let changedRunners {
+            switch persistSync(changedRunners, for: .runners, in: activeStore) {
+            case .wrote: written.append(.runners)
+            case .unchanged: break
+            case .failed: persistenceFailed = true
+            }
         }
 
-        guard !received.isEmpty else { return }
-        persistenceError = persistenceFailed
-            ? "Some dashboard data could not be saved for relaunch. Last-good data remains available."
-            : nil
-        received.forEach(reloadTimeline)
-        updateActivities(for: received)
+        persistenceError = persistenceFailed ? Self.persistenceErrorMessage : nil
+        written.forEach(reloadTimeline)
+        updateActivities(for: changed)
     }
 
     #if DEBUG
     /// Screenshot fixture (`-demoMode YES -demoScenario storageError` only):
     /// shows the save-failure caution without breaking the app group.
     func applyDemoPersistenceError() {
-        persistenceError = "Some dashboard data could not be saved for relaunch. Last-good data remains available."
+        persistenceError = Self.persistenceErrorMessage
     }
     #endif
 
     func restoreActivities() {
-        activities?.restore()
+        guard let activities else { return }
+        activities.restore()
         updateActivities(for: DashboardFamily.allCases)
     }
 
-    private func persist<Snapshot: Encodable>(_ snapshot: Snapshot, for family: DashboardFamily) -> Bool {
+    private enum SyncPersistOutcome {
+        case wrote
+        case unchanged
+        case failed
+    }
+
+    private func resolvedSyncStore() -> DashboardSnapshotStore {
+        if let store { return store }
+        let created = DashboardSnapshotStore(appGroup: Self.appGroup)
+        store = created
+        return created
+    }
+
+    private func persistSync<Snapshot: Encodable>(
+        _ snapshot: Snapshot,
+        for family: DashboardFamily,
+        in activeStore: DashboardSnapshotStore
+    ) -> SyncPersistOutcome {
         do {
-            try store.write(snapshot, for: family)
-            return true
+            return try activeStore.writeIfChanged(snapshot, for: family) ? .wrote : .unchanged
         } catch {
-            return false
+            return .failed
+        }
+    }
+
+    private func enqueueBackgroundPersist(
+        actions: ActionsDashboardSnapshot?,
+        usage: UsageDashboardSnapshot?,
+        runners: RunnersDashboardSnapshot?
+    ) {
+        if let actions { pendingPersistActions = actions }
+        if let usage { pendingPersistUsage = usage }
+        if let runners { pendingPersistRunners = runners }
+        guard persistTask == nil else { return }
+        let worker = persistenceWorker
+        persistTask = Task { [weak self] in
+            guard let self else { return }
+            while self.pendingPersistActions != nil
+                || self.pendingPersistUsage != nil
+                || self.pendingPersistRunners != nil {
+                let batchActions = self.pendingPersistActions
+                let batchUsage = self.pendingPersistUsage
+                let batchRunners = self.pendingPersistRunners
+                self.pendingPersistActions = nil
+                self.pendingPersistUsage = nil
+                self.pendingPersistRunners = nil
+
+                let result = await worker.persistBatch(
+                    actions: batchActions,
+                    usage: batchUsage,
+                    runners: batchRunners
+                )
+                self.persistenceError = result.failed ? Self.persistenceErrorMessage : nil
+                result.written.forEach(self.reloadTimeline)
+            }
+            self.persistTask = nil
         }
     }
 
     private func updateActivities(for families: [DashboardFamily]) {
-        guard let activities else { return }
+        guard let activities, !activities.activeFamilies.isEmpty else { return }
         let actions = actions
         let usage = usage
         let runners = runners
+        let activeFamilies = activities.activeFamilies
+        let targets = families.filter { family in
+            guard activeFamilies.contains(family) else { return false }
+            switch family {
+            case .actions: return actions != nil
+            case .usage: return usage != nil
+            case .runners: return runners != nil
+            }
+        }
+        guard !targets.isEmpty else { return }
         Task {
-            for family in families {
+            for family in targets {
                 switch family {
                 case .actions:
                     if let actions { await activities.updateActions(actions) }

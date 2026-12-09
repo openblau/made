@@ -8,6 +8,9 @@ import CryptoKit
 /// transport layers build on these helpers; this file deliberately knows
 /// nothing about packets, sockets, or the connection state machine.
 enum CryptoCore {
+    private static let mixKeyLabel = Array("blau-p2p mixkey".utf8)
+    private static let splitLabel = Array("blau-p2p split v1".utf8)
+    private static let emptySalt = Data()
 
     // MARK: - Transcript hashing
 
@@ -17,20 +20,27 @@ enum CryptoCore {
     /// divergence (tampering, wrong key) yields different transport keys and an
     /// AEAD open failure.
     struct Transcript {
-        private(set) var hash: Data
+        private(set) var digest: SHA256Digest
+
+        var hash: Data { Data(digest) }
+
+        /// Seed the transcript with a precomputed initial digest.
+        init(initialDigest: SHA256Digest) {
+            self.digest = initialDigest
+        }
 
         /// Seed the transcript with a fixed protocol label so unrelated
         /// protocols can never collide on the same derived material.
         init(protocolLabel: String) {
-            self.hash = Data(SHA256.hash(data: Data(protocolLabel.utf8)))
+            self.digest = SHA256.hash(data: Data(protocolLabel.utf8))
         }
 
         /// Fold a chunk of bytes into the transcript: `h = SHA256(h || data)`.
-        mutating func mix(_ data: Data) {
+        mutating func mix<D: DataProtocol>(_ data: D) {
             var hasher = SHA256()
-            hasher.update(data: hash)
+            digest.withUnsafeBytes { hasher.update(bufferPointer: $0) }
             hasher.update(data: data)
-            hash = Data(hasher.finalize())
+            digest = hasher.finalize()
         }
     }
 
@@ -40,6 +50,22 @@ enum CryptoCore {
     /// which indicates a low-order/contributory-behaviour attack (a peer-chosen
     /// ephemeral that cancels that DH's contribution to the chaining key).
     struct InvalidPublicKeyError: Error {}
+
+    /// X25519 ECDH shared secret validated against low-order points in constant
+    /// time without copying the secret out of CryptoKit.
+    static func dhSecret(
+        _ privateKey: Curve25519.KeyAgreement.PrivateKey,
+        _ publicKey: Curve25519.KeyAgreement.PublicKey
+    ) throws -> SharedSecret {
+        let shared = try privateKey.sharedSecretFromKeyAgreement(with: publicKey)
+        let isAllZero = shared.withUnsafeBytes { raw -> Bool in
+            var acc: UInt8 = 0
+            for byte in raw { acc |= byte }
+            return acc == 0
+        }
+        guard !isAllZero else { throw InvalidPublicKeyError() }
+        return shared
+    }
 
     /// X25519 ECDH shared secret as raw bytes.
     ///
@@ -51,16 +77,35 @@ enum CryptoCore {
         _ privateKey: Curve25519.KeyAgreement.PrivateKey,
         _ publicKey: Curve25519.KeyAgreement.PublicKey
     ) throws -> Data {
-        let shared = try privateKey.sharedSecretFromKeyAgreement(with: publicKey)
-        let bytes = shared.withUnsafeBytes { Data($0) }
-        // Constant-time all-zero check (OR-accumulate every byte).
-        var acc: UInt8 = 0
-        for b in bytes { acc |= b }
-        guard acc != 0 else { throw InvalidPublicKeyError() }
-        return bytes
+        try dhSecret(privateKey, publicKey).withUnsafeBytes { Data($0) }
     }
 
     // MARK: - HKDF chaining
+
+    /// Mix a DH output directly from a `SharedSecret` into the running chaining
+    /// key without intermediate `Data` / `SymmetricKey` copies.
+    static func mixKey(
+        chainingKey: Data,
+        sharedSecret: SharedSecret,
+        transcript: SHA256Digest
+    ) -> (chainingKey: Data, messageKey: SymmetricKey) {
+        let infoCount = mixKeyLabel.count + SHA256.byteCount
+        let okm = withUnsafeTemporaryAllocation(byteCount: infoCount, alignment: 1) { buffer in
+            mixKeyLabel.withUnsafeBytes { label in
+                UnsafeMutableRawBufferPointer(rebasing: buffer[0..<mixKeyLabel.count]).copyMemory(from: label)
+            }
+            transcript.withUnsafeBytes { hash in
+                UnsafeMutableRawBufferPointer(rebasing: buffer[mixKeyLabel.count..<infoCount]).copyMemory(from: hash)
+            }
+            return sharedSecret.hkdfDerivedSymmetricKey(
+                using: SHA256.self,
+                salt: chainingKey,
+                sharedInfo: UnsafeRawBufferPointer(buffer),
+                outputByteCount: 64
+            )
+        }
+        return splitMixKeyOutput(okm)
+    }
 
     /// Mix a DH output into the running chaining key, returning the next
     /// chaining key plus a fresh AEAD key. This is the Noise `MixKey` step:
@@ -73,17 +118,22 @@ enum CryptoCore {
         input: Data,
         transcript: Data
     ) -> (chainingKey: Data, messageKey: SymmetricKey) {
-        let salt = chainingKey
-        let okm = HKDF<SHA256>.deriveKey(
-            inputKeyMaterial: SymmetricKey(data: input),
-            salt: salt,
-            info: Data("blau-p2p mixkey".utf8) + transcript,
-            outputByteCount: 64
-        )
-        let bytes = okm.withUnsafeBytes { Data($0) }
-        let newCK = bytes.prefix(32)
-        let mk = SymmetricKey(data: bytes.suffix(32))
-        return (Data(newCK), mk)
+        let infoCount = mixKeyLabel.count + transcript.count
+        let okm = withUnsafeTemporaryAllocation(byteCount: infoCount, alignment: 1) { buffer in
+            mixKeyLabel.withUnsafeBytes { label in
+                UnsafeMutableRawBufferPointer(rebasing: buffer[0..<mixKeyLabel.count]).copyMemory(from: label)
+            }
+            transcript.withUnsafeBytes { hash in
+                UnsafeMutableRawBufferPointer(rebasing: buffer[mixKeyLabel.count..<infoCount]).copyMemory(from: hash)
+            }
+            return HKDF<SHA256>.deriveKey(
+                inputKeyMaterial: SymmetricKey(data: input),
+                salt: chainingKey,
+                info: UnsafeRawBufferPointer(buffer),
+                outputByteCount: 64
+            )
+        }
+        return splitMixKeyOutput(okm)
     }
 
     /// Final split: derive the two directional transport keys and their 96-bit
@@ -93,33 +143,102 @@ enum CryptoCore {
     /// handshake AEAD) fails to open — that is the authentication guarantee.
     static func splitTransport(
         chainingKey: Data,
+        transcript: SHA256Digest,
+        initiatorStaticRaw: Data,
+        responderStaticRaw: Data
+    ) -> TransportKeys {
+        let labelCount = splitLabel.count
+        let hashCount = SHA256.byteCount
+        let initCount = initiatorStaticRaw.count
+        let respCount = responderStaticRaw.count
+        let infoCount = labelCount + hashCount + initCount + respCount
+
+        let okm = withUnsafeTemporaryAllocation(byteCount: infoCount, alignment: 1) { buffer in
+            var offset = 0
+            splitLabel.withUnsafeBytes { src in
+                UnsafeMutableRawBufferPointer(rebasing: buffer[offset..<(offset + labelCount)]).copyMemory(from: src)
+            }
+            offset += labelCount
+            transcript.withUnsafeBytes { src in
+                UnsafeMutableRawBufferPointer(rebasing: buffer[offset..<(offset + hashCount)]).copyMemory(from: src)
+            }
+            offset += hashCount
+            initiatorStaticRaw.withUnsafeBytes { src in
+                UnsafeMutableRawBufferPointer(rebasing: buffer[offset..<(offset + initCount)]).copyMemory(from: src)
+            }
+            offset += initCount
+            responderStaticRaw.withUnsafeBytes { src in
+                UnsafeMutableRawBufferPointer(rebasing: buffer[offset..<(offset + respCount)]).copyMemory(from: src)
+            }
+            // 2 keys (32 each) + 2 base nonces (12 each) = 88 bytes.
+            return HKDF<SHA256>.deriveKey(
+                inputKeyMaterial: SymmetricKey(data: chainingKey),
+                salt: emptySalt,
+                info: UnsafeRawBufferPointer(buffer),
+                outputByteCount: 88
+            )
+        }
+        return splitTransportOutput(okm)
+    }
+
+    static func splitTransport(
+        chainingKey: Data,
         transcript: Data,
         initiatorStatic: Curve25519.KeyAgreement.PublicKey,
         responderStatic: Curve25519.KeyAgreement.PublicKey
     ) -> TransportKeys {
-        var info = Data("blau-p2p split v1".utf8)
-        info.append(transcript)
-        info.append(initiatorStatic.rawRepresentation)
-        info.append(responderStatic.rawRepresentation)
+        let initiatorRaw = initiatorStatic.rawRepresentation
+        let responderRaw = responderStatic.rawRepresentation
+        let infoCount = splitLabel.count + transcript.count + initiatorRaw.count + responderRaw.count
 
-        // 2 keys (32 each) + 2 base nonces (12 each) = 88 bytes.
-        let okm = HKDF<SHA256>.deriveKey(
-            inputKeyMaterial: SymmetricKey(data: chainingKey),
-            salt: Data(),
-            info: info,
-            outputByteCount: 88
-        )
-        let bytes = okm.withUnsafeBytes { Data($0) }
-        let kI2R = SymmetricKey(data: bytes[0..<32])
-        let kR2I = SymmetricKey(data: bytes[32..<64])
-        let nI2R = Data(bytes[64..<76])
-        let nR2I = Data(bytes[76..<88])
-        return TransportKeys(
-            initiatorToResponderKey: kI2R,
-            responderToInitiatorKey: kR2I,
-            initiatorToResponderBaseNonce: nI2R,
-            responderToInitiatorBaseNonce: nR2I
-        )
+        let okm = withUnsafeTemporaryAllocation(byteCount: infoCount, alignment: 1) { buffer in
+            var offset = 0
+            splitLabel.withUnsafeBytes { src in
+                UnsafeMutableRawBufferPointer(rebasing: buffer[offset..<(offset + splitLabel.count)]).copyMemory(from: src)
+            }
+            offset += splitLabel.count
+            transcript.withUnsafeBytes { src in
+                UnsafeMutableRawBufferPointer(rebasing: buffer[offset..<(offset + transcript.count)]).copyMemory(from: src)
+            }
+            offset += transcript.count
+            initiatorRaw.withUnsafeBytes { src in
+                UnsafeMutableRawBufferPointer(rebasing: buffer[offset..<(offset + initiatorRaw.count)]).copyMemory(from: src)
+            }
+            offset += initiatorRaw.count
+            responderRaw.withUnsafeBytes { src in
+                UnsafeMutableRawBufferPointer(rebasing: buffer[offset..<(offset + responderRaw.count)]).copyMemory(from: src)
+            }
+            return HKDF<SHA256>.deriveKey(
+                inputKeyMaterial: SymmetricKey(data: chainingKey),
+                salt: emptySalt,
+                info: UnsafeRawBufferPointer(buffer),
+                outputByteCount: 88
+            )
+        }
+        return splitTransportOutput(okm)
+    }
+
+    private static func splitMixKeyOutput(_ okm: SymmetricKey) -> (chainingKey: Data, messageKey: SymmetricKey) {
+        okm.withUnsafeBytes { raw in
+            let newCK = Data(raw[0..<32])
+            let mk = SymmetricKey(data: UnsafeRawBufferPointer(rebasing: raw[32..<64]))
+            return (newCK, mk)
+        }
+    }
+
+    private static func splitTransportOutput(_ okm: SymmetricKey) -> TransportKeys {
+        okm.withUnsafeBytes { raw in
+            let kI2R = SymmetricKey(data: UnsafeRawBufferPointer(rebasing: raw[0..<32]))
+            let kR2I = SymmetricKey(data: UnsafeRawBufferPointer(rebasing: raw[32..<64]))
+            let nI2R = Data(raw[64..<76])
+            let nR2I = Data(raw[76..<88])
+            return TransportKeys(
+                initiatorToResponderKey: kI2R,
+                responderToInitiatorKey: kR2I,
+                initiatorToResponderBaseNonce: nI2R,
+                responderToInitiatorBaseNonce: nR2I
+            )
+        }
     }
 }
 

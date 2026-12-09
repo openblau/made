@@ -38,7 +38,7 @@ final class MinimapLineFragmentView: LineFragmentView {
     /// Prepare the view for reuse, clearing cached drawing runs.
     override func prepareForReuse() {
         super.prepareForReuse()
-        drawingRuns.removeAll()
+        drawingRuns.removeAll(keepingCapacity: true)
     }
 
     /// Set the new line fragment, and calculate drawing runs for drawing the fragment in the view.
@@ -77,6 +77,9 @@ final class MinimapLineFragmentView: LineFragmentView {
         textStorage: NSTextStorage,
         fragmentRange: NSRange
     ) {
+        // Hoist the non-copying backing NSString outside the per-character loop
+        // so we never bridge `textStorage.string` per character.
+        let ns: NSString = textStorage.mutableString
         while position < max {
             var longestRange: NSRange = .notFound
             defer { position = longestRange.max }
@@ -90,29 +93,41 @@ final class MinimapLineFragmentView: LineFragmentView {
                 continue
             }
 
+            let runLen = longestRange.length
+            guard runLen > 0, longestRange.max <= ns.length else { continue }
+
             // Now that we have the foreground color for drawing, filter our runs to only include non-whitespace
             // characters
-            var range: NSRange = .notFound
-            for idx in longestRange.location..<longestRange.max {
-                let char = (textStorage.string as NSString).character(at: idx)
-                if let scalar = UnicodeScalar(char), CharacterSet.whitespacesAndNewlines.contains(scalar) {
-                    // Whitespace
-                    if range != .notFound {
-                        appendDrawingRun(color: foregroundColor, range: range, fragmentRange: fragmentRange)
-                        range = .notFound
+            withUnsafeTemporaryAllocation(of: UInt16.self, capacity: runLen) { buf in
+                guard let base = buf.baseAddress else { return }
+                ns.getCharacters(base, range: longestRange)
+                var range: NSRange = .notFound
+                for offset in 0..<runLen {
+                    let char = base[offset]
+                    let isWhitespace: Bool
+                    if char < 0x80 {
+                        isWhitespace = char == 0x20 || char == 0x09 || char == 0x0A
+                            || char == 0x0D || char == 0x0B || char == 0x0C
+                    } else if let scalar = UnicodeScalar(char) {
+                        isWhitespace = CharacterSet.whitespacesAndNewlines.contains(scalar)
+                    } else {
+                        isWhitespace = false
                     }
-                } else {
-                    // Not whitespace
-                    if range == .notFound {
+                    let idx = longestRange.location + offset
+                    if isWhitespace {
+                        if range != .notFound {
+                            appendDrawingRun(color: foregroundColor, range: range, fragmentRange: fragmentRange)
+                            range = .notFound
+                        }
+                    } else if range == .notFound {
                         range = NSRange(location: idx, length: 1)
                     } else {
                         range = NSRange(start: range.location, end: idx + 1)
                     }
                 }
-            }
-
-            if range != .notFound {
-                appendDrawingRun(color: foregroundColor, range: range, fragmentRange: fragmentRange)
+                if range != .notFound {
+                    appendDrawingRun(color: foregroundColor, range: range, fragmentRange: fragmentRange)
+                }
             }
         }
     }

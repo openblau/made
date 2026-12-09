@@ -1,10 +1,27 @@
 import AppKit
 import GhosttyKit
+import Synchronization
 
 // MARK: - Ghostty App Singleton
 
 /// Manages the global Ghostty app instance. One per process.
 final class GhosttyRuntime: @unchecked Sendable {
+    struct SurfaceHandlers: Sendable {
+        let onNeedsDisplay: @Sendable () -> Void
+        let onWorkingDirectoryDidChange: @Sendable (String) -> Void
+        let onBellDidRing: @Sendable () -> Void
+    }
+
+    private static let initializedState = Mutex(false)
+    private static let pendingZoomFactor = Mutex<Double>(1.0)
+    static var isInitialized: Bool { initializedState.withLock { $0 } }
+
+    static func updateUserZoomFactorIfInitialized(_ factor: Double) {
+        pendingZoomFactor.withLock { $0 = factor }
+        if isInitialized {
+            shared.userZoomFactor = factor
+        }
+    }
     static let shared = GhosttyRuntime()
     static let terminalBackgroundColor = PilotPageCard.darkFillColor
     static let terminalBackgroundHex = "#" + String(repeating: String(format: "%02x", PilotPageCard.darkFillChannel), count: 3)
@@ -18,10 +35,12 @@ final class GhosttyRuntime: @unchecked Sendable {
     }
     private static let defaultTerminalFontSizePoints: CGFloat = 13.0
     private static let nativeDisplayModeFlag: UInt32 = 0x02000000
+    private static let displaySizeCache = Mutex<[CGDirectDisplayID: CGSize]>([:])
 
     private(set) var app: ghostty_app_t?
     private(set) var config: ghostty_config_t?
     private(set) var baseFontSizePoints: CGFloat = 13.0
+    private let surfaceHandlers = Mutex<[UInt: SurfaceHandlers]>([:])
 
     /// IDE-wide zoom factor (driven by ⌘+/⌘-/⌘0). Multiplied into
     /// `terminalFontSize` on top of the screen-density scale. Setting
@@ -35,6 +54,8 @@ final class GhosttyRuntime: @unchecked Sendable {
     }
 
     private init() {
+        Self.initializedState.withLock { $0 = true }
+        self.userZoomFactor = Self.pendingZoomFactor.withLock { $0 }
         // Initialize the Ghostty library
         ghostty_init(0, nil)
 
@@ -113,6 +134,25 @@ final class GhosttyRuntime: @unchecked Sendable {
             guard let app = self?.app else { return }
             ghostty_app_set_focus(app, false)
         }
+        NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            Self.displaySizeCache.withLock { $0.removeAll(keepingCapacity: true) }
+        }
+    }
+
+    func registerSurface(_ surfaceID: UInt, handlers: SurfaceHandlers) {
+        surfaceHandlers.withLock { $0[surfaceID] = handlers }
+    }
+
+    func unregisterSurface(_ surfaceID: UInt) {
+        surfaceHandlers.withLock { _ = $0.removeValue(forKey: surfaceID) }
+    }
+
+    private func surfaceHandler(for surfaceID: UInt) -> SurfaceHandlers? {
+        surfaceHandlers.withLock { $0[surfaceID] }
     }
 
     func tick() {
@@ -209,29 +249,25 @@ final class GhosttyRuntime: @unchecked Sendable {
     private static func handleAction(_ app: ghostty_app_t?, target: ghostty_target_s, action: ghostty_action_s) -> Bool {
         switch action.tag {
         case GHOSTTY_ACTION_RENDER:
-            NotificationCenter.default.post(name: .ghosttyNeedsDisplay, object: nil, userInfo: ["surfaceID": UInt(bitPattern: target.target.surface)])
+            let surfaceID = UInt(bitPattern: target.target.surface)
+            if let handler = GhosttyRuntime.shared.surfaceHandler(for: surfaceID) {
+                handler.onNeedsDisplay()
+            }
             return true
         case GHOSTTY_ACTION_PWD:
             guard target.tag == GHOSTTY_TARGET_SURFACE else { return true }
             guard let pwd = action.action.pwd.pwd else { return true }
             let surfaceID = UInt(bitPattern: target.target.surface)
-            NotificationCenter.default.post(
-                name: .ghosttyWorkingDirectoryDidChange,
-                object: nil,
-                userInfo: [
-                    "surfaceID": surfaceID,
-                    "pwd": String(cString: pwd),
-                ]
-            )
+            if let handler = GhosttyRuntime.shared.surfaceHandler(for: surfaceID) {
+                handler.onWorkingDirectoryDidChange(String(cString: pwd))
+            }
             return true
         case GHOSTTY_ACTION_RING_BELL:
             guard target.tag == GHOSTTY_TARGET_SURFACE else { return true }
             let surfaceID = UInt(bitPattern: target.target.surface)
-            NotificationCenter.default.post(
-                name: .ghosttyBellDidRing,
-                object: nil,
-                userInfo: ["surfaceID": surfaceID]
-            )
+            if let handler = GhosttyRuntime.shared.surfaceHandler(for: surfaceID) {
+                handler.onBellDidRing()
+            }
             return true
         case GHOSTTY_ACTION_SET_TITLE, GHOSTTY_ACTION_CELL_SIZE, GHOSTTY_ACTION_MOUSE_SHAPE,
              GHOSTTY_ACTION_MOUSE_VISIBILITY, GHOSTTY_ACTION_MOUSE_OVER_LINK,
@@ -290,6 +326,9 @@ final class GhosttyRuntime: @unchecked Sendable {
 
     private static func nativeLogicalDisplaySize(for screen: NSScreen) -> CGSize? {
         guard let displayID = displayID(for: screen) else { return nil }
+        if let cached = displaySizeCache.withLock({ $0[displayID] }) {
+            return cached
+        }
 
         let options = [kCGDisplayShowDuplicateLowResolutionModes: kCFBooleanTrue] as CFDictionary
         guard let modes = CGDisplayCopyAllDisplayModes(displayID, options) as? [CGDisplayMode],
@@ -297,16 +336,19 @@ final class GhosttyRuntime: @unchecked Sendable {
             return nil
         }
 
+        let resolved: CGSize
         let nativeModes = modes.filter { ($0.ioFlags & nativeDisplayModeFlag) != 0 }
         if let smallestNativeMode = nativeModes.min(by: { pointArea(of: $0) < pointArea(of: $1) }) {
-            return pointSize(for: smallestNativeMode)
+            resolved = pointSize(for: smallestNativeMode)
+        } else {
+            let backingScale = max(screen.backingScaleFactor, 1.0)
+            let pixelWidth = CGFloat(CGDisplayPixelsWide(displayID))
+            let pixelHeight = CGFloat(CGDisplayPixelsHigh(displayID))
+            guard pixelWidth > 0, pixelHeight > 0 else { return nil }
+            resolved = CGSize(width: pixelWidth / backingScale, height: pixelHeight / backingScale)
         }
-
-        let backingScale = max(screen.backingScaleFactor, 1.0)
-        let pixelWidth = CGFloat(CGDisplayPixelsWide(displayID))
-        let pixelHeight = CGFloat(CGDisplayPixelsHigh(displayID))
-        guard pixelWidth > 0, pixelHeight > 0 else { return nil }
-        return CGSize(width: pixelWidth / backingScale, height: pixelHeight / backingScale)
+        displaySizeCache.withLock { $0[displayID] = resolved }
+        return resolved
     }
 
     private static func displayID(for screen: NSScreen) -> CGDirectDisplayID? {

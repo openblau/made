@@ -224,7 +224,6 @@ final class AgenticUseViewController: NSViewController, PilotPanePresenting, Pil
 }
 
 enum AgenticUseLayout {
-    static let cardPadding = PilotPageLayout.margin
     static let gap: CGFloat = 8
     enum TextStyle {
         case display, title, body, meta, caption
@@ -316,6 +315,22 @@ final class AgenticUseDashboard: AgenticUseFlippedView {
     private var pendingLayoutTransition = false
     private var layoutWidth: CGFloat = 0
     private var layoutZoom: CGFloat = 0
+    private var heightGeneration = 0
+
+    private struct CachedHeights {
+        let width: CGFloat
+        let zoom: CGFloat
+        let generation: Int
+        let twoColumns: Bool
+        let kpis: CGFloat
+        let chart: CGFloat
+        let flow: CGFloat
+        let insights: CGFloat
+        let breakdown: CGFloat
+        let models: CGFloat
+        let total: CGFloat
+    }
+    private var cachedHeights: CachedHeights?
 
     init(snapshot: AgenticUseSnapshot, pricingStatus: String) {
         self.snapshot = snapshot
@@ -328,7 +343,12 @@ final class AgenticUseDashboard: AgenticUseFlippedView {
         insights = AgenticUseInsightsView(insights: AgenticUseInsights.make(from: snapshot))
         super.init(frame: .zero)
         for child in [kpis, chart, flow, breakdown, models, insights, footnote] { addSubview(child) }
-        models.onHeightChange = { [weak self] in self?.resizeDocument() }
+        models.onHeightChange = { [weak self] in
+            guard let self else { return }
+            self.heightGeneration &+= 1
+            self.cachedHeights = nil
+            self.resizeDocument()
+        }
         footnote.textColor = .secondaryLabelColor
         footnote.isSelectable = true
         updateFootnote()
@@ -348,6 +368,8 @@ final class AgenticUseDashboard: AgenticUseFlippedView {
             kpis.update(snapshot: snapshot); chart.update(snapshot: snapshot); flow.update(snapshot: snapshot)
             breakdown.update(snapshot: snapshot); models.update(snapshot: snapshot)
             insights.update(insights: AgenticUseInsights.make(from: snapshot))
+            heightGeneration &+= 1
+            cachedHeights = nil
         }
         updateFootnote()
         resizeDocument()
@@ -357,6 +379,8 @@ final class AgenticUseDashboard: AgenticUseFlippedView {
             + (snapshot.hasUnpricedModels ? "\n* Partial total: \(AgenticUseFormat.tokens(snapshot.unpricedTokens)) tokens have no published rate." : "")
     }
     func refreshTypography() {
+        heightGeneration &+= 1
+        cachedHeights = nil
         for child in subviews { child.needsLayout = true; child.needsDisplay = true }
         resizeDocument()
     }
@@ -365,16 +389,38 @@ final class AgenticUseDashboard: AgenticUseFlippedView {
         setFrameSize(NSSize(width: bounds.width, height: pendingLayoutTransition ? max(bounds.height, height) : height))
         needsLayout = true
     }
-    func contentHeight(for width: CGFloat) -> CGFloat {
+    private func panelHeights(for width: CGFloat) -> CachedHeights {
+        let zoom = AgenticUseLayout.zoom
+        if let cached = cachedHeights,
+           cached.width == width, cached.zoom == zoom, cached.generation == heightGeneration {
+            return cached
+        }
         let margin = PilotPageLayout.pageInsets.top
         let gap = PilotPageLayout.sectionGap
         let inner = max(0, width - 2 * PilotPageLayout.pageInsets.left)
-        let top = kpis.preferredHeight(for: inner) + chart.preferredHeight(for: inner) + margin + 2 * gap
+        let kpisH = kpis.preferredHeight(for: inner)
+        let chartH = chart.preferredHeight(for: inner)
         let twoColumns = usesTwoColumns(for: width)
         let column = twoColumns ? (inner - gap) / 2 : inner
-        let left = flow.preferredHeight(for: column) + insights.preferredHeight(for: column) + gap
-        let right = breakdown.preferredHeight(for: column) + models.preferredHeight(for: column) + gap
-        return top + (twoColumns ? max(left, right) : left + right + gap) + gap + 64 * AgenticUseLayout.zoom + margin
+        let flowH = flow.preferredHeight(for: column)
+        let insightsH = insights.preferredHeight(for: column)
+        let breakdownH = breakdown.preferredHeight(for: column)
+        let modelsH = models.preferredHeight(for: column)
+        let left = flowH + insightsH + gap
+        let right = breakdownH + modelsH + gap
+        let total = kpisH + chartH + margin + 2 * gap
+            + (twoColumns ? max(left, right) : left + right + gap)
+            + gap + 64 * zoom + margin
+        let result = CachedHeights(
+            width: width, zoom: zoom, generation: heightGeneration, twoColumns: twoColumns,
+            kpis: kpisH, chart: chartH, flow: flowH, insights: insightsH,
+            breakdown: breakdownH, models: modelsH, total: total
+        )
+        cachedHeights = result
+        return result
+    }
+    func contentHeight(for width: CGFloat) -> CGFloat {
+        panelHeights(for: width).total
     }
     override func layout() {
         super.layout()
@@ -389,25 +435,26 @@ final class AgenticUseDashboard: AgenticUseFlippedView {
         let margin = PilotPageLayout.pageInsets.top
         let gap = PilotPageLayout.sectionGap
         let width = max(0, bounds.width - 2 * PilotPageLayout.pageInsets.left)
+        let heights = panelHeights(for: bounds.width)
         var y = margin
         func place(_ child: NSView, height: CGFloat) {
             child.frame = NSRect(x: PilotPageLayout.pageInsets.left, y: y, width: width, height: height)
             y += height + gap
         }
-        place(kpis, height: kpis.preferredHeight(for: width))
-        place(chart, height: chart.preferredHeight(for: width))
-        if usesTwoColumns(for: bounds.width) {
+        place(kpis, height: heights.kpis)
+        place(chart, height: heights.chart)
+        if heights.twoColumns {
             let column = (width - gap) / 2
-            flow.frame = NSRect(x: PilotPageLayout.pageInsets.left, y: y, width: column, height: flow.preferredHeight(for: column))
-            insights.frame = NSRect(x: PilotPageLayout.pageInsets.left, y: flow.frame.maxY + gap, width: column, height: insights.preferredHeight(for: column))
-            breakdown.frame = NSRect(x: PilotPageLayout.pageInsets.left + gap + column, y: y, width: column, height: breakdown.preferredHeight(for: column))
-            models.frame = NSRect(x: PilotPageLayout.pageInsets.left + gap + column, y: breakdown.frame.maxY + gap, width: column, height: models.preferredHeight(for: column))
+            flow.frame = NSRect(x: PilotPageLayout.pageInsets.left, y: y, width: column, height: heights.flow)
+            insights.frame = NSRect(x: PilotPageLayout.pageInsets.left, y: flow.frame.maxY + gap, width: column, height: heights.insights)
+            breakdown.frame = NSRect(x: PilotPageLayout.pageInsets.left + gap + column, y: y, width: column, height: heights.breakdown)
+            models.frame = NSRect(x: PilotPageLayout.pageInsets.left + gap + column, y: breakdown.frame.maxY + gap, width: column, height: heights.models)
             y = max(insights.frame.maxY, models.frame.maxY) + gap
         } else {
-            place(flow, height: flow.preferredHeight(for: width))
-            place(breakdown, height: breakdown.preferredHeight(for: width))
-            place(models, height: models.preferredHeight(for: width))
-            place(insights, height: insights.preferredHeight(for: width))
+            place(flow, height: heights.flow)
+            place(breakdown, height: heights.breakdown)
+            place(models, height: heights.models)
+            place(insights, height: heights.insights)
         }
         footnote.font = AgenticUseLayout.font(.meta)
         footnote.frame = NSRect(x: PilotPageLayout.pageInsets.left, y: y, width: width, height: 64 * AgenticUseLayout.zoom)

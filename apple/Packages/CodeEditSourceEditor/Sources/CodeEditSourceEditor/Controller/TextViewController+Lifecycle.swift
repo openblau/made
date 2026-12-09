@@ -7,6 +7,7 @@
 
 import CodeEditTextView
 import AppKit
+import Combine
 
 extension TextViewController {
     override public func viewWillAppear() {
@@ -110,11 +111,26 @@ extension TextViewController {
         ])
     }
 
+    private func observeNotification(
+        _ name: Notification.Name,
+        object: Any?,
+        using block: @escaping (Notification) -> Void
+    ) {
+        let token = NotificationCenter.default.addObserver(
+            forName: name,
+            object: object,
+            queue: .main,
+            using: block
+        )
+        AnyCancellable {
+            NotificationCenter.default.removeObserver(token)
+        }.store(in: &cancellables)
+    }
+
     func setUpOnScrollChangeObserver() {
-        NotificationCenter.default.addObserver(
-            forName: NSView.boundsDidChangeNotification,
-            object: scrollView.contentView,
-            queue: .main
+        observeNotification(
+            NSView.boundsDidChangeNotification,
+            object: scrollView.contentView
         ) { [weak self] notification in
             guard let clipView = notification.object as? NSClipView else { return }
             self?.gutterView.needsDisplay = true
@@ -124,10 +140,9 @@ extension TextViewController {
     }
 
     func setUpOnScrollViewFrameChangeObserver() {
-        NotificationCenter.default.addObserver(
-            forName: NSView.frameDidChangeNotification,
-            object: scrollView.contentView,
-            queue: .main
+        observeNotification(
+            NSView.frameDidChangeNotification,
+            object: scrollView.contentView
         ) { [weak self] _ in
             self?.gutterView.needsDisplay = true
             self?.emphasisManager?.removeEmphases(for: EmphasisGroup.brackets)
@@ -137,10 +152,9 @@ extension TextViewController {
     }
 
     func setUpTextViewFrameChangeObserver() {
-        NotificationCenter.default.addObserver(
-            forName: NSView.frameDidChangeNotification,
-            object: textView,
-            queue: .main
+        observeNotification(
+            NSView.frameDidChangeNotification,
+            object: textView
         ) { [weak self] _ in
             guard let self else { return }
             self.gutterView.frame.size.height = self.textView.frame.height + 10
@@ -153,10 +167,9 @@ extension TextViewController {
     }
 
     func setUpSelectionChangedObserver() {
-        NotificationCenter.default.addObserver(
-            forName: TextSelectionManager.selectionChangedNotification,
-            object: textView.selectionManager,
-            queue: .main
+        observeNotification(
+            TextSelectionManager.selectionChangedNotification,
+            object: textView.selectionManager
         ) { [weak self] _ in
             self?.updateCursorPosition()
             self?.emphasizeSelectionPairs()

@@ -19,6 +19,14 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
     private var generation = 0
     private var lastDimensions: DroneResizeBody?
     private let resizeCoordinator = DroneTerminalResizeCoordinator()
+    private var renderedContents = ""
+    private var outputAttributes: [NSAttributedString.Key: Any] = [
+        .font: PilotTypography.font(size: 13, monospaced: true),
+        .foregroundColor: NSColor.white,
+    ]
+    private var lastRenderInstant: ContinuousClock.Instant?
+    private var coalescedRenderTask: Task<Void, Never>?
+    private static let renderCoalesceInterval: Duration = .milliseconds(16)
 
     init(pane: Pane, provider: TerminalSessionProvider = .shared) {
         self.pane = pane
@@ -95,8 +103,13 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
     @objc private func updateFonts() {
         nameLabel.font = PilotTypography.font(size: 12, weight: .semibold)
         statusLabel.font = PilotTypography.font(size: 11)
-        output.font = PilotTypography.font(size: 13, monospaced: true)
-        input.font = PilotTypography.font(size: 13, monospaced: true)
+        let monospaced = PilotTypography.font(size: 13, monospaced: true)
+        output.font = monospaced
+        outputAttributes = [
+            .font: monospaced,
+            .foregroundColor: NSColor.white,
+        ]
+        input.font = monospaced
         sendButton.font = PilotTypography.font(size: 13)
         retryButton.font = PilotTypography.font(size: 13)
     }
@@ -108,12 +121,14 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
         if active {
             _ = view
             presentation.start()
-            refreshPresentation()
+            refreshPresentation(immediateRender: true)
             if isSelected, let window = view.window,
                window.firstResponder == nil || window.firstResponder === window.contentView {
                 focusPaneInput()
             }
         } else {
+            coalescedRenderTask?.cancel()
+            coalescedRenderTask = nil
             resizeCoordinator.cancel()
             presentation.stop()
         }
@@ -135,7 +150,7 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
         resizeRemoteTerminal()
     }
 
-    private func refreshPresentation() {
+    private func refreshPresentation(immediateRender: Bool = false) {
         guard isViewLoaded, !closed else { return }
         statusLabel.stringValue = presentation.status
         retryButton.isHidden = presentation.status == "Connecting…" || presentation.status == "Connected"
@@ -143,7 +158,7 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
             resizeCoordinator.cancel()
             lastDimensions = nil
         }
-        if active { renderOutput() }
+        if active { scheduleRenderOutput(immediate: immediateRender) }
         updateControls()
         resizeRemoteTerminal()
     }
@@ -167,25 +182,133 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
         }
     }
 
+    private func scheduleRenderOutput(immediate: Bool) {
+        let now = ContinuousClock.now
+        if immediate || lastRenderInstant.map({ now - $0 >= Self.renderCoalesceInterval }) ?? true {
+            coalescedRenderTask?.cancel()
+            coalescedRenderTask = nil
+            renderOutput()
+            lastRenderInstant = now
+            return
+        }
+        guard coalescedRenderTask == nil else { return }
+        coalescedRenderTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: Self.renderCoalesceInterval)
+            guard let self, !Task.isCancelled, self.active, !self.closed else { return }
+            self.coalescedRenderTask = nil
+            self.renderOutput()
+            self.lastRenderInstant = ContinuousClock.now
+        }
+    }
+
     private func renderOutput() {
         let latestOutput = presentation.contents
-        guard output.string != latestOutput else { return }
+        guard renderedContents != latestOutput else { return }
         let followsOutput = scroll.contentView.bounds.maxY >= output.bounds.maxY - 24
-        let selection = output.selectedRange()
-        let previous = output.string
-        if latestOutput.utf16.starts(with: previous.utf16), let storage = output.textStorage {
-            let suffix = (latestOutput as NSString).substring(from: previous.utf16.count)
-            storage.append(NSAttributedString(string: suffix, attributes: [
-                .font: output.font ?? PilotTypography.font(size: 13, monospaced: true),
-                .foregroundColor: NSColor.white,
-            ]))
+        var selection = output.selectedRange()
+        let previous = renderedContents
+        if let storage = output.textStorage, !previous.isEmpty {
+            let prevUTF8Count = previous.utf8.count
+            if latestOutput.utf8.count >= prevUTF8Count,
+               Self.utf8HasPrefix(latestOutput, prefix: previous) {
+                let suffixStart = latestOutput.utf8.index(latestOutput.startIndex, offsetBy: prevUTF8Count)
+                if suffixStart < latestOutput.endIndex {
+                    storage.append(NSAttributedString(
+                        string: String(latestOutput[suffixStart...]),
+                        attributes: outputAttributes
+                    ))
+                }
+            } else if let delta = Self.rollingDelta(from: previous, to: latestOutput) {
+                storage.beginEditing()
+                if delta.trimmedUTF16Count > 0 {
+                    storage.deleteCharacters(in: NSRange(location: 0, length: delta.trimmedUTF16Count))
+                }
+                if !delta.appended.isEmpty {
+                    storage.append(NSAttributedString(string: delta.appended, attributes: outputAttributes))
+                }
+                storage.endEditing()
+                let shiftedStart = max(0, selection.location - delta.trimmedUTF16Count)
+                let clippedDelta = max(0, delta.trimmedUTF16Count - selection.location)
+                selection = NSRange(
+                    location: shiftedStart,
+                    length: max(0, selection.length - clippedDelta)
+                )
+            } else {
+                output.string = latestOutput
+            }
         } else {
             output.string = latestOutput
         }
-        let length = output.string.utf16.count
+        renderedContents = latestOutput
+        let length = output.textStorage?.length ?? latestOutput.utf16.count
         let start = min(selection.location, length)
         output.setSelectedRange(NSRange(location: start, length: min(selection.length, length - start)))
         if followsOutput { output.scrollToEndOfDocument(nil) }
+    }
+
+    private static func utf8HasPrefix(_ string: String, prefix: String) -> Bool {
+        var lhs = string
+        var rhs = prefix
+        return lhs.withUTF8 { haystack in
+            rhs.withUTF8 { needle in
+                guard haystack.count >= needle.count else { return false }
+                guard !needle.isEmpty else { return true }
+                guard let hBase = haystack.baseAddress, let nBase = needle.baseAddress else { return false }
+                return memcmp(hBase, nBase, needle.count) == 0
+            }
+        }
+    }
+
+    /// Computes `(trimmedUTF16Count, appended)` when rolling scrollback dropped
+    /// a prefix of `previous` and appended a suffix in `latest`, avoiding a full
+    /// 256 KiB `NSTextView` replacement and TextKit relayout.
+    private static func rollingDelta(
+        from previous: String,
+        to latest: String
+    ) -> (trimmedUTF16Count: Int, appended: String)? {
+        let prevNS = previous as NSString
+        let latestNS = latest as NSString
+        let prevLen = prevNS.length
+        let latestLen = latestNS.length
+        guard prevLen > 0, latestLen > 0 else { return nil }
+        // Anchor on the first 64 UTF-16 code units of `latest` (aligned off surrogate pairs).
+        var anchorLen = min(64, latestLen)
+        if anchorLen < latestLen,
+           CFStringIsSurrogateHighCharacter(latestNS.character(at: anchorLen - 1)) {
+            anchorLen -= 1
+        }
+        guard anchorLen > 0 else { return nil }
+        let anchor = latestNS.substring(to: anchorLen)
+        // A rolling trim drops at most one bounded chunk plus burst (~128 KiB).
+        let searchLimit = min(prevLen, max(anchorLen, 131_072))
+        var searchStart = 0
+        var attempts = 0
+        while attempts < 8, searchStart + anchorLen <= searchLimit {
+            attempts += 1
+            let found = prevNS.range(
+                of: anchor,
+                options: [.literal],
+                range: NSRange(location: searchStart, length: searchLimit - searchStart)
+            )
+            guard found.location != NSNotFound else { return nil }
+            let trimUTF16 = found.location
+            let overlapUTF16 = prevLen - trimUTF16
+            if overlapUTF16 > 0, overlapUTF16 <= latestLen {
+                let tailMatches = prevNS.compare(
+                    latestNS.substring(to: overlapUTF16),
+                    options: [.literal],
+                    range: NSRange(location: trimUTF16, length: overlapUTF16)
+                ) == .orderedSame
+                if tailMatches {
+                    let appended = overlapUTF16 < latestLen
+                        ? latestNS.substring(from: overlapUTF16)
+                        : ""
+                    return (trimUTF16, appended)
+                }
+            }
+            searchStart = found.location + 1
+        }
+        return nil
     }
 
     private func updateControls() {
@@ -215,6 +338,8 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
     func closePane() {
         closed = true
         generation += 1
+        coalescedRenderTask?.cancel()
+        coalescedRenderTask = nil
         resizeCoordinator.cancel()
         presentation.onUpdate = nil
         presentation.stop()

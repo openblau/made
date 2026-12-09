@@ -1,4 +1,4 @@
-import AppKit
+import Foundation
 
 /// One pinned workspace on the empty-detail quick-jump row.
 ///

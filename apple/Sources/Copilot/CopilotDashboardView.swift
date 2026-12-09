@@ -46,6 +46,7 @@ struct CopilotDashboardView: View {
             .background(Color(.systemGroupedBackground))
             .navigationTitle("Dashboard")
             .navigationBarTitleDisplayMode(.inline)
+            .onAppear { mirror.loadDashboardsIfNeeded() }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     // Neutral glass close control; the sheet's one prominent
@@ -97,9 +98,9 @@ struct CopilotDashboardView: View {
         VStack(alignment: .leading, spacing: LiquidGlassMetrics.Spacing.xSmall) {
             switch selectedFamily {
             case .actions:
-                if let snapshot = mirror.dashboardSnapshots.actions {
+                if let snapshot = mirror.actionsSnapshot, let projection = mirror.actionsProjection {
                     ActionsDashboardActivityCard(
-                        projection: snapshot.activityProjection,
+                        projection: projection,
                         isStale: snapshot.isStale(at: now.timeIntervalSince1970)
                     )
                     if snapshot.runs.isEmpty {
@@ -117,9 +118,9 @@ struct CopilotDashboardView: View {
                     }
                 }
             case .usage:
-                if let snapshot = mirror.dashboardSnapshots.usage {
+                if let snapshot = mirror.usageSnapshot, let projection = mirror.usageProjection {
                     UsageDashboardActivityCard(
-                        projection: snapshot.activityProjection,
+                        projection: projection,
                         isStale: snapshot.isStale(at: now.timeIntervalSince1970)
                     )
                     if snapshot.providers.isEmpty {
@@ -137,9 +138,9 @@ struct CopilotDashboardView: View {
                     }
                 }
             case .runners:
-                if let snapshot = mirror.dashboardSnapshots.runners {
+                if let snapshot = mirror.runnersSnapshot, let projection = mirror.runnersProjection {
                     RunnersDashboardActivityCard(
-                        projection: snapshot.activityProjection,
+                        projection: projection,
                         isStale: snapshot.isStale(at: now.timeIntervalSince1970)
                     )
                     if snapshot.runners.isEmpty {
@@ -274,9 +275,9 @@ struct CopilotDashboardView: View {
 
     private var hasSelectedSnapshot: Bool {
         switch selectedFamily {
-        case .actions: mirror.dashboardSnapshots.actions != nil
-        case .usage: mirror.dashboardSnapshots.usage != nil
-        case .runners: mirror.dashboardSnapshots.runners != nil
+        case .actions: mirror.actionsSnapshot != nil
+        case .usage: mirror.usageSnapshot != nil
+        case .runners: mirror.runnersSnapshot != nil
         }
     }
 
@@ -287,13 +288,13 @@ struct CopilotDashboardView: View {
         do {
             switch family {
             case .actions:
-                guard let snapshot = mirror.dashboardSnapshots.actions else { return }
+                guard let snapshot = mirror.actionsSnapshot else { return }
                 try await activities.toggleActions(snapshot)
             case .usage:
-                guard let snapshot = mirror.dashboardSnapshots.usage else { return }
+                guard let snapshot = mirror.usageSnapshot else { return }
                 try await activities.toggleUsage(snapshot)
             case .runners:
-                guard let snapshot = mirror.dashboardSnapshots.runners else { return }
+                guard let snapshot = mirror.runnersSnapshot else { return }
                 try await activities.toggleRunners(snapshot)
             }
         } catch {

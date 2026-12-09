@@ -38,8 +38,13 @@ extension AgentChatPalette {
 /// brand symbol of `ChatAgent.provider` (the Plan Usage cards use the same).
 @MainActor
 enum AgentModelPickerBrand {
+    private static var imageCache: [ChatAgent: NSImage] = [:]
+
     static func image(for agent: ChatAgent) -> NSImage? {
-        NSImage(named: agent.provider.brandSymbol)
+        if let cached = imageCache[agent] { return cached }
+        guard let img = NSImage(named: agent.provider.brandSymbol) else { return nil }
+        imageCache[agent] = img
+        return img
     }
 
     static func tint(for agent: ChatAgent, emphasized: Bool) -> NSColor {
@@ -132,7 +137,7 @@ final class AgentModelPickerRailButton: NSButton {
 @MainActor
 final class AgentModelEffortCell: NSButton {
     var onPick: () -> Void = {}
-    private let selected: Bool
+    private var selected: Bool
     private var hovering = false
     private var glass: NSGlassEffectView?
     private weak var dragPreview: AgentModelEffortCell?
@@ -144,13 +149,26 @@ final class AgentModelEffortCell: NSButton {
         isBordered = false
         focusRingType = .exterior
         setButtonType(.momentaryChange)
-        toolTip = "\(model) · \(level)"
-        setAccessibilityLabel(toolTip)
         setAccessibilityRole(.radioButton)
-        setAccessibilityValue(selected ? 1 : 0)
         target = self
         action = #selector(pick)
-        updateGlass()
+        configure(model: model, level: level, selected: selected, hidden: false, enabled: true)
+    }
+
+    func configure(model: String, level: String, selected: Bool, hidden: Bool, enabled: Bool) {
+        let label = "\(model) · \(level)"
+        if toolTip != label {
+            toolTip = label
+            setAccessibilityLabel(label)
+        }
+        let changed = self.selected != selected || isHidden != hidden || isEnabled != enabled
+        self.selected = selected
+        isHidden = hidden
+        isEnabled = enabled
+        setAccessibilityValue(selected ? 1 : 0)
+        if changed || glass == nil && selected {
+            updateGlass()
+        }
     }
 
     required init?(coder: NSCoder) { nil }
@@ -350,9 +368,9 @@ final class AgentModelPickerRowView: NSView {
         }
         let nameX = 33 * scale
         let checkWidth = check.isHidden ? 0 : 22 * scale
-        let natural = AgentModelPickerDrawing.fit(nameLabel).width
-        let nameWidth = max(0, min(natural, trailing - nameX - checkWidth))
-        let lineHeight = AgentModelPickerDrawing.fit(nameLabel).height
+        let nameFit = AgentModelPickerDrawing.fit(nameLabel)
+        let nameWidth = max(0, min(nameFit.width, trailing - nameX - checkWidth))
+        let lineHeight = nameFit.height
         nameLabel.frame = NSRect(x: nameX, y: (height - lineHeight) / 2, width: nameWidth, height: lineHeight)
         let checkSize = 14 * scale
         check.frame = NSRect(x: nameLabel.frame.maxX + 8 * scale, y: (height - checkSize) / 2, width: checkSize, height: checkSize)
@@ -426,11 +444,11 @@ final class AgentModelPickerRowView: NSView {
 /// Access so Tab reaches the column; ↑/↓ move between levels.
 @MainActor
 final class AgentModelPickerChoiceButton: NSButton {
-    let choice: AgentModelPickerState.Choice
+    private(set) var choice: AgentModelPickerState.Choice
     var onPress: () -> Void = {}
     var onArrow: (Int) -> Void = { _ in }
     private var hovering = false
-    private let scale: CGFloat
+    private var scale: CGFloat
 
     init(choice: AgentModelPickerState.Choice, enabled: Bool, scale: CGFloat) {
         self.choice = choice
@@ -442,13 +460,21 @@ final class AgentModelPickerChoiceButton: NSButton {
         focusRingType = .exterior
         target = self
         action = #selector(press)
-        isEnabled = enabled
-        toolTip = choice.detail
         setAccessibilityRole(.radioButton)
         setAccessibilityIdentifier("agent-model-picker.reasoning")
+        configure(choice: choice, enabled: enabled, scale: scale)
+    }
+
+    func configure(choice: AgentModelPickerState.Choice, enabled: Bool, scale: CGFloat) {
+        let changed = self.choice != choice || isEnabled != enabled || self.scale != scale
+        self.choice = choice
+        self.scale = scale
+        isEnabled = enabled
+        toolTip = choice.detail
         setAccessibilityLabel(choice.name)
         setAccessibilityValue(choice.isCurrent ? 1 : 0)
         setAccessibilityHelp(choice.detail)
+        if changed { needsDisplay = true }
     }
 
     required init?(coder: NSCoder) { nil }
@@ -618,6 +644,38 @@ final class AgentModelPickerModeButton: NSButton {
         return NSSize(width: text + 48 * scale, height: 28 * scale)
     }
 
+    private struct SymbolTintKey: Hashable {
+        let name: String
+        let pointSize: CGFloat
+        let bold: Bool
+        let warning: Bool
+        let enabled: Bool
+        let dark: Bool
+    }
+    private static var tintedSymbolCache: [SymbolTintKey: NSImage] = [:]
+
+    private func cachedTintedSymbol(
+        name: String, pointSize: CGFloat, weight: NSFont.Weight, warning: Bool, color: NSColor
+    ) -> NSImage? {
+        let dark = AgentChatPalette.isDark(effectiveAppearance)
+        let key = SymbolTintKey(
+            name: name, pointSize: pointSize, bold: weight == .semibold,
+            warning: warning, enabled: isEnabled, dark: dark
+        )
+        if let cached = Self.tintedSymbolCache[key] { return cached }
+        guard let base = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: pointSize, weight: weight)) else { return nil }
+        let tinted = NSImage(size: base.size, flipped: false) { bounds in
+            base.draw(in: bounds)
+            color.set()
+            bounds.fill(using: .sourceAtop)
+            return true
+        }
+        if Self.tintedSymbolCache.count >= 64 { Self.tintedSymbolCache.removeAll(keepingCapacity: true) }
+        Self.tintedSymbolCache[key] = tinted
+        return tinted
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         if isHighlighted {
             AgentModelPickerDrawing.highlight.setFill()
@@ -626,21 +684,25 @@ final class AgentModelPickerModeButton: NSButton {
         let alpha: CGFloat = isEnabled ? 1 : 0.45
         let muted = AgentChatPalette.color(.textMuted).withAlphaComponent(alpha)
         var x = 4 * scale
-        if let shield = NSImage(systemSymbolName: shieldSymbol, accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 13 * scale, weight: .regular)) {
-            let tint = isUnrestricted ? AgentChatPalette.color(.pickerWarning).withAlphaComponent(alpha) : muted
-            AgentModelPickerDrawing.draw(shield, in: NSRect(x: x, y: (bounds.height - shield.size.height) / 2,
-                                                            width: shield.size.width, height: shield.size.height), color: tint)
+        let shieldColor = isUnrestricted ? AgentChatPalette.color(.pickerWarning).withAlphaComponent(alpha) : muted
+        if let shield = cachedTintedSymbol(
+            name: shieldSymbol, pointSize: 13 * scale, weight: .regular, warning: isUnrestricted, color: shieldColor
+        ) {
+            shield.draw(in: NSRect(x: x, y: (bounds.height - shield.size.height) / 2,
+                                   width: shield.size.width, height: shield.size.height),
+                        from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
             x += shield.size.width + 7 * scale
         }
         let attributes: [NSAttributedString.Key: Any] = [.font: labelFont, .foregroundColor: muted]
         let size = (modeName as NSString).size(withAttributes: attributes)
         (modeName as NSString).draw(at: NSPoint(x: x, y: (bounds.height - size.height) / 2), withAttributes: attributes)
-        if let chevron = NSImage(systemSymbolName: "chevron.up", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 9 * scale, weight: .semibold)) {
-            AgentModelPickerDrawing.draw(chevron, in: NSRect(x: bounds.maxX - 4 * scale - chevron.size.width,
-                                                             y: (bounds.height - chevron.size.height) / 2,
-                                                             width: chevron.size.width, height: chevron.size.height), color: muted)
+        if let chevron = cachedTintedSymbol(
+            name: "chevron.up", pointSize: 9 * scale, weight: .semibold, warning: false, color: muted
+        ) {
+            chevron.draw(in: NSRect(x: bounds.maxX - 4 * scale - chevron.size.width,
+                                    y: (bounds.height - chevron.size.height) / 2,
+                                    width: chevron.size.width, height: chevron.size.height),
+                         from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
         }
     }
 

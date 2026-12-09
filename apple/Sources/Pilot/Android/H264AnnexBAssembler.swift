@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Incremental H.264 Annex-B → AVCC access-unit assembler for the raw
@@ -99,10 +100,10 @@ struct H264AnnexBAssembler {
         // Emit every NALU that is terminated by a following start code; keep
         // the unterminated tail and defer moving it until compaction.
         while let next = findStartCode(in: buffer, from: scanOffset) {
-            let nalu = Data(buffer[consumedOffset..<next.index])
+            let naluRange = consumedOffset..<next.index
             consumedOffset = next.index + next.length
             scanOffset = consumedOffset
-            try handle(nalu: nalu, into: &events)
+            try handleNALU(in: naluRange, into: &events)
         }
         scanOffset = max(consumedOffset, buffer.count - 3)
         guard buffer.count - consumedOffset <= Self.maxNALUSize else { throw ParseError.naluTooLarge }
@@ -129,20 +130,27 @@ struct H264AnnexBAssembler {
     mutating func flushTrailing() throws -> [Event] {
         var events: [Event] = []
         if sawFirstStartCode, buffer.count > consumedOffset {
-            buffer.removeSubrange(0..<consumedOffset)
-            let nalu = buffer
-            buffer = Data()
-            consumedOffset = 0
-            scanOffset = 0
-            try handle(nalu: nalu, into: &events)
+            let range = consumedOffset..<buffer.count
+            defer {
+                buffer.removeAll(keepingCapacity: true)
+                consumedOffset = 0
+                scanOffset = 0
+            }
+            try handleNALU(in: range, into: &events)
         }
         flushPendingAccessUnit(into: &events)
         return events
     }
 
     private mutating func compactBufferIfNeeded(incomingByteCount: Int) {
-        guard consumedOffset > 0,
-              consumedOffset >= Self.compactionThreshold || buffer.count + incomingByteCount > Self.maxBufferSize else { return }
+        guard consumedOffset > 0 else { return }
+        if consumedOffset == buffer.count {
+            buffer.removeAll(keepingCapacity: true)
+            consumedOffset = 0
+            scanOffset = 0
+            return
+        }
+        guard consumedOffset >= Self.compactionThreshold || buffer.count + incomingByteCount > Self.maxBufferSize else { return }
         buffer.removeSubrange(0..<consumedOffset)
         scanOffset -= consumedOffset
         consumedOffset = 0
@@ -150,39 +158,72 @@ struct H264AnnexBAssembler {
 
     // MARK: - NALU handling
 
-    private mutating func handle(nalu: Data, into events: inout [Event]) throws {
-        guard let header = nalu.first else { return }  // zero-length NALU: drop
-        guard nalu.count <= Self.maxNALUSize else { throw ParseError.naluTooLarge }
+    private mutating func handleNALU(in range: Range<Int>, into events: inout [Event]) throws {
+        let naluCount = range.count
+        guard naluCount > 0 else { return }  // zero-length NALU: drop
+        guard naluCount <= Self.maxNALUSize else { throw ParseError.naluTooLarge }
+
+        let (header, secondByte): (UInt8, UInt8) = buffer.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                return (0, 0)
+            }
+            let first = base[range.lowerBound]
+            let second = naluCount >= 2 ? base[range.lowerBound + 1] : 0
+            return (first, second)
+        }
         let type = header & 0x1F
 
         switch type {
         case 7:  // SPS
-            guard nalu.count <= Self.maxParameterSetSize else { throw ParseError.parameterSetTooLarge }
+            guard naluCount <= Self.maxParameterSetSize else { throw ParseError.parameterSetTooLarge }
             flushPendingAccessUnit(into: &events)
-            currentSPS = nalu
+            if !bufferSliceEquals(range, currentSPS) {
+                currentSPS = copyBufferSlice(range)
+            }
             tryAnnounceParameterSets(into: &events)
         case 8:  // PPS
-            guard nalu.count <= Self.maxParameterSetSize else { throw ParseError.parameterSetTooLarge }
+            guard naluCount <= Self.maxParameterSetSize else { throw ParseError.parameterSetTooLarge }
             flushPendingAccessUnit(into: &events)
-            currentPPS = nalu
+            if !bufferSliceEquals(range, currentPPS) {
+                currentPPS = copyBufferSlice(range)
+            }
             tryAnnounceParameterSets(into: &events)
         case 1, 5:  // VCL: non-IDR / IDR slice
             // A slice with first_mb_in_slice == 0 starts a new access unit;
             // continuation slices of a multi-slice frame merge into the
             // pending one. screenrecord emits single-slice frames in
             // practice; the multi-slice path is a correctness backstop.
-            let startsAccessUnit = isFirstSliceOfAccessUnit(nalu)
+            let startsAccessUnit = naluCount < 2 || (secondByte & 0x80) != 0
             if pendingContainsVCL, startsAccessUnit {
                 flushPendingAccessUnit(into: &events)
             }
             if !pendingContainsVCL {
                 pendingStartsAccessUnit = startsAccessUnit
             }
-            appendAVCC(nalu)
+            appendAVCC(fromBufferRange: range)
             pendingContainsVCL = true
             if type == 5 { pendingContainsIDR = true }
         default:  // AUD, SEI, filler, …: dropped
             break
+        }
+    }
+
+    private func bufferSliceEquals(_ range: Range<Int>, _ existing: Data?) -> Bool {
+        guard let existing, existing.count == range.count else { return false }
+        return buffer.withUnsafeBytes { bufRaw in
+            existing.withUnsafeBytes { existingRaw in
+                guard let bufBase = bufRaw.baseAddress, let existingBase = existingRaw.baseAddress else {
+                    return range.isEmpty
+                }
+                return Darwin.memcmp(bufBase + range.lowerBound, existingBase, range.count) == 0
+            }
+        }
+    }
+
+    private func copyBufferSlice(_ range: Range<Int>) -> Data {
+        buffer.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return Data() }
+            return Data(bytes: base + range.lowerBound, count: range.count)
         }
     }
 
@@ -194,10 +235,15 @@ struct H264AnnexBAssembler {
         events.append(.parameterSets(sps: sps, pps: pps))
     }
 
-    private mutating func appendAVCC(_ nalu: Data) {
-        var length = UInt32(nalu.count).bigEndian
+    private mutating func appendAVCC(fromBufferRange range: Range<Int>) {
+        let naluCount = range.count
+        pendingAccessUnit.reserveCapacity(pendingAccessUnit.count + 4 + naluCount)
+        var length = UInt32(naluCount).bigEndian
         withUnsafeBytes(of: &length) { pendingAccessUnit.append(contentsOf: $0) }
-        pendingAccessUnit.append(nalu)
+        buffer.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            pendingAccessUnit.append(base + range.lowerBound, count: naluCount)
+        }
     }
 
     private mutating func flushPendingAccessUnit(into events: inout [Event]) {
@@ -218,38 +264,32 @@ struct H264AnnexBAssembler {
         pendingStartsAccessUnit = true
     }
 
-    /// first_mb_in_slice is the first exp-Golomb field after the 1-byte NAL
-    /// header; a leading 1 bit encodes the value 0 = first slice of a frame.
-    private func isFirstSliceOfAccessUnit(_ nalu: Data) -> Bool {
-        guard nalu.count >= 2 else { return true }
-        return (nalu[nalu.startIndex + 1] & 0x80) != 0
-    }
-
     // MARK: - Start-code scan
 
     /// Find the next 00 00 01 / 00 00 00 01 start code at or after `from`.
-    /// Scans over a raw pointer: Data's bounds-checked subscript is far too
-    /// slow for the per-byte hot loop of a continuous 16 Mbps stream.
+    /// Uses `Darwin.memchr` (NEON-vectorized on arm64) to scan for `0x01`
+    /// terminators and verifies the preceding `0x00` bytes; provably identical
+    /// to a left-to-right greedy byte scan.
     /// `mutating` only for the Debug-gated scan counter.
     private mutating func findStartCode(in data: Data, from: Int) -> (index: Int, length: Int)? {
-        guard data.count >= 3 else { return nil }
+        guard from >= 0, data.count - from >= 3 else { return nil }
         let found = data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) -> (index: Int, length: Int)? in
-            var index = from
+            guard let base = bytes.baseAddress else { return nil }
+            let raw = base.assumingMemoryBound(to: UInt8.self)
             let count = bytes.count
-            let end = count - 2
-            while index < end {
-                if bytes[index] == 0, bytes[index + 1] == 0 {
-                    if bytes[index + 2] == 1 {
-                        return (index, 3)
-                    }
-                    if index + 3 < count, bytes[index + 2] == 0, bytes[index + 3] == 1 {
-                        return (index, 4)
-                    }
-                    // 00 00 followed by neither 00/01: skip past the second zero.
-                    index += 1
-                } else {
-                    index += 1
+            var search = from + 2
+            while search < count {
+                guard let hit = Darwin.memchr(raw + search, 0x01, count - search) else {
+                    return nil
                 }
+                let pos = UnsafeRawPointer(hit) - base
+                if raw[pos - 1] == 0, raw[pos - 2] == 0 {
+                    if pos - 3 >= from, raw[pos - 3] == 0 {
+                        return (pos - 3, 4)
+                    }
+                    return (pos - 2, 3)
+                }
+                search = pos + 1
             }
             return nil
         }

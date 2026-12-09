@@ -15,6 +15,8 @@ final class AgenticUseTopModels: AgenticUseCardView, NSTableViewDataSource, NSTa
     private static let collapsedCount = 10
     private static let compactWidths: [CGFloat] = [22, 140, 66, 62, 62, 58, 75]
     private var laidOutZoom: CGFloat?
+    private var toggleFittedTitle = ""
+    private var toggleFittedZoom: CGFloat = 0
 
     private var verticalScrollerAllowance: CGFloat {
         scroll.scrollerStyle == .legacy
@@ -117,8 +119,12 @@ final class AgenticUseTopModels: AgenticUseCardView, NSTableViewDataSource, NSTa
         super.layout()
         let z = AgenticUseLayout.zoom
         let compact = bounds.width < 440 * z
-        toggle.font = AgenticUseLayout.font(.meta)
-        toggle.sizeToFit()
+        if toggleFittedTitle != toggle.title || toggleFittedZoom != z {
+            toggle.font = AgenticUseLayout.font(.meta)
+            toggle.sizeToFit()
+            toggleFittedTitle = toggle.title
+            toggleFittedZoom = z
+        }
         toggle.frame.origin = NSPoint(x: max(16, bounds.width - toggle.frame.width - 16), y: compact ? 43 * z : 12 * z)
         titleLabel.frame.size.width = compact ? max(0, bounds.width - 32) : max(0, toggle.frame.minX - 24)
         let top: CGFloat = (compact ? 80 : 48) * z
@@ -164,7 +170,8 @@ final class AgenticUseTopModels: AgenticUseCardView, NSTableViewDataSource, NSTa
         } else if id.rawValue == "trend" {
             cell = AgenticUseSparkline(values: [], tint: .controlAccentColor, lineWidth: 1.25)
         } else {
-            cell = AgenticUseModelTextCell()
+            let numeric = id.rawValue == "cost" || id.rawValue == "tokens" || id.rawValue == "rate"
+            cell = AgenticUseModelTextCell(numeric: numeric, hasMarker: id.rawValue == "provider")
         }
         cell.identifier = id
         configure(cell, row: row, column: id.rawValue)
@@ -182,9 +189,8 @@ final class AgenticUseTopModels: AgenticUseCardView, NSTableViewDataSource, NSTa
         guard let cell = view as? AgenticUseModelTextCell else { return }
         cell.label.font = AgenticUseLayout.font(.body, weight: column == "model" ? .medium : .regular)
         cell.label.textColor = .labelColor
-        cell.marker.isHidden = column != "provider"
-        cell.marker.contentTintColor = tint
-        cell.label.alignment = ["cost", "tokens", "rate"].contains(column) ? .right : .left
+        cell.marker?.contentTintColor = tint
+        cell.label.alignment = (column == "cost" || column == "tokens" || column == "rate") ? .right : .left
         cell.label.lineBreakMode = column == "model" ? .byTruncatingMiddle : .byTruncatingTail
         switch column {
         case "rank": cell.label.stringValue = "\(row + 1)"
@@ -202,31 +208,51 @@ final class AgenticUseTopModels: AgenticUseCardView, NSTableViewDataSource, NSTa
 
 @MainActor
 private final class AgenticUseModelTextCell: NSTableCellView {
+    private static let markerImage = NSImage(systemSymbolName: "circle.fill", accessibilityDescription: nil) ?? NSImage()
     private var number: Double?
     private var numberIdentity: String?
+    private let numericLabel: AgenticUseNumericTextField?
+    let label: NSTextField
+    let marker: NSImageView?
+
     /// Rolls changed digits (numeric-text style) when the same model's value
     /// updates; a reused cell showing a different model swaps instantly.
     func setNumber(_ value: Double?, identity: String, format: @escaping (Double) -> String) {
         let animate = numberIdentity == identity && number != nil && value != nil && number != value
         numberIdentity = identity
         number = value
-        label.roll(to: value.map(format) ?? "—", animated: animate)
+        let text = value.map(format) ?? "—"
+        if let numericLabel {
+            numericLabel.roll(to: text, animated: animate)
+        } else {
+            label.stringValue = text
+        }
     }
-    let label = AgenticUseNumericTextField(labelWithString: "")
-    let marker = NSImageView(image: NSImage(systemSymbolName: "circle.fill", accessibilityDescription: nil) ?? NSImage())
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
+
+    init(numeric: Bool, hasMarker: Bool) {
+        if numeric {
+            let field = AgenticUseNumericTextField(labelWithString: "")
+            self.numericLabel = field
+            self.label = field
+        } else {
+            self.numericLabel = nil
+            self.label = NSTextField(labelWithString: "")
+        }
+        self.marker = hasMarker ? NSImageView(image: Self.markerImage) : nil
+        super.init(frame: .zero)
         addSubview(label)
-        addSubview(marker)
-        marker.setAccessibilityElement(false)
+        if let marker {
+            addSubview(marker)
+            marker.setAccessibilityElement(false)
+        }
         textField = label
     }
     required init?(coder: NSCoder) { nil }
     override func layout() {
         super.layout()
         let z = AgenticUseLayout.zoom
-        let inset = marker.isHidden ? 2 : 12 * z
-        marker.frame = NSRect(x: 2, y: (bounds.height - 6 * z) / 2, width: 6 * z, height: 6 * z)
+        let inset: CGFloat = marker == nil ? 2 : 12 * z
+        marker?.frame = NSRect(x: 2, y: (bounds.height - 6 * z) / 2, width: 6 * z, height: 6 * z)
         label.frame = NSRect(x: inset, y: (bounds.height - 20 * z) / 2, width: max(0, bounds.width - inset - 2), height: 20 * z)
     }
 }

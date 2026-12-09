@@ -1,41 +1,131 @@
 import AppKit
-import Observation
 import Sparkle
 import SwiftData
 
 /// Services and persistent sessions outlive their native windows.
 @MainActor
 final class PilotApp {
+    private static let cachedHostDisplayNameKey = "pilot.cachedHostDisplayName"
+
     let modelContainer: ModelContainer
     let preferences: UserDefaults
     let isIsolated: Bool
-    let updaterController: SPUStandardUpdaterController
+    private var _updaterController: SPUStandardUpdaterController?
+    var updaterController: SPUStandardUpdaterController {
+        if let _updaterController { return _updaterController }
+        let controller = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: nil, userDriverDelegate: nil)
+        _updaterController = controller
+        return controller
+    }
     let setupProgress: SetupProgress
     let store: WorkspaceStore
     let extensionWorkspaceController: ExtensionWorkspaceController
-    let syncService: PeerSyncService
+    private var cachedDisplayName: String
+    private var hostNameResolutionTask: Task<String, Never>?
+    private var _syncService: PeerSyncService?
+    var syncService: PeerSyncService {
+        if let _syncService { return _syncService }
+        let service = PeerSyncService(role: .advertiser, displayName: cachedDisplayName,
+                                      usesEphemeralIdentity: isIsolated)
+        _syncService = service
+        return service
+    }
     let headphoneDetector = HeadphoneDetector()
-    let frameSender: FrameSender
-    let screenMirror: ScreenMirror
+    private var _frameSender: FrameSender?
+    var frameSender: FrameSender {
+        if let _frameSender { return _frameSender }
+        let sender = FrameSender(usesEphemeralIdentity: isIsolated)
+        _frameSender = sender
+        return sender
+    }
+    private var _screenMirror: ScreenMirror?
+    var screenMirror: ScreenMirror {
+        if let _screenMirror { return _screenMirror }
+        let mirror = ScreenMirror(sender: frameSender)
+        mirror.setMainWindowID(mainWindowID)
+        mirror.onClientConnected = { [weak self] in self?._dashboardPublisher?.republish() }
+        _screenMirror = mirror
+        return mirror
+    }
     let remoteInkModel = RemoteInkModel()
-    let actionWatcher: WorkspaceActionWatcher
-    let usageStore: UsageStore
+    private var _actionWatcher: WorkspaceActionWatcher?
+    var actionWatcher: WorkspaceActionWatcher {
+        if let _actionWatcher { return _actionWatcher }
+        let watcher = WorkspaceActionWatcher()
+        _actionWatcher = watcher
+        return watcher
+    }
+    private var _usageStore: UsageStore?
+    var usageStore: UsageStore {
+        if let _usageStore { return _usageStore }
+        let store = UsageStore(defaults: preferences)
+        _usageStore = store
+        return store
+    }
     /// GitHub's public Actions status, shared by every window's inspector.
     let githubStatusStore = GitHubStatusStore()
-    let agenticUseStore: AgenticUsageStore
-    let runnersStore: RunnersStore
-    let droneStore: DroneStore
-    let dashboardPublisher: DashboardPublisher
+    private var _agenticUseStore: AgenticUsageStore?
+    var agenticUseStore: AgenticUsageStore {
+        if let _agenticUseStore { return _agenticUseStore }
+        let store = AgenticUsageStore(defaults: preferences)
+        _agenticUseStore = store
+        return store
+    }
+    private var _runnersStore: RunnersStore?
+    var runnersStore: RunnersStore {
+        if let _runnersStore { return _runnersStore }
+        let store = RunnersStore(defaults: preferences)
+        _runnersStore = store
+        return store
+    }
+    private var _droneStore: DroneStore?
+    var droneStore: DroneStore {
+        if let _droneStore { return _droneStore }
+        let store: DroneStore = isIsolated ? .isolated() : .shared
+        _droneStore = store
+        return store
+    }
+    private var _dashboardPublisher: DashboardPublisher?
+    var dashboardPublisher: DashboardPublisher {
+        if let _dashboardPublisher { return _dashboardPublisher }
+        let publisher: DashboardPublisher
+        if isIsolated {
+            let fixtureDirectory = FileManager.default.temporaryDirectory
+                .appendingPathComponent("pilot-fixture-dashboard-\(UUID().uuidString)", isDirectory: true)
+            publisher = DashboardPublisher(
+                actionWatcher: actionWatcher, usageStore: usageStore,
+                agenticUsageStore: agenticUseStore, runnersStore: runnersStore,
+                defaults: preferences,
+                snapshotStore: DashboardSnapshotStore(directory: fixtureDirectory),
+                reloadTimelines: { _ in }
+            )
+        } else {
+            publisher = DashboardPublisher(
+                actionWatcher: actionWatcher, usageStore: usageStore,
+                agenticUsageStore: agenticUseStore, runnersStore: runnersStore,
+                defaults: preferences
+            )
+        }
+        publisher.onEnvelopeChange = { [weak self] in self?._frameSender?.send(.dashboard($0)) }
+        _dashboardPublisher = publisher
+        return publisher
+    }
     private(set) lazy var kneeboardPublisher = CopilotReplicaPublisher(
         store: store,
-        send: { [frameSender] in frameSender.send($0) },
+        send: { [weak self] in self?.frameSender.send($0) },
         jobTracker: { [weak self] in self?.mainWindow?.inboxJobs },
         terminalView: { [weak self] in self?.terminalView(for: $0) }
     )
-    /// False once the connected Copilot said it does not show the mirror.
-    private var kneeboardWantsMirror = true
+    /// True once a connected Copilot requests the mirror via `.setMirroring(true)`.
+    private var kneeboardWantsMirror = false
     let buildPush = BuildPushCoordinator()
-    let secureIdentity: SecureIdentity
+    private var _secureIdentity: SecureIdentity?
+    var secureIdentity: SecureIdentity {
+        if let _secureIdentity { return _secureIdentity }
+        let identity = SecureIdentity(role: .pilot, isolated: isIsolated)
+        _secureIdentity = identity
+        return identity
+    }
     let pairingPrompts = PairingPromptCoordinator()
     var peerDeviceStatus = DeviceStatus()
     lazy var walkieDeliveryQueue = PilotWalkieDeliveryQueue(delivery: walkieDelivery)
@@ -47,6 +137,8 @@ final class PilotApp {
     var lastRemoteInputSurface: WorkspacePaneSurface = .main
     var didSetupSync = false
     var didStartServices = false
+    private var didSchedulePostLaunch = false
+    private var postLaunchTask: Task<Void, Never>?
     var syncTimer: Timer?
     var mainWindow: PilotWindowController?
     var extensionWindow: PilotWindowController?
@@ -75,7 +167,7 @@ final class PilotApp {
         isIsolated = isolated
         preferences = isolated ? UserDefaults(suiteName: "app.blau.pilot.fixture.\(UUID().uuidString)")! : .standard
         setupProgress = SetupProgress(defaults: preferences, bypass: isolated)
-        updaterController = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: nil, userDriverDelegate: nil)
+        cachedDisplayName = Self.fastFallbackDisplayName(defaults: preferences)
         if isolated {
             modelContainer = try! PilotPersistence.openInMemoryStore()
         } else {
@@ -108,21 +200,42 @@ final class PilotApp {
             store.selectedNote?.body = "# Pilot native fixture\n\nThis note uses an isolated in-memory store.\n\n- [ ] Verify native editing\n- [x] Preserve the user's workspace\n"
         }
         if UserDefaults.standard.bool(forKey: "demoMode") { store.seedDemoWorkspacesIfNeeded() }
-        syncService = PeerSyncService(role: .advertiser, displayName: Host.current().localizedName ?? "Mac",
-                                      usesEphemeralIdentity: isolated)
-        secureIdentity = SecureIdentity(role: .pilot, isolated: isolated)
-        actionWatcher = WorkspaceActionWatcher()
-        usageStore = UsageStore(defaults: preferences)
-        agenticUseStore = AgenticUsageStore(defaults: preferences)
-        runnersStore = RunnersStore(defaults: preferences)
-        droneStore = isolated ? DroneStore.isolated() : .shared
-        dashboardPublisher = DashboardPublisher(actionWatcher: actionWatcher, usageStore: usageStore,
-            agenticUsageStore: agenticUseStore, runnersStore: runnersStore, defaults: preferences)
-        frameSender = FrameSender(usesEphemeralIdentity: isolated)
-        screenMirror = ScreenMirror(sender: frameSender)
-        let sender = frameSender
-        dashboardPublisher.onEnvelopeChange = { sender.send(.dashboard($0)) }
-        screenMirror.onClientConnected = { [weak dashboardPublisher] in dashboardPublisher?.republish() }
+    }
+
+    private static func fastFallbackDisplayName(defaults: UserDefaults) -> String {
+        if let cached = defaults.string(forKey: cachedHostDisplayNameKey)?
+            .trimmingCharacters(in: .whitespacesAndNewlines), !cached.isEmpty {
+            return cached
+        }
+        let host = ProcessInfo.processInfo.hostName
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if !host.isEmpty {
+            if host.lowercased().hasSuffix(".local") {
+                let stripped = String(host.dropLast(6))
+                if !stripped.isEmpty { return stripped }
+            }
+            return host
+        }
+        return "Mac"
+    }
+
+    private func resolveHostDisplayNameIfNeeded() async -> String {
+        if let task = hostNameResolutionTask {
+            return await task.value
+        }
+        let fallback = cachedDisplayName
+        let task = Task.detached(priority: .utility) { () -> String in
+            let resolved = Host.current().localizedName?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return (resolved?.isEmpty == false ? resolved! : fallback)
+        }
+        hostNameResolutionTask = task
+        let resolved = await task.value
+        cachedDisplayName = resolved
+        if !isIsolated {
+            preferences.set(resolved, forKey: Self.cachedHostDisplayNameKey)
+        }
+        return resolved
     }
 
     func start() {
@@ -135,7 +248,7 @@ final class PilotApp {
         }
         installMenus()
         installNotifications()
-        if setupProgress.needsInitialSetup { showSetup() } else { showInitialWindows(); startServices() }
+        if setupProgress.needsInitialSetup { showSetup() } else { showMain() }
         StartupBenchmarkProbe.shared.mark("window_created")
         observation = PilotObservation { [weak self] in self?.refreshObservedState() }
         observation?.start()
@@ -143,6 +256,23 @@ final class PilotApp {
         if DemoReviewFixture.flag("demoSecureMessaging") { showMessaging() }
         Task { await DemoReviewFixture.postPersistenceFailureOnce() }
         #endif
+    }
+
+    /// Defers auxiliary windows and background services until after the main
+    /// window has rendered its first frame.
+    func schedulePostFirstFrameStartup() {
+        guard !didSchedulePostLaunch, !isIsolated, !setupProgress.needsInitialSetup,
+              !UserDefaults.standard.bool(forKey: "demoMode") else { return }
+        didSchedulePostLaunch = true
+        postLaunchTask = Task { @MainActor [weak self] in
+            await StartupBenchmarkProbe.waitForFirstFrameCommit()
+            guard let self, !Task.isCancelled else { return }
+            self.openDefaultExtensionWindowIfNeeded()
+            _ = await self.resolveHostDisplayNameIfNeeded()
+            guard !Task.isCancelled else { return }
+            self.startServices()
+            MobileDeviceCache.shared.warmUp()
+        }
     }
 
     var activeWindowController: PilotWindowController? {
@@ -159,16 +289,20 @@ final class PilotApp {
         guard !setupProgress.needsInitialSetup else { showSetup(); return }
         if mainWindow == nil { mainWindow = makeWindow(surface: .main) }
         mainWindow?.showWindow(nil)
-        mainWindow?.window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
     private func showInitialWindows() {
-        if !isIsolated, PilotWindowLaunchPolicy.opensByDefault(PilotWindowID.extendo) {
-            extensionWindow = makeWindow(surface: .extension)
-            extensionWindow?.showWindow(nil)
-        }
+        openDefaultExtensionWindowIfNeeded()
         showMain()
+    }
+
+    private func openDefaultExtensionWindowIfNeeded() {
+        guard !isIsolated, extensionWindow == nil,
+              PilotWindowLaunchPolicy.opensByDefault(PilotWindowID.extendo) else { return }
+        extensionWindow = makeWindow(surface: .extension)
+        extensionWindow?.showWindow(nil)
+        mainWindow?.window?.makeKeyAndOrderFront(nil)
     }
 
     func toggleExtendo() {
@@ -191,7 +325,7 @@ final class PilotApp {
         controller.onWindowActivate = { [weak self] in self?.lastRemoteInputSurface = surface }
         controller.onWindowIDChange = { [weak self] windowID in
             guard let self else { return }
-            if surface == .main { mainWindowID = windowID; screenMirror.setMainWindowID(windowID) } else {
+            if surface == .main { mainWindowID = windowID; _screenMirror?.setMainWindowID(windowID) } else {
                 extensionWindowID = windowID
                 if windowID == nil, lastRemoteInputSurface == .extension { lastRemoteInputSurface = .main }
             }
@@ -225,7 +359,7 @@ final class PilotApp {
         if surface == .main {
             controller.remoteOverlayController = RemoteInkOverlayViewController(model: remoteInkModel)
             let reporter = AppearanceReporter { [weak self] isDark in
-                self?.frameSender.send(.appearance(isDark: isDark))
+                self?._frameSender?.send(.appearance(isDark: isDark))
             }
             controller.window?.contentView?.addSubview(reporter)
             appearanceReporter = reporter
@@ -244,6 +378,7 @@ final class PilotApp {
             controller.onSelect = select
             return controller
         case .browser:
+            PilotAppDelegate.ensureChromiumIntegrationInstalled()
             let controller = BrowserPaneViewController(pane: pane)
             controller.onSelect = select
             controller.targetTerminalPaneID = { [weak pane] in
@@ -290,6 +425,7 @@ final class PilotApp {
     }
 
     func showSettings(section: String? = nil) {
+        PilotAppDelegate.ensureChromiumIntegrationInstalled()
         if let section { preferences.set(section, forKey: SettingsTab.storageKey) }
         if settingsWindow == nil {
             settingsWindow = auxiliaryWindow(content: PilotSettingsViewController(
@@ -355,10 +491,10 @@ final class PilotApp {
         menus.copyAction = { [weak self] in self?.copyOrCaptureScreenshot() }
         menus.pasteAction = { [weak self] in self?.pasteIntoSelectedPane() }
         menus.cutAction = { [weak self] in self?.sendStandardEditAction(#selector(NSText.cut(_:))) }
-        menus.isMobileDeviceConnected = { [weak self] in self?.syncService.isConnected ?? false }
+        menus.isMobileDeviceConnected = { [weak self] in self?._syncService?.isConnected ?? false }
         menus.canCheckForUpdates = { [weak self] in
             guard let self else { return false }
-            return !self.isIsolated && self.updaterController.updater.canCheckForUpdates
+            return !self.isIsolated && self.didStartServices && self.updaterController.updater.canCheckForUpdates
         }
         menus.install()
         menuController = menus
@@ -371,7 +507,7 @@ final class PilotApp {
         })
         notificationTokens.append(center.addObserver(forName: .cockpitUIZoomDidChange, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated {
-                GhosttyRuntime.shared.userZoomFactor = PilotUIZoomController.shared.factor
+                GhosttyRuntime.updateUserZoomFactorIfInitialized(PilotUIZoomController.shared.factor)
             }
         })
         notificationTokens.append(center.addObserver(forName: .pilotSendIssuePrompt, object: nil, queue: .main) { [weak self] notification in
@@ -441,6 +577,7 @@ final class PilotApp {
         guard !didStartServices, !setupProgress.needsInitialSetup, !isIsolated,
               !UserDefaults.standard.bool(forKey: "demoMode") else { return }
         didStartServices = true
+        PilotAppDelegate.ensureChromiumIntegrationInstalled()
         try? updaterController.updater.start()
         RepositoryPollingEnvironmentMonitor.shared.start()
         headphoneDetector.start()
@@ -448,68 +585,80 @@ final class PilotApp {
         usageStore.start()
         agenticUseStore.start()
         runnersStore.start()
-        droneStore.start()
-        TerminalSessionProvider.shared.configure { [weak droneStore] droneID in
-            MainActor.assumeIsolated { droneStore?.terminalClient(for: droneID) }
+        let activeDroneStore = droneStore
+        activeDroneStore.start()
+        TerminalSessionProvider.shared.configure { [weak activeDroneStore] droneID in
+            MainActor.assumeIsolated { activeDroneStore?.terminalClient(for: droneID) }
         }
         dashboardPublisher.start()
-        buildPush.onUpdate = { [weak self] in self?.syncService.send(.buildRunUpdate($0)) }
-        frameSender.onClientCountChanged = { [weak self] count in
-            Task { @MainActor in
-                guard let self, self.companionsEnabled else { return }
-                let hadClients = self.plotterClientCount > 0
-                self.plotterClientCount = count
-                if count > 0, !hadClients {
-                    if self.kneeboardWantsMirror { self.screenMirror.start() }
-                    self.kneeboardPublisher.start()
-                }
-                if count == 0, hadClients {
-                    self.screenMirror.stop()
-                    self.kneeboardPublisher.stop()
-                    self.kneeboardWantsMirror = true
-                }
-                self.refreshPresentations()
-            }
-        }
-        frameSender.onPairingRequestChanged = { [weak self] request in
-            Task { @MainActor in self?.plotterPairingRequest = request; self?.refreshPairingPrompts() }
-        }
-        frameSender.onAnnotationMessage = { [weak self] sequence, message in
-            Task { @MainActor in
-                guard let self else { return }
-                // Only acknowledge ink the model accepted within the
-                // protocol's total stroke/point ceilings.
-                guard self.remoteInkModel.handle(message) else { return }
-                self.frameSender.sendAnnotationAck(sequence)
-            }
-        }
-        remoteInkModel.onLocalEdit = { [weak self] in self?.frameSender.sendAnnotation($0) }
-        frameSender.onCopilotCommand = { [weak self] command in
-            Task { @MainActor in
-                guard let self, self.companionsEnabled else { return }
-                if case .setMirroring(let enabled) = command {
-                    self.kneeboardWantsMirror = enabled
-                    if enabled, self.plotterClientCount > 0 { self.screenMirror.start() } else { self.screenMirror.stop() }
-                    return
-                }
-                self.kneeboardPublisher.handle(command)
-            }
-        }
+        buildPush.onUpdate = { [weak self] in self?._syncService?.send(.buildRunUpdate($0)) }
         lastCompanionsEnabled = companionsEnabled
-        if companionsEnabled { setupSync(); frameSender.start(); buildPush.restore() }
+        if companionsEnabled { configureAndStartCompanions() }
+    }
+
+    private func configureAndStartCompanions() {
+        let sender = frameSender
+        if sender.onClientCountChanged == nil {
+            sender.onClientCountChanged = { [weak self] clientCount in
+                Task { @MainActor in
+                    guard let self, self.companionsEnabled else { return }
+                    let hadClients = self.plotterClientCount > 0
+                    self.plotterClientCount = clientCount
+                    if clientCount > 0, !hadClients {
+                        if self.kneeboardWantsMirror { self.screenMirror.start() }
+                        self.kneeboardPublisher.start()
+                    }
+                    if clientCount == 0, hadClients {
+                        self._screenMirror?.stop()
+                        self.kneeboardPublisher.stop()
+                        self.kneeboardWantsMirror = false
+                    }
+                    self.refreshPresentations()
+                }
+            }
+            sender.onPairingRequestChanged = { [weak self] request in
+                Task { @MainActor in self?.plotterPairingRequest = request; self?.refreshPairingPrompts() }
+            }
+            sender.onAnnotationMessage = { [weak self] sequence, message in
+                Task { @MainActor in
+                    guard let self else { return }
+                    // Only acknowledge ink the model accepted within the
+                    // protocol's total stroke/point ceilings.
+                    guard self.remoteInkModel.handle(message) else { return }
+                    self.frameSender.sendAnnotationAck(sequence)
+                }
+            }
+            remoteInkModel.onLocalEdit = { [weak self] in self?._frameSender?.sendAnnotation($0) }
+            sender.onCopilotCommand = { [weak self] command in
+                Task { @MainActor in
+                    guard let self, self.companionsEnabled else { return }
+                    if case .setMirroring(let enabled) = command {
+                        self.kneeboardWantsMirror = enabled
+                        if enabled, self.plotterClientCount > 0 { self.screenMirror.start() } else { self._screenMirror?.stop() }
+                        return
+                    }
+                    self.kneeboardPublisher.handle(command)
+                }
+            }
+        }
+        setupSync()
+        sender.start()
+        buildPush.restore()
+        observation?.refresh()
     }
 
     private func refreshObservedState() {
         if didStartServices, companionsEnabled != lastCompanionsEnabled {
             lastCompanionsEnabled = companionsEnabled
-            if companionsEnabled { setupSync(); frameSender.start(); buildPush.restore() } else {
-                buildPush.stop(); syncService.stop(); frameSender.stop(); screenMirror.stop()
-                kneeboardPublisher.stop(); kneeboardWantsMirror = true
+            if companionsEnabled { configureAndStartCompanions() } else {
+                buildPush.stop(); _syncService?.stop(); _frameSender?.stop(); _screenMirror?.stop()
+                kneeboardPublisher.stop(); kneeboardWantsMirror = false
                 plotterClientCount = 0; walkieDeliveryQueue.reset(); pairingPrompts.cancelAll()
             }
         }
-        if syncService.isConnected != lastPeerConnected {
-            lastPeerConnected = syncService.isConnected
+        let peerConnected = _syncService?.isConnected ?? false
+        if peerConnected != lastPeerConnected {
+            lastPeerConnected = peerConnected
             if lastPeerConnected {
                 sendLocalDeviceStatus(); secureIdentity.refreshPeer(); secureIdentity.announce()
             } else {
@@ -519,7 +668,7 @@ final class PilotApp {
         let audioDescription = String(describing: headphoneDetector.audioOutput)
         if audioDescription != lastAudioDescription {
             lastAudioDescription = audioDescription
-            if didStartServices { sendLocalDeviceStatus() }
+            if didStartServices, _syncService?.isConnected == true { sendLocalDeviceStatus() }
         }
         refreshPairingPrompts()
         refreshPresentations()
@@ -528,7 +677,7 @@ final class PilotApp {
     func refreshPresentations() {
         let audio = headphoneDetector.audioOutput
         let devices = [
-            PilotConnectionStatus(name: "Walkie", symbol: "iphone", isConnected: syncService.isConnected, detail: syncService.statusText),
+            PilotConnectionStatus(name: "Walkie", symbol: "iphone", isConnected: _syncService?.isConnected ?? false, detail: _syncService?.statusText ?? "Idle"),
             PilotConnectionStatus(name: "Copilot", symbol: "ipad", isConnected: plotterClientCount > 0, detail: nil),
             PilotConnectionStatus(name: "Trigger", symbol: "applewatch", isConnected: peerDeviceStatus.isWatchConnected, detail: nil),
             PilotConnectionStatus(name: audio?.name ?? "Audio", symbol: audio?.kind.systemImageName ?? "headphones", isConnected: audio != nil, detail: nil)
@@ -545,7 +694,7 @@ final class PilotApp {
     }
 
     private func refreshPairingPrompts() {
-        var walkie = syncService.pairingRequest
+        var walkie = _syncService?.pairingRequest
         var plotter = plotterPairingRequest
         #if DEBUG
         walkie = demoWalkiePairing ?? walkie
@@ -564,8 +713,8 @@ final class PilotApp {
                         #if DEBUG
                         if demoWalkiePairing?.id == request.id { demoWalkiePairing = nil; return }
                         #endif
-                        guard syncService.pairingRequest?.id == request.id else { return }
-                        syncService.resolvePairingRequest(approved: approved)
+                        guard _syncService?.pairingRequest?.id == request.id else { return }
+                        _syncService?.resolvePairingRequest(approved: approved)
                     }
             }
         }
@@ -581,13 +730,17 @@ final class PilotApp {
                         if demoCopilotPairing?.id == request.id { demoCopilotPairing = nil; return }
                         #endif
                         guard plotterPairingRequest?.id == request.id else { return }
-                        frameSender.resolvePairingRequest(approved: approved)
+                        _frameSender?.resolvePairingRequest(approved: approved)
                     }
             }
         }
     }
 
     func stop() {
+        postLaunchTask?.cancel()
+        postLaunchTask = nil
+        hostNameResolutionTask?.cancel()
+        hostNameResolutionTask = nil
         walkieDeliveryQueue.reset()
         observation?.stop()
         notificationTokens.forEach(NotificationCenter.default.removeObserver)
@@ -600,9 +753,9 @@ final class PilotApp {
         guard didStartServices else { return }
         didStartServices = false
         buildPush.stop()
-        dashboardPublisher.stop(); actionWatcher.stop(); usageStore.stop()
-        agenticUseStore.stop(); runnersStore.stop(); droneStore.stop()
-        headphoneDetector.stop(); syncService.stop(); frameSender.stop(); screenMirror.stop()
+        _dashboardPublisher?.stop(); _actionWatcher?.stop(); _usageStore?.stop()
+        _agenticUseStore?.stop(); _runnersStore?.stop(); _droneStore?.stop()
+        headphoneDetector.stop(); _syncService?.stop(); _frameSender?.stop(); _screenMirror?.stop()
         _ = modelContainer.mainContext.saveReporting(operation: "Saving Pilot before quit")
     }
 }

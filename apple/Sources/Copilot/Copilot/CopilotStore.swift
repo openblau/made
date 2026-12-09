@@ -1,6 +1,6 @@
+import Darwin
 import Foundation
 import Observation
-import UIKit
 
 /// The local replica of Pilot's workspaces, inbox and inspector lists,
 /// plus everything that is Copilot's own: which workspace, pane and
@@ -13,16 +13,53 @@ import UIKit
 final class CopilotStore {
     enum ListMode: String { case workspaces, inbox }
 
-    static let didChange = Notification.Name("CopilotStore.didChange")
+    /// Granular domains carried on `didChange` notifications so each column
+    /// only re-renders when state it actually displays changed.
+    struct Change: OptionSet, Sendable {
+        let rawValue: UInt
+
+        static let state = Change(rawValue: 1 << 0)
+        static let selection = Change(rawValue: 1 << 1)
+        static let listMode = Change(rawValue: 1 << 2)
+        static let inspector = Change(rawValue: 1 << 3)
+        static let inspectorTab = Change(rawValue: 1 << 4)
+        static let connection = Change(rawValue: 1 << 5)
+        static let usage = Change(rawValue: 1 << 6)
+        static let appearance = Change(rawValue: 1 << 7)
+        static let pairing = Change(rawValue: 1 << 8)
+        static let statusText = Change(rawValue: 1 << 9)
+
+        static let all: Change = [
+            .state, .selection, .listMode, .inspector, .inspectorTab,
+            .connection, .usage, .appearance, .pairing, .statusText,
+        ]
+    }
+
+    nonisolated static let didChange = Notification.Name("CopilotStore.didChange")
+    nonisolated static let changeKey = "change"
+
+    nonisolated static func changes(from notification: Notification) -> Change {
+        (notification.userInfo?[changeKey] as? Change) ?? .all
+    }
 
     let link: MirrorModel
     private let defaults: UserDefaults
     private let cacheURL: URL?
+    private let persistenceDebounce: Duration?
+    private let persistenceWriter = CopilotStatePersistenceWriter()
 
     private(set) var state = CopilotSync.State()
     private(set) var inspector: CopilotSync.Inspector?
     private(set) var isConnected = false
     private(set) var usage: UsageDashboardSnapshot?
+
+    /// O(1) indexed views over `state`, rebuilt atomically when `state` changes.
+    private(set) var workspacesByID: [UUID: CopilotSync.Workspace] = [:]
+    private(set) var jobsByPaneID: [UUID: CopilotSync.Job] = [:]
+    private(set) var groupNamesByID: [UUID: String] = [:]
+    private(set) var pinnedWorkspaces: [CopilotSync.Workspace] = []
+    private(set) var jobsByState: [CopilotSync.JobState: [CopilotSync.Job]] = [:]
+    private(set) var attentionCount = 0
 
     private(set) var selectedWorkspaceID: UUID?
     private(set) var listMode: ListMode
@@ -33,6 +70,17 @@ final class CopilotStore {
     /// GitHub for a list someone is reading.
     private(set) var isInspectorVisible = false
 
+    private var lastPairingRequestID: UUID?
+    private var lastPilotAppearanceDark: Bool?
+    private var lastStatusText: String
+    private var lastPersistedState: CopilotSync.State?
+    private var pendingPersistState: CopilotSync.State?
+    private var persistDebounceTask: Task<Void, Never>?
+    private var cacheLoadTask: Task<Void, Never>?
+    private var needsDeferredCacheLoad: Bool
+    private var hasReceivedLiveState = false
+    private var createdSyncCacheDirectory = false
+
     private enum Key {
         static let workspace = "kneeboard.selectedWorkspace"
         static let listMode = "kneeboard.listMode"
@@ -40,30 +88,58 @@ final class CopilotStore {
         static let collapsedGroups = "kneeboard.collapsedGroups"
     }
 
-    init(link: MirrorModel, defaults: UserDefaults = .standard, cacheURL: URL? = CopilotStore.defaultCacheURL) {
+    init(
+        link: MirrorModel,
+        defaults: UserDefaults = .standard,
+        cacheURL: URL? = CopilotStore.defaultCacheURL,
+        deferInitialCacheLoad: Bool = false,
+        persistenceDebounce: Duration? = nil
+    ) {
         self.link = link
         self.defaults = defaults
         self.cacheURL = cacheURL
+        self.persistenceDebounce = persistenceDebounce
+        lastStatusText = link.statusText
+        lastPairingRequestID = link.pairingRequest?.id
+        lastPilotAppearanceDark = link.pilotAppearanceDark
         selectedWorkspaceID = defaults.string(forKey: Key.workspace).flatMap(UUID.init(uuidString:))
         listMode = defaults.string(forKey: Key.listMode).flatMap(ListMode.init(rawValue:)) ?? .workspaces
         inspectorTab = defaults.string(forKey: Key.inspectorTab).flatMap(CopilotSync.InspectorTab.init(rawValue:)) ?? .actions
         collapsedGroups = Set((defaults.stringArray(forKey: Key.collapsedGroups) ?? []).compactMap(UUID.init(uuidString:)))
 
         if link.isDemoMode {
+            needsDeferredCacheLoad = false
             state = CopilotDemo.state
             isConnected = link.isDemoConnected
+            usage = CopilotDemo.usage
+            rebuildIndices()
             selectedWorkspaceID = state.workspaces.first?.id
             inspector = CopilotDemo.inspector(for: selectedWorkspaceID)
-        } else if let cacheURL, let data = try? Data(contentsOf: cacheURL), let cached = CopilotSync.decodeState(data) {
-            state = cached
+            reconcileSelection()
+        } else if deferInitialCacheLoad, cacheURL != nil {
+            // Defer disk read until after first frame without clobbering the
+            // saved workspace selection before cached workspaces arrive.
+            needsDeferredCacheLoad = true
+        } else {
+            needsDeferredCacheLoad = false
+            if let cacheURL, let cached = Self.loadCachedStateSync(from: cacheURL) {
+                state = cached
+                lastPersistedState = cached
+                rebuildIndices()
+            }
+            reconcileSelection()
         }
-        reconcileSelection()
 
         link.wantsMirroring = false
         link.onCopilotState = { [weak self] in self?.apply($0) }
         link.onCopilotInspector = { [weak self] in self?.apply($0) }
         link.onCopilotSessionStarted = { [weak self] in self?.sendSubscription() }
-        observeLink()
+        observeLink(postChanges: false)
+    }
+
+    isolated deinit {
+        persistDebounceTask?.cancel()
+        cacheLoadTask?.cancel()
     }
 
     static var defaultCacheURL: URL? {
@@ -71,17 +147,59 @@ final class CopilotStore {
             .appendingPathComponent("kneeboard-state.json")
     }
 
+    /// Hydrates cached offline state off `@MainActor` after first frame.
+    func loadCachedStateIfNeeded() {
+        guard needsDeferredCacheLoad, let cacheURL, !hasReceivedLiveState else { return }
+        needsDeferredCacheLoad = false
+        cacheLoadTask = Task(priority: .userInitiated) { [weak self, persistenceWriter] in
+            let cached = await persistenceWriter.load(from: cacheURL)
+            guard let self, !Task.isCancelled, !self.hasReceivedLiveState else { return }
+            self.cacheLoadTask = nil
+            if let cached {
+                self.state = cached
+                self.lastPersistedState = cached
+                self.rebuildIndices()
+                self.reconcileSelection()
+                self.changed([.state, .selection])
+            } else {
+                let previousSelection = self.selectedWorkspaceID
+                self.reconcileSelection()
+                if self.selectedWorkspaceID != previousSelection {
+                    self.changed(.selection)
+                }
+            }
+        }
+    }
+
+    /// Flushes any pending debounced state persistence off `@MainActor`.
+    func flushPersistence() {
+        persistDebounceTask?.cancel()
+        persistDebounceTask = nil
+        guard let cacheURL, let pending = pendingPersistState else { return }
+        pendingPersistState = nil
+        guard pending != lastPersistedState else { return }
+        lastPersistedState = pending
+        Task(priority: .utility) { [persistenceWriter] in
+            await persistenceWriter.write(pending, to: cacheURL)
+        }
+    }
+
     // MARK: - Derived
 
-    var selectedWorkspace: CopilotSync.Workspace? { state.workspace(selectedWorkspaceID) }
-    var pinnedWorkspaces: [CopilotSync.Workspace] { state.workspaces.filter(\.isPinned) }
+    func workspace(_ id: UUID?) -> CopilotSync.Workspace? {
+        id.flatMap { workspacesByID[$0] }
+    }
+
+    var selectedWorkspace: CopilotSync.Workspace? { workspace(selectedWorkspaceID) }
 
     func selectedPaneID(in workspace: CopilotSync.Workspace) -> UUID? {
         if let local = selectedPanes[workspace.id], workspace.panes.contains(where: { $0.id == local }) { return local }
         return workspace.selectedPaneID ?? workspace.panes.first?.id
     }
 
-    func job(forPane paneID: UUID) -> CopilotSync.Job? { state.jobs.first { $0.paneID == paneID } }
+    func job(forPane paneID: UUID) -> CopilotSync.Job? { jobsByPaneID[paneID] }
+
+    func groupName(_ id: UUID) -> String { groupNamesByID[id] ?? "Group" }
 
     /// The inspector lists, only when they belong to the selected workspace.
     var currentInspector: CopilotSync.Inspector? {
@@ -95,20 +213,20 @@ final class CopilotStore {
         selectedWorkspaceID = id
         defaults.set(id?.uuidString, forKey: Key.workspace)
         sendSubscription()
-        changed()
+        changed(.selection)
     }
 
     func selectPane(_ paneID: UUID, in workspaceID: UUID) {
         guard selectedPanes[workspaceID] != paneID else { return }
         selectedPanes[workspaceID] = paneID
-        changed()
+        changed(.selection)
     }
 
     func setListMode(_ mode: ListMode) {
         guard mode != listMode else { return }
         listMode = mode
         defaults.set(mode.rawValue, forKey: Key.listMode)
-        changed()
+        changed(.listMode)
     }
 
     func setInspectorTab(_ tab: CopilotSync.InspectorTab) {
@@ -116,7 +234,7 @@ final class CopilotStore {
         inspectorTab = tab
         defaults.set(tab.rawValue, forKey: Key.inspectorTab)
         sendSubscription()
-        changed()
+        changed(.inspectorTab)
     }
 
     func setInspectorVisible(_ visible: Bool) {
@@ -131,10 +249,21 @@ final class CopilotStore {
         defaults.set(collapsedGroups.map(\.uuidString).sorted(), forKey: Key.collapsedGroups)
     }
 
-    /// Opens a job's pane and tells Pilot it has been looked at.
+    /// Opens a job's pane and tells Pilot it has been looked at in a single
+    /// state transition so UI columns render once.
     func open(_ job: CopilotSync.Job) {
-        selectPane(job.paneID, in: job.workspaceID)
-        selectWorkspace(job.workspaceID)
+        var didChange = false
+        if selectedPanes[job.workspaceID] != job.paneID {
+            selectedPanes[job.workspaceID] = job.paneID
+            didChange = true
+        }
+        if selectedWorkspaceID != job.workspaceID {
+            selectedWorkspaceID = job.workspaceID
+            defaults.set(job.workspaceID.uuidString, forKey: Key.workspace)
+            sendSubscription()
+            didChange = true
+        }
+        if didChange { changed(.selection) }
         link.sendCommand(.markJobSeen(paneID: job.paneID))
     }
 
@@ -172,61 +301,187 @@ final class CopilotStore {
     // MARK: - Incoming
 
     private func apply(_ next: CopilotSync.State) {
+        hasReceivedLiveState = true
+        needsDeferredCacheLoad = false
+        cacheLoadTask?.cancel()
+        cacheLoadTask = nil
+
         guard next != state else { return }
+        let previousSelection = selectedWorkspaceID
         let hadSelection = selectedWorkspace != nil
         state = next
+        rebuildIndices()
         reconcileSelection()
         if hadSelection != (selectedWorkspace != nil) { sendSubscription() }
-        persist(next)
-        changed()
+        schedulePersist(next)
+        var delta: Change = .state
+        if selectedWorkspaceID != previousSelection { delta.insert(.selection) }
+        changed(delta)
     }
 
     private func apply(_ next: CopilotSync.Inspector) {
         guard next != inspector else { return }
         inspector = next
-        changed()
+        changed(.inspector)
+    }
+
+    private func rebuildIndices() {
+        var nextWorkspaces = [UUID: CopilotSync.Workspace](minimumCapacity: state.workspaces.count)
+        var nextPinned: [CopilotSync.Workspace] = []
+        for workspace in state.workspaces {
+            nextWorkspaces[workspace.id] = workspace
+            if workspace.isPinned { nextPinned.append(workspace) }
+        }
+        workspacesByID = nextWorkspaces
+        pinnedWorkspaces = nextPinned
+
+        var nextGroups: [UUID: String] = [:]
+        for item in state.sidebar {
+            if case .group(let group) = item {
+                nextGroups[group.id] = group.name
+            }
+        }
+        groupNamesByID = nextGroups
+
+        var nextJobs = [UUID: CopilotSync.Job](minimumCapacity: state.jobs.count)
+        var groupedJobs: [CopilotSync.JobState: [CopilotSync.Job]] = [:]
+        var attention = 0
+        for job in state.jobs {
+            if nextJobs[job.paneID] == nil { nextJobs[job.paneID] = job }
+            groupedJobs[job.state, default: []].append(job)
+            if job.needsAttention { attention += 1 }
+        }
+        jobsByPaneID = nextJobs
+        jobsByState = groupedJobs
+        attentionCount = attention
     }
 
     /// Keeps the selection on a workspace that still exists.
     private func reconcileSelection() {
-        if state.workspace(selectedWorkspaceID) == nil {
-            selectedWorkspaceID = state.workspace(state.cockpitWorkspaceID)?.id ?? state.workspaces.first?.id
+        if workspace(selectedWorkspaceID) == nil {
+            selectedWorkspaceID = workspace(state.cockpitWorkspaceID)?.id ?? state.workspaces.first?.id
             defaults.set(selectedWorkspaceID?.uuidString, forKey: Key.workspace)
         }
-        let known = Set(state.workspaces.map(\.id))
-        selectedPanes = selectedPanes.filter { known.contains($0.key) }
+        if !selectedPanes.isEmpty {
+            selectedPanes = selectedPanes.filter { workspacesByID[$0.key] != nil }
+        }
     }
 
-    private func persist(_ state: CopilotSync.State) {
-        guard let cacheURL, let data = CopilotSync.encode(state) else { return }
-        try? FileManager.default.createDirectory(at: cacheURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try? data.write(to: cacheURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+    private func schedulePersist(_ state: CopilotSync.State) {
+        guard let cacheURL else { return }
+        guard let debounce = persistenceDebounce else {
+            guard state != lastPersistedState else { return }
+            lastPersistedState = state
+            guard let data = CopilotSync.encode(state) else { return }
+            if !createdSyncCacheDirectory {
+                try? FileManager.default.createDirectory(
+                    at: cacheURL.deletingLastPathComponent(),
+                    withIntermediateDirectories: true
+                )
+                createdSyncCacheDirectory = true
+            }
+            try? data.write(to: cacheURL, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            return
+        }
+
+        if state == lastPersistedState, pendingPersistState == nil { return }
+        pendingPersistState = state
+        persistDebounceTask?.cancel()
+        persistDebounceTask = Task { [weak self] in
+            try? await Task.sleep(for: debounce)
+            guard let self, !Task.isCancelled else { return }
+            self.flushPersistence()
+        }
     }
 
-    /// Mirrors the link's observable connection and usage values, re-arming
-    /// after every change.
-    private func observeLink() {
+    private static func loadCachedStateSync(from url: URL) -> CopilotSync.State? {
+        guard Self.cachedFileWithinBounds(at: url),
+              let data = try? Data(contentsOf: url) else { return nil }
+        return CopilotSync.decodeState(data)
+    }
+
+    nonisolated static func cachedFileWithinBounds(at url: URL) -> Bool {
+        var st = stat()
+        let rc = url.path.withCString { stat($0, &st) }
+        return rc == 0
+            && (st.st_mode & S_IFMT) == S_IFREG
+            && st.st_size > 0
+            && st.st_size <= Int64(CopilotSync.maxStateBytes)
+    }
+
+    /// Mirrors the link's observable connection, usage, appearance, pairing,
+    /// and status values without observing unrelated dashboard families or
+    /// broadcasting when nothing changed.
+    private func observeLink(postChanges: Bool) {
+        var delta: Change = []
         withObservationTracking {
             let connected = link.isDemoMode ? link.isDemoConnected : link.isPilotConnected
-            let usage = link.isDemoMode ? CopilotDemo.usage : link.dashboardSnapshots.usage
-            _ = link.pairingRequest
-            _ = link.pilotColorScheme
-            _ = link.statusText
-            if connected != isConnected || usage != self.usage {
+            let nextUsage = link.isDemoMode ? CopilotDemo.usage : link.usageSnapshot
+            let pairingID = link.pairingRequest?.id
+            let appearanceDark = link.pilotAppearanceDark
+            let statusText = link.statusText
+
+            if connected != isConnected {
                 isConnected = connected
-                self.usage = usage
                 if !connected { inspector = nil }
+                delta.insert(.connection)
+            }
+            if nextUsage != usage {
+                usage = nextUsage
+                delta.insert(.usage)
+            }
+            if pairingID != lastPairingRequestID {
+                lastPairingRequestID = pairingID
+                delta.insert(.pairing)
+            }
+            if appearanceDark != lastPilotAppearanceDark {
+                lastPilotAppearanceDark = appearanceDark
+                delta.insert(.appearance)
+            }
+            if statusText != lastStatusText {
+                lastStatusText = statusText
+                delta.insert(.statusText)
             }
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
-                self?.observeLink()
-                self?.changed()
+                self?.observeLink(postChanges: true)
             }
+        }
+        if postChanges, !delta.isEmpty {
+            changed(delta)
         }
     }
 
-    private func changed() {
-        NotificationCenter.default.post(name: Self.didChange, object: self)
+    private func changed(_ change: Change) {
+        NotificationCenter.default.post(name: Self.didChange, object: self, userInfo: [Self.changeKey: change])
+    }
+}
+
+/// Serial background actor that encodes and atomically persists
+/// `kneeboard-state.json` off `@MainActor`.
+private actor CopilotStatePersistenceWriter {
+    private var createdDirectories: Set<URL> = []
+
+    func load(from url: URL) -> CopilotSync.State? {
+        guard CopilotStore.cachedFileWithinBounds(at: url),
+              let data = try? Data(contentsOf: url) else { return nil }
+        return CopilotSync.decodeState(data)
+    }
+
+    func write(_ state: CopilotSync.State, to url: URL) {
+        guard let data = CopilotSync.encode(state) else { return }
+        let directory = url.deletingLastPathComponent()
+        if !createdDirectories.contains(directory) {
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            createdDirectories.insert(directory)
+        }
+        do {
+            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        } catch {
+            createdDirectories.remove(directory)
+            try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        }
     }
 }
 

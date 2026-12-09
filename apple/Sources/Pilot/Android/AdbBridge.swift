@@ -102,21 +102,58 @@ enum AdbBridge {
 
     // MARK: - Bounded one-shot commands
 
-    private static func run(
+    private static let serialAllowedCharacters = CharacterSet.alphanumerics
+        .union(CharacterSet(charactersIn: "._:-"))
+
+    private static func makeInvocation(
         adbURL: URL,
         arguments: [String],
         timeout: Duration = .seconds(15),
         standardOutputLimit: Int = 1 * 1_024 * 1_024
-    ) throws -> Data {
-        let invocation = ProcessInvocation(
+    ) -> ProcessInvocation {
+        ProcessInvocation(
             executableURL: adbURL,
             arguments: arguments,
             timeout: timeout,
             standardOutputLimit: standardOutputLimit,
             standardErrorLimit: 256 * 1_024
         )
+    }
+
+    private static func run(
+        adbURL: URL,
+        arguments: [String],
+        timeout: Duration = .seconds(15),
+        standardOutputLimit: Int = 1 * 1_024 * 1_024
+    ) throws -> Data {
+        let invocation = makeInvocation(
+            adbURL: adbURL,
+            arguments: arguments,
+            timeout: timeout,
+            standardOutputLimit: standardOutputLimit
+        )
         do {
             return try ProcessRunner.runBlocking(invocation).standardOutput
+        } catch let error as ProcessRunnerError {
+            let message = error.result?.standardErrorString ?? error.localizedDescription
+            throw AdbError.commandFailed(message.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+    }
+
+    private static func runAsync(
+        adbURL: URL,
+        arguments: [String],
+        timeout: Duration = .seconds(15),
+        standardOutputLimit: Int = 1 * 1_024 * 1_024
+    ) async throws -> Data {
+        let invocation = makeInvocation(
+            adbURL: adbURL,
+            arguments: arguments,
+            timeout: timeout,
+            standardOutputLimit: standardOutputLimit
+        )
+        do {
+            return try await ProcessRunner.run(invocation).standardOutput
         } catch let error as ProcessRunnerError {
             let message = error.result?.standardErrorString ?? error.localizedDescription
             throw AdbError.commandFailed(message.trimmingCharacters(in: .whitespacesAndNewlines))
@@ -130,13 +167,18 @@ enum AdbBridge {
     /// able to smuggle arbitrary strings into either place.
     static func isValidSerial(_ serial: String) -> Bool {
         guard (1...128).contains(serial.count) else { return false }
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._:-"))
-        return serial.unicodeScalars.allSatisfy { allowed.contains($0) }
+        return serial.unicodeScalars.allSatisfy { serialAllowedCharacters.contains($0) }
     }
 
     static func listDevices() throws -> [AndroidDevice] {
         guard let adbURL = resolveAdbURL() else { throw AdbError.toolingMissing }
         let data = try run(adbURL: adbURL, arguments: ["devices", "-l"])
+        return parseDevicesOutput(String(decoding: data, as: UTF8.self))
+    }
+
+    static func listDevicesAsync() async throws -> [AndroidDevice] {
+        guard let adbURL = resolveAdbURL() else { throw AdbError.toolingMissing }
+        let data = try await runAsync(adbURL: adbURL, arguments: ["devices", "-l"])
         return parseDevicesOutput(String(decoding: data, as: UTF8.self))
     }
 
@@ -187,6 +229,15 @@ enum AdbBridge {
         return parseAVDNameOutput(String(decoding: data, as: UTF8.self))
     }
 
+    static func emulatorAVDNameAsync(adbURL: URL, serial: String) async -> String? {
+        guard let data = try? await runAsync(
+            adbURL: adbURL,
+            arguments: ["-s", serial, "emu", "avd", "name"],
+            timeout: .seconds(5)
+        ) else { return nil }
+        return parseAVDNameOutput(String(decoding: data, as: UTF8.self))
+    }
+
     /// The emulator console answers in CRLF lines ("Pixel_9_API_36\r\nOK\r\n").
     /// Swift treats "\r\n" as one Character, so splitting on "\n" alone kept
     /// the whole reply as one line and returned "Pixel_9_API_36\r\nOK" — which
@@ -214,12 +265,29 @@ enum AdbBridge {
         return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) == "1"
     }
 
+    static func isBootCompletedAsync(adbURL: URL, serial: String) async -> Bool {
+        guard let data = try? await runAsync(
+            adbURL: adbURL,
+            arguments: ["-s", serial, "shell", "getprop", "sys.boot_completed"],
+            timeout: .seconds(5)
+        ) else { return false }
+        return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) == "1"
+    }
+
     // MARK: - Display size
 
     /// Current display size from `adb shell wm size`, in the device's natural
     /// (portrait) orientation. Prefers "Override size" when present.
     static func displaySize(adbURL: URL, serial: String) throws -> CGSize {
         let data = try run(adbURL: adbURL, arguments: ["-s", serial, "shell", "wm", "size"])
+        guard let size = parseWindowSize(String(decoding: data, as: UTF8.self)) else {
+            throw AdbError.invalidOutput("Couldn't read the device display size.")
+        }
+        return size
+    }
+
+    static func displaySizeAsync(adbURL: URL, serial: String) async throws -> CGSize {
+        let data = try await runAsync(adbURL: adbURL, arguments: ["-s", serial, "shell", "wm", "size"])
         guard let size = parseWindowSize(String(decoding: data, as: UTF8.self)) else {
             throw AdbError.invalidOutput("Couldn't read the device display size.")
         }
@@ -281,6 +349,14 @@ enum AdbBridge {
         return parseRotationLine(String(line))
     }
 
+    static func currentRotationAsync(adbURL: URL, serial: String) async -> Int? {
+        let script = "dumpsys window displays 2>/dev/null | grep -m1 -o 'rotation=[0-9]'"
+        guard let data = try? await runAsync(adbURL: adbURL, arguments: ["-s", serial, "shell", script]),
+              let line = String(decoding: data, as: UTF8.self)
+                  .split(separator: "\n").first else { return nil }
+        return parseRotationLine(String(line))
+    }
+
     /// Parse a `rotation=N` line from the rotation watch loop.
     static func parseRotationLine(_ line: String) -> Int? {
         let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -299,6 +375,18 @@ enum AdbBridge {
     /// before ImageIO ever sees the bytes.
     static func screenshotPNG(adbURL: URL, serial: String) throws -> Data {
         let data = try run(
+            adbURL: adbURL,
+            arguments: ["-s", serial, "exec-out", "screencap", "-p"],
+            standardOutputLimit: 32 * 1_024 * 1_024
+        )
+        guard data.count > pngSignature.count, data.prefix(pngSignature.count) == pngSignature else {
+            throw AdbError.invalidOutput("The device returned an invalid screenshot.")
+        }
+        return data
+    }
+
+    static func screenshotPNGAsync(adbURL: URL, serial: String) async throws -> Data {
+        let data = try await runAsync(
             adbURL: adbURL,
             arguments: ["-s", serial, "exec-out", "screencap", "-p"],
             standardOutputLimit: 32 * 1_024 * 1_024
@@ -357,7 +445,8 @@ enum AdbBridge {
     /// change. One long-lived child emitting one tiny `rotation=N` line every
     /// 2 s beats spawning a fresh adb process per poll.
     static func makeRotationWatchProcess(adbURL: URL, serial: String) -> Process {
-        let loop = "while true; do dumpsys window displays 2>/dev/null | grep -m1 -o 'rotation=[0-9]'; sleep 2; done"
+        // Sleep first because `prepareConnection` already probed initial rotation.
+        let loop = "while true; do sleep 2; dumpsys window displays 2>/dev/null | grep -m1 -o 'rotation=[0-9]'; done"
         let process = Process()
         process.executableURL = adbURL
         process.arguments = ["-s", serial, "shell", loop]

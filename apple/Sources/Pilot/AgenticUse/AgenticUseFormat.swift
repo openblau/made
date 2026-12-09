@@ -4,9 +4,24 @@ import Foundation
 /// renders goes through one of these helpers so the hero total, chart axes,
 /// stat row, and breakdown table always agree with each other.
 enum AgenticUseFormat {
+    private static let costStyle = FloatingPointFormatStyle<Double>.Currency(code: "USD").precision(.fractionLength(2))
+    private static let axisCostCentsStyle = FloatingPointFormatStyle<Double>.Currency(code: "USD")
+        .notation(.compactName)
+        .precision(.fractionLength(0...2))
+    private static let axisCostCompactStyle = FloatingPointFormatStyle<Double>.Currency(code: "USD")
+        .notation(.compactName)
+        .precision(.fractionLength(0...1))
+    private static let integerStyle = FloatingPointFormatStyle<Double>.number.precision(.fractionLength(0))
+    private static let compactTokenStyle = FloatingPointFormatStyle<Double>.number
+        .notation(.compactName)
+        .precision(.significantDigits(3))
+    private static let percentOneDecimalStyle = FloatingPointFormatStyle<Double>.Percent().precision(.fractionLength(1))
+    private static let percentWholeStyle = FloatingPointFormatStyle<Double>.Percent().precision(.fractionLength(0))
+    private static let oneDecimalNumberStyle = FloatingPointFormatStyle<Double>.number.precision(.fractionLength(1))
+
     /// Full-precision money: "$1,616.86".
     static func cost(_ value: Double) -> String {
-        value.formatted(.currency(code: "USD").precision(.fractionLength(2)))
+        value.formatted(costStyle)
     }
 
     /// Compact axis money: "$50", "$1.2K", and cents below a dollar
@@ -14,11 +29,7 @@ enum AgenticUseFormat {
     /// 0.05 to a second "$0" label.
     static func axisCost(_ value: Double) -> String {
         let magnitude = abs(value)
-        return value.formatted(
-            .currency(code: "USD")
-                .notation(.compactName)
-                .precision(.fractionLength(magnitude > 0 && magnitude < 1 ? 0...2 : 0...1))
-        )
+        return value.formatted(magnitude > 0 && magnitude < 1 ? axisCostCentsStyle : axisCostCompactStyle)
     }
 
     /// Abbreviated token counts: "2.58B", "106M", "8.10M"; small values
@@ -30,21 +41,14 @@ enum AgenticUseFormat {
 
     static func tokens(_ value: Double) -> String {
         guard abs(value) >= 1000 else {
-            return value.formatted(.number.precision(.fractionLength(0)))
+            return value.formatted(integerStyle)
         }
-        return value.formatted(
-            .number.notation(.compactName).precision(.significantDigits(3))
-        )
+        return value.formatted(compactTokenStyle)
     }
 
     /// "94.1%" from a 0...1 fraction.
     static func percent(_ fraction: Double) -> String {
-        fraction.formatted(.percent.precision(.fractionLength(1)))
-    }
-
-    /// "6.2x" from a ratio.
-    static func multiple(_ ratio: Double) -> String {
-        ratio.formatted(.number.precision(.fractionLength(1))) + "x"
+        fraction.formatted(percentOneDecimalStyle)
     }
 
     /// Signed relative change for KPI deltas: "28%" (direction carried by
@@ -66,11 +70,11 @@ enum AgenticUseFormat {
     static func deltaPercent(_ change: Double) -> String {
         let magnitude = abs(change)
         if magnitude >= 9.99 { return ">999%" }
-        return magnitude.formatted(.percent.precision(.fractionLength(magnitude < 0.1 ? 1 : 0)))
+        return magnitude.formatted(magnitude < 0.1 ? percentOneDecimalStyle : percentWholeStyle)
     }
 
     /// Percentage-point change for rates: "3.1 pts".
     static func deltaPoints(_ change: Double) -> String {
-        (abs(change) * 100).formatted(.number.precision(.fractionLength(1))) + " pts"
+        (abs(change) * 100).formatted(oneDecimalNumberStyle) + " pts"
     }
 }

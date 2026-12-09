@@ -13,8 +13,13 @@ private typealias JSON = UsageJSON
 enum CursorUsageAdapter {
     @concurrent static func fetchLive() async -> ProviderFetch {
         do {
-            let session = try UsageSessions.CursorSession.loadChecked()
-            return await fetch(session: session)
+            let session = try await UsageSessions.CursorSession.loadCheckedAsync()
+            let result = await fetch(session: session, transport: UsageHTTP.live, parallel: true)
+            if case .failure(let message) = result,
+               message == UsageSessions.CursorSession.LoadError.expired.message {
+                await UsageSessions.CursorSession.invalidateCache()
+            }
+            return result
         } catch let error as UsageSessions.CursorSession.LoadError {
             return .failure(error.message)
         } catch {
@@ -29,7 +34,8 @@ enum CursorUsageAdapter {
 
     static func fetch(
         session: UsageSessions.CursorSession?,
-        transport: UsageHTTP.Transport = UsageHTTP.live
+        transport: UsageHTTP.Transport = UsageHTTP.live,
+        parallel: Bool = false
     ) async -> ProviderFetch {
         guard let session else { return .notSignedIn }
         guard !session.isExpired else {
@@ -39,6 +45,27 @@ enum CursorUsageAdapter {
             "Cookie": cookie(for: session),
             "Accept": "application/json",
         ]
+        if parallel {
+            async let summaryTask = UsageHTTP.getJSONObject(
+                url: summaryEndpoint, headers: headers, transport: transport
+            )
+            // The v2 status is unified-membership only; a failure there must not
+            // take down the card the summary can already draw.
+            async let statusTask: [String: Any]? = try? await UsageHTTP.getJSONObject(
+                url: statusEndpoint, headers: headers, transport: transport
+            )
+            let summary: [String: Any]
+            do {
+                summary = try await summaryTask
+            } catch {
+                if case UsageFetchError.http(let status, _) = error, status == 401 || status == 403 {
+                    return .failure(UsageSessions.CursorSession.LoadError.expired.message)
+                }
+                return UsageHTTP.classify(error, provider: "Cursor", cli: "cursor")
+            }
+            let status = await statusTask
+            return .success(parse(summary: summary, status: status))
+        }
         let summary: [String: Any]
         do {
             summary = try await UsageHTTP.getJSONObject(
@@ -50,8 +77,6 @@ enum CursorUsageAdapter {
             }
             return UsageHTTP.classify(error, provider: "Cursor", cli: "cursor")
         }
-        // The v2 status is unified-membership only; a failure there must not
-        // take down the card the summary can already draw.
         let status = try? await UsageHTTP.getJSONObject(
             url: statusEndpoint, headers: headers, transport: transport
         )

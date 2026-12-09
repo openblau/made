@@ -1,7 +1,7 @@
 import Foundation
 
 struct WingmanDeliveryRetryPolicy {
-    static let replyTimeout: Duration = .seconds(2)
+    static let replyTimeout: Duration = .milliseconds(1_250)
     static let maximumAge: TimeInterval = 3
     static let maximumAttempts = 2
 
@@ -10,6 +10,18 @@ struct WingmanDeliveryRetryPolicy {
             && isReachable
             && now.timeIntervalSince(sentAt) >= -1
             && now.timeIntervalSince(sentAt) <= maximumAge
+    }
+
+    /// Caps each attempt's timeout so an attempt-0 timeout still leaves time
+    /// inside `maximumAge` for a retry, and the retry never spins past Walkie's
+    /// freshness cutoff.
+    static func timeout(forAttempt attempt: Int, sentAt: Date, now: Date) -> Duration {
+        let elapsed = max(0, now.timeIntervalSince(sentAt))
+        let remaining = maximumAge - elapsed
+        guard remaining > 0 else { return .zero }
+        let baseSeconds: TimeInterval = attempt == 0 ? 1.25 : 1.75
+        let clampedSeconds = min(baseSeconds, remaining)
+        return .milliseconds(Int64((clampedSeconds * 1_000).rounded(.up)))
     }
 }
 

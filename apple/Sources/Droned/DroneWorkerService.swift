@@ -1,6 +1,6 @@
 import Foundation
 
-actor DroneWorkerService: DroneWorkerHealthReporting {
+actor DroneWorkerService {
     private let transport: DroneLANTransport
     private let terminals: DroneTerminalEngine
     private let jobs: DroneJobEngine
@@ -24,7 +24,10 @@ actor DroneWorkerService: DroneWorkerHealthReporting {
     private var resizeOperations: [DroneWorkerTerminalPumps.Key: ResizeOperation] = [:]
     private var toolOperations: [UUID: DroneEnvelope] = [:]
     private var toolHistories: [UUID: [DroneEnvelope]] = [:]
+    private var toolHistoryBytes: [UUID: Int] = [:]
+    private var totalToolHistoryBytes = 0
     private var toolHistoryOrder: [UUID] = []
+    private static let maxToolHistoryBytes = 16 * 1_024 * 1_024
     var onListening: (@Sendable (UInt16) -> Void)?
     var onAudit: (@Sendable (String) -> Void)?
 
@@ -164,7 +167,10 @@ actor DroneWorkerService: DroneWorkerHealthReporting {
         var paired = false
         do {
             for id in try pairingStore.pairedPeerIDs() {
-                if try pairingStore.pinnedKey(for: id) != nil { paired = true }
+                if try pairingStore.pinnedKey(for: id) != nil {
+                    paired = true
+                    break
+                }
             }
             let probe = healthProbeDirectory.appendingPathComponent(".health-\(UUID().uuidString)")
             defer { try? FileManager.default.removeItem(at: probe) }
@@ -196,7 +202,15 @@ actor DroneWorkerService: DroneWorkerHealthReporting {
             outputPumps.cancel(connectionID: connection)
         }
         let operations = toolOperations.values.filter { $0.lease?.controllerID == controllerID }
-        toolHistories = toolHistories.filter { $0.value.first?.lease?.controllerID != controllerID }
+        let removedHistoryIDs = toolHistories.compactMap { id, envelopes in
+            envelopes.first?.lease?.controllerID == controllerID ? id : nil
+        }
+        for historyID in removedHistoryIDs {
+            toolHistories.removeValue(forKey: historyID)
+            if let bytes = toolHistoryBytes.removeValue(forKey: historyID) {
+                totalToolHistoryBytes -= bytes
+            }
+        }
         toolHistoryOrder.removeAll { toolHistories[$0] == nil }
         onAudit?("controller.revoked")
         do {
@@ -669,10 +683,8 @@ actor DroneWorkerService: DroneWorkerHealthReporting {
             else { throw DroneProtocolError.idempotencyConflict }
             return
         }
-        if toolOperations.count >= 128, let completed = toolHistoryOrder.first {
-            toolHistoryOrder.removeFirst()
-            toolHistories.removeValue(forKey: completed)
-            toolOperations.removeValue(forKey: completed)
+        if toolOperations.count >= 128, !toolHistoryOrder.isEmpty {
+            evictOldestToolHistory()
         }
         guard toolOperations.count < 128 else { throw DroneProtocolError.resourceLimit }
         toolOperations[id] = envelope
@@ -694,11 +706,13 @@ actor DroneWorkerService: DroneWorkerHealthReporting {
             idempotencyKey: key
         ), on: connectionID)
         var history: [DroneEnvelope] = []
+        var historyByteCount = 0
         for try await event in stream {
             guard !revokedControllers.contains(lease.controllerID) else { continue }
             let response: DroneEnvelope
             switch event {
             case .output(let output):
+                historyByteCount += output.data.count
                 response = DroneEnvelope(
                     kind: .toolOutput,
                     requestID: requestID,
@@ -722,13 +736,27 @@ actor DroneWorkerService: DroneWorkerHealthReporting {
             toolOperations.removeValue(forKey: requestID)
             return
         }
-        toolHistories[requestID] = history
-        toolHistoryOrder.append(requestID)
-        if toolHistoryOrder.count > 128, let expired = toolHistoryOrder.first {
-            toolHistoryOrder.removeFirst()
-            toolHistories.removeValue(forKey: expired)
-            toolOperations.removeValue(forKey: expired)
+        if let existingBytes = toolHistoryBytes[requestID] {
+            totalToolHistoryBytes -= existingBytes
         }
+        toolHistories[requestID] = history
+        toolHistoryBytes[requestID] = historyByteCount
+        totalToolHistoryBytes += historyByteCount
+        toolHistoryOrder.append(requestID)
+        while toolHistoryOrder.count > 128
+                || (totalToolHistoryBytes > Self.maxToolHistoryBytes && toolHistoryOrder.count > 1) {
+            evictOldestToolHistory()
+        }
+    }
+
+    private func evictOldestToolHistory() {
+        guard !toolHistoryOrder.isEmpty else { return }
+        let expired = toolHistoryOrder.removeFirst()
+        toolHistories.removeValue(forKey: expired)
+        if let bytes = toolHistoryBytes.removeValue(forKey: expired) {
+            totalToolHistoryBytes -= bytes
+        }
+        toolOperations.removeValue(forKey: expired)
     }
 
     private func deliverTool(_ envelope: DroneEnvelope, on connectionID: DroneConnectionID) async throws {
@@ -799,7 +827,12 @@ actor DroneWorkerService: DroneWorkerHealthReporting {
                         )
                     }
                     if page.isFinal { return }
-                    try await Task.sleep(for: .milliseconds(20))
+                    if !page.chunks.isEmpty { continue }
+                    try await terminals.waitForOutput(
+                        sessionID,
+                        pairingID: pairingID,
+                        connectionID: connectionID.rawValue
+                    )
                 } catch {
                     return
                 }

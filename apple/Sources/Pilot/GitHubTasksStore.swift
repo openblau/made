@@ -1,4 +1,4 @@
-import AppKit
+import Foundation
 import Observation
 
 /// A GitHub account assigned to an issue. `gh` reports a login for every
@@ -71,6 +71,11 @@ final class GitHubTasksStore {
         self.tasks = tasks
     }
 
+    isolated deinit {
+        pollTimer?.invalidate()
+        loadTask?.cancel()
+    }
+
     /// Point the store at a repo (or `nil` to clear). While the Tasks tab is
     /// visible this fetches immediately and keeps the list live via a
     /// background poll; while it's hidden the store only tracks the repo
@@ -111,9 +116,13 @@ final class GitHubTasksStore {
 
     private func startPolling() {
         pollTimer?.invalidate()
-        pollTimer = Timer.scheduledTimer(withTimeInterval: Self.pollInterval, repeats: true) { _ in
-            Task { @MainActor in
-                self.fetch(showSpinner: false, policy: .automatic)
+        pollTimer = Timer.scheduledTimer(withTimeInterval: Self.pollInterval, repeats: true) { [weak self] timer in
+            guard let self else {
+                timer.invalidate()
+                return
+            }
+            Task { @MainActor [weak self] in
+                self?.fetch(showSpinner: false, policy: .automatic)
             }
         }
     }
@@ -133,16 +142,16 @@ final class GitHubTasksStore {
         guard let directory else { return }
         loadTask?.cancel()
         if showSpinner { isLoading = true }
-        loadTask = Task {
+        loadTask = Task { [weak self] in
             let (issues, error) = await Self.fetch(in: directory, policy: policy)
-            if Task.isCancelled { return }
-            isLoading = false
-            errorMessage = error
+            guard let self, !Task.isCancelled else { return }
+            self.isLoading = false
+            self.errorMessage = error
             // Keep the last good list on a transient poll failure; only swap
             // in new data on success so the inspector doesn't blink to an
             // error screen mid-poll. Insertions animate in the view layer.
             if error == nil {
-                tasks = issues
+                self.tasks = issues
             }
         }
     }

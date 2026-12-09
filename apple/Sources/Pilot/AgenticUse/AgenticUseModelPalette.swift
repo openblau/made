@@ -12,19 +12,27 @@ import AppKit
 /// reserved for unknown models and always travels with the "unpriced" badge,
 /// never color alone.
 enum AgenticUseModelPalette {
+    @MainActor private static var markerCache: [AgenticProvider: NSImage] = [:]
+
     @MainActor static func providerMarker(for provider: AgenticProvider) -> NSImage? {
+        if let cached = markerCache[provider] { return cached }
         let symbol = NSImage(systemSymbolName: "circle.fill", accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(paletteColors: [providerColor(for: provider)]))
         symbol?.size = NSSize(width: 7, height: 7)
+        if let symbol { markerCache[provider] = symbol }
         return symbol
     }
 
     static func color(for canonicalModel: String) -> NSColor {
         guard let provider = provider(for: canonicalModel) else { return .gray }
-        let family = familyOrder(for: provider)
         // Newly discovered priced models also get a stable provider color.
-        let index = family.firstIndex(of: canonicalModel)
-            ?? (canonicalModel.utf8.reduce(0) { ($0 * 31 + Int($1)) % 16 } + family.count)
+        let index: Int
+        if let rank = familyRankByModel[canonicalModel] {
+            index = rank
+        } else {
+            let familyCount = familyCountByProvider[provider] ?? 0
+            index = canonicalModel.utf8.reduce(0) { ($0 * 31 + Int($1)) % 16 } + familyCount
+        }
         if index == 0 { return providerColor(for: provider) }
         return shade(provider: provider, step: index)
     }
@@ -58,11 +66,21 @@ enum AgenticUseModelPalette {
         "k3", "k3-256k", "k3-max", "moonshot-ai/kimi-k3", "kimi-for-coding",
     ]
 
-    /// The provider's models in `AgenticModel.presentationOrder` — flagship
-    /// first, so shade steps track prominence.
-    private static func familyOrder(for provider: AgenticProvider) -> [String] {
-        AgenticModel.presentationOrder.filter { Self.provider(for: $0) == provider }
-    }
+    private static let familyIndexData: (ranks: [String: Int], counts: [AgenticProvider: Int]) = {
+        var ranks: [String: Int] = [:]
+        var counts: [AgenticProvider: Int] = [:]
+        ranks.reserveCapacity(AgenticModel.presentationOrder.count)
+        for model in AgenticModel.presentationOrder {
+            guard let provider = Self.provider(for: model) else { continue }
+            let rank = counts[provider] ?? 0
+            ranks[model] = rank
+            counts[provider] = rank + 1
+        }
+        return (ranks, counts)
+    }()
+
+    private static var familyRankByModel: [String: Int] { familyIndexData.ranks }
+    private static var familyCountByProvider: [AgenticProvider: Int] { familyIndexData.counts }
 
     /// Alternate high-contrast shades instead of spreading tiny increments
     /// across the entire catalog. The busiest adjacent models must remain

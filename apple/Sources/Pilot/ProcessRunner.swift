@@ -44,7 +44,12 @@ struct ProcessInvocation: Sendable {
         self.qualityOfService = qualityOfService
     }
 
+    private static let developerToolPathPrefix = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:"
+    private static let safeShellCharacters = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._/:=@"))
+
     /// A PATH that covers system and common Homebrew developer-tool installs.
+    /// Resolves and caches the tool's executable URL directly when found on
+    /// PATH, avoiding an intermediate `/usr/bin/env` exec per spawn.
     static func developerTool(
         _ command: String,
         arguments: [String],
@@ -54,8 +59,22 @@ struct ProcessInvocation: Sendable {
         standardErrorLimit: Int = 256 * 1_024
     ) -> ProcessInvocation {
         var environment = ProcessInfo.processInfo.environment
-        environment["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:"
-            + (environment["PATH"] ?? "")
+        let rawPath = environment["PATH"] ?? ""
+        let effectivePath = developerToolPathPrefix + rawPath
+        environment["PATH"] = effectivePath
+
+        if let resolvedURL = ExecutablePathCache.shared.resolve(command: command, searchPath: effectivePath) {
+            return ProcessInvocation(
+                executableURL: resolvedURL,
+                arguments: arguments,
+                currentDirectoryURL: currentDirectoryURL,
+                environment: environment,
+                timeout: timeout,
+                standardOutputLimit: standardOutputLimit,
+                standardErrorLimit: standardErrorLimit
+            )
+        }
+
         return ProcessInvocation(
             executableURL: URL(fileURLWithPath: "/usr/bin/env"),
             arguments: [command] + arguments,
@@ -88,9 +107,96 @@ struct ProcessInvocation: Sendable {
 
     private static func shellQuoted(_ value: String) -> String {
         guard !value.isEmpty else { return "''" }
-        let safe = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._/:=@"))
-        if value.unicodeScalars.allSatisfy({ safe.contains($0) }) { return value }
+        var isSafeASCII = true
+        var isASCII = true
+        for byte in value.utf8 {
+            if byte >= 128 {
+                isASCII = false
+                break
+            }
+            let safe = (byte >= 97 && byte <= 122)      // a-z
+                || (byte >= 65 && byte <= 90)           // A-Z
+                || (byte >= 48 && byte <= 57)           // 0-9
+                || byte == 45 || byte == 46 || byte == 95
+                || byte == 47 || byte == 58 || byte == 61 || byte == 64 // -._/:=@
+            if !safe {
+                isSafeASCII = false
+                break
+            }
+        }
+        if isASCII {
+            if isSafeASCII { return value }
+        } else if value.unicodeScalars.allSatisfy({ safeShellCharacters.contains($0) }) {
+            return value
+        }
         return "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+}
+
+/// Thread-safe cache of resolved developer-tool executable URLs keyed by
+/// `(command, effectivePATH)`. Entries are invalidated automatically if a
+/// launch fails so uninstalled or relocated tools recover cleanly.
+private final class ExecutablePathCache: @unchecked Sendable {
+    static let shared = ExecutablePathCache()
+
+    private struct Key: Hashable {
+        let command: String
+        let searchPath: String
+    }
+
+    private static let maximumEntries = 64
+    private let lock = NSLock()
+    private var entries: [Key: URL] = [:]
+
+    func resolve(command: String, searchPath: String) -> URL? {
+        guard !command.isEmpty,
+              command != ".",
+              command != "..",
+              !command.utf8.contains(47),
+              !command.utf8.contains(0) else {
+            return nil
+        }
+
+        let key = Key(command: command, searchPath: searchPath)
+        lock.lock()
+        if let cached = entries[key] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        guard let resolved = searchExecutable(named: command, in: searchPath) else {
+            return nil
+        }
+
+        lock.lock()
+        if entries.count >= Self.maximumEntries {
+            entries.removeAll(keepingCapacity: true)
+        }
+        entries[key] = resolved
+        lock.unlock()
+        return resolved
+    }
+
+    func invalidate(url: URL) {
+        lock.lock()
+        entries = entries.filter { $0.value != url }
+        lock.unlock()
+    }
+
+    private func searchExecutable(named command: String, in searchPath: String) -> URL? {
+        for rawDirectory in searchPath.split(separator: ":", omittingEmptySubsequences: true) {
+            let dir = String(rawDirectory)
+            let candidate = dir.hasSuffix("/") ? (dir + command) : (dir + "/" + command)
+            var info = stat()
+            guard stat(candidate, &info) == 0,
+                  (info.st_mode & S_IFMT) == S_IFREG,
+                  access(candidate, X_OK) == 0 else {
+                continue
+            }
+            return URL(fileURLWithPath: candidate)
+        }
+        return nil
     }
 }
 
@@ -239,6 +345,7 @@ enum ProcessRunner {
             control.setStopHandler { waker.signal() }
             try process.run()
         } catch {
+            ExecutablePathCache.shared.invalidate(url: invocation.executableURL)
             throw ProcessRunnerError.launch(
                 command: invocation.redactedCommand,
                 message: error.localizedDescription
@@ -248,31 +355,40 @@ enum ProcessRunner {
         control.register(processIdentifier: process.processIdentifier)
         stdoutPipe.fileHandleForWriting.closeFile()
         stderrPipe.fileHandleForWriting.closeFile()
+
+        let stdoutFD = stdoutPipe.fileHandleForReading.fileDescriptor
+        let stderrFD = stderrPipe.fileHandleForReading.fileDescriptor
         let deadline = started.advanced(by: invocation.timeout)
-        while true {
-            let running = process.isRunning
-            // Retire the PID before waiting on inherited pipes. Cancellation
-            // must never signal a PID that the OS could have reused.
-            if !running { control.childDidExit() }
-            if cancellationProbe?() == true { control.requestStop(.cancelled) }
-            if ContinuousClock.now >= deadline { control.requestStop(.timedOut) }
 
-            stdout.drainAvailable(stdoutPipe.fileHandleForReading)
-            stderr.drainAvailable(stderrPipe.fileHandleForReading)
-            if !running && ((stdout.reachedEOF && stderr.reachedEOF) || control.stopReason != nil) {
-                break
+        // Reuse one 16 KiB read buffer across stdout, stderr, and all poll cycles
+        // instead of allocating and zero-filling a fresh buffer on every drain.
+        withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 16 * 1_024) { readScratch in
+            while true {
+                let running = process.isRunning
+                // Retire the PID before waiting on inherited pipes. Cancellation
+                // must never signal a PID that the OS could have reused.
+                if !running { control.childDidExit() }
+                if cancellationProbe?() == true { control.requestStop(.cancelled) }
+                if ContinuousClock.now >= deadline { control.requestStop(.timedOut) }
+
+                stdout.drainAvailable(stdoutFD, scratch: readScratch)
+                stderr.drainAvailable(stderrFD, scratch: readScratch)
+                if !running && ((stdout.reachedEOF && stderr.reachedEOF) || control.stopReason != nil) {
+                    break
+                }
+
+                // Block until pipe data or EOF, a wake (child exit or a stop
+                // request), or the nearest timer — no periodic busy-poll.
+                var wait = control.stopReason == nil
+                    ? ContinuousClock.now.duration(to: deadline)
+                    : Self.stopSettleInterval
+                if cancellationProbe != nil { wait = min(wait, Self.cancellationProbeInterval) }
+                waker.wait(
+                    stdoutDescriptor: stdout.reachedEOF ? nil : stdoutFD,
+                    stderrDescriptor: stderr.reachedEOF ? nil : stderrFD,
+                    timeout: wait
+                )
             }
-
-            // Block until pipe data or EOF, a wake (child exit or a stop
-            // request), or the nearest timer — no periodic busy-poll.
-            var wait = control.stopReason == nil
-                ? ContinuousClock.now.duration(to: deadline)
-                : Self.stopSettleInterval
-            if cancellationProbe != nil { wait = min(wait, Self.cancellationProbeInterval) }
-            var readable: [Int32] = []
-            if !stdout.reachedEOF { readable.append(stdoutPipe.fileHandleForReading.fileDescriptor) }
-            if !stderr.reachedEOF { readable.append(stderrPipe.fileHandleForReading.fileDescriptor) }
-            waker.wait(forReadableDescriptors: readable, timeout: wait)
         }
         let stopReason = control.finish()
 
@@ -337,16 +453,21 @@ private final class EventWaker: @unchecked Sendable {
     private let writeDescriptor: Int32
 
     init() throws {
-        var descriptors: [Int32] = [-1, -1]
-        guard Darwin.pipe(&descriptors) == 0 else {
+        var descriptors: (Int32, Int32) = (-1, -1)
+        let status = withUnsafeMutablePointer(to: &descriptors) { ptr in
+            ptr.withMemoryRebound(to: Int32.self, capacity: 2) { raw in
+                Darwin.pipe(raw)
+            }
+        }
+        guard status == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        readDescriptor = descriptors[0]
-        writeDescriptor = descriptors[1]
-        for descriptor in descriptors {
-            _ = fcntl(descriptor, F_SETFL, fcntl(descriptor, F_GETFL) | O_NONBLOCK)
-            _ = fcntl(descriptor, F_SETFD, FD_CLOEXEC)
-        }
+        readDescriptor = descriptors.0
+        writeDescriptor = descriptors.1
+        _ = fcntl(readDescriptor, F_SETFL, fcntl(readDescriptor, F_GETFL) | O_NONBLOCK)
+        _ = fcntl(readDescriptor, F_SETFD, FD_CLOEXEC)
+        _ = fcntl(writeDescriptor, F_SETFL, fcntl(writeDescriptor, F_GETFL) | O_NONBLOCK)
+        _ = fcntl(writeDescriptor, F_SETFD, FD_CLOEXEC)
     }
 
     deinit {
@@ -362,18 +483,35 @@ private final class EventWaker: @unchecked Sendable {
     /// Blocks until any descriptor is readable, a wake token arrives, or the
     /// timeout lapses, then drains pending tokens so a handled wake cannot
     /// spin the caller.
-    func wait(forReadableDescriptors descriptors: [Int32], timeout: Duration) {
-        var pollDescriptors = [pollfd(fd: readDescriptor, events: Int16(POLLIN), revents: 0)]
-        for descriptor in descriptors {
-            pollDescriptors.append(pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0))
-        }
-        _ = Darwin.poll(
-            &pollDescriptors,
-            nfds_t(pollDescriptors.count),
-            ProcessRunner.pollMilliseconds(for: timeout)
+    func wait(stdoutDescriptor: Int32?, stderrDescriptor: Int32?, timeout: Duration) {
+        var pollCount: nfds_t = 1
+        var descriptors = (
+            pollfd(fd: readDescriptor, events: Int16(POLLIN), revents: 0),
+            pollfd(fd: -1, events: Int16(POLLIN), revents: 0),
+            pollfd(fd: -1, events: Int16(POLLIN), revents: 0)
         )
-        var drained = [UInt8](repeating: 0, count: 64)
-        while Darwin.read(readDescriptor, &drained, drained.count) == drained.count {}
+        if let stdoutDescriptor {
+            descriptors.1.fd = stdoutDescriptor
+            pollCount += 1
+        }
+        if let stderrDescriptor {
+            if pollCount == 1 {
+                descriptors.1.fd = stderrDescriptor
+            } else {
+                descriptors.2.fd = stderrDescriptor
+            }
+            pollCount += 1
+        }
+        let timeoutMs = ProcessRunner.pollMilliseconds(for: timeout)
+        withUnsafeMutablePointer(to: &descriptors) { ptr in
+            ptr.withMemoryRebound(to: pollfd.self, capacity: 3) { raw in
+                _ = Darwin.poll(raw, pollCount, timeoutMs)
+            }
+        }
+        withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 64) { drained in
+            guard let base = drained.baseAddress else { return }
+            while Darwin.read(readDescriptor, base, drained.count) == drained.count {}
+        }
     }
 }
 
@@ -405,25 +543,26 @@ private final class OutputCapture {
         }
     }
 
-    func drainAvailable(_ handle: FileHandle) {
-        guard !reachedEOF else { return }
-        var buffer = [UInt8](repeating: 0, count: 16 * 1_024)
+    func drainAvailable(_ descriptor: Int32, scratch: UnsafeMutableBufferPointer<UInt8>) {
+        guard !reachedEOF, let base = scratch.baseAddress else { return }
         // Bound each pass so a continuously writing child cannot starve the
         // other stream, deadline checks, or cancellation.
         for _ in 0..<4 {
-            let count = Darwin.read(handle.fileDescriptor, &buffer, buffer.count)
-            if count == 0 {
+            let bytesRead = Darwin.read(descriptor, base, scratch.count)
+            if bytesRead == 0 {
                 reachedEOF = true
                 return
             }
-            if count < 0 {
+            if bytesRead < 0 {
                 if errno == EINTR { continue }
                 if errno != EAGAIN && errno != EWOULDBLOCK { reachedEOF = true }
                 return
             }
             let remaining = max(0, limit - data.count)
-            if remaining > 0 { data.append(contentsOf: buffer.prefix(min(count, remaining))) }
-            if count > remaining { truncated = true }
+            if remaining > 0 {
+                data.append(base, count: min(bytesRead, remaining))
+            }
+            if bytesRead > remaining { truncated = true }
         }
     }
 

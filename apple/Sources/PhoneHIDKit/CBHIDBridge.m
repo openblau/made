@@ -1,7 +1,6 @@
 #import <PhoneHIDKit/PhoneHIDKit.h>
 #import "CBHIDSocket.h"
 
-#import <objc/message.h>
 #import <objc/runtime.h>
 #import <ctype.h>
 #import <CoreBluetooth/CoreBluetooth.h>
@@ -119,6 +118,18 @@ static BOOL CBHIDInstallPeerHook(void) {
     NSString *_serviceName;
     NSData *_sdpRecord;
     int _publishAttempts;
+    BOOL _republishScheduled;
+}
+
+- (void)dealloc {
+    if (_manager) {
+        @synchronized (CBHIDManagers) { [CBHIDManagers removeObjectForKey:_manager]; }
+        [_manager removeObserver:self forKeyPath:@"state"];
+        [_manager setConnectCallback:nil];
+        [_manager setDisconnectCallback:nil];
+        [_manager setSdpRecordAddedHandler:nil];
+    }
+    _central.delegate = nil;
 }
 
 static NSString *CBHIDNormalizeAddress(NSString *address) {
@@ -209,6 +220,7 @@ static NSString *CBHIDFormattedAddress(NSString *address) {
     _central.delegate = nil;
     _central = nil;
     _publishAttempts = 0;
+    _republishScheduled = NO;
 }
 
 - (NSArray<NSString *> *)connectedPeerAddresses {
@@ -243,6 +255,43 @@ static NSString *CBHIDFormattedAddress(NSString *address) {
     }
     if (!sent && error) *error = failure ?: [NSError errorWithDomain:@"CBHIDBridge" code:3 userInfo:@{NSLocalizedDescriptionKey: @"Bluetooth has not started."}];
     return sent;
+}
+
+- (void)sendReport:(NSData *)report
+ toPeerWithAddress:(NSString *)address
+        completion:(void (^ _Nullable)(NSError * _Nullable error))completion {
+    if (!_queue) {
+        if (completion) {
+            completion([NSError errorWithDomain:@"CBHIDBridge" code:3
+                                       userInfo:@{NSLocalizedDescriptionKey: @"Bluetooth has not started."}]);
+        }
+        return;
+    }
+    NSData *copiedReport = [report copy];
+    NSString *key = CBHIDNormalizeAddress(address);
+    dispatch_async(_queue, ^{
+        CBHIDPeerEntry *entry = self->_entries[key];
+        if (!entry.controlSocket || !entry.interruptSocket || entry.session.suspended) {
+            if (completion) {
+                completion([NSError errorWithDomain:@"CBHIDBridge" code:3
+                                           userInfo:@{NSLocalizedDescriptionKey: @"The phone's Bluetooth control channels are not ready."}]);
+            }
+            return;
+        }
+        HIDControlSession *session = entry.session;
+        [entry.interruptSocket writePacket:copiedReport
+                               maximumSize:entry.interruptChannel.outgoingMTU
+                                completion:^(NSError * _Nullable writeError) {
+            if (!writeError) {
+                dispatch_async(self->_queue, ^{
+                    [session recordInput:copiedReport];
+                    if (completion) completion(nil);
+                });
+            } else if (completion) {
+                completion(writeError);
+            }
+        }];
+    });
 }
 
 - (void)disconnectPeerWithAddress:(NSString *)address {
@@ -439,7 +488,9 @@ static NSString *CBHIDFormattedAddress(NSString *address) {
 
     [_manager addServiceWithData:_sdpRecord];
 
+    if (_republishScheduled) return;
     if (++_publishAttempts <= 60) {
+        _republishScheduled = YES;
         __weak CBHIDBridge *weakSelf = self;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), _queue, ^{
             [weakSelf republishServiceIfNeeded];
@@ -450,6 +501,7 @@ static NSString *CBHIDFormattedAddress(NSString *address) {
 }
 
 - (void)republishServiceIfNeeded {
+    _republishScheduled = NO;
     if (_published || !_manager) return;
     if (_manager.state != CBManagerStatePoweredOn) return;
 
@@ -474,6 +526,7 @@ static NSString *CBHIDFormattedAddress(NSString *address) {
     }
     [self log:[NSString stringWithFormat:@"SDP publish not confirmed (attempt %d) — republishing", _publishAttempts]];
     [_manager addServiceWithData:_sdpRecord];
+    _republishScheduled = YES;
     __weak CBHIDBridge *weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), _queue, ^{
         [weakSelf republishServiceIfNeeded];

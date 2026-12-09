@@ -7,7 +7,17 @@ import UIKit
 /// this column is on screen.
 @MainActor
 final class CopilotInspectorViewController: UIViewController, UICollectionViewDelegate {
+    /// Stable lightweight identifiers so field ticks (elapsed time, cost,
+    /// status) reconfigure cells in place instead of triggering delete+insert.
     private enum Item: Hashable {
+        case action(Int)
+        case issue(Int)
+        case pullRequest(Int)
+        case usageTotal
+        case provider(String)
+    }
+
+    private enum RowPayload: Equatable {
         case action(CopilotSync.ActionRun)
         case issue(CopilotSync.Issue)
         case pullRequest(CopilotSync.PullRequest)
@@ -21,7 +31,11 @@ final class CopilotInspectorViewController: UIViewController, UICollectionViewDe
     private lazy var collectionView = UICollectionView(frame: .zero, collectionViewLayout: makeLayout())
     private lazy var dataSource = makeDataSource()
     private let refreshControl = UIRefreshControl()
-    private var observer: NSObjectProtocol?
+    private var observer: (any NSObjectProtocol)?
+    private var rowPayloads: [Item: RowPayload] = [:]
+    private var renderedItems: [Item] = []
+    private var renderedTab: CopilotSync.InspectorTab?
+    private var needsRender = false
 
     init(store: CopilotStore, isSheet: Bool = false) {
         self.store = store
@@ -31,6 +45,12 @@ final class CopilotInspectorViewController: UIViewController, UICollectionViewDe
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { nil }
+
+    isolated deinit {
+        if let observer {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -58,10 +78,19 @@ final class CopilotInspectorViewController: UIViewController, UICollectionViewDe
             collectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             collectionView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
         ])
-        observer = NotificationCenter.default.addObserver(forName: CopilotStore.didChange, object: store, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.render() }
+        observer = NotificationCenter.default.addObserver(forName: CopilotStore.didChange, object: store, queue: .main) { [weak self] notification in
+            let changes = CopilotStore.changes(from: notification)
+            MainActor.assumeIsolated { self?.storeChanged(changes) }
         }
         render()
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        if needsRender {
+            needsRender = false
+            render()
+        }
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -74,15 +103,32 @@ final class CopilotInspectorViewController: UIViewController, UICollectionViewDe
         store.setInspectorVisible(false)
     }
 
+    private func storeChanged(_ changes: CopilotStore.Change) {
+        var relevant: CopilotStore.Change = [.inspectorTab, .selection, .connection, .state]
+        if store.inspectorTab == .usage {
+            relevant.insert(.usage)
+        } else {
+            relevant.insert(.inspector)
+        }
+        guard !changes.isDisjoint(with: relevant) else { return }
+        if view.window == nil {
+            needsRender = true
+            return
+        }
+        render()
+    }
+
     // MARK: - Layout and cells
 
     private func makeLayout() -> UICollectionViewLayout {
         UICollectionViewCompositionalLayout { [weak self] _, environment in
             var configuration = UICollectionLayoutListConfiguration(appearance: .insetGrouped)
             configuration.trailingSwipeActionsConfigurationProvider = { [weak self] indexPath in
-                guard case .issue(let issue) = self?.dataSource.itemIdentifier(for: indexPath),
-                      self?.store.isConnected == true else { return nil }
-                let send = UIContextualAction(style: .normal, title: "Implement") { _, _, done in
+                guard let self,
+                      let item = self.dataSource.itemIdentifier(for: indexPath),
+                      case .issue(let issue) = self.rowPayloads[item],
+                      self.store.isConnected else { return nil }
+                let send = UIContextualAction(style: .normal, title: "Implement") { [weak self] _, _, done in
                     self?.confirmPrompt(for: issue)
                     done(true)
                 }
@@ -109,7 +155,9 @@ final class CopilotInspectorViewController: UIViewController, UICollectionViewDe
         content.secondaryTextProperties.color = .secondaryLabel
         content.imageProperties.preferredSymbolConfiguration = .init(textStyle: .body)
         var accessories: [UICellAccessory] = []
-        switch item {
+        cell.accessibilityValue = nil
+
+        switch rowPayloads[item] {
         case .action(let run):
             content.text = run.title.isEmpty ? run.name : run.title
             content.secondaryText = [run.name, run.branch, run.duration, run.elapsed].filter { !$0.isEmpty }.joined(separator: " · ")
@@ -142,8 +190,9 @@ final class CopilotInspectorViewController: UIViewController, UICollectionViewDe
             if let plan = provider.planName { parts.append(plan) }
             if let name = provider.windowName, let window = provider.window, let used = window.utilization {
                 var text = "\(name) \(DashboardFormat.percent(used))"
-                if let resetAt = window.resetAt, resetAt > Date().timeIntervalSince1970 {
-                    text += ", resets " + Self.relative.localizedString(for: Date(timeIntervalSince1970: resetAt), relativeTo: Date())
+                let now = Date()
+                if let resetAt = window.resetAt, resetAt > now.timeIntervalSince1970 {
+                    text += ", resets " + Self.relative.localizedString(for: Date(timeIntervalSince1970: resetAt), relativeTo: now)
                 }
                 parts.append(text)
             }
@@ -153,6 +202,8 @@ final class CopilotInspectorViewController: UIViewController, UICollectionViewDe
             let peak = max(provider.window?.utilization ?? 0, provider.plan?.utilization ?? 0)
             content.imageProperties.tintColor = peak >= 0.9 ? .systemRed : peak >= 0.75 ? .systemOrange : .tintColor
             if provider.estimatedCost > 0 { accessories.append(.label(text: DashboardFormat.cost(provider.estimatedCost))) }
+        case nil:
+            break
         }
         cell.contentConfiguration = content
         cell.accessories = accessories
@@ -190,15 +241,32 @@ final class CopilotInspectorViewController: UIViewController, UICollectionViewDe
 
     private func render() {
         guard isViewLoaded else { return }
-        tabs.selectedSegmentIndex = CopilotSync.InspectorTab.allCases.firstIndex(of: store.inspectorTab) ?? 0
         let tab = store.inspectorTab
+        let targetSegment = CopilotSync.InspectorTab.allCases.firstIndex(of: tab) ?? 0
+        if tabs.selectedSegmentIndex != targetSegment {
+            tabs.selectedSegmentIndex = targetSegment
+        }
+
         var items: [Item] = []
+        var nextPayloads: [Item: RowPayload] = [:]
         var unavailable: UIContentUnavailableConfiguration?
         var isLoading = false
 
+        func append(_ item: Item, _ payload: RowPayload) {
+            // Deduplicate untrusted peer IDs so diffable snapshot never traps.
+            guard nextPayloads[item] == nil else { return }
+            nextPayloads[item] = payload
+            items.append(item)
+        }
+
         if tab == .usage {
             if let usage = store.usage {
-                items = [.usageTotal(usage)] + usage.providers.map(Item.provider)
+                items.reserveCapacity(1 + usage.providers.count)
+                nextPayloads.reserveCapacity(1 + usage.providers.count)
+                append(.usageTotal, .usageTotal(usage))
+                for provider in usage.providers {
+                    append(.provider(provider.id), .provider(provider))
+                }
             } else {
                 unavailable = Self.message("chart.bar.xaxis", "No Usage Shared",
                                            "Turn on usage sharing with companions in Pilot's Settings to see it here.")
@@ -211,13 +279,21 @@ final class CopilotInspectorViewController: UIViewController, UICollectionViewDe
                 let state: (isLoading: Bool, hasLoaded: Bool, error: String?)
                 switch tab {
                 case .actions:
-                    items = inspector.actions.rows.map(Item.action)
+                    items.reserveCapacity(inspector.actions.rows.count)
+                    nextPayloads.reserveCapacity(inspector.actions.rows.count)
+                    for run in inspector.actions.rows { append(.action(run.id), .action(run)) }
                     state = (inspector.actions.isLoading, inspector.actions.hasLoaded, inspector.actions.error)
                 case .tasks:
-                    items = inspector.tasks.rows.map(Item.issue)
+                    items.reserveCapacity(inspector.tasks.rows.count)
+                    nextPayloads.reserveCapacity(inspector.tasks.rows.count)
+                    for issue in inspector.tasks.rows { append(.issue(issue.number), .issue(issue)) }
                     state = (inspector.tasks.isLoading, inspector.tasks.hasLoaded, inspector.tasks.error)
                 default:
-                    items = inspector.pullRequests.rows.map(Item.pullRequest)
+                    items.reserveCapacity(inspector.pullRequests.rows.count)
+                    nextPayloads.reserveCapacity(inspector.pullRequests.rows.count)
+                    for pullRequest in inspector.pullRequests.rows {
+                        append(.pullRequest(pullRequest.number), .pullRequest(pullRequest))
+                    }
                     state = (inspector.pullRequests.isLoading, inspector.pullRequests.hasLoaded, inspector.pullRequests.error)
                 }
                 isLoading = state.isLoading
@@ -239,12 +315,44 @@ final class CopilotInspectorViewController: UIViewController, UICollectionViewDe
             unavailable = Self.message("sidebar.trailing", "No Workspace Selected", nil)
         }
 
-        var snapshot = NSDiffableDataSourceSnapshot<Int, Item>()
-        snapshot.appendSections([0])
-        snapshot.appendItems(items)
-        dataSource.apply(snapshot, animatingDifferences: view.window != nil)
+        let previousPayloads = rowPayloads
+        let previousItems = renderedItems
+        let tabChanged = renderedTab != tab
+        rowPayloads = nextPayloads
+        renderedItems = items
+        renderedTab = tab
+
+        var stale: [Item] = []
+        for item in items {
+            if let old = previousPayloads[item], old != nextPayloads[item] {
+                stale.append(item)
+            }
+        }
+
+        if previousItems != items {
+            let current = dataSource.snapshot()
+            let existingStale = stale.filter { current.indexOfItem($0) != nil }
+            var snapshot = NSDiffableDataSourceSnapshot<Int, Item>()
+            snapshot.appendSections([0])
+            snapshot.appendItems(items)
+            if !existingStale.isEmpty {
+                snapshot.reconfigureItems(existingStale)
+            }
+            dataSource.apply(snapshot, animatingDifferences: view.window != nil && !tabChanged)
+        } else if !stale.isEmpty {
+            var snapshot = dataSource.snapshot()
+            let existingStale = stale.filter { snapshot.indexOfItem($0) != nil }
+            if !existingStale.isEmpty {
+                snapshot.reconfigureItems(existingStale)
+                dataSource.apply(snapshot, animatingDifferences: false)
+            }
+        }
+
         contentUnavailableConfiguration = unavailable
-        collectionView.refreshControl = tab == .usage ? nil : refreshControl
+        let desiredRefreshControl = tab == .usage ? nil : refreshControl
+        if collectionView.refreshControl !== desiredRefreshControl {
+            collectionView.refreshControl = desiredRefreshControl
+        }
         if !isLoading, refreshControl.isRefreshing { refreshControl.endRefreshing() }
     }
 
@@ -282,7 +390,8 @@ final class CopilotInspectorViewController: UIViewController, UICollectionViewDe
 
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
         collectionView.deselectItem(at: indexPath, animated: true)
-        let link: String? = switch dataSource.itemIdentifier(for: indexPath) {
+        guard let item = dataSource.itemIdentifier(for: indexPath) else { return }
+        let link: String? = switch rowPayloads[item] {
         case .action(let run): run.url
         case .issue(let issue): issue.url
         case .pullRequest(let pullRequest): pullRequest.url
@@ -295,7 +404,9 @@ final class CopilotInspectorViewController: UIViewController, UICollectionViewDe
 
     func collectionView(_ collectionView: UICollectionView, contextMenuConfigurationForItemsAt indexPaths: [IndexPath],
                         point: CGPoint) -> UIContextMenuConfiguration? {
-        guard let indexPath = indexPaths.first, case .issue(let issue) = dataSource.itemIdentifier(for: indexPath),
+        guard let indexPath = indexPaths.first,
+              let item = dataSource.itemIdentifier(for: indexPath),
+              case .issue(let issue) = rowPayloads[item],
               store.isConnected else { return nil }
         return UIContextMenuConfiguration(actionProvider: { [weak self] _ in
             UIMenu(children: [

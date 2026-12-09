@@ -1,5 +1,4 @@
 import AppKit
-import Observation
 import SwiftData
 
 /// Four stable screen slots per saved group. The controller owns presentation;

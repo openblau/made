@@ -1,5 +1,3 @@
-import Foundation
-
 enum DroneVersion {
     static let marketing = "1.0.0"
     static let build = "1"

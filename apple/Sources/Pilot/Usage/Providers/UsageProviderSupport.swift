@@ -170,6 +170,13 @@ enum UsageJSON {
     static func date(_ any: Any?) -> Date? {
         if let numeric = number(any) { return unixDate(numeric) }
         guard let string = any as? String, !string.isEmpty else { return nil }
+        // Lock-free pure-ASCII RFC 3339 fast path before Foundation formatters.
+        if let parsed = string.utf8.withContiguousStorageIfAvailable({ buf -> Date? in
+            guard let base = buf.baseAddress else { return nil }
+            return AgenticUsageLoader.parseISOTimestampUTF8(base, start: 0, end: buf.count)
+        }) ?? nil {
+            return parsed
+        }
 
         dateFormatterLock.lock()
         defer { dateFormatterLock.unlock() }

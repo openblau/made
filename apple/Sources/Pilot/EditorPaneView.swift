@@ -204,6 +204,7 @@ final class EditorPaneViewController: NSViewController, PilotPanePresenting, Pil
         closed = true
         removeEventMonitor()
         finder.reset()
+        session.detachLiveTextProvider(preservingText: session.isDirty)
         session.close()
         if let alert = conflictAlert, let window = alert.window.sheetParent {
             window.endSheet(alert.window, returnCode: .abort)
@@ -265,12 +266,13 @@ final class EditorPaneViewController: NSViewController, PilotPanePresenting, Pil
         scrollObserver = nil
         editor?.view.removeFromSuperview()
         editor?.removeFromParent()
-        let coordinator = NativeEditorTextCoordinator { [weak self] controller in
+        let initialText = session.text
+        let coordinator = NativeEditorTextCoordinator { [weak self] _ in
             guard let self else { return }
-            if self.session.updateText(controller.text) { self.selectPane() }
+            if self.session.recordLiveEdit() { self.selectPane() }
         }
         let controller = TextViewController(
-            string: session.text,
+            string: initialText,
             language: session.language,
             configuration: configuration(),
             // The native text engine does not create a selection on focus.
@@ -278,6 +280,9 @@ final class EditorPaneViewController: NSViewController, PilotPanePresenting, Pil
             cursorPositions: [CursorPosition(range: NSRange(location: 0, length: 0))],
             coordinators: [coordinator]
         )
+        session.attachLiveTextProvider { [weak controller] in
+            controller?.text ?? ""
+        }
         textCoordinator = coordinator
         editor = controller
         loadedDocumentID = document.id
@@ -636,7 +641,15 @@ final class EditorPaneViewController: NSViewController, PilotPanePresenting, Pil
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard displayedFiles.indices.contains(row) else { return nil }
         let item = displayedFiles[row]
-        let cell = NativeEditorFileCell()
+        let cell: NativeEditorFileCell
+        if let reused = tableView.makeView(
+            withIdentifier: NativeEditorFileCell.identifier, owner: self
+        ) as? NativeEditorFileCell {
+            cell = reused
+        } else {
+            cell = NativeEditorFileCell()
+            cell.identifier = NativeEditorFileCell.identifier
+        }
         cell.name.stringValue = item.name
         cell.directory.stringValue = item.directoryPath
         cell.setAccessibilityLabel(item.relativePath)
@@ -727,6 +740,7 @@ private final class NativeEditorTextCoordinator: NSObject, @preconcurrency TextV
 
 @MainActor
 private final class NativeEditorFileCell: NSTableCellView {
+    static let identifier = NSUserInterfaceItemIdentifier("NativeEditorFileCell")
     let name = PilotUI.label("", size: 13)
     let directory = PilotUI.label("", size: 11, color: .secondaryLabelColor)
     override init(frame frameRect: NSRect) {

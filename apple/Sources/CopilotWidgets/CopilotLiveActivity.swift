@@ -68,8 +68,7 @@ struct CopilotLiveActivity: Widget {
     @ViewBuilder
     private func thumbnail(side: CGFloat) -> some View {
         let shape = RoundedRectangle(cornerRadius: Self.thumbnailRadius, style: .continuous)
-        if let data = CopilotSnapshotStore.readImageData(),
-           let image = CopilotSnapshotImage.thumbnail(data, maxPixelSize: CopilotSnapshotImage.activityMaxPixelSize) {
+        if let image = CopilotSnapshotImage.cachedThumbnail(maxPixelSize: CopilotSnapshotImage.activityMaxPixelSize) {
             Image(uiImage: image)
                 .resizable()
                 .aspectRatio(contentMode: .fill)

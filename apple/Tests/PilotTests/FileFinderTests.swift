@@ -149,6 +149,24 @@ struct FileFinderTests {
         #expect(FileFinder.filter(items: Array(secondOrder), query: "target").map(\.relativePath) == expected)
     }
 
+    @Test("Broad queries retain the same top results regardless of index order")
+    func broadQueryTopResultsAreOrderIndependent() {
+        let files = (0..<2_000).map { index in
+            item("Sources/Feature\(index % 31)/Search/File\(index).swift")
+        }
+
+        let forward = FileFinder.filter(items: files, query: "s")
+        let reversed = FileFinder.filter(items: Array(files.reversed()), query: "s")
+
+        #expect(forward.count == 300)
+        #expect(forward.map(\.relativePath) == reversed.map(\.relativePath))
+
+        let forwardEmpty = FileFinder.filter(items: files, query: "")
+        let reversedEmpty = FileFinder.filter(items: Array(files.reversed()), query: "")
+        #expect(forwardEmpty.count == 300)
+        #expect(forwardEmpty.map(\.relativePath) == reversedEmpty.map(\.relativePath))
+    }
+
     /// The folded forms are cached when the item is built (index time), so the
     /// per-keystroke filter never has to re-lowercase candidates.
     @Test("Case-folded forms are precomputed on FileItem")

@@ -26,14 +26,16 @@ public struct RunnersDashboardRunner: Codable, Hashable, Sendable {
         self.busy = busy
     }
 
+    private init(compacting other: Self) {
+        id = max(0, other.id)
+        name = DashboardBound.string(other.name, max: 48)
+        operatingSystem = DashboardBound.string(other.operatingSystem, max: 16)
+        status = DashboardBound.string(other.status, max: 16)
+        busy = other.busy
+    }
+
     var compact: Self {
-        Self(
-            id: id,
-            name: DashboardBound.string(name, max: 48),
-            operatingSystem: DashboardBound.string(operatingSystem, max: 16),
-            status: DashboardBound.string(status, max: 16),
-            busy: busy
-        )
+        Self(compacting: self)
     }
 }
 
@@ -68,7 +70,7 @@ public struct RunnersDashboardSnapshot: Codable, Hashable, Sendable {
         self.idleCount = DashboardBound.count(idleCount)
         self.busyCount = DashboardBound.count(busyCount)
         self.offlineCount = DashboardBound.count(offlineCount)
-        self.runners = Array(runners.map(\.compact).prefix(Self.maxRunners))
+        self.runners = runners.prefix(Self.maxRunners).map(\.compact)
         self.updatedAt = DashboardBound.epoch(updatedAt)
     }
 
@@ -139,7 +141,7 @@ public struct RunnersDashboardActivityProjection: Codable, Hashable, Sendable {
         self.idleCount = DashboardBound.count(idleCount)
         self.busyCount = DashboardBound.count(busyCount)
         self.offlineCount = DashboardBound.count(offlineCount)
-        self.runners = Array(runners.map(\.compact).prefix(Self.maxRunners))
+        self.runners = runners.prefix(Self.maxRunners).map(\.compact)
         self.updatedAt = DashboardBound.epoch(updatedAt)
     }
 

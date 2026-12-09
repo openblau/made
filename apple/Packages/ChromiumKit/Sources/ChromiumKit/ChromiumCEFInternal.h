@@ -26,6 +26,7 @@
 #include <cmath>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 #include <string>
 #include <vector>
@@ -61,12 +62,27 @@ class EngineCore;
 extern EngineCore *g_engine;
 
 inline NSString *NSStringFromCef(const CefString& value) {
+#if defined(CEF_STRING_TYPE_UTF16)
+    const size_t length = value.length();
+    if (length == 0) {
+        return @"";
+    }
+    const CefString::char_type *chars = value.c_str();
+    if (!chars) {
+        return @"";
+    }
+    NSString *result =
+        [[NSString alloc] initWithCharacters:reinterpret_cast<const unichar *>(chars)
+                                      length:length];
+    return result ?: @"";
+#else
     const std::string utf8 = value.ToString();
     NSString *result =
         [[NSString alloc] initWithBytes:utf8.data()
                                   length:utf8.size()
                                 encoding:NSUTF8StringEncoding];
     return result ?: @"";
+#endif
 }
 
 inline NSURL *NSURLFromCef(const CefString& value) {
@@ -338,6 +354,7 @@ class EngineCore final {
  private:
     void FinishShutdownIfReady();
     void FinishShutdown();
+    void UpdatePumpWatchdogState() const;
 
     friend class BrowserClient;
     __weak ChromiumEngine *owner_;

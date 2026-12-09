@@ -2,19 +2,14 @@ import SwiftUI
 
 struct ContentView: View {
     let sessionDelegate: WatchSessionDelegate
-
-    // Demo mode: when launched with ["-demoMode", "YES"] the app
-    // short-circuits live connectivity and renders representative
-    // fixture content so screenshots show a healthy connected state
-    // with no live peer. A normal launch (no arg) leaves this false
-    // and the regular path is completely unchanged.
-    private let isDemoMode = UserDefaults.standard.bool(forKey: "demoMode")
+    let isDemoMode: Bool
 
     @State private var currentGesture: String = "Waiting…"
     @State private var currentIcon: String = "hand.raised"
 
-    private var isConnected: Bool {
-        isDemoMode || sessionDelegate.isReachable
+    init(sessionDelegate: WatchSessionDelegate, isDemoMode: Bool = false) {
+        self.sessionDelegate = sessionDelegate
+        self.isDemoMode = isDemoMode
     }
 
     var body: some View {
@@ -26,24 +21,11 @@ struct ContentView: View {
             ScrollView {
                 VStack {
                     gestureDisplay
-                    Text(sessionDelegate.deliveryStatus)
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        // Delivery state cross-fades instead of hard-cutting (MOT-4).
-                        .contentTransition(.opacity)
-                        .animation(.easeOut(duration: 0.15), value: sessionDelegate.deliveryStatus)
-                    HStack(spacing: 4) {
-                        Circle()
-                            .fill(isConnected ? .green : .red)
-                            .frame(width: 8, height: 8)
-                            // The adjacent text already speaks the state.
-                            .accessibilityHidden(true)
-                        Text(isConnected ? "Walkie Connected" : "Walkie Disconnected")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, 4)
+                    DeliveryStatusView(sessionDelegate: sessionDelegate)
+                    ReachabilityFooterView(
+                        sessionDelegate: sessionDelegate,
+                        isDemoMode: isDemoMode
+                    )
                 }
             }
             .navigationTitle("Trigger")
@@ -83,7 +65,7 @@ struct ContentView: View {
             .animation(.spring(duration: 0.3, bounce: 0.15), value: currentIcon)
 
             Button {
-                triggerDoublePinch(source: "button")
+                triggerDoublePinch()
             } label: {
                 Label("Send to Walkie", systemImage: "hand.pinch.fill")
                     .font(.footnote.weight(.semibold))
@@ -105,9 +87,46 @@ struct ContentView: View {
         currentIcon = icon
     }
 
-    private func triggerDoublePinch(source: String) {
+    private func triggerDoublePinch() {
         record("Double Pinch", icon: "hand.pinch")
-        sessionDelegate.sendDoublePinch(source: source)
+        sessionDelegate.sendDoublePinch()
+    }
+}
+
+private struct DeliveryStatusView: View {
+    let sessionDelegate: WatchSessionDelegate
+
+    var body: some View {
+        Text(sessionDelegate.deliveryStatus)
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+            // Delivery state cross-fades instead of hard-cutting (MOT-4).
+            .contentTransition(.opacity)
+            .animation(.easeOut(duration: 0.15), value: sessionDelegate.deliveryStatus)
+    }
+}
+
+private struct ReachabilityFooterView: View {
+    let sessionDelegate: WatchSessionDelegate
+    let isDemoMode: Bool
+
+    private var isConnected: Bool {
+        isDemoMode || sessionDelegate.isReachable
+    }
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(isConnected ? .green : .red)
+                .frame(width: 8, height: 8)
+                // The adjacent text already speaks the state.
+                .accessibilityHidden(true)
+            Text(isConnected ? "Walkie Connected" : "Walkie Disconnected")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.top, 4)
     }
 }
 

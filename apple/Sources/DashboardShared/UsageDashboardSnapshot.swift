@@ -47,17 +47,23 @@ public struct UsageDashboardProviderSummary: Codable, Hashable, Sendable {
         self.window = window.map { UsageDashboardUtilization(utilization: $0.utilization, resetAt: $0.resetAt, updatedAt: $0.updatedAt) }
     }
 
+    private init(compacting other: Self) {
+        id = DashboardBound.string(other.id, max: 32)
+        name = DashboardBound.string(other.name, max: 40)
+        estimatedCost = DashboardBound.finite(other.estimatedCost)
+        totalTokens = DashboardBound.count(other.totalTokens)
+        planName = DashboardBound.optionalString(other.planName, max: 40)
+        plan = other.plan.map {
+            UsageDashboardUtilization(utilization: $0.utilization, resetAt: $0.resetAt, updatedAt: $0.updatedAt)
+        }
+        windowName = DashboardBound.optionalString(other.windowName, max: 40)
+        window = other.window.map {
+            UsageDashboardUtilization(utilization: $0.utilization, resetAt: $0.resetAt, updatedAt: $0.updatedAt)
+        }
+    }
+
     var compact: Self {
-        Self(
-            id: DashboardBound.string(id, max: 32),
-            name: DashboardBound.string(name, max: 40),
-            estimatedCost: estimatedCost,
-            totalTokens: totalTokens,
-            planName: DashboardBound.optionalString(planName, max: 40),
-            plan: plan,
-            windowName: DashboardBound.optionalString(windowName, max: 40),
-            window: window
-        )
+        Self(compacting: self)
     }
 }
 
@@ -93,7 +99,7 @@ public struct UsageDashboardSnapshot: Codable, Hashable, Sendable {
         self.outputTokens = DashboardBound.count(outputTokens)
         self.totalTokens = DashboardBound.count(totalTokens)
         self.hasUnpricedModels = hasUnpricedModels
-        self.providers = Array(providers.map(\.compact).prefix(Self.maxProviders))
+        self.providers = providers.prefix(Self.maxProviders).map(\.compact)
     }
 
     public var activityProjection: UsageDashboardActivityProjection {
@@ -155,7 +161,7 @@ public struct UsageDashboardActivityProjection: Codable, Hashable, Sendable {
         self.estimatedCost = DashboardBound.finite(estimatedCost)
         self.totalTokens = DashboardBound.count(totalTokens)
         self.hasUnpricedModels = hasUnpricedModels
-        self.providers = Array(providers.map(\.compact).prefix(Self.maxProviders))
+        self.providers = providers.prefix(Self.maxProviders).map(\.compact)
     }
 
     public var staleDate: Date {

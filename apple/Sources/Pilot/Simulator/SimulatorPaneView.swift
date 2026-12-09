@@ -1,6 +1,5 @@
 import AVFoundation
 import AppKit
-import Observation
 
 @MainActor
 final class SimulatorPaneViewController: CapturePaneController {
@@ -18,6 +17,7 @@ final class SimulatorPaneViewController: CapturePaneController {
 
     override func presentationDidChange(isActive: Bool) {
         if isActive, session.status == .picking, session.devices.isEmpty { session.refreshDevices() }
+        session.setPresentationActive(isActive)
         captureHost?.isHidden = !isActive
     }
 

@@ -19,9 +19,26 @@ final class GutterButton: NSButton {
     }
 }
 
+@MainActor
+private enum GutterSymbolCache {
+    private static let config = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
+    private static var images: [String: NSImage] = [:]
+
+    static func image(named symbol: String, accessibilityDescription: String) -> NSImage? {
+        if let cached = images[symbol] { return cached }
+        guard let image = NSImage(systemSymbolName: symbol, accessibilityDescription: accessibilityDescription)?
+            .withSymbolConfiguration(config) else {
+            return nil
+        }
+        image.isTemplate = true
+        images[symbol] = image
+        return image
+    }
+}
+
 extension MultiCursorTextView {
-    private func lockRect(for match: EnvSecret.Match) -> NSRect? {
-        guard let layoutManager, let textContainer else { return nil }
+    private func lockRect(for match: EnvSecret.Match, maxLength: Int) -> NSRect? {
+        guard let layoutManager, let textContainer, NSMaxRange(match.keyRange) <= maxLength else { return nil }
         let glyphs = layoutManager.glyphRange(forCharacterRange: match.keyRange, actualCharacterRange: nil)
         let keyRect = layoutManager.boundingRect(forGlyphRange: glyphs, in: textContainer)
         let origin = textContainerOrigin
@@ -33,10 +50,11 @@ extension MultiCursorTextView {
     }
 
     /// Gutter affordances are real buttons (custom drawing in `NSTextView.draw`
-    /// doesn't composite reliably): a lock per secret line and a copy button per
-    /// fenced code block, positioned in the left gutter. They live in the text
-    /// view's flipped coordinate space, so they scroll with the content.
-    func layoutGutterIcons() {
+    /// doesn't composite reliably): a lock per visible secret line, a copy
+    /// button per visible fenced code block, and a URL copy button per rendered
+    /// image. Scoped to the visible viewport so long notes never materialize
+    /// hundreds of offscreen subviews or force offscreen layout.
+    func layoutGutterIcons(visibleChars: NSRange? = nil) {
         // Build the desired button specs first, derive a signature, and bail
         // before touching the subview tree if nothing changed since the last
         // pass. Mutating subviews inside `layout()` on every pass is what trips
@@ -49,11 +67,16 @@ extension MultiCursorTextView {
             let key: String
             let action: () -> Void
         }
+        let noteText = storageNSString
+        let visible = visibleChars ?? visibleOverlayCharacterRange()
         var specs: [Spec] = []
 
-        if let maskController {
-            for secret in maskController.secrets {
-                guard let rect = lockRect(for: secret) else { continue }
+        if let maskController, !maskController.secrets.isEmpty {
+            let secrets = maskController.secrets
+            let slice = Self.visibleSliceBounds(in: secrets, visibleRange: visible) { $0.keyRange }
+            for idx in slice {
+                let secret = secrets[idx]
+                guard let rect = lockRect(for: secret, maxLength: noteText.length) else { continue }
                 let revealed = maskController.isRevealed(secret.key)
                 let key = secret.key
                 specs.append(Spec(
@@ -68,43 +91,60 @@ extension MultiCursorTextView {
             }
         }
 
-        for block in fencedBlocks() {
-            guard let rect = copyIconRect(for: block.range) else { continue }
-            let content = block.content
-            specs.append(Spec(
-                symbol: "doc.on.doc",
-                tint: .secondaryLabelColor,
-                frame: rect,
-                help: "Copy code block",
-                key: "C|\(content.hashValue)"
-            ) { [weak self] in
-                let pasteboard = NSPasteboard.general
-                pasteboard.clearContents()
-                pasteboard.setString(content, forType: .string)
-                self?.onCopySecret?()
-            })
+        let blocks = fencedBlockRanges()
+        if !blocks.isEmpty {
+            let slice = Self.visibleSliceBounds(in: blocks, visibleRange: visible) { $0 }
+            for blockIndex in slice {
+                let blockRange = blocks[blockIndex]
+                guard let rect = copyIconRect(for: blockRange, in: noteText) else { continue }
+                specs.append(Spec(
+                    symbol: "doc.on.doc",
+                    tint: .secondaryLabelColor,
+                    frame: rect,
+                    help: "Copy code block",
+                    // Key by stable block index rather than content hash so typing
+                    // inside a fenced block does not destroy and recreate its button.
+                    key: "C|\(blockIndex)"
+                ) { [weak self] in
+                    guard let self,
+                          let content = self.fencedBlockContent(atBlockIndex: blockIndex) else { return }
+                    let pasteboard = NSPasteboard.general
+                    pasteboard.clearContents()
+                    pasteboard.setString(content, forType: .string)
+                    self.onCopySecret?()
+                })
+            }
         }
 
-        var imageIndicesByLine: [Int: Int] = [:]
-        let noteText = string as NSString
-        for image in markdownImages() where renderedImageURLs.contains(image.urlString) {
-            let lineRange = noteText.lineRange(for: NSRange(location: image.range.location, length: 0))
-            let imageIndex = imageIndicesByLine[lineRange.location, default: 0]
-            imageIndicesByLine[lineRange.location] = imageIndex + 1
-            guard let rect = imageCopyIconRect(for: image.range, indexOnLine: imageIndex) else { continue }
-            let urlString = image.urlString
-            specs.append(Spec(
-                symbol: "link",
-                tint: .secondaryLabelColor,
-                frame: rect,
-                help: "Copy image URL",
-                key: "I|\(image.range.location)|\(urlString)"
-            ) { [weak self] in
-                let pasteboard = NSPasteboard.general
-                pasteboard.clearContents()
-                pasteboard.setString(urlString, forType: .string)
-                self?.onCopySecret?()
-            })
+        // Skip markdown image lookup completely when no image has decoded yet.
+        if !renderedImageURLs.isEmpty {
+            let images = markdownImages()
+            if !images.isEmpty {
+                let slice = Self.visibleSliceBounds(in: images, visibleRange: visible) { $0.range }
+                var imageIndicesByLine: [Int: Int] = [:]
+                for idx in slice {
+                    let image = images[idx]
+                    guard renderedImageURLs.contains(image.urlString),
+                          NSMaxRange(image.range) <= noteText.length else { continue }
+                    let lineRange = noteText.lineRange(for: NSRange(location: image.range.location, length: 0))
+                    let imageIndex = imageIndicesByLine[lineRange.location, default: 0]
+                    imageIndicesByLine[lineRange.location] = imageIndex + 1
+                    guard let rect = imageCopyIconRect(for: lineRange, indexOnLine: imageIndex) else { continue }
+                    let urlString = image.urlString
+                    specs.append(Spec(
+                        symbol: "link",
+                        tint: .secondaryLabelColor,
+                        frame: rect,
+                        help: "Copy image URL",
+                        key: "I|\(idx)|\(urlString)"
+                    ) { [weak self] in
+                        let pasteboard = NSPasteboard.general
+                        pasteboard.clearContents()
+                        pasteboard.setString(urlString, forType: .string)
+                        self?.onCopySecret?()
+                    })
+                }
+            }
         }
 
         let signature = specs.map { "\($0.key)@\(NSStringFromRect($0.frame))" }
@@ -145,48 +185,72 @@ extension MultiCursorTextView {
         button.title = ""
         button.toolTip = help
         button.contentTintColor = tint
-        let config = NSImage.SymbolConfiguration(pointSize: 11, weight: .semibold)
-        if let image = NSImage(systemSymbolName: symbol, accessibilityDescription: help)?
-            .withSymbolConfiguration(config) {
-            image.isTemplate = true
-            button.image = image
-        }
+        button.image = GutterSymbolCache.image(named: symbol, accessibilityDescription: help)
         return button
     }
 
-    private static let fencedCodeBlock = try! NSRegularExpression(pattern: #"```[\s\S]*?```"#)
-
-    /// Each fenced code block's full range plus its inner code (fences stripped).
-    /// Cached between text changes — see `cachedFencedBlocks`.
-    private func fencedBlocks() -> [(range: NSRange, content: String)] {
-        if let cachedFencedBlocks { return cachedFencedBlocks }
-        let ns = string as NSString
-        guard ns.length > 0 else { return [] }
-        var result: [(NSRange, String)] = []
-        Self.fencedCodeBlock.enumerateMatches(in: ns as String,
-                                              range: NSRange(location: 0, length: ns.length)) { match, _, _ in
-            guard let range = match?.range else { return }
-            var content = ns.substring(with: range)
-            // Drop the opening ```lang line.
-            if let firstNewline = content.firstIndex(of: "\n") {
-                content = String(content[content.index(after: firstNewline)...])
-            } else {
-                content = ""
-            }
-            // Drop the closing fence (and the newline before it).
-            if let close = content.range(of: "```", options: .backwards) {
-                content = String(content[..<close.lowerBound])
-            }
-            if content.hasSuffix("\n") { content.removeLast() }
-            result.append((range, content))
+    /// Reads fenced-code block ranges directly from `MarkdownStyler`'s
+    /// incrementally maintained structure index, falling back to a literal scan
+    /// only when no styler is attached.
+    func fencedBlockRanges() -> [NSRange] {
+        if let stylerRanges = activeMarkdownStyler?.fencedCodeRanges {
+            return stylerRanges
         }
-        cachedFencedBlocks = result
+        if let cachedFencedBlockRanges { return cachedFencedBlockRanges }
+        let ns = storageNSString
+        let total = ns.length
+        guard total >= 6 else {
+            cachedFencedBlockRanges = []
+            return []
+        }
+        var result: [NSRange] = []
+        var cursor = 0
+        while cursor <= total - 6 {
+            let open = ns.range(
+                of: "```", options: .literal,
+                range: NSRange(location: cursor, length: total - cursor)
+            )
+            guard open.location != NSNotFound else { break }
+            let bodyStart = open.location + 3
+            guard bodyStart <= total - 3 else { break }
+            let close = ns.range(
+                of: "```", options: .literal,
+                range: NSRange(location: bodyStart, length: total - bodyStart)
+            )
+            guard close.location != NSNotFound else { break }
+            let end = close.location + 3
+            result.append(NSRange(location: open.location, length: end - open.location))
+            cursor = end
+        }
+        cachedFencedBlockRanges = result
         return result
     }
 
-    private func copyIconRect(for blockRange: NSRange) -> NSRect? {
-        guard let layoutManager, let textContainer else { return nil }
-        let firstLine = (string as NSString).lineRange(for: NSRange(location: blockRange.location, length: 0))
+    /// Extracts and strips the inner code of a fenced block lazily on copy click.
+    private func fencedBlockContent(atBlockIndex index: Int) -> String? {
+        let ranges = fencedBlockRanges()
+        guard ranges.indices.contains(index) else { return nil }
+        let range = ranges[index]
+        let ns = storageNSString
+        guard NSMaxRange(range) <= ns.length else { return nil }
+        var content = ns.substring(with: range)
+        // Drop the opening ```lang line.
+        if let firstNewline = content.firstIndex(of: "\n") {
+            content = String(content[content.index(after: firstNewline)...])
+        } else {
+            content = ""
+        }
+        // Drop the closing fence (and the newline before it).
+        if let close = content.range(of: "```", options: .backwards) {
+            content = String(content[..<close.lowerBound])
+        }
+        if content.hasSuffix("\n") { content.removeLast() }
+        return content
+    }
+
+    private func copyIconRect(for blockRange: NSRange, in noteText: NSString) -> NSRect? {
+        guard let layoutManager, let textContainer, blockRange.location <= noteText.length else { return nil }
+        let firstLine = noteText.lineRange(for: NSRange(location: blockRange.location, length: 0))
         let glyphs = layoutManager.glyphRange(forCharacterRange: firstLine, actualCharacterRange: nil)
         let rect = layoutManager.boundingRect(forGlyphRange: glyphs, in: textContainer)
         let origin = textContainerOrigin
@@ -194,10 +258,9 @@ extension MultiCursorTextView {
         return NSRect(x: x, y: rect.midY + origin.y - lockSize / 2, width: lockSize, height: lockSize)
     }
 
-    private func imageCopyIconRect(for imageRange: NSRange, indexOnLine: Int) -> NSRect? {
+    private func imageCopyIconRect(for lineRange: NSRange, indexOnLine: Int) -> NSRect? {
         guard let layoutManager, let textContainer else { return nil }
-        let line = (string as NSString).lineRange(for: NSRange(location: imageRange.location, length: 0))
-        let glyphs = layoutManager.glyphRange(forCharacterRange: line, actualCharacterRange: nil)
+        let glyphs = layoutManager.glyphRange(forCharacterRange: lineRange, actualCharacterRange: nil)
         let rect = layoutManager.boundingRect(forGlyphRange: glyphs, in: textContainer)
         let origin = textContainerOrigin
         let x = max(4, (origin.x - lockSize) / 2)

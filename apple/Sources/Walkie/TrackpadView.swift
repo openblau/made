@@ -1,4 +1,6 @@
+import os
 import SwiftUI
+import UIKit
 
 /// Sums per-event drag deltas so moves go out at most once per display frame
 /// on high-refresh devices instead of once per gesture event. Delta summing is
@@ -41,12 +43,111 @@ struct TrackpadMoveCoalescer: Sendable {
     }
 }
 
-struct TrackpadView: View {
-    let syncService: PeerSyncService
+/// Imperative drag & tap state kept out of SwiftUI `@State` so 125 Hz touch
+/// samples never trigger ViewGraph updates or spawn/cancel per-event `Task`s.
+@MainActor
+private final class TrackpadDragController {
     private let sensitivity: Float = 2.0
-    @State private var lastTranslation: CGSize = .zero
-    @State private var coalescer = TrackpadMoveCoalescer()
-    @State private var trailingFlush: Task<Void, Never>?
+    private var lastTranslation: CGSize = .zero
+    private var coalescer = TrackpadMoveCoalescer()
+    private let tapHaptic = UIImpactFeedbackGenerator(style: .light)
+    private var hasScheduledFlush = false
+    private weak var lastSyncService: PeerSyncService?
+    private nonisolated let timerBox = OSAllocatedUnfairLock<DispatchSourceTimer?>(initialState: nil)
+
+    deinit {
+        timerBox.withLock { timer in
+            timer?.setEventHandler(handler: nil)
+            timer?.cancel()
+            timer = nil
+        }
+    }
+
+    func handleDragChanged(translation: CGSize, syncService: PeerSyncService?) {
+        let dx = Float(translation.width - lastTranslation.width) * sensitivity
+        let dy = Float(translation.height - lastTranslation.height) * sensitivity
+        lastTranslation = translation
+        lastSyncService = syncService
+
+        if let move = coalescer.accumulate(dx: dx, dy: dy, now: .now) {
+            disarmTrailingFlush()
+            // Mid-drag deltas commute on the receiver and the replay window
+            // accepts out-of-order sequences, so unreliable delivery avoids
+            // head-of-line blocking of the reliable ordered stream.
+            syncService?.send(.mouseMove(move), reliable: false)
+        } else {
+            armTrailingFlush()
+        }
+    }
+
+    func handleDragEnded(syncService: PeerSyncService?) {
+        lastTranslation = .zero
+        flushPendingMoveReliably(syncService: syncService)
+        tapHaptic.prepare()
+    }
+
+    func handleTap(syncService: PeerSyncService?) {
+        tapHaptic.impactOccurred()
+        flushPendingMoveReliably(syncService: syncService)
+        syncService?.send(.mouseClick(MouseClick(button: 0)))
+    }
+
+    func cancelPendingFlush() {
+        disarmTrailingFlush()
+        lastTranslation = .zero
+    }
+
+    /// Guarantees the tail of a fast flick is sent using a single reusable
+    /// `DispatchSourceTimer` instead of spawning/cancelling a `Task` per sample.
+    private func armTrailingFlush() {
+        guard !hasScheduledFlush else { return }
+        hasScheduledFlush = true
+        let timer = ensureTimer()
+        timer.schedule(deadline: .now() + .milliseconds(8), leeway: .milliseconds(1))
+    }
+
+    private func disarmTrailingFlush() {
+        guard hasScheduledFlush else { return }
+        hasScheduledFlush = false
+        timerBox.withLock { $0 }?.schedule(deadline: .distantFuture)
+    }
+
+    private func ensureTimer() -> DispatchSourceTimer {
+        if let existing = timerBox.withLock({ $0 }) {
+            return existing
+        }
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .distantFuture)
+        timer.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                self?.fireTrailingFlush()
+            }
+        }
+        timer.resume()
+        timerBox.withLock { $0 = timer }
+        return timer
+    }
+
+    private func fireTrailingFlush() {
+        hasScheduledFlush = false
+        if let move = coalescer.flush(now: .now) {
+            lastSyncService?.send(.mouseMove(move), reliable: false)
+        }
+    }
+
+    /// Final drag position must land before a subsequent click, so this flush
+    /// rides the reliable ordered stream like the click itself.
+    private func flushPendingMoveReliably(syncService: PeerSyncService?) {
+        disarmTrailingFlush()
+        if let move = coalescer.flush(now: .now) {
+            syncService?.send(.mouseMove(move))
+        }
+    }
+}
+
+struct TrackpadView: View {
+    let syncService: PeerSyncService?
+    @State private var dragController = TrackpadDragController()
 
     var body: some View {
         // Floating input surface: Liquid Glass (non-interactive, so the glass
@@ -65,61 +166,22 @@ struct TrackpadView: View {
             .gesture(
                 DragGesture(minimumDistance: 1)
                     .onChanged { value in
-                        let dx = Float(value.translation.width - lastTranslation.width) * sensitivity
-                        let dy = Float(value.translation.height - lastTranslation.height) * sensitivity
-                        lastTranslation = value.translation
-                        if let move = coalescer.accumulate(dx: dx, dy: dy, now: .now) {
-                            trailingFlush?.cancel()
-                            trailingFlush = nil
-                            // Mid-drag deltas commute on the receiver and the
-                            // replay window accepts out-of-order sequences, so
-                            // unreliable delivery only risks losing a sliver of
-                            // relative motion while avoiding the head-of-line
-                            // blocking of the reliable ordered stream.
-                            syncService.send(.mouseMove(move), reliable: false)
-                        } else {
-                            scheduleTrailingFlush()
-                        }
+                        dragController.handleDragChanged(
+                            translation: value.translation,
+                            syncService: syncService
+                        )
                     }
                     .onEnded { _ in
-                        lastTranslation = .zero
-                        flushPendingMove()
+                        dragController.handleDragEnded(syncService: syncService)
                     }
             )
             .onTapGesture {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                flushPendingMove()
-                syncService.send(.mouseClick(MouseClick(button: 0)))
+                dragController.handleTap(syncService: syncService)
             }
             .onDisappear {
-                trailingFlush?.cancel()
-                trailingFlush = nil
+                dragController.cancelPendingFlush()
             }
             .padding(.horizontal)
-    }
-
-    /// Guarantees the tail of a fast flick is sent even when no further drag
-    /// event arrives to carry it.
-    private func scheduleTrailingFlush() {
-        guard trailingFlush == nil else { return }
-        trailingFlush = Task { @MainActor in
-            try? await Task.sleep(for: TrackpadMoveCoalescer.sendInterval)
-            guard !Task.isCancelled else { return }
-            trailingFlush = nil
-            if let move = coalescer.flush(now: .now) {
-                syncService.send(.mouseMove(move), reliable: false)
-            }
-        }
-    }
-
-    /// Final drag position must land before a subsequent click, so this flush
-    /// rides the reliable ordered stream like the click itself.
-    private func flushPendingMove() {
-        trailingFlush?.cancel()
-        trailingFlush = nil
-        if let move = coalescer.flush(now: .now) {
-            syncService.send(.mouseMove(move))
-        }
     }
 }
 

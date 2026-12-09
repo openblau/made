@@ -7,6 +7,114 @@ from collections import defaultdict
 from .common import format_bytes, format_metric_value, round_metric
 
 
+def _detail_delta(b_details: dict, c_details: dict, field: str) -> dict | None:
+    b_raw = b_details.get(field)
+    c_raw = c_details.get(field)
+    if isinstance(b_raw, bool) or isinstance(c_raw, bool):
+        return None
+    if not isinstance(b_raw, (int, float)) or not isinstance(c_raw, (int, float)):
+        return None
+    b_val = float(b_raw)
+    c_val = float(c_raw)
+    delta = c_val - b_val
+    if abs(b_val) > 1e-12:
+        delta_pct = (delta / abs(b_val)) * 100.0
+    else:
+        delta_pct = 0.0 if abs(c_val) <= 1e-12 else 100.0
+    return {
+        "baseline": round_metric(b_val),
+        "candidate": round_metric(c_val),
+        "delta": round_metric(delta),
+        "delta_pct": round_metric(delta_pct),
+    }
+
+
+def _max_load_avg(env: dict) -> float | None:
+    values: list[float] = []
+    for key in ("load_avg_before", "load_avg_after"):
+        raw = env.get(key)
+        if isinstance(raw, (list, tuple)):
+            for item in raw:
+                if not isinstance(item, bool) and isinstance(item, (int, float)):
+                    values.append(float(item))
+        elif not isinstance(raw, bool) and isinstance(raw, (int, float)):
+            values.append(float(raw))
+    return max(values) if values else None
+
+
+def _environment_warnings(
+    baseline_env: dict,
+    candidate_env: dict,
+    *,
+    high_load_threshold: float = 8.0,
+) -> list[str]:
+    warnings: list[str] = []
+    for label, env in (("baseline", baseline_env), ("candidate", candidate_env)):
+        peak = _max_load_avg(env)
+        if peak is not None and peak > high_load_threshold:
+            before = env.get("load_avg_before")
+            after = env.get("load_avg_after")
+            warnings.append(
+                f"High host load during {label} run (peak load average {peak:.2f} > "
+                f"{high_load_threshold:.1f}; before={before}, after={after}) — "
+                "wall-clock timings may include scheduler contention."
+            )
+
+    hw_fields = [
+        ("hardware_model", "model"),
+        ("cpu", "CPU"),
+        ("cpu_cores", "cores"),
+        ("architecture", "arch"),
+        ("memory_bytes", "RAM"),
+    ]
+    hw_diffs: list[str] = []
+    for key, display in hw_fields:
+        b_val = baseline_env.get(key)
+        c_val = candidate_env.get(key)
+        if b_val in (None, "", "unknown", 0) or c_val in (None, "", "unknown", 0):
+            continue
+        if b_val != c_val:
+            if key == "memory_bytes":
+                hw_diffs.append(f"{display}: {format_bytes(b_val)} vs {format_bytes(c_val)}")
+            else:
+                hw_diffs.append(f"{display}: `{b_val}` vs `{c_val}`")
+    if hw_diffs:
+        warnings.append(f"Hardware differs between baseline and candidate ({'; '.join(hw_diffs)}).")
+
+    os_diffs: list[str] = []
+    for key, display in (("macos_version", "macOS"), ("macos_build", "build")):
+        b_val = baseline_env.get(key)
+        c_val = candidate_env.get(key)
+        if b_val in (None, "", "unknown") or c_val in (None, "", "unknown"):
+            continue
+        if b_val != c_val:
+            os_diffs.append(f"{display}: `{b_val}` vs `{c_val}`")
+    if os_diffs:
+        warnings.append(f"OS differs between baseline and candidate ({'; '.join(os_diffs)}).")
+
+    return warnings
+
+
+def _format_row_metadata(row: dict) -> str:
+    meta = row.get("metadata") or {}
+    parts: list[str] = []
+    alloc = meta.get("allocations_per_op")
+    if isinstance(alloc, dict) and (alloc.get("baseline", 0) > 0 or alloc.get("candidate", 0) > 0):
+        sign = "+" if alloc["delta_pct"] > 0 else ""
+        parts.append(
+            f"allocs {alloc['baseline']:,.0f} -> {alloc['candidate']:,.0f} ({sign}{alloc['delta_pct']:.1f}%)"
+        )
+    cpu = meta.get("cpu_mean")
+    if isinstance(cpu, dict) and (cpu.get("baseline", 0) > 0 or cpu.get("candidate", 0) > 0):
+        sign = "+" if cpu["delta_pct"] > 0 else ""
+        unit = row.get("unit", "")
+        unit_suffix = f" {unit}" if unit in {"ms", "us", "s"} else ""
+        parts.append(
+            f"cpu {cpu['baseline']:,.2f} -> {cpu['candidate']:,.2f}{unit_suffix} ({sign}{cpu['delta_pct']:.1f}%)"
+        )
+    return "; ".join(parts)
+
+
 def compare_reports(baseline: dict, candidate: dict, *, threshold_pct: float = 5.0) -> dict:
     base_metrics = baseline.get("metrics", {})
     cand_metrics = candidate.get("metrics", {})
@@ -44,7 +152,7 @@ def compare_reports(baseline: dict, candidate: dict, *, threshold_pct: float = 5
             is_better = (delta < 0) if direction == "lower_is_better" else (delta > 0)
             status = "improved" if is_better else "regressed"
 
-        row = {
+        row: dict = {
             "key": key,
             "suite": c.get("suite", b.get("suite", "")),
             "category": c.get("category", b.get("category", "")),
@@ -56,6 +164,16 @@ def compare_reports(baseline: dict, candidate: dict, *, threshold_pct: float = 5
             "delta_pct": round_metric(delta_pct),
             "status": status,
         }
+        b_details = b.get("details") or {}
+        c_details = c.get("details") or {}
+        row_meta: dict[str, dict] = {}
+        for field in ("allocations_per_op", "cpu_mean"):
+            sub_delta = _detail_delta(b_details, c_details, field)
+            if sub_delta is not None:
+                row_meta[field] = sub_delta
+        if row_meta:
+            row["metadata"] = row_meta
+
         rows.append(row)
         if status == "improved":
             improved.append(row)
@@ -65,10 +183,15 @@ def compare_reports(baseline: dict, candidate: dict, *, threshold_pct: float = 5
     improved.sort(key=lambda r: abs(r["delta_pct"]), reverse=True)
     regressed.sort(key=lambda r: abs(r["delta_pct"]), reverse=True)
 
+    baseline_env = baseline.get("environment") or {}
+    candidate_env = candidate.get("environment") or {}
+    env_warnings = _environment_warnings(baseline_env, candidate_env)
+
     return {
         "threshold_pct": threshold_pct,
-        "baseline_rev": baseline.get("environment", {}).get("git_short_revision", "unknown"),
-        "candidate_rev": candidate.get("environment", {}).get("git_short_revision", "unknown"),
+        "baseline_rev": baseline_env.get("git_short_revision", "unknown"),
+        "candidate_rev": candidate_env.get("git_short_revision", "unknown"),
+        "environment_warnings": env_warnings,
         "summary": {
             "compared": len(rows),
             "improved": len(improved),
@@ -98,23 +221,44 @@ def render_comparison_markdown(diff: dict) -> str:
         "",
     ]
 
+    warnings = diff.get("environment_warnings") or []
+    if warnings:
+        lines.append("> [!WARNING]")
+        lines.append("> **Environment / Host Load Warnings**")
+        for warning in warnings:
+            lines.append(f"> - {warning}")
+        lines.append("")
+
     def append_table(title: str, items: list[dict]) -> None:
         if not items:
             return
-        lines.extend([
-            f"## {title}",
-            "",
-            "| Metric | Baseline | Candidate | Delta | Change |",
-            "| --- | ---: | ---: | ---: | ---: |",
-        ])
+        has_meta = any(_format_row_metadata(row) for row in items)
+        if has_meta:
+            lines.extend([
+                f"## {title}",
+                "",
+                "| Metric | Baseline | Candidate | Delta | Change | Alloc / CPU |",
+                "| --- | ---: | ---: | ---: | ---: | --- |",
+            ])
+        else:
+            lines.extend([
+                f"## {title}",
+                "",
+                "| Metric | Baseline | Candidate | Delta | Change |",
+                "| --- | ---: | ---: | ---: | ---: |",
+            ])
         for row in items:
             sign = "+" if row["delta"] > 0 else ""
             pct_sign = "+" if row["delta_pct"] > 0 else ""
-            lines.append(
+            base_line = (
                 f"| `{row['key']}` | {format_metric_value(row['baseline'], row['unit'])} "
                 f"| {format_metric_value(row['candidate'], row['unit'])} "
                 f"| {sign}{row['delta']:,.2f} {row['unit']} | **{pct_sign}{row['delta_pct']:.1f}%** |"
             )
+            if has_meta:
+                lines.append(f"{base_line} {_format_row_metadata(row)} |")
+            else:
+                lines.append(base_line)
         lines.append("")
 
     append_table("Top Improvements", diff["top_improvements"])
@@ -127,19 +271,33 @@ def render_comparison_markdown(diff: dict) -> str:
     lines.append("## All Compared Metrics")
     lines.append("")
     for suite in sorted(by_suite):
-        lines.extend([
-            f"### `{suite}`",
-            "",
-            "| Metric | Baseline | Candidate | Change | Status |",
-            "| --- | ---: | ---: | ---: | --- |",
-        ])
-        for row in by_suite[suite]:
+        suite_rows = by_suite[suite]
+        has_meta = any(_format_row_metadata(row) for row in suite_rows)
+        if has_meta:
+            lines.extend([
+                f"### `{suite}`",
+                "",
+                "| Metric | Baseline | Candidate | Change | Status | Alloc / CPU |",
+                "| --- | ---: | ---: | ---: | --- | --- |",
+            ])
+        else:
+            lines.extend([
+                f"### `{suite}`",
+                "",
+                "| Metric | Baseline | Candidate | Change | Status |",
+                "| --- | ---: | ---: | ---: | --- |",
+            ])
+        for row in suite_rows:
             pct_sign = "+" if row["delta_pct"] > 0 else ""
-            lines.append(
+            base_line = (
                 f"| `{row['key']}` | {format_metric_value(row['baseline'], row['unit'])} "
                 f"| {format_metric_value(row['candidate'], row['unit'])} "
                 f"| {pct_sign}{row['delta_pct']:.1f}% | {row['status']} |"
             )
+            if has_meta:
+                lines.append(f"{base_line} {_format_row_metadata(row)} |")
+            else:
+                lines.append(base_line)
         lines.append("")
 
     return "\n".join(lines).rstrip() + "\n"
@@ -342,6 +500,8 @@ def _compact_details(entry: dict) -> str:
     bits: list[str] = []
     if "p95" in d and entry["unit"] in {"ms", "us"}:
         bits.append(f"p95 {d['p95']:.2f} {entry['unit']}")
+    if "cpu_mean" in d and d["cpu_mean"] > 0 and entry["unit"] in {"ms", "us"}:
+        bits.append(f"cpu {d['cpu_mean']:.2f} {entry['unit']}")
     if "throughput_mb_s" in d and d["throughput_mb_s"]:
         bits.append(f"{d['throughput_mb_s']:.1f} MB/s")
     if "allocations_per_op" in d and d["allocations_per_op"] > 0:

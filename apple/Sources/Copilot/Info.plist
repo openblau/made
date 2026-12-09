@@ -36,9 +36,6 @@
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_blau-frames._tcp</string>
-		<string>_blau-annotate._tcp</string>
-		<string>_blau-sync._tcp</string>
-		<string>_blau-sync._udp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Copilot connects to your Mac running Pilot over the local network to sync your workspaces, inbox and repository activity.</string>

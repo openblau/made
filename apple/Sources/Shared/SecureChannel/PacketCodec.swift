@@ -43,11 +43,15 @@ enum PacketCodec {
 
     static func encodeHeader(type: PacketType, counter: UInt64) -> Data {
         var data = Data(capacity: headerLength)
+        appendHeader(type: type, counter: counter, to: &data)
+        return data
+    }
+
+    private static func appendHeader(type: PacketType, counter: UInt64, to data: inout Data) {
         data.append(version)
         data.append(type.rawValue)
         var be = counter.bigEndian
         withUnsafeBytes(of: &be) { data.append(contentsOf: $0) }
-        return data
     }
 
     // MARK: - Nonce
@@ -57,14 +61,35 @@ enum PacketCodec {
     /// nonce per (direction, counter) for the lifetime of the key.
     static func nonce(baseNonce: Data, counter: UInt64) -> Data {
         precondition(baseNonce.count == 12, "base nonce must be 12 bytes")
-        var bytes = [UInt8](baseNonce)
+        var data = Data(count: 12)
         var be = counter.bigEndian
-        withUnsafeBytes(of: &be) { ctr in
-            for i in 0..<8 {
-                bytes[4 + i] ^= ctr[i]
+        data.withUnsafeMutableBytes { dst in
+            baseNonce.withUnsafeBytes { src in
+                dst.copyMemory(from: src)
+            }
+            withUnsafeBytes(of: &be) { ctr in
+                for index in 0..<8 {
+                    dst[4 + index] ^= ctr[index]
+                }
             }
         }
-        return Data(bytes)
+        return data
+    }
+
+    private static func makeNonce(baseNonce: Data, counter: UInt64) throws -> ChaChaPoly.Nonce {
+        precondition(baseNonce.count == 12, "base nonce must be 12 bytes")
+        var be = counter.bigEndian
+        return try withUnsafeTemporaryAllocation(byteCount: 12, alignment: 1) { dst in
+            baseNonce.withUnsafeBytes { src in
+                dst.copyMemory(from: src)
+            }
+            withUnsafeBytes(of: &be) { ctr in
+                for index in 0..<8 {
+                    dst[4 + index] ^= ctr[index]
+                }
+            }
+            return try ChaChaPoly.Nonce(data: UnsafeRawBufferPointer(dst))
+        }
     }
 
     // MARK: - Seal / Open
@@ -77,35 +102,85 @@ enum PacketCodec {
         key: SymmetricKey,
         baseNonce: Data
     ) throws -> Data {
-        let header = encodeHeader(type: type, counter: counter)
-        let nonceData = nonce(baseNonce: baseNonce, counter: counter)
+        var packet = Data(capacity: headerLength + plaintext.count + tagLength)
+        appendHeader(type: type, counter: counter, to: &packet)
+        let aeadNonce = try makeNonce(baseNonce: baseNonce, counter: counter)
         let box = try ChaChaPoly.seal(
             plaintext,
             using: key,
-            nonce: try ChaChaPoly.Nonce(data: nonceData),
-            authenticating: header
+            nonce: aeadNonce,
+            authenticating: packet
         )
-        var packet = header
         packet.append(box.ciphertext)
         packet.append(box.tag)
         return packet
     }
 
+    /// Parse and validate only the 10-byte clear header without copying the body.
+    static func parseHeader(_ packet: Data) throws -> (type: PacketType, counter: UInt64) {
+        guard packet.count >= headerLength + tagLength else { throw CodecError.shortPacket }
+        return try packet.withUnsafeBytes { raw in
+            let ver = raw[0]
+            guard ver == version else { throw CodecError.badVersion(ver) }
+            guard let type = PacketType(rawValue: raw[1]) else {
+                throw CodecError.unknownType(raw[1])
+            }
+            var rawCounter: UInt64 = 0
+            withUnsafeMutableBytes(of: &rawCounter) { dst in
+                dst.copyMemory(from: UnsafeRawBufferPointer(rebasing: raw[2..<10]))
+            }
+            return (type, UInt64(bigEndian: rawCounter))
+        }
+    }
+
     /// Parse the clear header of an on-wire packet without decrypting.
     static func parse(_ packet: Data) throws -> SealedPacket {
+        let header = try parseHeader(packet)
+        let body = packet[(packet.startIndex + headerLength)...]
+        return SealedPacket(type: header.type, counter: header.counter, ciphertextAndTag: body)
+    }
+
+    private static func appendNonceBytes(baseNonce: Data, counter: UInt64, to output: inout Data) {
+        precondition(baseNonce.count == 12, "base nonce must be 12 bytes")
+        var be = counter.bigEndian
+        withUnsafeTemporaryAllocation(byteCount: 12, alignment: 1) { dst in
+            baseNonce.withUnsafeBytes { src in
+                dst.copyMemory(from: src)
+            }
+            withUnsafeBytes(of: &be) { ctr in
+                for index in 0..<8 {
+                    dst[4 + index] ^= ctr[index]
+                }
+            }
+            output.append(contentsOf: UnsafeRawBufferPointer(dst))
+        }
+    }
+
+    /// Open a packet whose header was already parsed and validated by
+    /// ``parseHeader(_:)``, avoiding a second header parse and internal
+    /// `SealedBox` geometric reallocations.
+    static func openParsed(
+        _ packet: Data,
+        counter: UInt64,
+        key: SymmetricKey,
+        baseNonce: Data
+    ) throws -> Data {
         guard packet.count >= headerLength + tagLength else { throw CodecError.shortPacket }
         let base = packet.startIndex
-        let ver = packet[base]
-        guard ver == version else { throw CodecError.badVersion(ver) }
-        guard let type = PacketType(rawValue: packet[base + 1]) else {
-            throw CodecError.unknownType(packet[base + 1])
+        let headerEnd = base + headerLength
+        let header = packet[base..<headerEnd]
+        let body = packet[headerEnd..<packet.endIndex]
+
+        var combined = Data(capacity: 12 + body.count)
+        appendNonceBytes(baseNonce: baseNonce, counter: counter, to: &combined)
+        combined.append(body)
+
+        do {
+            let box = try ChaChaPoly.SealedBox(combined: combined)
+            return try ChaChaPoly.open(box, using: key, authenticating: header)
+        } catch {
+            throw CodecError.openFailed
         }
-        var counter: UInt64 = 0
-        for i in 0..<8 {
-            counter = (counter << 8) | UInt64(packet[base + 2 + i])
-        }
-        let body = packet[(base + headerLength)...]
-        return SealedPacket(type: type, counter: counter, ciphertextAndTag: Data(body))
     }
 
     /// Open a sealed packet, authenticating the clear header as AAD. Throws
@@ -115,26 +190,13 @@ enum PacketCodec {
         key: SymmetricKey,
         baseNonce: Data
     ) throws -> (type: PacketType, counter: UInt64, plaintext: Data) {
-        let sealed = try parse(packet)
-        let header = encodeHeader(type: sealed.type, counter: sealed.counter)
-        let nonceData = nonce(baseNonce: baseNonce, counter: sealed.counter)
-
-        let cipher = sealed.ciphertextAndTag
-        guard cipher.count >= tagLength else { throw CodecError.shortPacket }
-        let split = cipher.index(cipher.endIndex, offsetBy: -tagLength)
-        let ciphertext = cipher[cipher.startIndex..<split]
-        let tag = cipher[split...]
-
-        do {
-            let box = try ChaChaPoly.SealedBox(
-                nonce: try ChaChaPoly.Nonce(data: nonceData),
-                ciphertext: ciphertext,
-                tag: tag
-            )
-            let plaintext = try ChaChaPoly.open(box, using: key, authenticating: header)
-            return (sealed.type, sealed.counter, plaintext)
-        } catch {
-            throw CodecError.openFailed
-        }
+        let header = try parseHeader(packet)
+        let plaintext = try openParsed(
+            packet,
+            counter: header.counter,
+            key: key,
+            baseNonce: baseNonce
+        )
+        return (header.type, header.counter, plaintext)
     }
 }

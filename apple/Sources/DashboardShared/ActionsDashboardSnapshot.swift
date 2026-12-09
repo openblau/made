@@ -17,7 +17,13 @@ public struct ActionsDashboardRun: Codable, Hashable, Sendable {
     public var isComplete: Bool { status == "completed" }
     public var isActive: Bool { !isComplete }
     public var isFailure: Bool {
-        isComplete && ["failure", "startup_failure", "timed_out"].contains(conclusion)
+        guard isComplete else { return false }
+        switch conclusion {
+        case "failure", "startup_failure", "timed_out":
+            return true
+        default:
+            return false
+        }
     }
 
     public var label: String {
@@ -93,20 +99,36 @@ public struct ActionsDashboardRun: Codable, Hashable, Sendable {
         )
     }
 
+    init(compacting run: BuildWorkflowRun) {
+        workspaceName = DashboardBound.string(run.workspaceName, max: 40)
+        repository = DashboardBound.string(run.repository, max: 80)
+        runID = max(0, run.runID)
+        attempt = max(1, run.attempt)
+        branch = DashboardBound.string(run.branch, max: 60)
+        workflow = DashboardBound.string(run.workflow, max: 80)
+        title = DashboardBound.string(run.title, max: 80)
+        status = DashboardBound.string(run.state.status, max: 32)
+        conclusion = DashboardBound.optionalString(run.state.conclusion, max: 32)
+        startedAt = DashboardBound.optionalEpoch(run.state.startedAt)
+        finishedAt = DashboardBound.optionalEpoch(run.state.finishedAt)
+    }
+
+    private init(compacting other: Self) {
+        workspaceName = DashboardBound.string(other.workspaceName, max: 40)
+        repository = DashboardBound.string(other.repository, max: 80)
+        runID = max(0, other.runID)
+        attempt = max(1, other.attempt)
+        branch = DashboardBound.string(other.branch, max: 60)
+        workflow = DashboardBound.string(other.workflow, max: 80)
+        title = DashboardBound.string(other.title, max: 80)
+        status = DashboardBound.string(other.status, max: 32)
+        conclusion = DashboardBound.optionalString(other.conclusion, max: 32)
+        startedAt = DashboardBound.optionalEpoch(other.startedAt)
+        finishedAt = DashboardBound.optionalEpoch(other.finishedAt)
+    }
+
     var compact: Self {
-        Self(
-            workspaceName: DashboardBound.string(workspaceName, max: 40),
-            repository: DashboardBound.string(repository, max: 80),
-            runID: runID,
-            attempt: attempt,
-            branch: DashboardBound.string(branch, max: 60),
-            workflow: DashboardBound.string(workflow, max: 80),
-            title: DashboardBound.string(title, max: 80),
-            status: status,
-            conclusion: conclusion,
-            startedAt: startedAt,
-            finishedAt: finishedAt
-        )
+        Self(compacting: self)
     }
 }
 
@@ -121,19 +143,27 @@ public struct ActionsDashboardSnapshot: Codable, Hashable, Sendable {
     public init(updatedAt: Double, runs: [ActionsDashboardRun]) {
         version = Self.schemaVersion
         self.updatedAt = DashboardBound.epoch(updatedAt)
-        self.runs = Array(runs.map(\.compact).prefix(Self.maxRuns))
+        self.runs = runs.prefix(Self.maxRuns).map(\.compact)
     }
 
     init(runs: [BuildWorkflowRun], updatedAt: Double) {
-        self.init(updatedAt: updatedAt, runs: runs.map(ActionsDashboardRun.init))
+        version = Self.schemaVersion
+        self.updatedAt = DashboardBound.epoch(updatedAt)
+        self.runs = runs.prefix(Self.maxRuns).map(ActionsDashboardRun.init(compacting:))
     }
 
     public var activityProjection: ActionsDashboardActivityProjection {
-        ActionsDashboardActivityProjection(
+        var activeCount = 0
+        var failureCount = 0
+        for run in runs {
+            if run.isActive { activeCount += 1 }
+            if run.isFailure { failureCount += 1 }
+        }
+        return ActionsDashboardActivityProjection(
             updatedAt: updatedAt,
             runCount: runs.count,
-            activeCount: runs.filter(\.isActive).count,
-            failureCount: runs.filter(\.isFailure).count,
+            activeCount: activeCount,
+            failureCount: failureCount,
             runs: Array(runs.prefix(ActionsDashboardActivityProjection.maxRuns))
         )
     }
@@ -182,7 +212,7 @@ public struct ActionsDashboardActivityProjection: Codable, Hashable, Sendable {
         self.runCount = DashboardBound.count(runCount)
         self.activeCount = DashboardBound.count(activeCount)
         self.failureCount = DashboardBound.count(failureCount)
-        self.runs = Array(runs.map(\.compact).prefix(Self.maxRuns))
+        self.runs = runs.prefix(Self.maxRuns).map(\.compact)
     }
 
     public var staleDate: Date {

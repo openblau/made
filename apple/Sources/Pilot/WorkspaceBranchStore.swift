@@ -45,7 +45,9 @@ final class WorkspaceBranchStore {
 
         // Drop entries for workspaces that no longer exist or lost their path.
         let liveIDs = Set(targets.map(\.id))
-        branches = branches.filter { liveIDs.contains($0.key) }
+        if branches.keys.contains(where: { !liveIDs.contains($0) }) {
+            branches = branches.filter { liveIDs.contains($0.key) }
+        }
         resolvedPaths = resolvedPaths.filter { liveIDs.contains($0.key) }
 
         lastRefresh = Date()
@@ -55,6 +57,10 @@ final class WorkspaceBranchStore {
         }
     }
 
+    isolated deinit {
+        refreshTask?.cancel()
+    }
+
     func stop() {
         refreshTask?.cancel()
         refreshTask = nil
@@ -62,6 +68,9 @@ final class WorkspaceBranchStore {
 
     private func lookup(_ targets: [Target]) async {
         var remaining = targets[...]
+        var updatedBranches = branches
+        var changed = false
+
         await withTaskGroup(of: (UUID, String, String?).self) { group in
             func addNext() {
                 guard let target = remaining.popFirst() else { return }
@@ -76,15 +85,22 @@ final class WorkspaceBranchStore {
             while let (id, path, branch) = await group.next() {
                 guard !Task.isCancelled else { break }
                 resolvedPaths[id] = path
-                if let branch {
-                    branches[id] = branch
-                } else {
-                    // Not a repository: drop any stale value rather than
-                    // leaving the previous branch on screen.
-                    branches.removeValue(forKey: id)
+                if updatedBranches[id] != branch {
+                    if let branch {
+                        updatedBranches[id] = branch
+                    } else {
+                        // Not a repository: drop any stale value rather than
+                        // leaving the previous branch on screen.
+                        updatedBranches.removeValue(forKey: id)
+                    }
+                    changed = true
                 }
                 addNext()
             }
+        }
+
+        if changed && !Task.isCancelled {
+            branches = updatedBranches
         }
     }
 }

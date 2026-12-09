@@ -1,4 +1,3 @@
-import Foundation
 import Observation
 
 /// Re-arms Observation after a model change and releases UI work when hidden.

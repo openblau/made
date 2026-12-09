@@ -1,6 +1,6 @@
-import CoreTransferable
 import AppKit
-import Observation
+import CoreTransferable
+import Synchronization
 import UniformTypeIdentifiers
 
 extension UTType {
@@ -40,11 +40,6 @@ private enum PaneLayoutMetrics {
     @MainActor static var collapsedPaneThickness: CGFloat {
         PilotPaneTab.preferredHeight + 2 * LiquidGlassMetrics.Spacing.xSmall
     }
-}
-
-private struct PaneLayoutPlan {
-    let sizes: [UUID: CGFloat]
-    let expandedSize: CGFloat
 }
 
 /// Pane size floors. The relative 0.1 floor alone let a divider drag (or a
@@ -524,6 +519,7 @@ private final class PilotPaneSlot: NSView {
     }
     func detach() {
         tab.setActive(false)
+        collapsedActions?.removeFromSuperview()
         guard let controller else { return }
         // The destination window may already have reparented this retained
         // controller. A late source refresh must not deactivate its new host.
@@ -741,4 +737,71 @@ private final class PilotPaneDivider: NSView {
         onResize?(isVertical ? current.x - previous.x : previous.y - current.y)
     }
     override func mouseUp(with event: NSEvent) { previous = nil; onEnd?() }
+}
+
+private let persistentTerminalLastActivityBySession = Mutex<[String: TerminalProcessActivity]>([:])
+
+extension PersistentTerminalSession {
+    /// Foreground activity served from the single batched `list-panes -a` cache
+    /// instead of spawning a per-pane `tmux display-message` subprocess.
+    static func cachedForegroundActivity(sessionName: String) -> TerminalProcessActivity? {
+        guard let currentCommand = paneRuntime(sessionName: sessionName)?.currentCommand else { return nil }
+        return TerminalProcessActivity.classify(currentCommand: currentCommand)
+    }
+
+    static func clearCachedActivity(sessionName: String) {
+        persistentTerminalLastActivityBySession.withLock { _ = $0.removeValue(forKey: sessionName) }
+    }
+
+    private static func recordCachedActivity(_ activity: TerminalProcessActivity, for sessionName: String) {
+        persistentTerminalLastActivityBySession.withLock { cache in
+            if cache.count >= 512, cache[sessionName] == nil {
+                cache.removeAll(keepingCapacity: true)
+            }
+            cache[sessionName] = activity
+        }
+    }
+
+    static func foregroundActivity(
+        sessionName: String,
+        unavailableActivity: TerminalProcessActivity = .idle
+    ) async -> TerminalProcessActivity {
+        // Periodic toolbar pollers pass `.idle`; destructive close checks pass `.running`.
+        // Serve pollers from the batched `list-panes -a` cache while active, and skip
+        // spawning tmux completely while Pilot is inactive in the background.
+        if unavailableActivity == .idle {
+            let isAppActive = await MainActor.run { NSApp?.isActive ?? true }
+            if !isAppActive {
+                return persistentTerminalLastActivityBySession.withLock { $0[sessionName] } ?? .idle
+            }
+            if let cached = cachedForegroundActivity(sessionName: sessionName) {
+                recordCachedActivity(cached, for: sessionName)
+                return cached
+            }
+            return persistentTerminalLastActivityBySession.withLock { $0[sessionName] } ?? .idle
+        }
+        return await liveForegroundActivity(
+            sessionName: sessionName,
+            unavailableActivity: unavailableActivity
+        )
+    }
+
+    static func liveForegroundActivity(
+        sessionName: String,
+        unavailableActivity: TerminalProcessActivity = .idle
+    ) async -> TerminalProcessActivity {
+        guard let tmuxPath = tmuxExecutablePath() else { return unavailableActivity }
+        guard let result = try? await ProcessRunner.run(ProcessInvocation(
+            executableURL: URL(fileURLWithPath: tmuxPath),
+            arguments: ["display-message", "-p", "-t", sessionName, "#{pane_current_command}"],
+            timeout: .seconds(1), standardOutputLimit: 4096, standardErrorLimit: 4096
+        )) else { return .running }
+        guard result.termination == .exit(0),
+              !result.standardOutputString.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return unavailableActivity
+        }
+        let activity = TerminalProcessActivity.classify(currentCommand: result.standardOutputString)
+        recordCachedActivity(activity, for: sessionName)
+        return activity
+    }
 }

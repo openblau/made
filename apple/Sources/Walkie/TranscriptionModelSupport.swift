@@ -1,5 +1,7 @@
+import Darwin
 import Foundation
 import Network
+import os
 
 enum TranscriptionNetworkStatus: Sendable, Equatable {
     case unknown
@@ -60,13 +62,13 @@ struct TranscriptionDownloadPolicy {
 
 final class TranscriptionNetworkObserver: @unchecked Sendable {
     private let monitor: NWPathMonitor
-    private let queue = DispatchQueue(label: "app.blau.copilot.transcription-network")
-    private let lock = NSLock()
-    private var value: TranscriptionNetworkStatus = .unknown
+    private let queue = DispatchQueue(label: "app.blau.walkie.transcription-network")
+    private let value = OSAllocatedUnfairLock<TranscriptionNetworkStatus>(initialState: .unknown)
 
     init(monitor: NWPathMonitor = NWPathMonitor()) {
         self.monitor = monitor
-        monitor.pathUpdateHandler = { [weak self] path in
+        let state = value
+        monitor.pathUpdateHandler = { path in
             let next: TranscriptionNetworkStatus
             if path.status != .satisfied {
                 next = .offline
@@ -77,7 +79,7 @@ final class TranscriptionNetworkObserver: @unchecked Sendable {
             } else {
                 next = .unmetered
             }
-            self?.lock.withLock { self?.value = next }
+            state.withLock { $0 = next }
         }
         monitor.start(queue: queue)
     }
@@ -87,7 +89,73 @@ final class TranscriptionNetworkObserver: @unchecked Sendable {
     }
 
     var status: TranscriptionNetworkStatus {
-        lock.withLock { value }
+        value.withLock { $0 }
+    }
+}
+
+private struct SpeechVocabSignature: Equatable, Sendable {
+    let device: dev_t
+    let inode: ino_t
+    let size: Int64
+    let mtimeSec: Int
+    let mtimeNsec: Int
+
+    init(stat st: stat) {
+        device = st.st_dev
+        inode = st.st_ino
+        size = st.st_size
+        mtimeSec = st.st_mtimespec.tv_sec
+        mtimeNsec = st.st_mtimespec.tv_nsec
+    }
+}
+
+/// Caches the result of validating the 8,192-entry `parakeet_vocab.json` keyed
+/// by its POSIX `stat` signature so repeated `SpeechModelCache.isComplete`
+/// checks avoid re-reading and re-parsing unchanged vocabulary files.
+private final class SpeechModelValidationCache: Sendable {
+    struct Entry: Sendable {
+        let signature: SpeechVocabSignature
+        let isValid: Bool
+    }
+
+    static let shared = SpeechModelValidationCache()
+    private static let maxEntries = 16
+
+    private struct Storage: Sendable {
+        var entries: [String: Entry] = [:]
+        var order: [String] = []
+    }
+
+    private let storage = OSAllocatedUnfairLock(initialState: Storage())
+
+    func lookup(folderPath: String, signature: SpeechVocabSignature) -> Bool? {
+        storage.withLock { state in
+            guard let entry = state.entries[folderPath], entry.signature == signature else {
+                return nil
+            }
+            return entry.isValid
+        }
+    }
+
+    func store(folderPath: String, signature: SpeechVocabSignature, isValid: Bool) {
+        storage.withLock { state in
+            if state.entries[folderPath] == nil {
+                if state.entries.count >= Self.maxEntries, !state.order.isEmpty {
+                    let evicted = state.order.removeFirst()
+                    state.entries.removeValue(forKey: evicted)
+                }
+                state.order.append(folderPath)
+            }
+            state.entries[folderPath] = Entry(signature: signature, isValid: isValid)
+        }
+    }
+
+    func invalidate(folderPath: String) {
+        storage.withLock { state in
+            if state.entries.removeValue(forKey: folderPath) != nil {
+                state.order.removeAll { $0 == folderPath }
+            }
+        }
     }
 }
 
@@ -102,6 +170,8 @@ struct SpeechModelCache: @unchecked Sendable {
     static let downloadSize = "About 630 MB"
     static let requiredModelNames = ["Preprocessor", "Encoder", "Decoder", "JointDecisionv3"]
     static let vocabularyName = "parakeet_vocab.json"
+    private static let requiredComponentFiles = ["coremldata.bin", "model.mil", "weights/weight.bin"]
+    private static let requiredVocabularyTokenCount = 8_192
 
     let documentsURL: URL
     let fileManager: FileManager
@@ -125,26 +195,107 @@ struct SpeechModelCache: @unchecked Sendable {
     // Count partial downloads too, so failed transfers can be removed in Settings.
     var storedBytes: Int64 { bytes(in: modelFolder) }
 
+    func invalidateValidationCache() {
+        SpeechModelValidationCache.shared.invalidate(folderPath: modelFolder.standardizedFileURL.path)
+    }
+
     func remove() throws {
+        invalidateValidationCache()
         if fileManager.fileExists(atPath: modelFolder.path) {
             try fileManager.removeItem(at: modelFolder)
         }
     }
 
     func isComplete(_ entry: Entry) -> Bool {
-        guard entry.modelFolder.standardizedFileURL == modelFolder.standardizedFileURL else { return false }
+        let folderPath = modelFolder.standardizedFileURL.path
+        guard entry.modelFolder.standardizedFileURL.path == folderPath else { return false }
+
         for name in Self.requiredModelNames {
-            let component = modelFolder.appendingPathComponent("\(name).mlmodelc", isDirectory: true)
-            for file in ["coremldata.bin", "model.mil", "weights/weight.bin"] {
-                guard let values = try? component.appendingPathComponent(file)
-                    .resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-                      values.isRegularFile == true, (values.fileSize ?? 0) > 0 else { return false }
+            let componentPrefix = "\(folderPath)/\(name).mlmodelc/"
+            for file in Self.requiredComponentFiles {
+                guard Self.isNonEmptyRegularFile(atPath: componentPrefix + file) else {
+                    SpeechModelValidationCache.shared.invalidate(folderPath: folderPath)
+                    return false
+                }
             }
         }
-        guard let data = try? Data(contentsOf: modelFolder.appendingPathComponent(Self.vocabularyName)),
-              let vocabulary = try? JSONDecoder().decode([String: String].self, from: data) else { return false }
-        // Ultra uses the v3 vocabulary: every token before blank ID 8192 must exist.
-        return (0..<8192).allSatisfy { vocabulary[String($0)] != nil }
+
+        let vocabPath = "\(folderPath)/\(Self.vocabularyName)"
+        guard let vocabSignature = Self.regularFileSignature(atPath: vocabPath),
+              vocabSignature.size > 0 else {
+            SpeechModelValidationCache.shared.invalidate(folderPath: folderPath)
+            return false
+        }
+
+        if let cached = SpeechModelValidationCache.shared.lookup(
+            folderPath: folderPath,
+            signature: vocabSignature
+        ) {
+            return cached
+        }
+
+        let vocabURL = modelFolder.appendingPathComponent(Self.vocabularyName)
+        let isValid: Bool
+        if let data = try? Data(contentsOf: vocabURL) {
+            isValid = Self.hasCompleteV3Vocabulary(data)
+        } else {
+            isValid = false
+        }
+        SpeechModelValidationCache.shared.store(
+            folderPath: folderPath,
+            signature: vocabSignature,
+            isValid: isValid
+        )
+        return isValid
+    }
+
+    private static func regularFileSignature(atPath path: String) -> SpeechVocabSignature? {
+        var st = stat()
+        let rc = path.withCString { stat($0, &st) }
+        guard rc == 0, (st.st_mode & S_IFMT) == S_IFREG else { return nil }
+        return SpeechVocabSignature(stat: st)
+    }
+
+    private static func isNonEmptyRegularFile(atPath path: String) -> Bool {
+        var st = stat()
+        let rc = path.withCString { stat($0, &st) }
+        return rc == 0 && (st.st_mode & S_IFMT) == S_IFREG && st.st_size > 0
+    }
+
+    /// Ultra uses the v3 vocabulary: every canonical token ID `0..<8192` before
+    /// blank ID 8192 must exist. Uses a 128-word bitset so validation allocates
+    /// zero temporary `String(Int)` lookup keys.
+    private static func hasCompleteV3Vocabulary(_ data: Data) -> Bool {
+        guard let vocabulary = try? JSONDecoder().decode([String: String].self, from: data),
+              vocabulary.count >= requiredVocabularyTokenCount else { return false }
+        var seen = [UInt64](repeating: 0, count: requiredVocabularyTokenCount / 64)
+        var uniqueCount = 0
+        for key in vocabulary.keys {
+            guard let id = parseStrictTokenID(key), id < requiredVocabularyTokenCount else { continue }
+            let word = id >> 6
+            let mask = UInt64(1) << (id & 63)
+            if (seen[word] & mask) == 0 {
+                seen[word] |= mask
+                uniqueCount += 1
+            }
+        }
+        return uniqueCount == requiredVocabularyTokenCount
+    }
+
+    private static func parseStrictTokenID(_ key: String) -> Int? {
+        let utf8 = key.utf8
+        guard !utf8.isEmpty, utf8.count <= 4 else { return nil }
+        var iterator = utf8.makeIterator()
+        guard let first = iterator.next(), first >= 0x30, first <= 0x39 else { return nil }
+        if first == 0x30 {
+            return iterator.next() == nil ? 0 : nil
+        }
+        var value = Int(first - 0x30)
+        while let byte = iterator.next() {
+            guard byte >= 0x30, byte <= 0x39 else { return nil }
+            value = value * 10 + Int(byte - 0x30)
+        }
+        return value
     }
 
     private func bytes(in root: URL) -> Int64 {

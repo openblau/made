@@ -35,6 +35,8 @@ final class MockupVideoExporter {
         case frame(Int)
     }
 
+    private static let itur709 = CGColorSpace(name: CGColorSpace.itur_709) ?? CGColorSpaceCreateDeviceRGB()
+
     private(set) var isCancelled = false
     func cancel() { isCancelled = true }
 
@@ -42,6 +44,7 @@ final class MockupVideoExporter {
     /// and writes them to `url`, replacing any existing file.
     func export(to url: URL, settings: Settings, progress: (Double) -> Void,
                 render: (Double) -> CGImage?) async throws {
+        isCancelled = false
         try? FileManager.default.removeItem(at: url)
         let writer: AVAssetWriter
         do { writer = try AVAssetWriter(outputURL: url, fileType: .mp4) } catch { throw Failure.writer(error.localizedDescription) }
@@ -113,7 +116,7 @@ final class MockupVideoExporter {
         defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
         guard let context = CGContext(data: CVPixelBufferGetBaseAddress(buffer), width: width, height: height,
                                       bitsPerComponent: 8, bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
-                                      space: CGColorSpace(name: CGColorSpace.itur_709) ?? CGColorSpaceCreateDeviceRGB(),
+                                      space: Self.itur709,
                                       bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)
         else { return nil }
         context.setFillColor(CGColor(gray: 0, alpha: 1))

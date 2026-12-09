@@ -12,15 +12,31 @@ final class AirPlayReceiverWorker: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
     private var status: AirPlayReceiverStatus = .starting
+    private var lastPublished: AirPlayReceiverStatus = .starting
     private var finished = false
+    private var onStatusChange: (@Sendable (AirPlayReceiverStatus) -> Void)?
 
     var snapshot: AirPlayReceiverStatus { lock.withLock { status } }
     var isFinished: Bool { lock.withLock { finished } }
     func cancel() { lock.withLock { cancelled = true } }
     private var isCancelled: Bool { lock.withLock { cancelled } }
-    private func publish(_ value: AirPlayReceiverStatus) { lock.withLock { status = value } }
+    private func publish(_ value: AirPlayReceiverStatus) {
+        guard value != lastPublished else { return }
+        lastPublished = value
+        let callback: (@Sendable (AirPlayReceiverStatus) -> Void)? = lock.withLock {
+            status = value
+            return onStatusChange
+        }
+        callback?(value)
+    }
 
-    func start(executable: URL, name: String, renderer: AirPlayVideoRenderer) {
+    func start(
+        executable: URL,
+        name: String,
+        renderer: AirPlayVideoRenderer,
+        onStatusChange: (@Sendable (AirPlayReceiverStatus) -> Void)? = nil
+    ) {
+        lock.withLock { self.onStatusChange = onStatusChange }
         run(executable: executable, arguments: ["--receive", name], consume: renderer.consume, cleanup: renderer.reset)
     }
 
@@ -77,9 +93,11 @@ final class AirPlayReceiverWorker: @unchecked Sendable {
         while !isCancelled {
             let now = ProcessInfo.processInfo.systemUptime
             if let message = watchdog.failure(at: now) { publish(.failed(message)); return }
-            let count = Darwin.read(descriptor, &scratch, scratch.count)
-            if count > 0 {
-                let packets = try decoder.append(Data(scratch.prefix(count)))
+            let bytesRead = Darwin.read(descriptor, &scratch, scratch.count)
+            if bytesRead > 0 {
+                let packets = try scratch.withUnsafeBytes { raw in
+                    try decoder.append(UnsafeRawBufferPointer(rebasing: raw.prefix(bytesRead)))
+                }
                 for packet in packets {
                     switch packet.kind {
                     case .discoveryFailure:
@@ -110,8 +128,8 @@ final class AirPlayReceiverWorker: @unchecked Sendable {
                     }
                 }
                 if !packets.isEmpty { watchdog.partialMessageSince = nil }
-                watchdog.partialMessageSince = decoder.buffered.isEmpty ? nil : (watchdog.partialMessageSince ?? now)
-            } else if count == 0 {
+                watchdog.partialMessageSince = decoder.hasBufferedBytes ? (watchdog.partialMessageSince ?? now) : nil
+            } else if bytesRead == 0 {
                 try decoder.finish()
                 publish(.failed("Wireless receiver closed. Connect again."))
                 return

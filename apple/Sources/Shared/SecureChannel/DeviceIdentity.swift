@@ -48,6 +48,7 @@ enum DeviceIdentity {
         // discipline statically).
         private let lock = NSLock()
         private var cached: Curve25519.KeyAgreement.PrivateKey?
+        private var cachedPublicKeyBase64: String?
 
         init(storage: Storage, center: NotificationCenter) {
             self.storage = storage
@@ -58,19 +59,36 @@ enum DeviceIdentity {
         /// Throws only if storage is unavailable for write on first generation.
         func loadOrCreate() throws -> Curve25519.KeyAgreement.PrivateKey {
             try lock.withLock { () throws -> Curve25519.KeyAgreement.PrivateKey in
-                if let cached { return cached }
+                try loadOrCreateLocked()
+            }
+        }
 
-                if let raw = try storage.read(),
-                   let key = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: raw) {
-                    cached = key
-                    return key
-                }
+        /// Cached base64 representation of this vault's public key.
+        func publicKeyBase64() -> String? {
+            lock.withLock {
+                if let cachedPublicKeyBase64 { return cachedPublicKeyBase64 }
+                guard let key = try? loadOrCreateLocked() else { return nil }
+                let encoded = key.publicKey.rawRepresentation.base64EncodedString()
+                cachedPublicKeyBase64 = encoded
+                return encoded
+            }
+        }
 
-                let key = Curve25519.KeyAgreement.PrivateKey()
-                try storage.write(key.rawRepresentation)
+        private func loadOrCreateLocked() throws -> Curve25519.KeyAgreement.PrivateKey {
+            if let cached { return cached }
+
+            if let raw = try storage.read(),
+               let key = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: raw) {
                 cached = key
+                cachedPublicKeyBase64 = key.publicKey.rawRepresentation.base64EncodedString()
                 return key
             }
+
+            let key = Curve25519.KeyAgreement.PrivateKey()
+            try storage.write(key.rawRepresentation)
+            cached = key
+            cachedPublicKeyBase64 = key.publicKey.rawRepresentation.base64EncodedString()
+            return key
         }
 
         /// Replace the key, then tell every live authenticator on `center`.
@@ -80,6 +98,7 @@ enum DeviceIdentity {
                 let key = Curve25519.KeyAgreement.PrivateKey()
                 try storage.write(key.rawRepresentation)
                 cached = key
+                cachedPublicKeyBase64 = key.publicKey.rawRepresentation.base64EncodedString()
                 return key
             }
             // Outside the lock: observers reload through `loadOrCreate()`.
@@ -102,8 +121,7 @@ enum DeviceIdentity {
     /// The local device's public key as base64 — the value to share with a peer.
     /// Returns `nil` only if key generation/storage fails.
     static func publicKeyBase64() -> String? {
-        guard let key = try? loadOrCreate() else { return nil }
-        return key.publicKey.rawRepresentation.base64EncodedString()
+        vault.publicKeyBase64()
     }
 
     /// Posted (on the regenerating thread, after the new key is stored and
@@ -209,15 +227,23 @@ enum DeviceIdentity {
     }
 
     private static func writeKeychain(_ data: Data, account: String) throws {
-        // Replace any existing item so writes are idempotent.
-        SecItemDelete(baseQuery(account: account) as CFDictionary)
+        let updates: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        ]
+        let updateStatus = SecItemUpdate(
+            baseQuery(account: account) as CFDictionary,
+            updates as CFDictionary
+        )
+        if updateStatus == errSecSuccess { return }
+        guard updateStatus == errSecItemNotFound else {
+            throw KeychainError.status(updateStatus)
+        }
 
         var attributes = baseQuery(account: account)
-        attributes[kSecValueData as String] = data
-        attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-
-        let status = SecItemAdd(attributes as CFDictionary, nil)
-        guard status == errSecSuccess else { throw KeychainError.status(status) }
+        attributes.merge(updates) { _, new in new }
+        let addStatus = SecItemAdd(attributes as CFDictionary, nil)
+        guard addStatus == errSecSuccess else { throw KeychainError.status(addStatus) }
     }
 
     enum KeychainError: Error {

@@ -1,5 +1,5 @@
-import AppKit
 import CoreBluetooth
+import Foundation
 @preconcurrency import IOBluetooth
 import Observation
 import OSLog
@@ -43,7 +43,8 @@ final class PhoneControl {
     @ObservationIgnored private var expectedAddress: String?
     @ObservationIgnored private var phoneName = "iPhone"
     @ObservationIgnored private var setupTask: Task<Void, Never>?
-    @ObservationIgnored private lazy var macName = Host.current().localizedName ?? "this Mac"
+    @ObservationIgnored private var cachedMacName: String?
+    private var macName: String { cachedMacName ?? "this Mac" }
 
     // Serial input queue: AssistiveTouch needs small gaps between a hover,
     // a press and a release, so every report goes through one pump.
@@ -89,21 +90,43 @@ final class PhoneControl {
         setupTask?.cancel()
         setupTask = nil
         queue.removeAll()
-        if pressed, let address = expectedAddress {
-            try? bridge?.sendReport(Data(PhoneHIDReport.pointer(buttons: 0, at: lastPoint)), toPeerWithAddress: address)
-        }
+        let wasPressed = pressed
+        let releasePoint = lastPoint
         pressed = false
-        if let address = expectedAddress { bridge?.disconnectPeer(withAddress: address) }
-        bridge?.stop()
+        let existingBridge = bridge
+        let existingAddress = expectedAddress
         bridge = nil
         expectedAddress = nil
         paneID = nil
         status = .off
+        guard let existingBridge else { return }
+        if wasPressed, let existingAddress {
+            let releaseReport = Data(PhoneHIDReport.pointer(buttons: 0, at: releasePoint))
+            existingBridge.sendReport(releaseReport, toPeerWithAddress: existingAddress) { _ in
+                existingBridge.disconnectPeer(withAddress: existingAddress)
+                existingBridge.stop()
+            }
+        } else {
+            if let existingAddress { existingBridge.disconnectPeer(withAddress: existingAddress) }
+            Task.detached(priority: .utility) {
+                existingBridge.stop()
+            }
+        }
+    }
+
+    private func resolveMacName() async -> String {
+        if let cachedMacName { return cachedMacName }
+        let resolved = await Task.detached(priority: .utility) {
+            Host.current().localizedName ?? "this Mac"
+        }.value
+        cachedMacName = resolved
+        return resolved
     }
 
     private func prepare(request: Int, captureID: String?, captureName: String?) async {
         do {
             try Self.checkBluetoothPermission()
+            async let resolvedMacNameTask = resolveMacName()
             let phones = try await usbPhones()
             guard request == generation else { return }
             guard let phone = Self.match(phones, captureID: captureID, captureName: captureName) else {
@@ -123,9 +146,16 @@ final class PhoneControl {
             guard let address = Self.normalizedAddress(prepared.bluetoothAddress) else {
                 throw PhoneControlError("\(phone.name) didn't report a Bluetooth address. Keep it unlocked and try again.")
             }
-            try startBluetooth(expecting: address)
-            status = .waitingForPhone(phoneName: phone.name, macName: macName)
-            if IOBluetoothDevice(addressString: Self.formatted(address))?.isPaired() == true {
+            let resolvedMacName = await resolvedMacNameTask
+            guard request == generation else { return }
+            try startBluetooth(expecting: address, serviceName: resolvedMacName)
+            status = .waitingForPhone(phoneName: phone.name, macName: resolvedMacName)
+            let formatted = Self.formatted(address)
+            let isPaired = await Task.detached(priority: .userInitiated) {
+                IOBluetoothDevice(addressString: formatted)?.isPaired() == true
+            }.value
+            guard request == generation else { return }
+            if isPaired {
                 bridge?.requestConnection(address: address)
             }
         } catch is CancellationError {
@@ -143,7 +173,7 @@ final class PhoneControl {
         status = .failed(message)
     }
 
-    private func startBluetooth(expecting address: String) throws {
+    private func startBluetooth(expecting address: String, serviceName: String) throws {
         let bridge = CBHIDBridge()
         // Callbacks arrive on the bridge's queue; @Sendable keeps them out
         // of main-actor isolation, and each hops to the main actor.
@@ -159,8 +189,7 @@ final class PhoneControl {
             let message = error.localizedDescription
             Task { @MainActor in self?.connectionFailed(address: address, message: message) }
         }
-        let name = macName
-        try bridge.start(withServiceName: name, serviceRecord: PhoneHIDServiceRecord.makeRecord(serviceName: name))
+        try bridge.start(withServiceName: serviceName, serviceRecord: PhoneHIDServiceRecord.makeRecord(serviceName: serviceName))
         self.bridge = bridge
         expectedAddress = address
     }
@@ -230,50 +259,68 @@ final class PhoneControl {
     private func perform(_ input: Input) async throws {
         switch input {
         case .down(let point):
-            if pressed { try report(buttons: 0, point: lastPoint) }
-            try report(buttons: 0, point: point)
+            if pressed { try await report(buttons: 0, point: lastPoint) }
+            try await report(buttons: 0, point: point)
             try await Task.sleep(for: .milliseconds(50))
-            try report(buttons: PhoneHIDReport.primaryButton, point: point)
+            try await report(buttons: PhoneHIDReport.primaryButton, point: point)
             pressed = true
             pressedAt = .now
         case .move(let point):
             guard pressed else { return }
-            try report(buttons: PhoneHIDReport.primaryButton, point: point)
+            try await report(buttons: PhoneHIDReport.primaryButton, point: point)
         case .up(let point):
             guard pressed else { return }
             // A click shorter than this reads as nothing to AssistiveTouch.
             let held = ContinuousClock.now - pressedAt
             if held < .milliseconds(90) { try await Task.sleep(for: .milliseconds(90) - held) }
             pressed = false
-            try report(buttons: 0, point: point)
+            try await report(buttons: 0, point: point)
         case .key(let modifiers, let usage):
-            try send(PhoneHIDReport.keyboard(modifiers: modifiers, usage: usage))
+            try await send(PhoneHIDReport.keyboard(modifiers: modifiers, usage: usage))
         case .keyUp:
-            try send(PhoneHIDReport.keyboard(modifiers: 0, usage: 0))
+            try await send(PhoneHIDReport.keyboard(modifiers: 0, usage: 0))
         case .assistiveTouchMenu:
-            try report(buttons: 0, point: lastPoint)
-            try report(buttons: PhoneHIDReport.secondaryButton, point: lastPoint)
+            try await report(buttons: 0, point: lastPoint)
+            try await report(buttons: PhoneHIDReport.secondaryButton, point: lastPoint)
             try await Task.sleep(for: .milliseconds(60))
-            try report(buttons: 0, point: lastPoint)
+            try await report(buttons: 0, point: lastPoint)
         case .gesture(let steps):
-            defer { if pressed { try? report(buttons: 0, point: lastPoint); pressed = false } }
-            for step in steps {
-                if step.delay > 0 { try await Task.sleep(for: .seconds(step.delay)) }
-                try report(buttons: step.pressed ? PhoneHIDReport.primaryButton : 0, point: step.point)
-                pressed = step.pressed
+            var stepError: (any Error)?
+            do {
+                for step in steps {
+                    if step.delay > 0 { try await Task.sleep(for: .seconds(step.delay)) }
+                    try await report(buttons: step.pressed ? PhoneHIDReport.primaryButton : 0, point: step.point)
+                    pressed = step.pressed
+                }
+            } catch {
+                stepError = error
             }
+            if pressed {
+                try? await report(buttons: 0, point: lastPoint)
+                pressed = false
+            }
+            if let stepError { throw stepError }
         }
     }
 
-    private func report(buttons: UInt32, point: PhonePoint) throws {
+    private func report(buttons: UInt32, point: PhonePoint) async throws {
         let point = point.clamped
-        try send(PhoneHIDReport.pointer(buttons: buttons, at: point))
+        try await send(PhoneHIDReport.pointer(buttons: buttons, at: point))
         lastPoint = point
     }
 
-    private func send(_ bytes: [UInt8]) throws {
+    private func send(_ bytes: [UInt8]) async throws {
         guard let bridge, let expectedAddress else { throw PhoneControlError("Control is off.") }
-        try bridge.sendReport(Data(bytes), toPeerWithAddress: expectedAddress)
+        let payload = Data(bytes)
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+            bridge.sendReport(payload, toPeerWithAddress: expectedAddress) { error in
+                if let error {
+                    continuation.resume(throwing: error)
+                } else {
+                    continuation.resume()
+                }
+            }
+        }
     }
 
     // MARK: USB

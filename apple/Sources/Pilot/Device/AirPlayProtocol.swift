@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Private, bounded pipe protocol shared with Packages/AirPlayReceiver/main.cpp.
@@ -10,49 +11,92 @@ struct AirPlayPacket: Equatable, Sendable {
 
 struct AirPlayPacketDecoder {
     static let maximumBodyLength = 8 * 1024 * 1024
-    private(set) var buffered = Data()
+    private static let compactionThreshold = 131_072
+
+    private var storage = Data()
+    private var readOffset = 0
+
+    var buffered: Data {
+        readOffset == 0 ? storage : Data(storage[readOffset..<storage.count])
+    }
+
+    var hasBufferedBytes: Bool {
+        storage.count > readOffset
+    }
 
     enum Failure: Error { case invalidPacket }
 
     mutating func append(_ bytes: Data) throws -> [AirPlayPacket] {
-        guard bytes.count <= 65_536,
-              buffered.count + bytes.count <= Self.maximumBodyLength + 65_540 else {
+        try bytes.withUnsafeBytes { try append($0) }
+    }
+
+    mutating func append(_ bytes: UnsafeRawBufferPointer) throws -> [AirPlayPacket] {
+        let incomingCount = bytes.count
+        let pendingCount = storage.count - readOffset
+        guard incomingCount <= 65_536,
+              pendingCount + incomingCount <= Self.maximumBodyLength + 65_540 else {
             throw Failure.invalidPacket
         }
-        buffered.append(bytes)
-        var offset = 0
-        var result: [AirPlayPacket] = []
-        while buffered.count - offset >= 4 {
-            let start = buffered.startIndex + offset
-            let length = buffered[start..<start + 4].reduce(0) { ($0 << 8) | Int($1) }
-            guard length > 0, length <= Self.maximumBodyLength else { throw Failure.invalidPacket }
-            guard buffered.count - offset >= length + 4 else { break }
-            guard let kind = AirPlayPacket.Kind(rawValue: buffered[start + 4]) else {
-                throw Failure.invalidPacket
+        if readOffset > 0 {
+            if pendingCount == 0 {
+                storage.removeAll(keepingCapacity: true)
+                readOffset = 0
+            } else if readOffset >= Self.compactionThreshold
+                || storage.count + incomingCount > Self.maximumBodyLength + 65_540 {
+                storage.removeSubrange(0..<readOffset)
+                readOffset = 0
             }
-            let payload = Data(buffered[start + 5..<start + 4 + length])
-            switch kind {
-            case .discoveryFailure:
-                guard payload.count == 4 else { throw Failure.invalidPacket }
-            case .pin:
-                guard payload.count == 4, payload.allSatisfy({ (48...57).contains($0) }) else {
+        }
+        if incomingCount > 0, let base = bytes.baseAddress {
+            storage.append(base.assumingMemoryBound(to: UInt8.self), count: incomingCount)
+        }
+        var offset = readOffset
+        var result: [AirPlayPacket] = []
+        let totalCount = storage.count
+        try storage.withUnsafeBytes { rawBuffer in
+            guard let base = rawBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+            while totalCount - offset >= 4 {
+                let length = (Int(base[offset]) << 24)
+                    | (Int(base[offset + 1]) << 16)
+                    | (Int(base[offset + 2]) << 8)
+                    | Int(base[offset + 3])
+                guard length > 0, length <= Self.maximumBodyLength else { throw Failure.invalidPacket }
+                guard totalCount - offset >= length + 4 else { break }
+                guard let kind = AirPlayPacket.Kind(rawValue: base[offset + 4]) else {
                     throw Failure.invalidPacket
                 }
-            case .video:
-                guard !payload.isEmpty else { throw Failure.invalidPacket }
-            case .ready, .stopped, .heartbeat, .peerActivity:
-                guard payload.isEmpty else { throw Failure.invalidPacket }
+                let payloadCount = length - 1
+                let payloadBase = base + offset + 5
+                switch kind {
+                case .discoveryFailure:
+                    guard payloadCount == 4 else { throw Failure.invalidPacket }
+                case .pin:
+                    guard payloadCount == 4 else { throw Failure.invalidPacket }
+                    for idx in 0..<4 {
+                        let byte = payloadBase[idx]
+                        guard byte >= 48, byte <= 57 else { throw Failure.invalidPacket }
+                    }
+                case .video:
+                    guard payloadCount > 0 else { throw Failure.invalidPacket }
+                case .ready, .stopped, .heartbeat, .peerActivity:
+                    guard payloadCount == 0 else { throw Failure.invalidPacket }
+                }
+                let payload = payloadCount > 0 ? Data(bytes: payloadBase, count: payloadCount) : Data()
+                result.append(AirPlayPacket(kind: kind, payload: payload))
+                guard result.count <= 1024 else { throw Failure.invalidPacket }
+                offset += length + 4
             }
-            result.append(AirPlayPacket(kind: kind, payload: payload))
-            guard result.count <= 1024 else { throw Failure.invalidPacket }
-            offset += length + 4
         }
-        if offset > 0 { buffered.removeFirst(offset) }
+        readOffset = offset
+        if readOffset == totalCount {
+            storage.removeAll(keepingCapacity: true)
+            readOffset = 0
+        }
         return result
     }
 
     func finish() throws {
-        guard buffered.isEmpty else { throw Failure.invalidPacket }
+        guard !hasBufferedBytes else { throw Failure.invalidPacket }
     }
 }
 
@@ -77,51 +121,84 @@ struct AirPlayH264AccessUnit {
     let isKeyframe: Bool
 
     init(_ bytes: Data) throws {
-        guard bytes.count <= AirPlayPacketDecoder.maximumBodyLength else {
-            throw AirPlayPacketDecoder.Failure.invalidPacket
-        }
-        let input = [UInt8](bytes)
-        var boundaries: [(offset: Int, length: Int)] = []
-        var index = 0
-        while index + 2 < input.count {
-            if input[index] == 0, input[index + 1] == 0 {
-                if input[index + 2] == 1 {
-                    guard boundaries.count < 4096 else { throw AirPlayPacketDecoder.Failure.invalidPacket }
-                    boundaries.append((index, 3))
-                    index += 3
-                    continue
-                }
-                if index + 3 < input.count, input[index + 2] == 0, input[index + 3] == 1 {
-                    guard boundaries.count < 4096 else { throw AirPlayPacketDecoder.Failure.invalidPacket }
-                    boundaries.append((index, 4))
-                    index += 4
-                    continue
-                }
-            }
-            index += 1
-        }
-        guard boundaries.first?.offset == 0, boundaries.count <= 4096 else {
+        let count = bytes.count
+        guard count <= AirPlayPacketDecoder.maximumBodyLength else {
             throw AirPlayPacketDecoder.Failure.invalidPacket
         }
         var sets: [Data] = []
         var output = Data()
         var keyframe = false
-        for (position, boundary) in boundaries.enumerated() {
-            let start = boundary.offset + boundary.length
-            let end = position + 1 < boundaries.count ? boundaries[position + 1].offset : input.count
-            guard start < end, input[start] & 0x80 == 0 else {
+        try bytes.withUnsafeBytes { rawBuffer in
+            guard count >= 3,
+                  let base = rawBuffer.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                  base[0] == 0, base[1] == 0 else {
                 throw AirPlayPacketDecoder.Failure.invalidPacket
             }
-            let kind = input[start] & 0x1F
-            let unit = Data(input[start..<end])
-            if kind == 7 || kind == 8 {
-                guard unit.count <= 65_536 else { throw AirPlayPacketDecoder.Failure.invalidPacket }
-                sets.append(unit)
+            var naluStart: Int
+            if base[2] == 1 {
+                naluStart = 3
+            } else if count >= 4, base[2] == 0, base[3] == 1 {
+                naluStart = 4
             } else {
-                keyframe = keyframe || kind == 5
-                var length = UInt32(unit.count).bigEndian
-                withUnsafeBytes(of: &length) { output.append(contentsOf: $0) }
-                output.append(unit)
+                throw AirPlayPacketDecoder.Failure.invalidPacket
+            }
+
+            var boundaryCount = 1
+            var reservedOutput = false
+            while true {
+                // Find the next start code at or after `naluStart` using NEON-accelerated memchr.
+                var nextOffset = count
+                var nextStart = count
+                var search = naluStart + 2
+                while search < count {
+                    guard let hit = Darwin.memchr(base + search, 0x01, count - search) else {
+                        break
+                    }
+                    let pos = UnsafePointer(hit.assumingMemoryBound(to: UInt8.self)) - base
+                    if base[pos - 1] == 0, base[pos - 2] == 0 {
+                        if pos - 3 >= naluStart, base[pos - 3] == 0 {
+                            nextOffset = pos - 3
+                            nextStart = pos + 1
+                        } else {
+                            nextOffset = pos - 2
+                            nextStart = pos + 1
+                        }
+                        break
+                    }
+                    search = pos + 1
+                }
+
+                let hasNext = nextOffset < count
+                if hasNext {
+                    guard boundaryCount < 4096 else {
+                        throw AirPlayPacketDecoder.Failure.invalidPacket
+                    }
+                    boundaryCount += 1
+                }
+
+                let unitLength = nextOffset - naluStart
+                guard unitLength > 0, base[naluStart] & 0x80 == 0 else {
+                    throw AirPlayPacketDecoder.Failure.invalidPacket
+                }
+                let kind = base[naluStart] & 0x1F
+                if kind == 7 || kind == 8 {
+                    guard unitLength <= 65_536 else {
+                        throw AirPlayPacketDecoder.Failure.invalidPacket
+                    }
+                    sets.append(Data(bytes: base + naluStart, count: unitLength))
+                } else {
+                    if !reservedOutput {
+                        output.reserveCapacity(count - naluStart + 16)
+                        reservedOutput = true
+                    }
+                    if kind == 5 { keyframe = true }
+                    var lengthBE = UInt32(unitLength).bigEndian
+                    withUnsafeBytes(of: &lengthBE) { output.append(contentsOf: $0) }
+                    output.append(base + naluStart, count: unitLength)
+                }
+
+                guard hasNext else { break }
+                naluStart = nextStart
             }
         }
         parameterSets = sets

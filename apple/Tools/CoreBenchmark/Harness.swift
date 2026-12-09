@@ -13,9 +13,11 @@ enum AllocationTracker {
 
     nonisolated(unsafe) private static var allocations = 0
     nonisolated(unsafe) private static var bytes = 0
+    nonisolated(unsafe) private static var trackedThread: pthread_t?
 
     private static let logger: BenchmarkMallocLogger = { type, arg1, arg2, arg3, _, _ in
         guard type & allocateFlag != 0 else { return }
+        guard let targetThread = trackedThread, pthread_equal(pthread_self(), targetThread) != 0 else { return }
         allocations += 1
         let hasZone = type & hasZoneFlag != 0
         if type & deallocateFlag != 0 {
@@ -35,12 +37,41 @@ enum AllocationTracker {
     static var isAvailable: Bool { slot != nil }
 
     static func measure<T>(_ body: () throws -> T) rethrows -> (result: T, allocations: Int, allocatedBytes: Int) {
+        let targetThread = pthread_self()
+        trackedThread = targetThread
         allocations = 0
         bytes = 0
         slot?.pointee = logger
-        defer { slot?.pointee = nil }
+        defer {
+            slot?.pointee = nil
+            trackedThread = nil
+        }
         let value = try body()
+        slot?.pointee = nil
         return (value, allocations, bytes)
+    }
+}
+
+// MARK: - Optimizer Barrier
+
+public nonisolated(unsafe) var benchmarkBlackHoleSink: UInt8 = 0
+
+@inline(never)
+func blackHole<T>(_ value: T) {
+    withExtendedLifetime(value) {
+        withUnsafePointer(to: value) { pointer in
+            let size = MemoryLayout<T>.size
+            if size > 0 {
+                let bytes = UnsafeRawBufferPointer(start: pointer, count: size)
+                var acc = benchmarkBlackHoleSink
+                for byte in bytes {
+                    acc ^= byte
+                }
+                benchmarkBlackHoleSink = acc
+            } else {
+                benchmarkBlackHoleSink &+= UInt8(truncatingIfNeeded: UInt(bitPattern: pointer))
+            }
+        }
     }
 }
 
@@ -159,19 +190,55 @@ func measureSync(
     samples: Int = 15,
     opsPerSample: Int = 1,
     trackAllocations: Bool = true,
+    minSampleDurationNs: UInt64 = 1_500_000,
     _ work: () throws -> Void
 ) rethrows -> TimingStats {
+    let baseOps = max(1, opsPerSample)
+    var effectiveOps = baseOps
+    var lastWarmupNs: UInt64 = 0
     for _ in 0..<warmup {
-        for _ in 0..<opsPerSample { try work() }
+        let start = DispatchTime.now().uptimeNanoseconds
+        for _ in 0..<baseOps { try work() }
+        let end = DispatchTime.now().uptimeNanoseconds
+        lastWarmupNs = end >= start ? end - start : 0
     }
+
+    let maxEffectiveOps = max(baseOps, 200_000)
+    let fastThresholdNs: UInt64 = 200_000
+    if warmup > 0,
+       minSampleDurationNs > 0,
+       lastWarmupNs < min(fastThresholdNs, minSampleDurationNs),
+       effectiveOps < maxEffectiveOps {
+        var probeNs = lastWarmupNs
+        let targetFloorNs = max(UInt64(1), (minSampleDurationNs * 2) / 3)
+        var attempts = 0
+        while probeNs < targetFloorNs, effectiveOps < maxEffectiveOps, attempts < 8 {
+            attempts += 1
+            let multiplier: Int
+            if probeNs == 0 {
+                multiplier = 16
+            } else {
+                let raw = (minSampleDurationNs + probeNs - 1) / probeNs
+                multiplier = Int(min(UInt64(maxEffectiveOps), max(UInt64(2), raw)))
+            }
+            let (product, overflow) = effectiveOps.multipliedReportingOverflow(by: multiplier)
+            let scaled = overflow ? maxEffectiveOps : min(maxEffectiveOps, product)
+            effectiveOps = min(maxEffectiveOps, max(effectiveOps + 1, scaled))
+            let start = DispatchTime.now().uptimeNanoseconds
+            for _ in 0..<effectiveOps { try work() }
+            let end = DispatchTime.now().uptimeNanoseconds
+            probeNs = end >= start ? end - start : 0
+        }
+    }
+
     var allocsPerOp = 0.0
     var bytesPerOp = 0.0
     if trackAllocations, AllocationTracker.isAvailable {
         let tracked = try AllocationTracker.measure {
-            for _ in 0..<opsPerSample { try work() }
+            for _ in 0..<effectiveOps { try work() }
         }
-        allocsPerOp = Double(tracked.allocations) / Double(opsPerSample)
-        bytesPerOp = Double(tracked.allocatedBytes) / Double(opsPerSample)
+        allocsPerOp = Double(tracked.allocations) / Double(effectiveOps)
+        bytesPerOp = Double(tracked.allocatedBytes) / Double(effectiveOps)
     }
 
     var wallPerOp: [Double] = []
@@ -180,13 +247,15 @@ func measureSync(
     for _ in 0..<samples {
         let wallStart = DispatchTime.now().uptimeNanoseconds
         let cpuStart = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
-        for _ in 0..<opsPerSample {
+        for _ in 0..<effectiveOps {
             try work()
         }
-        let cpuElapsed = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - cpuStart
-        let wallElapsed = DispatchTime.now().uptimeNanoseconds - wallStart
-        wallPerOp.append(Double(wallElapsed) / Double(opsPerSample))
-        cpuTotal += Double(cpuElapsed) / Double(opsPerSample)
+        let cpuEnd = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+        let wallEnd = DispatchTime.now().uptimeNanoseconds
+        let cpuElapsed = cpuEnd >= cpuStart ? cpuEnd - cpuStart : 0
+        let wallElapsed = wallEnd >= wallStart ? wallEnd - wallStart : 0
+        wallPerOp.append(Double(wallElapsed) / Double(effectiveOps))
+        cpuTotal += Double(cpuElapsed) / Double(effectiveOps)
     }
     wallPerOp.sort()
     let sum = wallPerOp.reduce(0, +)
@@ -201,23 +270,44 @@ func measureSync(
         allocationsPerOp: allocsPerOp,
         allocatedBytesPerOp: bytesPerOp,
         sampleCount: samples,
-        opsPerSample: opsPerSample
+        opsPerSample: effectiveOps
     )
+}
+
+private func processCPUTimeNanoseconds() -> UInt64 {
+    var usage = rusage()
+    guard getrusage(RUSAGE_SELF, &usage) == 0 else { return 0 }
+    let userNs = UInt64(max(0, usage.ru_utime.tv_sec)) &* 1_000_000_000
+        &+ UInt64(max(0, usage.ru_utime.tv_usec)) &* 1_000
+    let systemNs = UInt64(max(0, usage.ru_stime.tv_sec)) &* 1_000_000_000
+        &+ UInt64(max(0, usage.ru_stime.tv_usec)) &* 1_000
+    return userNs &+ systemNs
 }
 
 func measureAsync(
     warmup: Int = 1,
     samples: Int = 7,
+    beforeEach: (() async throws -> Void)? = nil,
     _ work: () async throws -> Void
 ) async rethrows -> TimingStats {
-    for _ in 0..<warmup { try await work() }
+    for _ in 0..<warmup {
+        try await beforeEach?()
+        try await work()
+    }
     var wallSamples: [Double] = []
     wallSamples.reserveCapacity(samples)
+    var cpuTotal = 0.0
     for _ in 0..<samples {
-        let start = DispatchTime.now().uptimeNanoseconds
+        try await beforeEach?()
+        let cpuStart = processCPUTimeNanoseconds()
+        let wallStart = DispatchTime.now().uptimeNanoseconds
         try await work()
-        let elapsed = DispatchTime.now().uptimeNanoseconds - start
-        wallSamples.append(Double(elapsed))
+        let wallEnd = DispatchTime.now().uptimeNanoseconds
+        let cpuEnd = processCPUTimeNanoseconds()
+        let wallElapsed = wallEnd >= wallStart ? wallEnd - wallStart : 0
+        let cpuElapsed = cpuEnd >= cpuStart ? cpuEnd - cpuStart : 0
+        wallSamples.append(Double(wallElapsed))
+        cpuTotal += Double(cpuElapsed)
     }
     wallSamples.sort()
     let sum = wallSamples.reduce(0, +)
@@ -228,7 +318,7 @@ func measureAsync(
         meanNs: sum / Double(wallSamples.count),
         minNs: wallSamples.first ?? 0,
         maxNs: wallSamples.last ?? 0,
-        cpuMeanNs: 0,
+        cpuMeanNs: cpuTotal / Double(wallSamples.count),
         allocationsPerOp: 0,
         allocatedBytesPerOp: 0,
         sampleCount: samples,

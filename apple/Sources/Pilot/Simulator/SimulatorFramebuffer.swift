@@ -23,16 +23,25 @@ final class SimulatorFramebuffer: NSObject, @unchecked Sendable {
     private let captureQueue = DispatchQueue(label: "app.blau.simulator.framebuffer", qos: .userInteractive)
     private var ioClient: NSObject?
     private var descriptors: [NSObject] = []
+    private var cachedBestDescriptor: NSObject?
     private var callbackUUIDs: [ObjectIdentifier: NSUUID] = [:]
     private var lastSeeds: [ObjectIdentifier: UInt32] = [:]
+    private var cachedFormat: CMVideoFormatDescription?
+    private var cachedFormatWidth = 0
+    private var cachedFormatHeight = 0
     private var frameCount: UInt64 = 0
     private var lastCaptureMs: UInt64 = 0
     private var idleTimer: DispatchSourceTimer?
+    private var isPaused = false
     private var rewireTicks = 0
     private(set) var width = 0
     private(set) var height = 0
 
     private static let idleIntervalMs: UInt64 = 200
+    private static let framebufferSurfaceSel = NSSelectorFromString("framebufferSurface")
+    private let pixelBufferAttributes: CFDictionary = [
+        kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+    ] as CFDictionary
 
     init(layer: AVSampleBufferDisplayLayer, onSize: @escaping @Sendable (Int, Int) -> Void) {
         self.layer = layer
@@ -40,8 +49,9 @@ final class SimulatorFramebuffer: NSObject, @unchecked Sendable {
         super.init()
     }
 
-    func start(deviceUDID: String) throws {
+    func start(deviceUDID: String, paused: Bool = false) throws {
         try captureQueue.sync {
+            isPaused = paused
             guard let device = SimPrivateFrameworks.findDevice(udid: deviceUDID) else {
                 throw error(1, "Simulator \(deviceUDID) not found")
             }
@@ -53,14 +63,28 @@ final class SimulatorFramebuffer: NSObject, @unchecked Sendable {
             }
             self.ioClient = io
             try wireUpFramebuffer()
+            if !isPaused {
+                startIdleTimerOnQueue()
+            }
         }
-        startIdleTimer()
+    }
+
+    func setPaused(_ paused: Bool) {
+        captureQueue.async { [weak self] in
+            guard let self, self.isPaused != paused else { return }
+            self.isPaused = paused
+            if paused {
+                self.stopIdleTimerOnQueue()
+            } else if self.ioClient != nil {
+                self.startIdleTimerOnQueue()
+                self.captureFrame(force: true)
+            }
+        }
     }
 
     func stop() {
-        idleTimer?.cancel()
-        idleTimer = nil
         captureQueue.sync {
+            stopIdleTimerOnQueue()
             let unregSel = NSSelectorFromString("unregisterScreenCallbacksWithUUID:")
             for desc in descriptors where desc.responds(to: unregSel) {
                 if let uuid = callbackUUIDs[ObjectIdentifier(desc)] {
@@ -69,6 +93,10 @@ final class SimulatorFramebuffer: NSObject, @unchecked Sendable {
             }
             callbackUUIDs.removeAll()
             descriptors.removeAll()
+            cachedBestDescriptor = nil
+            cachedFormat = nil
+            cachedFormatWidth = 0
+            cachedFormatHeight = 0
             lastSeeds.removeAll()
             ioClient = nil
         }
@@ -89,17 +117,20 @@ final class SimulatorFramebuffer: NSObject, @unchecked Sendable {
         callbackUUIDs.removeAll()
         lastSeeds.removeAll()
         descriptors = candidates
+        cachedBestDescriptor = nil
 
         for desc in candidates { try registerCallbacks(desc) }
 
         if let best = bestDescriptor(),
-           let surfObj = best.perform(NSSelectorFromString("framebufferSurface"))?.takeUnretainedValue() {
+           let surfObj = best.perform(Self.framebufferSurfaceSel)?.takeUnretainedValue() {
             let surf = unsafeBitCast(surfObj, to: IOSurface.self)
             width = IOSurfaceGetWidth(surf)
             height = IOSurfaceGetHeight(surf)
             onSize(width, height)
         }
-        captureFrame()
+        if !isPaused {
+            captureFrame(force: true)
+        }
     }
 
     private func framebufferDescriptors(io: NSObject) throws -> [NSObject] {
@@ -124,16 +155,19 @@ final class SimulatorFramebuffer: NSObject, @unchecked Sendable {
         return result
     }
 
-    private func bestDescriptor() -> NSObject? {
-        let surfSel = NSSelectorFromString("framebufferSurface")
+    private func bestDescriptor(refresh: Bool = false) -> NSObject? {
+        if !refresh, let cached = cachedBestDescriptor {
+            return cached
+        }
         var best: NSObject?
         var bestArea = 0
         for desc in descriptors {
-            guard let surfObj = desc.perform(surfSel)?.takeUnretainedValue() else { continue }
+            guard let surfObj = desc.perform(Self.framebufferSurfaceSel)?.takeUnretainedValue() else { continue }
             let surf = unsafeBitCast(surfObj, to: IOSurface.self)
             let area = IOSurfaceGetWidth(surf) * IOSurfaceGetHeight(surf)
             if area > bestArea { best = desc; bestArea = area }
         }
+        cachedBestDescriptor = best
         return best
     }
 
@@ -149,10 +183,12 @@ final class SimulatorFramebuffer: NSObject, @unchecked Sendable {
         let uuid = NSUUID()
         callbackUUIDs[ObjectIdentifier(desc)] = uuid
         let frameCB: @convention(block) () -> Void = { [weak self] in
-            self?.captureQueue.async { self?.captureFrame() }
+            self?.captureFrame()
         }
         let surfacesCB: @convention(block) () -> Void = { [weak self] in
-            self?.captureQueue.async { self?.captureFrame() }
+            guard let self else { return }
+            self.cachedBestDescriptor = nil
+            self.captureFrame()
         }
         let propsCB: @convention(block) () -> Void = {}
         msgSend(desc, regSel, uuid, captureQueue as AnyObject,
@@ -161,18 +197,17 @@ final class SimulatorFramebuffer: NSObject, @unchecked Sendable {
 
     // MARK: - Capture (captureQueue)
 
-    private func captureFrame() {
-        guard let desc = bestDescriptor(),
-              let surfObj = desc.perform(NSSelectorFromString("framebufferSurface"))?.takeUnretainedValue()
+    private func captureFrame(force: Bool = false) {
+        guard !isPaused,
+              let desc = bestDescriptor(),
+              let surfObj = desc.perform(Self.framebufferSurfaceSel)?.takeUnretainedValue()
         else { return }
         let surface = unsafeBitCast(surfObj, to: IOSurface.self)
 
         let key = ObjectIdentifier(desc)
         let seed = IOSurfaceGetSeed(surface)
-        let nowMs = DispatchTime.now().uptimeNanoseconds / 1_000_000
         let seedChanged = lastSeeds[key] != seed
-        let idleDue = frameCount > 0 && (nowMs &- lastCaptureMs) >= Self.idleIntervalMs
-        if frameCount > 0, !seedChanged, !idleDue { return }
+        if frameCount > 0, !seedChanged, !force { return }
         lastSeeds[key] = seed
 
         let w = IOSurfaceGetWidth(surface), h = IOSurfaceGetHeight(surface)
@@ -182,23 +217,32 @@ final class SimulatorFramebuffer: NSObject, @unchecked Sendable {
         var pixelBuffer: Unmanaged<CVPixelBuffer>?
         let status = CVPixelBufferCreateWithIOSurface(
             kCFAllocatorDefault, surface,
-            [kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA] as CFDictionary,
+            pixelBufferAttributes,
             &pixelBuffer
         )
         guard status == kCVReturnSuccess, let pb = pixelBuffer?.takeRetainedValue() else { return }
 
-        lastCaptureMs = nowMs
+        lastCaptureMs = DispatchTime.now().uptimeNanoseconds / 1_000_000
         frameCount += 1
-        enqueue(pb)
+        enqueue(pb, width: w, height: h)
     }
 
     /// Wrap the IOSurface-backed pixel buffer in a CMSampleBuffer (display-
     /// immediately) and hand it to the layer's renderer.
-    private func enqueue(_ pixelBuffer: CVPixelBuffer) {
-        var formatDesc: CMVideoFormatDescription?
-        guard CMVideoFormatDescriptionCreateForImageBuffer(
-            allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer, formatDescriptionOut: &formatDesc
-        ) == noErr, let fmt = formatDesc else { return }
+    private func enqueue(_ pixelBuffer: CVPixelBuffer, width: Int, height: Int) {
+        let fmt: CMVideoFormatDescription
+        if let cached = cachedFormat, cachedFormatWidth == width, cachedFormatHeight == height {
+            fmt = cached
+        } else {
+            var formatDesc: CMVideoFormatDescription?
+            guard CMVideoFormatDescriptionCreateForImageBuffer(
+                allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer, formatDescriptionOut: &formatDesc
+            ) == noErr, let created = formatDesc else { return }
+            cachedFormat = created
+            cachedFormatWidth = width
+            cachedFormatHeight = height
+            fmt = created
+        }
 
         var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: .invalid, decodeTimeStamp: .invalid)
         var sampleBuffer: CMSampleBuffer?
@@ -218,12 +262,13 @@ final class SimulatorFramebuffer: NSObject, @unchecked Sendable {
         renderer.enqueue(sb)
     }
 
-    private func startIdleTimer() {
+    private func startIdleTimerOnQueue() {
+        guard idleTimer == nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: captureQueue)
         timer.schedule(deadline: .now() + .milliseconds(Int(Self.idleIntervalMs)),
                        repeating: .milliseconds(Int(Self.idleIntervalMs)))
         timer.setEventHandler { [weak self] in
-            guard let self else { return }
+            guard let self, !self.isPaused else { return }
             if (DispatchTime.now().uptimeNanoseconds / 1_000_000) &- self.lastCaptureMs >= Self.idleIntervalMs {
                 self.captureFrame()
             }
@@ -236,6 +281,11 @@ final class SimulatorFramebuffer: NSObject, @unchecked Sendable {
         }
         timer.resume()
         idleTimer = timer
+    }
+
+    private func stopIdleTimerOnQueue() {
+        idleTimer?.cancel()
+        idleTimer = nil
     }
 
     private func error(_ code: Int, _ message: String) -> NSError {

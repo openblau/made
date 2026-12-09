@@ -172,6 +172,7 @@ private extension Data {
         var start = startIndex
         while let range = range(of: needle, in: start ..< endIndex) {
             result += 1
+            if result > 1 { return result }
             start = range.upperBound
         }
         return result

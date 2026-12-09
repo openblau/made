@@ -99,7 +99,8 @@ final class WalletPopupController: NSObject {
     /// Shows `url` in the extension page window if it belongs to a wallet Pilot
     /// side-loaded; anything else is dropped.
     func presentExtensionPage(_ url: URL) {
-        let walletIDs = Set(WalletExtensionRegistry.discover().map(\.id))
+        let wallets = WalletExtensionRegistry.cachedDiscover() ?? WalletExtensionRegistry.discover()
+        let walletIDs = Set(wallets.map(\.id))
         guard let origin = WalletPopupNavigationPolicy.origin(of: url),
               walletIDs.contains(origin) else { return }
         dismiss()

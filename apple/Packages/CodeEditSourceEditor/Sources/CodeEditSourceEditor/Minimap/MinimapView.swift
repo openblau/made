@@ -48,6 +48,7 @@ public class MinimapView: FlippedNSView {
     /// A custom line renderer that lays out lines of text as 2px tall and draws contents as small lines
     /// using ``MinimapLineFragmentView``
     let lineRenderer: MinimapLineRenderer
+    private var notificationObservers: [NSObjectProtocol] = []
 
     // MARK: - Calculated Variables
 
@@ -210,16 +211,16 @@ public class MinimapView: FlippedNSView {
         // - ScrollView offset changed
         // - ScrollView frame changed
         // and update the document visible box to match.
-        NotificationCenter.default.addObserver(
+        notificationObservers.append(NotificationCenter.default.addObserver(
             forName: NSView.boundsDidChangeNotification,
             object: editorScrollView.contentView,
             queue: .main
         ) { [weak self] _ in
             // Scroll changed
             self?.updateDocumentVisibleViewPosition()
-        }
+        })
 
-        NotificationCenter.default.addObserver(
+        notificationObservers.append(NotificationCenter.default.addObserver(
             forName: NSView.frameDidChangeNotification,
             object: editorScrollView.contentView,
             queue: .main
@@ -227,9 +228,9 @@ public class MinimapView: FlippedNSView {
             // Frame changed
             self?.updateContentViewHeight()
             self?.updateDocumentVisibleViewPosition()
-        }
+        })
 
-        NotificationCenter.default.addObserver(
+        notificationObservers.append(NotificationCenter.default.addObserver(
             forName: TextSelectionManager.selectionChangedNotification,
             object: textView?.selectionManager,
             queue: .main
@@ -237,7 +238,7 @@ public class MinimapView: FlippedNSView {
             self?.selectionManager?.setSelectedRanges(
                 self?.textView?.selectionManager.textSelections.map(\.range) ?? []
             )
-        }
+        })
     }
 
     required init?(coder: NSCoder) {
@@ -245,6 +246,9 @@ public class MinimapView: FlippedNSView {
     }
 
     deinit {
+        for observer in notificationObservers {
+            NotificationCenter.default.removeObserver(observer)
+        }
         NotificationCenter.default.removeObserver(self)
     }
 

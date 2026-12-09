@@ -253,12 +253,12 @@ final class UsageSettingsViewController: NSViewController {
             guard !Task.isCancelled else { return ConnectionStatus.needsSetup("Check cancelled") }
             let found: Bool
             switch account {
-            case .claude: found = UsageSessions.ClaudeSession.load() != nil
+            case .claude: found = await UsageSessions.ClaudeSession.loadAsync() != nil
             case .codex: found = UsageSessions.CodexSession.load() != nil
             case .grok: found = UsageSessions.GrokSession.load() != nil
             case .cursor:
                 do {
-                    let session = try UsageSessions.CursorSession.loadChecked()
+                    let session = try await UsageSessions.CursorSession.loadCheckedAsync()
                     return session.isExpired ? .needsSetup(UsageSessions.CursorSession.LoadError.expired.message) : .available
                 } catch let error as UsageSessions.CursorSession.LoadError {
                     return .needsSetup(error.message)

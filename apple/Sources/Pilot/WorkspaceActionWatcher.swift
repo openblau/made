@@ -89,6 +89,10 @@ final class WorkspaceActionWatcher {
         "queued", "in_progress", "waiting", "requested", "pending",
     ]
 
+    isolated deinit {
+        stop()
+    }
+
     func start(store: WorkspaceStore) {
         self.store = store
         timer?.invalidate()
@@ -119,7 +123,8 @@ final class WorkspaceActionWatcher {
 
     private func sweep() {
         guard let store else { return }
-        for workspace in store.workspaces {
+        let currentWorkspaces = store.workspaces
+        for workspace in currentWorkspaces {
             let dir = workspace.effectiveRootPath ?? ""
             guard !dir.isEmpty else { continue }
             let wsID = workspace.id
@@ -134,11 +139,14 @@ final class WorkspaceActionWatcher {
                     guard let self, self.fetchGenerations[wsID] == generation else { return }
                     self.fetchTasks[wsID] = nil
                     if case .success(let snapshot) = result {
-                        if let openTaskCount = snapshot.openTaskCount {
+                        if let openTaskCount = snapshot.openTaskCount,
+                           self.store?.openTaskCounts[wsID] != openTaskCount {
                             self.store?.openTaskCounts[wsID] = openTaskCount
                         }
-                        self.workflowRuns[wsID] = snapshot.runs
-                        self.updateRecentRuns()
+                        if self.workflowRuns[wsID] != snapshot.runs {
+                            self.workflowRuns[wsID] = snapshot.runs
+                            self.updateRecentRuns()
+                        }
                         let checkedAt = snapshot.runs.map(\.state.checkedAt).max()
                             ?? Date().timeIntervalSince1970
                         let previous = self.lastSuccessfulFetchAt?.timeIntervalSince1970 ?? -.infinity
@@ -164,11 +172,13 @@ final class WorkspaceActionWatcher {
             }
         }
         // Workspaces that disappeared cannot keep the fast cadence alive.
-        let liveIDs = Set(store.workspaces.map(\.id))
+        let liveIDs = Set(currentWorkspaces.map(\.id))
         workspacesWithActiveRuns.formIntersection(liveIDs)
-        workflowRuns = workflowRuns.filter { liveIDs.contains($0.key) }
-        updateRecentRuns()
-        let rootedIDs = Set(store.workspaces.compactMap { $0.effectiveRootPath == nil ? nil : $0.id })
+        if workflowRuns.keys.contains(where: { !liveIDs.contains($0) }) {
+            workflowRuns = workflowRuns.filter { liveIDs.contains($0.key) }
+            updateRecentRuns()
+        }
+        let rootedIDs = Set(currentWorkspaces.compactMap { $0.effectiveRootPath == nil ? nil : $0.id })
         let openTaskCounts = store.openTaskCounts.filter { rootedIDs.contains($0.key) }
         if store.openTaskCounts != openTaskCounts { store.openTaskCounts = openTaskCounts }
     }

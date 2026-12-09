@@ -498,19 +498,18 @@ final class CapturePaneMessage: NSView {
     private let stack: NSStackView
     /// Everything the message renders, so an identical re-render can be skipped.
     let contentKey: String
-    private var wordFloor: CGFloat {
-        [titleLabel, detailLabel].map { label in
-            label.stringValue.split(whereSeparator: { $0.isWhitespace }).map {
-                (String($0) as NSString).size(withAttributes: [.font: label.font ?? NSFont.systemFont(ofSize: 13)]).width
-            }.max() ?? 0
-        }.max().map { max(100, $0 + 24) } ?? 100
-    }
+    private let wordFloor: CGFloat
 
     init(_ title: String, symbol: String, detail: String? = nil, loading: Bool = false, dark: Bool = false, actions: [CapturePaneAction] = []) {
         contentKey = ([title, symbol, detail ?? "", "\(loading)", "\(dark)"]
             + actions.map { "\($0.title)|\($0.symbol)|\($0.enabled)|\($0.selected)" }).joined(separator: "\u{1F}")
         titleLabel = PilotUI.label(title, size: 17, weight: .semibold)
         detailLabel = PilotUI.label(detail ?? "", size: 12, color: .secondaryLabelColor)
+        wordFloor = [titleLabel, detailLabel].map { label in
+            label.stringValue.split(whereSeparator: { $0.isWhitespace }).map {
+                (String($0) as NSString).size(withAttributes: [.font: label.font ?? NSFont.systemFont(ofSize: 13)]).width
+            }.max() ?? 0
+        }.max().map { max(100, $0 + 24) } ?? 100
         titleLabel.alignment = .center
         detailLabel.alignment = .center
         detailLabel.textColor = .secondaryLabelColor
@@ -553,12 +552,6 @@ final class CapturePaneMessage: NSView {
         detailLabel.isHidden = compact
         setAccessibilityElement(compact)
         setAccessibilityLabel(compact ? toolTip : nil)
-    }
-}
-
-enum WordFloorText {
-    static func oneWordPerLine(_ string: String, probing: Bool) -> String {
-        probing ? string.split(whereSeparator: { $0 == " " || $0 == "\n" }).joined(separator: "\n") : string
     }
 }
 

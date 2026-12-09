@@ -9,14 +9,65 @@ final class DockerViewController: NSViewController, NSTableViewDataSource, NSTab
     let store: DockerStore
     private let isLive: Bool
     private let status = NSTextField(labelWithString: "")
-    private let search = NSSearchField()
-    private let stopped = NSSwitch()
-    private let stoppedLabel = NSTextField(labelWithString: "Show stopped")
-    private let refreshButton = PilotRefreshButton(help: "Refresh containers", diameter: PilotToolbarGroups.capsuleHeight,
-                                                     scalesWithZoom: false, action: {})
-    private let toolbarControls = PilotToolbarGroups()
+    private lazy var search: NSSearchField = {
+        let field = NSSearchField()
+        field.placeholderString = "Filter containers"
+        field.delegate = self
+        field.sendsSearchStringImmediately = true
+        field.setAccessibilityLabel("Filter containers")
+        return field
+    }()
+    private lazy var stopped: NSSwitch = {
+        let toggle = NSSwitch()
+        toggle.target = self
+        toggle.action = #selector(toggleStopped)
+        toggle.controlSize = .small
+        toggle.setAccessibilityLabel("Show stopped")
+        return toggle
+    }()
+    private lazy var stoppedLabel: NSTextField = {
+        let label = NSTextField(labelWithString: "Show stopped")
+        label.textColor = .secondaryLabelColor
+        label.setAccessibilityElement(false)
+        // Clicking the caption toggles the switch, like a checkbox title.
+        label.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(toggleStoppedFromLabel)))
+        return label
+    }()
+    private lazy var refreshButton = PilotRefreshButton(
+        help: "Refresh containers",
+        diameter: PilotToolbarGroups.capsuleHeight,
+        scalesWithZoom: false
+    ) { [weak self] in self?.refreshContainers() }
+    private lazy var toolbarControls: PilotToolbarGroups = {
+        let stoppedToggle = NSStackView(views: [stoppedLabel, stopped])
+        stoppedToggle.orientation = .horizontal
+        stoppedToggle.alignment = .centerY
+        stoppedToggle.spacing = 6
+        let groups = PilotToolbarGroups()
+        groups.setAccessibilityIdentifier("docker.toolbar-controls")
+        groups.setGroups([[search], [stoppedToggle]])
+        // The refresh circle is its own glass surface (and spinner slot); a
+        // group capsule around it would stack two glass layers.
+        groups.addArrangedSubview(refreshButton)
+        let widthConstraint = search.widthAnchor.constraint(equalToConstant: 180 * PilotUIZoomController.shared.factor)
+        widthConstraint.isActive = true
+        searchWidth = widthConstraint
+        NSLayoutConstraint.activate([
+            search.heightAnchor.constraint(greaterThanOrEqualToConstant: 28),
+        ])
+        search.font = PilotTypography.font(size: 12)
+        stoppedLabel.font = PilotTypography.font(size: 12)
+        return groups
+    }()
+    private var isToolbarLoaded = false
     private var searchWidth: NSLayoutConstraint?
-    var pageToolbarView: NSView { loadViewIfNeeded(); return toolbarControls }
+    var pageToolbarView: NSView {
+        loadViewIfNeeded()
+        isToolbarLoaded = true
+        let controls = toolbarControls
+        syncToolbarState()
+        return controls
+    }
     private let errorText = NSTextField(wrappingLabelWithString: "")
     private let dismissError = NSButton()
     private let table = DockerTableView()
@@ -26,6 +77,14 @@ final class DockerViewController: NSViewController, NSTableViewDataSource, NSTab
     private let retry = NSButton(title: "Retry", target: nil, action: nil)
     private let openDocker = NSButton(title: "Open Docker Desktop", target: nil, action: nil)
     private var rows: [Row] = []
+    private struct RowsFingerprint: Equatable {
+        let revision: UInt64
+        let showsStopped: Bool
+        let searchText: String
+    }
+    private var lastRowsFingerprint: RowsFingerprint?
+    private var lastBusyContainerIDs: Set<String> = []
+    private var lastSelectedContainerID: String?
     private var isActive = false
     private var observationGeneration = 0
     private var presentedRemovalID: String?
@@ -54,36 +113,9 @@ final class DockerViewController: NSViewController, NSTableViewDataSource, NSTab
 
     override func loadView() {
         view = DockerRootView()
-        search.placeholderString = "Filter containers"
-        search.delegate = self
-        search.sendsSearchStringImmediately = true
-        search.setAccessibilityLabel("Filter containers")
-        stopped.target = self
-        stopped.action = #selector(toggleStopped)
-        stopped.controlSize = .small
-        stopped.setAccessibilityLabel("Show stopped")
-        stoppedLabel.textColor = .secondaryLabelColor
-        stoppedLabel.setAccessibilityElement(false)
-        // Clicking the caption toggles the switch, like a checkbox title.
-        stoppedLabel.addGestureRecognizer(NSClickGestureRecognizer(target: self, action: #selector(toggleStoppedFromLabel)))
-        let stoppedToggle = NSStackView(views: [stoppedLabel, stopped])
-        stoppedToggle.orientation = .horizontal
-        stoppedToggle.alignment = .centerY
-        stoppedToggle.spacing = 6
-        refreshButton.action = { [weak self] in self?.refreshContainers() }
-        toolbarControls.setAccessibilityIdentifier("docker.toolbar-controls")
-        toolbarControls.setGroups([[search], [stoppedToggle]])
-        // The refresh circle is its own glass surface (and spinner slot); a
-        // group capsule around it would stack two glass layers.
-        toolbarControls.addArrangedSubview(refreshButton)
-        searchWidth = search.widthAnchor.constraint(equalToConstant: 180)
-        searchWidth?.isActive = true
-        NSLayoutConstraint.activate([
-            search.heightAnchor.constraint(greaterThanOrEqualToConstant: 28),
-        ])
         status.lineBreakMode = .byTruncatingTail
         errorText.textColor = .systemOrange
-        dismissError.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Dismiss error")
+        dismissError.image = DockerSymbolCache.image(named: "xmark", accessibilityDescription: "Dismiss error")
         dismissError.bezelStyle = .rounded
         dismissError.target = self
         dismissError.action = #selector(clearError)
@@ -142,11 +174,20 @@ final class DockerViewController: NSViewController, NSTableViewDataSource, NSTab
         observationGeneration &+= 1
         if isActive {
             if isLive { store.start() }
+            refreshPresentation()
             observe()
         } else {
             cancelRemoval()
             if isLive { store.stop() }
         }
+    }
+
+    private func syncToolbarState() {
+        guard isToolbarLoaded else { return }
+        if search.currentEditor() == nil { search.stringValue = store.searchText }
+        stopped.state = store.showsStopped ? .on : .off
+        refreshButton.isEnabled = isLive && store.engine.isConnected && !store.isRefreshing
+        refreshButton.isRefreshing = store.isRefreshing || store.engine == .checking
     }
 
     /// Explicit refresh also supports fixture captures without making a view
@@ -168,51 +209,71 @@ final class DockerViewController: NSViewController, NSTableViewDataSource, NSTab
             status.textColor = .labelColor
             status.toolTip = socket
         }
-        if search.currentEditor() == nil { search.stringValue = store.searchText }
-        stopped.state = store.showsStopped ? .on : .off
-        refreshButton.isEnabled = isLive && store.engine.isConnected && !store.isRefreshing
-        refreshButton.isRefreshing = store.isRefreshing || store.engine == .checking
+        syncToolbarState()
+        let wasErrorHidden = errorText.isHidden
         errorText.stringValue = store.actionError ?? ""
         errorText.isHidden = store.actionError == nil
         dismissError.isHidden = errorText.isHidden
+        let errorVisibilityChanged = wasErrorHidden != errorText.isHidden
 
-        let nextRows = store.groupedContainers.flatMap { group in
-            [Row.group(id: group.id, title: group.isCompose ? "Compose · " + group.title : group.title)]
-                + group.containers.map(Row.container)
-        }
-        let oldRows = rows
-        rows = nextRows
-        if oldRows.map(\.id) != rows.map(\.id) {
-            table.reloadData()
-        } else {
-            // Busy/selection can change without container data changing. Rebind
-            // visible cells only; untouched offscreen rows need no presentation work.
-            let visible = table.rows(in: table.visibleRect)
-            if visible.location != NSNotFound {
-                for index in visible.location..<NSMaxRange(visible) where rows.indices.contains(index) {
-                    if let cell = table.view(atColumn: 0, row: index, makeIfNecessary: false) as? DockerContainerCell,
-                       case .container(let container) = rows[index] {
-                        configure(cell, container: container)
-                    } else if oldRows[index] != rows[index] {
-                        table.reloadData(forRowIndexes: IndexSet(integer: index), columnIndexes: IndexSet(integer: 0))
-                    }
-                }
+        let fp = store.groupingFingerprint
+        let rowsFingerprint = RowsFingerprint(revision: fp.revision, showsStopped: fp.showsStopped, searchText: fp.searchText)
+        let busyChanged = lastBusyContainerIDs != store.busyContainerIDs
+        let rowsChanged = lastRowsFingerprint != rowsFingerprint
+        if rowsChanged {
+            let nextRows = store.groupedContainers.flatMap { group in
+                [Row.group(id: group.id, title: group.isCompose ? "Compose · " + group.title : group.title)]
+                    + group.containers.map(Row.container)
             }
+            let oldRows = rows
+            rows = nextRows
+            lastRowsFingerprint = rowsFingerprint
+            let sameOrder = oldRows.count == rows.count && zip(oldRows, rows).allSatisfy { $0.id == $1.id }
+            if !sameOrder {
+                table.reloadData()
+            } else {
+                rebindVisibleCells(oldRows: oldRows, forceAll: busyChanged)
+            }
+        } else if busyChanged {
+            rebindVisibleCells(oldRows: rows, forceAll: true)
         }
-        isApplyingSelection = true
-        if let index = rows.firstIndex(where: {
-            if case .container(let container) = $0 { return container.id == store.selectedContainerID }
-            return false
-        }) {
-            table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
-        } else {
-            table.deselectAll(nil)
+        lastBusyContainerIDs = store.busyContainerIDs
+
+        if rowsChanged || lastSelectedContainerID != store.selectedContainerID {
+            lastSelectedContainerID = store.selectedContainerID
+            isApplyingSelection = true
+            if let index = rows.firstIndex(where: {
+                if case .container(let container) = $0 { return container.id == store.selectedContainerID }
+                return false
+            }) {
+                table.selectRowIndexes(IndexSet(integer: index), byExtendingSelection: false)
+            } else {
+                table.deselectAll(nil)
+            }
+            isApplyingSelection = false
         }
-        isApplyingSelection = false
         updateEmptyState()
         if removalAlert != nil, !store.engine.isConnected { cancelRemoval() }
         presentRemovalIfNeeded()
-        view.needsLayout = true
+        if errorVisibilityChanged || rowsChanged {
+            view.needsLayout = true
+        }
+    }
+
+    private func rebindVisibleCells(oldRows: [Row], forceAll: Bool) {
+        let visible = table.rows(in: table.visibleRect)
+        guard visible.location != NSNotFound else { return }
+        for index in visible.location..<NSMaxRange(visible) where rows.indices.contains(index) {
+            let rowChanged = !oldRows.indices.contains(index) || oldRows[index] != rows[index]
+            if let cell = table.view(atColumn: 0, row: index, makeIfNecessary: false) as? DockerContainerCell,
+               case .container(let container) = rows[index] {
+                if forceAll || rowChanged {
+                    configure(cell, container: container)
+                }
+            } else if rowChanged {
+                table.reloadData(forRowIndexes: IndexSet(integer: index), columnIndexes: IndexSet(integer: 0))
+            }
+        }
     }
 
     private func observe() {
@@ -235,7 +296,6 @@ final class DockerViewController: NSViewController, NSTableViewDataSource, NSTab
                 self.observe()
             }
         }
-        refreshPresentation()
     }
 
     private func updateEmptyState() {
@@ -277,10 +337,12 @@ final class DockerViewController: NSViewController, NSTableViewDataSource, NSTab
         let innerWidth = max(0, width - 2 * margin)
         let headerHeight = PilotPageLayout.listInsets.top + 24 * zoom + PilotPageLayout.sectionGap
         status.frame = NSRect(x: margin, y: PilotPageLayout.listInsets.top, width: innerWidth, height: 24 * zoom)
-        searchWidth?.constant = 180 * zoom
-        search.font = PilotTypography.font(size: 12)
+        if isToolbarLoaded {
+            searchWidth?.constant = 180 * zoom
+            search.font = PilotTypography.font(size: 12)
+            stoppedLabel.font = PilotTypography.font(size: 12)
+        }
         status.font = PilotTypography.font(size: 12)
-        stoppedLabel.font = PilotTypography.font(size: 12)
         errorText.font = PilotTypography.font(size: 12)
         let errorHeight: CGFloat = errorText.isHidden ? 0 : 52 * zoom
         errorText.frame = NSRect(x: margin, y: headerHeight, width: max(0, innerWidth - 28 - PilotPageLayout.controlGap), height: errorHeight)
@@ -413,6 +475,20 @@ private final class DockerRootView: NSView {
 }
 
 @MainActor
+private enum DockerSymbolCache {
+    private static var images: [String: NSImage] = [:]
+
+    static func image(named symbol: String, accessibilityDescription: String) -> NSImage? {
+        if let cached = images[symbol] { return cached }
+        guard let image = NSImage(systemSymbolName: symbol, accessibilityDescription: accessibilityDescription) else {
+            return nil
+        }
+        images[symbol] = image
+        return image
+    }
+}
+
+@MainActor
 private final class DockerActionButton: NSButton {
     var perform: (() -> Void)?
     init(title: String, symbol: String? = nil, perform: @escaping () -> Void) {
@@ -420,7 +496,7 @@ private final class DockerActionButton: NSButton {
         super.init(frame: .zero)
         self.title = title
         if let symbol {
-            image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+            image = DockerSymbolCache.image(named: symbol, accessibilityDescription: title)
             imagePosition = .imageOnly
         }
         bezelStyle = .rounded
@@ -476,9 +552,10 @@ private final class DockerContainerCell: NSTableCellView, NSMenuDelegate {
         self.perform = perform
         self.isBusy = isBusy
         self.actionsEnabled = actionsEnabled
+        let portsText = container.portsSummary
         nameLabel.stringValue = container.name
         details.stringValue = container.image + " · " + (container.status.isEmpty ? container.state.rawValue.capitalized : container.status)
-        ports.stringValue = container.portsSummary
+        ports.stringValue = portsText
         toolTip = container.shortID + (container.command.isEmpty ? "" : " — " + container.command)
         let color: NSColor = switch container.state {
         case .running: .systemGreen
@@ -507,7 +584,7 @@ private final class DockerContainerCell: NSTableCellView, NSMenuDelegate {
             }
         })
         if isBusy { progress.startAnimation(nil) } else { progress.stopAnimation(nil) }
-        setAccessibilityLabel("\(container.name), \(container.state.rawValue), \(container.image), \(container.portsSummary)")
+        setAccessibilityLabel("\(container.name), \(container.state.rawValue), \(container.image), \(portsText)")
         needsLayout = true
     }
 

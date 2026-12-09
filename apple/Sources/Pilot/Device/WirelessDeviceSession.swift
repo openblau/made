@@ -9,7 +9,6 @@ final class WirelessDeviceSession {
     private(set) var renderer: AirPlayVideoRenderer?
     let receiverName: String
     @ObservationIgnored private var worker: AirPlayReceiverWorker?
-    @ObservationIgnored private var polling: Task<Void, Never>?
 
     init(paneID: UUID) {
         // Unique Bonjour name for simultaneous Device panes, under 63 UTF-8 bytes.
@@ -29,21 +28,15 @@ final class WirelessDeviceSession {
         let worker = AirPlayReceiverWorker()
         self.worker = worker
         status = .starting
-        worker.start(executable: executable, name: receiverName, renderer: renderer)
-        polling = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                guard let self else { return }
-                let snapshot = worker.snapshot
-                if self.status != snapshot { self.status = snapshot }
-                if worker.isFinished { return }
-                try? await Task.sleep(for: .milliseconds(100))
+        worker.start(executable: executable, name: receiverName, renderer: renderer) { [weak self, weak worker] newStatus in
+            Task { @MainActor [weak self, weak worker] in
+                guard let self, let worker, self.worker === worker else { return }
+                if self.status != newStatus { self.status = newStatus }
             }
         }
     }
 
     func stop() {
-        polling?.cancel()
-        polling = nil
         worker?.cancel()
         worker = nil
         status = .stopped
@@ -109,6 +102,8 @@ final class WirelessInstructionsView: NSView {
     private var fullLabels: [NSView] = []
     private let receiverName: NSTextField
     private var probeWidth: CGFloat = 0
+    private var cachedReceiverNameFont: NSFont?
+    private var cachedReceiverNameHalfWidth: CGFloat = 0
 
     init(session: WirelessDeviceSession) {
         receiverName = PilotUI.label(session.receiverName, size: 20, weight: .bold)
@@ -182,8 +177,11 @@ final class WirelessInstructionsView: NSView {
 
     override func layout() {
         super.layout()
-        let nameWidth = (receiverName.stringValue as NSString).size(withAttributes: [.font: receiverName.font!]).width / 2
-        let compact = WirelessInstructionsLayout.resolve(paneWidth: bounds.width, probeWidth: probeWidth, receiverNameWidth: nameWidth) == .compact
+        if cachedReceiverNameFont !== receiverName.font, let font = receiverName.font {
+            cachedReceiverNameFont = font
+            cachedReceiverNameHalfWidth = (receiverName.stringValue as NSString).size(withAttributes: [.font: font]).width / 2
+        }
+        let compact = WirelessInstructionsLayout.resolve(paneWidth: bounds.width, probeWidth: probeWidth, receiverNameWidth: cachedReceiverNameHalfWidth) == .compact
         fullLabels.forEach { $0.isHidden = compact }
         setAccessibilityElement(compact)
         setAccessibilityLabel(compact ? toolTip : nil)

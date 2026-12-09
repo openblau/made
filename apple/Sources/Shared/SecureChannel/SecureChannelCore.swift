@@ -44,11 +44,8 @@ final class SecureChannelCore {
         let text: String
     }
 
-    private static let receivedHistoryLimit = 200
-
     private(set) var state: ConnectionState = .signaling
     private(set) var log: [LogEntry] = []
-    private(set) var received: [String] = []
 
     let role: Role
     private let signaling: SignalingClient
@@ -71,29 +68,28 @@ final class SecureChannelCore {
     nonisolated static let identityRotatedReason =
         "This device's identity key changed. Connect again to prove the new key."
 
-    private var connection: NWConnection?
-    private var socketReady: CheckedContinuation<Void, Error>?
-    private var initiatorHandshake: NoiseIK.Initiator?
-    private var handshakePacket: Data?
-    private var handshakeRetryTask: Task<Void, Never>?
-    private var handshakeDeadlineTask: Task<Void, Never>?
-    private var handshakeResponseCache = HandshakeResponseCache()
-    private var transportKeys: TransportKeys?
+    @ObservationIgnored private var connection: NWConnection?
+    @ObservationIgnored private var socketReady: CheckedContinuation<Void, Error>?
+    @ObservationIgnored private var initiatorHandshake: NoiseIK.Initiator?
+    @ObservationIgnored private var handshakePacket: Data?
+    @ObservationIgnored private var handshakeRetryTask: Task<Void, Never>?
+    @ObservationIgnored private var handshakeDeadlineTask: Task<Void, Never>?
+    @ObservationIgnored private var handshakeResponseCache = HandshakeResponseCache()
+    @ObservationIgnored private var transportKeys: TransportKeys?
 
-    private var sendCounter: UInt64 = 0
-    private var replay = ReplayWindow()
-    private var messenger = ReliableMessenger()
-    private var ackTracker = AckTracker()
-    private var retransmitTask: Task<Void, Never>?
-    private var lifecycleTask: Task<Void, Never>?
+    @ObservationIgnored private var sendCounter: UInt64 = 0
+    @ObservationIgnored private var replay = ReplayWindow()
+    @ObservationIgnored private var messenger = ReliableMessenger()
+    @ObservationIgnored private var ackTracker = AckTracker()
+    @ObservationIgnored private var retransmitTask: Task<Void, Never>?
+    @ObservationIgnored private var lifecycleTask: Task<Void, Never>?
+    @ObservationIgnored private let jsonEncoder = JSONEncoder()
+    @ObservationIgnored private let jsonDecoder = JSONDecoder()
 
     private let clockOrigin = ContinuousClock.now
     private var nowSeconds: Double {
         clockOrigin.duration(to: ContinuousClock.now).seconds
     }
-
-    var retainedDeliveryIDCount: Int { ackTracker.retainedCount }
-    var abandonedMessageIDCount: Int { messenger.abandoned.count }
 
     init(
         role: Role,
@@ -163,7 +159,7 @@ final class SecureChannelCore {
         handshakeResponseCache.reset()
         transportKeys = nil
         sendCounter = 0
-        replay = ReplayWindow()
+        replay.reset()
         messenger = ReliableMessenger()
         ackTracker = AckTracker()
         state = .signaling
@@ -177,7 +173,7 @@ final class SecureChannelCore {
         }
         let id = messenger.enqueue(Data(), now: nowSeconds).id
         let envelope = TextEnvelope(msgID: id, text: text)
-        guard let json = try? JSONEncoder().encode(envelope) else { return }
+        guard let json = try? jsonEncoder.encode(envelope) else { return }
         messenger.replacePayload(id: id, payload: json)
         appendLog("→ text #\(id): \(text)")
         transmit(type: .reliableControl, plaintext: json, keys: keys)
@@ -360,7 +356,8 @@ final class SecureChannelCore {
         )
         initiatorHandshake = state
         appendLog("→ handshake msg1 (\(message.count) bytes)")
-        var packet = PacketCodec.encodeHeader(type: .handshake, counter: 0)
+        var packet = Data(capacity: PacketCodec.headerLength + message.count)
+        packet.append(PacketCodec.encodeHeader(type: .handshake, counter: 0))
         packet.append(message)
         handshakePacket = packet
         sendRaw(packet)
@@ -481,39 +478,43 @@ final class SecureChannelCore {
 
     private func handleInbound(_ data: Data) {
         if data.count == 1 { return }
-        guard let packet = try? PacketCodec.parse(data) else { return }
+        guard let header = try? PacketCodec.parseHeader(data) else { return }
 
-        switch packet.type {
+        switch header.type {
         case .handshake:
-            handleHandshake(packet.ciphertextAndTag)
+            handleHandshake(data[(data.startIndex + PacketCodec.headerLength)...])
         case .reliableControl, .ack, .bestEffortBlob:
             guard state.isConnected, let keys = transportKeys else { return }
+            guard replay.canAccept(header.counter) else {
+                appendLog("Dropped replayed packet (counter \(header.counter)).")
+                return
+            }
             let receive = role.receiveKey(from: keys)
-            guard let opened = try? PacketCodec.open(
+            guard let plaintext = try? PacketCodec.openParsed(
                 data,
+                counter: header.counter,
                 key: receive.key,
                 baseNonce: receive.nonce
             ) else {
                 appendLog("Dropped undecryptable packet.")
                 return
             }
-            guard replay.accept(opened.counter) else {
-                appendLog("Dropped replayed packet (counter \(opened.counter)).")
+            guard replay.accept(header.counter) else {
+                appendLog("Dropped replayed packet (counter \(header.counter)).")
                 return
             }
-            dispatch(type: opened.type, plaintext: opened.plaintext, keys: keys)
+            dispatch(type: header.type, plaintext: plaintext, keys: keys)
         }
     }
 
     private func dispatch(type: PacketCodec.PacketType, plaintext: Data, keys: TransportKeys) {
         switch type {
         case .reliableControl:
-            guard let envelope = try? JSONDecoder().decode(TextEnvelope.self, from: plaintext) else {
+            guard let envelope = try? jsonDecoder.decode(TextEnvelope.self, from: plaintext) else {
                 return
             }
             sendAck(msgID: envelope.msgID, keys: keys)
             if ackTracker.receive(envelope.msgID) {
-                appendReceived(envelope.text)
                 appendLog("← text #\(envelope.msgID): \(envelope.text)")
             } else {
                 appendLog("← duplicate text #\(envelope.msgID) (re-ACK'd).")
@@ -608,13 +609,6 @@ final class SecureChannelCore {
     private func appendLog(_ text: String) {
         log.append(LogEntry(text: text))
         if log.count > 200 { log.removeFirst(log.count - 200) }
-    }
-
-    private func appendReceived(_ text: String) {
-        received.append(text)
-        if received.count > Self.receivedHistoryLimit {
-            received.removeFirst(received.count - Self.receivedHistoryLimit)
-        }
     }
 }
 

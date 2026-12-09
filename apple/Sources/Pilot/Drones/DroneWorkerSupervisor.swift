@@ -18,6 +18,7 @@ final class DroneWorkerSupervisor {
     private var runTask: Task<Void, Never>?
     private(set) var connection: (any DroneConnection)?
     private var lastActivity = ContinuousClock.now
+    private var lastActivityDiagnosticsUpdate = ContinuousClock.now
     private var isRunning = false
 
     init(
@@ -123,7 +124,9 @@ final class DroneWorkerSupervisor {
                         throw DroneTransportError.identityMismatch
                     }
                     self.connection = connection
-                    lastActivity = timing.now()
+                    let connectedAt = timing.now()
+                    lastActivity = connectedAt
+                    lastActivityDiagnosticsUpdate = connectedAt
                     diagnostics.successfulConnections += 1
                     diagnostics.lastIssue = nil
                     diagnostics.record("authenticated and negotiated", at: date())
@@ -184,8 +187,7 @@ final class DroneWorkerSupervisor {
                 while !Task.isCancelled {
                     let envelope = try await connection.receive()
                     try Self.validateIncoming(envelope)
-                    await self?.noteActivity(generation: candidate, at: timing.now())
-                    await self?.forward(envelope, generation: candidate)
+                    await self?.receiveIncoming(envelope, generation: candidate, at: timing.now())
                 }
             }
             group.addTask { [weak self, timing] in
@@ -207,16 +209,21 @@ final class DroneWorkerSupervisor {
         }
     }
 
-    private func noteActivity(generation candidate: UInt64, at instant: ContinuousClock.Instant) {
+    private func receiveIncoming(
+        _ envelope: DroneEnvelope,
+        generation candidate: UInt64,
+        at instant: ContinuousClock.Instant
+    ) {
         guard isCurrent(candidate) else { return }
         lastActivity = instant
-        diagnostics.lastHeartbeatAt = date()
-        diagnostics.record("valid record received", at: date())
-        onUpdate(droneID)
-    }
-
-    private func forward(_ envelope: DroneEnvelope, generation candidate: UInt64) {
-        guard isCurrent(candidate) else { return }
+        let publishInterval = min(timing.heartbeatInterval, .seconds(5))
+        if envelope.kind == .heartbeat || instant - lastActivityDiagnosticsUpdate >= publishInterval {
+            lastActivityDiagnosticsUpdate = instant
+            let timestamp = date()
+            diagnostics.lastHeartbeatAt = timestamp
+            diagnostics.record("valid record received", at: timestamp)
+            onUpdate(droneID)
+        }
         onEnvelope(droneID, envelope)
     }
 

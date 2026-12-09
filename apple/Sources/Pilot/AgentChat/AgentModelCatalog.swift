@@ -46,6 +46,15 @@ struct AgentModelCatalog {
     static let maximumFavorites = 50
     static let favoritesKey = "agentChat.favoriteModels"
 
+    private struct SnapshotCacheKey: Hashable {
+        let defaultsID: ObjectIdentifier
+        let agent: ChatAgent
+    }
+
+    private static let cacheLock = NSLock()
+    private nonisolated(unsafe) static var snapshotCache: [SnapshotCacheKey: (data: Data, snapshot: Snapshot?)] = [:]
+    private nonisolated(unsafe) static var favoritesCache: [ObjectIdentifier: (raw: [[String: String]], favorites: [Favorite])] = [:]
+
     static func snapshotKey(for agent: ChatAgent) -> String { "agentChat.modelCatalog.\(agent.rawValue)" }
 
     let defaults: UserDefaults
@@ -57,10 +66,28 @@ struct AgentModelCatalog {
     // MARK: - Snapshots
 
     func snapshot(for agent: ChatAgent) -> Snapshot? {
-        guard let data = defaults.data(forKey: Self.snapshotKey(for: agent)), data.count <= Self.maximumEncodedBytes,
-              let decoded = try? JSONDecoder().decode(Snapshot.self, from: data) else { return nil }
-        let snapshot = decoded.bounded()
-        return snapshot.models.isEmpty ? nil : snapshot
+        let key = Self.snapshotKey(for: agent)
+        guard let data = defaults.data(forKey: key), data.count <= Self.maximumEncodedBytes else { return nil }
+        let cacheKey = SnapshotCacheKey(defaultsID: ObjectIdentifier(defaults), agent: agent)
+        Self.cacheLock.lock()
+        if let cached = Self.snapshotCache[cacheKey], cached.data == data {
+            Self.cacheLock.unlock()
+            return cached.snapshot
+        }
+        Self.cacheLock.unlock()
+
+        let result: Snapshot?
+        if let decoded = try? JSONDecoder().decode(Snapshot.self, from: data) {
+            let bounded = decoded.bounded()
+            result = bounded.models.isEmpty ? nil : bounded
+        } else {
+            result = nil
+        }
+        Self.cacheLock.lock()
+        if Self.snapshotCache.count >= 64 { Self.snapshotCache.removeAll(keepingCapacity: true) }
+        Self.snapshotCache[cacheKey] = (data, result)
+        Self.cacheLock.unlock()
+        return result
     }
 
     /// Saves the model and thought-level options `config` advertises. A
@@ -68,15 +95,24 @@ struct AgentModelCatalog {
     /// keeps the previous snapshot. Returns whether anything was written.
     @discardableResult
     func record(_ config: ACPSessionConfig, for agent: ChatAgent) -> Bool {
-        guard let snapshot = Self.snapshot(of: config), let data = Self.encode(snapshot) else { return false }
+        guard let snapshot = Self.snapshot(of: config),
+              let encoded = Self.encodeWithSnapshot(snapshot) else { return false }
         let key = Self.snapshotKey(for: agent)
-        guard defaults.data(forKey: key) != data else { return false }
-        defaults.set(data, forKey: key)
+        guard defaults.data(forKey: key) != encoded.data else { return false }
+        defaults.set(encoded.data, forKey: key)
+        let cacheKey = SnapshotCacheKey(defaultsID: ObjectIdentifier(defaults), agent: agent)
+        Self.cacheLock.lock()
+        Self.snapshotCache[cacheKey] = (encoded.data, encoded.snapshot.models.isEmpty ? nil : encoded.snapshot)
+        Self.cacheLock.unlock()
         return true
     }
 
     func removeSnapshot(for agent: ChatAgent) {
         defaults.removeObject(forKey: Self.snapshotKey(for: agent))
+        let cacheKey = SnapshotCacheKey(defaultsID: ObjectIdentifier(defaults), agent: agent)
+        Self.cacheLock.lock()
+        Self.snapshotCache[cacheKey] = nil
+        Self.cacheLock.unlock()
     }
 
     static func snapshot(of config: ACPSessionConfig) -> Snapshot? {
@@ -94,15 +130,19 @@ struct AgentModelCatalog {
     /// Sorted-key JSON within 64 KiB: descriptions are dropped first, then
     /// models from the end, until it fits.
     static func encode(_ snapshot: Snapshot) -> Data? {
+        encodeWithSnapshot(snapshot)?.data
+    }
+
+    private static func encodeWithSnapshot(_ snapshot: Snapshot) -> (data: Data, snapshot: Snapshot)? {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         var candidate = snapshot.bounded()
         guard let full = try? encoder.encode(candidate) else { return nil }
-        if full.count <= maximumEncodedBytes { return full }
+        if full.count <= maximumEncodedBytes { return (full, candidate) }
         candidate.models = candidate.models.map { Entry(id: $0.id, name: $0.name, group: $0.group) }
         candidate.thoughtLevels = candidate.thoughtLevels.map { Entry(id: $0.id, name: $0.name) }
         while let data = try? encoder.encode(candidate) {
-            if data.count <= maximumEncodedBytes { return data }
+            if data.count <= maximumEncodedBytes { return (data, candidate) }
             guard candidate.models.count > 1 else { return nil }
             candidate.models.removeLast(max(candidate.models.count / 4, 1))
         }
@@ -114,6 +154,25 @@ struct AgentModelCatalog {
     /// Favorites in the order they were added, at most 50.
     func favorites() -> [Favorite] {
         guard let raw = defaults.array(forKey: Self.favoritesKey) else { return [] }
+        let defaultsID = ObjectIdentifier(defaults)
+        if let typed = raw as? [[String: String]] {
+            Self.cacheLock.lock()
+            if let cached = Self.favoritesCache[defaultsID], cached.raw == typed {
+                Self.cacheLock.unlock()
+                return cached.favorites
+            }
+            Self.cacheLock.unlock()
+            let parsed = Self.parseFavorites(typed)
+            Self.cacheLock.lock()
+            if Self.favoritesCache.count >= 32 { Self.favoritesCache.removeAll(keepingCapacity: true) }
+            Self.favoritesCache[defaultsID] = (typed, parsed)
+            Self.cacheLock.unlock()
+            return parsed
+        }
+        return Self.parseFavorites(raw)
+    }
+
+    private static func parseFavorites(_ raw: [Any]) -> [Favorite] {
         var favorites: [Favorite] = []
         var seen = Set<Favorite>()
         for item in raw.prefix(Self.maximumFavorites * 4) {
@@ -168,7 +227,12 @@ struct AgentModelCatalog {
     }
 
     private func save(_ favorites: [Favorite]) {
-        defaults.set(favorites.map { ["agent": $0.agent.rawValue, "model": $0.modelID] }, forKey: Self.favoritesKey)
+        let encoded = favorites.map { ["agent": $0.agent.rawValue, "model": $0.modelID] }
+        defaults.set(encoded, forKey: Self.favoritesKey)
+        let defaultsID = ObjectIdentifier(defaults)
+        Self.cacheLock.lock()
+        Self.favoritesCache[defaultsID] = (encoded, favorites)
+        Self.cacheLock.unlock()
     }
 }
 
