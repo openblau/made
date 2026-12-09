@@ -2,12 +2,6 @@ import Foundation
 import OSLog
 import SwiftData
 
-struct PersistenceFailure: Identifiable {
-    let id = UUID()
-    let operation: String
-    let message: String
-}
-
 extension Notification.Name {
     static let pilotPersistenceSaveFailed = Notification.Name("app.blau.pilot.persistence-save-failed")
 }
@@ -34,7 +28,34 @@ private final class PersistenceFailureDeduplicator: @unchecked Sendable {
 
 private let persistenceFailureDeduplicator = PersistenceFailureDeduplicator()
 
+@MainActor
+private enum DebouncedContextSaver {
+    private static var pendingTasks: [ObjectIdentifier: Task<Void, Never>] = [:]
+
+    static func schedule(_ context: ModelContext, delay: Duration, operation: String) {
+        let key = ObjectIdentifier(context)
+        pendingTasks[key]?.cancel()
+        pendingTasks[key] = Task { @MainActor [weak context] in
+            do {
+                try await Task.sleep(for: delay)
+            } catch {
+                return
+            }
+            pendingTasks.removeValue(forKey: key)
+            guard let context, context.hasChanges else { return }
+            _ = context.saveReporting(operation: operation)
+        }
+    }
+}
+
 extension ModelContext {
+    @MainActor
+    func saveReportingDebounced(
+        delay: Duration = .milliseconds(500),
+        operation: String = "Saving Pilot data"
+    ) {
+        DebouncedContextSaver.schedule(self, delay: delay, operation: operation)
+    }
     /// Saves earlier pending work before a destructive change begins (#437).
     ///
     /// `rollback()` discards every pending change in the context, not just the

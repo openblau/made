@@ -454,9 +454,13 @@ bool BrowserClient::GetAuthCredentials(
     const CefString& scheme,
     CefRefPtr<CefAuthCallback> callback) {
     CEF_REQUIRE_IO_THREAD();
-    ChromiumBrowserHostView *host_view = host_;
+    CefRefPtr<BrowserClient> self(this);
     NSURL *URL = NSURLFromCef(origin_url);
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (self->closed_) {
+            return;
+        }
+        ChromiumBrowserHostView *host_view = self->host_;
         [host_view cefDidRejectAuthenticationForURL:URL];
     });
     return false;

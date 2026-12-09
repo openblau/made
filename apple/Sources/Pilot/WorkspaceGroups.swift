@@ -30,6 +30,7 @@ enum WorkspaceSidebarRowItem: Hashable, Identifiable, Sendable {
 final class WorkspaceGroups {
     private(set) var groups: [WorkspaceGroup] = []
     private var order: [WorkspaceSidebarItem] = []
+    @ObservationIgnored private(set) var version: UInt64 = 0
     @ObservationIgnored private let defaults: UserDefaults
     private static let storageKey = "workspaceGroups.v1"
 
@@ -202,6 +203,7 @@ final class WorkspaceGroups {
     }
 
     private func save() {
+        version &+= 1
         guard let data = try? JSONEncoder().encode(Layout(groups: groups, order: order)) else { return }
         defaults.set(data, forKey: Self.storageKey)
     }

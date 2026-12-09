@@ -1,5 +1,3 @@
-import Foundation
-
 public struct DashboardSnapshotEnvelope: Codable, Hashable, Sendable {
     public let actions: ActionsDashboardSnapshot?
     public let usage: UsageDashboardSnapshot?

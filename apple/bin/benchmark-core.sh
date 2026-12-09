@@ -9,6 +9,9 @@ set -euo pipefail
 APPLE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO_ROOT="$(cd "$APPLE_ROOT/.." && pwd)"
 
+export CLANG_MODULE_CACHE_PATH="${CLANG_MODULE_CACHE_PATH:-${TMPDIR:-/tmp}/made-clang-module-cache}"
+mkdir -p "$CLANG_MODULE_CACHE_PATH"
+
 TYPECHECK=0
 PASS_ARGS=()
 while [[ $# -gt 0 ]]; do
@@ -31,6 +34,7 @@ SOURCES=(
   "$APPLE_ROOT/Sources/Shared/SecureChannel/NoiseIKHandshake.swift"
   "$APPLE_ROOT/Sources/Shared/SecureChannel/PacketCodec.swift"
   "$APPLE_ROOT/Sources/Shared/SecureChannel/ReplayWindow.swift"
+  "$APPLE_ROOT/Sources/Shared/SecureChannel/ReliableMessenger.swift"
   "$APPLE_ROOT/Sources/Shared/BuildWorkflowRun.swift"
   "$APPLE_ROOT/Sources/DashboardShared/DashboardFamily.swift"
   "$APPLE_ROOT/Sources/DashboardShared/ActionsDashboardSnapshot.swift"
@@ -48,6 +52,7 @@ SOURCES=(
   "$APPLE_ROOT/Sources/Shared/DroneToolProtocol.swift"
   "$APPLE_ROOT/Sources/Shared/DronePairing.swift"
   "$APPLE_ROOT/Sources/Shared/DroneSecureChannel.swift"
+  "$APPLE_ROOT/Sources/Shared/DroneTerminal.swift"
   "$APPLE_ROOT/Sources/Shared/WingmanDeliveryState.swift"
   "$APPLE_ROOT/Sources/CopilotShared/CopilotGeometry.swift"
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneJobModels.swift"
@@ -59,6 +64,9 @@ SOURCES=(
   "$APPLE_ROOT/Sources/Pilot/DirectoryFinder.swift"
   "$APPLE_ROOT/Sources/Pilot/GitStatus.swift"
   "$APPLE_ROOT/Sources/Pilot/Docker/DockerHTTP.swift"
+  "$APPLE_ROOT/Sources/Pilot/Docker/DockerContainer.swift"
+  "$APPLE_ROOT/Sources/Pilot/Browser/LocalServerScanner.swift"
+  "$APPLE_ROOT/Sources/Pilot/TerminalRuntimeCache.swift"
   "$APPLE_ROOT/Sources/Pilot/Device/AirPlayProtocol.swift"
   "$APPLE_ROOT/Sources/Pilot/Android/H264AnnexBAssembler.swift"
   "$APPLE_ROOT/Sources/Pilot/UIZoom.swift"
@@ -92,8 +100,12 @@ fi
 CACHE_DIR="${BLAU_CORE_BENCHMARK_CACHE:-$APPLE_ROOT/.build/core-benchmark}"
 mkdir -p "$CACHE_DIR"
 
-# Hash every input source so unchanged reruns execute the cached -O binary immediately.
-HASH="$(shasum -a 256 "${SOURCES[@]}" | shasum -a 256 | awk '{print $1}')"
+# Hash toolchain, SDK, and every input source so upgrades or edits invalidate the cached -O binary.
+HASH="$({
+  xcrun swiftc --version 2>&1
+  xcrun --show-sdk-path
+  shasum -a 256 "${SOURCES[@]}"
+} | shasum -a 256 | awk '{print $1}')"
 BIN="$CACHE_DIR/core-benchmark-${HASH:0:16}"
 
 if [[ ! -x "$BIN" ]]; then

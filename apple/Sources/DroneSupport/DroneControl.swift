@@ -103,10 +103,6 @@ struct DroneWorkerHealthSnapshot: Codable, Equatable, Sendable {
     let storageHealthy: Bool
 }
 
-protocol DroneWorkerHealthReporting: Sendable {
-    func healthSnapshot() async -> DroneWorkerHealthSnapshot
-}
-
 struct DroneControlResponse: Codable, Equatable, Sendable {
     let version: Int
     let workerVersion: String
@@ -264,10 +260,10 @@ enum DroneUnixSocket {
             guard let base = bytes.baseAddress else { throw DroneWorkerError.operationFailed }
             var written = 0
             while written < data.count {
-                let count = Darwin.write(descriptor, base.advanced(by: written), data.count - written)
-                if count < 0, errno == EINTR { continue }
-                guard count > 0 else { throw DroneWorkerError.operationFailed }
-                written += count
+                let bytesWritten = Darwin.write(descriptor, base.advanced(by: written), data.count - written)
+                if bytesWritten < 0, errno == EINTR { continue }
+                guard bytesWritten > 0 else { throw DroneWorkerError.operationFailed }
+                written += bytesWritten
             }
         }
     }
@@ -276,10 +272,10 @@ enum DroneUnixSocket {
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 1_024)
         while data.count <= maximum {
-            let count = Darwin.read(descriptor, &buffer, min(buffer.count, maximum + 1 - data.count))
-            if count < 0, errno == EINTR { continue }
-            guard count > 0 else { throw DroneWorkerError.invalidResponse }
-            data.append(contentsOf: buffer.prefix(count))
+            let bytesRead = Darwin.read(descriptor, &buffer, min(buffer.count, maximum + 1 - data.count))
+            if bytesRead < 0, errno == EINTR { continue }
+            guard bytesRead > 0 else { throw DroneWorkerError.invalidResponse }
+            data.append(contentsOf: buffer.prefix(bytesRead))
             if let newline = data.firstIndex(of: 0x0A) {
                 guard newline == data.index(before: data.endIndex) else {
                     throw DroneWorkerError.invalidResponse

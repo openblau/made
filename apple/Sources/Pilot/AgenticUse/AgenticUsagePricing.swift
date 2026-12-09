@@ -195,6 +195,39 @@ enum AgenticUsagePricing {
     static func cost(of record: AgenticUsageRecord, rates: [String: AgenticModelRate] = rates) -> Double? {
         if let native = record.nativeCostUSD { return native }
         guard let rate = rates[record.pricingModel] else { return nil }
+        return cost(of: record, rate: rate)
+    }
+
+    static func fullRateCost(of record: AgenticUsageRecord, rates: [String: AgenticModelRate] = rates) -> Double? {
+        guard let rate = rates[record.pricingModel] else { return nil }
+        return fullRateCost(of: record, rate: rate)
+    }
+
+    /// Computes both actual cost and full-rate baseline in a single pass with
+    /// an already-resolved `AgenticModelRate`, avoiding duplicate lookups and
+    /// effective-rate math in hot snapshot aggregation loops.
+    static func costAndBaseline(
+        of record: AgenticUsageRecord,
+        rate: AgenticModelRate?
+    ) -> (cost: Double?, baseline: Double?) {
+        guard let rate else { return (record.nativeCostUSD, nil) }
+        let effective = effectiveRates(for: rate, record: record)
+        let baseline = (Double(record.observedInputTokens) * effective.input
+            + Double(record.outputTokens) * effective.output) / 1_000_000
+        if let native = record.nativeCostUSD {
+            return (native, baseline)
+        }
+        let write1h = min(record.cacheWrite1hTokens, record.cacheWriteTokens)
+        let write5m = record.cacheWriteTokens - write1h
+        let total = Double(record.inputTokens) * effective.input
+            + Double(write5m) * effective.cacheWrite
+            + Double(write1h) * effective.input * cacheWrite1hMultiplier
+            + Double(record.cacheReadTokens) * effective.cacheRead
+            + Double(record.outputTokens) * effective.output
+        return (total / 1_000_000, baseline)
+    }
+
+    private static func cost(of record: AgenticUsageRecord, rate: AgenticModelRate) -> Double {
         let effective = effectiveRates(for: rate, record: record)
         let write1h = min(record.cacheWrite1hTokens, record.cacheWriteTokens)
         let write5m = record.cacheWriteTokens - write1h
@@ -206,12 +239,7 @@ enum AgenticUsagePricing {
         return total / 1_000_000
     }
 
-    /// Hypothetical cost if every input token had billed at the full input
-    /// rate — the baseline that makes "cache savings" (`fullRateCost - cost`)
-    /// meaningful. `nil` when the model is unpriced (native-cost records
-    /// still need a table entry to have a baseline).
-    static func fullRateCost(of record: AgenticUsageRecord, rates: [String: AgenticModelRate] = rates) -> Double? {
-        guard let rate = rates[record.pricingModel] else { return nil }
+    private static func fullRateCost(of record: AgenticUsageRecord, rate: AgenticModelRate) -> Double {
         let effective = effectiveRates(for: rate, record: record)
         let total = Double(record.observedInputTokens) * effective.input
             + Double(record.outputTokens) * effective.output
@@ -224,18 +252,24 @@ enum AgenticUsagePricing {
         for rate: AgenticModelRate,
         record: AgenticUsageRecord
     ) -> (input: Double, output: Double, cacheRead: Double, cacheWrite: Double) {
-        let tier = rate.contextTiers.last {
-            $0.includesThreshold
-                ? record.observedInputTokens >= $0.threshold
-                : record.observedInputTokens > $0.threshold
+        var tier: AgenticModelRate.ContextTier?
+        if !rate.contextTiers.isEmpty {
+            let observed = record.observedInputTokens
+            for candidate in rate.contextTiers.reversed() {
+                if candidate.includesThreshold ? observed >= candidate.threshold : observed > candidate.threshold {
+                    tier = candidate
+                    break
+                }
+            }
         }
-        let fast = record.isFast || ["fast", "priority"].contains(record.serviceTier ?? "")
+        let serviceTier = record.serviceTier
+        let fast = record.isFast || serviceTier == "fast" || serviceTier == "priority"
         let inputScale = fast ? rate.inputRate(fast: true) / rate.inputPerMillionUSD : 1
         let outputScale = fast ? rate.outputRate(fast: true) / rate.outputPerMillionUSD : 1
         var multiplier = record.inferenceGeo == "us" ? 1.1 : 1.0
         if record.provider == .codex {
-            if ["batch", "flex"].contains(record.serviceTier ?? "") { multiplier *= 0.5 }
-            if record.serviceTier == "ultrafast", record.model == "gpt-6-astra" { multiplier *= 6 }
+            if serviceTier == "batch" || serviceTier == "flex" { multiplier *= 0.5 }
+            if serviceTier == "ultrafast", record.model == "gpt-6-astra" { multiplier *= 6 }
         }
         return (
             (tier?.input ?? rate.inputPerMillionUSD) * inputScale * multiplier,
@@ -320,18 +354,10 @@ actor AgenticPricingCatalog {
     }
 
     private nonisolated static func download() async throws -> Data {
-        let url = URL(string: "https://models.dev/api.json")!
+        guard let url = URL(string: "https://models.dev/api.json") else { throw URLError(.badURL) }
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        let (bytes, response) = try await URLSession.shared.bytes(for: request)
-        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-              response.expectedContentLength <= maxBytes else { throw URLError(.badServerResponse) }
-        var data = Data()
-        for try await byte in bytes {
-            guard data.count < maxBytes else { throw URLError(.dataLengthExceedsMaximum) }
-            data.append(byte)
-        }
-        return data
+        return try await BoundedCatalogDownload.fetch(request: request, maxBytes: maxBytes)
     }
 
     /// Import only USD API providers, never subscription-plan rows (whose
@@ -410,5 +436,120 @@ actor AgenticPricingCatalog {
               CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
         let value = number.doubleValue
         return value.isFinite && value >= 0 && value <= 100_000 ? value : nil
+    }
+}
+
+/// Chunked, strictly bounded HTTPS download avoiding per-byte `AsyncBytes` awaits.
+private final class BoundedCatalogDownload: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let maxBytes: Int
+    private let lock = NSLock()
+    private var buffer = Data()
+    private var continuation: CheckedContinuation<Data, any Error>?
+    private var finished = false
+    private weak var task: URLSessionDataTask?
+    private weak var session: URLSession?
+
+    private init(maxBytes: Int) {
+        self.maxBytes = maxBytes
+    }
+
+    static func fetch(request: URLRequest, maxBytes: Int) async throws -> Data {
+        let delegate = BoundedCatalogDownload(maxBytes: maxBytes)
+        let session = URLSession(configuration: .ephemeral, delegate: delegate, delegateQueue: nil)
+        delegate.session = session
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                delegate.start(request: request, on: session, continuation: continuation)
+            }
+        } onCancel: {
+            delegate.cancel()
+        }
+    }
+
+    private func start(request: URLRequest, on session: URLSession, continuation: CheckedContinuation<Data, any Error>) {
+        lock.lock()
+        if finished {
+            lock.unlock()
+            session.invalidateAndCancel()
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+        self.continuation = continuation
+        let dataTask = session.dataTask(with: request)
+        self.task = dataTask
+        lock.unlock()
+        dataTask.resume()
+    }
+
+    private func cancel() {
+        lock.lock()
+        let activeTask = task
+        let activeSession = session
+        let cont = finishLocked()
+        lock.unlock()
+        activeTask?.cancel()
+        activeSession?.invalidateAndCancel()
+        cont?.resume(throwing: CancellationError())
+    }
+
+    private func finishLocked() -> CheckedContinuation<Data, any Error>? {
+        guard !finished else { return nil }
+        finished = true
+        let cont = continuation
+        continuation = nil
+        return cont
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200,
+              response.expectedContentLength <= Int64(maxBytes) else {
+            lock.lock()
+            let cont = finishLocked()
+            lock.unlock()
+            completionHandler(.cancel)
+            session.invalidateAndCancel()
+            cont?.resume(throwing: URLError(.badServerResponse))
+            return
+        }
+        if response.expectedContentLength > 0 {
+            lock.lock()
+            buffer.reserveCapacity(min(maxBytes, Int(response.expectedContentLength)))
+            lock.unlock()
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        guard !finished else { lock.unlock(); return }
+        if buffer.count + data.count > maxBytes {
+            let cont = finishLocked()
+            lock.unlock()
+            dataTask.cancel()
+            session.invalidateAndCancel()
+            cont?.resume(throwing: URLError(.dataLengthExceedsMaximum))
+            return
+        }
+        buffer.append(data)
+        lock.unlock()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+        lock.lock()
+        let result = buffer
+        let cont = finishLocked()
+        lock.unlock()
+        session.finishTasksAndInvalidate()
+        guard let cont else { return }
+        if let error {
+            cont.resume(throwing: error)
+        } else {
+            cont.resume(returning: result)
+        }
     }
 }

@@ -76,6 +76,9 @@ struct WalkieDashboardView: View {
                     Button("Done") { dismiss() }
                 }
             }
+            .task {
+                model.loadInitialSnapshotsIfNeeded()
+            }
         }
     }
 

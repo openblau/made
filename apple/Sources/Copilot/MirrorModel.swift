@@ -1,20 +1,23 @@
 import AVFoundation
 import CoreMedia
+import ImageIO
 import os
 import SwiftUI
 import UIKit
-import VideoToolbox
 import WidgetKit
 
 /// Diagnostic logger for the iPad decode/display path. Filter Console on
 /// subsystem `app.blau.plotter`.
 let plotterMirrorLog = Logger(subsystem: "app.blau.plotter", category: "Mirror")
 
-/// Receives HEVC media packets from Pilot over the ``FrameReceiver`` channel
-/// and forwards them to an `AVSampleBufferDisplayLayer` for low-latency render.
+/// Receives media, dashboard, and workspace replica packets from Pilot over
+/// ``FrameReceiver`` and coordinates local state, widget persistence, and
+/// optional off-main HEVC video rendering.
 @MainActor
 @Observable
 final class MirrorModel {
+    private static let snapshotWidgetKind = "PlotterSnapshotWidget"
+
     private(set) var statusText = "Idle"
     private(set) var annotationStatusText = "Annotation idle"
     /// True while the canvas drawing exceeds what Pilot can mirror, so
@@ -26,13 +29,11 @@ final class MirrorModel {
     private(set) var pairingRequest: FrameLinkPairingRequest?
 
     /// True when launched with `-demoMode YES`. In demo mode the live decode /
-    /// receive path is short-circuited and the view renders a representative
-    /// still frame plus seeded annotation strokes, with NO network peer.
+    /// receive path is short-circuited and no network peer is touched.
     let isDemoMode = UserDefaults.standard.bool(forKey: "demoMode")
 
-    /// A representative still frame shown in place of the live video layer when
-    /// ``isDemoMode`` is on. Generated programmatically so no PNG asset is
-    /// required to author.
+    /// Representative still frame populated only when mirroring is requested
+    /// in demo mode.
     private(set) var demoImage: UIImage?
 
     private var lastSentAnnotationSeq: UInt32 = 0
@@ -41,15 +42,24 @@ final class MirrorModel {
     /// so Copilot falls back to its own system appearance.
     private(set) var pilotColorScheme: ColorScheme?
 
+    /// Foundation-only projection of `pilotColorScheme` (`true` = dark,
+    /// `false` = light, `nil` = follow system) so `CopilotStore` does not need
+    /// to import SwiftUI.
+    var pilotAppearanceDark: Bool? {
+        switch pilotColorScheme {
+        case .dark?: true
+        case .light?: false
+        case nil: nil
+        @unknown default: nil
+        }
+    }
+
     /// Invoked on the main actor for annotation commands sent BY Pilot (undo /
-    /// clear). The view applies them to its authoritative PencilKit canvas,
-    /// which then echoes the corrected drawing back to Pilot.
+    /// clear).
     var onRemoteAnnotation: ((AnnotationMessage) -> Void)?
 
     /// Invoked on the main actor each time a Pilot session authenticates, so
-    /// the canvas resends its full drawing. Runs after the receiver flushes the
-    /// packets queued while disconnected (that queue keeps only the newest
-    /// few), so the resync is the last word on Pilot's ink (issue #431).
+    /// the canvas resends its full drawing (issue #431).
     var onPilotAuthenticated: (() -> Void)?
 
     /// Replica state from Pilot, delivered on the main actor.
@@ -58,116 +68,166 @@ final class MirrorModel {
     /// Runs on every authentication, before queued commands, so the replica
     /// store can restate what it needs from this Pilot session.
     var onCopilotSessionStarted: (() -> Void)?
+
     /// False for the native replica, which does not show Pilot's window as
     /// video; Pilot is told on every authentication.
-    var wantsMirroring = true
-
-    private let receiver: FrameReceiver
-    private let renderer = HEVCMirrorRenderer()
-    private let dashboardStore = DashboardSnapshotStore(appGroup: CopilotSnapshotStore.appGroupID)
-    let dashboardActivities = DashboardActivityController(urlScheme: CopilotDashboardRoute.urlScheme)
-    private(set) var dashboardSnapshots = CopilotDashboardSnapshots()
-    private(set) var dashboardError: String?
-
-    /// Loss-tracking state for periodic link feedback (driven on the main
-    /// actor from decoded sample frameIDs).
-    private var highestFrameID: UInt32?
-    private var expectedFrames = 0
-    private var receivedFrames = 0
-    private var feedbackTask: Task<Void, Never>?
-
-    /// Snapshot JPEGs arrive every ~7s while mirroring, but reloading widget
-    /// timelines respawns the widget extension and re-renders the Live
-    /// Activity — surfaces nobody can see while Copilot is foreground
-    /// receiving frames. Nudge at most once per this interval; the App Group
-    /// file write stays unconditional so any natural reload picks up a fresh
-    /// still.
-    private static let snapshotNudgeInterval: TimeInterval = 60
-
-    /// When the widget + Live Activity were last nudged for a snapshot frame.
-    /// `nil` until the first frame after launch or (re)connect so widgets
-    /// refresh immediately instead of going stale for a full interval.
-    private var lastSnapshotNudge: Date?
-
-    /// Hash of the JPEG bytes behind the last nudge, so a static mirrored
-    /// screen (byte-identical stills) never re-renders an identical thumbnail.
-    private var lastSnapshotNudgeHash: Int?
-
-    /// `receiver` is a test seam: tests pass their own ``FrameReceiver`` to
-    /// drive the real connection callbacks this model installs on it.
-    init(receiver: FrameReceiver = FrameReceiver()) {
-        self.receiver = receiver
-        dashboardSnapshots = CopilotDashboardSnapshots(store: dashboardStore)
-        dashboardActivities.restore()
-        updateDashboardActivities(for: Set(DashboardFamily.allCases))
-        receiver.onPacket = { [weak self] packet in
-            self?.handle(packet)
-        }
-        receiver.onFrame = { [weak self] data in
-            self?.handleLegacyJPEG(data)
-        }
-        receiver.onStatusChanged = { [weak self] status in
-            Task { @MainActor in
-                self?.statusText = status
-            }
-        }
-        receiver.onFrameCountChanged = { [weak self] count in
-            Task { @MainActor in
-                // The count drives only connection/searching indicators. Keep the
-                // first frame immediate, then avoid invalidating them at video rate.
-                guard count == 0 || count == 1 || count.isMultiple(of: 10) else { return }
-                self?.frameCount = count
-            }
-        }
-        receiver.onConnectedChanged = { [weak self] connected in
-            Task { @MainActor in
-                self?.isPilotConnected = connected
-                // Drop Pilot's appearance on disconnect so Copilot returns to
-                // its own system light/dark setting.
-                if !connected { self?.pilotColorScheme = nil }
-                // Reset the snapshot throttle so the first frame after a
-                // (re)connect nudges the widget immediately.
-                self?.lastSnapshotNudge = nil
-                self?.lastSnapshotNudgeHash = nil
-                // Drive the widget + Live Activity off connection state.
-                CopilotSnapshotStore.writeStatus(
-                    CopilotSnapshotStore.Status(isConnected: connected, title: "Pilot", updatedAt: Date())
-                )
-                WidgetCenter.shared.reloadAllTimelines()
-                CopilotActivityController.shared.setConnected(connected, title: "Pilot")
-                if connected, let self {
-                    if !self.wantsMirroring { self.sendCommand(.setMirroring(false)) }
-                    self.onCopilotSessionStarted?()
-                    self.onPilotAuthenticated?()
+    var wantsMirroring: Bool {
+        didSet {
+            guard wantsMirroring != oldValue else { return }
+            if wantsMirroring {
+                if isStarted, !isDemoMode {
+                    receiver?.sendCapability(supports444: Self.supportsHEVC444Decode())
+                    startFeedbackLoop()
                 }
-            }
-        }
-        receiver.onPairingRequestChanged = { [weak self] request in
-            Task { @MainActor in
-                self?.pairingRequest = request
+            } else {
+                feedbackTask?.cancel()
+                feedbackTask = nil
+                CopilotActivityController.shared.end()
             }
         }
     }
 
+    /// Independent `@Observable` dashboard snapshots and memoized projections
+    /// so updates to one family never invalidate observers of another family
+    /// and 60s `TimelineView` ticks never recompute projections.
+    private(set) var actionsSnapshot: ActionsDashboardSnapshot?
+    private(set) var usageSnapshot: UsageDashboardSnapshot?
+    private(set) var runnersSnapshot: RunnersDashboardSnapshot?
+    private(set) var actionsProjection: ActionsDashboardActivityProjection?
+    private(set) var usageProjection: UsageDashboardActivityProjection?
+    private(set) var runnersProjection: RunnersDashboardActivityProjection?
+
+    var dashboardSnapshots: CopilotDashboardSnapshots {
+        CopilotDashboardSnapshots(actions: actionsSnapshot, usage: usageSnapshot, runners: runnersSnapshot)
+    }
+
+    private(set) var dashboardError: String?
+
+    @ObservationIgnored private var _dashboardActivities: DashboardActivityController?
+    /// Constructed lazily so ActivityKit XPC never blocks cold launch before
+    /// the first frame renders.
+    var dashboardActivities: DashboardActivityController {
+        if let existing = _dashboardActivities { return existing }
+        let created = DashboardActivityController(urlScheme: CopilotDashboardRoute.urlScheme)
+        _dashboardActivities = created
+        return created
+    }
+
+    @ObservationIgnored private var receiver: FrameReceiver?
+    @ObservationIgnored private let renderer = HEVCMirrorRenderer()
+    @ObservationIgnored private let dashboardPersistence = DashboardPersistenceWorker()
+    @ObservationIgnored private let snapshotPersistence = MirrorSnapshotWorker()
+    @ObservationIgnored private var feedbackTask: Task<Void, Never>?
+    @ObservationIgnored private var receiverStartTask: Task<Void, Never>?
+    @ObservationIgnored private var dashboardLoadTask: Task<Void, Never>?
+    @ObservationIgnored private var isStarted = false
+    @ObservationIgnored private var hasLoadedDashboards = false
+    @ObservationIgnored private var pendingCommands: [CopilotSync.Command] = []
+    @ObservationIgnored private var dashboardPersistGeneration: UInt64 = 0
+
+    /// `receiver` is a test seam: when provided, callbacks are wired
+    /// immediately. When omitted (production launch), `FrameReceiver` creation
+    /// and Keychain reads are deferred off-main until `start()` runs after the
+    /// first frame.
+    init(receiver: FrameReceiver? = nil, wantsMirroring: Bool = false) {
+        self.wantsMirroring = wantsMirroring
+        if let receiver {
+            self.receiver = receiver
+            installCallbacks(on: receiver)
+        }
+    }
+
+    isolated deinit {
+        feedbackTask?.cancel()
+        receiverStartTask?.cancel()
+        dashboardLoadTask?.cancel()
+    }
+
     func start() {
-        // Demo mode: skip the live receiver/decode path entirely and inject a
-        // representative still frame so screenshots show real-looking content
-        // with no peer on the network. A normal launch never enters here.
+        guard !isStarted else { return }
+        isStarted = true
+
+        // Demo mode: skip the live receiver/decode path entirely.
         if isDemoMode {
             startDemoMode()
             return
         }
-        receiver.start()
-        // Advertise decode capability to the sender so it can choose chroma.
-        receiver.sendCapability(supports444: Self.supportsHEVC444Decode())
-        startFeedbackLoop()
+
+        loadDashboardsIfNeeded()
+
+        if let receiver {
+            startReceiver(receiver)
+            return
+        }
+
+        receiverStartTask?.cancel()
+        receiverStartTask = Task { [weak self] in
+            let created = await Self.createReceiverOffMain()
+            guard let self, self.isStarted, !Task.isCancelled else { return }
+            self.receiverStartTask = nil
+            let active: FrameReceiver
+            if let existing = self.receiver {
+                active = existing
+            } else {
+                self.receiver = created
+                self.installCallbacks(on: created)
+                active = created
+            }
+            if !self.pendingCommands.isEmpty {
+                let queued = self.pendingCommands
+                self.pendingCommands.removeAll()
+                for command in queued {
+                    _ = active.sendCopilotCommand(command)
+                }
+            }
+            self.startReceiver(active)
+        }
     }
 
     func stop() {
-        if isDemoMode { return }
-        receiver.stop()
+        isStarted = false
+        receiverStartTask?.cancel()
+        receiverStartTask = nil
+        dashboardLoadTask?.cancel()
+        dashboardLoadTask = nil
         feedbackTask?.cancel()
         feedbackTask = nil
+        if isDemoMode { return }
+        receiver?.stop()
+    }
+
+    /// Loads persisted App Group dashboards off `@MainActor` once and syncs
+    /// any already-active Live Activities without duplicating `restore()`.
+    func loadDashboardsIfNeeded() {
+        guard !hasLoadedDashboards, !isDemoMode else { return }
+        hasLoadedDashboards = true
+        dashboardLoadTask = Task(priority: .utility) { [weak self, dashboardPersistence] in
+            let loaded = await dashboardPersistence.loadAll()
+            guard let self, !Task.isCancelled else { return }
+            self.dashboardLoadTask = nil
+            var restoredFamilies: Set<DashboardFamily> = []
+            if self.actionsSnapshot == nil, let actions = loaded.actions {
+                self.actionsSnapshot = actions
+                self.actionsProjection = actions.activityProjection
+                restoredFamilies.insert(.actions)
+            }
+            if self.usageSnapshot == nil, let usage = loaded.usage {
+                self.usageSnapshot = usage
+                self.usageProjection = usage.activityProjection
+                restoredFamilies.insert(.usage)
+            }
+            if self.runnersSnapshot == nil, let runners = loaded.runners {
+                self.runnersSnapshot = runners
+                self.runnersProjection = runners.activityProjection
+                restoredFamilies.insert(.runners)
+            }
+            // Touching `dashboardActivities` initializes and restores active
+            // Live Activities once (already guarded inside its init).
+            let activities = self.dashboardActivities
+            if !restoredFamilies.isEmpty, !activities.activeFamilies.isDisjoint(with: restoredFamilies) {
+                self.updateDashboardActivities(for: restoredFamilies)
+            }
+        }
     }
 
     /// Sends a replica command to Pilot. Returns false when it is out of
@@ -175,31 +235,118 @@ final class MirrorModel {
     @discardableResult
     func sendCommand(_ command: CopilotSync.Command) -> Bool {
         guard !isDemoMode else { return true }
-        return receiver.sendCopilotCommand(command)
+        if let receiver {
+            return receiver.sendCopilotCommand(command)
+        }
+        guard !FrameLink.encode(.kneeboardCommand(command)).isEmpty else { return false }
+        if isStarted {
+            pendingCommands.append(command)
+            if pendingCommands.count > 16 {
+                pendingCommands.removeFirst(pendingCommands.count - 16)
+            }
+            return true
+        }
+        return ensureReceiverSync().sendCopilotCommand(command)
     }
 
     func resolvePairingRequest(approved: Bool) {
         pairingRequest = nil
-        receiver.resolvePairingRequest(approved: approved)
+        receiver?.resolvePairingRequest(approved: approved)
     }
 
     func forgetPilot() {
         pairingRequest = nil
-        receiver.revokePairing()
+        ensureReceiverSync().revokePairing()
         frameCount = 0
         statusText = "Pilot pairing revoked"
     }
 
-    /// Seeds representative state for screenshots: a 16:10 dark still, a
-    /// matching `videoSize` so the annotation aspect-fit math is correct, and a
-    /// non-zero frame count so the "Searching…" overlay is hidden.
+    private func startReceiver(_ receiver: FrameReceiver) {
+        receiver.start()
+        guard wantsMirroring else { return }
+        // Advertise decode capability to the sender so it can choose chroma.
+        receiver.sendCapability(supports444: Self.supportsHEVC444Decode())
+        startFeedbackLoop()
+    }
+
+    private func ensureReceiverSync() -> FrameReceiver {
+        if let receiver { return receiver }
+        let created = FrameReceiver()
+        receiver = created
+        installCallbacks(on: created)
+        return created
+    }
+
+    private nonisolated static func createReceiverOffMain() async -> FrameReceiver {
+        await Task.detached(priority: .userInitiated) {
+            FrameReceiver()
+        }.value
+    }
+
+    private func installCallbacks(on receiver: FrameReceiver) {
+        receiver.onPacket = { [weak self] packet in
+            self?.handle(packet)
+        }
+        receiver.onFrame = { [weak self] data in
+            self?.handleLegacyJPEG(data)
+        }
+        receiver.onStatusChanged = { [weak self] status in
+            Task { @MainActor [weak self] in
+                guard let self, self.statusText != status else { return }
+                self.statusText = status
+            }
+        }
+        receiver.onFrameCountChanged = { [weak self] total in
+            // Filter before hopping to MainActor to avoid 60 Hz task allocations.
+            guard total == 0 || total == 1 || total.isMultiple(of: 10) else { return }
+            Task { @MainActor [weak self] in
+                guard let self, self.frameCount != total else { return }
+                self.frameCount = total
+            }
+        }
+        receiver.onConnectedChanged = { [weak self] connected in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isPilotConnected = connected
+                // Drop Pilot's appearance on disconnect so Copilot returns to
+                // its own system light/dark setting.
+                if !connected { self.pilotColorScheme = nil }
+
+                if self.wantsMirroring {
+                    let status = CopilotSnapshotStore.Status(isConnected: connected, title: "Pilot", updatedAt: Date())
+                    Task(priority: .utility) { [snapshotPersistence = self.snapshotPersistence] in
+                        await snapshotPersistence.resetThrottleAndWriteStatus(status)
+                        await MainActor.run {
+                            WidgetCenter.shared.reloadTimelines(ofKind: Self.snapshotWidgetKind)
+                        }
+                    }
+                    CopilotActivityController.shared.setConnected(connected, title: "Pilot")
+                }
+
+                if connected {
+                    if !self.wantsMirroring { self.sendCommand(.setMirroring(false)) }
+                    self.onCopilotSessionStarted?()
+                    self.onPilotAuthenticated?()
+                }
+            }
+        }
+        receiver.onPairingRequestChanged = { [weak self] request in
+            Task { @MainActor [weak self] in
+                self?.pairingRequest = request
+            }
+        }
+    }
+
+    /// Seeds representative state for screenshots with no network peer.
+    /// Avoids rendering the 1600×1000 mirror bitmap unless mirroring is active.
     private func startDemoMode() {
-        let size = CGSize(width: 1600, height: 1000)
-        videoSize = size
-        demoImage = Self.makeDemoFrame(size: size)
+        if wantsMirroring {
+            let size = CGSize(width: 1600, height: 1000)
+            videoSize = size
+            demoImage = Self.makeDemoFrame(size: size)
+        }
         statusText = "Connected to Pilot (demo)"
         annotationStatusText = "Pilot received your annotations"
-        // Any non-zero value hides the SearchingOverlay (gated on == 0).
         frameCount = 1
         #if DEBUG
         applyDemoScenario()
@@ -208,10 +355,7 @@ final class MirrorModel {
 
     #if DEBUG
     /// Screenshot fixtures, reached only with `-demoMode YES -demoScenario
-    /// <name>` in DEBUG builds: `searching` shows the Searching for Pilot
-    /// overlay, `pairAlert` / `keyChangeAlert` the approval alert, and
-    /// `liveActivity` the connection Live Activity plus a mirror still for
-    /// the snapshot widget. No receiver is started, so no peer is involved.
+    /// <name>` in DEBUG builds.
     private func applyDemoScenario() {
         switch UserDefaults.standard.string(forKey: "demoScenario") {
         case "searching":
@@ -228,13 +372,19 @@ final class MirrorModel {
                 isKeyChange: UserDefaults.standard.string(forKey: "demoScenario") == "keyChangeAlert"
             )
         case "liveActivity":
-            if let jpeg = demoImage?.jpegData(compressionQuality: 0.7) {
-                CopilotSnapshotStore.writeSnapshot(
-                    jpeg: jpeg,
-                    status: CopilotSnapshotStore.Status(isConnected: true, title: "Pilot", updatedAt: Date())
-                )
+            let image = demoImage ?? Self.makeDemoFrame(size: CGSize(width: 640, height: 400))
+            demoImage = image
+            if let jpeg = image.jpegData(compressionQuality: 0.7) {
+                let status = CopilotSnapshotStore.Status(isConnected: true, title: "Pilot", updatedAt: Date())
+                Task(priority: .utility) { [snapshotPersistence] in
+                    await snapshotPersistence.writeRawSnapshot(jpeg: jpeg, status: status)
+                    await MainActor.run {
+                        WidgetCenter.shared.reloadTimelines(ofKind: Self.snapshotWidgetKind)
+                    }
+                }
+            } else {
+                WidgetCenter.shared.reloadTimelines(ofKind: Self.snapshotWidgetKind)
             }
-            WidgetCenter.shared.reloadAllTimelines()
             CopilotActivityController.shared.setConnected(true, title: "Pilot")
         default:
             break
@@ -249,15 +399,13 @@ final class MirrorModel {
     var isDemoConnected: Bool { isDemoMode }
     #endif
 
-    /// Draws a dark, screenshot-like still resembling a mirrored editor window:
-    /// a window chrome bar, a sidebar, and a few code-like lines. Used only in
-    /// demo mode.
+    /// Draws a dark, screenshot-like still resembling a mirrored editor window.
+    /// Used only in demo mode when mirroring or the `liveActivity` fixture is active.
     private static func makeDemoFrame(size: CGSize) -> UIImage {
         let renderer = UIGraphicsImageRenderer(size: size)
         return renderer.image { ctx in
             let cg = ctx.cgContext
 
-            // Background gradient (deep slate -> near-black).
             let colors = [
                 UIColor(red: 0.09, green: 0.10, blue: 0.13, alpha: 1).cgColor,
                 UIColor(red: 0.04, green: 0.05, blue: 0.07, alpha: 1).cgColor
@@ -275,12 +423,11 @@ final class MirrorModel {
                 )
             }
 
-            // Title bar.
-            let barHeight: CGFloat = 60
+            let scale = size.width / 1600
+            let barHeight: CGFloat = 60 * scale
             UIColor(red: 0.13, green: 0.14, blue: 0.18, alpha: 1).setFill()
             cg.fill(CGRect(x: 0, y: 0, width: size.width, height: barHeight))
 
-            // Traffic-light dots.
             let dotColors = [
                 UIColor(red: 0.99, green: 0.36, blue: 0.34, alpha: 1),
                 UIColor(red: 1.00, green: 0.74, blue: 0.18, alpha: 1),
@@ -288,61 +435,66 @@ final class MirrorModel {
             ]
             for (i, color) in dotColors.enumerated() {
                 color.setFill()
-                let x = 24 + CGFloat(i) * 26
-                cg.fillEllipse(in: CGRect(x: x, y: barHeight / 2 - 8, width: 16, height: 16))
+                let x = (24 + CGFloat(i) * 26) * scale
+                let d = 16 * scale
+                cg.fillEllipse(in: CGRect(x: x, y: barHeight / 2 - d / 2, width: d, height: d))
             }
 
-            // Sidebar.
-            let sidebarWidth: CGFloat = 260
+            let sidebarWidth: CGFloat = 260 * scale
             UIColor(red: 0.11, green: 0.12, blue: 0.16, alpha: 1).setFill()
             cg.fill(CGRect(x: 0, y: barHeight, width: sidebarWidth, height: size.height - barHeight))
 
-            // Sidebar rows.
             UIColor(white: 1, alpha: 0.14).setFill()
             for row in 0..<10 {
-                let y = barHeight + 28 + CGFloat(row) * 40
-                let w = CGFloat(120 + (row * 37) % 110)
-                cg.fill(CGRect(x: 24, y: y, width: w, height: 12))
+                let y = barHeight + (28 + CGFloat(row) * 40) * scale
+                let w = CGFloat(120 + (row * 37) % 110) * scale
+                cg.fill(CGRect(x: 24 * scale, y: y, width: w, height: 12 * scale))
             }
 
-            // Editor "code" lines with syntax-ish accent colors.
             let lineColors = [
                 UIColor(red: 0.78, green: 0.57, blue: 0.96, alpha: 1),
                 UIColor(red: 0.40, green: 0.78, blue: 0.96, alpha: 1),
                 UIColor(red: 0.55, green: 0.86, blue: 0.55, alpha: 1),
                 UIColor(white: 0.75, alpha: 1)
             ]
-            let editorX = sidebarWidth + 48
+            let editorX = sidebarWidth + 48 * scale
             for row in 0..<18 {
-                let y = barHeight + 40 + CGFloat(row) * 44
-                let indent = CGFloat((row % 4) * 28)
-                let w = CGFloat(180 + (row * 53) % 520)
+                let y = barHeight + (40 + CGFloat(row) * 44) * scale
+                let indent = CGFloat((row % 4) * 28) * scale
+                let w = CGFloat(180 + (row * 53) % 520) * scale
                 lineColors[row % lineColors.count].withAlphaComponent(0.55).setFill()
-                cg.fill(CGRect(x: editorX + indent, y: y, width: w, height: 14))
+                cg.fill(CGRect(x: editorX + indent, y: y, width: w, height: 14 * scale))
             }
         }
     }
 
     func attach(_ displayLayer: AVSampleBufferDisplayLayer) {
-        renderer.attach(displayLayer)
-        renderer.onDecodeFailure = { [weak self] in
-            // The display layer failed; flush and pull a fresh keyframe.
-            self?.receiver.requestKeyframe()
-        }
+        let activeReceiver = ensureReceiverSync()
+        renderer.attach(
+            displayLayer,
+            onDecodeFailure: { [weak activeReceiver] in
+                // The display layer failed; flush and pull a fresh keyframe.
+                activeReceiver?.requestKeyframe()
+            },
+            onVideoSizeChanged: { [weak self] size in
+                Task { @MainActor [weak self] in
+                    guard let self, self.videoSize != size else { return }
+                    self.videoSize = size
+                }
+            }
+        )
     }
 
     /// Hands `message` to the frame link. Returns `false` when it could not be
     /// encoded (too large), so the canvas does not assume Pilot applied it.
     func sendAnnotation(_ message: AnnotationMessage) -> Bool {
         lastSentAnnotationSeq &+= 1
-        guard receiver.sendAnnotation(message, seq: lastSentAnnotationSeq) else { return false }
+        guard ensureReceiverSync().sendAnnotation(message, seq: lastSentAnnotationSeq) else { return false }
         annotationStatusText = "Sending annotations over frame stream"
         return true
     }
 
-    /// Records whether Pilot's ink currently mirrors this canvas (issue
-    /// #431). While it does not, Pilot shows no ink and the canvas keeps
-    /// trying a full replacement on every change.
+    /// Records whether Pilot's ink currently mirrors this canvas (issue #431).
     func setAnnotationMirrorOutOfSync(_ outOfSync: Bool) {
         guard isAnnotationMirrorOutOfSync != outOfSync else { return }
         isAnnotationMirrorOutOfSync = outOfSync
@@ -356,90 +508,106 @@ final class MirrorModel {
         annotationStatusText = "Pilot received your annotations"
     }
 
-    /// Called on the receiver's internal queue.
+    /// Called on the receiver's internal queue. Video packets bypass
+    /// `@MainActor` completely and run in strict FIFO order on the renderer's
+    /// dedicated serial queue.
     private nonisolated func handle(_ packet: FrameLink.Packet) {
+        switch packet {
+        case .configuration(let config):
+            renderer.handleConfiguration(config)
+            return
+        case .sample(let sample):
+            renderer.handleSample(sample)
+            return
+        case .dashboard, .annotationAck, .appearance, .annotation, .kneeboardState, .kneeboardInspector:
+            break
+        default:
+            return
+        }
+
         Task { @MainActor [weak self] in
             guard let self else { return }
             switch packet {
             case .dashboard(let envelope):
                 self.applyDashboard(envelope)
-                return
             case .annotationAck(let seq):
                 self.acknowledgeAnnotation(seq)
-                return
-            case .configuration(let config):
-                let size = CGSize(width: config.width, height: config.height)
-                if self.videoSize != size { self.videoSize = size }
-            case .sample(let sample):
-                self.trackForFeedback(sample.frameID)
             case .appearance(let isDark):
                 let scheme: ColorScheme = isDark ? .dark : .light
                 if self.pilotColorScheme != scheme { self.pilotColorScheme = scheme }
-                return
             case .annotation(_, let message):
                 // A command from Pilot (undo/clear) — apply to the local canvas.
                 self.onRemoteAnnotation?(message)
-                return
             case .kneeboardState(let state):
                 self.onCopilotState?(state)
-                return
             case .kneeboardInspector(let inspector):
                 self.onCopilotInspector?(inspector)
-                return
             default:
                 break
             }
-            self.renderer.handle(packet)
         }
     }
 
     private func applyDashboard(_ envelope: DashboardSnapshotEnvelope) {
-        let updated = dashboardSnapshots.apply(envelope)
+        var next = dashboardSnapshots
+        let updated = next.apply(envelope)
         guard !updated.isEmpty else { return }
 
-        var persistenceErrors: [String] = []
-        for family in DashboardFamily.allCases where updated.contains(family) {
-            do {
-                try persistDashboard(family)
-            } catch {
-                persistenceErrors.append("\(family.title): \(error.localizedDescription)")
-                plotterMirrorLog.error("dashboard: failed to persist \(family.rawValue, privacy: .public): \(error.localizedDescription, privacy: .public)")
-            }
-            reloadDashboardTimeline(family)
+        if updated.contains(.actions), let actions = next.actions {
+            actionsSnapshot = actions
+            actionsProjection = actions.activityProjection
         }
-        dashboardError = persistenceErrors.isEmpty ? nil : persistenceErrors.joined(separator: "\n")
-        updateDashboardActivities(for: updated)
+        if updated.contains(.usage), let usage = next.usage {
+            usageSnapshot = usage
+            usageProjection = usage.activityProjection
+        }
+        if updated.contains(.runners), let runners = next.runners {
+            runnersSnapshot = runners
+            runnersProjection = runners.activityProjection
+        }
+
+        let actionsToPersist = updated.contains(.actions) ? actionsSnapshot : nil
+        let usageToPersist = updated.contains(.usage) ? usageSnapshot : nil
+        let runnersToPersist = updated.contains(.runners) ? runnersSnapshot : nil
+        dashboardPersistGeneration &+= 1
+        let generation = dashboardPersistGeneration
+
+        Task(priority: .utility) { [weak self, dashboardPersistence] in
+            let result = await dashboardPersistence.persist(
+                actions: actionsToPersist,
+                usage: usageToPersist,
+                runners: runnersToPersist
+            )
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                if self.dashboardPersistGeneration == generation {
+                    self.dashboardError = result.errors.isEmpty ? nil : result.errors.joined(separator: "\n")
+                }
+                for family in DashboardFamily.allCases where result.changed.contains(family) {
+                    self.reloadDashboardTimeline(family)
+                }
+            }
+        }
+
+        if let activities = _dashboardActivities, !activities.activeFamilies.isDisjoint(with: updated) {
+            updateDashboardActivities(for: updated)
+        }
     }
 
     private func updateDashboardActivities(for families: Set<DashboardFamily>) {
-        let snapshots = dashboardSnapshots
+        let actions = families.contains(.actions) ? actionsSnapshot : nil
+        let usage = families.contains(.usage) ? usageSnapshot : nil
+        let runners = families.contains(.runners) ? runnersSnapshot : nil
         Task { @MainActor [weak self] in
             guard let self else { return }
-            if families.contains(.actions), let actions = snapshots.actions {
+            if let actions {
                 await self.dashboardActivities.updateActions(actions)
             }
-            if families.contains(.usage), let usage = snapshots.usage {
+            if let usage {
                 await self.dashboardActivities.updateUsage(usage)
             }
-            if families.contains(.runners), let runners = snapshots.runners {
+            if let runners {
                 await self.dashboardActivities.updateRunners(runners)
-            }
-        }
-    }
-
-    private func persistDashboard(_ family: DashboardFamily) throws {
-        switch family {
-        case .actions:
-            if let snapshot = dashboardSnapshots.actions {
-                try dashboardStore.write(snapshot, for: family)
-            }
-        case .usage:
-            if let snapshot = dashboardSnapshots.usage {
-                try dashboardStore.write(snapshot, for: family)
-            }
-        case .runners:
-            if let snapshot = dashboardSnapshots.runners {
-                try dashboardStore.write(snapshot, for: family)
             }
         }
     }
@@ -455,13 +623,281 @@ final class MirrorModel {
         }
     }
 
-    /// Tracks received vs. expected frameIDs to derive a coarse loss percentage
-    /// for link feedback. P-frames carry monotonic IDs; a jump implies loss.
-    private func trackForFeedback(_ frameID: UInt32) {
+    private func startFeedbackLoop() {
+        feedbackTask?.cancel()
+        feedbackTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard let self, !Task.isCancelled, self.wantsMirroring else { return }
+                self.emitLinkFeedback()
+            }
+        }
+    }
+
+    private func emitLinkFeedback() {
+        guard let feedback = renderer.takeFeedbackSnapshot() else { return }
+        receiver?.sendLinkFeedback(lossPct: feedback.lossPct, rttMs: 0, queueDepth: feedback.queueDepth)
+    }
+
+    /// Conservative HEVC 4:4:4 decode capability check.
+    private static func supportsHEVC444Decode() -> Bool {
+        false
+    }
+
+    /// Compatibility with the original JPEG stream. Validation, deduplication,
+    /// downsampling, and App Group disk writes run off `@MainActor`.
+    private nonisolated func handleLegacyJPEG(_ data: Data) {
+        Task(priority: .utility) { [weak self] in
+            guard let self else { return }
+            let mirroring = await MainActor.run { self.wantsMirroring }
+            guard mirroring else { return }
+            let shouldNudge = await self.snapshotPersistence.ingestLegacyJPEG(data)
+            guard shouldNudge else { return }
+            await MainActor.run {
+                WidgetCenter.shared.reloadTimelines(ofKind: Self.snapshotWidgetKind)
+                CopilotActivityController.shared.touch(title: "Pilot")
+            }
+        }
+    }
+}
+
+/// Serial background actor owning App Group dashboard reads and atomic writes.
+private actor DashboardPersistenceWorker {
+    private var store: DashboardSnapshotStore?
+
+    private func ensureStore() -> DashboardSnapshotStore {
+        if let store { return store }
+        let created = DashboardSnapshotStore(appGroup: CopilotSnapshotStore.appGroupID)
+        store = created
+        return created
+    }
+
+    func loadAll() -> CopilotDashboardSnapshots {
+        CopilotDashboardSnapshots(store: ensureStore())
+    }
+
+    func persist(
+        actions: ActionsDashboardSnapshot?,
+        usage: UsageDashboardSnapshot?,
+        runners: RunnersDashboardSnapshot?
+    ) -> (changed: Set<DashboardFamily>, errors: [String]) {
+        let store = ensureStore()
+        var changed: Set<DashboardFamily> = []
+        var errors: [String] = []
+        if let actions {
+            do {
+                if try store.writeIfChanged(actions, for: .actions) { changed.insert(.actions) }
+            } catch {
+                errors.append("\(DashboardFamily.actions.title): \(error.localizedDescription)")
+                plotterMirrorLog.error("dashboard: failed to persist actions: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+        if let usage {
+            do {
+                if try store.writeIfChanged(usage, for: .usage) { changed.insert(.usage) }
+            } catch {
+                errors.append("\(DashboardFamily.usage.title): \(error.localizedDescription)")
+                plotterMirrorLog.error("dashboard: failed to persist usage: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+        if let runners {
+            do {
+                if try store.writeIfChanged(runners, for: .runners) { changed.insert(.runners) }
+            } catch {
+                errors.append("\(DashboardFamily.runners.title): \(error.localizedDescription)")
+                plotterMirrorLog.error("dashboard: failed to persist runners: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+        return (changed, errors)
+    }
+}
+
+/// Serial background actor handling legacy mirror snapshot deduplication,
+/// pre-downsampling, and App Group persistence off `@MainActor`.
+private actor MirrorSnapshotWorker {
+    private static let snapshotNudgeInterval: TimeInterval = 60
+    private static let maxStoredPixelSize = 640
+
+    private var lastSnapshotNudge: Date?
+    private var lastWrittenData: Data?
+
+    func resetThrottleAndWriteStatus(_ status: CopilotSnapshotStore.Status) {
+        lastSnapshotNudge = nil
+        lastWrittenData = nil
+        CopilotSnapshotStore.writeStatus(status)
+    }
+
+    func writeRawSnapshot(jpeg: Data, status: CopilotSnapshotStore.Status) {
+        lastWrittenData = jpeg
+        CopilotSnapshotStore.writeSnapshot(jpeg: jpeg, status: status)
+    }
+
+    /// Validates, deduplicates, downsamples to widget pixel bounds, and writes
+    /// `snapshot.jpg` off-main. Returns `true` when the widget/Live Activity
+    /// should be nudged.
+    func ingestLegacyJPEG(_ data: Data) -> Bool {
+        guard !data.isEmpty, data.count <= CopilotSnapshotStore.maxImageBytes else { return false }
+        let isSameFrame = (lastWrittenData == data)
+        if !isSameFrame {
+            guard let downsampled = Self.downsampleJPEG(data, maxPixelSize: Self.maxStoredPixelSize) else {
+                return false
+            }
+            lastWrittenData = data
+            CopilotSnapshotStore.writeSnapshot(
+                jpeg: downsampled,
+                status: CopilotSnapshotStore.Status(isConnected: true, title: "Pilot", updatedAt: Date())
+            )
+        }
+        let now = Date()
+        if let last = lastSnapshotNudge {
+            guard !isSameFrame, now.timeIntervalSince(last) >= Self.snapshotNudgeInterval else { return false }
+        }
+        lastSnapshotNudge = now
+        return true
+    }
+
+    private static func downsampleJPEG(_ data: Data, maxPixelSize: Int) -> Data? {
+        let sourceOptions: CFDictionary = [kCGImageSourceShouldCache: false] as CFDictionary
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        return UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.78)
+    }
+}
+
+private struct UncheckedSendableBox<Value>: @unchecked Sendable {
+    let value: Value
+}
+
+/// Decodes and enqueues HEVC samples on a dedicated serial queue off
+/// `@MainActor`, preserving strict FIFO packet order and checking backpressure
+/// before allocating or copying sample buffers.
+private final class HEVCMirrorRenderer: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "app.blau.plotter.hevc-renderer", qos: .userInteractive)
+    private let feedbackLock = NSLock()
+    private var highestFrameID: UInt32?
+    private var expectedFrames = 0
+    private var receivedFrames = 0
+    private var coarseQueueDepth = 0
+
+    // Accessed strictly on `queue`:
+    private weak var videoRenderer: AVSampleBufferVideoRenderer?
+    private var formatDescription: CMVideoFormatDescription?
+    private var sampleIndex: Int64 = 0
+    /// After a new configuration or decoder failure, wait for a keyframe before
+    /// enqueuing so the decoder never sees P-frames referencing missing frames.
+    private var awaitingKeyframe = true
+    /// Parameter sets currently in force; identical 2s resends are ignored so
+    /// we don't flush/flash the layer.
+    private var lastVPS = Data()
+    private var lastSPS = Data()
+    private var lastPPS = Data()
+    private var lastReportedSize: CGSize = .zero
+    private var onDecodeFailure: (@Sendable () -> Void)?
+    private var onVideoSizeChanged: (@Sendable (CGSize) -> Void)?
+
+    @MainActor
+    func attach(
+        _ displayLayer: AVSampleBufferDisplayLayer,
+        onDecodeFailure: @escaping @Sendable () -> Void,
+        onVideoSizeChanged: @escaping @Sendable (CGSize) -> Void
+    ) {
+        displayLayer.videoGravity = .resizeAspect
+        displayLayer.backgroundColor = UIColor.black.cgColor
+        displayLayer.preventsDisplaySleepDuringVideoPlayback = true
+        let boxedRenderer = UncheckedSendableBox(value: displayLayer.sampleBufferRenderer)
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.videoRenderer = boxedRenderer.value
+            self.onDecodeFailure = onDecodeFailure
+            self.onVideoSizeChanged = onVideoSizeChanged
+        }
+    }
+
+    func handleConfiguration(_ config: FrameLink.VideoConfiguration) {
+        queue.async { [weak self] in
+            self?.handleConfigurationOnQueue(config)
+        }
+    }
+
+    func handleSample(_ sample: FrameLink.VideoSample) {
+        queue.async { [weak self] in
+            self?.enqueueOnQueue(sample)
+        }
+    }
+
+    func takeFeedbackSnapshot() -> (lossPct: Double, queueDepth: Int)? {
+        feedbackLock.lock()
+        defer { feedbackLock.unlock() }
+        guard expectedFrames > 0 else { return nil }
+        let lost = max(0, expectedFrames - receivedFrames)
+        let lossPct = min(100, (Double(lost) / Double(expectedFrames)) * 100)
+        let queueDepth = coarseQueueDepth
+        expectedFrames = 0
+        receivedFrames = 0
+        return (lossPct, queueDepth)
+    }
+
+    private func handleConfigurationOnQueue(_ config: FrameLink.VideoConfiguration) {
+        let size = CGSize(width: config.width, height: config.height)
+        if size != lastReportedSize {
+            lastReportedSize = size
+            onVideoSizeChanged?(size)
+        }
+        if formatDescription != nil,
+           config.vps == lastVPS, config.sps == lastSPS, config.pps == lastPPS {
+            return
+        }
+        formatDescription = Self.makeFormatDescription(from: config)
+        lastVPS = config.vps
+        lastSPS = config.sps
+        lastPPS = config.pps
+        plotterMirrorLog.log("renderer: NEW configuration \(config.width, privacy: .public)x\(config.height, privacy: .public) -> formatDesc \(self.formatDescription == nil ? "NIL (build failed)" : "ok", privacy: .public)")
+        sampleIndex = 0
+        awaitingKeyframe = true
+        videoRenderer?.flush(removingDisplayedImage: true)
+    }
+
+    private func enqueueOnQueue(_ sample: FrameLink.VideoSample) {
+        trackFrameID(sample.frameID)
+        guard let videoRenderer, formatDescription != nil else { return }
+
+        if awaitingKeyframe {
+            guard sample.isKeyFrame else { return }
+            awaitingKeyframe = false
+        }
+
+        if videoRenderer.status == .failed {
+            plotterMirrorLog.error("renderer: displayLayer FAILED: \(String(describing: videoRenderer.error), privacy: .public); flushing + requesting keyframe")
+            videoRenderer.flush()
+            awaitingKeyframe = true
+            onDecodeFailure?()
+            return
+        }
+
+        // Check backpressure BEFORE allocating or copying the sample buffer.
+        let isReady = videoRenderer.isReadyForMoreMediaData
+        recordQueueDepth(isReady ? 0 : 1)
+        guard isReady else {
+            awaitingKeyframe = true
+            return
+        }
+
+        guard let sampleBuffer = makeSampleBuffer(from: sample) else { return }
+        videoRenderer.enqueue(sampleBuffer)
+    }
+
+    private func trackFrameID(_ frameID: UInt32) {
+        feedbackLock.lock()
+        defer { feedbackLock.unlock() }
         receivedFrames += 1
         if let highest = highestFrameID {
             if frameID &- highest < UInt32(1) << 31, frameID != highest {
-                // Newer frame: count the IDs we expected to have seen.
                 expectedFrames += Int(frameID &- highest)
                 highestFrameID = frameID
             }
@@ -471,176 +907,10 @@ final class MirrorModel {
         }
     }
 
-    private func startFeedbackLoop() {
-        feedbackTask?.cancel()
-        feedbackTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
-                guard let self, !Task.isCancelled else { return }
-                self.emitLinkFeedback()
-            }
-        }
-    }
-
-    private func emitLinkFeedback() {
-        guard expectedFrames > 0 else { return }
-        let lost = max(0, expectedFrames - receivedFrames)
-        let lossPct = min(100, (Double(lost) / Double(expectedFrames)) * 100)
-        let queueDepth = renderer.coarseQueueDepth
-        receiver.sendLinkFeedback(lossPct: lossPct, rttMs: 0, queueDepth: queueDepth)
-        // Reset the window so each report reflects the most recent interval.
-        expectedFrames = 0
-        receivedFrames = 0
-    }
-
-    /// Conservative HEVC 4:4:4 decode capability check.
-    ///
-    /// `VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)` is necessary but
-    /// not sufficient for 4:4:4 — the hardware path is typically 4:2:0 (and
-    /// sometimes 4:2:2). There is no public API that cleanly reports 4:4:4
-    /// support, so we stay safe and report `false` unless we can positively
-    /// justify it. This keeps the sender on the universally decodable 4:2:0
-    /// path; 4:4:4 can be re-enabled here once a device allow-list is proven.
-    private static func supportsHEVC444Decode() -> Bool {
-        false
-    }
-
-    /// Compatibility with the original JPEG stream. New Pilot builds send
-    /// HEVC packets, so this path only updates diagnostics.
-    private nonisolated func handleLegacyJPEG(_ data: Data) {
-        Task { @MainActor [weak self] in
-            guard let self else { return }
-            guard UIImage(data: data) != nil else { return }
-            // Pilot now sends a periodic downscaled JPEG of its screen here.
-            // Stash it in the App Group so the widget + Live Activity can show
-            // a recent still.
-            CopilotSnapshotStore.writeSnapshot(
-                jpeg: data,
-                status: CopilotSnapshotStore.Status(isConnected: true, title: "Pilot", updatedAt: Date())
-            )
-            // Throttle the expensive nudge: first frame after launch or
-            // (re)connect is immediate, then at most once per interval, and
-            // only when the still actually changed.
-            let hash = data.hashValue
-            let now = Date()
-            if let last = self.lastSnapshotNudge {
-                guard now.timeIntervalSince(last) >= Self.snapshotNudgeInterval,
-                      hash != self.lastSnapshotNudgeHash else { return }
-            }
-            self.lastSnapshotNudge = now
-            self.lastSnapshotNudgeHash = hash
-            WidgetCenter.shared.reloadAllTimelines()
-            CopilotActivityController.shared.touch(title: "Pilot")
-        }
-    }
-}
-
-@MainActor
-private final class HEVCMirrorRenderer {
-    private weak var displayLayer: AVSampleBufferDisplayLayer?
-    private var formatDescription: CMVideoFormatDescription?
-    private var sampleIndex: Int64 = 0
-    /// Monotonic decoder generation. Bumped on every new configuration so we can
-    /// drop samples that predate the latest parameter sets (decoder generation).
-    private var configGeneration: UInt64 = 0
-    /// After a new configuration we wait for that GOP's keyframe before
-    /// enqueuing, so the decoder never sees P-frames referencing frames it
-    /// didn't decode. Gating on keyframe-seen (not frameID) is robust to TCP
-    /// keyframes and UDP P-frames arriving out of order across the two channels.
-    private var awaitingKeyframe = true
-    /// Parameter sets of the configuration currently in force. The encoder
-    /// resends configuration with every keyframe; we ignore byte-identical
-    /// resends so we don't flush/flash the layer every ~2 seconds.
-    private var lastVPS = Data()
-    private var lastSPS = Data()
-    private var lastPPS = Data()
-
-    /// Invoked when the display layer reports a failed status so the model can
-    /// flush and request a keyframe.
-    var onDecodeFailure: (() -> Void)?
-
-    /// A coarse proxy for receiver-side buffering pressure surfaced in link
-    /// feedback. 0 when the layer is ready for data, 1 when it is backed up.
-    var coarseQueueDepth: Int {
-        guard let displayLayer else { return 0 }
-        return displayLayer.sampleBufferRenderer.isReadyForMoreMediaData ? 0 : 1
-    }
-
-    func attach(_ displayLayer: AVSampleBufferDisplayLayer) {
-        self.displayLayer = displayLayer
-        displayLayer.videoGravity = .resizeAspect
-        displayLayer.backgroundColor = UIColor.black.cgColor
-        displayLayer.preventsDisplaySleepDuringVideoPlayback = true
-    }
-
-    func handle(_ packet: FrameLink.Packet) {
-        switch packet {
-        case .configuration(let config):
-            // The encoder resends configuration with every keyframe (~2s). If the
-            // parameter sets are byte-identical, keep playing — rebuilding the
-            // format description and flushing on every routine keyframe blanks the
-            // layer and causes a ~2s black flash.
-            if formatDescription != nil,
-               config.vps == lastVPS, config.sps == lastSPS, config.pps == lastPPS {
-                break
-            }
-            formatDescription = Self.makeFormatDescription(from: config)
-            lastVPS = config.vps
-            lastSPS = config.sps
-            lastPPS = config.pps
-            plotterMirrorLog.log("renderer: NEW configuration \(config.width, privacy: .public)x\(config.height, privacy: .public) -> formatDesc \(self.formatDescription == nil ? "NIL (build failed)" : "ok", privacy: .public)")
-            sampleIndex = 0
-            configGeneration &+= 1
-            // Wait for the keyframe that pairs with this configuration before
-            // enqueuing again (the encoder forces one right after config).
-            awaitingKeyframe = true
-            displayLayer?.sampleBufferRenderer.flush(removingDisplayedImage: true)
-        case .sample(let sample):
-            enqueue(sample)
-        case .dashboard:
-            break
-        case .annotation:
-            break
-        case .annotationAck:
-            break
-        case .keyframeRequest:
-            break
-        case .linkFeedback:
-            break
-        case .capability:
-            break
-        case .appearance:
-            break
-        case .jpeg:
-            break
-        case .ping, .pong:
-            break
-        case .kneeboardState, .kneeboardInspector, .kneeboardCommand:
-            break
-        }
-    }
-
-    private func enqueue(_ sample: FrameLink.VideoSample) {
-        guard let displayLayer, formatDescription != nil else { return }
-
-        // Decoder generation: after a new configuration, start on that GOP's
-        // keyframe. Drop P-frames until it arrives so the decoder never
-        // references frames it didn't decode.
-        if awaitingKeyframe {
-            guard sample.isKeyFrame else { return }
-            awaitingKeyframe = false
-        }
-
-        if displayLayer.sampleBufferRenderer.status == .failed {
-            plotterMirrorLog.error("renderer: displayLayer FAILED: \(String(describing: displayLayer.sampleBufferRenderer.error), privacy: .public); flushing + requesting keyframe")
-            displayLayer.sampleBufferRenderer.flush()
-            onDecodeFailure?()
-            return
-        }
-
-        guard let sampleBuffer = makeSampleBuffer(from: sample),
-              displayLayer.sampleBufferRenderer.isReadyForMoreMediaData else { return }
-        displayLayer.sampleBufferRenderer.enqueue(sampleBuffer)
+    private func recordQueueDepth(_ depth: Int) {
+        feedbackLock.lock()
+        coarseQueueDepth = depth
+        feedbackLock.unlock()
     }
 
     private func makeSampleBuffer(from sample: FrameLink.VideoSample) -> CMSampleBuffer? {

@@ -65,16 +65,21 @@ final class PilotAppDelegate: NSObject, NSApplicationDelegate {
     private var shutdownPending = false
     private var shutdownFinished = false
 
-    func applicationWillFinishLaunching(_ notification: Notification) {
-        // Before any Chromium pane can start the engine, so every event that
-        // CEF can observe is dispatched through the wrapped -sendEvent:.
+    private static var didInstallChromiumIntegration = false
+
+    /// Installs ChromiumKit's `-sendEvent:` hook and wallet extension page routing
+    /// idempotently right before a browser pane, settings view, or post-first-frame
+    /// service startup can initialize CEF, avoiding eager work before launch.
+    static func ensureChromiumIntegrationInstalled() {
+        guard !didInstallChromiumIntegration else { return }
+        didInstallChromiumIntegration = true
         #if BLAU_CHROMIUM_CEF_ENABLED
         ChromiumEngine.installApplicationIntegration()
-        // Before the engine starts, so a page an extension opens at startup
-        // is routed too.
         WalletPopupController.shared.installExtensionPageRouting()
         #endif
     }
+
+    func applicationWillFinishLaunching(_ notification: Notification) {}
 
     /// True when the quit being asked about comes from logout, restart or
     /// shutdown. Read from the quit Apple Event itself rather than a sticky
@@ -191,11 +196,11 @@ final class PilotAppDelegate: NSObject, NSApplicationDelegate {
         application = PilotApp(isolated: isolated)
         StartupBenchmarkProbe.shared.mark("app_init")
         application?.start()
-        if !isolated { MobileDeviceCache.shared.warmUp() }
         let urls = pendingURLs
         pendingURLs.removeAll()
         urls.forEach { application?.openDashboard($0) }
         StartupBenchmarkProbe.shared.markFirstFrame(app: "Pilot")
+        application?.schedulePostFirstFrameStartup()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

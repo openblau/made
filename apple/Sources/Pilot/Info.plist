@@ -93,16 +93,6 @@
 			<key>UTTypeIdentifier</key>
 			<string>app.blau.pilot.pane</string>
 		</dict>
-		<dict>
-			<key>UTTypeConformsTo</key>
-			<array>
-				<string>public.data</string>
-			</array>
-			<key>UTTypeDescription</key>
-			<string>Pilot Note Tab</string>
-			<key>UTTypeIdentifier</key>
-			<string>app.blau.pilot.note-tab</string>
-		</dict>
 	</array>
 </dict>
 </plist>

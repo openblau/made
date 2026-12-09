@@ -47,6 +47,10 @@ struct AndroidInputCommand: Sendable, Equatable {
         return (AndroidInputCommand(line: "input text '\(escaped)'"), dropped)
     }
 
+    private static let allowedTextCharacters = Set(
+        "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.,:;!?@#&*()-_+=/<>[]{}~^|"
+    )
+
     /// Allowlist-first escaping for `input text`. The permitted set excludes
     /// quote, backslash, `%`, `$`, backtick, and all control/non-ASCII
     /// characters — excluded, not escaped, so the single-quoted shell word can
@@ -56,12 +60,12 @@ struct AndroidInputCommand: Sendable, Equatable {
     /// needs a device-side IME install, which Pilot refuses by policy.
     static func escapeText(_ raw: String) -> (escaped: String, dropped: Int) {
         var escaped = ""
+        escaped.reserveCapacity(min(raw.count, 256))
         var dropped = 0
-        let allowed = Set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.,:;!?@#&*()-_+=/<>[]{}~^|")
         for character in raw.prefix(256) {
             if character == " " {
                 escaped += "%s"
-            } else if allowed.contains(character) {
+            } else if allowedTextCharacters.contains(character) {
                 escaped.append(character)
             } else {
                 dropped += 1
@@ -92,7 +96,6 @@ actor AndroidInputInjector {
 
     private var process: Process?
     private var stdin: FileHandle?
-    private var drainHandles: [FileHandle] = []
     private var pending: [AndroidInputCommand] = []
     private var writerRunning = false
     private var shutDown = false
@@ -131,11 +134,9 @@ actor AndroidInputInjector {
 
         let child = AdbBridge.makeInteractiveShellProcess(adbURL: adbURL, serial: serial)
         let input = Pipe()
-        let output = Pipe()
-        let errors = Pipe()
         child.standardInput = input
-        child.standardOutput = output
-        child.standardError = errors
+        child.standardOutput = FileHandle.nullDevice
+        child.standardError = FileHandle.nullDevice
         // Invariant (#445): a write to a shell that already exited must fail
         // with a catchable EPIPE, never raise SIGPIPE — whose default action
         // terminates Pilot with every open pane and agent. `isRunning` can't
@@ -146,28 +147,14 @@ actor AndroidInputInjector {
             logger.error("input shell launch refused: F_SETNOSIGPIPE failed (errno \(failure, privacy: .public))")
             return nil
         }
-        // Drain-and-discard both output streams so the pipes can never fill
-        // and backpressure the shell. The handler must detach itself at EOF —
-        // a readability source is level-triggered and would otherwise spin at
-        // 100% CPU (and leak the pipe) after the shell dies.
-        let discardingDrain: @Sendable (FileHandle) -> Void = { handle in
-            if handle.availableData.isEmpty {
-                handle.readabilityHandler = nil
-            }
-        }
-        output.fileHandleForReading.readabilityHandler = discardingDrain
-        errors.fileHandleForReading.readabilityHandler = discardingDrain
         do {
             try child.run()
         } catch {
-            output.fileHandleForReading.readabilityHandler = nil
-            errors.fileHandleForReading.readabilityHandler = nil
             logger.error("input shell launch failed: \(error.localizedDescription, privacy: .public)")
             return nil
         }
         process = child
         stdin = input.fileHandleForWriting
-        drainHandles = [output.fileHandleForReading, errors.fileHandleForReading]
         return stdin
     }
 
@@ -181,10 +168,6 @@ actor AndroidInputInjector {
             }
         }
         stdin = nil
-        for handle in drainHandles {
-            handle.readabilityHandler = nil
-        }
-        drainHandles = []
         if let process, process.isRunning {
             process.terminate()
         }

@@ -42,6 +42,7 @@ final class DroneStore {
     @ObservationIgnored private var terminalClients: [UUID: DroneRemoteTerminalClient] = [:]
     @ObservationIgnored private var isRunning = false
     @ObservationIgnored private var isRegistryReadOnly = false
+    private static let connectedActivityPersistInterval: TimeInterval = 60
 
     init(
         persistence: DroneRegistryPersistence = .production(),
@@ -242,23 +243,6 @@ final class DroneStore {
         return terminalClients[id]
     }
 
-    func makeToolClient(
-        droneID: UUID,
-        jobID: DroneJobID = DroneJobID(),
-        workspaceID: UUID = DroneWorkspaceIDs.default
-    ) throws -> DroneToolClient {
-        guard let transport = terminalClients[droneID] else { throw DroneTransportError.pairingRequired }
-        let lease = DroneToolLease(
-            id: UUID(),
-            controllerID: controllerID,
-            droneID: droneID,
-            jobID: jobID,
-            workspaceID: workspaceID,
-            expiresAt: date().timeIntervalSince1970 + 300
-        )
-        return try DroneToolClient(transport: transport, lease: lease)
-    }
-
     private func initialState(for record: DroneRecord) -> DroneConnectionState {
         switch record.lastKnownStatus {
         case .pairing: .pairing
@@ -271,8 +255,12 @@ final class DroneStore {
 
     private func publish(_ id: UUID) {
         guard let supervisor = supervisors[id] else { return }
-        states[id] = supervisor.state
-        diagnostics[id] = supervisor.diagnostics
+        if states[id] != supervisor.state {
+            states[id] = supervisor.state
+        }
+        if diagnostics[id] != supervisor.diagnostics {
+            diagnostics[id] = supervisor.diagnostics
+        }
         let previousClient = terminalClients[id]
         switch supervisor.state {
         case .connected:
@@ -299,7 +287,16 @@ final class DroneStore {
                 states[id] = .unauthorized(.identityMismatch)
                 return
             }
-            records[index].applyAuthenticatedPeer(peer, at: date())
+            let now = date()
+            let metadataChanged = previous.lastKnownStatus != .online
+                || previous.verifiedIdentityFingerprint != peer.identityFingerprint
+                || previous.hardware != peer.hardware
+            let timestampDue = previous.lastConnectedAt.map {
+                now.timeIntervalSince($0) >= Self.connectedActivityPersistInterval
+            } ?? true
+            if metadataChanged || timestampDue {
+                records[index].applyAuthenticatedPeer(peer, at: now)
+            }
         case .offline(let issue, _):
             records[index].lastKnownStatus = .offline
             diagnostics[id]?.lastIssue = issue

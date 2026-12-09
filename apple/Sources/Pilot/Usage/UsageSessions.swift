@@ -285,18 +285,18 @@ enum UsageSessions {
             )) ?? []
 
             let environmentScoped = entries
-                .filter {
-                    let name = $0.lastPathComponent
-                    return name.hasPrefix("kimi-code-env-") && name.hasSuffix(".json")
+                .compactMap { url -> (url: URL, mtime: Date, name: String)? in
+                    let name = url.lastPathComponent
+                    guard name.hasPrefix("kimi-code-env-") && name.hasSuffix(".json") else { return nil }
+                    return (url, modificationDate(of: url), name)
                 }
                 // Ties break on name so discovery is deterministic when two
                 // environments are written within the same filesystem tick.
                 .sorted { lhs, rhs in
-                    let left = modificationDate(of: lhs)
-                    let right = modificationDate(of: rhs)
-                    if left != right { return left > right }
-                    return lhs.lastPathComponent < rhs.lastPathComponent
+                    if lhs.mtime != rhs.mtime { return lhs.mtime > rhs.mtime }
+                    return lhs.name < rhs.name
                 }
+                .map(\.url)
 
             return environmentScoped
                 + [directory.appendingPathComponent("kimi-code.json")]
@@ -519,7 +519,7 @@ enum UsageSessions {
             entry["key"] = rotated.accessToken
             entry["refresh_token"] = rotated.refreshToken
             if let expiresAt = rotated.expiresAt {
-                entry["expires_at"] = expiryFormatter.string(from: expiresAt)
+                entry["expires_at"] = formatUTCExpiry(expiresAt)
             }
             root[scope] = entry
             guard let encoded = try? JSONSerialization.data(
@@ -543,15 +543,34 @@ enum UsageSessions {
             }
         }
 
-        /// The CLI writes fractional-second UTC timestamps
-        /// (`2026-10-14T16:28:25.653188Z`); milliseconds keep its parser happy.
-        private static let expiryFormatter: DateFormatter = {
-            let formatter = DateFormatter()
-            formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.timeZone = TimeZone(identifier: "UTC")
-            formatter.dateFormat = "yyyy-MM-dd'T'HH:mm:ss.SSSSSS'Z'"
-            return formatter
-        }()
+        /// Lock-free pure-ASCII UTC formatter (`yyyy-MM-dd'T'HH:mm:ss.SSSSSS'Z'`)
+        /// matching the CLI's fractional-second timestamps without `DateFormatter` races.
+        private static func formatUTCExpiry(_ date: Date) -> String {
+            let totalMicros = Int64((date.timeIntervalSince1970 * 1_000_000).rounded())
+            var secs = totalMicros / 1_000_000
+            var micros = Int(totalMicros % 1_000_000)
+            if micros < 0 { micros += 1_000_000; secs -= 1 }
+            var days = secs / 86_400
+            var rem = Int(secs % 86_400)
+            if rem < 0 { rem += 86_400; days -= 1 }
+            let hour = rem / 3_600
+            let minute = (rem % 3_600) / 60
+            let second = rem % 60
+            let z = days + 719_468
+            let era = (z >= 0 ? z : z - 146_096) / 146_097
+            let doe = z - era * 146_097
+            let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365
+            let y = yoe + era * 400
+            let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+            let mp = (5 * doy + 2) / 153
+            let day = doy - (153 * mp + 2) / 5 + 1
+            let month = mp + (mp < 10 ? 3 : -9)
+            let year = y + (month <= 2 ? 1 : 0)
+            return String(
+                format: "%04lld-%02lld-%02lldT%02d:%02d:%02d.%06dZ",
+                year, month, day, hour, minute, second, micros
+            )
+        }
 
         private static func nonemptyString(_ value: Any?) -> String? {
             guard let value = value as? String else { return nil }
@@ -571,11 +590,7 @@ enum UsageSessions {
                 return Date(timeIntervalSince1970: number.doubleValue)
             }
             guard let string = nonemptyString(value) else { return nil }
-            let formatter = ISO8601DateFormatter()
-            formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-            if let parsed = formatter.date(from: string) { return parsed }
-            formatter.formatOptions = [.withInternetDateTime]
-            return formatter.date(from: string)
+            return UsageJSON.date(string)
         }
     }
 
@@ -603,10 +618,26 @@ enum UsageSessions {
             return nil
         }
 
+        /// Non-blocking async loader for live usage polling: avoids stalling
+        /// cooperative executor threads on `/usr/bin/security` and caches the
+        /// Keychain session in memory until expiry or auth failure.
+        static func loadAsync() async -> ClaudeSession? {
+            let fileURL = FileManager.default.homeDirectoryForCurrentUser
+                .appendingPathComponent(".claude/.credentials.json")
+            if let data = try? Data(contentsOf: fileURL), let session = parse(data) {
+                return session
+            }
+            return await ClaudeKeychainCache.shared.load()
+        }
+
+        static func invalidateKeychainCache() async {
+            await ClaudeKeychainCache.shared.invalidate()
+        }
+
         /// Keychain generic-password service Claude Code stores its creds under.
         static let keychainService = "Claude Code-credentials"
 
-        private static func parse(_ data: Data) -> ClaudeSession? {
+        fileprivate static func parse(_ data: Data) -> ClaudeSession? {
             guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let oauth = root["claudeAiOauth"] as? [String: Any],
                   let access = oauth["accessToken"] as? String,
@@ -622,8 +653,8 @@ enum UsageSessions {
         /// A direct `SecItemCopyMatching` from a different app is blocked by the
         /// item's ACL; the `security` CLI is the item's trusted reader and, on
         /// first access, macOS prompts the user to Allow. Read-only.
-        private static func readKeychainViaSecurityCLI(service: String) -> Data? {
-            let invocation = ProcessInvocation(
+        fileprivate static func securityInvocation(service: String) -> ProcessInvocation {
+            ProcessInvocation(
                 executableURL: URL(fileURLWithPath: "/usr/bin/security"),
                 arguments: ["find-generic-password", "-s", service, "-w"],
                 timeout: .seconds(30),
@@ -631,11 +662,49 @@ enum UsageSessions {
                 standardErrorLimit: 64 * 1_024,
                 redactedArgumentIndexes: [2]
             )
-            guard let result = try? ProcessRunner.runBlocking(invocation),
+        }
+
+        private static func readKeychainViaSecurityCLI(service: String) -> Data? {
+            guard let result = try? ProcessRunner.runBlocking(securityInvocation(service: service)),
                   let value = String(data: result.standardOutput, encoding: .utf8)?
                     .trimmingCharacters(in: .whitespacesAndNewlines),
                   !value.isEmpty else { return nil }
             return value.data(using: .utf8)
         }
+
+        fileprivate static func readKeychainViaSecurityCLIAsync(service: String) async -> Data? {
+            guard let result = try? await ProcessRunner.run(securityInvocation(service: service)),
+                  let value = String(data: result.standardOutput, encoding: .utf8)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !value.isEmpty else { return nil }
+            return value.data(using: .utf8)
+        }
+    }
+}
+
+private actor ClaudeKeychainCache {
+    static let shared = ClaudeKeychainCache()
+    private static let ttl: TimeInterval = 5 * 60
+
+    private var cachedSession: UsageSessions.ClaudeSession?
+    private var cachedAt: Date?
+
+    func load() async -> UsageSessions.ClaudeSession? {
+        if let cachedSession, let cachedAt, Date().timeIntervalSince(cachedAt) < Self.ttl {
+            return cachedSession
+        }
+        guard let data = await UsageSessions.ClaudeSession.readKeychainViaSecurityCLIAsync(
+            service: UsageSessions.ClaudeSession.keychainService
+        ), let session = UsageSessions.ClaudeSession.parse(data) else {
+            return nil
+        }
+        cachedSession = session
+        cachedAt = Date()
+        return session
+    }
+
+    func invalidate() {
+        cachedSession = nil
+        cachedAt = nil
     }
 }

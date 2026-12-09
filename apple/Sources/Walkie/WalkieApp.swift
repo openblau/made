@@ -1,10 +1,10 @@
+import os
 import SwiftUI
-import WatchConnectivity
-import UserNotifications
-import OSLog
 import UIKit
+import UserNotifications
+import WatchConnectivity
 
-private let copilotConnectivityLogger = Logger(
+private let walkieConnectivityLogger = Logger(
     subsystem: Bundle.main.bundleIdentifier ?? "app.blau.copilot",
     category: "WatchConnectivity"
 )
@@ -49,39 +49,97 @@ enum WingmanCommandDecision: Equatable {
 /// is accepted with a negative age and stays fresh for longer than
 /// `maximumAge` of phone time, so acceptance-time expiry would forget it while
 /// a reply-loss retry could still execute it a second time.
-struct WingmanCommandLedger {
+struct WingmanCommandLedger: Sendable {
     /// How far ahead of the phone's clock a watch `sentAt` may be and still be
     /// accepted.
     static let maximumFutureSkew: TimeInterval = 1
 
+    /// Hard ceiling on simultaneously retained command IDs within the freshness
+    /// window so untrusted input cannot grow memory without bound.
+    static let maximumEntries = 512
+
     /// Accepted command ID -> the latest `sentAt` seen for it. An entry is
     /// retained exactly while that `sentAt` still passes the freshness bound.
     private(set) var accepted: [UUID: Date] = [:]
+    private var expirationQueue: [(id: UUID, sentAt: Date)] = []
+    private var queueHead = 0
 
     mutating func decide(
         _ command: WingmanGesturePayload.Command,
         now: Date,
         isPilotConnected: Bool
     ) -> WingmanCommandDecision {
-        accepted = accepted.filter {
-            Self.isWithinMaximumAge(sentAt: $0.value, now: now)
-        }
+        pruneExpired(now: now)
 
         guard now.timeIntervalSince(command.sentAt) >= -Self.maximumFutureSkew,
               Self.isWithinMaximumAge(sentAt: command.sentAt, now: now) else {
+            if let retainedSentAt = accepted[command.id],
+               !Self.isWithinMaximumAge(sentAt: retainedSentAt, now: now) {
+                accepted.removeValue(forKey: command.id)
+            }
             return .rejectStale
         }
         if let retainedSentAt = accepted[command.id] {
-            // A duplicate carrying a later sentAt stays fresh for longer, so
-            // extend retention to cover it too.
-            accepted[command.id] = max(retainedSentAt, command.sentAt)
-            return .acknowledgeDuplicate
+            if Self.isWithinMaximumAge(sentAt: retainedSentAt, now: now) {
+                // A duplicate carrying a later sentAt stays fresh for longer, so
+                // extend retention to cover it too.
+                let extended = max(retainedSentAt, command.sentAt)
+                if extended != retainedSentAt {
+                    accepted[command.id] = extended
+                    expirationQueue.append((command.id, extended))
+                }
+                return .acknowledgeDuplicate
+            }
+            accepted.removeValue(forKey: command.id)
         }
         guard isPilotConnected else {
             return .rejectUnavailable
         }
+        if accepted.count >= Self.maximumEntries {
+            compactAtCapacity(now: now)
+        }
         accepted[command.id] = command.sentAt
+        expirationQueue.append((command.id, command.sentAt))
         return .acceptAndExecute
+    }
+
+    private mutating func pruneExpired(now: Date) {
+        while queueHead < expirationQueue.count {
+            let entry = expirationQueue[queueHead]
+            guard !Self.isWithinMaximumAge(sentAt: entry.sentAt, now: now) else { break }
+            queueHead += 1
+            if accepted[entry.id] == entry.sentAt {
+                accepted.removeValue(forKey: entry.id)
+            }
+        }
+        if queueHead >= 32, queueHead * 2 >= expirationQueue.count {
+            expirationQueue.removeFirst(queueHead)
+            queueHead = 0
+        } else if queueHead == expirationQueue.count, queueHead > 0 {
+            expirationQueue.removeAll(keepingCapacity: true)
+            queueHead = 0
+        }
+    }
+
+    private mutating func compactAtCapacity(now: Date) {
+        var expiredKeys: [UUID] = []
+        for (id, sentAt) in accepted where !Self.isWithinMaximumAge(sentAt: sentAt, now: now) {
+            expiredKeys.append(id)
+        }
+        for id in expiredKeys {
+            accepted.removeValue(forKey: id)
+        }
+        while accepted.count >= Self.maximumEntries, queueHead < expirationQueue.count {
+            let oldest = expirationQueue[queueHead]
+            queueHead += 1
+            if accepted[oldest.id] == oldest.sentAt {
+                accepted.removeValue(forKey: oldest.id)
+            }
+        }
+        if queueHead > 0 {
+            expirationQueue.removeFirst(queueHead)
+            queueHead = 0
+        }
     }
 
     /// The single freshness upper bound shared by acceptance and pruning, so
@@ -91,27 +149,41 @@ struct WingmanCommandLedger {
     }
 }
 
-/// WatchConnectivity imports its Objective-C reply block without Sendable
-/// conformance. The framework owns and serializes this callback; wrapping it
-/// makes that contract explicit at the Swift concurrency boundary.
-private struct WingmanReplyHandler: @unchecked Sendable {
-    let call: ([String: Any]) -> Void
-}
-
 @Observable
 final class PhoneSessionDelegate: NSObject, WCSessionDelegate, UNUserNotificationCenterDelegate, @unchecked Sendable {
+    private struct CommandState: Sendable {
+        var ledger = WingmanCommandLedger()
+        var syncService: PeerSyncService?
+        var isPilotConnected = false
+    }
+
     var isWatchReachable = false
-    var syncService: PeerSyncService?
-    private var wingmanLedger = WingmanCommandLedger()
+
+    @ObservationIgnored private let commandState = OSAllocatedUnfairLock(initialState: CommandState())
+    @MainActor private static let doublePinchFeedback = UINotificationFeedbackGenerator()
+
+    var syncService: PeerSyncService? {
+        get { commandState.withLock { $0.syncService } }
+        set {
+            commandState.withLock { state in
+                state.syncService = newValue
+                state.isPilotConnected = newValue?.isConnected ?? false
+            }
+        }
+    }
+
+    func updatePilotConnected(_ isConnected: Bool) {
+        commandState.withLock { $0.isPilotConnected = isConnected }
+    }
 
     func session(_ session: WCSession,
                  activationDidCompleteWith activationState: WCSessionActivationState,
                  error: Error?) {
         if let error {
-            copilotConnectivityLogger.error("WCSession activation failed: \(error.localizedDescription, privacy: .public)")
+            walkieConnectivityLogger.error("WCSession activation failed: \(error.localizedDescription, privacy: .public)")
         } else {
             let isWatchReachable = session.isReachable
-            copilotConnectivityLogger.info(
+            walkieConnectivityLogger.info(
                 """
                 WCSession activated. state=\(String(describing: activationState), privacy: .public) \
                 reachable=\(isWatchReachable, privacy: .public)
@@ -124,16 +196,17 @@ final class PhoneSessionDelegate: NSObject, WCSessionDelegate, UNUserNotificatio
     }
 
     func sessionDidBecomeInactive(_ session: WCSession) {
-        copilotConnectivityLogger.info("WCSession became inactive.")
+        walkieConnectivityLogger.info("WCSession became inactive.")
     }
 
     func sessionDidDeactivate(_ session: WCSession) {
-        copilotConnectivityLogger.info("WCSession deactivated. Reactivating default session.")
+        walkieConnectivityLogger.info("WCSession deactivated. Reactivating default session.")
         WCSession.default.activate()
     }
 
     func session(_ session: WCSession, didReceiveMessage message: [String: Any]) {
-        handleWingmanPayload(message, transport: "sendMessage")
+        guard let command = WingmanGesturePayload.command(from: message) else { return }
+        _ = handleWingmanCommand(command, transport: "sendMessage", replyHandler: nil)
     }
 
     func session(_ session: WCSession,
@@ -143,29 +216,22 @@ final class PhoneSessionDelegate: NSObject, WCSessionDelegate, UNUserNotificatio
             replyHandler(["status": "invalid"])
             return
         }
-        let reply = WingmanReplyHandler(call: replyHandler)
-        Task { @MainActor in
-            let accepted = self.acceptWingmanCommand(command, transport: "sendMessageWithReply")
-            reply.call([
-                "status": accepted ? "accepted" : "rejected",
-                "receivedAt": Date().timeIntervalSince1970
-            ])
-        }
+        _ = handleWingmanCommand(command, transport: "sendMessageWithReply", replyHandler: replyHandler)
     }
 
     func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any]) {
         // Terminal controls are intentionally live-only. Ignore queued payloads
         // from older Wingman builds instead of pressing Enter after reconnect.
-        copilotConnectivityLogger.notice("Ignored queued Trigger transferUserInfo payload.")
+        walkieConnectivityLogger.notice("Ignored queued Trigger transferUserInfo payload.")
     }
 
     func session(_ session: WCSession, didReceiveApplicationContext applicationContext: [String: Any]) {
-        copilotConnectivityLogger.notice("Ignored queued Trigger applicationContext payload.")
+        walkieConnectivityLogger.notice("Ignored queued Trigger applicationContext payload.")
     }
 
     nonisolated func sessionReachabilityDidChange(_ session: WCSession) {
         let isWatchReachable = session.isReachable
-        copilotConnectivityLogger.info("Reachability changed. reachable=\(isWatchReachable, privacy: .public)")
+        walkieConnectivityLogger.info("Reachability changed. reachable=\(isWatchReachable, privacy: .public)")
         Task { @MainActor in
             self.updateWatchReachability(isWatchReachable)
         }
@@ -174,77 +240,107 @@ final class PhoneSessionDelegate: NSObject, WCSessionDelegate, UNUserNotificatio
     func userNotificationCenter(_ center: UNUserNotificationCenter,
                                 willPresent notification: UNNotification,
                                 withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
-        copilotConnectivityLogger.info("Presenting Trigger notification while app is foregrounded.")
+        walkieConnectivityLogger.info("Presenting Trigger notification while app is foregrounded.")
         completionHandler([.banner, .list, .sound])
     }
 
-    private func handleWingmanPayload(_ payload: [String: Any], transport: String) {
-        guard let command = WingmanGesturePayload.command(from: payload) else { return }
-        Task { @MainActor in
-            _ = self.acceptWingmanCommand(command, transport: transport)
-        }
-    }
-
-    @MainActor
+    /// Evaluates freshness/idempotency directly on the WatchConnectivity queue,
+    /// forwards Enter and invokes the Watch reply BEFORE any `@MainActor` hop
+    /// or haptic work so busy UI frames never delay Watch acknowledgements.
     @discardableResult
-    private func acceptWingmanCommand(_ command: WingmanGesturePayload.Command, transport: String) -> Bool {
+    private func handleWingmanCommand(
+        _ command: WingmanGesturePayload.Command,
+        transport: String,
+        replyHandler: (([String: Any]) -> Void)?
+    ) -> Bool {
         let now = Date()
-        switch wingmanLedger.decide(
-            command,
-            now: now,
-            isPilotConnected: syncService?.isConnected == true
-        ) {
+        let (decision, service) = commandState.withLock { state -> (WingmanCommandDecision, PeerSyncService?) in
+            let decision = state.ledger.decide(
+                command,
+                now: now,
+                isPilotConnected: state.isPilotConnected
+            )
+            return (decision, decision == .acceptAndExecute ? state.syncService : nil)
+        }
+        switch decision {
         case .rejectStale:
-            copilotConnectivityLogger.notice("Rejected stale Trigger command over \(transport, privacy: .public).")
+            replyHandler?(["status": "rejected"])
+            walkieConnectivityLogger.notice("Rejected stale Trigger command over \(transport, privacy: .public).")
             return false
         case .rejectUnavailable:
-            copilotConnectivityLogger.notice("Rejected Trigger command because Pilot is disconnected.")
+            replyHandler?(["status": "rejected"])
+            walkieConnectivityLogger.notice("Rejected Trigger command because Pilot is disconnected.")
             return false
         case .acknowledgeDuplicate:
-            copilotConnectivityLogger.info("Acknowledged already-executed Trigger command over \(transport, privacy: .public).")
+            replyHandler?(["status": "accepted"])
+            walkieConnectivityLogger.info("Acknowledged already-executed Trigger command over \(transport, privacy: .public).")
             return true
         case .acceptAndExecute:
-            copilotConnectivityLogger.info("Accepted fresh double pinch over \(transport, privacy: .public). Forwarding as Enter to Pilot.")
-            PhoneSessionDelegate.playDoublePinchHaptic()
-            syncService?.send(.terminalInput(.enter))
+            service?.send(.terminalInput(.enter))
+            replyHandler?(["status": "accepted"])
+            walkieConnectivityLogger.info("Accepted fresh double pinch over \(transport, privacy: .public). Forwarding as Enter to Pilot.")
+            Task { @MainActor in
+                PhoneSessionDelegate.playDoublePinchHaptic()
+            }
             return true
         }
     }
 
     @MainActor
     private static func playDoublePinchHaptic() {
-        copilotConnectivityLogger.info("Playing double pinch haptic feedback.")
-        let feedback = UINotificationFeedbackGenerator()
-        feedback.prepare()
-        feedback.notificationOccurred(.success)
+        walkieConnectivityLogger.info("Playing double pinch haptic feedback.")
+        doublePinchFeedback.prepare()
+        doublePinchFeedback.notificationOccurred(.success)
     }
 
     @MainActor
     private func updateWatchReachability(_ isReachable: Bool) {
-        self.isWatchReachable = isReachable
+        if self.isWatchReachable != isReachable {
+            self.isWatchReachable = isReachable
+        }
+    }
+}
+
+/// Holds the lazily-created `PeerSyncService` so `WalkieApp.init()` performs
+/// zero synchronous Keychain or `MCSession` work before `app_init` / Frame 1.
+@MainActor
+@Observable
+final class WalkieSyncStore {
+    private(set) var service: PeerSyncService?
+
+    init(service: PeerSyncService? = nil) {
+        self.service = service
+    }
+
+    @discardableResult
+    func ensureService(displayName: @autoclosure () -> String = UIDevice.current.name) -> PeerSyncService {
+        if let service { return service }
+        let created = PeerSyncService(role: .browser, displayName: displayName())
+        service = created
+        return created
     }
 }
 
 @main
 struct WalkieApp: App {
-    @State private var buildMonitor = BuildActivityController()
-    @StateObject private var dashboardActivities: DashboardActivityController
-    @State private var syncService = PeerSyncService(
-        role: .browser,
-        displayName: UIDevice.current.name
-    )
-    @State private var phoneSessionDelegate = PhoneSessionDelegate()
+    @State private var buildMonitor: BuildActivityController
+    @State private var syncStore: WalkieSyncStore
+    @State private var phoneSessionDelegate: PhoneSessionDelegate
+    private let demoMode: Bool
 
     var body: some Scene {
         WindowGroup {
             ContentView(
-                syncService: syncService,
+                syncStore: syncStore,
                 watchDelegate: phoneSessionDelegate,
                 buildMonitor: buildMonitor,
-                dashboardActivities: dashboardActivities
+                demoMode: demoMode
             )
             .task {
-                phoneSessionDelegate.syncService = syncService
+                guard !demoMode else { return }
+                await StartupBenchmarkProbe.waitForFirstFrameCommit()
+                guard !Task.isCancelled else { return }
+                activateWatchAndNotifications()
             }
             .onAppear {
                 StartupBenchmarkProbe.shared.mark("root_appear")
@@ -255,35 +351,42 @@ struct WalkieApp: App {
 
     init() {
         StartupBenchmarkProbe.shared.mark("app_init")
-        _dashboardActivities = StateObject(
-            wrappedValue: DashboardActivityController(urlScheme: "walkie")
-        )
+        // Skip live connectivity & permission prompts in demo mode so captured
+        // screenshots render cleanly without covering the UI. Check launch
+        // arguments directly too, since UserDefaults argument domain may not
+        // be applied yet this early.
+        let demoMode = UserDefaults.standard.bool(forKey: "demoMode")
+            || ProcessInfo.processInfo.arguments.contains("-demoMode")
+        self.demoMode = demoMode
+
+        _buildMonitor = State(initialValue: BuildActivityController())
+        _syncStore = State(initialValue: WalkieSyncStore())
         let delegate = PhoneSessionDelegate()
         _phoneSessionDelegate = State(initialValue: delegate)
 
-        let notificationCenter = UNUserNotificationCenter.current()
-        notificationCenter.delegate = delegate
+        if !demoMode {
+            // Wire delegates synchronously so background launches never miss
+            // callbacks; defer activate() and requestAuthorization IPC past Frame 1.
+            UNUserNotificationCenter.current().delegate = delegate
+            if WCSession.isSupported() {
+                WCSession.default.delegate = delegate
+            }
+        }
+    }
 
+    private func activateWatchAndNotifications() {
         if WCSession.isSupported() {
-            copilotConnectivityLogger.info("Activating default WCSession for Walkie.")
-            WCSession.default.delegate = delegate
+            walkieConnectivityLogger.info("Activating default WCSession for Walkie.")
             WCSession.default.activate()
         } else {
-            copilotConnectivityLogger.error("WCSession is not supported on this device.")
+            walkieConnectivityLogger.error("WCSession is not supported on this device.")
         }
 
-        // Skip the permission prompt in demo mode so it doesn't cover the UI in
-        // captured screenshots. Check the launch arguments directly too, since
-        // the UserDefaults argument domain may not be applied yet this early.
-        let demoMode = UserDefaults.standard.bool(forKey: "demoMode")
-            || ProcessInfo.processInfo.arguments.contains("-demoMode")
-        if !demoMode {
-            notificationCenter.requestAuthorization(options: [.alert, .sound, .badge]) { granted, error in
-                if let error {
-                    copilotConnectivityLogger.error("Notification authorization failed: \(error.localizedDescription, privacy: .public)")
-                } else {
-                    copilotConnectivityLogger.info("Notification authorization granted=\(granted, privacy: .public)")
-                }
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { granted, error in
+            if let error {
+                walkieConnectivityLogger.error("Notification authorization failed: \(error.localizedDescription, privacy: .public)")
+            } else {
+                walkieConnectivityLogger.info("Notification authorization granted=\(granted, privacy: .public)")
             }
         }
     }

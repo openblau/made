@@ -11,11 +11,12 @@ final class CopilotWorkspaceViewController: UIViewController {
     private var paneViews: [UUID: CopilotPaneView] = [:]
     private var sizeConstraints: [NSLayoutConstraint] = []
     private var renderedWorkspace: CopilotSync.Workspace?
-    private var observer: NSObjectProtocol?
+    private var observer: (any NSObjectProtocol)?
+    private var needsRender = false
     private lazy var inspectorButton = UIBarButtonItem(
         image: UIImage(systemName: "sidebar.trailing"), style: .plain, target: self, action: #selector(inspectorTapped)
     )
-    private lazy var addButton = UIBarButtonItem(image: UIImage(systemName: "plus"), menu: nil)
+    private lazy var addButton = UIBarButtonItem(image: UIImage(systemName: "plus"), menu: makeAddPaneMenu())
 
     init(store: CopilotStore) {
         self.store = store
@@ -24,6 +25,12 @@ final class CopilotWorkspaceViewController: UIViewController {
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { nil }
+
+    isolated deinit {
+        if let observer {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -48,10 +55,19 @@ final class CopilotWorkspaceViewController: UIViewController {
             stack.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -inset),
         ])
 
-        observer = NotificationCenter.default.addObserver(forName: CopilotStore.didChange, object: store, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.render() }
+        observer = NotificationCenter.default.addObserver(forName: CopilotStore.didChange, object: store, queue: .main) { [weak self] notification in
+            let changes = CopilotStore.changes(from: notification)
+            MainActor.assumeIsolated { self?.storeChanged(changes) }
         }
         render()
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        if needsRender {
+            needsRender = false
+            render()
+        }
     }
 
     func setInspectorVisible(_ visible: Bool) {
@@ -59,6 +75,25 @@ final class CopilotWorkspaceViewController: UIViewController {
     }
 
     @objc private func inspectorTapped() { onToggleInspector() }
+
+    private func makeAddPaneMenu() -> UIMenu {
+        UIMenu(children: CopilotSync.PaneKind.allCases.filter(\.canBeAddedRemotely).map { kind in
+            UIAction(title: kind.displayName, image: UIImage(systemName: kind.systemImageName)) { [weak self] _ in
+                guard let self, let workspace = self.store.selectedWorkspace else { return }
+                self.store.addPane(kind, to: workspace)
+            }
+        })
+    }
+
+    private func storeChanged(_ changes: CopilotStore.Change) {
+        let relevant: CopilotStore.Change = [.state, .selection, .connection]
+        guard !changes.isDisjoint(with: relevant) else { return }
+        if view.window == nil {
+            needsRender = true
+            return
+        }
+        render()
+    }
 
     // MARK: - Rendering
 
@@ -69,7 +104,7 @@ final class CopilotWorkspaceViewController: UIViewController {
             title = nil
             navigationItem.subtitle = nil
             addButton.isEnabled = false
-            setPanes([], axis: .vertical)
+            if !paneViews.isEmpty { setPanes([], axis: .vertical) }
             var configuration = UIContentUnavailableConfiguration.empty()
             configuration.image = UIImage(systemName: store.isConnected ? "square.stack.3d.up" : "antenna.radiowaves.left.and.right")
             configuration.text = store.isConnected ? "No Workspace Selected" : "Searching for Pilot"
@@ -79,19 +114,14 @@ final class CopilotWorkspaceViewController: UIViewController {
             contentUnavailableConfiguration = configuration
             return
         }
-        contentUnavailableConfiguration = nil
-        title = workspace.name
-        navigationItem.subtitle = store.isConnected ? workspace.branch.map { "⑂ \($0)" } : "Offline · last synced state"
-        addButton.isEnabled = store.isConnected && workspace.panes.count < CopilotSync.maxPanesPerWorkspace
-        addButton.menu = UIMenu(children: CopilotSync.PaneKind.allCases.filter(\.canBeAddedRemotely).map { kind in
-            UIAction(title: kind.displayName, image: UIImage(systemName: kind.systemImageName)) { [store] _ in
-                store.addPane(kind, to: workspace)
-            }
-        })
+        if contentUnavailableConfiguration != nil { contentUnavailableConfiguration = nil }
+        if title != workspace.name { title = workspace.name }
+        let subtitle = store.isConnected ? workspace.branch.map { "⑂ \($0)" } : "Offline · last synced state"
+        if navigationItem.subtitle != subtitle { navigationItem.subtitle = subtitle }
+        let canAdd = store.isConnected && workspace.panes.count < CopilotSync.maxPanesPerWorkspace
+        if addButton.isEnabled != canAdd { addButton.isEnabled = canAdd }
 
-        if renderedWorkspace?.panes.map(\.id) != workspace.panes.map(\.id) || renderedWorkspace?.axis != workspace.axis
-            || renderedWorkspace?.panes.map(\.sizeFraction) != workspace.panes.map(\.sizeFraction)
-            || renderedWorkspace?.panes.map(\.isCollapsed) != workspace.panes.map(\.isCollapsed) {
+        if Self.layoutDiffers(from: renderedWorkspace, to: workspace) {
             setPanes(workspace.panes, axis: workspace.axis)
         }
         renderedWorkspace = workspace
@@ -102,6 +132,22 @@ final class CopilotWorkspaceViewController: UIViewController {
                 canClose: store.isConnected, isOffline: !store.isConnected
             )
         }
+    }
+
+    private static func layoutDiffers(from previous: CopilotSync.Workspace?, to next: CopilotSync.Workspace) -> Bool {
+        guard let previous,
+              previous.axis == next.axis,
+              previous.panes.count == next.panes.count else { return true }
+        for index in next.panes.indices {
+            let oldPane = previous.panes[index]
+            let newPane = next.panes[index]
+            if oldPane.id != newPane.id
+                || oldPane.sizeFraction != newPane.sizeFraction
+                || oldPane.isCollapsed != newPane.isCollapsed {
+                return true
+            }
+        }
+        return false
     }
 
     /// Pilot's "vertical" axis puts panes side by side, split by vertical
@@ -166,6 +212,14 @@ final class CopilotWorkspaceViewController: UIViewController {
 final class CopilotPaneView: UIView {
     static let headerHeight: CGFloat = 44
 
+    private struct RenderState: Equatable {
+        let pane: CopilotSync.Pane
+        let job: CopilotSync.Job?
+        let isSelected: Bool
+        let canClose: Bool
+        let isOffline: Bool
+    }
+
     var onSelect: () -> Void = {}
     var onClose: () -> Void = {}
 
@@ -179,6 +233,7 @@ final class CopilotPaneView: UIView {
     private let detailLabel = UILabel()
     private let statusLabel = UILabel()
     private let noteLabel = UILabel()
+    private var renderedState: RenderState?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -263,11 +318,19 @@ final class CopilotPaneView: UIView {
     required init?(coder: NSCoder) { nil }
 
     func configure(pane: CopilotSync.Pane, job: CopilotSync.Job?, isSelected: Bool, canClose: Bool, isOffline: Bool) {
-        icon.image = UIImage(systemName: pane.kind.systemImageName)
+        let nextState = RenderState(pane: pane, job: job, isSelected: isSelected, canClose: canClose, isOffline: isOffline)
+        guard nextState != renderedState else { return }
+        let previous = renderedState
+        renderedState = nextState
+
+        if previous?.pane.kind != pane.kind {
+            let symbolImage = UIImage(systemName: pane.kind.systemImageName)
+            icon.image = symbolImage
+            glyph.image = symbolImage
+            kindLabel.text = pane.kind.displayName
+        }
         titleLabel.text = pane.title
         closeButton.isHidden = !canClose
-        glyph.image = UIImage(systemName: pane.kind.systemImageName)
-        kindLabel.text = pane.kind.displayName
         detailLabel.text = pane.detail
         detailLabel.isHidden = pane.detail == nil
         if let job {
@@ -277,8 +340,10 @@ final class CopilotPaneView: UIView {
         statusLabel.isHidden = job == nil
         noteLabel.text = isOffline ? "Last state synced from Pilot" : Self.note(for: pane.kind)
         body.isHidden = pane.isCollapsed
-        layer.borderColor = (isSelected ? UIColor.tintColor : UIColor.separator).resolvedColor(with: traitCollection).cgColor
-        layer.borderWidth = isSelected ? 2 : 1
+        if previous == nil || previous?.isSelected != isSelected {
+            layer.borderColor = (isSelected ? UIColor.tintColor : UIColor.separator).resolvedColor(with: traitCollection).cgColor
+            layer.borderWidth = isSelected ? 2 : 1
+        }
         header.accessibilityLabel = "\(pane.title), \(pane.kind.displayName)" + (isSelected ? ", selected" : "")
     }
 

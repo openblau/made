@@ -1,5 +1,4 @@
 import AppKit
-import Observation
 
 @MainActor
 final class RunnersViewController: NSViewController, PilotPanePresenting, PilotPageToolbarProviding, PilotPageTitleProviding, NSSearchFieldDelegate,
@@ -13,21 +12,80 @@ final class RunnersViewController: NSViewController, PilotPanePresenting, PilotP
     private(set) var pageSubtitle: String?
     var onPageTitleChange: (() -> Void)?
     private let error = RRUI.label("", size: 12, color: .systemOrange)
-    private let search = NSSearchField(string: "")
-    private let layoutPicker = NSSegmentedControl(labels: ["3D Fleet", "Compact", "Cards"], trackingMode: .selectOne, target: nil, action: nil)
-    private let refresh = PilotRefreshButton(help: "Refresh", diameter: PilotToolbarGroups.capsuleHeight,
-                                               scalesWithZoom: false, action: {})
-    private let filters = PilotToolbarGroups()
-    private let actions = PilotToolbarGroups(trailingActions: true)
-    var pageToolbarView: NSView { loadViewIfNeeded(); return filters }
-    var pageToolbarTrailingView: NSView? { loadViewIfNeeded(); return actions }
+    private lazy var search: NSSearchField = {
+        let field = NSSearchField(string: "")
+        field.placeholderString = "Filter runners"
+        field.setAccessibilityLabel("Filter runners")
+        field.delegate = self
+        field.sendsSearchStringImmediately = true
+        field.widthAnchor.constraint(greaterThanOrEqualToConstant: 120).isActive = true
+        field.widthAnchor.constraint(lessThanOrEqualToConstant: 240).isActive = true
+        let preferredSearchWidth = field.widthAnchor.constraint(equalToConstant: 180)
+        preferredSearchWidth.priority = .defaultHigh
+        preferredSearchWidth.isActive = true
+        return field
+    }()
+    private lazy var layoutPicker: NSSegmentedControl = {
+        let control = NSSegmentedControl(labels: ["3D Fleet", "Compact", "Cards"], trackingMode: .selectOne, target: self, action: #selector(changeLayout))
+        control.selectedSegment = RunnerLayout.allCases.firstIndex(of: layout) ?? 0
+        control.setAccessibilityLabel("Runner layout")
+        // The layouts are views of the same fleet, so they read as tabs.
+        if #available(macOS 27.0, *) { control.role = .tabs } else { control.segmentStyle = .capsule }
+        control.controlSize = .small
+        return control
+    }()
+    private lazy var refresh = PilotRefreshButton(help: "Refresh", diameter: PilotToolbarGroups.capsuleHeight,
+                                                  scalesWithZoom: false) { [weak self] in self?.refreshSelected() }
+    private lazy var filters: PilotToolbarGroups = {
+        let groups = PilotToolbarGroups()
+        groups.setAccessibilityIdentifier("runners.toolbar-controls")
+        // The layout tabs stay centered; the filter and refresh sit at the
+        // toolbar's trailing edge.
+        groups.setGroups([[layoutPicker]])
+        return groups
+    }()
+    private lazy var actions: PilotToolbarGroups = {
+        let groups = PilotToolbarGroups(trailingActions: true)
+        groups.setAccessibilityIdentifier("runners.toolbar-actions")
+        let add = RRButton("Add Source", symbol: "plus") { [weak self] in self?.addSource() }
+        add.isBordered = false
+        add.isEnabled = isLive
+        groups.setGroups([[add], [search]])
+        groups.spacing = PilotPageLayout.sectionGap
+        // The refresh circle is its own glass surface; wrapping it in a group
+        // capsule would stack two glass layers.
+        groups.addArrangedSubview(refresh)
+        return groups
+    }()
+    private var filtersLoaded = false
+    private var actionsLoaded = false
+    var pageToolbarView: NSView {
+        loadViewIfNeeded()
+        filtersLoaded = true
+        layoutPicker.selectedSegment = RunnerLayout.allCases.firstIndex(of: layout) ?? 0
+        return filters
+    }
+    var pageToolbarTrailingView: NSView? {
+        loadViewIfNeeded()
+        actionsLoaded = true
+        syncToolbarActions()
+        return actions
+    }
     private let body = NSView()
     private let collection = NSCollectionView()
     private let collectionScroll = NSScrollView()
     private let collectionLayout = NSCollectionViewFlowLayout()
     private lazy var fleet = RunnerFleetViewController()
     private var visibleRunners: [GitHubRunner] = []
-    private var rowSignatures: [String] = []
+    private struct RowSignature: Equatable {
+        let id: Int
+        let name: String
+        let hardware: RunnerHardware
+        let state: GitHubRunner.State
+        let labels: [GitHubRunner.Label]
+        let layout: RunnerLayout
+    }
+    private var rowSignatures: [RowSignature] = []
     private var active = false
     private var refreshTask: Task<Void, Never>?
     private var previousScope: String?
@@ -60,36 +118,6 @@ final class RunnersViewController: NSViewController, PilotPanePresenting, PilotP
         tabs.alignment = .centerY
         tabs.spacing = PilotPageLayout.controlGap
         tabStrip.setAccessibilityIdentifier("runners.sources")
-        search.placeholderString = "Filter runners"
-        search.setAccessibilityLabel("Filter runners")
-        search.delegate = self
-        search.sendsSearchStringImmediately = true
-        search.widthAnchor.constraint(greaterThanOrEqualToConstant: 120).isActive = true
-        search.widthAnchor.constraint(lessThanOrEqualToConstant: 240).isActive = true
-        let preferredSearchWidth = search.widthAnchor.constraint(equalToConstant: 180)
-        preferredSearchWidth.priority = .defaultHigh
-        preferredSearchWidth.isActive = true
-        layoutPicker.target = self
-        layoutPicker.action = #selector(changeLayout)
-        layoutPicker.selectedSegment = RunnerLayout.allCases.firstIndex(of: layout) ?? 0
-        layoutPicker.setAccessibilityLabel("Runner layout")
-        refresh.action = { [weak self] in self?.refreshSelected() }
-        filters.setAccessibilityIdentifier("runners.toolbar-controls")
-        // The layouts are views of the same fleet, so they read as tabs.
-        if #available(macOS 27.0, *) { layoutPicker.role = .tabs } else { layoutPicker.segmentStyle = .capsule }
-        layoutPicker.controlSize = .small
-        // The layout tabs stay centered; the filter and refresh sit at the
-        // toolbar's trailing edge.
-        filters.setGroups([[layoutPicker]])
-        actions.setAccessibilityIdentifier("runners.toolbar-actions")
-        let add = RRButton("Add Source", symbol: "plus") { [weak self] in self?.addSource() }
-        add.isBordered = false
-        add.isEnabled = isLive
-        actions.setGroups([[add], [search]])
-        actions.spacing = PilotPageLayout.sectionGap
-        // The refresh circle is its own glass surface; wrapping it in a group
-        // capsule would stack two glass layers.
-        actions.addArrangedSubview(refresh)
         let insets = PilotPageLayout.listInsets
         let header = RRUI.stack([tabStrip, error], spacing: PilotPageLayout.sectionGap)
         header.edgeInsets = NSEdgeInsets(top: insets.top, left: insets.left, bottom: 0, right: insets.right)
@@ -116,11 +144,21 @@ final class RunnersViewController: NSViewController, PilotPanePresenting, PilotP
         zoomObservation = RRZoomObservation { [weak self] in
             guard let self else { return }
             RRUI.zoomControls(in: self.view)
-            RRUI.zoomControls(in: self.filters)
+            if self.filtersLoaded { RRUI.zoomControls(in: self.filters) }
+            for case let item as RunnerCollectionItem in self.collection.visibleItems() {
+                item.refreshZoom()
+            }
             self.tabStrip.needsLayout = true
             self.updateCollectionSize()
         }
         render()
+    }
+
+    private func syncToolbarActions() {
+        guard actionsLoaded else { return }
+        if search.stringValue != store.searchText { search.stringValue = store.searchText }
+        refresh.isEnabled = isLive && !store.isRefreshing
+        refresh.isRefreshing = store.isRefreshing
     }
 
     override func viewWillAppear() { super.viewWillAppear(); updatePresentation(isActive: true, isSelected: true) }
@@ -166,9 +204,7 @@ final class RunnersViewController: NSViewController, PilotPanePresenting, PilotP
             pageSubtitle = status
             onPageTitleChange?()
         }
-        if search.stringValue != store.searchText { search.stringValue = store.searchText }
-        refresh.isEnabled = isLive && !store.isRefreshing
-        refresh.isRefreshing = store.isRefreshing
+        syncToolbarActions()
         error.stringValue = store.snapshot.error.map { $0 + (store.snapshot.updatedAt == nil ? "" : " Showing the last successful refresh.") } ?? ""
         error.isHidden = error.stringValue.isEmpty
         if previousScope != store.selectedScopeID {
@@ -193,18 +229,33 @@ final class RunnersViewController: NSViewController, PilotPanePresenting, PilotP
             fleet.setPresentationActive(active)
         } else {
             if fleet.parent != nil { fleet.setPresentationActive(false) }
-            let oldIDs = visibleRunners.map(\.id)
-            let signatures = runners.map { runner in
-                "\(runner.id)|\(store.displayName(for: runner))|\(store.hardware(for: runner).rawValue)|\(runner.state.rawValue)|\(runner.labels.map(\.name).joined(separator: ","))|\(layout.rawValue)"
+            let sameOrder = visibleRunners.count == runners.count
+                && zip(visibleRunners, runners).allSatisfy { $0.id == $1.id }
+            var signatures: [RowSignature] = []
+            signatures.reserveCapacity(runners.count)
+            for runner in runners {
+                signatures.append(RowSignature(
+                    id: runner.id,
+                    name: store.displayName(for: runner),
+                    hardware: store.hardware(for: runner),
+                    state: runner.state,
+                    labels: runner.labels,
+                    layout: layout
+                ))
             }
             visibleRunners = runners
             show(collectionScroll)
             updateCollectionSize()
-            if oldIDs != runners.map(\.id) {
+            if !sameOrder {
                 collection.reloadData()
             } else {
-                let changes = signatures.indices.filter { !rowSignatures.indices.contains($0) || signatures[$0] != rowSignatures[$0] }
-                collection.reloadItems(at: Set(changes.map { IndexPath(item: $0, section: 0) }))
+                var changedIndexPaths: Set<IndexPath> = []
+                for index in signatures.indices where !rowSignatures.indices.contains(index) || signatures[index] != rowSignatures[index] {
+                    changedIndexPaths.insert(IndexPath(item: index, section: 0))
+                }
+                if !changedIndexPaths.isEmpty {
+                    collection.reloadItems(at: changedIndexPaths)
+                }
             }
             rowSignatures = signatures
         }
@@ -366,74 +417,122 @@ private enum RunnerLayout: String, CaseIterable {
 }
 
 @MainActor
+private final class RunnerCardLabel: NSTextField {
+    var baseFontSize: CGFloat
+    var fontWeight: NSFont.Weight
+
+    init(size: CGFloat = 13, weight: NSFont.Weight = .regular, color: NSColor = .labelColor) {
+        self.baseFontSize = size
+        self.fontWeight = weight
+        super.init(frame: .zero)
+        textColor = color
+        isEditable = false
+        isSelectable = false
+        isBordered = false
+        drawsBackground = false
+        lineBreakMode = .byWordWrapping
+        maximumNumberOfLines = 0
+        setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        refreshZoom()
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func refreshZoom() {
+        font = PilotTypography.font(size: baseFontSize, weight: fontWeight)
+        invalidateIntrinsicContentSize()
+    }
+}
+
+@MainActor
+private final class RunnerCardEditButton: NSButton {
+    var onAction: () -> Void = {}
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        title = ""
+        bezelStyle = .rounded
+        borderShape = .circle
+        controlSize = .small
+        image = RunnerImageCache.pencil
+        imagePosition = .imageOnly
+        toolTip = "Edit Device…"
+        target = self
+        action = #selector(invoke)
+        translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            widthAnchor.constraint(equalToConstant: 26),
+            heightAnchor.constraint(equalToConstant: 26),
+        ])
+        setContentHuggingPriority(.required, for: .horizontal)
+    }
+
+    required init?(coder: NSCoder) { nil }
+    @objc private func invoke() { onAction() }
+}
+
+@MainActor
 private final class RunnerCollectionItem: NSCollectionViewItem {
     static let identifier = NSUserInterfaceItemIdentifier("runner.card")
     private var hoverTask: Task<Void, Never>?
     private var popover: NSPopover?
+    private var builtCompactMode: Bool?
 
-    override func loadView() { view = RunnerCardSurface() }
-    override func prepareForReuse() { super.prepareForReuse(); stopHover() }
-    func stopHover() { hoverTask?.cancel(); hoverTask = nil; popover?.close(); popover = nil }
+    private let hardwareImageView: NSImageView = {
+        let view = NSImageView()
+        view.imageScaling = .scaleProportionallyUpOrDown
+        view.contentTintColor = .labelColor
+        return view
+    }()
+    private lazy var imageWidth = hardwareImageView.widthAnchor.constraint(equalToConstant: 58)
+    private lazy var imageHeight = hardwareImageView.heightAnchor.constraint(equalToConstant: 58)
+    private let headingLabel = RunnerCardLabel(size: 15, weight: .semibold)
+    private let statusLabel = RunnerCardLabel(size: 11, weight: .medium)
+    private let hardwareLabel = RunnerCardLabel(size: 12, color: .secondaryLabelColor)
+    private let platformLabel = RunnerCardLabel(size: 11, color: .secondaryLabelColor)
+    private let labelsLabel = RunnerCardLabel(size: 11, color: .secondaryLabelColor)
+    private let rawNameLabel = RunnerCardLabel(size: 11, color: .secondaryLabelColor)
+    private let editButton = RunnerCardEditButton()
+    private var rootStack: NSStackView?
+    private var editMenuItem: RRMenuItem?
 
-    func configure(runner: GitHubRunner, name: String, hardware: RunnerHardware, compact: Bool, canEdit: Bool, edit: @escaping () -> Void) {
-        stopHover()
-        let surface = view as! RunnerCardSurface
-        for child in surface.subviews { child.removeFromSuperview() }
-        let image = runnerImage(hardware, size: compact ? 44 : 58)
-        let heading = RRUI.label(name, size: compact ? 13 : 15, weight: .semibold)
-        heading.maximumNumberOfLines = 1
-        heading.lineBreakMode = .byTruncatingMiddle
-        heading.toolTip = name
-        let status = RRUI.label("● \(runner.state.rawValue)", size: 11, weight: .medium, color: runner.state.fleetColor)
-        let editButton = RRButton("", symbol: "pencil") { [weak self] in self?.stopHover(); edit() }
-        editButton.isEnabled = canEdit
-        editButton.setAccessibilityLabel("Edit \(name)")
-        editButton.toolTip = "Edit Device…"
-        // A fixed round button pinned to the card's trailing edge, not floating
-        // after the status text at whatever width the name happens to be.
-        editButton.borderShape = .circle
-        editButton.controlSize = .small
-        editButton.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            editButton.widthAnchor.constraint(equalToConstant: 26),
-            editButton.heightAnchor.constraint(equalToConstant: 26),
-        ])
-        editButton.setContentHuggingPriority(.required, for: .horizontal)
-        let stack: NSStackView
-        if compact {
-            image.alphaValue = runner.state == .offline ? 0.6 : 1
-            let text = RRUI.stack([heading, status], spacing: 6)
-            text.setContentHuggingPriority(.init(1), for: .horizontal)
-            text.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-            stack = RRUI.stack([image, text, editButton], axis: .horizontal, spacing: 12)
-            stack.distribution = .fill
-        } else {
-            let footer = RRUI.stack([RRUI.label(name == runner.name ? "" : runner.name, size: 11, color: .secondaryLabelColor), RRUI.spacer(), editButton], axis: .horizontal)
-            footer.distribution = .fill
-            let labels = RRUI.label(runner.labels.map(\.name).joined(separator: " · "), size: 11, color: .secondaryLabelColor)
-            labels.maximumNumberOfLines = 2
-            labels.toolTip = runner.labels.map(\.name).joined(separator: ", ")
-            stack = RRUI.stack([
-                RRUI.stack([image, RRUI.spacer(), status], axis: .horizontal), heading,
-                RRUI.label(hardware.title, size: 12, color: .secondaryLabelColor),
-                RRUI.label([runner.platform, runner.architecture].compactMap { $0 }.joined(separator: " · "), size: 11, color: .secondaryLabelColor),
-                labels, footer,
-            ], spacing: 8)
-            footer.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+    private var currentRunner: GitHubRunner?
+    private var currentName = ""
+    private var currentHardware: RunnerHardware = .mac
+    private var isCompactMode = false
+    private var onEdit: (() -> Void)?
+
+    override func loadView() {
+        let surface = RunnerCardSurface()
+        view = surface
+        headingLabel.maximumNumberOfLines = 1
+        headingLabel.lineBreakMode = .byTruncatingMiddle
+        labelsLabel.maximumNumberOfLines = 2
+        imageWidth.isActive = true
+        imageHeight.isActive = true
+        editButton.onAction = { [weak self] in
+            self?.stopHover()
+            self?.onEdit?()
         }
-        RRUI.pin(stack, to: surface, inset: 12)
         let menu = NSMenu()
         menu.autoenablesItems = false
-        menu.addItem(RRMenuItem("Edit Device…", enabled: canEdit) { [weak self] in self?.stopHover(); edit() })
+        let item = RRMenuItem("Edit Device…", enabled: true) { [weak self] in
+            self?.stopHover()
+            self?.onEdit?()
+        }
+        menu.addItem(item)
+        editMenuItem = item
         surface.menu = menu
-        surface.onDoubleClick = edit
         surface.setAccessibilityRole(.button)
-        surface.setAccessibilityLabel("\(name), \(hardware.title), \(runner.state.rawValue)")
-        surface.onHover = { [weak self, weak surface, weak editButton] inside, point in
+        surface.onDoubleClick = { [weak self] in self?.onEdit?() }
+        surface.onHover = { [weak self, weak surface] inside, point in
             guard let self else { return }
             self.stopHover()
-            guard compact, inside, let surface,
-                  !(editButton.map { $0.bounds.contains($0.convert(point, from: surface)) } ?? false) else { return }
+            guard self.isCompactMode, inside, let surface,
+                  !self.editButton.bounds.contains(self.editButton.convert(point, from: surface)),
+                  let runner = self.currentRunner else { return }
+            let name = self.currentName
+            let hardware = self.currentHardware
             self.hoverTask = Task { @MainActor [weak self, weak surface] in
                 try? await Task.sleep(for: .milliseconds(450))
                 guard !Task.isCancelled, let self, let surface, surface.window != nil else { return }
@@ -444,6 +543,98 @@ private final class RunnerCollectionItem: NSCollectionViewItem {
                 popover.show(relativeTo: surface.bounds, of: surface, preferredEdge: .maxY)
             }
         }
+    }
+
+    override func prepareForReuse() { super.prepareForReuse(); stopHover() }
+    func stopHover() { hoverTask?.cancel(); hoverTask = nil; popover?.close(); popover = nil }
+
+    func refreshZoom() {
+        headingLabel.refreshZoom()
+        statusLabel.refreshZoom()
+        hardwareLabel.refreshZoom()
+        platformLabel.refreshZoom()
+        labelsLabel.refreshZoom()
+        rawNameLabel.refreshZoom()
+    }
+
+    private func ensureLayout(compact: Bool, in surface: RunnerCardSurface) {
+        guard builtCompactMode != compact else { return }
+        builtCompactMode = compact
+        rootStack?.removeFromSuperview()
+        for child in [hardwareImageView, headingLabel, statusLabel, hardwareLabel, platformLabel, labelsLabel, rawNameLabel, editButton] as [NSView] {
+            child.removeFromSuperview()
+        }
+        let imageSize: CGFloat = compact ? 44 : 58
+        imageWidth.constant = imageSize
+        imageHeight.constant = imageSize
+        headingLabel.baseFontSize = compact ? 13 : 15
+        headingLabel.refreshZoom()
+
+        let stack: NSStackView
+        if compact {
+            let text = RRUI.stack([headingLabel, statusLabel], spacing: 6)
+            text.setContentHuggingPriority(.init(1), for: .horizontal)
+            text.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            stack = RRUI.stack([hardwareImageView, text, editButton], axis: .horizontal, spacing: 12)
+            stack.distribution = .fill
+        } else {
+            let footer = RRUI.stack([rawNameLabel, RRUI.spacer(), editButton], axis: .horizontal)
+            footer.distribution = .fill
+            stack = RRUI.stack([
+                RRUI.stack([hardwareImageView, RRUI.spacer(), statusLabel], axis: .horizontal),
+                headingLabel,
+                hardwareLabel,
+                platformLabel,
+                labelsLabel,
+                footer,
+            ], spacing: 8)
+            footer.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        }
+        RRUI.pin(stack, to: surface, inset: 12)
+        rootStack = stack
+    }
+
+    func configure(runner: GitHubRunner, name: String, hardware: RunnerHardware, compact: Bool, canEdit: Bool, edit: @escaping () -> Void) {
+        stopHover()
+        guard let surface = view as? RunnerCardSurface else { return }
+        currentRunner = runner
+        currentName = name
+        currentHardware = hardware
+        isCompactMode = compact
+        onEdit = edit
+        ensureLayout(compact: compact, in: surface)
+
+        hardwareImageView.image = RunnerImageCache.image(for: hardware)
+        hardwareImageView.setAccessibilityLabel(hardware.title)
+        hardwareImageView.alphaValue = compact && runner.state == .offline ? 0.6 : 1
+
+        headingLabel.stringValue = name
+        headingLabel.toolTip = name
+        statusLabel.stringValue = "● \(runner.state.rawValue)"
+        statusLabel.textColor = runner.state.fleetColor
+        editButton.isEnabled = canEdit
+        editButton.setAccessibilityLabel("Edit \(name)")
+        editMenuItem?.isEnabled = canEdit
+
+        if !compact {
+            hardwareLabel.stringValue = hardware.title
+            if let architecture = runner.architecture {
+                platformLabel.stringValue = "\(runner.platform) · \(architecture)"
+            } else {
+                platformLabel.stringValue = runner.platform
+            }
+            if runner.labels.isEmpty {
+                labelsLabel.stringValue = ""
+                labelsLabel.toolTip = ""
+            } else {
+                let labelNames = runner.labels.map(\.name)
+                labelsLabel.stringValue = labelNames.joined(separator: " · ")
+                labelsLabel.toolTip = labelNames.joined(separator: ", ")
+            }
+            rawNameLabel.stringValue = name == runner.name ? "" : runner.name
+        }
+
+        surface.setAccessibilityLabel("\(name), \(hardware.title), \(runner.state.rawValue)")
     }
 }
 
@@ -493,9 +684,23 @@ final class RunnerDetailsViewController: NSViewController {
 }
 
 @MainActor
+private enum RunnerImageCache {
+    private static var cache: [RunnerHardware: NSImage] = [:]
+    static let pencil = NSImage(systemSymbolName: "pencil", accessibilityDescription: "Edit Device")
+
+    static func image(for hardware: RunnerHardware) -> NSImage? {
+        if let cached = cache[hardware] { return cached }
+        let resolved = hardware.assetName.flatMap { NSImage(named: $0) }
+            ?? NSImage(systemSymbolName: hardware.symbol, accessibilityDescription: hardware.title)
+        if let resolved { cache[hardware] = resolved }
+        return resolved
+    }
+}
+
+@MainActor
 private func runnerImage(_ hardware: RunnerHardware, size: CGFloat) -> NSImageView {
     let view = NSImageView()
-    view.image = hardware.assetName.flatMap { NSImage(named: $0) } ?? NSImage(systemSymbolName: hardware.symbol, accessibilityDescription: hardware.title)
+    view.image = RunnerImageCache.image(for: hardware)
     view.imageScaling = .scaleProportionallyUpOrDown
     view.contentTintColor = .labelColor
     view.widthAnchor.constraint(equalToConstant: size).isActive = true

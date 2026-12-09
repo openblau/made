@@ -218,30 +218,31 @@ final class AgenticUseDailyChartPanel: AgenticUseCardView {
         super.layout()
         let zoom = AgenticUseLayout.zoom
         let compact = bounds.width < 780 * zoom
+        let metaFont = AgenticUseLayout.font(.meta)
         titleLabel.frame.size.width = compact ? max(0, bounds.width - 32) : 180 * zoom
-        metricPicker.font = AgenticUseLayout.font(.meta)
+        if metricPicker.font != metaFont { metricPicker.font = metaFont }
         metricPicker.frame = NSRect(x: compact ? 16 : 196 * zoom, y: compact ? 44 * zoom : 12,
                                    width: min(max(1, bounds.width - 32), 246 * zoom), height: 28 * zoom)
-        stylePicker.font = AgenticUseLayout.font(.meta)
-        granularityPicker.font = AgenticUseLayout.font(.meta)
+        if stylePicker.font != metaFont { stylePicker.font = metaFont }
+        if granularityPicker.font != metaFont { granularityPicker.font = metaFont }
         stylePicker.frame = NSRect(x: max(16, bounds.width - 16 - 148 * zoom), y: compact ? 80 * zoom : 12, width: 148 * zoom, height: 28 * zoom)
         granularityPicker.frame = NSRect(x: max(16, bounds.width - 16 - 258 * zoom), y: compact ? 80 * zoom : 12, width: 104 * zoom, height: 28 * zoom)
         let top: CGFloat = compact ? 118 * zoom : 50 * zoom
         plot.frame = NSRect(x: 8, y: top, width: max(0, bounds.width - 16), height: 270 * zoom)
         let columns = max(1, Int(max(1, bounds.width - 32) / (155 * zoom)))
         let columnWidth = max(1, (bounds.width - 32) / CGFloat(columns))
+        let shareHeight = ceil(metaFont.boundingRectForFont.height)
         for (index, button) in legendButtons.enumerated() {
-            button.font = AgenticUseLayout.font(.meta)
+            if button.font != metaFont { button.font = metaFont }
             button.frame = NSRect(x: 16 + CGFloat(index % columns) * columnWidth,
                                   y: plot.frame.maxY + 8 + CGFloat(index / columns) * 32 * zoom,
                                   width: max(1, columnWidth - 6), height: 27 * zoom)
             if legendShares.indices.contains(index) {
                 let share = legendShares[index]
-                share.font = AgenticUseLayout.font(.meta)
+                if share.font != metaFont { share.font = metaFont }
                 share.textColor = .labelColor
-                let height = ceil(share.font?.boundingRectForFont.height ?? 16)
-                share.frame = NSRect(x: button.bounds.width * 0.45, y: (button.bounds.height - height) / 2,
-                                     width: button.bounds.width * 0.55 - 10 * zoom, height: height)
+                share.frame = NSRect(x: button.bounds.width * 0.45, y: (button.bounds.height - shareHeight) / 2,
+                                     width: button.bounds.width * 0.55 - 10 * zoom, height: shareHeight)
             }
         }
     }
@@ -357,12 +358,16 @@ final class AgenticUseStackedPlot: AgenticUseFlippedView {
         let z = AgenticUseLayout.zoom
         return NSRect(x: 54 * z, y: 10 * z, width: max(1, bounds.width - 70 * z), height: max(1, bounds.height - 45 * z))
     }
+    private static let tooltipHourFormat = Date.FormatStyle.dateTime.month(.abbreviated).day().hour()
+    private static let tooltipDateFormat = Date.FormatStyle.dateTime.month(.abbreviated).day().year()
+    private static let axisHourFormat = Date.FormatStyle.dateTime.hour()
+    private static let axisDayFormat = Date.FormatStyle.dateTime.month(.abbreviated).day()
+
     private func x(_ index: Int) -> CGFloat { plotRect.minX + (CGFloat(index) + 0.5) / CGFloat(max(1, buckets.count)) * plotRect.width }
-    private func y(_ value: Double) -> CGFloat { plotRect.maxY - CGFloat(value / maximum) * plotRect.height }
     private func formatted(_ value: Double) -> String { metric == .tokens ? AgenticUseFormat.tokens(value) : AgenticUseFormat.cost(value) }
     private func dateLabel(_ date: Date) -> String {
-        hourly ? date.formatted(.dateTime.month(.abbreviated).day().hour())
-            : (weekly ? "Week of " : "") + date.formatted(.dateTime.month(.abbreviated).day().year())
+        hourly ? date.formatted(Self.tooltipHourFormat)
+            : (weekly ? "Week of " : "") + date.formatted(Self.tooltipDateFormat)
     }
     override func draw(_ dirtyRect: NSRect) {
         let rect = plotRect
@@ -408,7 +413,7 @@ final class AgenticUseStackedPlot: AgenticUseFlippedView {
         }
         let strideValue = max(1, Int(ceil(CGFloat(buckets.count) / max(1, rect.width / 95))))
         for index in stride(from: 0, to: buckets.count, by: strideValue) {
-            let text = hourly ? buckets[index].formatted(.dateTime.hour()) : buckets[index].formatted(.dateTime.month(.abbreviated).day())
+            let text = hourly ? buckets[index].formatted(Self.axisHourFormat) : buckets[index].formatted(Self.axisDayFormat)
             (text as NSString).draw(in: NSRect(x: x(index) - 30, y: rect.maxY + 8, width: 80, height: 20), withAttributes: attributes)
         }
         if let selected {

@@ -73,7 +73,9 @@ final class DockerStore {
     }
 
     private(set) var engine: Engine = .checking
-    private(set) var containers: [DockerContainerSummary] = []
+    private(set) var containers: [DockerContainerSummary] = [] {
+        didSet { containersRevision &+= 1 }
+    }
     /// True from the first list read of a burst until its follow-up (if any)
     /// lands, so the indicator doesn't blink between the two.
     private(set) var isRefreshing = false
@@ -116,6 +118,15 @@ final class DockerStore {
     @ObservationIgnored private var listTask: Task<Void, Never>?
     @ObservationIgnored private var actionTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var refreshGate = DockerRefreshGate()
+    @ObservationIgnored private var containersRevision: UInt64 = 0
+    @ObservationIgnored private var cachedGroupsKey: GroupsCacheKey?
+    @ObservationIgnored private var cachedGroups: [ContainerGroup] = []
+
+    private struct GroupsCacheKey: Equatable {
+        let containersRevision: UInt64
+        let showsStopped: Bool
+        let searchText: String
+    }
 
     private static let showsStoppedKey = "docker.showsStopped"
     /// Events arrive in bursts — a compose stack coming up fires one per
@@ -426,7 +437,24 @@ final class DockerStore {
     }
 
     var groupedContainers: [ContainerGroup] {
-        groupedContainers(from: visibleContainers)
+        let key = GroupsCacheKey(
+            containersRevision: containersRevision,
+            showsStopped: showsStopped,
+            searchText: searchText
+        )
+        if cachedGroupsKey == key {
+            return cachedGroups
+        }
+        let computed = groupedContainers(from: visibleContainers)
+        cachedGroupsKey = key
+        cachedGroups = computed
+        return computed
+    }
+
+    /// Fingerprint covering the inputs to ``groupedContainers`` so views can
+    /// skip rebuilding row lists on unrelated state changes (e.g. `isRefreshing`).
+    var groupingFingerprint: (revision: UInt64, showsStopped: Bool, searchText: String) {
+        (containersRevision, showsStopped, searchText)
     }
 
     func groupedContainers(from visibleContainers: [DockerContainerSummary]) -> [ContainerGroup] {
@@ -447,7 +475,7 @@ final class DockerStore {
     }
 
     var runningCount: Int {
-        containers.filter { $0.state.isRunning }.count
+        containers.count(where: { $0.state.isRunning })
     }
 
     private static func describe(_ error: any Error) -> String {

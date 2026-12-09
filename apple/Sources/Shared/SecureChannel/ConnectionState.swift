@@ -1,5 +1,3 @@
-import Foundation
-
 /// The peer-to-peer secure channel's connection lifecycle (issue #51).
 ///
 /// The transport drives this state machine as it walks from rendezvous through

@@ -239,19 +239,32 @@ final class EditorDocumentSession {
         var diskModificationDate: Date?
     }
 
-    private(set) var text = ""
+    /// Current document text, pulled lazily from the live editor storage when
+    /// attached so keystrokes never copy or compare multi-megabyte buffers.
+    var text: String {
+        if useLiveTextProvider, let liveTextProvider {
+            return liveTextProvider()
+        }
+        return storedText
+    }
     private(set) var document: Document?
     private(set) var language: CodeLanguage = .default
+    /// Stored `@Observable` dirty flag updated only on clean <-> dirty
+    /// transitions so typing in an already-dirty document does not trigger
+    /// `@Observable` pane refresh storms on every keystroke.
+    private(set) var isDirty = false
     /// Bumped on every buffer change; compared with `savedRevision` for dirtiness.
-    private(set) var revision: UInt64 = 0
-    private(set) var savedRevision: UInt64 = 0
+    @ObservationIgnored private(set) var revision: UInt64 = 0
+    @ObservationIgnored private(set) var savedRevision: UInt64 = 0
     var errorMessage: String?
     /// Drives the "changed on disk" alert after an interactive save conflict.
     var conflictPending = false
 
-    var isDirty: Bool { document != nil && revision != savedRevision }
     var url: URL? { document?.url }
 
+    @ObservationIgnored private var storedText = ""
+    @ObservationIgnored private var useLiveTextProvider = false
+    @ObservationIgnored private var liveTextProvider: (@MainActor () -> String)?
     @ObservationIgnored private let io: any EditorFileIO
     @ObservationIgnored private weak var store: (any EditorFilePathStore)?
     @ObservationIgnored private var loadGeneration: UInt64 = 0
@@ -270,13 +283,54 @@ final class EditorDocumentSession {
 
     // MARK: Editing
 
-    /// Apply text coming from the editor. Returns true when it was a real edit.
+    /// Connects the live editor's text storage so `text` is read lazily on save
+    /// or inspection instead of copying the whole buffer on every keystroke.
+    func attachLiveTextProvider(
+        _ provider: @escaping @MainActor () -> String,
+        releasingStoredCopy: Bool = true
+    ) {
+        liveTextProvider = provider
+        useLiveTextProvider = true
+        if releasingStoredCopy { storedText = "" }
+    }
+
+    /// Disconnects the live editor provider, optionally snapshotting its text
+    /// into `storedText` so an async close-time save survives editor teardown.
+    func detachLiveTextProvider(preservingText: Bool = true) {
+        if preservingText, useLiveTextProvider, let liveTextProvider {
+            storedText = liveTextProvider()
+        }
+        useLiveTextProvider = false
+        liveTextProvider = nil
+    }
+
+    /// O(1) notification from the live text view that a real edit occurred.
+    /// Avoids copying and comparing up to `maxEditableBytes` on the main actor.
+    @discardableResult
+    func recordLiveEdit() -> Bool {
+        guard document != nil else { return false }
+        useLiveTextProvider = true
+        storedText = ""
+        revision &+= 1
+        updateDirtyState()
+        return true
+    }
+
+    /// Apply text coming from programmatic callers or tests. Returns true when
+    /// it was a real edit.
     @discardableResult
     func updateText(_ newText: String) -> Bool {
         guard document != nil, newText != text else { return false }
-        text = newText
+        useLiveTextProvider = false
+        storedText = newText
         revision &+= 1
+        updateDirtyState()
         return true
+    }
+
+    private func updateDirtyState() {
+        let dirty = document != nil && revision != savedRevision
+        if isDirty != dirty { isDirty = dirty }
     }
 
     // MARK: Opening
@@ -409,9 +463,12 @@ final class EditorDocumentSession {
             encoding: file.encoding,
             diskModificationDate: file.modificationDate
         )
-        text = file.contents
+        useLiveTextProvider = false
+        liveTextProvider = nil
+        storedText = file.contents
         revision &+= 1
         savedRevision = revision
+        updateDirtyState()
         language = CodeLanguage.detectLanguageFrom(url: url)
         errorMessage = nil
         conflictPending = false
@@ -480,6 +537,7 @@ final class EditorDocumentSession {
         case .written(let modificationDate):
             if isSameDocument {
                 savedRevision = snapshotRevision
+                updateDirtyState()
                 // Re-baseline so our own write doesn't read back as external.
                 self.document?.diskModificationDate = modificationDate
                 errorMessage = nil

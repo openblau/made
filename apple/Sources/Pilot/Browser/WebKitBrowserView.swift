@@ -484,26 +484,32 @@ final class WebViewRepresentable: NSViewController {
                             BrowserAnnotate.finishSendScript(selectionID: payload.selectionID),
                             in: webView
                         )
-                        let path = BrowserAnnotate.writeScreenshot(image)
-                        let prompt = BrowserAnnotate.buildPrompt(
-                            instruction: payload.instruction,
-                            url: payload.url,
-                            selector: payload.selector,
-                            outerHTML: payload.outerHTML,
-                            rectX: payload.rectX,
-                            rectY: payload.rectY,
-                            rectW: payload.rectW,
-                            rectH: payload.rectH,
-                            screenshotPath: path
-                        )
+                        let cgImage = image?.cgImage(forProposedRect: nil, context: nil, hints: nil)
                         if self.confirmDispatch(instruction: payload.instruction, url: payload.url) {
+                            let path: String?
+                            if let cgImage {
+                                path = await BrowserAnnotate.writeScreenshot(cgImage)
+                            } else {
+                                path = nil
+                            }
+                            let prompt = BrowserAnnotate.buildPrompt(
+                                instruction: payload.instruction,
+                                url: payload.url,
+                                selector: payload.selector,
+                                outerHTML: payload.outerHTML,
+                                rectX: payload.rectX,
+                                rectY: payload.rectY,
+                                rectW: payload.rectW,
+                                rectH: payload.rectH,
+                                screenshotPath: path
+                            )
                             NotificationCenter.default.post(
                                 name: .pilotSendIssuePrompt,
                                 object: nil,
                                 userInfo: dispatch.notificationUserInfo(prompt: prompt)
                             )
                         }
-                        if self.state.annotateMode {
+                        if self.state.annotateMode, self.observedWebView === webView {
                             self.setAnnotateMode(true, in: webView)
                         }
                     }

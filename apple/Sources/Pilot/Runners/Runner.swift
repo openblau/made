@@ -53,20 +53,59 @@ struct RunnerScope: Codable, Hashable, Identifiable, Sendable {
 
     static func parse(_ input: String, kind: Kind) -> RunnerScope? {
         let name = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        let parts = name.split(separator: "/", omittingEmptySubsequences: false)
-        let ownerPattern = kind == .enterprise ? "^[A-Za-z0-9][A-Za-z0-9-]*$" : "^[A-Za-z0-9][A-Za-z0-9-]{0,38}$"
-        guard parts.count == (kind == .repository ? 2 : 1),
-              parts[0].range(of: ownerPattern, options: .regularExpression) != nil else { return nil }
-        if kind == .repository {
-            guard parts[1] != ".", parts[1] != "..",
-                  parts[1].range(of: "^[A-Za-z0-9_.-]{1,100}$", options: .regularExpression) != nil else { return nil }
+        guard !name.isEmpty else { return nil }
+        let bytes = Array(name.utf8)
+        let slashIndex = bytes.firstIndex(of: 0x2F)  // '/'
+        switch kind {
+        case .enterprise:
+            guard slashIndex == nil, isValidOwner(bytes[...], maxLength: nil) else { return nil }
+        case .organization:
+            guard slashIndex == nil, isValidOwner(bytes[...], maxLength: 39) else { return nil }
+        case .repository:
+            guard let slash = slashIndex else { return nil }
+            let owner = bytes[..<slash]
+            let repo = bytes[(slash + 1)...]
+            guard !repo.contains(0x2F),
+                  isValidOwner(owner, maxLength: 39),
+                  isValidRepository(repo) else { return nil }
         }
         return RunnerScope(kind: kind, name: name)
     }
+
+    private static func isASCIIAlnum(_ byte: UInt8) -> Bool {
+        (byte >= 0x30 && byte <= 0x39)
+            || (byte >= 0x41 && byte <= 0x5A)
+            || (byte >= 0x61 && byte <= 0x7A)
+    }
+
+    private static func isValidOwner(_ bytes: ArraySlice<UInt8>, maxLength: Int?) -> Bool {
+        guard let first = bytes.first, isASCIIAlnum(first) else { return false }
+        if let maxLength, bytes.count > maxLength { return false }
+        for byte in bytes.dropFirst() {
+            guard isASCIIAlnum(byte) || byte == 0x2D else { return false }  // '-'
+        }
+        return true
+    }
+
+    private static func isValidRepository(_ bytes: ArraySlice<UInt8>) -> Bool {
+        guard !bytes.isEmpty, bytes.count <= 100 else { return false }
+        if bytes.count == 1, bytes[bytes.startIndex] == 0x2E { return false }  // "."
+        if bytes.count == 2,
+           bytes[bytes.startIndex] == 0x2E,
+           bytes[bytes.index(after: bytes.startIndex)] == 0x2E {
+            return false  // ".."
+        }
+        for byte in bytes {
+            guard isASCIIAlnum(byte) || byte == 0x5F || byte == 0x2E || byte == 0x2D else {
+                return false  // '_', '.', '-'
+            }
+        }
+        return true
+    }
 }
 
-struct GitHubRunner: Decodable, Identifiable, Sendable {
-    struct Label: Decodable, Sendable {
+struct GitHubRunner: Decodable, Equatable, Identifiable, Sendable {
+    struct Label: Decodable, Equatable, Sendable {
         let name: String
         let type: String
     }
@@ -148,8 +187,18 @@ enum RunnerHardware: String, Codable, CaseIterable, Identifiable {
     }
 
     static func inferred(for runner: GitHubRunner) -> RunnerHardware {
-        let text = ([runner.name] + runner.labels.map(\.name)).joined(separator: " ").lowercased()
-        let compact = text.filter(\.isLetter)
+        var totalCapacity = runner.name.utf8.count
+        for label in runner.labels { totalCapacity += 1 + label.name.utf8.count }
+        var text = ""
+        text.reserveCapacity(totalCapacity)
+        text.append(runner.name.lowercased())
+        for label in runner.labels {
+            text.append(" ")
+            text.append(label.name.lowercased())
+        }
+        var compact = ""
+        compact.reserveCapacity(text.utf8.count)
+        for ch in text where ch.isLetter { compact.append(ch) }
         if compact.contains("macmini") { return .macMini }
         if compact.contains("macstudio") { return .macStudio }
         if compact.contains("macbook") { return .macBook }
@@ -158,8 +207,9 @@ enum RunnerHardware: String, Codable, CaseIterable, Identifiable {
             return text.contains("2013") || text.contains("cylinder") ? .macProCylinder : .macProTower
         }
         if text.contains("virtual") || text.contains("vm-") || text.contains("docker") { return .virtualMachine }
-        if ["macos", "osx"].contains(runner.os.lowercased()) { return .mac }
-        return runner.os.lowercased() == "windows" ? .desktop : .server
+        let loweredOS = runner.os.lowercased()
+        if loweredOS == "macos" || loweredOS == "osx" { return .mac }
+        return loweredOS == "windows" ? .desktop : .server
     }
 }
 

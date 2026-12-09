@@ -36,6 +36,8 @@ enum DroneTransportEvent {
 final class DroneLANTransport: @unchecked Sendable {
     static let serviceType = "_blau-drone._tcp"
 
+    private static let negotiatedHello = DroneHello(capabilities: ["terminal.v1", "tools.v1", "binary.v1"])
+
     private enum Phase {
         case connecting
         case awaitingControllerPairing(
@@ -55,13 +57,16 @@ final class DroneLANTransport: @unchecked Sendable {
             candidate: DronePairingAnnouncement,
             pendingNoise: Data?
         )
-        case ready(DroneSecureChannel)
+        case ready
     }
 
     private final class ConnectionState: @unchecked Sendable {
         let id: DroneConnectionID
         let connection: NWConnection
         var phase: Phase
+        /// Stored directly on `ConnectionState` (not inside `Phase`) so `seal`/`open`
+        /// mutate `ReplayWindow.bits` in place with refcount == 1 (zero CoW copy).
+        var channel: DroneSecureChannel?
         var peerID: DronePeerID?
         var handshakeDeadline: DispatchWorkItem?
         var heartbeat: DispatchSourceTimer?
@@ -84,6 +89,9 @@ final class DroneLANTransport: @unchecked Sendable {
     private var connections: [DroneConnectionID: ConnectionState] = [:]
     private var requests: [UUID: DroneConnectionID] = [:]
     private var revokedPeerIDs: Set<DronePeerID> = []
+    private var cachedLocalKey: Curve25519.KeyAgreement.PrivateKey?
+    private var cachedLocalPeerID: DronePeerID?
+    private var cachedPinnedControllers: [(DronePeerID, Curve25519.KeyAgreement.PublicKey)]?
     private var running = false
 
     var onEvent: ((DroneTransportEvent) -> Void)?
@@ -233,6 +241,7 @@ final class DroneLANTransport: @unchecked Sendable {
                         replacing: existingPin
                     )
                     self.revokedPeerIDs.remove(peerID)
+                    self.cachedPinnedControllers = nil
                     try self.startNoise(state, localKey: localKey, workerKey: candidate.publicKey)
                 case .awaitingWorkerApproval(let localKey, let request, let candidate, let pendingNoise):
                     try self.pairingStore.approve(
@@ -241,6 +250,7 @@ final class DroneLANTransport: @unchecked Sendable {
                         replacing: nil
                     )
                     self.revokedPeerIDs.remove(request.peerID)
+                    self.cachedPinnedControllers = nil
                     state.peerID = request.peerID
                     if let pendingNoise {
                         try self.acceptWorkerNoise(
@@ -264,16 +274,18 @@ final class DroneLANTransport: @unchecked Sendable {
     func send(_ envelope: DroneEnvelope, on id: DroneConnectionID) {
         queue.async { [weak self] in
             guard let self, let state = self.connections[id], !state.closed else { return }
-            do {
-                guard case .ready(var channel) = state.phase else {
-                    throw DroneProtocolError.unauthorized
-                }
-                let record = try channel.seal(envelope)
-                state.phase = .ready(channel)
-                self.sendRecord(record, state: state)
-            } catch {
-                self.close(state, failure: .protocolViolation)
-            }
+            self.sendLocked(envelope, state: state)
+        }
+    }
+
+    private func sendLocked(_ envelope: DroneEnvelope, state: ConnectionState) {
+        do {
+            guard case .ready = state.phase,
+                  let record = try state.channel?.seal(envelope)
+            else { throw DroneProtocolError.unauthorized }
+            sendRecord(record, state: state)
+        } catch {
+            close(state, failure: .protocolViolation)
         }
     }
 
@@ -291,6 +303,7 @@ final class DroneLANTransport: @unchecked Sendable {
         // Retain the transport until the caller receives a definitive storage result.
         queue.async { [self] in
             revokedPeerIDs.insert(peerID)
+            cachedPinnedControllers = nil
             for state in Array(connections.values) where state.peerID == peerID {
                 close(state, failure: nil)
             }
@@ -313,8 +326,10 @@ final class DroneLANTransport: @unchecked Sendable {
             for state in Array(self.connections.values) {
                 self.close(state, failure: nil)
             }
+            self.cachedLocalKey = nil
+            self.cachedLocalPeerID = nil
             do {
-                _ = try self.identityStore.rotate()
+                self.cachedLocalKey = try self.identityStore.rotate()
             } catch {
                 self.emit(.failed(id: nil, failure: .storage))
             }
@@ -362,7 +377,7 @@ final class DroneLANTransport: @unchecked Sendable {
                     if pairing {
                         let announcement = try DronePairingAnnouncement.make(
                             localKey: localKey,
-                            senderID: self.identityStore.loadOrCreatePeerID()
+                            senderID: self.loadLocalPeerIDLocked()
                         )
                         state.phase = .awaitingControllerPairing(
                             localKey: localKey,
@@ -430,7 +445,11 @@ final class DroneLANTransport: @unchecked Sendable {
         localKey: Curve25519.KeyAgreement.PrivateKey,
         workerKey: Curve25519.KeyAgreement.PublicKey
     ) throws {
-        let started = try DroneHandshake.start(localKey: localKey, pinnedWorkerKey: workerKey)
+        let started = try DroneHandshake.start(
+            localKey: localKey,
+            pinnedWorkerKey: workerKey,
+            hello: Self.negotiatedHello
+        )
         state.phase = .awaitingNoiseResponse(started.pending)
         sendRecord(started.message, state: state)
     }
@@ -510,7 +529,8 @@ final class DroneLANTransport: @unchecked Sendable {
 
         case .awaitingNoiseResponse(let pending):
             let received = try pending.receive(record)
-            state.phase = .ready(received.channel)
+            state.channel = received.channel
+            state.phase = .ready
             didAuthenticate(state, hello: received.peerHello)
 
         case .awaitingWorkerNoise:
@@ -533,9 +553,10 @@ final class DroneLANTransport: @unchecked Sendable {
                 )
             }
 
-        case .ready(var channel):
-            let envelope = try channel.open(record)
-            state.phase = .ready(channel)
+        case .ready:
+            guard let envelope = try state.channel?.open(record) else {
+                throw DroneTransportFailure.authentication
+            }
             state.lastValidRecord = Date()
             guard let peerID = state.peerID else { throw DroneTransportFailure.authentication }
             emit(.envelope(id: state.id, peerID: peerID, envelope: envelope))
@@ -549,10 +570,10 @@ final class DroneLANTransport: @unchecked Sendable {
         _ candidate: DronePairingAnnouncement,
         state: ConnectionState
     ) throws {
-        let localKey = try identityStore.loadOrCreate()
+        let localKey = try loadLocalKeyLocked()
         let announcement = try DronePairingAnnouncement.make(
             localKey: localKey,
-            senderID: identityStore.loadOrCreatePeerID()
+            senderID: loadLocalPeerIDLocked()
         )
         let request = try candidate.request(
             localKey: localKey,
@@ -576,30 +597,71 @@ final class DroneLANTransport: @unchecked Sendable {
         localKey suppliedLocalKey: Curve25519.KeyAgreement.PrivateKey?,
         pinnedControllers suppliedPins: [(DronePeerID, Curve25519.KeyAgreement.PublicKey)]?
     ) throws {
-        let localKey = try suppliedLocalKey ?? identityStore.loadOrCreate()
-        let pinnedControllers: [(DronePeerID, Curve25519.KeyAgreement.PublicKey)]
+        let localKey = try suppliedLocalKey ?? loadLocalKeyLocked()
+        let usedCache = suppliedPins == nil && cachedPinnedControllers != nil
+        var pinnedControllers: [(DronePeerID, Curve25519.KeyAgreement.PublicKey)]
         if let suppliedPins {
             pinnedControllers = suppliedPins
         } else {
-            pinnedControllers = try pairingStore.pairedPeerIDs().compactMap { peerID in
-                guard !revokedPeerIDs.contains(peerID),
-                      let key = try pairingStore.pinnedKey(for: peerID)
-                else { return nil }
-                return (peerID, key)
-            }
+            pinnedControllers = try loadPinnedControllersLocked()
         }
-        let accepted = try DroneHandshake.accept(
-            localKey: localKey,
-            pinnedControllerKeys: pinnedControllers.map(\.1),
-            message: record
+        let accepted: (
+            channel: DroneSecureChannel,
+            response: Data,
+            peerHello: DroneHello,
+            controllerKey: Curve25519.KeyAgreement.PublicKey
         )
+        do {
+            accepted = try DroneHandshake.accept(
+                localKey: localKey,
+                pinnedControllerKeys: pinnedControllers.map(\.1),
+                message: record,
+                hello: Self.negotiatedHello
+            )
+        } catch NoiseIK.HandshakeError.unauthorizedPeer where usedCache {
+            cachedPinnedControllers = nil
+            pinnedControllers = try loadPinnedControllersLocked()
+            accepted = try DroneHandshake.accept(
+                localKey: localKey,
+                pinnedControllerKeys: pinnedControllers.map(\.1),
+                message: record,
+                hello: Self.negotiatedHello
+            )
+        }
         guard let peerID = pinnedControllers.first(where: {
             $0.1.rawRepresentation == accepted.controllerKey.rawRepresentation
         })?.0 else { throw DroneTransportFailure.authentication }
         state.peerID = peerID
-        state.phase = .ready(accepted.channel)
+        state.channel = accepted.channel
+        state.phase = .ready
         sendRecord(accepted.response, state: state)
         didAuthenticate(state, hello: accepted.peerHello)
+    }
+
+    private func loadLocalKeyLocked() throws -> Curve25519.KeyAgreement.PrivateKey {
+        if let cachedLocalKey { return cachedLocalKey }
+        let loaded = try identityStore.loadOrCreate()
+        cachedLocalKey = loaded
+        return loaded
+    }
+
+    private func loadLocalPeerIDLocked() throws -> DronePeerID {
+        if let cachedLocalPeerID { return cachedLocalPeerID }
+        let loaded = try identityStore.loadOrCreatePeerID()
+        cachedLocalPeerID = loaded
+        return loaded
+    }
+
+    private func loadPinnedControllersLocked() throws -> [(DronePeerID, Curve25519.KeyAgreement.PublicKey)] {
+        if let cachedPinnedControllers { return cachedPinnedControllers }
+        let loaded: [(DronePeerID, Curve25519.KeyAgreement.PublicKey)] = try pairingStore.pairedPeerIDs().compactMap { peerID in
+            guard !revokedPeerIDs.contains(peerID),
+                  let key = try pairingStore.pinnedKey(for: peerID)
+            else { return nil }
+            return (peerID, key)
+        }
+        cachedPinnedControllers = loaded
+        return loaded
     }
 
     private func didAuthenticate(_ state: ConnectionState, hello: DroneHello) {
@@ -635,7 +697,7 @@ final class DroneLANTransport: @unchecked Sendable {
                 self.close(state, failure: .disconnected)
                 return
             }
-            self.send(DroneEnvelope(kind: .heartbeat), on: state.id)
+            self.sendLocked(DroneEnvelope(kind: .heartbeat), state: state)
         }
         state.heartbeat = timer
         timer.resume()
@@ -657,6 +719,7 @@ final class DroneLANTransport: @unchecked Sendable {
     private func close(_ state: ConnectionState, failure: DroneTransportFailure?) {
         guard !state.closed else { return }
         state.closed = true
+        state.channel = nil
         state.handshakeDeadline?.cancel()
         state.heartbeat?.cancel()
         connections.removeValue(forKey: state.id)

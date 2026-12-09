@@ -1,6 +1,5 @@
 import AVFoundation
 import AppKit
-import Observation
 
 @MainActor
 private final class DevicePanePresentationCoordinator {

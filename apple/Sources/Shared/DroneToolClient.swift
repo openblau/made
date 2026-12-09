@@ -145,7 +145,7 @@ struct DroneToolClient: Sendable {
         _ request: DroneEnvelope,
         expectedKind: DroneMessageKind
     ) async throws -> DroneEnvelope {
-        _ = try DroneProtocolCodec.encode(request)
+        try request.validate()
         for attempt in 0 ... DroneLimits.maxToolReconnectAttempts {
             do {
                 let stream = try await transport.perform(request)
@@ -175,7 +175,7 @@ struct DroneToolClient: Sendable {
         outputLimit: Int,
         onEvent: @Sendable (DroneToolEvent) async throws -> Void
     ) async throws -> DroneToolCompletionBody {
-        _ = try DroneProtocolCodec.encode(request)
+        try request.validate()
         let operationRequestID = try requireRequestID(request)
         let operationKey = request.idempotencyKey ?? ""
         let cancellationKey = Self.makeIdempotencyKey()

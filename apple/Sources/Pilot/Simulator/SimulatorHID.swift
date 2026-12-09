@@ -13,9 +13,11 @@ final class SimulatorHID: @unchecked Sendable {
     ) -> UnsafeMutableRawPointer?
     private typealias KeyboardFunc = @convention(c) (UInt32, UInt32) -> UnsafeMutableRawPointer?
     private typealias ButtonFunc = @convention(c) (UInt32, UInt32, UInt32) -> UnsafeMutableRawPointer?
+    private typealias SendFunc = @convention(c) (AnyObject, Selector, UnsafeMutableRawPointer, ObjCBool, AnyObject?, AnyObject?) -> Void
 
     private let hidClient: NSObject
     private let sendSel: Selector
+    private let sendFunc: SendFunc?
     private let mouseFunc: MouseFunc
     private let keyboardFunc: KeyboardFunc?
     private let buttonFunc: ButtonFunc?
@@ -57,7 +59,14 @@ final class SimulatorHID: @unchecked Sendable {
             throw Self.error(5, "Failed to create HID client")
         }
         self.hidClient = clientObj
-        self.sendSel = NSSelectorFromString("sendWithMessage:freeWhenDone:completionQueue:completion:")
+        let sendSel = NSSelectorFromString("sendWithMessage:freeWhenDone:completionQueue:completion:")
+        self.sendSel = sendSel
+        if let cls = object_getClass(clientObj),
+           let sendIMP = class_getMethodImplementation(cls, sendSel) {
+            self.sendFunc = unsafeBitCast(sendIMP, to: SendFunc.self)
+        } else {
+            self.sendFunc = nil
+        }
     }
 
     // MARK: - Touch / gestures
@@ -189,10 +198,8 @@ final class SimulatorHID: @unchecked Sendable {
     // MARK: - Send
 
     private func rawSend(_ msg: UnsafeMutableRawPointer) {
-        guard let cls = object_getClass(hidClient),
-              let sendIMP = class_getMethodImplementation(cls, sendSel) else { free(msg); return }
-        typealias SendFunc = @convention(c) (AnyObject, Selector, UnsafeMutableRawPointer, ObjCBool, AnyObject?, AnyObject?) -> Void
-        unsafeBitCast(sendIMP, to: SendFunc.self)(hidClient, sendSel, msg, ObjCBool(true), nil, nil)
+        guard let sendFunc else { free(msg); return }
+        sendFunc(hidClient, sendSel, msg, ObjCBool(true), nil, nil)
     }
 
     private static func error(_ code: Int, _ message: String) -> NSError {

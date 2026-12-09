@@ -46,6 +46,7 @@ final class SimulatorSession {
     @ObservationIgnored private var framebuffer: SimulatorFramebuffer?
     @ObservationIgnored private var hid: SimulatorHID?
     @ObservationIgnored private var captureGeneration = 0
+    @ObservationIgnored private var isPresentationActive = true
     @ObservationIgnored private var recordingProcess: Process?
     @ObservationIgnored private var recordingID: UUID?
     @ObservationIgnored private var recordingURL: URL?
@@ -90,9 +91,13 @@ final class SimulatorSession {
 
     private static func loadDevices() async -> LoadResult {
         await Task.detached(priority: .userInitiated) {
-            do { return .success(try SimctlBridge.listDevices()) }
-            catch SimctlError.toolingMissing { return .toolingMissing }
-            catch { return .failure(error.localizedDescription) }
+            do {
+                return .success(try SimctlBridge.listDevices())
+            } catch SimctlError.toolingMissing {
+                return .toolingMissing
+            } catch {
+                return .failure(error.localizedDescription)
+            }
         }.value
     }
 
@@ -140,27 +145,55 @@ final class SimulatorSession {
         }.value
     }
 
+    private struct CaptureStartResult: Sendable {
+        let hid: SimulatorHID?
+        let framebuffer: SimulatorFramebuffer?
+        let errorDescription: String?
+    }
+
+    func setPresentationActive(_ active: Bool) {
+        guard isPresentationActive != active else { return }
+        isPresentationActive = active
+        framebuffer?.setPaused(!active)
+    }
+
     private func startCapture(device: SimDevice, generation: Int) {
         guard generation == captureGeneration else { return }
-
-        // HID is best-effort: capture can still show a read-only screen if the
-        // SimulatorKit HID client can't be created.
-        hid = try? SimulatorHID(deviceUDID: device.udid)
-
+        let udid = device.udid
+        let startPaused = !isPresentationActive
         let framebuffer = SimulatorFramebuffer(layer: displayLayer) { [weak self] width, height in
             Task { @MainActor in
                 guard let self, generation == self.captureGeneration else { return }
                 self.captureSize = CGSize(width: width, height: height)
             }
         }
-        do {
-            try framebuffer.start(deviceUDID: device.udid)
-            self.framebuffer = framebuffer
-            self.status = .streaming
-        } catch {
-            self.status = .failed(
-                "Couldn't read the simulator framebuffer (\(error.localizedDescription)). This needs a full Xcode with the private CoreSimulator/SimulatorKit frameworks."
-            )
+
+        Task { [weak self] in
+            let result = await Task.detached(priority: .userInitiated) { () -> CaptureStartResult in
+                // Keep xcode-select, dlopen, and CoreSimulator XPC off @MainActor.
+                let hid = try? SimulatorHID(deviceUDID: udid)
+                do {
+                    try framebuffer.start(deviceUDID: udid, paused: startPaused)
+                    return CaptureStartResult(hid: hid, framebuffer: framebuffer, errorDescription: nil)
+                } catch {
+                    return CaptureStartResult(hid: nil, framebuffer: nil, errorDescription: error.localizedDescription)
+                }
+            }.value
+
+            guard let self, generation == self.captureGeneration else {
+                result.framebuffer?.stop()
+                return
+            }
+            if let framebuffer = result.framebuffer {
+                self.hid = result.hid
+                self.framebuffer = framebuffer
+                framebuffer.setPaused(!self.isPresentationActive)
+                self.status = .streaming
+            } else {
+                self.status = .failed(
+                    "Couldn't read the simulator framebuffer (\(result.errorDescription ?? "unknown error")). This needs a full Xcode with the private CoreSimulator/SimulatorKit frameworks."
+                )
+            }
         }
     }
 
@@ -382,12 +415,7 @@ final class SimulatorSession {
     }
 
     private static func timestampedURL(name: String, ext: String) -> URL {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss.SSS"
-        let filename = "\(name) \(formatter.string(from: Date())).\(ext)"
-        return FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Desktop", isDirectory: true)
-            .appendingPathComponent(filename)
+        CaptureTimestampFormatter.mediaURL(name: name, ext: ext)
     }
 
     // MARK: - Input (normalized 0…1 coords, forwarded straight to the simulator)

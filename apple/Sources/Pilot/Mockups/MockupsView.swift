@@ -1,5 +1,4 @@
 import AppKit
-import Observation
 import UniformTypeIdentifiers
 
 /// Mock-ups studio: canvas, device, and layouts on the left; the shared 3D
@@ -59,21 +58,55 @@ final class MockupsViewController: NSViewController, PilotPanePresenting, PilotP
     private var backdropSpace: MockupColor.Space = .displayP3
     private var lastGradient = MockupGradient.presets[0]
 
+    private let jsonEncoder = JSONEncoder()
+    private var persistTask: Task<Void, Never>?
+    private var persistenceDirty = false
+    private struct PersistedSnapshot: Equatable {
+        var kind: MockupKind
+        var aspectID: String
+        var device: MockupDevice
+        var layout: MockupLayout
+        var motion: MockupMotion
+        var shadow: MockupShadow
+        var background: MockupBackground
+        var timeline: MockupTimeline?
+    }
+    private var lastPersisted: PersistedSnapshot?
+    private struct FinishRowKey: Equatable {
+        let device: MockupDevice
+        let finishIndex: Int
+    }
+    private var lastFinishRowKey: FinishRowKey?
+    private struct SwatchPaletteKey: Equatable {
+        let style: MockupBackground.Style
+        let space: MockupColor.Space
+    }
+    private var lastSwatchPaletteKey: SwatchPaletteKey?
+    private struct LayoutThumbnailKey: Equatable {
+        let aspect: MockupAspectRatio
+        let background: MockupBackground
+        let device: MockupDevice
+        let layout: MockupLayout
+        let screenshots: [ObjectIdentifier?]
+    }
+    private var lastLayoutThumbnailKey: LayoutThumbnailKey?
+
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
         super.init(nibName: nil, bundle: nil)
+        let decoder = JSONDecoder()
         if let kind = defaults.string(forKey: "mockups.kind").flatMap(MockupKind.init(rawValue:)) { document.kind = kind }
         if let aspect = defaults.string(forKey: "mockups.aspect").flatMap(MockupAspectRatio.preset(id:)) { document.aspect = aspect }
         if let device = defaults.string(forKey: "mockups.device").flatMap(MockupDevice.init(rawValue:)) { document.device = device }
         if let layout = defaults.string(forKey: "mockups.layout").flatMap(MockupLayout.init(rawValue:)) { document.layout = layout }
         if let motion = defaults.string(forKey: "mockups.motion").flatMap(MockupMotion.init(rawValue:)) { document.motion = motion }
         if let data = defaults.data(forKey: "mockups.timeline"),
-           let saved = try? JSONDecoder().decode(MockupTimeline.self, from: data), saved.isValid {
+           let saved = try? decoder.decode(MockupTimeline.self, from: data), saved.isValid {
             document.timeline = saved
         } else {
             document.timeline = MockupTimeline.preset(document.motion, base: document.basePose)
         }
-        if let data = defaults.data(forKey: "mockups.shadow"), let saved = try? JSONDecoder().decode(MockupShadow.self, from: data) {
+        if let data = defaults.data(forKey: "mockups.shadow"), let saved = try? decoder.decode(MockupShadow.self, from: data) {
             document.shadow = saved
         }
         if let saved = defaults.data(forKey: "mockups.background").flatMap(MockupBackground.init(savedData:)) {
@@ -92,6 +125,11 @@ final class MockupsViewController: NSViewController, PilotPanePresenting, PilotP
         }
     }
     required init?(coder: NSCoder) { nil }
+
+    isolated deinit {
+        persistTask?.cancel()
+        if persistenceDirty { flushPersistence() }
+    }
 
     override func loadView() {
         view = RRBackgroundView()
@@ -166,30 +204,81 @@ final class MockupsViewController: NSViewController, PilotPanePresenting, PilotP
                 _ = document.layout; _ = document.selectedScreen; _ = document.shadow
                 for index in 0..<3 { _ = document.screenshot(at: index) }
             }, changed: { [weak self] in self?.documentChanged() })
-            documentChanged()
+            documentChanged(persistImmediately: true)
         } else {
             observation.stop()
+            flushPersistence()
             if document.isPlaying { document.togglePlayback() }
             stage.update()
         }
     }
 
-    private func documentChanged() {
-        defaults.set(document.kind.rawValue, forKey: "mockups.kind")
-        defaults.set(document.aspect.id, forKey: "mockups.aspect")
-        defaults.set(document.device.rawValue, forKey: "mockups.device")
-        defaults.set(document.layout.rawValue, forKey: "mockups.layout")
-        defaults.set(document.motion.rawValue, forKey: "mockups.motion")
-        defaults.set(try? JSONEncoder().encode(document.shadow), forKey: "mockups.shadow")
-        // An image backdrop has nothing to save, so the last color or gradient stays.
-        if let background = document.background.savedData { defaults.set(background, forKey: "mockups.background") }
-        // Launch discards a timeline that fails isValid, so never persist one; the last valid save stays (#435).
-        if document.timeline.isValid {
-            defaults.set(try? JSONEncoder().encode(document.timeline), forKey: "mockups.timeline")
+    private func documentChanged(persistImmediately: Bool = false) {
+        persistenceDirty = true
+        if persistImmediately {
+            flushPersistence()
+        } else {
+            schedulePersistence()
         }
         center.needsLayout = true
         stage.update()
         refreshControls()
+    }
+
+    private func schedulePersistence() {
+        persistTask?.cancel()
+        persistTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
+            self?.flushPersistence()
+        }
+    }
+
+    private func flushPersistence() {
+        persistTask?.cancel()
+        persistTask = nil
+        guard persistenceDirty else { return }
+        persistenceDirty = false
+
+        let previous = lastPersisted
+        let validTimeline = document.timeline.isValid ? document.timeline : previous?.timeline
+        if previous?.kind != document.kind {
+            defaults.set(document.kind.rawValue, forKey: "mockups.kind")
+        }
+        if previous?.aspectID != document.aspect.id {
+            defaults.set(document.aspect.id, forKey: "mockups.aspect")
+        }
+        if previous?.device != document.device {
+            defaults.set(document.device.rawValue, forKey: "mockups.device")
+        }
+        if previous?.layout != document.layout {
+            defaults.set(document.layout.rawValue, forKey: "mockups.layout")
+        }
+        if previous?.motion != document.motion {
+            defaults.set(document.motion.rawValue, forKey: "mockups.motion")
+        }
+        if previous?.shadow != document.shadow {
+            defaults.set(try? jsonEncoder.encode(document.shadow), forKey: "mockups.shadow")
+        }
+        // An image backdrop has nothing to save, so the last color or gradient stays.
+        if previous?.background != document.background,
+           let background = document.background.savedData(using: jsonEncoder) {
+            defaults.set(background, forKey: "mockups.background")
+        }
+        // Launch discards a timeline that fails isValid, so never persist one; the last valid save stays (#435).
+        if document.timeline.isValid, previous?.timeline != document.timeline {
+            defaults.set(try? jsonEncoder.encode(document.timeline), forKey: "mockups.timeline")
+        }
+        lastPersisted = PersistedSnapshot(
+            kind: document.kind,
+            aspectID: document.aspect.id,
+            device: document.device,
+            layout: document.layout,
+            motion: document.motion,
+            shadow: document.shadow,
+            background: document.background,
+            timeline: validTimeline
+        )
     }
 
     // MARK: - Columns
@@ -366,9 +455,19 @@ final class MockupsViewController: NSViewController, PilotPanePresenting, PilotP
         if let index = MockupAspectRatio.presets.firstIndex(of: document.aspect) { aspectPopup.selectItem(at: index) }
         devicePopup.selectItem(withTitle: document.device.name)
         refreshLayouts()
-        for button in layoutButtons {
-            button.state = button.layout == document.layout ? .on : .off
-            button.needsDisplay = true
+        let layoutThumbKey = LayoutThumbnailKey(
+            aspect: document.aspect,
+            background: document.background,
+            device: document.device,
+            layout: document.layout,
+            screenshots: (0..<3).map { document.screenshot(at: $0).map(ObjectIdentifier.init) }
+        )
+        if lastLayoutThumbnailKey != layoutThumbKey {
+            lastLayoutThumbnailKey = layoutThumbKey
+            for button in layoutButtons {
+                button.state = button.layout == document.layout ? .on : .off
+                button.needsDisplay = true
+            }
         }
         let screenTitles = document.devices.enumerated().map { "\($0.offset + 1) · \($0.element.name)" }
         if screenPopup.itemTitles != screenTitles {
@@ -377,28 +476,43 @@ final class MockupsViewController: NSViewController, PilotPanePresenting, PilotP
         }
         screenPopup.selectItem(at: document.selectedScreen)
         screenPopup.isHidden = document.devices.count == 1
-        RRUI.clear(finishRow)
-        for (index, finish) in document.device.finishes.enumerated() {
-            let dot = MockupSwatchGrid.Dot(color: finish.swatch.nsColor, selected: index == document.finishIndex) { [weak self] in
-                self?.document.finishIndex = index
+        let finishKey = FinishRowKey(device: document.device, finishIndex: document.finishIndex)
+        if lastFinishRowKey != finishKey {
+            lastFinishRowKey = finishKey
+            RRUI.clear(finishRow)
+            for (index, finish) in document.device.finishes.enumerated() {
+                let dot = MockupSwatchGrid.Dot(color: finish.swatch.nsColor, selected: index == document.finishIndex) { [weak self] in
+                    self?.document.finishIndex = index
+                }
+                dot.toolTip = finish.name
+                dot.setAccessibilityLabel(finish.name)
+                finishRow.addArrangedSubview(dot)
             }
-            dot.toolTip = finish.name
-            dot.setAccessibilityLabel(finish.name)
-            finishRow.addArrangedSubview(dot)
         }
         let style = document.background.style
         styleControl.selectedSegment = MockupBackground.Style.allCases.firstIndex(of: style) ?? 0
+        let paletteKey = SwatchPaletteKey(style: style, space: backdropSpace)
+        let paletteChanged = lastSwatchPaletteKey != paletteKey
         switch document.background {
         case .solid(let color):
             let palette = MockupColor.palette(in: backdropSpace)
-            swatches.items = palette.map { .solid($0.nsColor) }
-            swatches.selectedIndex = palette.firstIndex(of: color)
+            if paletteChanged {
+                swatches.items = palette.map { .solid($0.nsColor) }
+            }
+            let selected = palette.firstIndex(of: color)
+            if swatches.selectedIndex != selected { swatches.selectedIndex = selected }
         case .gradient(let gradient):
-            swatches.items = MockupGradient.presets.map { .gradient($0.start.nsColor, $0.end.nsColor, $0.angle) }
-            swatches.selectedIndex = MockupGradient.presets.firstIndex(of: gradient)
+            if paletteChanged {
+                swatches.items = MockupGradient.presets.map { .gradient($0.start.nsColor, $0.end.nsColor, $0.angle) }
+            }
+            let selected = MockupGradient.presets.firstIndex(of: gradient)
+            if swatches.selectedIndex != selected { swatches.selectedIndex = selected }
         case .none, .image:
-            swatches.items = []
+            if paletteChanged {
+                swatches.items = []
+            }
         }
+        lastSwatchPaletteKey = paletteKey
         swatches.isHidden = swatches.items.isEmpty
         colorRow.isHidden = style != .solid
         colorFormatPopup.selectItem(withTitle: colorFormat.rawValue)
@@ -602,7 +716,7 @@ final class MockupsViewController: NSViewController, PilotPanePresenting, PilotP
                 try await self.exporter.export(to: url, settings: settings, progress: { [weak self] fraction in
                     self?.status.stringValue = "Exporting MP4… \(Int(fraction * 100))%"
                 }, render: { [weak self] time in
-                    self?.stage.render(size: settings.size, time: time)?.cgImage(forProposedRect: nil, context: nil, hints: nil)
+                    self?.stage.renderCGImage(size: settings.size, time: time)
                 })
                 self.status.stringValue = "Saved \(url.lastPathComponent) · \(Int(settings.size.width))×\(Int(settings.size.height)) H.264"
             } catch MockupVideoExporter.Failure.cancelled {

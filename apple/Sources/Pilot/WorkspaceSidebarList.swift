@@ -41,12 +41,17 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
     private let branches = WorkspaceBranchStore()
     private var rows: [Row] = []
     private var rowContents: [RowContent] = []
+    private var cachedWorkspacesByID: [UUID: Workspace] = [:]
+    private var cachedJobsByID: [UUID: AgentJob] = [:]
     private var observationGeneration = 0
     private var refreshTimer: Timer?
     private var monitoring = false
     private var isRefreshing = false
     private var lastBranchRefresh = Date.distantPast
     private var lastZoom = 0.0
+    private var lastSwitcherAttention = -1
+    private var lastSwitcherMode: ListMode?
+    private var lastSwitcherZoom = 0.0
     private let defaults: UserDefaults
     let jobs = AgentJobTracker()
     /// Whether the 2s status tick is refreshing `jobs` right now. It only
@@ -151,9 +156,11 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
         var next: [Row] = store.sidebarVisibility.visibleFeatures.map { .mode($0.selection) }
         next.append(.switcher)
         let workspacesByID = Dictionary(uniqueKeysWithValues: workspaces.map { ($0.id, $0) })
+        cachedWorkspacesByID = workspacesByID
         // A job whose workspace is gone is dropped by the tracker's next poll.
         let inbox = jobs.jobs.filter { workspacesByID[$0.workspaceID] != nil }
         let jobsByID = Dictionary(uniqueKeysWithValues: inbox.map { ($0.paneID, $0) })
+        cachedJobsByID = jobsByID
         updateSwitcher(attention: inbox.count(where: \.needsAttention))
         switch listMode {
         case .inbox:
@@ -165,13 +172,19 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
             }
             if inbox.isEmpty { next.append(.emptyInbox) }
         case .workspaces:
-            let pinned = workspaces.filter(\.isPinned)
+            var pinned: [Workspace] = []
+            var unpinnedIDs: [UUID] = []
+            pinned.reserveCapacity(workspaces.count)
+            unpinnedIDs.reserveCapacity(workspaces.count)
+            for workspace in workspaces {
+                if workspace.isPinned { pinned.append(workspace) } else { unpinnedIDs.append(workspace.id) }
+            }
             if !pinned.isEmpty {
                 next.append(.heading("Pinned"))
                 next += pinned.map { .workspace($0.id, group: nil) }
             }
             next.append(.heading("Workspaces"))
-            next += store.workspaceGroups.visibleRows(workspaceIDs: store.unpinnedWorkspaceIDs).map {
+            next += store.workspaceGroups.visibleRows(workspaceIDs: unpinnedIDs).map {
                 switch $0 {
                 case .workspace(let id, let groupID): return .workspace(id, group: groupID)
                 case .group(let id): return .group(id)
@@ -246,7 +259,9 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
         guard view.window?.isVisible == true, NSApp.isActive else { return }
         if Date().timeIntervalSince(lastBranchRefresh) >= 20 {
             lastBranchRefresh = Date()
-            branches.refresh(store.workspaces.compactMap { workspace in
+            let workspaces = store.workspaces
+            cachedWorkspacesByID = Dictionary(uniqueKeysWithValues: workspaces.map { ($0.id, $0) })
+            branches.refresh(workspaces.compactMap { workspace in
                 workspace.effectiveRootPath.map { WorkspaceBranchStore.Target(id: workspace.id, rootPath: $0) }
             })
         }
@@ -255,7 +270,7 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
         guard visible.location != NSNotFound else { return }
         for index in visible.location..<min(rows.count, visible.location + visible.length) {
             guard case .workspace(let id, _) = rows[index],
-                  let workspace = store.workspaces.first(where: { $0.id == id }),
+                  let workspace = cachedWorkspacesByID[id] ?? store.workspaces.first(where: { $0.id == id }),
                   let cell = table.view(atColumn: 0, row: index, makeIfNecessary: false) as? WorkspaceSidebarCell else { continue }
             cell.refreshStatus(workspace: workspace, store: store)
         }
@@ -374,56 +389,74 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
     }
 
     private func updateSwitcher(attention: Int) {
-        switcher.setLabel(attention > 0 ? "Inbox (\(attention))" : "Inbox", forSegment: 1)
-        switcher.selectedSegment = listMode == .inbox ? 1 : 0
-        switcher.font = PilotTypography.font(size: 11)
-        switcher.toolTip = attention > 0
-            ? "\(attention) agent \(attention == 1 ? "job needs" : "jobs need") your attention"
-            : "Agent jobs across all workspaces"
+        let zoom = PilotUIZoomController.shared.factor
+        if lastSwitcherAttention != attention {
+            lastSwitcherAttention = attention
+            switcher.setLabel(attention > 0 ? "Inbox (\(attention))" : "Inbox", forSegment: 1)
+            switcher.toolTip = attention > 0
+                ? "\(attention) agent \(attention == 1 ? "job needs" : "jobs need") your attention"
+                : "Agent jobs across all workspaces"
+        }
+        if lastSwitcherMode != listMode {
+            lastSwitcherMode = listMode
+            switcher.selectedSegment = listMode == .inbox ? 1 : 0
+        }
+        if lastSwitcherZoom != zoom {
+            lastSwitcherZoom = zoom
+            switcher.font = PilotTypography.font(size: 11)
+        }
     }
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard rows.indices.contains(row) else { return nil }
         switch rows[row] {
         case .workspace(let id, let group):
-            guard let workspace = store.workspaces.first(where: { $0.id == id }) else { return nil }
+            guard let workspace = cachedWorkspacesByID[id] ?? store.workspaces.first(where: { $0.id == id }) else { return nil }
             let cell = (table.makeView(withIdentifier: NSUserInterfaceItemIdentifier("workspace.cell"), owner: self) as? WorkspaceSidebarCell) ?? WorkspaceSidebarCell()
             cell.identifier = NSUserInterfaceItemIdentifier("workspace.cell")
             cell.configure(workspace: workspace, branch: branches.branches[id], openTaskCount: store.openTaskCounts[id] ?? 0,
                            indentation: group == nil ? 0 : 16, store: store)
             return cell
         case .switcher:
-            let cell = NSTableCellView()
-            switcher.removeFromSuperview()
-            switcher.translatesAutoresizingMaskIntoConstraints = false
-            cell.addSubview(switcher)
-            NSLayoutConstraint.activate([
-                switcher.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 4),
-                switcher.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -4),
-                // The heading below brings its own space above its text, so
-                // the control sits low in its row to look evenly spaced.
-                switcher.bottomAnchor.constraint(equalTo: cell.bottomAnchor, constant: -4),
-            ])
+            let id = NSUserInterfaceItemIdentifier("switcher.cell")
+            let cell = (table.makeView(withIdentifier: id, owner: self) as? NSTableCellView) ?? NSTableCellView()
+            cell.identifier = id
+            if switcher.superview !== cell {
+                switcher.removeFromSuperview()
+                switcher.translatesAutoresizingMaskIntoConstraints = false
+                cell.addSubview(switcher)
+                NSLayoutConstraint.activate([
+                    switcher.leadingAnchor.constraint(equalTo: cell.leadingAnchor, constant: 4),
+                    switcher.trailingAnchor.constraint(equalTo: cell.trailingAnchor, constant: -4),
+                    // The heading below brings its own space above its text, so
+                    // the control sits low in its row to look evenly spaced.
+                    switcher.bottomAnchor.constraint(equalTo: cell.bottomAnchor, constant: -4),
+                ])
+            }
             return cell
         case .job(let id):
-            guard let job = jobs.jobs.first(where: { $0.paneID == id }) else { return nil }
+            guard let job = cachedJobsByID[id] ?? jobs.jobs.first(where: { $0.paneID == id }) else { return nil }
             let cell = (table.makeView(withIdentifier: NSUserInterfaceItemIdentifier("job.cell"), owner: self) as? AgentJobSidebarCell) ?? AgentJobSidebarCell()
             cell.identifier = NSUserInterfaceItemIdentifier("job.cell")
-            cell.configure(job: job, workspaceName: store.workspaces.first { $0.id == job.workspaceID }?.name ?? "")
+            cell.configure(job: job, workspaceName: cachedWorkspacesByID[job.workspaceID]?.name ?? "")
             return cell
         case .emptyInbox:
-            let label = shellLabel("No agent jobs running", secondary: true)
+            let id = NSUserInterfaceItemIdentifier("emptyInbox.cell")
+            let label = (table.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? shellLabel("No agent jobs running", secondary: true)
+            label.identifier = id
             label.setAccessibilityIdentifier("sidebar.inbox.empty")
             return label
         case .mode(let mode):
             let (title, symbol) = Self.presentation(mode)
-            let image = NSImageView(image: NSImage(systemSymbolName: symbol, accessibilityDescription: nil) ?? NSImage())
-            image.contentTintColor = .controlAccentColor
-            image.widthAnchor.constraint(equalToConstant: 18).isActive = true
-            let stack = shellStack([image, shellLabel(title)], orientation: .horizontal)
-            stack.setAccessibilityIdentifier("sidebar.mode." + (SidebarFeature(mode)?.rawValue ?? "workspace"))
-            return stack
+            let id = NSUserInterfaceItemIdentifier("mode.cell")
+            let cell = (table.makeView(withIdentifier: id, owner: self) as? SidebarModeCell) ?? SidebarModeCell()
+            cell.identifier = id
+            cell.configure(title: title, symbol: symbol, identifier: "sidebar.mode." + (SidebarFeature(mode)?.rawValue ?? "workspace"))
+            return cell
         case .heading(let title):
-            let label = shellLabel(title, secondary: true)
+            let id = NSUserInterfaceItemIdentifier("heading.cell")
+            let label = (table.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? shellLabel("", secondary: true)
+            label.identifier = id
+            if label.stringValue != title { label.stringValue = title }
             label.font = PilotTypography.font(size: 11, weight: .semibold)
             label.setAccessibilityIdentifier("sidebar.section." + title.lowercased().replacingOccurrences(of: " ", with: "-"))
             label.setAccessibilityRoleDescription("Section heading")
@@ -438,7 +471,11 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
         case .group(let id):
             guard let group = store.workspaceGroups.group(id) else { return nil }
             return disclosureView(title: group.name, expanded: group.isExpanded, row: rows[row], identifier: "sidebar.group." + id.uuidString)
-        case .emptyGroup: return shellLabel("    Drop workspaces here", secondary: true)
+        case .emptyGroup:
+            let id = NSUserInterfaceItemIdentifier("emptyGroup.cell")
+            let label = (table.makeView(withIdentifier: id, owner: self) as? NSTextField) ?? shellLabel("    Drop workspaces here", secondary: true)
+            label.identifier = id
+            return label
         }
     }
 
@@ -555,6 +592,8 @@ private final class WorkspaceSidebarCell: NSTableCellView {
     private var workspaceID: UUID?
     private var runningPaneIDs: Set<UUID> = []
     private var nameLeading: NSLayoutConstraint?
+    private var lastConfiguredZoom = 0.0
+    private var lastGaugeDescription = ""
 
     init() {
         super.init(frame: .zero)
@@ -606,12 +645,19 @@ private final class WorkspaceSidebarCell: NSTableCellView {
 
     func configure(workspace: Workspace, branch: String?, openTaskCount: Int, indentation: CGFloat, store: WorkspaceStore) {
         if workspaceID != workspace.id { coldTicks = 2; workspaceID = workspace.id; gauge.started = 0; gauge.running = 0 }
-        name.font = PilotTypography.font(size: 12)
-        self.branch.font = PilotTypography.font(size: 10)
-        nameLeading?.constant = 4 + indentation
-        name.stringValue = workspace.name
-        self.branch.stringValue = branch.map { "⑂ \($0)" } ?? ""
-        self.branch.isHidden = branch == nil
+        let zoom = PilotUIZoomController.shared.factor
+        if lastConfiguredZoom != zoom {
+            lastConfiguredZoom = zoom
+            name.font = PilotTypography.font(size: 12)
+            self.branch.font = PilotTypography.font(size: 10)
+        }
+        let targetLeading = 4 + indentation
+        if nameLeading?.constant != targetLeading { nameLeading?.constant = targetLeading }
+        if name.stringValue != workspace.name { name.stringValue = workspace.name }
+        let branchText = branch.map { "⑂ \($0)" } ?? ""
+        if self.branch.stringValue != branchText { self.branch.stringValue = branchText }
+        let hideBranch = branch == nil
+        if self.branch.isHidden != hideBranch { self.branch.isHidden = hideBranch }
         setAccessibilityLabel(workspace.name + (branch.map { ", branch \($0)" } ?? ""))
         taskBadge.count = openTaskCount
         taskBadge.onOpen = { [weak store, weak workspace] in
@@ -645,11 +691,16 @@ private final class WorkspaceSidebarCell: NSTableCellView {
         coldTicks = 2
         runningPaneIDs = running
         gauge.started = started; gauge.running = running.count
-        gauge.isHidden = started == 0
-        gauge.isEnabled = !running.isEmpty
+        let hideGauge = started == 0
+        if gauge.isHidden != hideGauge { gauge.isHidden = hideGauge }
+        let enableGauge = !running.isEmpty
+        if gauge.isEnabled != enableGauge { gauge.isEnabled = enableGauge }
         let description = "\(running.count) of \(started) started agents working"
-        gauge.toolTip = description
-        gauge.setAccessibilityLabel(description)
+        if lastGaugeDescription != description {
+            lastGaugeDescription = description
+            gauge.toolTip = description
+            gauge.setAccessibilityLabel(description)
+        }
         gauge.onJump = { [weak self, weak store, weak workspace] in
             guard let self, let store, let workspace,
                   let pane = workspace.panes.first(where: { self.runningPaneIDs.contains($0.id) }) else { return }
@@ -657,6 +708,40 @@ private final class WorkspaceSidebarCell: NSTableCellView {
             if pane.isCollapsed { workspace.expandPane(pane) }
             workspace.selectedPaneID = pane.id
         }
+    }
+}
+
+@MainActor
+private final class SidebarModeCell: NSStackView {
+    private let icon = NSImageView()
+    private let label = shellLabel("")
+    private var lastSymbol: String?
+    private var lastZoom = 0.0
+
+    init() {
+        super.init(frame: .zero)
+        orientation = .horizontal
+        alignment = .centerY
+        spacing = 6
+        icon.contentTintColor = .controlAccentColor
+        icon.widthAnchor.constraint(equalToConstant: 18).isActive = true
+        addArrangedSubview(icon)
+        addArrangedSubview(label)
+    }
+    required init?(coder: NSCoder) { nil }
+
+    func configure(title: String, symbol: String, identifier: String) {
+        if label.stringValue != title { label.stringValue = title }
+        let zoom = PilotUIZoomController.shared.factor
+        if lastZoom != zoom {
+            lastZoom = zoom
+            label.font = PilotTypography.font(size: NSFont.systemFontSize)
+        }
+        if lastSymbol != symbol {
+            lastSymbol = symbol
+            icon.image = PilotSymbolCache.image(named: symbol) ?? NSImage()
+        }
+        setAccessibilityIdentifier(identifier)
     }
 }
 
@@ -711,7 +796,7 @@ final class AgentJobSidebarCell: NSTableCellView {
         title.stringValue = workspaceName.isEmpty ? job.title : workspaceName
         let parts = [job.agentName, job.statusText].filter { !$0.isEmpty }
         detail.stringValue = parts.joined(separator: " · ")
-        status.image = NSImage(systemSymbolName: Self.symbolName(for: job), accessibilityDescription: nil)
+        status.image = PilotSymbolCache.image(named: Self.symbolName(for: job))
         status.toolTip = job.statusText
         updateStatusTint()
         setAccessibilityIdentifier("sidebar.job")

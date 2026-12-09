@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 private typealias JSON = UsageJSON
@@ -18,10 +19,20 @@ enum KimiUsageAdapter {
         await UsageSessions.KimiSession.refresh(session: session)
     }
 
+    static func fetchLive() async -> ProviderFetch {
+        await fetch(
+            session: UsageSessions.KimiSession.load(),
+            transport: UsageHTTP.live,
+            refresh: liveRefresh,
+            parallelAccountLookup: true
+        )
+    }
+
     static func fetch(
         session: UsageSessions.KimiSession?,
         transport: UsageHTTP.Transport = UsageHTTP.live,
-        refresh: Refresh? = nil
+        refresh: Refresh? = nil,
+        parallelAccountLookup: Bool = false
     ) async -> ProviderFetch {
         guard var session else { return .notSignedIn }
 
@@ -37,25 +48,57 @@ enum KimiUsageAdapter {
             didRefresh = true
         }
 
-        var result = await request(session: session, transport: transport)
+        var result = await request(
+            session: session, transport: transport, parallelAccountLookup: parallelAccountLookup
+        )
         // A 401/403 ahead of the recorded expiry means the token was revoked
         // early; one refresh-and-retry covers it without risking a loop.
         if case .failure = result, isAuthFailure(result), !didRefresh,
            session.canRefresh, let refresh,
            let refreshed = await refresh(session) {
-            result = await request(session: refreshed, transport: transport)
+            result = await request(
+                session: refreshed, transport: transport, parallelAccountLookup: parallelAccountLookup
+            )
         }
         return result
     }
 
     private static func request(
         session: UsageSessions.KimiSession,
-        transport: UsageHTTP.Transport
+        transport: UsageHTTP.Transport,
+        parallelAccountLookup: Bool
     ) async -> ProviderFetch {
         let headers = [
             "Authorization": "Bearer \(session.accessToken)",
             "Accept": "application/json",
         ]
+        if parallelAccountLookup {
+            let tokenHash = Data(SHA256.hash(data: Data(session.accessToken.utf8)))
+            let cachedLevel = await KimiAccountLevelCache.shared.level(for: tokenHash)
+            do {
+                if let cachedLevel {
+                    let root = try await UsageHTTP.getJSONObject(
+                        url: endpoint, headers: headers, transport: transport
+                    )
+                    var usage = parse(root, receivedAt: Date())
+                    usage.planLabel = cachedLevel
+                    return .success(usage)
+                }
+                async let usagesTask = UsageHTTP.getJSONObject(
+                    url: endpoint, headers: headers, transport: transport
+                )
+                async let levelTask: String? = try? await accountLevel(headers: headers, transport: transport)
+                let root = try await usagesTask
+                var usage = parse(root, receivedAt: Date())
+                if let level = await levelTask {
+                    usage.planLabel = level
+                    await KimiAccountLevelCache.shared.store(level, for: tokenHash)
+                }
+                return .success(usage)
+            } catch {
+                return UsageHTTP.classify(error, provider: "Kimi", cli: "kimi login")
+            }
+        }
         do {
             let root = try await UsageHTTP.getJSONObject(url: endpoint, headers: headers, transport: transport)
             var usage = parse(root, receivedAt: Date())
@@ -289,5 +332,23 @@ enum KimiUsageAdapter {
         let rawCents = max(0, value) / 1_000_000.0
         let wholeCents = rawCents > 0 && rawCents < 1 ? 1 : rawCents.rounded()
         return wholeCents / 100.0
+    }
+}
+
+private actor KimiAccountLevelCache {
+    static let shared = KimiAccountLevelCache()
+    private static let ttl: TimeInterval = 30 * 60
+
+    private var entries: [Data: (level: String, fetchedAt: Date)] = [:]
+
+    func level(for tokenHash: Data) -> String? {
+        guard let entry = entries[tokenHash],
+              Date().timeIntervalSince(entry.fetchedAt) < Self.ttl else { return nil }
+        return entry.level
+    }
+
+    func store(_ level: String, for tokenHash: Data) {
+        if entries.count >= 16 { entries.removeAll(keepingCapacity: true) }
+        entries[tokenHash] = (level, Date())
     }
 }

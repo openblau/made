@@ -1,22 +1,20 @@
 import SwiftUI
 
-// A shared, extensible Settings surface for Walkie, Pilot, and Copilot.
+// A shared, extensible Settings surface for Walkie and Copilot (Pilot uses
+// native AppKit in `PilotSettingsView.swift`).
 //
-// `SettingsSections` is the cross-platform body (a set of `Section`s meant to
-// live inside a `Form`); it's the container we add to over time. It currently
-// carries Identity & Keys (this device's auto-generated public key, the paired
-// peer's auto-synced key, and a single Regenerate & re-sync action — issue #51)
-// and an About section.
+// `SettingsSections` carries Identity & Keys (this device's auto-generated
+// public key, the paired peer's auto-synced key, and a single Regenerate &
+// re-sync action — issue #51) and an About section.
 //
 // Identity & Keys only appears when a `SecureIdentity` is in the environment
-// (Walkie, Pilot); Copilot, which doesn't pair keys, shows just About.
+// (Walkie); Copilot shows just About.
 //
-// The iOS apps present it as a sheet via `SettingsButton`/`SettingsScreen`;
-// Pilot drops `SettingsSections` into a macOS `Settings { }` scene.
+// The iOS apps present it as a sheet via `SettingsButton`/`SettingsScreen`.
 
-/// The settings sections shared across all three apps. Place inside a `Form`.
+/// The settings sections shared across the iOS apps. Place inside a `Form`.
 struct SettingsSections: View {
-    /// Provided by Walkie/Pilot; absent on Copilot (which doesn't pair keys).
+    /// Provided by Walkie; absent on Copilot.
     @Environment(SecureIdentity.self) private var identity: SecureIdentity?
 
     var body: some View {
@@ -41,7 +39,6 @@ struct SettingsSections: View {
                 } label: {
                     Label("Regenerate & re-sync", systemImage: "arrow.triangle.2.circlepath")
                 }
-                .settingsActionButtonStyle()
             } header: {
                 HStack(spacing: LiquidGlassMetrics.Spacing.xSmall) {
                     if identity.isSynced {
@@ -104,21 +101,6 @@ struct SettingsSections: View {
         } else {
             Text(placeholder).legibleSecondaryRowText()
         }
-    }
-}
-
-private extension View {
-    /// A free-standing settings action. On macOS a grouped `Form` row hosts a
-    /// push button, so it takes the secondary glass style (BTN-1: Settings has
-    /// no single primary action). On iOS a `Form` button is the platform's
-    /// tappable row, which keeps the system list styling.
-    @ViewBuilder
-    func settingsActionButtonStyle() -> some View {
-        #if os(macOS)
-        liquidGlassButtonStyle()
-        #else
-        self
-        #endif
     }
 }
 

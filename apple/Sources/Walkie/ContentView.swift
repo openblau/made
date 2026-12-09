@@ -17,26 +17,28 @@ enum WalkieVolumeHoldAction: Equatable, Sendable {
 }
 
 struct ContentView: View {
-    let syncService: PeerSyncService
+    let syncStore: WalkieSyncStore
     let watchDelegate: PhoneSessionDelegate
     let buildMonitor: BuildActivityController
-    @ObservedObject var dashboardActivities: DashboardActivityController
+    /// When true, the view seeds representative fixture content and skips
+    /// the live sync/transcription setup so screenshots render without a
+    /// Pilot peer. Passed once from `WalkieApp` to avoid repeated `UserDefaults`
+    /// lookups during view evaluations.
+    let demoMode: Bool
+
+    @State private var dashboardActivities: DashboardActivityController?
     @State private var dashboard: WalkieDashboardModel
     @State private var showBuildMonitor = false
     @State private var showDashboard = false
     @State private var dashboardFamily = DashboardFamily.actions
-    /// When true, the view seeds representative fixture content and skips
-    /// the live sync/transcription setup so screenshots render without a
-    /// Pilot peer. Defaults to the launch-arg-driven UserDefaults flag.
-    var demoMode: Bool = UserDefaults.standard.bool(forKey: "demoMode")
 
     @State private var workspaces: [WorkspaceSummary] = []
+    @State private var workspaceSections: [VolumeScrollSection<WorkspaceSummary>] = []
     @State private var selectedID: UUID?
     @State private var selectionState = WalkieWorkspaceSelectionState()
     @State private var transcription: TranscriptionService
     @State private var walkie: WalkieTalkie
     @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showModelDownloadConfirmation = false
     @State private var showSpeechStorage = false
@@ -46,24 +48,32 @@ struct ContentView: View {
     @State private var storageErrorMessage: String?
     @AppStorage("transcription.allowRestrictedNetwork") private var allowRestrictedNetwork = false
     /// Auto-generated identity key, auto-exchanged with Pilot over the
-    /// encrypted channel (issue #51). Drives the Settings "Identity & Keys".
-    @State private var secureIdentity = SecureIdentity(role: .copilot)
+    /// encrypted channel (issue #51). Deferred past Frame 1 so launch never
+    /// blocks on Keychain IPC.
+    @State private var secureIdentity: SecureIdentity?
     #if DEBUG
     /// Screenshot fixture for the pairing alert (`-demoScenario pairAlert`).
     @State private var demoPairingRequest: PeerSyncPairingRequest?
     #endif
 
-    init(syncService: PeerSyncService, watchDelegate: PhoneSessionDelegate,
-         buildMonitor: BuildActivityController = BuildActivityController(),
-         dashboardActivities: DashboardActivityController,
-         demoMode: Bool = UserDefaults.standard.bool(forKey: "demoMode")) {
-        self.syncService = syncService
+    init(
+        syncStore: WalkieSyncStore,
+        watchDelegate: PhoneSessionDelegate,
+        buildMonitor: BuildActivityController = BuildActivityController(),
+        dashboardActivities: DashboardActivityController? = nil,
+        demoMode: Bool = false
+    ) {
+        self.syncStore = syncStore
         self.watchDelegate = watchDelegate
         self.buildMonitor = buildMonitor
-        self.dashboardActivities = dashboardActivities
         self.demoMode = demoMode
-        _dashboard = State(initialValue: WalkieDashboardModel(activities: dashboardActivities))
-        let transcription = TranscriptionService()
+        _dashboardActivities = State(initialValue: dashboardActivities)
+        _dashboard = State(initialValue: WalkieDashboardModel(
+            activities: dashboardActivities,
+            deferInitialLoad: true,
+            persistAsynchronously: true
+        ))
+        let transcription = TranscriptionService(deferInitialization: true)
         _transcription = State(initialValue: transcription)
         _walkie = State(initialValue: WalkieTalkie(
             start: { await transcription.start(allowRestrictedNetwork: $0) },
@@ -71,16 +81,21 @@ struct ContentView: View {
                 await transcription.stop()
                 return transcription.combinedText
             },
-            send: { await syncService.sendReliably($0) },
-            isConnected: { syncService.isConnected }
+            send: { message in
+                guard let service = syncStore.service else { return false }
+                return await service.sendReliably(message)
+            },
+            isConnected: { syncStore.service?.isConnected == true }
         ))
     }
+
+    private var syncService: PeerSyncService? { syncStore.service }
 
     /// In demo mode we treat the peer as connected so the populated
     /// workspace list and trackpad inset render. The live `isConnected`
     /// is untouched on the normal path.
     private var isPeerConnected: Bool {
-        (demoMode && !WalkieDemoScenario.forcesDisconnected) || syncService.isConnected
+        (demoMode && !WalkieDemoScenario.forcesDisconnected) || syncService?.isConnected == true
     }
 
     /// The pending pairing approval: the live request, or in DEBUG demo
@@ -89,7 +104,7 @@ struct ContentView: View {
         #if DEBUG
         if let demoPairingRequest { return demoPairingRequest }
         #endif
-        return syncService.pairingRequest
+        return syncService?.pairingRequest
     }
 
     private func resolvePairingRequest(approved: Bool) {
@@ -98,7 +113,7 @@ struct ContentView: View {
         // live request whose fingerprint it was hiding (as in Pilot).
         if demoPairingRequest != nil { demoPairingRequest = nil; return }
         #endif
-        syncService.resolvePairingRequest(approved: approved)
+        syncService?.resolvePairingRequest(approved: approved)
     }
 
     var body: some View {
@@ -114,7 +129,10 @@ struct ContentView: View {
                 // on the shared glass toolbar background.
                 ToolbarSpacer(.fixed, placement: .topBarLeading)
                 ToolbarItem(placement: .topBarLeading) {
-                    Button("Dashboard", systemImage: "square.grid.2x2") { showDashboard = true }
+                    Button("Dashboard", systemImage: "square.grid.2x2") {
+                        _ = ensureDashboardActivities()
+                        showDashboard = true
+                    }
                 }
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Builds", systemImage: "hammer") { showBuildMonitor = true }
@@ -127,33 +145,39 @@ struct ContentView: View {
                     .animation(LiquidGlassMetrics.spring, value: isPeerConnected)
             }
             .safeAreaInset(edge: .top) {
-                // Below the toolbar, never over it: the download banner and
-                // the walkie HUD push the list down instead of covering the
-                // Settings/Dashboard glass groups (glass on glass).
-                VStack(spacing: 0) {
-                    if transcription.isModelLoading {
-                        modelLoadingBanner
-                            .transition(.move(edge: .top).combined(with: .opacity))
-                    }
-                    walkieStatus
-                }
-                .animation(LiquidGlassMetrics.spring, value: transcription.isModelLoading)
-                .animation(LiquidGlassMetrics.spring, value: walkie.phase)
-                // An idle status message alone also shows/hides the HUD.
-                .animation(LiquidGlassMetrics.spring, value: walkie.statusMessage)
+                // Below the toolbar, never over it: isolated subviews own
+                // download progress and live transcript observation so ticks
+                // never re-evaluate root ContentView, the list, or trackpad.
+                WalkieTopInsetView(
+                    transcription: transcription,
+                    walkie: walkie,
+                    demoMode: demoMode,
+                    onCancelLoad: cancelModelLoad
+                )
             }
         }
         .environment(secureIdentity)
+        .background {
+            SpeechErrorAlertHost(
+                transcription: transcription,
+                allowRestrictedNetwork: $allowRestrictedNetwork,
+                storageErrorMessage: $storageErrorMessage,
+                showSpeechStorage: $showSpeechStorage,
+                onPrepareSpeechModel: prepareSpeechModel
+            )
+        }
         .sheet(isPresented: $showBuildMonitor) {
             BuildMonitorView(monitor: buildMonitor, connected: isPeerConnected)
         }
         .sheet(isPresented: $showDashboard) {
-            WalkieDashboardView(
-                model: dashboard,
-                activities: dashboardActivities,
-                connected: isPeerConnected,
-                selectedFamily: $dashboardFamily
-            )
+            if let activities = dashboardActivities {
+                WalkieDashboardView(
+                    model: dashboard,
+                    activities: activities,
+                    connected: isPeerConnected,
+                    selectedFamily: $dashboardFamily
+                )
+            }
         }
         .onOpenURL { url in
             switch WalkieDeepLink(url: url) {
@@ -163,38 +187,44 @@ struct ContentView: View {
             case .dashboard(let family):
                 dashboardFamily = family
                 showBuildMonitor = false
+                _ = ensureDashboardActivities()
                 showDashboard = true
             case nil:
                 break
             }
         }
         .task {
-            dashboard.restoreActivities()
-            guard !demoMode else {
+            if demoMode {
                 seedDemoState()
                 return
             }
-            setupSync()
+            await StartupBenchmarkProbe.waitForFirstFrameCommit()
+            guard !Task.isCancelled else { return }
+            startLiveServices()
         }
         .onChange(of: watchDelegate.isWatchReachable) {
             sendDeviceStatus()
         }
-        .onChange(of: syncService.isConnected) {
-            guard syncService.isConnected else {
+        .onChange(of: syncService?.isConnected ?? false) { _, connected in
+            watchDelegate.updatePilotConnected(connected)
+            guard connected else {
                 walkie.interrupt()
                 return
             }
             sendDeviceStatus()
             buildMonitor.connected()
-            secureIdentity.refreshPeer()
+            let identity = ensureSecureIdentity()
+            identity.refreshPeer()
             // Confirm the already-approved pin to the authenticated peer.
-            secureIdentity.announce()
+            identity.announce()
         }
         .onChange(of: scenePhase) {
             if scenePhase != .active { walkie.interrupt() }
-            if scenePhase == .active {
+            if scenePhase == .active, !demoMode {
                 buildMonitor.connected()
-                dashboard.restoreActivities()
+                if dashboardActivities != nil {
+                    dashboard.restoreActivities()
+                }
             }
         }
         .onDisappear { walkie.interrupt() }
@@ -212,29 +242,6 @@ struct ContentView: View {
             }
         } message: {
             Text("On-device transcription requires Parakeet v3 Ultra (about 630 MB). It is downloaded only once and cached on this iPhone. After it finishes, hold Volume Down again to record.")
-        }
-        .alert("Transcription Unavailable", isPresented: Binding(
-            get: { transcription.modelErrorMessage != nil },
-            set: { if !$0 { transcription.modelErrorMessage = nil } }
-        )) {
-            Button("Retry", role: .confirm) {
-                transcription.modelErrorMessage = nil
-                prepareSpeechModel(allowRestrictedNetwork: allowRestrictedNetwork)
-            }
-            .keyboardShortcut(.defaultAction)
-            Button("Use Cellular") {
-                transcription.modelErrorMessage = nil
-                allowRestrictedNetwork = true
-                prepareSpeechModel(allowRestrictedNetwork: true)
-            }
-            Button("Manage Storage") {
-                storageErrorMessage = transcription.modelErrorMessage
-                transcription.modelErrorMessage = nil
-                showSpeechStorage = true
-            }
-            Button("Not Now", role: .cancel) { transcription.modelErrorMessage = nil }
-        } message: {
-            Text(transcription.modelErrorMessage ?? "")
         }
         .sheet(isPresented: $showSpeechStorage, onDismiss: { storageErrorMessage = nil }) {
             SpeechModelStorageView(
@@ -264,77 +271,32 @@ struct ContentView: View {
         }
     }
 
-    /// Floating download status with its Cancel control beside it: two
-    /// sibling glass shapes in one container, never glass stacked on glass.
-    private var modelLoadingBanner: some View {
-        // Container spacing below the stack gap: the two shapes render
-        // together but stay distinct instead of blending into one blob.
-        GlassEffectContainer(spacing: LiquidGlassMetrics.Spacing.xSmall) {
-            if dynamicTypeSize.isAccessibilitySize {
-                // Accessibility sizes: one column, so the status wraps by
-                // words at full width and Cancel never hyphenates (TYPE-4).
-                VStack(spacing: LiquidGlassMetrics.Spacing.xSmall) {
-                    VStack(alignment: .leading, spacing: LiquidGlassMetrics.Spacing.xSmall) {
-                        modelLoadingProgressIndicator
-                        modelLoadingStatusText
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(LiquidGlassMetrics.Spacing.medium)
-                    .glassEffect(.regular, in: RoundedRectangle(
-                        cornerRadius: LiquidGlassMetrics.Radius.panel, style: .continuous
-                    ))
-                    modelLoadingCancelButton(fullWidth: true)
-                }
-            } else {
-                HStack(spacing: LiquidGlassMetrics.Spacing.small) {
-                    HStack(spacing: LiquidGlassMetrics.Spacing.small) {
-                        modelLoadingProgressIndicator
-                            .frame(width: transcription.modelLoadingFraction == nil ? nil : 56)
-                        modelLoadingStatusText
-                        Spacer(minLength: 0)
-                    }
-                    // Capsule ends are half the height wide; the larger side
-                    // inset keeps the progress bar off the curve.
-                    .padding(.horizontal, LiquidGlassMetrics.Spacing.large)
-                    .padding(.vertical, LiquidGlassMetrics.Spacing.xSmall)
-                    .frame(maxHeight: .infinity)
-                    .glassEffect(.regular, in: Capsule())
-
-                    modelLoadingCancelButton(fullWidth: false)
-                }
-                // Both capsules take the taller one's height, so the status and
-                // its Cancel read as one row of matching shapes (LAY-4).
-                .fixedSize(horizontal: false, vertical: true)
-            }
-        }
-        .padding(.horizontal, LiquidGlassMetrics.Spacing.medium)
-        .padding(.bottom, LiquidGlassMetrics.Spacing.xSmall)
+    @discardableResult
+    private func ensureDashboardActivities() -> DashboardActivityController {
+        if let existing = dashboardActivities { return existing }
+        let created = DashboardActivityController(urlScheme: "walkie")
+        dashboardActivities = created
+        dashboard.attachActivities(created)
+        return created
     }
 
-    @ViewBuilder
-    private var modelLoadingProgressIndicator: some View {
-        if let fraction = transcription.modelLoadingFraction {
-            ProgressView(value: fraction)
-        } else {
-            ProgressView()
-        }
+    @discardableResult
+    private func ensureSecureIdentity() -> SecureIdentity {
+        if let existing = secureIdentity { return existing }
+        let created = SecureIdentity(role: .copilot)
+        secureIdentity = created
+        return created
     }
 
-    private var modelLoadingStatusText: some View {
-        Text(transcription.modelLoadingProgress)
-            .font(.footnote)
-            .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private func modelLoadingCancelButton(fullWidth: Bool) -> some View {
-        Button(action: cancelModelLoad) {
-            // Full width below the status at accessibility sizes; beside it,
-            // the label stretches to the status capsule's height.
-            Text("Cancel")
-                .frame(maxWidth: fullWidth ? .infinity : nil, maxHeight: fullWidth ? nil : .infinity)
-        }
-        .liquidGlassButtonStyle()
-        .buttonBorderShape(.capsule)
+    private func startLiveServices() {
+        dashboard.loadInitialSnapshotsIfNeeded()
+        _ = ensureDashboardActivities()
+        let identity = ensureSecureIdentity()
+        let service = syncStore.ensureService()
+        watchDelegate.syncService = service
+        watchDelegate.updatePilotConnected(service.isConnected)
+        setupSync(service: service, identity: identity)
+        transcription.refreshCachedModelStateIfNeeded()
     }
 
     /// Shared by the banner's Cancel and the storage sheet's, which covers
@@ -375,7 +337,7 @@ struct ContentView: View {
             selectedID: $selectedID,
             onHighlightChanged: { workspace in
                 selectionState.select(workspace.id)
-                syncService.send(.selectWorkspace(SelectWorkspace(workspaceID: workspace.id)))
+                syncService?.send(.selectWorkspace(SelectWorkspace(workspaceID: workspace.id)))
             },
             onVolumeHoldStart: { direction in
                 switch WalkieVolumeHoldAction(direction: direction, selectedWorkspaceID: selectedID) {
@@ -400,72 +362,6 @@ struct ContentView: View {
         ) { workspace, isHighlighted in
             workspaceRow(workspace, isHighlighted: isHighlighted)
         }
-    }
-
-    @ViewBuilder
-    private var walkieStatus: some View {
-        if !demoMode || WalkieDemoScenario.showsWalkieHUD, walkie.phase != .idle || walkie.statusMessage != nil {
-            // The HUD panel and its Share button are sibling glass shapes in
-            // one container, like the download banner and its Cancel: the
-            // button gets real glass without stacking it on the panel's.
-            GlassEffectContainer(spacing: LiquidGlassMetrics.Spacing.xSmall) {
-                VStack(alignment: .leading, spacing: LiquidGlassMetrics.Spacing.xSmall) {
-                    walkieStatusPanel
-                    if walkie.phase == .idle, !walkie.transcript.isEmpty {
-                        ShareLink("Copy or Share Transcript", item: walkie.transcript)
-                            .font(.footnote)
-                            .fixedSize(horizontal: false, vertical: true)
-                            .liquidGlassButtonStyle()
-                            .buttonBorderShape(.capsule)
-                            .controlSize(.small)
-                    }
-                }
-            }
-            .padding(.horizontal, LiquidGlassMetrics.Spacing.medium)
-            .padding(.bottom, LiquidGlassMetrics.Spacing.xSmall)
-            .transition(.move(edge: .top).combined(with: .opacity))
-        }
-    }
-
-    private var walkieStatusPanel: some View {
-        VStack(alignment: .leading, spacing: LiquidGlassMetrics.Spacing.xSmall) {
-            Group {
-            switch walkie.phase {
-            case .preparing:
-                Label("Preparing microphone…", systemImage: "mic")
-            case .recording:
-                // The pulsing red glyph carries the recording signal
-                // (COL-4); the footnote copy stays primary so it keeps
-                // contrast on the glass HUD (TYPE-3).
-                Label {
-                    Text("Recording — release Volume Down to send")
-                } icon: {
-                    Image(systemName: "mic.fill")
-                        .foregroundStyle(.red)
-                        .symbolEffect(.pulse, options: .repeating)
-                }
-            case .finishing:
-                Label("Finishing transcription…", systemImage: "waveform")
-            case .idle:
-                if let message = walkie.statusMessage { Text(message) }
-            }
-            }
-            // Status lines wrap rather than truncate; under pressure the
-            // transcript below gives up height first (TYPE-4).
-            .fixedSize(horizontal: false, vertical: true)
-            let text = walkie.displayedTranscript(liveText: transcription.combinedText)
-            if !text.isEmpty || walkie.phase == .recording {
-                WalkieTranscriptView(text: text, isRecording: walkie.phase == .recording)
-            }
-        }
-        .font(.footnote)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(LiquidGlassMetrics.Spacing.medium)
-        // Transient HUD floating over the list, not a full-bleed slab
-        // under the (already glass) navigation bar.
-        .glassEffect(.regular, in: RoundedRectangle(
-            cornerRadius: LiquidGlassMetrics.Radius.panel, style: .continuous
-        ))
     }
 
     private func prepareSpeechModel(allowRestrictedNetwork: Bool) {
@@ -495,11 +391,26 @@ struct ContentView: View {
         .padding(.vertical, LiquidGlassMetrics.Spacing.xxSmall)
     }
 
-    private var workspaceSections: [VolumeScrollSection<WorkspaceSummary>] {
-        let pinned = workspaces.filter(\.isPinned)
-        let unpinned = workspaces.filter { !$0.isPinned }
+    private func updateWorkspaces(_ next: [WorkspaceSummary]) {
+        guard workspaces != next else { return }
+        workspaces = next
+        workspaceSections = Self.buildWorkspaceSections(from: next)
+    }
 
+    private static func buildWorkspaceSections(
+        from workspaces: [WorkspaceSummary]
+    ) -> [VolumeScrollSection<WorkspaceSummary>] {
+        var pinned: [WorkspaceSummary] = []
+        var unpinned: [WorkspaceSummary] = []
+        for workspace in workspaces {
+            if workspace.isPinned {
+                pinned.append(workspace)
+            } else {
+                unpinned.append(workspace)
+            }
+        }
         var sections: [VolumeScrollSection<WorkspaceSummary>] = []
+        sections.reserveCapacity(2)
         if !pinned.isEmpty {
             sections.append(VolumeScrollSection(id: "pinned", title: "Pinned", items: pinned))
         }
@@ -519,6 +430,7 @@ struct ContentView: View {
             // Titled like its neighbors; the toolbar shows the symbol only
             // and the title stays the VoiceOver name.
             Button("Speech Model Storage", systemImage: "waveform.badge.magnifyingglass") {
+                transcription.refreshCachedModelStateIfNeeded()
                 showSpeechStorage = true
             }
         }
@@ -526,19 +438,13 @@ struct ContentView: View {
         // Status glyphs, not controls: keep them off the glass control layer
         // so they don't read as tappable buttons.
         ToolbarItemGroup(placement: .topBarTrailing) {
-            ForEach(connectedDevices) { device in
-                deviceIcon(device)
-            }
+            DeviceStatusToolbarIconsView(
+                watchDelegate: watchDelegate,
+                isPeerConnected: isPeerConnected,
+                demoMode: demoMode
+            )
         }
         .sharedBackgroundVisibility(.hidden)
-    }
-
-    @ViewBuilder
-    private func deviceIcon(_ device: ConnectedDevice) -> some View {
-        Image(systemName: device.kind.systemImageName)
-            .symbolVariant(device.kind.usesFillVariant ? .fill : .none)
-            .foregroundStyle(device.isConnected ? .green : .secondary)
-            .help(device.name ?? device.kind.displayName)
     }
 
     @ViewBuilder
@@ -550,7 +456,7 @@ struct ContentView: View {
                     // in/out as workspace state syncs each second; degrades to a
                     // disabled state when the selection has no tabs.
                     TabSwitcherBar(workspace: selectedWorkspace) { workspaceID, tabID in
-                        syncService.send(.selectTab(SelectTab(workspaceID: workspaceID, tabID: tabID)))
+                        syncService?.send(.selectTab(SelectTab(workspaceID: workspaceID, tabID: tabID)))
                     }
                     TrackpadView(syncService: syncService)
                 }
@@ -569,23 +475,18 @@ struct ContentView: View {
         )
     }
 
-    private var connectedDevices: [ConnectedDevice] {
-        ConnectedDeviceCatalog.devices(
-            for: .copilot,
-            peerConnected: isPeerConnected,
-            deviceStatus: localDeviceStatus
-        )
-    }
-
-    private func setupSync() {
-        buildMonitor.send = { syncService.send($0) }
+    private func setupSync(service: PeerSyncService, identity: SecureIdentity) {
+        buildMonitor.send = { service.send($0) }
         buildMonitor.restore()
-        secureIdentity.send = { syncService.send($0) }
-        syncService.onReceive = { message in
+        identity.send = { service.send($0) }
+        service.onReceive = { message in
             switch message {
             case .workspaceState(let state):
-                workspaces = state.workspaces
-                selectedID = selectionState.receive(state)
+                updateWorkspaces(state.workspaces)
+                let nextSelectedID = selectionState.receive(state)
+                if selectedID != nextSelectedID {
+                    selectedID = nextSelectedID
+                }
                 buildMonitor.receive(state.workflowRuns ?? [])
                 dashboard.receive(
                     actions: state.actionsDashboard,
@@ -595,13 +496,13 @@ struct ContentView: View {
             case .buildRunUpdate(let run):
                 buildMonitor.receive(run)
             case .deviceKey(let announce):
-                secureIdentity.receive(announce)
+                identity.receive(announce)
             case .selectWorkspace, .selectTab, .deviceStatus, .mouseMove, .mouseClick,
                  .voiceRecord, .transcribedSpeech, .terminalInput, .executeTranscript, .followBuild, .unfollowBuild:
                 break
             }
         }
-        syncService.start()
+        service.start()
     }
 
     /// Populates the workspace list with representative fixture content
@@ -619,7 +520,7 @@ struct ContentView: View {
             WorkspaceSummary(id: UUID(), name: "infra", badgeCount: 0),
             WorkspaceSummary(id: UUID(), name: "api", badgeCount: 5)
         ]
-        workspaces = demo
+        updateWorkspaces(demo)
         selectedID = demo.first?.id
         #if DEBUG
         if let scenario = WalkieDemoScenario.current { applyDemoScenario(scenario) }
@@ -633,7 +534,7 @@ struct ContentView: View {
         let transcript = "Run the release checklist and open a pull request for the widget fixes"
         switch scenario {
         case .searching, .noWorkspaces:
-            workspaces = []
+            updateWorkspaces([])
             selectedID = nil
         case .disconnected:
             break
@@ -685,14 +586,269 @@ struct ContentView: View {
         case .storageError:
             dashboard.applyDemoPersistenceError()
         case .activityError:
-            dashboardActivities.applyDemoActivitiesDisabledError()
+            ensureDashboardActivities().applyDemoActivitiesDisabledError()
         }
     }
     #endif
 
     private func sendDeviceStatus() {
         guard !demoMode else { return }
-        syncService.send(.deviceStatus(localDeviceStatus))
+        syncService?.send(.deviceStatus(localDeviceStatus))
+    }
+}
+
+/// Isolates high-frequency download progress and live transcript observation
+/// from root `ContentView` so ticks never re-evaluate the workspace list,
+/// `TabSwitcherBar`, or `TrackpadView`.
+private struct WalkieTopInsetView: View {
+    let transcription: TranscriptionService
+    let walkie: WalkieTalkie
+    let demoMode: Bool
+    let onCancelLoad: () -> Void
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ModelLoadingBannerView(
+                transcription: transcription,
+                onCancelLoad: onCancelLoad
+            )
+            WalkieStatusHUDView(
+                walkie: walkie,
+                transcription: transcription,
+                demoMode: demoMode
+            )
+        }
+    }
+}
+
+/// Floating download status with its Cancel control beside it: two sibling
+/// glass shapes in one container, never glass stacked on glass.
+private struct ModelLoadingBannerView: View {
+    let transcription: TranscriptionService
+    let onCancelLoad: () -> Void
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if transcription.isModelLoading {
+                bannerContent
+                    .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(LiquidGlassMetrics.spring, value: transcription.isModelLoading)
+    }
+
+    private var bannerContent: some View {
+        // Container spacing below the stack gap: the two shapes render
+        // together but stay distinct instead of blending into one blob.
+        GlassEffectContainer(spacing: LiquidGlassMetrics.Spacing.xSmall) {
+            if dynamicTypeSize.isAccessibilitySize {
+                // Accessibility sizes: one column, so the status wraps by
+                // words at full width and Cancel never hyphenates (TYPE-4).
+                VStack(spacing: LiquidGlassMetrics.Spacing.xSmall) {
+                    VStack(alignment: .leading, spacing: LiquidGlassMetrics.Spacing.xSmall) {
+                        progressIndicator
+                        statusText
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(LiquidGlassMetrics.Spacing.medium)
+                    .glassEffect(.regular, in: RoundedRectangle(
+                        cornerRadius: LiquidGlassMetrics.Radius.panel, style: .continuous
+                    ))
+                    cancelButton(fullWidth: true)
+                }
+            } else {
+                HStack(spacing: LiquidGlassMetrics.Spacing.small) {
+                    HStack(spacing: LiquidGlassMetrics.Spacing.small) {
+                        progressIndicator
+                            .frame(width: transcription.modelLoadingFraction == nil ? nil : 56)
+                        statusText
+                        Spacer(minLength: 0)
+                    }
+                    // Capsule ends are half the height wide; the larger side
+                    // inset keeps the progress bar off the curve.
+                    .padding(.horizontal, LiquidGlassMetrics.Spacing.large)
+                    .padding(.vertical, LiquidGlassMetrics.Spacing.xSmall)
+                    .frame(maxHeight: .infinity)
+                    .glassEffect(.regular, in: Capsule())
+
+                    cancelButton(fullWidth: false)
+                }
+                // Both capsules take the taller one's height, so the status and
+                // its Cancel read as one row of matching shapes (LAY-4).
+                .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.horizontal, LiquidGlassMetrics.Spacing.medium)
+        .padding(.bottom, LiquidGlassMetrics.Spacing.xSmall)
+    }
+
+    @ViewBuilder
+    private var progressIndicator: some View {
+        if let fraction = transcription.modelLoadingFraction {
+            ProgressView(value: fraction)
+        } else {
+            ProgressView()
+        }
+    }
+
+    private var statusText: some View {
+        Text(transcription.modelLoadingProgress)
+            .font(.footnote)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func cancelButton(fullWidth: Bool) -> some View {
+        Button(action: onCancelLoad) {
+            // Full width below the status at accessibility sizes; beside it,
+            // the label stretches to the status capsule's height.
+            Text("Cancel")
+                .frame(maxWidth: fullWidth ? .infinity : nil, maxHeight: fullWidth ? nil : .infinity)
+        }
+        .liquidGlassButtonStyle()
+        .buttonBorderShape(.capsule)
+    }
+}
+
+/// Isolates live walkie-talkie phase, status copy, and streaming transcript
+/// updates into a lightweight subview so partial tokens only redraw this HUD.
+private struct WalkieStatusHUDView: View {
+    let walkie: WalkieTalkie
+    let transcription: TranscriptionService
+    let demoMode: Bool
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if !demoMode || WalkieDemoScenario.showsWalkieHUD,
+               walkie.phase != .idle || walkie.statusMessage != nil {
+                // The HUD panel and its Share button are sibling glass shapes in
+                // one container, like the download banner and its Cancel: the
+                // button gets real glass without stacking it on the panel's.
+                GlassEffectContainer(spacing: LiquidGlassMetrics.Spacing.xSmall) {
+                    VStack(alignment: .leading, spacing: LiquidGlassMetrics.Spacing.xSmall) {
+                        statusPanel
+                        if walkie.phase == .idle, !walkie.transcript.isEmpty {
+                            ShareLink("Copy or Share Transcript", item: walkie.transcript)
+                                .font(.footnote)
+                                .fixedSize(horizontal: false, vertical: true)
+                                .liquidGlassButtonStyle()
+                                .buttonBorderShape(.capsule)
+                                .controlSize(.small)
+                        }
+                    }
+                }
+                .padding(.horizontal, LiquidGlassMetrics.Spacing.medium)
+                .padding(.bottom, LiquidGlassMetrics.Spacing.xSmall)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(LiquidGlassMetrics.spring, value: walkie.phase)
+        // An idle status message alone also shows/hides the HUD.
+        .animation(LiquidGlassMetrics.spring, value: walkie.statusMessage)
+    }
+
+    private var statusPanel: some View {
+        VStack(alignment: .leading, spacing: LiquidGlassMetrics.Spacing.xSmall) {
+            Group {
+                switch walkie.phase {
+                case .preparing:
+                    Label("Preparing microphone…", systemImage: "mic")
+                case .recording:
+                    // The pulsing red glyph carries the recording signal
+                    // (COL-4); the footnote copy stays primary so it keeps
+                    // contrast on the glass HUD (TYPE-3).
+                    Label {
+                        Text("Recording — release Volume Down to send")
+                    } icon: {
+                        Image(systemName: "mic.fill")
+                            .foregroundStyle(.red)
+                            .symbolEffect(.pulse, options: .repeating)
+                    }
+                case .finishing:
+                    Label("Finishing transcription…", systemImage: "waveform")
+                case .idle:
+                    if let message = walkie.statusMessage { Text(message) }
+                }
+            }
+            // Status lines wrap rather than truncate; under pressure the
+            // transcript below gives up height first (TYPE-4).
+            .fixedSize(horizontal: false, vertical: true)
+            let text = walkie.displayedTranscript(liveText: transcription.combinedText)
+            if !text.isEmpty || walkie.phase == .recording {
+                WalkieTranscriptView(text: text, isRecording: walkie.phase == .recording)
+            }
+        }
+        .font(.footnote)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(LiquidGlassMetrics.Spacing.medium)
+        // Transient HUD floating over the list, not a full-bleed slab
+        // under the (already glass) navigation bar.
+        .glassEffect(.regular, in: RoundedRectangle(
+            cornerRadius: LiquidGlassMetrics.Radius.panel, style: .continuous
+        ))
+    }
+}
+
+/// Isolates `transcription.modelErrorMessage` observation out of root `ContentView`.
+private struct SpeechErrorAlertHost: View {
+    let transcription: TranscriptionService
+    @Binding var allowRestrictedNetwork: Bool
+    @Binding var storageErrorMessage: String?
+    @Binding var showSpeechStorage: Bool
+    let onPrepareSpeechModel: (Bool) -> Void
+
+    var body: some View {
+        Color.clear
+            .alert("Transcription Unavailable", isPresented: Binding(
+                get: { transcription.modelErrorMessage != nil },
+                set: { if !$0 { transcription.modelErrorMessage = nil } }
+            )) {
+                Button("Retry", role: .confirm) {
+                    transcription.modelErrorMessage = nil
+                    onPrepareSpeechModel(allowRestrictedNetwork)
+                }
+                .keyboardShortcut(.defaultAction)
+                Button("Use Cellular") {
+                    transcription.modelErrorMessage = nil
+                    allowRestrictedNetwork = true
+                    onPrepareSpeechModel(true)
+                }
+                Button("Manage Storage") {
+                    storageErrorMessage = transcription.modelErrorMessage
+                    transcription.modelErrorMessage = nil
+                    showSpeechStorage = true
+                }
+                Button("Not Now", role: .cancel) { transcription.modelErrorMessage = nil }
+            } message: {
+                Text(transcription.modelErrorMessage ?? "")
+            }
+    }
+}
+
+/// Isolates `watchDelegate.isWatchReachable` observation so Watch reachability
+/// flips only redraw the top-right status icons.
+private struct DeviceStatusToolbarIconsView: View {
+    let watchDelegate: PhoneSessionDelegate
+    let isPeerConnected: Bool
+    let demoMode: Bool
+
+    private var connectedDevices: [ConnectedDevice] {
+        ConnectedDeviceCatalog.devices(
+            for: .copilot,
+            peerConnected: isPeerConnected,
+            deviceStatus: DeviceStatus(
+                isWatchConnected: demoMode ? true : watchDelegate.isWatchReachable
+            )
+        )
+    }
+
+    var body: some View {
+        ForEach(connectedDevices) { device in
+            Image(systemName: device.kind.systemImageName)
+                .symbolVariant(device.kind.usesFillVariant ? .fill : .none)
+                .foregroundStyle(device.isConnected ? .green : .secondary)
+                .help(device.name ?? device.kind.displayName)
+        }
     }
 }
 
@@ -900,7 +1056,9 @@ private struct TabSwitcherBar: View {
     let onSelectTab: (UUID, UUID) -> Void
 
     /// Same feel as volume up/down list navigation (VolumeObserver.tapHaptic).
-    private let selectHaptic = UIImpactFeedbackGenerator(style: .medium)
+    /// Hoisted to a static instance so SwiftUI `body` evaluations never allocate
+    /// a new `UIImpactFeedbackGenerator`.
+    private static let selectHaptic = UIImpactFeedbackGenerator(style: .medium)
 
     /// A capsule of this height has the trackpad's corner radius
     /// (height / 2 = 32) so the pair reads as one control group.
@@ -973,7 +1131,7 @@ private struct TabSwitcherBar: View {
         let enabled = tabs.indices.contains(target)
         Button {
             guard let workspace, tabs.indices.contains(target) else { return }
-            selectHaptic.impactOccurred()
+            Self.selectHaptic.impactOccurred()
             onSelectTab(workspace.id, tabs[target].id)
         } label: {
             Color.clear
@@ -998,7 +1156,7 @@ private struct TabSwitcherBar: View {
 
 #Preview {
     ContentView(
-        syncService: PeerSyncService(role: .browser, displayName: "Preview"),
+        syncStore: WalkieSyncStore(service: PeerSyncService(role: .browser, displayName: "Preview")),
         watchDelegate: PhoneSessionDelegate(),
         dashboardActivities: DashboardActivityController(urlScheme: "walkie")
     )

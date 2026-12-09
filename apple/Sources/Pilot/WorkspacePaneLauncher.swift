@@ -50,7 +50,7 @@ extension Pane {
 
 /// Native pane launchers. Each category chooses its mode once when opened.
 @MainActor
-final class WorkspacePaneLauncher: NSObject, NSMenuDelegate {
+final class WorkspacePaneLauncher: NSObject {
     var workspace: Workspace? { didSet { refreshToolbar() } }
     var onCreate: (() -> Void)?
     private weak var toolbarItem: NSToolbarItem?
@@ -68,17 +68,6 @@ final class WorkspacePaneLauncher: NSObject, NSMenuDelegate {
             case .finder: "Open in Finder"
             }
         }
-        var symbol: String {
-            switch self {
-            case .terminal: PaneKind.terminal.systemImageName
-            case .browser: PaneKind.browser.systemImageName
-            case .simulator: PaneKind.simulator.systemImageName
-            case .device: "iphone"
-            case .editor: PaneKind.editor.systemImageName
-            case .finder: "folder"
-            }
-        }
-        var requiresRoot: Bool { self == .editor || self == .finder }
     }
 
     init(workspace: Workspace?) {
@@ -108,12 +97,6 @@ final class WorkspacePaneLauncher: NSObject, NSMenuDelegate {
 
     private func refreshToolbar() {
         toolbarItem?.isEnabled = workspace != nil
-    }
-
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        menu.removeAllItems()
-        guard let slot = Slot.allCases.first(where: { $0.title == menu.title }), let workspace else { return }
-        for item in entries(for: slot, workspace: workspace, side: .right) { menu.addItem(item) }
     }
 
     /// Opens a new pane on the New Tab selector's root list.

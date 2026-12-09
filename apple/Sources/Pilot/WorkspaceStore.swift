@@ -165,6 +165,10 @@ final class WorkspaceStore {
     /// the cache writes from invalidating views mid-render.
     @ObservationIgnored private var fetchedWorkspaces: [Workspace]?
     @ObservationIgnored private var workspacesFetchVersion = -1
+    @ObservationIgnored private var fetchedExtensionWorkspaceLinks: [ExtensionWorkspaceLink]?
+    @ObservationIgnored private var cachedExtensionWorkspaceIDs: Set<UUID>?
+    @ObservationIgnored private var extensionWorkspaceLinksFetchVersion = -1
+    @ObservationIgnored private var contextSaveObserver: NSObjectProtocol?
     @ObservationIgnored private var fetchedNotes: [Note]?
     @ObservationIgnored private var notesFetchVersion = -1
     @ObservationIgnored private var fetchedRemoteConnections: [RemoteDesktopConnection]?
@@ -182,8 +186,11 @@ final class WorkspaceStore {
             workspacesFetchVersion = version
         }
 
-        let extensionWorkspaceIDs = Set(extensionWorkspaceLinks.compactMap { $0.workspace?.id })
-        let sorted = items.filter { !extensionWorkspaceIDs.contains($0.id) }.sorted { lhs, rhs in
+        let hiddenWorkspaceIDs = extensionWorkspaceIDs
+        let visible = hiddenWorkspaceIDs.isEmpty
+            ? items
+            : items.filter { !hiddenWorkspaceIDs.contains($0.id) }
+        let sorted = visible.sorted { lhs, rhs in
             if lhs.isPinned != rhs.isPinned {
                 return lhs.isPinned && !rhs.isPinned
             }
@@ -279,6 +286,7 @@ final class WorkspaceStore {
     func extensionWorkspaceMembershipDidChange() {
         fetchedWorkspaces = nil
         workspacesFetchVersion = -1
+        invalidateExtensionWorkspaceLinksCache()
         changeCount += 1
     }
 
@@ -632,6 +640,23 @@ final class WorkspaceStore {
         self.isAgenticUseMode = defaults.bool(forKey: "agenticUseMode")
         self.isRunnersMode = defaults.bool(forKey: "runnersMode")
         self.isMockupsMode = defaults.bool(forKey: "mockupsMode")
+        // Invalidate the in-memory ExtensionWorkspaceLink cache whenever the
+        // shared ModelContext commits (including sibling controllers/tests).
+        contextSaveObserver = NotificationCenter.default.addObserver(
+            forName: ModelContext.didSave,
+            object: modelContext,
+            queue: nil
+        ) { [weak self] _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.invalidateExtensionWorkspaceLinksCache()
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    self?.invalidateExtensionWorkspaceLinksCache()
+                }
+            }
+        }
         cleanupBadDirectories()
         repairDanglingFocusedPanes()
         if let selectedWorkspaceID, !workspaces.contains(where: { $0.id == selectedWorkspaceID }) {
@@ -640,6 +665,12 @@ final class WorkspaceStore {
         // A mode persisted as active but since hidden must not reopen at launch.
         leaveHiddenModes()
         self.sidebarVisibility.onHiddenChange = { [weak self] _ in self?.leaveHiddenModes() }
+    }
+
+    isolated deinit {
+        if let contextSaveObserver {
+            NotificationCenter.default.removeObserver(contextSaveObserver)
+        }
     }
 
     private func cleanupBadDirectories() {
@@ -659,6 +690,14 @@ final class WorkspaceStore {
     /// Leave focus mode for those workspaces once, at launch.
     private func repairDanglingFocusedPanes() {
         guard let all = try? modelContext.fetch(FetchDescriptor<Workspace>()) else { return }
+        if !all.isEmpty {
+            // Populate the fetch cache from this launch read so `init` doesn't fetch
+            // the Workspace table a second time immediately afterward (leave empty
+            // containers uncached so tests that insert directly into `modelContext`
+            // without saving still see their fixtures).
+            fetchedWorkspaces = all
+            workspacesFetchVersion = changeCount
+        }
         let dangling = all.filter { ws in
             ws.focusedPaneID != nil && !ws.panes.contains { $0.id == ws.focusedPaneID && !$0.isCollapsed }
         }
@@ -721,7 +760,7 @@ final class WorkspaceStore {
     }
 
     func requestDeleteWorkspace(_ workspace: Workspace, canDelete: @escaping @MainActor () -> Bool = { true }) {
-        let linkedPanes = extensionWorkspaceLinks
+        let linkedPanes = freshExtensionWorkspaceLinks()
             .filter { $0.sourceWorkspaceID == workspace.id }
             .compactMap(\.workspace).flatMap(\.panes)
         let panes = linkedPanes + workspace.panes
@@ -729,7 +768,7 @@ final class WorkspaceStore {
         Task {
             await TerminalCloseConfirmation.perform(panes: panes) {
                 guard self.workspaces.contains(where: { $0 === workspace }) else { return }
-                let currentPanes = self.extensionWorkspaceLinks
+                let currentPanes = self.freshExtensionWorkspaceLinks()
                     .filter { $0.sourceWorkspaceID == workspace.id }
                     .compactMap(\.workspace).flatMap(\.panes) + workspace.panes
                 // Do not destroy a newly added terminal that was never checked.
@@ -750,11 +789,12 @@ final class WorkspaceStore {
             operation: "Deleting workspace",
             performSave: performSave
         ) else {
+            invalidateExtensionWorkspaceLinksCache()
             changeCount += 1
             return false
         }
         let wasSelected = selectedWorkspaceID == workspace.id
-        let deletedLinks = extensionWorkspaceLinks.filter { $0.sourceWorkspaceID == workspace.id }
+        let deletedLinks = freshExtensionWorkspaceLinks().filter { $0.sourceWorkspaceID == workspace.id }
         let deletedPanes = deletedLinks.compactMap(\.workspace).flatMap(\.panes) + workspace.panes
         // Runtime state is captured now and destroyed only after the deletion
         // is saved; a rollback must find every pane's runtime intact (#438).
@@ -769,6 +809,7 @@ final class WorkspaceStore {
             rollbackOnFailure: true,
             performSave: performSave
         ) else {
+            invalidateExtensionWorkspaceLinksCache()
             changeCount += 1
             return false
         }
@@ -776,6 +817,7 @@ final class WorkspaceStore {
         for teardown in runtimeTeardowns {
             teardown.perform()
         }
+        invalidateExtensionWorkspaceLinksCache()
         changeCount += 1
         if wasSelected {
             selectedWorkspaceID = workspaces.first?.id
@@ -789,7 +831,7 @@ final class WorkspaceStore {
     @discardableResult
     func movePane(_ payload: WorkspacePaneDragPayload, to destination: Workspace, onto target: Pane) -> Bool {
         let allWorkspaces = (try? modelContext.fetch(FetchDescriptor<Workspace>())) ?? []
-        let links = extensionWorkspaceLinks
+        let links = freshExtensionWorkspaceLinks()
         guard let source = allWorkspaces.first(where: { $0.id == payload.sourceWorkspaceID }),
               let pane = source.panes.first(where: { $0.id == payload.paneID }),
               allWorkspaces.contains(where: { $0 === destination }),
@@ -900,7 +942,37 @@ final class WorkspaceStore {
     }
 
     private var extensionWorkspaceLinks: [ExtensionWorkspaceLink] {
-        (try? modelContext.fetch(FetchDescriptor<ExtensionWorkspaceLink>())) ?? []
+        let version = changeCount
+        if let cached = fetchedExtensionWorkspaceLinks,
+           extensionWorkspaceLinksFetchVersion == version {
+            return cached
+        }
+        let links = (try? modelContext.fetch(FetchDescriptor<ExtensionWorkspaceLink>())) ?? []
+        fetchedExtensionWorkspaceLinks = links
+        cachedExtensionWorkspaceIDs = Set(links.compactMap { $0.workspace?.id })
+        extensionWorkspaceLinksFetchVersion = version
+        return links
+    }
+
+    private var extensionWorkspaceIDs: Set<UUID> {
+        let version = changeCount
+        if let cached = cachedExtensionWorkspaceIDs,
+           extensionWorkspaceLinksFetchVersion == version {
+            return cached
+        }
+        _ = extensionWorkspaceLinks
+        return cachedExtensionWorkspaceIDs ?? []
+    }
+
+    private func freshExtensionWorkspaceLinks() -> [ExtensionWorkspaceLink] {
+        invalidateExtensionWorkspaceLinksCache()
+        return extensionWorkspaceLinks
+    }
+
+    private func invalidateExtensionWorkspaceLinksCache() {
+        fetchedExtensionWorkspaceLinks = nil
+        cachedExtensionWorkspaceIDs = nil
+        extensionWorkspaceLinksFetchVersion = -1
     }
 
     private func paneSurfaceIdentity(

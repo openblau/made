@@ -1,3 +1,4 @@
+import Compression
 import Foundation
 
 /// The replica Pilot publishes to a paired Copilot over FrameLink, and the
@@ -19,11 +20,16 @@ public enum CopilotSync {
     public static let maxInspectorRows = 100
     public static let maxAssignees = 8
     public static let maxNameLength = 160
-    public static let maxDetailLength = 512
+    public static let maxDetailLength = 448
     public static let maxURLLength = 2_048
 
+    private static let compressionMagic: UInt8 = 0x02
+    private static let compressionHeaderBytes = 5
+    private static let compressionThreshold = 1_024
+
     static func text(_ value: String, max: Int = maxNameLength) -> String {
-        value.count <= max ? value : String(value.prefix(max))
+        if value.utf8.count <= max { return value }
+        return value.count <= max ? value : String(value.prefix(max))
     }
 
     static func optionalText(_ value: String?, max: Int = maxNameLength) -> String? {
@@ -31,15 +37,37 @@ public enum CopilotSync {
         return text(value, max: max)
     }
 
+    static func isValidText(_ value: String, max: Int = maxNameLength) -> Bool {
+        value.utf8.count <= max || value.count <= max
+    }
+
+    static func isValidOptionalText(_ value: String?, max: Int = maxNameLength) -> Bool {
+        guard let value else { return true }
+        return !value.isEmpty && isValidText(value, max: max)
+    }
+
     static func count(_ value: Int) -> Int { min(max(value, 0), 9_999) }
+
+    static func isValidCount(_ value: Int) -> Bool {
+        (0...9_999).contains(value)
+    }
 
     static func fraction(_ value: Double?) -> Double? {
         guard let value, value.isFinite else { return nil }
         return min(max(value, 0), 1)
     }
 
+    static func isValidFraction(_ value: Double?) -> Bool {
+        guard let value else { return true }
+        return value.isFinite && value >= 0 && value <= 1
+    }
+
     static func epoch(_ value: Double) -> Double {
         value.isFinite ? min(max(value, 0), 32_503_680_000) : 0
+    }
+
+    static func isValidEpoch(_ value: Double) -> Bool {
+        value.isFinite && value >= 0 && value <= 32_503_680_000
     }
 
     // MARK: - Workspaces
@@ -109,6 +137,12 @@ public enum CopilotSync {
             self.isCollapsed = isCollapsed
             self.sizeFraction = CopilotSync.fraction(sizeFraction)
         }
+
+        var isWithinBounds: Bool {
+            CopilotSync.isValidText(title)
+                && CopilotSync.isValidOptionalText(detail, max: CopilotSync.maxDetailLength)
+                && CopilotSync.isValidFraction(sizeFraction)
+        }
     }
 
     public struct Workspace: Codable, Hashable, Sendable, Identifiable {
@@ -138,6 +172,15 @@ public enum CopilotSync {
             self.panes = Array(panes.prefix(CopilotSync.maxPanesPerWorkspace))
             self.selectedPaneID = selectedPaneID
         }
+
+        var isWithinBounds: Bool {
+            CopilotSync.isValidText(name)
+                && CopilotSync.isValidOptionalText(branch)
+                && CopilotSync.isValidCount(badgeCount)
+                && CopilotSync.isValidCount(openTaskCount)
+                && panes.count <= CopilotSync.maxPanesPerWorkspace
+                && panes.allSatisfy(\.isWithinBounds)
+        }
     }
 
     public struct Group: Codable, Hashable, Sendable, Identifiable {
@@ -150,12 +193,23 @@ public enum CopilotSync {
             self.name = CopilotSync.text(name)
             self.workspaceIDs = Array(workspaceIDs.prefix(CopilotSync.maxWorkspaces))
         }
+
+        var isWithinBounds: Bool {
+            CopilotSync.isValidText(name) && workspaceIDs.count <= CopilotSync.maxWorkspaces
+        }
     }
 
     /// One top-level row of the unpinned sidebar list, in Pilot's order.
     public enum SidebarItem: Codable, Hashable, Sendable {
         case workspace(UUID)
         case group(Group)
+
+        var isWithinBounds: Bool {
+            switch self {
+            case .workspace: true
+            case .group(let group): group.isWithinBounds
+            }
+        }
     }
 
     // MARK: - Inbox
@@ -202,6 +256,13 @@ public enum CopilotSync {
             self.blocker = CopilotSync.optionalText(blocker)
             self.since = CopilotSync.epoch(since)
         }
+
+        var isWithinBounds: Bool {
+            CopilotSync.isValidText(title)
+                && CopilotSync.isValidText(agentName)
+                && CopilotSync.isValidOptionalText(blocker)
+                && CopilotSync.isValidEpoch(since)
+        }
     }
 
     /// Everything the sidebar and workspace area show.
@@ -229,22 +290,32 @@ public enum CopilotSync {
         public var attentionCount: Int { jobs.count(where: \.needsAttention) }
         public func workspace(_ id: UUID?) -> Workspace? { workspaces.first { $0.id == id } }
 
+        var isWithinBounds: Bool {
+            version == Self.schemaVersion
+                && workspaces.count <= CopilotSync.maxWorkspaces
+                && sidebar.count <= CopilotSync.maxWorkspaces + CopilotSync.maxGroups
+                && jobs.count <= CopilotSync.maxJobs
+                && workspaces.allSatisfy(\.isWithinBounds)
+                && sidebar.allSatisfy(\.isWithinBounds)
+                && jobs.allSatisfy(\.isWithinBounds)
+        }
+
         var bounded: State {
             State(
-                workspaces: workspaces.map { workspace in
+                workspaces: workspaces.prefix(CopilotSync.maxWorkspaces).map { workspace in
                     Workspace(id: workspace.id, name: workspace.name, isPinned: workspace.isPinned, branch: workspace.branch,
                               badgeCount: workspace.badgeCount, openTaskCount: workspace.openTaskCount,
                               hasRepository: workspace.hasRepository, axis: workspace.axis,
-                              panes: workspace.panes.map {
+                              panes: workspace.panes.prefix(CopilotSync.maxPanesPerWorkspace).map {
                                   Pane(id: $0.id, kind: $0.kind, title: $0.title, detail: $0.detail,
                                        isCollapsed: $0.isCollapsed, sizeFraction: $0.sizeFraction)
                               }, selectedPaneID: workspace.selectedPaneID)
                 },
-                sidebar: sidebar.map { item in
+                sidebar: sidebar.prefix(CopilotSync.maxWorkspaces + CopilotSync.maxGroups).map { item in
                     guard case .group(let group) = item else { return item }
                     return .group(Group(id: group.id, name: group.name, workspaceIDs: group.workspaceIDs))
                 },
-                jobs: jobs.map {
+                jobs: jobs.prefix(CopilotSync.maxJobs).map {
                     Job(paneID: $0.paneID, workspaceID: $0.workspaceID, title: $0.title, agentName: $0.agentName,
                         state: $0.state, blocker: $0.blocker, since: $0.since)
                 },
@@ -293,6 +364,18 @@ public enum CopilotSync {
             self.url = CopilotSync.text(url, max: CopilotSync.maxURLLength)
             self.actor = CopilotSync.text(actor)
         }
+
+        var isWithinBounds: Bool {
+            CopilotSync.isValidText(name)
+                && CopilotSync.isValidText(title, max: CopilotSync.maxDetailLength)
+                && CopilotSync.isValidText(branch)
+                && CopilotSync.isValidText(status, max: 32)
+                && CopilotSync.isValidText(conclusion, max: 32)
+                && CopilotSync.isValidText(duration, max: 32)
+                && CopilotSync.isValidText(elapsed, max: 32)
+                && CopilotSync.isValidText(url, max: CopilotSync.maxURLLength)
+                && CopilotSync.isValidText(actor)
+        }
     }
 
     public struct Issue: Codable, Hashable, Sendable, Identifiable {
@@ -310,6 +393,14 @@ public enum CopilotSync {
             self.url = CopilotSync.text(url, max: CopilotSync.maxURLLength)
             self.assignees = assignees.prefix(CopilotSync.maxAssignees).map { CopilotSync.text($0) }
             self.age = CopilotSync.text(age, max: 32)
+        }
+
+        var isWithinBounds: Bool {
+            CopilotSync.isValidText(title, max: CopilotSync.maxDetailLength)
+                && CopilotSync.isValidText(url, max: CopilotSync.maxURLLength)
+                && assignees.count <= CopilotSync.maxAssignees
+                && assignees.allSatisfy { CopilotSync.isValidText($0) }
+                && CopilotSync.isValidText(age, max: 32)
         }
     }
 
@@ -336,6 +427,15 @@ public enum CopilotSync {
             self.branch = CopilotSync.text(branch)
             self.elapsed = CopilotSync.text(elapsed, max: 32)
         }
+
+        var isWithinBounds: Bool {
+            CopilotSync.isValidText(title, max: CopilotSync.maxDetailLength)
+                && CopilotSync.isValidText(url, max: CopilotSync.maxURLLength)
+                && CopilotSync.isValidText(state, max: 32)
+                && CopilotSync.isValidText(author)
+                && CopilotSync.isValidText(branch)
+                && CopilotSync.isValidText(elapsed, max: 32)
+        }
     }
 
     /// One inspector list with the state needed to tell "empty" from
@@ -351,6 +451,11 @@ public enum CopilotSync {
             self.isLoading = isLoading
             self.hasLoaded = hasLoaded
             self.error = CopilotSync.optionalText(error, max: CopilotSync.maxDetailLength)
+        }
+
+        var hasValidEnvelope: Bool {
+            rows.count <= CopilotSync.maxInspectorRows
+                && CopilotSync.isValidOptionalText(error, max: CopilotSync.maxDetailLength)
         }
     }
 
@@ -371,18 +476,25 @@ public enum CopilotSync {
             self.pullRequests = pullRequests
         }
 
+        var isWithinBounds: Bool {
+            CopilotSync.isValidOptionalText(repositoryName)
+                && actions.hasValidEnvelope && actions.rows.allSatisfy(\.isWithinBounds)
+                && tasks.hasValidEnvelope && tasks.rows.allSatisfy(\.isWithinBounds)
+                && pullRequests.hasValidEnvelope && pullRequests.rows.allSatisfy(\.isWithinBounds)
+        }
+
         var bounded: Inspector {
             Inspector(
                 workspaceID: workspaceID,
                 repositoryName: repositoryName,
-                actions: .init(rows: actions.rows.map {
+                actions: .init(rows: actions.rows.prefix(CopilotSync.maxInspectorRows).map {
                     ActionRun(id: $0.id, name: $0.name, title: $0.title, branch: $0.branch, status: $0.status,
                               conclusion: $0.conclusion, duration: $0.duration, elapsed: $0.elapsed, url: $0.url, actor: $0.actor)
                 }, isLoading: actions.isLoading, hasLoaded: actions.hasLoaded, error: actions.error),
-                tasks: .init(rows: tasks.rows.map {
+                tasks: .init(rows: tasks.rows.prefix(CopilotSync.maxInspectorRows).map {
                     Issue(number: $0.number, title: $0.title, url: $0.url, assignees: $0.assignees, age: $0.age)
                 }, isLoading: tasks.isLoading, hasLoaded: tasks.hasLoaded, error: tasks.error),
-                pullRequests: .init(rows: pullRequests.rows.map {
+                pullRequests: .init(rows: pullRequests.rows.prefix(CopilotSync.maxInspectorRows).map {
                     PullRequest(number: $0.number, title: $0.title, url: $0.url, state: $0.state, isDraft: $0.isDraft,
                                 author: $0.author, branch: $0.branch, elapsed: $0.elapsed)
                 }, isLoading: pullRequests.isLoading, hasLoaded: pullRequests.hasLoaded, error: pullRequests.error)
@@ -412,7 +524,7 @@ public enum CopilotSync {
 
         var isWithinBounds: Bool {
             switch self {
-            case .renameWorkspace(_, let name): !name.isEmpty && name.count <= CopilotSync.maxNameLength
+            case .renameWorkspace(_, let name): !name.isEmpty && CopilotSync.isValidText(name)
             case .sendIssuePrompt(_, let number): (1...9_999_999).contains(number)
             case .addPane(_, let kind): kind.canBeAddedRemotely
             default: true
@@ -422,20 +534,25 @@ public enum CopilotSync {
 
     // MARK: - Codec
 
-    public static func encode(_ state: State) -> Data? { encoded(state.bounded, limit: maxStateBytes) }
-    public static func encode(_ inspector: Inspector) -> Data? { encoded(inspector.bounded, limit: maxInspectorBytes) }
+    public static func encode(_ state: State) -> Data? {
+        encoded(state.isWithinBounds ? state : state.bounded, limit: maxStateBytes)
+    }
+
+    public static func encode(_ inspector: Inspector) -> Data? {
+        encoded(inspector.isWithinBounds ? inspector : inspector.bounded, limit: maxInspectorBytes)
+    }
+
     public static func encode(_ command: Command) -> Data? {
         command.isWithinBounds ? encoded(command, limit: maxCommandBytes) : nil
     }
 
     public static func decodeState(_ data: Data) -> State? {
-        guard let state: State = decoded(data, limit: maxStateBytes),
-              state.version == State.schemaVersion, state == state.bounded else { return nil }
+        guard let state: State = decoded(data, limit: maxStateBytes), state.isWithinBounds else { return nil }
         return state
     }
 
     public static func decodeInspector(_ data: Data) -> Inspector? {
-        guard let inspector: Inspector = decoded(data, limit: maxInspectorBytes), inspector == inspector.bounded else { return nil }
+        guard let inspector: Inspector = decoded(data, limit: maxInspectorBytes), inspector.isWithinBounds else { return nil }
         return inspector
     }
 
@@ -445,12 +562,170 @@ public enum CopilotSync {
     }
 
     private static func encoded<Value: Encodable>(_ value: Value, limit: Int) -> Data? {
-        guard let data = try? JSONEncoder().encode(value), data.count <= limit else { return nil }
-        return data
+        guard let raw = CopilotSyncCodecPool.shared.encode(value), raw.count <= limit else { return nil }
+        if raw.count > compressionThreshold,
+           let compressed = CopilotSyncCodecPool.shared.compressLZFSE(raw) {
+            return compressed
+        }
+        return raw
     }
 
     private static func decoded<Value: Decodable>(_ data: Data, limit: Int) -> Value? {
         guard !data.isEmpty, data.count <= limit else { return nil }
-        return try? JSONDecoder().decode(Value.self, from: data)
+        let jsonData: Data
+        if data[data.startIndex] == compressionMagic {
+            guard let decompressed = CopilotSyncCodecPool.shared.decompressLZFSE(data, limit: limit) else {
+                return nil
+            }
+            jsonData = decompressed
+        } else {
+            jsonData = data
+        }
+        return CopilotSyncCodecPool.shared.decode(Value.self, from: jsonData)
+    }
+}
+
+private final class CopilotSyncScratchBuffer {
+    let pointer: UnsafeMutableRawPointer
+
+    init(byteCount: Int) {
+        pointer = UnsafeMutableRawPointer.allocate(byteCount: max(1, byteCount), alignment: 16)
+    }
+
+    deinit {
+        pointer.deallocate()
+    }
+}
+
+private final class CopilotSyncCodecPool: @unchecked Sendable {
+    static let shared = CopilotSyncCodecPool()
+    private static let maxPooled = 4
+    private static let compressionMagic: UInt8 = 0x02
+    private static let headerBytes = 5
+
+    private let lock = NSLock()
+    private var encoders: [JSONEncoder] = []
+    private var decoders: [JSONDecoder] = []
+    private var encodeScratch: [CopilotSyncScratchBuffer] = []
+    private var decodeScratch: [CopilotSyncScratchBuffer] = []
+
+    func encode<Value: Encodable>(_ value: Value) -> Data? {
+        let encoder: JSONEncoder
+        lock.lock()
+        encoder = encoders.popLast() ?? JSONEncoder()
+        lock.unlock()
+
+        defer {
+            lock.lock()
+            if encoders.count < Self.maxPooled {
+                encoders.append(encoder)
+            }
+            lock.unlock()
+        }
+        return try? encoder.encode(value)
+    }
+
+    func decode<Value: Decodable>(_ type: Value.Type, from data: Data) -> Value? {
+        let decoder: JSONDecoder
+        lock.lock()
+        decoder = decoders.popLast() ?? JSONDecoder()
+        lock.unlock()
+
+        defer {
+            lock.lock()
+            if decoders.count < Self.maxPooled {
+                decoders.append(decoder)
+            }
+            lock.unlock()
+        }
+        return try? decoder.decode(type, from: data)
+    }
+
+    func compressLZFSE(_ raw: Data) -> Data? {
+        let rawCount = raw.count
+        guard rawCount > 0, rawCount <= Int(UInt32.max) else { return nil }
+
+        let scratch: CopilotSyncScratchBuffer
+        lock.lock()
+        scratch = encodeScratch.popLast()
+            ?? CopilotSyncScratchBuffer(byteCount: compression_encode_scratch_buffer_size(COMPRESSION_LZFSE))
+        lock.unlock()
+        defer {
+            lock.lock()
+            if encodeScratch.count < Self.maxPooled {
+                encodeScratch.append(scratch)
+            }
+            lock.unlock()
+        }
+
+        var out = Data(count: Self.headerBytes + rawCount)
+        out[0] = Self.compressionMagic
+        var len = UInt32(rawCount).littleEndian
+        withUnsafeBytes(of: &len) { lenBytes in
+            out.replaceSubrange(1..<Self.headerBytes, with: lenBytes)
+        }
+
+        let written: Int = out.withUnsafeMutableBytes { dstBuf in
+            raw.withUnsafeBytes { srcBuf in
+                guard let dstBase = dstBuf.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                      let srcBase = srcBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                    return 0
+                }
+                return compression_encode_buffer(
+                    dstBase.advanced(by: Self.headerBytes), rawCount,
+                    srcBase, rawCount,
+                    scratch.pointer,
+                    COMPRESSION_LZFSE
+                )
+            }
+        }
+        guard written > 0, written + Self.headerBytes < rawCount else { return nil }
+        out.count = Self.headerBytes + written
+        return out
+    }
+
+    func decompressLZFSE(_ data: Data, limit: Int) -> Data? {
+        guard data.count > Self.headerBytes, data[data.startIndex] == Self.compressionMagic else { return nil }
+        let expectedSize: Int = data.withUnsafeBytes { buf in
+            guard buf.count >= Self.headerBytes else { return 0 }
+            var value: UInt32 = 0
+            withUnsafeMutableBytes(of: &value) { dst in
+                dst.copyMemory(from: UnsafeRawBufferPointer(rebasing: buf[1..<Self.headerBytes]))
+            }
+            return Int(UInt32(littleEndian: value))
+        }
+        guard expectedSize > 0, expectedSize <= limit else { return nil }
+
+        let scratch: CopilotSyncScratchBuffer
+        lock.lock()
+        scratch = decodeScratch.popLast()
+            ?? CopilotSyncScratchBuffer(byteCount: compression_decode_scratch_buffer_size(COMPRESSION_LZFSE))
+        lock.unlock()
+        defer {
+            lock.lock()
+            if decodeScratch.count < Self.maxPooled {
+                decodeScratch.append(scratch)
+            }
+            lock.unlock()
+        }
+
+        var out = Data(count: expectedSize + 1)
+        let written: Int = out.withUnsafeMutableBytes { dstBuf in
+            data.withUnsafeBytes { srcBuf in
+                guard let dstBase = dstBuf.baseAddress?.assumingMemoryBound(to: UInt8.self),
+                      let srcBase = srcBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                    return 0
+                }
+                return compression_decode_buffer(
+                    dstBase, expectedSize + 1,
+                    srcBase.advanced(by: Self.headerBytes), data.count - Self.headerBytes,
+                    scratch.pointer,
+                    COMPRESSION_LZFSE
+                )
+            }
+        }
+        guard written == expectedSize else { return nil }
+        out.count = expectedSize
+        return out
     }
 }

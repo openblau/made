@@ -1,5 +1,4 @@
 import AppKit
-import CryptoKit
 
 @MainActor
 final class PilotSecureMessagingViewController: NSViewController, NSTextFieldDelegate {

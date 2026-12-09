@@ -8,6 +8,7 @@ final class DroneLog: @unchecked Sendable {
     private let file: URL
     private let rotatedFile: URL
     private let limit: Int
+    private let timestampFormatter = ISO8601DateFormatter()
 
     init(paths: DronePaths) {
         file = paths.logs.appendingPathComponent("droned.log")
@@ -27,7 +28,7 @@ final class DroneLog: @unchecked Sendable {
         let safeEvent = String(event.unicodeScalars.filter {
             CharacterSet.alphanumerics.contains($0) || "-_.".unicodeScalars.contains($0)
         }.prefix(128))
-        let line = Data("\(ISO8601DateFormatter().string(from: Date())) \(safeEvent)\n".utf8)
+        let line = Data("\(timestampFormatter.string(from: Date())) \(safeEvent)\n".utf8)
         do {
             try prepareForWrite(line.count)
             let descriptor = open(file.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o600)

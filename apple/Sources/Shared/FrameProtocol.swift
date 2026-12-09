@@ -180,6 +180,21 @@ public enum FrameProtocol {
         // treated as a legacy raw JPEG by ``decode(_:)``.
     }
 
+    private final class CoderPool: @unchecked Sendable {
+        static let shared = CoderPool()
+        private let lock = NSLock()
+        private let encoder = JSONEncoder()
+        private let decoder = JSONDecoder()
+
+        func encode<T: Encodable>(_ value: T) throws -> Data {
+            try lock.withLock { try encoder.encode(value) }
+        }
+
+        func decode<T: Decodable>(_ type: T.Type, from data: Data) throws -> T {
+            try lock.withLock { try decoder.decode(type, from: data) }
+        }
+    }
+
     // MARK: - Packet encode / decode
 
     /// Serialises a packet to a single tagged `Data` blob (no length prefix).
@@ -192,7 +207,7 @@ public enum FrameProtocol {
                   let vpsCount = UInt32(exactly: config.vps.count),
                   let spsCount = UInt32(exactly: config.sps.count),
                   let ppsCount = UInt32(exactly: config.pps.count) else { return Data() }
-            var payload = Data()
+            var payload = Data(capacity: 22 + config.vps.count + config.sps.count + config.pps.count)
             payload.append(Kind.configuration.rawValue)
             payload.append(config.chroma.rawValue)
             appendUInt32(width, to: &payload)
@@ -206,7 +221,7 @@ public enum FrameProtocol {
             return payload
         case .sample(let sample):
             guard sample.data.count <= maxSampleBytes else { return Data() }
-            var payload = Data()
+            var payload = Data(capacity: 6 + sample.data.count)
             payload.append(Kind.sample.rawValue)
             payload.append(sample.isKeyFrame ? 0x1 : 0x0)
             appendUInt32(sample.frameID, to: &payload)
@@ -219,56 +234,65 @@ public enum FrameProtocol {
                   feedback.rttMs.isFinite, (0...60_000).contains(feedback.rttMs),
                   (0...1_000_000).contains(feedback.queueDepth),
                   let queueDepth = UInt32(exactly: feedback.queueDepth) else { return Data() }
-            var payload = Data()
+            var payload = Data(capacity: 21)
             payload.append(Kind.linkFeedback.rawValue)
             appendUInt64(feedback.lossPct.bitPattern, to: &payload)
             appendUInt64(feedback.rttMs.bitPattern, to: &payload)
             appendUInt32(queueDepth, to: &payload)
             return payload
         case .capability(let capability):
-            var payload = Data()
-            payload.append(Kind.capability.rawValue)
-            payload.append(capability.supports444 ? 0x1 : 0x0)
-            return payload
+            return Data([Kind.capability.rawValue, capability.supports444 ? 0x1 : 0x0])
         case .annotation(let seq, let message):
             guard validAnnotation(message),
-                  let encoded = try? JSONEncoder().encode(message),
+                  let encoded = try? CoderPool.shared.encode(message),
                   encoded.count <= maxAnnotationBytes else { return Data() }
-            var payload = Data()
+            var payload = Data(capacity: 5 + encoded.count)
             payload.append(Kind.annotation.rawValue)
             appendUInt32(seq, to: &payload)
             payload.append(encoded)
             return payload
         case .annotationAck(let seq):
-            var payload = Data()
+            var payload = Data(capacity: 5)
             payload.append(Kind.annotationAck.rawValue)
             appendUInt32(seq, to: &payload)
             return payload
         case .appearance(let isDark):
             return Data([Kind.appearance.rawValue, isDark ? 0x1 : 0x0])
         case .ping(let nonce):
-            var payload = Data([Kind.ping.rawValue])
+            var payload = Data(capacity: 9)
+            payload.append(Kind.ping.rawValue)
             appendUInt64(nonce, to: &payload)
             return payload
         case .pong(let nonce):
-            var payload = Data([Kind.pong.rawValue])
+            var payload = Data(capacity: 9)
+            payload.append(Kind.pong.rawValue)
             appendUInt64(nonce, to: &payload)
             return payload
         case .dashboard(let envelope):
-            guard let encoded = try? JSONEncoder().encode(envelope),
+            guard let encoded = try? CoderPool.shared.encode(envelope),
                   encoded.count <= maxDashboardBytes else { return Data() }
-            var payload = Data([Kind.dashboard.rawValue])
+            var payload = Data(capacity: 1 + encoded.count)
+            payload.append(Kind.dashboard.rawValue)
             payload.append(encoded)
             return payload
         case .kneeboardState(let state):
             guard let encoded = CopilotSync.encode(state) else { return Data() }
-            return Data([Kind.kneeboardState.rawValue]) + encoded
+            var payload = Data(capacity: 1 + encoded.count)
+            payload.append(Kind.kneeboardState.rawValue)
+            payload.append(encoded)
+            return payload
         case .kneeboardInspector(let inspector):
             guard let encoded = CopilotSync.encode(inspector) else { return Data() }
-            return Data([Kind.kneeboardInspector.rawValue]) + encoded
+            var payload = Data(capacity: 1 + encoded.count)
+            payload.append(Kind.kneeboardInspector.rawValue)
+            payload.append(encoded)
+            return payload
         case .kneeboardCommand(let command):
             guard let encoded = CopilotSync.encode(command) else { return Data() }
-            return Data([Kind.kneeboardCommand.rawValue]) + encoded
+            var payload = Data(capacity: 1 + encoded.count)
+            payload.append(Kind.kneeboardCommand.rawValue)
+            payload.append(encoded)
+            return payload
         case .jpeg(let jpeg):
             return jpeg.count <= maxJPEGBytes ? jpeg : Data()
         }
@@ -321,7 +345,7 @@ public enum FrameProtocol {
             return .sample(VideoSample(
                 frameID: frameID,
                 isKeyFrame: (flags & 0x1) != 0,
-                data: slice(payload, 6, payload.count)
+                data: zeroCopySlice(payload, 6, payload.count)
             ))
         case .keyframeRequest:
             return payload.count == 1 ? .keyframeRequest : nil
@@ -341,9 +365,9 @@ public enum FrameProtocol {
         case .annotation:
             guard (6...(maxAnnotationBytes + 5)).contains(payload.count) else { return nil }
             let seq = readUInt32(from: payload, offset: 1)
-            guard let message = try? JSONDecoder().decode(
+            guard let message = try? CoderPool.shared.decode(
                 AnnotationMessage.self,
-                from: slice(payload, 5, payload.count)
+                from: zeroCopySlice(payload, 5, payload.count)
             ), validAnnotation(message) else { return nil }
             return .annotation(seq: seq, message: message)
         case .annotationAck:
@@ -358,17 +382,17 @@ public enum FrameProtocol {
             return payload.count == 9 ? .pong(readUInt64(from: payload, offset: 1)) : nil
         case .dashboard:
             guard (2...(maxDashboardBytes + 1)).contains(payload.count),
-                  let envelope = try? JSONDecoder().decode(
+                  let envelope = try? CoderPool.shared.decode(
                     DashboardSnapshotEnvelope.self,
-                    from: slice(payload, 1, payload.count)
+                    from: zeroCopySlice(payload, 1, payload.count)
                   ) else { return nil }
             return .dashboard(envelope)
         case .kneeboardState:
-            return CopilotSync.decodeState(slice(payload, 1, payload.count)).map(Packet.kneeboardState)
+            return CopilotSync.decodeState(zeroCopySlice(payload, 1, payload.count)).map(Packet.kneeboardState)
         case .kneeboardInspector:
-            return CopilotSync.decodeInspector(slice(payload, 1, payload.count)).map(Packet.kneeboardInspector)
+            return CopilotSync.decodeInspector(zeroCopySlice(payload, 1, payload.count)).map(Packet.kneeboardInspector)
         case .kneeboardCommand:
-            return CopilotSync.decodeCommand(slice(payload, 1, payload.count)).map(Packet.kneeboardCommand)
+            return CopilotSync.decodeCommand(zeroCopySlice(payload, 1, payload.count)).map(Packet.kneeboardCommand)
         }
     }
 
@@ -388,29 +412,35 @@ public enum FrameProtocol {
     }
 
     private static func validAnnotation(_ message: AnnotationMessage) -> Bool {
-        let strokes: [AnnotationStroke]
+        var pointCount = 0
         switch message {
         case .replaceDrawing(let drawing):
-            strokes = drawing.strokes
+            guard drawing.strokes.count <= maxAnnotationStrokes else { return false }
+            for stroke in drawing.strokes {
+                guard validStroke(stroke, pointCount: &pointCount) else { return false }
+            }
+            return true
         case .addStroke(let stroke):
-            strokes = [stroke]
+            return validStroke(stroke, pointCount: &pointCount)
         case .clear, .undo:
             return true
         }
-        guard strokes.count <= maxAnnotationStrokes else { return false }
-        var pointCount = 0
-        for stroke in strokes {
-            guard stroke.width.isFinite, annotationStrokeWidthRange.contains(stroke.width),
-                  [stroke.color.red, stroke.color.green, stroke.color.blue, stroke.color.alpha]
-                    .allSatisfy({ $0.isFinite && (0...1).contains($0) }) else { return false }
-            let (newCount, overflow) = pointCount.addingReportingOverflow(stroke.points.count)
-            guard !overflow, newCount <= maxAnnotationPoints,
-                  stroke.points.allSatisfy({ point in
-                      point.x.isFinite && point.y.isFinite
-                          && abs(point.x) <= 1_000_000 && abs(point.y) <= 1_000_000
-                  }) else { return false }
-            pointCount = newCount
+    }
+
+    private static func validStroke(_ stroke: AnnotationStroke, pointCount: inout Int) -> Bool {
+        let color = stroke.color
+        guard stroke.width.isFinite, annotationStrokeWidthRange.contains(stroke.width),
+              color.red.isFinite, (0...1).contains(color.red),
+              color.green.isFinite, (0...1).contains(color.green),
+              color.blue.isFinite, (0...1).contains(color.blue),
+              color.alpha.isFinite, (0...1).contains(color.alpha) else { return false }
+        let (newCount, overflow) = pointCount.addingReportingOverflow(stroke.points.count)
+        guard !overflow, newCount <= maxAnnotationPoints else { return false }
+        for point in stroke.points {
+            guard point.x.isFinite, point.y.isFinite,
+                  abs(point.x) <= 1_000_000, abs(point.y) <= 1_000_000 else { return false }
         }
+        pointCount = newCount
         return true
     }
 
@@ -418,25 +448,37 @@ public enum FrameProtocol {
         data.subdata(in: (data.startIndex + start) ..< (data.startIndex + end))
     }
 
+    private static func zeroCopySlice(_ data: Data, _ start: Int, _ end: Int) -> Data {
+        data[(data.startIndex + start) ..< (data.startIndex + end)]
+    }
+
     private static func appendUInt32(_ value: UInt32, to data: inout Data) {
         var bigEndian = value.bigEndian
-        data.append(Data(bytes: &bigEndian, count: MemoryLayout<UInt32>.size))
+        withUnsafeBytes(of: &bigEndian) { data.append(contentsOf: $0) }
     }
 
     private static func appendUInt64(_ value: UInt64, to data: inout Data) {
         var bigEndian = value.bigEndian
-        data.append(Data(bytes: &bigEndian, count: MemoryLayout<UInt64>.size))
+        withUnsafeBytes(of: &bigEndian) { data.append(contentsOf: $0) }
     }
 
     private static func readUInt32(from data: Data, offset: Int) -> UInt32 {
-        data.dropFirst(offset).prefix(4).reduce(UInt32(0)) {
-            ($0 << 8) | UInt32($1)
+        data.withUnsafeBytes { raw in
+            var value: UInt32 = 0
+            withUnsafeMutableBytes(of: &value) { dst in
+                dst.copyMemory(from: UnsafeRawBufferPointer(rebasing: raw[offset..<(offset + 4)]))
+            }
+            return UInt32(bigEndian: value)
         }
     }
 
     private static func readUInt64(from data: Data, offset: Int) -> UInt64 {
-        data.dropFirst(offset).prefix(8).reduce(UInt64(0)) {
-            ($0 << 8) | UInt64($1)
+        data.withUnsafeBytes { raw in
+            var value: UInt64 = 0
+            withUnsafeMutableBytes(of: &value) { dst in
+                dst.copyMemory(from: UnsafeRawBufferPointer(rebasing: raw[offset..<(offset + 8)]))
+            }
+            return UInt64(bigEndian: value)
         }
     }
 }
@@ -500,9 +542,8 @@ struct FrameSendQueue {
     let maximumItems: Int
     private(set) var items: [Item] = []
     private(set) var queuedBytes = 0
+    private(set) var queuedFrames = 0
     private(set) var droppedFrames = 0
-
-    var queuedFrames: Int { items.count(where: { $0.kind.isFrame }) }
 
     init(
         maximumFrames: Int = 4,
@@ -512,6 +553,7 @@ struct FrameSendQueue {
         self.maximumFrames = max(1, maximumFrames)
         self.maximumBytes = max(1, maximumBytes)
         self.maximumItems = max(1, maximumItems)
+        items.reserveCapacity(min(self.maximumItems, 16))
     }
 
     /// Returns false only when a non-droppable packet cannot fit. Callers
@@ -533,9 +575,7 @@ struct FrameSendQueue {
         }
 
         while wouldExceedBudget(adding: payload.count, kind: kind),
-              let stale = items.firstIndex(where: { $0.kind == .deltaFrame }) {
-            remove(at: stale, countedAsDrop: true)
-        }
+              removeOldestDelta() {}
 
         guard !wouldExceedBudget(adding: payload.count, kind: kind) else {
             if kind.isFrame { droppedFrames += 1 }
@@ -546,6 +586,7 @@ struct FrameSendQueue {
 
         items.append(Item(payload: payload, kind: kind, enqueuedAt: now))
         queuedBytes += payload.count
+        if kind.isFrame { queuedFrames += 1 }
         return true
     }
 
@@ -553,12 +594,8 @@ struct FrameSendQueue {
         guard !items.isEmpty else { return nil }
         let item = items.removeFirst()
         queuedBytes -= item.payload.count
+        if item.kind.isFrame { queuedFrames -= 1 }
         return item
-    }
-
-    mutating func removeAll() {
-        items.removeAll(keepingCapacity: true)
-        queuedBytes = 0
     }
 
     private func wouldExceedBudget(adding bytes: Int, kind: Kind) -> Bool {
@@ -567,15 +604,37 @@ struct FrameSendQueue {
             || (kind.isFrame && queuedFrames >= maximumFrames)
     }
 
-    private mutating func removeAll(where shouldRemove: (Item) -> Bool) {
-        for index in items.indices.reversed() where shouldRemove(items[index]) {
-            remove(at: index, countedAsDrop: items[index].kind.isFrame)
+    private mutating func removeOldestDelta() -> Bool {
+        guard let index = items.firstIndex(where: { $0.kind == .deltaFrame }) else {
+            return false
         }
+        let removed = items.remove(at: index)
+        queuedBytes -= removed.payload.count
+        queuedFrames -= 1
+        droppedFrames += 1
+        return true
     }
 
-    private mutating func remove(at index: Int, countedAsDrop: Bool) {
-        let item = items.remove(at: index)
-        queuedBytes -= item.payload.count
-        if countedAsDrop { droppedFrames += 1 }
+    private mutating func removeAll(where shouldRemove: (Item) -> Bool) {
+        guard !items.isEmpty else { return }
+        var writeIndex = 0
+        for readIndex in 0..<items.count {
+            let item = items[readIndex]
+            if shouldRemove(item) {
+                queuedBytes -= item.payload.count
+                if item.kind.isFrame {
+                    queuedFrames -= 1
+                    droppedFrames += 1
+                }
+            } else {
+                if writeIndex != readIndex {
+                    items[writeIndex] = item
+                }
+                writeIndex += 1
+            }
+        }
+        if writeIndex < items.count {
+            items.removeLast(items.count - writeIndex)
+        }
     }
 }

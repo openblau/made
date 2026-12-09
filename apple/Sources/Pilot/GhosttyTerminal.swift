@@ -81,17 +81,19 @@ class GhosttyMetalView: NSView, CALayerDelegate {
 
     var surface: ghostty_surface_t?
     nonisolated(unsafe) private(set) var callbackSurface: ghostty_surface_t?
-    private var renderObserver: NSObjectProtocol?
     private var windowObservers: [NSObjectProtocol] = []
     private var trackingArea: NSTrackingArea?
     private let pane: Pane
     private var lastAppliedFontSizePoints: CGFloat = 0
     private var lastAppliedSurfacePixelSize: CGSize = .zero
+    private var lastAppliedContentScale: CGSize = .zero
     private var pendingSurfaceResize: DispatchWorkItem?
     private var pendingGeometryRefresh = false
     private var isPresentationActive = true
     private var lastReportedSurfaceVisibility: Bool?
     private var deferredLeftMouseDown: DeferredLeftMouseDown?
+    private var markedTextStorage = NSMutableAttributedString()
+    private var hasActivePreedit = false
 
     init(app: ghostty_app_t, pane: Pane) {
         self.pane = pane
@@ -125,7 +127,7 @@ class GhosttyMetalView: NSView, CALayerDelegate {
             envVars = [("ZDOTDIR", zdotdir), ("__PILOT_REAL_ZDOTDIR", NSHomeDirectory())]
         }
 
-        let surface = Self.makeSurface(
+        let created = Self.makeSurface(
             app: app,
             view: self,
             workingDirectory: persistedDirectory,
@@ -133,35 +135,42 @@ class GhosttyMetalView: NSView, CALayerDelegate {
             envVars: envVars
         )
 
-        guard let surface else { return }
+        guard let created else { return }
+        let surface = created.surface
         self.surface = surface
         self.callbackSurface = surface
+        // Record the font size already baked into `surfaceCfg` so the first layout
+        // does not write a redundant temp `.conf` file and rebuild the font atlas.
+        self.lastAppliedFontSizePoints = created.fontSize
         Self.registry[pane.id] = WeakView(self)
 
-        // Redraw only the surface Ghostty invalidated, not every open terminal.
-        renderObserver = NotificationCenter.default.addObserver(
-            forName: .ghosttyNeedsDisplay,
-            object: nil,
-            queue: .main
-        ) { [weak self] notification in
-            guard let self, let surfaceID = notification.userInfo?["surfaceID"] as? UInt else { return }
-            MainActor.assumeIsolated {
-                if let surface = self.surface, surfaceID == UInt(bitPattern: surface) { self.needsDisplay = true }
-            }
-        }
-
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleWorkingDirectoryDidChange(_:)),
-            name: .ghosttyWorkingDirectoryDidChange,
-            object: nil
-        )
-
-        NotificationCenter.default.addObserver(
-            self,
-            selector: #selector(handleBellDidRing(_:)),
-            name: .ghosttyBellDidRing,
-            object: nil
+        // Direct O(1) surface callbacks avoid global NotificationCenter broadcasts on
+        // every 60-120 Hz terminal render frame.
+        GhosttyRuntime.shared.registerSurface(
+            UInt(bitPattern: surface),
+            handlers: GhosttyRuntime.SurfaceHandlers(
+                onNeedsDisplay: { [weak self] in
+                    if Thread.isMainThread {
+                        MainActor.assumeIsolated { self?.needsDisplay = true }
+                    } else {
+                        DispatchQueue.main.async { [weak self] in self?.needsDisplay = true }
+                    }
+                },
+                onWorkingDirectoryDidChange: { [weak self] pwd in
+                    if Thread.isMainThread {
+                        MainActor.assumeIsolated { self?.pane.setCurrentDirectory(pwd) }
+                    } else {
+                        DispatchQueue.main.async { [weak self] in self?.pane.setCurrentDirectory(pwd) }
+                    }
+                },
+                onBellDidRing: { [weak self] in
+                    if Thread.isMainThread {
+                        MainActor.assumeIsolated { self?.pane.incrementBellCount() }
+                    } else {
+                        DispatchQueue.main.async { [weak self] in self?.pane.incrementBellCount() }
+                    }
+                }
+            )
         )
 
         NotificationCenter.default.addObserver(
@@ -202,14 +211,9 @@ class GhosttyMetalView: NSView, CALayerDelegate {
         pendingSurfaceResize?.cancel()
         pendingSurfaceResize = nil
         tearDownWindowObservers()
-        if let renderObserver {
-            NotificationCenter.default.removeObserver(renderObserver)
-            self.renderObserver = nil
-        }
-        NotificationCenter.default.removeObserver(self, name: .ghosttyWorkingDirectoryDidChange, object: nil)
-        NotificationCenter.default.removeObserver(self, name: .ghosttyBellDidRing, object: nil)
         NotificationCenter.default.removeObserver(self, name: .ghosttyUserZoomDidChange, object: nil)
         if let surface {
+            GhosttyRuntime.shared.unregisterSurface(UInt(bitPattern: surface))
             ghostty_surface_free(surface)
             self.surface = nil
             self.callbackSurface = nil
@@ -424,10 +428,10 @@ class GhosttyMetalView: NSView, CALayerDelegate {
             layer.contentsScale = layerScale
         }
 
-        ghostty_surface_set_content_scale(
-            surface,
-            Double(contentScaleX),
-            Double(contentScaleY)
+        applyContentScaleIfNeeded(
+            surface: surface,
+            contentScaleX: contentScaleX,
+            contentScaleY: contentScaleY
         )
 
         guard pixelSize.width >= 1, pixelSize.height >= 1 else { return }
@@ -493,6 +497,21 @@ class GhosttyMetalView: NSView, CALayerDelegate {
         )
     }
 
+    private func applyContentScaleIfNeeded(
+        surface: ghostty_surface_t,
+        contentScaleX: CGFloat,
+        contentScaleY: CGFloat
+    ) {
+        guard abs(contentScaleX - lastAppliedContentScale.width) > 0.001
+            || abs(contentScaleY - lastAppliedContentScale.height) > 0.001 else { return }
+        ghostty_surface_set_content_scale(
+            surface,
+            Double(contentScaleX),
+            Double(contentScaleY)
+        )
+        lastAppliedContentScale = CGSize(width: contentScaleX, height: contentScaleY)
+    }
+
     private func applySurfaceSize(
         surface: ghostty_surface_t,
         pixelSize: CGSize,
@@ -501,13 +520,16 @@ class GhosttyMetalView: NSView, CALayerDelegate {
     ) {
         let width = max(1, UInt32(pixelSize.width.rounded(.down)))
         let height = max(1, UInt32(pixelSize.height.rounded(.down)))
-        ghostty_surface_set_size(surface, width, height)
-        ghostty_surface_set_content_scale(
-            surface,
-            Double(contentScaleX),
-            Double(contentScaleY)
+        let nextPixelSize = CGSize(width: CGFloat(width), height: CGFloat(height))
+        if lastAppliedSurfacePixelSize != nextPixelSize {
+            ghostty_surface_set_size(surface, width, height)
+            lastAppliedSurfacePixelSize = nextPixelSize
+        }
+        applyContentScaleIfNeeded(
+            surface: surface,
+            contentScaleX: contentScaleX,
+            contentScaleY: contentScaleY
         )
-        lastAppliedSurfacePixelSize = CGSize(width: CGFloat(width), height: CGFloat(height))
     }
 
     // Text accumulated during keyDown via insertText
@@ -1038,7 +1060,7 @@ class GhosttyMetalView: NSView, CALayerDelegate {
         key.composing = composing
 
         if let text,
-           text.count > 0,
+           !text.isEmpty,
            let codepoint = text.utf8.first,
            codepoint >= 0x20 {
             return text.withCString { ptr in
@@ -1048,23 +1070,6 @@ class GhosttyMetalView: NSView, CALayerDelegate {
         }
 
         return ghostty_surface_key(surface, key)
-    }
-
-    @objc
-    private func handleWorkingDirectoryDidChange(_ notification: Notification) {
-        guard let changedSurfaceID = notification.userInfo?["surfaceID"] as? UInt else { return }
-        guard let surface else { return }
-        guard changedSurfaceID == UInt(bitPattern: surface) else { return }
-        guard let pwd = notification.userInfo?["pwd"] as? String else { return }
-        pane.setCurrentDirectory(pwd)
-    }
-
-    @objc
-    private func handleBellDidRing(_ notification: Notification) {
-        guard let bellSurfaceID = notification.userInfo?["surfaceID"] as? UInt else { return }
-        guard let surface else { return }
-        guard bellSurfaceID == UInt(bitPattern: surface) else { return }
-        pane.incrementBellCount()
     }
 
     private nonisolated static func validWorkingDirectory(from directory: String) -> String? {
@@ -1135,13 +1140,13 @@ class GhosttyMetalView: NSView, CALayerDelegate {
         workingDirectory: String?,
         command: String?,
         envVars: [(key: String, value: String)] = []
-    ) -> ghostty_surface_t? {
+    ) -> (surface: ghostty_surface_t, fontSize: CGFloat)? {
         func build(
             _ directory: UnsafePointer<CChar>?,
             _ command: UnsafePointer<CChar>?,
             _ envPtrs: UnsafeMutablePointer<ghostty_env_var_s>?,
             _ envCount: Int
-        ) -> ghostty_surface_t? {
+        ) -> (surface: ghostty_surface_t, fontSize: CGFloat)? {
             var surfaceCfg = ghostty_surface_config_new()
             surfaceCfg.userdata = Unmanaged.passUnretained(view).toOpaque()
             surfaceCfg.platform_tag = GHOSTTY_PLATFORM_MACOS
@@ -1160,20 +1165,21 @@ class GhosttyMetalView: NSView, CALayerDelegate {
             // up after the post-window-attach refresh. Prefer the screen
             // hosting the current key window — that's overwhelmingly likely
             // to be where this new view ends up too.
-            let (initialScale, initialFontSize): (Double, Float) = MainActor.assumeIsolated {
+            let (initialScale, initialFontSize): (Double, CGFloat) = MainActor.assumeIsolated {
                 let screen = Self.likelyTargetScreen()
                 return (
                     Double(screen?.backingScaleFactor ?? 2.0),
-                    Float(GhosttyRuntime.shared.terminalFontSize(for: screen))
+                    GhosttyRuntime.shared.terminalFontSize(for: screen)
                 )
             }
             surfaceCfg.scale_factor = initialScale
-            surfaceCfg.font_size = initialFontSize
+            surfaceCfg.font_size = Float(initialFontSize)
             surfaceCfg.working_directory = directory
             surfaceCfg.command = command
             surfaceCfg.env_vars = envPtrs
             surfaceCfg.env_var_count = envCount
-            return ghostty_surface_new(app, &surfaceCfg)
+            guard let surface = ghostty_surface_new(app, &surfaceCfg) else { return nil }
+            return (surface, initialFontSize)
         }
 
         // All string -> CString conversions must be nested so pointers stay valid
@@ -1317,23 +1323,11 @@ extension GhosttyMetalView: @MainActor NSTextInputClient {
 
     // MARK: - IME / Marked Text
 
-    private static var markedTextKey: UInt8 = 0
-
-    private var markedText: NSMutableAttributedString {
-        get {
-            objc_getAssociatedObject(self, &Self.markedTextKey) as? NSMutableAttributedString
-                ?? NSMutableAttributedString()
-        }
-        set {
-            objc_setAssociatedObject(self, &Self.markedTextKey, newValue, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
-        }
-    }
-
     func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
         if let s = string as? NSAttributedString {
-            markedText = NSMutableAttributedString(attributedString: s)
+            markedTextStorage.setAttributedString(s)
         } else if let s = string as? String {
-            markedText = NSMutableAttributedString(string: s)
+            markedTextStorage.mutableString.setString(s)
         }
 
         // If not inside keyDown, sync preedit immediately
@@ -1343,16 +1337,20 @@ extension GhosttyMetalView: @MainActor NSTextInputClient {
     }
 
     func unmarkText() {
-        markedText = NSMutableAttributedString()
+        guard markedTextStorage.length > 0 || hasActivePreedit else { return }
+        markedTextStorage.mutableString.setString("")
         syncPreedit()
     }
 
     func syncPreedit() {
         guard let surface else { return }
-        let text = markedText.string
-        if text.isEmpty {
+        if markedTextStorage.length == 0 {
+            guard hasActivePreedit else { return }
+            hasActivePreedit = false
             ghostty_surface_preedit(surface, nil, 0)
         } else {
+            hasActivePreedit = true
+            let text = markedTextStorage.string
             text.withCString { ptr in
                 ghostty_surface_preedit(surface, ptr, UInt(text.utf8.count))
             }
@@ -1362,13 +1360,13 @@ extension GhosttyMetalView: @MainActor NSTextInputClient {
     func selectedRange() -> NSRange { NSRange(location: NSNotFound, length: 0) }
 
     func markedRange() -> NSRange {
-        if markedText.length > 0 {
-            return NSRange(location: 0, length: markedText.length)
+        if markedTextStorage.length > 0 {
+            return NSRange(location: 0, length: markedTextStorage.length)
         }
         return NSRange(location: NSNotFound, length: 0)
     }
 
-    func hasMarkedText() -> Bool { markedText.length > 0 }
+    func hasMarkedText() -> Bool { markedTextStorage.length > 0 }
 
     func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? { nil }
     func validAttributesForMarkedText() -> [NSAttributedString.Key] { [] }
@@ -1393,9 +1391,6 @@ extension GhosttyMetalView: @MainActor NSTextInputClient {
 // MARK: - Notification
 
 extension Notification.Name {
-    static let ghosttyNeedsDisplay = Notification.Name("ghosttyNeedsDisplay")
-    static let ghosttyWorkingDirectoryDidChange = Notification.Name("ghosttyWorkingDirectoryDidChange")
-    static let ghosttyBellDidRing = Notification.Name("ghosttyBellDidRing")
     static let ghosttyUserZoomDidChange = Notification.Name("ghosttyUserZoomDidChange")
 }
 

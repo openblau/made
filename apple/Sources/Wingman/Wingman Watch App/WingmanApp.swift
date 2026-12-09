@@ -6,14 +6,12 @@ import WatchKit
 
 private struct WingmanDoublePinchPayload: Sendable {
     let commandID: UUID
-    let source: String
     let sentAt: Double
 
     var dictionary: [String: Any] {
         [
             "gesture": "doublePinch",
             "commandID": commandID.uuidString,
-            "source": source,
             "sentAt": sentAt
         ]
     }
@@ -24,8 +22,8 @@ private struct WingmanDoublePinchPayload: Sendable {
 final class WatchSessionDelegate: NSObject, WCSessionDelegate, @unchecked Sendable {
     var isReachable = false
     var deliveryStatus = "Ready"
-    private var deliveryState = WingmanDeliveryState()
-    private var replyTimeoutTask: Task<Void, Never>?
+    @ObservationIgnored private var deliveryState = WingmanDeliveryState()
+    @ObservationIgnored private var replyTimeoutTask: Task<Void, Never>?
 
     nonisolated func session(_ session: WCSession,
                              activationDidCompleteWith activationState: WCSessionActivationState,
@@ -38,11 +36,8 @@ final class WatchSessionDelegate: NSObject, WCSessionDelegate, @unchecked Sendab
         }
     }
 
-    // `WCSessionDelegate` declares these as required in the Swift import
-    // even though the headers mark them `__WATCHOS_UNAVAILABLE`. Empty
-    // stubs satisfy the conformance for any iOS slice (e.g. Designed
-    // for iPad) that ever picks up this file. Compiling them under
-    // watchOS would fail with "marked unavailable", so the iOS guard.
+    // `WCSessionDelegate` requires these when Xcode builds the embedded Watch
+    // target for an iOS Simulator slice (`Debug-iphonesimulator/Wingman`).
     #if os(iOS)
     nonisolated func sessionDidBecomeInactive(_ session: WCSession) {}
     nonisolated func sessionDidDeactivate(_ session: WCSession) {}
@@ -63,7 +58,7 @@ final class WatchSessionDelegate: NSObject, WCSessionDelegate, @unchecked Sendab
         }
     }
 
-    func sendDoublePinch(source: String) {
+    func sendDoublePinch() {
         let session = WCSession.default
         guard !deliveryState.isInFlight else {
             deliveryStatus = "Still sending…"
@@ -72,7 +67,6 @@ final class WatchSessionDelegate: NSObject, WCSessionDelegate, @unchecked Sendab
         }
         let payload = WingmanDoublePinchPayload(
             commandID: UUID(),
-            source: source,
             sentAt: Date().timeIntervalSince1970
         )
 
@@ -116,8 +110,15 @@ final class WatchSessionDelegate: NSObject, WCSessionDelegate, @unchecked Sendab
         let commandID = payload.commandID
         guard deliveryState.isCurrent(commandID: commandID, attempt: attempt) else { return }
         replyTimeoutTask?.cancel()
+        let timeout = WingmanDeliveryRetryPolicy.timeout(
+            forAttempt: attempt,
+            sentAt: sentAt,
+            now: Date()
+        )
         replyTimeoutTask = Task { [weak self] in
-            try? await Task.sleep(for: WingmanDeliveryRetryPolicy.replyTimeout)
+            if timeout > .zero {
+                try? await Task.sleep(for: timeout)
+            }
             guard !Task.isCancelled else { return }
             self?.retryOrFail(
                 payload,
@@ -211,11 +212,18 @@ final class WatchSessionDelegate: NSObject, WCSessionDelegate, @unchecked Sendab
 
 @main
 struct WingmanApp: App {
-    @State private var sessionDelegate = WatchSessionDelegate()
+    @State private var sessionDelegate: WatchSessionDelegate
+    private let isDemoMode: Bool
 
     var body: some Scene {
         WindowGroup {
-            ContentView(sessionDelegate: sessionDelegate)
+            ContentView(sessionDelegate: sessionDelegate, isDemoMode: isDemoMode)
+                .task {
+                    guard !isDemoMode, WCSession.isSupported() else { return }
+                    await StartupBenchmarkProbe.waitForFirstFrameCommit()
+                    guard !Task.isCancelled else { return }
+                    WCSession.default.activate()
+                }
                 .onAppear {
                     StartupBenchmarkProbe.shared.mark("root_appear")
                     StartupBenchmarkProbe.shared.markFirstFrame(app: "Wingman")
@@ -230,11 +238,11 @@ struct WingmanApp: App {
 
         // Demo mode: skip activating the live WatchConnectivity session
         // so the app renders fixture content with no real peer. Guarded
-        // so a normal launch (no arg) activates the session as before.
+        // so a normal launch (no arg) activates the session after Frame 1.
         let isDemoMode = UserDefaults.standard.bool(forKey: "demoMode")
+        self.isDemoMode = isDemoMode
         if !isDemoMode, WCSession.isSupported() {
             WCSession.default.delegate = delegate
-            WCSession.default.activate()
         }
     }
 }

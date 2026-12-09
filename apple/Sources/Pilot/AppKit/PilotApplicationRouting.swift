@@ -179,8 +179,14 @@ extension PilotApp {
         secureIdentity.send = { [weak self] in self?.syncService.send($0) }
         syncService.onReceive = { [weak self] (message: SyncMessage) in
             guard let self else { return }
-            defer { self.refreshPresentations() }
             switch message {
+            case .mouseMove(let m):
+                // 125 Hz trackpad events never affect status chrome; skip presentation refreshes.
+                MouseBridge.shared.move(dx: m.dx, dy: m.dy)
+                return
+            case .mouseClick:
+                MouseBridge.shared.click()
+                return
             case .selectWorkspace(let sel):
                 // Workspace selection follows the active Pilot window.
                 selectRemoteWorkspace(sel.workspaceID, on: remoteInputSurface())
@@ -196,20 +202,16 @@ extension PilotApp {
                     workspace.selectedPaneID = sel.tabID
                     // Ghostty focus is a no-op for browser/device panes.
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
-            guard let self else { return }
+                        guard let self else { return }
                         guard store.selectedWorkspaceID == sel.workspaceID,
                               workspace.selectedPaneID == sel.tabID else { return }
                         _ = GhosttyMetalView.focus(paneID: sel.tabID)
                     }
                 }
-            case .workspaceState:
-                break
+            case .workspaceState, .buildRunUpdate:
+                return
             case .deviceStatus(let status):
                 peerDeviceStatus = status
-            case .mouseMove(let m):
-                MouseBridge.shared.move(dx: m.dx, dy: m.dy)
-            case .mouseClick:
-                MouseBridge.shared.click()
             case .voiceRecord(let command):
                 switch command.control {
                 case .start:
@@ -223,16 +225,17 @@ extension PilotApp {
                 walkieDeliveryQueue.execute(command)
             case .followBuild(let request):
                 buildPush.follow(request, available: actionWatcher.recentRuns)
+                return
             case .unfollowBuild(let request):
                 buildPush.stop(runKey: request.runKey)
-            case .buildRunUpdate:
-                break
+                return
             case .terminalInput(.enter):
                 walkieDeliveryQueue.enterSelection()
             case .deviceKey(let announce):
                 // Auto-exchange device keys with Walkie (issue #51).
                 secureIdentity.receive(announce)
             }
+            self.refreshPresentations()
         }
         syncService.start()
 

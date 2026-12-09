@@ -23,6 +23,17 @@ final class CopilotSidebarViewController: UIViewController, UICollectionViewDele
         case job(UUID)
     }
 
+    private enum RowSnapshot: Equatable {
+        case workspace(CopilotSync.Workspace)
+        case group(String)
+        case job(CopilotSync.Job, workspaceName: String)
+    }
+
+    private struct StatusMenuKey: Equatable {
+        let isConnected: Bool
+        let menuTitle: String
+    }
+
     private let store: CopilotStore
     /// True in a compact window, where selecting a row pushes the workspace.
     private let isCompact: Bool
@@ -33,9 +44,18 @@ final class CopilotSidebarViewController: UIViewController, UICollectionViewDele
     private lazy var collectionView = UICollectionView(frame: .zero, collectionViewLayout: makeLayout())
     private lazy var dataSource = makeDataSource()
     private let statusButton = UIButton(configuration: .plain())
-    private var observer: NSObjectProtocol?
+    private lazy var statusMenuActions: [UIAction] = [
+        UIAction(title: "Dashboards", image: UIImage(systemName: "rectangle.3.group")) { [weak self] _ in self?.onPresentDashboard() },
+        UIAction(title: "Settings", image: UIImage(systemName: "gearshape")) { [weak self] _ in self?.onPresentSettings() },
+        UIAction(title: "Forget Paired Pilot", image: UIImage(systemName: "link.badge.minus"), attributes: .destructive) { [weak self] _ in
+            self?.confirmForget()
+        },
+    ]
+    private var observer: (any NSObjectProtocol)?
     /// What each row last rendered, so a changed badge reconfigures its cell.
-    private var renderedRows: [Item: AnyHashable] = [:]
+    private var renderedRows: [Item: RowSnapshot] = [:]
+    private var renderedStatusKey: StatusMenuKey?
+    private var pendingChanges: CopilotStore.Change = []
 
     init(store: CopilotStore, isCompact: Bool = false) {
         self.store = store
@@ -45,6 +65,12 @@ final class CopilotSidebarViewController: UIViewController, UICollectionViewDele
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { nil }
+
+    isolated deinit {
+        if let observer {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -70,10 +96,31 @@ final class CopilotSidebarViewController: UIViewController, UICollectionViewDele
         statusButton.accessibilityIdentifier = "kneeboard.status"
         navigationItem.leftBarButtonItem = UIBarButtonItem(customView: statusButton)
 
-        observer = NotificationCenter.default.addObserver(forName: CopilotStore.didChange, object: store, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.render(animated: true) }
+        observer = NotificationCenter.default.addObserver(forName: CopilotStore.didChange, object: store, queue: .main) { [weak self] notification in
+            let changes = CopilotStore.changes(from: notification)
+            MainActor.assumeIsolated { self?.storeChanged(changes) }
         }
-        render(animated: false)
+        render(changes: [.state, .selection, .listMode, .connection, .statusText], animated: false)
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        if !pendingChanges.isEmpty {
+            let changes = pendingChanges
+            pendingChanges = []
+            render(changes: changes, animated: false)
+        }
+    }
+
+    private func storeChanged(_ changes: CopilotStore.Change) {
+        let relevant: CopilotStore.Change = [.state, .selection, .listMode, .connection, .statusText]
+        let filtered = changes.intersection(relevant)
+        guard !filtered.isEmpty else { return }
+        if view.window == nil {
+            pendingChanges.formUnion(filtered)
+            return
+        }
+        render(changes: filtered, animated: true)
     }
 
     // MARK: - Layout and cells
@@ -121,7 +168,7 @@ final class CopilotSidebarViewController: UIViewController, UICollectionViewDele
         var accessories: [UICellAccessory] = []
         switch item {
         case .workspace(let id):
-            guard let workspace = store.state.workspace(id) else { break }
+            guard let workspace = store.workspace(id) else { break }
             content.text = workspace.name
             content.secondaryText = workspace.branch.map { "⑂ \($0)" }
             content.secondaryTextProperties.color = .secondaryLabel
@@ -139,14 +186,14 @@ final class CopilotSidebarViewController: UIViewController, UICollectionViewDele
                 + (workspace.badgeCount > 0 ? ", \(workspace.badgeCount) unread" : "")
         case .group(let id):
             content = UIListContentConfiguration.subtitleCell()
-            content.text = groupName(id)
+            content.text = store.groupName(id)
             content.image = UIImage(systemName: "folder")
             accessories.append(.outlineDisclosure(options: .init(style: .header)))
             cell.accessibilityIdentifier = "kneeboard.group"
         case .job(let paneID):
             guard let job = store.job(forPane: paneID) else { break }
             content.text = job.title
-            let workspace = store.state.workspace(job.workspaceID)?.name ?? "Workspace"
+            let workspace = store.workspace(job.workspaceID)?.name ?? "Workspace"
             content.secondaryText = "\(workspace) · \(job.agentName) · \(job.statusText)"
             content.secondaryTextProperties.color = .secondaryLabel
             content.image = UIImage(systemName: Self.symbol(for: job))
@@ -173,25 +220,38 @@ final class CopilotSidebarViewController: UIViewController, UICollectionViewDele
         }
     }
 
-    private func groupName(_ id: UUID) -> String {
-        for case .group(let group) in store.state.sidebar where group.id == id { return group.name }
-        return "Group"
-    }
-
     // MARK: - Rendering
 
-    private func render(animated: Bool) {
+    private func render(changes: CopilotStore.Change, animated: Bool) {
         guard isViewLoaded else { return }
-        let attention = store.state.attentionCount
-        switcher.setTitle(attention > 0 ? "Inbox (\(attention))" : "Inbox", forSegmentAt: 1)
-        switcher.selectedSegmentIndex = store.listMode == .workspaces ? 0 : 1
-        renderStatus()
+
+        if changes.contains(.connection) || changes.contains(.statusText) {
+            renderStatus()
+        }
+
+        let needsListUpdate = changes.contains(.state) || changes.contains(.listMode) || changes.contains(.connection)
+        guard needsListUpdate else {
+            if changes.contains(.selection) {
+                syncSelection()
+            }
+            return
+        }
+
+        let attention = store.attentionCount
+        let inboxTitle = attention > 0 ? "Inbox (\(attention))" : "Inbox"
+        if switcher.titleForSegment(at: 1) != inboxTitle {
+            switcher.setTitle(inboxTitle, forSegmentAt: 1)
+        }
+        let targetSegment = store.listMode == .workspaces ? 0 : 1
+        if switcher.selectedSegmentIndex != targetSegment {
+            switcher.selectedSegmentIndex = targetSegment
+        }
 
         var sections: [(Section, NSDiffableDataSourceSectionSnapshot<Item>)] = []
-        var rows: [Item: AnyHashable] = [:]
+        var rows: [Item: RowSnapshot] = [:]
         switch store.listMode {
         case .workspaces:
-            let known = Set(store.state.workspaces.map(\.id))
+            let known = store.workspacesByID
             let pinned = store.pinnedWorkspaces
             if !pinned.isEmpty {
                 var snapshot = NSDiffableDataSourceSectionSnapshot<Item>()
@@ -201,27 +261,35 @@ final class CopilotSidebarViewController: UIViewController, UICollectionViewDele
             var snapshot = NSDiffableDataSourceSectionSnapshot<Item>()
             for item in store.state.sidebar {
                 switch item {
-                case .workspace(let id) where known.contains(id):
+                case .workspace(let id) where known[id] != nil:
                     snapshot.append([.workspace(id)])
                 case .group(let group):
                     let parent = Item.group(group.id)
                     snapshot.append([parent])
-                    snapshot.append(group.workspaceIDs.filter(known.contains).map { .workspace($0) }, to: parent)
+                    snapshot.append(group.workspaceIDs.compactMap { known[$0] != nil ? .workspace($0) : nil }, to: parent)
                     if !store.collapsedGroups.contains(group.id) { snapshot.expand([parent]) }
-                    rows[parent] = group.name
+                    rows[parent] = .group(group.name)
                 default: break
                 }
             }
             sections.append((.workspaces, snapshot))
-            for workspace in store.state.workspaces { rows[.workspace(workspace.id)] = workspace }
+            rows.reserveCapacity(rows.count + store.state.workspaces.count)
+            for workspace in store.state.workspaces { rows[.workspace(workspace.id)] = .workspace(workspace) }
         case .inbox:
             for state in CopilotSync.JobState.allCases {
-                let jobs = store.state.jobs.filter { $0.state == state }
-                guard !jobs.isEmpty else { continue }
+                guard let jobs = store.jobsByState[state], !jobs.isEmpty else { continue }
                 var snapshot = NSDiffableDataSourceSectionSnapshot<Item>()
-                snapshot.append(jobs.map { .job($0.paneID) })
+                var itemIDs: [Item] = []
+                itemIDs.reserveCapacity(jobs.count)
+                for job in jobs {
+                    let item = Item.job(job.paneID)
+                    guard rows[item] == nil else { continue }
+                    let workspaceName = store.workspace(job.workspaceID)?.name ?? "Workspace"
+                    rows[item] = .job(job, workspaceName: workspaceName)
+                    itemIDs.append(item)
+                }
+                snapshot.append(itemIDs)
                 sections.append((.jobs(state), snapshot))
-                for job in jobs { rows[.job(job.paneID)] = job }
             }
         }
 
@@ -237,12 +305,18 @@ final class CopilotSidebarViewController: UIViewController, UICollectionViewDele
             dataSource.apply(snapshot, to: section, animatingDifferences: animated && view.window != nil)
         }
 
-        let stale = rows.filter { renderedRows[$0.key] != nil && renderedRows[$0.key] != $0.value }.map(\.key)
+        var stale: [Item] = []
+        for (item, payload) in rows where renderedRows[item] != nil && renderedRows[item] != payload {
+            stale.append(item)
+        }
         renderedRows = rows
         if !stale.isEmpty {
             var snapshot = dataSource.snapshot()
-            snapshot.reconfigureItems(stale.filter { snapshot.indexOfItem($0) != nil })
-            dataSource.apply(snapshot, animatingDifferences: false)
+            let existingStale = stale.filter { snapshot.indexOfItem($0) != nil }
+            if !existingStale.isEmpty {
+                snapshot.reconfigureItems(existingStale)
+                dataSource.apply(snapshot, animatingDifferences: false)
+            }
         }
         renderEmptyState()
         syncSelection()
@@ -281,18 +355,21 @@ final class CopilotSidebarViewController: UIViewController, UICollectionViewDele
     }
 
     private func renderStatus() {
-        var configuration = UIButton.Configuration.plain()
-        configuration.image = UIImage(systemName: store.isConnected ? "dot.radiowaves.left.and.right" : "antenna.radiowaves.left.and.right.slash")
-        configuration.baseForegroundColor = store.isConnected ? .systemGreen : .secondaryLabel
-        statusButton.configuration = configuration
-        statusButton.accessibilityLabel = store.isConnected ? "Connected to Pilot" : "Not connected to Pilot"
-        statusButton.menu = UIMenu(title: store.isConnected ? "Connected to Pilot" : store.link.statusText, children: [
-            UIAction(title: "Dashboards", image: UIImage(systemName: "rectangle.3.group")) { [weak self] _ in self?.onPresentDashboard() },
-            UIAction(title: "Settings", image: UIImage(systemName: "gearshape")) { [weak self] _ in self?.onPresentSettings() },
-            UIAction(title: "Forget Paired Pilot", image: UIImage(systemName: "link.badge.minus"), attributes: .destructive) { [weak self] _ in
-                self?.confirmForget()
-            },
-        ])
+        let key = StatusMenuKey(
+            isConnected: store.isConnected,
+            menuTitle: store.isConnected ? "Connected to Pilot" : store.link.statusText
+        )
+        guard key != renderedStatusKey else { return }
+        let connectionChanged = renderedStatusKey?.isConnected != key.isConnected
+        renderedStatusKey = key
+        if connectionChanged {
+            var configuration = UIButton.Configuration.plain()
+            configuration.image = UIImage(systemName: key.isConnected ? "dot.radiowaves.left.and.right" : "antenna.radiowaves.left.and.right.slash")
+            configuration.baseForegroundColor = key.isConnected ? .systemGreen : .secondaryLabel
+            statusButton.configuration = configuration
+            statusButton.accessibilityLabel = key.isConnected ? "Connected to Pilot" : "Not connected to Pilot"
+        }
+        statusButton.menu = UIMenu(title: key.menuTitle, children: statusMenuActions)
     }
 
     private func confirmForget() {
@@ -346,7 +423,7 @@ final class CopilotSidebarViewController: UIViewController, UICollectionViewDele
     func collectionView(_ collectionView: UICollectionView, contextMenuConfigurationForItemsAt indexPaths: [IndexPath],
                         point: CGPoint) -> UIContextMenuConfiguration? {
         guard let indexPath = indexPaths.first, case .workspace(let id) = dataSource.itemIdentifier(for: indexPath),
-              let workspace = store.state.workspace(id), store.isConnected else { return nil }
+              let workspace = store.workspace(id), store.isConnected else { return nil }
         return UIContextMenuConfiguration(actionProvider: { [weak self] _ in
             UIMenu(children: [
                 UIAction(title: "Rename…", image: UIImage(systemName: "pencil")) { _ in self?.rename(workspace) },
@@ -360,7 +437,7 @@ final class CopilotSidebarViewController: UIViewController, UICollectionViewDele
 
     private func swipeActions(at indexPath: IndexPath) -> UISwipeActionsConfiguration? {
         guard case .workspace(let id) = dataSource.itemIdentifier(for: indexPath),
-              let workspace = store.state.workspace(id), store.isConnected else { return nil }
+              let workspace = store.workspace(id), store.isConnected else { return nil }
         let pin = UIContextualAction(style: .normal, title: workspace.isPinned ? "Unpin" : "Pin") { [store] _, _, done in
             store.setPinned(workspace, !workspace.isPinned)
             done(true)

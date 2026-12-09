@@ -1,5 +1,3 @@
-import Foundation
-
 /// Where the device is at one instant. Angles in radians; `open` is 0 (closed)
 /// to 1 (fully open) for hinged devices and ignored by slabs.
 struct MockupPose: Codable, Equatable {

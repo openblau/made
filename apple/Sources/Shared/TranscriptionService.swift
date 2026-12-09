@@ -1,15 +1,49 @@
+@preconcurrency import AVFoundation
+import FluidAudio
 import Foundation
 import Observation
-import FluidAudio
-@preconcurrency import AVFoundation
+import os
 
 #if canImport(AVFAudio)
 import AVFAudio
 #endif
 
+/// Serializes process-wide `AVAudioSession` category/activation IPC off
+/// `@MainActor` so volume-button monitoring (`.ambient`) and recording
+/// (`.playAndRecord`) never block UI frames or race each other.
+enum WalkieAudioSessionQueue {
+    private static let queue = DispatchQueue(
+        label: "app.blau.walkie.audio-session",
+        qos: .userInitiated
+    )
+
+    static func runAsync(_ work: @escaping @Sendable () -> Void) {
+        queue.async(execute: work)
+    }
+
+    static func drain() async {
+        await withCheckedContinuation { continuation in
+            queue.async {
+                continuation.resume()
+            }
+        }
+    }
+}
+
 struct TranscriptionLoadedModel: Sendable {
     let models: AsrModels?
+    let finalDecoder: AsrManager?
     let cacheEntry: SpeechModelCache.Entry
+
+    init(
+        models: AsrModels?,
+        finalDecoder: AsrManager? = nil,
+        cacheEntry: SpeechModelCache.Entry
+    ) {
+        self.models = models
+        self.finalDecoder = finalDecoder
+        self.cacheEntry = cacheEntry
+    }
 }
 
 struct TranscriptionStreamUpdate: Sendable {
@@ -152,6 +186,20 @@ private enum TranscriptionServiceError: LocalizedError {
     }
 }
 
+private final class LazyTranscriptionNetworkObserver: Sendable {
+    private let observer = OSAllocatedUnfairLock<TranscriptionNetworkObserver?>(initialState: nil)
+
+    var status: TranscriptionNetworkStatus {
+        let active = observer.withLock { current -> TranscriptionNetworkObserver in
+            if let current { return current }
+            let created = TranscriptionNetworkObserver()
+            current = created
+            return created
+        }
+        return active.status
+    }
+}
+
 @Observable
 @MainActor
 final class TranscriptionService: @unchecked Sendable {
@@ -163,6 +211,12 @@ final class TranscriptionService: @unchecked Sendable {
         TranscriptionLoadedModel,
         @escaping @Sendable (TranscriptionStreamUpdate) -> Void
     ) throws -> TranscriptionStreamHandle
+
+    private nonisolated static let configureFluidAudioLogger: Void = {
+        // Keep transcript-bearing SDK debug messages out of application logs.
+        AppLogger.minimumLevel = .warning
+        AppLogger.mirrorsToConsole = false
+    }()
 
     var partialText: String = ""
     var finalText: String = ""
@@ -177,41 +231,39 @@ final class TranscriptionService: @unchecked Sendable {
     var isLoadingFromCache = false
     var modelErrorMessage: String?
 
-    private var loadedModel: TranscriptionLoadedModel?
-    private var modelOperationTask: Task<TranscriptionLoadedModel, Error>?
-    private var modelCompletionTask: Task<Bool, Never>?
-    private var modelLoadGate = TranscriptionLoadGate()
-    private var modelLoadGeneration = 0
-    private var modelCancellationRequested = false
-    private var modelCancellationMessage: String?
+    @ObservationIgnored private var loadedModel: TranscriptionLoadedModel?
+    @ObservationIgnored private var modelOperationTask: Task<TranscriptionLoadedModel, Error>?
+    @ObservationIgnored private var modelCompletionTask: Task<Bool, Never>?
+    @ObservationIgnored private var modelLoadGate = TranscriptionLoadGate()
+    @ObservationIgnored private var modelLoadGeneration = 0
+    @ObservationIgnored private var modelCancellationRequested = false
+    @ObservationIgnored private var modelCancellationMessage: String?
 
-    private var streamStopRelay: TranscriptionStopRelay?
-    private var streamTask: Task<Void, Never>?
-    private var streamReadiness: TranscriptionReadiness?
-    private var streamUpdates: TranscriptionStreamUpdates?
-    private var streamFinalizer: (@Sendable () async throws -> String?)?
-    private var transcriptionGeneration = 0
-    private var streamStopCompletion: TranscriptionStopCompletion?
-    private var audioSessionGeneration: Int?
+    @ObservationIgnored private var streamStopRelay: TranscriptionStopRelay?
+    @ObservationIgnored private var streamTask: Task<Void, Never>?
+    @ObservationIgnored private var streamReadiness: TranscriptionReadiness?
+    @ObservationIgnored private var streamUpdates: TranscriptionStreamUpdates?
+    @ObservationIgnored private var streamFinalizer: (@Sendable () async throws -> String?)?
+    @ObservationIgnored private var transcriptionGeneration = 0
+    @ObservationIgnored private var streamStopCompletion: TranscriptionStopCompletion?
+    @ObservationIgnored private var audioSessionGeneration: Int?
 
-    private var validatedCacheEntry: SpeechModelCache.Entry?
-    private var cacheRefreshTask: Task<Void, Never>?
-    private var cacheRefreshGeneration = 0
+    @ObservationIgnored private var validatedCacheEntry: SpeechModelCache.Entry?
+    @ObservationIgnored private var cacheRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var cacheRefreshGeneration = 0
+    @ObservationIgnored private var hasInitiatedCacheRefresh = false
 
-    private let modelCache: SpeechModelCache
-    private let networkStatusProvider: @Sendable () -> TranscriptionNetworkStatus
-    private let modelLoader: ModelLoader
-    private let permissionRequest: @Sendable () async -> Bool
-    private let streamFactory: StreamFactory
-    private let activateAudioSession: @MainActor @Sendable () -> Void
-    private let deactivateAudioSession: @MainActor @Sendable () -> Void
+    @ObservationIgnored private let modelCache: SpeechModelCache
+    @ObservationIgnored private let networkStatusProvider: @Sendable () -> TranscriptionNetworkStatus
+    @ObservationIgnored private let modelLoader: ModelLoader
+    @ObservationIgnored private let permissionRequest: @Sendable () async -> Bool
+    @ObservationIgnored private let streamFactory: StreamFactory
+    @ObservationIgnored private let activateAudioSession: @MainActor @Sendable () -> Void
+    @ObservationIgnored private let deactivateAudioSession: @MainActor @Sendable () -> Void
 
-    init() {
-        // Keep transcript-bearing SDK debug messages out of application logs.
-        AppLogger.minimumLevel = .warning
-        AppLogger.mirrorsToConsole = false
+    init(deferInitialization: Bool = false) {
         let cache = SpeechModelCache()
-        let networkObserver = TranscriptionNetworkObserver()
+        let networkObserver = LazyTranscriptionNetworkObserver()
         modelCache = cache
         networkStatusProvider = { networkObserver.status }
         modelLoader = { preparation, progress in
@@ -225,7 +277,9 @@ final class TranscriptionService: @unchecked Sendable {
         streamFactory = Self.makeParakeetStream
         activateAudioSession = Self.activateRecordingAudioSession
         deactivateAudioSession = Self.deactivateRecordingAudioSession
-        refreshCachedModelState()
+        if !deferInitialization {
+            refreshCachedModelState()
+        }
     }
 
     init(
@@ -254,11 +308,15 @@ final class TranscriptionService: @unchecked Sendable {
     private(set) var hasStoredModel = false
     private(set) var cachedModelSize = "Not downloaded"
 
-    var networkStatus: TranscriptionNetworkStatus { networkStatusProvider() }
+    func refreshCachedModelStateIfNeeded() {
+        guard !hasInitiatedCacheRefresh else { return }
+        refreshCachedModelState()
+    }
 
     /// Revalidates the on-disk cache off the main actor and memoizes the
     /// result. Call after anything that can change the cached model on disk.
     private func refreshCachedModelState() {
+        hasInitiatedCacheRefresh = true
         cacheRefreshGeneration += 1
         let generation = cacheRefreshGeneration
         let cache = modelCache
@@ -309,6 +367,9 @@ final class TranscriptionService: @unchecked Sendable {
     #endif
 
     private func resolveCachedEntry() async -> SpeechModelCache.Entry? {
+        if !hasInitiatedCacheRefresh {
+            refreshCachedModelState()
+        }
         if let task = cacheRefreshTask { await task.value }
         return validatedCacheEntry
     }
@@ -367,15 +428,27 @@ final class TranscriptionService: @unchecked Sendable {
         }
         modelOperationTask = operation
 
+        let cache = modelCache
+        let wasCachedPreparation = preparation.isCached
         let completion = Task { [weak self] in
             let result: Result<TranscriptionLoadedModel, Error>
             do {
-                result = .success(try await operation.value)
+                let loaded = try await operation.value
+                let isComplete = await Task.detached(priority: .userInitiated) {
+                    cache.isComplete(loaded.cacheEntry)
+                }.value
+                result = isComplete
+                    ? .success(loaded)
+                    : .failure(TranscriptionServiceError.incompleteCache)
             } catch {
                 result = .failure(error)
             }
             guard let self else { return false }
-            return self.finishModelLoad(result, generation: generation)
+            return self.finishModelLoad(
+                result,
+                generation: generation,
+                wasCachedPreparation: wasCachedPreparation
+            )
         }
         modelCompletionTask = completion
         return await waitForModelLoad(completion, generation: generation)
@@ -397,9 +470,11 @@ final class TranscriptionService: @unchecked Sendable {
 
     private func finishModelLoad(
         _ result: Result<TranscriptionLoadedModel, Error>,
-        generation: Int
+        generation: Int,
+        wasCachedPreparation: Bool
     ) -> Bool {
         guard generation == modelLoadGeneration else { return false }
+        var shouldRefreshCache = true
         defer {
             modelOperationTask = nil
             modelCompletionTask = nil
@@ -410,8 +485,12 @@ final class TranscriptionService: @unchecked Sendable {
             isLoadingFromCache = false
             modelCancellationRequested = false
             modelCancellationMessage = nil
-            // Include partial downloads in storage controls after failure/cancellation.
-            refreshCachedModelState()
+            // Include partial downloads in storage controls after downloads,
+            // failures, or cancellations; skip a redundant 630 MB walk when an
+            // already-measured cached model loaded cleanly.
+            if shouldRefreshCache {
+                refreshCachedModelState()
+            }
         }
 
         if modelCancellationRequested {
@@ -422,16 +501,6 @@ final class TranscriptionService: @unchecked Sendable {
 
         switch result {
         case .success(let loaded):
-            guard modelCache.isComplete(loaded.cacheEntry) else {
-                modelErrorMessage = TranscriptionServiceError.incompleteCache.localizedDescription
-                // The memoized entry failed deep validation: drop it
-                // synchronously so a volume hold that lands before the
-                // detached re-walk finishes re-confirms with the user
-                // instead of silently starting the download.
-                validatedCacheEntry = nil
-                hasCachedModel = false
-                return false
-            }
             loadedModel = loaded
             isModelLoaded = true
             validatedCacheEntry = loaded.cacheEntry
@@ -443,22 +512,24 @@ final class TranscriptionService: @unchecked Sendable {
                 // "Not downloaded" beside an enabled Remove button while the
                 // detached re-walk formats the real size.
                 cachedModelSize = "Calculating…"
+            } else if wasCachedPreparation {
+                shouldRefreshCache = false
             }
             return true
         case .failure(let error):
             if error is CancellationError {
                 modelErrorMessage = modelCancellationMessage
                     ?? "Speech model download was cancelled. You can retry when ready."
+            } else if let serviceError = error as? TranscriptionServiceError {
+                modelErrorMessage = serviceError.localizedDescription
+                // The memoized entry failed deep validation: drop it
+                // synchronously so a volume hold that lands before the
+                // detached re-walk finishes re-confirms with the user
+                // instead of silently starting the download.
+                validatedCacheEntry = nil
+                hasCachedModel = false
             } else {
                 modelErrorMessage = "Speech model load failed: \(error.localizedDescription)"
-                if error is TranscriptionServiceError {
-                    // Same as the incomplete-cache guard above: drop the
-                    // memoized readiness synchronously so the gesture gate
-                    // cannot see stale `hasCachedModel == true` during the
-                    // background re-walk.
-                    validatedCacheEntry = nil
-                    hasCachedModel = false
-                }
             }
             return false
         }
@@ -548,8 +619,12 @@ final class TranscriptionService: @unchecked Sendable {
                     return
                 }
                 if let latest = updates.current {
-                    self.finalText = latest.confirmedText
-                    self.partialText = latest.partialText
+                    if self.finalText != latest.confirmedText {
+                        self.finalText = latest.confirmedText
+                    }
+                    if self.partialText != latest.partialText {
+                        self.partialText = latest.partialText
+                    }
                 }
             }
         }
@@ -651,8 +726,10 @@ final class TranscriptionService: @unchecked Sendable {
 
     func removeCachedModel() async {
         await stop()
+        let oldDecoder = loadedModel?.finalDecoder
         loadedModel = nil
         isModelLoaded = false
+        await oldDecoder?.cleanup()
         // Invalidate any in-flight revalidation so it cannot resurrect the
         // entry after the files are gone.
         cacheRefreshGeneration += 1
@@ -748,6 +825,7 @@ final class TranscriptionService: @unchecked Sendable {
         cache: SpeechModelCache,
         progress: @escaping @Sendable (Progress) -> Void
     ) async throws -> TranscriptionLoadedModel {
+        _ = configureFluidAudioLogger
         let entry: SpeechModelCache.Entry
         switch preparation {
         case .loadCached(let cached):
@@ -764,6 +842,7 @@ final class TranscriptionService: @unchecked Sendable {
                     progress(value)
                 }
             )
+            cache.invalidateValidationCache()
             entry = SpeechModelCache.Entry(modelFolder: cache.modelFolder)
         }
         try Task.checkCancellation()
@@ -774,7 +853,12 @@ final class TranscriptionService: @unchecked Sendable {
             try AsrModels.loadLocal(from: entry.modelFolder, version: .ultra)
         }.value
         try Task.checkCancellation()
-        return TranscriptionLoadedModel(models: models, cacheEntry: entry)
+        let finalDecoder = AsrManager(models: models)
+        return TranscriptionLoadedModel(
+            models: models,
+            finalDecoder: finalDecoder,
+            cacheEntry: entry
+        )
     }
 
     private static func makeParakeetStream(
@@ -782,7 +866,11 @@ final class TranscriptionService: @unchecked Sendable {
         update: @escaping @Sendable (TranscriptionStreamUpdate) -> Void
     ) throws -> TranscriptionStreamHandle {
         guard let models = loaded.models else { throw TranscriptionServiceError.incompleteCache }
-        let microphone = ParakeetMicrophone(models: models, update: update)
+        let microphone = ParakeetMicrophone(
+            models: models,
+            finalDecoder: loaded.finalDecoder,
+            update: update
+        )
         return TranscriptionStreamHandle(
             run: { try await microphone.run() },
             stop: { await microphone.stop() },
@@ -794,25 +882,29 @@ final class TranscriptionService: @unchecked Sendable {
 
     private static func activateRecordingAudioSession() {
         #if canImport(AVFAudio) && os(iOS)
-        let session = AVAudioSession.sharedInstance()
-        // Keep an output route while recording. Walkie's volume-button hold
-        // detector observes outputVolume auto-repeat to know that the button
-        // remains down; a record-only category makes that signal disappear.
-        try? session.setCategory(
-            .playAndRecord,
-            mode: .measurement,
-            options: [.allowBluetoothHFP, .defaultToSpeaker]
-        )
-        try? session.setActive(true)
+        WalkieAudioSessionQueue.runAsync {
+            let session = AVAudioSession.sharedInstance()
+            // Keep an output route while recording. Walkie's volume-button hold
+            // detector observes outputVolume auto-repeat to know that the button
+            // remains down; a record-only category makes that signal disappear.
+            try? session.setCategory(
+                .playAndRecord,
+                mode: .measurement,
+                options: [.allowBluetoothHFP, .defaultToSpeaker]
+            )
+            try? session.setActive(true)
+        }
         #endif
     }
 
     private static func deactivateRecordingAudioSession() {
         #if canImport(AVFAudio) && os(iOS)
-        try? AVAudioSession.sharedInstance().setActive(
-            false,
-            options: .notifyOthersOnDeactivation
-        )
+        WalkieAudioSessionQueue.runAsync {
+            try? AVAudioSession.sharedInstance().setActive(
+                false,
+                options: .notifyOthersOnDeactivation
+            )
+        }
         #endif
     }
 }
@@ -824,10 +916,13 @@ private extension TranscriptionModelPreparation {
     }
 }
 
-/// Owns one recording. A new sliding-window decoder is created per hold because
-/// FluidAudio's input stream is closed permanently by finish().
-@MainActor
-private final class ParakeetMicrophone {
+/// Owns one recording off `@MainActor`. Keeping capture, buffer forwarding, and
+/// live preview polling on a background actor eliminates ~47 `@MainActor`
+/// hops/sec during recording and keeps `AVAudioEngine` startup off the UI thread.
+private actor ParakeetMicrophone {
+    private static let tapBufferSize: AVAudioFrameCount = 2048
+    private static let maxBufferedTapChunks = 64
+
     private let update: @Sendable (TranscriptionStreamUpdate) -> Void
     private let session: ParakeetTranscriptionSession
     private let engine = AVAudioEngine()
@@ -838,34 +933,48 @@ private final class ParakeetMicrophone {
     private var isStopped = false
     private var captureError: Error?
 
-    init(models: AsrModels, update: @escaping @Sendable (TranscriptionStreamUpdate) -> Void) {
-        session = ParakeetTranscriptionSession(models: models)
+    init(
+        models: AsrModels,
+        finalDecoder: AsrManager?,
+        update: @escaping @Sendable (TranscriptionStreamUpdate) -> Void
+    ) {
+        session = ParakeetTranscriptionSession(models: models, finalDecoder: finalDecoder)
         self.update = update
     }
 
     func run() async throws {
         do {
             try Task.checkCancellation()
+            // Ensure queued `.playAndRecord` audio session activation finishes
+            // before querying the input node format and starting `AVAudioEngine`.
+            await WalkieAudioSessionQueue.drain()
+            try Task.checkCancellation()
             try await session.start()
             let updates = await session.transcriptionUpdates
             try Task.checkCancellation()
             guard !isStopped else { throw CancellationError() }
             updatesTask = Task { [session, update] in
+                var lastText = ""
                 for await _ in updates {
                     guard !Task.isCancelled else { break }
+                    let current = await session.currentText
+                    guard current != lastText else { continue }
+                    lastText = current
                     update(TranscriptionStreamUpdate(
                         isRecording: false,
                         confirmedText: "",
-                        partialText: await session.currentText
+                        partialText: current
                     ))
                 }
             }
 
-            let (buffers, continuation) = AsyncThrowingStream<TranscriptionAudioBuffer, Error>.makeStream()
+            let (buffers, continuation) = AsyncThrowingStream<TranscriptionAudioBuffer, Error>.makeStream(
+                bufferingPolicy: .bufferingNewest(Self.maxBufferedTapChunks)
+            )
             input = continuation
             forwardingTask = Task { [session] in
                 // This task is drained, not cancelled, on release. Every captured
-                // buffer must reach the decoder before finish() flushes the tail.
+                // buffer must reach the session before finish() decodes it.
                 for try await buffer in buffers { try await session.append(buffer) }
             }
             let node = engine.inputNode
@@ -873,14 +982,20 @@ private final class ParakeetMicrophone {
             guard format.sampleRate > 0, format.channelCount > 0 else {
                 throw ParakeetMicrophoneError.invalidInputFormat
             }
-            node.installTap(onBus: 0, bufferSize: 2048, format: format) { buffer, _ in
+            let pool = TranscriptionAudioBufferPool(
+                format: format,
+                frameCapacity: Self.tapBufferSize,
+                prewarmCount: 8,
+                maxCount: 16
+            )
+            node.installTap(onBus: 0, bufferSize: Self.tapBufferSize, format: format) { buffer, _ in
                 guard buffer.frameLength > 0 else { return }
                 // AVAudioEngine reuses tap memory after this callback returns.
-                guard let copy = copyTranscriptionBuffer(buffer) else {
+                guard let copy = pool.checkoutCopy(of: buffer) else {
                     continuation.finish(throwing: ParakeetMicrophoneError.bufferCopyFailed)
                     return
                 }
-                continuation.yield(TranscriptionAudioBuffer(pcm: copy))
+                continuation.yield(TranscriptionAudioBuffer(pcm: copy, pool: pool))
             }
             hasTap = true
             engine.prepare()

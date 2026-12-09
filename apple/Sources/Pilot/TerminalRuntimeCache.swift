@@ -1,17 +1,88 @@
 import Foundation
+import Synchronization
 
 /// Synchronous UI reads return a recent snapshot and schedule at most one
 /// asynchronous refresh per session. A wedged tmux server cannot block view
 /// rendering, directory tracking, or the main actor's activity gauge.
-final class TerminalRuntimeCache<Value: Sendable>: @unchecked Sendable {
-    private struct Entry {
+final class TerminalRuntimeCache<Value: Sendable>: Sendable {
+    private static var capacity: Int { 512 }
+
+    private struct Slot: Sendable {
+        var key: String
         var value: Value?
         var completedAt: TimeInterval?
-        var requestID: UUID?
+        var requestID: UInt64
+        var referenced: Bool
     }
 
-    private let lock = NSLock()
-    private var entries: [String: Entry] = [:]
+    private struct State: Sendable {
+        static var capacity: Int { 512 }
+
+        var indexByKey: [String: Int]
+        var slots: [Slot]
+        var freeSlots: [Int] = []
+        var clockHand = 0
+        /// Most recently inserted unreferenced slot; enables O(1) scan-resistant
+        /// eviction when a burst of one-shot misses arrives against a hot set.
+        var lastColdSlot: Int = -1
+        var nextRequestID: UInt64 = 0
+
+        init() {
+            var map: [String: Int] = [:]
+            map.reserveCapacity(Self.capacity)
+            indexByKey = map
+            var storage: [Slot] = []
+            storage.reserveCapacity(Self.capacity)
+            slots = storage
+        }
+
+        mutating func allocateRequestID() -> UInt64 {
+            nextRequestID &+= 1
+            if nextRequestID == 0 { nextRequestID = 1 }
+            return nextRequestID
+        }
+
+        mutating func claimSlot(for key: String, requestID: UInt64) {
+            if let freeIndex = freeSlots.popLast() {
+                slots[freeIndex] = Slot(key: key, value: nil, completedAt: nil, requestID: requestID, referenced: false)
+                indexByKey[key] = freeIndex
+                lastColdSlot = freeIndex
+                return
+            }
+            if slots.count < Self.capacity {
+                let index = slots.count
+                slots.append(Slot(key: key, value: nil, completedAt: nil, requestID: requestID, referenced: false))
+                indexByKey[key] = index
+                lastColdSlot = index
+                return
+            }
+
+            let victim: Int
+            if lastColdSlot >= 0, lastColdSlot < slots.count, !slots[lastColdSlot].referenced {
+                victim = lastColdSlot
+            } else {
+                var chosen = clockHand
+                while true {
+                    if !slots[clockHand].referenced {
+                        chosen = clockHand
+                        clockHand = (clockHand + 1) % slots.count
+                        break
+                    }
+                    slots[clockHand].referenced = false
+                    clockHand = (clockHand + 1) % slots.count
+                }
+                victim = chosen
+            }
+
+            let evictedKey = slots[victim].key
+            indexByKey.removeValue(forKey: evictedKey)
+            slots[victim] = Slot(key: key, value: nil, completedAt: nil, requestID: requestID, referenced: false)
+            indexByKey[key] = victim
+            lastColdSlot = victim
+        }
+    }
+
+    private let state = Mutex(State())
     private let load: @Sendable (String) async -> Value?
     private let clock: @Sendable () -> TimeInterval
 
@@ -23,26 +94,35 @@ final class TerminalRuntimeCache<Value: Sendable>: @unchecked Sendable {
 
     func snapshot(for session: String) -> Value? {
         let now = clock()
-        let (value, request): (Value?, UUID?) = lock.withLock {
-            var entry = entries[session] ?? Entry()
-            let age = entry.completedAt.map { now - $0 } ?? .infinity
-            let value = age <= 3 ? entry.value : nil
-            guard entry.requestID == nil, age >= 1 else { return (value, nil) }
-            let request = UUID()
-            entry.requestID = request
-            if entries.count >= 512, entries[session] == nil, let oldest = entries.keys.first {
-                entries.removeValue(forKey: oldest)
+        let (value, requestID): (Value?, UInt64) = state.withLock { state in
+            if let index = state.indexByKey[session] {
+                if !state.slots[index].referenced {
+                    state.slots[index].referenced = true
+                }
+                let completedAt = state.slots[index].completedAt
+                let age = completedAt.map { now - $0 } ?? .infinity
+                let value = age <= 3 ? state.slots[index].value : nil
+                if state.slots[index].requestID != 0 || age < 1 {
+                    return (value, 0)
+                }
+                let request = state.allocateRequestID()
+                state.slots[index].requestID = request
+                return (value, request)
             }
-            entries[session] = entry
-            return (value, request)
+            let request = state.allocateRequestID()
+            state.claimSlot(for: session, requestID: request)
+            return (nil, request)
         }
-        if let request {
+        if requestID != 0 {
             Task { [self] in
                 let refreshed = await load(session)
                 let finishedAt = clock()
-                lock.withLock {
-                    guard entries[session]?.requestID == request else { return }
-                    entries[session] = Entry(value: refreshed, completedAt: finishedAt)
+                state.withLock { state in
+                    guard let index = state.indexByKey[session],
+                          state.slots[index].requestID == requestID else { return }
+                    state.slots[index].value = refreshed
+                    state.slots[index].completedAt = finishedAt
+                    state.slots[index].requestID = 0
                 }
             }
         }
@@ -50,6 +130,13 @@ final class TerminalRuntimeCache<Value: Sendable>: @unchecked Sendable {
     }
 
     func invalidate(_ session: String) {
-        lock.withLock { _ = entries.removeValue(forKey: session) }
+        state.withLock { state in
+            guard let index = state.indexByKey.removeValue(forKey: session) else { return }
+            state.slots[index] = Slot(key: "", value: nil, completedAt: nil, requestID: 0, referenced: false)
+            if state.lastColdSlot == index {
+                state.lastColdSlot = -1
+            }
+            state.freeSlots.append(index)
+        }
     }
 }

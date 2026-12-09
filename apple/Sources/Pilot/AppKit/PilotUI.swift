@@ -250,10 +250,104 @@ enum PilotMotion {
 }
 
 @MainActor
-final class PilotActionButton: NSButton {
+protocol PilotZoomRefreshable: AnyObject {
+    func applyUIZoom()
+}
+
+@MainActor
+protocol PilotAccessibilityRefreshable: AnyObject {
+    func applyAccessibilityDisplayOptions()
+}
+
+/// Process-wide single observers for rare zoom and accessibility display changes,
+/// avoiding per-control NotificationCenter registrations during panel mounts.
+@MainActor
+enum PilotSharedDisplayObservers {
+    private static let zoomTargets = NSHashTable<AnyObject>.weakObjects()
+    private static let accessibilityTargets = NSHashTable<AnyObject>.weakObjects()
+    private static var installedZoom = false
+    private static var installedAccessibility = false
+
+    static func registerZoom(_ target: any PilotZoomRefreshable) {
+        if !installedZoom {
+            installedZoom = true
+            NotificationCenter.default.addObserver(
+                forName: .cockpitUIZoomDidChange, object: nil, queue: .main
+            ) { _ in
+                MainActor.assumeIsolated {
+                    for object in zoomTargets.allObjects {
+                        (object as? any PilotZoomRefreshable)?.applyUIZoom()
+                    }
+                }
+            }
+        }
+        zoomTargets.add(target)
+    }
+
+    static func registerAccessibility(_ target: any PilotAccessibilityRefreshable) {
+        if !installedAccessibility {
+            installedAccessibility = true
+            NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+                object: nil,
+                queue: .main
+            ) { _ in
+                MainActor.assumeIsolated {
+                    for object in accessibilityTargets.allObjects {
+                        (object as? any PilotAccessibilityRefreshable)?.applyAccessibilityDisplayOptions()
+                    }
+                }
+            }
+        }
+        accessibilityTargets.add(target)
+    }
+}
+
+/// Bounded main-actor cache for SF Symbol lookups so list cells and panel mounts
+/// avoid repeating CoreUI symbol catalog lookups.
+@MainActor
+enum PilotSymbolCache {
+    private struct Key: Hashable {
+        let name: String
+        let description: String?
+        let pointSize: Int // tenths of a point; 0 means unconfigured
+        let weightRaw: CGFloat
+    }
+
+    private static var cache: [Key: NSImage] = [:]
+
+    static func image(
+        named name: String,
+        accessibilityDescription: String? = nil,
+        pointSize: CGFloat? = nil,
+        weight: NSFont.Weight = .regular
+    ) -> NSImage? {
+        let sizeKey = pointSize.map { Int(($0 * 10).rounded()) } ?? 0
+        let key = Key(
+            name: name,
+            description: accessibilityDescription,
+            pointSize: sizeKey,
+            weightRaw: pointSize == nil ? 0 : weight.rawValue
+        )
+        if let cached = cache[key] { return cached }
+        guard var image = NSImage(systemSymbolName: name, accessibilityDescription: accessibilityDescription) else {
+            return nil
+        }
+        if let pointSize {
+            image = image.withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: pointSize, weight: weight)) ?? image
+        }
+        if cache.count >= 256 { cache.removeAll(keepingCapacity: true) }
+        cache[key] = image
+        return image
+    }
+}
+
+@MainActor
+final class PilotActionButton: NSButton, PilotZoomRefreshable {
     var onAction: () -> Void
-    var baseFontSize: CGFloat = NSFont.systemFontSize { didSet { refreshFont() } }
-    private var zoomObserver: NSObjectProtocol?
+    var baseFontSize: CGFloat = NSFont.systemFontSize {
+        didSet { if baseFontSize != oldValue { refreshFont() } }
+    }
 
     init(title: String = "", systemImage: String? = nil, action: @escaping () -> Void) {
         onAction = action
@@ -262,44 +356,44 @@ final class PilotActionButton: NSButton {
         bezelStyle = .rounded
         if #available(macOS 26.0, *) { borderShape = .capsule }
         if let systemImage {
-            image = NSImage(systemSymbolName: systemImage, accessibilityDescription: title)
+            image = PilotSymbolCache.image(named: systemImage, accessibilityDescription: title)
             imagePosition = title.isEmpty ? .imageOnly : .imageLeading
         }
         if !title.isEmpty { setAccessibilityLabel(title) }
         target = self
         self.action = #selector(performAction(_:))
         refreshFont()
-        zoomObserver = NotificationCenter.default.addObserver(
-            forName: .cockpitUIZoomDidChange, object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refreshFont() }
-        }
+        PilotSharedDisplayObservers.registerZoom(self)
     }
 
     required init?(coder: NSCoder) { nil }
     @objc private func performAction(_ sender: Any?) { onAction() }
 
+    func applyUIZoom() { refreshFont() }
+
     private func refreshFont() {
         font = PilotTypography.font(size: baseFontSize)
         invalidateIntrinsicContentSize()
     }
-
-    isolated deinit {
-        if let zoomObserver { NotificationCenter.default.removeObserver(zoomObserver) }
-    }
 }
 
 @MainActor
-final class PilotLabel: NSTextField {
-    var baseFontSize: CGFloat = NSFont.systemFontSize { didSet { refreshFont() } }
-    var fontWeight: NSFont.Weight = .regular { didSet { refreshFont() } }
-    var usesMonospacedFont = false { didSet { refreshFont() } }
-    private var zoomObserver: NSObjectProtocol?
+final class PilotLabel: NSTextField, PilotZoomRefreshable {
+    var baseFontSize: CGFloat = NSFont.systemFontSize {
+        didSet { if baseFontSize != oldValue { refreshFont() } }
+    }
+    var fontWeight: NSFont.Weight = .regular {
+        didSet { if fontWeight != oldValue { refreshFont() } }
+    }
+    var usesMonospacedFont = false {
+        didSet { if usesMonospacedFont != oldValue { refreshFont() } }
+    }
 
-    init(_ text: String, size: CGFloat, weight: NSFont.Weight, color: NSColor) {
+    init(_ text: String, size: CGFloat, weight: NSFont.Weight, monospaced: Bool = false, color: NSColor) {
         super.init(frame: .zero)
         baseFontSize = size
         fontWeight = weight
+        usesMonospacedFont = monospaced
         stringValue = text
         textColor = color
         isEditable = false
@@ -309,30 +403,32 @@ final class PilotLabel: NSTextField {
         lineBreakMode = .byWordWrapping
         maximumNumberOfLines = 0
         refreshFont()
-        zoomObserver = NotificationCenter.default.addObserver(
-            forName: .cockpitUIZoomDidChange, object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refreshFont() }
-        }
+        PilotSharedDisplayObservers.registerZoom(self)
     }
 
     required init?(coder: NSCoder) { nil }
+
+    func configureFont(size: CGFloat, weight: NSFont.Weight, monospaced: Bool? = nil) {
+        let nextMonospaced = monospaced ?? usesMonospacedFont
+        guard baseFontSize != size || fontWeight != weight || usesMonospacedFont != nextMonospaced else { return }
+        baseFontSize = size
+        fontWeight = weight
+        usesMonospacedFont = nextMonospaced
+        refreshFont()
+    }
+
+    func applyUIZoom() { refreshFont() }
+
     private func refreshFont() {
         font = PilotTypography.font(size: baseFontSize, weight: fontWeight, monospaced: usesMonospacedFont)
         invalidateIntrinsicContentSize()
-    }
-
-    isolated deinit {
-        if let zoomObserver { NotificationCenter.default.removeObserver(zoomObserver) }
     }
 }
 
 @MainActor
 enum PilotUI {
     static func label(_ text: String, role: PilotTypography.Role, color: NSColor = .labelColor) -> PilotLabel {
-        let label = PilotLabel(text, size: role.size, weight: role.weight, color: color)
-        label.usesMonospacedFont = role == .metric
-        return label
+        PilotLabel(text, size: role.size, weight: role.weight, monospaced: role == .metric, color: color)
     }
 
     static func label(
@@ -362,8 +458,7 @@ enum PilotUI {
 
     static func symbol(_ name: String, size: CGFloat = 16, color: NSColor = .secondaryLabelColor) -> NSImageView {
         let view = NSImageView()
-        view.image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
-            .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: size, weight: .regular))
+        view.image = PilotSymbolCache.image(named: name, pointSize: size, weight: .regular)
         view.contentTintColor = color
         view.setAccessibilityElement(false)
         return view
@@ -499,13 +594,12 @@ final class PilotCardView: NSView {
 
 /// Native glass with a legible opaque fallback for Reduce Transparency.
 @MainActor
-final class PilotGlassView: NSView {
+final class PilotGlassView: NSView, PilotAccessibilityRefreshable {
     let content: NSView
     var tintColor: NSColor? { didSet { configureSurface() } }
     var cornerRadius: CGFloat { didSet { configureSurface() } }
     var isInteractive: Bool { didSet { configureSurface() } }
     private var surface: NSView?
-    private var accessibilityObserver: NSObjectProtocol?
 
     init(
         content: NSView,
@@ -519,18 +613,16 @@ final class PilotGlassView: NSView {
         isInteractive = interactive
         super.init(frame: .zero)
         configureSurface()
-        accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.configureSurface() }
-        }
+        PilotSharedDisplayObservers.registerAccessibility(self)
     }
 
     required init?(coder: NSCoder) { nil }
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
+        configureSurface()
+    }
+
+    func applyAccessibilityDisplayOptions() {
         configureSurface()
     }
 
@@ -580,59 +672,6 @@ final class PilotGlassView: NSView {
             }
         }
     }
-
-    isolated deinit {
-        if let accessibilityObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(accessibilityObserver)
-        }
-    }
-}
-
-/// Accessible empty/error/loading message with an optional native action.
-@MainActor
-final class PilotStateView: NSView {
-    let titleLabel: PilotLabel
-    let messageLabel: PilotLabel
-    let actionButton: PilotActionButton?
-
-    init(
-        title: String,
-        message: String,
-        systemImage: String = "info.circle",
-        actionTitle: String? = nil,
-        action: (() -> Void)? = nil
-    ) {
-        titleLabel = PilotUI.label(title, size: 20, weight: .semibold)
-        messageLabel = PilotUI.label(message, size: 13, color: GlassLegibleText.secondaryColor)
-        if let actionTitle, let action {
-            actionButton = PilotActionButton(title: actionTitle, action: action)
-        } else {
-            actionButton = nil
-        }
-        super.init(frame: .zero)
-        let symbol = PilotUI.symbol(systemImage, size: 36)
-        titleLabel.alignment = .center
-        messageLabel.alignment = .center
-        var items: [NSView] = [symbol, titleLabel, messageLabel]
-        if let actionButton { items.append(actionButton) }
-        let stack = PilotUI.vStack(items, spacing: LiquidGlassMetrics.Spacing.small)
-        stack.alignment = .centerX
-        addSubview(stack)
-        stack.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            stack.centerXAnchor.constraint(equalTo: centerXAnchor),
-            stack.centerYAnchor.constraint(equalTo: centerYAnchor),
-            stack.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: 24),
-            stack.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -24),
-            stack.topAnchor.constraint(greaterThanOrEqualTo: topAnchor, constant: 24),
-            stack.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -24),
-            messageLabel.widthAnchor.constraint(lessThanOrEqualToConstant: 480)
-        ])
-        setAccessibilityRole(.group)
-        setAccessibilityLabel(title)
-    }
-
-    required init?(coder: NSCoder) { nil }
 }
 
 /// Page toolbar content split into control groups. Segmented controls supply

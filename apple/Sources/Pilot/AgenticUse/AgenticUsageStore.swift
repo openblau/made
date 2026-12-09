@@ -286,7 +286,9 @@ final class AgenticUsageStore {
             guard range != oldValue else { return }
             defaults.set(range.rawValue, forKey: Self.rangeKey)
             recompute()
-            if isRunning { load(initial: !hasLoadedOnce) }
+            if isRunning, !hasLoadedOnce || UsageConsent.isCursorEnabled(defaults: defaults) {
+                load(initial: !hasLoadedOnce)
+            }
         }
     }
 
@@ -311,7 +313,17 @@ final class AgenticUsageStore {
     }
     private let defaults: UserDefaults
     private var records: [AgenticUsageRecord] = []
+    private var lastCursorRecords: [AgenticUsageRecord] = []
+    private var recordsGeneration = 0
+    private var snapshotCache: [AgenticUseRange: CachedSnapshot] = [:]
     private var loadTask: Task<Void, Never>?
+
+    private struct CachedSnapshot {
+        let generation: Int
+        let dayStart: Date
+        let cachedAt: Date
+        let snapshot: AgenticUseSnapshot
+    }
     /// Identifies the newest load; progress and results from an older,
     /// cancelled load are ignored even if they arrive late.
     private(set) var loadGeneration = 0
@@ -459,9 +471,15 @@ final class AgenticUsageStore {
                 let refreshedPricing = await pricing
                 let cursorResult = try await cursor
                 guard let self, !Task.isCancelled, generation == loadGeneration else { return }
+                let pricingChanged = pricingRates != refreshedPricing.rates
                 pricingRates = refreshedPricing.rates
                 pricingFetchedAt = refreshedPricing.fetchedAt
-                apply(result, pricingWarning: refreshedPricing.warning, cursorResult: cursorResult)
+                apply(
+                    result,
+                    pricingWarning: refreshedPricing.warning,
+                    pricingChanged: pricingChanged,
+                    cursorResult: cursorResult
+                )
             } catch is CancellationError {
                 // Whoever cancelled owns the state transition.
             } catch {
@@ -488,20 +506,30 @@ final class AgenticUsageStore {
     private func apply(
         _ result: AgenticUsageLoader.LoadResult,
         pricingWarning: String?,
+        pricingChanged: Bool,
         cursorResult: CursorUsageHistory.Result
     ) {
+        let hadLoaded = hasLoadedOnce
         hasLoadedOnce = true
         isRefreshing = false
         lastUpdatedAt = Date()
         // Cursor history can change even when every local log is unchanged.
-        let cursorRecords = UsageConsent.isCursorEnabled(defaults: defaults) ? cursorResult.records : []
-        cursorLastUpdated = UsageConsent.isCursorEnabled(defaults: defaults) && cursorResult.isStale
-            ? cursorResult.fetchedAt : nil
-        records = result.records + cursorRecords
+        let cursorEnabled = UsageConsent.isCursorEnabled(defaults: defaults)
+        let cursorRecords = cursorEnabled ? cursorResult.records : []
+        cursorLastUpdated = cursorEnabled && cursorResult.isStale ? cursorResult.fetchedAt : nil
         scanWarning = Self.warningText(for: result, pricingWarning: pricingWarning)
-        if UsageConsent.isCursorEnabled(defaults: defaults), let warning = cursorResult.warning {
+        if cursorEnabled, let warning = cursorResult.warning {
             scanWarning = [scanWarning, warning].compactMap { $0 }.joined(separator: " ")
         }
+        let cursorChanged = cursorRecords != lastCursorRecords
+        let stateReady = records.isEmpty ? phase == .empty : phase == .loaded && snapshot != nil
+        if hadLoaded, !result.changed, !cursorChanged, !pricingChanged, stateReady {
+            return
+        }
+        lastCursorRecords = cursorRecords
+        records = cursorRecords.isEmpty ? result.records : result.records + cursorRecords
+        recordsGeneration &+= 1
+        snapshotCache.removeAll(keepingCapacity: true)
         if records.isEmpty {
             snapshot = nil
             phase = .empty
@@ -534,26 +562,46 @@ final class AgenticUsageStore {
     /// Recompute the snapshot for the current range off the main actor.
     private func recompute() {
         aggregateTask?.cancel()
+        aggregateTask = nil
         guard !records.isEmpty else { return }
+        let now = Date()
+        let calendar = Calendar.current
+        let dayStart = calendar.startOfDay(for: now)
+        let generation = recordsGeneration
+        if let cached = snapshotCache[range],
+           cached.generation == generation,
+           cached.dayStart == dayStart,
+           now.timeIntervalSince(cached.cachedAt) < 60 {
+            self.snapshot = cached.snapshot
+            return
+        }
         let records = records
         let range = range
         let rates = pricingRates
-        aggregateTask = Task.detached(priority: .userInitiated) { [records, range, rates, weak self] in
+        aggregateTask = Task.detached(priority: .userInitiated) { [records, range, rates, generation, dayStart, now, calendar, weak self] in
             guard let snapshot = AgenticUsageStore.makeSnapshot(
                 records: records,
                 range: range,
-                now: Date(),
-                calendar: Calendar.current,
+                now: now,
+                calendar: calendar,
                 rates: rates,
                 isCancelled: { Task.isCancelled }
             ), !Task.isCancelled else { return }
-            await self?.publish(snapshot)
+            await self?.publish(snapshot, generation: generation, dayStart: dayStart, computedAt: now)
         }
     }
 
-    private func publish(_ snapshot: AgenticUseSnapshot) {
-        guard !Task.isCancelled else { return }
-        self.snapshot = snapshot
+    private func publish(_ snapshot: AgenticUseSnapshot, generation: Int, dayStart: Date, computedAt: Date) {
+        guard !Task.isCancelled, generation == recordsGeneration else { return }
+        snapshotCache[snapshot.range] = CachedSnapshot(
+            generation: generation,
+            dayStart: dayStart,
+            cachedAt: computedAt,
+            snapshot: snapshot
+        )
+        if snapshot.range == range {
+            self.snapshot = snapshot
+        }
     }
 
     /// Pure aggregation: deduplicated records + range -> everything the UI
@@ -570,6 +618,16 @@ final class AgenticUsageStore {
         makeSnapshot(records: records, range: range, now: now, calendar: calendar, rates: rates) { false }!
     }
 
+    private struct BucketModelKey: Hashable {
+        let bucket: Date
+        let model: String
+    }
+
+    private struct BucketProviderKey: Hashable {
+        let bucket: Date
+        let provider: AgenticProvider
+    }
+
     /// Cancellable aggregation: returns `nil` once `isCancelled` reports
     /// true at one of its periodic checkpoints.
     nonisolated static func makeSnapshot(
@@ -581,22 +639,25 @@ final class AgenticUsageStore {
         isCancelled: () -> Bool
     ) -> AgenticUseSnapshot? {
         var interval = range.interval(endingAt: now, calendar: calendar)
-        let filtered = records.filter {
-            $0.timestamp >= interval.start && $0.timestamp <= interval.end
-        }
-        // "All" is unbounded for filtering; clamp the presented window (the
-        // header subtitle and the chart's zero-fill span) to the oldest
-        // record across both local logs and Cursor history.
-        if range == .all, let first = filtered.min(by: { $0.timestamp < $1.timestamp }) {
-            interval = DateInterval(start: calendar.startOfDay(for: first.timestamp), end: interval.end)
+        let prevWindow = range.previousInterval(endingAt: now, calendar: calendar)
+        let isDayUnit = range.bucketUnit == .day
+
+        var rateCache: [String: AgenticModelRate?] = [:]
+        rateCache.reserveCapacity(32)
+        func resolveRate(for record: AgenticUsageRecord) -> AgenticModelRate? {
+            if let cached = rateCache[record.model] { return cached }
+            let resolved = rates[record.pricingModel]
+            rateCache[record.model] = resolved
+            return resolved
         }
 
         var byModel: [String: ModelBucket] = [:]
         var byProvider: [AgenticProvider: (cost: Double, tokens: Int)] = [:]
-        var byChartBucket: [Date: [String: (cost: Double, tokens: Int)]] = [:]
-        var byProviderBucket: [Date: [AgenticProvider: ProviderCell]] = [:]
+        var byChartBucket: [BucketModelKey: (cost: Double, tokens: Int)] = [:]
+        var byProviderBucket: [BucketProviderKey: ProviderCell] = [:]
         var byDay: [Date: (cost: Double, tokens: Int)] = [:]
-        var activeDays: Set<Date> = []
+        var matchedCount = 0
+        var minTimestamp: Date?
         var inputTokens = 0
         var cacheWriteTokens = 0
         var cacheReadTokens = 0
@@ -608,76 +669,126 @@ final class AgenticUsageStore {
         var baselineCost = 0.0
         var unpricedTokens = 0
 
-        for (index, record) in filtered.enumerated() {
+        var prevCost = 0.0
+        var prevFullRate = 0.0
+        var prevBaseline = 0.0
+        var prevProcessed = 0
+        var prevCacheRead = 0
+        var prevObservedInput = 0
+
+        var cachedDayStart = Date.distantPast
+        var cachedDayEnd = Date.distantPast
+        var cachedHourStart = Date.distantPast
+        var cachedHourEnd = Date.distantPast
+
+        for index in records.indices {
             if index.isMultiple(of: 4096), isCancelled() { return nil }
-            let cost = AgenticUsagePricing.cost(of: record, rates: rates)
-            let tokens = record.totalTokens
+            let record = records[index]
+            let ts = record.timestamp
 
-            var model = byModel[record.model, default: ModelBucket()]
-            var recordSavings = 0.0
-            if let cost {
-                model.cost += cost
-                totalCost += cost
-                if let baseline = AgenticUsagePricing.fullRateCost(of: record, rates: rates) {
-                    fullRateCost += baseline
-                    baselineCost += cost
-                    recordSavings = baseline - cost
+            if ts >= interval.start && ts <= interval.end {
+                matchedCount += 1
+                if range == .all {
+                    if let cur = minTimestamp {
+                        if ts < cur { minTimestamp = ts }
+                    } else {
+                        minTimestamp = ts
+                    }
                 }
-            } else {
-                model.isUnpriced = true
-                unpricedTokens += tokens
+                let rate = resolveRate(for: record)
+                let (cost, baseline) = AgenticUsagePricing.costAndBaseline(of: record, rate: rate)
+                let tokens = record.totalTokens
+                let costVal = cost ?? 0
+                var recordSavings = 0.0
+
+                if let cost {
+                    totalCost += cost
+                    if let baseline {
+                        fullRateCost += baseline
+                        baselineCost += cost
+                        recordSavings = baseline - cost
+                    }
+                } else {
+                    unpricedTokens += tokens
+                }
+
+                byModel[record.model, default: ModelBucket()].add(
+                    record: record, cost: cost, tokens: tokens
+                )
+                byProvider[record.provider, default: (0, 0)].cost += costVal
+                byProvider[record.provider, default: (0, 0)].tokens += tokens
+
+                let day: Date
+                if ts >= cachedDayStart && ts < cachedDayEnd {
+                    day = cachedDayStart
+                } else if let dayInterval = calendar.dateInterval(of: .day, for: ts) {
+                    cachedDayStart = dayInterval.start
+                    cachedDayEnd = dayInterval.end
+                    day = dayInterval.start
+                } else {
+                    day = calendar.startOfDay(for: ts)
+                    cachedDayStart = day
+                    cachedDayEnd = calendar.date(byAdding: .day, value: 1, to: day) ?? day
+                }
+
+                let chartBucket: Date
+                if isDayUnit {
+                    chartBucket = day
+                } else if ts >= cachedHourStart && ts < cachedHourEnd {
+                    chartBucket = cachedHourStart
+                } else if let hourInterval = calendar.dateInterval(of: .hour, for: ts) {
+                    cachedHourStart = hourInterval.start
+                    cachedHourEnd = hourInterval.end
+                    chartBucket = hourInterval.start
+                } else {
+                    chartBucket = ts
+                }
+
+                let modelKey = BucketModelKey(bucket: chartBucket, model: record.model)
+                byChartBucket[modelKey, default: (0, 0)].cost += costVal
+                byChartBucket[modelKey, default: (0, 0)].tokens += tokens
+
+                let providerKey = BucketProviderKey(bucket: chartBucket, provider: record.provider)
+                byProviderBucket[providerKey, default: ProviderCell()].add(
+                    cost: costVal,
+                    tokens: tokens,
+                    savings: recordSavings,
+                    cacheRead: record.cacheReadTokens,
+                    observedInput: record.observedInputTokens
+                )
+
+                byDay[day, default: (0, 0)].cost += costVal
+                byDay[day, default: (0, 0)].tokens += tokens
+
+                inputTokens += record.inputTokens
+                cacheWriteTokens += record.cacheWriteTokens
+                cacheReadTokens += record.cacheReadTokens
+                outputTokens += record.outputTokens
+                if let thinking = record.thinkingTokens {
+                    reasoningTokens += thinking
+                    hasReasoning = true
+                }
+            } else if let prevWindow, ts >= prevWindow.start && ts < prevWindow.end {
+                prevProcessed += record.totalTokens
+                prevCacheRead += record.cacheReadTokens
+                prevObservedInput += record.observedInputTokens
+                let rate = resolveRate(for: record)
+                let (recordCost, full) = AgenticUsagePricing.costAndBaseline(of: record, rate: rate)
+                if let recordCost {
+                    prevCost += recordCost
+                    if let full {
+                        prevFullRate += full
+                        prevBaseline += recordCost
+                    }
+                }
             }
-            model.tokens += tokens
-            model.provider = record.provider
-            model.inputTokens += record.inputTokens
-            model.cacheWriteTokens += record.cacheWriteTokens
-            model.cacheReadTokens += record.cacheReadTokens
-            model.outputTokens += record.outputTokens
-            byModel[record.model] = model
-            var provider = byProvider[record.provider, default: (0, 0)]
-            provider.cost += cost ?? 0
-            provider.tokens += tokens
-            byProvider[record.provider] = provider
+        }
 
-            let day = calendar.startOfDay(for: record.timestamp)
-            activeDays.insert(day)
-            let chartBucket: Date
-            if range.bucketUnit == .day {
-                chartBucket = day
-            } else {
-                chartBucket = calendar.dateInterval(of: .hour, for: record.timestamp)?.start
-                    ?? record.timestamp
-            }
-            var models = byChartBucket[chartBucket, default: [:]]
-            var cell = models[record.model, default: (0, 0)]
-            cell.cost += cost ?? 0
-            cell.tokens += tokens
-            models[record.model] = cell
-            byChartBucket[chartBucket] = models
-
-            var providers = byProviderBucket[chartBucket, default: [:]]
-            var providerCell = providers[record.provider, default: ProviderCell()]
-            providerCell.cost += cost ?? 0
-            providerCell.tokens += tokens
-            providerCell.savings += recordSavings
-            providerCell.cacheRead += record.cacheReadTokens
-            providerCell.observedInput += record.observedInputTokens
-            providers[record.provider] = providerCell
-            byProviderBucket[chartBucket] = providers
-
-            var dayCell = byDay[day, default: (0, 0)]
-            dayCell.cost += cost ?? 0
-            dayCell.tokens += tokens
-            byDay[day] = dayCell
-
-            inputTokens += record.inputTokens
-            cacheWriteTokens += record.cacheWriteTokens
-            cacheReadTokens += record.cacheReadTokens
-            outputTokens += record.outputTokens
-            if let thinking = record.thinkingTokens {
-                reasoningTokens += thinking
-                hasReasoning = true
-            }
+        // "All" is unbounded for filtering; clamp the presented window (the
+        // header subtitle and the chart's zero-fill span) to the oldest
+        // record across both local logs and Cursor history.
+        if range == .all, let first = minTimestamp {
+            interval = DateInterval(start: calendar.startOfDay(for: first), end: interval.end)
         }
 
         let modelOrder = byModel.keys.sorted { lhs, rhs in
@@ -686,48 +797,22 @@ final class AgenticUsageStore {
             return lhsIndex == rhsIndex ? lhs < rhs : lhsIndex < rhsIndex
         }
         let displayNames = modelOrder.map(AgenticModel.displayName(for:))
-
         let modelTotals = makeModelTotals(byModel, totalCost: totalCost)
 
         if isCancelled() { return nil }
 
-        // Zero-fill every bucket in the window for every model present so the
-        // stacked area chart never interpolates across silent days.
         let presentProviders = AgenticProvider.allCases.filter { byProvider[$0] != nil }
-        var series: [AgenticDailyPoint] = []
-        var providerSeries: [AgenticProviderPoint] = []
-        if !filtered.isEmpty {
-            let buckets = chartBuckets(range: range, interval: interval, calendar: calendar)
-            series.reserveCapacity(modelOrder.count * buckets.count)
-            providerSeries.reserveCapacity(presentProviders.count * buckets.count)
-            for bucket in buckets {
-                let models = byChartBucket[bucket] ?? [:]
-                for (index, model) in modelOrder.enumerated() {
-                    let cell = models[model] ?? (0, 0)
-                    series.append(AgenticDailyPoint(
-                        day: bucket, model: model, displayName: displayNames[index],
-                        cost: cell.cost, tokens: cell.tokens
-                    ))
-                }
-                let providers = byProviderBucket[bucket] ?? [:]
-                for provider in presentProviders {
-                    let cell = providers[provider] ?? ProviderCell()
-                    providerSeries.append(AgenticProviderPoint(
-                        day: bucket, provider: provider, cost: cell.cost, tokens: cell.tokens,
-                        cacheSavings: max(0, cell.savings), cacheReadTokens: cell.cacheRead,
-                        observedInputTokens: cell.observedInput
-                    ))
-                }
-            }
-        }
+        let (series, providerSeries) = Self.buildZeroFilledSeries(
+            hasRecords: matchedCount > 0, range: range, interval: interval, calendar: calendar,
+            modelOrder: modelOrder, displayNames: displayNames, presentProviders: presentProviders,
+            byChartBucket: byChartBucket, byProviderBucket: byProviderBucket
+        )
 
         let dayTotals = byDay
             .map { day, cell in
                 AgenticDayTotal(
-                    day: day,
-                    cost: cell.cost,
-                    costShare: totalCost > 0 ? cell.cost / totalCost : 0,
-                    tokens: cell.tokens
+                    day: day, cost: cell.cost,
+                    costShare: totalCost > 0 ? cell.cost / totalCost : 0, tokens: cell.tokens
                 )
             }
             .sorted { $0.day > $1.day }
@@ -735,61 +820,82 @@ final class AgenticUsageStore {
         let processed = inputTokens + cacheWriteTokens + cacheReadTokens + outputTokens
         let observedInput = inputTokens + cacheWriteTokens + cacheReadTokens
         let savings = max(0, fullRateCost - baselineCost)
+        let activeDayCount = byDay.count
         let stats = AgenticUseStats(
-            processedTokens: processed,
-            activeDays: activeDays.count,
-            processedPerActiveDay: activeDays.isEmpty ? 0 : processed / activeDays.count,
+            processedTokens: processed, activeDays: activeDayCount,
+            processedPerActiveDay: activeDayCount == 0 ? 0 : processed / activeDayCount,
             cachedInputTokens: cacheReadTokens,
             cachedInputShare: observedInput > 0 ? Double(cacheReadTokens) / Double(observedInput) : 0,
-            uncachedInputTokens: inputTokens,
-            cacheWriteTokens: cacheWriteTokens,
-            outputTokens: outputTokens,
+            uncachedInputTokens: inputTokens, cacheWriteTokens: cacheWriteTokens, outputTokens: outputTokens,
             reasoningTokens: hasReasoning ? reasoningTokens : nil,
             cacheSavingsUSD: savings,
             cacheSavingsMultiple: baselineCost > 0 ? savings / baselineCost : nil
         )
-
         let providerTotals = AgenticProvider.allCases.compactMap { provider in
             byProvider[provider].map {
                 AgenticProviderTotal(provider: provider, estimatedCost: $0.cost, totalTokens: $0.tokens)
             }
         }
-
         let current = AgenticUsePeriodSummary(
-            totalCostUSD: totalCost,
-            processedTokens: processed,
-            cachedInputShare: stats.cachedInputShare,
-            cacheSavingsUSD: savings,
-            dayCount: range.windowDayCount(of: interval, calendar: calendar)
+            totalCostUSD: totalCost, processedTokens: processed, cachedInputShare: stats.cachedInputShare,
+            cacheSavingsUSD: savings, dayCount: range.windowDayCount(of: interval, calendar: calendar)
         )
-
         if isCancelled() { return nil }
-        let previous = range.previousInterval(endingAt: now, calendar: calendar).map { window in
-            summarize(
-                records.lazy.filter { $0.timestamp >= window.start && $0.timestamp < window.end },
-                dayCount: range == .day ? 1 : range.dayCount,
-                rates: rates
+        let previous: AgenticUsePeriodSummary? = prevWindow.map { _ in
+            AgenticUsePeriodSummary(
+                totalCostUSD: prevCost, processedTokens: prevProcessed,
+                cachedInputShare: prevObservedInput > 0 ? Double(prevCacheRead) / Double(prevObservedInput) : 0,
+                cacheSavingsUSD: max(0, prevFullRate - prevBaseline),
+                dayCount: range == .day ? 1 : range.dayCount
             )
         }
-
         return AgenticUseSnapshot(
-            range: range,
-            interval: interval,
-            totalCostUSD: totalCost,
-            providerTotals: providerTotals,
-            providerSeries: providerSeries,
+            range: range, interval: interval, totalCostUSD: totalCost,
+            providerTotals: providerTotals, providerSeries: providerSeries,
             cachedBucketTotals: AgenticUseSnapshot.makeBucketTotals(providerSeries),
-            current: current,
-            previous: previous,
-            modelTotals: modelTotals,
-            modelOrder: modelOrder,
-            modelDisplayNames: displayNames,
-            dailySeries: series,
-            dayTotals: dayTotals,
-            stats: stats,
+            current: current, previous: previous,
+            modelTotals: modelTotals, modelOrder: modelOrder, modelDisplayNames: displayNames,
+            dailySeries: series, dayTotals: dayTotals, stats: stats,
             hasUnpricedModels: modelTotals.contains(where: \.isUnpriced),
             unpricedTokens: unpricedTokens
         )
+    }
+
+    private nonisolated static func buildZeroFilledSeries(
+        hasRecords: Bool,
+        range: AgenticUseRange,
+        interval: DateInterval,
+        calendar: Calendar,
+        modelOrder: [String],
+        displayNames: [String],
+        presentProviders: [AgenticProvider],
+        byChartBucket: [BucketModelKey: (cost: Double, tokens: Int)],
+        byProviderBucket: [BucketProviderKey: ProviderCell]
+    ) -> ([AgenticDailyPoint], [AgenticProviderPoint]) {
+        guard hasRecords else { return ([], []) }
+        let buckets = chartBuckets(range: range, interval: interval, calendar: calendar)
+        var series: [AgenticDailyPoint] = []
+        var providerSeries: [AgenticProviderPoint] = []
+        series.reserveCapacity(modelOrder.count * buckets.count)
+        providerSeries.reserveCapacity(presentProviders.count * buckets.count)
+        for bucket in buckets {
+            for (index, model) in modelOrder.enumerated() {
+                let cell = byChartBucket[BucketModelKey(bucket: bucket, model: model)] ?? (0, 0)
+                series.append(AgenticDailyPoint(
+                    day: bucket, model: model, displayName: displayNames[index],
+                    cost: cell.cost, tokens: cell.tokens
+                ))
+            }
+            for provider in presentProviders {
+                let cell = byProviderBucket[BucketProviderKey(bucket: bucket, provider: provider)] ?? ProviderCell()
+                providerSeries.append(AgenticProviderPoint(
+                    day: bucket, provider: provider, cost: cell.cost, tokens: cell.tokens,
+                    cacheSavings: max(0, cell.savings), cacheReadTokens: cell.cacheRead,
+                    observedInputTokens: cell.observedInput
+                ))
+            }
+        }
+        return (series, providerSeries)
     }
 
     struct ModelBucket {
@@ -801,6 +907,21 @@ final class AgenticUsageStore {
         var cacheWriteTokens = 0
         var cacheReadTokens = 0
         var outputTokens = 0
+
+        @inline(__always)
+        mutating func add(record: AgenticUsageRecord, cost recordCost: Double?, tokens recordTokens: Int) {
+            if let recordCost {
+                cost += recordCost
+            } else {
+                isUnpriced = true
+            }
+            tokens += recordTokens
+            provider = record.provider
+            inputTokens += record.inputTokens
+            cacheWriteTokens += record.cacheWriteTokens
+            cacheReadTokens += record.cacheReadTokens
+            outputTokens += record.outputTokens
+        }
     }
 
     struct ProviderCell {
@@ -809,6 +930,15 @@ final class AgenticUsageStore {
         var savings = 0.0
         var cacheRead = 0
         var observedInput = 0
+
+        @inline(__always)
+        mutating func add(cost c: Double, tokens t: Int, savings s: Double, cacheRead cr: Int, observedInput oi: Int) {
+            cost += c
+            tokens += t
+            savings += s
+            cacheRead += cr
+            observedInput += oi
+        }
     }
 
     /// Model accumulators to display totals, cost descending (ties by tokens).
@@ -868,13 +998,23 @@ final class AgenticUsageStore {
         var processed = 0
         var cacheRead = 0
         var observedInput = 0
+        var rateCache: [String: AgenticModelRate?] = [:]
         for record in records {
             processed += record.totalTokens
             cacheRead += record.cacheReadTokens
             observedInput += record.observedInputTokens
-            guard let recordCost = AgenticUsagePricing.cost(of: record, rates: rates) else { continue }
+            let rate: AgenticModelRate?
+            if let cached = rateCache[record.model] {
+                rate = cached
+            } else {
+                let resolved = rates[record.pricingModel]
+                rateCache[record.model] = resolved
+                rate = resolved
+            }
+            let (recordCost, full) = AgenticUsagePricing.costAndBaseline(of: record, rate: rate)
+            guard let recordCost else { continue }
             cost += recordCost
-            if let full = AgenticUsagePricing.fullRateCost(of: record, rates: rates) {
+            if let full {
                 fullRate += full
                 baseline += recordCost
             }

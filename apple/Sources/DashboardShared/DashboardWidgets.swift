@@ -22,11 +22,11 @@ public struct DashboardTimelineEntry: TimelineEntry {
 }
 
 public struct DashboardTimelineProvider: TimelineProvider {
-    private let appGroup: String
+    private let store: DashboardSnapshotStore
     private let family: DashboardFamily
 
     public init(appGroup: String, family: DashboardFamily) {
-        self.appGroup = appGroup
+        store = DashboardSnapshotStore(appGroup: appGroup)
         self.family = family
     }
 
@@ -44,7 +44,6 @@ public struct DashboardTimelineProvider: TimelineProvider {
     }
 
     private func currentEntry() -> DashboardTimelineEntry {
-        let store = DashboardSnapshotStore(appGroup: appGroup)
         let now = Date()
         switch family {
         case .actions:

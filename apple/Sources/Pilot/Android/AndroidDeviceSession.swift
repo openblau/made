@@ -66,6 +66,8 @@ final class AndroidDeviceSession {
     @ObservationIgnored private var policy = AndroidStreamPolicy()
     @ObservationIgnored private var epoch: ContinuousClock.Instant?
     @ObservationIgnored private var injector: AndroidInputInjector?
+    @ObservationIgnored private var inputContinuation: AsyncStream<AndroidInputCommand>.Continuation?
+    @ObservationIgnored private var inputTask: Task<Void, Never>?
     @ObservationIgnored private let recorder = AndroidStreamRecorder()
     @ObservationIgnored private var rotationWatcher: Process?
     @ObservationIgnored private var rotationWatcherHandle: FileHandle?
@@ -257,16 +259,31 @@ final class AndroidDeviceSession {
         return updated
     }
 
+    private nonisolated static func updatedAVDNamesAsync(
+        cached: [String: String],
+        runningSerials: [String],
+        query: @Sendable (String) async -> String?
+    ) async -> [String: String] {
+        var updated: [String: String] = [:]
+        for serial in runningSerials {
+            if let existing = cached[serial] {
+                updated[serial] = existing
+            } else if let queried = await query(serial) {
+                updated[serial] = queried
+            }
+        }
+        return updated
+    }
+
     /// One off-main pass: list running adb devices and, for the Simulator
     /// target, the installed AVDs that are *not* already running (so the picker
     /// can offer to boot them). Correlating a running emulator back to its AVD
     /// name needs adb, so bootable AVDs are only computed when adb resolves.
-    /// `adb devices -l` mapped to a `LoadResult`. Synchronous and nonisolated so
-    /// it can run inside the detached scan/poll off the main actor. Shared by
-    /// `scan` and the self-heal poll.
-    private nonisolated static func listDevicesResult() -> LoadResult {
+    /// `adb devices -l` mapped to a `LoadResult`. Uses `ProcessRunner.run` so
+    /// subprocess waits never block Swift's cooperative thread pool.
+    private nonisolated static func loadDevices() async -> LoadResult {
         do {
-            return .success(try AdbBridge.listDevices())
+            return .success(try await AdbBridge.listDevicesAsync())
         } catch AdbError.toolingMissing {
             return .toolingMissing
         } catch AdbError.commandFailed(let message) {
@@ -276,51 +293,45 @@ final class AndroidDeviceSession {
         }
     }
 
-    private static func loadDevices() async -> LoadResult {
-        await Task.detached(priority: .userInitiated) { listDevicesResult() }.value
-    }
+    private nonisolated static func scan(target: AndroidPaneTarget?, cache: AVDCache) async -> DeviceScan {
+        let deviceResult = await loadDevices()
+        let running: [AndroidDevice]
+        if case .success(let devices) = deviceResult { running = devices } else { running = [] }
 
-    private static func scan(target: AndroidPaneTarget?, cache: AVDCache) async -> DeviceScan {
-        await Task.detached(priority: .userInitiated) {
-            let deviceResult = listDevicesResult()
-            let running: [AndroidDevice]
-            if case .success(let devices) = deviceResult { running = devices } else { running = [] }
-
-            var cache = cache
-            if case .success = deviceResult {
-                // Serial reuse must never map a new emulator to a stale AVD:
-                // evict departed serials on every successful scan — whatever
-                // the target, and before the installed list resolves — so a
-                // serial that leaves adb output is always observed leaving.
-                let liveEmulatorSerials = Set(running.filter(\.isEmulator).map(\.serial))
-                cache.avdNamesBySerial = cache.avdNamesBySerial.filter {
-                    liveEmulatorSerials.contains($0.key)
+        var cache = cache
+        if case .success = deviceResult {
+            // Serial reuse must never map a new emulator to a stale AVD:
+            // evict departed serials on every successful scan — whatever
+            // the target, and before the installed list resolves — so a
+            // serial that leaves adb output is always observed leaving.
+            let liveEmulatorSerials = Set(running.filter(\.isEmulator).map(\.serial))
+            cache.avdNamesBySerial = cache.avdNamesBySerial.filter {
+                liveEmulatorSerials.contains($0.key)
+            }
+        }
+        var bootable: [String] = []
+        // An untargeted (restored) pane lists emulators too, so it also
+        // resolves their AVD names; only `.simulator` shows bootable AVDs.
+        if target != .device, let adbURL = AdbBridge.resolveAdbURL() {
+            let homeModified = avdHomeModificationDate()
+            if cache.installedAVDs == nil || homeModified != cache.avdHomeModified,
+               let installed = try? await EmulatorBridge.listAVDsAsync() {
+                cache.installedAVDs = installed
+                cache.avdHomeModified = homeModified
+            }
+            if let installed = cache.installedAVDs, !installed.isEmpty {
+                cache.avdNamesBySerial = await updatedAVDNamesAsync(
+                    cached: cache.avdNamesBySerial,
+                    runningSerials: running.filter(\.isEmulator).map(\.serial),
+                    query: { await AdbBridge.emulatorAVDNameAsync(adbURL: adbURL, serial: $0) }
+                )
+                if target == .simulator {
+                    let runningAVDNames = Set(cache.avdNamesBySerial.values)
+                    bootable = installed.filter { !runningAVDNames.contains($0) }
                 }
             }
-            var bootable: [String] = []
-            // An untargeted (restored) pane lists emulators too, so it also
-            // resolves their AVD names; only `.simulator` shows bootable AVDs.
-            if target != .device, let adbURL = AdbBridge.resolveAdbURL() {
-                let homeModified = avdHomeModificationDate()
-                if cache.installedAVDs == nil || homeModified != cache.avdHomeModified,
-                   let installed = try? EmulatorBridge.listAVDs() {
-                    cache.installedAVDs = installed
-                    cache.avdHomeModified = homeModified
-                }
-                if let installed = cache.installedAVDs, !installed.isEmpty {
-                    cache.avdNamesBySerial = updatedAVDNames(
-                        cached: cache.avdNamesBySerial,
-                        runningSerials: running.filter(\.isEmulator).map(\.serial),
-                        query: { AdbBridge.emulatorAVDName(adbURL: adbURL, serial: $0) }
-                    )
-                    if target == .simulator {
-                        let runningAVDNames = Set(cache.avdNamesBySerial.values)
-                        bootable = installed.filter { !runningAVDNames.contains($0) }
-                    }
-                }
-            }
-            return DeviceScan(devices: deviceResult, bootableAVDs: bootable, cache: cache)
-        }.value
+        }
+        return DeviceScan(devices: deviceResult, bootableAVDs: bootable, cache: cache)
     }
 
     // MARK: - Emulator boot (Simulator target)
@@ -387,38 +398,37 @@ final class AndroidDeviceSession {
     /// hand back its serial. Identifies the emulator by AVD name, falling back
     /// to "a new emulator serial that wasn't present before the launch". A dead
     /// emulator process is a hard failure; otherwise it waits out the boot.
-    private static func awaitBootedEmulator(
+    private nonisolated static func awaitBootedEmulator(
         adbURL: URL,
         avdName: String,
         existingSerials: Set<String>,
         pid: pid_t
     ) async -> BootOutcome {
-        await Task.detached(priority: .userInitiated) {
-            let deadline = ContinuousClock.now.advanced(by: .seconds(240))
-            // A running emulator's AVD never changes, so each serial is
-            // correlated once per boot wait instead of once per 2 s poll.
-            var avdNamesBySerial: [String: String] = [:]
-            while ContinuousClock.now < deadline {
-                try? await Task.sleep(for: .seconds(2))
-                if kill(pid, 0) != 0, errno == ESRCH { return .processExited }
-                guard let devices = try? AdbBridge.listDevices() else { continue }
-                let candidates = devices.filter { $0.isEmulator && $0.state == .device }
-                avdNamesBySerial = updatedAVDNames(
-                    cached: avdNamesBySerial,
-                    runningSerials: candidates.map(\.serial),
-                    query: { AdbBridge.emulatorAVDName(adbURL: adbURL, serial: $0) }
-                )
-                for device in candidates {
-                    let avd = avdNamesBySerial[device.serial]
-                    let matches = avd == avdName
-                        || (avd == nil && !existingSerials.contains(device.serial))
-                    if matches, AdbBridge.isBootCompleted(adbURL: adbURL, serial: device.serial) {
-                        return .booted(device.serial)
-                    }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(240))
+        // A running emulator's AVD never changes, so each serial is
+        // correlated once per boot wait instead of once per 2 s poll.
+        var avdNamesBySerial: [String: String] = [:]
+        while ContinuousClock.now < deadline, !Task.isCancelled {
+            try? await Task.sleep(for: .seconds(2))
+            if Task.isCancelled { return .timedOut }
+            if kill(pid, 0) != 0, errno == ESRCH { return .processExited }
+            guard let devices = try? await AdbBridge.listDevicesAsync() else { continue }
+            let candidates = devices.filter { $0.isEmulator && $0.state == .device }
+            avdNamesBySerial = await updatedAVDNamesAsync(
+                cached: avdNamesBySerial,
+                runningSerials: candidates.map(\.serial),
+                query: { await AdbBridge.emulatorAVDNameAsync(adbURL: adbURL, serial: $0) }
+            )
+            for device in candidates {
+                let avd = avdNamesBySerial[device.serial]
+                let matches = avd == avdName
+                    || (avd == nil && !existingSerials.contains(device.serial))
+                if matches, await AdbBridge.isBootCompletedAsync(adbURL: adbURL, serial: device.serial) {
+                    return .booted(device.serial)
                 }
             }
-            return .timedOut
-        }.value
+        }
+        return .timedOut
     }
 
     // MARK: - Connect / teardown
@@ -445,7 +455,15 @@ final class AndroidDeviceSession {
                 self.rotation = rotation
                 self.policy = AndroidStreamPolicy()
                 self.epoch = ContinuousClock.now
-                self.injector = AndroidInputInjector(adbURL: adbURL, serial: device.serial)
+                let injector = AndroidInputInjector(adbURL: adbURL, serial: device.serial)
+                self.injector = injector
+                let (inputStream, inputContinuation) = AsyncStream.makeStream(of: AndroidInputCommand.self)
+                self.inputContinuation = inputContinuation
+                self.inputTask = Task {
+                    for await command in inputStream {
+                        await injector.send(command)
+                    }
+                }
                 self.startRotationWatcher(adbURL: adbURL, serial: device.serial, generation: generation)
                 self.startStream(attempt: self.policy.firstAttempt)
                 // A sleeping screen produces no frames at all (screenrecord
@@ -479,20 +497,26 @@ final class AndroidDeviceSession {
         case failure(String)
     }
 
-    private static func prepareConnection(serial: String) async -> ConnectionOutcome {
-        await Task.detached(priority: .userInitiated) {
-            guard let adbURL = AdbBridge.resolveAdbURL() else { return .toolingMissing }
-            let rotation = AdbBridge.currentRotation(adbURL: adbURL, serial: serial) ?? 0
+    private nonisolated static func prepareConnection(serial: String) async -> ConnectionOutcome {
+        guard let adbURL = AdbBridge.resolveAdbURL() else { return .toolingMissing }
+        async let rotationTask = AdbBridge.currentRotationAsync(adbURL: adbURL, serial: serial)
+        async let sizeTask: Result<CGSize, Error> = {
             do {
-                let size = try AdbBridge.displaySize(adbURL: adbURL, serial: serial)
-                return .ready(adbURL: adbURL, naturalSize: size, rotation: rotation)
-            } catch AdbError.commandFailed(let message) where message.contains("unauthorized") {
-                return .failure("The device hasn't authorized this computer. Accept the USB-debugging prompt on the phone, then retry.")
+                return .success(try await AdbBridge.displaySizeAsync(adbURL: adbURL, serial: serial))
             } catch {
-                // A missing size only costs the resolution cap; stream anyway.
-                return .ready(adbURL: adbURL, naturalSize: nil, rotation: rotation)
+                return .failure(error)
             }
-        }.value
+        }()
+        let rotation = await rotationTask ?? 0
+        switch await sizeTask {
+        case .success(let size):
+            return .ready(adbURL: adbURL, naturalSize: size, rotation: rotation)
+        case .failure(AdbError.commandFailed(let message)) where message.contains("unauthorized"):
+            return .failure("The device hasn't authorized this computer. Accept the USB-debugging prompt on the phone, then retry.")
+        case .failure:
+            // A missing size only costs the resolution cap; stream anyway.
+            return .ready(adbURL: adbURL, naturalSize: nil, rotation: rotation)
+        }
     }
 
     /// Stop mirroring and every per-connection resource. The device itself is
@@ -567,6 +591,10 @@ final class AndroidDeviceSession {
         isRecording = false
         stream?.stop()
         stream = nil
+        inputContinuation?.finish()
+        inputContinuation = nil
+        inputTask?.cancel()
+        inputTask = nil
         if let injector {
             Task { await injector.shutdown() }
         }
@@ -818,11 +846,19 @@ final class AndroidDeviceSession {
             switch result {
             case .success(let pngData):
                 let url = AndroidMediaFiles.timestampedURL(name: "Android Screenshot", ext: "png")
-                do {
-                    try pngData.write(to: url, options: .withoutOverwriting)
+                let writeError: String? = await Task.detached(priority: .utility) {
+                    do {
+                        try pngData.write(to: url, options: .withoutOverwriting)
+                        return nil
+                    } catch {
+                        return error.localizedDescription
+                    }
+                }.value
+                guard self.connectedSerial == serial else { return }
+                if let writeError {
+                    self.lastError = "Couldn't save screenshot: \(writeError)"
+                } else {
                     self.lastError = nil
-                } catch {
-                    self.lastError = "Couldn't save screenshot: \(error.localizedDescription)"
                 }
             case .failure(let message):
                 self.lastError = "Couldn't take screenshot: \(message)"
@@ -864,18 +900,16 @@ final class AndroidDeviceSession {
         case failure(String)
     }
 
-    private static func captureScreenshot(adbURL: URL, serial: String) async -> ScreenshotResult {
-        await Task.detached(priority: .userInitiated) {
-            do {
-                return .success(try AdbBridge.screenshotPNG(adbURL: adbURL, serial: serial))
-            } catch AdbError.commandFailed(let message) {
-                return .failure(message)
-            } catch AdbError.invalidOutput(let message) {
-                return .failure(message)
-            } catch {
-                return .failure(error.localizedDescription)
-            }
-        }.value
+    private nonisolated static func captureScreenshot(adbURL: URL, serial: String) async -> ScreenshotResult {
+        do {
+            return .success(try await AdbBridge.screenshotPNGAsync(adbURL: adbURL, serial: serial))
+        } catch AdbError.commandFailed(let message) {
+            return .failure(message)
+        } catch AdbError.invalidOutput(let message) {
+            return .failure(message)
+        } catch {
+            return .failure(error.localizedDescription)
+        }
     }
 
     // MARK: - Input (normalized 0…1 coords from the host view)
@@ -999,8 +1033,9 @@ final class AndroidDeviceSession {
     }
 
     private func send(_ command: AndroidInputCommand) {
-        guard let injector else { return }
-        Task { await injector.send(command) }
+        // Yielding synchronously into a single consumer AsyncStream guarantees
+        // strict FIFO ordering (e.g. flushed text before Enter, multi-chunk paste).
+        inputContinuation?.yield(command)
     }
 }
 
@@ -1009,13 +1044,7 @@ final class AndroidDeviceSession {
 /// stream queue (`DeviceCaptureSession.timestampedURL` is main-actor-bound).
 enum AndroidMediaFiles {
     static func timestampedURL(name: String, ext: String) -> URL {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss.SSS"
-        let filename = "\(name) \(formatter.string(from: Date())).\(ext)"
-        return URL(fileURLWithPath: NSHomeDirectory())
-            .appendingPathComponent("Desktop", isDirectory: true)
-            .appendingPathComponent(filename)
+        CaptureTimestampFormatter.mediaURL(name: name, ext: ext)
     }
 }
 

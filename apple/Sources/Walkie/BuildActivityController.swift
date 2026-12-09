@@ -14,6 +14,7 @@ final class BuildActivityController {
         var registeredToken: String?
     }
     private(set) var runs: [BuildWorkflowRun] = []
+    private(set) var runIDs: [String] = []
     private(set) var followedRun: BuildWorkflowRun?
     private(set) var message: String?
     private(set) var isStarting = false
@@ -42,7 +43,7 @@ final class BuildActivityController {
             return
         }
         guard record.expiresAt > Date(), record.peerKey == pairedPeerKey,
-              let existing = Activity<BuildActivityAttributes>.activities.first(where: { $0.id == record.activityID }),
+              let existing = activities.first(where: { $0.id == record.activityID }),
               existing.activityState == .active || existing.activityState == .stale else {
             BuildMonitorStorage.clear()
             Task {
@@ -65,7 +66,10 @@ final class BuildActivityController {
     }
 
     func receive(_ runs: [BuildWorkflowRun]) {
-        self.runs = runs
+        if self.runs != runs {
+            self.runs = runs
+            self.runIDs = runs.map(\.id)
+        }
         if let followedRun, let latest = runs.first(where: { $0.id == followedRun.id }) { receive(latest) }
     }
 
@@ -162,7 +166,9 @@ final class BuildActivityController {
         contentTask = Task { [weak self] in
             for await content in activity.contentUpdates {
                 guard !Task.isCancelled, let self, self.saved?.activityID == activity.id else { return }
-                if let current = self.followedRun, content.state.canReplace(current.state) {
+                if let current = self.followedRun,
+                   content.state != current.state,
+                   content.state.canReplace(current.state) {
                     self.followedRun?.state = content.state
                     self.saved?.run.state = content.state
                     self.persist()

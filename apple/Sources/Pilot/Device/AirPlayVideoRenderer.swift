@@ -8,6 +8,7 @@ final class AirPlayVideoRenderer: @unchecked Sendable {
     private var sps = Data()
     private var pps = Data()
     private var format: CMVideoFormatDescription?
+    private var formatDimensionsValid = false
     private var needsKeyframe = true
 
     @MainActor init() {
@@ -28,14 +29,20 @@ final class AirPlayVideoRenderer: @unchecked Sendable {
             }
         }
         if changed {
-            format = makeFormat()
+            let newFormat = makeFormat()
+            format = newFormat
+            if let newFormat {
+                let dimensions = CMVideoFormatDescriptionGetDimensions(newFormat)
+                formatDimensionsValid = dimensions.width > 0 && dimensions.height > 0
+                    && dimensions.width <= 8192 && dimensions.height <= 8192
+            } else {
+                formatDimensionsValid = false
+            }
             needsKeyframe = true
             layer.sampleBufferRenderer.flush(removingDisplayedImage: true)
         }
         guard let format, !packet.sample.isEmpty else { return false }
-        let dimensions = CMVideoFormatDescriptionGetDimensions(format)
-        guard dimensions.width > 0, dimensions.height > 0,
-              dimensions.width <= 8192, dimensions.height <= 8192 else {
+        guard formatDimensionsValid else {
             throw AirPlayPacketDecoder.Failure.invalidPacket
         }
         let renderer = layer.sampleBufferRenderer
@@ -66,6 +73,7 @@ final class AirPlayVideoRenderer: @unchecked Sendable {
         sps.removeAll()
         pps.removeAll()
         format = nil
+        formatDimensionsValid = false
         needsKeyframe = true
         layer.sampleBufferRenderer.flush(removingDisplayedImage: true)
     }

@@ -13,7 +13,7 @@ actor CursorUsageHistory {
 
     static let endpoint = URL(string: "https://cursor.com/api/dashboard/get-filtered-usage-events")!
     private let transport: UsageHTTP.Transport
-    private let session: @Sendable () -> UsageSessions.CursorSession?
+    private let session: @Sendable () async -> UsageSessions.CursorSession?
     private let now: @Sendable () -> Date
     private var cached = Result()
     private var coveredStart: Date?
@@ -22,7 +22,7 @@ actor CursorUsageHistory {
 
     init(
         transport: @escaping UsageHTTP.Transport = UsageHTTP.live,
-        session: @escaping @Sendable () -> UsageSessions.CursorSession? = { UsageSessions.CursorSession.load() },
+        session: @escaping @Sendable () async -> UsageSessions.CursorSession? = { await UsageSessions.CursorSession.loadAsync() },
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.transport = transport
@@ -48,7 +48,7 @@ actor CursorUsageHistory {
         if let retryAt, end < retryAt { return cached }
         let covered = coveredStart.map { $0 <= start } ?? false
         if covered, let fetchedAt, end.timeIntervalSince(fetchedAt) < 600 { return cached }
-        guard let session = session(), !session.isExpired(at: end) else {
+        guard let session = await session(), !session.isExpired(at: end) else {
             cached = Result()
             coveredStart = nil
             fetchedAt = nil
@@ -78,8 +78,12 @@ actor CursorUsageHistory {
         } catch {
             try Task.checkCancellation()
             var delay: TimeInterval = 120
-            if case let UsageFetchError.http(status, retryAfter) = error, status == 429 {
-                delay = max(600, retryAfter ?? 0)
+            if case let UsageFetchError.http(status, retryAfter) = error {
+                if status == 429 {
+                    delay = max(600, retryAfter ?? 0)
+                } else if status == 401 || status == 403 {
+                    await UsageSessions.CursorSession.invalidateCache()
+                }
             }
             retryAt = end.addingTimeInterval(delay)
             // A temporary refresh failure does not make previously loaded

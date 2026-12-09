@@ -71,6 +71,59 @@ enum SyncMessage: Codable, Sendable {
     /// two sides exchange keys automatically over the encrypted Multipeer
     /// channel — no manual entry (issue #51).
     case deviceKey(DeviceKeyAnnounce)
+
+    private static let compactMouseMoveTag: UInt8 = 0x01
+    private static let compactMouseMoveBytes = 1 + 4 + 4
+
+    /// Wire encoding that uses a 9-byte binary representation for high-frequency
+    /// 125 Hz `.mouseMove` frames (`0x01 | dx Float32 BE | dy Float32 BE`) and
+    /// standard JSON for every other case.
+    func encodeWire(using encoder: JSONEncoder) throws -> Data {
+        if case .mouseMove(let move) = self {
+            guard move.dx.isFinite, move.dy.isFinite else {
+                throw EncodingError.invalidValue(
+                    move,
+                    .init(codingPath: [], debugDescription: "Non-finite mouse delta")
+                )
+            }
+            var data = Data(capacity: Self.compactMouseMoveBytes)
+            data.append(Self.compactMouseMoveTag)
+            var dx = move.dx.bitPattern.bigEndian
+            var dy = move.dy.bitPattern.bigEndian
+            withUnsafeBytes(of: &dx) { data.append(contentsOf: $0) }
+            withUnsafeBytes(of: &dy) { data.append(contentsOf: $0) }
+            return data
+        }
+        return try encoder.encode(self)
+    }
+
+    /// Decodes either the 9-byte compact `.mouseMove` format (`0x01`) or a
+    /// standard JSON `SyncMessage` (`0x7B`).
+    static func decodeWire(_ data: Data, using decoder: JSONDecoder) throws -> SyncMessage {
+        if data.count == Self.compactMouseMoveBytes,
+           data.first == Self.compactMouseMoveTag {
+            let (dxBits, dyBits) = data.withUnsafeBytes { raw -> (UInt32, UInt32) in
+                var dx: UInt32 = 0
+                var dy: UInt32 = 0
+                withUnsafeMutableBytes(of: &dx) { dst in
+                    dst.copyMemory(from: UnsafeRawBufferPointer(rebasing: raw[1..<5]))
+                }
+                withUnsafeMutableBytes(of: &dy) { dst in
+                    dst.copyMemory(from: UnsafeRawBufferPointer(rebasing: raw[5..<9]))
+                }
+                return (UInt32(bigEndian: dx), UInt32(bigEndian: dy))
+            }
+            let dx = Float(bitPattern: dxBits)
+            let dy = Float(bitPattern: dyBits)
+            guard dx.isFinite, dy.isFinite else {
+                throw DecodingError.dataCorrupted(
+                    .init(codingPath: [], debugDescription: "Non-finite mouse delta")
+                )
+            }
+            return .mouseMove(MouseMove(dx: dx, dy: dy))
+        }
+        return try decoder.decode(SyncMessage.self, from: data)
+    }
 }
 
 /// A device broadcasting its long-term Curve25519 public key (base64) to its

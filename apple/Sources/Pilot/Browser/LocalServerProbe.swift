@@ -7,12 +7,18 @@ import Network
 // and a TCP handshake is enough to know the port is bound.
 enum LocalServerProbe {
     static func isLive(port: Int, timeout: TimeInterval = 0.4) async -> Bool {
-        guard let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else { return false }
+        guard let rawPort = UInt16(exactly: port), rawPort > 0,
+              let nwPort = NWEndpoint.Port(rawValue: rawPort) else { return false }
         let connection = NWConnection(host: "127.0.0.1", port: nwPort, using: .tcp)
-        defer { connection.cancel() }
+        let queue = DispatchQueue.global(qos: .userInitiated)
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        defer {
+            timer.cancel()
+            connection.cancel()
+        }
 
         return await withCheckedContinuation { continuation in
-            let resolved = ResultBox()
+            let resolved = ResultBox(timer: timer)
             connection.stateUpdateHandler = { state in
                 switch state {
                 case .ready:
@@ -26,10 +32,12 @@ enum LocalServerProbe {
                     break
                 }
             }
-            connection.start(queue: .global(qos: .userInitiated))
-            DispatchQueue.global().asyncAfter(deadline: .now() + timeout) {
+            timer.schedule(deadline: .now() + timeout)
+            timer.setEventHandler {
                 resolved.deliver(false, to: continuation)
             }
+            timer.resume()
+            connection.start(queue: queue)
         }
     }
 }
@@ -88,13 +96,22 @@ enum LocalServerLivenessMonitor {
 
 private final class ResultBox: @unchecked Sendable {
     private let lock = NSLock()
+    private let timer: DispatchSourceTimer
     private var done = false
+
+    init(timer: DispatchSourceTimer) {
+        self.timer = timer
+    }
 
     func deliver(_ value: Bool, to continuation: CheckedContinuation<Bool, Never>) {
         lock.lock()
-        defer { lock.unlock() }
-        guard !done else { return }
+        guard !done else {
+            lock.unlock()
+            return
+        }
         done = true
+        lock.unlock()
+        timer.cancel()
         continuation.resume(returning: value)
     }
 }

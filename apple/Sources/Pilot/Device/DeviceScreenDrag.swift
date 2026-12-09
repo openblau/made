@@ -2,6 +2,7 @@ import AppKit
 import AVFoundation
 import CoreImage
 import ImageIO
+import Synchronization
 import UniformTypeIdentifiers
 
 /// Tracks a pointer press that may become a drag of the device screen image.
@@ -124,11 +125,9 @@ enum DeviceScreenDragFiles {
     /// No spaces, so the pasted path needs no shell escaping, and a random
     /// suffix so two drags in the same second never collide.
     static func fileName(name: String, date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        formatter.dateFormat = "yyyyMMdd-HHmmss"
+        let stamp = CaptureTimestampFormatter.compactTimestamp(for: date)
         let suffix = UUID().uuidString.prefix(6).lowercased()
-        return "\(name)-screen-\(formatter.string(from: date))-\(suffix).png"
+        return "\(name)-screen-\(stamp)-\(suffix).png"
     }
 
     static func prune(directory: URL, olderThan cutoff: Date) {
@@ -144,5 +143,60 @@ enum DeviceScreenDragFiles {
                 try? fileManager.removeItem(at: entry)
             }
         }
+    }
+}
+
+/// Thread-safe reusable POSIX timestamp formatters for capture filenames.
+/// Avoids allocating a fresh `DateFormatter` (ICU calendar + locale lookup)
+/// on every screenshot, recording segment, or screen drag.
+enum CaptureTimestampFormatter {
+    private final class Formatters {
+        let desktop: DateFormatter
+        let compact: DateFormatter
+
+        init() {
+            let posix = Locale(identifier: "en_US_POSIX")
+            desktop = DateFormatter()
+            desktop.locale = posix
+            desktop.timeZone = .autoupdatingCurrent
+            desktop.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss.SSS"
+
+            compact = DateFormatter()
+            compact.locale = posix
+            compact.timeZone = .autoupdatingCurrent
+            compact.dateFormat = "yyyyMMdd-HHmmss"
+        }
+    }
+
+    private static let formatters = Mutex(Formatters())
+
+    /// `yyyy-MM-dd 'at' HH.mm.ss.SSS` in `en_US_POSIX`.
+    static func desktopTimestamp(for date: Date = Date()) -> String {
+        formatters.withLock { $0.desktop.string(from: date) }
+    }
+
+    /// `yyyyMMdd-HHmmss` in `en_US_POSIX`.
+    static func compactTimestamp(for date: Date = Date()) -> String {
+        formatters.withLock { $0.compact.string(from: date) }
+    }
+
+    /// Timestamped URL inside `~/<folder>` (default `"Desktop"`).
+    static func mediaURL(
+        folder: String = "Desktop",
+        name: String,
+        ext: String,
+        date: Date = Date(),
+        uniqueID: UUID? = nil
+    ) -> URL {
+        let stamp = desktopTimestamp(for: date)
+        let filename: String
+        if let uniqueID {
+            filename = "\(name) \(stamp)-\(uniqueID.uuidString.lowercased()).\(ext)"
+        } else {
+            filename = "\(name) \(stamp).\(ext)"
+        }
+        return URL(fileURLWithPath: NSHomeDirectory())
+            .appendingPathComponent(folder, isDirectory: true)
+            .appendingPathComponent(filename)
     }
 }

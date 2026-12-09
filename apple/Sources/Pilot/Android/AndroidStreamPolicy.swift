@@ -1,5 +1,3 @@
-import Foundation
-
 /// Pure decision table for the mirror's restart supervisor. One instance lives
 /// for the duration of a connection; every stream exit is reported here and the
 /// policy answers restart-with-these-parameters or give-up. Separated from the

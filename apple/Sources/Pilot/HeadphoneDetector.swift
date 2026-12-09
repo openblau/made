@@ -29,6 +29,8 @@ final class HeadphoneDetector {
 
     private var listenerBlock: AudioObjectPropertyListenerBlock?
     private var debounceTask: Task<Void, Never>?
+    private var refreshTask: Task<Void, Never>?
+    private var refreshGeneration: UInt64 = 0
 
     func start() {
         refresh()
@@ -59,8 +61,11 @@ final class HeadphoneDetector {
     }
 
     func stop() {
+        refreshGeneration &+= 1
         debounceTask?.cancel()
         debounceTask = nil
+        refreshTask?.cancel()
+        refreshTask = nil
 
         if let block = listenerBlock {
             var address = AudioObjectPropertyAddress(
@@ -88,12 +93,23 @@ final class HeadphoneDetector {
     }
 
     private func refresh() {
-        audioOutput = Self.classifyDefaultOutputDevice()
+        refreshGeneration &+= 1
+        let generation = refreshGeneration
+        refreshTask?.cancel()
+        refreshTask = Task { @MainActor [weak self] in
+            let next = await Task.detached(priority: .utility) {
+                Self.classifyDefaultOutputDevice()
+            }.value
+            guard let self, !Task.isCancelled, self.refreshGeneration == generation else { return }
+            if self.audioOutput != next {
+                self.audioOutput = next
+            }
+        }
     }
 
     // MARK: - Core Audio queries
 
-    private static func classifyDefaultOutputDevice() -> AudioOutputDevice? {
+    private nonisolated static func classifyDefaultOutputDevice() -> AudioOutputDevice? {
         guard let deviceID = defaultOutputDeviceID() else { return nil }
         let name = deviceName(deviceID) ?? ""
         let transport = transportType(deviceID)
@@ -107,7 +123,7 @@ final class HeadphoneDetector {
         )
     }
 
-    private static func defaultOutputDeviceID() -> AudioDeviceID? {
+    private nonisolated static func defaultOutputDeviceID() -> AudioDeviceID? {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultOutputDevice,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -126,7 +142,7 @@ final class HeadphoneDetector {
         return deviceID
     }
 
-    private static func deviceName(_ deviceID: AudioDeviceID) -> String? {
+    private nonisolated static func deviceName(_ deviceID: AudioDeviceID) -> String? {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyDeviceNameCFString,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -135,11 +151,11 @@ final class HeadphoneDetector {
         var name: Unmanaged<CFString>?
         var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
         let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &name)
-        guard status == noErr, let cfName = name?.takeUnretainedValue() else { return nil }
+        guard status == noErr, let cfName = name?.takeRetainedValue() else { return nil }
         return cfName as String
     }
 
-    private static func transportType(_ deviceID: AudioDeviceID) -> UInt32 {
+    private nonisolated static func transportType(_ deviceID: AudioDeviceID) -> UInt32 {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyTransportType,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -152,7 +168,7 @@ final class HeadphoneDetector {
         return transport
     }
 
-    private static func deviceManufacturer(_ deviceID: AudioDeviceID) -> String? {
+    private nonisolated static func deviceManufacturer(_ deviceID: AudioDeviceID) -> String? {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioObjectPropertyManufacturer,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -161,11 +177,11 @@ final class HeadphoneDetector {
         var mfg: Unmanaged<CFString>?
         var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
         let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &mfg)
-        guard status == noErr, let cfMfg = mfg?.takeUnretainedValue() else { return nil }
+        guard status == noErr, let cfMfg = mfg?.takeRetainedValue() else { return nil }
         return cfMfg as String
     }
 
-    private static func deviceModelUID(_ deviceID: AudioDeviceID) -> String? {
+    private nonisolated static func deviceModelUID(_ deviceID: AudioDeviceID) -> String? {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyModelUID,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -174,7 +190,7 @@ final class HeadphoneDetector {
         var model: Unmanaged<CFString>?
         var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
         let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &model)
-        guard status == noErr, let cfModel = model?.takeUnretainedValue() else { return nil }
+        guard status == noErr, let cfModel = model?.takeRetainedValue() else { return nil }
         return cfModel as String
     }
 
@@ -188,7 +204,7 @@ final class HeadphoneDetector {
     // Apple BT audio devices always report manufacturer "Apple Inc." and use
     // short hex ModelUIDs (e.g. "2027 4c"). Third-party devices use
     // descriptive ModelUIDs (e.g. "CONNECT 6:29C2:0005").
-    private static func classifyDevice(
+    private nonisolated static func classifyDevice(
         name: String,
         transport: UInt32,
         manufacturer: String?,

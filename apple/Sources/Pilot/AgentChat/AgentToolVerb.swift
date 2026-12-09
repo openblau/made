@@ -600,14 +600,22 @@ enum AgentActivityText {
         let tail = text.utf8.count > scanLimit ? String(text.suffix(scanLimit)) : text
         let lines = tail.split(separator: "\n", omittingEmptySubsequences: false)
         var latest: String?
-        for (index, line) in lines.enumerated() {
+        // Scan from the tail so multi-line thoughts only strip & parse 1-2 lines.
+        for index in lines.indices.reversed() {
             let lineIsComplete = index < lines.count - 1
-            for sentence in sentences(in: stripMarkdown(String(line))) where sentence.complete || lineIsComplete {
+            let stripped = stripMarkdown(String(lines[index]))
+            guard !stripped.isEmpty else { continue }
+            for sentence in sentences(in: stripped).reversed() where sentence.complete || lineIsComplete {
                 latest = sentence.text
+                break
             }
+            if latest != nil { break }
         }
         if latest == nil {
-            latest = lines.lazy.map { stripMarkdown(String($0)) }.first { !$0.isEmpty }
+            for line in lines {
+                let stripped = stripMarkdown(String(line))
+                if !stripped.isEmpty { latest = stripped; break }
+            }
         }
         guard let latest, !latest.isEmpty else { return nil }
         return AgentToolResolver.clip(redactInline(latest), liveStatusLimit)

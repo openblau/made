@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// A JSON document exchanged with a coding agent.
@@ -17,15 +18,27 @@ enum JSONValue: Sendable, Hashable {
 enum JSONValueError: Error, Equatable {
     case nestingTooDeep(limit: Int)
     case unsupportedValue
+    case invalidJSON
 }
 
 extension JSONValue {
     /// Bounds recursion on untrusted input before any value is materialized.
     static let maximumDepth = 64
 
+    /// Direct bounded UTF-8 recursive-descent JSON parser: avoids ObjC
+    /// `JSONSerialization` intermediate `NSDictionary`/`NSArray`/`NSNumber`
+    /// allocations while preserving strict RFC 8259 & depth bounds.
     static func parse(_ data: Data) throws -> JSONValue {
-        let object = try JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])
-        return try JSONValue(foundationObject: object, depth: 0)
+        try data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self), !raw.isEmpty else {
+                throw JSONValueError.invalidJSON
+            }
+            var parser = DirectJSONParser(base: base, count: raw.count, maxDepth: Self.maximumDepth)
+            let value = try parser.parseValue(depth: 0)
+            parser.skipWhitespace()
+            guard parser.pos == raw.count else { throw JSONValueError.invalidJSON }
+            return value
+        }
     }
 
     func serialized() throws -> Data {
@@ -35,27 +48,12 @@ extension JSONValue {
         )
     }
 
-    private init(foundationObject object: Any, depth: Int) throws {
-        guard depth <= Self.maximumDepth else { throw JSONValueError.nestingTooDeep(limit: Self.maximumDepth) }
-        switch object {
-        case is NSNull:
-            self = .null
-        case let number as NSNumber:
-            // JSONSerialization reports booleans as CFBoolean-backed NSNumbers.
-            if CFGetTypeID(number) == CFBooleanGetTypeID() {
-                self = .bool(number.boolValue)
-            } else {
-                self = .number(number.doubleValue)
-            }
-        case let string as String:
-            self = .string(string)
-        case let array as [Any]:
-            self = .array(try array.map { try JSONValue(foundationObject: $0, depth: depth + 1) })
-        case let dictionary as [String: Any]:
-            self = .object(try dictionary.mapValues { try JSONValue(foundationObject: $0, depth: depth + 1) })
-        default:
-            throw JSONValueError.unsupportedValue
-        }
+    /// Pretty-printed sorted-key JSON in a single serialization pass.
+    func prettySerialized() throws -> Data {
+        try JSONSerialization.data(
+            withJSONObject: foundationObject,
+            options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes, .fragmentsAllowed]
+        )
     }
 
     private var foundationObject: Any {
@@ -72,6 +70,281 @@ extension JSONValue {
         case .array(let values): values.map(\.foundationObject)
         case .object(let values): values.mapValues(\.foundationObject)
         }
+    }
+}
+
+private struct DirectJSONParser {
+    let base: UnsafePointer<UInt8>
+    let count: Int
+    let maxDepth: Int
+    var pos: Int = 0
+
+    @inline(__always)
+    mutating func skipWhitespace() {
+        while pos < count {
+            let b = base[pos]
+            if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D { pos &+= 1 } else { break }
+        }
+    }
+
+    mutating func parseValue(depth: Int) throws -> JSONValue {
+        guard depth <= maxDepth else { throw JSONValueError.nestingTooDeep(limit: maxDepth) }
+        skipWhitespace()
+        guard pos < count else { throw JSONValueError.invalidJSON }
+        switch base[pos] {
+        case 0x7B: return try parseObject(depth: depth)
+        case 0x5B: return try parseArray(depth: depth)
+        case 0x22: return .string(try parseString())
+        case 0x74: // true
+            guard pos + 4 <= count,
+                  base[pos + 1] == 0x72, base[pos + 2] == 0x75, base[pos + 3] == 0x65 else {
+                throw JSONValueError.invalidJSON
+            }
+            pos &+= 4
+            return .bool(true)
+        case 0x66: // false
+            guard pos + 5 <= count,
+                  base[pos + 1] == 0x61, base[pos + 2] == 0x6C, base[pos + 3] == 0x73, base[pos + 4] == 0x65 else {
+                throw JSONValueError.invalidJSON
+            }
+            pos &+= 5
+            return .bool(false)
+        case 0x6E: // null
+            guard pos + 4 <= count,
+                  base[pos + 1] == 0x75, base[pos + 2] == 0x6C, base[pos + 3] == 0x6C else {
+                throw JSONValueError.invalidJSON
+            }
+            pos &+= 4
+            return .null
+        case 0x2D, 0x30...0x39:
+            return .number(try parseNumber())
+        default:
+            throw JSONValueError.invalidJSON
+        }
+    }
+
+    private mutating func parseObject(depth: Int) throws -> JSONValue {
+        guard depth < maxDepth else { throw JSONValueError.nestingTooDeep(limit: maxDepth) }
+        pos &+= 1 // '{'
+        skipWhitespace()
+        guard pos < count else { throw JSONValueError.invalidJSON }
+        if base[pos] == 0x7D { pos &+= 1; return .object([:]) }
+        var dict: [String: JSONValue] = [:]
+        dict.reserveCapacity(6)
+        let nextDepth = depth + 1
+        while true {
+            skipWhitespace()
+            guard pos < count, base[pos] == 0x22 else { throw JSONValueError.invalidJSON }
+            let key = try parseString()
+            skipWhitespace()
+            guard pos < count, base[pos] == 0x3A else { throw JSONValueError.invalidJSON }
+            pos &+= 1
+            let value = try parseValue(depth: nextDepth)
+            dict[key] = value
+            skipWhitespace()
+            guard pos < count else { throw JSONValueError.invalidJSON }
+            let sep = base[pos]
+            if sep == 0x2C {
+                pos &+= 1
+            } else if sep == 0x7D {
+                pos &+= 1
+                return .object(dict)
+            } else {
+                throw JSONValueError.invalidJSON
+            }
+        }
+    }
+
+    private mutating func parseArray(depth: Int) throws -> JSONValue {
+        guard depth < maxDepth else { throw JSONValueError.nestingTooDeep(limit: maxDepth) }
+        pos &+= 1 // '['
+        skipWhitespace()
+        guard pos < count else { throw JSONValueError.invalidJSON }
+        if base[pos] == 0x5D { pos &+= 1; return .array([]) }
+        var values: [JSONValue] = []
+        values.reserveCapacity(4)
+        let nextDepth = depth + 1
+        while true {
+            let value = try parseValue(depth: nextDepth)
+            values.append(value)
+            skipWhitespace()
+            guard pos < count else { throw JSONValueError.invalidJSON }
+            let sep = base[pos]
+            if sep == 0x2C {
+                pos &+= 1
+            } else if sep == 0x5D {
+                pos &+= 1
+                return .array(values)
+            } else {
+                throw JSONValueError.invalidJSON
+            }
+        }
+    }
+
+    private mutating func parseString() throws -> String {
+        pos &+= 1 // '"'
+        let start = pos
+        // Fast path: scan unescaped string bytes directly into a single Swift String.
+        while pos < count {
+            let b = base[pos]
+            if b == 0x22 {
+                let s = String(decoding: UnsafeBufferPointer(start: base + start, count: pos - start), as: UTF8.self)
+                pos &+= 1
+                return s
+            }
+            if b == 0x5C {
+                return try parseEscapedString(from: start)
+            }
+            if b < 0x20 { throw JSONValueError.invalidJSON }
+            pos &+= 1
+        }
+        throw JSONValueError.invalidJSON
+    }
+
+    private mutating func parseEscapedString(from start: Int) throws -> String {
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(max(32, (pos - start) + 16))
+        if pos > start {
+            bytes.append(contentsOf: UnsafeBufferPointer(start: base + start, count: pos - start))
+        }
+        while pos < count {
+            let b = base[pos]
+            if b == 0x22 {
+                pos &+= 1
+                return String(decoding: bytes, as: UTF8.self)
+            }
+            if b == 0x5C {
+                pos &+= 1
+                guard pos < count else { throw JSONValueError.invalidJSON }
+                let esc = base[pos]
+                pos &+= 1
+                switch esc {
+                case 0x22: bytes.append(0x22)
+                case 0x5C: bytes.append(0x5C)
+                case 0x2F: bytes.append(0x2F)
+                case 0x62: bytes.append(0x08)
+                case 0x66: bytes.append(0x0C)
+                case 0x6E: bytes.append(0x0A)
+                case 0x72: bytes.append(0x0D)
+                case 0x74: bytes.append(0x09)
+                case 0x75:
+                    let unit = try readHex4()
+                    let scalarValue: UInt32
+                    if unit >= 0xD800 && unit <= 0xDBFF {
+                        guard pos + 2 <= count, base[pos] == 0x5C, base[pos + 1] == 0x75 else {
+                            throw JSONValueError.invalidJSON
+                        }
+                        pos &+= 2
+                        let low = try readHex4()
+                        guard low >= 0xDC00 && low <= 0xDFFF else { throw JSONValueError.invalidJSON }
+                        scalarValue = 0x10000 + ((UInt32(unit - 0xD800) << 10) | UInt32(low - 0xDC00))
+                    } else if unit >= 0xDC00 && unit <= 0xDFFF {
+                        throw JSONValueError.invalidJSON
+                    } else {
+                        scalarValue = UInt32(unit)
+                    }
+                    guard let scalar = Unicode.Scalar(scalarValue) else { throw JSONValueError.invalidJSON }
+                    for u in scalar.utf8 { bytes.append(u) }
+                default:
+                    throw JSONValueError.invalidJSON
+                }
+                continue
+            }
+            if b < 0x20 { throw JSONValueError.invalidJSON }
+            let runStart = pos
+            pos &+= 1
+            while pos < count {
+                let c = base[pos]
+                if c == 0x22 || c == 0x5C || c < 0x20 { break }
+                pos &+= 1
+            }
+            bytes.append(contentsOf: UnsafeBufferPointer(start: base + runStart, count: pos - runStart))
+        }
+        throw JSONValueError.invalidJSON
+    }
+
+    @inline(__always)
+    private mutating func readHex4() throws -> UInt16 {
+        guard pos + 4 <= count else { throw JSONValueError.invalidJSON }
+        var val: UInt16 = 0
+        for _ in 0..<4 {
+            let b = base[pos]
+            pos &+= 1
+            let nibble: UInt16
+            if b >= 0x30 && b <= 0x39 {
+                nibble = UInt16(b - 0x30)
+            } else if b >= 0x61 && b <= 0x66 {
+                nibble = UInt16(b - 0x61 + 10)
+            } else if b >= 0x41 && b <= 0x46 {
+                nibble = UInt16(b - 0x41 + 10)
+            } else {
+                throw JSONValueError.invalidJSON
+            }
+            val = (val << 4) | nibble
+        }
+        return val
+    }
+
+    private mutating func parseNumber() throws -> Double {
+        let start = pos
+        var negative = false
+        if base[pos] == 0x2D {
+            negative = true
+            pos &+= 1
+            guard pos < count else { throw JSONValueError.invalidJSON }
+        }
+        let first = base[pos]
+        guard first >= 0x30 && first <= 0x39 else { throw JSONValueError.invalidJSON }
+        var intAcc: UInt64 = 0
+        var intOverflow = false
+        if first == 0x30 {
+            pos &+= 1
+            if pos < count, base[pos] >= 0x30 && base[pos] <= 0x39 {
+                throw JSONValueError.invalidJSON // leading zero forbidden by RFC 8259
+            }
+        } else {
+            while pos < count {
+                let b = base[pos]
+                guard b >= 0x30 && b <= 0x39 else { break }
+                if !intOverflow {
+                    let (m, ov1) = intAcc.multipliedReportingOverflow(by: 10)
+                    let (a, ov2) = m.addingReportingOverflow(UInt64(b - 0x30))
+                    if ov1 || ov2 { intOverflow = true } else { intAcc = a }
+                }
+                pos &+= 1
+            }
+        }
+        var isFloat = false
+        if pos < count, base[pos] == 0x2E {
+            isFloat = true
+            pos &+= 1
+            guard pos < count, base[pos] >= 0x30 && base[pos] <= 0x39 else { throw JSONValueError.invalidJSON }
+            while pos < count, base[pos] >= 0x30 && base[pos] <= 0x39 { pos &+= 1 }
+        }
+        if pos < count, base[pos] == 0x65 || base[pos] == 0x45 {
+            isFloat = true
+            pos &+= 1
+            if pos < count, base[pos] == 0x2B || base[pos] == 0x2D { pos &+= 1 }
+            guard pos < count, base[pos] >= 0x30 && base[pos] <= 0x39 else { throw JSONValueError.invalidJSON }
+            while pos < count, base[pos] >= 0x30 && base[pos] <= 0x39 { pos &+= 1 }
+        }
+        if !isFloat && !intOverflow && intAcc <= 9_007_199_254_740_992 {
+            return negative ? -Double(intAcc) : Double(intAcc)
+        }
+        let len = pos - start
+        if len < 128 {
+            let parsed = withUnsafeTemporaryAllocation(of: CChar.self, capacity: len + 1) { dst -> Double in
+                guard let dstBase = dst.baseAddress else { return .nan }
+                memcpy(dstBase, base + start, len)
+                dstBase[len] = 0
+                return strtod(dstBase, nil)
+            }
+            guard parsed.isFinite else { throw JSONValueError.invalidJSON }
+            return parsed
+        }
+        let text = String(decoding: UnsafeBufferPointer(start: base + start, count: len), as: UTF8.self)
+        guard let parsed = Double(text), parsed.isFinite else { throw JSONValueError.invalidJSON }
+        return parsed
     }
 }
 
@@ -348,8 +621,8 @@ extension AgentTranscript {
         for line in oldLines { remaining[line, default: 0] += 1 }
         var added = 0
         for line in newLines {
-            if let count = remaining[line], count > 0 {
-                remaining[line] = count - 1
+            if let left = remaining[line], left > 0 {
+                remaining[line] = left - 1
             } else {
                 added += 1
             }

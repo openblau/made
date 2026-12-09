@@ -1,5 +1,7 @@
 import CryptoKit
+import Darwin
 import Foundation
+import Synchronization
 
 /// A side-loaded wallet extension discovered on disk.
 ///
@@ -66,14 +68,80 @@ enum WalletExtensionRegistry {
         return roots
     }
 
+    private struct FileStamp: Equatable, Sendable {
+        let path: String
+        let exists: Bool
+        let mtimeSec: Int
+        let mtimeNsec: Int
+        let size: Int64
+    }
+
+    private struct CacheEntry: Sendable {
+        let rootStamps: [FileStamp]
+        let manifestStamps: [FileStamp]
+        let extensions: [WalletExtension]
+    }
+
+    private static let cache = Mutex<[String: CacheEntry]>([:])
+    private static let latestDefaultDiscovery = Mutex<[WalletExtension]?>(nil)
+    private static let controlCharacters = CharacterSet.controlCharacters
+
+    private static func fileStamp(atPath path: String) -> FileStamp {
+        var st = stat()
+        guard stat(path, &st) == 0 else {
+            return FileStamp(path: path, exists: false, mtimeSec: 0, mtimeNsec: 0, size: 0)
+        }
+        return FileStamp(
+            path: path,
+            exists: true,
+            mtimeSec: Int(st.st_mtimespec.tv_sec),
+            mtimeNsec: Int(st.st_mtimespec.tv_nsec),
+            size: Int64(st.st_size)
+        )
+    }
+
+    private static func cacheKey(for roots: [URL]) -> String {
+        roots.map { $0.standardizedFileURL.path(percentEncoded: false) }.joined(separator: "\0")
+    }
+
+    /// Returns the last discovered wallet list for the default search roots
+    /// without touching the filesystem, or nil before the first scan finishes.
+    static func cachedDiscover() -> [WalletExtension]? {
+        latestDefaultDiscovery.withLock { $0 }
+    }
+
+    /// Runs `discover(roots:)` off the caller's actor so UI code never blocks
+    /// `@MainActor` on directory enumeration or JSON parsing.
+    static func discoverAsync(roots: [URL] = searchRoots()) async -> [WalletExtension] {
+        await Task.detached(priority: .utility) {
+            let discovered = discover(roots: roots)
+            latestDefaultDiscovery.withLock { $0 = discovered }
+            return discovered
+        }.value
+    }
+
     /// Every readable extension across the search roots, sorted by name so the
     /// menu order does not depend on filesystem enumeration order.
     static func discover(
         roots: [URL] = searchRoots(),
         fileManager: FileManager = .default
     ) -> [WalletExtension] {
+        let useCache = fileManager === FileManager.default
+        let key = useCache ? cacheKey(for: roots) : ""
+        let rootStamps = useCache
+            ? roots.map { fileStamp(atPath: $0.standardizedFileURL.path(percentEncoded: false)) }
+            : []
+
+        if useCache,
+           let cached = cache.withLock({ $0[key] }),
+           cached.rootStamps == rootStamps,
+           cached.manifestStamps.allSatisfy({ fileStamp(atPath: $0.path) == $0 }) {
+            return cached.extensions
+        }
+
         var found: [WalletExtension] = []
         var seenIDs = Set<String>()
+        var manifestStamps: [FileStamp] = []
 
         for root in roots {
             let entries = (try? fileManager.contentsOfDirectory(
@@ -83,13 +151,33 @@ enum WalletExtensionRegistry {
             )) ?? []
 
             for entry in entries {
+                if useCache {
+                    let manifestPath = entry.appending(path: "manifest.json").standardizedFileURL.path(percentEncoded: false)
+                    manifestStamps.append(fileStamp(atPath: manifestPath))
+                }
                 guard let walletExtension = load(directory: entry, fileManager: fileManager),
                       seenIDs.insert(walletExtension.id).inserted else { continue }
                 found.append(walletExtension)
             }
         }
 
-        return found.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        let sorted = found.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+        if useCache {
+            cache.withLock { store in
+                if store.count >= 16, store[key] == nil {
+                    store.removeAll(keepingCapacity: true)
+                }
+                store[key] = CacheEntry(
+                    rootStamps: rootStamps,
+                    manifestStamps: manifestStamps,
+                    extensions: sorted
+                )
+            }
+            if roots == searchRoots() {
+                latestDefaultDiscovery.withLock { $0 = sorted }
+            }
+        }
+        return sorted
     }
 
     /// Read one extension directory, or nil when it is not a usable extension.
@@ -99,10 +187,12 @@ enum WalletExtensionRegistry {
               isDirectory.boolValue else { return nil }
 
         let manifestURL = directory.appending(path: "manifest.json")
-        guard let attributes = try? fileManager.attributesOfItem(atPath: manifestURL.path),
-              let size = attributes[.size] as? Int,
-              size > 0, size <= maximumManifestBytes,
-              let data = try? Data(contentsOf: manifestURL) else { return nil }
+        guard let data = boundedContents(
+            of: manifestURL,
+            confinedTo: directory,
+            limit: maximumManifestBytes,
+            fileManager: fileManager
+        ) else { return nil }
 
         guard let manifest = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return nil
@@ -163,10 +253,14 @@ enum WalletExtensionRegistry {
               raw.count > prefix.count + suffix.count,
               raw.count <= prefix.count + suffix.count + 128 else { return nil }
         let key = raw.dropFirst(prefix.count).dropLast(suffix.count)
-        guard key.unicodeScalars.allSatisfy({
-            $0.isASCII && (CharacterSet.alphanumerics.contains($0) || $0 == "_" || $0 == "@")
-        }) else { return nil }
+        guard key.utf8.allSatisfy({ isASCIIAlnum($0) || $0 == 0x5F || $0 == 0x40 }) else { return nil }
         return String(key)
+    }
+
+    private static func isASCIIAlnum(_ byte: UInt8) -> Bool {
+        (byte >= 0x30 && byte <= 0x39)
+            || (byte >= 0x41 && byte <= 0x5A)
+            || (byte >= 0x61 && byte <= 0x7A)
     }
 
     /// Looks `key` up in `_locales/<default_locale>/messages.json`. Chrome
@@ -181,9 +275,7 @@ enum WalletExtensionRegistry {
     ) -> String? {
         guard let locale = manifest["default_locale"] as? String,
               (1...16).contains(locale.count),
-              locale.unicodeScalars.allSatisfy({
-                  $0.isASCII && (CharacterSet.alphanumerics.contains($0) || $0 == "_" || $0 == "-")
-              }) else { return nil }
+              locale.utf8.allSatisfy({ isASCIIAlnum($0) || $0 == 0x5F || $0 == 0x2D }) else { return nil }
         let messagesURL = directory
             .appending(path: "_locales", directoryHint: .isDirectory)
             .appending(path: locale, directoryHint: .isDirectory)
@@ -257,7 +349,7 @@ enum WalletExtensionRegistry {
         let segments = trimmed.split(separator: "/", omittingEmptySubsequences: false)
         guard segments.allSatisfy({ $0 != ".." && $0 != "." }) else { return nil }
         guard segments.allSatisfy({ segment in
-            segment.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) }
+            segment.unicodeScalars.allSatisfy { !controlCharacters.contains($0) }
         }) else { return nil }
 
         return trimmed

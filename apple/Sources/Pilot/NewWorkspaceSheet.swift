@@ -1,11 +1,6 @@
 import AppKit
 import Observation
 
-struct NewWorkspaceRequest: Identifiable {
-    let id = UUID()
-    var groupID: UUID?
-}
-
 @MainActor
 final class NewWorkspaceSheet: NSWindowController, NSSearchFieldDelegate, NSTableViewDataSource, NSTableViewDelegate {
     private let finder: DirectoryFinder

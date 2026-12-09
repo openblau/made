@@ -197,30 +197,142 @@ final class GitHubStatusStore {
         status = data.flatMap(GitHubActionsStatus.parse)
     }
 
+    /// Shared ephemeral session reused across status polls to avoid per-poll
+    /// URLSession allocation and TLS/HTTP2 reconnects while never caching on disk.
+    private nonisolated static let sharedSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForResource = 30
+        configuration.urlCache = nil
+        configuration.httpCookieStorage = nil
+        return URLSession(configuration: configuration)
+    }()
+
     nonisolated static func liveFetch() async throws -> Data {
         var request = URLRequest(url: GitHubActionsStatus.summaryURL)
         request.timeoutInterval = 15
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        // The request timeout only bounds idle gaps; the resource timeout
-        // bounds the whole transfer so a drip-fed response can't stall a poll.
-        let configuration = URLSessionConfiguration.ephemeral
-        configuration.timeoutIntervalForResource = 30
-        let session = URLSession(configuration: configuration)
-        defer { session.finishTasksAndInvalidate() }
-        let (bytes, response) = try await session.bytes(for: request)
+        let collector = BoundedResponseCollector(limit: GitHubActionsStatus.maximumBytes)
+        let task = sharedSession.dataTask(with: request)
+        task.delegate = collector
+        // Keep `collector` alive across the async suspension because `URLSessionTask.delegate` is weak.
+        defer { withExtendedLifetime(collector) {} }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                collector.start(task: task, continuation: continuation)
+            }
+        } onCancel: {
+            collector.cancel()
+        }
+    }
+}
+
+/// Streams chunked `Data` from a shared `URLSession` task while strictly
+/// enforcing a hard byte ceiling before unbounded allocation and supporting
+/// Swift task cancellation with guaranteed single-resume semantics.
+private final class BoundedResponseCollector: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let limit: Int
+    private let lock = NSLock()
+    private var data = Data()
+    private var task: URLSessionDataTask?
+    private var continuation: CheckedContinuation<Data, any Error>?
+    private var terminalError: (any Error)?
+    private var cancelled = false
+
+    init(limit: Int) {
+        self.limit = limit
+    }
+
+    func start(task: URLSessionDataTask, continuation: CheckedContinuation<Data, any Error>) {
+        lock.lock()
+        if cancelled {
+            lock.unlock()
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+        self.task = task
+        self.continuation = continuation
+        lock.unlock()
+        task.resume()
+    }
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        let activeTask = task
+        lock.unlock()
+        activeTask?.cancel()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+    ) {
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            throw URLError(.badServerResponse)
+            fail(with: URLError(.badServerResponse))
+            completionHandler(.cancel)
+            return
         }
-        let limit = GitHubActionsStatus.maximumBytes
-        if response.expectedContentLength > Int64(limit) { throw URLError(.dataLengthExceedsMaximum) }
-        var data = Data()
-        data.reserveCapacity(max(0, min(Int(response.expectedContentLength), limit)))
-        for try await byte in bytes {
-            guard data.count < limit else { throw URLError(.dataLengthExceedsMaximum) }
-            data.append(byte)
+        if response.expectedContentLength > Int64(limit) {
+            fail(with: URLError(.dataLengthExceedsMaximum))
+            completionHandler(.cancel)
+            return
         }
-        return data
+        if response.expectedContentLength > 0 {
+            let expected = min(Int(response.expectedContentLength), limit)
+            lock.lock()
+            data.reserveCapacity(expected)
+            lock.unlock()
+        }
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive chunk: Data) {
+        lock.lock()
+        guard terminalError == nil else {
+            lock.unlock()
+            return
+        }
+        if data.count + chunk.count > limit {
+            terminalError = URLError(.dataLengthExceedsMaximum)
+            lock.unlock()
+            dataTask.cancel()
+            return
+        }
+        data.append(chunk)
+        lock.unlock()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+        lock.lock()
+        let continuation = self.continuation
+        self.continuation = nil
+        self.task = nil
+        let recordedError = self.terminalError
+        let wasCancelled = self.cancelled
+        let payload = self.data
+        lock.unlock()
+
+        guard let continuation else { return }
+        if let recordedError {
+            continuation.resume(throwing: recordedError)
+        } else if wasCancelled {
+            continuation.resume(throwing: CancellationError())
+        } else if let error {
+            continuation.resume(throwing: error)
+        } else {
+            continuation.resume(returning: payload)
+        }
+    }
+
+    private func fail(with error: any Error) {
+        lock.lock()
+        if terminalError == nil {
+            terminalError = error
+        }
+        lock.unlock()
     }
 }
 

@@ -177,10 +177,32 @@ enum PilotPersistence {
     private static func backupDirectories(in directory: URL, fileManager: FileManager) -> [URL] {
         ((try? fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isDirectoryKey])) ?? [])
             .filter {
-                $0.lastPathComponent.range(of: #"^\d{12}(?:-\d{6,})?$"#, options: .regularExpression) != nil
+                isBackupDirectoryName($0.lastPathComponent)
                     && (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
             }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+
+    /// Matches `^\d{12}(?:-\d{6,})?$` using pure ASCII byte inspection without regex overhead.
+    private static func isBackupDirectoryName(_ name: String) -> Bool {
+        let bytes = name.utf8
+        let count = bytes.count
+        guard count == 12 || count >= 19 else { return false }
+        var index = bytes.startIndex
+        for _ in 0..<12 {
+            let byte = bytes[index]
+            guard byte >= 0x30 && byte <= 0x39 else { return false }
+            index = bytes.index(after: index)
+        }
+        if count == 12 { return true }
+        guard bytes[index] == 0x2D else { return false } // '-'
+        index = bytes.index(after: index)
+        while index < bytes.endIndex {
+            let byte = bytes[index]
+            guard byte >= 0x30 && byte <= 0x39 else { return false }
+            index = bytes.index(after: index)
+        }
+        return true
     }
 
     /// Cheap content fingerprint (byte size + modification time) for the store

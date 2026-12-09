@@ -35,15 +35,15 @@ public struct CopilotDashboardSnapshots: Equatable, Sendable {
         runners: RunnersDashboardSnapshot? = nil
     ) -> Set<DashboardFamily> {
         var updated: Set<DashboardFamily> = []
-        if let actions {
+        if let actions, actions != self.actions {
             self.actions = actions
             updated.insert(.actions)
         }
-        if let usage {
+        if let usage, usage != self.usage {
             self.usage = usage
             updated.insert(.usage)
         }
-        if let runners {
+        if let runners, runners != self.runners {
             self.runners = runners
             updated.insert(.runners)
         }

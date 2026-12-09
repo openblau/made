@@ -69,10 +69,12 @@ actor DroneTerminalEngine: DroneTerminalServicing {
     private let workspaces: [UUID: URL]
     private let tmux: DroneTmux
     private let catalogURL: URL
+    private let catalogEncoder: JSONEncoder
     /// Catalogs recovery moved aside instead of loading; nonzero is unhealthy storage.
     nonisolated let quarantinedCatalogCount: Int
     private var sessions: [DroneSessionID: Session] = [:]
     private var creates: [CreateRecord] = []
+    private var outputWaiters: [DroneSessionID: [UUID: CheckedContinuation<Void, Never>]] = [:]
 
     init(
         workspaces: [UUID: URL],
@@ -108,6 +110,9 @@ actor DroneTerminalEngine: DroneTerminalServicing {
             attributes: [.posixPermissions: 0o700]
         )
         catalogURL = stateDirectory.appendingPathComponent("terminals.json")
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        catalogEncoder = encoder
         let quarantineURL = stateDirectory.appendingPathComponent("quarantine", isDirectory: true)
         let catalog = try DroneTerminalEngine.loadCatalog(
             from: catalogURL,
@@ -212,7 +217,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         ))
         do {
             try persist()
-            try startPTY(for: session)
+            try startPTY(for: session, verifySessionExists: false)
         } catch {
             session.pty?.close()
             try? tmux.killSession(name, environment: environment)
@@ -267,6 +272,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         session.requiresResynchronization = false
         session.isBackpressured = false
         session.pty?.resumeReading()
+        wakeOutputWaiters(for: sessionID)
         try persist()
         return snapshot(session)
     }
@@ -311,8 +317,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         guard (1 ... DroneLimits.maxReconnectQueueRecords).contains(maximumChunks) else {
             throw DroneTerminalError.malformedInput
         }
-        let available = try session.buffer.replay(after: session.sentCursor)
-        let chunks = Array(available.prefix(maximumChunks))
+        let chunks = try session.buffer.replay(after: session.sentCursor, maximumChunks: maximumChunks)
         if let last = chunks.last {
             session.sentCursor = DroneTerminalCursor(output: last)
         }
@@ -322,6 +327,56 @@ actor DroneTerminalEngine: DroneTerminalServicing {
             isBackpressured: session.isBackpressured,
             isFinal: session.record.exited && session.sentCursor == session.buffer.endCursor
         )
+    }
+
+    func waitForOutput(
+        _ sessionID: DroneSessionID,
+        pairingID: UUID,
+        connectionID: UUID
+    ) async throws {
+        let session = try attachedSession(
+            sessionID,
+            pairingID: pairingID,
+            connectionID: connectionID
+        )
+        if session.sentCursor != session.buffer.endCursor || session.record.exited {
+            return
+        }
+        let token = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                guard !Task.isCancelled,
+                      let current = try? attachedSession(
+                          sessionID,
+                          pairingID: pairingID,
+                          connectionID: connectionID
+                      ),
+                      current.sentCursor == current.buffer.endCursor,
+                      !current.record.exited
+                else {
+                    continuation.resume()
+                    return
+                }
+                outputWaiters[sessionID, default: [:]][token] = continuation
+            }
+        } onCancel: {
+            Task { await self.cancelOutputWaiter(sessionID: sessionID, token: token) }
+        }
+    }
+
+    private func cancelOutputWaiter(sessionID: DroneSessionID, token: UUID) {
+        let continuation = outputWaiters[sessionID]?.removeValue(forKey: token)
+        if outputWaiters[sessionID]?.isEmpty == true {
+            outputWaiters.removeValue(forKey: sessionID)
+        }
+        continuation?.resume()
+    }
+
+    private func wakeOutputWaiters(for sessionID: DroneSessionID) {
+        guard let waiters = outputWaiters.removeValue(forKey: sessionID) else { return }
+        for continuation in waiters.values {
+            continuation.resume()
+        }
     }
 
     func acknowledge(
@@ -342,7 +397,6 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         session.acknowledgedCursor = cursor
         updateBackpressure(session)
         if !session.isBackpressured { session.pty?.resumeReading() }
-        try persist()
     }
 
     func resize(
@@ -385,15 +439,19 @@ actor DroneTerminalEngine: DroneTerminalServicing {
             else { throw DroneTerminalError.unauthorized }
             session.attachment = nil
         }
+        wakeOutputWaiters(for: sessionID)
         try persist()
     }
 
     func disconnect(pairingID: UUID, connectionID: UUID) {
+        var disconnectedAny = false
         for session in sessions.values where session.attachment?.pairingID == pairingID
             && session.attachment?.connectionID == connectionID {
             session.attachment = nil
+            wakeOutputWaiters(for: session.record.sessionID)
+            disconnectedAny = true
         }
-        try? persist()
+        if disconnectedAny { try? persist() }
     }
 
     func interrupt(
@@ -443,8 +501,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
             throw DroneTerminalError.invalidState
         }
         let environment = terminalEnvironment(requested: session.record.environment)
-        try tmux.sendLiteral(executable, sessionName: session.record.tmuxName, environment: environment)
-        try tmux.sendEnter(sessionName: session.record.tmuxName, environment: environment)
+        try tmux.sendLiteralAndEnter(executable, sessionName: session.record.tmuxName, environment: environment)
     }
 
     func activity(
@@ -499,6 +556,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         session.pty = nil
         session.attachment = nil
         session.record.closedAt = Date()
+        wakeOutputWaiters(for: sessionID)
         try persist()
     }
 
@@ -511,6 +569,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
             session.pty?.close()
             session.pty = nil
             session.attachment = nil
+            wakeOutputWaiters(for: session.record.sessionID)
         }
         try? persist()
     }
@@ -530,6 +589,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
             session.record.cursor = session.buffer.endCursor
             session.record.lastOutputTimestamp = Date().timeIntervalSince1970
             updateBackpressure(session)
+            wakeOutputWaiters(for: sessionID)
             source.completeOutputDelivery(resumeReading: !session.isBackpressured)
         } catch {
             source.pauseReading()
@@ -548,6 +608,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         session.pty?.close()
         session.pty = nil
         session.attachment = nil
+        wakeOutputWaiters(for: sessionID)
         try? persist()
     }
 
@@ -555,14 +616,16 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         if session.pty == nil { try startPTY(for: session) }
     }
 
-    private func startPTY(for session: Session) throws {
+    private func startPTY(for session: Session, verifySessionExists: Bool = true) throws {
         guard !session.record.exited, session.record.closedAt == nil else {
             throw DroneTerminalError.invalidState
         }
         let environment = terminalEnvironment(requested: session.record.environment)
-        guard tmux.hasSession(session.record.tmuxName, environment: environment) else {
-            session.record.exited = true
-            throw DroneTerminalError.invalidState
+        if verifySessionExists {
+            guard tmux.hasSession(session.record.tmuxName, environment: environment) else {
+                session.record.exited = true
+                throw DroneTerminalError.invalidState
+            }
         }
         let sessionID = session.record.sessionID
         session.pty = try DronePTY(
@@ -777,9 +840,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
             }),
             creates: creates
         )
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys]
-        let data = try encoder.encode(catalog)
+        let data = try catalogEncoder.encode(catalog)
         guard data.count <= configuration.maximumCatalogBytes else {
             throw DroneTerminalError.persistenceFailed
         }

@@ -1,5 +1,3 @@
-import Foundation
-
 /// Compile-time macOS key-code → Android keyevent translation, plus the
 /// printable-vs-control routing decision. Mirrors `HIDKeyMap`'s role for the
 /// simulator pane. Only codes in this table ever reach `input keyevent`.

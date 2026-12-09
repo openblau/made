@@ -92,9 +92,8 @@ struct ReliableMessenger {
     /// `msgID` is embedded inside that payload (e.g. a JSON envelope). No-op if
     /// the message has already been acknowledged or abandoned.
     mutating func replacePayload(id: UInt64, payload: Data) {
-        guard var entry = inFlight[id] else { return }
-        entry.message = Message(id: id, payload: payload)
-        inFlight[id] = entry
+        guard let index = inFlight.index(forKey: id) else { return }
+        inFlight.values[index].message = Message(id: id, payload: payload)
     }
 
     /// Record an incoming ACK for `id`. Returns `true` if it cleared an
@@ -109,33 +108,52 @@ struct ReliableMessenger {
     /// exhaust `maxAttempts` are abandoned. Capped backoff prevents unbounded
     /// growth.
     mutating func due(now: TimeInterval) -> SendDecision {
+        guard !inFlight.isEmpty else { return .idle }
         var toSend: [Message] = []
+        var expired: [UInt64] = []
         var soonest: TimeInterval?
 
-        for (id, var entry) in inFlight {
-            if entry.nextFireAt <= now {
-                if entry.attempts >= maxAttempts {
-                    inFlight.removeValue(forKey: id)
-                    abandoned.append(id)
-                    if abandoned.count > abandonedHistoryLimit {
-                        abandoned.removeFirst(abandoned.count - abandonedHistoryLimit)
-                    }
-                    continue
+        // Walk indices directly without holding a copy of `inFlight`, so
+        // mutating `inFlight.values[index]` happens in place without a CoW clone.
+        var index = inFlight.startIndex
+        while index != inFlight.endIndex {
+            let nextFireAt = inFlight.values[index].nextFireAt
+            if nextFireAt <= now {
+                let currentAttempts = inFlight.values[index].attempts
+                if currentAttempts >= maxAttempts {
+                    expired.append(inFlight.keys[index])
+                } else {
+                    let attempts = currentAttempts + 1
+                    let backoff = min(maxBackoff, scalbn(baseBackoff, attempts - 1))
+                    let rescheduled = now + backoff
+                    inFlight.values[index].attempts = attempts
+                    inFlight.values[index].nextFireAt = rescheduled
+                    toSend.append(inFlight.values[index].message)
+                    soonest = min(soonest ?? rescheduled, rescheduled)
                 }
-                entry.attempts += 1
-                let backoff = min(maxBackoff, baseBackoff * pow(2, Double(entry.attempts - 1)))
-                entry.nextFireAt = now + backoff
-                inFlight[id] = entry
-                toSend.append(entry.message)
-                soonest = min(soonest ?? entry.nextFireAt, entry.nextFireAt)
             } else {
-                soonest = min(soonest ?? entry.nextFireAt, entry.nextFireAt)
+                soonest = min(soonest ?? nextFireAt, nextFireAt)
+            }
+            inFlight.formIndex(after: &index)
+        }
+
+        if !expired.isEmpty {
+            if expired.count > 1 { expired.sort() }
+            for id in expired {
+                inFlight.removeValue(forKey: id)
+                abandoned.append(id)
+            }
+            if abandoned.count > abandonedHistoryLimit {
+                abandoned.removeFirst(abandoned.count - abandonedHistoryLimit)
             }
         }
 
         if !toSend.isEmpty {
             // Deterministic ordering for tests / predictable wire traffic.
-            return .send(toSend.sorted { $0.id < $1.id })
+            if toSend.count > 1 {
+                toSend.sort { $0.id < $1.id }
+            }
+            return .send(toSend)
         }
         if let soonest { return .waitUntil(soonest) }
         return .idle

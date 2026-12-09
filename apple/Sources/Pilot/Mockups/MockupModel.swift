@@ -163,6 +163,10 @@ extension MockupBackground {
     }
 
     var savedData: Data? {
+        savedData(using: JSONEncoder())
+    }
+
+    func savedData(using encoder: JSONEncoder) -> Data? {
         func components(_ color: MockupColor) -> [Double] {
             [Double(color.red), Double(color.green), Double(color.blue), color.space == .displayP3 ? 1 : 0]
         }
@@ -175,7 +179,7 @@ extension MockupBackground {
                           angle: Double(gradient.angle))
         case .image: return nil
         }
-        return try? JSONEncoder().encode(saved)
+        return try? encoder.encode(saved)
     }
 
     /// Nil for anything that is not a backdrop this build wrote.

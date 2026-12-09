@@ -84,9 +84,10 @@ enum DroneProcessTable {
     /// means the kernel could not list the group, which never proves it empty.
     static func members(ofGroup groupID: pid_t, limit: Int = 4_096) -> [pid_t]? {
         guard groupID > 0, limit > 0 else { return nil }
-        var pids = [pid_t](repeating: 0, count: limit)
+        let initialCapacity = min(limit, 32)
+        var pids = [pid_t](repeating: 0, count: initialCapacity)
         errno = 0
-        let bytes = pids.withUnsafeMutableBytes { buffer in
+        var bytes = pids.withUnsafeMutableBytes { buffer in
             proc_listpids(
                 UInt32(PROC_PGRP_ONLY),
                 UInt32(bitPattern: groupID),
@@ -94,7 +95,21 @@ enum DroneProcessTable {
                 Int32(clamping: buffer.count)
             )
         }
-        guard let count = listedCount(bytes: bytes, error: errno, limit: limit) else { return nil }
+        guard var count = listedCount(bytes: bytes, error: errno, limit: initialCapacity) else { return nil }
+        if count == initialCapacity && initialCapacity < limit {
+            pids = [pid_t](repeating: 0, count: limit)
+            errno = 0
+            bytes = pids.withUnsafeMutableBytes { buffer in
+                proc_listpids(
+                    UInt32(PROC_PGRP_ONLY),
+                    UInt32(bitPattern: groupID),
+                    buffer.baseAddress,
+                    Int32(clamping: buffer.count)
+                )
+            }
+            guard let fullCount = listedCount(bytes: bytes, error: errno, limit: limit) else { return nil }
+            count = fullCount
+        }
         return pids.prefix(count).filter { $0 > 0 }
     }
 
@@ -134,6 +149,7 @@ enum DroneProcessTable {
     ) -> Bool {
         let bounded = timeout.isFinite ? max(0, min(timeout, 10)) : 0
         let deadline = Date().addingTimeInterval(bounded)
+        var sleepMicros: useconds_t = 200
         while true {
             if let members = liveMembers(groupID),
                members.allSatisfy({ $0 == unreapedLeader }),
@@ -142,7 +158,10 @@ enum DroneProcessTable {
             }
             guard Date() < deadline else { return false }
             resignal?(groupID)
-            usleep(10_000)
+            usleep(sleepMicros)
+            if sleepMicros < 10_000 {
+                sleepMicros = min(10_000, sleepMicros * 2)
+            }
         }
     }
 
@@ -392,6 +411,11 @@ enum DroneProcessRunner {
         }
         control.setWakeHandler { waker.signal() }
         defer { control.setWakeHandler {} }
+        waker.register(
+            stdoutDescriptor: stdoutPipe.readDescriptor,
+            stderrDescriptor: stderrPipe.readDescriptor,
+            childPID: pid
+        )
 
         let stdout = DroneProcessOutputCapture(
             stream: .standardOutput,
@@ -410,6 +434,8 @@ enum DroneProcessRunner {
         var waitStatus: Int32?
         var handlerError: Error?
         var forcedStopDeadline: ContinuousClock.Instant?
+        var stdoutRemovedFromWatch = false
+        var stderrRemovedFromWatch = false
 
         while true {
             if waitStatus == nil {
@@ -430,18 +456,24 @@ enum DroneProcessRunner {
                 handlerError = error
                 control.requestStop(.aborted)
             }
+            if stdout.reachedEOF && !stdoutRemovedFromWatch {
+                waker.removeReadDescriptor(stdoutPipe.readDescriptor)
+                stdoutRemovedFromWatch = true
+            }
+            if stderr.reachedEOF && !stderrRemovedFromWatch {
+                waker.removeReadDescriptor(stderrPipe.readDescriptor)
+                stderrRemovedFromWatch = true
+            }
             let pipesClosed = stdout.reachedEOF && stderr.reachedEOF
             if waitStatus != nil && pipesClosed { break }
             if let forcedStopDeadline, ContinuousClock.now >= forcedStopDeadline { break }
 
-            var descriptors: [Int32] = []
-            if !stdout.reachedEOF { descriptors.append(stdoutPipe.readDescriptor) }
-            if !stderr.reachedEOF { descriptors.append(stderrPipe.readDescriptor) }
+            let nextDeadline = forcedStopDeadline.map { min(deadline, $0) } ?? deadline
             let wait = min(
-                ContinuousClock.now.duration(to: deadline),
+                ContinuousClock.now.duration(to: nextDeadline),
                 .milliseconds(100)
             )
-            waker.wait(descriptors: descriptors, timeout: wait)
+            waker.wait(timeout: wait)
         }
         if let handlerError { throw handlerError }
         guard let waitStatus else {
@@ -605,6 +637,7 @@ private final class DroneProcessOutputCapture {
     private let limit: Int
     private let onOutput: (DroneJobStream, Data) throws -> Void
     private let onTruncated: (DroneJobStream) throws -> Void
+    private var buffer = [UInt8](repeating: 0, count: 4_096)
     private var retainedBytes = 0
     private(set) var truncated = false
     private(set) var reachedEOF = false
@@ -623,28 +656,39 @@ private final class DroneProcessOutputCapture {
 
     func drain(_ descriptor: Int32) throws {
         guard !reachedEOF else { return }
-        var buffer = [UInt8](repeating: 0, count: Int(DroneLimits.maxOutputChunkBytes))
+        let maxChunk = Int(DroneLimits.maxOutputChunkBytes)
         for _ in 0 ..< 4 {
-            let count = Darwin.read(descriptor, &buffer, buffer.count)
-            if count == 0 {
+            let bytesRead = buffer.withUnsafeMutableBytes { raw in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.read(descriptor, base, raw.count)
+            }
+            if bytesRead == 0 {
                 reachedEOF = true
                 return
             }
-            if count < 0 {
+            if bytesRead < 0 {
                 if errno == EINTR { continue }
                 if errno != EAGAIN && errno != EWOULDBLOCK { reachedEOF = true }
                 return
             }
-            guard !truncated else { continue }
-            let remaining = max(0, limit - retainedBytes)
-            let retainedCount = min(count, remaining)
-            if retainedCount > 0 {
-                try onOutput(stream, Data(buffer.prefix(retainedCount)))
-                retainedBytes += retainedCount
+            if !truncated {
+                let remaining = max(0, limit - retainedBytes)
+                let retainedCount = min(bytesRead, remaining)
+                if retainedCount > 0 {
+                    let chunk = buffer.withUnsafeBytes { raw -> Data in
+                        guard let base = raw.baseAddress else { return Data() }
+                        return Data(bytes: base, count: retainedCount)
+                    }
+                    try onOutput(stream, chunk)
+                    retainedBytes += retainedCount
+                }
+                if bytesRead > remaining {
+                    truncated = true
+                    try onTruncated(stream)
+                }
             }
-            if count > remaining {
-                truncated = true
-                try onTruncated(stream)
+            if bytesRead == buffer.count && buffer.count < maxChunk {
+                buffer = [UInt8](repeating: 0, count: maxChunk)
             }
         }
     }
@@ -653,23 +697,87 @@ private final class DroneProcessOutputCapture {
 private final class DroneProcessWaker {
     private let readDescriptor: Int32
     private let writeDescriptor: Int32
+    private let kqueueDescriptor: Int32
+    private var drainBuffer = [UInt8](repeating: 0, count: 64)
+    private var eventsBuffer: [Darwin.kevent] = Array(repeating: .init(), count: 4)
 
     init() throws {
         var descriptors: [Int32] = [-1, -1]
         guard Darwin.pipe(&descriptors) == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
+        let kq = Darwin.kqueue()
+        guard kq >= 0 else {
+            let error = errno
+            _ = Darwin.close(descriptors[0])
+            _ = Darwin.close(descriptors[1])
+            throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO)
+        }
         readDescriptor = descriptors[0]
         writeDescriptor = descriptors[1]
+        kqueueDescriptor = kq
+        _ = fcntl(kq, F_SETFD, FD_CLOEXEC)
         for descriptor in descriptors {
             _ = fcntl(descriptor, F_SETFL, fcntl(descriptor, F_GETFL) | O_NONBLOCK)
             _ = fcntl(descriptor, F_SETFD, FD_CLOEXEC)
         }
+        var change: Darwin.kevent = .init(
+            ident: UInt(readDescriptor),
+            filter: Int16(EVFILT_READ),
+            flags: UInt16(EV_ADD),
+            fflags: 0,
+            data: 0,
+            udata: nil
+        )
+        _ = kevent(kqueueDescriptor, &change, 1, nil, 0, nil)
     }
 
     deinit {
+        Darwin.close(kqueueDescriptor)
         Darwin.close(readDescriptor)
         Darwin.close(writeDescriptor)
+    }
+
+    func register(stdoutDescriptor: Int32, stderrDescriptor: Int32, childPID: pid_t) {
+        var changes: [Darwin.kevent] = [
+            .init(
+                ident: UInt(stdoutDescriptor),
+                filter: Int16(EVFILT_READ),
+                flags: UInt16(EV_ADD),
+                fflags: 0,
+                data: 0,
+                udata: nil
+            ),
+            .init(
+                ident: UInt(stderrDescriptor),
+                filter: Int16(EVFILT_READ),
+                flags: UInt16(EV_ADD),
+                fflags: 0,
+                data: 0,
+                udata: nil
+            ),
+            .init(
+                ident: UInt(childPID),
+                filter: Int16(EVFILT_PROC),
+                flags: UInt16(EV_ADD | EV_ONESHOT),
+                fflags: UInt32(NOTE_EXIT),
+                data: 0,
+                udata: nil
+            ),
+        ]
+        _ = kevent(kqueueDescriptor, &changes, Int32(changes.count), nil, 0, nil)
+    }
+
+    func removeReadDescriptor(_ descriptor: Int32) {
+        var change: Darwin.kevent = .init(
+            ident: UInt(descriptor),
+            filter: Int16(EVFILT_READ),
+            flags: UInt16(EV_DELETE),
+            fflags: 0,
+            data: 0,
+            udata: nil
+        )
+        _ = kevent(kqueueDescriptor, &change, 1, nil, 0, nil)
     }
 
     func signal() {
@@ -677,22 +785,18 @@ private final class DroneProcessWaker {
         _ = Darwin.write(writeDescriptor, &token, 1)
     }
 
-    func wait(descriptors: [Int32], timeout: Duration) {
-        var pollDescriptors = [pollfd(fd: readDescriptor, events: Int16(POLLIN), revents: 0)]
-        for descriptor in descriptors {
-            pollDescriptors.append(pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0))
-        }
-        _ = Darwin.poll(&pollDescriptors, nfds_t(pollDescriptors.count), milliseconds(timeout))
-        var drained = [UInt8](repeating: 0, count: 64)
-        while Darwin.read(readDescriptor, &drained, drained.count) == drained.count {}
+    func wait(timeout: Duration) {
+        var spec = timespecValue(timeout)
+        _ = kevent(kqueueDescriptor, nil, 0, &eventsBuffer, Int32(eventsBuffer.count), &spec)
+        while Darwin.read(readDescriptor, &drainBuffer, drainBuffer.count) == drainBuffer.count {}
     }
 
-    private func milliseconds(_ duration: Duration) -> Int32 {
-        guard duration > .zero else { return 0 }
-        guard duration < .milliseconds(Int32.max) else { return Int32.max }
+    private func timespecValue(_ duration: Duration) -> timespec {
+        guard duration > .zero else { return timespec(tv_sec: 0, tv_nsec: 0) }
         let components = duration.components
-        let value = components.seconds * 1_000
-            + (components.attoseconds + 999_999_999_999_999) / 1_000_000_000_000_000
-        return Int32(clamping: value)
+        return timespec(
+            tv_sec: Int(clamping: components.seconds),
+            tv_nsec: Int(components.attoseconds / 1_000_000_000)
+        )
     }
 }

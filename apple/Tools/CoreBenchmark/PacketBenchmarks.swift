@@ -193,7 +193,37 @@ enum PacketFixtures {
         return .replaceDrawing(AnnotationDrawing(strokes: items))
     }
 
-    static func sampleWorkspaceState(workspaceCount: Int, includeDashboards: Bool) -> WorkspaceState {
+    static func sampleBuildWorkflowRuns(count: Int, workspaceIDs: [UUID]) -> [BuildWorkflowRun] {
+        let fallbackID = workspaceIDs.first ?? UUID()
+        return (0..<count).map { index in
+            let workspaceID = workspaceIDs.isEmpty ? fallbackID : workspaceIDs[index % workspaceIDs.count]
+            let isInProgress = index == 0
+            return BuildWorkflowRun(
+                workspaceID: workspaceID,
+                workspaceName: "made-workspace-\(index % max(1, workspaceIDs.count))",
+                repository: "joeblau/made",
+                runID: 100_000 + index,
+                attempt: 1,
+                branch: "feat/perf-benchmark-\(index % 5)",
+                workflow: "Apple Build & Test",
+                title: "Measure wire packet overhead and cold start latency #\(index)",
+                state: BuildActivityState(
+                    status: isInProgress ? "in_progress" : "completed",
+                    conclusion: isInProgress ? nil : (index.isMultiple(of: 7) ? "failure" : "success"),
+                    startedAt: fixedDate - Double(index * 180),
+                    finishedAt: isInProgress ? nil : fixedDate - Double(index * 180) + 95,
+                    checkedAt: fixedDate
+                )
+            )
+        }
+    }
+
+    static func sampleWorkspaceState(
+        workspaceCount: Int,
+        includeDashboards: Bool,
+        workflowRunCount: Int = 0,
+        actionsRunCount: Int = 20
+    ) -> WorkspaceState {
         let workspaces = (0..<workspaceCount).map { idx in
             WorkspaceSummary(
                 id: UUID(),
@@ -206,11 +236,24 @@ enum PacketFixtures {
                 selectedTabID: nil
             )
         }
+        let workflowRuns: [BuildWorkflowRun]? = workflowRunCount > 0
+            ? sampleBuildWorkflowRuns(count: workflowRunCount, workspaceIDs: workspaces.map(\.id))
+            : nil
+        let actionsSnapshot: ActionsDashboardSnapshot?
+        if includeDashboards {
+            if let workflowRuns {
+                actionsSnapshot = ActionsDashboardSnapshot(runs: workflowRuns, updatedAt: fixedDate)
+            } else {
+                actionsSnapshot = sampleActionsSnapshot(runCount: actionsRunCount)
+            }
+        } else {
+            actionsSnapshot = nil
+        }
         return WorkspaceState(
             workspaces: workspaces,
             selectedWorkspaceID: workspaces.first?.id,
-            workflowRuns: nil,
-            actionsDashboard: includeDashboards ? sampleActionsSnapshot(runCount: 20) : nil,
+            workflowRuns: workflowRuns,
+            actionsDashboard: actionsSnapshot,
             usageDashboard: includeDashboards ? sampleUsageSnapshot() : nil,
             runnersDashboard: includeDashboards ? sampleRunnersSnapshot(count: 32) : nil
         )
@@ -418,6 +461,16 @@ enum PacketBenchmarks {
             measureZlib: true
         )
 
+        let typicalInspector = PacketFixtures.sampleCopilotInspector(rowsPerList: 20)
+        let typicalInspectorEncoded = CopilotSync.encode(typicalInspector)!
+        recordFramePacket(
+            "packets.framelink.copilot_inspector_typical",
+            description: "FrameLink Copilot inspector typical (20 actions + 20 tasks + 20 PRs)",
+            rawPayloadBytes: typicalInspectorEncoded.count,
+            packet: .kneeboardInspector(typicalInspector),
+            measureZlib: true
+        )
+
         let fullInspector = PacketFixtures.sampleCopilotInspector(rowsPerList: 100)
         let fullInspectorEncoded = CopilotSync.encode(fullInspector)!
         recordFramePacket(
@@ -528,6 +581,28 @@ enum PacketBenchmarks {
                 "max_message_bytes": .int(PeerSyncAuthenticator.maxMessageBytes),
                 "cap_utilization_pct": .double(roundMetric(
                     Double(wsTypicalWire.count) / Double(PeerSyncAuthenticator.maxMessageBytes) * 100.0
+                )),
+            ]
+        )
+
+        let wsReal60 = SyncMessage.workspaceState(
+            PacketFixtures.sampleWorkspaceState(workspaceCount: 7, includeDashboards: true, workflowRunCount: 60)
+        )
+        let wsReal60JSON = try encoder.encode(wsReal60)
+        let wsReal60Wire = sender.sealMessage(wsReal60JSON)!
+        recorder.recordWirePacket(
+            "packets.peersync.workspace_state_real_60runs",
+            category: "PeerSync Wire Size",
+            description: "Realistic WorkspaceState (7 ws + 60 workflow runs + 3 dashboards) base64-wrapped in PeerSync envelope",
+            payloadBytes: wsReal60JSON.count,
+            serializedBytes: wsReal60JSON.count,
+            wireBytes: wsReal60Wire.count,
+            zlibPayloadBytes: zlibCompressedSize(wsReal60JSON),
+            extra: [
+                "workflow_runs": .int(60),
+                "max_message_bytes": .int(PeerSyncAuthenticator.maxMessageBytes),
+                "cap_utilization_pct": .double(roundMetric(
+                    Double(wsReal60Wire.count) / Double(PeerSyncAuthenticator.maxMessageBytes) * 100.0
                 )),
             ]
         )
@@ -760,6 +835,8 @@ enum PacketBenchmarks {
             bytes: worstActionsASCII.count
         )
 
+        let zwjEmoji = "👨‍👩‍👧‍👦"
+
         let worstActionsUTF8 = try encoder.encode(ActivityEnvelope(
             attributes: SchemeAttributes(urlScheme: String(repeating: "a", count: 32)),
             contentState: makeWorstActions(char: "🚀").activityProjection
@@ -770,26 +847,40 @@ enum PacketBenchmarks {
             bytes: worstActionsUTF8.count
         )
 
-        let worstUsageProviders = (0..<3).map { idx in
-            UsageDashboardProviderSummary(
-                id: String(repeating: "p", count: 32) + "\(idx)",
-                name: String(repeating: "🚀", count: 40),
-                estimatedCost: 9_999.99,
-                totalTokens: 999_999_999,
-                planName: String(repeating: "🚀", count: 40),
-                plan: UsageDashboardUtilization(utilization: 0.99, resetAt: PacketFixtures.fixedDate, updatedAt: PacketFixtures.fixedDate),
-                windowName: String(repeating: "🚀", count: 40),
-                window: UsageDashboardUtilization(utilization: 0.88, resetAt: PacketFixtures.fixedDate, updatedAt: PacketFixtures.fixedDate)
-            )
-        }
-        let worstUsageUTF8 = try encoder.encode(ActivityEnvelope(
-            attributes: SchemeAttributes(urlScheme: "walkie"),
-            contentState: UsageDashboardSnapshot(
+        let worstActionsZWJ = try encoder.encode(ActivityEnvelope(
+            attributes: SchemeAttributes(urlScheme: String(repeating: "a", count: 32)),
+            contentState: makeWorstActions(char: zwjEmoji).activityProjection
+        ))
+        recordActivity(
+            "packets.activitykit.actions_worst_zwj",
+            description: "Actions Dashboard Live Activity JSON size (max 25-byte ZWJ family emoji bounds — tests 4,096 B overflow)",
+            bytes: worstActionsZWJ.count
+        )
+
+        func makeWorstUsage(char: String) -> UsageDashboardSnapshot {
+            let providers = (0..<3).map { idx in
+                UsageDashboardProviderSummary(
+                    id: String(repeating: "p", count: 32) + "\(idx)",
+                    name: String(repeating: char, count: 40),
+                    estimatedCost: 9_999.99,
+                    totalTokens: 999_999_999,
+                    planName: String(repeating: char, count: 40),
+                    plan: UsageDashboardUtilization(utilization: 0.99, resetAt: PacketFixtures.fixedDate, updatedAt: PacketFixtures.fixedDate),
+                    windowName: String(repeating: char, count: 40),
+                    window: UsageDashboardUtilization(utilization: 0.88, resetAt: PacketFixtures.fixedDate, updatedAt: PacketFixtures.fixedDate)
+                )
+            }
+            return UsageDashboardSnapshot(
                 updatedAt: PacketFixtures.fixedDate,
                 estimatedCost: 9_999.99,
                 totalTokens: 999_999_999,
-                providers: worstUsageProviders
-            ).activityProjection
+                providers: providers
+            )
+        }
+
+        let worstUsageUTF8 = try encoder.encode(ActivityEnvelope(
+            attributes: SchemeAttributes(urlScheme: "walkie"),
+            contentState: makeWorstUsage(char: "🚀").activityProjection
         ))
         recordActivity(
             "packets.activitykit.usage_worst_utf8",
@@ -797,11 +888,20 @@ enum PacketBenchmarks {
             bytes: worstUsageUTF8.count
         )
 
-        let worstRunnersUTF8 = try encoder.encode(ActivityEnvelope(
+        let worstUsageZWJ = try encoder.encode(ActivityEnvelope(
             attributes: SchemeAttributes(urlScheme: "walkie"),
-            contentState: RunnersDashboardSnapshot(
+            contentState: makeWorstUsage(char: zwjEmoji).activityProjection
+        ))
+        recordActivity(
+            "packets.activitykit.usage_worst_zwj",
+            description: "Usage Dashboard Live Activity JSON size (max 25-byte ZWJ family emoji bounds — tests 4,096 B overflow)",
+            bytes: worstUsageZWJ.count
+        )
+
+        func makeWorstRunners(char: String) -> RunnersDashboardSnapshot {
+            RunnersDashboardSnapshot(
                 enterpriseID: "openblau",
-                enterpriseName: String(repeating: "🚀", count: 60),
+                enterpriseName: String(repeating: char, count: 60),
                 totalCount: 100,
                 idleCount: 50,
                 busyCount: 40,
@@ -809,19 +909,34 @@ enum PacketBenchmarks {
                 runners: (0..<3).map {
                     RunnersDashboardRunner(
                         id: $0,
-                        name: String(repeating: "🚀", count: 48),
-                        operatingSystem: String(repeating: "🚀", count: 16),
-                        status: String(repeating: "🚀", count: 16),
+                        name: String(repeating: char, count: 48),
+                        operatingSystem: String(repeating: char, count: 16),
+                        status: String(repeating: char, count: 16),
                         busy: true
                     )
                 },
                 updatedAt: PacketFixtures.fixedDate
-            ).activityProjection
+            )
+        }
+
+        let worstRunnersUTF8 = try encoder.encode(ActivityEnvelope(
+            attributes: SchemeAttributes(urlScheme: "walkie"),
+            contentState: makeWorstRunners(char: "🚀").activityProjection
         ))
         recordActivity(
             "packets.activitykit.runners_worst_utf8",
             description: "Runners Dashboard Live Activity JSON size (max 4-byte UTF-8 bounds)",
             bytes: worstRunnersUTF8.count
+        )
+
+        let worstRunnersZWJ = try encoder.encode(ActivityEnvelope(
+            attributes: SchemeAttributes(urlScheme: "walkie"),
+            contentState: makeWorstRunners(char: zwjEmoji).activityProjection
+        ))
+        recordActivity(
+            "packets.activitykit.runners_worst_zwj",
+            description: "Runners Dashboard Live Activity JSON size (max 25-byte ZWJ family emoji bounds — tests 4,096 B overflow)",
+            bytes: worstRunnersZWJ.count
         )
 
         let buildPayload = try encoder.encode(ActivityEnvelope(
@@ -849,6 +964,31 @@ enum PacketBenchmarks {
             bytes: buildPayload.count
         )
 
+        let buildWorstUTF8 = try encoder.encode(ActivityEnvelope(
+            attributes: BuildAttributesPayload(
+                runKey: "joeblau/made/123456789/1",
+                workspaceName: String(repeating: "🚀", count: 100),
+                repository: String(repeating: "🚀", count: 100),
+                branch: String(repeating: "🚀", count: 200),
+                workflow: String(repeating: "🚀", count: 120),
+                title: String(repeating: "🚀", count: 200),
+                runID: 123_456_789,
+                attempt: 1
+            ),
+            contentState: BuildActivityState(
+                status: "completed",
+                conclusion: "success",
+                startedAt: PacketFixtures.fixedDate,
+                finishedAt: PacketFixtures.fixedDate + 180,
+                checkedAt: PacketFixtures.fixedDate + 180
+            )
+        ))
+        recordActivity(
+            "packets.activitykit.build_worst_utf8",
+            description: "Build Live Activity JSON size (max 4-byte UTF-8 emoji bounds)",
+            bytes: buildWorstUTF8.count
+        )
+
         let copilotTypical = try encoder.encode(ActivityEnvelope(
             attributes: CopilotAttributesPayload(sessionName: "MacBook Pro — Pilot"),
             contentState: CopilotStatePayload(isConnected: true, title: "made · main", updatedAt: PacketFixtures.fixedDate)
@@ -857,6 +997,17 @@ enum PacketBenchmarks {
             "packets.activitykit.copilot_typical",
             description: "Copilot Live Activity JSON size (typical; note sessionName/title currently uncapped)",
             bytes: copilotTypical.count
+        )
+
+        let worstCopilotTitle = String(repeating: "🚀", count: CopilotSync.maxDetailLength)
+        let copilotWorstUTF8 = try encoder.encode(ActivityEnvelope(
+            attributes: CopilotAttributesPayload(sessionName: worstCopilotTitle),
+            contentState: CopilotStatePayload(isConnected: true, title: worstCopilotTitle, updatedAt: PacketFixtures.fixedDate)
+        ))
+        recordActivity(
+            "packets.activitykit.copilot_worst_utf8",
+            description: "Copilot Live Activity JSON size (512-char 4-byte UTF-8 title mirrored in sessionName & title — tests uncapped 4,096 B overflow)",
+            bytes: copilotWorstUTF8.count
         )
     }
 }

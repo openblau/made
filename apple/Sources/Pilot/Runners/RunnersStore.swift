@@ -107,9 +107,13 @@ final class RunnersStore {
     var isRefreshing: Bool { selectedScopeID.map { refreshing.contains($0) } ?? false }
     var visibleRunners: [GitHubRunner] {
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else { return snapshot.runners }
         return snapshot.runners.filter { runner in
-            query.isEmpty || ([displayName(for: runner), runner.name, runner.platform, runner.state.rawValue]
-                + runner.labels.map(\.name)).contains { $0.localizedCaseInsensitiveContains(query) }
+            displayName(for: runner).localizedCaseInsensitiveContains(query)
+                || runner.name.localizedCaseInsensitiveContains(query)
+                || runner.platform.localizedCaseInsensitiveContains(query)
+                || runner.state.rawValue.localizedCaseInsensitiveContains(query)
+                || runner.labels.contains { $0.name.localizedCaseInsensitiveContains(query) }
         }
     }
 

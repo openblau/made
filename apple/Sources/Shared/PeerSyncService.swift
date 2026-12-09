@@ -30,7 +30,7 @@ final class PeerSyncService: NSObject, @unchecked Sendable {
     private(set) var statusText = "Idle"
     private(set) var pairingRequest: PeerSyncPairingRequest?
 
-    var onReceive: (@MainActor (SyncMessage) -> Void)?
+    @ObservationIgnored var onReceive: (@MainActor (SyncMessage) -> Void)?
 
     private let role: Role
     private let peerID: MCPeerID
@@ -49,20 +49,21 @@ final class PeerSyncService: NSObject, @unchecked Sendable {
         label: "app.blau.peersync.transport",
         qos: .userInitiated
     )
-    private var advertiser: MCNearbyServiceAdvertiser?
-    private var browser: MCNearbyServiceBrowser?
-    private var reconnectWork: DispatchWorkItem?
-    private var pairingTimeoutWork: DispatchWorkItem?
-    private var authenticationTimeoutWork: DispatchWorkItem?
-    private var earlyFrames = PeerSyncEarlyFrameBuffer<MCPeerID>()
-    private var running = false
-    private var authenticator: PeerSyncAuthenticator
-    private var pendingPairing: PendingPairing?
+    @ObservationIgnored private var advertiser: MCNearbyServiceAdvertiser?
+    @ObservationIgnored private var browser: MCNearbyServiceBrowser?
+    @ObservationIgnored private var reconnectWork: DispatchWorkItem?
+    @ObservationIgnored private var pairingTimeoutWork: DispatchWorkItem?
+    @ObservationIgnored private var authenticationTimeoutWork: DispatchWorkItem?
+    @ObservationIgnored private var earlyFrames = PeerSyncEarlyFrameBuffer<MCPeerID>()
+    @ObservationIgnored private var running = false
+    @ObservationIgnored private var authenticator: PeerSyncAuthenticator
+    @ObservationIgnored private var pendingPairing: PendingPairing?
     /// Where identity rotations come from; `nil` for an ephemeral identity
     /// that must never adopt the device key.
     private let identityChanges: DeviceIdentity.ChangeSource?
     @ObservationIgnored private var identityObserver: (any NSObjectProtocol)?
-    private var activePeer: MCPeerID?
+    @ObservationIgnored private var activePeer: MCPeerID?
+    @ObservationIgnored private var activePeerList: [MCPeerID] = []
 
     private static let serviceType = "blau-sync"
     private static let identityDiscoveryKey = "identity"
@@ -219,7 +220,7 @@ final class PeerSyncService: NSObject, @unchecked Sendable {
 
     func send(_ message: SyncMessage, reliable: Bool = true) {
         transportQueue.async { [weak self] in
-            guard let self, let data = try? self.encoder.encode(message) else { return }
+            guard let self, let data = try? message.encodeWire(using: self.encoder) else { return }
             self.sendAuthenticated(data, mode: reliable ? .reliable : .unreliable)
         }
     }
@@ -230,7 +231,7 @@ final class PeerSyncService: NSObject, @unchecked Sendable {
     /// This is a transport result, not an acknowledgement from the remote UI.
     func sendReliably(_ message: SyncMessage) async -> Bool {
         await PeerSyncReliableSend.perform(on: transportQueue) { [weak self] in
-            guard let self, let data = try? self.encoder.encode(message) else { return false }
+            guard let self, let data = try? message.encodeWire(using: self.encoder) else { return false }
             return self.sendAuthenticated(data, mode: .reliable)
         }
     }
@@ -339,6 +340,7 @@ final class PeerSyncService: NSObject, @unchecked Sendable {
         pendingPairing?.completion(false)
         pendingPairing = nil
         activePeer = nil
+        activePeerList.removeAll(keepingCapacity: true)
         authenticator.resetSession()
         DispatchQueue.main.async { [weak self] in
             self?.isConnected = false
@@ -366,11 +368,11 @@ final class PeerSyncService: NSObject, @unchecked Sendable {
 
     @discardableResult
     private func sendAuthenticated(_ data: Data, mode: MCSessionSendDataMode) -> Bool {
-        guard let activePeer,
-              transport.connectedPeers.contains(activePeer),
+        guard let activePeer, !activePeerList.isEmpty,
+              transport === session || transport.connectedPeers.contains(activePeer),
               let envelope = authenticator.sealMessage(data) else { return false }
         do {
-            try transport.send(envelope, toPeers: [activePeer], with: mode)
+            try transport.send(envelope, toPeers: activePeerList, with: mode)
             return true
         } catch {
             updateStatus("Could not send to Pilot: \(error.localizedDescription)")
@@ -379,7 +381,8 @@ final class PeerSyncService: NSObject, @unchecked Sendable {
     }
 
     private func sendRaw(_ data: Data, to peer: MCPeerID) {
-        try? transport.send(data, toPeers: [peer], with: .reliable)
+        let targets = (peer == activePeer && !activePeerList.isEmpty) ? activePeerList : [peer]
+        try? transport.send(data, toPeers: targets, with: .reliable)
     }
 
     private func updateStatus(_ status: String) {
@@ -495,6 +498,7 @@ final class PeerSyncService: NSObject, @unchecked Sendable {
         authenticationTimeoutWork?.cancel()
         authenticationTimeoutWork = nil
         activePeer = nil
+        activePeerList.removeAll(keepingCapacity: true)
         authenticator.resetSession()
         earlyFrames.removeAll()
         // `cancelConnectPeer` alone may not drop an already-connected peer.
@@ -559,10 +563,12 @@ private extension PeerSyncService {
                 return
             }
             activePeer = peerID
+            activePeerList = [peerID]
             guard let hello = authenticator.beginSession() else {
                 updateStatus("Rejected unpaired sync peer")
                 transport.cancelConnectPeer(peerID)
                 activePeer = nil
+                activePeerList.removeAll(keepingCapacity: true)
                 earlyFrames.discard(peerID)
                 return
             }
@@ -582,6 +588,7 @@ private extension PeerSyncService {
                 authenticationTimeoutWork?.cancel()
                 authenticationTimeoutWork = nil
                 activePeer = nil
+                activePeerList.removeAll(keepingCapacity: true)
                 authenticator.resetSession()
                 DispatchQueue.main.async { [weak self] in
                     self?.isConnected = false
@@ -620,7 +627,7 @@ private extension PeerSyncService {
 
         case .message(let payload):
             guard authenticator.isAuthenticated,
-                  let message = try? decoder.decode(SyncMessage.self, from: payload) else {
+                  let message = try? SyncMessage.decodeWire(payload, using: decoder) else {
                 updateStatus("Rejected invalid sync message")
                 return
             }

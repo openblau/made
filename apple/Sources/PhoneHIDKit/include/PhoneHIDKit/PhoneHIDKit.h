@@ -43,6 +43,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)cancelConnectionRequestWithAddress:(NSString *)address NS_SWIFT_NAME(cancelConnectionRequest(address:));
 
 - (BOOL)sendReport:(NSData *)report toPeerWithAddress:(NSString *)address error:(NSError **)error;
+- (void)sendReport:(NSData *)report
+ toPeerWithAddress:(NSString *)address
+        completion:(void (^ _Nullable)(NSError * _Nullable error))completion;
 
 - (NSArray<NSString *> *)connectedPeerAddresses;
 

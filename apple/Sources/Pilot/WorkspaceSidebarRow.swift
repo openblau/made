@@ -35,13 +35,14 @@ struct WorkspaceGaugeArc {
 
 @MainActor
 final class WorkspaceGaugeView: NSButton {
-    var running = 0 { didSet { needsDisplay = true } }
-    var started = 0 { didSet { needsDisplay = true } }
+    var running = 0 { didSet { if running != oldValue { needsDisplay = true } } }
+    var started = 0 { didSet { if started != oldValue { needsDisplay = true } } }
     var onJump: (() -> Void)?
     /// The ring's outer edge meets the view bounds, so the gauge and the
     /// open-task badge beside it are circles of the same radius.
     static let diameter = WorkspaceOpenTaskBadgeView.diameter
     static let lineWidth: CGFloat = 3
+    private static let digitFont = NSFont.monospacedDigitSystemFont(ofSize: 8, weight: .medium)
     /// True on a selected (accent-filled) sidebar row, where label colours
     /// switch to white so the fraction stays legible.
     var isEmphasized = false { didSet { if oldValue != isEmphasized { needsDisplay = true } } }
@@ -72,7 +73,7 @@ final class WorkspaceGaugeView: NSButton {
         progressColor.setStroke()
         path.stroke()
         let text = "\(running)/\(started)" as NSString
-        let attributes: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedDigitSystemFont(ofSize: 8, weight: .medium), .foregroundColor: isEmphasized ? NSColor.white : NSColor.labelColor]
+        let attributes: [NSAttributedString.Key: Any] = [.font: Self.digitFont, .foregroundColor: isEmphasized ? NSColor.white : NSColor.labelColor]
         let size = text.size(withAttributes: attributes)
         text.draw(at: NSPoint(x: bounds.midX - size.width / 2, y: bounds.midY - size.height / 2), withAttributes: attributes)
     }
@@ -87,7 +88,7 @@ final class WorkspaceOpenTaskBadgeView: NSButton {
     static let horizontalPadding: CGFloat = 5
     static let maximumDisplayedCount = 99
 
-    var count = 0 { didSet { update() } }
+    var count = 0 { didSet { if count != oldValue { update() } } }
     var onOpen: (() -> Void)?
     /// True on a selected (accent-filled) sidebar row: translucent white fill
     /// with white digits instead of the subtle label-tinted fill.
@@ -98,7 +99,7 @@ final class WorkspaceOpenTaskBadgeView: NSButton {
         return value > maximumDisplayedCount ? "\(maximumDisplayedCount)+" : "\(value)"
     }
 
-    private static var font: NSFont { NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold) }
+    private static let font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
 
     override init(frame: NSRect) {
         super.init(frame: frame)

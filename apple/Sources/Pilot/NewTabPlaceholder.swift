@@ -1076,8 +1076,7 @@ private final class NewTabRowView: NSView {
         layer?.cornerRadius = 8
         icon.imageScaling = .scaleProportionallyDown
         icon.contentTintColor = .labelColor
-        chevron.image = NSImage(systemSymbolName: "chevron.right", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 11, weight: .semibold))
+        chevron.image = PilotSymbolCache.image(named: "chevron.right", pointSize: 11, weight: .semibold)
         chevron.contentTintColor = .tertiaryLabelColor
         for label in [title, detail] {
             label.maximumNumberOfLines = 1
@@ -1094,8 +1093,10 @@ private final class NewTabRowView: NSView {
     func configure(_ row: NewTabRow, highlighted: Bool) {
         self.row = row
         let zoom = CGFloat(PilotUIZoomController.shared.factor)
-        title.baseFontSize = row.isHeader ? 11 : 13
-        title.fontWeight = row.isHeader ? .semibold : (row.serverIsLive == nil ? .regular : .medium)
+        title.configureFont(
+            size: row.isHeader ? 11 : 13,
+            weight: row.isHeader ? .semibold : (row.serverIsLive == nil ? .regular : .medium)
+        )
         title.textColor = row.isHeader ? .secondaryLabelColor : .labelColor
         title.stringValue = row.title
         detail.stringValue = row.detail ?? ""
@@ -1103,8 +1104,7 @@ private final class NewTabRowView: NSView {
         if let asset = row.asset {
             icon.image = NSImage(named: asset)
         } else if let symbol = row.symbol {
-            icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
-                .withSymbolConfiguration(.init(pointSize: 15 * zoom, weight: .regular))
+            icon.image = PilotSymbolCache.image(named: symbol, pointSize: 15 * zoom, weight: .regular)
         } else {
             icon.image = nil
         }

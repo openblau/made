@@ -101,7 +101,9 @@ struct DroneHello: Codable, Equatable, Sendable {
         else { throw DroneProtocolError.negotiationFailed }
         return DroneHello(
             supportedVersions: [DroneLimits.protocolVersion],
-            capabilities: capabilities.filter { $0 == "terminal.v1" || $0 == "tools.v1" },
+            capabilities: capabilities.filter {
+                $0 == "terminal.v1" || $0 == "tools.v1" || $0 == "binary.v1"
+            },
             selectedVersion: DroneLimits.protocolVersion
         )
     }
@@ -545,11 +547,25 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
 }
 
 enum DroneProtocolCodec {
+    static let binaryFrameMagic: UInt8 = 0x01
+
+    private final class LockedCoders: @unchecked Sendable {
+        let lock = NSLock()
+        let encoder: JSONEncoder
+        let decoder = JSONDecoder()
+
+        init() {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+            self.encoder = encoder
+        }
+    }
+
+    private static let coders = LockedCoders()
+
     static func encode(_ envelope: DroneEnvelope) throws -> Data {
         try envelope.validate()
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        let data = try encoder.encode(envelope)
+        let data = try coders.lock.withLock { try coders.encoder.encode(envelope) }
         guard data.count <= DroneLimits.maxEnvelopeBytes else {
             throw DroneProtocolError.messageTooLarge
         }
@@ -561,16 +577,48 @@ enum DroneProtocolCodec {
         guard data.count <= DroneLimits.maxEnvelopeBytes else {
             throw DroneProtocolError.messageTooLarge
         }
-        let envelope = try JSONDecoder().decode(DroneEnvelope.self, from: data)
+        let envelope = try coders.lock.withLock { try coders.decoder.decode(DroneEnvelope.self, from: data) }
+        try envelope.validate()
+        return envelope
+    }
+
+    /// Encodes binary-heavy PTY and tool envelopes into compact framing when
+    /// both peers negotiated `"binary.v1"`, falling back to JSON v1 for small
+    /// control messages.
+    static func encodeNegotiated(_ envelope: DroneEnvelope, allowBinary: Bool) throws -> Data {
+        guard allowBinary else { return try encode(envelope) }
+        try envelope.validate()
+        if let binary = try encodeBinaryIfSupported(envelope) {
+            guard binary.count <= DroneLimits.maxEnvelopeBytes else {
+                throw DroneProtocolError.messageTooLarge
+            }
+            return binary
+        }
+        let data = try coders.lock.withLock { try coders.encoder.encode(envelope) }
+        guard data.count <= DroneLimits.maxEnvelopeBytes else {
+            throw DroneProtocolError.messageTooLarge
+        }
+        return data
+    }
+
+    static func decodeNegotiated(_ data: Data, allowBinary: Bool) throws -> DroneEnvelope {
+        guard !data.isEmpty else { throw DroneProtocolError.malformedMessage }
+        guard data.count <= DroneLimits.maxEnvelopeBytes else {
+            throw DroneProtocolError.messageTooLarge
+        }
+        if allowBinary, data[data.startIndex] == binaryFrameMagic {
+            let envelope = try decodeBinary(data)
+            try envelope.validate()
+            return envelope
+        }
+        let envelope = try coders.lock.withLock { try coders.decoder.decode(DroneEnvelope.self, from: data) }
         try envelope.validate()
         return envelope
     }
 
     static func encodeHello(_ hello: DroneHello) throws -> Data {
         try hello.validate()
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        let data = try encoder.encode(hello)
+        let data = try coders.lock.withLock { try coders.encoder.encode(hello) }
         guard data.count <= DroneLimits.maxHandshakeBytes else {
             throw DroneProtocolError.messageTooLarge
         }
@@ -581,9 +629,377 @@ enum DroneProtocolCodec {
         guard !data.isEmpty, data.count <= DroneLimits.maxHandshakeBytes else {
             throw DroneProtocolError.malformedMessage
         }
-        let hello = try JSONDecoder().decode(DroneHello.self, from: data)
+        let hello = try coders.lock.withLock { try coders.decoder.decode(DroneHello.self, from: data) }
         try hello.validate()
         return hello
+    }
+
+    private enum BinaryKind: UInt8 {
+        case output = 1
+        case input = 2
+        case toolOutput = 3
+        case toolReadResult = 4
+        case toolEdit = 5
+    }
+
+    private static let leaseBinaryBytes = 88
+
+    private static func encodeBinaryIfSupported(_ envelope: DroneEnvelope) throws -> Data? {
+        switch (envelope.kind, envelope.body) {
+        case (.output, .output(let body)):
+            guard let sessionID = envelope.sessionID else { return nil }
+            var out = Data(capacity: 36 + body.data.count)
+            out.append(binaryFrameMagic)
+            out.append(BinaryKind.output.rawValue)
+            out.append(body.isFinal ? 1 : 0)
+            out.append(0)
+            appendUUID(sessionID.rawValue, to: &out)
+            appendBE64(body.sequence, to: &out)
+            appendBE64(body.offset, to: &out)
+            out.append(body.data)
+            return out
+
+        case (.input, .input(let body)):
+            guard let requestID = envelope.requestID, let sessionID = envelope.sessionID else { return nil }
+            var out = Data(capacity: 36 + body.data.count)
+            out.append(binaryFrameMagic)
+            out.append(BinaryKind.input.rawValue)
+            out.append(0)
+            out.append(0)
+            appendUUID(requestID, to: &out)
+            appendUUID(sessionID.rawValue, to: &out)
+            out.append(body.data)
+            return out
+
+        case (.toolOutput, .toolOutput(let body)):
+            guard let requestID = envelope.requestID,
+                  let lease = envelope.lease,
+                  let key = envelope.idempotencyKey
+            else { return nil }
+            let keyBytes = Data(key.utf8)
+            guard let keyLength = UInt16(exactly: keyBytes.count) else { return nil }
+            let streamTag: UInt8 = switch body.stream {
+            case .standardOutput: 1
+            case .standardError: 2
+            case .diff: 3
+            }
+            var out = Data(capacity: 4 + 16 + leaseBinaryBytes + 16 + 2 + keyBytes.count + body.data.count)
+            out.append(binaryFrameMagic)
+            out.append(BinaryKind.toolOutput.rawValue)
+            out.append(streamTag)
+            out.append(body.truncated ? 1 : 0)
+            appendUUID(requestID, to: &out)
+            appendLease(lease, to: &out)
+            appendBE64(body.sequence, to: &out)
+            appendBE64(body.offset, to: &out)
+            appendBE16(keyLength, to: &out)
+            out.append(keyBytes)
+            out.append(body.data)
+            return out
+
+        case (.toolReadResult, .toolReadResult(let body)):
+            guard let requestID = envelope.requestID,
+                  let lease = envelope.lease,
+                  let key = envelope.idempotencyKey
+            else { return nil }
+            let keyBytes = Data(key.utf8)
+            guard let keyLength = UInt16(exactly: keyBytes.count) else { return nil }
+            var out = Data(capacity: 4 + 16 + leaseBinaryBytes + 2 + keyBytes.count + body.data.count)
+            out.append(binaryFrameMagic)
+            out.append(BinaryKind.toolReadResult.rawValue)
+            out.append(body.truncated ? 1 : 0)
+            out.append(0)
+            appendUUID(requestID, to: &out)
+            appendLease(lease, to: &out)
+            appendBE16(keyLength, to: &out)
+            out.append(keyBytes)
+            out.append(body.data)
+            return out
+
+        case (.toolEdit, .toolEdit(let body)):
+            guard let requestID = envelope.requestID,
+                  let lease = envelope.lease,
+                  let key = envelope.idempotencyKey
+            else { return nil }
+            let keyBytes = Data(key.utf8)
+            let pathBytes = Data(body.path.utf8)
+            let shaBytes = body.expectedSHA256.map { Data($0.utf8) }
+            guard let keyLength = UInt16(exactly: keyBytes.count),
+                  let pathLength = UInt16(exactly: pathBytes.count),
+                  let oldLength = UInt32(exactly: body.oldData.count),
+                  let newLength = UInt32(exactly: body.newData.count),
+                  shaBytes == nil || shaBytes?.count == 64
+            else { return nil }
+            var out = Data(
+                capacity: 4 + 16 + leaseBinaryBytes + 2 + keyBytes.count + 2 + pathBytes.count
+                    + (shaBytes?.count ?? 0) + 8 + body.oldData.count + body.newData.count
+            )
+            out.append(binaryFrameMagic)
+            out.append(BinaryKind.toolEdit.rawValue)
+            out.append(shaBytes != nil ? 1 : 0)
+            out.append(0)
+            appendUUID(requestID, to: &out)
+            appendLease(lease, to: &out)
+            appendBE16(keyLength, to: &out)
+            out.append(keyBytes)
+            appendBE16(pathLength, to: &out)
+            out.append(pathBytes)
+            if let shaBytes { out.append(shaBytes) }
+            appendBE32(oldLength, to: &out)
+            out.append(body.oldData)
+            appendBE32(newLength, to: &out)
+            out.append(body.newData)
+            return out
+
+        default:
+            return nil
+        }
+    }
+
+    private static func decodeBinary(_ data: Data) throws -> DroneEnvelope {
+        guard data.count >= 4 else { throw DroneProtocolError.malformedMessage }
+        let base = data.startIndex
+        guard data[base] == binaryFrameMagic,
+              let kind = BinaryKind(rawValue: data[base + 1])
+        else { throw DroneProtocolError.malformedMessage }
+        let b2 = data[base + 2]
+        let b3 = data[base + 3]
+
+        switch kind {
+        case .output:
+            guard data.count >= 36, b2 <= 1, b3 == 0 else { throw DroneProtocolError.malformedMessage }
+            let payloadCount = data.count - 36
+            guard payloadCount <= DroneLimits.maxOutputChunkBytes else {
+                throw DroneProtocolError.malformedMessage
+            }
+            let sessionID = DroneSessionID(rawValue: readUUID(data, at: base + 4))
+            let sequence = readBE64(data, at: base + 20)
+            let offset = readBE64(data, at: base + 28)
+            let payload = Data(data[(base + 36)...])
+            return DroneEnvelope(
+                kind: .output,
+                sessionID: sessionID,
+                body: .output(DroneOutputBody(
+                    sequence: sequence,
+                    offset: offset,
+                    data: payload,
+                    isFinal: b2 == 1
+                ))
+            )
+
+        case .input:
+            guard data.count >= 36, b2 == 0, b3 == 0 else { throw DroneProtocolError.malformedMessage }
+            let payloadCount = data.count - 36
+            guard payloadCount > 0, payloadCount <= DroneLimits.maxInputBytes else {
+                throw DroneProtocolError.malformedMessage
+            }
+            let requestID = readUUID(data, at: base + 4)
+            let sessionID = DroneSessionID(rawValue: readUUID(data, at: base + 20))
+            let payload = Data(data[(base + 36)...])
+            return DroneEnvelope(
+                kind: .input,
+                requestID: requestID,
+                sessionID: sessionID,
+                body: .input(DroneInputBody(data: payload))
+            )
+
+        case .toolOutput:
+            guard b3 <= 1 else { throw DroneProtocolError.malformedMessage }
+            let stream: DroneToolStream
+            switch b2 {
+            case 1: stream = .standardOutput
+            case 2: stream = .standardError
+            case 3: stream = .diff
+            default: throw DroneProtocolError.malformedMessage
+            }
+            let headerEnd = base + 4 + 16 + leaseBinaryBytes + 16 + 2
+            guard data.endIndex >= headerEnd else { throw DroneProtocolError.malformedMessage }
+            let requestID = readUUID(data, at: base + 4)
+            let lease = readLease(data, at: base + 20)
+            let sequence = readBE64(data, at: base + 108)
+            let offset = readBE64(data, at: base + 116)
+            let keyLen = Int(readBE16(data, at: base + 124))
+            guard keyLen <= 128, data.endIndex >= headerEnd + keyLen else {
+                throw DroneProtocolError.malformedMessage
+            }
+            guard let key = String(data: data[headerEnd ..< (headerEnd + keyLen)], encoding: .utf8) else {
+                throw DroneProtocolError.malformedMessage
+            }
+            let payloadStart = headerEnd + keyLen
+            let payloadCount = data.endIndex - payloadStart
+            guard payloadCount > 0, payloadCount <= DroneLimits.maxOutputChunkBytes else {
+                throw DroneProtocolError.resourceLimit
+            }
+            let payload = Data(data[payloadStart...])
+            return DroneEnvelope(
+                kind: .toolOutput,
+                requestID: requestID,
+                lease: lease,
+                idempotencyKey: key,
+                body: .toolOutput(DroneToolOutputBody(
+                    sequence: sequence,
+                    offset: offset,
+                    stream: stream,
+                    data: payload,
+                    truncated: b3 == 1
+                ))
+            )
+
+        case .toolReadResult:
+            guard b2 <= 1, b3 == 0 else { throw DroneProtocolError.malformedMessage }
+            let headerEnd = base + 4 + 16 + leaseBinaryBytes + 2
+            guard data.endIndex >= headerEnd else { throw DroneProtocolError.malformedMessage }
+            let requestID = readUUID(data, at: base + 4)
+            let lease = readLease(data, at: base + 20)
+            let keyLen = Int(readBE16(data, at: base + 108))
+            guard keyLen <= 128, data.endIndex >= headerEnd + keyLen else {
+                throw DroneProtocolError.malformedMessage
+            }
+            guard let key = String(data: data[headerEnd ..< (headerEnd + keyLen)], encoding: .utf8) else {
+                throw DroneProtocolError.malformedMessage
+            }
+            let payloadStart = headerEnd + keyLen
+            let payloadCount = data.endIndex - payloadStart
+            guard payloadCount <= DroneLimits.maxToolReadBytes else {
+                throw DroneProtocolError.resourceLimit
+            }
+            let payload = Data(data[payloadStart...])
+            return DroneEnvelope(
+                kind: .toolReadResult,
+                requestID: requestID,
+                lease: lease,
+                idempotencyKey: key,
+                body: .toolReadResult(DroneToolReadResult(
+                    data: payload,
+                    truncated: b2 == 1
+                ))
+            )
+
+        case .toolEdit:
+            guard b2 <= 1, b3 == 0 else { throw DroneProtocolError.malformedMessage }
+            let hasSHA = b2 == 1
+            var cursor = base + 4 + 16 + leaseBinaryBytes
+            guard data.endIndex >= cursor + 2 else { throw DroneProtocolError.malformedMessage }
+            let requestID = readUUID(data, at: base + 4)
+            let lease = readLease(data, at: base + 20)
+            let keyLen = Int(readBE16(data, at: cursor))
+            cursor += 2
+            guard keyLen <= 128, data.endIndex >= cursor + keyLen + 2 else {
+                throw DroneProtocolError.malformedMessage
+            }
+            guard let key = String(data: data[cursor ..< (cursor + keyLen)], encoding: .utf8) else {
+                throw DroneProtocolError.malformedMessage
+            }
+            cursor += keyLen
+            let pathLen = Int(readBE16(data, at: cursor))
+            cursor += 2
+            guard pathLen <= DroneLimits.maxToolPathBytes, data.endIndex >= cursor + pathLen else {
+                throw DroneProtocolError.malformedMessage
+            }
+            guard let path = String(data: data[cursor ..< (cursor + pathLen)], encoding: .utf8) else {
+                throw DroneProtocolError.malformedMessage
+            }
+            cursor += pathLen
+            var expectedSHA: String?
+            if hasSHA {
+                guard data.endIndex >= cursor + 64 else { throw DroneProtocolError.malformedMessage }
+                guard let sha = String(data: data[cursor ..< (cursor + 64)], encoding: .utf8) else {
+                    throw DroneProtocolError.malformedMessage
+                }
+                expectedSHA = sha
+                cursor += 64
+            }
+            guard data.endIndex >= cursor + 4 else { throw DroneProtocolError.malformedMessage }
+            let oldLen = Int(readBE32(data, at: cursor))
+            cursor += 4
+            guard oldLen > 0, oldLen <= DroneLimits.maxToolEditBytes,
+                  data.endIndex >= cursor + oldLen + 4
+            else { throw DroneProtocolError.resourceLimit }
+            let oldData = Data(data[cursor ..< (cursor + oldLen)])
+            cursor += oldLen
+            let newLen = Int(readBE32(data, at: cursor))
+            cursor += 4
+            guard newLen <= DroneLimits.maxToolEditBytes, data.endIndex == cursor + newLen else {
+                throw DroneProtocolError.resourceLimit
+            }
+            let newData = Data(data[cursor ..< (cursor + newLen)])
+            return DroneEnvelope(
+                kind: .toolEdit,
+                requestID: requestID,
+                lease: lease,
+                idempotencyKey: key,
+                body: .toolEdit(DroneToolEditRequest(
+                    path: path,
+                    expectedSHA256: expectedSHA,
+                    oldData: oldData,
+                    newData: newData
+                ))
+            )
+        }
+    }
+
+    private static func appendUUID(_ uuid: UUID, to data: inout Data) {
+        withUnsafeBytes(of: uuid.uuid) { data.append(contentsOf: $0) }
+    }
+
+    private static func readUUID(_ data: Data, at offset: Int) -> UUID {
+        let bytes: uuid_t = (
+            data[offset], data[offset + 1], data[offset + 2], data[offset + 3],
+            data[offset + 4], data[offset + 5], data[offset + 6], data[offset + 7],
+            data[offset + 8], data[offset + 9], data[offset + 10], data[offset + 11],
+            data[offset + 12], data[offset + 13], data[offset + 14], data[offset + 15]
+        )
+        return UUID(uuid: bytes)
+    }
+
+    private static func appendLease(_ lease: DroneToolLease, to data: inout Data) {
+        appendUUID(lease.id, to: &data)
+        appendUUID(lease.controllerID, to: &data)
+        appendUUID(lease.droneID, to: &data)
+        appendUUID(lease.jobID.rawValue, to: &data)
+        appendUUID(lease.workspaceID, to: &data)
+        appendBE64(lease.expiresAt.bitPattern, to: &data)
+    }
+
+    private static func readLease(_ data: Data, at offset: Int) -> DroneToolLease {
+        DroneToolLease(
+            id: readUUID(data, at: offset),
+            controllerID: readUUID(data, at: offset + 16),
+            droneID: readUUID(data, at: offset + 32),
+            jobID: DroneJobID(rawValue: readUUID(data, at: offset + 48)),
+            workspaceID: readUUID(data, at: offset + 64),
+            expiresAt: TimeInterval(bitPattern: readBE64(data, at: offset + 80))
+        )
+    }
+
+    private static func appendBE16(_ value: UInt16, to data: inout Data) {
+        var big = value.bigEndian
+        withUnsafeBytes(of: &big) { data.append(contentsOf: $0) }
+    }
+
+    private static func appendBE32(_ value: UInt32, to data: inout Data) {
+        var big = value.bigEndian
+        withUnsafeBytes(of: &big) { data.append(contentsOf: $0) }
+    }
+
+    private static func appendBE64(_ value: UInt64, to data: inout Data) {
+        var big = value.bigEndian
+        withUnsafeBytes(of: &big) { data.append(contentsOf: $0) }
+    }
+
+    private static func readBE16(_ data: Data, at offset: Int) -> UInt16 {
+        (UInt16(data[offset]) << 8) | UInt16(data[offset + 1])
+    }
+
+    private static func readBE32(_ data: Data, at offset: Int) -> UInt32 {
+        (UInt32(data[offset]) << 24)
+            | (UInt32(data[offset + 1]) << 16)
+            | (UInt32(data[offset + 2]) << 8)
+            | UInt32(data[offset + 3])
+    }
+
+    private static func readBE64(_ data: Data, at offset: Int) -> UInt64 {
+        (UInt64(readBE32(data, at: offset)) << 32) | UInt64(readBE32(data, at: offset + 4))
     }
 }
 
@@ -630,14 +1046,19 @@ enum DroneWire {
               let length = UInt32(exactly: record.count)
         else { throw DroneProtocolError.messageTooLarge }
         var prefix = length.bigEndian
-        var framed = Data(bytes: &prefix, count: headerSize)
+        var framed = Data(capacity: headerSize + record.count)
+        withUnsafeBytes(of: &prefix) { framed.append(contentsOf: $0) }
         framed.append(record)
         return framed
     }
 
     static func payloadLength(_ prefix: Data) throws -> Int {
         guard prefix.count == headerSize else { throw DroneProtocolError.malformedMessage }
-        let rawLength = prefix.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+        let base = prefix.startIndex
+        let rawLength = (UInt32(prefix[base]) << 24)
+            | (UInt32(prefix[base + 1]) << 16)
+            | (UInt32(prefix[base + 2]) << 8)
+            | UInt32(prefix[base + 3])
         guard rawLength > 0, let length = Int(exactly: rawLength),
               length <= DroneLimits.maxFrameBytes
         else { throw DroneProtocolError.messageTooLarge }
@@ -645,33 +1066,58 @@ enum DroneWire {
     }
 
     struct StreamDecoder {
-        private(set) var buffer = Data()
+        private var storage = Data()
+        private var readOffset = 0
         let maxBufferedBytes: Int
+
+        var buffer: Data {
+            readOffset == 0 ? storage : Data(storage[readOffset...])
+        }
 
         init(maxBufferedBytes: Int = DroneLimits.maxFrameBytes + DroneWire.headerSize) {
             self.maxBufferedBytes = maxBufferedBytes
         }
 
         mutating func append(_ incoming: Data) -> Result<[Data], DroneProtocolError> {
-            let (newCount, overflow) = buffer.count.addingReportingOverflow(incoming.count)
+            let unconsumed = storage.count - readOffset
+            let (newCount, overflow) = unconsumed.addingReportingOverflow(incoming.count)
             guard !overflow, newCount <= maxBufferedBytes else {
-                buffer.removeAll(keepingCapacity: false)
+                storage.removeAll(keepingCapacity: false)
+                readOffset = 0
                 return .failure(.messageTooLarge)
             }
-            buffer.append(incoming)
+            if readOffset > 0 && unconsumed == 0 {
+                storage.removeAll(keepingCapacity: true)
+                readOffset = 0
+            }
+            storage.append(incoming)
             var records: [Data] = []
-            while buffer.count >= DroneWire.headerSize {
-                let length: Int
-                do {
-                    length = try DroneWire.payloadLength(Data(buffer.prefix(DroneWire.headerSize)))
-                } catch {
-                    buffer.removeAll(keepingCapacity: false)
+            while storage.count - readOffset >= DroneWire.headerSize {
+                let rawLength = (UInt32(storage[readOffset]) << 24)
+                    | (UInt32(storage[readOffset + 1]) << 16)
+                    | (UInt32(storage[readOffset + 2]) << 8)
+                    | UInt32(storage[readOffset + 3])
+                guard rawLength > 0,
+                      let length = Int(exactly: rawLength),
+                      length <= DroneLimits.maxFrameBytes
+                else {
+                    storage.removeAll(keepingCapacity: false)
+                    readOffset = 0
                     return .failure(.messageTooLarge)
                 }
                 let total = DroneWire.headerSize + length
-                guard buffer.count >= total else { break }
-                records.append(buffer.subdata(in: DroneWire.headerSize ..< total))
-                buffer.removeSubrange(0 ..< total)
+                guard storage.count - readOffset >= total else { break }
+                let payloadStart = readOffset + DroneWire.headerSize
+                let payloadEnd = readOffset + total
+                records.append(storage.subdata(in: payloadStart ..< payloadEnd))
+                readOffset = payloadEnd
+            }
+            if readOffset == storage.count {
+                storage.removeAll(keepingCapacity: true)
+                readOffset = 0
+            } else if readOffset >= 65_536 {
+                storage.removeSubrange(0 ..< readOffset)
+                readOffset = 0
             }
             return .success(records)
         }

@@ -1,5 +1,7 @@
 import AppKit
 import Foundation
+import ImageIO
+import UniformTypeIdentifiers
 import WebKit
 
 /// "Browser Annotate" — point at a web element, describe a change, and dispatch
@@ -195,7 +197,7 @@ enum BrowserAnnotate {
         return isPilotUI(fallback) ? null : fallback;
       }
 
-      function visibleRect(el) {
+      function visibleRectAndStyle(el) {
         if (!el || el.nodeType !== 1 || !el.isConnected || isPilotUI(el)) return null;
         var style = window.getComputedStyle(el);
         if (style.display === 'none' || style.display === 'contents' ||
@@ -206,7 +208,12 @@ enum BrowserAnnotate {
             !Number.isFinite(r.width) || !Number.isFinite(r.height) ||
             r.width < 2 || r.height < 2 || r.right <= 0 || r.bottom <= 0 ||
             r.left >= window.innerWidth || r.top >= window.innerHeight) return null;
-        return r;
+        return { rect: r, style: style };
+      }
+
+      function visibleRect(el) {
+        var info = visibleRectAndStyle(el);
+        return info ? info.rect : null;
       }
 
       function rectContainsPoint(r, x, y) {
@@ -249,13 +256,14 @@ enum BrowserAnnotate {
         var node = raw, depth = 0;
         while (node && node.nodeType === 1 && node !== document.body && node !== document.documentElement && depth < 12) {
           if (containerTags[node.tagName]) {
-            var r = visibleRect(node);
-            if (r && rectContainsPoint(r, x, y)) {
+            var info = visibleRectAndStyle(node);
+            if (info && rectContainsPoint(info.rect, x, y)) {
+              var r = info.rect;
               var areaRatio = (r.width * r.height) / viewportArea;
               // Whole-page shells make almost every point look identical and
               // are rarely the component the user intends to annotate.
               if (areaRatio < 0.9) {
-                var style = window.getComputedStyle(node);
+                var style = info.style;
                 var score = node.tagName === 'DIV' ? 12 : 9;
                 score -= depth * 1.5;
                 score += r.width >= 32 && r.height >= 20 ? 2 : -6;
@@ -614,7 +622,7 @@ enum BrowserAnnotate {
         window.__pilotAnnotateDesiredEnabled = !!v;
         enabled = !!v;
         bridgeToken = enabled && typeof token === 'string' ? token : null;
-        ensureCursorStyle();
+        if (enabled) ensureCursorStyle();
         if (document.documentElement) {
           document.documentElement.classList.toggle('__pilot-lasso-active', enabled);
         }
@@ -627,7 +635,7 @@ enum BrowserAnnotate {
 
       function syncDocumentState() {
         if (!document.documentElement) return;
-        ensureCursorStyle();
+        if (enabled) ensureCursorStyle();
         document.documentElement.classList.toggle('__pilot-lasso-active', enabled);
         if (enabled) refreshHoverAtPointer();
       }
@@ -692,11 +700,24 @@ enum BrowserAnnotate {
     /// to single spaces. The element HTML/selector/URL/instruction are
     /// page-controlled, so this neutralizes newline command-injection and
     /// terminal-escape injection before any of it reaches a terminal.
+    private static let singleLineSeparators = CharacterSet.controlCharacters.union(.whitespacesAndNewlines)
+
     private static func singleLine(_ s: String) -> String {
-        s.components(separatedBy: .controlCharacters).joined(separator: " ")
-            .components(separatedBy: .whitespacesAndNewlines)
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
+        var result = ""
+        result.reserveCapacity(s.utf8.count)
+        var pendingSpace = false
+        for scalar in s.unicodeScalars {
+            if singleLineSeparators.contains(scalar) {
+                if !result.isEmpty { pendingSpace = true }
+            } else {
+                if pendingSpace {
+                    result.append(" ")
+                    pendingSpace = false
+                }
+                result.unicodeScalars.append(scalar)
+            }
+        }
+        return result
     }
 
     /// Compose the agent prompt from the captured element + screenshot.
@@ -732,9 +753,21 @@ enum BrowserAnnotate {
     /// bare `/tmp`) and stale ones are swept on each write so they don't pile up.
     static func writeScreenshot(_ image: NSImage?) -> String? {
         guard let image,
-              let tiff = image.tiffRepresentation,
-              let bitmap = NSBitmapImageRep(data: tiff),
-              let png = bitmap.representation(using: .png, properties: [:]) else { return nil }
+              let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+            return nil
+        }
+        return writeScreenshotSync(cgImage)
+    }
+
+    /// Off-main-actor PNG encoding + stale-file sweep from a pre-extracted CGImage,
+    /// avoiding 20 MiB TIFF round-trips and main-thread disk I/O.
+    static func writeScreenshot(_ cgImage: CGImage) async -> String? {
+        await Task.detached(priority: .userInitiated) {
+            writeScreenshotSync(cgImage)
+        }.value
+    }
+
+    private static func writeScreenshotSync(_ cgImage: CGImage) -> String? {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("pilot-annotate", isDirectory: true)
         try? FileManager.default.createDirectory(
             at: dir, withIntermediateDirectories: true,
@@ -742,11 +775,19 @@ enum BrowserAnnotate {
         )
         sweepStale(in: dir)
         let url = dir.appendingPathComponent("annotate-\(UUID().uuidString).png")
-        do {
-            try png.write(to: url)
-            try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-            return url.path
-        } catch { return nil }
+        guard let destination = CGImageDestinationCreateWithURL(
+            url as CFURL,
+            UTType.png.identifier as CFString,
+            1,
+            nil
+        ) else { return nil }
+        CGImageDestinationAddImage(destination, cgImage, nil)
+        guard CGImageDestinationFinalize(destination) else {
+            try? FileManager.default.removeItem(at: url)
+            return nil
+        }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        return url.path
     }
 
     /// Delete snapshots older than an hour — the agent reads them within

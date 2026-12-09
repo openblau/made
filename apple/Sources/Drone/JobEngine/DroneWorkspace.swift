@@ -268,8 +268,18 @@ enum DroneWorkspaceOperations {
         return operation.data.count
     }
 
+    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
+
     private static func digest(_ data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let hash = SHA256.hash(data: data)
+        var utf8 = [UInt8](repeating: 0, count: 64)
+        var index = 0
+        for byte in hash {
+            utf8[index] = hexDigits[Int(byte >> 4)]
+            utf8[index + 1] = hexDigits[Int(byte & 0x0F)]
+            index += 2
+        }
+        return String(decoding: utf8, as: UTF8.self)
     }
 
     static func listDirectory(

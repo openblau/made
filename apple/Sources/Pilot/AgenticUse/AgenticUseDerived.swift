@@ -30,10 +30,8 @@ extension AgenticUseSnapshot {
     }
 
     static func makeBucketTotals(_ providerSeries: [AgenticProviderPoint]) -> [AgenticBucketTotal] {
-        var order: [Date] = []
         var sums: [Date: (Double, Int, Double, Int, Int)] = [:]
         for point in providerSeries {
-            if sums[point.day] == nil { order.append(point.day) }
             var cell = sums[point.day, default: (0, 0, 0, 0, 0)]
             cell.0 += point.cost
             cell.1 += point.tokens
@@ -42,9 +40,8 @@ extension AgenticUseSnapshot {
             cell.4 += point.observedInputTokens
             sums[point.day] = cell
         }
-        return order.sorted().map { day in
-            let cell = sums[day]!
-            return AgenticBucketTotal(
+        return sums.sorted { $0.key < $1.key }.map { day, cell in
+            AgenticBucketTotal(
                 day: day, cost: cell.0, tokens: cell.1, cacheSavings: cell.2,
                 cacheReadTokens: cell.3, observedInputTokens: cell.4
             )
@@ -261,10 +258,6 @@ enum AgenticUseInsights {
     static func make(from snapshot: AgenticUseSnapshot, calendar: Calendar = .current) -> [AgenticUseInsight] {
         [cacheInsight(snapshot), spikeInsight(snapshot, calendar: calendar), costInsight(snapshot)]
             .compactMap { $0 }
-    }
-
-    private static func comparisonSuffix(_ snapshot: AgenticUseSnapshot) -> String {
-        snapshot.range.comparisonLabel ?? ""
     }
 
     private static func cacheInsight(_ snapshot: AgenticUseSnapshot) -> AgenticUseInsight? {

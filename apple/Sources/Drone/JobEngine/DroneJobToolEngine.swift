@@ -25,6 +25,8 @@ actor DroneJobToolEngine: DroneToolEngine {
     }
 
     private var operations: [String: OperationEntry] = [:]
+    private var resolvedExecutables: [String: String] = [:]
+    private let fingerprintEncoder: JSONEncoder
 
     init(
         jobs: DroneJobEngine,
@@ -36,6 +38,9 @@ actor DroneJobToolEngine: DroneToolEngine {
         self.maximumRetainedEntries = max(1, maximumRetainedEntries)
         self.now = now
         self.eventPageSize = min(256, max(1, eventPageSize))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        self.fingerprintEncoder = encoder
     }
 
     func read(
@@ -63,7 +68,7 @@ actor DroneJobToolEngine: DroneToolEngine {
     ) async throws -> DroneToolEditResult {
         try DroneToolValidation.validate(edit: request)
         let key = try correlationKey(context)
-        let fingerprint = try Self.fingerprint(request)
+        let fingerprint = try Self.digest(fingerprintEncoder.encode(request))
         if let existing = edits[key] {
             guard existing.fingerprint == fingerprint else { throw DroneProtocolError.idempotencyConflict }
             return try await existing.task.value
@@ -195,7 +200,7 @@ actor DroneJobToolEngine: DroneToolEngine {
     }
 
     private func durableOperation(lease: DroneToolLease, requestID: UUID) throws -> DroneJobSnapshot {
-        let key = try operationKey(controllerID: lease.controllerID, requestID: requestID)
+        let key = operationKey(controllerID: lease.controllerID, requestID: requestID)
         let snapshot: DroneJobSnapshot
         do {
             snapshot = try jobs.snapshot(controllerID: lease.controllerID, idempotencyKey: key)
@@ -212,13 +217,15 @@ actor DroneJobToolEngine: DroneToolEngine {
         return snapshot
     }
 
-    private func operationKey(controllerID: UUID, requestID: UUID) throws -> String {
-        try Self.fingerprint([controllerID.uuidString, requestID.uuidString])
+    private func operationKey(controllerID: UUID, requestID: UUID) -> String {
+        // Canonical JSON encoding of `[controllerID.uuidString, requestID.uuidString]`,
+        // byte-for-byte identical to JSONEncoder([.sortedKeys]) without encoder overhead.
+        Self.digest(Data("[\"\(controllerID.uuidString)\",\"\(requestID.uuidString)\"]".utf8))
     }
 
     private func correlationKey(_ context: DroneToolRequestContext) throws -> String {
         try validate(context)
-        return try operationKey(controllerID: context.lease.controllerID, requestID: context.requestID)
+        return operationKey(controllerID: context.lease.controllerID, requestID: context.requestID)
     }
 
     private func createTracked(
@@ -294,13 +301,21 @@ actor DroneJobToolEngine: DroneToolEngine {
         context: DroneToolRequestContext
     ) async throws -> DroneJobSnapshot {
         let created = try create(operation: operation, context: context)
-        for _ in 0..<6_000 {
+        let deadline = ContinuousClock.now + .seconds(60)
+        var lastSequence: UInt64 = 0
+        while ContinuousClock.now < deadline {
+            try Task.checkCancellation()
             let snapshot = try jobs.snapshot(id: created.id, controllerID: context.lease.controllerID)
             if snapshot.state.isTerminal {
                 guard snapshot.state == .completed else { throw DroneProtocolError.invalidState }
                 return snapshot
             }
-            try await Task.sleep(for: .milliseconds(10))
+            lastSequence = snapshot.latestSequence
+            await jobs.waitForChange(
+                id: created.id,
+                controllerID: context.lease.controllerID,
+                afterSequence: lastSequence
+            )
         }
         throw DroneProtocolError.invalidState
     }
@@ -334,6 +349,7 @@ actor DroneJobToolEngine: DroneToolEngine {
         var sequence: UInt64 = 0
         var offsets = DroneToolStreamOffsets()
         var queued: [DroneToolEvent] = []
+        var queuedHead = 0
         var pending: [DroneToolStream: Data] = [:]
         var pendingOrder: [DroneToolStream] = []
         var truncated = false
@@ -355,7 +371,11 @@ actor DroneJobToolEngine: DroneToolEngine {
         func next() async throws -> DroneToolEvent? {
             try Task.checkCancellation()
             try validateCursor()
-            while queued.isEmpty && !finished {
+            while queuedHead >= queued.count && !finished {
+                if queuedHead > 0 {
+                    queued.removeAll(keepingCapacity: true)
+                    queuedHead = 0
+                }
                 try Task.checkCancellation()
                 let page = try jobs.events(
                     id: id, controllerID: controllerID, afterSequence: latestSequence,
@@ -370,16 +390,31 @@ actor DroneJobToolEngine: DroneToolEngine {
                             output.stream == .standardOutput ? .standardOutput : .standardError
                         case .diff: .diff
                         }
-                        let data = Data(output.data.prefix(remaining))
-                        remaining -= data.count
-                        truncated = truncated || data.count < output.data.count
-                        if !data.isEmpty {
-                            if let previous = pending[stream] { emit(previous, stream: stream, truncated: false) }
-                            // Keep one byte per stream so late truncation has a valid, nonempty marker.
-                            if data.count > 1 { emit(Data(data.dropLast()), stream: stream, truncated: false) }
-                            pending[stream] = Data(data.suffix(1))
-                            pendingOrder.removeAll { $0 == stream }
-                            pendingOrder.append(stream)
+                        let take = min(remaining, output.data.count)
+                        remaining -= take
+                        truncated = truncated || take < output.data.count
+                        if take > 0 {
+                            let start = output.data.startIndex
+                            let end = start + take
+                            let lastIndex = end - 1
+                            // Combine previous 1-byte trailer with current chunk prefix so we emit
+                            // ONE frame per chunk instead of doubling frame count with 1-byte trailers.
+                            // Keep 1 byte buffered per stream so late truncation has a valid marker.
+                            if let previous = pending[stream] {
+                                var combined = Data(capacity: take)
+                                combined.append(previous)
+                                if take > 1 {
+                                    combined.append(output.data[start ..< lastIndex])
+                                }
+                                emit(combined, stream: stream, truncated: false)
+                            } else if take > 1 {
+                                emit(Data(output.data[start ..< lastIndex]), stream: stream, truncated: false)
+                            }
+                            pending[stream] = Data(output.data[lastIndex ..< end])
+                            if pendingOrder.last != stream {
+                                pendingOrder.removeAll { $0 == stream }
+                                pendingOrder.append(stream)
+                            }
                         }
                     case .truncated: truncated = true
                     default: break
@@ -409,12 +444,23 @@ actor DroneJobToolEngine: DroneToolEngine {
                         status: status, exitCode: exitCode, finalSequence: sequence
                     )))
                     finished = true
-                } else if latestSequence >= page.latestSequence {
-                    try await Task.sleep(for: .milliseconds(10))
+                } else if queuedHead >= queued.count, latestSequence >= page.latestSequence {
+                    await jobs.waitForChange(
+                        id: id,
+                        controllerID: controllerID,
+                        afterSequence: latestSequence
+                    )
                 }
             }
             try validateCursor()
-            return queued.isEmpty ? nil : queued.removeFirst()
+            guard queuedHead < queued.count else { return nil }
+            let nextEvent = queued[queuedHead]
+            queuedHead += 1
+            if queuedHead == queued.count {
+                queued.removeAll(keepingCapacity: true)
+                queuedHead = 0
+            }
+            return nextEvent
         }
 
         private func validateCursor() throws {
@@ -435,10 +481,19 @@ actor DroneJobToolEngine: DroneToolEngine {
     }
 
     private func resolveExecutable(_ name: String) throws -> String {
+        if let cached = resolvedExecutables[name],
+           FileManager.default.isExecutableFile(atPath: cached) {
+            return cached
+        }
         for directory in ["/usr/bin", "/bin", "/opt/homebrew/bin", "/usr/local/bin"] {
             let path = "\(directory)/\(name)"
-            if FileManager.default.isExecutableFile(atPath: path) { return path }
+            if FileManager.default.isExecutableFile(atPath: path) {
+                if resolvedExecutables.count >= 64 { resolvedExecutables.removeAll(keepingCapacity: true) }
+                resolvedExecutables[name] = path
+                return path
+            }
         }
+        resolvedExecutables.removeValue(forKey: name)
         throw DroneProtocolError.unauthorized
     }
 
@@ -453,13 +508,17 @@ actor DroneJobToolEngine: DroneToolEngine {
         }) else { throw DroneProtocolError.invalidIdentifier }
     }
 
-    private static func fingerprint(_ value: some Encodable) throws -> String {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = .sortedKeys
-        return digest(try encoder.encode(value))
-    }
+    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
 
     private static func digest(_ data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let hash = SHA256.hash(data: data)
+        var utf8 = [UInt8](repeating: 0, count: 64)
+        var index = 0
+        for byte in hash {
+            utf8[index] = hexDigits[Int(byte >> 4)]
+            utf8[index + 1] = hexDigits[Int(byte & 0x0F)]
+            index += 2
+        }
+        return String(decoding: utf8, as: UTF8.self)
     }
 }

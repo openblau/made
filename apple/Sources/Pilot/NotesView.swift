@@ -1,27 +1,6 @@
 import AppKit
-import CoreTransferable
 import Observation
 import SwiftData
-import UniformTypeIdentifiers
-
-extension UTType {
-    static let pilotNoteTab = UTType(exportedAs: "app.blau.pilot.note-tab")
-}
-
-struct NoteTabTransfer: Codable, Transferable {
-    let id: UUID
-
-    static var transferRepresentation: some TransferRepresentation {
-        CodableRepresentation(contentType: .pilotNoteTab)
-    }
-
-    static let pasteboardType = NSPasteboard.PasteboardType(UTType.pilotNoteTab.identifier)
-
-    static func read(from pasteboard: NSPasteboard) -> Self? {
-        guard let data = pasteboard.data(forType: pasteboardType), data.count <= 1_024 else { return nil }
-        return try? JSONDecoder().decode(Self.self, from: data)
-    }
-}
 
 enum NoteWordWrap: Int, CaseIterable {
     case eighty = 80
@@ -68,6 +47,7 @@ final class NotesViewController: NSViewController, PilotPanePresenting, PilotPag
     private var toastDismiss: DispatchWorkItem?
     private var observers: [NSObjectProtocol] = []
     private var observationGeneration = 0
+    private let localEditSuppression = LocalEditSuppression()
     private var presentationActive = true
     private var presentedCloseID: UUID?
     private var closeAlert: NSAlert?
@@ -228,6 +208,7 @@ final class NotesViewController: NSViewController, PilotPanePresenting, PilotPag
         observationGeneration += 1
         let generation = observationGeneration
         guard presentationActive else { return }
+        let suppression = localEditSuppression
         withObservationTracking {
             _ = store.selectedNoteID
             _ = store.notePendingClose?.id
@@ -237,12 +218,21 @@ final class NotesViewController: NSViewController, PilotPanePresenting, PilotPag
                 _ = note.displayTitle
             }
         } onChange: { [weak self] in
+            if suppression.consumeIfSuppressing() { return }
             Task { @MainActor [weak self] in
                 guard let self, self.presentationActive,
                       self.observationGeneration == generation else { return }
                 self.refresh()
             }
         }
+    }
+
+    private func updateActiveNoteTabTitle(_ note: Note) {
+        let title = note.displayTitle
+        guard tabTitles[note.id] != title else { return }
+        tabTitles[note.id] = title
+        tabControl.refresh()
+        canvas.setTabTitles(tabControl.options.compactMap { tabTitles[$0] })
     }
 
     private func updateTabs(_ notes: [Note]) {
@@ -342,9 +332,15 @@ final class NotesViewController: NSViewController, PilotPanePresenting, PilotPag
                 text: note.body, fontSize: fontSize, wordWrapColumns: selectedWordWrap.columnCount,
                 onChange: { [weak self, weak note] text in
                     guard let self, let note, note.modelContext != nil else { return }
-                    note.body = text
+                    let suppressedSelfEcho = self.localEditSuppression.whileSuppressing {
+                        note.body = text
+                    }
                     self.hasUnsavedChanges = true
                     self.scheduleSave()
+                    self.updateActiveNoteTabTitle(note)
+                    if suppressedSelfEcho {
+                        self.observeChanges()
+                    }
                 },
                 onCopySecret: { [weak self] in self?.flashCopiedToast() }
             )
@@ -464,6 +460,7 @@ final class NoteTextView: NSView, NSTextViewDelegate {
     let editingUndoManager = UndoManager()
     private let onChange: (String) -> Void
     private var appliedWrap: WrapSettings
+    private var lastStyledAppearance: NSAppearance.Name?
 
     struct WrapSettings: Equatable {
         let columns: Int?
@@ -500,13 +497,14 @@ final class NoteTextView: NSView, NSTextViewDelegate {
             .font: NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular),
             .foregroundColor: NSColor.labelColor,
         ]
+        textView.string = text
         textView.textStorage?.delegate = styler
         maskController.textView = textView
         textView.maskController = maskController
         textView.onCopySecret = onCopySecret
         textView.layoutManager?.delegate = maskController
-        textView.string = text
         if let storage = textView.textStorage { styler.style(storage) }
+        lastStyledAppearance = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])
         maskController.refresh(secretMatches: styler.secretMatches)
         scrollView.drawsBackground = false
         scrollView.hasVerticalScroller = true
@@ -527,7 +525,9 @@ final class NoteTextView: NSView, NSTextViewDelegate {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        if let storage = textView.textStorage { styler.style(storage) }
+        let current = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])
+        guard current != lastStyledAppearance else { return }
+        lastStyledAppearance = current
         textView.needsDisplay = true
     }
 
@@ -589,7 +589,37 @@ final class NoteTextView: NSView, NSTextViewDelegate {
     func undoManager(for view: NSTextView) -> UndoManager? { editingUndoManager }
 
     func textViewDidChangeSelection(_ notification: Notification) {
-        maskController.refresh(secretMatches: styler.secretMatches)
+        maskController.markerConcealer.refresh()
+    }
+}
+
+/// Synchronizes `@Observable` self-echo suppression between `@MainActor` edits
+/// to `note.body` and the `@Sendable` `withObservationTracking` `onChange` hook.
+private final class LocalEditSuppression: @unchecked Sendable {
+    private let lock = NSLock()
+    private var suppressing = false
+    private var suppressed = false
+
+    func whileSuppressing(_ body: () -> Void) -> Bool {
+        lock.withLock {
+            suppressing = true
+            suppressed = false
+        }
+        body()
+        return lock.withLock {
+            suppressing = false
+            let triggered = suppressed
+            suppressed = false
+            return triggered
+        }
+    }
+
+    func consumeIfSuppressing() -> Bool {
+        lock.withLock {
+            guard suppressing else { return false }
+            suppressed = true
+            return true
+        }
     }
 }
 

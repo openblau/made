@@ -344,22 +344,29 @@ extension DroneTerminalClient {
 }
 
 /// Retained across connection generations, never across destinations. Raw bytes
-/// preserve UTF-8 characters split over protocol records; rendered history is bounded.
+/// preserve UTF-8 characters split over protocol records; rendered history is bounded
+/// in a 256 KiB ring buffer to avoid O(N) shifting and redundant UTF-8 decodes.
 final class DroneTerminalResumeState: @unchecked Sendable {
+    private static let maxBytes = 256 * 1_024
+
     private let lock = NSLock()
     private var storedSessionID: UUID?
     private var storedCursor = DroneTerminalCursor.zero
-    private var bytes = Data()
+    private var storage = ContiguousArray<UInt8>()
+    private var head = 0
+    private var byteCount = 0
+    private var cachedDecoded: String?
     private var awaitingSnapshot = false
     private var displayIdentity: TerminalSessionIdentity?
     private var outputHandler: (@Sendable (String) -> Void)?
+    private var scheduledPublishIdentity: TerminalSessionIdentity?
 
     init(sessionID: UUID?) { storedSessionID = sessionID }
 
     var sessionID: UUID? { lock.withLock { storedSessionID } }
     var cursor: DroneTerminalCursor { lock.withLock { storedCursor } }
     var contents: String? {
-        lock.withLock { bytes.isEmpty ? nil : String(decoding: bytes, as: UTF8.self) }
+        lock.withLock { byteCount == 0 ? nil : decodeLocked() }
     }
 
     func activate(_ identity: TerminalSessionIdentity) {
@@ -380,11 +387,21 @@ final class DroneTerminalResumeState: @unchecked Sendable {
     }
 
     func publish(identity: TerminalSessionIdentity) {
+        let shouldSchedule: Bool = lock.withLock {
+            guard displayIdentity == identity, outputHandler != nil else { return false }
+            if scheduledPublishIdentity == identity { return false }
+            scheduledPublishIdentity = identity
+            return true
+        }
+        guard shouldSchedule else { return }
         Task { @MainActor [weak self] in
             let delivery = self?.lock.withLock { () -> (String, (@Sendable (String) -> Void))? in
-                guard self?.displayIdentity == identity, let handler = self?.outputHandler,
-                      let bytes = self?.bytes else { return nil }
-                return (String(decoding: bytes, as: UTF8.self), handler)
+                guard let self else { return nil }
+                if self.scheduledPublishIdentity == identity {
+                    self.scheduledPublishIdentity = nil
+                }
+                guard self.displayIdentity == identity, let handler = self.outputHandler else { return nil }
+                return (self.decodeLocked(), handler)
             }
             if let (contents, handler) = delivery { handler(contents) }
         }
@@ -402,26 +419,123 @@ final class DroneTerminalResumeState: @unchecked Sendable {
     func resetForResynchronization() {
         lock.withLock {
             storedCursor = .zero
-            bytes.removeAll(keepingCapacity: false)
+            storage.removeAll(keepingCapacity: false)
+            head = 0
+            byteCount = 0
+            cachedDecoded = nil
             awaitingSnapshot = true
         }
     }
 
+    func ingest(_ output: DroneOutputBody) -> Bool {
+        lock.withLock { ingestLocked(output) }
+    }
+
     func append(_ output: DroneOutputBody) -> String? {
         lock.withLock {
-            if awaitingSnapshot {
-                bytes = output.data
-                awaitingSnapshot = false
-            } else {
-                guard output.sequence == storedCursor.sequence, output.offset == storedCursor.offset else { return nil }
-                bytes.append(output.data)
-            }
-            storedCursor = DroneTerminalCursor(output: output)
-            if bytes.count > 256 * 1_024 { bytes.removeFirst(bytes.count - 256 * 1_024) }
-            // Avoid beginning the retained viewport in the middle of a UTF-8 scalar.
-            while let first = bytes.first, first & 0xC0 == 0x80 { bytes.removeFirst() }
-            return String(decoding: bytes, as: UTF8.self)
+            guard ingestLocked(output) else { return nil }
+            return decodeLocked()
         }
+    }
+
+    private func ingestLocked(_ output: DroneOutputBody) -> Bool {
+        if awaitingSnapshot {
+            storage.removeAll(keepingCapacity: true)
+            head = 0
+            byteCount = 0
+            awaitingSnapshot = false
+        } else {
+            guard output.sequence == storedCursor.sequence, output.offset == storedCursor.offset else { return false }
+        }
+        storedCursor = DroneTerminalCursor(output: output)
+        cachedDecoded = nil
+
+        let incoming = output.data
+        let incomingCount = incoming.count
+        if incomingCount >= Self.maxBytes {
+            if storage.count != Self.maxBytes {
+                storage = ContiguousArray<UInt8>(repeating: 0, count: Self.maxBytes)
+            }
+            let skip = incomingCount - Self.maxBytes
+            incoming.withUnsafeBytes { srcRaw in
+                guard let srcBase = srcRaw.baseAddress else { return }
+                storage.withUnsafeMutableBytes { dstRaw in
+                    guard let dstBase = dstRaw.baseAddress else { return }
+                    dstBase.copyMemory(from: srcBase.advanced(by: skip), byteCount: Self.maxBytes)
+                }
+            }
+            head = 0
+            byteCount = Self.maxBytes
+        } else if incomingCount > 0 {
+            if storage.count < Self.maxBytes && head + byteCount + incomingCount <= Self.maxBytes {
+                // Fast linear growth before the 256 KiB ring fills.
+                storage.append(contentsOf: incoming)
+                byteCount += incomingCount
+            } else {
+                // Promote to fixed 256 KiB ring buffer in place.
+                if storage.count < Self.maxBytes {
+                    storage.append(contentsOf: repeatElement(0, count: Self.maxBytes - storage.count))
+                }
+                let overflow = byteCount + incomingCount - Self.maxBytes
+                if overflow > 0 {
+                    head = (head + overflow) % Self.maxBytes
+                    byteCount -= overflow
+                }
+                let writeStart = (head + byteCount) % Self.maxBytes
+                let firstPart = min(incomingCount, Self.maxBytes - writeStart)
+                let secondPart = incomingCount - firstPart
+                incoming.withUnsafeBytes { srcRaw in
+                    guard let srcBase = srcRaw.baseAddress else { return }
+                    storage.withUnsafeMutableBytes { dstRaw in
+                        guard let dstBase = dstRaw.baseAddress else { return }
+                        dstBase.advanced(by: writeStart).copyMemory(from: srcBase, byteCount: firstPart)
+                        if secondPart > 0 {
+                            dstBase.copyMemory(from: srcBase.advanced(by: firstPart), byteCount: secondPart)
+                        }
+                    }
+                }
+                byteCount += incomingCount
+            }
+        }
+
+        // Avoid beginning the retained viewport in the middle of a UTF-8 scalar.
+        let capacity = storage.count
+        if capacity > 0 {
+            while byteCount > 0, (storage[head] & 0xC0) == 0x80 {
+                head += 1
+                if head == capacity { head = 0 }
+                byteCount -= 1
+            }
+            if byteCount == 0 {
+                head = 0
+                if capacity < Self.maxBytes { storage.removeAll(keepingCapacity: true) }
+            }
+        }
+        return true
+    }
+
+    private func decodeLocked() -> String {
+        if let cachedDecoded { return cachedDecoded }
+        let decoded: String
+        if byteCount == 0 {
+            decoded = ""
+        } else if head + byteCount <= storage.count {
+            decoded = String(decoding: storage[head..<(head + byteCount)], as: UTF8.self)
+        } else {
+            let firstCount = storage.count - head
+            let secondCount = byteCount - firstCount
+            let linear = [UInt8](unsafeUninitializedCapacity: byteCount) { buffer, initializedCount in
+                storage.withUnsafeBytes { srcRaw in
+                    guard let srcBase = srcRaw.baseAddress, let dstBase = buffer.baseAddress else { return }
+                    UnsafeMutableRawPointer(dstBase).copyMemory(from: srcBase.advanced(by: head), byteCount: firstCount)
+                    UnsafeMutableRawPointer(dstBase.advanced(by: firstCount)).copyMemory(from: srcBase, byteCount: secondCount)
+                }
+                initializedCount = byteCount
+            }
+            decoded = String(decoding: linear, as: UTF8.self)
+        }
+        cachedDecoded = decoded
+        return decoded
     }
 }
 
@@ -618,7 +732,7 @@ final class DroneTerminalSession: PilotTerminalSession, @unchecked Sendable {
 
     private func appendOutput(_ output: DroneOutputBody) -> Bool {
         let accepted = lock.withLock {
-            !retired && resumeState.append(output) != nil
+            !retired && resumeState.ingest(output)
         }
         if accepted { resumeState.publish(identity: identity) }
         return accepted

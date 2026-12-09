@@ -11,8 +11,8 @@ set -euo pipefail
 
 APPLE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SOURCE_ROOT="${MADE_SOURCE_ROOT:-$APPLE_ROOT}"
-OUT="${MADE_BENCHMARK_OUT:-${TMPDIR:-/tmp}/made-notes-edit-benchmark}"
-mkdir -p "$OUT"
+export CLANG_MODULE_CACHE_PATH="${CLANG_MODULE_CACHE_PATH:-${TMPDIR:-/tmp}/made-clang-module-cache}"
+mkdir -p "$CLANG_MODULE_CACHE_PATH"
 
 sources=(
   MarkdownStyler EnvSecret ColorChip MarkdownImage MarkdownTableFormatter
@@ -34,6 +34,27 @@ if grep -q 'var secretMatches:' "$SOURCE_ROOT/Sources/Pilot/MarkdownStyler.swift
   flags+=(-D NOTES_EDITOR_HAS_STRUCTURE_INDEX)
 fi
 
+SWIFT_VERSION="$(xcrun swiftc --version 2>&1)"
+HASH="$({
+  printf '%s\n' "$SWIFT_VERSION"
+  printf '%s\0' "${flags[@]}"
+  shasum -a 256 "${paths[@]}"
+} | shasum -a 256 | awk '{print $1}')"
+
+if [[ -n "${MADE_BENCHMARK_OUT:-}" ]]; then
+  CACHE_DIR="$MADE_BENCHMARK_OUT"
+else
+  CACHE_DIR="${BLAU_NOTES_BENCHMARK_CACHE:-$APPLE_ROOT/.build/notes-edit-benchmark}"
+fi
+mkdir -p "$CACHE_DIR"
+BIN="$CACHE_DIR/notes-edit-${HASH:0:16}"
+
 printf 'Source root: %s\n' "$SOURCE_ROOT"
-xcrun swiftc "${flags[@]}" -o "$OUT/notes-edit-benchmark" "${paths[@]}"
-exec "$OUT/notes-edit-benchmark" "$@"
+if [[ ! -x "$BIN" ]]; then
+  TMP_BIN="$CACHE_DIR/.notes-edit-${HASH:0:16}.$$.tmp"
+  trap 'rm -f "$TMP_BIN"' EXIT
+  xcrun swiftc "${flags[@]}" -o "$TMP_BIN" "${paths[@]}"
+  mv -f "$TMP_BIN" "$BIN"
+  trap - EXIT
+fi
+exec "$BIN" "$@"

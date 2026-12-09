@@ -81,11 +81,7 @@ enum AgentRunTrace {
         ]
     }
     static func prettyData(_ value: JSONValue) -> Data {
-        let options: JSONSerialization.WritingOptions = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes, .fragmentsAllowed]
-        guard let compact = try? value.serialized(),
-              let object = try? JSONSerialization.jsonObject(with: compact, options: [.fragmentsAllowed]),
-              let data = try? JSONSerialization.data(withJSONObject: object, options: options) else { return Data("null".utf8) }
-        return data
+        (try? value.prettySerialized()) ?? Data("null".utf8)
     }
     static func prettyText(_ value: JSONValue) -> String {
         if case .string(let text) = value { return text }
@@ -294,8 +290,14 @@ enum AgentInspectorFormatter {
         case .json(let value): AgentRunTrace.prettyText(value)
         }
     }
-    /// Raw payloads are bounded (ACPBoundedJSON, 256 KiB), so measuring the text is cheap.
-    static func isLarge(_ source: AgentInspectorSource) -> Bool { rawText(source).utf8.count > largeTextBytes }
+    /// Raw payloads are bounded (ACPBoundedJSON, 256 KiB), so an early-exit
+    /// tree walk checks size without serializing the JSON.
+    static func isLarge(_ source: AgentInspectorSource) -> Bool {
+        switch source {
+        case .text(let text): text.utf8.count > largeTextBytes
+        case .json(let value): value.estimatedByteCount(limit: largeTextBytes + 1) > largeTextBytes
+        }
+    }
     /// The page for one tab. Pure; safe off the main actor.
     static func page(_ tab: AgentInspectorTab, content: AgentInspectorContent, showAll: Bool, now: Date, redactor: AgentInspectorRedactor = .standard) -> AgentInspectorPage {
         if tab == .meta { return AgentInspectorPage(text: metaText(content, now: now, redactor: redactor)) }

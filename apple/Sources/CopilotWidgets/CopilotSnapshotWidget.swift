@@ -9,8 +9,38 @@ import SwiftUI
 /// ours to trust. ImageIO's thumbnail path also avoids decoding the full
 /// frame in the extension's small memory budget.
 enum CopilotSnapshotImage {
+    private static var sourceOptions: CFDictionary {
+        [kCGImageSourceShouldCache: false] as CFDictionary
+    }
+
+    private static let cache = ThumbnailCache()
+
     static func thumbnail(_ data: Data, maxPixelSize: Int) -> UIImage? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions) else { return nil }
+        return decodeThumbnail(from: source, maxPixelSize: maxPixelSize)
+    }
+
+    /// Returns a pre-sized thumbnail for the on-disk App Group snapshot,
+    /// caching by POSIX file signature `(dev, ino, mtime, size)` + pixel cap
+    /// and subsampling directly from disk via `CGImageSourceCreateWithURL` so
+    /// full 4K JPEGs are never loaded into the widget extension's 30 MiB heap.
+    static func cachedThumbnail(maxPixelSize: Int) -> UIImage? {
+        guard let (url, signature) = CopilotSnapshotStore.imageFileLocation() else {
+            cache.clear()
+            return nil
+        }
+        if let hit = cache.lookup(signature: signature, maxPixelSize: maxPixelSize) {
+            return hit
+        }
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, sourceOptions),
+              let image = decodeThumbnail(from: source, maxPixelSize: maxPixelSize) else {
+            return nil
+        }
+        cache.store(image, signature: signature, maxPixelSize: maxPixelSize)
+        return image
+    }
+
+    private static func decodeThumbnail(from source: CGImageSource, maxPixelSize: Int) -> UIImage? {
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
@@ -28,18 +58,52 @@ enum CopilotSnapshotImage {
     static let activityMaxPixelSize = 320
 }
 
+private final class ThumbnailCache: @unchecked Sendable {
+    private struct Key: Hashable {
+        let signature: CopilotSnapshotStore.FileSignature
+        let maxPixelSize: Int
+    }
+
+    private let lock = NSLock()
+    private var entries: [Key: UIImage] = [:]
+    private var activeSignature: CopilotSnapshotStore.FileSignature?
+
+    func lookup(signature: CopilotSnapshotStore.FileSignature, maxPixelSize: Int) -> UIImage? {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries[Key(signature: signature, maxPixelSize: maxPixelSize)]
+    }
+
+    func store(_ image: UIImage, signature: CopilotSnapshotStore.FileSignature, maxPixelSize: Int) {
+        lock.lock()
+        defer { lock.unlock() }
+        if activeSignature != signature {
+            entries.removeAll(keepingCapacity: true)
+            activeSignature = signature
+        }
+        entries[Key(signature: signature, maxPixelSize: maxPixelSize)] = image
+    }
+
+    func clear() {
+        lock.lock()
+        defer { lock.unlock() }
+        entries.removeAll(keepingCapacity: false)
+        activeSignature = nil
+    }
+}
+
 /// Home/lock-screen widget showing the most recent frame Copilot received from
 /// the connected Mac, plus connection status. Static (refreshed on the system
 /// budget); the app nudges reloads as new frames arrive.
 struct SnapshotEntry: TimelineEntry {
     let date: Date
-    let imageData: Data?
+    let thumbnail: UIImage?
     let status: CopilotSnapshotStore.Status?
 }
 
 struct CopilotSnapshotProvider: TimelineProvider {
     func placeholder(in context: Context) -> SnapshotEntry {
-        SnapshotEntry(date: Date(), imageData: nil, status: nil)
+        SnapshotEntry(date: Date(), thumbnail: nil, status: nil)
     }
 
     func getSnapshot(in context: Context, completion: @escaping (SnapshotEntry) -> Void) {
@@ -47,7 +111,7 @@ struct CopilotSnapshotProvider: TimelineProvider {
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<SnapshotEntry>) -> Void) {
-        // Fallback refresh; the app calls reloadAllTimelines() when a fresh
+        // Fallback refresh; the app nudges this widget's timeline when a fresh
         // frame lands, so this is just a safety net.
         let next = Date().addingTimeInterval(15 * 60)
         completion(Timeline(entries: [currentEntry()], policy: .after(next)))
@@ -56,7 +120,7 @@ struct CopilotSnapshotProvider: TimelineProvider {
     private func currentEntry() -> SnapshotEntry {
         SnapshotEntry(
             date: Date(),
-            imageData: CopilotSnapshotStore.readImageData(),
+            thumbnail: CopilotSnapshotImage.cachedThumbnail(maxPixelSize: CopilotSnapshotImage.widgetMaxPixelSize),
             status: CopilotSnapshotStore.readStatus()
         )
     }
@@ -131,8 +195,7 @@ struct CopilotSnapshotView: View {
     private var mirroredFrame: some View {
         Color.clear
             .overlay {
-                if let data = entry.imageData,
-                   let image = CopilotSnapshotImage.thumbnail(data, maxPixelSize: CopilotSnapshotImage.widgetMaxPixelSize) {
+                if let image = entry.thumbnail {
                     Image(uiImage: image)
                         .resizable()
                         // The still is content, like a photo: desaturating it

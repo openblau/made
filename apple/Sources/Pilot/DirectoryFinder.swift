@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Directory index + fuzzy search for choosing a new workspace's folder.
@@ -30,6 +31,16 @@ final class DirectoryFinder {
     nonisolated static let maxDepth = 6
     nonisolated static let maxIndexedDirectories = 100_000
     nonisolated static let maxResults = 50
+
+    /// Bundle/package extensions always treated as opaque packages on macOS so
+    /// we can prune them without calling LaunchServices per directory.
+    private nonisolated static let knownPackageExtensions: Set<String> = [
+        "app", "xcodeproj", "xcworkspace", "framework", "xcframework",
+        "bundle", "dSYM", "xcassets", "appex", "playground", "doccarchive",
+        "rtfd", "kext", "plugin", "xpc", "prefPane", "qlgenerator",
+        "mdimporter", "saver", "scnassets", "pkg", "mpkg",
+    ]
+    private nonisolated static let packageKeySet: Set<URLResourceKey> = [.isPackageKey]
 
     init(root: String = (NSHomeDirectory() as NSString).appendingPathComponent("Developer")) {
         self.root = root
@@ -101,48 +112,89 @@ final class DirectoryFinder {
     /// followed, so a link cycle cannot extend the walk.
     nonisolated static func buildIndex(root: String) -> [FileItem] {
         let normalizedRoot = FileFinder.normalize(root)
-        let rootURL = URL(fileURLWithPath: normalizedRoot, isDirectory: true)
-        let keys: [URLResourceKey] = [.isDirectoryKey, .isPackageKey]
-        guard let enumerator = FileManager.default.enumerator(
-            at: rootURL,
-            includingPropertiesForKeys: keys,
-            options: [.skipsHiddenFiles, .skipsPackageDescendants],
-            errorHandler: { _, _ in true }   // skip unreadable entries, keep going
-        ) else {
-            return []
-        }
-
         let prefix = normalizedRoot.hasSuffix("/") ? normalizedRoot : normalizedRoot + "/"
         var items: [FileItem] = []
+        items.reserveCapacity(256)
         var visitedEntries = 0
 
-        for case let url as URL in enumerator {
-            if visitedEntries.isMultiple(of: 256), Task.isCancelled { return [] }
-            visitedEntries += 1
+        // Iterative POSIX `opendir`/`readdir` walk avoids per-entry NSURL and
+        // URLResourceValues allocations while never following symlinks.
+        var stack: [(absPath: String, relPrefix: String, depth: Int)] = [(normalizedRoot, "", 0)]
+        stack.reserveCapacity(64)
 
-            let values = try? url.resourceValues(forKeys: Set(keys))
-            guard values?.isDirectory == true else { continue }
+        while let current = stack.popLast() {
+            if Task.isCancelled { return [] }
+            guard let dir = opendir(current.absPath) else { continue }
+            defer { closedir(dir) }
 
-            let name = url.lastPathComponent
-            // App bundles, Xcode projects, and asset catalogs are directories on
-            // disk but never a workspace destination.
-            if values?.isPackage == true || FileFinder.skippedDirectories.contains(name) {
-                enumerator.skipDescendants()
-                continue
+            let dirPrefix = current.absPath.hasSuffix("/") ? current.absPath : current.absPath + "/"
+            let childDepth = current.depth + 1
+
+            while let entryPtr = readdir(dir) {
+                if visitedEntries.isMultiple(of: 256), Task.isCancelled { return [] }
+                visitedEntries += 1
+
+                let dtype = Int32(entryPtr.pointee.d_type)
+                // Only directories (and unknown d_type verified via lstat) are kept.
+                if dtype != DT_DIR && dtype != DT_UNKNOWN { continue }
+
+                let nameLen = Int(entryPtr.pointee.d_namlen)
+                if nameLen == 0 { continue }
+
+                // Skip hidden entries (including `.` and `..`) before allocating a String.
+                let isHidden: Bool = withUnsafePointer(to: &entryPtr.pointee.d_name) { ptr in
+                    ptr.withMemoryRebound(to: UInt8.self, capacity: nameLen) { raw in
+                        raw[0] == 46 // "."
+                    }
+                }
+                if isHidden { continue }
+
+                let name: String = withUnsafePointer(to: &entryPtr.pointee.d_name) { ptr in
+                    ptr.withMemoryRebound(to: UInt8.self, capacity: nameLen) { raw in
+                        String(decoding: UnsafeBufferPointer(start: raw, count: nameLen), as: UTF8.self)
+                    }
+                }
+
+                if FileFinder.skippedDirectories.contains(name) { continue }
+
+                let absolute = dirPrefix + name
+                if dtype == DT_UNKNOWN {
+                    var info = stat()
+                    guard lstat(absolute, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else {
+                        continue
+                    }
+                }
+
+                // App bundles, Xcode projects, and asset catalogs are directories on
+                // disk but never a workspace destination.
+                if isPackageDirectory(name: name, absolutePath: absolute) {
+                    continue
+                }
+
+                let relativePath = current.relPrefix.isEmpty ? name : (current.relPrefix + name)
+                items.append(FileItem(
+                    path: prefix + relativePath,
+                    relativePath: relativePath,
+                    name: name
+                ))
+                if items.count >= maxIndexedDirectories { return items }
+
+                if childDepth < maxDepth {
+                    stack.append((absolute, relativePath + "/", childDepth))
+                }
             }
-            if enumerator.level >= maxDepth {
-                enumerator.skipDescendants()
-            }
-
-            let absolute = url.path
-            guard absolute.hasPrefix(prefix) else { continue }
-            items.append(FileItem(
-                path: absolute,
-                relativePath: String(absolute.dropFirst(prefix.count)),
-                name: name
-            ))
-            if items.count >= maxIndexedDirectories { break }
         }
         return items
+    }
+
+    private nonisolated static func isPackageDirectory(name: String, absolutePath: String) -> Bool {
+        // Nearly all source directories have no extension; only check dotted names.
+        guard let dotIndex = name.lastIndex(of: ".") else { return false }
+        let extStart = name.index(after: dotIndex)
+        guard extStart < name.endIndex else { return false }
+        let ext = String(name[extStart...])
+        if knownPackageExtensions.contains(ext) { return true }
+        let url = URL(fileURLWithPath: absolutePath, isDirectory: true)
+        return (try? url.resourceValues(forKeys: packageKeySet).isPackage) == true
     }
 }

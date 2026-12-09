@@ -113,10 +113,6 @@ struct DronePaths: Sendable {
     }
 }
 
-enum DronePairingLimits {
-    static let maximum = 32
-}
-
 enum DroneFileSystem {
     static func ensurePrivateDirectory(_ url: URL) throws {
         try ensureDirectory(url, mode: 0o700, privateDirectory: true)

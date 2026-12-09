@@ -327,6 +327,40 @@ final class SecureChannelTests: XCTestCase {
         XCTAssertFalse(window.accept(UInt64.max))
     }
 
+    func testReplayWindowTracksBitsAcrossSkipsAndEvictions() {
+        var window = ReplayWindow(size: 3)
+        XCTAssertTrue(window.accept(10))
+        XCTAssertTrue(window.accept(11))
+        XCTAssertTrue(window.accept(13))
+        XCTAssertEqual(window.retainedCount, 2)
+        XCTAssertFalse(window.contains(10))
+        XCTAssertTrue(window.contains(11))
+        XCTAssertFalse(window.contains(12))
+        XCTAssertTrue(window.contains(13))
+        XCTAssertTrue(window.accept(12))
+        XCTAssertEqual(window.retainedCount, 3)
+        XCTAssertFalse(window.accept(12))
+        XCTAssertTrue(window.accept(16))
+        XCTAssertEqual(window.retainedCount, 1)
+        XCTAssertFalse(window.contains(13))
+        XCTAssertTrue(window.contains(16))
+    }
+
+    func testReplayWindowRetainsOutOfOrderCountersAcrossNonPowerOfTwoRollover() {
+        var window = ReplayWindow(size: 10)
+        XCTAssertTrue(window.accept(UInt64.max - 5))
+        XCTAssertTrue(window.accept(UInt64.max))
+        XCTAssertTrue(window.accept(0))
+        XCTAssertTrue(window.contains(UInt64.max - 5))
+        XCTAssertFalse(window.accept(UInt64.max - 5))
+        XCTAssertTrue(window.accept(UInt64.max - 4))
+        XCTAssertFalse(window.accept(UInt64.max - 10))
+        XCTAssertTrue(window.accept(5))
+        XCTAssertFalse(window.contains(UInt64.max - 5))
+        XCTAssertTrue(window.contains(UInt64.max))
+        XCTAssertTrue(window.contains(0))
+    }
+
     // MARK: - Connection state machine
 
     func testStateMachineHappyPath() {

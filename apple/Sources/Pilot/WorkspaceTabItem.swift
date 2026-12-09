@@ -9,7 +9,7 @@ final class PilotPaneTab: NSView, NSDraggingSource {
     static var preferredHeight: CGFloat { max(baseHeight, 28 * CGFloat(PilotUIZoomController.shared.factor) + 4) }
 
     let pane: Pane
-    var canClose = true { didSet { closeButton.isEnabled = canClose } }
+    var canClose = true { didSet { if canClose != oldValue { closeButton.isEnabled = canClose } } }
     var isSelected = false { didSet { if isSelected != oldValue { updateAppearance() } } }
     /// A hidden pane's tall strip: only the glass bubble shows (the strip lays
     /// its reveal button and Fast Command controls over it), but the bubble
@@ -96,7 +96,12 @@ final class PilotPaneTab: NSView, NSDraggingSource {
             button.widthAnchor.constraint(equalToConstant: 32).isActive = true
             button.heightAnchor.constraint(equalToConstant: 24).isActive = true
         }
-        if let state = pane.browserState, pane.kind == .browser { icon = BrowserFaviconView(state: state) } else { icon = NSImageView(image: NSImage(systemSymbolName: pane.kind.systemImageName, accessibilityDescription: nil) ?? NSImage()) }
+        if let state = pane.browserState, pane.kind == .browser, !pane.isChoosingMode {
+            icon = BrowserFaviconView(state: state)
+        } else {
+            let symbol = pane.isChoosingMode ? "plus.square.on.square" : pane.kind.systemImageName
+            icon = NSImageView(image: PilotSymbolCache.image(named: symbol) ?? NSImage())
+        }
         icon.widthAnchor.constraint(equalToConstant: 16).isActive = true
         icon.heightAnchor.constraint(equalToConstant: 16).isActive = true
         accessorySpacerWidth = accessorySpacer.widthAnchor.constraint(equalToConstant: 0)
@@ -129,13 +134,19 @@ final class PilotPaneTab: NSView, NSDraggingSource {
         setAccessibilityValue(pane.isCollapsed ? "Collapsed" : (isSelected ? "Selected" : ""))
         guard contentSignature != signature else { return }
         contentSignature = signature
-        if pane.kind == .browser, !pane.isChoosingMode, let state = pane.browserState, !(icon is BrowserFaviconView) {
-            // A new-tab placeholder can become a browser after its tab exists.
-            replaceIcon(with: BrowserFaviconView(state: state))
-        }
-        if let image = icon as? NSImageView {
-            let symbol = pane.isChoosingMode ? "plus.square.on.square" : pane.kind.systemImageName
-            image.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        if pane.kind == .browser, !pane.isChoosingMode, let state = pane.browserState {
+            if !(icon is BrowserFaviconView) {
+                // A new-tab placeholder can become a browser after its tab exists.
+                replaceIcon(with: BrowserFaviconView(state: state))
+            }
+        } else {
+            if icon is BrowserFaviconView {
+                replaceIcon(with: NSImageView())
+            }
+            if let image = icon as? NSImageView {
+                let symbol = pane.isChoosingMode ? "plus.square.on.square" : pane.kind.systemImageName
+                image.image = PilotSymbolCache.image(named: symbol)
+            }
         }
         if pane.kind == .agentChat, agentBadge == nil {
             let badge = AgentChatTabBadge(paneID: pane.id)
@@ -147,7 +158,7 @@ final class PilotPaneTab: NSView, NSDraggingSource {
         status.font = PilotTypography.font(size: 10)
         title.stringValue = displayTitle
         title.toolTip = displayTitle
-        hideButton.image = NSImage(systemSymbolName: pane.isCollapsed ? "eye" : "eye.slash", accessibilityDescription: nil)
+        hideButton.image = PilotSymbolCache.image(named: pane.isCollapsed ? "eye" : "eye.slash")
         hideButton.toolTip = pane.isCollapsed ? "Show \(displayTitle)" : "Hide \(displayTitle)"
         setAccessibilityLabel(displayTitle)
         updateAppearance()
@@ -190,10 +201,13 @@ final class PilotPaneTab: NSView, NSDraggingSource {
     }
 
     func updateStatus(agentName: String?, isDirty: Bool?) {
-        status.stringValue = [agentName, isDirty.map { $0 ? "Dirty" : "Clean" }].compactMap { $0 }.joined(separator: " · ")
-        status.toolTip = status.stringValue
-        toolTip = [title.stringValue, status.stringValue].filter { !$0.isEmpty }.joined(separator: " — ")
-        setAccessibilityHelp(status.stringValue)
+        let nextStatus = [agentName, isDirty.map { $0 ? "Dirty" : "Clean" }].compactMap { $0 }.joined(separator: " · ")
+        let nextToolTip = [title.stringValue, nextStatus].filter { !$0.isEmpty }.joined(separator: " — ")
+        guard status.stringValue != nextStatus || toolTip != nextToolTip else { return }
+        status.stringValue = nextStatus
+        status.toolTip = nextStatus
+        toolTip = nextToolTip
+        setAccessibilityHelp(nextStatus)
         needsLayout = true
     }
 

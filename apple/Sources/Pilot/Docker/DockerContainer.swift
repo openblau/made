@@ -14,7 +14,16 @@ enum DockerContainerState: String, Sendable, CaseIterable {
     case unknown
 
     init(rawValue raw: String) {
-        self = DockerContainerState.allCases.first { $0.rawValue == raw.lowercased() } ?? .unknown
+        switch raw.lowercased() {
+        case "created": self = .created
+        case "running": self = .running
+        case "paused": self = .paused
+        case "restarting": self = .restarting
+        case "removing": self = .removing
+        case "exited": self = .exited
+        case "dead": self = .dead
+        default: self = .unknown
+        }
     }
 
     var isRunning: Bool {
@@ -67,9 +76,16 @@ struct DockerContainerSummary: Identifiable, Sendable, Hashable {
     /// The daemon lists each published port once per host address family, so a
     /// single `-p 8080:80` arrives twice (0.0.0.0 and ::).
     var portsSummary: String {
-        let published = ports.filter { $0.publicPort != nil }.sorted { ($0.publicPort ?? 0) < ($1.publicPort ?? 0) }
-        let exposed = ports.filter { $0.publicPort == nil }.sorted { $0.privatePort < $1.privatePort }
-        return (published + exposed).prefix(4).map(\.displayText).joined(separator: "  ")
+        guard !ports.isEmpty else { return "" }
+        let ordered = ports.sorted { lhs, rhs in
+            switch (lhs.publicPort, rhs.publicPort) {
+            case (let l?, let r?): return l < r
+            case (_?, nil): return true
+            case (nil, _?): return false
+            case (nil, nil): return lhs.privatePort < rhs.privatePort
+            }
+        }
+        return ordered.prefix(4).map(\.displayText).joined(separator: "  ")
     }
 }
 
@@ -165,16 +181,6 @@ enum DockerContainerAction: Sendable, Hashable {
         case .stop: "stop.fill"
         case .restart: "arrow.clockwise"
         case .remove: "trash"
-        }
-    }
-
-    /// Present-continuous form for the transient row status.
-    var activeLabel: String {
-        switch self {
-        case .start: "Starting…"
-        case .stop: "Stopping…"
-        case .restart: "Restarting…"
-        case .remove: "Removing…"
         }
     }
 }

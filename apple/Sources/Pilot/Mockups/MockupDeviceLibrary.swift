@@ -23,6 +23,7 @@ final class MockupDeviceModel {
     let displays: [Display]
     private let defaultContents: [Any?]
     private let hingeDriver: ((Double) -> Void)?
+    private var lastOpenAmount: Double?
 
     var hasHinge: Bool { hingeDriver != nil }
     var screens: [SCNMaterial] { displays.map(\.material) }
@@ -46,8 +47,14 @@ final class MockupDeviceModel {
         for display in displays { display.material.emission.contents = contents }
     }
 
-    /// 0 closed … 1 open; a no-op for slab devices.
-    func setOpen(_ amount: Double) { hingeDriver?(min(max(amount, 0), 1)) }
+    /// 0 closed … 1 open; a no-op for slab devices or when unchanged.
+    func setOpen(_ amount: Double) {
+        guard let hingeDriver else { return }
+        let clamped = min(max(amount, 0), 1)
+        guard lastOpenAmount != clamped else { return }
+        lastOpenAmount = clamped
+        hingeDriver(clamped)
+    }
 
     /// Crops `image` to the panel's aspect (centred) and applies the panel's
     /// quarter turns, so UVs that span the whole panel show it undistorted.
@@ -164,7 +171,7 @@ enum MockupDeviceLibrary {
         return wrapper
     }
 
-    private static func deepCopyMaterials(_ node: SCNNode) {
+    fileprivate static func deepCopyMaterials(_ node: SCNNode) {
         if let geometry = node.geometry?.copy() as? SCNGeometry {
             geometry.materials = geometry.materials.map { ($0.copy() as? SCNMaterial) ?? $0 }
             node.geometry = geometry
@@ -492,12 +499,6 @@ enum MockupDeviceLibrary {
 
     private static func worldBounds(_ node: SCNNode) -> (min: simd_float3, max: simd_float3) { visibleBounds(node) }
 
-    private static func hiddenAncestor(_ node: SCNNode) -> Bool {
-        var current: SCNNode? = node
-        while let n = current { if n.isHidden { return true }; current = n.parent }
-        return false
-    }
-
     // MARK: - Hinges
 
     /// MacBook lids. Files with a real hinge author the lid node with an X
@@ -555,7 +556,25 @@ enum DuoRig {
     static let coverMaterial = "YqugYDOqMSOpqyA"
     static let maxBytes = 32 * 1024 * 1024
 
+    private struct TemplateKey: Hashable {
+        let path: String
+        let variant: String
+    }
+
+    private struct TrackSpec {
+        let templateNodeID: ObjectIdentifier
+        let channel: JointTrack.Channel
+        let times: [Double]
+        let values: [simd_float4]
+    }
+
+    private struct Template {
+        let root: SCNNode
+        let tracks: [TrackSpec]
+    }
+
     private static var located: URL??
+    private static var templates: [TemplateKey: Template] = [:]
 
     /// Newest Xcode in /Applications or ~/Applications holding the pinned rig.
     static func locate(searching roots: [URL]? = nil) -> URL? {
@@ -588,19 +607,27 @@ enum DuoRig {
     static func model(finish: MockupFinish) throws -> MockupDeviceModel {
         guard let url = locate() else { throw MockupDeviceLibrary.Failure.missingResource("V68.usdz") }
         let variant = finish.variants["Color"] == "Night_Sky" ? "Dark" : "Light"
-        let source = try MockupDeviceLibrary.variantWrapper(for: url, variants: ["color": variant])
-        let scene = try SCNScene(url: source, options: [.checkConsistency: false])
+        let key = TemplateKey(path: url.path, variant: variant)
+        let template: Template
+        if let cached = templates[key] {
+            template = cached
+        } else {
+            let loaded = try loadTemplate(url: url, variant: variant)
+            templates[key] = loaded
+            template = loaded
+        }
+
+        // Clone the cached rig so multi-device layouts (`tripleFan`, `pair`)
+        // never parse `V68.usdz` more than once, while each instance owns its
+        // own node transforms, skinners, and screen materials.
+        let clonedRoot = template.root.clone()
+        var nodeMap: [ObjectIdentifier: SCNNode] = [:]
+        mapNodes(template: template.root, clone: clonedRoot, into: &nodeMap)
+        MockupDeviceLibrary.deepCopyMaterials(clonedRoot)
+        remapSkinners(template: template.root, clone: clonedRoot, nodeMap: nodeMap)
+
         var displays: [MockupDeviceModel.Display] = []
-        var tracks: [JointTrack] = []
-        scene.rootNode.enumerateHierarchy { node, _ in
-            for key in node.animationKeys {
-                if let player = node.animationPlayer(forKey: key),
-                   let group = CAAnimation(scnAnimation: player.animation) as? CAAnimationGroup {
-                    tracks += JointTrack.tracks(in: group, relativeTo: node)
-                }
-                // Joints are posed directly; SceneKit's player would fight it.
-                node.removeAnimation(forKey: key)
-            }
+        clonedRoot.enumerateHierarchy { node, _ in
             for material in node.geometry?.materials ?? [] {
                 switch material.name {
                 case innerMaterial?:
@@ -616,10 +643,16 @@ enum DuoRig {
         guard displays.contains(where: { $0.aspect > 1 }) else { throw MockupDeviceLibrary.Failure.noScreen("V68.usdz") }
         // Inner display first: it is the one users see unfolded.
         displays.sort { $0.aspect > $1.aspect }
-        // The rig lies flat, screen up (+Y), top edge toward −Z: stand it up.
+
+        let tracks: [JointTrack] = template.tracks.compactMap { spec in
+            guard let node = nodeMap[spec.templateNodeID] else { return nil }
+            return JointTrack(node: node, channel: spec.channel, times: spec.times, values: spec.values)
+        }
         guard tracks.count > 30 else { throw MockupDeviceLibrary.Failure.unreadable("V68.usdz animation") }
+
+        // The rig lies flat, screen up (+Y), top edge toward −Z: stand it up.
         let oriented = SCNNode()
-        for child in scene.rootNode.childNodes { oriented.addChildNode(child) }
+        for child in clonedRoot.childNodes { oriented.addChildNode(child) }
         oriented.simdOrientation = simd_quatf(angle: .pi / 2, axis: simd_float3(1, 0, 0))
         // Frame the flat-open pose, then hand the fold to the slider/presets.
         for track in tracks { track.apply(at: time(open: 1)) }
@@ -628,6 +661,65 @@ enum DuoRig {
             let t = time(open: amount)
             for track in tracks { track.apply(at: t) }
         })
+    }
+
+    private static func loadTemplate(url: URL, variant: String) throws -> Template {
+        let source = try MockupDeviceLibrary.variantWrapper(for: url, variants: ["color": variant])
+        let scene = try SCNScene(url: source, options: [.checkConsistency: false])
+        var hasInnerDisplay = false
+        var specs: [TrackSpec] = []
+        scene.rootNode.enumerateHierarchy { node, _ in
+            for key in node.animationKeys {
+                if let player = node.animationPlayer(forKey: key),
+                   let group = CAAnimation(scnAnimation: player.animation) as? CAAnimationGroup {
+                    for track in JointTrack.tracks(in: group, relativeTo: node) {
+                        specs.append(TrackSpec(
+                            templateNodeID: ObjectIdentifier(track.node),
+                            channel: track.channel,
+                            times: track.times,
+                            values: track.values
+                        ))
+                    }
+                }
+                // Joints are posed directly; SceneKit's player would fight it.
+                node.removeAnimation(forKey: key)
+            }
+            if !hasInnerDisplay {
+                for material in node.geometry?.materials ?? [] where material.name == innerMaterial {
+                    hasInnerDisplay = true
+                    break
+                }
+            }
+        }
+        guard hasInnerDisplay else { throw MockupDeviceLibrary.Failure.noScreen("V68.usdz") }
+        guard specs.count > 30 else { throw MockupDeviceLibrary.Failure.unreadable("V68.usdz animation") }
+        return Template(root: scene.rootNode, tracks: specs)
+    }
+
+    private static func mapNodes(template: SCNNode, clone: SCNNode, into map: inout [ObjectIdentifier: SCNNode]) {
+        map[ObjectIdentifier(template)] = clone
+        for (templateChild, cloneChild) in zip(template.childNodes, clone.childNodes) {
+            mapNodes(template: templateChild, clone: cloneChild, into: &map)
+        }
+    }
+
+    private static func remapSkinners(template: SCNNode, clone: SCNNode, nodeMap: [ObjectIdentifier: SCNNode]) {
+        if let skinner = template.skinner {
+            let remappedBones = skinner.bones.map { nodeMap[ObjectIdentifier($0)] ?? $0 }
+            let remappedSkeleton = skinner.skeleton.flatMap { nodeMap[ObjectIdentifier($0)] } ?? skinner.skeleton
+            let copied = SCNSkinner(
+                baseGeometry: clone.geometry,
+                bones: remappedBones,
+                boneInverseBindTransforms: skinner.boneInverseBindTransforms,
+                boneWeights: skinner.boneWeights,
+                boneIndices: skinner.boneIndices
+            )
+            copied.skeleton = remappedSkeleton
+            clone.skinner = copied
+        }
+        for (templateChild, cloneChild) in zip(template.childNodes, clone.childNodes) {
+            remapSkinners(template: templateChild, clone: cloneChild, nodeMap: nodeMap)
+        }
     }
 }
 
@@ -679,7 +771,18 @@ struct JointTrack {
 
     private func sample(_ time: Double) -> simd_float4 {
         guard let first = times.first, time > first else { return values[0] }
-        guard let upper = times.firstIndex(where: { $0 >= time }) else { return values[values.count - 1] }
+        guard let last = times.last, time <= last else { return values[values.count - 1] }
+        var low = 0
+        var high = times.count - 1
+        while low < high {
+            let mid = low + (high - low) / 2
+            if times[mid] < time {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        let upper = low
         let lower = upper - 1
         let span = times[upper] - times[lower]
         let t = Float(span > 0 ? (time - times[lower]) / span : 0)

@@ -197,7 +197,7 @@ final class PilotNativeSegmentedControl: NSSegmentedControl {
 /// A native typed segmented control. Updating a selection preserves the same
 /// AppKit control, first responder, and native accessibility elements.
 @MainActor
-final class PilotSegmentedControl<Value: Hashable>: NSView {
+final class PilotSegmentedControl<Value: Hashable>: NSView, PilotZoomRefreshable {
     let control = PilotNativeSegmentedControl()
     var selection: Value { didSet { updateSelection() } }
     var onSelectionChanged: (Value) -> Void
@@ -217,7 +217,6 @@ final class PilotSegmentedControl<Value: Hashable>: NSView {
     private let dropTypes: [NSPasteboard.PasteboardType]
     private let actionTarget = PilotSegmentedActionTarget()
     private var menuTargets: [PilotSegmentedActionTarget] = []
-    private var zoomObserver: NSObjectProtocol?
 
     init(
         _ accessibilityLabel: String,
@@ -263,11 +262,7 @@ final class PilotSegmentedControl<Value: Hashable>: NSView {
         addSubview(control)
         control.cockpitPinToEdges(of: self)
         refreshFont()
-        zoomObserver = NotificationCenter.default.addObserver(
-            forName: .cockpitUIZoomDidChange, object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refreshFont() }
-        }
+        PilotSharedDisplayObservers.registerZoom(self)
         configure()
     }
 
@@ -275,14 +270,12 @@ final class PilotSegmentedControl<Value: Hashable>: NSView {
 
     func refresh() { configure() }
 
+    func applyUIZoom() { refreshFont() }
+
     private func refreshFont() {
         control.font = PilotTypography.font(size: NSFont.systemFontSize(for: control.controlSize))
         control.invalidateIntrinsicContentSize()
         invalidateIntrinsicContentSize()
-    }
-
-    isolated deinit {
-        if let zoomObserver { NotificationCenter.default.removeObserver(zoomObserver) }
     }
 
     private func configure() {
@@ -339,25 +332,4 @@ private final class PilotSegmentedActionTarget: NSObject {
     var closeAction: (() -> Void)?
     @objc func invokeControlAction(_ sender: Any?) { action?(sender) }
     @objc func invokeCloseAction(_ sender: Any?) { closeAction?() }
-}
-
-/// Fixed appearance-resolved text levels for labels drawn directly over glass.
-enum GlassLegibleText {
-    case primary
-    case secondary
-
-    static let primaryColor = NSColor(name: nil) { appearance in
-        isDark(appearance) ? NSColor(white: 0.95, alpha: 1) : NSColor(white: 0.1, alpha: 1)
-    }
-    static let secondaryColor = NSColor(name: nil) { appearance in
-        isDark(appearance) ? NSColor(white: 0.68, alpha: 1) : NSColor(white: 0.36, alpha: 1)
-    }
-
-    private static func isDark(_ appearance: NSAppearance) -> Bool {
-        appearance.bestMatch(from: [.aqua, .darkAqua, .vibrantLight, .vibrantDark,
-                                    .accessibilityHighContrastAqua,
-                                    .accessibilityHighContrastDarkAqua]).map {
-            $0 == .darkAqua || $0 == .vibrantDark || $0 == .accessibilityHighContrastDarkAqua
-        } ?? false
-    }
 }

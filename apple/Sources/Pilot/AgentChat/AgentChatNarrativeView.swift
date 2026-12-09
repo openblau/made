@@ -170,7 +170,16 @@ enum AgentProseRenderer {
         return string.attributes(at: string.length - 1, effectiveRange: nil)
     }
 
+    private struct ParagraphKey: Hashable {
+        let spacing: CGFloat
+        let before: CGFloat
+        let indent: CGFloat
+    }
+    private static var paragraphCache: [ParagraphKey: NSParagraphStyle] = [:]
+
     private static func paragraph(spacing: CGFloat = 8, before: CGFloat = 0, indent: CGFloat = 0) -> NSParagraphStyle {
+        let key = ParagraphKey(spacing: spacing, before: before, indent: indent)
+        if let cached = paragraphCache[key] { return cached }
         let style = NSMutableParagraphStyle()
         style.lineSpacing = 2
         style.paragraphSpacing = spacing
@@ -178,7 +187,9 @@ enum AgentProseRenderer {
         style.firstLineHeadIndent = indent
         style.headIndent = indent
         style.tailIndent = -indent
-        return style
+        let copy = style.copy() as? NSParagraphStyle ?? style
+        paragraphCache[key] = copy
+        return copy
     }
 
     private static func proseText(_ prose: String, spacedAfterCode: Bool) -> NSAttributedString {
@@ -336,26 +347,46 @@ struct AgentRecencyCache<Value> {
 @MainActor
 final class ProseTextView: NSTextView {
     var onMouseDown: (() -> Void)?
+    private var cachedBlockRects: [Int: NSRect]?
+    private var cachedBlockWidth: CGFloat = -1
+    private var cachedBlockLength = -1
 
     override func mouseDown(with event: NSEvent) {
         onMouseDown?()
         super.mouseDown(with: event)
     }
 
+    func invalidateBlockRects() {
+        cachedBlockRects = nil
+        cachedBlockWidth = -1
+        cachedBlockLength = -1
+    }
+
     /// Bordered rects of each code block, by block index, in view coordinates.
+    /// Cached by `(textStorage.length, container.size.width)` and invalidated
+    /// whenever text changes so `mouseMoved` and `drawBackground` avoid
+    /// scanning TextKit on every pointer pixel.
     func blockRects() -> [Int: NSRect] {
         guard let storage = textStorage, let layout = layoutManager, let container = textContainer, storage.length > 0 else { return [:] }
+        let width = container.size.width
+        let length = storage.length
+        if let cached = cachedBlockRects, cachedBlockWidth == width, cachedBlockLength == length {
+            return cached
+        }
         var rects: [Int: NSRect] = [:]
         let origin = textContainerOrigin
-        storage.enumerateAttribute(.agentChatCodeBlock, in: NSRange(location: 0, length: storage.length)) { value, range, _ in
+        storage.enumerateAttribute(.agentChatCodeBlock, in: NSRange(location: 0, length: length)) { value, range, _ in
             guard let index = value as? Int else { return }
             let glyphs = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
             var union = NSRect.null
             layout.enumerateLineFragments(forGlyphRange: glyphs) { fragment, _, _, _, _ in union = union.union(fragment) }
             guard !union.isNull else { return }
-            let rect = NSRect(x: origin.x, y: union.minY + origin.y, width: container.size.width, height: union.height)
+            let rect = NSRect(x: origin.x, y: union.minY + origin.y, width: width, height: union.height)
             rects[index] = rects[index].map { $0.union(rect) } ?? rect
         }
+        cachedBlockRects = rects
+        cachedBlockWidth = width
+        cachedBlockLength = length
         return rects
     }
 
@@ -391,6 +422,7 @@ final class ProseCellView: NSTableCellView {
     let copyButton = AgentChatClosureButton.link("Copy", color: .textMuted)
     private var blockButtons: [Int: AgentChatClosureButton] = [:]
     private var rendered = AgentProseRenderer.Rendered(text: NSAttributedString(), copyText: "", blocks: [])
+    private var displayedGeneration = -1
     private var actions = AgentChatRowActions()
     private var itemKey: String?
     private var hovering = false
@@ -441,9 +473,11 @@ final class ProseCellView: NSTableCellView {
         self.actions = actions
         let next = AgentProseRenderer.rendered(for: item)
         let selection = itemKey == item.key ? textView.selectedRanges : []
+        let sameItem = itemKey == item.key
         itemKey = item.key
         rendered = next
-        if let storage = textView.textStorage, !storage.isEqual(to: next.text) {
+        let sameRendering = sameItem && displayedGeneration == next.generation && next.generation > 0
+        if !sameRendering, let storage = textView.textStorage, !storage.isEqual(to: next.text) {
             if next.text.length >= storage.length,
                next.text.attributedSubstring(from: NSRange(location: 0, length: storage.length)).isEqual(to: storage) {
                 // Preserve TextKit's layout for unchanged paragraphs while
@@ -453,9 +487,11 @@ final class ProseCellView: NSTableCellView {
             } else {
                 storage.setAttributedString(next.text)
             }
+            textView.invalidateBlockRects()
             let valid = selection.filter { NSMaxRange($0.rangeValue) <= next.text.length }
             if !valid.isEmpty { textView.selectedRanges = valid }
         }
+        displayedGeneration = next.generation
         textView.setAccessibilityValue(isStreaming ? "Streaming" : nil)
         syncBlockButtons()
         copyButton.isHidden = !hovering || next.copyText.isEmpty
@@ -616,9 +652,18 @@ final class UserBubbleCellView: NSTableCellView {
         var height: CGFloat
     }
 
+    private static var redactedTextCache = AgentRecencyCache<(revision: Int, rawCount: Int, text: String)>(capacity: 512)
+
     private static func text(_ item: AgentChatItem) -> String {
         guard case .user(let value) = item.content else { return "" }
-        return redactProse(value)
+        let rawCount = value.utf16.count
+        if let cached = redactedTextCache[item.key],
+           cached.revision == item.revision, cached.rawCount == rawCount {
+            return cached.text
+        }
+        let redacted = redactProse(value)
+        redactedTextCache.set((item.revision, rawCount, redacted), for: item.key, cost: redacted.utf16.count)
+        return redacted
     }
 
     private static func attachmentName(_ attachment: AgentChatAttachment) -> String {

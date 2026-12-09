@@ -2,22 +2,24 @@ import AppKit
 
 @MainActor
 final class AgenticUseTokenFlowPanel: AgenticUseCardView {
-    private let subtitle = AgenticUseNumericTextField(labelWithString: "")
+    private let subtitle = NSTextField(labelWithString: "")
     private let diagram: AgenticUseTokenFlowDiagram
     private var graph: AgenticTokenFlowGraph
+    private var laidOutZoom: CGFloat = 0
+
     init(snapshot: AgenticUseSnapshot) {
         graph = AgenticTokenFlowGraph.make(modelTotals: snapshot.modelTotals)
         diagram = AgenticUseTokenFlowDiagram(graph: graph, modelTotals: snapshot.modelTotals)
         super.init(title: "Token Flow")
         subtitle.textColor = .secondaryLabelColor
+        subtitle.stringValue = "\(AgenticUseFormat.tokens(graph.totalTokens)) tokens by provider, model, and type"
         addSubview(subtitle)
         addSubview(diagram)
-        update(snapshot: snapshot)
     }
     required init?(coder: NSCoder) { nil }
     func update(snapshot: AgenticUseSnapshot) {
         graph = AgenticTokenFlowGraph.make(modelTotals: snapshot.modelTotals)
-        subtitle.roll(to: "\(AgenticUseFormat.tokens(graph.totalTokens)) tokens by provider, model, and type")
+        subtitle.stringValue = "\(AgenticUseFormat.tokens(graph.totalTokens)) tokens by provider, model, and type"
         diagram.update(graph: graph, modelTotals: snapshot.modelTotals)
         needsLayout = true
     }
@@ -31,10 +33,17 @@ final class AgenticUseTokenFlowPanel: AgenticUseCardView {
     override func layout() {
         super.layout()
         let z = AgenticUseLayout.zoom
-        subtitle.font = AgenticUseLayout.font(.meta)
+        let zoomChanged = laidOutZoom != z
+        laidOutZoom = z
+        if zoomChanged { subtitle.font = AgenticUseLayout.font(.meta) }
         subtitle.frame = NSRect(x: 16, y: 41 * z, width: max(1, bounds.width - 32), height: 19 * z)
-        diagram.frame = NSRect(x: 16, y: 72 * z, width: max(1, bounds.width - 32), height: max(1, bounds.height - 82 * z))
-        diagram.needsLayout = true
+        let nextFrame = NSRect(x: 16, y: 72 * z, width: max(1, bounds.width - 32), height: max(1, bounds.height - 82 * z))
+        if diagram.frame != nextFrame {
+            diagram.frame = nextFrame
+            diagram.needsLayout = true
+        } else if zoomChanged {
+            diagram.needsLayout = true
+        }
     }
 }
 
@@ -55,6 +64,7 @@ final class AgenticUseTokenFlowDiagram: AgenticUseFlippedView {
     typealias NodeID = AgenticTokenFlowGraph.NodeID
     private var graph: AgenticTokenFlowGraph
     private var modelTotals: [AgenticModelTotal]
+    private var modelTotalsByID: [String: AgenticModelTotal] = [:]
     private var hovered: NodeID?
     private var selected: NodeID?
     private var nodes: [NodeID: AgenticUseFlowNode] = [:]
@@ -68,6 +78,7 @@ final class AgenticUseTokenFlowDiagram: AgenticUseFlippedView {
     init(graph: AgenticTokenFlowGraph, modelTotals: [AgenticModelTotal]) {
         self.graph = graph
         self.modelTotals = modelTotals
+        self.modelTotalsByID = Dictionary(modelTotals.map { ($0.model, $0) }, uniquingKeysWith: { first, _ in first })
         super.init(frame: .zero)
         setAccessibilityRole(.group)
         setAccessibilityLabel("Token flow from provider through model to token type")
@@ -82,6 +93,7 @@ final class AgenticUseTokenFlowDiagram: AgenticUseFlippedView {
         }
         self.graph = graph
         self.modelTotals = modelTotals
+        self.modelTotalsByID = Dictionary(modelTotals.map { ($0.model, $0) }, uniquingKeysWith: { first, _ in first })
         let all = graph.providers + graph.models + graph.tokenTypes
         let identifiers = Set(all.map(\.id))
         if (!pendingTransition && !transition.isRunning) || window?.isVisible != true {
@@ -121,7 +133,7 @@ final class AgenticUseTokenFlowDiagram: AgenticUseFlippedView {
     private func title(for id: NodeID) -> String {
         switch id {
         case .provider(let provider): provider.displayName
-        case .model(let name): modelTotals.first { $0.model == name }?.displayName ?? name
+        case .model(let name): modelTotalsByID[name]?.displayName ?? name
         case .otherModels: "Other Models"
         case .tokenType(let type): type.title
         }
@@ -139,7 +151,7 @@ final class AgenticUseTokenFlowDiagram: AgenticUseFlippedView {
     }
     private func help(for node: AgenticTokenFlowGraph.Node) -> String {
         var help = "\(title(for: node.id)): \(node.tokens) tokens"
-        if case .model(let name) = node.id, let total = modelTotals.first(where: { $0.model == name }) {
+        if case .model(let name) = node.id, let total = modelTotalsByID[name] {
             help += total.isUnpriced ? " (unpriced)" : " · \(AgenticUseFormat.cost(total.cost))"
         }
         if node.id == .otherModels { help += ": " + graph.otherModelNames.joined(separator: ", ") }
@@ -148,7 +160,7 @@ final class AgenticUseTokenFlowDiagram: AgenticUseFlippedView {
     private func color(for id: NodeID) -> NSColor {
         switch id {
         case .provider(let provider): AgenticUseModelPalette.providerColor(for: provider)
-        case .model(let name): modelTotals.first { $0.model == name }.map { AgenticUseModelPalette.providerColor(for: $0.provider) } ?? .systemGray
+        case .model(let name): modelTotalsByID[name].map { AgenticUseModelPalette.providerColor(for: $0.provider) } ?? .systemGray
         case .otherModels: .systemGray
         case .tokenType(let type): Self.tint(for: type)
         }
@@ -379,14 +391,14 @@ final class AgenticUseTokenFlowDiagram: AgenticUseFlippedView {
 
         /// Top edges for `count` nodes centered in `height`, with gaps capped
         /// so a short column doesn't scatter to the corners.
-        static func stack(count: Int, nodeHeight: CGFloat, in height: CGFloat) -> [CGFloat] {
-            guard count > 0 else { return [] }
-            guard count > 1 else { return [(height - nodeHeight) / 2] }
-            let free = max(0, height - CGFloat(count) * nodeHeight)
-            let gap = min(free / CGFloat(count - 1), nodeHeight * 0.9 + 18)
-            let block = CGFloat(count) * nodeHeight + CGFloat(count - 1) * gap
+        static func stack(count itemCount: Int, nodeHeight: CGFloat, in height: CGFloat) -> [CGFloat] {
+            guard itemCount > 0 else { return [] }
+            guard itemCount > 1 else { return [(height - nodeHeight) / 2] }
+            let free = max(0, height - CGFloat(itemCount) * nodeHeight)
+            let gap = min(free / CGFloat(itemCount - 1), nodeHeight * 0.9 + 18)
+            let block = CGFloat(itemCount) * nodeHeight + CGFloat(itemCount - 1) * gap
             let top = (height - block) / 2
-            return (0..<count).map { top + CGFloat($0) * (nodeHeight + gap) }
+            return (0..<itemCount).map { top + CGFloat($0) * (nodeHeight + gap) }
         }
     }
 }

@@ -24,6 +24,7 @@ public final class DashboardActivityController: ObservableObject {
     private var usageActivity: Activity<UsageDashboardActivityAttributes>?
     private var runnersActivity: Activity<RunnersDashboardActivityAttributes>?
     private var observationTasks: [DashboardFamily: Task<Void, Never>] = [:]
+    private var hasRestored = false
 
     public init(urlScheme: String) {
         self.urlScheme = DashboardBound.string(urlScheme, max: 32)
@@ -31,6 +32,8 @@ public final class DashboardActivityController: ObservableObject {
     }
 
     public func restore() {
+        guard !hasRestored else { return }
+        hasRestored = true
         restoreActions()
         restoreUsage()
         restoreRunners()
@@ -147,12 +150,6 @@ public final class DashboardActivityController: ObservableObject {
             let activity = runnersActivity
             runnersActivity = nil
             await activity?.end(nil, dismissalPolicy: .immediate)
-        }
-    }
-
-    public func stopAll() async {
-        for family in DashboardFamily.allCases {
-            await stop(family)
         }
     }
 

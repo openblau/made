@@ -76,6 +76,12 @@ def _record_probe_metrics(
     meta = extra_meta or {}
     totals = [r["totalColdStartMilliseconds"] for r in runs]
     pre_mains = [r["preMainMilliseconds"] for r in runs]
+    since_entry_totals = [
+        float(r["sinceEntryMilliseconds"]["first_frame"])
+        for r in runs
+        if isinstance(r.get("sinceEntryMilliseconds"), dict)
+        and "first_frame" in r["sinceEntryMilliseconds"]
+    ]
     dyld_counts = [float(r["dyldImageCount"]) for r in runs]
     residents = [float(r["residentBytes"]) for r in runs if r.get("residentBytes", 0) > 0]
     footprints = [float(r["physicalFootprintBytes"]) for r in runs if r.get("physicalFootprintBytes", 0) > 0]
@@ -99,6 +105,16 @@ def _record_probe_metrics(
         f"{label} pre-main time (kernel exec -> Swift entry / dyld load)",
         details={**pre_stats, **meta},
     )
+    if since_entry_totals:
+        se_stats = summarize_samples(since_entry_totals)
+        metrics[f"{prefix}.since_entry_total_ms"] = make_metric(
+            se_stats["p50"],
+            "ms",
+            "coldstart",
+            category,
+            f"{label} post-dyld startup time (Swift entry -> first frame)",
+            details={**se_stats, **meta},
+        )
 
     milestone_keys = sorted({k for r in runs for k in r.get("milestonesMilliseconds", {})})
     for mkey in milestone_keys:
@@ -326,15 +342,18 @@ def _seed_drone_jobs(root: Path, count: int) -> None:
         cur.mkdir(exist_ok=True)
         os.chmod(cur, 0o700)
     jobs_dir = cur
-    now = 1_765_000_000.0
+    # Non-expired timestamps well within DroneLimits.idempotencyLifetime (24h).
+    now = time.time()
+    workspace_id = "00000000-0000-0000-0000-000000000001"
     for idx in range(count):
         job_id = str(uuid.uuid4()).upper()
+        idempotency_key = f"bench-seed-job-{idx:05d}"
         record = {
-            "id": job_id,
+            "id": {"rawValue": job_id},
             "controllerID": controller,
-            "idempotencyKey": f"bench-seed-job-{idx:05d}",
+            "idempotencyKey": idempotency_key,
             "request": {
-                "workspaceID": str(uuid.uuid4()).upper(),
+                "workspaceID": workspace_id,
                 "operation": {
                     "process": {
                         "_0": {
@@ -350,8 +369,8 @@ def _seed_drone_jobs(root: Path, count: int) -> None:
                 "environment": {},
             },
             "state": "completed",
-            "createdAt": now - 600,
-            "updatedAt": now - 590,
+            "createdAt": now - 600.0,
+            "updatedAt": now - 590.0,
             "result": {
                 "process": {
                     "_0": {
@@ -361,34 +380,63 @@ def _seed_drone_jobs(root: Path, count: int) -> None:
                     }
                 }
             },
-            "latestSequence": 2,
+            "latestSequence": 3,
             "droppedEventCount": 0,
             "cancellationRequested": False,
             "events": [
-                {"sequence": 1, "timestamp": now - 600, "payload": {"state": {"_0": "running"}}},
-                {"sequence": 2, "timestamp": now - 590, "payload": {"state": {"_0": "completed"}}},
+                {"sequence": 1, "timestamp": now - 600.0, "payload": {"state": {"_0": "accepted"}}},
+                {"sequence": 2, "timestamp": now - 595.0, "payload": {"state": {"_0": "running"}}},
+                {"sequence": 3, "timestamp": now - 590.0, "payload": {"state": {"_0": "completed"}}},
             ],
             "schemaVersion": 1,
         }
-        job_file = jobs_dir / f"{job_id}.json"
-        job_file.write_text(json.dumps(record), encoding="utf-8")
+        job_file = jobs_dir / f"{idempotency_key}.json"
+        job_file.write_text(json.dumps(record, sort_keys=True), encoding="utf-8")
         os.chmod(job_file, 0o600)
 
 
-def _wait_unix_socket_ready(sock_path: Path, timeout_s: float = 10.0) -> bool:
+def _wait_unix_socket_ready(
+    sock_path: Path,
+    timeout_s: float = 10.0,
+    *,
+    proc: subprocess.Popen | None = None,
+) -> tuple[bool, float | None, dict | None]:
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
+        if proc is not None and proc.poll() is not None:
+            return (False, None, None)
         if sock_path.exists():
+            sock: socket.socket | None = None
             try:
                 sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-                sock.settimeout(0.2)
+                sock.settimeout(2.0)
                 sock.connect(str(sock_path))
-                sock.close()
-                return True
-            except OSError:
+                rpc_start = time.perf_counter()
+                sock.sendall(b'{"command":"status","version":1}\n')
+                buf = bytearray()
+                while b"\n" not in buf:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                rpc_ms = (time.perf_counter() - rpc_start) * 1000.0
+                if b"\n" in buf:
+                    line = bytes(buf.split(b"\n", 1)[0]).decode("utf-8")
+                    response = json.loads(line)
+                    if isinstance(response, dict):
+                        worker_health = response.get("workerHealth")
+                        is_healthy = (
+                            isinstance(worker_health, dict)
+                            and worker_health.get("storageHealthy", True) is True
+                        )
+                        return (is_healthy, rpc_ms, response)
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
                 pass
-        time.sleep(0.005)
-    return False
+            finally:
+                if sock is not None:
+                    sock.close()
+        time.sleep(0.0005)
+    return (False, None, None)
 
 
 def benchmark_drone_coldstart(droned_bin: Path | None, drone_cli_bin: Path | None, iterations: int) -> tuple[dict, dict]:
@@ -416,18 +464,26 @@ def benchmark_drone_coldstart(droned_bin: Path | None, drone_cli_bin: Path | Non
             info["drone_cli"] = {"path": str(drone_cli_bin), **stats}
 
     if droned_bin and droned_bin.is_file():
+        status_rpc_samples: list[float] = []
         for label, seed_jobs in [("empty", 0), ("200_jobs", 200)]:
             latencies: list[float] = []
             rss_samples: list[float] = []
+            label_rpc_samples: list[float] = []
+            last_health: dict | None = None
             for idx in range(iterations + 1):
                 short_root = Path(tempfile.mkdtemp(prefix="mdr-", dir="/tmp"))
                 try:
                     os.chmod(short_root, 0o700)
+                    ws = short_root / "workspace"
+                    ws.mkdir(exist_ok=True)
+                    os.chmod(ws, 0o700)
                     if seed_jobs > 0:
                         _seed_drone_jobs(short_root, seed_jobs)
                     sock_path = short_root / "run/control.sock"
                     env = dict(os.environ)
                     env["BLAU_DRONE_ROOT"] = str(short_root)
+                    env["BLAU_DRONE_WORKSPACE"] = str(ws)
+                    env["BLAU_DRONE_PERMISSIONS"] = "jobs,files"
                     start = time.perf_counter()
                     proc = subprocess.Popen(
                         [str(droned_bin)],
@@ -436,10 +492,17 @@ def benchmark_drone_coldstart(droned_bin: Path | None, drone_cli_bin: Path | Non
                         stderr=subprocess.DEVNULL,
                     )
                     try:
-                        ready = _wait_unix_socket_ready(sock_path, timeout_s=10.0)
+                        ready, rpc_ms, response = _wait_unix_socket_ready(
+                            sock_path, timeout_s=10.0, proc=proc
+                        )
                         elapsed_ms = (time.perf_counter() - start) * 1000.0
+                        if isinstance(response, dict):
+                            last_health = response.get("workerHealth")
                         if ready and idx > 0:
                             latencies.append(elapsed_ms)
+                            if rpc_ms is not None:
+                                label_rpc_samples.append(rpc_ms)
+                                status_rpc_samples.append(rpc_ms)
                             rss_out = subprocess.run(
                                 ["ps", "-o", "rss=", "-p", str(proc.pid)],
                                 text=True,
@@ -448,12 +511,13 @@ def benchmark_drone_coldstart(droned_bin: Path | None, drone_cli_bin: Path | Non
                             if rss_out.returncode == 0 and rss_out.stdout.strip().isdigit():
                                 rss_samples.append(float(int(rss_out.stdout.strip()) * 1024))
                     finally:
-                        proc.send_signal(signal.SIGTERM)
-                        try:
-                            proc.wait(timeout=3.0)
-                        except subprocess.TimeoutExpired:
-                            proc.kill()
-                            proc.wait()
+                        if proc.poll() is None:
+                            proc.send_signal(signal.SIGTERM)
+                            try:
+                                proc.wait(timeout=3.0)
+                            except subprocess.TimeoutExpired:
+                                proc.kill()
+                                proc.wait()
                 finally:
                     shutil.rmtree(short_root, ignore_errors=True)
             if latencies:
@@ -463,7 +527,7 @@ def benchmark_drone_coldstart(droned_bin: Path | None, drone_cli_bin: Path | Non
                     "ms",
                     "coldstart",
                     "Drone Cold Start",
-                    f"droned cold start to control.sock ready ({seed_jobs} persisted jobs)",
+                    f"droned cold start to live status RPC ({seed_jobs} persisted jobs)",
                     details=lstats,
                 )
             if rss_samples and seed_jobs == 0:
@@ -476,7 +540,22 @@ def benchmark_drone_coldstart(droned_bin: Path | None, drone_cli_bin: Path | Non
                     "droned idle resident memory (RSS) right after startup",
                     details=rstats,
                 )
-            info[f"droned_{label}"] = {"seed_jobs": seed_jobs, "samples": len(latencies)}
+            info[f"droned_{label}"] = {
+                "seed_jobs": seed_jobs,
+                "samples": len(latencies),
+                "worker_health": last_health,
+                "status_rpc_p50_ms": summarize_samples(label_rpc_samples)["p50"] if label_rpc_samples else None,
+            }
+        if status_rpc_samples:
+            rpc_stats = summarize_samples(status_rpc_samples)
+            metrics["coldstart.droned.status_rpc_ms"] = make_metric(
+                rpc_stats["p50"],
+                "ms",
+                "coldstart",
+                "Drone Cold Start",
+                "droned control.sock live status RPC round-trip latency",
+                details=rpc_stats,
+            )
 
     return (metrics, info)
 

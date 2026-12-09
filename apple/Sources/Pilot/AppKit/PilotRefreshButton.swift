@@ -5,7 +5,7 @@ import AppKit
 /// replaced, in the same fixed square slot, by a small spinning indicator, so
 /// neighbouring controls never shift when loading starts or ends.
 @MainActor
-final class PilotRefreshButton: NSView {
+final class PilotRefreshButton: NSView, PilotZoomRefreshable {
     static let defaultDiameter: CGFloat = 28
     static let refreshingLabel = "Refreshing…"
 
@@ -61,9 +61,7 @@ final class PilotRefreshButton: NSView {
         }
         applyHelp()
         applyZoom()
-        NotificationCenter.default.addObserver(
-            self, selector: #selector(zoomChanged), name: .cockpitUIZoomDidChange, object: nil
-        )
+        PilotSharedDisplayObservers.registerZoom(self)
     }
 
     required init?(coder: NSCoder) { nil }
@@ -101,7 +99,7 @@ final class PilotRefreshButton: NSView {
     private func applyHelp() {
         button.toolTip = help
         button.setAccessibilityLabel(help)
-        button.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: help)
+        button.image = PilotSymbolCache.image(named: "arrow.clockwise", accessibilityDescription: help)
     }
 
     private func applyRefreshing() {
@@ -116,7 +114,7 @@ final class PilotRefreshButton: NSView {
         invalidateIntrinsicContentSize()
     }
 
-    @objc private func zoomChanged() { applyZoom() }
+    func applyUIZoom() { applyZoom() }
 
     @objc private func performRefresh() {
         guard !isRefreshing else { return }

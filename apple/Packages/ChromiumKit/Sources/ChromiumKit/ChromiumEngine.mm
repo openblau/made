@@ -136,87 +136,187 @@ class ExternalMessagePump final {
     }
 
     void Start() {
-        watchdog_work_count_.store(0);
-        accepting_.store(true);
-        sequence_.fetch_add(1);
-        Schedule(0);
+        std::lock_guard<std::mutex> lock(mutex_);
+        EnsureTimerLocked();
+        watchdog_work_count_.store(0, std::memory_order_relaxed);
+        has_active_browsers_.store(true, std::memory_order_release);
+        accepting_.store(true, std::memory_order_release);
+        immediate_scheduled_.store(false, std::memory_order_release);
+        immediate_token_ = 0;
+        timer_token_ = 0;
+        active_watchdog_delay_ms_ = 0;
+        ScheduleLocked(0, 0);
     }
 
     void Stop() {
-        accepting_.store(false);
-        sequence_.fetch_add(1);
+        std::lock_guard<std::mutex> lock(mutex_);
+        accepting_.store(false, std::memory_order_release);
+        sequence_.fetch_add(1, std::memory_order_acq_rel);
+        immediate_scheduled_.store(false, std::memory_order_release);
+        immediate_token_ = 0;
+        timer_token_ = 0;
+        active_watchdog_delay_ms_ = 0;
+        if (timer_ != nullptr) {
+            dispatch_source_set_timer(
+                timer_, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+        }
+    }
+
+    void SetHasActiveBrowsers(bool has_active_browsers) {
+        has_active_browsers_.store(has_active_browsers,
+                                   std::memory_order_release);
+        if (!has_active_browsers) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (active_watchdog_delay_ms_ > 0 && timer_ != nullptr) {
+                timer_token_ = 0;
+                active_watchdog_delay_ms_ = 0;
+                dispatch_source_set_timer(
+                    timer_, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+            }
+        }
     }
 
     void Schedule(int64_t delay_ms) {
-        if (!accepting_.load()) {
+        if (!accepting_.load(std::memory_order_acquire)) {
             return;
         }
-        const uint64_t token = sequence_.fetch_add(1) + 1;
-        Dispatch(token, delay_ms, 0);
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!accepting_.load(std::memory_order_acquire)) {
+            return;
+        }
+        ScheduleLocked(delay_ms, 0);
     }
 
     uint64_t WatchdogWorkCount() const {
-        return watchdog_work_count_.load();
+        return watchdog_work_count_.load(std::memory_order_relaxed);
     }
 
  private:
     static constexpr int64_t kInitialWatchdogDelayMs = 50;
-    static constexpr int64_t kMaximumWatchdogDelayMs = 100;
+    static constexpr int64_t kMaximumWatchdogDelayMs = 500;
 
-    void Dispatch(uint64_t token,
-                  int64_t delay_ms,
-                  int64_t watchdog_delay_ms) {
-        dispatch_block_t work = ^{
-            ExternalMessagePump::Shared().Run(token, watchdog_delay_ms);
-        };
+    void EnsureTimerLocked() {
+        if (timer_ != nullptr) {
+            return;
+        }
+        timer_ = dispatch_source_create(
+            DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+        dispatch_source_set_timer(
+            timer_, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+        dispatch_source_set_event_handler(timer_, ^{
+            ExternalMessagePump::Shared().RunFromTimer();
+        });
+        dispatch_resume(timer_);
+    }
+
+    void ScheduleLocked(int64_t delay_ms, int64_t watchdog_delay_ms) {
+        const uint64_t token =
+            sequence_.fetch_add(1, std::memory_order_acq_rel) + 1;
+        scheduled_token_ = token;
+        active_watchdog_delay_ms_ = watchdog_delay_ms;
         if (delay_ms <= 0) {
-            dispatch_async(dispatch_get_main_queue(), work);
+            immediate_token_ = token;
+            timer_token_ = 0;
+            if (timer_ != nullptr) {
+                dispatch_source_set_timer(
+                    timer_, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+            }
+            if (!immediate_scheduled_.exchange(true,
+                                               std::memory_order_acq_rel)) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    ExternalMessagePump::Shared().RunImmediate();
+                });
+            }
         } else {
-            // A newer schedule request invalidates this token. Honor CEF's
-            // requested delay exactly instead of installing an idle polling
-            // cadence; OnScheduleMessagePumpWork will request the next turn.
+            EnsureTimerLocked();
+            timer_token_ = token;
+            immediate_token_ = 0;
             constexpr int64_t maximum_delay_ms =
                 std::numeric_limits<int64_t>::max() / NSEC_PER_MSEC;
-            const int64_t bounded =
-                std::min(delay_ms, maximum_delay_ms);
-            dispatch_after(
+            const int64_t bounded = std::min(delay_ms, maximum_delay_ms);
+            dispatch_source_set_timer(
+                timer_,
                 dispatch_time(DISPATCH_TIME_NOW, bounded * NSEC_PER_MSEC),
-                dispatch_get_main_queue(), work);
+                DISPATCH_TIME_FOREVER,
+                1 * NSEC_PER_MSEC);
         }
     }
 
+    void RunImmediate() {
+        uint64_t token = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            immediate_scheduled_.store(false, std::memory_order_release);
+            if (!accepting_.load(std::memory_order_acquire) ||
+                immediate_token_ == 0 ||
+                immediate_token_ != scheduled_token_) {
+                return;
+            }
+            token = immediate_token_;
+            immediate_token_ = 0;
+            active_watchdog_delay_ms_ = 0;
+        }
+        Run(token, 0);
+    }
+
+    void RunFromTimer() {
+        uint64_t token = 0;
+        int64_t watchdog_delay_ms = 0;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (timer_ != nullptr) {
+                dispatch_source_set_timer(
+                    timer_, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+            }
+            if (!accepting_.load(std::memory_order_acquire) ||
+                timer_token_ == 0 ||
+                timer_token_ != scheduled_token_) {
+                return;
+            }
+            token = timer_token_;
+            watchdog_delay_ms = active_watchdog_delay_ms_;
+            timer_token_ = 0;
+            active_watchdog_delay_ms_ = 0;
+        }
+        Run(token, watchdog_delay_ms);
+    }
+
     void Run(uint64_t token, int64_t watchdog_delay_ms) {
-        if (!accepting_.load() || token != sequence_.load()) {
+        if (!accepting_.load(std::memory_order_acquire) ||
+            token != sequence_.load(std::memory_order_acquire)) {
             return;
         }
         NSCAssert(NSThread.isMainThread, @"CEF pump must run on main");
         if (watchdog_delay_ms > 0) {
-            watchdog_work_count_.fetch_add(1);
+            watchdog_work_count_.fetch_add(1, std::memory_order_relaxed);
         }
         CefDoMessageLoopWork();
 
         // CEF's macOS native-host path does not always request a subsequent
         // turn after CefDoMessageLoopWork. Reserve a low-frequency watchdog
-        // only when no callback replaced this token while CEF was running.
-        // Any later callback invalidates the watchdog before it can execute.
-        uint64_t expected = token;
-        const uint64_t watchdog_token = token + 1;
-        if (!accepting_.load()
-            || !sequence_.compare_exchange_strong(
-                expected, watchdog_token
-            )) {
+        // only when no callback replaced this token while CEF was running and
+        // active browsers (or startup/shutdown) still require pump turns.
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!accepting_.load(std::memory_order_acquire) ||
+            token != sequence_.load(std::memory_order_acquire) ||
+            !has_active_browsers_.load(std::memory_order_acquire)) {
             return;
         }
         const int64_t next_delay = watchdog_delay_ms > 0
-            ? std::min(
-                watchdog_delay_ms * 2,
-                kMaximumWatchdogDelayMs
-            )
+            ? std::min(watchdog_delay_ms * 2, kMaximumWatchdogDelayMs)
             : kInitialWatchdogDelayMs;
-        Dispatch(watchdog_token, next_delay, next_delay);
+        ScheduleLocked(next_delay, next_delay);
     }
 
+    std::mutex mutex_;
+    dispatch_source_t timer_ = nullptr;
+    uint64_t scheduled_token_ = 0;
+    uint64_t immediate_token_ = 0;
+    uint64_t timer_token_ = 0;
+    int64_t active_watchdog_delay_ms_ = 0;
     std::atomic<bool> accepting_{false};
+    std::atomic<bool> immediate_scheduled_{false};
+    std::atomic<bool> has_active_browsers_{true};
     std::atomic<uint64_t> sequence_{0};
     std::atomic<uint64_t> watchdog_work_count_{0};
 };
@@ -470,6 +570,7 @@ uint64_t EngineCore::AddHost(ChromiumBrowserHostView *host) {
     CefRefPtr<BrowserClient> client =
         new BrowserClient(this, token, host);
     clients_.emplace(token, client);
+    UpdatePumpWatchdogState();
     if (context_ready_) {
         client->Create();
     }
@@ -485,9 +586,17 @@ size_t EngineCore::ClientCount() const {
     return clients_.size();
 }
 
+void EngineCore::UpdatePumpWatchdogState() const {
+    const bool needs_watchdog =
+        !context_ready_ || shutting_down_ || !clients_.empty() ||
+        !chrome_ui_browsers_.empty();
+    ExternalMessagePump::Shared().SetHasActiveBrowsers(needs_watchdog);
+}
+
 void EngineCore::ContextReady() {
     CEF_REQUIRE_UI_THREAD();
     context_ready_ = true;
+    UpdatePumpWatchdogState();
     if (shutting_down_) {
         return;
     }
@@ -503,11 +612,13 @@ void EngineCore::ContextReady() {
 
 void EngineCore::ClientClosed(uint64_t token) {
     clients_.erase(token);
+    UpdatePumpWatchdogState();
     FinishShutdownIfReady();
 }
 
 void EngineCore::ChromeUIBrowserCreated(CefRefPtr<CefBrowser> browser) {
     chrome_ui_browsers_.push_back(browser);
+    UpdatePumpWatchdogState();
     if (shutting_down_) {
         browser->GetHost()->CloseBrowser(true);
     }
@@ -547,6 +658,7 @@ void EngineCore::ChromeUIBrowserClosed(CefRefPtr<CefBrowser> browser) {
                            return candidate->IsSame(browser);
                        }),
         chrome_ui_browsers_.end());
+    UpdatePumpWatchdogState();
     FinishShutdownIfReady();
 }
 
@@ -556,6 +668,7 @@ void EngineCore::Shutdown() {
         return;
     }
     shutting_down_ = true;
+    UpdatePumpWatchdogState();
     owner_.state = ChromiumEngineStateShuttingDown;
     std::vector<CefRefPtr<BrowserClient>> active;
     for (const auto& entry : clients_) {

@@ -1,5 +1,3 @@
-import AppKit
-
 /// Decides whether a key equivalent pressed while a Ghostty terminal is the
 /// first responder should be offered to Pilot's main menu before Ghostty's
 /// binding system consumes it. Kept separate and pure so the routing is unit

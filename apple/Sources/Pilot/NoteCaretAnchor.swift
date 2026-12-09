@@ -43,24 +43,36 @@ struct NoteCaretAnchor: Equatable {
 enum NoteSelectionMapping {
     static func ranges(_ selections: [NSRange], from oldText: String, to newText: String,
                        originalLineIndices: [Int]? = nil) -> [NSRange] {
-        func lineRanges(_ text: String) -> [NSRange] {
-            let lines = text.components(separatedBy: "\n")
+        func lineRanges(_ ns: NSString) -> [NSRange] {
+            let total = ns.length
+            var ranges: [NSRange] = []
             var offset = 0
-            return lines.enumerated().map { index, line in
-                let length = (line as NSString).length + (index < lines.count - 1 ? 1 : 0)
-                defer { offset += length }
-                return NSRange(location: offset, length: length)
+            while true {
+                let newline = ns.range(
+                    of: "\n", options: .literal,
+                    range: NSRange(location: offset, length: total - offset)
+                )
+                if newline.location == NSNotFound {
+                    ranges.append(NSRange(location: offset, length: total - offset))
+                    break
+                }
+                let nextOffset = newline.location + 1
+                ranges.append(NSRange(location: offset, length: nextOffset - offset))
+                offset = nextOffset
             }
+            return ranges
         }
-        let oldLines = lineRanges(oldText)
-        let newLines = lineRanges(newText)
+        let oldNS = oldText as NSString
+        let newNS = newText as NSString
+        let oldLines = lineRanges(oldNS)
+        let newLines = lineRanges(newNS)
         let origins = originalLineIndices ?? Array(newLines.indices)
         var destinations = Array(repeating: NSRange(), count: oldLines.count)
         for (index, origin) in origins.enumerated() {
             destinations[origin] = newLines[index]
         }
-        let oldLength = (oldText as NSString).length
-        let newLength = (newText as NSString).length
+        let oldLength = oldNS.length
+        let newLength = newNS.length
         var mapped: [NSRange] = []
         for selection in selections {
             if selection.location == 0, selection.length == oldLength, oldLength > 0 {

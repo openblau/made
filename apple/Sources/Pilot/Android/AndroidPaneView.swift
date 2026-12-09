@@ -1,6 +1,5 @@
 import AVFoundation
 import AppKit
-import Observation
 
 struct AndroidPaneActivityState {
     private(set) var presentationIDs: Set<UUID> = []

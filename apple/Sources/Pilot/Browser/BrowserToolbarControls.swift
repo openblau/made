@@ -135,6 +135,10 @@ final class BrowserToolbarView: NSView, NSTextFieldDelegate {
     private let find: BrowserNativeButton
     private let tools: BrowserNativeButton
     private let download = NSProgressIndicator()
+    private let toolbarStack = NSStackView()
+    private var walletButtons: [NSView] = []
+    private var displayedWallets: [WalletExtension] = []
+    private var walletDiscoveryTask: Task<Void, Never>?
     private var clearingTask: Task<Void, Never>?
     private var isClearing = false
     /// Sends the pane back to its site list; nil where there is no pane to reset.
@@ -172,25 +176,23 @@ final class BrowserToolbarView: NSView, NSTextFieldDelegate {
         download.style = .bar
         download.isHidden = true
         download.widthAnchor.constraint(equalToConstant: 44).isActive = true
-        let stack = NSStackView()
+        let stack = toolbarStack
         stack.orientation = .horizontal
         stack.spacing = 6
         // Keep the first and last buttons off the rounded ends of the
         // toolbar's glass capsule.
         stack.edgeInsets = NSEdgeInsets(top: 0, left: 10, bottom: 0, right: 10)
+        [back, forward, field, reload, find, tools, download].forEach { stack.addArrangedSubview($0) }
         if state.engine == .chromium {
-            for wallet in WalletExtensionRegistry.discover() {
-                let button = BrowserNativeButton(wallet.name, symbol: wallet.systemImageName) {}
-                button.actionHandler = { [weak button] in
-                    guard let button, let window = button.window else { return }
-                    let anchor = window.convertToScreen(button.convert(button.bounds, to: nil))
-                    WalletPopupController.shared.toggle(wallet, anchor: anchor)
-                }
-                button.setAccessibilityIdentifier("browser.wallet.\(wallet.id)")
-                stack.addArrangedSubview(button)
+            if let cached = WalletExtensionRegistry.cachedDiscover() {
+                applyWalletButtons(cached)
+            }
+            walletDiscoveryTask = Task { @MainActor [weak self] in
+                let discovered = await WalletExtensionRegistry.discoverAsync()
+                guard let self, !Task.isCancelled else { return }
+                self.applyWalletButtons(discovered)
             }
         }
-        [back, forward, field, reload, find, tools, download].forEach { stack.addArrangedSubview($0) }
         BrowserNativeUI.pin(stack, to: self)
         field.widthAnchor.constraint(greaterThanOrEqualToConstant: 140).isActive = true
         let preferred = field.widthAnchor.constraint(equalToConstant: 320)
@@ -325,8 +327,30 @@ final class BrowserToolbarView: NSView, NSTextFieldDelegate {
         }
     }
 
+    private func applyWalletButtons(_ wallets: [WalletExtension]) {
+        guard wallets != displayedWallets else { return }
+        displayedWallets = wallets
+        for button in walletButtons {
+            toolbarStack.removeArrangedSubview(button)
+            button.removeFromSuperview()
+        }
+        walletButtons.removeAll(keepingCapacity: true)
+        for (index, wallet) in wallets.enumerated() {
+            let button = BrowserNativeButton(wallet.name, symbol: wallet.systemImageName) {}
+            button.actionHandler = { [weak button] in
+                guard let button, let window = button.window else { return }
+                let anchor = window.convertToScreen(button.convert(button.bounds, to: nil))
+                WalletPopupController.shared.toggle(wallet, anchor: anchor)
+            }
+            button.setAccessibilityIdentifier("browser.wallet.\(wallet.id)")
+            toolbarStack.insertArrangedSubview(button, at: index)
+            walletButtons.append(button)
+        }
+    }
+
     isolated deinit {
         observation.stop()
+        walletDiscoveryTask?.cancel()
         clearingTask?.cancel()
         state.isAddressEditing = false
     }

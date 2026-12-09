@@ -63,13 +63,29 @@ private final class AgenticUseInsightRow: AgenticUseFlippedView {
     private let detail = NSTextField(wrappingLabelWithString: "")
     private let icon = NSImageView()
     private let tint: NSColor
+    private var measuredWidth: CGFloat = -1
+    private var measuredZoom: CGFloat = -1
+    private var cachedTitleHeight: CGFloat = 0
+    private var cachedDetailHeight: CGFloat = 0
+
+    private static var iconCache: [AgenticUseInsight.Kind: NSImage] = [:]
+
+    private static func iconImage(for kind: AgenticUseInsight.Kind) -> NSImage? {
+        if let cached = iconCache[kind] { return cached }
+        guard let image = NSImage(systemSymbolName: AgenticUseInsightsView.symbol(for: kind), accessibilityDescription: nil) else {
+            return nil
+        }
+        iconCache[kind] = image
+        return image
+    }
+
     init(_ insight: AgenticUseInsight) {
         tint = AgenticUseInsightsView.tint(for: insight.kind)
         super.init(frame: .zero)
         title.stringValue = insight.title
         detail.stringValue = insight.detail
         detail.textColor = .secondaryLabelColor
-        icon.image = NSImage(systemSymbolName: AgenticUseInsightsView.symbol(for: insight.kind), accessibilityDescription: nil)
+        icon.image = Self.iconImage(for: insight.kind)
         icon.contentTintColor = tint
         icon.setAccessibilityElement(false)
         [title, detail, icon].forEach(addSubview)
@@ -78,13 +94,24 @@ private final class AgenticUseInsightRow: AgenticUseFlippedView {
         setAccessibilityLabel("\(insight.title). \(insight.detail)")
     }
     required init?(coder: NSCoder) { nil }
-    private func textHeight(_ label: NSTextField, width: CGFloat, font: NSFont) -> CGFloat {
-        label.font = font
-        return ceil((label.stringValue as NSString).boundingRect(with: NSSize(width: max(1, width), height: .greatestFiniteMagnitude), options: [.usesLineFragmentOrigin, .usesFontLeading], attributes: [.font: font]).height) + 4
+    private func measureIfNeeded(textWidth: CGFloat, zoom: CGFloat) {
+        let clamped = max(1, textWidth)
+        guard measuredWidth != clamped || measuredZoom != zoom else { return }
+        measuredWidth = clamped
+        measuredZoom = zoom
+        let titleFont = AgenticUseLayout.font(.body, weight: .semibold)
+        let detailFont = AgenticUseLayout.font(.meta)
+        title.font = titleFont
+        detail.font = detailFont
+        let box = NSSize(width: clamped, height: .greatestFiniteMagnitude)
+        let opts: NSString.DrawingOptions = [.usesLineFragmentOrigin, .usesFontLeading]
+        cachedTitleHeight = ceil((title.stringValue as NSString).boundingRect(with: box, options: opts, attributes: [.font: titleFont]).height) + 4
+        cachedDetailHeight = ceil((detail.stringValue as NSString).boundingRect(with: box, options: opts, attributes: [.font: detailFont]).height) + 4
     }
     func height(for width: CGFloat) -> CGFloat {
-        let width = width - 40 * AgenticUseLayout.zoom
-        return max(36 * AgenticUseLayout.zoom, textHeight(title, width: width, font: AgenticUseLayout.font(.body, weight: .semibold)) + textHeight(detail, width: width, font: AgenticUseLayout.font(.meta)) + 4)
+        let z = AgenticUseLayout.zoom
+        measureIfNeeded(textWidth: width - 40 * z, zoom: z)
+        return max(36 * z, cachedTitleHeight + cachedDetailHeight + 4)
     }
     override func layout() {
         super.layout()
@@ -92,9 +119,9 @@ private final class AgenticUseInsightRow: AgenticUseFlippedView {
         icon.frame = NSRect(x: 7 * z, y: 7 * z, width: 18 * z, height: 18 * z)
         let x = 40 * z
         let width = max(1, bounds.width - x)
-        let titleHeight = textHeight(title, width: width, font: AgenticUseLayout.font(.body, weight: .semibold))
-        title.frame = NSRect(x: x, y: 0, width: width, height: titleHeight)
-        detail.frame = NSRect(x: x, y: titleHeight + 4, width: width, height: max(0, bounds.height - titleHeight - 4))
+        measureIfNeeded(textWidth: width, zoom: z)
+        title.frame = NSRect(x: x, y: 0, width: width, height: cachedTitleHeight)
+        detail.frame = NSRect(x: x, y: cachedTitleHeight + 4, width: width, height: max(0, bounds.height - cachedTitleHeight - 4))
     }
     override func draw(_ dirtyRect: NSRect) {
         tint.withAlphaComponent(0.16).setFill()

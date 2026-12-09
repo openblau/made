@@ -202,7 +202,23 @@ struct AgentTranscript: Equatable, Sendable {
     private var cardOwners: [String: String] = [:]
     /// Session key → the ID of its open thought.
     private var openThoughts: [String: String] = [:]
+    /// Session key → (toolCallID → latest index in that session's list) for O(1) upsertTool lookup.
+    private var toolIndices: [String: [String: Int]] = [:]
     private var ledger = DetailLedger()
+
+    static func == (lhs: AgentTranscript, rhs: AgentTranscript) -> Bool {
+        lhs.items == rhs.items
+            && lhs.childItems == rhs.childItems
+            && lhs.stepDetails == rhs.stepDetails
+            && lhs.isReplaying == rhs.isReplaying
+            && lhs.stepDetailByteBudget == rhs.stepDetailByteBudget
+            && lhs.turnIndex == rhs.turnIndex
+            && lhs.nextLocalID == rhs.nextLocalID
+            && lhs.revisionClock == rhs.revisionClock
+            && lhs.cardOwners == rhs.cardOwners
+            && lhs.openThoughts == rhs.openThoughts
+            && lhs.ledger == rhs.ledger
+    }
 
     private struct DetailLedger: Equatable, Sendable {
         var bytes: [String: Int] = [:]
@@ -627,9 +643,14 @@ struct AgentTranscript: Equatable, Sendable {
     }
 
     private func openThought(in session: String) -> (index: Int, thought: AgentChatItem.Thought)? {
-        guard let id = openThoughts[session],
-              let index = list(session).lastIndex(where: { $0.id == id }),
-              case .thought(let thought) = list(session)[index].content else { return nil }
+        guard let id = openThoughts[session] else { return nil }
+        let entries = list(session)
+        if let lastIdx = entries.indices.last, entries[lastIdx].id == id,
+           case .thought(let thought) = entries[lastIdx].content {
+            return (lastIdx, thought)
+        }
+        guard let index = entries.lastIndex(where: { $0.id == id }),
+              case .thought(let thought) = entries[index].content else { return nil }
         return (index, thought)
     }
 
@@ -654,12 +675,22 @@ struct AgentTranscript: Equatable, Sendable {
         stamp: Date?,
         events: inout [AgentActivityEvent]
     ) {
-        let existing = list(session).lastIndex { item in
-            if case .tool(let tool) = item.content { return tool.toolCallID == fields.toolCallID }
-            return false
+        let entries = list(session)
+        var existing: Int?
+        if let cachedIdx = toolIndices[session]?[fields.toolCallID],
+           entries.indices.contains(cachedIdx),
+           case .tool(let cachedTool) = entries[cachedIdx].content,
+           cachedTool.toolCallID == fields.toolCallID {
+            existing = cachedIdx
+        } else {
+            existing = entries.lastIndex { item in
+                if case .tool(let tool) = item.content { return tool.toolCallID == fields.toolCallID }
+                return false
+            }
+            if let existing { toolIndices[session, default: [:]][fields.toolCallID] = existing }
         }
-        if let index = existing, case .tool(var tool) = list(session)[index].content {
-            let item = list(session)[index]
+        if let index = existing, case .tool(var tool) = entries[index].content {
+            let item = entries[index]
             // A settled call from an earlier turn is history: a reused ID starts a new step.
             if tool.outcome == nil || item.turnIndex == turnIndex {
                 Self.merge(fields, into: &tool)
@@ -684,6 +715,10 @@ struct AgentTranscript: Equatable, Sendable {
         tool.startedAt = stamp
         Self.merge(fields, into: &tool)
         appendItem(.tool(tool), id: itemID, to: session, stamp: stamp, events: &events)
+        let insertedIndex = list(session).count - 1
+        if insertedIndex >= 0 {
+            toolIndices[session, default: [:]][fields.toolCallID] = insertedIndex
+        }
         let key = "\(session)/\(itemID)"
         events.append(.stepStart(key: key))
         recordDetail(key, fields)
@@ -868,6 +903,11 @@ struct AgentTranscript: Equatable, Sendable {
             }
         }
         mutate(session) { $0 = kept }
+        var rebuilt: [String: Int] = [:]
+        for (idx, item) in kept.enumerated() {
+            if case .tool(let tool) = item.content { rebuilt[tool.toolCallID] = idx }
+        }
+        toolIndices[session] = rebuilt.isEmpty ? nil : rebuilt
         for item in dropped {
             forgetDetail(item.key)
             if openThoughts[session] == item.id { openThoughts[session] = nil }
@@ -876,6 +916,7 @@ struct AgentTranscript: Equatable, Sendable {
             if !card.isRunning, let orphaned = childItems.removeValue(forKey: card.childSessionID) {
                 orphaned.forEach { forgetDetail($0.key) }
                 openThoughts[card.childSessionID] = nil
+                toolIndices[card.childSessionID] = nil
             }
         }
     }
