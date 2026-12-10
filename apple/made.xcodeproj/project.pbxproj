@@ -531,6 +531,7 @@
 		B40785C61899D36098D9C7D2 /* ACPProbeFixtures.swift in Sources */ = {isa = PBXBuildFile; fileRef = FE2865C0C23EA0ED7D2419ED /* ACPProbeFixtures.swift */; };
 		B42FDC61EF8C7F8777B974F3 /* VNCPreferencesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B9567DBB2DCD2F5574747E15 /* VNCPreferencesTests.swift */; };
 		B464B1528D91F1E02B082EE5 /* PeerSyncAuthentication.swift in Sources */ = {isa = PBXBuildFile; fileRef = A05EF8C2CD7538ADD56AE2E0 /* PeerSyncAuthentication.swift */; };
+		B4E07CA63F1E381A90CF93DD /* AgentChatAttachmentStrip.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9DDDED5BE8666B935138D053 /* AgentChatAttachmentStrip.swift */; };
 		B56EAB02333DD8E59C143F48 /* SignalingClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = B4F1B539CB5FFBDE29FBA5DC /* SignalingClient.swift */; };
 		B576A37F63AAA0F049B38697 /* DroneSecureChannel.swift in Sources */ = {isa = PBXBuildFile; fileRef = E15E8FF16508C122FAED2F70 /* DroneSecureChannel.swift */; };
 		B5935719786FED7D8F12B85B /* NativePilotWindowTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB6595A1D9A9B58ED6BEDEDE /* NativePilotWindowTests.swift */; };
@@ -1269,6 +1270,7 @@
 		9C877FAF376467B9363E1F58 /* AirPlayReceiverWorker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AirPlayReceiverWorker.swift; sourceTree = "<group>"; };
 		9CF93E8E5FBE2E7E66A66816 /* CopilotLiveActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CopilotLiveActivity.swift; sourceTree = "<group>"; };
 		9D816D1023E74A8F6E3A27AB /* RemoteScreenDiscoveryBackoffTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteScreenDiscoveryBackoffTests.swift; sourceTree = "<group>"; };
+		9DDDED5BE8666B935138D053 /* AgentChatAttachmentStrip.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentChatAttachmentStrip.swift; sourceTree = "<group>"; };
 		9EE7EFA4234A0B95C4AD39D5 /* MockupLayoutButton.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MockupLayoutButton.swift; sourceTree = "<group>"; };
 		9F42CED0EEB679F1B3EE276E /* ChromiumArtifactManifestTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ChromiumArtifactManifestTests.swift; sourceTree = "<group>"; };
 		A05EF8C2CD7538ADD56AE2E0 /* PeerSyncAuthentication.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PeerSyncAuthentication.swift; sourceTree = "<group>"; };
@@ -1933,6 +1935,7 @@
 				CE86BB188C622C3C61DECCDC /* AgentChatActivityView.swift */,
 				AC6D3436DBCF3F1C6649D8A8 /* AgentChatApprovalView.swift */,
 				5582F1F8262C4C160021AA2C /* AgentChatAttachments.swift */,
+				9DDDED5BE8666B935138D053 /* AgentChatAttachmentStrip.swift */,
 				71FE4BB89FE779CC8A0F7801 /* AgentChatComposerView.swift */,
 				C2ED4126590C129797F45156 /* AgentChatGlyphs.swift */,
 				296C90EDAC10D03ADC4FE449 /* AgentChatInspectorView.swift */,
@@ -3326,6 +3329,7 @@
 				72F571F86E0C3460FD7C0E24 /* AgentActivity.swift in Sources */,
 				855C506580A3FBC2345623E4 /* AgentChatActivityView.swift in Sources */,
 				3D9853F50FA173F4B4C52735 /* AgentChatApprovalView.swift in Sources */,
+				B4E07CA63F1E381A90CF93DD /* AgentChatAttachmentStrip.swift in Sources */,
 				9AED02A0C7377E6215DAD197 /* AgentChatAttachments.swift in Sources */,
 				C198057390165AB70364EE14 /* AgentChatComposerView.swift in Sources */,
 				29821DEDC791386235D0BF24 /* AgentChatGlyphs.swift in Sources */,
