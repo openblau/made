@@ -43,7 +43,7 @@ final class ActivityCardView: NSTableCellView {
     static let padding = NSSize(width: 6, height: 6)
     static let rowSpacing: CGFloat = 2
 
-    let chrome = AgentChatSurfaceView(fill: .card, border: .cardBorder, cornerRadius: 8)
+    let chrome = AgentChatSurfaceView(fill: .card, cornerRadius: 10)
     let header = ActivityHeaderView()
     let liveLine = AgentChatShimmerLabel()
     private(set) var stepViews: [String: ActivityStepView] = [:]
@@ -580,7 +580,7 @@ final class ActivityStepView: NSView {
     /// Longest command "Copy command" writes; the Inspector has the rest.
     static let maximumCopyCharacters = 64 * 1_024
 
-    let hoverSurface = AgentChatSurfaceView(fill: .hover, cornerRadius: 5)
+    let hoverSurface = AgentChatSurfaceView(fill: .hover, cornerRadius: 6)
     let dot = AgentStatusDotView()
     let glyph = NSImageView()
     let label = AgentChatText.makeLabel()
@@ -708,9 +708,24 @@ final class ActivityStepView: NSView {
         dot.configure(status: content.status)
         dot.isHidden = content.status == .done
         glyph.image = AgentChatGlyphs.image(for: verb.glyph)
-        glyph.contentTintColor = AgentChatPalette.color(content.status == .failed ? .failure : .textMuted)
-        AgentChatText.apply(label, text: content.label, font: Self.labelFont, color: content.isStopped ? .textMuted : .textPrimary)
-        AgentChatText.apply(detailLabel, text: content.detail ?? "", font: Self.detailFont, color: .textMuted)
+        let glyphColor: AgentChatPalette.Token = switch content.status {
+        case .failed: .failure
+        case .running: .live
+        default: .textMuted
+        }
+        glyph.contentTintColor = AgentChatPalette.color(glyphColor)
+        let labelColor: AgentChatPalette.Token = if content.isStopped || (content.isThought && content.status != .running) {
+            .textMuted
+        } else {
+            .textPrimary
+        }
+        AgentChatText.apply(label, text: content.label, font: Self.labelFont, color: labelColor)
+        AgentChatText.apply(
+            detailLabel,
+            text: content.detail ?? "",
+            font: Self.detailFont,
+            color: content.isStopped ? .textMuted : .codeText
+        )
         AgentChatText.apply(errorLabel, text: content.error ?? "", font: Self.detailFont, color: .failure,
                             maximumLines: Self.maximumErrorLines)
         detailLabel.isHidden = content.detail == nil

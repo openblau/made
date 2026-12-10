@@ -96,7 +96,7 @@ final class AgentChatComposerTextView: NSTextView {
         guard string.isEmpty else { return }
         (placeholder as NSString).draw(at: NSPoint(x: textContainerInset.width + 4, y: textContainerInset.height), withAttributes: [
             .font: font ?? NSFont.systemFont(ofSize: 13),
-            .foregroundColor: NSColor.placeholderTextColor,
+            .foregroundColor: AgentChatPalette.color(.textMuted),
         ])
     }
 }
@@ -129,15 +129,13 @@ final class AgentChatComposerCard: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: 24, yRadius: 24)
-        NSColor.controlBackgroundColor.setFill()
+        let path = NSBezierPath(roundedRect: bounds, xRadius: 24, yRadius: 24)
+        AgentChatPalette.color(.card).setFill()
         path.fill()
         if receivingDrop {
-            NSColor.controlAccentColor.withAlphaComponent(0.12).setFill()
+            AgentChatPalette.color(.live).withAlphaComponent(0.14).setFill()
             path.fill()
         }
-        NSColor.separatorColor.setStroke()
-        path.stroke()
     }
 }
 
@@ -176,15 +174,15 @@ final class AgentChatSendButton: NSButton {
         image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
         symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 14, weight: .semibold)
         isEnabled = enabled
-        contentTintColor = enabled ? .white : .tertiaryLabelColor
+        contentTintColor = enabled ? AgentChatPalette.color(.thread) : AgentChatPalette.color(.textMuted)
         setAccessibilityLabel(label)
         toolTip = tip
         needsDisplay = true
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let fill: NSColor = isEnabled ? .controlAccentColor : .labelColor.withAlphaComponent(0.07)
-        (isHighlighted ? fill.withAlphaComponent(0.65) : fill).setFill()
+        let fill: NSColor = isEnabled ? AgentChatPalette.color(.live) : AgentChatPalette.color(.hover)
+        (isHighlighted ? fill.withAlphaComponent(0.75) : fill).setFill()
         NSBezierPath(ovalIn: bounds).fill()
         super.draw(dirtyRect)
     }
@@ -214,7 +212,7 @@ final class AgentChatStopButton: NSButton {
 
     func update(turnRunning: Bool) {
         isEnabled = turnRunning
-        contentTintColor = turnRunning ? .labelColor : .tertiaryLabelColor
+        contentTintColor = turnRunning ? AgentChatPalette.color(.textPrimary) : AgentChatPalette.color(.textMuted)
         toolTip = turnRunning ? "Stop the running turn (Cmd-.)"
             : "Background agents keep running; Stop cancels only a running turn."
         setAccessibilityHelp(toolTip)
@@ -222,7 +220,7 @@ final class AgentChatStopButton: NSButton {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let fill = NSColor.labelColor.withAlphaComponent(isHighlighted ? 0.18 : 0.1)
+        let fill = AgentChatPalette.color(.hover).withAlphaComponent(isHighlighted ? 0.95 : 0.7)
         fill.setFill()
         NSBezierPath(ovalIn: bounds).fill()
         super.draw(dirtyRect)
@@ -294,7 +292,7 @@ final class AgentChatAutoApproveControl: NSView {
         super.init(frame: frameRect)
         toolTip = Self.tip
         label.toolTip = Self.tip
-        label.textColor = .secondaryLabelColor
+        label.textColor = AgentChatPalette.color(.textMuted)
         label.setAccessibilityElement(false)
         toggle.controlSize = .mini
         toggle.target = self

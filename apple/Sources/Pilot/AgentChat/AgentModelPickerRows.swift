@@ -14,15 +14,15 @@ extension AgentChatPalette.Token {
     static let pickerRaised = Self(light: 0xFFFFFF, dark: 0x36393E)
     /// Hovered or keyboard-highlighted rows.
     static let pickerHighlight = Self(light: 0xEBEDF0, dark: 0x24262A)
-    /// Unrestricted permission modes (glyph only).
-    static let pickerWarning = Self(light: 0x8F5A00, dark: 0xE9AA4E)
+    /// Unrestricted permission modes (glyph only), harmonized with the shell yellow accent.
+    static var pickerWarning: Self { AgentChatPalette.colorway.pickerWarning }
     /// Anthropic's clay mark; other providers' marks are monochrome.
     static let pickerClaude = Self(light: 0xB8583A, dark: 0xD97757)
 }
 
 extension AgentChatPalette {
     /// Picker text on every picker surface; each must meet 4.5:1.
-    static let pickerTextPairs: [(name: String, text: Token, surface: Token)] = {
+    static var pickerTextPairs: [(name: String, text: Token, surface: Token)] {
         var pairs: [(String, Token, Token)] = []
         let texts: [(String, Token)] = [("textPrimary", .textPrimary), ("textMuted", .textMuted), ("pickerWarning", .pickerWarning)]
         let surfaces: [(String, Token)] = [("pickerSurface", .pickerSurface), ("pickerFill", .pickerFill),
@@ -31,7 +31,7 @@ extension AgentChatPalette {
             for (textName, text) in texts { pairs.append(("\(textName) on \(surfaceName)", text, surface)) }
         }
         return pairs
-    }()
+    }
 }
 
 /// Provider marks shared by the rail, rows and trigger: the asset-catalog

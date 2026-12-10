@@ -34,6 +34,83 @@ struct AgentChatGalleryTests {
         #expect(abs(AgentChatPalette.contrastRatio(0x000000, 0xFFFFFF) - 21) < 0.01)
     }
 
+    @Test("Shell colorway derivation preserves user shell hues and meets 4.5:1 across diverse themes")
+    func shellColorwayDerivationMeetsContrastAcrossThemes() {
+        defer { AgentChatPalette.setShellPalette(nil) }
+        let themes: [(name: String, palette: GhosttyShellPalette)] = [
+            ("Fallback", .fallback),
+            ("Catppuccin Mocha", GhosttyShellPalette(
+                foreground: 0xCDD6F4, background: 0x1E1E2E,
+                ansi: [
+                    0x45475A, 0xF38BA8, 0xA6E3A1, 0xF9E2AF, 0x89B4FA, 0xF5C2E7, 0x94E2D5, 0xBAC2DE,
+                    0x585B70, 0xF38BA8, 0xA6E3A1, 0xF9E2AF, 0x89B4FA, 0xF5C2E7, 0x94E2D5, 0xA6ADC8,
+                ]
+            )),
+            ("Gruvbox Dark", GhosttyShellPalette(
+                foreground: 0xEBDBB2, background: 0x282828,
+                ansi: [
+                    0x282828, 0xCC241D, 0x98971A, 0xD79921, 0x458588, 0xB16286, 0x689D6A, 0xA89984,
+                    0x928374, 0xFB4934, 0xB8BB26, 0xFABD2F, 0x83A598, 0xD3869B, 0x8EC07C, 0xEBDBB2,
+                ]
+            )),
+            ("Tokyo Night", GhosttyShellPalette(
+                foreground: 0xC0CAF5, background: 0x1A1B26,
+                ansi: [
+                    0x15161E, 0xF7768E, 0x9ECE6A, 0xE0AF68, 0x7AA2F7, 0xBB9AF7, 0x7DCFFF, 0xA9B1D6,
+                    0x414868, 0xF7768E, 0x9ECE6A, 0xE0AF68, 0x7AA2F7, 0xBB9AF7, 0x7DCFFF, 0xC0CAF5,
+                ]
+            )),
+            ("Solarized Light", GhosttyShellPalette(
+                foreground: 0x657B83, background: 0xFDF6E3,
+                ansi: [
+                    0x073642, 0xDC322F, 0x859900, 0xB58900, 0x268BD2, 0xD33682, 0x2AA198, 0xEEE8D5,
+                    0x002B36, 0xCB4B16, 0x586E75, 0x657B83, 0x839496, 0x6C71C4, 0x93A1A1, 0xFDF6E3,
+                ]
+            )),
+            ("Raw Primary Extremes", GhosttyShellPalette(
+                foreground: 0xFFFFFF, background: 0x000000,
+                ansi: [
+                    0x000000, 0xFF0000, 0x00FF00, 0xFFFF00, 0x0000FF, 0xFF00FF, 0x00FFFF, 0xCCCCCC,
+                    0x333333, 0xFF0000, 0x00FF00, 0xFFFF00, 0x0000FF, 0xFF00FF, 0x00FFFF, 0xFFFFFF,
+                ]
+            )),
+            ("Pathological Low Contrast", GhosttyShellPalette(
+                foreground: 0x222222, background: 0x111111,
+                ansi: Array(repeating: 0x222222, count: 16)
+            )),
+        ]
+        var darkPrimaryByTheme: [String: UInt32] = [:]
+        var darkBubbleByTheme: [String: UInt32] = [:]
+        for theme in themes {
+            AgentChatPalette.setShellPalette(theme.palette)
+            darkPrimaryByTheme[theme.name] = AgentChatPalette.Token.textPrimary.dark
+            darkBubbleByTheme[theme.name] = AgentChatPalette.Token.userBubble.dark
+            for pair in AgentChatPalette.textPairs + AgentChatPalette.pickerTextPairs {
+                for dark in [false, true] {
+                    let ratio = AgentChatPalette.contrastRatio(pair.text, on: pair.surface, dark: dark)
+                    #expect(ratio >= 4.5, "\(theme.name) \(pair.name) (\(dark ? "dark" : "light")) is \(ratio):1")
+                }
+            }
+        }
+        // Distinct user shell themes produce distinct text and bubble colorways.
+        #expect(darkPrimaryByTheme["Gruvbox Dark"] == 0xEBDBB2)
+        #expect(darkPrimaryByTheme["Catppuccin Mocha"] == 0xCDD6F4)
+        #expect(darkPrimaryByTheme["Tokyo Night"] == 0xC0CAF5)
+        #expect(darkBubbleByTheme["Gruvbox Dark"] != darkBubbleByTheme["Catppuccin Mocha"])
+    }
+
+    @Test("Agent chat containers render without decorative border strokes")
+    func containersHaveNoBorderStrokes() {
+        #expect(ActivityCardView().chrome.border == nil)
+        #expect(UserBubbleCellView().bubble.border == nil)
+        #expect(ApprovalCardView().surface.border == nil)
+        #expect(ApprovalCardView().inputSurface.border == nil)
+        #expect(AgentChipView().surface.border == nil)
+        let inspectorChip = AgentInspectorChip(title: "truncated", identifier: "truncated", help: nil)
+        inspectorChip.updateLayer()
+        #expect((inspectorChip.layer?.borderWidth ?? 0) == 0)
+    }
+
     @Test("Every tool glyph is a distinct 14 pt template image")
     func glyphsAreDistinctTemplates() throws {
         var renderings: [Data] = []
@@ -459,7 +536,7 @@ struct AgentChatGalleryTests {
 
     // MARK: - Narrative
 
-    @Test("Prose renders bordered code blocks with language labels, colored diffs, and only safe links", arguments: widths)
+    @Test("Prose renders borderless code blocks with language labels, colored diffs, and shell-tinted safe links", arguments: widths)
     func proseBlocksAndLinks(width: CGFloat) throws {
         let message = """
         I mapped the transport layer. See [the docs](https://docs.example.com/rpc), \
@@ -488,6 +565,8 @@ struct AgentChatGalleryTests {
                 if let url = value as? URL { links.append(url) }
             }
             #expect(links.map(\.absoluteString) == ["https://docs.example.com/rpc"])
+            let linkColor = try #require(cell.textView.linkTextAttributes?[.foregroundColor] as? NSColor)
+            #expect(hex(linkColor, dark: dark) == (dark ? AgentChatPalette.Token.live.dark : AgentChatPalette.Token.live.light))
             let text = storage.string as NSString
             #expect(text.range(of: "swift\n").location != NSNotFound, "The fence language is kept as the block label")
             let added = text.range(of: "+retry(secondary)")

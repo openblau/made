@@ -193,7 +193,7 @@ final class AgentChipView: NSView {
     static let labelOverlap: CGFloat = 3
     static var font: NSFont { AgentChatText.font(12) }
 
-    let surface = AgentChatSurfaceView(fill: .thread, border: .cardBorder, cornerRadius: 11)
+    let surface = AgentChatSurfaceView(fill: .hover, cornerRadius: 11)
     let dot = AgentStatusDotView()
     /// Tail-truncated name; the step count beside it is never truncated.
     let label = AgentChatText.makeLabel()

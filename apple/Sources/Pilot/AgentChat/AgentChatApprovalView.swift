@@ -84,12 +84,12 @@ final class ApprovalCardView: NSView {
         var defaultOptionID: String? { options.first { $0.isDefault }?.id }
     }
 
-    let surface = AgentChatSurfaceView(fill: .card, border: .cardBorder, cornerRadius: 10)
+    let surface = AgentChatSurfaceView(fill: .card, cornerRadius: 10)
     let headerLabel = AgentChatText.makeLabel()
     let glyph = NSImageView()
     let titleLabel = AgentChatText.makeLabel(wrapping: true, selectable: true)
     let verbLabel = AgentChatText.makeLabel()
-    let inputSurface = AgentChatSurfaceView(fill: .thread, border: .cardBorder, cornerRadius: 6)
+    let inputSurface = AgentChatSurfaceView(fill: .thread, cornerRadius: 6)
     let inputScroll = NSScrollView()
     let inputText: NSTextView
     let revealButton = AgentChatClosureButton.link(revealTitle)
@@ -353,7 +353,7 @@ final class ApprovalCardView: NSView {
         self.content = content
         AgentChatText.apply(headerLabel, text: content.header, font: Self.headerFont, color: .textMuted)
         glyph.image = AgentChatGlyphs.image(for: content.glyph)
-        glyph.contentTintColor = AgentChatPalette.color(.textMuted)
+        glyph.contentTintColor = AgentChatPalette.color(.live)
         AgentChatText.apply(titleLabel, text: content.title, font: Self.titleFont, color: .textPrimary, maximumLines: 3)
         AgentChatText.apply(verbLabel, text: content.verbLine ?? "", font: Self.headerFont, color: .textMuted)
         verbLabel.isHidden = content.verbLine == nil

@@ -199,7 +199,7 @@ final class AgentChatConversationMenuButton: NSButton {
         image = NSImage(systemSymbolName: "ellipsis", accessibilityDescription: nil)
         imagePosition = .imageOnly
         isBordered = false
-        contentTintColor = .secondaryLabelColor
+        contentTintColor = AgentChatPalette.color(.textMuted)
         target = self
         action = #selector(showMenu)
         toolTip = "Conversation"

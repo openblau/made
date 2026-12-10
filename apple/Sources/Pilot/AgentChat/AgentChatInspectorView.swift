@@ -819,15 +819,12 @@ final class AgentInspectorDrawerView: NSView {
     var onLayout: () -> Void = {}
     var onEscape: () -> Void = {}
     var onTab: (Bool) -> Void = { _ in }
-    private let border = CALayer()
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
     override var wantsUpdateLayer: Bool { true }
-    override func layout() { super.layout(); border.frame = CGRect(x: 0, y: 0, width: 1, height: bounds.height); onLayout() }
+    override func layout() { super.layout(); onLayout() }
     override func updateLayer() {
         layer?.backgroundColor = AgentChatPalette.color(.card).cgColor
-        border.backgroundColor = AgentChatPalette.color(.cardBorder).cgColor
-        if border.superlayer == nil { layer?.addSublayer(border) }
     }
     override func keyDown(with event: NSEvent) { if !handleKey(event) { super.keyDown(with: event) } }
     override func cancelOperation(_ sender: Any?) { onEscape() }
@@ -891,8 +888,8 @@ final class AgentInspectorChip: NSButton {
     override var wantsUpdateLayer: Bool { true }
     override var intrinsicContentSize: NSSize { let size = attributedTitle.size(); return NSSize(width: ceil(size.width) + 16, height: max(18, ceil(size.height) + 4)) }
     override func updateLayer() {
-        layer?.cornerRadius = bounds.height / 2; layer?.borderWidth = 1
-        layer?.borderColor = AgentChatPalette.color(.cardBorder).cgColor
+        layer?.cornerRadius = bounds.height / 2
+        layer?.borderWidth = 0
         layer?.backgroundColor = AgentChatPalette.color(.thread).cgColor
     }
 }
