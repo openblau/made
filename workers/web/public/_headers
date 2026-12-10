@@ -12,3 +12,7 @@
 # unhashed files keep the default revalidation behavior.
 /made/_astro/*
   Cache-Control: public, max-age=31536000, immutable
+
+/made/install-drone.sh
+  Content-Type: text/plain; charset=utf-8
+  Cache-Control: no-cache

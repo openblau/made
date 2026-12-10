@@ -37,6 +37,7 @@ enum DroneWorkerProof {
                "initial health invented listener or pairing state")
         try await verifyQuarantinedStorageHealth(root: root, workspace: workspace)
         try await verifyUnverifiedProcessGroupHealth(root: root, workspace: workspace)
+        try await verifyPersistedControllerGrants(root: root, workspace: workspace)
         let observed = ProofObserved()
         await service.setOnListening { observed.set(port: $0) }
         await service.start(bonjourInstanceID: "drone-proof-\(UUID().uuidString)")
@@ -1350,7 +1351,7 @@ private struct ProofController {
     let observed: ProofObserved
 }
 
-private final class ProofObserved: @unchecked Sendable {
+final class ProofObserved: @unchecked Sendable {
     private let lock = NSLock()
     private var storedPort: UInt16?
     private var storedConnection: DroneConnectionID?
@@ -1396,7 +1397,7 @@ final class ProofPairingStorage: PairingSecretStoring, @unchecked Sendable {
     }
 }
 
-private enum ProofError: Error {
+enum ProofError: Error {
     case failed(String)
 }
 

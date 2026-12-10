@@ -85,4 +85,185 @@ extension DroneWorkerProof {
         expect(!health.storageHealthy, "a job with an unverified process group was reported as healthy storage")
         await service.stop()
     }
+
+    /// Owner-approved controller grants persist across worker restart, stay
+    /// clamped to the active permission ceiling, quarantine corrupt grant files,
+    /// and are cleared on revocation.
+    static func verifyPersistedControllerGrants(root: URL, workspace: URL) async throws {
+        let state = root.appendingPathComponent("persisted-grants-state", isDirectory: true)
+        let workerIdentityStorage = ProofPairingStorage()
+        let workerID = try DroneIdentityStore(role: .worker, storage: workerIdentityStorage)
+            .loadOrCreatePeerID().rawValue
+        let workerPairingStorage = ProofPairingStorage()
+        let controllerIdentityStorage = ProofPairingStorage()
+        let controllerID = try DroneIdentityStore(role: .controller, storage: controllerIdentityStorage)
+            .loadOrCreatePeerID().rawValue
+        let controllerPairingStorage = ProofPairingStorage()
+
+        func makeService(_ permissions: DroneControllerPermissions) throws -> DroneWorkerService {
+            try DroneWorkerService(
+                workspace: workspace,
+                stateDirectory: state,
+                transport: DroneLANTransport(
+                    role: .worker,
+                    identityStore: DroneIdentityStore(role: .worker, storage: workerIdentityStorage),
+                    pairingStore: DronePairingStore(role: .worker, storage: workerPairingStorage)
+                ),
+                workerID: workerID,
+                pairingStore: DronePairingStore(role: .worker, storage: workerPairingStorage),
+                permissions: permissions
+            )
+        }
+
+        let peerID = DronePeerID()
+
+        // 1. Pair with approvePairing(initialGrants:) and verify immediate terminal grant.
+        let first = try await startGrantWorker(makeService([.terminal, .jobs]))
+        let controller = makeGrantController(
+            identity: controllerIdentityStorage, pairing: controllerPairingStorage, observed: first.observed, autoApprove: true
+        )
+        controller.pair(peerID: peerID, host: "127.0.0.1", port: first.port)
+        var firstConnection: DroneConnectionID?
+        var approved = false
+        for _ in 0..<400 {
+            if !approved, let approval = (await first.service.approvalSummaries()).first {
+                do {
+                    try await first.service.approvePairing(requestID: approval.requestID, initialGrants: .files)
+                    throw ProofError.failed("approvePairing allowed grant outside permission ceiling")
+                } catch DroneProtocolError.unauthorized {}
+                try await first.service.approvePairing(
+                    requestID: approval.requestID,
+                    initialGrants: DroneControllerPermissions([.terminal, .jobs])
+                )
+                approved = true
+            }
+            if let id = first.observed.connectionID { firstConnection = id; break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        guard let firstConnection else { throw ProofError.failed("controller did not pair with approvePairing") }
+        let created1 = try await probeTerminalCreate(
+            controller: controller, connection: firstConnection, observed: first.observed, key: "persisted-grant-1"
+        )
+        expect(created1, "approvePairing(initialGrants:) did not grant terminal permission")
+        controller.stop()
+        await first.service.stop()
+
+        // 2. Restart with same ceiling: controller reconnects and keeps terminal grant.
+        let second = try await startGrantWorker(makeService([.terminal, .jobs]))
+        let controller2 = makeGrantController(
+            identity: controllerIdentityStorage, pairing: controllerPairingStorage, observed: second.observed, autoApprove: false
+        )
+        controller2.connect(peerID: peerID, host: "127.0.0.1", port: second.port)
+        let secondConnection = try await waitForConnection(second.observed)
+        let created2 = try await probeTerminalCreate(
+            controller: controller2, connection: secondConnection, observed: second.observed, key: "persisted-grant-2"
+        )
+        expect(created2, "persisted terminal grant did not survive worker restart")
+        controller2.stop()
+        await second.service.stop()
+
+        // 3. Restart with narrower ceiling (jobs only): terminal is clamped out and denied.
+        let third = try await startGrantWorker(makeService(.jobs))
+        let controller3 = makeGrantController(
+            identity: controllerIdentityStorage, pairing: controllerPairingStorage, observed: third.observed, autoApprove: false
+        )
+        controller3.connect(peerID: peerID, host: "127.0.0.1", port: third.port)
+        let thirdConnection = try await waitForConnection(third.observed)
+        let created3 = try await probeTerminalCreate(
+            controller: controller3, connection: thirdConnection, observed: third.observed, key: "persisted-grant-3"
+        )
+        expect(!created3, "persisted terminal grant exceeded narrowed permission ceiling")
+        try await third.service.revokeController(controllerID)
+        controller3.stop()
+        await third.service.stop()
+
+        // 4. Corrupt grants file quarantines cleanly and fails closed.
+        let grantsFile = state.appendingPathComponent("grants/controller-grants.json")
+        try Data(#"{"schemaVersion":99,"grants":{}}"#.utf8).write(to: grantsFile)
+        try DroneFileSystem.setMode(0o600, for: grantsFile)
+        let corruptService = try makeService(.all)
+        let corruptHealth = await corruptService.healthSnapshot()
+        expect(!corruptHealth.storageHealthy, "corrupt controller-grants.json was reported healthy")
+        expect(!FileManager.default.fileExists(atPath: grantsFile.path),
+               "corrupt controller-grants.json was left in place")
+        await corruptService.stop()
+    }
+
+    private static func startGrantWorker(
+        _ service: DroneWorkerService
+    ) async throws -> (service: DroneWorkerService, observed: ProofObserved, port: UInt16) {
+        let observed = ProofObserved()
+        await service.setOnListening { observed.set(port: $0) }
+        await service.start(bonjourInstanceID: "drone-grants-\(UUID().uuidString)")
+        for _ in 0..<200 {
+            if let port = observed.port { return (service, observed, port) }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        await service.stop()
+        throw ProofError.failed("persisted grant worker did not listen")
+    }
+
+    private static func makeGrantController(
+        identity: ProofPairingStorage,
+        pairing: ProofPairingStorage,
+        observed: ProofObserved,
+        autoApprove: Bool
+    ) -> DroneLANTransport {
+        let transport = DroneLANTransport(
+            role: .controller,
+            identityStore: DroneIdentityStore(role: .controller, storage: identity),
+            pairingStore: DronePairingStore(role: .controller, storage: pairing)
+        )
+        transport.onEvent = { event in
+            switch event {
+            case .pairingRequired(let request) where autoApprove:
+                transport.resolvePairing(requestID: request.id, approved: true)
+            case .connected(let id, _, _):
+                observed.set(connectionID: id)
+            case .envelope(_, _, let envelope):
+                observed.record(envelope)
+            default:
+                break
+            }
+        }
+        return transport
+    }
+
+    private static func waitForConnection(_ observed: ProofObserved) async throws -> DroneConnectionID {
+        for _ in 0..<400 {
+            if let id = observed.connectionID { return id }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        throw ProofError.failed("controller did not reconnect")
+    }
+
+    private static func probeTerminalCreate(
+        controller: DroneLANTransport,
+        connection: DroneConnectionID,
+        observed: ProofObserved,
+        key: String
+    ) async throws -> Bool {
+        let requestID = UUID()
+        controller.send(DroneEnvelope(
+            kind: .create,
+            requestID: requestID,
+            idempotencyKey: key,
+            body: .create(DroneCreateBody(
+                workspaceID: DroneWorkspaceIDs.default, environment: [:], columns: 80, rows: 24
+            ))
+        ), on: connection)
+        for _ in 0..<200 {
+            if observed.createdSession(requestID: requestID) != nil { return true }
+            if observed.responses(for: requestID).contains(where: { envelope in
+                envelope.kind == .error && {
+                    if case .error(let body) = envelope.body { return body.code == "unauthorized" }
+                    return false
+                }()
+            }) {
+                return false
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        throw ProofError.failed("timed out waiting for terminal create response")
+    }
 }

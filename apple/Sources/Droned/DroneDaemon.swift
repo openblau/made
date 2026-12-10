@@ -135,11 +135,23 @@ final class DroneDaemon {
                 var lease: DroneControlToolLease?
                 switch request.command {
                 case "status", "controllers": break
-                case "approve", "reject":
+                case "approve":
                     guard let requestID = request.requestID, let workerService else {
                         throw DroneWorkerError.invalidResponse
                     }
-                    await workerService.resolvePairing(requestID: requestID, approved: request.command == "approve")
+                    if let names = request.permissions {
+                        try await workerService.approvePairing(
+                            requestID: requestID,
+                            initialGrants: Self.permissions(from: names)
+                        )
+                    } else {
+                        await workerService.resolvePairing(requestID: requestID, approved: true)
+                    }
+                case "reject":
+                    guard let requestID = request.requestID, let workerService else {
+                        throw DroneWorkerError.invalidResponse
+                    }
+                    await workerService.resolvePairing(requestID: requestID, approved: false)
                 case "grant", "revoke-grants", "grant-tools", "revoke":
                     guard let workerService else { throw DroneWorkerError.invalidResponse }
                     lease = try await workerService.ownerControl(request)
@@ -178,6 +190,10 @@ final class DroneDaemon {
     private static func permissionsFromEnvironment() -> DroneControllerPermissions {
         let names = (ProcessInfo.processInfo.environment["BLAU_DRONE_PERMISSIONS"] ?? "")
             .split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        return permissions(from: names)
+    }
+
+    private static func permissions(from names: [String]) -> DroneControllerPermissions {
         var permissions: DroneControllerPermissions = []
         if names.contains("terminal") { permissions.insert(.terminal) }
         if names.contains("jobs") { permissions.insert(.jobs) }

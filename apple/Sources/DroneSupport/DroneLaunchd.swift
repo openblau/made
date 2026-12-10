@@ -290,3 +290,197 @@ enum DroneProcess {
         return process.terminationStatus
     }
 }
+
+struct DroneInstallOptions: Equatable, Sendable {
+    var workspace: String?
+    var permissions: [String]?
+
+    static func parse(_ arguments: [String]) throws -> Self {
+        var options = Self()
+        var index = 0
+        while index < arguments.count {
+            let argument = arguments[index]
+            switch argument {
+            case "--workspace", "-w":
+                guard index + 1 < arguments.count, options.workspace == nil else {
+                    throw DroneWorkerError.invalidArguments
+                }
+                options.workspace = arguments[index + 1]
+                index += 2
+            case "--permissions", "-p":
+                guard index + 1 < arguments.count, options.permissions == nil else {
+                    throw DroneWorkerError.invalidArguments
+                }
+                options.permissions = try DronePermissionsPolicy.parse(arguments[index + 1])
+                index += 2
+            default:
+                if argument.hasPrefix("--workspace="), options.workspace == nil {
+                    options.workspace = String(argument.dropFirst("--workspace=".count))
+                    index += 1
+                } else if argument.hasPrefix("--permissions="), options.permissions == nil {
+                    options.permissions = try DronePermissionsPolicy.parse(
+                        String(argument.dropFirst("--permissions=".count))
+                    )
+                    index += 1
+                } else {
+                    throw DroneWorkerError.invalidArguments
+                }
+            }
+        }
+        if let workspace = options.workspace, workspace.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw DroneWorkerError.invalidArguments
+        }
+        return options
+    }
+}
+
+struct DroneSetupOptions: Equatable, Sendable {
+    var workspace: String?
+    var permissions: [String]?
+    var skipPairing = false
+    var assumeYes = false
+
+    static func parse(_ arguments: [String]) throws -> Self {
+        var options = Self()
+        var index = 0
+        while index < arguments.count {
+            let argument = arguments[index]
+            switch argument {
+            case "--workspace", "-w":
+                guard index + 1 < arguments.count, options.workspace == nil else {
+                    throw DroneWorkerError.invalidArguments
+                }
+                options.workspace = arguments[index + 1]
+                index += 2
+            case "--permissions", "-p":
+                guard index + 1 < arguments.count, options.permissions == nil else {
+                    throw DroneWorkerError.invalidArguments
+                }
+                options.permissions = try DronePermissionsPolicy.parse(arguments[index + 1])
+                index += 2
+            case "--no-pair":
+                options.skipPairing = true
+                index += 1
+            case "--yes", "-y":
+                options.assumeYes = true
+                index += 1
+            default:
+                if argument.hasPrefix("--workspace="), options.workspace == nil {
+                    options.workspace = String(argument.dropFirst("--workspace=".count))
+                    index += 1
+                } else if argument.hasPrefix("--permissions="), options.permissions == nil {
+                    options.permissions = try DronePermissionsPolicy.parse(
+                        String(argument.dropFirst("--permissions=".count))
+                    )
+                    index += 1
+                } else {
+                    throw DroneWorkerError.invalidArguments
+                }
+            }
+        }
+        if let workspace = options.workspace, workspace.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw DroneWorkerError.invalidArguments
+        }
+        return options
+    }
+}
+
+struct DronePairOptions: Equatable, Sendable {
+    var grantPermissions: [String]?
+    var skipGrant = false
+
+    static func parse(_ arguments: [String]) throws -> Self {
+        var options = Self()
+        var index = 0
+        while index < arguments.count {
+            let argument = arguments[index]
+            switch argument {
+            case "--grant", "-g":
+                guard index + 1 < arguments.count, options.grantPermissions == nil, !options.skipGrant else {
+                    throw DroneWorkerError.invalidArguments
+                }
+                options.grantPermissions = try DronePermissionsPolicy.parse(arguments[index + 1])
+                index += 2
+            case "--no-grant":
+                guard options.grantPermissions == nil else { throw DroneWorkerError.invalidArguments }
+                options.skipGrant = true
+                index += 1
+            default:
+                if argument.hasPrefix("--grant="), options.grantPermissions == nil, !options.skipGrant {
+                    options.grantPermissions = try DronePermissionsPolicy.parse(
+                        String(argument.dropFirst("--grant=".count))
+                    )
+                    index += 1
+                } else {
+                    throw DroneWorkerError.invalidArguments
+                }
+            }
+        }
+        return options
+    }
+}
+
+struct DroneApproveOptions: Equatable, Sendable {
+    let requestID: UUID
+    let grantPermissions: [String]?
+
+    static func parse(_ arguments: [String]) throws -> Self {
+        guard let rawID = arguments.first, let requestID = UUID(uuidString: rawID) else {
+            throw DroneWorkerError.invalidArguments
+        }
+        let tail = Array(arguments.dropFirst())
+        if tail.isEmpty {
+            return Self(requestID: requestID, grantPermissions: nil)
+        }
+        if tail.count == 2, tail[0] == "--grant" || tail[0] == "-g" {
+            return Self(requestID: requestID, grantPermissions: try DronePermissionsPolicy.parse(tail[1]))
+        }
+        if tail.count == 1, tail[0].hasPrefix("--grant=") {
+            let value = String(tail[0].dropFirst("--grant=".count))
+            return Self(requestID: requestID, grantPermissions: try DronePermissionsPolicy.parse(value))
+        }
+        throw DroneWorkerError.invalidArguments
+    }
+}
+
+enum DroneWorkspaceResolver {
+    static func defaultWorkspace(home: URL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)) -> URL {
+        let developer = home.appendingPathComponent("Developer", isDirectory: true)
+        var isDirectory: ObjCBool = false
+        if FileManager.default.fileExists(atPath: developer.path, isDirectory: &isDirectory), isDirectory.boolValue {
+            return developer.standardizedFileURL.resolvingSymlinksInPath()
+        }
+        return home.standardizedFileURL.resolvingSymlinksInPath()
+    }
+
+    static func expandPath(_ raw: String, home: URL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)) -> URL {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == "~" {
+            return home.standardizedFileURL.resolvingSymlinksInPath()
+        }
+        if trimmed.hasPrefix("~/") {
+            let relative = String(trimmed.dropFirst(2))
+            return home.appendingPathComponent(relative, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
+        }
+        return URL(fileURLWithPath: trimmed, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
+    }
+
+    static func installedEnvironment(launchAgentURL: URL) -> [String: String]? {
+        guard let data = try? Data(contentsOf: launchAgentURL),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let env = plist["EnvironmentVariables"] as? [String: String]
+        else { return nil }
+        return env
+    }
+
+    static func installedWorkspace(launchAgentURL: URL) -> URL? {
+        guard let raw = installedEnvironment(launchAgentURL: launchAgentURL)?["BLAU_DRONE_WORKSPACE"],
+              !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return nil }
+        return URL(fileURLWithPath: raw, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
+    }
+
+    static func installedPermissionsPolicy(launchAgentURL: URL) -> String? {
+        installedEnvironment(launchAgentURL: launchAgentURL)?["BLAU_DRONE_PERMISSIONS"]
+    }
+}
