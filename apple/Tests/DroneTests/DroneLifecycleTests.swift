@@ -197,6 +197,97 @@ final class DroneLifecycleTests: XCTestCase {
         XCTAssertThrowsError(try DroneUnixSocket.address(for: paths.controlSocket))
     }
 
+    func testSetupInstallPairAndApproveOptionParsing() throws {
+        XCTAssertEqual(try DronePermissionsPolicy.parse("all"), ["terminal", "jobs", "files", "git"])
+        XCTAssertEqual(try DronePermissionsPolicy.parse("terminal,jobs"), ["terminal", "jobs"])
+        for invalid in ["", "terminal,terminal", "terminal,bogus", "all,terminal"] {
+            XCTAssertThrowsError(try DronePermissionsPolicy.parse(invalid))
+        }
+
+        let install = try DroneInstallOptions.parse(["--workspace", "/tmp/work", "--permissions=all"])
+        XCTAssertEqual(install.workspace, "/tmp/work")
+        XCTAssertEqual(install.permissions, ["terminal", "jobs", "files", "git"])
+        XCTAssertEqual(try DroneInstallOptions.parse([]), DroneInstallOptions())
+        for invalid in [
+            ["--workspace"],
+            ["--workspace", "   "],
+            ["--workspace", "/a", "-w", "/b"],
+            ["--permissions", "unknown"],
+            ["--unknown"],
+        ] {
+            XCTAssertThrowsError(try DroneInstallOptions.parse(invalid))
+        }
+
+        let setup = try DroneSetupOptions.parse(["-w", "~/Developer", "-p", "terminal,git", "--no-pair", "-y"])
+        XCTAssertEqual(setup.workspace, "~/Developer")
+        XCTAssertEqual(setup.permissions, ["terminal", "git"])
+        XCTAssertTrue(setup.skipPairing)
+        XCTAssertTrue(setup.assumeYes)
+        XCTAssertThrowsError(try DroneSetupOptions.parse(["--workspace="]))
+        XCTAssertThrowsError(try DroneSetupOptions.parse(["--bogus"]))
+
+        let pair = try DronePairOptions.parse(["--grant", "all"])
+        XCTAssertEqual(pair.grantPermissions, ["terminal", "jobs", "files", "git"])
+        XCTAssertFalse(pair.skipGrant)
+        XCTAssertTrue(try DronePairOptions.parse(["--no-grant"]).skipGrant)
+        XCTAssertThrowsError(try DronePairOptions.parse(["--no-grant", "--grant", "terminal"]))
+        XCTAssertThrowsError(try DronePairOptions.parse(["--grant", "terminal", "--no-grant"]))
+
+        let requestID = UUID()
+        let plainApprove = try DroneApproveOptions.parse([requestID.uuidString])
+        XCTAssertEqual(plainApprove.requestID, requestID)
+        XCTAssertNil(plainApprove.grantPermissions)
+        let grantApprove = try DroneApproveOptions.parse([requestID.uuidString, "--grant", "terminal,files"])
+        XCTAssertEqual(grantApprove.grantPermissions, ["terminal", "files"])
+        let equalsApprove = try DroneApproveOptions.parse([requestID.uuidString, "--grant=all"])
+        XCTAssertEqual(equalsApprove.grantPermissions, ["terminal", "jobs", "files", "git"])
+        XCTAssertThrowsError(try DroneApproveOptions.parse(["not-a-uuid"]))
+        XCTAssertThrowsError(try DroneApproveOptions.parse([requestID.uuidString, "--grant"]))
+        XCTAssertThrowsError(try DroneApproveOptions.parse([requestID.uuidString, "--grant", "bad"]))
+
+        let validApprove = DroneControlRequest(command: "approve", requestID: requestID, permissions: ["terminal"])
+        try validApprove.validate()
+        let invalidApprove = DroneControlRequest(command: "approve", requestID: requestID, permissions: ["terminal", "terminal"])
+        XCTAssertThrowsError(try invalidApprove.validate())
+        let invalidReject = DroneControlRequest(command: "reject", requestID: requestID, permissions: ["terminal"])
+        XCTAssertThrowsError(try invalidReject.validate())
+    }
+
+    func testWorkspaceResolverAndConfiguredPathsRoundTripLaunchAgent() throws {
+        let fakeHome = temporaryRoot.appendingPathComponent("home", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        XCTAssertEqual(
+            DroneWorkspaceResolver.defaultWorkspace(home: fakeHome),
+            fakeHome.standardizedFileURL.resolvingSymlinksInPath()
+        )
+        let developer = fakeHome.appendingPathComponent("Developer", isDirectory: true)
+        try FileManager.default.createDirectory(at: developer, withIntermediateDirectories: true)
+        XCTAssertEqual(
+            DroneWorkspaceResolver.defaultWorkspace(home: fakeHome),
+            developer.standardizedFileURL.resolvingSymlinksInPath()
+        )
+        XCTAssertEqual(
+            DroneWorkspaceResolver.expandPath("~/Developer", home: fakeHome),
+            developer.standardizedFileURL.resolvingSymlinksInPath()
+        )
+
+        let base = makePaths()
+        let configured = base.configured(workspace: developer, permissionsPolicy: "terminal,jobs")
+        XCTAssertEqual(configured.workspace, developer.standardizedFileURL.resolvingSymlinksInPath())
+        XCTAssertEqual(configured.permissionsPolicy, "terminal,jobs")
+        try configured.prepareInstallationDirectories()
+        let plist = try DroneLaunchAgent.encode(paths: configured)
+        try DroneFileSystem.writeAtomically(plist, to: configured.launchAgent, mode: 0o644)
+        XCTAssertEqual(
+            DroneWorkspaceResolver.installedWorkspace(launchAgentURL: configured.launchAgent),
+            developer.standardizedFileURL.resolvingSymlinksInPath()
+        )
+        XCTAssertEqual(
+            DroneWorkspaceResolver.installedPermissionsPolicy(launchAgentURL: configured.launchAgent),
+            "terminal,jobs"
+        )
+    }
+
     private func makePaths() -> DronePaths {
         DronePaths(environment: [
             "BLAU_DRONE_ROOT": temporaryRoot.appendingPathComponent("worker", isDirectory: true).path,
@@ -359,6 +450,23 @@ final class DroneInstallerTests: XCTestCase {
             XCTAssertEqual($0 as? DroneWorkerError, .processTimedOut)
         }
         XCTAssertTrue(FileManager.default.fileExists(atPath: paths.controlSocket.path))
+    }
+
+    func testConfiguredInstallWritesWorkspaceAndPermissionsIntoLaunchAgent() throws {
+        let workspace = root.appendingPathComponent("workspace", isDirectory: true)
+        try FileManager.default.createDirectory(at: workspace, withIntermediateDirectories: true)
+        let configured = paths.configured(workspace: workspace, permissionsPolicy: "terminal,jobs,files,git")
+        let launchd = FakeLaunchd(loaded: false, bootstrapFailures: 0)
+        try DroneInstaller(paths: configured, launchd: launchd).install(source: source)
+        XCTAssertTrue(launchd.isLoaded)
+        XCTAssertEqual(
+            DroneWorkspaceResolver.installedWorkspace(launchAgentURL: configured.launchAgent),
+            workspace.standardizedFileURL.resolvingSymlinksInPath()
+        )
+        XCTAssertEqual(
+            DroneWorkspaceResolver.installedPermissionsPolicy(launchAgentURL: configured.launchAgent),
+            "terminal,jobs,files,git"
+        )
     }
 
     private func preparePrevious() throws {

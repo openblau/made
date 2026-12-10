@@ -1,6 +1,25 @@
 import Darwin
 import Foundation
 
+enum DronePermissionsPolicy {
+    static let allNames = ["terminal", "jobs", "files", "git"]
+    static let defaultPolicy = allNames.joined(separator: ",")
+
+    /// Parses a comma-separated permission set or `"all"` into canonical
+    /// validated names. Rejects empty, duplicate, or unknown entries.
+    static func parse(_ raw: String) throws -> [String] {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == "all" { return allNames }
+        let parts = trimmed.split(separator: ",", omittingEmptySubsequences: false)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard !parts.isEmpty, parts.count <= allNames.count,
+              Set(parts).count == parts.count,
+              parts.allSatisfy({ allNames.contains($0) })
+        else { throw DroneWorkerError.invalidArguments }
+        return parts
+    }
+}
+
 struct DroneControlRequest: Codable, Equatable, Sendable {
     var version = DroneVersion.control
     var command = "status"
@@ -16,7 +35,16 @@ struct DroneControlRequest: Codable, Equatable, Sendable {
         case "status", "controllers":
             guard requestID == nil, controllerID == nil, workspaceID == nil,
                   permissions == nil, lifetimeSeconds == nil else { throw DroneWorkerError.invalidArguments }
-        case "approve", "reject":
+        case "approve":
+            guard requestID != nil, controllerID == nil, workspaceID == nil,
+                  lifetimeSeconds == nil else { throw DroneWorkerError.invalidArguments }
+            if let permissions {
+                guard !permissions.isEmpty, permissions.count <= 4,
+                      Set(permissions).count == permissions.count,
+                      permissions.allSatisfy({ ["terminal", "files", "jobs", "git"].contains($0) })
+                else { throw DroneWorkerError.invalidArguments }
+            }
+        case "reject":
             guard requestID != nil, controllerID == nil, workspaceID == nil,
                   permissions == nil, lifetimeSeconds == nil else { throw DroneWorkerError.invalidArguments }
         case "revoke":
@@ -70,9 +98,10 @@ enum DroneOwnerCommand {
             guard arguments.count == 3, let controller = UUID(uuidString: arguments[1]) else {
                 throw DroneWorkerError.invalidArguments
             }
+            let permissions = try DronePermissionsPolicy.parse(arguments[2])
             request = DroneControlRequest(
                 command: command, controllerID: controller,
-                permissions: arguments[2].split(separator: ",", omittingEmptySubsequences: false).map(String.init)
+                permissions: permissions
             )
         case "grant-tools":
             guard arguments.count == 5, let controller = UUID(uuidString: arguments[1]),

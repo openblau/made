@@ -12,7 +12,9 @@ actor DroneWorkerService {
     private var stopping = false
     private var revokedControllers = Set<UUID>()
     private let permissionCeiling: DroneControllerPermissions
+    private let grantStore: DroneControllerGrantStore
     private var controllerGrants: [UUID: DroneControllerPermissions] = [:]
+    private var pendingApprovedGrants: [UUID: DroneControllerPermissions] = [:]
     private var toolLeases: DroneToolLeaseRegistry
     private var pairings: [DroneConnectionID: UUID] = [:]
     private var approvals: [UUID: DronePairingRequest] = [:]
@@ -58,9 +60,19 @@ actor DroneWorkerService {
             workspaces: DroneWorkspaceRegistry(workspaces: [workspaceID: workspace])
         )
         tools = DroneJobToolEngine(jobs: jobs)
+        grantStore = DroneControllerGrantStore(
+            directory: stateDirectory.appendingPathComponent("grants", isDirectory: true)
+        )
+        let loadedGrants = grantStore.load(
+            pairingStore: self.pairingStore,
+            ceiling: permissionCeiling
+        )
+        controllerGrants = loadedGrants.grants
         // Recovery sets undecodable or newer-version records aside instead of
         // failing startup; report that as unhealthy storage while serving.
-        let quarantined = terminals.quarantinedCatalogCount + jobs.quarantinedRecordCount
+        let quarantined = terminals.quarantinedCatalogCount
+            + jobs.quarantinedRecordCount
+            + loadedGrants.quarantinedCount
         storageHealthy = quarantined == 0
         if quarantined > 0 { onAudit?("storage.quarantined") }
     }
@@ -73,10 +85,19 @@ actor DroneWorkerService {
               pairings.values.contains(controllerID), !requested.isEmpty,
               requested.isSubset(of: permissionCeiling)
         else { throw DroneProtocolError.unauthorized }
-        if let removed = controllerGrants[controllerID]?.subtracting(requested), !removed.isEmpty {
-            await revokeControllerGrants(controllerID, permissions: removed)
-        }
+        let previous = controllerGrants[controllerID]
         controllerGrants[controllerID] = requested
+        do {
+            try grantStore.save(controllerGrants)
+        } catch {
+            controllerGrants[controllerID] = previous
+            storageHealthy = false
+            onAudit?("grants.storageFailed")
+            throw error
+        }
+        if let removed = previous?.subtracting(requested), !removed.isEmpty {
+            await disconnectRevokedTerminal(controllerID: controllerID, removed: removed)
+        }
         onAudit?("controller.granted")
     }
 
@@ -85,12 +106,26 @@ actor DroneWorkerService {
         permissions revoked: DroneControllerPermissions = .all
     ) async {
         guard !revoked.isEmpty else { return }
+        pendingApprovedGrants.removeValue(forKey: controllerID)
         controllerGrants[controllerID]?.subtract(revoked)
         if controllerGrants[controllerID]?.isEmpty == true {
             controllerGrants.removeValue(forKey: controllerID)
         }
+        do {
+            try grantStore.save(controllerGrants)
+        } catch {
+            storageHealthy = false
+            onAudit?("grants.storageFailed")
+        }
         onAudit?("controller.grants.revoked")
-        guard revoked.contains(.terminal) else { return }
+        await disconnectRevokedTerminal(controllerID: controllerID, removed: revoked)
+    }
+
+    private func disconnectRevokedTerminal(
+        controllerID: UUID,
+        removed: DroneControllerPermissions
+    ) async {
+        guard removed.contains(.terminal) else { return }
         let connections = pairings.filter { $0.value == controllerID }.map(\.key)
         for connection in connections {
             outputPumps.cancel(connectionID: connection)
@@ -194,6 +229,7 @@ actor DroneWorkerService {
     /// Running tool processes are cancelled; detached user terminals are not terminated.
     func revokeController(_ controllerID: UUID) async throws {
         revokedControllers.insert(controllerID)
+        pendingApprovedGrants.removeValue(forKey: controllerID)
         controllerGrants.removeValue(forKey: controllerID)
         toolLeases.revoke(controllerID: controllerID)
         let connections = pairings.filter { $0.value == controllerID }.map(\.key)
@@ -213,12 +249,19 @@ actor DroneWorkerService {
         }
         toolHistoryOrder.removeAll { toolHistories[$0] == nil }
         onAudit?("controller.revoked")
+        var grantSaveError: (any Error)?
+        do {
+            try grantStore.save(controllerGrants)
+        } catch {
+            grantSaveError = error
+        }
         do {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
                 transport.revoke(DronePeerID(rawValue: controllerID)) { result in
                     continuation.resume(with: result.mapError { $0 as any Error })
                 }
             }
+            if let grantSaveError { throw grantSaveError }
         } catch {
             storageHealthy = false
             onAudit?("revocation.storageFailed")
@@ -276,6 +319,7 @@ actor DroneWorkerService {
         stopping = true
         listenerReady = false
         for controller in Set(pairings.values) { toolLeases.revoke(controllerID: controller) }
+        pendingApprovedGrants.removeAll()
         controllerGrants.removeAll()
         pairings.removeAll()
         if !(await jobs.shutdown()) {
@@ -306,9 +350,23 @@ actor DroneWorkerService {
         for id in candidates.subtracting(pending) { approvals.removeValue(forKey: id) }
     }
 
+    func approvePairing(requestID: UUID, initialGrants: DroneControllerPermissions) throws {
+        guard !stopping, !initialGrants.isEmpty, initialGrants.isSubset(of: permissionCeiling) else {
+            throw DroneProtocolError.unauthorized
+        }
+        if let request = approvals[requestID] {
+            pendingApprovedGrants[request.peerID.rawValue] = initialGrants
+        }
+        resolvePairing(requestID: requestID, approved: true)
+    }
+
     func resolvePairing(requestID: UUID, approved: Bool) {
-        if let request = approvals.removeValue(forKey: requestID), approved {
-            revokedControllers.remove(request.peerID.rawValue)
+        if let request = approvals.removeValue(forKey: requestID) {
+            if approved {
+                revokedControllers.remove(request.peerID.rawValue)
+            } else {
+                pendingApprovedGrants.removeValue(forKey: request.peerID.rawValue)
+            }
         }
         onAudit?(approved ? "pairing.approved" : "pairing.rejected")
         transport.resolvePairing(requestID: requestID, approved: approved)
@@ -328,6 +386,12 @@ actor DroneWorkerService {
                 return
             }
             pairings[id] = peerID.rawValue
+            if let pending = pendingApprovedGrants.removeValue(forKey: peerID.rawValue) {
+                let allowed = pending.intersection(permissionCeiling)
+                if !allowed.isEmpty {
+                    try? await grantController(peerID.rawValue, permissions: allowed)
+                }
+            }
         case .pairingRequired(let request):
             approvals[request.id] = request
         case .envelope(let id, _, let envelope):
@@ -918,5 +982,143 @@ struct DroneWorkerTerminalPumps {
     mutating func cancelAll() {
         for entry in entries.values { entry.task.cancel() }
         entries.removeAll()
+    }
+}
+
+/// Durable, fail-closed storage for owner-approved per-controller grants.
+/// Short-lived tool leases are intentionally never stored here.
+struct DroneControllerGrantStore: Sendable {
+    private static let schemaVersion = 1
+    private static let maximumBytes = 64 * 1_024
+    private static let fileName = "controller-grants.json"
+
+    private struct Record: Codable {
+        let schemaVersion: Int
+        let grants: [String: [String]]
+    }
+
+    struct LoadResult: Sendable {
+        let grants: [UUID: DroneControllerPermissions]
+        let quarantinedCount: Int
+    }
+
+    let directory: URL
+
+    private var fileURL: URL { directory.appendingPathComponent(Self.fileName) }
+    private var quarantineDirectory: URL { directory.appendingPathComponent("quarantine", isDirectory: true) }
+
+    func load(
+        pairingStore: DronePairingStore,
+        ceiling: DroneControllerPermissions
+    ) -> LoadResult {
+        var dirInfo = stat()
+        if lstat(directory.path, &dirInfo) == 0 {
+            guard (dirInfo.st_mode & S_IFMT) == S_IFDIR,
+                  dirInfo.st_uid == getuid(),
+                  dirInfo.st_mode & 0o077 == 0
+            else {
+                return LoadResult(grants: [:], quarantinedCount: 1)
+            }
+        } else if errno != ENOENT {
+            return LoadResult(grants: [:], quarantinedCount: 1)
+        }
+        var quarantined = existingQuarantineCount()
+        var info = stat()
+        guard lstat(fileURL.path, &info) == 0 else {
+            if errno != ENOENT { quarantined += 1 }
+            return LoadResult(grants: [:], quarantinedCount: quarantined)
+        }
+        guard (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_uid == getuid(),
+              info.st_mode & 0o077 == 0,
+              info.st_size >= 0,
+              info.st_size <= Self.maximumBytes,
+              let data = try? Data(contentsOf: fileURL),
+              data.count <= Self.maximumBytes,
+              let record = try? JSONDecoder().decode(Record.self, from: data),
+              record.schemaVersion == Self.schemaVersion,
+              let decoded = decodeGrants(record.grants, pairingStore: pairingStore, ceiling: ceiling)
+        else {
+            quarantineFile()
+            return LoadResult(grants: [:], quarantinedCount: max(quarantined + 1, existingQuarantineCount()))
+        }
+        return LoadResult(grants: decoded, quarantinedCount: quarantined)
+    }
+
+    func save(_ grants: [UUID: DroneControllerPermissions]) throws {
+        try DroneFileSystem.ensurePrivateDirectory(directory)
+        var encodedGrants: [String: [String]] = [:]
+        encodedGrants.reserveCapacity(grants.count)
+        for (controllerID, permissions) in grants where !permissions.isEmpty {
+            encodedGrants[controllerID.uuidString] = Self.permissionNames(for: permissions)
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let data = try encoder.encode(Record(schemaVersion: Self.schemaVersion, grants: encodedGrants))
+        guard data.count <= Self.maximumBytes else { throw DroneWorkerError.operationFailed }
+        try DroneFileSystem.writeAtomically(data, to: fileURL, mode: 0o600)
+    }
+
+    private func decodeGrants(
+        _ raw: [String: [String]],
+        pairingStore: DronePairingStore,
+        ceiling: DroneControllerPermissions
+    ) -> [UUID: DroneControllerPermissions]? {
+        var result: [UUID: DroneControllerPermissions] = [:]
+        for (key, names) in raw {
+            guard let controllerID = UUID(uuidString: key),
+                  !names.isEmpty, names.count <= 4,
+                  Set(names).count == names.count
+            else { return nil }
+            var permissions: DroneControllerPermissions = []
+            for name in names {
+                switch name {
+                case "terminal": permissions.insert(.terminal)
+                case "jobs": permissions.insert(.jobs)
+                case "files": permissions.insert(.files)
+                case "git": permissions.insert(.git)
+                default: return nil
+                }
+            }
+            guard (try? pairingStore.pinnedKey(for: DronePeerID(rawValue: controllerID))) != nil else {
+                continue
+            }
+            let clamped = permissions.intersection(ceiling)
+            if !clamped.isEmpty {
+                result[controllerID] = clamped
+            }
+        }
+        return result
+    }
+
+    private static func permissionNames(for permissions: DroneControllerPermissions) -> [String] {
+        var names: [String] = []
+        if permissions.contains(.files) { names.append("files") }
+        if permissions.contains(.git) { names.append("git") }
+        if permissions.contains(.jobs) { names.append("jobs") }
+        if permissions.contains(.terminal) { names.append("terminal") }
+        return names
+    }
+
+    private func existingQuarantineCount() -> Int {
+        let entries = (try? FileManager.default.contentsOfDirectory(
+            at: quarantineDirectory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        )) ?? []
+        return entries.count
+    }
+
+    private func quarantineFile() {
+        let slot = quarantineDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        do {
+            try DroneFileSystem.ensurePrivateDirectory(directory)
+            try DroneFileSystem.ensurePrivateDirectory(quarantineDirectory)
+            try FileManager.default.createDirectory(at: slot, withIntermediateDirectories: false)
+            try DroneFileSystem.setMode(0o700, for: slot)
+            try FileManager.default.moveItem(at: fileURL, to: slot.appendingPathComponent(Self.fileName))
+        } catch {
+            // Quarantine failed; caller still reports unhealthy storage and empty grants.
+        }
     }
 }

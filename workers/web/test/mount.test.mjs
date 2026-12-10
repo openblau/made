@@ -34,5 +34,10 @@ test('the deployable asset tree serves pages and every local asset under /made',
   assert.ok(fonts > 0, 'bundled fonts remain under /made');
   const headers = await readFile(new URL('_headers', assets), 'utf8');
   assert.match(headers, /\/made\/_astro\/\*\n\s+Cache-Control: public, max-age=31536000, immutable/);
+  assert.match(headers, /\/made\/install-drone\.sh\n\s+Content-Type: text\/plain; charset=utf-8/);
   assert.match(headers, /Content-Security-Policy:/);
+
+  const servedInstaller = await readFile(new URL('made/install-drone.sh', assets), 'utf8');
+  const sourceInstaller = await readFile(new URL('../../../packaging/install-drone.sh', import.meta.url), 'utf8');
+  assert.equal(servedInstaller, sourceInstaller, 'hosted install-drone.sh matches packaging/install-drone.sh');
 });

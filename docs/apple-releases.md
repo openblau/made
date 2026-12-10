@@ -30,12 +30,15 @@ Once the first release containing both assets is published and the tap updates:
 
 ```sh
 brew install --cask joeblau/hb/pilot
-brew install joeblau/hb/drone
+brew install joeblau/hb/drone && drone setup
 ```
 
 Pilot installs in Applications. Drone installs the CLI, its sibling daemon,
-and tmux. To activate the worker or update its installed service, follow the
-[Drone installation guide](drone-rollout.md).
+and tmux; `drone setup` configures the workspace, starts the per-user
+LaunchAgent, and guides live Pilot pairing. You can also run the standalone
+bootstrap script (`curl -fsSL https://blau.app/made/install-drone.sh | sh`).
+See the [Drone installation guide](drone-rollout.md) for non-interactive flags
+and security details.
 
 ## One-time Apple setup
 

@@ -17,18 +17,25 @@ struct DronePaths: Sendable {
     let label: String
     let usesTestOverrides: Bool
     let logLimit: Int
-    let workspace: URL?
-    let permissionsPolicy: String?
+    var workspace: URL?
+    var permissionsPolicy: String?
 
-    init(environment: [String: String] = ProcessInfo.processInfo.environment) {
+    init(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        workspaceOverride: URL? = nil,
+        permissionsPolicyOverride: String? = nil
+    ) {
         let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
         let overriddenRoot = environment["BLAU_DRONE_ROOT"].map {
             URL(fileURLWithPath: $0, isDirectory: true)
         }
-        workspace = environment["BLAU_DRONE_WORKSPACE"].map {
-            URL(fileURLWithPath: $0, isDirectory: true).standardizedFileURL.resolvingSymlinksInPath()
+        let resolvedWorkspace = workspaceOverride ?? environment["BLAU_DRONE_WORKSPACE"].map {
+            URL(fileURLWithPath: $0, isDirectory: true)
         }
-        permissionsPolicy = environment["BLAU_DRONE_PERMISSIONS"]
+        workspace = resolvedWorkspace.map {
+            $0.standardizedFileURL.resolvingSymlinksInPath()
+        }
+        permissionsPolicy = permissionsPolicyOverride ?? environment["BLAU_DRONE_PERMISSIONS"]
         let label = environment["BLAU_DRONE_LABEL"] ?? Self.productionLabel
         root = overriddenRoot ?? home
             .appendingPathComponent("Library/Application Support", isDirectory: true)
@@ -65,6 +72,17 @@ struct DronePaths: Sendable {
 
     var installedDaemon: URL {
         current.appendingPathComponent("droned")
+    }
+
+    func configured(workspace: URL?, permissionsPolicy: String?) -> DronePaths {
+        var copy = self
+        if let workspace {
+            copy.workspace = workspace.standardizedFileURL.resolvingSymlinksInPath()
+        }
+        if let permissionsPolicy {
+            copy.permissionsPolicy = permissionsPolicy
+        }
+        return copy
     }
 
     var daemonEnvironment: [String: String] {

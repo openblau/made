@@ -14,9 +14,14 @@ class Drone < Formula
 
   def caveats
     <<~EOS
-      Configure the worker workspace and permissions, then run drone install.
-      Run drone install again after upgrading to update the per-user service.
-      To remove the service, run drone uninstall before brew uninstall drone.
+      Bootstrap and pair this Mac in one step:
+        drone setup
+
+      Or configure non-interactively:
+        drone setup --workspace ~/Developer --permissions all --no-pair
+
+      After upgrading with Homebrew, re-run `drone setup --no-pair` (or `drone setup`) to refresh the service.
+      To remove the service, run `drone uninstall` before `brew uninstall drone`.
     EOS
   end
 

@@ -6,6 +6,31 @@ GitHub Actions runner and does not use VNC, the rendezvous relay, or a cloud
 control plane. Drones remain disabled unless the worker owner explicitly
 configures an authorized workspace and operation permissions.
 
+## Quick bootstrap (one step)
+
+On a worker Mac running macOS 26 or later:
+
+- **With Homebrew:**
+  ```bash
+  brew install joeblau/hb/drone && drone setup
+  ```
+- **With the bootstrap script (uses Homebrew if present, or downloads and verifies the notarized `Drone.zip` release):**
+  ```bash
+  curl -fsSL https://blau.app/made/install-drone.sh | sh
+  ```
+- **Non-interactive / scripted setup:**
+  ```bash
+  brew install joeblau/hb/drone && drone setup --workspace ~/Developer --permissions all --no-pair --yes
+  # or:
+  curl -fsSL https://blau.app/made/install-drone.sh | sh -s -- --workspace ~/Developer --permissions all --no-pair --yes
+  ```
+
+`drone setup` checks for `tmux`, configures the authorized workspace and
+permission ceiling (defaulting to the existing workspace on upgrade, `~/Developer`
+if present, or `$HOME`), installs and starts the per-user `app.blau.drone`
+LaunchAgent, verifies health with `drone doctor`, and enters live pairing
+(`drone pair`) so you can approve and grant Pilot with a single confirmation.
+
 ## Prerequisites and installation
 
 - macOS 26 or later and `tmux` on both Macs.
@@ -28,16 +53,19 @@ xcodebuild build -project apple/made.xcodeproj -scheme DroneTools \
 ```
 
 With the Homebrew release, install the tools on the worker using
-`brew install joeblau/hb/drone`. For either install
-method, configure the checkout and start the per-user worker:
+`brew install joeblau/hb/drone`. For either install method, configure the
+checkout and start the per-user worker with `drone setup` or `drone install`:
 
 ```bash
-export BLAU_DRONE_WORKSPACE='/absolute/path/to/authorized/checkout'
-export BLAU_DRONE_PERMISSIONS='terminal,jobs,files,git'
-drone install
+drone install --workspace '/absolute/path/to/authorized/checkout' --permissions 'terminal,jobs,files,git'
 drone status
 drone doctor
 ```
+
+Environment variables (`BLAU_DRONE_WORKSPACE` and `BLAU_DRONE_PERMISSIONS`)
+remain supported for `drone install` and `drone setup`. Running `drone install`
+with no workspace flag and no `BLAU_DRONE_WORKSPACE` installs the service with
+execution disabled.
 
 `BLAU_DRONE_WORKSPACE` registers the root used by typed workspace operations.
 `BLAU_DRONE_PERMISSIONS` is the owner-configured ceiling for local grants; it
@@ -54,16 +82,22 @@ or unmanaged shell loop.
 
 ## Pairing Pilot
 
-1. Start `droned` on the worker and keep Pilot on the same LAN.
+1. Start `droned` on the worker (for example via `drone setup`) and keep Pilot
+   on the same LAN.
 2. In Pilot, open **Settings > Drones**. Select a Bonjour candidate or add a
    hostname/IP and port manually. Discovery is only a reachability hint and is
    never authorization.
-3. Compare the verification code shown by Pilot with the code printed by
-   `drone pairings` on the worker. Approve on both sides: **Approve** in
-   Pilot and `drone approve <request-id>` on the worker. Use `drone reject`
-   or **Reject** for an unexpected identity. A changed key requires a fresh
-   approval and never replaces the old pin implicitly.
-4. Confirm the worker shows Connected before selecting it in **New Terminal**.
+3. For interactive pairing, run `drone pair` (run automatically at the end of
+   `drone setup`). Compare the verification code shown by Pilot with the code
+   printed by `drone pair`, click **Approve** in Pilot, and confirm on the
+   worker to approve and grant permissions in one step.
+4. For manual/scripted pairing, compare the verification code printed by
+   `drone pairings` on the worker and approve on both sides: **Approve** in
+   Pilot and `drone approve <request-id>` (or `drone approve <request-id> --grant all`)
+   on the worker. Use `drone reject` or **Reject** for an unexpected identity.
+   A changed key requires a fresh approval and never replaces the old pin
+   implicitly.
+5. Confirm the worker shows Connected before selecting it in **New Terminal**.
    Offline, unauthorized, incompatible, and busy workers remain visible but
    cannot be selected. Pilot never substitutes Local or another Drone.
 
@@ -105,9 +139,13 @@ worker caps outstanding tool leases at 16 per controller and 128 total.
 Only the worker owner can issue or revoke grants through the mode-0600 Unix
 socket; the daemon also checks the connecting UID. The LAN protocol cannot
 issue grants. Clients that previously invented their own leases fail closed and
-must obtain an owner-issued lease. Controller grants and tool leases expire on
-worker restart and must be approved again. Provider credentials are not part of
-a grant.
+must obtain an owner-issued lease. Owner-approved controller grants (such as
+`terminal`) are persisted atomically under the private worker state directory
+(`grants/controller-grants.json`, mode `0600`), clamped to the active
+`BLAU_DRONE_PERMISSIONS` ceiling and live pairing pins on restart, and cleared
+on `drone revoke-grants` or `drone revoke`. Short-lived typed tool leases
+(`grant-tools`, 1–900 seconds) intentionally expire on worker restart and must
+be issued again. Provider credentials are not part of a grant.
 
 `revoke` invalidates controller grants, tool leases, and channels immediately,
 requests cancellation of running tool processes, and reports success only after

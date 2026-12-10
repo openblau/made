@@ -170,4 +170,84 @@ if /bin/launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
   exit 1
 fi
 
-printf 'Drone launchd smoke test passed: repeated install, lifecycle, crash recovery, state preservation, and log bounds.\n'
+# Verify CLI flags on `drone install` persist environment settings in the LaunchAgent plist
+# without enabling LAN execution or touching the host Keychain in CI.
+"$DRONE" install --permissions terminal,jobs >/dev/null
+wait_for_state disabled >/dev/null
+grep -Fq "terminal,jobs" "$ROOT/LaunchAgents/$LABEL.plist"
+"$DRONE" doctor >/dev/null
+"$DRONE" uninstall >/dev/null
+wait_for_state stopped >/dev/null
+
+# Verify `drone install` rejects non-existent workspaces and invalid flags fail closed (exit 64).
+if "$DRONE" install --workspace "$BUILD_DIR/missing-workspace" >/dev/null 2>&1; then
+  echo "drone install accepted a missing workspace directory" >&2
+  exit 1
+fi
+set +e
+"$DRONE" setup --unknown-flag >/dev/null 2>&1
+bad_flag_status=$?
+set -e
+[[ "$bad_flag_status" -eq 64 ]]
+
+# Verify install-drone.sh checksum verification, codesign enforcement, flag forwarding,
+# and ~/.local/bin symlink creation using a signed local release archive.
+WORKSPACE="$BUILD_DIR/authorized-workspace"
+mkdir -p "$WORKSPACE"
+RELEASE_DIR="$BUILD_DIR/local-release"
+LOCAL_BIN="$BUILD_DIR/local-bin"
+PKG_SRC="$BUILD_DIR/pkg-src"
+STUB_ARGS="$BUILD_DIR/stub-args.txt"
+mkdir -p "$RELEASE_DIR" "$LOCAL_BIN" "$PKG_SRC" "$ROOT/current"
+cat > "$BUILD_DIR/stub.c" <<'EOF'
+#include <stdio.h>
+#include <stdlib.h>
+int main(int argc, char **argv) {
+    const char *out = getenv("DRONE_STUB_ARGS");
+    if (out) {
+        FILE *f = fopen(out, "w");
+        if (!f) return 1;
+        for (int i = 1; i < argc; i++) fprintf(f, "%s\n", argv[i]);
+        fclose(f);
+    }
+    return 0;
+}
+EOF
+xcrun clang -o "$PKG_SRC/drone" "$BUILD_DIR/stub.c"
+cp "$PKG_SRC/drone" "$PKG_SRC/droned"
+cp "$PKG_SRC/drone" "$ROOT/current/drone"
+chmod 755 "$PKG_SRC/drone" "$PKG_SRC/droned" "$ROOT/current/drone"
+codesign --force --sign - "$PKG_SRC/drone" "$PKG_SRC/droned" "$ROOT/current/drone" >/dev/null 2>&1
+ditto -c -k "$PKG_SRC" "$RELEASE_DIR/Drone.zip"
+(cd "$RELEASE_DIR" && shasum -a 256 Drone.zip > Drone.zip.sha256)
+
+BAD_RELEASE_DIR="$BUILD_DIR/bad-release"
+mkdir -p "$BAD_RELEASE_DIR"
+cp "$RELEASE_DIR/Drone.zip" "$BAD_RELEASE_DIR/Drone.zip"
+printf '0000000000000000000000000000000000000000000000000000000000000000  Drone.zip\n' > "$BAD_RELEASE_DIR/Drone.zip.sha256"
+if BLAU_DRONE_BIN_DIR="$LOCAL_BIN" /bin/sh "$APPLE_ROOT/../packaging/install-drone.sh" \
+    --release-dir "$BAD_RELEASE_DIR" --workspace "$WORKSPACE" --permissions all --no-pair --yes >/dev/null 2>&1; then
+  echo "install-drone.sh accepted a tampered Drone.zip checksum" >&2
+  exit 1
+fi
+
+UNSIGNED_DIR="$BUILD_DIR/unsigned-release"
+UNSIGNED_SRC="$BUILD_DIR/unsigned-src"
+mkdir -p "$UNSIGNED_DIR" "$UNSIGNED_SRC"
+cp "$PKG_SRC/drone" "$UNSIGNED_SRC/drone"
+cp "$PKG_SRC/droned" "$UNSIGNED_SRC/droned"
+codesign --remove-signature "$UNSIGNED_SRC/droned" >/dev/null 2>&1
+ditto -c -k "$UNSIGNED_SRC" "$UNSIGNED_DIR/Drone.zip"
+(cd "$UNSIGNED_DIR" && shasum -a 256 Drone.zip > Drone.zip.sha256)
+if BLAU_DRONE_BIN_DIR="$LOCAL_BIN" /bin/sh "$APPLE_ROOT/../packaging/install-drone.sh" \
+    --release-dir "$UNSIGNED_DIR" --workspace "$WORKSPACE" --permissions all --no-pair --yes >/dev/null 2>&1; then
+  echo "install-drone.sh accepted an unsigned droned binary" >&2
+  exit 1
+fi
+
+DRONE_STUB_ARGS="$STUB_ARGS" BLAU_DRONE_BIN_DIR="$LOCAL_BIN" /bin/sh "$APPLE_ROOT/../packaging/install-drone.sh" \
+  --release-dir "$RELEASE_DIR" --workspace "$WORKSPACE" --permissions all --no-pair --yes >/dev/null
+[[ "$(< "$STUB_ARGS")" == "$(printf 'setup\n--workspace\n%s\n--permissions\nall\n--no-pair\n--yes' "$WORKSPACE")" ]]
+[[ -L "$LOCAL_BIN/drone" && -x "$LOCAL_BIN/drone" ]]
+
+printf 'Drone launchd smoke test passed: repeated install, lifecycle, crash recovery, state preservation, CLI setup flags, install-drone.sh, and log bounds.\n'
