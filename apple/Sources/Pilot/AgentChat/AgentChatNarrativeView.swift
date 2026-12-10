@@ -59,7 +59,7 @@ enum AgentProseRenderer {
     /// `.agentProseDidRender` is posted when the new rendering is cached.
     static func rendered(for item: AgentChatItem) -> Rendered {
         guard case .assistant(let raw) = item.content else { return Rendered(text: NSAttributedString(), copyText: "", blocks: []) }
-        let key = "\(item.key)#\(item.revision)#\(PilotUIZoomController.shared.factor)#\(raw.utf16.count)"
+        let key = "\(item.key)#\(item.revision)#\(PilotUIZoomController.shared.factor)#\(AgentChatPalette.generation)#\(raw.utf16.count)"
         if let cached = cache[item.key], cached.key == key { return cached.rendered }
         guard raw.utf8.count > AgentRedactionPolicy.offMainThresholdBytes else {
             let result = render(raw)
@@ -206,6 +206,7 @@ enum AgentProseRenderer {
             if let intent = run.inlinePresentationIntent {
                 if intent.contains(.code) {
                     font = AgentChatText.font(bodySize - 1, monospaced: true)
+                    attributes[.foregroundColor] = AgentChatPalette.color(.codeText)
                     attributes[.backgroundColor] = AgentChatPalette.color(.card)
                 }
                 if intent.contains(.stronglyEmphasized) { font = NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask) }
@@ -230,7 +231,7 @@ enum AgentProseRenderer {
         let isDiff = ["diff", "patch"].contains(language?.lowercased() ?? "")
         output.append(NSAttributedString(string: (language ?? "code") + "\n", attributes: [
             .font: AgentChatText.font(12, .medium),
-            .foregroundColor: AgentChatPalette.color(.textMuted),
+            .foregroundColor: AgentChatPalette.color(.codeText),
             .paragraphStyle: paragraph(spacing: 2, before: blockPadding, indent: blockInset),
             .agentChatCodeBlock: index,
         ]))
@@ -393,12 +394,9 @@ final class ProseTextView: NSTextView {
     override func drawBackground(in rect: NSRect) {
         super.drawBackground(in: rect)
         for block in blockRects().values where block.intersects(rect) {
-            let path = NSBezierPath(roundedRect: block.insetBy(dx: 0.5, dy: 0.5), xRadius: 6, yRadius: 6)
+            let path = NSBezierPath(roundedRect: block, xRadius: 8, yRadius: 8)
             AgentChatPalette.color(.card).setFill()
             path.fill()
-            AgentChatPalette.color(.cardBorder).setStroke()
-            path.lineWidth = 1
-            path.stroke()
         }
     }
 }
@@ -423,6 +421,7 @@ final class ProseCellView: NSTableCellView {
     private var blockButtons: [Int: AgentChatClosureButton] = [:]
     private var rendered = AgentProseRenderer.Rendered(text: NSAttributedString(), copyText: "", blocks: [])
     private var displayedGeneration = -1
+    private var displayedPaletteGeneration = -1
     private var actions = AgentChatRowActions()
     private var itemKey: String?
     private var hovering = false
@@ -448,6 +447,8 @@ final class ProseCellView: NSTableCellView {
         textView.isVerticallyResizable = true
         textView.isHorizontallyResizable = false
         textView.autoresizingMask = [.width]
+        textView.linkTextAttributes = Self.shellLinkTextAttributes()
+        displayedPaletteGeneration = AgentChatPalette.generation
         textView.setAccessibilityLabel("Agent message")
         copyButton.toolTip = "Copy message"
         copyButton.setAccessibilityLabel("Copy message")
@@ -471,6 +472,11 @@ final class ProseCellView: NSTableCellView {
     /// transcript table keeps itself pinned to the end while streaming.
     func configure(item: AgentChatItem, isStreaming: Bool, actions: AgentChatRowActions) {
         self.actions = actions
+        let paletteGeneration = AgentChatPalette.generation
+        if displayedPaletteGeneration != paletteGeneration {
+            textView.linkTextAttributes = Self.shellLinkTextAttributes()
+            displayedPaletteGeneration = paletteGeneration
+        }
         let next = AgentProseRenderer.rendered(for: item)
         let selection = itemKey == item.key ? textView.selectedRanges : []
         let sameItem = itemKey == item.key
@@ -496,6 +502,14 @@ final class ProseCellView: NSTableCellView {
         syncBlockButtons()
         copyButton.isHidden = !hovering || next.copyText.isEmpty
         needsLayout = true
+    }
+
+    private static func shellLinkTextAttributes() -> [NSAttributedString.Key: Any] {
+        [
+            .foregroundColor: AgentChatPalette.color(.live),
+            .underlineStyle: NSUnderlineStyle.single.rawValue,
+            .cursor: NSCursor.pointingHand,
+        ]
     }
 
     static func textWidth(for width: CGFloat) -> CGFloat {
@@ -621,7 +635,7 @@ final class UserBubbleCellView: NSTableCellView {
     static let attachmentHeight: CGFloat = 24
     static let thumbnailSize = NSSize(width: 28, height: 24)
 
-    let bubble = AgentChatSurfaceView(fill: .userBubble, cornerRadius: 12)
+    let bubble = AgentChatSurfaceView(fill: .userBubble, cornerRadius: 14)
     let messageLabel = AgentChatText.makeLabel(wrapping: true, selectable: true)
     let captionLabel = AgentChatText.makeLabel()
     private var attachmentViews: [(image: NSImageView, name: NSTextField)] = []
@@ -874,6 +888,17 @@ final class PlanRowView: NSTableCellView {
         self.item = item
         self.actions = actions
         guard case .plan(let entries) = item.content else { return }
+        let completed = entries.filter { $0.status == "completed" }.count
+        let glyphColor: AgentChatPalette.Token = if entries.isEmpty {
+            .textMuted
+        } else if completed == entries.count {
+            .success
+        } else if entries.contains(where: { $0.status == "in_progress" }) {
+            .live
+        } else {
+            .textMuted
+        }
+        glyph.contentTintColor = AgentChatPalette.color(glyphColor)
         let text = Self.summary(entries)
         AgentChatText.apply(label, text: text, font: AgentChatText.font(12, .medium), color: .textMuted)
         label.toolTip = text

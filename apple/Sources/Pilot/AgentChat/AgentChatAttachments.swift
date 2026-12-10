@@ -245,6 +245,7 @@ private final class AgentChatAttachmentChip: NSView {
         super.init(frame: .zero)
         name.stringValue = attachment.name
         name.font = PilotTypography.font(size: 12)
+        name.textColor = AgentChatPalette.color(.textPrimary)
         name.lineBreakMode = .byTruncatingMiddle
         preview.image = attachment.thumbnail.flatMap(NSImage.init(data:))
             ?? NSImage(systemSymbolName: attachment.isImage ? "photo" : "film", accessibilityDescription: nil)
@@ -252,6 +253,7 @@ private final class AgentChatAttachmentChip: NSView {
         remove.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Remove attachment")
         remove.imagePosition = .imageOnly
         remove.isBordered = false
+        remove.contentTintColor = AgentChatPalette.color(.textMuted)
         remove.target = self
         remove.action = #selector(removeAttachment)
         remove.toolTip = "Remove \(attachment.name)"
@@ -272,7 +274,7 @@ private final class AgentChatAttachmentChip: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.labelColor.withAlphaComponent(0.07).setFill()
+        AgentChatPalette.color(.hover).setFill()
         NSBezierPath(roundedRect: bounds, xRadius: 17, yRadius: 17).fill()
     }
 

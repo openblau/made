@@ -191,6 +191,7 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         attachmentButton.image = NSImage(systemSymbolName: "paperclip", accessibilityDescription: nil)
         attachmentButton.imagePosition = .imageOnly
         attachmentButton.isBordered = false
+        attachmentButton.contentTintColor = AgentChatPalette.color(.textMuted)
         attachmentButton.target = self
         attachmentButton.action = #selector(chooseAttachments)
         attachmentButton.setAccessibilityLabel("Attach photos or videos")
@@ -200,7 +201,7 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         refreshConversationMenu()
         modelLabel.font = PilotTypography.font(size: 11)
         modelLabel.lineBreakMode = .byTruncatingTail
-        modelLabel.textColor = .secondaryLabelColor
+        modelLabel.textColor = AgentChatPalette.color(.textMuted)
         modelLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         spinner.style = .spinning
         spinner.controlSize = .small
@@ -288,7 +289,7 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
 
     private func configureSetup() {
         emptyPrompt.font = PilotTypography.font(size: 17, weight: .medium)
-        emptyPrompt.textColor = .secondaryLabelColor
+        emptyPrompt.textColor = AgentChatPalette.color(.textMuted)
         emptyPrompt.alignment = .center
         setupStack.orientation = .vertical
         setupStack.alignment = .centerX
@@ -311,6 +312,8 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         composerCard.onPasteMedia = { [weak self] pasteboard in self?.attach(from: pasteboard) ?? false }
         composer.delegate = self
         composer.font = PilotTypography.font(size: 14)
+        composer.textColor = AgentChatPalette.color(.textPrimary)
+        composer.insertionPointColor = AgentChatPalette.color(.live)
         composer.isRichText = false
         composer.allowsUndo = true
         composer.textContainerInset = NSSize(width: 4, height: 6)
@@ -509,7 +512,7 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         let status = session.composerError ?? (session.isImportingAttachments ? "Adding attachments…"
             : session.isPreparingPrompt ? "Preparing attachments…" : session.isChangingModel ? "Changing model…" : "")
         composerStatus.stringValue = status
-        composerStatus.textColor = session.composerError == nil ? .secondaryLabelColor : .systemRed
+        composerStatus.textColor = AgentChatPalette.color(session.composerError == nil ? .textMuted : .failure)
         composerStatus.isHidden = status.isEmpty
         let running = session.phase == .starting || session.phase == .prompting
         if running { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }

@@ -4,6 +4,32 @@ import Synchronization
 
 // MARK: - Ghostty App Singleton
 
+/// The user's terminal shell colorway extracted from their Ghostty config
+/// (`foreground`, `background`, and the 16 standard/bright ANSI palette slots).
+struct GhosttyShellPalette: Equatable, Sendable {
+    var foreground: UInt32
+    var background: UInt32
+    /// 16 ANSI colors: 0..7 standard (black, red, green, yellow, blue, magenta, cyan, white),
+    /// 8..15 bright variants.
+    var ansi: [UInt32]
+
+    /// Fallback shell colorway (Atom/Ghostty-inspired dark slate with balanced ANSI accents)
+    /// used if Ghostty config cannot be loaded.
+    static let fallback = GhosttyShellPalette(
+        foreground: 0xE6EAF0,
+        background: 0x1E2127,
+        ansi: [
+            0x282C34, 0xE06C75, 0x98C379, 0xE5C07B, 0x61AFEF, 0xC678DD, 0x56B6C2, 0xABB2BF,
+            0x5C6370, 0xF07178, 0xA9DC76, 0xFFD866, 0x78B9FF, 0xD38AEA, 0x67D0DD, 0xE6EAF0,
+        ]
+    )
+
+    func ansiColor(_ index: Int) -> UInt32 {
+        guard ansi.indices.contains(index) else { return Self.fallback.ansi[index % 16] }
+        return ansi[index]
+    }
+}
+
 /// Manages the global Ghostty app instance. One per process.
 final class GhosttyRuntime: @unchecked Sendable {
     struct SurfaceHandlers: Sendable {
@@ -12,9 +38,35 @@ final class GhosttyRuntime: @unchecked Sendable {
         let onBellDidRing: @Sendable () -> Void
     }
 
+    private static let libraryInitialized = Mutex(false)
+    private static let cachedShellPalette = Mutex<(loaded: Bool, value: GhosttyShellPalette?)>((false, nil))
     private static let initializedState = Mutex(false)
     private static let pendingZoomFactor = Mutex<Double>(1.0)
     static var isInitialized: Bool { initializedState.withLock { $0 } }
+
+    /// Lazily reads the user's Ghostty shell colorway from their default Ghostty
+    /// config files without initializing the Metal renderer or Ghostty app loop.
+    static var shellPalette: GhosttyShellPalette? {
+        if let cached = cachedShellPalette.withLock({ $0.loaded ? $0.value : nil }) {
+            return cached
+        }
+        let alreadyLoaded = cachedShellPalette.withLock { $0.loaded }
+        if alreadyLoaded { return nil }
+        let loaded = loadUserShellPalette()
+        cachedShellPalette.withLock { $0 = (true, loaded) }
+        return loaded
+    }
+
+    private static func ensureLibraryInitialized() {
+        let shouldInit = libraryInitialized.withLock { initialized in
+            if initialized { return false }
+            initialized = true
+            return true
+        }
+        if shouldInit {
+            ghostty_init(0, nil)
+        }
+    }
 
     static func updateUserZoomFactorIfInitialized(_ factor: Double) {
         pendingZoomFactor.withLock { $0 = factor }
@@ -57,7 +109,7 @@ final class GhosttyRuntime: @unchecked Sendable {
         Self.initializedState.withLock { $0 = true }
         self.userZoomFactor = Self.pendingZoomFactor.withLock { $0 }
         // Initialize the Ghostty library
-        ghostty_init(0, nil)
+        Self.ensureLibraryInitialized()
 
         // Create and finalize config
         guard let cfg = ghostty_config_new() else { return }
@@ -297,6 +349,50 @@ final class GhosttyRuntime: @unchecked Sendable {
         } catch {
             return nil
         }
+    }
+
+    private static func loadUserShellPalette() -> GhosttyShellPalette? {
+        ensureLibraryInitialized()
+        guard let cfg = ghostty_config_new() else { return nil }
+        defer { ghostty_config_free(cfg) }
+        ghostty_config_load_default_files(cfg)
+        ghostty_config_finalize(cfg)
+        return extractShellPalette(from: cfg)
+    }
+
+    private static func extractShellPalette(from config: ghostty_config_t) -> GhosttyShellPalette? {
+        guard let foreground = colorValue(from: config, key: "foreground"),
+              let background = colorValue(from: config, key: "background") else {
+            return nil
+        }
+        var palette = ghostty_config_palette_s()
+        let paletteKey = "palette"
+        let hasPalette = paletteKey.withCString { key in
+            ghostty_config_get(config, &palette, key, UInt(paletteKey.utf8.count))
+        }
+        guard hasPalette else { return nil }
+        var ansi: [UInt32] = []
+        ansi.reserveCapacity(16)
+        withUnsafeBytes(of: &palette.colors) { raw in
+            let colors = raw.bindMemory(to: ghostty_config_color_s.self)
+            for index in 0..<min(16, colors.count) {
+                ansi.append(hex(colors[index]))
+            }
+        }
+        guard ansi.count == 16 else { return nil }
+        return GhosttyShellPalette(foreground: foreground, background: background, ansi: ansi)
+    }
+
+    private static func colorValue(from config: ghostty_config_t, key: String) -> UInt32? {
+        var color = ghostty_config_color_s(r: 0, g: 0, b: 0)
+        let ok = key.withCString { pointer in
+            ghostty_config_get(config, &color, pointer, UInt(key.utf8.count))
+        }
+        return ok ? hex(color) : nil
+    }
+
+    private static func hex(_ color: ghostty_config_color_s) -> UInt32 {
+        (UInt32(color.r) << 16) | (UInt32(color.g) << 8) | UInt32(color.b)
     }
 
     private static func resolvedBaseFontSize(from config: ghostty_config_t) -> CGFloat {

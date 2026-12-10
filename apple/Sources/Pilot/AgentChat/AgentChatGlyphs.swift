@@ -1,8 +1,256 @@
 import AppKit
 import QuartzCore
+import Synchronization
 
-/// Agent Chat color tokens (dynamic light/dark, contrast-tested). Never use
-/// LegibleAccent as a foreground. Dot fills may use system colors.
+/// Resolved Agent Chat colorway derived from the user's Ghostty shell palette.
+/// Every text token is contrast-checked against every surface it is drawn on
+/// so any shell theme stays legible (≥ 4.5:1) in both light and dark modes.
+struct AgentChatColorway: Equatable, Sendable {
+    var thread: AgentChatPalette.Token
+    var card: AgentChatPalette.Token
+    var cardBorder: AgentChatPalette.Token
+    var hover: AgentChatPalette.Token
+    var userBubble: AgentChatPalette.Token
+    var textPrimary: AgentChatPalette.Token
+    var textMuted: AgentChatPalette.Token
+    var codeText: AgentChatPalette.Token
+    var live: AgentChatPalette.Token
+    var failure: AgentChatPalette.Token
+    var success: AgentChatPalette.Token
+    var pickerWarning: AgentChatPalette.Token
+
+    private static let pickerDarkSurfaces: [UInt32] = [0x151618, 0x232529, 0x36393E, 0x24262A]
+    private static let pickerLightSurfaces: [UInt32] = [0xFFFFFF, 0xEEF0F2, 0xFFFFFF, 0xEBEDF0]
+
+    static func derive(from shell: GhosttyShellPalette) -> Self {
+        let darkThread: UInt32 = (UInt32(PilotPageCard.darkFillChannel) << 16)
+            | (UInt32(PilotPageCard.darkFillChannel) << 8)
+            | UInt32(PilotPageCard.darkFillChannel)
+        let lightThread: UInt32 = 0xFFFFFF
+
+        let accent = preferredAccent(from: shell)
+        let shellDarkTemp = AgentChatPalette.relativeLuminance(shell.background) < 0.18
+            ? shell.background
+            : (AgentChatPalette.relativeLuminance(shell.ansiColor(0)) < 0.18 ? shell.ansiColor(0) : 0x1C1F26)
+
+        // Borderless tonal surfaces gently harmonized with the shell's temperature.
+        let darkCard = applyTint(to: 0x17181B, from: shellDarkTemp, strength: 0.45)
+        let lightCard = applyTint(to: 0xF3F4F6, from: accent, strength: 0.12)
+
+        let darkHover = mix(darkCard, 0xFFFFFF, fraction: 0.075)
+        let lightHover = mix(lightCard, 0x000000, fraction: 0.055)
+
+        let rawDarkBubble = mix(darkCard, softenRawPrimary(accent, toward: 0xECEFF4), fraction: 0.24)
+        let darkBubble = clampDarkSurface(rawDarkBubble, maxLuminance: 0.042)
+        let lightBubble = mix(lightThread, accent, fraction: 0.13)
+
+        let darkCardBorder = ensureContrast(mix(darkCard, 0xFFFFFF, fraction: 0.14), on: [darkThread], toward: 0xFFFFFF, minimum: 1.6)
+        let lightCardBorder = ensureContrast(mix(lightCard, 0x000000, fraction: 0.12), on: [lightThread], toward: 0x000000, minimum: 1.4)
+
+        let allDarkSurfaces = [darkThread, darkCard, darkHover, darkBubble]
+        let allLightSurfaces = [lightThread, lightCard, lightHover, lightBubble]
+
+        // Primary text: adopt the user's shell foreground when it fits the appearance.
+        let darkPrimarySeed: UInt32
+        if AgentChatPalette.relativeLuminance(shell.foreground) >= 0.35 {
+            darkPrimarySeed = shell.foreground == 0xFFFFFF ? mix(0xFFFFFF, darkCard, fraction: 0.05) : shell.foreground
+        } else {
+            darkPrimarySeed = applyTint(to: 0xEBEEF3, from: shell.background, strength: 0.15)
+        }
+        let lightPrimarySeed: UInt32
+        if AgentChatPalette.relativeLuminance(shell.foreground) <= 0.16 {
+            lightPrimarySeed = shell.foreground
+        } else {
+            lightPrimarySeed = applyTint(to: 0x1A1D22, from: accent, strength: 0.10)
+        }
+        let darkPrimary = ensureContrast(darkPrimarySeed, on: allDarkSurfaces + pickerDarkSurfaces, toward: 0xFFFFFF, minimum: 7.0)
+        let lightPrimary = ensureContrast(lightPrimarySeed, on: allLightSurfaces + pickerLightSurfaces, toward: 0x000000, minimum: 7.0)
+
+        // Muted text: inherit shell bright-black comment hue, lifted for >= 4.7:1 legibility.
+        let commentHue = shell.ansiColor(8)
+        let darkMutedSeed = mix(commentHue, darkPrimary, fraction: 0.48)
+        let lightMutedSeed = mix(commentHue, lightPrimary, fraction: 0.38)
+        let darkMuted = ensureContrast(darkMutedSeed, on: allDarkSurfaces + pickerDarkSurfaces, toward: darkPrimary, minimum: 4.7)
+        let lightMuted = ensureContrast(lightMutedSeed, on: allLightSurfaces + pickerLightSurfaces, toward: lightPrimary, minimum: 4.7)
+
+        // Semantic shell accents from the 16-color ANSI palette.
+        let darkLive = ensureContrast(
+            softenRawPrimary(brighter(shell.ansiColor(12), shell.ansiColor(4)), toward: darkPrimary),
+            on: [darkThread, darkCard, darkHover],
+            toward: darkPrimary,
+            minimum: 4.7
+        )
+        let lightLive = ensureContrast(
+            softenRawPrimary(shell.ansiColor(4), toward: lightPrimary),
+            on: [lightThread, lightCard, lightHover],
+            toward: lightPrimary,
+            minimum: 4.7
+        )
+
+        let darkSuccess = ensureContrast(
+            softenRawPrimary(brighter(shell.ansiColor(10), shell.ansiColor(2)), toward: darkPrimary),
+            on: [darkThread, darkCard, darkHover],
+            toward: darkPrimary,
+            minimum: 4.7
+        )
+        let lightSuccess = ensureContrast(
+            softenRawPrimary(shell.ansiColor(2), toward: lightPrimary),
+            on: [lightThread, lightCard, lightHover],
+            toward: lightPrimary,
+            minimum: 4.7
+        )
+
+        let darkFailure = ensureContrast(
+            softenRawPrimary(brighter(shell.ansiColor(9), shell.ansiColor(1)), toward: darkPrimary),
+            on: [darkThread, darkCard, darkHover],
+            toward: darkPrimary,
+            minimum: 4.7
+        )
+        let lightFailure = ensureContrast(
+            softenRawPrimary(shell.ansiColor(1), toward: lightPrimary),
+            on: [lightThread, lightCard, lightHover],
+            toward: lightPrimary,
+            minimum: 4.7
+        )
+
+        let darkCodeSeed = mix(
+            softenRawPrimary(brighter(shell.ansiColor(14), shell.ansiColor(6)), toward: darkPrimary),
+            darkPrimary,
+            fraction: 0.22
+        )
+        let lightCodeSeed = mix(
+            softenRawPrimary(shell.ansiColor(6), toward: lightPrimary),
+            lightPrimary,
+            fraction: 0.16
+        )
+        let darkCode = ensureContrast(darkCodeSeed, on: allDarkSurfaces, toward: darkPrimary, minimum: 4.7)
+        let lightCode = ensureContrast(lightCodeSeed, on: allLightSurfaces, toward: lightPrimary, minimum: 4.7)
+
+        let darkWarning = ensureContrast(
+            softenRawPrimary(brighter(shell.ansiColor(11), shell.ansiColor(3)), toward: darkPrimary),
+            on: pickerDarkSurfaces,
+            toward: darkPrimary,
+            minimum: 4.7
+        )
+        let lightWarning = ensureContrast(
+            softenRawPrimary(shell.ansiColor(3), toward: lightPrimary),
+            on: pickerLightSurfaces,
+            toward: lightPrimary,
+            minimum: 4.7
+        )
+
+        return Self(
+            thread: .init(light: lightThread, dark: darkThread),
+            card: .init(light: lightCard, dark: darkCard),
+            cardBorder: .init(light: lightCardBorder, dark: darkCardBorder),
+            hover: .init(light: lightHover, dark: darkHover),
+            userBubble: .init(light: lightBubble, dark: darkBubble),
+            textPrimary: .init(light: lightPrimary, dark: darkPrimary),
+            textMuted: .init(light: lightMuted, dark: darkMuted),
+            codeText: .init(light: lightCode, dark: darkCode),
+            live: .init(light: lightLive, dark: darkLive),
+            failure: .init(light: lightFailure, dark: darkFailure),
+            success: .init(light: lightSuccess, dark: darkSuccess),
+            pickerWarning: .init(light: lightWarning, dark: darkWarning)
+        )
+    }
+
+    private static func preferredAccent(from shell: GhosttyShellPalette) -> UInt32 {
+        for index in [4, 12, 6, 14, 5, 13] {
+            let candidate = shell.ansiColor(index)
+            if saturation(candidate) >= 0.18 { return candidate }
+        }
+        return GhosttyShellPalette.fallback.ansiColor(4)
+    }
+
+    private static func brighter(_ first: UInt32, _ second: UInt32) -> UInt32 {
+        AgentChatPalette.relativeLuminance(first) >= AgentChatPalette.relativeLuminance(second) ? first : second
+    }
+
+    private static func components(_ hex: UInt32) -> (r: Double, g: Double, b: Double) {
+        (Double((hex >> 16) & 0xFF) / 255, Double((hex >> 8) & 0xFF) / 255, Double(hex & 0xFF) / 255)
+    }
+
+    private static func pack(r: Double, g: Double, b: Double) -> UInt32 {
+        let rc = UInt32((min(max(r, 0), 1) * 255).rounded())
+        let gc = UInt32((min(max(g, 0), 1) * 255).rounded())
+        let bc = UInt32((min(max(b, 0), 1) * 255).rounded())
+        return (rc << 16) | (gc << 8) | bc
+    }
+
+    private static func mix(_ a: UInt32, _ b: UInt32, fraction t: Double) -> UInt32 {
+        let ca = components(a), cb = components(b)
+        let f = min(max(t, 0), 1)
+        return pack(r: ca.r + (cb.r - ca.r) * f, g: ca.g + (cb.g - ca.g) * f, b: ca.b + (cb.b - ca.b) * f)
+    }
+
+    private static func saturation(_ hex: UInt32) -> Double {
+        let c = components(hex)
+        let hi = max(c.r, max(c.g, c.b))
+        let lo = min(c.r, min(c.g, c.b))
+        return hi > 0.001 ? (hi - lo) / hi : 0
+    }
+
+    /// Applies only the chromatic temperature of `source` onto `base`, keeping `base`'s lightness intact.
+    private static func applyTint(to base: UInt32, from source: UInt32, strength: Double) -> UInt32 {
+        let b = components(base), s = components(source)
+        let mean = (s.r + s.g + s.b) / 3
+        let dr = (s.r - mean) * strength
+        let dg = (s.g - mean) * strength
+        let db = (s.b - mean) * strength
+        return pack(r: b.r + dr, g: b.g + dg, b: b.b + db)
+    }
+
+    private static func clampDarkSurface(_ hex: UInt32, maxLuminance: Double) -> UInt32 {
+        guard AgentChatPalette.relativeLuminance(hex) > maxLuminance else { return hex }
+        var low = 0.0, high = 1.0
+        for _ in 0..<14 {
+            let mid = (low + high) / 2
+            if AgentChatPalette.relativeLuminance(mix(hex, 0x0E0E0E, fraction: mid)) <= maxLuminance {
+                high = mid
+            } else {
+                low = mid
+            }
+        }
+        return mix(hex, 0x0E0E0E, fraction: high)
+    }
+
+    /// Softens uncalibrated xterm primary channels (e.g. #FF0000 / #00FF00 / #0000FF)
+    /// without altering crafted terminal themes.
+    private static func softenRawPrimary(_ hex: UInt32, toward target: UInt32) -> UInt32 {
+        let c = components(hex)
+        let sorted = [c.r, c.g, c.b].sorted()
+        guard sorted[2] >= 0.98, sorted[0] <= 0.02, sorted[1] <= 0.05 else { return hex }
+        return mix(hex, target, fraction: 0.20)
+    }
+
+    /// Binary-searches the smallest mix toward `target` that clears `minimum` WCAG contrast on every surface.
+    private static func ensureContrast(
+        _ color: UInt32,
+        on surfaces: [UInt32],
+        toward target: UInt32,
+        minimum: Double
+    ) -> UInt32 {
+        func worstContrast(_ candidate: UInt32) -> Double {
+            surfaces.map { AgentChatPalette.contrastRatio(candidate, $0) }.min() ?? 21
+        }
+        if worstContrast(color) >= minimum { return color }
+        var low = 0.0, high = 1.0
+        for _ in 0..<16 {
+            let mid = (low + high) / 2
+            if worstContrast(mix(color, target, fraction: mid)) >= minimum {
+                high = mid
+            } else {
+                low = mid
+            }
+        }
+        return mix(color, target, fraction: high)
+    }
+}
+
+/// Agent Chat color tokens (dynamic light/dark, derived from the user's Ghostty
+/// shell colorway and contrast-tested). Never use LegibleAccent as a foreground.
+/// Dot fills may use system colors.
 enum AgentChatPalette {
     /// sRGB hex values, 0xRRGGBB, for each appearance.
     struct Token: Equatable, Hashable, Sendable {
@@ -10,8 +258,40 @@ enum AgentChatPalette {
         var dark: UInt32
     }
 
+    private struct State: Sendable {
+        var colorway: AgentChatColorway?
+        var generation = 0
+    }
+
+    private static let state = Mutex(State())
     private static let colorLock = NSLock()
     private nonisolated(unsafe) static var colorCache: [Token: NSColor] = [:]
+
+    /// Current resolved colorway (lazily derived from the user's Ghostty shell palette).
+    static var colorway: AgentChatColorway {
+        if let cached = state.withLock({ $0.colorway }) { return cached }
+        let derived = AgentChatColorway.derive(from: GhosttyRuntime.shellPalette ?? .fallback)
+        return state.withLock { current in
+            if let existing = current.colorway { return existing }
+            current.colorway = derived
+            return derived
+        }
+    }
+
+    /// Monotonic counter incremented when the active shell palette changes (used for prose render caching).
+    static var generation: Int { state.withLock { $0.generation } }
+
+    /// Overrides the active shell palette (used by tests or config reloads) and invalidates cached colors.
+    static func setShellPalette(_ shell: GhosttyShellPalette?) {
+        let next = shell.map(AgentChatColorway.derive(from:))
+        state.withLock { current in
+            current.colorway = next
+            current.generation += 1
+        }
+        colorLock.lock()
+        colorCache.removeAll(keepingCapacity: true)
+        colorLock.unlock()
+    }
 
     static func color(_ token: Token) -> NSColor {
         colorLock.lock()
@@ -66,34 +346,36 @@ enum AgentChatPalette {
     }
 
     /// Every text token on every surface it is drawn on; each must meet 4.5:1.
-    static let textPairs: [(name: String, text: Token, surface: Token)] = {
+    static var textPairs: [(name: String, text: Token, surface: Token)] {
         var pairs: [(String, Token, Token)] = []
         let texts: [(String, Token)] = [
-            ("textPrimary", .textPrimary), ("textMuted", .textMuted), ("live", .live),
-            ("failure", .failure), ("success", .success),
+            ("textPrimary", .textPrimary), ("textMuted", .textMuted), ("codeText", .codeText),
+            ("live", .live), ("failure", .failure), ("success", .success),
         ]
         for (surfaceName, surface) in [("thread", Token.thread), ("card", .card), ("hover", .hover)] {
             for (textName, text) in texts { pairs.append(("\(textName) on \(surfaceName)", text, surface)) }
         }
         pairs.append(("textPrimary on userBubble", .textPrimary, .userBubble))
         pairs.append(("textMuted on userBubble", .textMuted, .userBubble))
+        pairs.append(("codeText on userBubble", .codeText, .userBubble))
         return pairs
-    }()
+    }
 }
 
 extension AgentChatPalette.Token {
-    static let thread = Self(light: 0xFFFFFF, dark: 0x0E0F11)
-    static let card = Self(light: 0xF3F4F6, dark: 0x1C1F23)
-    static let cardBorder = Self(light: 0xD5D8DD, dark: 0x30343A)
-    static let textPrimary = Self(light: 0x1D1F22, dark: 0xECEEF1)
-    static let textMuted = Self(light: 0x5B6169, dark: 0xA4AAB2)
-    static let live = Self(light: 0x0A5BC4, dark: 0x7CB4FF)
-    static let failure = Self(light: 0xC4271D, dark: 0xFF7A70)
-    static let success = Self(light: 0x1E7A3E, dark: 0x5FD38A)
+    static var thread: Self { AgentChatPalette.colorway.thread }
+    static var card: Self { AgentChatPalette.colorway.card }
+    static var cardBorder: Self { AgentChatPalette.colorway.cardBorder }
+    static var textPrimary: Self { AgentChatPalette.colorway.textPrimary }
+    static var textMuted: Self { AgentChatPalette.colorway.textMuted }
+    static var codeText: Self { AgentChatPalette.colorway.codeText }
+    static var live: Self { AgentChatPalette.colorway.live }
+    static var failure: Self { AgentChatPalette.colorway.failure }
+    static var success: Self { AgentChatPalette.colorway.success }
     /// Hovered step rows and chips (text tokens keep ≥ 4.5:1 on it).
-    static let hover = Self(light: 0xEBEDF0, dark: 0x262A2F)
-    /// User bubbles: an accent-tinted surface, never LegibleAccent.
-    static let userBubble = Self(light: 0xE3EDFB, dark: 0x1D2B40)
+    static var hover: Self { AgentChatPalette.colorway.hover }
+    /// User bubbles: tinted from the user's Ghostty shell colorway, never LegibleAccent.
+    static var userBubble: Self { AgentChatPalette.colorway.userBubble }
 }
 
 /// Motion policy: 0.15–0.2 s ease-out, nothing under Reduce Motion.
@@ -482,7 +764,7 @@ final class AgentChatSurfaceView: NSView {
     override var isFlipped: Bool { true }
 
     override func draw(_ dirtyRect: NSRect) {
-        let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let rect = border == nil ? bounds : bounds.insetBy(dx: 0.5, dy: 0.5)
         guard rect.width > 0, rect.height > 0 else { return }
         let path = NSBezierPath(roundedRect: rect, xRadius: cornerRadius, yRadius: cornerRadius)
         if let fill {
