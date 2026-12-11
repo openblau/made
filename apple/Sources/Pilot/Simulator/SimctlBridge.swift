@@ -157,23 +157,30 @@ enum SimctlBridge {
 
     // MARK: - Lifecycle
 
-    /// Boot a device. Tolerates an already-booted device (simctl exits non-zero
-    /// with "Unable to boot... current state: Booted", which is success for us).
+    /// Boot a device. Tolerates an already-booted or already-booting device
+    /// (`simctl` exits non-zero with "Unable to boot... current state: Booted"
+    /// or "current state: Booting", which are both success for us because
+    /// `bootStatus` waits until the simulator is ready).
     static func boot(udid: String) throws {
         do {
             _ = try runXcrun(["simctl", "boot", udid])
         } catch SimctlError.commandFailed(let message) {
-            if message.localizedCaseInsensitiveContains("current state: Booted")
-                || message.localizedCaseInsensitiveContains("already booted") {
+            if isAlreadyBootedOrBootingMessage(message) {
                 return
             }
             throw SimctlError.commandFailed(message)
         }
     }
 
+    static func isAlreadyBootedOrBootingMessage(_ message: String) -> Bool {
+        message.localizedCaseInsensitiveContains("current state: Booted")
+            || message.localizedCaseInsensitiveContains("current state: Booting")
+            || message.localizedCaseInsensitiveContains("already booted")
+    }
+
     /// Block until the device's boot completes and system services are ready.
-    static func bootStatus(udid: String) {
-        _ = try? runXcrun(["simctl", "bootstatus", udid, "-b"])
+    static func bootStatus(udid: String) throws {
+        _ = try runXcrun(["simctl", "bootstatus", udid, "-b"])
     }
 
     static func shutdown(udid: String) throws {

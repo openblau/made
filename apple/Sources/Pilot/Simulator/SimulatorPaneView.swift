@@ -46,9 +46,14 @@ final class SimulatorPaneViewController: CapturePaneController {
         case .starting(let name):
             present(key: "starting-\(name)") { CapturePaneMessage("Connecting to \(name)…", symbol: "iphone", loading: true, dark: true) }
         case .failed(let message):
-            present(key: "failed-\(message)") {
-                CapturePaneMessage("Simulator Unavailable", symbol: "exclamationmark.triangle", detail: message, dark: true,
-                    actions: [CapturePaneAction(title: "Back to Devices", symbol: "list.bullet", perform: { [weak self] in self?.session.chooseAnotherDevice() })])
+            let canRetry = session.canRetry
+            present(key: "failed-\(message)-\(canRetry)") {
+                var actions: [CapturePaneAction] = []
+                if canRetry {
+                    actions.append(CapturePaneAction(title: "Retry", symbol: "arrow.clockwise", perform: { [weak self] in self?.session.retry() }))
+                }
+                actions.append(CapturePaneAction(title: "Back to Devices", symbol: "list.bullet", perform: { [weak self] in self?.session.chooseAnotherDevice() }))
+                return CapturePaneMessage("Simulator Unavailable", symbol: "exclamationmark.triangle", detail: message, dark: true, actions: actions)
             }
         }
     }

@@ -328,6 +328,68 @@ final class DeviceCaptureLifecycleTests: XCTestCase {
         XCTAssertEqual(restored.preferredDeviceName, "Suspended iPhone")
     }
 
+    func testStaleDeviceGateBlocksThrashingOnUnchangedWedgedCMIODevice() {
+        var gate = IOSCaptureStaleDeviceGate(uniqueID: "00008150-001214683447801C", failedCMIOObjectID: 42)
+        let wedged = CMIODeviceSnapshot(
+            objectID: 42,
+            uniqueID: "00008150-001214683447801C",
+            isAlive: true,
+            hasStreamingError: false
+        )
+        // A wedged iOSScreenCaptureAssistant keeps advertising the same CMIO object ID;
+        // passive rescan must wait instead of re-attaching every 2 seconds forever.
+        XCTAssertEqual(gate.evaluateRescan(devicePresent: true, cmioSnapshot: wedged), .wait)
+        XCTAssertEqual(gate.evaluateRescan(devicePresent: true, cmioSnapshot: wedged), .wait)
+        XCTAssertFalse(gate.sawAbsenceSinceFailure)
+    }
+
+    func testStaleDeviceGateReconnectsAfterAbsenceOrFreshCMIOObjectID() {
+        var unplugGate = IOSCaptureStaleDeviceGate(uniqueID: "phone-1", failedCMIOObjectID: 42)
+        let sameID = CMIODeviceSnapshot(objectID: 42, uniqueID: "phone-1", isAlive: true, hasStreamingError: false)
+        XCTAssertEqual(unplugGate.evaluateRescan(devicePresent: false, cmioSnapshot: nil), .wait)
+        XCTAssertTrue(unplugGate.sawAbsenceSinceFailure)
+        XCTAssertEqual(unplugGate.evaluateRescan(devicePresent: true, cmioSnapshot: sameID), .reconnect)
+
+        var notifiedGate = IOSCaptureStaleDeviceGate(uniqueID: "phone-1", failedCMIOObjectID: 42)
+        notifiedGate.markDeviceDisconnected()
+        XCTAssertEqual(notifiedGate.evaluateRescan(devicePresent: true, cmioSnapshot: sameID), .reconnect)
+
+        var assistantRestartGate = IOSCaptureStaleDeviceGate(uniqueID: "phone-1", failedCMIOObjectID: 42)
+        let refreshedID = CMIODeviceSnapshot(objectID: 99, uniqueID: "phone-1", isAlive: true, hasStreamingError: false)
+        XCTAssertEqual(assistantRestartGate.evaluateRescan(devicePresent: true, cmioSnapshot: refreshedID), .reconnect)
+    }
+
+    func testStaleDeviceGateWaitsWhileCMIOReportsDeadOrStreamingError() {
+        var gate = IOSCaptureStaleDeviceGate(
+            uniqueID: "phone-1",
+            failedCMIOObjectID: 42,
+            sawAbsenceSinceFailure: true
+        )
+        let dead = CMIODeviceSnapshot(objectID: 99, uniqueID: "phone-1", isAlive: false, hasStreamingError: false)
+        let errored = CMIODeviceSnapshot(objectID: 99, uniqueID: "phone-1", isAlive: true, hasStreamingError: true)
+        XCTAssertEqual(gate.evaluateRescan(devicePresent: true, cmioSnapshot: dead), .wait)
+        XCTAssertEqual(gate.evaluateRescan(devicePresent: true, cmioSnapshot: errored), .wait)
+    }
+
+    func testCMIOProbeExtractsBadDeviceErrorFromUnderlyingErrorChain() {
+        let rootCause = NSError(domain: NSOSStatusErrorDomain, code: Int(CMIOScreenCaptureProbe.badDeviceError))
+        let avError = NSError(
+            domain: "AVFoundationErrorDomain",
+            code: -11800,
+            userInfo: [
+                NSLocalizedDescriptionKey: "The operation could not be completed",
+                NSUnderlyingErrorKey: rootCause,
+            ]
+        )
+        XCTAssertEqual(CMIOScreenCaptureProbe.underlyingOSStatus(from: avError), CMIOScreenCaptureProbe.badDeviceError)
+        XCTAssertTrue(CMIOScreenCaptureProbe.isStaleUSBAssistantError(avError))
+        XCTAssertEqual(CMIOScreenCaptureProbe.fourCCString(CMIOScreenCaptureProbe.badDeviceError), "'!dev' (560227702)")
+        XCTAssertTrue(CMIOScreenCaptureProbe.describeError(avError).contains("'!dev'"))
+
+        let unrelated = NSError(domain: NSCocoaErrorDomain, code: 1)
+        XCTAssertFalse(CMIOScreenCaptureProbe.isStaleUSBAssistantError(unrelated))
+    }
+
     private func assertFrameError(
         _ expected: CaptureFrameError,
         from request: Task<CGImage, Error>,

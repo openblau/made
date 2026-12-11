@@ -4,11 +4,90 @@ import CoreGraphics
 import Foundation
 import OSLog
 
-/// Drives one iPhone Simulator pane via **direct simulator forwarding** (the
-/// serve-sim technique): boots a device with `simctl`, captures its framebuffer
-/// `IOSurface` straight from CoreSimulator/SimulatorKit (just the device screen —
-/// no DeviceHub window, no Screen Recording), and injects touch/keyboard with
-/// SimulatorKit's HID client.
+/// Pure, testable reconnect and retry policy for `SimulatorSession`.
+/// Mirrors Apple's `SimDeviceScreenAdapter` post-boot retry ladder while
+/// bounding automatic reconnects so a broken CoreSimulator daemon surfaces an
+/// actionable failure instead of spinning forever.
+struct SimulatorReconnectPolicy: Sendable, Equatable {
+    enum RecoveryDecision: Sendable, Equatable {
+        case externalShutdown(String)
+        case reconnect(delay: Duration, reverifyBoot: Bool)
+        case giveUp(String)
+    }
+
+    let startupRetryDelays: [Duration]
+    let hidAttachRetryDelays: [Duration]
+    let recoveryDelay: Duration
+    let thrashWindow: TimeInterval
+    let maxQuickRecoveries: Int
+    private(set) var consecutiveQuickRecoveries = 0
+
+    init(
+        startupRetryDelays: [Duration] = [
+            .milliseconds(150),
+            .milliseconds(300),
+            .milliseconds(500),
+            .milliseconds(800),
+            .milliseconds(1_200),
+        ],
+        hidAttachRetryDelays: [Duration] = [
+            .milliseconds(400),
+            .milliseconds(800),
+            .milliseconds(1_500),
+        ],
+        recoveryDelay: Duration = .milliseconds(350),
+        thrashWindow: TimeInterval = 15,
+        maxQuickRecoveries: Int = 3
+    ) {
+        self.startupRetryDelays = startupRetryDelays
+        self.hidAttachRetryDelays = hidAttachRetryDelays
+        self.recoveryDelay = recoveryDelay
+        self.thrashWindow = thrashWindow
+        self.maxQuickRecoveries = maxQuickRecoveries
+    }
+
+    mutating func reset() {
+        consecutiveQuickRecoveries = 0
+    }
+
+    mutating func recordInvalidation(
+        reason: SimConnectionInvalidationReason,
+        deviceName: String,
+        now: TimeInterval,
+        streamingSince: TimeInterval?
+    ) -> RecoveryDecision {
+        if reason.isExternalShutdown {
+            consecutiveQuickRecoveries = 0
+            return .externalShutdown("\(deviceName) was shut down.")
+        }
+
+        if let since = streamingSince, now - since < thrashWindow {
+            consecutiveQuickRecoveries += 1
+        } else {
+            consecutiveQuickRecoveries = 0
+        }
+
+        if consecutiveQuickRecoveries > maxQuickRecoveries {
+            return .giveUp(
+                "Lost the connection to \(deviceName) repeatedly (\(reason.logDescription)). Click Retry to reconnect."
+            )
+        }
+
+        let reverifyBoot: Bool = switch reason {
+        case .contextInvalidated, .serviceReconnected, .deviceNotBooted, .deviceRebooted:
+            true
+        case .staleIOClient, .surfaceUnavailable:
+            false
+        }
+        return .reconnect(delay: recoveryDelay, reverifyBoot: reverifyBoot)
+    }
+}
+
+/// Drives one iPhone Simulator pane via **direct simulator forwarding**: boots a
+/// device with `simctl`, captures its framebuffer `IOSurface` straight from
+/// CoreSimulator/SimulatorKit via a fresh `SimServiceContext` (never Apple's
+/// poisoned shared context cache), and injects touch/keyboard with SimulatorKit's
+/// HID client.
 ///
 /// Runtime-only (the registry keys it by `Pane.id`); no SwiftData. Async capture
 /// work is tagged with a monotonic `captureGeneration` so a teardown or new boot
@@ -36,6 +115,8 @@ final class SimulatorSession {
 
     private(set) var bootedDeviceName: String?
     private(set) var bootedUDID: String?
+    private(set) var activeDevice: SimDevice?
+    var canRetry: Bool { activeDevice != nil }
 
     /// Live video surface; hosted by `SimulatorCaptureHostView`.
     @ObservationIgnored let displayLayer = AVSampleBufferDisplayLayer()
@@ -47,11 +128,17 @@ final class SimulatorSession {
     @ObservationIgnored private var hid: SimulatorHID?
     @ObservationIgnored private var captureGeneration = 0
     @ObservationIgnored private var isPresentationActive = true
+    @ObservationIgnored private var streamingSince: TimeInterval?
+    @ObservationIgnored private var reconnectPolicy = SimulatorReconnectPolicy()
+    @ObservationIgnored private var hidAttachTask: Task<Void, Never>?
+    @ObservationIgnored private var hidRecoveryCount = 0
     @ObservationIgnored private var recordingProcess: Process?
     @ObservationIgnored private var recordingID: UUID?
     @ObservationIgnored private var recordingURL: URL?
     @ObservationIgnored private var recordingStopWasRequested = false
     @ObservationIgnored private let logger = Logger(subsystem: "app.blau.pilot.simulator", category: "session")
+
+    private static let maxHIDRecoveriesPerStream = 4
 
     init() {
         devices = MobileDeviceCache.shared.simulators ?? []
@@ -104,36 +191,56 @@ final class SimulatorSession {
     // MARK: - Boot + capture
 
     func boot(_ device: SimDevice) {
+        reconnectPolicy.reset()
+        beginConnection(to: device, verifyBoot: true, initialStatus: .booting(device.name))
+    }
+
+    func retry() {
+        guard let device = activeDevice else { return }
+        boot(device)
+    }
+
+    private func beginConnection(to device: SimDevice, verifyBoot: Bool, initialStatus: Status) {
         captureGeneration &+= 1
         let generation = captureGeneration
         teardownCapture()
 
+        activeDevice = device
         bootedDeviceName = device.name
         bootedUDID = device.udid
-        status = .booting(device.name)
+        status = initialStatus
 
-        Task {
-            let outcome = await Self.performBoot(device)
-            guard generation == self.captureGeneration else { return }
-            switch outcome {
-            case .none:
-                self.status = .starting(device.name)
+        Task { [weak self] in
+            if verifyBoot {
+                let outcome = await Self.performBoot(device)
+                guard let self, generation == self.captureGeneration else { return }
+                switch outcome {
+                case .none:
+                    self.status = .starting(device.name)
+                    self.startCapture(device: device, generation: generation)
+                case .toolingMissing:
+                    self.status = .toolingMissing
+                case .message(let message):
+                    self.logger.error("simulator boot failed for \(device.udid, privacy: .public): \(message, privacy: .public)")
+                    self.status = .failed(message)
+                }
+            } else {
+                guard let self, generation == self.captureGeneration else { return }
                 self.startCapture(device: device, generation: generation)
-            case .toolingMissing:
-                self.status = .toolingMissing
-            case .message(let message):
-                self.status = .failed(message)
             }
         }
     }
 
     private enum BootOutcome: Sendable { case none; case toolingMissing; case message(String) }
 
+    /// Always invokes `simctl boot` (which tolerates already-booted/booting
+    /// devices) instead of trusting a cached `SimDevice.isBooted` snapshot from
+    /// the picker, then waits for `bootstatus -b` so system services are ready.
     private static func performBoot(_ device: SimDevice) async -> BootOutcome {
         await Task.detached(priority: .userInitiated) {
             do {
-                if !device.isBooted { try SimctlBridge.boot(udid: device.udid) }
-                SimctlBridge.bootStatus(udid: device.udid)
+                try SimctlBridge.boot(udid: device.udid)
+                try SimctlBridge.bootStatus(udid: device.udid)
                 return .none
             } catch SimctlError.toolingMissing {
                 return .toolingMissing
@@ -161,34 +268,95 @@ final class SimulatorSession {
         guard generation == captureGeneration else { return }
         let udid = device.udid
         let startPaused = !isPresentationActive
-        let framebuffer = SimulatorFramebuffer(layer: displayLayer) { [weak self] width, height in
-            Task { @MainActor in
-                guard let self, generation == self.captureGeneration else { return }
-                self.captureSize = CGSize(width: width, height: height)
-            }
-        }
+        let retryDelays = reconnectPolicy.startupRetryDelays
+        nonisolated(unsafe) let sampleRenderer = displayLayer.sampleBufferRenderer
+        let logger = self.logger
 
         Task { [weak self] in
+            let onSize: @Sendable (Int, Int) -> Void = { [weak self] width, height in
+                Task { @MainActor in
+                    guard let self, generation == self.captureGeneration else { return }
+                    self.captureSize = CGSize(width: width, height: height)
+                }
+            }
+            let onFramebufferInvalidated: @Sendable (SimConnectionInvalidationReason) -> Void = { [weak self] reason in
+                Task { @MainActor in
+                    self?.handleFramebufferInvalidation(reason, generation: generation)
+                }
+            }
+            let onHIDInvalidated: @Sendable (String) -> Void = { [weak self] reason in
+                Task { @MainActor in
+                    self?.handleHIDInvalidation(reason, generation: generation)
+                }
+            }
+
             let result = await Task.detached(priority: .userInitiated) { () -> CaptureStartResult in
                 // Keep xcode-select, dlopen, and CoreSimulator XPC off @MainActor.
-                let hid = try? SimulatorHID(deviceUDID: udid)
-                do {
-                    try framebuffer.start(deviceUDID: udid, paused: startPaused)
-                    return CaptureStartResult(hid: hid, framebuffer: framebuffer, errorDescription: nil)
-                } catch {
-                    return CaptureStartResult(hid: nil, framebuffer: nil, errorDescription: error.localizedDescription)
+                // Retry across post-boot SimRenderServer / CoreSimulator bringup races,
+                // opening a brand-new SimServiceContext on every attempt so we never
+                // inherit a stale connection or invalidated context.
+                let totalAttempts = retryDelays.count + 1
+                var lastErrorDescription = "unknown error"
+
+                for attempt in 0..<totalAttempts {
+                    if Task.isCancelled {
+                        return CaptureStartResult(hid: nil, framebuffer: nil, errorDescription: "cancelled")
+                    }
+                    let framebuffer = SimulatorFramebuffer(
+                        renderer: sampleRenderer,
+                        onSize: onSize,
+                        onInvalidated: onFramebufferInvalidated
+                    )
+                    do {
+                        let connection = try SimPrivateFrameworks.openConnection(
+                            udid: udid,
+                            refreshDeveloperDir: attempt > 0
+                        )
+                        do {
+                            try framebuffer.start(connection: connection, paused: startPaused)
+                        } catch {
+                            framebuffer.stop()
+                            connection.invalidate()
+                            throw error
+                        }
+                        let hid = try? SimulatorHID(
+                            connection: connection,
+                            ownsConnection: false,
+                            onInvalidated: onHIDInvalidated
+                        )
+                        if attempt > 0 {
+                            logger.notice("simulator capture attached on attempt \(attempt + 1) for \(udid, privacy: .public)")
+                        }
+                        return CaptureStartResult(hid: hid, framebuffer: framebuffer, errorDescription: nil)
+                    } catch {
+                        framebuffer.stop()
+                        lastErrorDescription = error.localizedDescription
+                        logger.warning(
+                            "simulator capture attempt \(attempt + 1)/\(totalAttempts) failed for \(udid, privacy: .public): \(lastErrorDescription, privacy: .public)"
+                        )
+                        if attempt < retryDelays.count {
+                            try? await Task.sleep(for: retryDelays[attempt])
+                        }
+                    }
                 }
+                return CaptureStartResult(hid: nil, framebuffer: nil, errorDescription: lastErrorDescription)
             }.value
 
             guard let self, generation == self.captureGeneration else {
+                result.hid?.stop()
                 result.framebuffer?.stop()
                 return
             }
             if let framebuffer = result.framebuffer {
                 self.hid = result.hid
                 self.framebuffer = framebuffer
+                self.hidRecoveryCount = 0
+                self.streamingSince = ProcessInfo.processInfo.systemUptime
                 framebuffer.setPaused(!self.isPresentationActive)
                 self.status = .streaming
+                if result.hid == nil {
+                    self.scheduleHIDAttachmentRetry(udid: udid, generation: generation)
+                }
             } else {
                 self.status = .failed(
                     "Couldn't read the simulator framebuffer (\(result.errorDescription ?? "unknown error")). This needs a full Xcode with the private CoreSimulator/SimulatorKit frameworks."
@@ -197,15 +365,114 @@ final class SimulatorSession {
         }
     }
 
+    private func handleFramebufferInvalidation(_ reason: SimConnectionInvalidationReason, generation: Int) {
+        guard generation == captureGeneration, let device = activeDevice else { return }
+        logger.warning("simulator session invalidated (\(device.name, privacy: .public)): \(reason.logDescription, privacy: .public)")
+
+        let decision = reconnectPolicy.recordInvalidation(
+            reason: reason,
+            deviceName: device.name,
+            now: ProcessInfo.processInfo.systemUptime,
+            streamingSince: streamingSince
+        )
+
+        switch decision {
+        case .externalShutdown(let message):
+            captureGeneration &+= 1
+            teardownCapture()
+            status = .failed(message)
+        case .giveUp(let message):
+            captureGeneration &+= 1
+            teardownCapture()
+            status = .failed(message)
+        case .reconnect(let delay, let reverifyBoot):
+            captureGeneration &+= 1
+            let reconnectGeneration = captureGeneration
+            teardownCapture()
+            status = .starting(device.name)
+            Task { [weak self] in
+                try? await Task.sleep(for: delay)
+                guard let self, reconnectGeneration == self.captureGeneration else { return }
+                self.beginConnection(
+                    to: device,
+                    verifyBoot: reverifyBoot,
+                    initialStatus: reverifyBoot ? .booting(device.name) : .starting(device.name)
+                )
+            }
+        }
+    }
+
+    private func handleHIDInvalidation(_ reason: String, generation: Int) {
+        guard generation == captureGeneration,
+              status == .streaming,
+              let udid = bootedUDID else { return }
+        hid?.stop()
+        hid = nil
+        guard hidRecoveryCount < Self.maxHIDRecoveriesPerStream else {
+            logger.error("simulator HID recovery cap reached (\(reason, privacy: .public))")
+            return
+        }
+        hidRecoveryCount += 1
+        logger.warning("rebuilding simulator HID (\(self.hidRecoveryCount)/\(Self.maxHIDRecoveriesPerStream)): \(reason, privacy: .public)")
+        scheduleHIDAttachmentRetry(udid: udid, generation: generation)
+    }
+
+    private func scheduleHIDAttachmentRetry(udid: String, generation: Int) {
+        hidAttachTask?.cancel()
+        let delays = reconnectPolicy.hidAttachRetryDelays
+        let logger = self.logger
+        hidAttachTask = Task { [weak self] in
+            let onHIDInvalidated: @Sendable (String) -> Void = { [weak self] reason in
+                Task { @MainActor in
+                    self?.handleHIDInvalidation(reason, generation: generation)
+                }
+            }
+            for delay in delays {
+                try? await Task.sleep(for: delay)
+                guard !Task.isCancelled,
+                      let self,
+                      generation == self.captureGeneration,
+                      self.status == .streaming,
+                      self.hid == nil else { return }
+
+                let freshHID = await Task.detached(priority: .userInitiated) { () -> SimulatorHID? in
+                    do {
+                        return try SimulatorHID(deviceUDID: udid, onInvalidated: onHIDInvalidated)
+                    } catch {
+                        logger.debug("simulator HID retry failed: \(error.localizedDescription, privacy: .public)")
+                        return nil
+                    }
+                }.value
+
+                guard !Task.isCancelled,
+                      generation == self.captureGeneration,
+                      self.status == .streaming,
+                      self.hid == nil else {
+                    freshHID?.stop()
+                    return
+                }
+                if let freshHID {
+                    self.hid = freshHID
+                    logger.notice("simulator HID reattached for \(udid, privacy: .public)")
+                    return
+                }
+            }
+        }
+    }
+
     // MARK: - Teardown
 
     private func teardownCapture() {
+        hidAttachTask?.cancel()
+        hidAttachTask = nil
         stopRecording()
+        hid?.stop()
+        hid = nil
         framebuffer?.stop()
         framebuffer = nil
-        hid = nil
+        streamingSince = nil
         captureSize = nil
-        displayLayer.flushAndRemoveImage()
+        displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
     }
 
     /// Stop capturing but leave the simulator booted. Called by the registry on
@@ -217,8 +484,10 @@ final class SimulatorSession {
 
     func chooseAnotherDevice() {
         stop()
+        activeDevice = nil
         bootedDeviceName = nil
         bootedUDID = nil
+        reconnectPolicy.reset()
         status = .picking
         refreshDevices()
     }
@@ -226,8 +495,10 @@ final class SimulatorSession {
     func shutdownSimulator() {
         let udid = bootedUDID
         stop()
+        activeDevice = nil
         bootedDeviceName = nil
         bootedUDID = nil
+        reconnectPolicy.reset()
         status = .picking
         if let udid {
             Task {
