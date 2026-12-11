@@ -1,64 +1,120 @@
 import CoreGraphics
 import Foundation
+import OSLog
 import ObjectiveC
 
 /// Injects touch + keyboard straight into a booted simulator via SimulatorKit's
-/// `SimDeviceLegacyHIDClient` and the dlsym'd `IndigoHIDMessageFor*` builders —
-/// ported from serve-sim's `HIDInjector`. Coordinates are normalized 0…1.
-/// No CGEvent, no Accessibility, no window. `@unchecked Sendable`: every send is
-/// serialized on `inputQueue`.
+/// `SimDeviceLegacyHIDClient` and the dlsym'd `IndigoHIDMessageFor*` builders.
+/// Coordinates are normalized 0…1. No CGEvent, no Accessibility, no window.
+///
+/// Reliability & ownership:
+/// - Strongly retains the `SimDeviceConnection` (keeping its dedicated
+///   `SimServiceContext` alive instead of relying on Apple's poisoned shared cache).
+/// - Uses proper Obj-C `alloc`/`init` ownership (`Unmanaged.takeRetainedValue`)
+///   so `SimDeviceLegacyHIDClient.deinit` runs and unregisters its HID callbacks.
+/// - Subscribes to `sessionResetHandler` and inspects `sendWithMessage` completion
+///   errors so Mach-port invalidations and `IndigoLegacyHIDServices` restarts
+///   trigger automatic recovery instead of silently dropping all input.
+///
+/// `@unchecked Sendable`: every send and mutable flag is serialized on `inputQueue`.
 final class SimulatorHID: @unchecked Sendable {
+    private struct SendableMessage: @unchecked Sendable {
+        let pointer: UnsafeMutableRawPointer
+    }
+
+    private final class ResetBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private weak var owner: SimulatorHID?
+
+        func attach(_ owner: SimulatorHID) {
+            lock.withLock { self.owner = owner }
+        }
+
+        func detach() {
+            lock.withLock { self.owner = nil }
+        }
+
+        func triggerReset() {
+            let target = lock.withLock { owner }
+            target?.handleSessionResetOnQueue()
+        }
+    }
+
     private typealias MouseFunc = @convention(c) (
         UnsafePointer<CGPoint>, UnsafePointer<CGPoint>?, UInt32, Int32, CGFloat, CGFloat, UInt32
     ) -> UnsafeMutableRawPointer?
     private typealias KeyboardFunc = @convention(c) (UInt32, UInt32) -> UnsafeMutableRawPointer?
     private typealias ButtonFunc = @convention(c) (UInt32, UInt32, UInt32) -> UnsafeMutableRawPointer?
-    private typealias SendFunc = @convention(c) (AnyObject, Selector, UnsafeMutableRawPointer, ObjCBool, AnyObject?, AnyObject?) -> Void
+    private typealias SendFunc = @convention(c) (
+        AnyObject, Selector, UnsafeMutableRawPointer, ObjCBool, AnyObject?, AnyObject?
+    ) -> Void
 
+    private let connection: SimDeviceConnection
+    private let ownsConnection: Bool
     private let hidClient: NSObject
     private let sendSel: Selector
     private let sendFunc: SendFunc?
+    private let resetHIDSessionSel = NSSelectorFromString("resetHIDSession")
     private let mouseFunc: MouseFunc
     private let keyboardFunc: KeyboardFunc?
     private let buttonFunc: ButtonFunc?
-    private let inputQueue = DispatchQueue(label: "app.blau.simulator.hid")
+    private let inputQueue = DispatchQueue(label: "app.blau.simulator.hid", qos: .userInteractive)
+    private let resetBox = ResetBox()
+    private let logger = Logger(subsystem: "app.blau.pilot.simulator", category: "hid")
+
+    private var onInvalidated: (@Sendable (String) -> Void)?
+    private var isStopped = false
+    private var didReportInvalidation = false
+    private var consecutiveSendErrors = 0
 
     /// Digitizer HID target — the value that's honored for touch on Xcode 26/27.
     private static let touchTarget: UInt32 = 0x32
     /// Hardware-button HID target used by SimulatorKit.
     private static let hardwareButtonTarget: UInt32 = 0x33
+    private static let maxConsecutiveSendErrors = 2
 
-    init(deviceUDID: String) throws {
+    convenience init(
+        deviceUDID: String,
+        onInvalidated: (@Sendable (String) -> Void)? = nil
+    ) throws {
+        let connection = try SimPrivateFrameworks.openConnection(udid: deviceUDID)
+        do {
+            try self.init(connection: connection, ownsConnection: true, onInvalidated: onInvalidated)
+        } catch {
+            connection.invalidate()
+            throw error
+        }
+    }
+
+    init(
+        connection: SimDeviceConnection,
+        ownsConnection: Bool = false,
+        onInvalidated: (@Sendable (String) -> Void)? = nil
+    ) throws {
         SimPrivateFrameworks.load()
-        guard let device = SimPrivateFrameworks.findDevice(udid: deviceUDID) else {
-            throw Self.error(1, "Simulator not found")
+        if let problem = connection.healthProblem() {
+            throw Self.error(1, problem.logDescription)
         }
         guard let mousePtr = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "IndigoHIDMessageForMouseNSEvent") else {
             throw Self.error(2, "IndigoHIDMessageForMouseNSEvent unavailable")
         }
+        self.connection = connection
+        self.ownsConnection = ownsConnection
+        self.onInvalidated = onInvalidated
         self.mouseFunc = unsafeBitCast(mousePtr, to: MouseFunc.self)
         self.keyboardFunc = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "IndigoHIDMessageForKeyboardArbitrary")
             .map { unsafeBitCast($0, to: KeyboardFunc.self) }
         self.buttonFunc = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "IndigoHIDMessageForButton")
             .map { unsafeBitCast($0, to: ButtonFunc.self) }
 
-        guard let hidClass = NSClassFromString("_TtC12SimulatorKit24SimDeviceLegacyHIDClient") else {
-            throw Self.error(3, "SimDeviceLegacyHIDClient not found")
-        }
-        let initSel = NSSelectorFromString("initWithDevice:error:")
-        typealias InitFunc = @convention(c) (AnyObject, Selector, AnyObject, AutoreleasingUnsafeMutablePointer<NSError?>) -> AnyObject?
-        guard let initIMP = class_getMethodImplementation(hidClass, initSel),
-              let allocated = class_createInstance(hidClass, 0) else {
-            throw Self.error(4, "Cannot allocate HID client")
-        }
-        let initFunc = unsafeBitCast(initIMP, to: InitFunc.self)
-        var err: NSError?
-        let client = initFunc(allocated as AnyObject, initSel, device, &err)
-        if let err { throw err }
-        guard let clientObj = client as? NSObject else {
-            throw Self.error(5, "Failed to create HID client")
-        }
+        let resetBox = self.resetBox
+        let clientObj = try Self.createHIDClient(
+            device: connection.device,
+            resetQueue: inputQueue,
+            resetBox: resetBox
+        )
         self.hidClient = clientObj
+
         let sendSel = NSSelectorFromString("sendWithMessage:freeWhenDone:completionQueue:completion:")
         self.sendSel = sendSel
         if let cls = object_getClass(clientObj),
@@ -66,6 +122,106 @@ final class SimulatorHID: @unchecked Sendable {
             self.sendFunc = unsafeBitCast(sendIMP, to: SendFunc.self)
         } else {
             self.sendFunc = nil
+        }
+
+        resetBox.attach(self)
+    }
+
+    deinit {
+        resetBox.detach()
+        scrollEndWork?.cancel()
+        if ownsConnection {
+            connection.invalidate()
+        }
+    }
+
+    func stop() {
+        resetBox.detach()
+        inputQueue.async { [weak self] in
+            guard let self else { return }
+            self.isStopped = true
+            self.onInvalidated = nil
+            self.scrollEndWork?.cancel()
+            self.scrollEndWork = nil
+            self.scrollActive = false
+            if self.ownsConnection {
+                self.connection.invalidate()
+            }
+        }
+    }
+
+    private static func createHIDClient(
+        device: NSObject,
+        resetQueue: DispatchQueue,
+        resetBox: ResetBox
+    ) throws -> NSObject {
+        guard let hidClass = NSClassFromString("_TtC12SimulatorKit24SimDeviceLegacyHIDClient") as? NSObject.Type else {
+            throw Self.error(3, "SimDeviceLegacyHIDClient not found")
+        }
+        guard let msgSendPtr = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "objc_msgSend") else {
+            throw Self.error(4, "objc_msgSend not found")
+        }
+
+        typealias AllocFunc = @convention(c) (AnyObject, Selector) -> UnsafeMutableRawPointer?
+        let allocSel = NSSelectorFromString("alloc")
+        let allocFn = unsafeBitCast(msgSendPtr, to: AllocFunc.self)
+
+        return try autoreleasepool {
+            guard let rawAllocated = allocFn(hidClass, allocSel) else {
+                throw Self.error(4, "Cannot allocate HID client")
+            }
+
+            let initWithResetSel = NSSelectorFromString(
+                "initWithDevice:sessionResetQueue:error:sessionResetHandler:"
+            )
+            if hidClass.instancesRespond(to: initWithResetSel) {
+                // Exact signature: `@48@0:8@16@24^@32@?40`
+                typealias InitResetFunc = @convention(c) (
+                    UnsafeMutableRawPointer,
+                    Selector,
+                    AnyObject,
+                    AnyObject?,
+                    AutoreleasingUnsafeMutablePointer<NSError?>,
+                    AnyObject?
+                ) -> Unmanaged<AnyObject>?
+                let initFn = unsafeBitCast(msgSendPtr, to: InitResetFunc.self)
+                let resetBlock: @convention(block) () -> Void = {
+                    resetBox.triggerReset()
+                }
+                var err: NSError?
+                let created = initFn(
+                    rawAllocated,
+                    initWithResetSel,
+                    device,
+                    resetQueue as AnyObject,
+                    &err,
+                    resetBlock as AnyObject
+                )
+                if let err { throw err }
+                guard let clientObj = created?.takeRetainedValue() as? NSObject else {
+                    throw Self.error(5, "Failed to create HID client")
+                }
+                return clientObj
+            }
+
+            let initSel = NSSelectorFromString("initWithDevice:error:")
+            guard hidClass.instancesRespond(to: initSel) else {
+                throw Self.error(4, "SimDeviceLegacyHIDClient initializer unavailable")
+            }
+            typealias InitFunc = @convention(c) (
+                UnsafeMutableRawPointer,
+                Selector,
+                AnyObject,
+                AutoreleasingUnsafeMutablePointer<NSError?>
+            ) -> Unmanaged<AnyObject>?
+            let initFn = unsafeBitCast(msgSendPtr, to: InitFunc.self)
+            var err: NSError?
+            let created = initFn(rawAllocated, initSel, device, &err)
+            if let err { throw err }
+            guard let clientObj = created?.takeRetainedValue() as? NSObject else {
+                throw Self.error(5, "Failed to create HID client")
+            }
+            return clientObj
         }
     }
 
@@ -85,7 +241,7 @@ final class SimulatorHID: @unchecked Sendable {
         // The C builder rejects "dragged" (6); down and move both use 1, up uses 2.
         var point = CGPoint(x: clamp(x), y: clamp(y))
         guard let msg = mouseFunc(&point, nil, Self.touchTarget, eventType(phase), 1.0, 1.0, edge.rawValue) else { return }
-        inputQueue.async { [self] in rawSend(msg) }
+        enqueueMessage(SendableMessage(pointer: msg))
     }
 
     /// Two-finger touch (pinch / multi-touch) at normalized coords.
@@ -93,7 +249,7 @@ final class SimulatorHID: @unchecked Sendable {
         var p1 = CGPoint(x: clamp(x1), y: clamp(y1))
         var p2 = CGPoint(x: clamp(x2), y: clamp(y2))
         guard let msg = mouseFunc(&p1, &p2, Self.touchTarget, eventType(phase), 1.0, 1.0, 0) else { return }
-        inputQueue.async { [self] in rawSend(msg) }
+        enqueueMessage(SendableMessage(pointer: msg))
     }
 
     /// Press the simulator's hardware Home button. Older SimulatorKit versions
@@ -110,10 +266,21 @@ final class SimulatorHID: @unchecked Sendable {
                 sendHomeSwipe()
                 return
             }
-            inputQueue.async { [self] in
-                rawSend(down)
+            let downMessage = SendableMessage(pointer: down)
+            let upMessage = SendableMessage(pointer: up)
+            inputQueue.async { [weak self] in
+                guard let self, !self.isStopped else {
+                    free(downMessage.pointer)
+                    free(upMessage.pointer)
+                    return
+                }
+                self.rawSend(downMessage.pointer)
                 Thread.sleep(forTimeInterval: 0.06)
-                rawSend(up)
+                guard !self.isStopped else {
+                    free(upMessage.pointer)
+                    return
+                }
+                self.rawSend(upMessage.pointer)
             }
             return
         }
@@ -121,15 +288,18 @@ final class SimulatorHID: @unchecked Sendable {
     }
 
     private func sendHomeSwipe() {
-        inputQueue.async { [self] in
+        inputQueue.async { [weak self] in
+            guard let self, !self.isStopped else { return }
             let points = [0.999, 0.92, 0.80, 0.66, 0.50]
-            rawTouch(1, CGPoint(x: 0.5, y: points[0]), edge: .bottom)
+            self.rawTouch(1, CGPoint(x: 0.5, y: points[0]), edge: .bottom)
             for y in points.dropFirst() {
                 Thread.sleep(forTimeInterval: 0.018)
-                rawTouch(1, CGPoint(x: 0.5, y: y), edge: .bottom)
+                guard !self.isStopped else { return }
+                self.rawTouch(1, CGPoint(x: 0.5, y: y), edge: .bottom)
             }
             Thread.sleep(forTimeInterval: 0.018)
-            rawTouch(2, CGPoint(x: 0.5, y: points[points.count - 1]), edge: .bottom)
+            guard !self.isStopped else { return }
+            self.rawTouch(2, CGPoint(x: 0.5, y: points[points.count - 1]), edge: .bottom)
         }
     }
 
@@ -151,33 +321,34 @@ final class SimulatorHID: @unchecked Sendable {
         let stepX = -dx * Self.scrollGain
         let stepY = -dy * Self.scrollGain
         let anchor = CGPoint(x: clamp(anchorX), y: clamp(anchorY))
-        inputQueue.async { [self] in
-            if !scrollActive {
-                scrollAnchor = anchor
-                scrollFinger = anchor
-                rawTouch(1, scrollFinger)
-                scrollActive = true
+        inputQueue.async { [weak self] in
+            guard let self, !self.isStopped else { return }
+            if !self.scrollActive {
+                self.scrollAnchor = anchor
+                self.scrollFinger = anchor
+                self.rawTouch(1, self.scrollFinger)
+                self.scrollActive = true
             }
-            var next = CGPoint(x: scrollFinger.x + stepX, y: scrollFinger.y + stepY)
+            var next = CGPoint(x: self.scrollFinger.x + stepX, y: self.scrollFinger.y + stepY)
             // Near an edge: lift, re-anchor under the cursor, keep going.
             if next.x <= Self.scrollEdgeMargin || next.x >= 1 - Self.scrollEdgeMargin ||
                next.y <= Self.scrollEdgeMargin || next.y >= 1 - Self.scrollEdgeMargin {
-                rawTouch(2, scrollFinger)
-                scrollFinger = scrollAnchor
-                rawTouch(1, scrollFinger)
-                next = CGPoint(x: scrollFinger.x + stepX, y: scrollFinger.y + stepY)
+                self.rawTouch(2, self.scrollFinger)
+                self.scrollFinger = self.scrollAnchor
+                self.rawTouch(1, self.scrollFinger)
+                next = CGPoint(x: self.scrollFinger.x + stepX, y: self.scrollFinger.y + stepY)
             }
-            scrollFinger = CGPoint(x: clamp(next.x), y: clamp(next.y))
-            rawTouch(1, scrollFinger)
+            self.scrollFinger = CGPoint(x: self.clamp(next.x), y: self.clamp(next.y))
+            self.rawTouch(1, self.scrollFinger)
 
-            scrollEndWork?.cancel()
-            let work = DispatchWorkItem { [self] in
-                guard scrollActive else { return }
-                rawTouch(2, scrollFinger)
-                scrollActive = false
+            self.scrollEndWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, !self.isStopped, self.scrollActive else { return }
+                self.rawTouch(2, self.scrollFinger)
+                self.scrollActive = false
             }
-            scrollEndWork = work
-            inputQueue.asyncAfter(deadline: .now() + Self.scrollIdle, execute: work)
+            self.scrollEndWork = work
+            self.inputQueue.asyncAfter(deadline: .now() + Self.scrollIdle, execute: work)
         }
     }
 
@@ -192,14 +363,63 @@ final class SimulatorHID: @unchecked Sendable {
     /// Send a USB HID keyboard event (Usage Page 0x07) by raw usage code.
     func sendKeyUsage(_ usage: UInt32, down: Bool) {
         guard let keyboardFunc, let msg = keyboardFunc(usage, down ? 1 : 2) else { return }
-        inputQueue.async { [self] in rawSend(msg) }
+        enqueueMessage(SendableMessage(pointer: msg))
     }
 
-    // MARK: - Send
+    // MARK: - Send & Recovery
+
+    private func enqueueMessage(_ message: SendableMessage) {
+        inputQueue.async { [weak self] in
+            guard let self, !self.isStopped else {
+                free(message.pointer)
+                return
+            }
+            self.rawSend(message.pointer)
+        }
+    }
 
     private func rawSend(_ msg: UnsafeMutableRawPointer) {
-        guard let sendFunc else { free(msg); return }
-        sendFunc(hidClient, sendSel, msg, ObjCBool(true), nil, nil)
+        guard !isStopped, let sendFunc else {
+            free(msg)
+            return
+        }
+        let completion: @convention(block) (NSError?) -> Void = { [weak self] err in
+            guard let self, !self.isStopped else { return }
+            self.handleSendCompletionOnQueue(error: err)
+        }
+        sendFunc(hidClient, sendSel, msg, ObjCBool(true), inputQueue as AnyObject, completion as AnyObject)
+    }
+
+    private func handleSessionResetOnQueue() {
+        guard !isStopped else { return }
+        logger.warning("simulator HID session reset by SimulatorKit")
+        reportInvalidationOnQueue("HID session reset")
+    }
+
+    private func handleSendCompletionOnQueue(error: NSError?) {
+        guard !isStopped else { return }
+        guard let error else {
+            consecutiveSendErrors = 0
+            return
+        }
+        consecutiveSendErrors += 1
+        let description = error.localizedDescription
+        logger.warning("simulator HID send failed (\(self.consecutiveSendErrors)): \(description, privacy: .public)")
+
+        if hidClient.responds(to: resetHIDSessionSel) {
+            hidClient.perform(resetHIDSessionSel)
+        }
+        if consecutiveSendErrors >= Self.maxConsecutiveSendErrors || connection.healthProblem() != nil {
+            reportInvalidationOnQueue("HID send failed: \(description)")
+        }
+    }
+
+    private func reportInvalidationOnQueue(_ reason: String) {
+        guard !isStopped, !didReportInvalidation else { return }
+        didReportInvalidation = true
+        let callback = onInvalidated
+        onInvalidated = nil
+        callback?(reason)
     }
 
     private static func error(_ code: Int, _ message: String) -> NSError {

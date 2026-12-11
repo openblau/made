@@ -1,6 +1,5 @@
 import AVFoundation
 import AppKit
-import AudioToolbox
 import CoreMediaIO
 import Foundation
 import ImageIO
@@ -101,17 +100,12 @@ final class DeviceCaptureSession: NSObject {
     /// `.streaming` after a newer detach has already reset the UI state.
     @ObservationIgnored private var sessionTransactionGeneration = 0
 
-    /// Persistent, slow rescan that runs while `status == .failed`. A
-    /// media-services reset can republish the capture device *without* firing
-    /// `wasConnectedNotification` — from AVFoundation's view the device never
-    /// "disconnected", the whole media stack reset — so `handleDeviceConnected`
-    /// can't be our only escape from `.failed`. A genuine reset that outlasts the
-    /// bounded recovery budget would otherwise strand the pane forever (the
-    /// watchdog, recovery, and startup rescan are all torn down when we give up).
-    /// This poll watches for the device to become discoverable again and
-    /// re-attaches on the spot: no unplug/replug, no manual retry required.
     @ObservationIgnored private var failedRescanActive = false
     @ObservationIgnored private var failedRescanGeneration = 0
+    @ObservationIgnored private var attachedCMIOObjectID: UInt32?
+    @ObservationIgnored private var staleDeviceGate: IOSCaptureStaleDeviceGate?
+    @ObservationIgnored private var connectingTransactionGeneration: Int?
+    @ObservationIgnored private var startupRuntimeError: (generation: Int, isStaleUSB: Bool, summary: String)?
 
     /// Health watchdog. The capture session can die silently after extended use
     /// — most often a media-services reset (`mediaserverd` restarts under memory
@@ -179,6 +173,7 @@ final class DeviceCaptureSession: NSObject {
 
     private struct DeviceLookupResult: @unchecked Sendable {
         let device: AVCaptureDevice?
+        let cmioSnapshot: CMIODeviceSnapshot?
     }
 
     nonisolated private static let discoveryQueue = DispatchQueue(
@@ -236,6 +231,8 @@ final class DeviceCaptureSession: NSObject {
 
     func retry() {
         isStarted = true
+        staleDeviceGate = nil
+        consecutiveQuickFailures = 0
         cancelRecovery()
         requestCaptureAccess()
     }
@@ -319,6 +316,8 @@ final class DeviceCaptureSession: NSObject {
         isRefreshing = false
         lifecycleGeneration &+= 1
         let generation = lifecycleGeneration
+        staleDeviceGate = nil
+        consecutiveQuickFailures = 0
         cancelRecovery()
         status = .connecting
         lastError = nil
@@ -344,6 +343,8 @@ final class DeviceCaptureSession: NSObject {
     func chooseAnotherDevice() {
         guard !isCameraPermissionDenied else { return }
         lifecycleGeneration &+= 1
+        staleDeviceGate = nil
+        consecutiveQuickFailures = 0
         cancelRecovery()
         if isRecording {
             coordinator.stopRecording()
@@ -615,11 +616,21 @@ final class DeviceCaptureSession: NSObject {
                     guard let self, self.failedRescanActive,
                           generation == self.failedRescanGeneration,
                           self.preferredDeviceUniqueID == targetID else { return }
-                    if let device = lookup.device {
-                        // The device is discoverable again. Treat this like a physical
-                        // replug: clear the thrash count so the reconnect gets a real
-                        // chance instead of instantly re-tripping the quick-failure cap
-                        // and bouncing straight back to `.failed`.
+                    let shouldReconnect: Bool
+                    if var gate = self.staleDeviceGate, gate.uniqueID == targetID {
+                        let decision = gate.evaluateRescan(
+                            devicePresent: lookup.device != nil,
+                            cmioSnapshot: lookup.cmioSnapshot
+                        )
+                        self.staleDeviceGate = gate
+                        shouldReconnect = decision == .reconnect
+                    } else {
+                        shouldReconnect = lookup.device != nil
+                            && lookup.cmioSnapshot?.isAlive != false
+                            && lookup.cmioSnapshot?.hasStreamingError != true
+                    }
+                    if shouldReconnect, let device = lookup.device {
+                        self.staleDeviceGate = nil
                         self.consecutiveQuickFailures = 0
                         self.attach(device)  // attach() calls stopFailedRescan()
                     } else {
@@ -643,7 +654,8 @@ final class DeviceCaptureSession: NSObject {
         await withCheckedContinuation { continuation in
             discoveryQueue.async {
                 let device = attachedScreenCaptureDevices().first { $0.uniqueID == uniqueID }
-                continuation.resume(returning: DeviceLookupResult(device: device))
+                let snapshot = CMIOScreenCaptureProbe.snapshot(forUniqueID: uniqueID)
+                continuation.resume(returning: DeviceLookupResult(device: device, cmioSnapshot: snapshot))
             }
         }
     }
@@ -735,6 +747,7 @@ final class DeviceCaptureSession: NSObject {
                 // forever. Check before `cancelRecovery()` flips the flag.
                 if !self.recovering {
                     self.consecutiveQuickFailures = 0
+                    self.staleDeviceGate = nil
                 }
                 // Supersede any in-flight recovery re-attach so it can't fire a
                 // second, redundant attach() on the stream we're about to build.
@@ -749,7 +762,11 @@ final class DeviceCaptureSession: NSObject {
         let lostID = (note.object as? AVCaptureDevice)?.uniqueID
         DispatchQueue.main.async { [weak self] in
             MainActor.assumeIsolated {
-                guard let self, let lostID, lostID == self.deviceUniqueID else { return }
+                guard let self, let lostID else { return }
+                if self.staleDeviceGate?.uniqueID == lostID {
+                    self.staleDeviceGate?.markDeviceDisconnected()
+                }
+                guard lostID == self.deviceUniqueID else { return }
                 self.detach()
                 self.refreshDevices()
             }
@@ -774,13 +791,24 @@ final class DeviceCaptureSession: NSObject {
     }
 
     @objc nonisolated private func handleSessionRuntimeError(_ note: Notification) {
-        let description = (note.userInfo?[AVCaptureSessionErrorKey] as? NSError)?
-            .localizedDescription ?? "unknown"
+        let error = note.userInfo?[AVCaptureSessionErrorKey] as? NSError
+        let summary = CMIOScreenCaptureProbe.describeError(error)
+        let isStaleUSB = CMIOScreenCaptureProbe.isStaleUSBAssistantError(error)
         DispatchQueue.main.async { [weak self] in
             MainActor.assumeIsolated {
-                guard let self, self.status == .streaming else { return }
-                self.logger.error("capture session runtime error: \(description)")
-                self.recover(reason: "runtime error")
+                guard let self else { return }
+                if self.status == .connecting, let generation = self.connectingTransactionGeneration {
+                    self.logger.error("capture session startup runtime error: \(summary, privacy: .public)")
+                    self.startupRuntimeError = (generation: generation, isStaleUSB: isStaleUSB, summary: summary)
+                    return
+                }
+                guard self.status == .streaming else { return }
+                self.logger.error("capture session runtime error: \(summary, privacy: .public)")
+                self.recover(
+                    reason: "runtime error (\(summary))",
+                    isStaleUSBAssistant: isStaleUSB,
+                    failedCMIOObjectID: self.attachedCMIOObjectID
+                )
             }
         }
     }
@@ -834,34 +862,44 @@ final class DeviceCaptureSession: NSObject {
         }
     }
 
-    /// Tear the dead session down and re-discover the device so capture restarts
-    /// in place — no unplug/replug. We reuse the existing `AVCaptureSession`,
-    /// re-adding fresh inputs/outputs, rather than a bare `startRunning()` retry:
-    /// after a media-services reset the old device inputs are invalid and must be
-    /// rebuilt. If the device keeps dying right after each rebuild
-    /// (`maxQuickFailures`), or never re-enumerates, we stop and surface an
-    /// actionable failure instead of thrashing or hanging on the wrong overlay.
-    private func recover(reason: String) {
+    private func recover(
+        reason: String,
+        isStaleUSBAssistant: Bool = false,
+        failedCMIOObjectID: UInt32? = nil
+    ) {
         guard !recovering else { return }
 
         // A stream that dropped almost immediately after the last rebuild is
         // thrashing; one that ran a while is a fresh, independent failure.
         let now = ProcessInfo.processInfo.systemUptime
-        if let since = streamingSince, now - since < Self.thrashWindow {
+        if isStaleUSBAssistant {
             consecutiveQuickFailures += 1
-        } else {
+        } else if let since = streamingSince, now - since >= Self.thrashWindow {
             consecutiveQuickFailures = 0
+        } else {
+            consecutiveQuickFailures += 1
         }
-        if consecutiveQuickFailures > Self.maxQuickFailures {
-            logger.error("capture recovery gave up: feed keeps dropping")
-            failRecovery("The iPhone video feed keeps dropping. Restart the capture service, or unplug the device and reconnect it.")
+        let failureCap = isStaleUSBAssistant ? 1 : Self.maxQuickFailures
+        if consecutiveQuickFailures > failureCap {
+            logger.error("capture recovery gave up (\(reason, privacy: .public))")
+            let displayName = deviceName ?? preferredDeviceName ?? "the iPhone"
+            let message = if isStaleUSBAssistant {
+                "macOS's iPhone capture service lost its USB link to \(displayName). Restart the capture service, or unplug and reconnect the device."
+            } else {
+                "The iPhone video feed keeps dropping. Restart the capture service, or unplug the device and reconnect it."
+            }
+            failRecovery(
+                message,
+                failedCMIOObjectID: failedCMIOObjectID ?? attachedCMIOObjectID,
+                sawAbsenceSinceFailure: false
+            )
             return
         }
 
         recovering = true
         recoveryGeneration &+= 1
         let generation = recoveryGeneration
-        logger.warning("recovering iPhone capture (\(reason))")
+        logger.warning("recovering iPhone capture (\(reason, privacy: .public))")
 
         if isRecording {
             coordinator.stopRecording()
@@ -872,10 +910,6 @@ final class DeviceCaptureSession: NSObject {
         scheduleReattach(generation: generation, attempt: 1)
     }
 
-    /// Re-discover and attach the device, retrying on `reattachDelay` so
-    /// mediaserverd has time to republish it after a reset. Bails immediately if
-    /// the recovery was superseded or cancelled (`generation` / `recovering`), so
-    /// a queued re-attach can't revive a session that `stop()` already tore down.
     private func scheduleReattach(generation: Int, attempt: Int) {
         DispatchQueue.main.asyncAfter(deadline: .now() + Self.reattachDelay) { [weak self] in
             MainActor.assumeIsolated {
@@ -894,7 +928,11 @@ final class DeviceCaptureSession: NSObject {
                     } else if attempt >= Self.maxReattachAttempts {
                         self.logger.error("capture recovery gave up: device never re-enumerated")
                         self.recovering = false
-                        self.failRecovery("Lost the iPhone video feed. Restart the capture service, or unplug the device and reconnect it.")
+                        self.failRecovery(
+                            "Lost the iPhone video feed. Restart the capture service, or unplug the device and reconnect it.",
+                            failedCMIOObjectID: nil,
+                            sawAbsenceSinceFailure: true
+                        )
                     } else {
                         self.scheduleReattach(generation: generation, attempt: attempt + 1)
                     }
@@ -903,14 +941,23 @@ final class DeviceCaptureSession: NSObject {
         }
     }
 
-    private func failRecovery(_ message: String) {
+    private func failRecovery(
+        _ message: String,
+        failedCMIOObjectID: UInt32?,
+        sawAbsenceSinceFailure: Bool
+    ) {
+        let targetID = preferredDeviceUniqueID
         cancelRecovery()
         consecutiveQuickFailures = 0
         detach()
         status = .failed(message)
-        // The bounded recovery budget expired, but the device may still come back
-        // (a slow media-services reset can outlast it, and won't fire a device
-        // reconnect notification). Keep watching so we heal without a replug.
+        if let targetID {
+            staleDeviceGate = IOSCaptureStaleDeviceGate(
+                uniqueID: targetID,
+                failedCMIOObjectID: failedCMIOObjectID,
+                sawAbsenceSinceFailure: sawAbsenceSinceFailure
+            )
+        }
         startFailedRescan()
     }
 
@@ -923,8 +970,8 @@ final class DeviceCaptureSession: NSObject {
     // MARK: - Session wiring
 
     private enum SessionAttachResult: Sendable {
-        case success(hasAudioInput: Bool, warnings: [String])
-        case failure(String)
+        case success(hasAudioInput: Bool, warnings: [String], cmioObjectID: UInt32?)
+        case failure(String, cmioObjectID: UInt32?)
     }
 
     private func attach(_ device: AVCaptureDevice) {
@@ -936,9 +983,12 @@ final class DeviceCaptureSession: NSObject {
         cancelRescan()
         stopFailedRescan()
         status = .connecting
+        deviceName = device.localizedName
         hasAudioInput = false
         sessionTransactionGeneration &+= 1
         let generation = sessionTransactionGeneration
+        connectingTransactionGeneration = generation
+        startupRuntimeError = nil
         let selectedID = device.uniqueID
         let selectedName = device.localizedName
         nonisolated(unsafe) let captureSession = session
@@ -948,22 +998,50 @@ final class DeviceCaptureSession: NSObject {
         nonisolated(unsafe) let captureAudioPreview = audioPreview
 
         sessionQueue.async { [weak self] in
-            let result = Self.configureAndStart(
-                captureSession,
-                device: captureDevice,
-                videoOutput: captureVideoOutput,
-                audioOutput: captureAudioOutput,
-                audioPreview: captureAudioPreview
-            )
+            let cmioSnapshot = CMIOScreenCaptureProbe.snapshot(forUniqueID: selectedID)
+            let result: SessionAttachResult
+            if let cmioSnapshot, !cmioSnapshot.isAlive {
+                result = .failure(
+                    "macOS reports \(selectedName) is no longer alive in the screen capture service. Restart the capture service, or unplug and reconnect the device.",
+                    cmioObjectID: cmioSnapshot.objectID
+                )
+            } else {
+                result = Self.configureAndStart(
+                    captureSession,
+                    device: captureDevice,
+                    videoOutput: captureVideoOutput,
+                    audioOutput: captureAudioOutput,
+                    audioPreview: captureAudioPreview,
+                    cmioObjectID: cmioSnapshot?.objectID
+                )
+            }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self, generation == self.sessionTransactionGeneration else { return }
+                    self.connectingTransactionGeneration = nil
+                    let startupError = self.startupRuntimeError?.generation == generation ? self.startupRuntimeError : nil
+                    self.startupRuntimeError = nil
+
                     switch result {
-                    case let .success(hasAudioInput, warnings):
+                    case let .success(hasAudioInput, warnings, cmioObjectID):
                         guard self.isStarted, self.preferredDeviceUniqueID == selectedID else { return }
-                        for warning in warnings {
-                            self.logger.warning("\(warning)")
+                        // Guard against Apple's AVCaptureSession_Tundra bug where
+                        // `startRunning()` leaves `isRunning == true` even after
+                        // `CMIOGraphStart` already posted a runtime error (`'!dev'`).
+                        if let startupError {
+                            self.attachedCMIOObjectID = cmioObjectID
+                            self.recover(
+                                reason: "startup runtime error (\(startupError.summary))",
+                                isStaleUSBAssistant: startupError.isStaleUSB,
+                                failedCMIOObjectID: cmioObjectID
+                            )
+                            return
                         }
+                        for warning in warnings {
+                            self.logger.warning("\(warning, privacy: .public)")
+                        }
+                        self.attachedCMIOObjectID = cmioObjectID
+                        self.staleDeviceGate = nil
                         self.hasAudioInput = hasAudioInput
                         self.deviceUniqueID = selectedID
                         self.deviceName = selectedName
@@ -972,16 +1050,13 @@ final class DeviceCaptureSession: NSObject {
                         self.status = .streaming
                         self.streamingSince = ProcessInfo.processInfo.systemUptime
                         self.startWatchdog()
-                    case let .failure(message):
-                        self.logger.error("iOS capture attach failed: \(message)")
-                        self.hasAudioInput = false
-                        self.deviceUniqueID = nil
-                        self.deviceName = nil
-                        self.streamingSince = nil
-                        self.status = .failed(message)
-                        // A media-services reset may make this same exact device
-                        // usable again, so retain the selection and self-heal.
-                        self.startFailedRescan()
+                    case let .failure(message, cmioObjectID):
+                        self.logger.error("iOS capture attach failed: \(message, privacy: .public)")
+                        self.failRecovery(
+                            message,
+                            failedCMIOObjectID: cmioObjectID,
+                            sawAbsenceSinceFailure: false
+                        )
                     }
                 }
             }
@@ -993,10 +1068,10 @@ final class DeviceCaptureSession: NSObject {
         isRefreshing = false
         cancelRescan()
         stopFailedRescan()
-        // The watchdog only makes sense while attached; stopping it here covers
-        // every teardown path (unplug, recovery rebuild, an attach() that throws)
-        // so no zombie tick survives. attach() restarts it.
         stopWatchdog()
+        connectingTransactionGeneration = nil
+        startupRuntimeError = nil
+        attachedCMIOObjectID = nil
         coordinator.cancelPendingFrames(reason: .detached)
         if isRecording {
             coordinator.stopRecording(reason: "Recording stopped because the capture device disconnected.")
@@ -1015,16 +1090,13 @@ final class DeviceCaptureSession: NSObject {
         status = .picking
     }
 
-    /// Configure and start as one indivisible serial-queue transaction. Apple
-    /// explicitly forbids `startRunning()` between `beginConfiguration()` and
-    /// `commitConfiguration()`; keeping stop/configure/start here also prevents
-    /// a MainActor detach from racing a slow, blocking start.
     nonisolated private static func configureAndStart(
         _ session: AVCaptureSession,
         device: AVCaptureDevice,
         videoOutput: AVCaptureVideoDataOutput,
         audioOutput: AVCaptureAudioDataOutput,
-        audioPreview: AVCaptureAudioPreviewOutput
+        audioPreview: AVCaptureAudioPreviewOutput,
+        cmioObjectID: UInt32?
     ) -> SessionAttachResult {
         if session.isRunning { session.stopRunning() }
 
@@ -1057,15 +1129,10 @@ final class DeviceCaptureSession: NSObject {
         if failure == nil {
             guard session.canAddOutput(videoOutput) else {
                 Self.abortConfiguration(session)
-                return .failure("Pilot couldn't add the required iOS video output.")
+                return .failure("Pilot couldn't add the required iOS video output.", cmioObjectID: cmioObjectID)
             }
             session.addOutput(videoOutput)
 
-            // A muxed iPhone carries audio on its video input. A video-only
-            // representation may expose a separate audio device; AVFoundation
-            // provides no public pairing identifier beyond exact unique-ID
-            // equality, so never guess by model or display name (which can
-            // silently take audio from a different attached phone).
             if !hasAudioSource, let pairedAudio = pairedAudioDevice(forVideo: device) {
                 do {
                     let audioInput = try AVCaptureDeviceInput(device: pairedAudio)
@@ -1081,8 +1148,6 @@ final class DeviceCaptureSession: NSObject {
             }
 
             if hasAudioSource {
-                // Recording audio is useful only when its data output is live.
-                // Preview monitoring is optional and must not make video fail.
                 if session.canAddOutput(audioOutput) {
                     session.addOutput(audioOutput)
                     hasUsableAudioOutput = true
@@ -1099,16 +1164,16 @@ final class DeviceCaptureSession: NSObject {
 
         if let failure {
             Self.abortConfiguration(session)
-            return .failure(failure)
+            return .failure(failure, cmioObjectID: cmioObjectID)
         }
         session.commitConfiguration()
 
         if !session.isRunning { session.startRunning() }
         guard session.isRunning else {
             Self.stopAndClear(session)
-            return .failure("Pilot configured the selected iOS device, but capture did not start.")
+            return .failure("Pilot configured the selected iOS device, but capture did not start.", cmioObjectID: cmioObjectID)
         }
-        return .success(hasAudioInput: hasUsableAudioOutput, warnings: warnings)
+        return .success(hasAudioInput: hasUsableAudioOutput, warnings: warnings, cmioObjectID: cmioObjectID)
     }
 
     nonisolated private static func abortConfiguration(_ session: AVCaptureSession) {
@@ -1140,13 +1205,8 @@ final class DeviceCaptureSession: NSObject {
         }
     }
 
-    /// Use the input device's own format instead of a fixed preset. A fixed
-    /// resolution preset (e.g. `.hd1920x1080`) forces 16:9, which letterboxes a
-    /// phone's taller screen in the recording. (`.inputPriority` would be ideal
-    /// but is iOS-only.) `.high` adapts to the device's native format, and we
-    /// then pin `activeFormat` via `configureHighestResolutionFormat`, so we
-    /// record at the device's real resolution and aspect ratio.
     nonisolated private static func configureHighestResolutionFormat(for device: AVCaptureDevice) -> String? {
+        guard device.formats.count > 1 else { return nil }
         let bestFormat = device.formats.max { lhs, rhs in
             let lhsSize = CMVideoFormatDescriptionGetDimensions(lhs.formatDescription)
             let rhsSize = CMVideoFormatDescriptionGetDimensions(rhs.formatDescription)
@@ -1159,7 +1219,7 @@ final class DeviceCaptureSession: NSObject {
                 < rhs.videoSupportedFrameRateRanges.bestFrameRate
         }
 
-        guard let bestFormat else { return nil }
+        guard let bestFormat, bestFormat != device.activeFormat else { return nil }
         do {
             try device.lockForConfiguration()
             device.activeFormat = bestFormat
@@ -1189,306 +1249,5 @@ final class DeviceCaptureSession: NSObject {
 private extension [AVFrameRateRange] {
     var bestFrameRate: Double {
         map(\.maxFrameRate).max() ?? 0
-    }
-}
-
-// MARK: - Capture coordinator
-
-/// Receives video + audio sample buffers off the capture queue and does two
-/// jobs: hand back a single frame for screenshots, and write recordings to
-/// disk with `AVAssetWriter`. Writing the buffers ourselves (rather than via
-/// `AVCaptureMovieFileOutput`) is what keeps the recording at the device's
-/// native dimensions: the writer is sized from the first video frame's real
-/// `CMVideoFormatDescription`, so the file is exactly what the session
-/// delivers — the same frames the preview shows (issue #56).
-///
-/// All mutable state is guarded by `lock`. The two data outputs share one
-/// serial delivery queue, so video/audio callbacks never overlap; only
-/// `start`/`stopRecording` (called from the main actor) race them, and the
-/// lock serializes that.
-final class CaptureCoordinator: NSObject,
-    AVCaptureVideoDataOutputSampleBufferDelegate,
-    AVCaptureAudioDataOutputSampleBufferDelegate,
-    @unchecked Sendable {
-    private let lock = NSLock()
-    private let ciContext = CIContext()
-    private var pending: [UUID: CheckedContinuation<CGImage, Error>] = [:]
-    /// Newest video frame (one pooled buffer held) so a screen drag starts synchronously.
-    private var latestImageBuffer: CVImageBuffer?
-
-    private var writer: AVAssetWriter?
-    private var videoInput: AVAssetWriterInput?
-    private var audioInput: AVAssetWriterInput?
-    private var recordingURL: URL?
-    private var armed = false      // start requested; writer is built on the first frame
-    private var finishing = false
-
-    /// Called on completion with the saved URL and an error description (if any).
-    var onFinish: (@Sendable (URL, String?) -> Void)?
-
-    deinit {
-        shutdown()
-    }
-
-    func shutdown() {
-        lock.withLock { latestImageBuffer = nil }
-        cancelPendingFrames(reason: .coordinatorReleased)
-        stopRecording(reason: "Recording stopped because the capture coordinator closed.")
-    }
-
-    // MARK: Screenshot
-
-    func nextFrame(timeout: TimeInterval = 2) async throws -> CGImage {
-        let requestID = UUID()
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                lock.lock()
-                pending[requestID] = continuation
-                lock.unlock()
-
-                if Task.isCancelled {
-                    resolveFrameRequest(requestID, result: .failure(CaptureFrameError.cancelled))
-                    return
-                }
-                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeout) { [weak self] in
-                    self?.resolveFrameRequest(requestID, result: .failure(CaptureFrameError.timedOut))
-                }
-            }
-        } onCancel: { [weak self] in
-            self?.resolveFrameRequest(requestID, result: .failure(CaptureFrameError.cancelled))
-        }
-    }
-
-    private func cgImage(from imageBuffer: CVImageBuffer) -> CGImage? {
-        let ciImage = CIImage(cvImageBuffer: imageBuffer)
-        return ciContext.createCGImage(ciImage, from: ciImage.extent)
-    }
-
-    func latestFrame() -> CGImage? {
-        lock.withLock { latestImageBuffer }.flatMap(cgImage(from:))
-    }
-
-    func cancelPendingFrames(reason: CaptureFrameError) {
-        let continuations = lock.withLock {
-            let list = Array(pending.values)
-            pending.removeAll()
-            return list
-        }
-        continuations.forEach { $0.resume(throwing: reason) }
-    }
-
-    private func resolveFrameRequest(_ id: UUID, result: Result<CGImage, Error>) {
-        lock.withLock { pending.removeValue(forKey: id) }?.resume(with: result)
-    }
-
-    // MARK: Recording control
-
-    @discardableResult
-    func startRecording(to url: URL) -> Bool {
-        lock.withLock {
-            guard writer == nil, !armed, !finishing else { return false }
-            recordingURL = url
-            armed = true
-            finishing = false
-            return true
-        }
-    }
-
-    func stopRecording(reason: String? = nil) {
-        lock.lock()
-        if finishing {
-            lock.unlock()
-            return
-        }
-        guard let writer else {
-            // An armed/no-frame recording still has to finish the public state
-            // machine; otherwise DeviceCaptureSession stays "recording" forever.
-            let wasArmed = armed
-            let url = recordingURL
-            let callback = onFinish
-            armed = false
-            recordingURL = nil
-            lock.unlock()
-            if wasArmed, let url {
-                callback?(url, reason ?? "Recording stopped before the first video frame arrived.")
-            }
-            return
-        }
-        finishing = true
-        let url = recordingURL ?? writer.outputURL
-        let callback = onFinish
-        videoInput?.markAsFinished()
-        audioInput?.markAsFinished()
-        lock.unlock()
-
-        writer.finishWriting { [weak self] in
-            self?.recordingWriterDidFinish(url: url, callback: callback)
-        }
-    }
-
-    /// `AVAssetWriter` is explicitly non-Sendable. Keep it behind this
-    /// coordinator's lock instead of capturing it in `finishWriting`'s
-    /// `@Sendable` callback.
-    private func recordingWriterDidFinish(
-        url: URL,
-        callback: (@Sendable (URL, String?) -> Void)?
-    ) {
-        lock.lock()
-        let message = writer?.status == .failed ? writer?.error?.localizedDescription : nil
-        resetRecordingStateLocked()
-        lock.unlock()
-        callback?(url, message)
-    }
-
-    // MARK: Sample delegate
-
-    func captureOutput(
-        _ output: AVCaptureOutput,
-        didOutput sampleBuffer: CMSampleBuffer,
-        from connection: AVCaptureConnection
-    ) {
-        if output is AVCaptureVideoDataOutput {
-            lock.withLock { latestImageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) }
-            serveScreenshot(sampleBuffer)
-            appendVideo(sampleBuffer)
-        } else if output is AVCaptureAudioDataOutput {
-            appendAudio(sampleBuffer)
-        }
-    }
-
-    private func serveScreenshot(_ sampleBuffer: CMSampleBuffer) {
-        let continuations = lock.withLock { () -> [CheckedContinuation<CGImage, Error>] in
-            guard !pending.isEmpty else { return [] }
-            let list = Array(pending.values)
-            pending.removeAll()
-            return list
-        }
-        guard !continuations.isEmpty else { return }
-        guard let imageBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
-              let image = cgImage(from: imageBuffer) else {
-            continuations.forEach { $0.resume(throwing: CaptureFrameError.timedOut) }
-            return
-        }
-        continuations.forEach { $0.resume(returning: image) }
-    }
-
-    private func appendVideo(_ sampleBuffer: CMSampleBuffer) {
-        lock.lock()
-        if armed, writer == nil { buildWriter(from: sampleBuffer) }
-        guard let writer, let videoInput, !finishing else {
-            lock.unlock()
-            return
-        }
-        if writer.status == .unknown {
-            guard writer.startWriting() else {
-                let failure = takeRecordingFailureLocked(writer.error?.localizedDescription ?? "The recording writer could not start.")
-                lock.unlock()
-                notifyRecordingFailure(failure)
-                return
-            }
-            writer.startSession(atSourceTime: CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
-        }
-        if writer.status == .writing, videoInput.isReadyForMoreMediaData, !videoInput.append(sampleBuffer) {
-            let failure = takeRecordingFailureLocked(writer.error?.localizedDescription ?? "The recording writer rejected a video frame.")
-            lock.unlock()
-            notifyRecordingFailure(failure)
-            return
-        }
-        lock.unlock()
-    }
-
-    private func appendAudio(_ sampleBuffer: CMSampleBuffer) {
-        lock.lock()
-        // Only once the writer is live (video frame started the session) —
-        // appending audio before `startSession` would fail.
-        guard let writer, let audioInput, !finishing,
-              writer.status == .writing, audioInput.isReadyForMoreMediaData else {
-            lock.unlock()
-            return
-        }
-        if !audioInput.append(sampleBuffer) {
-            let failure = takeRecordingFailureLocked(writer.error?.localizedDescription ?? "The recording writer rejected an audio frame.")
-            lock.unlock()
-            notifyRecordingFailure(failure)
-            return
-        }
-        lock.unlock()
-    }
-
-    /// Build the writer sized to the device's real frame dimensions. Called
-    /// with `lock` held, on the first video sample of a recording.
-    private func buildWriter(from sampleBuffer: CMSampleBuffer) {
-        guard let url = recordingURL else { return }
-        guard let formatDescription = CMSampleBufferGetFormatDescription(sampleBuffer) else {
-            failBuildWriterLocked(url: url, message: "Could not read the first video frame's format.")
-            return
-        }
-        let dimensions = CMVideoFormatDescriptionGetDimensions(formatDescription)
-        do {
-            let writer = try AVAssetWriter(outputURL: url, fileType: .mov)
-            let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
-                AVVideoCodecKey: AVVideoCodecType.h264,
-                AVVideoWidthKey: Int(dimensions.width),
-                AVVideoHeightKey: Int(dimensions.height),
-            ])
-            videoInput.expectsMediaDataInRealTime = true
-            guard writer.canAdd(videoInput) else {
-                throw NSError(
-                    domain: "app.blau.pilot.capture",
-                    code: 1,
-                    userInfo: [NSLocalizedDescriptionKey: "The recording writer cannot accept the video format."]
-                )
-            }
-            writer.add(videoInput)
-            let audioInput = AVAssetWriterInput(mediaType: .audio, outputSettings: [
-                AVFormatIDKey: kAudioFormatMPEG4AAC,
-                AVNumberOfChannelsKey: 2,
-                AVSampleRateKey: 44_100,
-                AVEncoderBitRateKey: 128_000,
-            ])
-            audioInput.expectsMediaDataInRealTime = true
-            if writer.canAdd(audioInput) { writer.add(audioInput) }
-            self.writer = writer
-            self.videoInput = videoInput
-            self.audioInput = audioInput
-        } catch {
-            failBuildWriterLocked(url: url, message: "Could not create recording: \(error.localizedDescription)")
-        }
-    }
-
-    private func failBuildWriterLocked(url: URL, message: String) {
-        let callback = onFinish
-        armed = false
-        recordingURL = nil
-        DispatchQueue.global(qos: .userInitiated).async { callback?(url, message) }
-    }
-
-    private typealias RecordingFailure = (url: URL, callback: @Sendable (URL, String?) -> Void, message: String)
-
-    private func resetRecordingStateLocked() {
-        writer = nil
-        videoInput = nil
-        audioInput = nil
-        recordingURL = nil
-        armed = false
-        finishing = false
-    }
-
-    /// Takes and clears recording state while `lock` is held. The callback is
-    /// always invoked after unlocking so UI work can never re-enter the writer.
-    private func takeRecordingFailureLocked(_ message: String) -> RecordingFailure? {
-        let failure: RecordingFailure? = if let url = recordingURL ?? writer?.outputURL, let callback = onFinish {
-            (url, callback, message)
-        } else {
-            nil
-        }
-        writer?.cancelWriting()
-        resetRecordingStateLocked()
-        return failure
-    }
-
-    private func notifyRecordingFailure(_ failure: RecordingFailure?) {
-        guard let failure else { return }
-        failure.callback(failure.url, failure.message)
     }
 }
