@@ -1,4 +1,4 @@
-// GlassLens from bilalgursen/liquid-glass@4fe6b2c, MIT. See public/licenses/liquid-glass.txt.
+// GlassLens from bilalgursen/liquid-glass@ce60ac1, MIT. See public/licenses/liquid-glass.txt.
 // Adapted for Astro: mount the original effect directly on an existing canvas.
 import { drawAround } from './dom-snapshot'
 import { SPRINGS, clamp, getGlassEngine, lerp, stepSpring, surfaceColorOf, type GlassView, type Rgb, type Spring } from './engine'

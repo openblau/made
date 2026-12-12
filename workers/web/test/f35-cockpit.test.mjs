@@ -197,8 +197,9 @@ function browserEnvironment(t) {
 
 function sceneDependencies(state) {
   class Renderer {
-    constructor({ canvas }) {
-      this.canvas = canvas;
+    constructor(options) {
+      this.options = options;
+      this.canvas = options.canvas;
       this.capabilities = { getMaxAnisotropy: () => 4 };
       this.shadowMap = {};
       this.disposals = 0;
@@ -434,20 +435,16 @@ test('footer pointer steers the camera and moving away recenters it without capt
   browser.assertListenersRemoved();
 });
 
-test('expanding Homebrew extends the sky and tracks the glass without shifting the gauges', (t) => {
+test('expanding Homebrew extends the sky and preserves the canvas buffer for liquid glass without shifting the gauges', (t) => {
   const { root } = browserEnvironment(t);
   let height = 900;
   root.shell.clientHeight = 690;
   root.getBoundingClientRect = () => ({ left: 0, bottom: height, width: 1280, height });
-  const panel = {
-    getBoundingClientRect: () => ({ left: 80, bottom: height - 390, width: 1120, height: height - 590 }),
-  };
-  root.parentElement = { querySelector: (selector) => selector === '.downloads__panel' ? panel : null };
-  globalThis.getComputedStyle = () => ({ borderTopLeftRadius: '32px' });
   const state = { renderers: [], environmentGenerators: [], environmentTargets: [] };
   const cockpit = initPilot(root, sceneDependencies(state));
   t.after(() => cockpit.dispose());
-  const { camera, scene } = state.renderers[0];
+  const { camera, scene, options } = state.renderers[0];
+  assert.equal(options.preserveDrawingBuffer, true);
   const gaugePositions = () => {
     scene.updateMatrixWorld();
     return ['airspeed', 'attitude', 'heading'].map((name) => {
@@ -459,16 +456,8 @@ test('expanding Homebrew extends the sky and tracks the glass without shifting t
   const initial = gaugePositions();
   const skies = scene.children.filter((child) => child.geometry?.type === 'SphereGeometry');
   assert.equal(skies.length, 2);
-  const lenses = skies.map(({ material }) => {
-    const shader = { fragmentShader: '#include <map_fragment>', uniforms: {} };
-    material.onBeforeCompile(shader);
-    assert.deepEqual(shader.uniforms.radial.value.toArray(), [1280 * 0.065, 720 * 0.065]);
-    return shader.uniforms.panel.value;
-  });
-  for (const lens of lenses) assert.deepEqual(lens.toArray(), [640, 545, 560, 155]);
   height += 160;
   window.dispatchEvent(new Event('resize'));
-  for (const lens of lenses) assert.deepEqual(lens.toArray(), [640, 625, 560, 235]);
   assert.deepEqual(gaugePositions(), initial);
 });
 

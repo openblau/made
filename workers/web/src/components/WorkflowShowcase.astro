@@ -58,7 +58,7 @@ const chapters = [
   <div class="workflow__slides" aria-live="polite" aria-atomic="true">
     {chapters.map((chapter, index) => (
       <figure id={`workflow-${chapter.id}`} data-workflow-slide={index} data-initial={index === 0}>
-        <div class="workflow__window" data-glass="frame">
+        <div class="workflow__window" data-glass="frame" data-glass-host>
           <PilotScreenshot scene={chapter.scene} alt={chapter.alt} loading={index === 0 ? 'eager' : 'lazy'} />
         </div>
         <figcaption>

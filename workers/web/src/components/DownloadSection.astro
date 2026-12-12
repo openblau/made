@@ -18,11 +18,11 @@ const packages = [
 
 <section class="downloads section" id="download" aria-labelledby="downloads-title">
   <h2 id="downloads-title" class="section-heading" data-reveal>Downloads</h2>
-  <div class="downloads__panel" data-glass="sky">
+  <div class="downloads__panel" data-glass="sky" data-glass-host>
     <ul class="downloads__apps">
       {apps.map(({ name, platform, action, href, qr }) => (
         <li>
-          <a class="downloads__app" data-glass="quiet" href={href} data-qr={qr} target="_blank" rel="noreferrer">
+          <a class="downloads__app" data-glass-pick href={href} data-qr={qr} target="_blank" rel="noreferrer">
             <img src={`${base}/apps/${name}.webp`} alt="" width="80" height="80" loading="lazy" />
             <span class="downloads__label">
               <strong>{name}</strong>
@@ -37,7 +37,7 @@ const packages = [
       ))}
     </ul>
     <details class="brew-install">
-      <summary>
+      <summary data-glass-pick>
         <svg viewBox="0 0 24 24" aria-hidden="true">
           <rect x="2" y="4" width="20" height="16" rx="3" />
           <path d="m6 9 3 3-3 3m6 0h5" />
@@ -50,7 +50,7 @@ const packages = [
           {packages.map(({ name, command }) => (
             <div class="brew-install__block">
               <code>{command}</code>
-              <button type="button" class="brew-install__copy" data-copy-command data-glass="quiet" hidden
+              <button type="button" class="brew-install__copy" data-copy-command data-glass-pick hidden
                 aria-label={`Copy ${name} install command`} title={`Copy ${name} install command`}>
                 <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" fill="none"
                   stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round">

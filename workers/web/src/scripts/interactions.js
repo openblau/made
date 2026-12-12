@@ -55,8 +55,14 @@ function revealOnce(elements, options) {
   const observer = new IntersectionObserver((entries) => {
     for (const entry of entries) {
       if (!entry.isIntersecting) continue;
-      entry.target.dataset.revealed = 'true';
-      observer.unobserve(entry.target);
+      const target = entry.target;
+      target.dataset.revealed = 'true';
+      if (target.hasAttribute('data-reveal')) {
+        target.addEventListener('animationend', () => {
+          if (target.dataset.revealed === 'true') target.dataset.revealed = 'done';
+        }, { once: true });
+      }
+      observer.unobserve(target);
     }
   }, options);
   for (const element of elements) observer.observe(element);

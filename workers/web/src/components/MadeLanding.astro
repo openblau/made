@@ -29,12 +29,12 @@ import WorkspaceFeatures from './WorkspaceFeatures.astro';
   <QrDownloadDialog />
   <dialog class="preview" aria-label="Pilot screenshot" data-preview>
     <div class="preview__image" tabindex="0"></div>
-    <div class="preview__controls" data-glass="bar">
-      <button type="button" data-glass="quiet" data-zoom aria-pressed="false">
+    <div class="preview__controls" data-glass="bar" data-glass-host>
+      <button type="button" data-glass-pick data-zoom aria-pressed="false">
         <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7" /><path d="m16 16 5 5M7 10.5h7" /><path class="zoom-in" d="M10.5 7v7" /></svg>
         Zoom
       </button>
-      <button type="button" data-glass="quiet" data-close>Close</button>
+      <button type="button" data-glass-pick data-close>Close</button>
     </div>
   </dialog>
 </Layout>

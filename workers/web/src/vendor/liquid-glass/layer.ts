@@ -1,4 +1,4 @@
-// GlassLayer from bilalgursen/liquid-glass@4fe6b2c, MIT. See public/licenses/liquid-glass.txt.
+// GlassLayer from bilalgursen/liquid-glass@ce60ac1, MIT. See public/licenses/liquid-glass.txt.
 // Adapted for Astro: mount the original effect directly on an existing canvas.
 import { drawAround, drawDom } from './dom-snapshot'
 import {
@@ -238,6 +238,39 @@ const GROW = 24
  */
 const GROW_WIDE = 128
 
+/** The roots whose glass is being followed. */
+const followed = new WeakSet<Element>()
+/**
+ * Glass that CSS moves (a button that grows pushes the ones beside it, or a disclosure that
+ * opens) is told nothing: for as long as anything under `root` moves, every glass host in it is
+ * measured at the start of the engine's frame, before the glass draws, and one that changed is
+ * told (`glass-measure`), so it is drawn where it is on that same frame. A quarter of a second
+ * after the last of them came to rest, the measuring stops. Call it when the move begins.
+ */
+export function followGlass(root: Element) {
+  const engine = getGlassEngine()
+  if (!engine || followed.has(root)) return
+  followed.add(root)
+  const placed = new Map<Element, string>()
+  let still = 0
+  engine.drive((dt) => {
+    let moved = false
+    const hosts = root.querySelectorAll('[data-glass-host]')
+    for (const el of root.matches('[data-glass-host]') ? [root, ...hosts] : hosts) {
+      const box = el.getBoundingClientRect()
+      const at = `${box.left.toFixed(2)}|${box.top.toFixed(2)}|${box.width.toFixed(2)}|${box.height.toFixed(2)}`
+      if (at === placed.get(el)) continue
+      placed.set(el, at)
+      el.dispatchEvent(new Event('glass-measure'))
+      moved = true
+    }
+    still = moved ? 0 : still + dt
+    if (still < 0.25 && root.isConnected) return true
+    followed.delete(root)
+    return false
+  })
+}
+
 export function attachLayer(canvas: HTMLCanvasElement, {
   material = 'clear',
   droplet = 'none',
@@ -264,9 +297,17 @@ export function attachLayer(canvas: HTMLCanvasElement, {
   if (!canvas || !host || !ctx || !engine) return
 
   const clear = material === 'clear'
-  // These cards and their backdrops share the same scrolling section.
-  // Keep the texture until layout, assets or the theme invalidate it.
-  const stationary = clear && !!backdrop && !live && !swell && optics?.light === 0 && optics.cursorLight === false
+  // A glass surface inside a scoped section backdrop that is neither fixed nor sticky
+  // moves rigidly with its backdrop on window scroll, so scrolling needs zero repaints.
+  const scopedRoot = backdrop ? host.closest(backdrop) : null
+  const isPinnedIn = (el: Element, stop: Element | null) => {
+    for (let p: Element | null = el; p && p !== stop && p !== document.body; p = p.parentElement) {
+      const pos = getComputedStyle(p).position
+      if (pos === 'fixed' || pos === 'sticky') return true
+    }
+    return false
+  }
+  const ridesWithPage = clear && !live && !!scopedRoot && !isPinnedIn(host, scopedRoot)
   let w = 0
   let h = 0
   let hasDroplet = false
@@ -596,16 +637,19 @@ export function attachLayer(canvas: HTMLCanvasElement, {
       const bezel = bevelWidth > 0 ? { depth: bevelWidth, bend: (tuned?.refraction ?? 2) * 0.5 * bevelWidth, zoom: tuned?.zoom, split: 0.2 * Math.max(0, tuned?.dispersion ?? 0.6), shine: tuned?.rimShine } : undefined
       // (One that bends the other way reads the page past its own edge: room for that.)
       const outward = bezel && bezel.bend < 0 ? Math.ceil(-bezel.bend) + 2 : 0
-      // Transparent padding would add scrollbars to menus and dialogs.
-      const fitted = !swell && !cast && !hasDroplet && !outward
-      const padX = fitted ? 0 : Math.max(8, Math.ceil(reach * (1 + most) - w / 2 + 2), melt, swing, beside, outward, budSide ? Math.ceil(Math.abs(budSide)) + 10 : 0)
-      const above = fitted ? 0 : Math.max(10, Math.ceil(hy * (1 + most) - h / 2 + 2), melt, Math.ceil(beside / 3), outward, budRise ? Math.ceil(budRise) + 10 : 0)
+      const besideFor = (stretch: number) => Math.max(8, Math.ceil(reach * (1 + stretch) - w / 2 + 2), melt, swing, beside, outward, budSide ? Math.ceil(Math.abs(budSide)) + 10 : 0)
+      const aboveFor = (stretch: number) => Math.max(10, Math.ceil(hy * (1 + stretch) - h / 2 + 2), melt, Math.ceil(beside / 3), outward, budRise ? Math.ceil(budRise) + 10 : 0)
+      const padX = besideFor(most)
+      const above = aboveFor(most)
       // Below the glass the canvas keeps room for its drop shadow. Glass that casts none (a card:
       // its shadow is CSS) needs no more there than above it, and a canvas that much smaller is
       // that much less to paint, upload, shade and copy on every frame.
       const padBottom = Math.max(!cast ? above : Math.round(sh * Math.max(0.8, below + 0.08) + 4) + (beside ? 8 : 0), outward)
       // Glass that grows keeps its canvas to steps of GROW: the rest of a step is spare room above it.
       const padTop = above + (roomX > 0 || roomY > 0 ? (GROW - ((Math.ceil(h) + above + padBottom) % GROW)) % GROW : 0)
+      // The room a pull takes is for the glass alone: the shadow ends where it did before the
+      // pull (it fades out before the canvas's edge, and would jump with that edge otherwise).
+      const pullRoom = most ? { x: padX - besideFor(0), top: above - aboveFor(0) } : undefined
       // Glass that grows sideways keeps its canvas's width to steps of GROW_WIDE: the rest of a step is spare room past its right edge.
       const spare = roomX > 0 && !fixedWidth ? (GROW_WIDE - ((Math.ceil(w) + 2 * padX) % GROW_WIDE)) % GROW_WIDE : 0
       const origin = `${padX + w / 2}px ${padTop + h / 2}px`
@@ -650,6 +694,7 @@ export function attachLayer(canvas: HTMLCanvasElement, {
         top: -padTop - host.clientTop,
         width: w + 2 * padX + spare,
         height: h + padTop + padBottom,
+        room: pullRoom,
         unit,
         cx: padX + w / 2,
         cy: padTop + h / 2 - rise / 2,
@@ -697,7 +742,7 @@ export function attachLayer(canvas: HTMLCanvasElement, {
         surface,
         edgeClear: 0.2,
         cursorLight: o?.cursorLight ?? true,
-        pointerLight: !stationary,
+        pointerLight: true,
         // What the rim of clear glass mirrors: the page around it. Tinted glass mirrors nothing.
         reflection: !clear ? undefined : {
           height: sh,
@@ -714,8 +759,6 @@ export function attachLayer(canvas: HTMLCanvasElement, {
         refraction: clear
           ? {
               paint: (back) => {
-                if (stationary && ready && !refresh && !page.stale) return false
-                if (refresh && stationary) page.stale = true
                 back.translate(padX, padTop)
                 const fill = rgbCss(surface)
                 const recoloured = fill !== page.fill
@@ -939,13 +982,21 @@ export function attachLayer(canvas: HTMLCanvasElement, {
   target.addEventListener('pointerleave', onLeave)
   const io = new IntersectionObserver(([entry]) => {
     view.visible = entry.isIntersecting
-    dirty()
+    if (!ready || !ridesWithPage) dirty()
   })
   io.observe(host)
   const ro = new ResizeObserver(dirty)
   ro.observe(host)
   // The host's owner resized it by hand and says so (see the top of this file).
   host.addEventListener('glass-measure', dirty)
+  // Driven backdrop updates (e.g. 30 Hz WebGL sky behind the Downloads dock) repaint on demand.
+  const onRepaint = () => {
+    if (!view.visible) return
+    page.stale = true
+    view.repaint = true
+    engine.wake()
+  }
+  host.addEventListener('glass-repaint', onRepaint)
   // Content changes (label, selected state) re-check the droplet and colours.
   const mo = new MutationObserver(dirty)
   mo.observe(host, {
@@ -963,8 +1014,10 @@ export function attachLayer(canvas: HTMLCanvasElement, {
   // box that scrolls beside it is the engine's to take again: see `around` on GlassView.)
   const onScroll = (e: Event) => {
     const box = e.target instanceof Element ? e.target : null
-    if (!box) page.scrolled = true
-    else if (box.contains(host)) page.stale = true
+    if (!box) {
+      if (ridesWithPage) return
+      page.scrolled = true
+    } else if (box.contains(host)) page.stale = true
     else {
       const a = box.getBoundingClientRect()
       const b = canvas.getBoundingClientRect()
@@ -973,7 +1026,7 @@ export function attachLayer(canvas: HTMLCanvasElement, {
     view.repaint = true
     engine.wake()
   }
-  if (clear && !stationary) addEventListener('scroll', onScroll, { passive: true, capture: true })
+  if (clear) addEventListener('scroll', onScroll, { passive: true, capture: true })
   engine.add(view)
 
   return () => {
@@ -983,6 +1036,7 @@ export function attachLayer(canvas: HTMLCanvasElement, {
     io.disconnect()
     ro.disconnect()
     host.removeEventListener('glass-measure', dirty)
+    host.removeEventListener('glass-repaint', onRepaint)
     mo.disconnect()
     removeEventListener('scroll', onScroll, { capture: true })
     target.removeEventListener('pointerdown', onDown)

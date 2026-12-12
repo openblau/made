@@ -91,7 +91,7 @@ const tabGroups = [
   </div>
   <div class="inspector-grid">
     {inspector.map((panel) => (
-      <article class="inspector-card" data-glass="card" data-capture>
+      <article class="inspector-card" data-glass="card" data-glass-host data-capture>
         <h3>{panel.title}</h3>
         <p>{panel.description}</p>
         <PilotScreenshot scene={panel.scene} alt={panel.alt} />
@@ -107,7 +107,7 @@ const tabGroups = [
   </div>
   <div class="tab-groups">
     {tabGroups.map((group) => (
-      <div class="tab-group" data-glass="card" data-capture>
+      <div class="tab-group" data-glass="card" data-glass-host data-capture>
         <div class="tab-group__visual">
           <PilotScreenshot scene={group.scene} alt={group.alt} />
         </div>

@@ -13,7 +13,7 @@ const base = import.meta.env.BASE_URL.replace(/\/$/, '');
     <h2 id="companions-title">Beyond the Mac</h2>
   </div>
   <div class="companions__grid">
-    <article class="companion-card companion-card--copilot" data-glass="card" data-reveal>
+    <article class="companion-card companion-card--copilot" data-glass="card" data-glass-host data-reveal>
       <div class="companion-card__topline">
         <img src={`${base}/apps/Copilot.webp`} alt="" width="80" height="80" loading="lazy" />
         <div><h3>Copilot</h3><span class="eyebrow">iPad</span></div>
@@ -32,7 +32,7 @@ const base = import.meta.env.BASE_URL.replace(/\/$/, '');
         <AppleIcon /><span>Download for iPad</span>
       </Button>
     </article>
-    <article class="companion-card companion-card--walkie" data-glass="card" data-reveal>
+    <article class="companion-card companion-card--walkie" data-glass="card" data-glass-host data-reveal>
       <div class="companion-card__topline">
         <img src={`${base}/apps/Walkie.webp`} alt="" width="80" height="80" loading="lazy" />
         <div><h3>Walkie</h3><span class="eyebrow">iPhone</span></div>
@@ -51,7 +51,7 @@ const base = import.meta.env.BASE_URL.replace(/\/$/, '');
         <AppleIcon /><span>Download for iOS</span>
       </Button>
     </article>
-    <article class="companion-card companion-card--trigger" data-glass="card" data-reveal>
+    <article class="companion-card companion-card--trigger" data-glass="card" data-glass-host data-reveal>
       <div class="companion-card__topline">
         <img src={`${base}/apps/Trigger.webp`} alt="" width="80" height="80" loading="lazy" />
         <div><h3>Trigger</h3><span class="eyebrow">Apple Watch</span></div>
@@ -60,7 +60,7 @@ const base = import.meta.env.BASE_URL.replace(/\/$/, '');
       <ul class="companion-card__features"><li>Double tap gesture</li><li>Connection status</li><li>Haptic feedback</li></ul>
       <p class="companion-card__included">Included with Walkie for iOS</p>
     </article>
-    <article class="companion-card companion-card--drone" data-glass="card" data-reveal>
+    <article class="companion-card companion-card--drone" data-glass="card" data-glass-host data-reveal>
       <div class="companion-card__topline">
         <img src={`${base}/apps/Drone.webp`} alt="" width="80" height="80" loading="lazy" />
         <div><h3>Drone</h3><span class="eyebrow">macOS</span></div>

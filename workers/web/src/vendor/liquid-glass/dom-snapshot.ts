@@ -15,7 +15,7 @@
 // COPY THIS FILE VERBATIM. MIT — https://github.com/bilalgursen/liquid-glass
 
 type Box = { x: number; y: number; w: number; h: number }
-type Drawable = HTMLImageElement | HTMLCanvasElement | HTMLVideoElement
+type Drawable = HTMLImageElement | HTMLCanvasElement | HTMLVideoElement | ImageBitmap
 /** A box's corners: one length when the four are alike, else each corner's two radii, clockwise from the top left. */
 type Radius = number | { x: number; y: number }[]
 
@@ -99,6 +99,7 @@ const verdicts = new WeakMap<Drawable, { key: string; ok: boolean }>()
  * tried once on a 1×1 canvas first. `key` is whatever makes it a different picture.
  */
 function isClean(source: Drawable, key = '') {
+  if (source instanceof HTMLImageElement && key && isSameOrigin(key) && !/\.svg($|\?)/i.test(key) && !/^data:image\/svg/i.test(key)) return true
   const known = verdicts.get(source)
   if (known && known.key === key) return known.ok
   let ok = false
@@ -164,6 +165,58 @@ function imageCopy(src: string) {
     copies.set(src, image)
   }
   return image
+}
+
+/**
+ * Off-thread downscaled ImageBitmap cache for large raster images so Canvas2D drawImage
+ * never blocks the main thread re-decoding multi-megapixel PNG/WebP images during 120 FPS scroll.
+ */
+const BITMAP_AREA = 400_000
+const BITMAP_MAX_EDGE = 768
+type BitmapEntry = { bitmap: ImageBitmap | null; failed: boolean; callbacks: Set<() => void> }
+const bitmaps = new Map<string, BitmapEntry>()
+
+function bitmapFor(image: HTMLImageElement, src: string, onStale?: () => void): ImageBitmap | HTMLImageElement | null {
+  const nw = image.naturalWidth
+  const nh = image.naturalHeight
+  if (nw * nh <= BITMAP_AREA || typeof createImageBitmap !== 'function') return image
+  let entry = bitmaps.get(src)
+  if (!entry) {
+    if (bitmaps.size >= 48) {
+      const oldest = bitmaps.keys().next().value
+      if (oldest !== undefined) {
+        bitmaps.get(oldest)?.bitmap?.close()
+        bitmaps.delete(oldest)
+      }
+    }
+    const created: BitmapEntry = { bitmap: null, failed: false, callbacks: new Set() }
+    entry = created
+    bitmaps.set(src, created)
+    const scale = Math.min(1, BITMAP_MAX_EDGE / Math.max(nw, nh))
+    const resizeWidth = Math.max(1, Math.round(nw * scale))
+    const resizeHeight = Math.max(1, Math.round(nh * scale))
+    createImageBitmap(image, { resizeWidth, resizeHeight, resizeQuality: 'medium' })
+      .then((bmp) => {
+        if (bitmaps.get(src) !== created) {
+          bmp.close()
+          return
+        }
+        created.bitmap = bmp
+        const pending = [...created.callbacks]
+        created.callbacks.clear()
+        for (const notify of pending) notify()
+      })
+      .catch(() => {
+        created.failed = true
+        const pending = [...created.callbacks]
+        created.callbacks.clear()
+        for (const notify of pending) notify()
+      })
+  }
+  if (entry.bitmap) return entry.bitmap
+  if (entry.failed) return image
+  if (onStale) entry.callbacks.add(onStale)
+  return null
 }
 
 /** Draws an image or a video frame into its box the way `object-fit` and `object-position` place it. */
@@ -858,7 +911,7 @@ export function drawDom(ctx: CanvasRenderingContext2D, root: Element, options: D
         // A transform from a stylesheet stays put (a centred box); one written inline is a script's, and may follow the scroll.
         const inline = (element as HTMLElement).style as CSSStyleDeclaration | undefined
         found.loose =
-          style.animationName !== 'none' ||
+          (style.animationName !== 'none' && style.animationPlayState !== 'paused' && style.animationIterationCount === 'infinite') ||
           (style.backgroundImage !== 'none' && style.backgroundAttachment.includes('fixed')) ||
           (!!inline && !!(inline.transform || inline.translate || inline.rotate || inline.scale))
       }
@@ -969,7 +1022,14 @@ export function drawDom(ctx: CanvasRenderingContext2D, root: Element, options: D
       if (!src) return
       // The element itself when the canvas stays readable, otherwise our own CORS copy.
       const image = element.complete && element.naturalWidth && isClean(element, src) ? element : imageCopy(src)
-      if (isLoaded(image, onStale) && isClean(image, src)) drawFitted(ctx, image, image.naturalWidth, image.naturalHeight, box, rounded(), style)
+      if (isLoaded(image, onStale) && isClean(image, src)) {
+        const drawable = bitmapFor(image, src, onStale)
+        if (drawable) {
+          const sw = drawable instanceof ImageBitmap ? drawable.width : drawable.naturalWidth
+          const sh = drawable instanceof ImageBitmap ? drawable.height : drawable.naturalHeight
+          drawFitted(ctx, drawable, sw, sh, box, rounded(), style)
+        }
+      }
       return
     }
     if (element instanceof HTMLVideoElement) {

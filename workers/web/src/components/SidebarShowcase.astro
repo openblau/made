@@ -53,7 +53,7 @@ const tools = [
     <p class="eyebrow">Across workspaces</p>
     <h2 id="sidebar-title">Sidebar tools</h2>
   </div>
-  <div class="sidebar-demo" data-showcase data-capture data-glass="panel">
+  <div class="sidebar-demo" data-showcase data-capture data-glass="panel" data-glass-host>
     <div class="sidebar-demo__controls" role="tablist" data-glass-host aria-label="Choose a sidebar tool">
       {tools.map((tool) => (
         <button type="button" role="tab" aria-controls={`sidebar-${tool.scene}`} aria-selected={tool.scene === initialScene ? 'true' : 'false'}>
