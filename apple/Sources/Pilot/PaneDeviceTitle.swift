@@ -57,7 +57,9 @@ extension Pane {
         case .device:
             let registry = DeviceCaptureRegistry.shared
             // AirPlay mirroring does not identify the sender.
-            if registry.existingWirelessSession(for: id)?.isEnabled == true { return nil }
+            if let wireless = registry.existingWirelessSession(for: id), wireless.isEnabled {
+                return wireless.mirroring == nil ? nil : "iPhone Mirroring"
+            }
             if let session = registry.existingSession(for: id) {
                 return session.deviceName ?? session.preferredDeviceName
             }

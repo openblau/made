@@ -30,7 +30,8 @@ and [secure messaging](docs/p2p-secure-messaging.md). The reviewed Drone executi
 architecture and versioned protocol baseline are in
 [Drone execution protocol](docs/drone-execution-protocol.md).
 Driving a wired iPhone from the Device pane over Bluetooth HID is described in
-[iPhone control](docs/iphone-control.md).
+[iPhone control](docs/iphone-control.md). For a wireless, view-only preview
+using Apple's app, see [iPhone Mirroring](docs/iphone-mirroring.md).
 
 ## Project identity
 

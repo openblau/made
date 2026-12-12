@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import Observation
 
 // MARK: - Navigation model
@@ -76,6 +77,7 @@ enum NewTabChoice: Equatable {
     case appleSimulator(SimDevice)
     case appleDevice(IOSCaptureDevice)
     case appleWireless
+    case appleMirroring
     case android(AndroidPaneTarget, AndroidDevice)
     case androidEmulator(String)
     /// Opens the pane's own setup screen, for example a missing-tooling or
@@ -89,7 +91,7 @@ enum NewTabChoice: Equatable {
         case .browser: .browser
         case .editor: .editor
         case .appleSimulator: .simulator
-        case .appleDevice, .appleWireless: .device
+        case .appleDevice, .appleWireless, .appleMirroring: .device
         case .android, .androidEmulator: .android
         case .pane(let kind, _): kind
         }
@@ -283,10 +285,11 @@ extension Pane {
         case .appleDevice(let device):
             kind = .device
             DeviceCaptureRegistry.shared.session(for: id).connect(device)
-        case .appleWireless:
+        case .appleWireless, .appleMirroring:
             kind = .device
-            DeviceCaptureRegistry.shared.session(for: id).stop()
-            DeviceCaptureRegistry.shared.wirelessSession(for: id).start()
+            DeviceCaptureRegistry.shared.existingSession(for: id)?.stop()
+            let wireless = DeviceCaptureRegistry.shared.wirelessSession(for: id)
+            if choice == .appleMirroring { wireless.startMirroring() } else { wireless.start() }
         case .android(let target, let device):
             kind = .android
             androidTarget = target
@@ -405,6 +408,9 @@ final class NewTabLiveSource: NewTabContentSource {
             let session = SimulatorRegistry.shared.session(for: paneID)
             if session.status == .picking, !session.isRefreshing { session.refreshDevices() }
         case .devices(.apple):
+            // Wireless choices don't use the camera. Request first-time
+            // access only when the user opens the USB setup pane.
+            guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else { return }
             NewTabProbes.mark(.device, paneID: paneID)
             let session = DeviceCaptureRegistry.shared.session(for: paneID)
             session.start()
@@ -541,15 +547,17 @@ final class NewTabLiveSource: NewTabContentSource {
     }
 
     private func appleDeviceContent() -> NewTabContent {
-        let wireless = NewTabRow(id: "wireless", title: "Share Wirelessly…", detail: "Mirror over AirPlay",
-                                 symbol: "airplay.video", shortcut: "w", action: .open(.appleWireless))
-        guard let session = DeviceCaptureRegistry.shared.existingSession(for: paneID) else {
-            return NewTabContent(rows: [wireless], message: NewTabMessage(title: "Looking for devices…", isLoading: true))
-        }
-        if session.isCameraPermissionDenied {
-            return NewTabContent(rows: [openPaneRow(.device, nil, title: "Open Camera Setup"), wireless],
-                                 message: NewTabMessage(title: "Camera Access Required",
-                                                        detail: "Pilot needs camera permission to mirror the iPhone screen."))
+        let wireless = [
+            NewTabRow(id: "iphone-mirroring", title: "iPhone Mirroring", detail: "View only · Experimental",
+                      symbol: "iphone", shortcut: "m", action: .open(.appleMirroring)),
+            NewTabRow(id: "wireless", title: "Share Wirelessly…", detail: "Mirror over AirPlay",
+                      symbol: "airplay.video", shortcut: "w", action: .open(.appleWireless)),
+        ]
+        let usbSetup = openPaneRow(.device, nil, title: "Open USB Device Setup")
+        guard let session = DeviceCaptureRegistry.shared.existingSession(for: paneID), !session.isCameraPermissionDenied else {
+            return NewTabContent(rows: [usbSetup] + wireless,
+                                 message: NewTabMessage(title: "USB Device Setup",
+                                                        detail: "Allow camera access in USB setup to list wired devices."))
         }
         let rows = session.devices.map { device in
             NewTabRow(id: device.id, title: device.name, detail: device.detail, symbol: "apps.iphone", action: .open(.appleDevice(device)))
@@ -564,7 +572,10 @@ final class NewTabLiveSource: NewTabContentSource {
         } else {
             message = NewTabMessage(title: "No USB Devices Found", detail: "Connect an iPhone or iPad over USB, trust this Mac, and keep its screen awake.")
         }
-        return NewTabContent(rows: NewTabMenu.numbered(rows) + [wireless, refreshRow(session.isRefreshing)], message: message)
+        // The pane hosts the capture-service recovery actions. Keep it
+        // reachable even when macOS hasn't published a selectable screen.
+        let choices = rows.isEmpty ? [usbSetup] : NewTabMenu.numbered(rows)
+        return NewTabContent(rows: choices + wireless + [refreshRow(session.isRefreshing)], message: message)
     }
 
     private func androidContent(_ target: AndroidPaneTarget) -> NewTabContent {

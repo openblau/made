@@ -94,6 +94,10 @@ final class DevicePaneViewController: CapturePaneController {
             silentRecordingCount = session.recordingWithoutAudioCount
             showToast("Recording without audio", symbol: "mic.slash.fill", duration: .milliseconds(2500), color: .systemOrange)
         }
+        if let mirroring = wireless.mirroring {
+            renderMirroring(mirroring)
+            return
+        }
         if wireless.isEnabled {
             let rendererID = wireless.renderer.map { String(describing: ObjectIdentifier($0)) } ?? "none"
             present(key: "wireless-\(wireless.status)-\(rendererID)") {
@@ -116,7 +120,7 @@ final class DevicePaneViewController: CapturePaneController {
         case .connecting:
             present(key: "connecting-\(session.deviceName ?? "")") {
                 CapturePaneMessage("Connecting…", symbol: "arrow.triangle.2.circlepath", detail: session.deviceName,
-                    loading: true, dark: true, actions: [wirelessAction()])
+                    loading: true, dark: true, actions: [mirroringAction(), wirelessAction()])
             }
         case .failed(let message):
             let denied = session.isCameraPermissionDenied
@@ -135,7 +139,7 @@ final class DevicePaneViewController: CapturePaneController {
                         CapturePaneAction(title: "Back to Devices", symbol: "list.bullet", perform: { [weak self] in self?.session.chooseAnotherDevice() }),
                     ]
                 }
-                actions.append(wirelessAction())
+                actions += [mirroringAction(), wirelessAction()]
                 return CapturePaneMessage(denied ? "Camera Access Required" : "Capture Failed", symbol: denied ? "video.slash" : "exclamationmark.triangle", detail: message, dark: true, actions: actions)
             }
         }
@@ -159,10 +163,18 @@ final class DevicePaneViewController: CapturePaneController {
         }
         // An iPhone that is plugged in but never listed usually means the
         // capture daemon is wedged, so the empty picker offers the restart too.
-        let actions = items.isEmpty ? [restartCaptureServiceAction(), wirelessAction()] : [wirelessAction()]
+        let actions = (items.isEmpty ? [restartCaptureServiceAction()] : []) + [mirroringAction(), wirelessAction()]
         presentPicker(title: "iOS Device", refreshing: session.isRefreshing && (!hasListedDevices || isManualRefresh),
             refresh: { [weak self] in self?.isManualRefresh = true; self?.session.refreshDevices() }, actions: actions, items: items, message: message,
             detail: session.preferredDeviceName.map { "Waiting for \($0)" })
+    }
+
+    private func mirroringAction() -> CapturePaneAction {
+        CapturePaneAction(title: "iPhone Mirroring (View Only)", symbol: "iphone", perform: { [weak self] in
+            self?.stopControlIfOwned()
+            self?.session.stop()
+            self?.wireless.startMirroring()
+        })
     }
 
     private func wirelessAction() -> CapturePaneAction {
@@ -171,6 +183,50 @@ final class DevicePaneViewController: CapturePaneController {
             self?.session.stop()
             self?.wireless.start()
         })
+    }
+
+    private func openMirroringAction() -> CapturePaneAction {
+        CapturePaneAction(title: "Open iPhone Mirroring", symbol: "arrow.up.forward.app", perform: { ScreenContinuity.showApp() })
+    }
+
+    private func renderMirroring(_ mirroring: IPhoneMirroringSession) {
+        let status = mirroring.status
+        let key = "iphone-mirroring-\(ObjectIdentifier(mirroring))-\(status)"
+        present(key: key) {
+            let start = CapturePaneAction(title: "Start Preview", symbol: "play.fill", perform: { [weak mirroring] in mirroring?.start() })
+            let usb = CapturePaneAction(title: "Use USB", symbol: "cable.connector", perform: { [weak self] in self?.useUSB() })
+            switch status {
+            case .previewing:
+                let host = NSView()
+                host.wantsLayer = true
+                host.layer = mirroring.layer
+                host.setAccessibilityElement(true)
+                host.setAccessibilityRole(.image)
+                host.setAccessibilityLabel("iPhone Mirroring preview. Use the iPhone Mirroring app to interact.")
+                return host
+            case .starting:
+                return CapturePaneMessage("Opening iPhone Mirroring…", symbol: "iphone",
+                    detail: "Finish connecting in Apple’s app, then return here to view your iPhone.",
+                    loading: true, actions: [openMirroringAction(), usb])
+            case .permissionRequired:
+                let settings = CapturePaneAction(title: "Allow Screen Recording…", symbol: "gear", perform: { [weak mirroring] in
+                    if CGRequestScreenCaptureAccess() {
+                        mirroring?.start()
+                    } else {
+                        SetupPermissions().openSettings(.screenRecording)
+                    }
+                })
+                return CapturePaneMessage("Allow Screen Recording", symbol: "rectangle.inset.filled.and.person.filled",
+                    detail: "Allow Pilot to capture the iPhone Mirroring window in System Settings. Then start the preview again.",
+                    actions: [settings, start, usb])
+            case .failed(let message):
+                return CapturePaneMessage("Preview Unavailable", symbol: "exclamationmark.triangle",
+                    detail: message, actions: [openMirroringAction(), start, usb])
+            case .stopped:
+                return CapturePaneMessage("iPhone Mirroring", symbol: "iphone",
+                    detail: "Preview Apple’s window here. Use iPhone Mirroring for taps and typing.", actions: [start, usb])
+            }
+        }
     }
 
     /// Kills macOS's wedged iPhone capture daemon behind the administrator
@@ -243,6 +299,18 @@ final class DevicePaneViewController: CapturePaneController {
     }
 
     override func toolbarActions() -> [CapturePaneAction] {
+        if let mirroring = wireless.mirroring {
+            let active = mirroring.status == .previewing || mirroring.status == .starting
+            return [
+                openMirroringAction(),
+                CapturePaneAction(title: active ? "Stop Preview" : "Start Preview", symbol: active ? "stop.fill" : "play.fill",
+                    perform: { [weak mirroring] in
+                        if active { mirroring?.stop() } else { mirroring?.start() }
+                    }),
+                CapturePaneAction(title: "Use USB", symbol: "cable.connector", perform: { [weak self] in self?.useUSB() }),
+                wirelessAction(),
+            ]
+        }
         let streaming = session.status == .streaming && !wireless.isEnabled
         return controlActions(streaming: streaming) + [
             CapturePaneAction(title: session.isRecording ? "Stop Recording" : "Record Screen", symbol: session.isRecording ? "stop.circle.fill" : "record.circle", enabled: streaming || session.isRecording, perform: { [weak self] in self?.session.toggleRecording() }),
@@ -261,7 +329,7 @@ final class DevicePaneViewController: CapturePaneController {
 
 final class DeviceCaptureHostView: NSView {
     private let captureSession: DeviceCaptureSession
-    private let previewLayer = AVCaptureVideoPreviewLayer()
+    private let previewLayer: AVCaptureVideoPreviewLayer
     private var screenDrag = DeviceScreenDragGesture()
     private let banner = DeviceControlBanner()
     private var controlPressed = false
@@ -285,13 +353,13 @@ final class DeviceCaptureHostView: NSView {
 
     init(session: DeviceCaptureSession) {
         self.captureSession = session
+        previewLayer = session.previewLayer
         super.init(frame: .zero)
         wantsLayer = true
         let host = CALayer()
         host.backgroundColor = NSColor.clear.cgColor
         layer = host
 
-        previewLayer.session = captureSession.session
         previewLayer.videoGravity = .resizeAspect
         previewLayer.backgroundColor = NSColor.clear.cgColor
         host.addSublayer(previewLayer)

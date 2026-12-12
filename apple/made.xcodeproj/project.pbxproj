@@ -238,6 +238,7 @@
 		40DFFF04CA74F6FE14FB2D35 /* DroneLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 849E9F7E927A9213DEC4CFDC /* DroneLog.swift */; };
 		418A57FD7E2C803DA4157D65 /* PacketCodec.swift in Sources */ = {isa = PBXBuildFile; fileRef = 688AC826114E1555689DB697 /* PacketCodec.swift */; };
 		4196CD3077E6C7E4F87433A7 /* SecureIdentityIsolationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 758EBA6BA03534590B6DEB8A /* SecureIdentityIsolationTests.swift */; };
+		41F034C41AC4BFA6F15A77E3 /* IPhoneMirroringTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F46A95E1B001E0D99C346106 /* IPhoneMirroringTests.swift */; };
 		41FFDBF8CF7C446EEAD4CD96 /* ChatAgent.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7AA08E8ED2D45E1CCD566CED /* ChatAgent.swift */; };
 		431D3C7F1FD6BD5BBEBB0D23 /* ActionsDashboardSnapshot.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8DBBC3A65D13058197DC255E /* ActionsDashboardSnapshot.swift */; };
 		436119C31878101943F5CC69 /* DashboardSnapshotTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BE500437E4DED08ECD108821 /* DashboardSnapshotTests.swift */; };
@@ -673,6 +674,7 @@
 		CEBF3C40420A95330345F2F0 /* ReliableMessenger.swift in Sources */ = {isa = PBXBuildFile; fileRef = 026F88DA72C107C5BA21FA51 /* ReliableMessenger.swift */; };
 		CED8F47482262495F165BEA8 /* AndroidDeviceSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = A0E0AC685082B8093A20DB18 /* AndroidDeviceSession.swift */; };
 		CF60EC0023231C16AE253760 /* DronePaths.swift in Sources */ = {isa = PBXBuildFile; fileRef = 68441D2A13F39E44D91BAD65 /* DronePaths.swift */; };
+		CF97A8603A3AD5BDE975C62E /* IPhoneMirroringSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9F61DABAF19E3BB6B3001AD /* IPhoneMirroringSession.swift */; };
 		CFE169ED267DDC579147CF06 /* NativePresentationBoundaryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C39F529874C8D72E769BFCAF /* NativePresentationBoundaryTests.swift */; };
 		CFECEB0E0C290FD0D751E9F3 /* DroneSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 11689BD030DCBB4A8C068DDC /* DroneSettingsView.swift */; };
 		D0476938F3BFBA26600AA00F /* DroneSecureChannel.swift in Sources */ = {isa = PBXBuildFile; fileRef = E15E8FF16508C122FAED2F70 /* DroneSecureChannel.swift */; };
@@ -1544,6 +1546,7 @@
 		D853C0693C0D4789BD1F68F3 /* TrackpadMoveCoalescerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrackpadMoveCoalescerTests.swift; sourceTree = "<group>"; };
 		D855A1DBD34E0C9043DBBF3B /* AndroidAVDCacheTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AndroidAVDCacheTests.swift; sourceTree = "<group>"; };
 		D87EF128FB016EF9BCE1C7A0 /* IOSCaptureServiceRestarter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSCaptureServiceRestarter.swift; sourceTree = "<group>"; };
+		D9F61DABAF19E3BB6B3001AD /* IPhoneMirroringSession.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IPhoneMirroringSession.swift; sourceTree = "<group>"; };
 		DA05E246368E9655194D3F73 /* TerminalAgent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalAgent.swift; sourceTree = "<group>"; };
 		DA54B06694B062B4888A4637 /* SimulatorFramebuffer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SimulatorFramebuffer.swift; sourceTree = "<group>"; };
 		DA5D71034397A579AF6EC4E9 /* SimulatorPrivateFrameworks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SimulatorPrivateFrameworks.swift; sourceTree = "<group>"; };
@@ -1613,6 +1616,7 @@
 		F275AB17F605B59E06F2D833 /* PilotApplicationRouting.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PilotApplicationRouting.swift; sourceTree = "<group>"; };
 		F37FAC191A0F9014B19792A8 /* AgenticUsagePricing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgenticUsagePricing.swift; sourceTree = "<group>"; };
 		F3DF31ED6D732374F745AE8E /* BrowserStartPageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserStartPageView.swift; sourceTree = "<group>"; };
+		F46A95E1B001E0D99C346106 /* IPhoneMirroringTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IPhoneMirroringTests.swift; sourceTree = "<group>"; };
 		F494B70BE7239A214ED3F27F /* RepositoryPollingScheduler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RepositoryPollingScheduler.swift; sourceTree = "<group>"; };
 		F4B1CB42E023D3F070FE75AD /* CopilotUITests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CopilotUITests.swift; sourceTree = "<group>"; };
 		F4E07B6604A738BA24E6B2A4 /* GitHubStatusStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GitHubStatusStore.swift; sourceTree = "<group>"; };
@@ -1784,6 +1788,7 @@
 				0C811A810B523C3BCE9433BE /* GitStatusCacheTests.swift */,
 				99FBD4FF911ED668812EFC61 /* H264AnnexBAssemblerTests.swift */,
 				EA331F09DC00255D0F37DCDD /* IOSCaptureServiceRestarterTests.swift */,
+				F46A95E1B001E0D99C346106 /* IPhoneMirroringTests.swift */,
 				18553CE7573D81D708F4F79F /* LocalServerScannerTests.swift */,
 				BC7502053C980F1473B1F9C2 /* MarkdownImageTests.swift */,
 				DE24BD01E50882A66E53190A /* MarkdownStylerIncrementalTests.swift */,
@@ -1934,6 +1939,7 @@
 				4C119771A703C467716155C1 /* DeviceScreenDrag.swift */,
 				27E014B722F94EF22F3CA900 /* IOSCaptureDevice.swift */,
 				D87EF128FB016EF9BCE1C7A0 /* IOSCaptureServiceRestarter.swift */,
+				D9F61DABAF19E3BB6B3001AD /* IPhoneMirroringSession.swift */,
 				2CA50CD82BC124C8966C5BCE /* SafariWebInspector.swift */,
 				F975074B415A8D1ECC7B49DF /* WirelessDeviceSession.swift */,
 				D1E3C6814BB6D311975D383A /* PhoneControl */,
@@ -3666,6 +3672,7 @@
 				70FD3DDE32127F726CD63056 /* HeadphoneDetector.swift in Sources */,
 				A185ABA3F4168E7898FBB35B /* IOSCaptureDevice.swift in Sources */,
 				F21C89D3BBA016C4A3E35DE6 /* IOSCaptureServiceRestarter.swift in Sources */,
+				CF97A8603A3AD5BDE975C62E /* IPhoneMirroringSession.swift in Sources */,
 				43EBAA3B6945DB0C4ADEA757 /* InkOverlay.swift in Sources */,
 				CCBB02465ABE4D2516B3C5C2 /* InspectorHelper.swift in Sources */,
 				0B42F474703F4C8B70841F5C /* JSONValue.swift in Sources */,
@@ -4124,6 +4131,7 @@
 				DF6EB298E28D7AE15ECC3DFE /* GitStatusCacheTests.swift in Sources */,
 				5C17D3C9E677B3F2BC7C0CFE /* H264AnnexBAssemblerTests.swift in Sources */,
 				3534CFA661825EE8AF5CA159 /* IOSCaptureServiceRestarterTests.swift in Sources */,
+				41F034C41AC4BFA6F15A77E3 /* IPhoneMirroringTests.swift in Sources */,
 				0229F1C2D35799A4F45EF4E1 /* LandingSnapshotTests.swift in Sources */,
 				E09EBC388A78CCFCAB913527 /* LocalServerScannerTests.swift in Sources */,
 				75341211412B23C472525A50 /* MarkdownImageTests.swift in Sources */,

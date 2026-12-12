@@ -1,9 +1,34 @@
 import CoreGraphics
+import CoreMedia
 import Foundation
 import XCTest
 @testable import Pilot
 
 final class DeviceCaptureLifecycleTests: XCTestCase {
+    func testIOSDiscoveryRecognizesEmbeddedScreenOnOtherTransport() throws {
+        func includes(_ subtype: CMMuxedStreamType) throws -> Bool {
+            var format: CMFormatDescription?
+            let status = CMMuxedFormatDescriptionCreate(
+                allocator: kCFAllocatorDefault,
+                muxType: subtype,
+                extensions: nil,
+                formatDescriptionOut: &format
+            )
+            XCTAssertEqual(status, noErr)
+            return IOSCaptureDiscoveryPolicy.includes(
+                name: "Air",
+                modelID: "Mobile Device",
+                manufacturer: "Apple Inc.",
+                isMuxed: true,
+                transportType: Int32(bitPattern: 0x6F74_6872), // 'othr'
+                formats: [try XCTUnwrap(format)]
+            )
+        }
+
+        XCTAssertTrue(try includes(kCMMuxedStreamType_EmbeddedDeviceScreenRecording))
+        XCTAssertFalse(try includes(kCMMuxedStreamType_MPEG2Transport))
+    }
+
     func testIOSDiscoveryRejectsGenericThirdPartyMuxedCaptureDevice() {
         XCTAssertFalse(IOSCaptureDiscoveryPolicy.includes(
             name: "USB Video",
@@ -63,6 +88,48 @@ final class DeviceCaptureLifecycleTests: XCTestCase {
             videoUniqueID: "phone-a",
             audioUniqueID: "phone-b"
         ))
+    }
+
+    @MainActor
+    func testUSBPreviewIsConnectedBeforeStartupAndReusedByTheHost() {
+        let session = DeviceCaptureSession(paneID: UUID())
+        let preview = session.previewLayer
+        XCTAssertTrue(preview.session === session.session)
+        XCTAssertFalse(session.session.isRunning)
+
+        let host = DeviceCaptureHostView(session: session)
+        host.frame = CGRect(x: 0, y: 0, width: 480, height: 700)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertTrue(preview.superlayer === host.layer)
+        XCTAssertTrue(preview.session === session.session)
+        XCTAssertEqual(preview.frame, host.bounds)
+    }
+
+    @MainActor
+    func testRefreshDuringDiscoveryRescansBeforePublishingTheDeviceList() async throws {
+        let (results, continuation) = AsyncStream<[IOSCaptureDevice]>.makeStream()
+        let session = DeviceCaptureSession(paneID: UUID(), deviceDiscovery: {
+            var iterator = results.makeAsyncIterator()
+            return DeviceCaptureSession.DiscoveryResult(attached: [], options: await iterator.next() ?? [])
+        })
+        defer {
+            continuation.finish()
+            session.stop()
+        }
+        let phone = IOSCaptureDevice(id: "phone-a", name: "Air", modelID: "iOS Device")
+        session.refreshDevices()
+        // Several connection notifications can race the same empty snapshot.
+        session.refreshDevices()
+        session.refreshDevices()
+        continuation.yield([])
+        continuation.yield([phone])
+        for _ in 0..<100 where session.isRefreshing {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(session.isRefreshing)
+        XCTAssertEqual(session.devices, [phone])
+        XCTAssertEqual(session.status, .picking)
+        XCTAssertNil(session.preferredDeviceUniqueID)
     }
 
     @MainActor
