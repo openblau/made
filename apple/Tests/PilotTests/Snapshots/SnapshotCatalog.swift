@@ -12,6 +12,7 @@ enum SnapshotScene: String, CaseIterable, Codable {
     case docker
     case agenticUse = "agentic-use"
     case runners
+    case mockups
     case actions
     case tasks
     case pullRequests = "pull-requests"
@@ -20,14 +21,9 @@ enum SnapshotScene: String, CaseIterable, Codable {
 
     var title: String {
         switch self {
-        case .notes: "Notes"
-        case .remoteDesktop: "Remote Desktop"
-        case .docker: "Docker"
-        case .agenticUse: "Agentic Use"
-        case .runners: "Runners"
         case .editor: "atlas-api"
         case .device: "orbit-ios"
-        default: "orbit-web"
+        default: selection.flatMap(SidebarFeature.init)?.title ?? "orbit-web"
         }
     }
 
@@ -48,6 +44,7 @@ enum SnapshotScene: String, CaseIterable, Codable {
         case .docker: .docker
         case .agenticUse: .agenticUse
         case .runners: .runners
+        case .mockups: .mockups
         default: nil
         }
     }
@@ -62,6 +59,7 @@ enum SnapshotScene: String, CaseIterable, Codable {
         case .docker: "Local application stacks and container status"
         case .agenticUse: "Agent cost, token history, and cache savings"
         case .runners: "A mixed fleet of idle, busy, and offline runners"
+        case .mockups: "An Orbit screenshot framed in a 3D iPhone mock-up"
         case .actions: "Workflow results alongside the project"
         case .tasks: "Project tasks alongside an agent session"
         case .pullRequests: "Pull requests ready for review"

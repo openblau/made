@@ -30,19 +30,6 @@ class FakeCanvas extends TrackedEventTarget {
     this.width = 0;
     this.height = 0;
     this.attributes = {};
-    const gradient = { addColorStop() {} };
-    this.context = new Proxy({
-      createImageData: (width, height) => ({ data: new Uint8ClampedArray(width * height * 4) }),
-      createLinearGradient: () => gradient,
-      createRadialGradient: () => gradient,
-    }, {
-      get: (target, property) => target[property] ?? (() => {}),
-    });
-  }
-
-  getContext(type) {
-    assert.equal(type, '2d');
-    return this.context;
   }
 
   cloneNode(deep) {
@@ -70,18 +57,24 @@ class FakeRoot extends TrackedEventTarget {
       'data-cockpit-scene': '',
     };
     this.sceneCanvas.parent = this;
-    this.hudCanvas = new FakeCanvas();
-    this.hudCanvas.parent = this;
+    this.sky = { naturalWidth: 1536, naturalHeight: 1024 };
+    this.shell = { naturalWidth: 1672, naturalHeight: 941 };
+    this.gauges = { naturalWidth: 1536, naturalHeight: 1024 };
+    this.terrain = { naturalWidth: 800, naturalHeight: 800 };
+    this.footer = new TrackedEventTarget();
   }
 
   querySelector(selector) {
     if (selector === '[data-cockpit-scene]') return this.sceneCanvas;
-    if (selector === '[data-cockpit-hud]') return this.hudCanvas;
+    if (selector === '[data-cockpit-sky]') return this.sky;
+    if (selector === '[data-cockpit-shell]') return this.shell;
+    if (selector === '[data-cockpit-gauges]') return this.gauges;
+    if (selector === '[data-cockpit-terrain]') return this.terrain;
     return null;
   }
 
-  closest() {
-    return this;
+  closest(selector) {
+    return selector === '.site-footer' ? this.footer : null;
   }
 
   replaceCanvas(current, replacement) {
@@ -127,7 +120,7 @@ function trackSceneResources(scene) {
 
 function browserEnvironment(t) {
   const names = [
-    'HTMLCanvasElement', 'IntersectionObserver', 'devicePixelRatio', 'document',
+    'HTMLCanvasElement', 'IntersectionObserver', 'devicePixelRatio', 'document', 'getComputedStyle',
     'innerHeight', 'innerWidth', 'matchMedia', 'cancelAnimationFrame',
     'requestAnimationFrame', 'window',
   ];
@@ -142,10 +135,6 @@ function browserEnvironment(t) {
   const root = new FakeRoot();
   const document = new TrackedEventTarget();
   document.visibilityState = 'visible';
-  document.createElement = (name) => {
-    assert.equal(name, 'canvas');
-    return new FakeCanvas();
-  };
   const window = new TrackedEventTarget();
   window.devicePixelRatio = 1;
   const motionPreference = new TrackedEventTarget();
@@ -199,7 +188,7 @@ function browserEnvironment(t) {
       for (const callback of pending) callback(timestamp);
     },
     assertListenersRemoved() {
-      for (const target of [root, document, window, ...mediaQueries]) {
+      for (const target of [root, root.footer, document, window, ...mediaQueries]) {
         assert.equal(target.listenerCount, 0);
       }
     },
@@ -223,7 +212,8 @@ function sceneDependencies(state) {
     setSize() {}
     setRenderTarget(target) { this.renderTarget = target; }
 
-    render(scene) {
+    render(scene, camera) {
+      this.camera = camera;
       this.renderCalls++;
       this.scene = scene;
       if (state.renderFailures > 0) {
@@ -290,9 +280,13 @@ function assertFailedSceneRolledBack(browser, state, attempt) {
   assert.deepEqual(renderer.events, ['dispose', 'context-loss']);
   assert.equal(renderer.scene.children.length, 0);
   assert.equal(renderer.scene.environment, null);
-  assert.ok(renderer.resources.geometries.size > 50);
-  assert.ok(renderer.resources.materials.size > 20);
-  assert.ok(renderer.resources.textures.size > 10);
+  // Six calibrated apertures plus the adjustment knob below the horizon.
+  const types = [...renderer.resources.geometries].map((item) => item.type);
+  assert.equal(types.filter((type) => type === 'CircleGeometry').length, 7);
+  assert.ok(types.includes('BufferGeometry'), 'the needles share a beveled mesh');
+  assert.ok(renderer.resources.materials.size >= 10);
+  assert.deepEqual(new Set([...renderer.resources.textures].map((item) => item.image)),
+    new Set([browser.root.sky, browser.root.shell, browser.root.gauges, browser.root.terrain]));
   assert.equal(renderer.resources.disposedGeometries.size, renderer.resources.geometries.size);
   assert.equal(renderer.resources.disposedMaterials.size, renderer.resources.materials.size);
   assert.equal(renderer.resources.disposedTextures.size, renderer.resources.textures.size);
@@ -357,7 +351,7 @@ test('environment failure after output allocation uses a fresh canvas on retry',
   const browser = browserEnvironment(t);
   const root = browser.root;
   const failedCanvas = root.sceneCanvas;
-  const hudCanvas = root.hudCanvas;
+  const shellImage = root.shell;
   const canvasAttributes = { ...failedCanvas.attributes };
   const state = {
     environmentFailures: 1,
@@ -386,7 +380,7 @@ test('environment failure after output allocation uses a fresh canvas on retry',
   assert.equal(failedCanvas.replacement, retryCanvas);
   assert.deepEqual(retryCanvas.attributes, canvasAttributes);
   assert.equal(browser.root, root);
-  assert.equal(root.hudCanvas, hudCanvas);
+  assert.equal(root.shell, shellImage);
   assert.equal(state.environmentGenerators[0].disposals, 1);
   assert.equal(state.environmentGenerators[0].geometryDisposed, true);
   assert.equal(state.environmentGenerators[0].materialDisposed, true);
@@ -408,4 +402,117 @@ test('environment failure after output allocation uses a fresh canvas on retry',
   assert.equal(state.environmentGenerators[1].disposals, 1);
   assert.equal(state.environmentTargets[0].disposals, 1);
   browser.assertListenersRemoved();
+});
+
+test('footer pointer steers the camera and moving away recenters it without capturing touch', (t) => {
+  const browser = browserEnvironment(t);
+  browser.motionPreference.matches = false;
+  const state = { renderers: [], environmentGenerators: [], environmentTargets: [] };
+  const cockpit = initPilot(browser.root, sceneDependencies(state));
+  t.after(() => cockpit.dispose());
+  const { camera } = state.renderers[0];
+  const move = (pointerType) => browser.root.footer.dispatchEvent(
+    Object.assign(new Event('pointermove'), { clientX: 1280, clientY: 360, pointerType }),
+  );
+  move('touch');
+  browser.step(0);
+  browser.step(34);
+  assert.equal(camera.position.x, 0);
+  move('mouse');
+  browser.step(68);
+  const offset = camera.position.x;
+  assert.ok(offset > 0);
+  assert.ok(camera.parent.rotation.z < 0);
+  browser.root.footer.dispatchEvent(new Event('pointerleave'));
+  browser.step(102);
+  assert.ok(camera.position.x < offset);
+  browser.motionPreference.matches = true;
+  browser.motionPreference.dispatchEvent(new Event('change'));
+  assert.equal(cockpit.running, false);
+  assert.equal(browser.frames.size, 0);
+  cockpit.dispose();
+  browser.assertListenersRemoved();
+});
+
+test('expanding Homebrew extends the sky and tracks the glass without shifting the gauges', (t) => {
+  const { root } = browserEnvironment(t);
+  let height = 900;
+  root.shell.clientHeight = 690;
+  root.getBoundingClientRect = () => ({ left: 0, bottom: height, width: 1280, height });
+  const panel = {
+    getBoundingClientRect: () => ({ left: 80, bottom: height - 390, width: 1120, height: height - 590 }),
+  };
+  root.parentElement = { querySelector: (selector) => selector === '.downloads__panel' ? panel : null };
+  globalThis.getComputedStyle = () => ({ borderTopLeftRadius: '32px' });
+  const state = { renderers: [], environmentGenerators: [], environmentTargets: [] };
+  const cockpit = initPilot(root, sceneDependencies(state));
+  t.after(() => cockpit.dispose());
+  const { camera, scene } = state.renderers[0];
+  const gaugePositions = () => {
+    scene.updateMatrixWorld();
+    return ['airspeed', 'attitude', 'heading'].map((name) => {
+      const gauge = scene.getObjectByName(name);
+      const point = gauge.getWorldPosition(gauge.position.clone()).project(camera);
+      return Math.round((1 + point.y) * height / 2);
+    });
+  };
+  const initial = gaugePositions();
+  const skies = scene.children.filter((child) => child.geometry?.type === 'SphereGeometry');
+  assert.equal(skies.length, 2);
+  const lenses = skies.map(({ material }) => {
+    const shader = { fragmentShader: '#include <map_fragment>', uniforms: {} };
+    material.onBeforeCompile(shader);
+    assert.deepEqual(shader.uniforms.radial.value.toArray(), [1280 * 0.065, 720 * 0.065]);
+    return shader.uniforms.panel.value;
+  });
+  for (const lens of lenses) assert.deepEqual(lens.toArray(), [640, 545, 560, 155]);
+  height += 160;
+  window.dispatchEvent(new Event('resize'));
+  for (const lens of lenses) assert.deepEqual(lens.toArray(), [640, 625, 560, 235]);
+  assert.deepEqual(gaugePositions(), initial);
+});
+
+test('the cockpit screens stay within the glass and follow the round instruments', (t) => {
+  const browser = browserEnvironment(t);
+  browser.motionPreference.matches = false;
+  const state = { renderers: [], environmentGenerators: [], environmentTargets: [] };
+  const cockpit = initPilot(browser.root, sceneDependencies(state));
+  t.after(() => cockpit.dispose());
+  const { scene, camera } = state.renderers[0];
+  const display = scene.getObjectByName('attitude-display');
+  const navigation = scene.getObjectByName('navigation-display');
+
+  // Reverse the neutral-eye projection into the original 1672 × 941 cockpit.
+  // The side tapes and the knob at (570, 830) must remain unobstructed.
+  for (const [mesh, left, right, top, bottom] of [
+    [display, 372, 534, 668, 762],
+    [navigation, 1138, 1343, 665, 829],
+  ]) {
+    const vertices = mesh.geometry.attributes.position;
+    for (let i = 0; i < vertices.count; i++) {
+      const x = 836 - 836 * vertices.getX(i) / vertices.getZ(i);
+      const y = 470.5 + 836 * vertices.getY(i) / vertices.getZ(i);
+      assert.ok(x > left && x < right && y > top && y < bottom);
+    }
+  }
+
+  const read = () => ['airspeed', 'altitude', 'turn', 'vertical-speed'].map(
+    (name) => scene.getObjectByName(name).getObjectByName('needle').rotation.z,
+  );
+  const initial = read();
+  browser.root.footer.dispatchEvent(Object.assign(new Event('pointermove'),
+    { clientX: 1100, clientY: 100, pointerType: 'mouse' }));
+  for (let i = 0; i <= 60; i++) browser.step(i * 34);
+  read().forEach((value, index) => assert.notEqual(value, initial[index]));
+  const attitude = scene.getObjectByName('attitude').children[0];
+  const heading = scene.getObjectByName('heading').children[0];
+  assert.equal(attitude.rotation.z, -camera.parent.rotation.z);
+  assert.equal(heading.rotation.z, -camera.parent.rotation.y);
+  const up = display.material.uniforms.up.value;
+  assert.ok(Math.abs(up.length() - 1) < 1e-6);
+  assert.ok(Math.abs(Math.atan2(-up.x, up.y) - attitude.rotation.z) < 1e-6);
+  assert.ok(Math.abs(-Math.asin(up.z) - camera.parent.rotation.x) < 1e-6);
+  const { track, bearing } = navigation.material.uniforms;
+  assert.ok(track.value[0].x > 0 && track.value[0].y > track.value[1].y && track.value[1].y > 0);
+  assert.ok(Math.abs(Math.atan2(bearing.value.y, bearing.value.x) - heading.rotation.z) < 1e-6);
 });

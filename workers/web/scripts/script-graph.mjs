@@ -11,6 +11,8 @@ import { readdir, readFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { gzipSync } from 'node:zlib';
 
+export const isGlassScript = (url) => /\/glass-controls\.[\w-]+\.js$/.test(url);
+
 // Minifiers may quote specifiers with backticks, so accept all three quotes.
 const STATIC_IMPORT = /(?:^|[^\w$.])(?:import|export)\s*(?:[\w$*{}\s,]+?\s*from\s*)?["'`]([^"'`$]+\.m?js)["'`]/g;
 const DYNAMIC_IMPORT = /(?:^|[^\w$.])import\(\s*["'`]([^"'`$]+\.m?js)["'`]\s*\)/g;

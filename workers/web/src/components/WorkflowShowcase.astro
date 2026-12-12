@@ -4,100 +4,68 @@ import PilotScreenshot from './PilotScreenshot.astro';
 const chapters = [
   {
     id: 'agents',
-    number: '01',
-    label: 'AGENTIC WORKSPACE',
-    title: 'Run in parallel. Stay in context.',
-    description: 'Put agents side by side, compare their progress, and keep source, tests, notes, and project files in the same workspace.',
-    features: ['Parallel agent terminals', 'Editor and test results', 'Notes and project files'],
+    label: 'Agents',
+    icon: 'M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM6 9l3 3-3 3m6 0h5',
+    title: 'Run agents in parallel.',
+    description: 'Give Claude Code a feature to build while Codex writes tests. Compare their changes in the same project.',
     scene: 'workspace',
-    caption: 'Two agents. One shared mission.',
-    alt: 'Pilot running Claude Code and Codex side by side with project context and test output',
+    alt: 'Pilot running Claude Code and Codex side by side with project files and test output',
   },
   {
     id: 'previews',
-    number: '02',
-    label: 'MULTIMODAL FEEDBACK',
-    title: 'See the work as it takes shape.',
-    description: 'Move from a prompt to a browser preview to a real device without rebuilding your context in another tool.',
-    features: ['Browser previews beside agents', 'Device capture and simulators', 'Remote screens in the same workspace'],
+    label: 'Previews',
+    icon: 'M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM2 9h20M6 6.5h.1M9 6.5h.1',
+    title: 'See changes as you work.',
+    description: 'Open a browser beside your terminal, then check the same build on a simulator or a connected device.',
     scene: 'browser',
-    caption: 'Code and feedback, side by side.',
     alt: 'Pilot showing a web preview beside an active agent terminal',
   },
   {
     id: 'delivery',
-    number: '03',
-    label: 'DELIVERY PIPELINE',
-    title: 'From green checks to shipped.',
-    description: 'Keep GitHub tasks, pull requests, Actions, runners, containers, and remote machines within reach of the work itself.',
-    features: ['Tasks, pull requests, and Actions', 'macOS and Linux runner fleets', 'Docker and remote development'],
+    label: 'Actions',
+    icon: 'M9 2h6a7 7 0 0 1 7 7v6a7 7 0 0 1-7 7H9a7 7 0 0 1-7-7V9a7 7 0 0 1 7-7Zm1 6 6 4-6 4z',
+    title: 'Follow a build on GitHub.',
+    description: 'Review pull requests, watch GitHub Actions runs, and inspect a failing job alongside the code that triggered it.',
     scene: 'actions',
-    caption: 'The whole pipeline, in frame.',
     alt: 'Pilot inspecting GitHub Actions workflow runs and a failing job',
   },
   {
     id: 'usage',
-    number: '04',
-    label: 'AGENTIC USE',
-    title: 'Know what every token costs.',
-    description: 'Track provider plans, API-equivalent spend, token volume, and cache savings across the models that move your work forward.',
-    features: ['Provider cost and plan visibility', 'Token and cache analytics', 'Model and day breakdowns'],
+    label: 'Usage',
+    icon: 'M4 20V10m5 10V4m6 16v-7m5 7V7',
+    title: 'Track agent usage.',
+    description: 'Compare token counts, estimated costs, and cache savings by model, provider, and day.',
     scene: 'agentic-use',
-    caption: 'Usage you can act on.',
     alt: 'Pilot Agentic Use dashboard with provider costs, token totals, and cache savings',
   },
 ];
 ---
 
-<section class="workflow section" id="workflows" aria-labelledby="workflow-title" data-workflows>
-  <div class="section-heading" data-reveal>
-    <p class="eyebrow">INSIDE PILOT</p>
-    <h2 id="workflow-title">Follow a change<br /><span>through Pilot.</span></h2>
-    <p>Move between agent sessions, browser previews, workflow runs, and usage reports.</p>
+<section class="workflow" id="workflows" aria-label="Pilot workflows" data-showcase>
+  <div class="workflow__controls" data-glass="bar" role="tablist" data-glass-host aria-label="Choose a workflow">
+    {chapters.map((chapter, index) => (
+      <button
+        type="button" role="tab"
+        data-workflow-jump={index}
+        aria-controls={`workflow-${chapter.id}`}
+        aria-selected={index === 0 ? 'true' : 'false'}
+      >
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d={chapter.icon} /></svg>
+        <span class="workflow__label">{chapter.label}</span>
+      </button>
+    ))}
   </div>
-  <div class="workflow__scroll">
-    <div class="workflow__stage">
-      <div class="workflow__screen">
-        {chapters.map((chapter, index) => (
-          <figure class:list={['workflow__slide', index === 0 && 'is-active']} data-workflow-slide={index}>
-            <PilotScreenshot scene={chapter.scene} alt={chapter.alt} />
-            <figcaption>
-              <span>{chapter.caption}</span>
-              <span>{chapter.number} / 04</span>
-            </figcaption>
-          </figure>
-        ))}
-      </div>
-      <div class="workflow__controls" aria-label="Choose a workflow chapter">
-        {chapters.map((chapter, index) => (
-          <button
-            type="button"
-            class:list={['workflow__jump', index === 0 && 'is-active']}
-            data-workflow-jump={index}
-            aria-label={`Show ${chapter.label.toLowerCase()} chapter`}
-            aria-pressed={index === 0 ? 'true' : 'false'}
-          >
-            <span>{chapter.number}</span><span class="workflow__jump-line" aria-hidden="true"></span>
-          </button>
-        ))}
-      </div>
-    </div>
-    <div class="workflow__chapters">
-      {chapters.map((chapter) => (
-        <article class="workflow__chapter" id={`workflow-${chapter.id}`} data-workflow-chapter>
-          <div class="workflow__chapter-mobile-shot">
-            <PilotScreenshot scene={chapter.scene} alt={chapter.alt} />
-          </div>
-          <div class="workflow__chapter-inner">
-            <p class="eyebrow">{chapter.number} / {chapter.label}</p>
-            <h3>{chapter.title}</h3>
-            <p>{chapter.description}</p>
-            <ul>
-              {chapter.features.map((feature) => <li>{feature}</li>)}
-            </ul>
-          </div>
-        </article>
-      ))}
-    </div>
+  <div class="workflow__slides" aria-live="polite" aria-atomic="true">
+    {chapters.map((chapter, index) => (
+      <figure id={`workflow-${chapter.id}`} data-workflow-slide={index} data-initial={index === 0}>
+        <div class="workflow__window" data-glass="frame">
+          <PilotScreenshot scene={chapter.scene} alt={chapter.alt} loading={index === 0 ? 'eager' : 'lazy'} />
+        </div>
+        <figcaption>
+          <h2>{chapter.title}</h2>
+          <p>{chapter.description}</p>
+        </figcaption>
+      </figure>
+    ))}
   </div>
 </section>

@@ -1,0 +1,77 @@
+---
+import PilotScreenshot from './PilotScreenshot.astro';
+
+const initialScene = 'mockups';
+const tools = [
+  {
+    title: 'Notes',
+    scene: 'notes',
+    icon: 'M3 5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2ZM3 7h18M7 11h10M7 15h6',
+    description: 'Keep release checklists, useful commands, and project notes open as you switch workspaces.',
+    alt: 'Pilot Notes with a release checklist and tabs for API design, sprint planning, and a scratchpad',
+  },
+  {
+    title: 'Remote Desktop',
+    scene: 'remote-desktop',
+    icon: 'M4 18V6a1 1 0 0 1 1-1h13a1 1 0 0 1 1 1v1M1 18h12M17 9h4a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-4a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1ZM19 17.5h.1',
+    description: 'Connect to a remote Mac, control its screen, or keep several machines in view at once.',
+    alt: 'Pilot Remote Desktop showing four development machines in a grid',
+  },
+  {
+    title: 'Docker',
+    scene: 'docker',
+    icon: 'm12 2 9 5v10l-9 5-9-5V7Zm0 20V12L3 7m9 5 9-5M7.5 4.5l9 5',
+    description: 'See which containers are healthy, then start or stop services in a local Compose stack.',
+    alt: 'Pilot Docker with Compose stacks, running services, and a stopped test container',
+  },
+  {
+    title: 'Agentic Use',
+    scene: 'agentic-use',
+    icon: 'M2 21h20M4 17v-7h2v7zm7 0V3h2v14zm7 0V7h2v10z',
+    description: 'Compare token counts, estimated costs, and cache savings across models and providers over time.',
+    alt: 'Pilot Agentic Use with daily costs, token history, and cache savings by provider',
+  },
+  {
+    title: 'Runners',
+    scene: 'runners',
+    icon: 'M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM2 12h20M18 8h.1M18 16h.1',
+    description: 'Check which macOS and Linux runners are idle, busy, or offline before starting a GitHub Actions job.',
+    alt: 'Pilot Runners showing the availability of eight macOS and Linux machines',
+  },
+  {
+    title: 'Mock-ups',
+    scene: 'mockups',
+    icon: 'M12 20H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h13a2 2 0 0 1 2 2v1M7 17h3M16 9h5a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-5a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1ZM18 17.5h1',
+    description: 'Frame a screenshot in a 3D device, adjust the backdrop and angle, then export an image or video.',
+    alt: 'Pilot Mock-ups studio with an Orbit screenshot on an angled iPhone and layout and background controls',
+  },
+];
+---
+
+<section class="section" id="sidebar" aria-labelledby="sidebar-title">
+  <div class="section-heading" data-reveal>
+    <p class="eyebrow">Across workspaces</p>
+    <h2 id="sidebar-title">Sidebar tools</h2>
+  </div>
+  <div class="sidebar-demo" data-showcase data-capture data-glass="panel">
+    <div class="sidebar-demo__controls" role="tablist" data-glass-host aria-label="Choose a sidebar tool">
+      {tools.map((tool) => (
+        <button type="button" role="tab" aria-controls={`sidebar-${tool.scene}`} aria-selected={tool.scene === initialScene ? 'true' : 'false'}>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d={tool.icon} /></svg>
+          {tool.title}
+        </button>
+      ))}
+    </div>
+    <div class="sidebar-demo__slides" aria-live="polite" aria-atomic="true">
+      {tools.map((tool) => (
+        <figure id={`sidebar-${tool.scene}`} data-initial={tool.scene === initialScene}>
+          <figcaption>
+            <h3>{tool.title}</h3>
+            <p>{tool.description}</p>
+          </figcaption>
+          <PilotScreenshot scene={tool.scene} alt={tool.alt} />
+        </figure>
+      ))}
+    </div>
+  </div>
+</section>

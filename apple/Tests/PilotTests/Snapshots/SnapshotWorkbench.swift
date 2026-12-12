@@ -41,6 +41,22 @@ final class SnapshotWorkbench: NSViewController {
         let root = SnapshotUI.stack(.vertical, rows, spacing: 0)
         SnapshotUI.expand(rows, in: root)
         SnapshotUI.pin(root, in: view)
+        prepareControls(in: view)
+    }
+
+    // The window server composites glass controls outside cacheDisplay's
+    // bitmap. Use in-process drawing for the screenshot workbench.
+    private func prepareControls(in view: NSView) {
+        guard #available(macOS 27.0, *) else { return }
+        if let tabs = view as? NSSegmentedControl {
+            tabs.role = .valueSelection
+            return
+        }
+        if scene == .mockups, let button = view as? PilotActionButton {
+            button.isBordered = false
+            button.contentTintColor = .labelColor
+        }
+        for child in view.subviews { prepareControls(in: child) }
     }
 
     private func attach(_ controller: NSViewController) -> NSView {
@@ -72,10 +88,10 @@ final class SnapshotWorkbench: NSViewController {
 
     private func sidebar() -> NSView {
         var rows: [NSView] = []
-        for item in [SnapshotScene.notes, .remoteDesktop, .docker, .agenticUse, .runners] {
-            let selected = scene == item
+        for item in SidebarFeature.allCases {
+            let selected = scene.selection == item.selection
             let row = SnapshotUI.stack(.horizontal, [
-                SnapshotUI.symbol(symbol(for: item), color: selected ? .white : .controlAccentColor),
+                SnapshotUI.symbol(item.symbolName, color: selected ? .white : .controlAccentColor),
                 SnapshotUI.label(item.title, weight: selected ? .semibold : .medium, color: selected ? .white : .labelColor),
                 SnapshotUI.spacer(),
             ], spacing: 9)
@@ -106,20 +122,18 @@ final class SnapshotWorkbench: NSViewController {
         return SnapshotUI.card(content, tint: .labelColor.withAlphaComponent(0.035), inset: 0)
     }
 
-    private func symbol(for scene: SnapshotScene) -> String {
-        switch scene {
-        case .notes: "note.text"
-        case .remoteDesktop: "macbook.and.iphone"
-        case .docker: "shippingbox"
-        case .agenticUse: "chart.bar.xaxis"
-        default: "server.rack"
-        }
-    }
-
     private func detail() -> NSView {
         switch scene {
         case .notes:
             return notes()
+        case .mockups:
+            let studio = MockupsViewController(defaults: fixtures.defaults)
+            studio.document.background = .gradient(MockupGradient.presets[5])
+            studio.document.selectLayout(.angled)
+            studio.document.screenshot = mockupScreen()
+            let panel = attach(studio)
+            studio.updatePresentation(isActive: true, isSelected: true)
+            return panel
         case .docker:
             return attach(DockerViewController(store: fixtures.docker))
         case .runners:
@@ -163,6 +177,22 @@ final class SnapshotWorkbench: NSViewController {
                 SnapshotPane(title: "Terminal · Codex", symbol: "terminal", content: SnapshotTerminal(variant: .review))
             )
         }
+    }
+
+    private func mockupScreen() -> NSImage? {
+        let bounds = NSRect(x: 0, y: 0, width: 390, height: 844)
+        let window = NSWindow(contentRect: bounds, styleMask: .borderless, backing: .buffered, defer: false)
+        let screen = SnapshotBackgroundView(color: .textBackgroundColor)
+        window.contentView = screen
+        let preview = SnapshotWebPreview(compact: true)
+        preview.frame = bounds.insetBy(dx: 0, dy: 48)
+        screen.addSubview(preview)
+        screen.layoutSubtreeIfNeeded()
+        guard let bitmap = screen.bitmapImageRepForCachingDisplay(in: bounds) else { return nil }
+        screen.cacheDisplay(in: bounds, to: bitmap)
+        let image = NSImage(size: bounds.size)
+        image.addRepresentation(bitmap)
+        return image
     }
 
     private func pair(_ leading: NSView, _ trailing: NSView) -> NSView {

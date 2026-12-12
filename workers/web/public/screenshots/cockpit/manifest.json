@@ -55,93 +55,21 @@
       "width" : 2880
     },
     {
-      "alt" : "Pilot — orbit preview on the web and an iphone (light mode)",
+      "alt" : "Pilot — release notes, checklists, and project scratchpads (light mode)",
       "appearance" : "light",
-      "file" : "cockpit-device-light.png",
+      "file" : "cockpit-notes-light.png",
       "height" : 1920,
       "scale" : 2,
-      "scene" : "device",
+      "scene" : "notes",
       "width" : 2880
     },
     {
-      "alt" : "Pilot — orbit preview on the web and an iphone (dark mode)",
+      "alt" : "Pilot — release notes, checklists, and project scratchpads (dark mode)",
       "appearance" : "dark",
-      "file" : "cockpit-device-dark.png",
+      "file" : "cockpit-notes-dark.png",
       "height" : 1920,
       "scale" : 2,
-      "scene" : "device",
-      "width" : 2880
-    },
-    {
-      "alt" : "Pilot — workflow results alongside the project (light mode)",
-      "appearance" : "light",
-      "file" : "cockpit-actions-light.png",
-      "height" : 1920,
-      "scale" : 2,
-      "scene" : "actions",
-      "width" : 2880
-    },
-    {
-      "alt" : "Pilot — workflow results alongside the project (dark mode)",
-      "appearance" : "dark",
-      "file" : "cockpit-actions-dark.png",
-      "height" : 1920,
-      "scale" : 2,
-      "scene" : "actions",
-      "width" : 2880
-    },
-    {
-      "alt" : "Pilot — a mixed fleet of idle, busy, and offline runners (light mode)",
-      "appearance" : "light",
-      "file" : "cockpit-runners-light.png",
-      "height" : 1920,
-      "scale" : 2,
-      "scene" : "runners",
-      "width" : 2880
-    },
-    {
-      "alt" : "Pilot — a mixed fleet of idle, busy, and offline runners (dark mode)",
-      "appearance" : "dark",
-      "file" : "cockpit-runners-dark.png",
-      "height" : 1920,
-      "scale" : 2,
-      "scene" : "runners",
-      "width" : 2880
-    },
-    {
-      "alt" : "Pilot — agent cost, token history, and cache savings (light mode)",
-      "appearance" : "light",
-      "file" : "cockpit-agentic-use-light.png",
-      "height" : 1920,
-      "scale" : 2,
-      "scene" : "agentic-use",
-      "width" : 2880
-    },
-    {
-      "alt" : "Pilot — agent cost, token history, and cache savings (dark mode)",
-      "appearance" : "dark",
-      "file" : "cockpit-agentic-use-dark.png",
-      "height" : 1920,
-      "scale" : 2,
-      "scene" : "agentic-use",
-      "width" : 2880
-    },
-    {
-      "alt" : "Pilot — local application stacks and container status (light mode)",
-      "appearance" : "light",
-      "file" : "cockpit-docker-light.png",
-      "height" : 1920,
-      "scale" : 2,
-      "scene" : "docker",
-      "width" : 2880
-    },
-    {
-      "alt" : "Pilot — local application stacks and container status (dark mode)",
-      "appearance" : "dark",
-      "file" : "cockpit-docker-dark.png",
-      "height" : 1920,
-      "scale" : 2,
-      "scene" : "docker",
+      "scene" : "notes",
       "width" : 2880
     },
     {
@@ -163,6 +91,96 @@
       "width" : 2880
     },
     {
+      "alt" : "Pilot — local application stacks and container status (light mode)",
+      "appearance" : "light",
+      "file" : "cockpit-docker-light.png",
+      "height" : 1920,
+      "scale" : 2,
+      "scene" : "docker",
+      "width" : 2880
+    },
+    {
+      "alt" : "Pilot — local application stacks and container status (dark mode)",
+      "appearance" : "dark",
+      "file" : "cockpit-docker-dark.png",
+      "height" : 1920,
+      "scale" : 2,
+      "scene" : "docker",
+      "width" : 2880
+    },
+    {
+      "alt" : "Pilot — agent cost, token history, and cache savings (light mode)",
+      "appearance" : "light",
+      "file" : "cockpit-agentic-use-light.png",
+      "height" : 1920,
+      "scale" : 2,
+      "scene" : "agentic-use",
+      "width" : 2880
+    },
+    {
+      "alt" : "Pilot — agent cost, token history, and cache savings (dark mode)",
+      "appearance" : "dark",
+      "file" : "cockpit-agentic-use-dark.png",
+      "height" : 1920,
+      "scale" : 2,
+      "scene" : "agentic-use",
+      "width" : 2880
+    },
+    {
+      "alt" : "Pilot — a mixed fleet of idle, busy, and offline runners (light mode)",
+      "appearance" : "light",
+      "file" : "cockpit-runners-light.png",
+      "height" : 1920,
+      "scale" : 2,
+      "scene" : "runners",
+      "width" : 2880
+    },
+    {
+      "alt" : "Pilot — a mixed fleet of idle, busy, and offline runners (dark mode)",
+      "appearance" : "dark",
+      "file" : "cockpit-runners-dark.png",
+      "height" : 1920,
+      "scale" : 2,
+      "scene" : "runners",
+      "width" : 2880
+    },
+    {
+      "alt" : "Pilot — an orbit screenshot framed in a 3d iphone mock-up (light mode)",
+      "appearance" : "light",
+      "file" : "cockpit-mockups-light.png",
+      "height" : 1920,
+      "scale" : 2,
+      "scene" : "mockups",
+      "width" : 2880
+    },
+    {
+      "alt" : "Pilot — an orbit screenshot framed in a 3d iphone mock-up (dark mode)",
+      "appearance" : "dark",
+      "file" : "cockpit-mockups-dark.png",
+      "height" : 1920,
+      "scale" : 2,
+      "scene" : "mockups",
+      "width" : 2880
+    },
+    {
+      "alt" : "Pilot — workflow results alongside the project (light mode)",
+      "appearance" : "light",
+      "file" : "cockpit-actions-light.png",
+      "height" : 1920,
+      "scale" : 2,
+      "scene" : "actions",
+      "width" : 2880
+    },
+    {
+      "alt" : "Pilot — workflow results alongside the project (dark mode)",
+      "appearance" : "dark",
+      "file" : "cockpit-actions-dark.png",
+      "height" : 1920,
+      "scale" : 2,
+      "scene" : "actions",
+      "width" : 2880
+    },
+    {
       "alt" : "Pilot — project tasks alongside an agent session (light mode)",
       "appearance" : "light",
       "file" : "cockpit-tasks-light.png",
@@ -178,6 +196,60 @@
       "height" : 1920,
       "scale" : 2,
       "scene" : "tasks",
+      "width" : 2880
+    },
+    {
+      "alt" : "Pilot — pull requests ready for review (light mode)",
+      "appearance" : "light",
+      "file" : "cockpit-pull-requests-light.png",
+      "height" : 1920,
+      "scale" : 2,
+      "scene" : "pull-requests",
+      "width" : 2880
+    },
+    {
+      "alt" : "Pilot — pull requests ready for review (dark mode)",
+      "appearance" : "dark",
+      "file" : "cockpit-pull-requests-dark.png",
+      "height" : 1920,
+      "scale" : 2,
+      "scene" : "pull-requests",
+      "width" : 2880
+    },
+    {
+      "alt" : "Pilot — provider plan usage and credit balances (light mode)",
+      "appearance" : "light",
+      "file" : "cockpit-usage-light.png",
+      "height" : 1920,
+      "scale" : 2,
+      "scene" : "usage",
+      "width" : 2880
+    },
+    {
+      "alt" : "Pilot — provider plan usage and credit balances (dark mode)",
+      "appearance" : "dark",
+      "file" : "cockpit-usage-dark.png",
+      "height" : 1920,
+      "scale" : 2,
+      "scene" : "usage",
+      "width" : 2880
+    },
+    {
+      "alt" : "Pilot — orbit preview on the web and an iphone (light mode)",
+      "appearance" : "light",
+      "file" : "cockpit-device-light.png",
+      "height" : 1920,
+      "scale" : 2,
+      "scene" : "device",
+      "width" : 2880
+    },
+    {
+      "alt" : "Pilot — orbit preview on the web and an iphone (dark mode)",
+      "appearance" : "dark",
+      "file" : "cockpit-device-dark.png",
+      "height" : 1920,
+      "scale" : 2,
+      "scene" : "device",
       "width" : 2880
     }
   ],

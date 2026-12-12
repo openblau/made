@@ -1,27 +1,42 @@
 ---
 import Layout from '../layouts/Layout.astro';
-import CapabilityRail from './CapabilityRail.astro';
 import CompanionApps from './CompanionApps.astro';
 import Hero from './Hero.astro';
+import QrDownloadDialog from './QrDownloadDialog.astro';
 import SecuritySection from './SecuritySection.astro';
+import SidebarShowcase from './SidebarShowcase.astro';
 import SiteFooter from './SiteFooter.astro';
 import SiteHeader from './SiteHeader.astro';
-import WorkflowShowcase from './WorkflowShowcase.astro';
+import WorkspaceFeatures from './WorkspaceFeatures.astro';
 ---
 
 <Layout
   title="made — Pilot and its companion apps"
-  description="Pilot brings agents, code, and previews into one Mac workspace. Connect Copilot on iPad, Walkie on iPhone, and Trigger on Apple Watch."
+  description="Pilot brings agents, code, and previews into one Mac workspace. Connect Copilot on iPad, Walkie on iPhone, Trigger on Apple Watch, and Drone on another Mac."
 >
   <SiteHeader />
   <main id="content">
     <Hero />
-    <WorkflowShowcase />
-    <CapabilityRail />
+    <div id="capabilities">
+      <div class="section-light" aria-hidden="true"></div>
+      <SidebarShowcase />
+      <WorkspaceFeatures />
+    </div>
     <CompanionApps />
     <SecuritySection />
   </main>
   <SiteFooter />
+  <QrDownloadDialog />
+  <dialog class="preview" aria-label="Pilot screenshot" data-preview>
+    <div class="preview__image" tabindex="0"></div>
+    <div class="preview__controls" data-glass="bar">
+      <button type="button" data-glass="quiet" data-zoom aria-pressed="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7" /><path d="m16 16 5 5M7 10.5h7" /><path class="zoom-in" d="M10.5 7v7" /></svg>
+        Zoom
+      </button>
+      <button type="button" data-glass="quiet" data-close>Close</button>
+    </div>
+  </dialog>
 </Layout>
 
 <script>

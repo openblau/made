@@ -1,5 +1,7 @@
 (() => {
   const root = document.documentElement;
+  // Reserve the single-slide layout before image loading and fragment navigation.
+  root.dataset.enhanced = 'pending';
   let stored = null;
   try {
     const value = window.localStorage.getItem('made-theme');

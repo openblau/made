@@ -5,7 +5,8 @@ import XCTest
 final class LandingSnapshotTests: XCTestCase {
     func testCatalogOptions() throws {
         let defaults = try SnapshotOptions(environment: [:])
-        XCTAssertEqual(defaults.scenes.count, 13)
+        XCTAssertEqual(defaults.scenes.count, 14)
+        XCTAssertEqual(defaults.scenes.compactMap(\.selection), SidebarFeature.allCases.map(\.selection))
         XCTAssertEqual(defaults.appearances, ["light", "dark"])
         XCTAssertEqual(defaults.scale, 2)
         let filtered = try SnapshotOptions(environment: ["MADE_SNAPSHOT_SCENES": "notes,actions", "MADE_SNAPSHOT_APPEARANCE": "dark"])
@@ -266,26 +267,40 @@ final class LandingSnapshotTests: XCTestCase {
         _ scene: SnapshotScene, appearance: String, fixtures: SnapshotFixtures, options: SnapshotOptions
     ) async throws -> Data {
         let size = NSSize(width: options.width, height: options.height)
-        let controller = SnapshotWorkbench(scene: scene, fixtures: fixtures)
-        let host = controller.view
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
                               styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named: appearance == "light" ? .aqua : .darkAqua)
-        window.contentView = host
-        host.frame = NSRect(origin: .zero, size: size)
-        window.setContentSize(size)
         let priorAppearance = NSApp.appearance
         NSApp.appearance = window.appearance
         defer {
             window.close()
             NSApp.appearance = priorAppearance
         }
+        let controller = SnapshotWorkbench(scene: scene, fixtures: fixtures)
+        let host = controller.view
+        window.contentView = host
+        host.frame = NSRect(origin: .zero, size: size)
+        window.setContentSize(size)
         host.layoutSubtreeIfNeeded()
         // Let native controllers and scroll views finish their first layout.
         // Data readiness was checked separately; this is not a network timeout.
         try await Task.sleep(for: .milliseconds(180))
         host.layoutSubtreeIfNeeded()
+        // AppKit's bitmap capture omits Metal layers. Use the studio's still
+        // export for the stage at the same size and scale as the window.
+        if scene == .mockups {
+            func stage(in view: NSView) -> MockupStageView? {
+                if let stage = view as? MockupStageView { return stage }
+                return view.subviews.lazy.compactMap(stage(in:)).first
+            }
+            let canvas = try XCTUnwrap(stage(in: host))
+            let size = canvas.bounds.size.applying(.init(scaleX: CGFloat(options.scale), y: CGFloat(options.scale)))
+            let still = NSImageView(image: try XCTUnwrap(canvas.render(size: size, time: nil)))
+            still.imageScaling = .scaleAxesIndependently
+            still.frame = canvas.bounds
+            canvas.addSubview(still)
+        }
         XCTAssertEqual(host.bounds.width, size.width, accuracy: 1)
         XCTAssertEqual(host.bounds.height, size.height, accuracy: 1)
         host.displayIfNeeded()

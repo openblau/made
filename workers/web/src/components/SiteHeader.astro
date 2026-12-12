@@ -1,22 +1,9 @@
----
-import { MACOS_RELEASE_URL } from '../data/downloads';
----
-
 <a class="skip-link" href="#content">Skip to content</a>
 <header class="site-header" data-site-header>
-  <div class="site-header__inner">
+  <div class="site-header__inner" data-glass="bar">
     <a class="brand" href="#top" aria-label="made home">made<span aria-hidden="true">.</span></a>
-    <nav class="site-header__nav" aria-label="Primary navigation">
-      <a href="#workflows">Workflows</a>
-      <a href="#capabilities">Capabilities</a>
-      <a href="#companions">Companions</a>
-      <a href="#security">Security</a>
-    </nav>
     <div class="site-header__actions">
-      <a class="site-header__download" href={MACOS_RELEASE_URL}>
-        <span>Download</span><span aria-hidden="true">↗</span>
-      </a>
-      <button class="theme-toggle" type="button" data-theme-toggle aria-label="Switch color theme" aria-pressed="false">
+      <button class="theme-toggle" type="button" data-glass="quiet" data-theme-toggle aria-label="Switch color theme" aria-pressed="false">
         <svg class="theme-toggle__sun" viewBox="0 0 24 24" aria-hidden="true">
           <circle cx="12" cy="12" r="3.5" />
           <path d="M12 2v2M12 20v2M4.93 4.93l1.42 1.42M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.42-1.42M17.66 6.34l1.41-1.41" />
@@ -26,6 +13,21 @@ import { MACOS_RELEASE_URL } from '../data/downloads';
         </svg>
         <span class="sr-only" data-theme-label>Switch color theme</span>
       </button>
+      <a class="site-header__download" href="#download" data-glass="button">
+        Download
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2" /></svg>
+      </a>
+      <button class="menu-toggle" type="button" data-glass="quiet" data-menu-toggle aria-label="Navigation menu" aria-controls="navigation" aria-expanded="false" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8h16M4 16h16" /></svg>
+      </button>
     </div>
+    <nav class="site-header__nav" aria-label="Primary navigation" id="navigation" data-mobile-glass>
+      <a href="#workflows">Workflows</a>
+      <a href="#sidebar">Sidebar</a>
+      <a href="#inspector">Inspector</a>
+      <a href="#tabs">Tabs</a>
+      <a href="#companions">Companions</a>
+      <a href="#security">Security</a>
+    </nav>
   </div>
 </header>

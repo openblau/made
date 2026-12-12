@@ -1,0 +1,69 @@
+---
+import { COPILOT_TESTFLIGHT_URL, DRONE_SETUP_URL, MACOS_RELEASE_URL, WALKIE_TESTFLIGHT_URL } from '../data/downloads';
+
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+const apps = [
+  { name: 'Pilot', platform: 'macOS 26+', action: 'Download', href: MACOS_RELEASE_URL },
+  { name: 'Copilot', platform: 'iPad', action: 'TestFlight', href: COPILOT_TESTFLIGHT_URL, qr: 'copilot' },
+  { name: 'Walkie', platform: 'iPhone', action: 'TestFlight', href: WALKIE_TESTFLIGHT_URL, qr: 'walkie' },
+  { name: 'Trigger', platform: 'Apple Watch', action: 'Get via Walkie', href: WALKIE_TESTFLIGHT_URL, qr: 'walkie' },
+  { name: 'Drone', platform: 'Second Mac', action: 'Setup guide', href: DRONE_SETUP_URL },
+];
+
+const packages = [
+  { name: 'Pilot', command: 'brew install --cask joeblau/hb/pilot' },
+  { name: 'Drone', command: 'brew install joeblau/hb/drone' },
+];
+---
+
+<section class="downloads section" id="download" aria-labelledby="downloads-title">
+  <h2 id="downloads-title" class="section-heading" data-reveal>Downloads</h2>
+  <div class="downloads__panel" data-glass="sky">
+    <ul class="downloads__apps">
+      {apps.map(({ name, platform, action, href, qr }) => (
+        <li>
+          <a class="downloads__app" data-glass="quiet" href={href} data-qr={qr} target="_blank" rel="noreferrer">
+            <img src={`${base}/apps/${name}.webp`} alt="" width="80" height="80" loading="lazy" />
+            <span class="downloads__label">
+              <strong>{name}</strong>
+              <span>{platform}</span>
+            </span>
+            <span class="downloads__action">
+              {action}
+              <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 12l8-8M4 4h8v8" /></svg>
+            </span>
+          </a>
+        </li>
+      ))}
+    </ul>
+    <details class="brew-install">
+      <summary>
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="2" y="4" width="20" height="16" rx="3" />
+          <path d="m6 9 3 3-3 3m6 0h5" />
+        </svg>
+        Install with Homebrew
+        <svg class="brew-install__chevron" viewBox="0 0 16 16" aria-hidden="true"><path d="m3 6 5 5 5-5" /></svg>
+      </summary>
+      <div class="brew-install__body">
+        <div class="brew-install__commands">
+          {packages.map(({ name, command }) => (
+            <div class="brew-install__block">
+              <code>{command}</code>
+              <button type="button" class="brew-install__copy" data-copy-command data-glass="quiet" hidden
+                aria-label={`Copy ${name} install command`} title={`Copy ${name} install command`}>
+                <svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true" fill="none"
+                  stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round">
+                  <g class="brew-install__glyph"><rect x="8" y="8" width="12" height="13" rx="2.5" /><path d="M15.5 5V4.5A1.5 1.5 0 0 0 14 3H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2" /></g>
+                  <path class="brew-install__check" d="m5 12 4.5 4.5L19 7" />
+                </svg>
+              </button>
+            </div>
+          ))}
+        </div>
+        <p>Available with the next packaged release.</p>
+        <span class="sr-only" role="status" data-copy-status></span>
+      </div>
+    </details>
+  </div>
+</section>

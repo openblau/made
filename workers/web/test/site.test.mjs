@@ -18,18 +18,25 @@ test('the built landing page renders every product section and download', async 
   assert.match(html, /<section class="hero" id="top" aria-labelledby="page-title" data-hero>/);
   assert.match(html, /<div class="cockpit-bg" aria-hidden="true">/);
   assert.match(html, /<canvas data-cockpit-scene>/);
-  assert.match(html, /<canvas data-cockpit-hud>/);
+  assert.match(html, /src="\/made\/pilot-cockpit.webp" data-cockpit-shell[^>]*loading="lazy"/);
+  assert.ok((await stat(`${dist}pilot-cockpit.webp`)).size > 0);
+  assert.match(html, /src="\/made\/pilot-gauges.webp" data-cockpit-gauges[^>]*loading="lazy"/);
+  assert.ok((await stat(`${dist}pilot-gauges.webp`)).size > 0);
+  assert.match(html, /src="\/made\/pilot-terrain.webp" data-cockpit-terrain[^>]*loading="lazy"/);
+  assert.ok((await stat(`${dist}pilot-terrain.webp`)).size > 0);
   assert.match(html, /<h1 id="page-title">/);
-  for (const product of ['Pilot', 'Copilot', 'Walkie', 'Trigger']) {
+  for (const product of ['Pilot', 'Copilot', 'Walkie', 'Trigger', 'Drone']) {
     assert.ok(html.includes(`src="/made/apps/${product}.webp"`));
     assert.ok((await stat(`${dist}apps/${product}.webp`)).size > 0);
   }
-  for (const id of ['workflows', 'capabilities', 'companions', 'security', 'download']) {
+  for (const id of ['workflows', 'capabilities', 'sidebar', 'inspector', 'tabs', 'companions', 'security', 'download']) {
     assert.match(html, new RegExp(`id="${id}"`), `missing #${id}`);
   }
   assert.match(html, />Download for macOS<\/span>/);
   assert.match(html, />Download for iOS<\/span>/);
   assert.match(html, />Download for iPad<\/span>/);
+  assert.match(html, /href="https:\/\/github\.com\/joeblau\/made\/blob\/main\/docs\/drone-rollout\.md#quick-bootstrap-one-step"/);
+  assert.match(html, /class="site-footer__wordmark" aria-hidden="true">made<span>\.<\/span>/);
   assert.match(html, /href="https:\/\/testflight\.apple\.com\/join\/Q2G2q5ts"/);
   assert.match(html, /href="https:\/\/testflight\.apple\.com\/join\/NsVkk4Rq"/);
   assert.match(html, /<dialog class="qr-dialog" data-qr-dialog/);
@@ -41,16 +48,83 @@ test('the built landing page renders every product section and download', async 
   assert.match(html, /macOS 26\+/);
   assert.match(html, /data-theme-toggle/);
   assert.match(html, /src="\/made\/theme-init\.js"/);
-  assert.equal((html.match(/data-theme-picture/g) ?? []).length, 15, 'desktop and mobile product images follow the selected theme');
-  assert.equal((html.match(/data-appearance="dark"/g) ?? []).length, 15);
+  assert.match(html, /src="\/made\/pilot-sky.webp"/);
+  assert.equal((html.match(/data-workflow-jump=/g) ?? []).length, 4);
+  assert.equal((html.match(/data-workflow-slide=/g) ?? []).length, 4);
   assert.doesNotMatch(html, /title="Coming soon"/);
 });
 
+test('the header leads to one app directory in the cockpit sky with shared TestFlight installs', async () => {
+  const html = await readFile(`${dist}made/index.html`, 'utf8');
+  assert.match(html, /class="site-header__download" href="#download"/);
+  assert.equal(html.split('id="download"').length, 2);
+  const [before, rest] = html.split('id="download"');
+  const downloads = rest.split('</section>')[0];
+  assert.ok(before.includes('site-footer__flight'));
+  assert.doesNotMatch(downloads, /pilot-sky\.webp/);
+  assert.match(rest, /data-cockpit-scene.*site-footer__wordmark/s);
+
+  const links = [...downloads.matchAll(/<a [^>]*href="([^"]+)"([^>]*)>.*?<strong>([^<]+)<\/strong>.*?<\/a>/gs)];
+  const apps = Object.fromEntries(links.map(([markup, href, attrs, name]) => [name, { markup, href, attrs }]));
+  assert.deepEqual(Object.keys(apps), ['Pilot', 'Copilot', 'Walkie', 'Trigger', 'Drone']);
+  assert.match(apps.Pilot.href, /\/releases\/latest$/);
+  assert.match(apps.Drone.href, /drone-rollout\.md#quick-bootstrap-one-step$/);
+  assert.match(apps.Copilot.attrs, /data-qr="copilot"/);
+  assert.match(apps.Walkie.attrs, /data-qr="walkie"/);
+  assert.match(apps.Trigger.attrs, /data-qr="walkie"/);
+  assert.equal(apps.Trigger.href, apps.Walkie.href);
+  assert.match(apps.Trigger.markup, /Get via Walkie/);
+
+  const brew = downloads.match(/<details class="brew-install">(.*?)<\/details>/s)?.[1];
+  assert.ok(brew);
+  assert.ok(brew.includes('brew install --cask joeblau/hb/pilot'));
+  assert.ok(brew.includes('brew install joeblau/hb/drone'));
+  assert.equal((brew.match(/data-copy-command/g) ?? []).length, 2);
+});
+
+test('the landing page groups sidebar tools, inspector panels, and new tab choices as in Pilot', async () => {
+  const html = await readFile(`${dist}made/index.html`, 'utf8');
+  const section = (id) => {
+    assert.ok(html.includes(`href="#${id}"`));
+    return html.split(`id="${id}"`)[1].split('</section>')[0];
+  };
+  const sidebar = section('sidebar');
+  const controls = [...sidebar.matchAll(/aria-controls="(sidebar-[\w-]+)"[^>]*>.*?<\/svg>\s*([^<]+)<\/button>/gs)];
+  assert.deepEqual(controls.map(([, , label]) => label.trim()), ['Notes', 'Remote Desktop', 'Docker', 'Agentic Use', 'Runners', 'Mock-ups']);
+  for (const [, id] of controls) assert.ok(sidebar.includes(`<figure id="${id}"`));
+  for (const showcase of [section('workflows'), sidebar]) {
+    assert.match(showcase, /role="tablist" data-glass-host/);
+    const selected = [...showcase.matchAll(/aria-controls="([^"]+)"[^>]*aria-selected="true"/g)];
+    const initial = [...showcase.matchAll(/<figure id="([^"]+)"[^>]*data-initial="true"/g)];
+    assert.equal(selected.length, 1);
+    assert.equal(initial.length, 1);
+    assert.equal(initial[0][1], selected[0][1]);
+  }
+  const panels = [...section('inspector').matchAll(/<h3>([^<]+)<\/h3>/g)];
+  assert.deepEqual(panels.map(([, title]) => title), ['Actions', 'Tasks', 'PRs', 'Usage']);
+  const tabs = section('tabs');
+  const choices = [...tabs.matchAll(/<dt>.*?<\/svg>\s*([^<]+)<\/dt>/gs)];
+  assert.deepEqual(choices.map(([, label]) => label.trim()), ['Terminal', 'Agent Chat', 'Editor', 'Files', 'Browser', 'Simulator', 'Device', 'Android']);
+  assert.match(tabs, /workspace folder in Finder/);
+});
+
 test('every selected native capture ships in both appearances', async () => {
-  const scenes = ['workspace', 'editor', 'browser', 'device', 'actions', 'runners', 'agentic-use', 'docker', 'remote-desktop', 'tasks'];
+  const scenes = ['workspace', 'browser', 'actions', 'agentic-use', 'notes', 'remote-desktop', 'docker', 'runners',
+    'mockups', 'tasks', 'pull-requests', 'usage', 'editor', 'device'];
+  const html = await readFile(`${dist}made/index.html`, 'utf8');
+  // Actions and Agentic Use appear in the workflow tour and again in their own sections.
+  const captures = [...scenes, 'actions', 'agentic-use'];
+  assert.equal((html.match(/data-theme-picture/g) ?? []).length, captures.length);
+  for (const appearance of ['light', 'dark']) {
+    const images = [...html.matchAll(new RegExp(`/cockpit-([a-z-]+)-${appearance}\\.png`, 'g'))];
+    assert.deepEqual(images.map(([, name]) => name).sort(), [...captures].sort());
+  }
+  assert.equal((html.match(/data-appearance="dark"/g) ?? []).length, captures.length);
   for (const scene of scenes) {
     for (const appearance of ['light', 'dark']) {
       const path = `${dist}screenshots/cockpit/cockpit-${scene}-${appearance}.png`;
+      const attr = appearance === 'light' ? 'src' : 'srcset';
+      assert.ok(html.includes(`${attr}="/made/screenshots/cockpit/cockpit-${scene}-${appearance}.png"`));
       assert.ok((await stat(path)).size > 100_000, `${scene} ${appearance} ships as a real capture`);
     }
   }
@@ -81,7 +155,19 @@ test('the stylesheet serves both color schemes without decorative strokes', asyn
   assert.match(html, /<meta name="theme-color" data-theme-color="dark" media="\(prefers-color-scheme: dark\)"/);
 });
 
-test('Three.js and optional interactions stay out of the critical script graph', async () => {
+test('the landing page marks glass surfaces and ships the renderer license', async () => {
+  const html = await readFile(`${dist}made/index.html`, 'utf8');
+  for (const [name, count] of [['inspector-card', 4], ['tab-group', 2], ['companion-card', 4]]) {
+    const cards = html.match(new RegExp(`class="${name}(?: [^"]*)?" data-glass="card"`, 'g'));
+    assert.equal(cards?.length, count, name);
+  }
+  assert.match(html, /class="site-header__inner" data-glass="bar"/);
+  assert.match(html, /data-glass="button"[^>]*href="https:\/\/github\.com\/joeblau\/made"/);
+  assert.match(html, /class="downloads__panel" data-glass="sky"/);
+  assert.match(await readFile(`${dist}licenses/liquid-glass.txt`, 'utf8'), /MIT License/);
+});
+
+test('Three.js, glass and optional interactions stay out of the critical script graph', async () => {
   const { analyzeScripts } = await import('../scripts/script-graph.mjs');
   const graph = await analyzeScripts(dist, '/made', { compress: false });
   assert.ok(graph.initial.files.length >= 4, 'theme, site, and cockpit bootstraps are initial');
@@ -93,10 +179,14 @@ test('Three.js and optional interactions stay out of the critical script graph',
   const scene = graph.deferred.files.filter(({ url }) => /THREE\.WebGLRenderer/.test(graph.sourceOf(url)));
   assert.equal(scene.length, 1, 'exactly one deferred chunk carries the cockpit scene');
   assert.match(scene[0].url, /^\/made\/_astro\/f35-cockpit\.[\w-]+\.js$/);
+  const glass = graph.deferred.files.filter(({ url }) => /\/glass-controls\.[\w-]+\.js$/.test(url));
+  assert.equal(glass.length, 1, 'the glass renderer is a separate deferred import');
+  assert.match(graph.sourceOf(glass[0].url), /radialBend/);
   assert.ok(graph.deferred.files.some(({ url }) => /\/interactions\.[\w-]+\.js$/.test(url)));
   for (const page of ['index.html', 'made/index.html']) {
     const html = await readFile(`${dist}${page}`, 'utf8');
     assert.ok(!html.includes(scene[0].url), `${page} never preloads the scene`);
+    assert.ok(!html.includes(glass[0].url), `${page} never preloads the glass renderer`);
   }
 });
 

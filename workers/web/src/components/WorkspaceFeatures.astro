@@ -1,0 +1,128 @@
+---
+import PilotScreenshot from './PilotScreenshot.astro';
+
+const inspector = [
+  {
+    title: 'Actions',
+    scene: 'actions',
+    description: 'Follow GitHub Actions runs and trace a failed build to its commit.',
+    alt: 'Pilot Actions with recent workflow results, branches, and commit IDs',
+  },
+  {
+    title: 'Tasks',
+    scene: 'tasks',
+    description: 'Check assigned GitHub issues and see who’s working on each one.',
+    alt: 'Pilot Tasks showing assigned issues for the Orbit project',
+  },
+  {
+    title: 'PRs',
+    scene: 'pull-requests',
+    description: 'Scan open pull requests, their authors, and the branches under review.',
+    alt: 'Pilot PRs listing open and draft pull requests for Orbit',
+  },
+  {
+    title: 'Usage',
+    scene: 'usage',
+    description: 'Check plan limits and remaining credits for each agent provider.',
+    alt: 'Pilot Usage showing subscription limits and credit balances by provider',
+  },
+];
+
+const tabGroups = [
+  {
+    scene: 'editor',
+    alt: 'Pilot editor with Atlas API source code beside passing tests in a terminal',
+    items: [
+      {
+        title: 'Terminal',
+        icon: 'M4 4h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2ZM6 9l3 3-3 3m6 0h5',
+        description: 'Run shell commands, tests, and local servers.',
+      },
+      {
+        title: 'Agent Chat',
+        icon: 'M14 14H8l-5 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v6a3 3 0 0 1-3 3ZM8 8h5M9 17a2 2 0 0 0 2 2h6l4 3V10a2 2 0 0 0-1-2',
+        description: 'Choose Agentic in Terminal to chat with Claude, Codex, or another coding agent.',
+      },
+      {
+        title: 'Editor',
+        icon: 'M9 3H8a3 3 0 0 0-3 3v3a3 3 0 0 1-3 3 3 3 0 0 1 3 3v3a3 3 0 0 0 3 3h1M15 3h1a3 3 0 0 1 3 3v3a3 3 0 0 0 3 3 3 3 0 0 0-3 3v3a3 3 0 0 1-3 3h-1',
+        description: 'Edit source files beside the output of your tests.',
+      },
+      {
+        title: 'Files',
+        icon: 'M2 7V5a2 2 0 0 1 2-2h5l3 3h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V7Zm0 2h20',
+        description: 'Open the workspace folder in Finder from the new tab menu.',
+      },
+    ],
+  },
+  {
+    scene: 'device',
+    alt: 'Pilot showing a browser preview beside the same project on a connected iPhone',
+    items: [
+      {
+        title: 'Browser',
+        icon: 'M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM16.5 7.5l-3 6-6 3 3-6z',
+        description: 'Preview a local site in WebKit or Chromium.',
+      },
+      {
+        title: 'Simulator',
+        icon: 'M22 16V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v1m7 11h9a2 2 0 0 0 2-2M3 10h4a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1Zm2 8h.1M13 15h3',
+        description: 'Try a build on a simulated iPhone or iPad without plugging in a device.',
+      },
+      {
+        title: 'Device',
+        icon: 'M7 4a2 2 0 0 1 2-2h6a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H9a2 2 0 0 1-2-2ZM11 5h2m-2 14h2',
+        description: 'Mirror a connected iPhone or iPad next to your code.',
+      },
+      {
+        title: 'Android',
+        icon: 'M5 5l2.5 3M19 5l-2.5 3M2 17a10 10 0 0 1 20 0Zm6-5h.1m7.9 0h.1',
+        description: 'Connect an Android device or launch an emulator from the same workspace.',
+      },
+    ],
+  },
+];
+---
+
+<section class="section" id="inspector" aria-labelledby="inspector-title">
+  <div class="section-heading" data-reveal>
+    <p class="eyebrow">Alongside your code</p>
+    <h2 id="inspector-title">Project inspector</h2>
+  </div>
+  <div class="inspector-grid">
+    {inspector.map((panel) => (
+      <article class="inspector-card" data-glass="card" data-capture>
+        <h3>{panel.title}</h3>
+        <p>{panel.description}</p>
+        <PilotScreenshot scene={panel.scene} alt={panel.alt} />
+      </article>
+    ))}
+  </div>
+</section>
+
+<section class="section" id="tabs" aria-labelledby="tabs-title">
+  <div class="section-heading" data-reveal>
+    <p class="eyebrow">Your workspace</p>
+    <h2 id="tabs-title">Tabs and split views</h2>
+  </div>
+  <div class="tab-groups">
+    {tabGroups.map((group) => (
+      <div class="tab-group" data-glass="card" data-capture>
+        <div class="tab-group__visual">
+          <PilotScreenshot scene={group.scene} alt={group.alt} />
+        </div>
+        <dl>
+          {group.items.map((item) => (
+            <div>
+              <dt>
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d={item.icon} /></svg>
+                {item.title}
+              </dt>
+              <dd>{item.description}</dd>
+            </div>
+          ))}
+        </dl>
+      </div>
+    ))}
+  </div>
+</section>

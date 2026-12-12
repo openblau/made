@@ -2,31 +2,37 @@ import { afterLoadAndIdle } from './cockpit-loader.js';
 import { initQrDownload } from './qr-download.js';
 import { initTheme } from './theme.js';
 
+function initMenu() {
+  const header = document.querySelector('[data-site-header]');
+  const menu = header?.querySelector('[data-menu-toggle]');
+  if (!menu) return;
+  menu.hidden = false;
+  const close = () => menu.setAttribute('aria-expanded', 'false');
+  menu.addEventListener('click', () => {
+    menu.setAttribute('aria-expanded', String(menu.getAttribute('aria-expanded') !== 'true'));
+  });
+  document.addEventListener('click', (event) => {
+    if (!header.contains(event.target) || event.target.closest('a')) close();
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.key !== 'Escape' || menu.getAttribute('aria-expanded') !== 'true') return;
+    close();
+    menu.focus();
+  });
+  header.addEventListener('focusout', (event) => {
+    if (!header.contains(event.relatedTarget)) close();
+  });
+}
+
 export function initSite() {
+  initMenu();
   initTheme();
   initQrDownload();
-  const status = document.querySelector('[data-copy-status]');
-  for (const button of document.querySelectorAll('[data-copy-command]')) {
-    const code = button.closest('.brew-install__block').querySelector('code');
-    let reset;
-    button.hidden = false;
-    button.addEventListener('click', async () => {
-      clearTimeout(reset);
-      try {
-        await navigator.clipboard.writeText(code.textContent);
-        button.dataset.copied = '';
-        status.textContent = `Copied ${code.textContent}`;
-      } catch {
-        const selection = window.getSelection();
-        selection.selectAllChildren(code);
-        delete button.dataset.copied;
-        status.textContent = 'Command selected. Use your device’s Copy action.';
-      }
-      reset = setTimeout(() => { delete button.dataset.copied; }, 2000);
-    });
-  }
   afterLoadAndIdle(window)
     .then(() => import('./interactions.js'))
     .then(({ initInteractions }) => initInteractions())
-    .catch((error) => console.warn('Optional page interactions unavailable', error));
+    .catch((error) => {
+      delete document.documentElement.dataset.enhanced;
+      console.warn('Optional page interactions unavailable', error);
+    });
 }

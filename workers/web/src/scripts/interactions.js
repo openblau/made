@@ -1,3 +1,5 @@
+import { staticReason } from './cockpit-loader.js';
+
 export function clampIndex(value, length) {
   return Math.max(0, Math.min(Math.max(length - 1, 0), value));
 }
@@ -23,9 +25,30 @@ function initHeader() {
   update();
 }
 
-function initReveals(reducedMotion) {
-  const elements = [...document.querySelectorAll('[data-reveal]')];
-  if (reducedMotion || typeof IntersectionObserver !== 'function') {
+function initSky() {
+  const sky = document.querySelector('.hero__sky');
+  if (!sky || typeof IntersectionObserver !== 'function') return;
+  const observer = new IntersectionObserver(([entry]) => {
+    sky.toggleAttribute('data-paused', !entry.isIntersecting);
+  });
+  observer.observe(sky);
+}
+
+function initGlass() {
+  if (staticReason(window) || !window.IntersectionObserver || !window.ResizeObserver) return;
+  const simple = matchMedia('(prefers-reduced-motion: reduce), (prefers-contrast: more), (prefers-reduced-transparency: reduce), (forced-colors: active)');
+  function load() {
+    if (simple.matches) return;
+    simple.removeEventListener('change', load);
+    import('./glass-controls.ts').then(({ initGlassControls }) => initGlassControls(simple))
+      .catch((error) => console.warn('Using CSS glass', error));
+  }
+  simple.addEventListener('change', load);
+  load();
+}
+
+function revealOnce(elements, options) {
+  if (typeof IntersectionObserver !== 'function') {
     for (const element of elements) element.dataset.revealed = 'true';
     return;
   }
@@ -35,120 +58,141 @@ function initReveals(reducedMotion) {
       entry.target.dataset.revealed = 'true';
       observer.unobserve(entry.target);
     }
-  }, { threshold: 0.12, rootMargin: '0px 0px -7% 0px' });
+  }, options);
   for (const element of elements) observer.observe(element);
 }
 
-function initWorkflows(reducedMotion) {
-  const root = document.querySelector('[data-workflows]');
-  if (!root) return;
-  const slides = [...root.querySelectorAll('[data-workflow-slide]')];
-  const chapters = [...root.querySelectorAll('[data-workflow-chapter]')];
-  const jumps = [...root.querySelectorAll('[data-workflow-jump]')];
-  let active = -1;
-  const setActive = (value) => {
-    const index = clampIndex(value, chapters.length);
-    if (index === active) return;
-    active = index;
-    for (const [i, slide] of slides.entries()) {
-      slide.classList.toggle('is-active', i === index);
-      slide.setAttribute('aria-hidden', String(i !== index));
+function selectionGlass(root) {
+  const controls = root.querySelector('[role="tablist"]');
+  const glass = document.createElement('span');
+  glass.dataset.glassHighlight = '';
+  glass.className = 'selection-glass';
+  glass.setAttribute('aria-hidden', 'true');
+  const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+  const easing = getComputedStyle(root).getPropertyValue('--ease-in-out').trim();
+  let motion;
+  reduced.addEventListener('change', () => motion?.cancel());
+
+  return (button, animate) => {
+    if (glass.parentElement === button) return;
+    // Start from the visible glass, including a move interrupted mid-flight.
+    const from = animate && !reduced.matches && glass.isConnected && glass.getBoundingClientRect();
+    motion?.cancel();
+    button.append(glass);
+    // Nesting in the destination keeps the resting size and position exact
+    // when the sidebar wraps or the workflow labels change width.
+    if (controls.hasAttribute('data-lens')) {
+      controls.dispatchEvent(new Event('glass-select'));
+      return;
     }
-    for (const [i, chapter] of chapters.entries()) chapter.classList.toggle('is-active', i === index);
-    for (const [i, jump] of jumps.entries()) {
-      jump.classList.toggle('is-active', i === index);
-      jump.setAttribute('aria-pressed', String(i === index));
-    }
+    if (!from || !glass.animate) return;
+    const to = glass.getBoundingClientRect();
+    if (!to.width || !to.height) return;
+    const dx = from.left - to.left + (from.width - to.width) / 2;
+    const dy = from.top - to.top + (from.height - to.height) / 2;
+    const stretchX = Math.min(0.12, Math.abs(dx) / to.width * 0.08);
+    const stretchY = Math.min(0.18, Math.abs(dy) / to.height * 0.1);
+    motion = glass.animate([
+      { transform: `translate(${dx}px, ${dy}px) scale(${from.width / to.width}, ${from.height / to.height})` },
+      { transform: `translate(${dx / 2}px, ${dy / 2}px) scale(${1 + stretchX}, ${1 + stretchY})` },
+      { transform: 'translate(0, 0) scale(1, 1)' },
+    ], { duration: 280, easing });
   };
-  root.dataset.enhanced = 'true';
-  setActive(0);
-  for (const [index, jump] of jumps.entries()) {
-    jump.addEventListener('click', () => {
-      setActive(index);
-      chapters[index]?.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth', block: 'center' });
+}
+
+function initShowcase(root) {
+  const buttons = [...root.querySelectorAll('button[aria-controls]')];
+  const slides = buttons.map((button) => document.getElementById(button.getAttribute('aria-controls')));
+  const moveGlass = selectionGlass(root);
+  const select = (index, animate = false) => {
+    slides.forEach((slide, i) => { slide.hidden = i !== index; });
+    buttons.forEach((button, i) => {
+      button.setAttribute('aria-selected', String(i === index));
+      button.tabIndex = i === index ? 0 : -1;
+    });
+    moveGlass(buttons[index], animate);
+  };
+
+  for (const [index, button] of buttons.entries()) {
+    button.id = slides[index].id + '-tab';
+    slides[index].setAttribute('role', 'tabpanel');
+    slides[index].setAttribute('aria-labelledby', button.id);
+    button.addEventListener('click', (event) => select(index, event.detail > 0));
+    button.addEventListener('keydown', (event) => {
+      const destinations = {
+        ArrowLeft: index - 1,
+        ArrowRight: index + 1,
+        ArrowUp: index - 1,
+        ArrowDown: index + 1,
+        Home: 0,
+        End: buttons.length - 1,
+      };
+      if (!Object.hasOwn(destinations, event.key)) return;
+      event.preventDefault();
+      const next = clampIndex(destinations[event.key], buttons.length);
+      select(next);
+      buttons[next].focus();
     });
   }
-  if (typeof IntersectionObserver !== 'function') return;
-  const observer = new IntersectionObserver((entries) => {
-    for (const entry of entries) {
-      if (entry.isIntersecting) setActive(chapters.indexOf(entry.target));
-    }
-  }, { rootMargin: '-32% 0px -46% 0px', threshold: 0 });
-  for (const chapter of chapters) observer.observe(chapter);
+  // Keep direct links to individual workflows and sidebar tools working.
+  const fromHash = () => {
+    const index = slides.findIndex((slide) => '#' + slide.id === location.hash);
+    if (index < 0) return;
+    select(index);
+    root.closest('section').scrollIntoView({ behavior: 'instant' });
+  };
+  select(buttons.findIndex((button) => button.getAttribute('aria-selected') === 'true'));
+  fromHash();
+  window.addEventListener('hashchange', fromHash);
 }
 
-function initRail(reducedMotion) {
-  const rail = document.querySelector('[data-capability-rail]');
-  if (!rail) return;
-  const previous = document.querySelector('[data-rail-previous]');
-  const next = document.querySelector('[data-rail-next]');
-  const firstCard = rail.firstElementChild;
-  if (!(firstCard instanceof HTMLElement)) return;
-  const move = (direction) => {
-    const gap = Number.parseFloat(getComputedStyle(rail).columnGap) || 0;
-    rail.scrollBy({ left: direction * (firstCard.getBoundingClientRect().width + gap), behavior: reducedMotion ? 'auto' : 'smooth' });
-  };
-  let atStart;
-  let atEnd;
-  const update = () => {
-    const nextAtStart = rail.scrollLeft <= 4;
-    const nextAtEnd = rail.scrollLeft + rail.clientWidth >= rail.scrollWidth - 4;
-    if (previous && nextAtStart !== atStart) previous.disabled = nextAtStart;
-    if (next && nextAtEnd !== atEnd) next.disabled = nextAtEnd;
-    atStart = nextAtStart;
-    atEnd = nextAtEnd;
-  };
-  previous?.addEventListener('click', () => move(-1));
-  next?.addEventListener('click', () => move(1));
-  rail.addEventListener('keydown', (event) => {
-    if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
-      event.preventDefault();
-      move(event.key === 'ArrowLeft' ? -1 : 1);
-    } else if (event.key === 'Home' || event.key === 'End') {
-      event.preventDefault();
-      rail.scrollTo({ left: event.key === 'Home' ? 0 : rail.scrollWidth, behavior: reducedMotion ? 'auto' : 'smooth' });
-    }
+function initPreview() {
+  const dialog = document.querySelector('[data-preview]');
+  if (!dialog?.showModal) return;
+  const viewport = dialog.querySelector('.preview__image');
+  const zoom = dialog.querySelector('[data-zoom]');
+  for (const button of document.querySelectorAll('[data-expand]')) {
+    const source = button.closest('.product-shot').querySelector('img');
+    button.hidden = false;
+    button.addEventListener('click', () => {
+      const image = new Image();
+      image.src = source.currentSrc || source.src;
+      image.alt = source.alt;
+      viewport.replaceChildren(image);
+      zoom.setAttribute('aria-pressed', 'false');
+      dialog.showModal();
+    });
+  }
+  zoom.addEventListener('click', () => {
+    zoom.setAttribute('aria-pressed', String(zoom.getAttribute('aria-pressed') !== 'true'));
   });
-  let queued = false;
-  rail.addEventListener('scroll', () => {
-    if (queued) return;
-    queued = true;
-    requestAnimationFrame(() => { queued = false; update(); });
-  }, { passive: true });
-  window.addEventListener('resize', update, { passive: true });
-  update();
+  dialog.querySelector('[data-close]').addEventListener('click', () => dialog.close());
+  dialog.addEventListener('click', (event) => {
+    if (event.target === dialog) dialog.close();
+  });
 }
 
-function initHeroParallax(reducedMotion) {
-  const hero = document.querySelector('[data-hero]');
-  const stage = document.querySelector('[data-hero-stage]');
-  if (reducedMotion || !hero || !stage || typeof stage.animate !== 'function') return;
-  const animation = stage.animate(
-    [
-      { transform: 'perspective(1400px) rotateX(7deg) translateY(3rem) scale(0.95)' },
-      { transform: 'perspective(1400px) rotateX(0deg) translateY(0) scale(1)' },
-    ],
-    { duration: 1000, fill: 'both', easing: 'cubic-bezier(0.22, 1, 0.36, 1)' },
-  );
-  animation.pause();
-  let queued = false;
-  let previousProgress = -1;
-  const update = () => {
-    const rect = hero.getBoundingClientRect();
-    const progress = Math.max(0, Math.min(1, -rect.top / (window.innerHeight * 0.8)));
-    if (progress !== previousProgress) {
-      previousProgress = progress;
-      animation.currentTime = progress * 1000;
-    }
-    queued = false;
-  };
-  window.addEventListener('scroll', () => {
-    if (queued) return;
-    queued = true;
-    requestAnimationFrame(update);
-  }, { passive: true });
-  window.addEventListener('resize', update, { passive: true });
-  update();
+function initCopyCommands() {
+  const status = document.querySelector('[data-copy-status]');
+  for (const button of document.querySelectorAll('[data-copy-command]')) {
+    const code = button.closest('.brew-install__block').querySelector('code');
+    let reset;
+    button.hidden = false;
+    button.addEventListener('click', async () => {
+      clearTimeout(reset);
+      try {
+        await navigator.clipboard.writeText(code.textContent);
+        button.dataset.copied = '';
+        status.textContent = `Copied ${code.textContent}`;
+      } catch {
+        const selection = window.getSelection();
+        selection.selectAllChildren(code);
+        delete button.dataset.copied;
+        status.textContent = 'Command selected. Use your device’s Copy action.';
+      }
+      reset = setTimeout(() => { delete button.dataset.copied; }, 2000);
+    });
+  }
 }
 
 export function initInteractions() {
@@ -156,8 +200,15 @@ export function initInteractions() {
   document.documentElement.dataset.enhanced = 'true';
   document.documentElement.dataset.motion = reducedMotion ? 'reduced' : 'ready';
   initHeader();
-  initReveals(reducedMotion);
-  initWorkflows(reducedMotion);
-  initRail(reducedMotion);
-  initHeroParallax(reducedMotion);
+  initSky();
+  if (!reducedMotion) {
+    revealOnce(document.querySelectorAll('[data-reveal]'), { threshold: 0.12, rootMargin: '0px 0px -7% 0px' });
+  }
+  for (const root of document.querySelectorAll('[data-showcase]')) initShowcase(root);
+  initPreview();
+  // Avoid fetching all the full-resolution workspace images on first paint.
+  revealOnce(document.querySelectorAll('[data-capture]'), { rootMargin: '240px 0px' });
+  initCopyCommands();
+  // Links and tabs work immediately, including without WebGL.
+  initGlass();
 }
