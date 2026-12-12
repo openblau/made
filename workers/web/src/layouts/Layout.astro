@@ -1,6 +1,4 @@
 ---
-import '@fontsource-variable/geist/wght.css';
-// Only the Latin subset is preloaded; other subsets stay behind unicode-range.
 import geistLatin from '@fontsource-variable/geist/files/geist-latin-wght-normal.woff2?url';
 
 interface Props {
@@ -21,12 +19,14 @@ const socialImage = new URL(`${base}og.jpg`, Astro.site).href;
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
     <meta name="description" content={description} />
     <meta name="generator" content={Astro.generator} />
-    <meta name="theme-color" data-theme-color="light" media="(prefers-color-scheme: light)" content="#f4f3ef" />
-    <meta name="theme-color" data-theme-color="dark" media="(prefers-color-scheme: dark)" content="#0a0b0b" />
-    <script is:inline src={`${base}theme-init.js`}></script>
+    <meta name="theme-color" data-theme-color="light" media="(prefers-color-scheme: light)" content="#afcff5" />
+    <meta name="theme-color" data-theme-color="dark" media="(prefers-color-scheme: dark)" content="#0a1b39" />
     <link rel="preload" as="font" type="font/woff2" crossorigin href={geistLatin} />
+    <link rel="preload" as="image" fetchpriority="high" href={`${base}pilot-sky.webp`} />
+    <script is:inline src={`${base}theme-init.js`} data-workspace={`${base}screenshots/cockpit/cockpit-workspace-`}></script>
     <link rel="icon" type="image/svg+xml" href={`${base}favicon.svg`} />
     <link rel="canonical" href="https://blau.app/made" />
     <meta property="og:type" content="website" />

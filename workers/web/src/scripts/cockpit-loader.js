@@ -2,11 +2,10 @@
  * Defers the decorative cockpit scene until the landing page is usable.
  * Three.js and the scene ship as a separate chunk fetched by dynamic import
  * after the load event and an idle period. Until it renders (and forever when
- * it is skipped or fails) the background is the themed page color plus the
- * vignette scrim, styled from data-cockpit-state on the container:
+ * it is skipped or fails) the two source images provide a static view.
  *
  *   pending - waiting to load or initialize
- *   ready   - the scene initialized; canvases fade in
+ *   ready   - the scene initialized and the canvas fades in
  *   static  - deliberate fallback: Save-Data, 2G, no WebGL, or a load failure
  */
 
@@ -54,10 +53,28 @@ export function afterLoadAndIdle(win = window) {
   });
 }
 
+// requestIdleCallback can run between two scroll frames. Wait for scrolling
+// to settle before the first Three.js draw compiles shaders and uploads textures.
+export function afterScroll(win = window) {
+  return new Promise(resolve => {
+    let timer;
+    const done = () => {
+      win.removeEventListener('scroll', restart);
+      resolve();
+    };
+    const restart = () => {
+      win.clearTimeout(timer);
+      timer = win.setTimeout(done, 120);
+    };
+    win.addEventListener('scroll', restart, { passive: true });
+    restart();
+  });
+}
+
 /**
  * Loads and starts the scene unless this visit gets the static fallback.
  * `load` returns the scene module; its `initPilot(root)` returns a truthy
- * value once the scene is running, or null when its canvases are missing or
+ * value once the scene is running, or null when its canvas is missing or
  * WebGL turned out to be unavailable.
  */
 export async function startPilot(root, env) {
@@ -76,7 +93,7 @@ export async function startPilot(root, env) {
       return 'no-webgl';
     }
     const { initPilot } = await env.load();
-    const started = initPilot(root);
+    const started = await initPilot(root);
     root.dataset.cockpitState = started ? 'ready' : 'static';
     return started ? 'ready' : 'no-webgl';
   } catch (error) {
@@ -91,10 +108,21 @@ export function loadPilotWhenIdle() {
   if (!(root instanceof HTMLElement)) return Promise.resolve('missing');
   return startPilot(root, {
     navigator,
-    reducedMotion: () => matchMedia('(prefers-reduced-motion: reduce)').matches,
-    hasWebGL: () => probeWebGL(document),
+    hasWebGL: () => !!document.querySelector('[data-glass-ready]') || probeWebGL(document),
     whenReady: () => afterLoadAndIdle(window),
-    load: () => import('./f35-cockpit.js'),
+    load: async () => {
+      const [scene] = await Promise.all([
+        import('./f35-cockpit.js'),
+        ...Array.from(root.querySelectorAll('img'), (image) => {
+          // The instrument texture is only used by WebGL. A hidden lazy image
+          // has no onscreen bounds to trigger a browser fetch on its own.
+          image.loading = 'eager';
+          return image.decode();
+        }),
+      ]);
+      await afterScroll();
+      return scene;
+    },
     // Decorative only: surface the failure for debugging, never to the user.
     reportError: (error) => console.warn('Pilot background unavailable', error),
   });

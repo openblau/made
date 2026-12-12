@@ -66,7 +66,7 @@ export function createPilotController({
   };
 }
 
-export function disposePilotResources(scene, environmentTarget, renderer) {
+export function pilotResources(scene) {
   const geometries = new Set();
   const materials = new Set();
   const textures = new Set();
@@ -89,7 +89,11 @@ export function disposePilotResources(scene, environmentTarget, renderer) {
       }
     }
   });
+  return { geometries, materials, textures, renderTargets, instancedMeshes };
+}
 
+export function disposePilotResources(scene, environmentTarget, renderer) {
+  const { geometries, materials, textures, renderTargets, instancedMeshes } = pilotResources(scene);
   // Instance attributes belong to the mesh, not its shared geometry.
   // Dispose while renderer listeners can still release their GPU buffers.
   for (const mesh of instancedMeshes) mesh.dispose();

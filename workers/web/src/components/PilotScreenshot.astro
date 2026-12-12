@@ -4,7 +4,7 @@ interface Props {
   alt: string;
   width?: number;
   height?: number;
-  loading?: 'eager' | 'lazy';
+  priority?: boolean;
   class?: string;
 }
 
@@ -13,7 +13,7 @@ const {
   alt,
   width = 2880,
   height = 1920,
-  loading = 'lazy',
+  priority = false,
   class: className,
 } = Astro.props;
 
@@ -21,17 +21,27 @@ if (!/^[a-z][a-z-]*$/.test(scene)) {
   throw new Error(`Invalid Pilot screenshot scene: ${scene}`);
 }
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
-const source = (theme: 'light' | 'dark') => `${base}/screenshots/cockpit/cockpit-${scene}-${theme}.png`;
+// The head starts the workspace download. Lazy loading keeps a hidden
+// OS variant from downloading when a saved theme takes precedence.
+const source = (theme: 'light' | 'dark') => `${base}/screenshots/cockpit/cockpit-${scene}-${theme}.webp`;
 ---
 
-<picture class:list={['product-shot', className]} data-theme-picture>
-  <source data-appearance="dark" media="(prefers-color-scheme: dark)" srcset={source('dark')} />
-  <img
-    src={source('light')}
-    {alt}
-    {width}
-    {height}
-    {loading}
-    decoding="async"
-  />
-</picture>
+<div class:list={['product-shot', className]}>
+  <picture data-theme-picture>
+    <source data-appearance="dark" media="(prefers-color-scheme: dark)" srcset={source('dark')} />
+    <img
+      src={source('light')}
+      {alt}
+      {width}
+      {height}
+      loading="lazy"
+      fetchpriority={priority ? 'high' : undefined}
+      decoding="async"
+    />
+  </picture>
+  <button type="button" data-expand aria-label={`Enlarge image of ${alt}`} aria-haspopup="dialog" hidden>
+    <span class="expand-icon" data-glass="button" data-glass-host>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4H4v5m0-5 6 6m5 10h5v-5m0 5-6-6" /></svg>
+    </span>
+  </button>
+</div>

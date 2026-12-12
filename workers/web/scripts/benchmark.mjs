@@ -19,7 +19,7 @@ import { dirname, extname, join, relative } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { fileURLToPath } from 'node:url';
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib';
-import { analyzeScripts } from './script-graph.mjs';
+import { analyzeScripts, isGlassScript } from './script-graph.mjs';
 
 const webRoot = fileURLToPath(new URL('..', import.meta.url));
 const distDir = join(webRoot, 'dist');
@@ -123,7 +123,7 @@ for (const [groupName, group] of [
 ]) {
   for (const item of group.files) {
     const rel = item.url.replace(/^\/made\//, '');
-    scriptGroupByRel.set(rel, groupName);
+    scriptGroupByRel.set(rel, groupName === 'deferred' && isGlassScript(item.url) ? 'glass' : groupName);
   }
 }
 
@@ -139,7 +139,7 @@ for (const fullPath of allFiles) {
   else if (ext === '.css') category = 'css';
   else if (ext === '.js' || ext === '.mjs') category = `js_${scriptGroupByRel.get(rel) ?? 'other'}`;
   else if (ext === '.woff2' || ext === '.woff') category = 'fonts';
-  else if (rel.startsWith('screenshots/cockpit/') && ext === '.png') category = 'cockpit_screenshots';
+  else if (rel.startsWith('screenshots/cockpit/') && ext === '.webp') category = 'cockpit_screenshots';
   else if (rel.startsWith('apps/') && ext === '.webp') category = 'app_webp';
   else if (ext === '.jpg' || ext === '.jpeg' || ext === '.png' || ext === '.webp' || ext === '.svg') category = 'other_images';
 
@@ -153,6 +153,7 @@ const categories = [
   'css',
   'js_initial',
   'js_deferred',
+  'js_glass',
   'js_unreferenced',
   'fonts',
   'app_webp',
@@ -185,28 +186,29 @@ function sumFiles(rels) {
 }
 
 const initialJsRels = fileRecords.filter((f) => f.category === 'js_initial').map((f) => f.rel);
-const deferredJsRels = fileRecords.filter((f) => f.category === 'js_deferred').map((f) => f.rel);
+const deferredJsRels = fileRecords.filter((f) => f.category === 'js_deferred' || f.category === 'js_glass').map((f) => f.rel);
 const cssRels = fileRecords.filter((f) => f.category === 'css').map((f) => f.rel);
 const latinFontRel = fileRecords.find((f) => f.category === 'fonts' && f.rel.includes('latin-wght'))?.rel;
-const lazyIconRels = ['apps/Copilot.webp', 'apps/Walkie.webp', 'apps/Trigger.webp'];
+const lazyIconRels = ['apps/Copilot.webp', 'apps/Walkie.webp', 'apps/Trigger.webp', 'apps/Drone.webp'];
 
 function themeTransfer(theme) {
-  const hero = `apps/Pilot-workspace-${theme}.webp`;
+  const hero = `screenshots/cockpit/cockpit-workspace-${theme}.webp`;
   const criticalRels = [
     'index.html',
     ...cssRels,
     ...initialJsRels,
     ...(latinFontRel ? [latinFontRel] : []),
     'apps/Pilot.webp',
+    'pilot-sky.webp',
     hero,
     'favicon.svg',
   ];
   const screenshotRels = fileRecords
-    .filter((f) => f.category === 'cockpit_screenshots' && f.rel.endsWith(`-${theme}.png`))
+    .filter((f) => f.category === 'cockpit_screenshots' && f.rel !== hero && f.rel.endsWith(`-${theme}.webp`))
     .map((f) => f.rel);
   const critical = sumFiles(criticalRels);
   const deferredJs = sumFiles(deferredJsRels);
-  const lazyMedia = sumFiles([...lazyIconRels, ...screenshotRels]);
+  const lazyMedia = sumFiles([...lazyIconRels, ...screenshotRels, 'pilot-cockpit.webp', 'pilot-gauges.webp', 'pilot-terrain.webp']);
   const fullScroll = {
     count: critical.count + deferredJs.count + lazyMedia.count,
     raw: critical.raw + deferredJs.raw + lazyMedia.raw,
@@ -251,14 +253,21 @@ addMetric(metrics, 'web.js.deferred_raw_bytes', categoryTotals.js_deferred.raw, 
   budget_utilization_pct: round((categoryTotals.js_deferred.raw / 600_000) * 100),
 });
 addMetric(metrics, 'web.js.deferred_gzip_bytes', categoryTotals.js_deferred.gzip, 'bytes', 'Web Deferred JS', 'Deferred idle-loaded JS gzip -9 bytes (budget: 150,000 B)', categoryTotals.js_deferred);
+addMetric(metrics, 'web.js.glass_raw_bytes', categoryTotals.js_glass.raw, 'bytes', 'Web Deferred JS', 'Liquid Glass renderer raw bytes', {
+  ...categoryTotals.js_glass,
+  budget_raw: 110_000,
+  budget_gzip: 40_000,
+  budget_utilization_pct: round((categoryTotals.js_glass.raw / 110_000) * 100),
+});
+addMetric(metrics, 'web.js.glass_gzip_bytes', categoryTotals.js_glass.gzip, 'bytes', 'Web Deferred JS', 'Liquid Glass renderer gzip -9 bytes', categoryTotals.js_glass);
 addMetric(metrics, 'web.js.unreferenced_raw_bytes', categoryTotals.js_unreferenced.raw, 'bytes', 'Web Dead Assets', 'Unreferenced JS uploaded to Workers Assets (unused React client entry)', categoryTotals.js_unreferenced);
-addMetric(metrics, 'web.media.cockpit_screenshots_raw_bytes', categoryTotals.cockpit_screenshots.raw, 'bytes', 'Web Media Footprint', 'All 20 cockpit PNG screenshots (2880x1920) total bytes', categoryTotals.cockpit_screenshots);
+addMetric(metrics, 'web.media.cockpit_screenshots_raw_bytes', categoryTotals.cockpit_screenshots.raw, 'bytes', 'Lossless WebP screenshots (2880x1920) total bytes', categoryTotals.cockpit_screenshots);
 addMetric(metrics, 'web.transfer.critical_dark_brotli_bytes', darkTransfer.critical.brotli, 'bytes', 'Web Transfer Payloads', 'Single-visit dark-theme first-paint/LCP critical transfer (Brotli-11)', darkTransfer.critical);
 addMetric(metrics, 'web.transfer.critical_light_brotli_bytes', lightTransfer.critical.brotli, 'bytes', 'Web Transfer Payloads', 'Single-visit light-theme first-paint/LCP critical transfer (Brotli-11)', lightTransfer.critical);
 addMetric(metrics, 'web.transfer.full_scroll_dark_brotli_bytes', darkTransfer.fullScroll.brotli, 'bytes', 'Web Transfer Payloads', 'Single-visit dark-theme full-page scroll transfer including screenshots & Three.js (Brotli-11)', darkTransfer.fullScroll);
 addMetric(metrics, 'web.transfer.full_scroll_light_brotli_bytes', lightTransfer.fullScroll.brotli, 'bytes', 'Web Transfer Payloads', 'Single-visit light-theme full-page scroll transfer including screenshots & Three.js (Brotli-11)', lightTransfer.fullScroll);
 
-// Measure f35-cockpit test runtime (3 Three.js scene inits) via node --test
+// Measure cockpit initialization, input and resource cleanup via node --test.
 const sceneTestStart = performance.now();
 const sceneRes = spawnSync('node', ['--test', 'test/f35-cockpit.test.mjs'], {
   cwd: webRoot,

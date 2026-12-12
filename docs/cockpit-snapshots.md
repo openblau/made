@@ -14,7 +14,7 @@ repository root:
 # List the scene IDs without building anything.
 apple/bin/capture-pilot-scenes.py --list
 
-# Build once, then export all 13 scenes in both appearances at 2×.
+# Build once, then export all 14 scenes in both appearances at 2×.
 bun run screenshots:cockpit
 
 # Iterate on selected scenes using the previous build.
@@ -65,6 +65,7 @@ complete website manifest. Build and capture logs live in
 | `docker` | Two Compose stacks, standalone services, and a stopped test container |
 | `agentic-use` | Thirty days of cost, token, and cache data across five providers |
 | `runners` | Eight macOS/Linux runners with idle, busy, and offline states |
+| `mockups` | Orbit in the Mock-ups studio, using the native still renderer for the 3D stage |
 | `actions` | Workflow successes and a failure in the inspector |
 | `tasks` | Assigned project tasks in the inspector |
 | `pull-requests` | Open and draft pull requests |
@@ -74,8 +75,8 @@ complete website manifest. Build and capture logs live in
 ## What is real and what is a fixture
 
 [SnapshotWorkbench](../apple/Tests/PilotTests/Snapshots/SnapshotWorkbench.swift)
-composes the production Notes editor, Docker view, runner cards, usage
-dashboard, and all five inspector panels. The capture-only sidebar, tab strips,
+composes the production Notes editor, Docker view, runner cards, Mock-ups
+studio, usage dashboard, and all four inspector panels. The capture-only sidebar, tab strips,
 window chrome, and
 terminal/editor/browser/remote/device surfaces are native AppKit stand-ins. They show
 fictional work; they are not live terminal emulation, browser rendering, VNC,
@@ -135,11 +136,12 @@ import PilotScreenshot from './PilotScreenshot.astro';
 />
 ```
 
-The component follows the operating system by default and the site's manual
-light/dark selection after the theme controller initializes. It respects the
-`/made` base path, reserves the image's aspect ratio, and lazy-loads by default.
-For a hero image use `loading="eager"`; for custom capture dimensions pass the
-actual pixel `width` and `height`.
+Astro generates full-resolution lossless WebP files from the PNGs at build
+time. The web tests compare the decoded pixels in both appearances. The
+component respects the `/made` base path and the site's theme preference.
+The head preloads the workspace in the selected appearance. Other captures
+load on approach. For custom dimensions pass the actual pixel `width` and
+`height`.
 
 The generated `index.html` gallery is a local review artifact, not a website
 page. Its inline filter script violates the website's Content Security Policy,

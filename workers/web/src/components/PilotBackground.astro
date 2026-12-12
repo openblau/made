@@ -1,15 +1,27 @@
+---
+const base = import.meta.env.BASE_URL.replace(/\/$/, '');
+---
+
 <div class="cockpit-bg" aria-hidden="true">
+  <img src={`${base}/pilot-sky.webp`} data-cockpit-sky alt="" width="1536" height="1024" loading="lazy" />
+  <img src={`${base}/pilot-cockpit.webp`} data-cockpit-shell alt="" width="1672" height="941" loading="lazy" />
+  <img src={`${base}/pilot-gauges.webp`} data-cockpit-gauges alt="" width="1536" height="1024" loading="lazy" hidden />
+  <img src={`${base}/pilot-terrain.webp`} data-cockpit-terrain alt="" width="800" height="800" loading="lazy" hidden />
   <canvas data-cockpit-scene></canvas>
-  <canvas data-cockpit-hud></canvas>
-  <div class="cockpit-bg__vignette"></div>
+  <div class="cockpit-bg__wash"></div>
 </div>
 
 <script>
-  // The scene is decorative, so the ~578KB three.js chunk must never compete
-  // with first paint: only this small loader is in the page's critical script
-  // graph. It fetches the scene by dynamic import after `load` on an idle
-  // slot, and keeps the themed background and scrim instead under Save-Data,
-  // 2G, missing WebGL2, or a failed fetch.
   import { loadPilotWhenIdle } from '../scripts/cockpit-loader.js';
-  loadPilotWhenIdle();
+
+  // Keep the decorative Three.js download off the page until the footer is near.
+  const background = document.querySelector('.cockpit-bg');
+  if (background && typeof IntersectionObserver === 'function') {
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting) return;
+      observer.disconnect();
+      loadPilotWhenIdle();
+    }, { rootMargin: '300px' });
+    observer.observe(background);
+  }
 </script>

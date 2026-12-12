@@ -23,11 +23,13 @@ export function initTheme() {
   const toggles = [...document.querySelectorAll('[data-theme-toggle]')];
   const pictures = [...document.querySelectorAll('[data-theme-picture]')];
   const colors = [...document.querySelectorAll('meta[data-theme-color]')];
+  const scheme = document.querySelector('meta[name="color-scheme"]');
   let current = normalizeTheme(root.dataset.theme) ?? storedTheme() ?? (system.matches ? 'dark' : 'light');
   let transitioning = false;
 
   const apply = (theme, persist) => {
     current = theme;
+    scheme.content = theme;
     root.dataset.theme = theme;
     root.dataset.themeSource = persist ? 'user' : 'system';
     if (persist) {

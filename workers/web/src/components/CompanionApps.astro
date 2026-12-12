@@ -1,6 +1,5 @@
 ---
-import { COPILOT_TESTFLIGHT_URL, WALKIE_TESTFLIGHT_URL } from '../data/downloads';
-import QrDownloadDialog from './QrDownloadDialog.astro';
+import { COPILOT_TESTFLIGHT_URL, DRONE_SETUP_URL, WALKIE_TESTFLIGHT_URL } from '../data/downloads';
 import AppleIcon from './ui/AppleIcon.astro';
 import Button from './ui/Button.astro';
 
@@ -8,18 +7,18 @@ const base = import.meta.env.BASE_URL.replace(/\/$/, '');
 ---
 
 <section class="companions section" id="companions" aria-labelledby="companions-title">
+  <div class="section-light" aria-hidden="true"></div>
   <div class="section-heading" data-reveal>
-    <p class="eyebrow">COMPANION APPS</p>
-    <h2 id="companions-title">Take Pilot<br /><span>beyond the Mac.</span></h2>
-    <p>Mark up a window on iPad, steer a session from iPhone, or send a command from your wrist.</p>
+    <p class="eyebrow">Companion apps</p>
+    <h2 id="companions-title">Beyond the Mac</h2>
   </div>
   <div class="companions__grid">
-    <article class="companion-card companion-card--copilot" data-reveal>
-      <div class="companion-card__topline"><img src={`${base}/apps/Copilot.webp`} alt="" width="80" height="80" loading="lazy" /><span class="eyebrow">iPad</span></div>
-      <div>
-        <h3>Copilot</h3>
-        <p>Mirror a Pilot window with low-latency video and send precise Pencil annotations back to the desktop.</p>
+    <article class="companion-card companion-card--copilot" data-glass="card" data-glass-host data-reveal>
+      <div class="companion-card__topline">
+        <img src={`${base}/apps/Copilot.webp`} alt="" width="80" height="80" loading="lazy" />
+        <div><h3>Copilot</h3><span class="eyebrow">iPad</span></div>
       </div>
+      <p>Mirror a Pilot window on iPad and mark it up with Apple Pencil. Your annotations appear back on the Mac.</p>
       <ul class="companion-card__features"><li>Pinch to zoom</li><li>Build dashboard</li><li>Split View and Stage Manager</li></ul>
       <Button
         rounded
@@ -33,12 +32,12 @@ const base = import.meta.env.BASE_URL.replace(/\/$/, '');
         <AppleIcon /><span>Download for iPad</span>
       </Button>
     </article>
-    <article class="companion-card companion-card--walkie" data-reveal>
-      <div class="companion-card__topline"><img src={`${base}/apps/Walkie.webp`} alt="" width="80" height="80" loading="lazy" /><span class="eyebrow">iPhone</span></div>
-      <div>
-        <h3>Walkie</h3>
-        <p>Move the Mac pointer from your phone, dictate a prompt, or message a paired peer.</p>
+    <article class="companion-card companion-card--walkie" data-glass="card" data-glass-host data-reveal>
+      <div class="companion-card__topline">
+        <img src={`${base}/apps/Walkie.webp`} alt="" width="80" height="80" loading="lazy" />
+        <div><h3>Walkie</h3><span class="eyebrow">iPhone</span></div>
       </div>
+      <p>Move the Mac pointer from your phone, dictate a prompt, or message a paired peer.</p>
       <ul class="companion-card__features"><li>Trackpad and dictation</li><li>Build Live Activities</li><li>Encrypted messages</li></ul>
       <Button
         rounded
@@ -52,14 +51,25 @@ const base = import.meta.env.BASE_URL.replace(/\/$/, '');
         <AppleIcon /><span>Download for iOS</span>
       </Button>
     </article>
-    <article class="companion-card companion-card--trigger" data-reveal>
-      <div class="companion-card__topline"><img src={`${base}/apps/Trigger.webp`} alt="" width="80" height="80" loading="lazy" /><span class="eyebrow">Apple Watch</span></div>
-      <div>
-        <h3>Trigger</h3>
-        <p>Tap Send to Walkie or use the watch’s double-tap gesture. Your paired iPhone sends Enter to the active terminal in Pilot.</p>
+    <article class="companion-card companion-card--trigger" data-glass="card" data-glass-host data-reveal>
+      <div class="companion-card__topline">
+        <img src={`${base}/apps/Trigger.webp`} alt="" width="80" height="80" loading="lazy" />
+        <div><h3>Trigger</h3><span class="eyebrow">Apple Watch</span></div>
       </div>
-      <p class="companion-card__included"><span class="status-dot" aria-hidden="true"></span>Included with Walkie for iOS</p>
+      <p>Send Enter to the active terminal in Pilot from your wrist. Your paired iPhone relays the command.</p>
+      <ul class="companion-card__features"><li>Double tap gesture</li><li>Connection status</li><li>Haptic feedback</li></ul>
+      <p class="companion-card__included">Included with Walkie for iOS</p>
+    </article>
+    <article class="companion-card companion-card--drone" data-glass="card" data-glass-host data-reveal>
+      <div class="companion-card__topline">
+        <img src={`${base}/apps/Drone.webp`} alt="" width="80" height="80" loading="lazy" />
+        <div><h3>Drone</h3><span class="eyebrow">macOS</span></div>
+      </div>
+      <p>Run builds and tests on another Mac on your network. Follow progress from Pilot on your main Mac.</p>
+      <ul class="companion-card__features"><li>Remote terminals</li><li>Local pairing</li><li>Workspace permissions</li></ul>
+      <Button rounded variant="secondary" href={DRONE_SETUP_URL} target="_blank" rel="noreferrer">
+        Set up Drone <span aria-hidden="true">↗</span>
+      </Button>
     </article>
   </div>
-  <QrDownloadDialog />
 </section>
