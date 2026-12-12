@@ -106,6 +106,27 @@ struct NewTabPlaceholderTests {
         #expect(!view.press("t"))
     }
 
+    @Test("An empty Apple picker offers USB setup until a screen appears")
+    func appleDeviceSetup() {
+        let paneID = UUID()
+        let source = NewTabLiveSource(paneID: paneID)
+        let session = DeviceCaptureRegistry.shared.session(for: paneID)
+        defer { DeviceCaptureRegistry.shared.remove(paneID: paneID) }
+        session.devices = []
+        let setup = NewTabRow.Action.open(.pane(.device, nil))
+        let empty = source.content(for: .devices(.apple))
+        #expect(empty.rows.contains { $0.action == setup })
+        #expect(empty.rows.contains { $0.action == .refresh })
+        #expect(empty.rows.contains { $0.action == .open(.appleWireless) })
+
+        let phone = IOSCaptureDevice(id: "phone", name: "Air", modelID: "iOS Device")
+        session.devices = [phone]
+        let populated = source.content(for: .devices(.apple))
+        #expect(!populated.rows.contains { $0.action == setup })
+        #expect(populated.rows.first?.action == .open(.appleDevice(phone)))
+        #expect(populated.rows.first?.shortcut == "1")
+    }
+
     @Test("A pushed live page redraws when its source finds a device")
     func pushedPageObservesLiveSource() async throws {
         let pane = Pane(kind: .terminal)

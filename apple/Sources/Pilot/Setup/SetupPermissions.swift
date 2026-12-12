@@ -22,7 +22,7 @@ enum SetupPermission: String, CaseIterable, Identifiable {
         switch self {
         case .localNetwork: "Connect Walkie and Copilot, discover remote Macs, and share device screens."
         case .accessibility: "Let Walkie's trackpad move and click the pointer on this Mac."
-        case .screenRecording: "Share the Pilot window with Copilot on your iPad."
+        case .screenRecording: "Preview the iPhone Mirroring window in Pilot and share Pilot with Copilot on your iPad."
         case .camera: "Preview a connected iPhone screen and allow camera use in browser previews."
         case .microphone: "Allow microphone use in browser previews. Walkie dictation records on your iPhone."
         }

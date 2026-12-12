@@ -17,13 +17,9 @@ struct IOSCaptureDevice: Identifiable, Sendable, Equatable {
     }
 }
 
-/// Conservative admission policy for the CMIO sources shown in the iOS
-/// picker. AVFoundation does not expose a public "this is an iOS screen"
-/// flag, so explicit iPhone/iPad identity metadata is the strongest signal.
-/// A generic muxed source is admitted only when AVFoundation identifies its
-/// manufacturer as Apple and its transport as USB; this keeps ordinary capture
-/// cards and webcams out without dropping a renamed tethered iPhone whose
-/// display/model name is generic.
+/// CoreMedia identifies tethered screens by their muxed recording format.
+/// Some sources only publish video or lack format metadata during discovery,
+/// so keep the name/model and Apple USB checks as fallbacks.
 enum IOSCaptureDiscoveryPolicy {
     /// `kIOAudioDeviceTransportTypeUSB` (`'usb '`). `AVCaptureDevice` exposes
     /// the value but AVFoundation does not provide a Swift-native enum for it.
@@ -34,8 +30,15 @@ enum IOSCaptureDiscoveryPolicy {
         modelID: String,
         manufacturer: String,
         isMuxed: Bool,
-        transportType: Int32
+        transportType: Int32,
+        formats: [CMFormatDescription] = []
     ) -> Bool {
+        // A USB-C iPhone can report 'othr' transport and a user-chosen name.
+        if formats.contains(where: {
+            CMFormatDescriptionGetMediaType($0) == kCMMediaType_Muxed
+                && CMFormatDescriptionGetMediaSubType($0) == kCMMuxedStreamType_EmbeddedDeviceScreenRecording
+        }) { return true }
+
         let identity = "\(name) \(modelID)"
         let identityWords = identity.components(separatedBy: CharacterSet.alphanumerics.inverted)
         let hasIOSIdentity = identity.localizedCaseInsensitiveContains("iphone")

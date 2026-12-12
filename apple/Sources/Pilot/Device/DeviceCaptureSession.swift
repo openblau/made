@@ -48,7 +48,8 @@ enum CaptureFrameError: LocalizedError, Equatable {
 @MainActor
 @Observable
 final class DeviceCaptureSession: NSObject {
-    @ObservationIgnored let session = AVCaptureSession()
+    @ObservationIgnored let session: AVCaptureSession
+    @ObservationIgnored let previewLayer: AVCaptureVideoPreviewLayer
 
     var status: DeviceConnectionStatus = .picking
     var devices: [IOSCaptureDevice] = []
@@ -85,6 +86,7 @@ final class DeviceCaptureSession: NSObject {
     @ObservationIgnored private let selectionPreferenceNameKey: String
     @ObservationIgnored private let deviceDiscovery: @Sendable () async -> DiscoveryResult
     @ObservationIgnored private var discoveryGeneration = 0
+    @ObservationIgnored private var refreshPending = false
     /// Drives the bounded rescan that catches an already-connected iPhone the
     /// one-shot discovery races against (see `scheduleRescan`).
     @ObservationIgnored private var rescanAttemptsRemaining = 0
@@ -186,6 +188,11 @@ final class DeviceCaptureSession: NSObject {
         defaults: UserDefaults = .standard,
         deviceDiscovery: (@Sendable () async -> DiscoveryResult)? = nil
     ) {
+        // Adding a preview to a running session stops and restarts the USB
+        // stream on the calling thread. Wire it once before the first start.
+        let session = AVCaptureSession()
+        self.session = session
+        previewLayer = AVCaptureVideoPreviewLayer(session: session)
         // The system discovery seeds from, and writes back to, the app-wide
         // cache so an already-connected iPhone lists the moment a picker opens.
         if let deviceDiscovery {
@@ -255,6 +262,7 @@ final class DeviceCaptureSession: NSObject {
                         return
                     }
                     self.isCameraPermissionDenied = false
+                    Self.enableScreenCaptureDevices()
                     self.refreshDevices()
                 }
             }
@@ -286,15 +294,25 @@ final class DeviceCaptureSession: NSObject {
     /// reconnect automatically, but an unconfigured pane never grabs an
     /// arbitrary `AVCaptureDevice` just because it happens to sort first.
     func refreshDevices() {
-        guard !isRefreshing else { return }
+        guard !isRefreshing else {
+            // A hot-plug can arrive after discovery took its snapshot but
+            // before the result reaches the main actor. Coalesce those events.
+            refreshPending = true
+            return
+        }
+        refreshPending = false
         isRefreshing = true
         discoveryGeneration &+= 1
         let generation = discoveryGeneration
         Task {
             let result = await deviceDiscovery()
             guard generation == discoveryGeneration else { return }
-            devices = result.options
             isRefreshing = false
+            if refreshPending {
+                refreshDevices()
+                return
+            }
+            devices = result.options
             lastError = nil
 
             guard deviceUniqueID == nil, isStarted else { return }
@@ -312,8 +330,7 @@ final class DeviceCaptureSession: NSObject {
     }
 
     func connect(_ option: IOSCaptureDevice) {
-        discoveryGeneration &+= 1
-        isRefreshing = false
+        cancelDiscovery()
         lifecycleGeneration &+= 1
         let generation = lifecycleGeneration
         staleDeviceGate = nil
@@ -560,7 +577,7 @@ final class DeviceCaptureSession: NSObject {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             MainActor.assumeIsolated {
                 // `rescanActive` gates the queued tick the same way the watchdog
-                // and recovery generations gate theirs: `cancelRescan()` (from
+                // and recovery generations gate theirs: `cancelDiscovery()` (from
                 // `stop()`/`detach()`/`attach()`) clears it, so a tick queued
                 // before the pane closed can't fire a stray attach() and
                 // resurrect a torn-down session.
@@ -583,9 +600,15 @@ final class DeviceCaptureSession: NSObject {
         }
     }
 
-    private func cancelRescan() {
+    /// A picker refresh and the saved-device rescan can both find the phone.
+    /// Once one wins, a late result must not start another capture transaction.
+    private func cancelDiscovery() {
+        discoveryGeneration &+= 1
+        isRefreshing = false
+        refreshPending = false
         rescanAttemptsRemaining = 0
         rescanActive = false
+        stopFailedRescan()
     }
 
     // MARK: - Failed-state self-heal
@@ -681,11 +704,8 @@ final class DeviceCaptureSession: NSObject {
 
         // A source can be published in both sessions under the same unique ID.
         // Insert video first and let the muxed representation win so recordings
-        // retain the device audio track. Importantly, muxed is not sufficient
-        // evidence by itself: third-party HDMI/USB capture cards are muxed too.
-        // AVFoundation exposes no signed iOS-device identity, so metadata can be
-        // incomplete or spoofed; explicit iPhone/iPad names/models and generic
-        // Apple-manufactured USB muxed devices are the most reliable public signals.
+        // retain the device audio track. Check the actual screen format since
+        // third-party HDMI/USB capture cards can also advertise muxed media.
         var byUniqueID: [String: AVCaptureDevice] = [:]
         for device in video where Self.isEligibleIOSScreenCaptureDevice(device) {
             byUniqueID[device.uniqueID] = device
@@ -708,13 +728,14 @@ final class DeviceCaptureSession: NSObject {
     }
 
     nonisolated private static func isEligibleIOSScreenCaptureDevice(_ device: AVCaptureDevice) -> Bool {
-        guard device.deviceType != .continuityCamera else { return false }
+        guard device.isConnected, device.deviceType != .continuityCamera, !device.isContinuityCamera else { return false }
         return IOSCaptureDiscoveryPolicy.includes(
             name: device.localizedName,
             modelID: device.modelID,
             manufacturer: device.manufacturer,
             isMuxed: device.hasMediaType(.muxed),
-            transportType: device.transportType
+            transportType: device.transportType,
+            formats: device.formats.map(\.formatDescription)
         )
     }
 
@@ -740,6 +761,7 @@ final class DeviceCaptureSession: NSObject {
         DispatchQueue.main.async { [weak self] in
             MainActor.assumeIsolated {
                 guard let self, self.isStarted, self.deviceUniqueID == nil,
+                      self.status != .connecting || self.recovering,
                       !self.isCameraPermissionDenied else { return }
                 // Only a genuine physical replug (not a re-enumeration mid-recovery)
                 // is a clean slate — clearing strikes while recovering would let a
@@ -765,6 +787,10 @@ final class DeviceCaptureSession: NSObject {
                 guard let self, let lostID else { return }
                 if self.staleDeviceGate?.uniqueID == lostID {
                     self.staleDeviceGate?.markDeviceDisconnected()
+                }
+                if self.isStarted, self.status == .picking, !self.isCameraPermissionDenied {
+                    self.refreshDevices()
+                    return
                 }
                 guard lostID == self.deviceUniqueID else { return }
                 self.detach()
@@ -980,8 +1006,7 @@ final class DeviceCaptureSession: NSObject {
             status = .picking
             return
         }
-        cancelRescan()
-        stopFailedRescan()
+        cancelDiscovery()
         status = .connecting
         deviceName = device.localizedName
         hasAudioInput = false
@@ -1064,10 +1089,7 @@ final class DeviceCaptureSession: NSObject {
     }
 
     private func detach() {
-        discoveryGeneration &+= 1
-        isRefreshing = false
-        cancelRescan()
-        stopFailedRescan()
+        cancelDiscovery()
         stopWatchdog()
         connectingTransactionGeneration = nil
         startupRuntimeError = nil

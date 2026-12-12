@@ -7,6 +7,7 @@ final class WirelessDeviceSession {
     private(set) var isEnabled = false
     private(set) var status: AirPlayReceiverStatus = .stopped
     private(set) var renderer: AirPlayVideoRenderer?
+    private(set) var mirroring: IPhoneMirroringSession?
     let receiverName: String
     @ObservationIgnored private var worker: AirPlayReceiverWorker?
 
@@ -17,6 +18,7 @@ final class WirelessDeviceSession {
 
     func start() {
         stop()
+        mirroring = nil
         isEnabled = true
         guard let executable = Bundle.main.url(forAuxiliaryExecutable: "PilotAirPlayReceiver"),
               FileManager.default.isExecutableFile(atPath: executable.path) else {
@@ -36,7 +38,15 @@ final class WirelessDeviceSession {
         }
     }
 
+    func startMirroring(_ session: IPhoneMirroringSession = IPhoneMirroringSession()) {
+        stop()
+        isEnabled = true
+        mirroring = session
+        session.start()
+    }
+
     func stop() {
+        mirroring?.stop()
         worker?.cancel()
         worker = nil
         status = .stopped
@@ -45,6 +55,7 @@ final class WirelessDeviceSession {
 
     func useUSB() {
         stop()
+        mirroring = nil
         isEnabled = false
     }
 }

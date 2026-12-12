@@ -76,8 +76,7 @@ final class MobileDeviceCache {
         }
     }
 
-    /// Never prompts: without prior camera consent the picker's own request
-    /// stays the only place that asks.
+    /// Leave the first camera request to USB setup.
     private func warmAppleDevices() {
         guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized,
               inFlight.insert(.apple).inserted else { return }
