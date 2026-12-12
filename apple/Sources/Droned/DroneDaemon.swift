@@ -75,7 +75,8 @@ final class DroneDaemon {
         installSignalHandlers()
         try startControlListener()
         let bonjourID = try bonjourInstanceID()
-        Task { [workerService] in await workerService?.start(bonjourInstanceID: bonjourID) }
+        let listenPort = paths.listenPort ?? 0
+        Task { [workerService] in await workerService?.start(port: listenPort, bonjourInstanceID: bonjourID) }
         log.record("daemon.started")
         CFRunLoopRun()
     }
@@ -230,6 +231,7 @@ final class DroneDaemon {
                 status.activeJobId = machineSnapshot.activeJobId
                 if let workerService {
                     status.approvals = await workerService.approvalSummaries()
+                    status.listeningPort = await workerService.listeningPort
                     if request.command == "controllers" {
                         status.controllers = await workerService.connectedControllerIDs()
                         status.activity = await workerService.activitySummary()

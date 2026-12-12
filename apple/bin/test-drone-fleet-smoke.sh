@@ -2,27 +2,40 @@
 set -euo pipefail
 
 APPLE_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/drone-fleet-proof.XXXXXX")"
+BUILD_DIR="$(mktemp -d "${TMPDIR:-/tmp}/drone-fleet-smoke.XXXXXX")"
 trap 'rm -rf "$BUILD_DIR"' EXIT
 
-xcrun swiftc -parse-as-library -swift-version 6 -module-name DroneFleetProof \
-  -o "$BUILD_DIR/DroneFleetProof" \
+xcrun swiftc \
+  -parse-as-library \
+  -swift-version 6 \
+  -o "$BUILD_DIR/drone" \
+  "$APPLE_ROOT/Sources/DroneSupport/"*.swift \
+  "$APPLE_ROOT/Sources/DroneCLI/DroneCLI.swift"
+
+xcrun swiftc \
+  -parse-as-library \
+  -swift-version 6 \
+  -module-name DroneFleetSmokeProof \
+  -o "$BUILD_DIR/DroneFleetSmokeProof" \
   "$APPLE_ROOT/Sources/Shared/DroneProtocol.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneToolProtocol.swift" \
+  "$APPLE_ROOT/Sources/Shared/DronePairing.swift" \
+  "$APPLE_ROOT/Sources/Shared/PeerSyncAuthentication.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneGitBundleSync.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneThroughputBenchmark.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneFleetScheduler.swift" \
-  "$APPLE_ROOT/Sources/Drone/JobEngine/DroneWorkspaceSync.swift" \
-  "$APPLE_ROOT/Sources/Drone/JobEngine/DroneSecretScrubber.swift" \
-  "$APPLE_ROOT/Sources/Drone/JobEngine/DroneHarvestManager.swift" \
-  "$APPLE_ROOT/Tests/DroneFleetProof/main.swift"
+  "$APPLE_ROOT/Sources/Shared/SecureChannel/CryptoCore.swift" \
+  "$APPLE_ROOT/Sources/Shared/SecureChannel/DeviceIdentity.swift" \
+  "$APPLE_ROOT/Sources/Shared/SecureChannel/NoiseIKHandshake.swift" \
+  "$APPLE_ROOT/Sources/Shared/SecureChannel/PacketCodec.swift" \
+  "$APPLE_ROOT/Sources/Shared/SecureChannel/ReplayWindow.swift" \
+  "$APPLE_ROOT/Sources/Shared/SecureChannel/SecurePairingStore.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DroneModels.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DroneTransport.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DroneWorktreeRegistry.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DroneTailscaleResolver.swift" \
+  "$APPLE_ROOT/Sources/DroneSupport/"*.swift \
+  "$APPLE_ROOT/Sources/Drone/JobEngine/"*.swift \
+  "$APPLE_ROOT/Tests/DroneFleetSmokeProof/main.swift"
 
-cd "$BUILD_DIR"
-export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
-git init --quiet -b main pilot
-git -C pilot config user.name "Drone Fleet Proof"
-git -C pilot config user.email "fleet@example.invalid"
-for name in one two three; do printf '%s\n' "$name" > "pilot/$name.txt"; done
-git -C pilot add .
-git -C pilot commit -qm initial
-./DroneFleetProof
+"$BUILD_DIR/DroneFleetSmokeProof" --drone-cli "$BUILD_DIR/drone" "$@"

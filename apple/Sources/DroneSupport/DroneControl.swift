@@ -75,6 +75,7 @@ struct DroneControlBenchmarkSummary: Codable, Equatable, Sendable {
     let linkClass: String
     let measuredAt: Date
     let expiresAt: Date
+    let probeBytes: Int?
 
     private enum CodingKeys: String, CodingKey {
         case latencyMs = "latency_ms"
@@ -82,6 +83,23 @@ struct DroneControlBenchmarkSummary: Codable, Equatable, Sendable {
         case linkClass = "link_class"
         case measuredAt = "measured_at"
         case expiresAt = "expires_at"
+        case probeBytes = "probe_bytes"
+    }
+
+    init(
+        latencyMs: Double,
+        throughputMbps: Double,
+        linkClass: String,
+        measuredAt: Date,
+        expiresAt: Date,
+        probeBytes: Int? = nil
+    ) {
+        self.latencyMs = latencyMs
+        self.throughputMbps = throughputMbps
+        self.linkClass = linkClass
+        self.measuredAt = measuredAt
+        self.expiresAt = expiresAt
+        self.probeBytes = probeBytes
     }
 
     func isExpired(now: Date = Date()) -> Bool {
@@ -359,6 +377,7 @@ struct DroneControlResponse: Codable, Equatable, Sendable {
     var benchmarkSummary: DroneControlBenchmarkSummary?
     var secretReferenceCount: Int?
     var secretReferences: [DroneSecretReferenceMetadata]?
+    var listeningPort: UInt16?
 
     init(paths: DronePaths, workerHealth: DroneWorkerHealthSnapshot? = nil) {
         version = DroneVersion.control

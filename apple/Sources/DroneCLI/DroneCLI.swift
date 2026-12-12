@@ -74,9 +74,9 @@ struct DroneCLIError: Error {
 
 struct DroneCLI {
     static let usage = """
-    usage: drone setup [--workspace <dir>] [--permissions <list|all>] [--no-pair] [--yes]
+    usage: drone setup [--workspace <dir>] [--permissions <list|all>] [--port <1-65535>] [--no-pair] [--yes]
                        [--secrets] [--secret <NAME=VALUE|NAME>] [--skip-brew-bundle]
-           drone install [--workspace <dir>] [--permissions <list|all>]
+           drone install [--workspace <dir>] [--permissions <list|all>] [--port <1-65535>]
            drone pair [--grant <list|all> | --no-grant]
            drone secrets <add <name> [value] | list | remove <name> | verify [name]>
            drone doctor [--skip-brew-check | --brewfile <path>]
@@ -321,7 +321,11 @@ struct DroneCLI {
         } else {
             permissionsPolicy = nil
         }
-        let targetPaths = paths.configured(workspace: workspaceURL, permissionsPolicy: permissionsPolicy)
+        let targetPaths = paths.configured(
+            workspace: workspaceURL,
+            permissionsPolicy: permissionsPolicy,
+            listenPort: options.port
+        )
         try DroneInstaller(paths: targetPaths, launchd: launchd).install(source: sourceDirectory())
         print("installed \(targetPaths.label); execution \(targetPaths.workspace == nil ? "disabled" : "enabled")")
     }
@@ -334,7 +338,11 @@ struct DroneCLI {
         let workspaceURL = try resolveSetupWorkspace(options: options, interactive: interactive)
         let permissionsList = try resolveSetupPermissions(options: options)
         let permissionsCSV = permissionsList.joined(separator: ",")
-        let targetPaths = paths.configured(workspace: workspaceURL, permissionsPolicy: permissionsCSV)
+        let targetPaths = paths.configured(
+            workspace: workspaceURL,
+            permissionsPolicy: permissionsCSV,
+            listenPort: options.port
+        )
 
         try DroneInstaller(paths: targetPaths, launchd: launchd).install(source: sourceDirectory())
 
@@ -1036,6 +1044,9 @@ struct DroneStatusReport {
             lines.append("pid=\(response.processIdentifier)")
             if response.executionEnabled {
                 lines.append("listener=\(response.workerHealth?.listenerReady == true ? "ready" : "unavailable")")
+                if let port = response.listeningPort, port > 0 {
+                    lines.append("listen_port=\(port)")
+                }
                 lines.append("pairing_store=\(response.workerHealth?.storageHealthy == true ? "ok" : "unavailable")")
             }
         }

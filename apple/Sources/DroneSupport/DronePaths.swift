@@ -19,11 +19,13 @@ struct DronePaths: Sendable {
     let logLimit: Int
     var workspace: URL?
     var permissionsPolicy: String?
+    var listenPort: UInt16?
 
     init(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         workspaceOverride: URL? = nil,
-        permissionsPolicyOverride: String? = nil
+        permissionsPolicyOverride: String? = nil,
+        listenPortOverride: UInt16? = nil
     ) {
         let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
         let overriddenRoot = environment["BLAU_DRONE_ROOT"].map {
@@ -36,6 +38,14 @@ struct DronePaths: Sendable {
             $0.standardizedFileURL.resolvingSymlinksInPath()
         }
         permissionsPolicy = permissionsPolicyOverride ?? environment["BLAU_DRONE_PERMISSIONS"]
+        if let listenPortOverride, listenPortOverride > 0 {
+            listenPort = listenPortOverride
+        } else if let rawPort = environment["BLAU_DRONE_PORT"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  let parsed = UInt16(rawPort), parsed > 0 {
+            listenPort = parsed
+        } else {
+            listenPort = nil
+        }
         let label = environment["BLAU_DRONE_LABEL"] ?? Self.productionLabel
         root = overriddenRoot ?? home
             .appendingPathComponent("Library/Application Support", isDirectory: true)
@@ -116,6 +126,15 @@ struct DronePaths: Sendable {
         return harvestStagingDirectory.appendingPathComponent(jobId, isDirectory: true)
     }
 
+    func harvestDirectory(for workspaceId: String, jobId: String) throws -> URL {
+        guard Self.isSafeIdentifier(workspaceId), Self.isSafeIdentifier(jobId) else {
+            throw DroneWorkerError.unsafeFile
+        }
+        return harvestStagingDirectory
+            .appendingPathComponent(workspaceId, isDirectory: true)
+            .appendingPathComponent(jobId, isDirectory: true)
+    }
+
     /// Pilot-side `worktrees.json` registry file in Pilot's Application Support directory
     /// (or `$BLAU_PILOT_ROOT/worktrees.json` for isolated tests).
     static func pilotWorktreesFile(
@@ -143,7 +162,9 @@ struct DronePaths: Sendable {
         guard (1 ... 128).contains(bytes.count),
               let first = bytes.first,
               isASCIIAlphaNum(first),
-              !value.contains("..")
+              !value.contains(".."),
+              !value.hasSuffix("."),
+              !value.lowercased().hasSuffix(".lock")
         else { return false }
         return bytes.allSatisfy { isASCIIAlphaNum($0) || $0 == 46 || $0 == 45 || $0 == 95 }
     }
@@ -152,13 +173,16 @@ struct DronePaths: Sendable {
         (48 ... 57).contains(byte) || (65 ... 90).contains(byte) || (97 ... 122).contains(byte)
     }
 
-    func configured(workspace: URL?, permissionsPolicy: String?) -> DronePaths {
+    func configured(workspace: URL?, permissionsPolicy: String?, listenPort: UInt16? = nil) -> DronePaths {
         var copy = self
         if let workspace {
             copy.workspace = workspace.standardizedFileURL.resolvingSymlinksInPath()
         }
         if let permissionsPolicy {
             copy.permissionsPolicy = permissionsPolicy
+        }
+        if let listenPort, listenPort > 0 {
+            copy.listenPort = listenPort
         }
         return copy
     }
@@ -174,6 +198,9 @@ struct DronePaths: Sendable {
         }
         if let permissionsPolicy {
             environment["BLAU_DRONE_PERMISSIONS"] = permissionsPolicy
+        }
+        if let listenPort, listenPort > 0 {
+            environment["BLAU_DRONE_PORT"] = String(listenPort)
         }
         return environment
     }

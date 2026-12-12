@@ -337,21 +337,18 @@ final class DroneWorkerSupervisor {
             lastActivityDiagnosticsUpdate = instant
             let timestamp = date()
             diagnostics.lastHeartbeatAt = timestamp
-            diagnostics.lastMachineHeartbeatAt = timestamp
-            lastMachineHeartbeatAt = timestamp
-            let reportedHeartbeat: DroneHeartbeatBody
             if case .heartbeat(let heartbeat) = envelope.body {
+                diagnostics.lastMachineHeartbeatAt = timestamp
+                lastMachineHeartbeatAt = timestamp
                 machineStatus = heartbeat.status
                 activeJobId = heartbeat.activeJobId
                 diagnostics.machineStatus = heartbeat.status
                 diagnostics.activeJobId = heartbeat.activeJobId
                 diagnostics.record("heartbeat: \(heartbeat.status.rawValue)", at: timestamp)
-                reportedHeartbeat = heartbeat
+                onMachineHeartbeat(droneID, heartbeat, timestamp)
             } else {
                 diagnostics.record("valid record received", at: timestamp)
-                reportedHeartbeat = DroneHeartbeatBody(status: machineStatus, activeJobId: activeJobId)
             }
-            onMachineHeartbeat(droneID, reportedHeartbeat, timestamp)
             onUpdate(droneID)
         } else if envelope.kind == .harvestReady, case .harvestReady(let artifact) = envelope.body {
             let timestamp = date()

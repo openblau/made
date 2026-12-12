@@ -131,15 +131,27 @@ final class DroneLANTransportFactory: DroneTransportFactory {
                         return
                     }
                     if existingPin == nil {
-                        transport.pair(peerID: peerID, host: resolved.host, port: resolved.port, connectionID: id)
+                        transport.pair(
+                            peerID: peerID, host: resolved.host, port: resolved.port,
+                            connectionID: id, hello: request.hello
+                        )
                     } else {
-                        transport.connect(peerID: peerID, host: resolved.host, port: resolved.port, connectionID: id)
+                        transport.connect(
+                            peerID: peerID, host: resolved.host, port: resolved.port,
+                            connectionID: id, hello: request.hello
+                        )
                     }
                 case .bonjour(let name, let type, let domain):
                     if existingPin == nil {
-                        transport.pair(peerID: peerID, serviceName: name, type: type, domain: domain, connectionID: id)
+                        transport.pair(
+                            peerID: peerID, serviceName: name, type: type, domain: domain,
+                            connectionID: id, hello: request.hello
+                        )
                     } else {
-                        transport.connect(peerID: peerID, serviceName: name, type: type, domain: domain, connectionID: id)
+                        transport.connect(
+                            peerID: peerID, serviceName: name, type: type, domain: domain,
+                            connectionID: id, hello: request.hello
+                        )
                     }
                 }
             }

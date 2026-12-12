@@ -295,6 +295,7 @@ enum DroneProcess {
 struct DroneInstallOptions: Equatable, Sendable {
     var workspace: String?
     var permissions: [String]?
+    var port: UInt16?
 
     static func parse(_ arguments: [String]) throws -> Self {
         var options = Self()
@@ -314,6 +315,12 @@ struct DroneInstallOptions: Equatable, Sendable {
                 }
                 options.permissions = try DronePermissionsPolicy.parse(arguments[index + 1])
                 index += 2
+            case "--port":
+                guard index + 1 < arguments.count, options.port == nil,
+                      let parsed = UInt16(arguments[index + 1]), parsed > 0
+                else { throw DroneWorkerError.invalidArguments }
+                options.port = parsed
+                index += 2
             default:
                 if argument.hasPrefix("--workspace="), options.workspace == nil {
                     options.workspace = String(argument.dropFirst("--workspace=".count))
@@ -322,6 +329,10 @@ struct DroneInstallOptions: Equatable, Sendable {
                     options.permissions = try DronePermissionsPolicy.parse(
                         String(argument.dropFirst("--permissions=".count))
                     )
+                    index += 1
+                } else if argument.hasPrefix("--port="), options.port == nil,
+                          let parsed = UInt16(String(argument.dropFirst("--port=".count))), parsed > 0 {
+                    options.port = parsed
                     index += 1
                 } else {
                     throw DroneWorkerError.invalidArguments
@@ -380,6 +391,7 @@ struct DroneSetupSecretSpec:
 struct DroneSetupOptions: Equatable, Sendable {
     var workspace: String?
     var permissions: [String]?
+    var port: UInt16?
     var skipPairing = false
     var assumeYes = false
     var configureSecrets = false
@@ -403,6 +415,12 @@ struct DroneSetupOptions: Equatable, Sendable {
                     throw DroneWorkerError.invalidArguments
                 }
                 options.permissions = try DronePermissionsPolicy.parse(arguments[index + 1])
+                index += 2
+            case "--port":
+                guard index + 1 < arguments.count, options.port == nil,
+                      let parsed = UInt16(arguments[index + 1]), parsed > 0
+                else { throw DroneWorkerError.invalidArguments }
+                options.port = parsed
                 index += 2
             case "--no-pair":
                 options.skipPairing = true
@@ -431,6 +449,10 @@ struct DroneSetupOptions: Equatable, Sendable {
                     options.permissions = try DronePermissionsPolicy.parse(
                         String(argument.dropFirst("--permissions=".count))
                     )
+                    index += 1
+                } else if argument.hasPrefix("--port="), options.port == nil,
+                          let parsed = UInt16(String(argument.dropFirst("--port=".count))), parsed > 0 {
+                    options.port = parsed
                     index += 1
                 } else if argument.hasPrefix("--secret="),
                           options.secretSpecs.count < DroneKeychainSecretLimits.maxTrackedSecrets {
@@ -813,7 +835,7 @@ struct DroneCLIBenchmarkResult: Equatable, Sendable {
     ) -> Self {
         Self(
             probeMode: probeMode,
-            probeBytes: probeBytes,
+            probeBytes: summary.probeBytes ?? probeBytes,
             latencyMs: summary.latencyMs,
             throughputMbps: summary.throughputMbps,
             linkClass: summary.linkClass,

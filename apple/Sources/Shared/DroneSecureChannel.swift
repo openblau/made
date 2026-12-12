@@ -111,7 +111,14 @@ enum DroneHandshake {
         )
         let peerHello = try DroneProtocolCodec.decodeHello(responder.initiatorPayload)
         let responseHello = try peerHello.response()
-        let commonCapabilities = Set(hello.capabilities).intersection(responseHello.capabilities)
+        var commonCapabilities = Set(hello.capabilities).intersection(responseHello.capabilities)
+        if commonCapabilities.contains(DroneProtocol.fleetCapability) {
+            for capability in hello.capabilities
+            where DroneProtocol.isWorkerAdvertisedCapability(capability)
+                && commonCapabilities.count < DroneLimits.maxCapabilities {
+                commonCapabilities.insert(capability)
+            }
+        }
         let negotiatedCapabilities = commonCapabilities.sorted()
         let negotiatedHello = DroneHello(
             supportedVersions: responseHello.supportedVersions,

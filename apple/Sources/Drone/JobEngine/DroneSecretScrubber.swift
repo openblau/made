@@ -518,6 +518,29 @@ struct DroneSecretScrubber: Sendable, CustomStringConvertible, CustomDebugString
         addBase64Variants(of: rawBytes, minimumLength: minimumLength, derivedMinimum: derivedMinimum, into: &unique)
         addPercentEncodedVariants(of: rawBytes, source: secret, derivedMinimum: derivedMinimum, into: &unique)
         addJSONEscapedVariants(of: rawBytes, derivedMinimum: derivedMinimum, into: &unique)
+        addHexEncodedVariants(of: rawBytes, derivedMinimum: derivedMinimum, into: &unique)
+    }
+
+    private static func addHexEncodedVariants(
+        of rawBytes: [UInt8],
+        derivedMinimum: Int,
+        into unique: inout Set<[UInt8]>
+    ) {
+        guard rawBytes.count >= derivedMinimum, rawBytes.count <= 2_048 else { return }
+        let lowerDigits: [UInt8] = Array("0123456789abcdef".utf8)
+        let upperDigits: [UInt8] = Array("0123456789ABCDEF".utf8)
+        var lower: [UInt8] = []
+        var upper: [UInt8] = []
+        lower.reserveCapacity(rawBytes.count * 2)
+        upper.reserveCapacity(rawBytes.count * 2)
+        for byte in rawBytes {
+            lower.append(lowerDigits[Int(byte >> 4)])
+            lower.append(lowerDigits[Int(byte & 0x0F)])
+            upper.append(upperDigits[Int(byte >> 4)])
+            upper.append(upperDigits[Int(byte & 0x0F)])
+        }
+        unique.insert(lower)
+        unique.insert(upper)
     }
 
     private static func addBase64Variants(

@@ -211,7 +211,7 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
            let continuation = toolRequests[requestID] {
             continuation.yield(envelope)
             switch envelope.kind {
-            case .toolAccepted, .toolOutput:
+            case .toolAccepted, .toolAttached, .toolOutput:
                 break
             default:
                 toolRequests.removeValue(forKey: requestID)

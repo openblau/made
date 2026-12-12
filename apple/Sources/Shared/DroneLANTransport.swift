@@ -36,7 +36,7 @@ enum DroneTransportEvent {
 final class DroneLANTransport: @unchecked Sendable {
     static let serviceType = "_blau-drone._tcp"
 
-    private static let negotiatedHello = DroneHello(capabilities: ["terminal.v1", "tools.v1", "binary.v1"])
+    static let defaultHello = DroneHello(capabilities: DroneProtocol.supportedCapabilities)
 
     private enum Phase {
         case connecting
@@ -68,16 +68,24 @@ final class DroneLANTransport: @unchecked Sendable {
         /// mutate `ReplayWindow.bits` in place with refcount == 1 (zero CoW copy).
         var channel: DroneSecureChannel?
         var peerID: DronePeerID?
+        let offeredHello: DroneHello
         var handshakeDeadline: DispatchWorkItem?
         var heartbeat: DispatchSourceTimer?
         var lastValidRecord = Date()
         var closed = false
 
-        init(id: DroneConnectionID, connection: NWConnection, phase: Phase, peerID: DronePeerID?) {
+        init(
+            id: DroneConnectionID,
+            connection: NWConnection,
+            phase: Phase,
+            peerID: DronePeerID?,
+            offeredHello: DroneHello = DroneLANTransport.defaultHello
+        ) {
             self.id = id
             self.connection = connection
             self.phase = phase
             self.peerID = peerID
+            self.offeredHello = offeredHello
         }
     }
 
@@ -92,6 +100,7 @@ final class DroneLANTransport: @unchecked Sendable {
     private var cachedLocalKey: Curve25519.KeyAgreement.PrivateKey?
     private var cachedLocalPeerID: DronePeerID?
     private var cachedPinnedControllers: [(DronePeerID, Curve25519.KeyAgreement.PublicKey)]?
+    private var advertisedHello: DroneHello
     private var running = false
 
     var onEvent: ((DroneTransportEvent) -> Void)?
@@ -99,11 +108,20 @@ final class DroneLANTransport: @unchecked Sendable {
     init(
         role: DroneRole,
         identityStore: DroneIdentityStore? = nil,
-        pairingStore: DronePairingStore? = nil
+        pairingStore: DronePairingStore? = nil,
+        advertisedHello: DroneHello = DroneLANTransport.defaultHello
     ) {
         self.role = role
         self.identityStore = identityStore ?? DroneIdentityStore(role: role)
         self.pairingStore = pairingStore ?? DronePairingStore(role: role)
+        self.advertisedHello = advertisedHello
+    }
+
+    func updateAdvertisedHello(_ hello: DroneHello) {
+        guard (try? hello.validate()) != nil else { return }
+        queue.async { [weak self] in
+            self?.advertisedHello = hello
+        }
     }
 
     deinit {
@@ -163,49 +181,57 @@ final class DroneLANTransport: @unchecked Sendable {
 
     func connect(
         peerID: DronePeerID, host: String, port: UInt16,
-        connectionID: DroneConnectionID = DroneConnectionID()
+        connectionID: DroneConnectionID = DroneConnectionID(),
+        hello: DroneHello? = nil
     ) {
         begin(
             id: connectionID,
             peerID: peerID,
             endpoint: .hostPort(host: NWEndpoint.Host(host), port: NWEndpoint.Port(integerLiteral: port)),
-            pairing: false
+            pairing: false,
+            hello: hello
         )
     }
 
     func connect(
         peerID: DronePeerID, serviceName: String, type: String, domain: String,
-        connectionID: DroneConnectionID = DroneConnectionID()
+        connectionID: DroneConnectionID = DroneConnectionID(),
+        hello: DroneHello? = nil
     ) {
         begin(
             id: connectionID,
             peerID: peerID,
             endpoint: .service(name: serviceName, type: type, domain: domain, interface: nil),
-            pairing: false
+            pairing: false,
+            hello: hello
         )
     }
 
     func pair(
         peerID: DronePeerID, host: String, port: UInt16,
-        connectionID: DroneConnectionID = DroneConnectionID()
+        connectionID: DroneConnectionID = DroneConnectionID(),
+        hello: DroneHello? = nil
     ) {
         begin(
             id: connectionID,
             peerID: peerID,
             endpoint: .hostPort(host: NWEndpoint.Host(host), port: NWEndpoint.Port(integerLiteral: port)),
-            pairing: true
+            pairing: true,
+            hello: hello
         )
     }
 
     func pair(
         peerID: DronePeerID, serviceName: String, type: String, domain: String,
-        connectionID: DroneConnectionID = DroneConnectionID()
+        connectionID: DroneConnectionID = DroneConnectionID(),
+        hello: DroneHello? = nil
     ) {
         begin(
             id: connectionID,
             peerID: peerID,
             endpoint: .service(name: serviceName, type: type, domain: domain, interface: nil),
-            pairing: true
+            pairing: true,
+            hello: hello
         )
     }
 
@@ -342,7 +368,13 @@ final class DroneLANTransport: @unchecked Sendable {
         }
     }
 
-    private func begin(id: DroneConnectionID, peerID: DronePeerID, endpoint: NWEndpoint, pairing: Bool) {
+    private func begin(
+        id: DroneConnectionID,
+        peerID: DronePeerID,
+        endpoint: NWEndpoint,
+        pairing: Bool,
+        hello: DroneHello?
+    ) {
         queue.async { [weak self] in
             guard let self, self.role == .controller else {
                 self?.emit(.failed(id: id, failure: .invalidRole))
@@ -369,7 +401,8 @@ final class DroneLANTransport: @unchecked Sendable {
                     id: id,
                     connection: connection,
                     phase: .connecting,
-                    peerID: peerID
+                    peerID: peerID,
+                    offeredHello: hello ?? self.advertisedHello
                 )
                 self.connections[state.id] = state
                 self.emit(.connecting(id: state.id, peerID: peerID))
@@ -448,7 +481,7 @@ final class DroneLANTransport: @unchecked Sendable {
         let started = try DroneHandshake.start(
             localKey: localKey,
             pinnedWorkerKey: workerKey,
-            hello: Self.negotiatedHello
+            hello: state.offeredHello
         )
         state.phase = .awaitingNoiseResponse(started.pending)
         sendRecord(started.message, state: state)
@@ -616,7 +649,7 @@ final class DroneLANTransport: @unchecked Sendable {
                 localKey: localKey,
                 pinnedControllerKeys: pinnedControllers.map(\.1),
                 message: record,
-                hello: Self.negotiatedHello
+                hello: advertisedHello
             )
         } catch NoiseIK.HandshakeError.unauthorizedPeer where usedCache {
             cachedPinnedControllers = nil
@@ -625,7 +658,7 @@ final class DroneLANTransport: @unchecked Sendable {
                 localKey: localKey,
                 pinnedControllerKeys: pinnedControllers.map(\.1),
                 message: record,
-                hello: Self.negotiatedHello
+                hello: advertisedHello
             )
         }
         guard let peerID = pinnedControllers.first(where: {
