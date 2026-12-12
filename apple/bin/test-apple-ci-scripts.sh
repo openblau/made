@@ -110,7 +110,7 @@ cat > "$work/apple/bin/test-drone-protocol.sh" <<'TOOL'
 printf 'drone-protocol\n' >> "$CI_TEST_LOG"
 TOOL
 for proof in drone-launchd drone-supervisor drone-revocation drone-connection drone-session \
-  drone-jobs drone-job-tools drone-terminal drone-tools drone-worker; do
+  drone-jobs drone-job-tools drone-terminal drone-tools drone-worker drone-fleet-smoke; do
   cat > "$work/apple/bin/test-$proof.sh" <<'TOOL'
 #!/bin/bash
 printf '%s%s\n' "${0##*/}" "${*:+ $*}" >> "$CI_TEST_LOG"
@@ -312,6 +312,7 @@ expect_calls 1 '^test-drone-terminal.sh$'
 expect_calls 1 '^test-drone-tools.sh$'
 expect_calls 1 '^test-drone-worker.sh$'
 expect_calls 1 '^test-drone-worker.sh --tool-replay-authorization$'
+expect_calls 1 '^test-drone-fleet-smoke.sh$'
 expect_calls 10 '^xcodebuild '
 expect_calls 10 '^xcodebuild DISABLE_SWIFTLINT=1 .* -quiet -project .*-configuration Debug .*-onlyUsePackageVersionsFromResolvedFile -skipPackagePluginValidation .* CODE_SIGNING_ALLOWED=NO$'
 expect_calls 0 'Chromium'

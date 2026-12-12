@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Observation
 
@@ -16,11 +17,15 @@ final class DroneStore {
     /// window supplies dependencies. Keep that path out of the user's registry,
     /// Keychain, and Bonjour discovery as well.
     static func isolated() -> DroneStore {
-        DroneStore(
-            persistence: DroneRegistryPersistence(url: FileManager.default.temporaryDirectory
-                .appendingPathComponent("cockpit-fixture-\(UUID().uuidString)/drones.json")),
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cockpit-fixture-\(UUID().uuidString)", isDirectory: true)
+        let persistence = DroneRegistryPersistence(url: directory.appendingPathComponent("drones.json"))
+        return DroneStore(
+            persistence: persistence,
             transport: UnavailableDroneTransport(),
-            discovery: DroneDiscovery(allowsNetwork: false)
+            discovery: DroneDiscovery(allowsNetwork: false),
+            worktreeRegistry: DroneWorktreeRegistry(fileURL: persistence.worktreeRegistryURL),
+            tailscaleResolver: DroneTailscaleResolver(storageURL: persistence.tailscaleHostsURL)
         )
     }
 
@@ -30,7 +35,24 @@ final class DroneStore {
     private(set) var pairingRequests: [UUID: DronePairingRequest] = [:]
     private(set) var forgettingIDs: Set<UUID> = []
     private(set) var persistenceError: String?
+    private(set) var machineStatuses: [UUID: DroneMachineStatus] = [:]
+    private(set) var activeJobIDs: [UUID: String] = [:]
+    private(set) var benchmarks: [UUID: DroneThroughputBenchmarkResult] = [:]
+    private(set) var worktreeRecords: [String: DroneWorktreeRecord] = [:]
+    private(set) var worktreeRecoveryError: String?
+    private(set) var queuedWork: [DroneFleetQueuedItem] = []
+    private(set) var availableHarvests: [String: DroneHarvestArtifact] = [:]
+    private(set) var lastDrainRebalance: DroneFleetRebalanceResult?
+    private(set) var tailnetDomain: String?
     let discovery: DroneDiscovery
+
+    @ObservationIgnored let benchmarkCache: DroneBenchmarkCache
+    @ObservationIgnored let benchmarker: DroneThroughputBenchmarker
+    @ObservationIgnored let fleetScheduler: DroneFleetScheduler
+    @ObservationIgnored let worktreeRegistry: DroneWorktreeRegistry
+    @ObservationIgnored let tailscaleResolver: DroneTailscaleResolver
+    @ObservationIgnored var onWorkAssigned: ((DroneFleetAssignment) -> Void)?
+    @ObservationIgnored var onHarvestAvailable: ((UUID, DroneHarvestArtifact) -> Void)?
 
     @ObservationIgnored private let persistence: DroneRegistryPersistence
     @ObservationIgnored private let transport: any DroneTransportFactory
@@ -38,27 +60,65 @@ final class DroneStore {
     @ObservationIgnored private let date: () -> Date
     @ObservationIgnored private let makeID: () -> UUID
     @ObservationIgnored private let controllerID: UUID
+    @ObservationIgnored private let syncExecutor: DroneGitBundleSyncExecutor
     @ObservationIgnored private var supervisors: [UUID: DroneWorkerSupervisor] = [:]
     @ObservationIgnored private var terminalClients: [UUID: DroneRemoteTerminalClient] = [:]
+    @ObservationIgnored private var nodeHarnesses: [UUID: Set<String>] = [:]
+    @ObservationIgnored private var nodeAgentGrants: [UUID: Bool] = [:]
+    @ObservationIgnored private var connectedGenerations: [UUID: UInt64] = [:]
+    @ObservationIgnored private var benchmarkGenerations: [UUID: UInt64] = [:]
+    @ObservationIgnored private var invalidationEpochs: [UUID: UInt64] = [:]
+    @ObservationIgnored private var appliedInvalidationEpochs: [UUID: UInt64] = [:]
+    @ObservationIgnored private var activeWorkspaceByJobID: [String: String] = [:]
+    @ObservationIgnored private var harvestInsertionOrder: [String] = []
+    @ObservationIgnored private var recoveryTask: Task<Void, Never>?
     @ObservationIgnored private var isRunning = false
     @ObservationIgnored private var isRegistryReadOnly = false
+
     private static let connectedActivityPersistInterval: TimeInterval = 60
+    private static let maxAvailableHarvests = 128
+
+    var authenticatedControllerID: UUID { controllerID }
 
     init(
         persistence: DroneRegistryPersistence = .production(),
-        transport: any DroneTransportFactory = DroneLANTransportFactory(),
+        transport: (any DroneTransportFactory)? = nil,
         discovery: DroneDiscovery = DroneDiscovery(),
         timing: DroneSupervisorTiming = DroneSupervisorTiming(),
         date: @escaping () -> Date = Date.init,
-        makeID: @escaping () -> UUID = UUID.init
+        makeID: @escaping () -> UUID = UUID.init,
+        benchmarkCache: DroneBenchmarkCache? = nil,
+        benchmarker: DroneThroughputBenchmarker? = nil,
+        fleetScheduler: DroneFleetScheduler? = nil,
+        worktreeRegistry: DroneWorktreeRegistry? = nil,
+        tailscaleResolver: DroneTailscaleResolver? = nil,
+        syncPlanner: DroneGitBundleSyncPlanner = DroneGitBundleSyncPlanner()
     ) {
+        let resolvedTailscale = tailscaleResolver
+            ?? DroneTailscaleResolver(storageURL: persistence.tailscaleHostsURL)
+        let resolvedWorktreeRegistry: DroneWorktreeRegistry
+        if let worktreeRegistry {
+            resolvedWorktreeRegistry = worktreeRegistry
+        } else if persistence.url.standardizedFileURL == DroneRegistryPersistence.production().url.standardizedFileURL {
+            resolvedWorktreeRegistry = .production()
+        } else {
+            resolvedWorktreeRegistry = DroneWorktreeRegistry(fileURL: persistence.worktreeRegistryURL)
+        }
+        let resolvedTransport = transport ?? DroneLANTransportFactory(tailscaleResolver: resolvedTailscale)
+
         self.persistence = persistence
-        self.transport = transport
+        self.transport = resolvedTransport
         self.discovery = discovery
         self.timing = timing
         self.date = date
         self.makeID = makeID
-        controllerID = (try? transport.authenticatedControllerID()) ?? makeID()
+        self.benchmarkCache = benchmarkCache ?? DroneBenchmarkCache()
+        self.benchmarker = benchmarker ?? DroneThroughputBenchmarker()
+        self.fleetScheduler = fleetScheduler ?? DroneFleetScheduler()
+        self.worktreeRegistry = resolvedWorktreeRegistry
+        self.tailscaleResolver = resolvedTailscale
+        self.syncExecutor = DroneGitBundleSyncExecutor(planner: syncPlanner)
+        controllerID = (try? resolvedTransport.authenticatedControllerID()) ?? makeID()
         do {
             records = try persistence.load()
         } catch {
@@ -69,11 +129,16 @@ final class DroneStore {
         for record in records {
             installSupervisor(for: record)
         }
-        transport.onPairingRequest = { [weak self] request in
+        resolvedTransport.onPairingRequest = { [weak self] request in
             self?.pairingRequests[request.id] = request
         }
         discovery.onCandidatesChange = { [weak self] candidates in
             self?.applyDiscoveredCandidates(candidates)
+        }
+        recoveryTask = Task { [weak self] in
+            guard let self else { return }
+            _ = await self.recoverWorktrees()
+            await self.loadTailscaleConfiguration()
         }
     }
 
@@ -95,6 +160,8 @@ final class DroneStore {
 
     func stop() {
         isRunning = false
+        recoveryTask?.cancel()
+        recoveryTask = nil
         discovery.stop()
         supervisors.values.forEach { $0.stop() }
     }
@@ -109,11 +176,20 @@ final class DroneStore {
 
     @discardableResult
     func addManual(name: String, host: String, port: String) throws -> UUID {
-        let endpoint = try DroneEndpoint.manual(host: host, portText: port)
+        let resolved = try resolveManualAddress(host: host, portText: port)
+        let endpoint = resolved.droneEndpoint
         let resolvedName = name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             ? endpoint.displayText
             : name
-        return try add(name: resolvedName, endpoints: [endpoint], discoveryID: nil)
+        let id = try add(name: resolvedName, endpoints: [endpoint], discoveryID: nil)
+        Task { [tailscaleResolver] in
+            _ = try? await tailscaleResolver.addHost(
+                host: resolved.host,
+                port: resolved.port,
+                displayName: resolvedName
+            )
+        }
+        return id
     }
 
     @discardableResult
@@ -140,11 +216,16 @@ final class DroneStore {
 
     func retry(id: UUID) {
         guard !forgettingIDs.contains(id) else { return }
+        markBenchmarkInvalidatedOnReconnect(for: id)
+        fleetScheduler.removeNode(droneId: id)
+        machineStatuses.removeValue(forKey: id)
+        activeJobIDs.removeValue(forKey: id)
         supervisors[id]?.retry()
     }
 
     func forget(id: UUID) async {
         guard !forgettingIDs.contains(id), supervisors[id] != nil else { return }
+        let removedEndpoints = records.first(where: { $0.id == id })?.endpoints ?? []
         forgettingIDs.insert(id)
         var pinRevoked = false
         supervisors[id]?.stop()
@@ -161,6 +242,19 @@ final class DroneStore {
             supervisors.removeValue(forKey: id)
             states.removeValue(forKey: id)
             diagnostics.removeValue(forKey: id)
+            machineStatuses.removeValue(forKey: id)
+            activeJobIDs.removeValue(forKey: id)
+            nodeHarnesses.removeValue(forKey: id)
+            nodeAgentGrants.removeValue(forKey: id)
+            connectedGenerations.removeValue(forKey: id)
+            await invalidateBenchmark(for: id)
+            fleetScheduler.removeNode(droneId: id)
+            queuedWork = fleetScheduler.queuedItems(now: date())
+            for endpoint in removedEndpoints {
+                if case .hostPort(let host, let port) = endpoint {
+                    _ = try? await tailscaleResolver.removeHost(host: host, port: port)
+                }
+            }
         } catch {
             states[id] = .offline(issue: .revocationFailed, retryAttempt: nil)
             persistenceError = pinRevoked
@@ -202,6 +296,36 @@ final class DroneStore {
         }
     }
 
+    func terminalClient(for id: UUID) -> (any DroneTerminalClient)? {
+        guard states[id]?.isConnected == true else { return nil }
+        return terminalClients[id]
+    }
+
+    func toolTransport(for id: UUID) -> (any DroneToolTransport)? {
+        guard case .connected(let peer) = states[id],
+              let client = terminalClients[id]
+        else { return nil }
+        var effectiveCapabilities = Set(peer.hello.capabilities)
+        effectiveCapabilities.insert("tools.v1")
+        return DroneStoreToolTransport(
+            droneID: id,
+            controllerID: controllerID,
+            capabilities: effectiveCapabilities,
+            client: client
+        )
+    }
+
+    func toolClient(for id: UUID, lease: DroneToolLease) throws -> DroneToolClient {
+        guard let transport = toolTransport(for: id) else {
+            throw DroneFleetOffloadError.droneNotConnected(id)
+        }
+        return try DroneToolClient(
+            transport: transport,
+            lease: lease,
+            now: date().timeIntervalSince1970
+        )
+    }
+
     private func add(name: String, endpoints: [DroneEndpoint], discoveryID: String?) throws -> UUID {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, name.utf8.count <= 80 else {
@@ -231,16 +355,17 @@ final class DroneStore {
             onEnvelope: { [weak self] id, envelope in
                 guard let client = self?.terminalClients[id] else { return }
                 Task { await client.handle(envelope) }
+            },
+            onMachineHeartbeat: { [weak self] id, heartbeat, timestamp in
+                self?.handleMachineHeartbeat(id: id, heartbeat: heartbeat, at: timestamp)
+            },
+            onHarvestReady: { [weak self] id, artifact in
+                try? self?.registerHarvestArtifact(artifact, from: id)
             }
         )
         supervisors[record.id] = supervisor
         states[record.id] = initialState(for: record)
         diagnostics[record.id] = supervisor.diagnostics
-    }
-
-    func terminalClient(for id: UUID) -> (any DroneTerminalClient)? {
-        guard states[id]?.isConnected == true else { return nil }
-        return terminalClients[id]
     }
 
     private func initialState(for record: DroneRecord) -> DroneConnectionState {
@@ -255,7 +380,8 @@ final class DroneStore {
 
     private func publish(_ id: UUID) {
         guard let supervisor = supervisors[id] else { return }
-        if states[id] != supervisor.state {
+        let previousState = states[id]
+        if previousState != supervisor.state {
             states[id] = supervisor.state
         }
         if diagnostics[id] != supervisor.diagnostics {
@@ -263,7 +389,7 @@ final class DroneStore {
         }
         let previousClient = terminalClients[id]
         switch supervisor.state {
-        case .connected:
+        case .connected(let peer):
             if terminalClients[id] == nil, let connection = supervisor.connection {
                 terminalClients[id] = DroneRemoteTerminalClient(
                     droneID: id,
@@ -271,16 +397,24 @@ final class DroneStore {
                     connection: connection
                 )
             }
+            handleDroneConnected(id: id, peer: peer, supervisor: supervisor)
         case .offline, .unauthorized, .incompatible, .busy, .pairing, .connecting, .forgetting:
             let client = terminalClients.removeValue(forKey: id)
             Task { await client?.closeRequests() }
+            if previousState?.isConnected == true {
+                handleDroneDisconnected(id: id)
+            }
         }
         if previousClient.map(ObjectIdentifier.init) != terminalClients[id].map(ObjectIdentifier.init) {
             NotificationCenter.default.post(name: .droneTerminalClientDidChange, object: id)
         }
+        persistConnectionMetadata(for: id, state: supervisor.state)
+    }
+
+    private func persistConnectionMetadata(for id: UUID, state: DroneConnectionState) {
         guard let index = records.firstIndex(where: { $0.id == id }) else { return }
         let previous = records[index]
-        switch supervisor.state {
+        switch state {
         case .connected(let peer):
             if let expected = previous.verifiedIdentityFingerprint,
                expected != peer.identityFingerprint {
@@ -291,6 +425,7 @@ final class DroneStore {
             let metadataChanged = previous.lastKnownStatus != .online
                 || previous.verifiedIdentityFingerprint != peer.identityFingerprint
                 || previous.hardware != peer.hardware
+                || previous.capabilities != peer.hello.capabilities
             let timestampDue = previous.lastConnectedAt.map {
                 now.timeIntervalSince($0) >= Self.connectedActivityPersistInterval
             } ?? true
@@ -329,5 +464,1011 @@ final class DroneStore {
         try persistence.save(updated)
         records = updated
         persistenceError = nil
+    }
+}
+
+// MARK: - §2 Pilot-Side toolSync Offload & §4 Agent Job Offload
+
+extension DroneStore {
+    /// Syncs a local Git repository worktree to a paired Drone using `DroneGitBundleSyncPlanner`
+    /// and `DroneToolClient.toolSync`:
+    /// 1. Looks up the target Drone's benchmark (refreshing if expired >24h or invalidated on reconnect)
+    ///    to enforce §6 bundle compression (`.none` for `.local`, `.zstd` for `.tailnet`/`.remote`).
+    /// 2. Builds a full or delta (`refs/sync/<workspace_id>..HEAD`) bundle.
+    /// 3. Transfers over the Noise-encrypted link, auto-retrying `workspace_locked` after `retryAfterMs`.
+    /// 4. Advances `refs/sync/<workspace_id>` and atomically updates `worktrees.json` on ack.
+    func syncWorkspace(
+        repoURL: URL,
+        workspaceId: String,
+        to droneID: UUID,
+        lease: DroneToolLease,
+        droneAdvertisedCompression: DroneBundleCompression = .none,
+        forceFullBundle: Bool = false,
+        refreshBenchmarkIfNeeded: Bool = true,
+        benchmarkProbeBytes: Int? = nil,
+        maxLockRetries: Int = 5,
+        defaultLockRetryDelayMs: Int = 1_000,
+        maxLockRetryDelayMs: Int = 30_000,
+        toolTransport: (any DroneToolTransport)? = nil
+    ) async throws -> DroneWorkspaceSyncOutcome {
+        try DroneGitBundleSyncValidation.validateWorkspaceId(workspaceId)
+        guard let record = records.first(where: { $0.id == droneID }) else {
+            throw DroneFleetOffloadError.droneNotFound(droneID)
+        }
+        if machineStatuses[droneID] == .draining {
+            throw DroneFleetOffloadError.droneDraining(droneID)
+        }
+        guard let resolvedTransport = toolTransport ?? self.toolTransport(for: droneID) else {
+            throw DroneFleetOffloadError.droneNotConnected(droneID)
+        }
+
+        let benchmark = try await resolveBenchmarkForSync(
+            droneID: droneID,
+            refreshIfNeeded: refreshBenchmarkIfNeeded && toolTransport == nil,
+            probeBytes: benchmarkProbeBytes
+        )
+        let compression = DroneBundleCompressionPolicy.compression(
+            for: benchmark,
+            now: date(),
+            droneAdvertised: droneAdvertisedCompression
+        )
+
+        let droneHostname = record.fleetHostname
+        let existingWorktree = try? await worktreeRegistry.record(for: workspaceId)
+        let droneChanged = existingWorktree.map { $0.droneHostname != droneHostname } ?? false
+        let effectiveForceFull = forceFullBundle || droneChanged
+
+        let plan = try await syncExecutor.planSync(
+            repoURL: repoURL,
+            workspaceId: workspaceId,
+            compression: compression,
+            forceFullBundle: effectiveForceFull
+        )
+
+        switch plan {
+        case .upToDate(let wsId, let tip, let baseRef):
+            let updatedRecord = try await worktreeRegistry.recordSync(workspaceId: wsId, droneHostname: droneHostname, tip: tip)
+            worktreeRecords[wsId] = updatedRecord
+            clearUnharvestedArtifacts(forWorkspace: wsId)
+            supervisors[droneID]?.recordDiagnostic("toolSync up-to-date \(wsId) @ \(String(tip.prefix(12)))")
+            return DroneWorkspaceSyncOutcome(
+                droneID: droneID, droneHostname: droneHostname, workspaceId: wsId, tip: tip,
+                baseRef: baseRef, compression: compression, objectCount: 0,
+                wasUpToDate: true, attempts: 0, worktreeRecord: updatedRecord
+            )
+
+        case .sync(let prepared):
+            let (syncResult, attempts) = try await sendToolSyncWithLockRetry(
+                prepared: prepared, droneID: droneID, lease: lease, transport: resolvedTransport,
+                maxLockRetries: maxLockRetries, defaultLockRetryDelayMs: defaultLockRetryDelayMs,
+                maxLockRetryDelayMs: maxLockRetryDelayMs
+            )
+            guard syncResult.tip == prepared.tip else {
+                throw DroneFleetOffloadError.tipMismatch(expected: prepared.tip, actual: syncResult.tip)
+            }
+            try await syncExecutor.recordAckedSync(repoURL: repoURL, workspaceId: workspaceId, tip: syncResult.tip)
+            let updatedRecord = try await worktreeRegistry.recordSync(
+                workspaceId: workspaceId, droneHostname: droneHostname, tip: syncResult.tip
+            )
+            worktreeRecords[workspaceId] = updatedRecord
+            clearUnharvestedArtifacts(forWorkspace: workspaceId)
+            supervisors[droneID]?.recordDiagnostic(
+                "toolSync ok \(workspaceId) @ \(String(syncResult.tip.prefix(12))) (\(compression.rawValue), \(syncResult.objectCount) objects)"
+            )
+            return DroneWorkspaceSyncOutcome(
+                droneID: droneID, droneHostname: droneHostname, workspaceId: workspaceId, tip: syncResult.tip,
+                baseRef: prepared.baseRef, compression: compression, objectCount: syncResult.objectCount,
+                wasUpToDate: false, attempts: attempts, worktreeRecord: updatedRecord
+            )
+        }
+    }
+
+    /// Schedules an agent job onto the best idle Drone, runs `toolSync` BEFORE sending
+    /// the `.create` envelope (§2 job ordering), redirects immediately if a selected Drone
+    /// enters `.draining` (§7), and atomically updates `worktrees.json` (§9).
+    func offloadAgentJob(
+        _ job: DroneAgentJobRequest,
+        leaseProvider: @Sendable (UUID) async throws -> DroneToolLease,
+        droneAdvertisedCompression: DroneBundleCompression = .none,
+        forceFullBundle: Bool = false,
+        refreshBenchmarkIfNeeded: Bool = true,
+        benchmarkProbeBytes: Int? = nil,
+        maxLockRetries: Int = 5,
+        toolTransportProvider: ((UUID) -> (any DroneToolTransport)?)? = nil
+    ) async throws -> DroneAgentOffloadOutcome {
+        let createBody = job.createBody
+        try DroneAuthorization.validateCreateFields(createBody)
+        let workRequest = DroneFleetWorkRequest(
+            id: job.id,
+            from: createBody,
+            priority: job.priority,
+            estimatedDurationSeconds: job.estimatedDurationSeconds,
+            enqueuedAt: date()
+        )
+        try workRequest.validate()
+
+        let maxRedirects = max(1, records.count)
+        for _ in 0 ..< maxRedirects {
+            let decision = try scheduleWork(workRequest)
+            switch decision {
+            case .queued(let position, let estimatedWaitSeconds):
+                return .queued(
+                    requestID: job.id,
+                    position: position,
+                    estimatedWaitSeconds: estimatedWaitSeconds
+                )
+
+            case .assign(let droneID, _, _):
+                do {
+                    let lease = try await leaseProvider(droneID)
+                    let syncOutcome = try await syncWorkspace(
+                        repoURL: job.repoURL,
+                        workspaceId: job.effectiveWorkspaceId,
+                        to: droneID,
+                        lease: lease,
+                        droneAdvertisedCompression: droneAdvertisedCompression,
+                        forceFullBundle: forceFullBundle,
+                        refreshBenchmarkIfNeeded: refreshBenchmarkIfNeeded,
+                        benchmarkProbeBytes: benchmarkProbeBytes,
+                        maxLockRetries: maxLockRetries,
+                        toolTransport: toolTransportProvider?(droneID)
+                    )
+                    guard let supervisor = supervisors[droneID], states[droneID]?.isConnected == true else {
+                        throw DroneFleetOffloadError.droneNotConnected(droneID)
+                    }
+                    let createEnvelope = DroneEnvelope(
+                        kind: .create,
+                        requestID: UUID(),
+                        idempotencyKey: "agent-\(job.id.uuidString)",
+                        body: .create(createBody)
+                    )
+                    let response = try await supervisor.performEnvelopeRequest(createEnvelope)
+                    if response.kind == .error, case .error(let errorBody) = response.body {
+                        if errorBody.code == DroneWireErrorCode.droneDraining {
+                            _ = try? markDroneDraining(droneID)
+                            throw DroneFleetOffloadError.droneDraining(droneID)
+                        }
+                        throw DroneFleetOffloadError.syncFailed(
+                            code: errorBody.code, retryable: errorBody.retryable, retryAfterMs: errorBody.retryAfterMs
+                        )
+                    }
+                    guard response.kind == .created, let sessionID = response.sessionID else {
+                        throw DroneFleetOffloadError.unexpectedResponse
+                    }
+                    let jobIdString = sessionID.rawValue.uuidString
+                    let worktreeRecord = try await worktreeRegistry.recordJobCreate(
+                        workspaceId: job.effectiveWorkspaceId, jobId: jobIdString,
+                        droneHostname: syncOutcome.droneHostname, lastSyncedTip: syncOutcome.tip
+                    )
+                    worktreeRecords[job.effectiveWorkspaceId] = worktreeRecord
+                    activeWorkspaceByJobID[jobIdString] = job.effectiveWorkspaceId
+                    let now = date()
+                    machineStatuses[droneID] = .busy
+                    activeJobIDs[droneID] = jobIdString
+                    supervisor.applyMachineStatus(.busy, activeJobId: jobIdString)
+                    try? fleetScheduler.updateHeartbeat(
+                        droneId: droneID, heartbeat: DroneHeartbeatBody(status: .busy, activeJobId: jobIdString), at: now
+                    )
+                    queuedWork = fleetScheduler.queuedItems(now: now)
+                    return .dispatched(DroneAgentDispatchedJob(
+                        requestID: job.id, droneID: droneID, droneHostname: syncOutcome.droneHostname,
+                        workspaceId: job.effectiveWorkspaceId, sessionID: sessionID,
+                        syncOutcome: syncOutcome, worktreeRecord: worktreeRecord
+                    ))
+                } catch DroneFleetOffloadError.droneDraining {
+                    continue
+                } catch {
+                    if machineStatuses[droneID] != .draining {
+                        fleetScheduler.releaseReservation(
+                            droneId: droneID, status: machineStatuses[droneID] ?? .idle, now: date()
+                        )
+                    }
+                    queuedWork = fleetScheduler.queuedItems(now: date())
+                    throw error
+                }
+            }
+        }
+        switch try scheduleWork(workRequest) {
+        case .queued(let position, let eta):
+            return .queued(requestID: job.id, position: position, estimatedWaitSeconds: eta)
+        case .assign(let droneID, _, _):
+            fleetScheduler.releaseReservation(droneId: droneID, status: machineStatuses[droneID] ?? .idle, now: date())
+            queuedWork = fleetScheduler.queuedItems(now: date())
+            throw DroneFleetOffloadError.droneDraining(droneID)
+        }
+    }
+
+    private func sendToolSyncWithLockRetry(
+        prepared: DronePreparedGitBundle,
+        droneID: UUID,
+        lease: DroneToolLease,
+        transport: any DroneToolTransport,
+        maxLockRetries: Int,
+        defaultLockRetryDelayMs: Int,
+        maxLockRetryDelayMs: Int
+    ) async throws -> (result: DroneToolSyncResult, attempts: Int) {
+        let toolClient = try DroneToolClient(
+            transport: transport,
+            lease: lease,
+            now: date().timeIntervalSince1970
+        )
+        let request = prepared.makeSyncRequest()
+        let cappedMaxAttempts = max(1, min(maxLockRetries, 32))
+        var attempt = 0
+
+        while attempt < cappedMaxAttempts {
+            try Task.checkCancellation()
+            attempt += 1
+            do {
+                let result = try await toolClient.toolSync(
+                    request,
+                    idempotencyKey: DroneToolClient.makeIdempotencyKey()
+                )
+                return (result, attempt)
+            } catch let error as DroneToolClientError {
+                guard case .remote(let code, let retryable, let retryAfterMs) = error else {
+                    throw error
+                }
+                if code == DroneWireErrorCode.workspaceLocked && retryable {
+                    guard attempt < cappedMaxAttempts else {
+                        throw DroneFleetOffloadError.workspaceLockedExhausted(
+                            workspaceId: prepared.workspaceId,
+                            attempts: attempt,
+                            lastRetryAfterMs: retryAfterMs
+                        )
+                    }
+                    let clampedMs = Self.clampedLockRetryDelayMs(
+                        serverRetryAfterMs: retryAfterMs,
+                        fallbackMs: defaultLockRetryDelayMs,
+                        ceilingMs: maxLockRetryDelayMs
+                    )
+                    supervisors[droneID]?.recordDiagnostic(
+                        "toolSync workspace_locked (attempt \(attempt)/\(cappedMaxAttempts)); retry in \(clampedMs)ms"
+                    )
+                    try await timing.sleep(.milliseconds(clampedMs))
+                    continue
+                }
+                if code == DroneWireErrorCode.droneDraining {
+                    _ = try? markDroneDraining(droneID)
+                    throw DroneFleetOffloadError.droneDraining(droneID)
+                }
+                throw DroneFleetOffloadError.syncFailed(
+                    code: code,
+                    retryable: retryable,
+                    retryAfterMs: retryAfterMs
+                )
+            }
+        }
+        throw DroneFleetOffloadError.workspaceLockedExhausted(
+            workspaceId: prepared.workspaceId,
+            attempts: attempt,
+            lastRetryAfterMs: nil
+        )
+    }
+
+    private func resolveBenchmarkForSync(
+        droneID: UUID,
+        refreshIfNeeded: Bool,
+        probeBytes: Int?
+    ) async throws -> DroneThroughputBenchmarkResult? {
+        if let cached = await cachedBenchmark(for: droneID) {
+            return cached
+        }
+        guard refreshIfNeeded,
+              supervisors[droneID]?.connection != nil,
+              states[droneID]?.isConnected == true
+        else { return nil }
+        do {
+            return try await runBenchmark(for: droneID, probeBytes: probeBytes)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // Fall back conservatively to `.zstd` if the remote does not support benchmark probes.
+            return nil
+        }
+    }
+
+    private static func clampedLockRetryDelayMs(
+        serverRetryAfterMs: Int?,
+        fallbackMs: Int,
+        ceilingMs: Int
+    ) -> Int {
+        let hardCeiling = max(1, min(ceilingMs, DroneLimits.maxRetryAfterMs))
+        let requested = (serverRetryAfterMs ?? 0) > 0 ? (serverRetryAfterMs ?? fallbackMs) : fallbackMs
+        return max(1, min(requested, hardCeiling))
+    }
+}
+
+// MARK: - §6 Throughput Benchmark & Expiry
+
+extension DroneStore {
+    /// Streams a 64 MB probe (by default) over the authenticated Noise link, classifies the link
+    /// (`.local` / `.tailnet` / `.remote`), caches it for 24 h, and updates the fleet scheduler.
+    @discardableResult
+    func runBenchmark(
+        for droneID: UUID,
+        probeBytes: Int? = nil,
+        chunkBytes: Int? = nil
+    ) async throws -> DroneThroughputBenchmarkResult {
+        guard let supervisor = supervisors[droneID], states[droneID]?.isConnected == true else {
+            throw DroneFleetOffloadError.droneNotConnected(droneID)
+        }
+        let startGeneration = supervisor.currentGeneration
+        await flushPendingBenchmarkInvalidation(for: droneID)
+
+        let result = try await benchmarker.runOverEnvelope(
+            probeBytes: probeBytes,
+            chunkBytes: chunkBytes
+        ) { envelope in
+            try await supervisor.performEnvelopeRequest(envelope)
+        }
+
+        // Discard results if the Drone disconnected or reconnected while the probe ran.
+        guard supervisors[droneID]?.currentGeneration == startGeneration,
+              states[droneID]?.isConnected == true
+        else {
+            await invalidateBenchmark(for: droneID)
+            throw DroneTransportError.disconnected
+        }
+
+        try await storeBenchmarkResult(result, for: droneID, generation: startGeneration, now: date())
+        let formattedThroughput = String(format: "%.1f", result.throughputMbps)
+        let formattedLatency = String(format: "%.1f", result.latencyMs)
+        supervisor.recordDiagnostic(
+            "benchmark: \(result.linkClass.rawValue) \(formattedThroughput) Mbps, \(formattedLatency) ms"
+        )
+        return result
+    }
+
+    /// Returns the non-expired cached benchmark for `droneID`, clearing stale entries after 24 h.
+    func cachedBenchmark(
+        for droneID: UUID,
+        now: Date? = nil
+    ) async -> DroneThroughputBenchmarkResult? {
+        await flushPendingBenchmarkInvalidation(for: droneID)
+        let referenceNow = now ?? date()
+        let cached = await benchmarkCache.result(for: droneID, now: referenceNow)
+        if cached == nil, benchmarks[droneID] != nil {
+            benchmarks.removeValue(forKey: droneID)
+            benchmarkGenerations.removeValue(forKey: droneID)
+            supervisors[droneID]?.updateBenchmarkDiagnostics(nil)
+            fleetScheduler.invalidateBenchmark(droneId: droneID)
+        }
+        return cached
+    }
+
+    /// Returns the cached benchmark when fresh, or runs a new probe when missing, expired (>24 h),
+    /// or invalidated after reconnect.
+    func validBenchmarkOrRefresh(
+        for droneID: UUID,
+        probeBytes: Int? = nil,
+        chunkBytes: Int? = nil,
+        now: Date? = nil
+    ) async throws -> DroneThroughputBenchmarkResult {
+        if let cached = await cachedBenchmark(for: droneID, now: now) {
+            return cached
+        }
+        return try await runBenchmark(for: droneID, probeBytes: probeBytes, chunkBytes: chunkBytes)
+    }
+
+    /// Records an externally measured benchmark into cache, diagnostics, and scheduler.
+    func recordBenchmark(
+        _ result: DroneThroughputBenchmarkResult,
+        for droneID: UUID,
+        now: Date? = nil
+    ) async throws {
+        await flushPendingBenchmarkInvalidation(for: droneID)
+        let generation = supervisors[droneID]?.currentGeneration ?? 0
+        try await storeBenchmarkResult(result, for: droneID, generation: generation, now: now ?? date())
+    }
+
+    /// Immediately invalidates cached throughput measurements for `droneID` (e.g., on reconnect).
+    func invalidateBenchmark(for droneID: UUID) async {
+        markBenchmarkInvalidatedOnReconnect(for: droneID)
+        await flushPendingBenchmarkInvalidation(for: droneID)
+    }
+
+    /// Resolves effective git-bundle compression for `droneID` (§6): `.none` only for non-expired
+    /// `.local` links, and `.zstd` for `.tailnet`, `.remote`, unmeasured, or expired links.
+    func bundleCompression(
+        for droneID: UUID,
+        droneAdvertisedCompression: DroneBundleCompression = .none,
+        now: Date? = nil
+    ) async -> DroneBundleCompression {
+        await flushPendingBenchmarkInvalidation(for: droneID)
+        return await benchmarkCache.bundleCompression(
+            for: droneID,
+            droneAdvertisedCompression: droneAdvertisedCompression,
+            now: now ?? date()
+        )
+    }
+
+    func formatBenchmarkDoctorOutput(
+        for droneID: UUID,
+        droneAdvertisedCompression: DroneBundleCompression? = nil,
+        now: Date? = nil
+    ) async -> String? {
+        await flushPendingBenchmarkInvalidation(for: droneID)
+        return await benchmarkCache.formatDoctorOutput(
+            for: droneID,
+            droneAdvertisedCompression: droneAdvertisedCompression,
+            now: now ?? date()
+        )
+    }
+
+    private func storeBenchmarkResult(
+        _ result: DroneThroughputBenchmarkResult,
+        for droneID: UUID,
+        generation: UInt64,
+        now: Date
+    ) async throws {
+        try await benchmarkCache.store(result, for: droneID, now: now)
+        let stored = await benchmarkCache.result(for: droneID, now: now)
+        benchmarks[droneID] = stored
+        if stored != nil {
+            benchmarkGenerations[droneID] = generation
+        } else {
+            benchmarkGenerations.removeValue(forKey: droneID)
+        }
+        supervisors[droneID]?.updateBenchmarkDiagnostics(stored)
+        try? fleetScheduler.updateBenchmark(droneId: droneID, result: stored)
+    }
+
+    private func markBenchmarkInvalidatedOnReconnect(for droneID: UUID) {
+        invalidationEpochs[droneID, default: 0] &+= 1
+        benchmarks.removeValue(forKey: droneID)
+        benchmarkGenerations.removeValue(forKey: droneID)
+        supervisors[droneID]?.updateBenchmarkDiagnostics(nil)
+        fleetScheduler.invalidateBenchmark(droneId: droneID)
+        Task { [weak self] in
+            await self?.flushPendingBenchmarkInvalidation(for: droneID)
+        }
+    }
+
+    private func flushPendingBenchmarkInvalidation(for droneID: UUID) async {
+        let targetEpoch = invalidationEpochs[droneID] ?? 0
+        guard (appliedInvalidationEpochs[droneID] ?? 0) < targetEpoch else { return }
+        await benchmarkCache.invalidateOnReconnect(droneId: droneID)
+        appliedInvalidationEpochs[droneID] = max(appliedInvalidationEpochs[droneID] ?? 0, targetEpoch)
+    }
+}
+
+// MARK: - §7 Fleet Scheduling, Heartbeat Tracking & Drain Rebalance
+
+extension DroneStore {
+    func updateDroneCapabilities(
+        for droneID: UUID,
+        supportedHarnesses: Set<String>? = nil,
+        hasAgentGrant: Bool? = nil
+    ) throws {
+        if let supportedHarnesses {
+            for harness in supportedHarnesses {
+                try DroneToolValidation.validate(harness: harness)
+            }
+            nodeHarnesses[droneID] = supportedHarnesses
+        }
+        if let hasAgentGrant {
+            nodeAgentGrants[droneID] = hasAgentGrant
+        }
+        if states[droneID]?.isConnected == true {
+            upsertSchedulerNode(for: droneID, at: date())
+            drainQueuedWork(now: date())
+        }
+    }
+
+    func scheduleWork(_ request: DroneFleetWorkRequest) throws -> DroneFleetScheduleDecision {
+        let now = date()
+        let decision = try fleetScheduler.schedule(request, now: now)
+        queuedWork = fleetScheduler.queuedItems(now: now)
+        return decision
+    }
+
+    @discardableResult
+    func cancelQueuedWork(requestId: UUID) -> DroneFleetWorkRequest? {
+        let cancelled = fleetScheduler.cancelQueued(requestId: requestId)
+        queuedWork = fleetScheduler.queuedItems(now: date())
+        return cancelled
+    }
+
+    func rankedFleetNodes() -> [DroneFleetNodeSnapshot] {
+        fleetScheduler.rankedNodes(now: date())
+    }
+
+    func eligibleIdleNodes(for request: DroneFleetWorkRequest? = nil) -> [DroneFleetNodeSnapshot] {
+        fleetScheduler.eligibleIdleNodes(for: request, now: date())
+    }
+
+    /// Transitions `droneID` to `.draining` and immediately redirects queued or interrupted
+    /// work onto remaining idle fleet nodes (§7, Smoke Test #9).
+    @discardableResult
+    func markDroneDraining(
+        _ droneID: UUID,
+        interruptedRequests: [DroneFleetWorkRequest] = []
+    ) throws -> DroneFleetRebalanceResult {
+        let now = date()
+        machineStatuses[droneID] = .draining
+        supervisors[droneID]?.applyMachineStatus(.draining, activeJobId: activeJobIDs[droneID])
+        let rebalance = try fleetScheduler.rebalanceAfterDrain(
+            drainingDroneId: droneID,
+            interruptedRequests: interruptedRequests,
+            now: now
+        )
+        lastDrainRebalance = rebalance
+        queuedWork = rebalance.stillQueued
+        for assignment in rebalance.reassigned {
+            onWorkAssigned?(assignment)
+        }
+        return rebalance
+    }
+
+    /// Resumes a drained Drone back to `.idle` (when connected with no active job) and
+    /// immediately drains queued fleet work onto it.
+    func resumeDrone(_ droneID: UUID) {
+        guard states[droneID]?.isConnected == true else { return }
+        let now = date()
+        let nextStatus: DroneMachineStatus = activeJobIDs[droneID] == nil ? .idle : .busy
+        machineStatuses[droneID] = nextStatus
+        supervisors[droneID]?.applyMachineStatus(nextStatus, activeJobId: activeJobIDs[droneID])
+        upsertSchedulerNode(for: droneID, at: now)
+        if nextStatus == .idle {
+            drainQueuedWork(now: now)
+        }
+    }
+
+    private func handleDroneConnected(
+        id: UUID,
+        peer: DroneAuthenticatedPeer,
+        supervisor: DroneWorkerSupervisor
+    ) {
+        let generation = supervisor.currentGeneration
+        let previousGeneration = connectedGenerations[id]
+        let isNewConnection = previousGeneration != generation
+        if isNewConnection {
+            connectedGenerations[id] = generation
+            if previousGeneration != nil || benchmarkGenerations[id] != generation {
+                markBenchmarkInvalidatedOnReconnect(for: id)
+            }
+            applyPeerCapabilityHints(peer.hello.capabilities, for: id)
+            machineStatuses[id] = supervisor.machineStatus
+            activeJobIDs[id] = supervisor.activeJobId
+            let now = date()
+            upsertSchedulerNode(for: id, at: now)
+            drainQueuedWork(now: now)
+        }
+    }
+
+    private func handleDroneDisconnected(id: UUID) {
+        markBenchmarkInvalidatedOnReconnect(for: id)
+        machineStatuses.removeValue(forKey: id)
+        activeJobIDs.removeValue(forKey: id)
+        fleetScheduler.removeNode(droneId: id)
+        queuedWork = fleetScheduler.queuedItems(now: date())
+    }
+
+    private func handleMachineHeartbeat(
+        id: UUID,
+        heartbeat: DroneHeartbeatBody,
+        at timestamp: Date
+    ) {
+        let previousStatus = machineStatuses[id]
+        let previousJobId = activeJobIDs[id]
+        machineStatuses[id] = heartbeat.status
+        activeJobIDs[id] = heartbeat.activeJobId
+
+        if fleetScheduler.node(for: id) == nil {
+            upsertSchedulerNode(for: id, at: timestamp)
+        }
+        try? fleetScheduler.updateHeartbeat(droneId: id, heartbeat: heartbeat, at: timestamp)
+
+        if let finishedJobId = previousJobId,
+           heartbeat.activeJobId != finishedJobId || heartbeat.status == .idle,
+           let workspaceId = activeWorkspaceByJobID.removeValue(forKey: finishedJobId) {
+            Task { [weak self] in
+                _ = try? await self?.recordJobComplete(workspaceId: workspaceId, jobId: finishedJobId)
+            }
+        }
+
+        if heartbeat.status == .draining, previousStatus != .draining {
+            if let rebalance = try? fleetScheduler.rebalanceAfterDrain(
+                drainingDroneId: id,
+                now: timestamp
+            ) {
+                lastDrainRebalance = rebalance
+                queuedWork = rebalance.stillQueued
+                for assignment in rebalance.reassigned {
+                    onWorkAssigned?(assignment)
+                }
+            }
+            return
+        }
+
+        if heartbeat.status == .idle {
+            drainQueuedWork(now: timestamp)
+        } else {
+            queuedWork = fleetScheduler.queuedItems(now: timestamp)
+        }
+    }
+
+    private func upsertSchedulerNode(for id: UUID, at timestamp: Date) {
+        guard let record = records.first(where: { $0.id == id }) else { return }
+        let activeBenchmark = benchmarks[id].flatMap { $0.isExpired(now: timestamp) ? nil : $0 }
+        let snapshot = DroneFleetNodeSnapshot(
+            droneId: id,
+            hostname: record.fleetHostname,
+            status: machineStatuses[id] ?? .idle,
+            activeJobId: activeJobIDs[id],
+            benchmark: activeBenchmark,
+            lastHeartbeatAt: timestamp,
+            supportedHarnesses: nodeHarnesses[id] ?? [],
+            hasAgentGrant: nodeAgentGrants[id] ?? false
+        )
+        try? fleetScheduler.upsertNode(snapshot)
+    }
+
+    private func drainQueuedWork(now: Date) {
+        let assignments = fleetScheduler.drainAssignableWork(now: now)
+        queuedWork = fleetScheduler.queuedItems(now: now)
+        for assignment in assignments {
+            onWorkAssigned?(assignment)
+        }
+    }
+
+    private func applyPeerCapabilityHints(_ capabilities: [String], for droneID: UUID) {
+        if nodeAgentGrants[droneID] == nil, capabilities.contains("agent.v1") {
+            nodeAgentGrants[droneID] = true
+        }
+        var harnesses = nodeHarnesses[droneID] ?? []
+        for capability in capabilities where capability.hasPrefix("harness:") {
+            let name = String(capability.dropFirst("harness:".count))
+            if (try? DroneToolValidation.validate(harness: name)) != nil {
+                harnesses.insert(name)
+            }
+        }
+        if !harnesses.isEmpty {
+            nodeHarnesses[droneID] = harnesses
+        }
+    }
+}
+
+// MARK: - §8 Harvest Fetch
+
+extension DroneStore {
+    func registerHarvestArtifact(_ artifact: DroneHarvestArtifact, from droneID: UUID) throws {
+        try DroneToolValidation.validate(harvestArtifact: artifact)
+        if availableHarvests[artifact.jobId] == nil {
+            harvestInsertionOrder.append(artifact.jobId)
+            while harvestInsertionOrder.count > Self.maxAvailableHarvests {
+                let evicted = harvestInsertionOrder.removeFirst()
+                availableHarvests.removeValue(forKey: evicted)
+            }
+        }
+        availableHarvests[artifact.jobId] = artifact
+        onHarvestAvailable?(droneID, artifact)
+    }
+
+    /// Fetches a completed job's staged harvest `.tar` archive via chunked `toolRead` BEFORE the
+    /// next `toolSync` wipes the drone workspace (§8), verifying exact byte count and SHA-256.
+    func fetchHarvestArchive(
+        _ artifact: DroneHarvestArtifact,
+        from droneID: UUID,
+        lease: DroneToolLease,
+        to destinationURL: URL? = nil,
+        chunkBytes: Int = DroneLimits.maxToolReadBytes,
+        maxArchiveBytes: Int = DroneLimits.maxHarvestArchiveBytes,
+        toolTransport: (any DroneToolTransport)? = nil
+    ) async throws -> DroneFetchedHarvest {
+        do {
+            try DroneToolValidation.validate(harvestArtifact: artifact)
+        } catch {
+            throw DroneFleetOffloadError.invalidHarvestArtifact
+        }
+        let effectiveMaxBytes = min(max(1, maxArchiveBytes), DroneLimits.maxHarvestArchiveBytes)
+        let effectiveChunkBytes = min(max(1, chunkBytes), DroneLimits.maxToolReadBytes)
+        guard artifact.byteCount <= effectiveMaxBytes else {
+            throw DroneFleetOffloadError.harvestArchiveTooLarge(bytes: artifact.byteCount, limit: effectiveMaxBytes)
+        }
+        if let destinationURL, !destinationURL.isFileURL { throw DroneFleetOffloadError.invalidHarvestArtifact }
+        guard let resolvedTransport = toolTransport ?? self.toolTransport(for: droneID) else {
+            throw DroneFleetOffloadError.droneNotConnected(droneID)
+        }
+
+        let toolClient = try DroneToolClient(transport: resolvedTransport, lease: lease, now: date().timeIntervalSince1970)
+        var archiveData = Data()
+        archiveData.reserveCapacity(min(artifact.byteCount, 1_048_576))
+        var offset: UInt64 = 0
+        let maxIterations = (effectiveMaxBytes / effectiveChunkBytes) + 2
+
+        for _ in 0 ..< maxIterations {
+            try Task.checkCancellation()
+            let page = try await toolClient.read(path: artifact.archivePath, maxBytes: effectiveChunkBytes, offset: offset)
+            if page.data.isEmpty, page.truncated { throw DroneFleetOffloadError.unexpectedResponse }
+            let (newCount, overflow) = archiveData.count.addingReportingOverflow(page.data.count)
+            guard !overflow, newCount <= effectiveMaxBytes else {
+                throw DroneFleetOffloadError.harvestArchiveTooLarge(bytes: overflow ? Int.max : newCount, limit: effectiveMaxBytes)
+            }
+            archiveData.append(page.data)
+            offset += UInt64(page.data.count)
+            if !page.truncated { break }
+        }
+
+        guard archiveData.count == artifact.byteCount else {
+            throw DroneFleetOffloadError.harvestSizeMismatch(expected: artifact.byteCount, actual: archiveData.count)
+        }
+        let computedSHA = DroneGitBundleSyncValidation.sha256Hex(archiveData)
+        if let expectedSHA = artifact.sha256 {
+            let normalizedExpected = expectedSHA.lowercased()
+            guard computedSHA == normalizedExpected else {
+                throw DroneFleetOffloadError.harvestChecksumMismatch(expected: normalizedExpected, actual: computedSHA)
+            }
+        }
+
+        let savedURL: URL?
+        if let destinationURL {
+            let canonical = destinationURL.standardizedFileURL
+            try FileManager.default.createDirectory(at: canonical.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try archiveData.write(to: canonical, options: .atomic)
+            _ = Darwin.chmod(canonical.path, 0o600)
+            savedURL = canonical
+        } else {
+            savedURL = nil
+        }
+
+        availableHarvests.removeValue(forKey: artifact.jobId)
+        harvestInsertionOrder.removeAll { $0 == artifact.jobId }
+        supervisors[droneID]?.recordDiagnostic("harvest fetched: \(artifact.jobId) (\(archiveData.count) bytes)")
+        return DroneFetchedHarvest(
+            droneID: droneID, artifact: artifact, archiveData: archiveData, sha256: computedSHA, savedURL: savedURL
+        )
+    }
+
+    private func clearUnharvestedArtifacts(forWorkspace workspaceId: String) {
+        let staleJobIDs = availableHarvests.values
+            .filter { $0.workspaceId == workspaceId }
+            .map(\.jobId)
+        for jobId in staleJobIDs {
+            availableHarvests.removeValue(forKey: jobId)
+        }
+        if !staleJobIDs.isEmpty {
+            let staleSet = Set(staleJobIDs)
+            harvestInsertionOrder.removeAll { staleSet.contains($0) }
+        }
+    }
+}
+
+// MARK: - §9 Atomic Worktree Registry (`worktrees.json`)
+
+extension DroneStore {
+    /// Reloads `worktrees.json` from disk to recover every workspace's last drone,
+    /// last synced tip, and active job ID after a Pilot restart or crash.
+    @discardableResult
+    func recoverWorktrees() async -> [String: DroneWorktreeRecord] {
+        do {
+            return try await loadWorktreeRecoveryMap()
+        } catch {
+            worktreeRecoveryError = "Worktree recovery map could not be loaded."
+            return worktreeRecords
+        }
+    }
+
+    @discardableResult
+    func loadWorktreeRecoveryMap() async throws -> [String: DroneWorktreeRecord] {
+        let recovered = try await worktreeRegistry.loadRecoveryMap()
+        worktreeRecords = recovered
+        worktreeRecoveryError = nil
+        activeWorkspaceByJobID.removeAll()
+        for record in recovered.values {
+            if let activeJobId = record.activeJobId {
+                activeWorkspaceByJobID[activeJobId] = record.workspaceId
+            }
+        }
+        return recovered
+    }
+
+    @discardableResult
+    func recordJobComplete(
+        workspaceId: String,
+        jobId: String? = nil
+    ) async throws -> DroneWorktreeRecord {
+        let updated = try await worktreeRegistry.recordJobComplete(
+            workspaceId: workspaceId,
+            jobId: jobId
+        )
+        worktreeRecords[workspaceId] = updated
+        if let jobId {
+            activeWorkspaceByJobID.removeValue(forKey: jobId)
+        }
+        return updated
+    }
+
+    @discardableResult
+    func removeWorktree(workspaceId: String) async throws -> Bool {
+        let removed = try await worktreeRegistry.removeWorktree(workspaceId: workspaceId)
+        if let old = worktreeRecords.removeValue(forKey: workspaceId), let jobId = old.activeJobId {
+            activeWorkspaceByJobID.removeValue(forKey: jobId)
+        }
+        return removed
+    }
+
+    func worktreeRecord(for workspaceId: String) async throws -> DroneWorktreeRecord? {
+        try await worktreeRegistry.record(for: workspaceId)
+    }
+
+    func activeWorktreeJobs() async throws -> [DroneWorktreeRecord] {
+        try await worktreeRegistry.activeJobs()
+    }
+
+    func worktrees(forDrone droneID: UUID) async throws -> [DroneWorktreeRecord] {
+        guard let record = records.first(where: { $0.id == droneID }) else { return [] }
+        return try await worktreeRegistry.records(forDrone: record.fleetHostname)
+    }
+
+    func fleetWorktreeStatusSummary() async throws -> DroneFleetWorktreeStatusSummary {
+        try await worktreeRegistry.fleetStatusSummary()
+    }
+
+    func fleetWorktreeStatusTable() async throws -> String {
+        try await worktreeRegistry.fleetStatusTable()
+    }
+
+    func fleetWorktreeStatusJSON(prettyPrinted: Bool = true) async throws -> String {
+        try await worktreeRegistry.fleetStatusJSON(prettyPrinted: prettyPrinted)
+    }
+}
+
+// MARK: - §10 Tailscale & MagicDNS Host Management
+
+extension DroneStore {
+    /// Adds and pairs a Drone addressed by Tailscale IPv4 (`100.64.0.0/10`), Tailscale IPv6
+    /// (`fd7a:115c:a1e0::/48`), MagicDNS hostname, or LAN host over the same Noise TCP path.
+    @discardableResult
+    func addTailscaleHost(
+        _ address: String,
+        port: UInt16? = nil,
+        displayName: String? = nil
+    ) async throws -> UUID {
+        let resolved = try await tailscaleResolver.addHost(
+            address,
+            port: port,
+            displayName: displayName
+        )
+        let trimmed = displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let finalName = trimmed.isEmpty ? resolved.displayText : trimmed
+        do {
+            return try add(name: finalName, endpoints: [resolved.droneEndpoint], discoveryID: nil)
+        } catch {
+            _ = try? await tailscaleResolver.removeHost(host: resolved.host, port: resolved.port)
+            throw error
+        }
+    }
+
+    func setTailnetDomain(_ domain: String?) async throws {
+        try await tailscaleResolver.setTailnetDomain(domain)
+        tailnetDomain = await tailscaleResolver.tailnetDomain
+    }
+
+    func tailscaleHostEntries() async -> [DroneTailscaleHostEntry] {
+        _ = try? await tailscaleResolver.loadSavedHosts()
+        return await tailscaleResolver.entries
+    }
+
+    func resolvedEndpoint(for droneID: UUID) -> DroneResolvedEndpoint? {
+        guard let record = records.first(where: { $0.id == droneID }) else { return nil }
+        for endpoint in record.endpoints {
+            if case .hostPort(let host, let port) = endpoint {
+                return try? DroneTailscaleResolver.resolve(
+                    host: host,
+                    port: port,
+                    tailnetDomain: tailnetDomain
+                )
+            }
+        }
+        return nil
+    }
+
+    private func loadTailscaleConfiguration() async {
+        _ = try? await tailscaleResolver.loadSavedHosts()
+        tailnetDomain = await tailscaleResolver.tailnetDomain
+    }
+
+    private func resolveManualAddress(
+        host rawHost: String,
+        portText rawPort: String
+    ) throws -> DroneResolvedEndpoint {
+        let trimmedHost = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPort = rawPort.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedHost.isEmpty else {
+            throw DroneRegistryError.invalidEndpoint
+        }
+
+        if trimmedPort.isEmpty {
+            do {
+                return try DroneTailscaleResolver.resolve(
+                    trimmedHost,
+                    defaultPort: DroneTailscaleResolver.defaultPort,
+                    tailnetDomain: tailnetDomain
+                )
+            } catch {
+                throw DroneRegistryError.invalidEndpoint
+            }
+        }
+
+        guard trimmedPort.utf8.count <= 5,
+              trimmedPort.utf8.allSatisfy({ (48 ... 57).contains($0) }),
+              !(trimmedPort.count > 1 && trimmedPort.hasPrefix("0")),
+              let explicitPort = UInt16(trimmedPort),
+              explicitPort > 0
+        else {
+            throw DroneRegistryError.invalidEndpoint
+        }
+
+        do {
+            let resolved = try DroneTailscaleResolver.resolve(
+                trimmedHost,
+                defaultPort: explicitPort,
+                tailnetDomain: tailnetDomain
+            )
+            guard resolved.port == explicitPort else {
+                throw DroneRegistryError.invalidEndpoint
+            }
+            return resolved
+        } catch let error as DroneRegistryError {
+            throw error
+        } catch {
+            throw DroneRegistryError.invalidEndpoint
+        }
+    }
+}
+
+/// Non-isolated `DroneToolTransport` wrapper over `DroneRemoteTerminalClient` so
+/// synchronous metadata reads in `DroneToolClient.init` never violate actor isolation.
+private struct DroneStoreToolTransport: DroneToolTransport {
+    let authenticatedControllerID: UUID
+    let authenticatedDroneID: UUID
+    let capabilities: Set<String>
+    private let client: DroneRemoteTerminalClient
+
+    init(
+        droneID: UUID,
+        controllerID: UUID,
+        capabilities: Set<String>,
+        client: DroneRemoteTerminalClient
+    ) {
+        self.authenticatedControllerID = controllerID
+        self.authenticatedDroneID = droneID
+        self.capabilities = capabilities
+        self.client = client
+    }
+
+    func perform(
+        _ request: DroneEnvelope
+    ) async throws -> AsyncThrowingStream<DroneEnvelope, any Error> {
+        try await client.perform(request)
+    }
+}
+
+/// Serializes git bundle creation and `refs/sync/<workspace_id>` updates off `@MainActor`.
+private actor DroneGitBundleSyncExecutor {
+    private let planner: DroneGitBundleSyncPlanner
+
+    init(planner: DroneGitBundleSyncPlanner) {
+        self.planner = planner
+    }
+
+    func planSync(
+        repoURL: URL,
+        workspaceId: String,
+        compression: DroneBundleCompression,
+        forceFullBundle: Bool
+    ) throws -> DroneGitBundleSyncPlan {
+        try planner.planSync(
+            repoURL: repoURL,
+            workspaceId: workspaceId,
+            compression: compression,
+            forceFullBundle: forceFullBundle
+        )
+    }
+
+    func recordAckedSync(repoURL: URL, workspaceId: String, tip: String) throws {
+        try planner.recordAckedSync(repoURL: repoURL, workspaceId: workspaceId, tip: tip)
     }
 }

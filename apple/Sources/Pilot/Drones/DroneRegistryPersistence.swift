@@ -9,6 +9,18 @@ struct DroneRegistryPersistence {
     static let maxFileBytes = 1_048_576
     let url: URL
 
+    var directoryURL: URL {
+        url.deletingLastPathComponent()
+    }
+
+    var worktreeRegistryURL: URL {
+        directoryURL.appendingPathComponent("worktrees.json")
+    }
+
+    var tailscaleHostsURL: URL {
+        directoryURL.appendingPathComponent("tailscale-hosts.json")
+    }
+
     static func production() -> DroneRegistryPersistence {
         let fileManager = FileManager.default
         let appSupport = (try? fileManager.url(

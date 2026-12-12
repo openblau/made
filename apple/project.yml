@@ -54,11 +54,18 @@ packages:
     revision: 92d4427c73817d8f849bb289ff190aa4b40c44ea
 
 schemes:
+  DroneApp:
+    build:
+      targets:
+        DroneApp: all
+    run:
+      config: Debug
   DroneTools:
     build:
       targets:
         Drone: [run, test, profile, analyze, archive]
         DroneCLI: [run, test, profile, analyze, archive]
+        DroneApp: [run, test, profile, analyze, archive]
   DroneTests:
     build:
       targets:
@@ -461,6 +468,7 @@ targets:
         # its SharedTests host bundle (also drops CoreMedia direct import).
         excludes:
           - "DroneAgentDriver.swift"
+          - "DroneGitBundleSync.swift"
           - "DronePTY.swift"
           - "DroneTerminal.swift"
           - "DroneTerminalEngine.swift"
@@ -542,6 +550,8 @@ targets:
         excludes:
           - "BuildActivityRelay.swift"
           - "DroneAgentDriver.swift"
+          - "DroneFleetScheduler.swift"
+          - "DroneGitBundleSync.swift"
           - "DroneLANTransport.swift"
           - "DronePTY.swift"
           - "DronePairing.swift"
@@ -549,6 +559,7 @@ targets:
           - "DroneSecureChannel.swift"
           - "DroneTerminal.swift"
           - "DroneTerminalEngine.swift"
+          - "DroneThroughputBenchmark.swift"
           - "DroneTmux.swift"
           - "DroneToolClient.swift"
           - "DroneToolProtocol.swift"
@@ -629,6 +640,48 @@ targets:
         GENERATE_INFOPLIST_FILE: true
         SDKROOT: watchos
 
+  DroneApp:
+    type: application
+    platform: macOS
+    productName: Drone
+    sources:
+      - Sources/DroneApp
+      - Sources/DroneSupport
+      - path: Brand/Icons/Drone.icon
+        type: file
+        buildPhase: resources
+    dependencies:
+      - target: Drone
+        link: false
+        embed: true
+        copy:
+          destination: wrapper
+          subpath: Contents/Helpers
+      - target: DroneCLI
+        link: false
+        embed: true
+        copy:
+          destination: wrapper
+          subpath: Contents/Helpers
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.blau.drone.menu
+        PRODUCT_NAME: Drone
+        PRODUCT_MODULE_NAME: DroneApp
+        MARKETING_VERSION: "1.0.0"
+        CURRENT_PROJECT_VERSION: 1
+        ASSETCATALOG_COMPILER_APPICON_NAME: Drone
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        GENERATE_INFOPLIST_FILE: true
+        INFOPLIST_KEY_LSUIElement: true
+        INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.developer-tools
+        INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Drone connects to Pilot on your local network to run work on this Mac."
+        ENABLE_HARDENED_RUNTIME: true
+      configs:
+        Release:
+          ARCHS: "arm64 x86_64"
+          ONLY_ACTIVE_ARCH: false
+
   Drone:
     type: tool
     platform: macOS
@@ -648,6 +701,9 @@ targets:
       - Sources/Shared/DronePTY.swift
       - Sources/Shared/DroneTerminalEngine.swift
       - Sources/Shared/DroneToolProtocol.swift
+      - Sources/Shared/DroneGitBundleSync.swift
+      - Sources/Shared/DroneThroughputBenchmark.swift
+      - Sources/Shared/DroneFleetScheduler.swift
       - Sources/Shared/PeerSyncAuthentication.swift
       - Sources/Shared/SecureChannel/CryptoCore.swift
       - Sources/Shared/SecureChannel/DeviceIdentity.swift
@@ -707,7 +763,29 @@ targets:
     platform: macOS
     sources:
       - Tests/DroneTests
+      - Sources/DroneApp/DroneMenuStatus.swift
       - Sources/DroneSupport
+      - Sources/Drone/JobEngine
+      - Sources/Shared/DroneProtocol.swift
+      - Sources/Shared/DroneSecureChannel.swift
+      - Sources/Shared/DronePairing.swift
+      - Sources/Shared/DroneLANTransport.swift
+      - Sources/Shared/DroneTerminal.swift
+      - Sources/Shared/DroneTmux.swift
+      - Sources/Shared/DronePTY.swift
+      - Sources/Shared/DroneTerminalEngine.swift
+      - Sources/Shared/DroneToolProtocol.swift
+      - Sources/Shared/DroneToolClient.swift
+      - Sources/Shared/DroneGitBundleSync.swift
+      - Sources/Shared/DroneThroughputBenchmark.swift
+      - Sources/Shared/DroneFleetScheduler.swift
+      - Sources/Shared/PeerSyncAuthentication.swift
+      - Sources/Shared/SecureChannel/CryptoCore.swift
+      - Sources/Shared/SecureChannel/DeviceIdentity.swift
+      - Sources/Shared/SecureChannel/NoiseIKHandshake.swift
+      - Sources/Shared/SecureChannel/PacketCodec.swift
+      - Sources/Shared/SecureChannel/ReplayWindow.swift
+      - Sources/Shared/SecureChannel/SecurePairingStore.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.blau.drone.tests

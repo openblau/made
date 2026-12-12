@@ -36,5 +36,15 @@ for executable in drone droned; do
   codesign --verify --strict "$PACKAGE/$executable"
 done
 
+app="$PRODUCTS/Drone.app"
+architectures="$(lipo -archs "$app/Contents/MacOS/Drone")"
+[[ " $architectures " == *" arm64 "* && " $architectures " == *" x86_64 "* ]] ||
+  { echo "Drone.app is not universal" >&2; exit 1; }
+for executable in drone droned; do
+  cmp "$PACKAGE/$executable" "$app/Contents/Helpers/$executable"
+done
+ditto "$app" "$PACKAGE/Drone.app"
+codesign --verify --deep --strict "$PACKAGE/Drone.app"
+
 "$PACKAGE/drone" --version
 printf 'Signed universal Drone package: %s\n' "$PACKAGE"

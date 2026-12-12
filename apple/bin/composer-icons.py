@@ -15,7 +15,7 @@ APPS = {
     'Pilot': {'target': 'Pilot', 'platform': 'macosx', 'preview': 'macOS', 'device': 'mac'},
     'Copilot': {'target': 'Copilot', 'platform': 'iphoneos', 'preview': 'iOS', 'device': 'ipad'},
     'Walkie': {'target': 'Walkie', 'platform': 'iphoneos', 'preview': 'iOS', 'device': 'iphone'},
-    'Drone': {'target': None, 'preview': 'macOS'},
+    'Drone': {'target': 'DroneApp', 'platform': 'macosx', 'preview': 'macOS', 'device': 'mac'},
     'Trigger': {'target': 'Wingman Watch App', 'platform': 'watchos', 'preview': 'watchOS', 'device': 'watch',
                 'catalog': 'Sources/Wingman/Wingman Watch App/Assets.xcassets'},
 }

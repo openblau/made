@@ -12,6 +12,9 @@ xcrun swiftc \
   -o "$BUILD_DIR/DroneTerminalProof" \
   "$APPLE_ROOT/Sources/Shared/DroneProtocol.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneToolProtocol.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneGitBundleSync.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneThroughputBenchmark.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneFleetScheduler.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneTerminal.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneTmux.swift" \
   "$APPLE_ROOT/Sources/Shared/DronePTY.swift" \

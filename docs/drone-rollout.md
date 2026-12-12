@@ -1,10 +1,42 @@
 # Drone installation and controlled rollout
 
-Drone is a per-user worker for running Pilot terminals, builds, tests, and
-provider-neutral tool calls on another Mac over a trusted LAN. It is not a
-GitHub Actions runner and does not use VNC, the rendezvous relay, or a cloud
-control plane. Drones remain disabled unless the worker owner explicitly
-configures an authorized workspace and operation permissions.
+Drone is a per-user worker for running Pilot terminals, builds, tests,
+offloaded AI agent harness jobs, and provider-neutral tool calls on another Mac
+over a trusted LAN or Tailscale tailnet. It is not a GitHub Actions runner and
+does not use VNC, the rendezvous relay, or a cloud control plane. Drones hold
+no GitHub credentials and never push to remotes; Pilot remains the single brain
+that owns repository remotes and orchestrates worktrees. Drones remain disabled
+unless the worker owner explicitly configures an authorized workspace and
+operation permissions. See the
+[Drone fleet offload architecture and runbook](drone-fleet-offload.md) for the
+complete Pilot-to-Drone offload design.
+
+## Menu bar app
+
+On a Mac running macOS 26 or later, open `Drone.app` from the Drone release
+archive. From a checkout, run `bun drone` or choose the `DroneApp` scheme in
+Xcode. Opening the app checks for an existing worker. It leaves the installed
+worker, workspace, and permissions in place until you apply changes.
+
+1. Click the radar in the menu bar and select **Set Up Drone**. Install `tmux`
+   if prompted. Choose a project folder and the operations you want to allow.
+   **Install & Start** installs the bundled tools and starts the per-user
+   worker at login. The app leaves optional agent tools and credentials alone.
+2. In Pilot, open **Settings → Drones** and choose the worker. Compare the
+   code on both Macs. Approve in Pilot, then choose the permissions to grant
+   in Drone and click **Pair & Grant**. **Pair Only** gives a new Pilot no
+   execution permissions. Reject unexpected requests.
+3. Click the radar to check connected Pilot Macs, active jobs, open terminals,
+   and system-wide CPU and memory usage. A sweep indicates running work,
+   workspace sync, or recent output on an attached terminal. Reduce Motion
+   keeps the beam still. A dot signals a pairing request and an exclamation
+   mark indicates a worker problem.
+
+**Pause New Jobs** lets existing work finish. **Resume Jobs** accepts new
+work again. **Quit Drone** closes just the menu bar app. **Stop Worker**
+disconnects Pilot and interrupts jobs. Applying settings reinstalls the bundled
+worker and restarts it. For older workers that lack activity counters, the
+menu shows dashes until you update the worker.
 
 ## Quick bootstrap (one step)
 
@@ -25,11 +57,97 @@ On a worker Mac running macOS 26 or later:
   curl -fsSL https://blau.app/made/install-drone.sh | sh -s -- --workspace ~/Developer --permissions all --no-pair --yes
   ```
 
-`drone setup` checks for `tmux`, configures the authorized workspace and
+`drone setup` checks for `tmux`, runs the one-time Homebrew agent harness
+bootstrap from the canonical Brewfile, configures the authorized workspace and
 permission ceiling (defaulting to the existing workspace on upgrade, `~/Developer`
 if present, or `$HOME`), installs and starts the per-user `app.blau.drone`
 LaunchAgent, verifies health with `drone doctor`, and enters live pairing
 (`drone pair`) so you can approve and grant Pilot with a single confirmation.
+
+## Agent harness Brewfile bootstrap
+
+On first launch, `drone setup` runs `brew bundle --no-upgrade` once from the
+canonical manifest ([packaging/drone/Brewfile](../packaging/drone/Brewfile)):
+
+```brewfile
+# Drone node agent harnesses
+cask "claude-code"       # Anthropic
+cask "codex"             # OpenAI
+cask "cursor-cli"        # Cursor
+cask "antigravity-cli"  # Google
+cask "grok-build"        # xAI
+brew "opencode"          # homebrew-core, tracks v2, pulls ripgrep
+```
+
+The bootstrapper records the installed package versions and Brewfile SHA-256 in
+`bootstrap-manifest.json` (mode `0600`) under the private worker state directory.
+Once `bootstrapped_at` is recorded, `drone setup` never touches Homebrew again;
+the OS (`launchd`) owns all subsequent updates.
+
+`drone doctor` checks that every harness binary (`claude`, `codex`,
+`cursor-agent`, `agy`, `grok`, `opencode`) resolves as an executable on `PATH`
+and runs `brew bundle check` as the pass-fail gate. Both must succeed for the
+bootstrap gate to report `ok`.
+
+## Keychain-backed secrets (`drone setup --secrets` / `drone secrets add`)
+
+Agent harness CLI tokens are stored exclusively in the drone user's macOS login
+Keychain under service `app.blau.drone.secrets` — never in wire frames, logs,
+or persisted request JSON.
+
+- **Interactive setup or individual entry:**
+  ```bash
+  drone setup --secrets
+  drone secrets add ANTHROPIC_API_KEY "<token>"
+  ```
+- Each entry is written via `security add-generic-password -U -s app.blau.drone.secrets -a <name> -w <value> -T <path-to-droned>`,
+  granting silent read ACL access only to the installed `droned` binary after
+  the initial one-time authorization.
+- After writing each secret, the CLI immediately performs a round-trip
+  read-back verification (`security find-generic-password`) and records **only**
+  the reference name and metadata (never the secret value) in `secret-refs.json`
+  (mode `0600`).
+- **Headless Mac Mini requirement:** the login Keychain must be unlocked for
+  silent access (macOS auto-login on a headless Mac Mini satisfies this; a
+  locked Keychain fails closed with `errSecInteractionNotAllowed`).
+- At spawn time, `toolRun` and agent `create` requests supply `envReferences`
+  (`[ENV_VAR: secret_ref_name]`). `droned` resolves values strictly in memory
+  into the child process environment and feeds every decrypted value into
+  `DroneSecretScrubber`, which strips matching lines (and encoded variants)
+  before output hits the wire or logs.
+
+## Throughput benchmark (`drone doctor --bench`)
+
+Run `drone doctor --bench` (or Pilot's benchmark probe over the authenticated
+Noise channel) to send a 64 MiB chunked probe and classify the link:
+
+- **`local`**: `latency_ms < 5` and `throughput_mbps > 500` → Pilot transfers
+  uncompressed git bundles (`compression: "none"`).
+- **`tailnet`**: `latency_ms <= 50` (including sub-5 ms links at `<= 500 Mbps`) →
+  Pilot transfers zstd-compressed bundles (`compression: "zstd"`).
+- **`remote`**: `latency_ms > 50` → Pilot transfers zstd-compressed bundles
+  (`compression: "zstd"`).
+
+Benchmark results are cached per drone for 24 hours and invalidated immediately
+on reconnect. Unbenchmarked or expired links default conservatively to zstd
+compression regardless of drone advertisement.
+
+## Maintenance draining (`drone drain` / `drone resume`)
+
+Each worker runs a single unified state machine (`idle`, `busy`, `syncing`,
+`draining`) persisted to `machine-state.json` (mode `0600`) and advertised in
+the 10-second heartbeat (`status` + `active_job_id`). Workspace locking and
+busy status share one gate so a busy, syncing, or draining drone never accepts
+new work.
+
+```bash
+drone drain   # Finish any active sync/job, reject new work (drone_draining), transition to draining
+drone resume  # Clear drain flag and return to idle once no work is active
+```
+
+When a node enters `draining` mid-fleet, Pilot's `DroneFleetScheduler`
+immediately stops routing new work to it and rebalances queued requests onto
+remaining idle nodes.
 
 ## Prerequisites and installation
 
@@ -37,9 +155,10 @@ LaunchAgent, verifies health with `drone doctor`, and enters live pairing
 - For a source build, use a checkout of this repository and the pinned Xcode
   toolchain. Build `DroneTools` or use `apple/bin/build-drone.sh` for a signed
   universal package.
-- Direct TCP reachability between the Macs. Internet access is not required for
-  LAN execution; provider and build traffic is separate and is never proxied by
-  Pilot.
+- Direct TCP reachability between the Macs (same LAN or over Tailscale).
+  Internet access is not required for LAN execution; provider and build traffic
+  is separate and is never proxied by Pilot. Drones never hold GitHub
+  credentials or authenticate to git remotes.
 
 ```bash
 apple/bin/install-xcodegen.sh generate --spec apple/project.yml --project apple
@@ -82,11 +201,17 @@ or unmanaged shell loop.
 
 ## Pairing Pilot
 
-1. Start `droned` on the worker (for example via `drone setup`) and keep Pilot
-   on the same LAN.
-2. In Pilot, open **Settings > Drones**. Select a Bonjour candidate or add a
-   hostname/IP and port manually. Discovery is only a reachability hint and is
-   never authorization.
+1. Start `droned` on the worker (for example via `drone setup`) on the same LAN
+   or joined to the same Tailscale tailnet.
+2. In Pilot, open **Settings > Drones**. Select a Bonjour candidate on LAN, or
+   add a worker manually by LAN hostname/IP, Tailscale IPv4 (`100.64.0.0/10`),
+   Tailscale IPv6 (`fd7a:115c:a1e0::/48`), or Tailscale MagicDNS hostname
+   (such as `mini-2.tailnet-name.ts.net`, or a short node name with a
+   configured tailnet domain). `DroneTailscaleResolver` normalizes every
+   address into the same `DroneEndpoint.hostPort` so LAN and Tailscale WAN
+   connections traverse the identical pinned Noise IK TCP code path with no
+   hardcoded IPs. Discovery and DNS names are only reachability hints and are
+   never identity or authorization.
 3. For interactive pairing, run `drone pair` (run automatically at the end of
    `drone setup`). Compare the verification code shown by Pilot with the code
    printed by `drone pair`, click **Approve** in Pilot, and confirm on the
@@ -114,13 +239,20 @@ On the worker, use the private local control socket through the CLI:
 ```bash
 drone controllers
 drone grant <controller-uuid> terminal
+drone grant <controller-uuid> terminal,jobs,files,git,agent
 drone revoke-grants <controller-uuid> terminal
 drone grant-tools <controller-uuid> 00000000-0000-0000-0000-000000000001 files,jobs,git 300
+drone grant-tools <controller-uuid> 00000000-0000-0000-0000-000000000001 files,jobs,git,agent 3600
+drone drain
+drone resume
 drone revoke <controller-uuid>
 ```
 
 `controllers` lists authenticated connected controllers. `grant` requires one
-of those controllers and a nonempty subset of `terminal,files,jobs,git`; it
+of those controllers and a nonempty subset of `terminal,files,jobs,git,agent`
+(the `all` shorthand expands to `terminal,jobs,files,git`; `agent` must be
+granted explicitly because it allows spawning long-running agent CLIs with
+Keychain secret references under separate `DroneAgentResourceCaps`); it
 replaces that controller's non-tool grant set. The requested permissions must
 also be enabled by `BLAU_DRONE_PERMISSIONS`. Pairing, connection, and UI
 visibility do not create a grant. `revoke-grants` removes only the named
@@ -129,7 +261,8 @@ permissions from that controller and works while it is disconnected. Removing
 output delivery without terminating detached shells.
 
 `grant-tools` requires a connected controller, the configured workspace ID, a
-nonempty subset of `files,jobs,git`, and a lifetime of 1–900 seconds. It issues
+nonempty subset of `files,jobs,git,agent`, and a lifetime of 1–900 seconds
+(or 1–3,600 seconds when `agent` is included). It issues
 an independent typed-tool lease and does not grant terminal access. The JSON
 result decodes directly as `DroneToolLease`; supply it to `DroneToolClient` on
 the approved controller. The lease records worker identity, controller,
@@ -148,8 +281,11 @@ on `drone revoke-grants` or `drone revoke`. Short-lived typed tool leases
 be issued again. Provider credentials are not part of a grant.
 
 `revoke` invalidates controller grants, tool leases, and channels immediately,
-requests cancellation of running tool processes, and reports success only after
-pin removal succeeds. Already accepted edits retain their recorded outcome.
+requests cancellation of running tool processes, deletes tracked Keychain
+secret items per secret reference via `security delete-generic-password` (clearing
+`secret-refs.json` so revoked workers retain no stale agent tokens), and reports
+success only after pin removal succeeds. Already accepted edits retain their
+recorded outcome.
 Detached user terminals are not terminated by revocation. A persistence failure
 returns failure while local denial remains active; repair storage and retry
 revocation before restart.
@@ -256,7 +392,10 @@ certification.
 ## Revocation, backup, rollback, and uninstall
 
 - **Forget and Revoke** in Pilot removes the local pin and metadata. Revoke a
-  controller on the worker when replacing or retiring it. Backup and restore
+  controller on the worker when replacing or retiring it; `drone revoke` also
+  purges tracked Keychain secret entries via `security delete-generic-password`
+  (and individual secret entries can be removed or verified via the local
+  control commands). Backup and restore
   identity directories only with equivalent Keychain material and file
   permissions; a files-only backup is not a portable identity backup.
 - To roll back an upgrade, stop the service, reinstall a compatible signed

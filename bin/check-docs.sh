@@ -44,10 +44,12 @@ if grep -EnR 'Three-app ecosystem|only workflow|Workspace\.swift:[0-9]|TODO[S]?:
   status=1
 fi
 
-if ! grep -Eq 'made.*Walkie.*Copilot.*Trigger|four companion apps' README.md; then
-  echo "README must describe all four Apple applications" >&2
-  status=1
-fi
+for app in Pilot Walkie Copilot Trigger Drone; do
+  if ! grep -Fq -- "- **$app**" README.md; then
+    echo "README must describe $app" >&2
+    status=1
+  fi
+done
 
 if ! grep -Eq 'security/advisories/new' SECURITY.md; then
   echo "SECURITY.md must link the private reporting form" >&2

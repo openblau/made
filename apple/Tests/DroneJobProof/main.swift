@@ -124,6 +124,7 @@ enum DroneJobProof {
             ))
         ))
         try await Task.sleep(for: .milliseconds(150))
+        expect(engine.runningJobCount == 1, "running process missing from the menu activity counters")
         _ = try engine.cancelJob(id: cancelled.id, controllerID: controllerID)
         _ = try await terminal(cancelled.id, controllerID: controllerID, engine: engine, expected: .cancelled)
 

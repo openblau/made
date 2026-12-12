@@ -1,0 +1,7 @@
+# Drone node agent harnesses
+cask "claude-code"       # Anthropic
+cask "codex"             # OpenAI
+cask "cursor-cli"        # Cursor
+cask "antigravity-cli"  # Google
+cask "grok-build"        # xAI
+brew "opencode"          # homebrew-core, tracks v2, pulls ripgrep

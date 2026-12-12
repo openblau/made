@@ -7,6 +7,7 @@ final class DroneLANTransportFactory: DroneTransportFactory {
     private let transport: DroneLANTransport
     private let identityStore: DroneIdentityStore
     private let pairingStore: DronePairingStore
+    private let tailscaleResolver: DroneTailscaleResolver?
     private let router = ConnectionRouter()
     private struct PendingConnection {
         let peerID: DronePeerID
@@ -14,16 +15,19 @@ final class DroneLANTransportFactory: DroneTransportFactory {
     }
     private var pendingConnections: [DroneConnectionID: PendingConnection] = [:]
     private var connections: [DroneConnectionID: DroneLANConnection] = [:]
+    private(set) var lastResolvedEndpoints: [UUID: DroneResolvedEndpoint] = [:]
 
     init(
         transport: DroneLANTransport? = nil,
         identityStore: DroneIdentityStore? = nil,
-        pairingStore: DronePairingStore? = nil
+        pairingStore: DronePairingStore? = nil,
+        tailscaleResolver: DroneTailscaleResolver? = nil
     ) {
         let identity = identityStore ?? DroneIdentityStore(role: .controller)
         let store = pairingStore ?? DronePairingStore(role: .controller)
         self.identityStore = identity
         self.pairingStore = store
+        self.tailscaleResolver = tailscaleResolver
         self.transport = transport ?? DroneLANTransport(
             role: .controller,
             identityStore: identity,
@@ -43,13 +47,74 @@ final class DroneLANTransportFactory: DroneTransportFactory {
         try identityStore.loadOrCreatePeerID().rawValue
     }
 
+    func resolveEndpoint(_ endpoint: DroneEndpoint) async throws -> DroneResolvedEndpoint? {
+        guard case .hostPort(let host, let port) = endpoint else { return nil }
+        let tailnetDomain: String? = if let tailscaleResolver {
+            await tailscaleResolver.tailnetDomain
+        } else {
+            nil
+        }
+        return try DroneTailscaleResolver.resolve(
+            host: host,
+            port: port,
+            tailnetDomain: tailnetDomain
+        )
+    }
+
+    /// Connects or pairs to a Drone addressed by Tailscale IP (`100.x.y.z` / `fd7a:...`),
+    /// MagicDNS hostname, or LAN host over the same Noise-encrypted TCP code path (§10).
+    func connect(
+        address: String,
+        port: UInt16? = nil,
+        droneID: UUID,
+        expectedIdentityFingerprint: String? = nil,
+        hello: DroneHello = DroneHello(capabilities: DroneProtocol.supportedCapabilities)
+    ) async throws -> any DroneConnection {
+        let resolved: DroneResolvedEndpoint
+        if let tailscaleResolver {
+            resolved = try await tailscaleResolver.resolveHost(address, port: port)
+        } else {
+            resolved = try DroneTailscaleResolver.resolve(
+                address,
+                defaultPort: port ?? DroneTailscaleResolver.defaultPort
+            )
+            if let port, resolved.port != port {
+                throw DroneTailscaleResolverError.invalidPort
+            }
+        }
+        return try await connect(DroneTransportRequest(
+            droneID: droneID,
+            endpoint: resolved.droneEndpoint,
+            expectedIdentityFingerprint: expectedIdentityFingerprint,
+            hello: hello
+        ))
+    }
+
     func connect(_ request: DroneTransportRequest) async throws -> any DroneConnection {
         try Task.checkCancellation()
+        let normalizedHostPort: DroneResolvedEndpoint?
+        switch request.endpoint {
+        case .hostPort:
+            do {
+                normalizedHostPort = try await resolveEndpoint(request.endpoint)
+            } catch {
+                throw DroneTransportError.connectionFailed
+            }
+            try Task.checkCancellation()
+        case .bonjour:
+            normalizedHostPort = nil
+        }
+
         let peerID = DronePeerID(rawValue: request.droneID)
         let existingPin = try pairingStore.pinnedKey(for: peerID)
         // Retire the old pending attempt before enqueueing its replacement.
         for (id, pending) in pendingConnections where pending.peerID == peerID {
             cancel(id, error: CancellationError())
+        }
+        if let normalizedHostPort {
+            lastResolvedEndpoints[request.droneID] = normalizedHostPort
+        } else {
+            lastResolvedEndpoints.removeValue(forKey: request.droneID)
         }
         let id = DroneConnectionID()
         return try await withTaskCancellationHandler {
@@ -60,11 +125,15 @@ final class DroneLANTransportFactory: DroneTransportFactory {
                 }
                 pendingConnections[id] = PendingConnection(peerID: peerID, continuation: continuation)
                 switch request.endpoint {
-                case .hostPort(let host, let port):
+                case .hostPort:
+                    guard let resolved = normalizedHostPort, resolved.addressKind.usesNoiseTCPTransport else {
+                        cancel(id, error: DroneTransportError.connectionFailed)
+                        return
+                    }
                     if existingPin == nil {
-                        transport.pair(peerID: peerID, host: host, port: port, connectionID: id)
+                        transport.pair(peerID: peerID, host: resolved.host, port: resolved.port, connectionID: id)
                     } else {
-                        transport.connect(peerID: peerID, host: host, port: port, connectionID: id)
+                        transport.connect(peerID: peerID, host: resolved.host, port: resolved.port, connectionID: id)
                     }
                 case .bonjour(let name, let type, let domain):
                     if existingPin == nil {
@@ -87,6 +156,7 @@ final class DroneLANTransportFactory: DroneTransportFactory {
     }
 
     func revoke(droneID: UUID) async throws {
+        lastResolvedEndpoints.removeValue(forKey: droneID)
         let peerID = DronePeerID(rawValue: droneID)
         for (id, pending) in pendingConnections where pending.peerID == peerID {
             cancel(id, error: DroneTransportError.revoked)

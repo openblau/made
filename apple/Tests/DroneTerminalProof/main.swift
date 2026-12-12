@@ -40,6 +40,8 @@ enum DroneTerminalProof {
             connectionID: connectionID,
             engine: engine
         )
+        let active = await engine.activityCounts()
+        expect(active.live == 1 && active.attached == 1 && active.recentOutput, "active PTY was not reported")
         try await engine.acknowledge(
             first.cursor,
             sessionID: created.sessionID,
@@ -71,6 +73,8 @@ enum DroneTerminalProof {
         expect(actualDirectory == expectedDirectory, "wrong remote working directory: \(actualDirectory) != \(expectedDirectory)")
 
         try await engine.detach(created.sessionID, pairingID: pairingID, connectionID: connectionID)
+        let detached = await engine.activityCounts()
+        expect(detached.live == 1 && detached.attached == 0 && !detached.recentOutput, "detached PTY reported activity")
         let secondConnection = UUID()
         _ = try await engine.attach(
             created.sessionID,

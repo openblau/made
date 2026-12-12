@@ -45,10 +45,12 @@ struct DroneProcessOperation: Codable, Equatable, Sendable {
 struct DroneReadFileOperation: Codable, Equatable, Sendable {
     var relativePath: String
     var maximumBytes: Int = 1_048_576
+    var offset: UInt64?
 
-    init(relativePath: String, maximumBytes: Int = 1_048_576) {
+    init(relativePath: String, maximumBytes: Int = 1_048_576, offset: UInt64? = nil) {
         self.relativePath = relativePath
         self.maximumBytes = maximumBytes
+        self.offset = offset
     }
 }
 
@@ -150,17 +152,31 @@ struct DroneJobRequest: Codable, Equatable, Sendable {
     var operation: DroneJobOperation
     var environment: [String: String] = [:]
     var toolCorrelation: DroneJobToolCorrelation?
+    var workspaceKey: String?
+    /// Secret reference names (`[envVarName: secretRefName]`) only — never plaintext values.
+    var environmentReferences: [String: String]?
+    var harvest: DroneHarvestSpec?
 
     init(
         workspaceID: UUID,
         operation: DroneJobOperation,
         environment: [String: String] = [:],
-        toolCorrelation: DroneJobToolCorrelation? = nil
+        toolCorrelation: DroneJobToolCorrelation? = nil,
+        workspaceKey: String? = nil,
+        environmentReferences: [String: String]? = nil,
+        harvest: DroneHarvestSpec? = nil
     ) {
         self.workspaceID = workspaceID
         self.operation = operation
         self.environment = environment
         self.toolCorrelation = toolCorrelation
+        self.workspaceKey = workspaceKey
+        self.environmentReferences = environmentReferences
+        self.harvest = harvest
+    }
+
+    var effectiveWorkspaceId: String {
+        workspaceKey ?? workspaceID.uuidString
     }
 }
 
@@ -216,6 +232,8 @@ enum DroneJobFailureCode: String, Codable, Sendable {
     case operationFailed
     case workerRestarted
     case persistenceFailed
+    case secretResolutionFailed
+    case harvestFailed
 }
 
 struct DroneJobFailure: Codable, Equatable, Sendable {
@@ -263,6 +281,7 @@ struct DroneJobSnapshot: Equatable, Sendable {
     var earliestRetainedSequence: UInt64
     var droppedEventCount: UInt64
     var cancellationRequested: Bool
+    var harvestArtifact: DroneHarvestArtifact?
 }
 
 struct DroneJobEventPage: Equatable, Sendable {
@@ -303,4 +322,44 @@ enum DroneJobError: Error, Equatable {
     case outputGap
     case storeCorrupted
     case shuttingDown
+    case syncRequired
+    case workspaceLocked(retryAfterMs: Int)
+    case droneDraining
+    case secretResolutionFailed
+    case harvestFailed
+
+    var wireErrorBody: DroneErrorBody {
+        switch self {
+        case .syncRequired:
+            DroneErrorBody(code: DroneWireErrorCode.syncRequired, retryable: false)
+        case .workspaceLocked(let retryAfterMs):
+            DroneErrorBody(
+                code: DroneWireErrorCode.workspaceLocked,
+                retryable: true,
+                retryAfterMs: min(max(0, retryAfterMs), DroneLimits.maxRetryAfterMs)
+            )
+        case .droneDraining:
+            DroneErrorBody(code: DroneWireErrorCode.droneDraining, retryable: false)
+        case .secretResolutionFailed:
+            DroneErrorBody(code: DroneWireErrorCode.secretResolutionFailed, retryable: false)
+        case .harvestFailed:
+            DroneErrorBody(code: "harvestFailed", retryable: false)
+        case .invalidRequest:
+            DroneErrorBody(code: "invalidRequest", retryable: false)
+        case .unauthorized:
+            DroneErrorBody(code: "unauthorized", retryable: false)
+        case .idempotencyConflict:
+            DroneErrorBody(code: DroneWireErrorCode.idempotencyConflict, retryable: false)
+        case .resourceLimit:
+            DroneErrorBody(code: DroneWireErrorCode.resourceLimit, retryable: false)
+        case .jobNotFound:
+            DroneErrorBody(code: "jobNotFound", retryable: false)
+        case .outputGap:
+            DroneErrorBody(code: DroneWireErrorCode.outputGap, retryable: false)
+        case .storeCorrupted:
+            DroneErrorBody(code: "storeCorrupted", retryable: false)
+        case .shuttingDown:
+            DroneErrorBody(code: "shuttingDown", retryable: false)
+        }
+    }
 }

@@ -74,6 +74,84 @@ struct DronePaths: Sendable {
         current.appendingPathComponent("droned")
     }
 
+    /// Bootstrap Brewfile & installed harness versions manifest (`bootstrap-manifest.json`).
+    var bootstrapManifest: URL {
+        state.appendingPathComponent("bootstrap-manifest.json")
+    }
+
+    /// Keychain secret reference metadata index (`secret-refs.json`) — names only, NEVER values.
+    var secretReferencesIndex: URL {
+        state.appendingPathComponent("secret-refs.json")
+    }
+
+    /// Root directory containing synced per-workspace git mirrors/worktrees.
+    var workspacesRoot: URL {
+        state.appendingPathComponent("workspaces", isDirectory: true)
+    }
+
+    /// Root directory for staging job harvest tar archives before Pilot reads them.
+    var harvestStagingDirectory: URL {
+        state.appendingPathComponent("harvest", isDirectory: true)
+    }
+
+    /// Persisted machine status / drain state (`machine-state.json`).
+    var machineStateFile: URL {
+        state.appendingPathComponent("machine-state.json")
+    }
+
+    /// Cached throughput benchmark summary (`benchmark.json`).
+    var benchmarkCacheFile: URL {
+        state.appendingPathComponent("benchmark.json")
+    }
+
+    /// Resolves a path-contained directory for a synced workspace under `workspacesRoot`.
+    func workspaceDirectory(for workspaceId: String) throws -> URL {
+        guard Self.isSafeIdentifier(workspaceId) else { throw DroneWorkerError.unsafeFile }
+        return workspacesRoot.appendingPathComponent(workspaceId, isDirectory: true)
+    }
+
+    /// Resolves a path-contained harvest staging directory for a job under `harvestStagingDirectory`.
+    func harvestDirectory(for jobId: String) throws -> URL {
+        guard Self.isSafeIdentifier(jobId) else { throw DroneWorkerError.unsafeFile }
+        return harvestStagingDirectory.appendingPathComponent(jobId, isDirectory: true)
+    }
+
+    /// Pilot-side `worktrees.json` registry file in Pilot's Application Support directory
+    /// (or `$BLAU_PILOT_ROOT/worktrees.json` for isolated tests).
+    static func pilotWorktreesFile(
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        fileManager: FileManager = .default
+    ) -> URL {
+        if let overridden = environment["BLAU_PILOT_ROOT"], !overridden.isEmpty {
+            return URL(fileURLWithPath: overridden, isDirectory: true)
+                .appendingPathComponent("worktrees.json")
+        }
+        let appSupport = (try? fileManager.url(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: false
+        )) ?? URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+            .appendingPathComponent("Library/Application Support", isDirectory: true)
+        return appSupport
+            .appendingPathComponent("Pilot", isDirectory: true)
+            .appendingPathComponent("worktrees.json")
+    }
+
+    private static func isSafeIdentifier(_ value: String) -> Bool {
+        let bytes = Array(value.utf8)
+        guard (1 ... 128).contains(bytes.count),
+              let first = bytes.first,
+              isASCIIAlphaNum(first),
+              !value.contains("..")
+        else { return false }
+        return bytes.allSatisfy { isASCIIAlphaNum($0) || $0 == 46 || $0 == 45 || $0 == 95 }
+    }
+
+    private static func isASCIIAlphaNum(_ byte: UInt8) -> Bool {
+        (48 ... 57).contains(byte) || (65 ... 90).contains(byte) || (97 ... 122).contains(byte)
+    }
+
     func configured(workspace: URL?, permissionsPolicy: String?) -> DronePaths {
         var copy = self
         if let workspace {
@@ -101,7 +179,10 @@ struct DronePaths: Sendable {
     }
 
     func prepareWorkerDirectories() throws {
-        for directory in [root, configuration, state, identity, pairings, runtime, logs] {
+        for directory in [
+            root, configuration, state, identity, pairings, runtime, logs,
+            workspacesRoot, harvestStagingDirectory,
+        ] {
             try DroneFileSystem.ensurePrivateDirectory(directory)
         }
     }
@@ -122,7 +203,12 @@ struct DronePaths: Sendable {
 
     func permissionsAreValid() -> Bool {
         let privateDirectories = [root, configuration, state, identity, pairings, runtime, logs, releases]
+        let optionalPrivateDirectories = [workspacesRoot, harvestStagingDirectory]
         guard privateDirectories.allSatisfy({ DroneFileSystem.hasMode($0, mode: 0o700) }),
+              optionalPrivateDirectories.allSatisfy({
+                  !FileManager.default.fileExists(atPath: $0.path)
+                      || DroneFileSystem.hasMode($0, mode: 0o700)
+              }),
               DroneFileSystem.hasMode(launchAgent, mode: 0o644),
               DroneFileSystem.hasMode(installedCLI, mode: 0o755),
               DroneFileSystem.hasMode(installedDaemon, mode: 0o755)
