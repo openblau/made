@@ -1,4 +1,5 @@
-import { getGlassEngine } from '../vendor/liquid-glass/engine';
+import { getGlassEngine, prepareGlassEngine } from '../vendor/liquid-glass/engine';
+import { createGlassCanvas, prepareBackdrop } from '../vendor/liquid-glass/dom-snapshot';
 import { attachLayer, followGlass, type GlassLayerProps, type GlassOptics } from '../vendor/liquid-glass/layer';
 import { attachLens } from '../vendor/liquid-glass/lens';
 
@@ -185,7 +186,7 @@ function options(host: HTMLElement): GlassLayerProps {
 }
 
 function mount(host: HTMLElement, lens = false) {
-  const canvas = document.createElement('canvas');
+  const canvas = createGlassCanvas();
   canvas.setAttribute('aria-hidden', 'true');
   canvas.className = lens ? 'glass-canvas glass-lens' : 'glass-canvas';
   host.prepend(canvas);
@@ -214,9 +215,8 @@ function tabs(group: HTMLElement) {
 }
 
 function layers() {
-  // Mount each glass surface once on approach and let the engine's own
-  // IntersectionObserver pause offscreen views without flashing back to CSS.
-  // Off-screen approaching hosts trickle 2 per frame so cold scrolls never spike.
+  // Keep CSS glass visible and stage one surface per frame. A row of
+  // cards or keys can otherwise trigger every GPU upload in one frame.
   const active = new Map<HTMLElement, () => void>();
   const pending: HTMLElement[] = [];
   let drainRaf = 0;
@@ -231,10 +231,8 @@ function layers() {
   }
   function drain() {
     drainRaf = 0;
-    for (let i = 0; i < 2 && pending.length; i++) {
-      const host = pending.shift()!;
-      if (host.isConnected) attach(host);
-    }
+    const host = pending.shift();
+    if (host?.isConnected) attach(host);
     if (pending.length) drainRaf = requestAnimationFrame(drain);
   }
   function detach(host: HTMLElement) {
@@ -244,18 +242,19 @@ function layers() {
     active.delete(host);
   }
   const observer = new IntersectionObserver(entries => {
+    const visible: HTMLElement[] = [];
     for (const entry of entries) {
       if (!entry.isIntersecting) continue;
       const host = entry.target as HTMLElement;
       observer.unobserve(host);
       const r = entry.boundingClientRect;
-      if (r.top < innerHeight && r.bottom > 0) attach(host);
-      else if (!active.has(host) && !pending.includes(host)) {
-        pending.push(host);
-        if (!drainRaf) drainRaf = requestAnimationFrame(drain);
-      }
+      if (active.has(host) || pending.includes(host)) continue;
+      if (r.top < innerHeight && r.bottom > 0) visible.push(host);
+      else pending.push(host);
     }
-  }, { rootMargin: '650px' });
+    pending.unshift(...visible);
+    if (pending.length && !drainRaf) drainRaf = requestAnimationFrame(drain);
+  }, { rootMargin: '320px 0px' });
 
   for (const host of document.querySelectorAll<HTMLElement>('[data-glass]')) observer.observe(host);
 
@@ -316,7 +315,9 @@ function layers() {
   };
 }
 
-export function initGlassControls(simple: MediaQueryList) {
+export async function initGlassControls(simple: MediaQueryList) {
+  const sky = document.querySelector<HTMLImageElement>('.hero__clouds img');
+  await Promise.all([prepareGlassEngine(), sky && prepareBackdrop(sky)]);
   const cleanup: (() => void)[] = [];
   function sync() {
     for (const dispose of cleanup.splice(0)) dispose();

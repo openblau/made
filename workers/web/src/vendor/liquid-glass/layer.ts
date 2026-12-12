@@ -935,9 +935,14 @@ export function attachLayer(canvas: HTMLCanvasElement, {
     drawn: () => {
       if (ready) return
       ready = true
-      host.dataset.glassReady = ''
+      // Crossfade just the optical layer over the still-painted CSS glass.
+      // Text and icons stay opaque, even if the GPU took a while to start.
+      canvas.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 160, easing: 'ease-out' }).onfinish = () => {
+        if (ready && canvas.parentElement === host) host.dataset.glassReady = ''
+      }
     },
     lost: () => {
+      ready = false
       delete host.dataset.glassReady
       view.grow = 1
     },
@@ -983,7 +988,7 @@ export function attachLayer(canvas: HTMLCanvasElement, {
   const io = new IntersectionObserver(([entry]) => {
     view.visible = entry.isIntersecting
     if (!ready || !ridesWithPage) dirty()
-  })
+  }, { rootMargin: ridesWithPage ? '320px 0px' : '0px' })
   io.observe(host)
   const ro = new ResizeObserver(dirty)
   ro.observe(host)

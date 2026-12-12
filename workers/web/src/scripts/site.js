@@ -1,5 +1,3 @@
-import { afterLoadAndIdle } from './cockpit-loader.js';
-import { initQrDownload } from './qr-download.js';
 import { initTheme } from './theme.js';
 
 function initMenu() {
@@ -27,9 +25,9 @@ function initMenu() {
 export function initSite() {
   initMenu();
   initTheme();
-  initQrDownload();
-  afterLoadAndIdle(window)
-    .then(() => import('./interactions.js'))
+  document.documentElement.dataset.enhanced = 'loading';
+  // Tabs and previews needn't wait for the hero image or the GPU.
+  import('./interactions.js')
     .then(({ initInteractions }) => initInteractions())
     .catch((error) => {
       delete document.documentElement.dataset.enhanced;

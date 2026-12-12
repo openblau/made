@@ -1691,10 +1691,11 @@ void main() {
 }
 `
 
-function createEngine(): GlassEngine | null {
+async function createEngine(): Promise<GlassEngine | null> {
   const glCanvas = document.createElement('canvas')
   const gl = glCanvas.getContext('webgl2', { alpha: true, premultipliedAlpha: true, antialias: false, depth: false, stencil: false })
   if (!gl) return null
+  const parallel = gl.getExtension('KHR_parallel_shader_compile')
   const compile = (type: number, src: string) => {
     const s = gl.createShader(type)
     if (!s) return null
@@ -1709,6 +1710,14 @@ function createEngine(): GlassEngine | null {
   gl.attachShader(program, vs)
   gl.attachShader(program, fs)
   gl.linkProgram(program)
+  // LINK_STATUS can stall the main thread for the entire cold shader compile.
+  // Leave the CSS surfaces in place and let the GPU finish between frames.
+  if (parallel) {
+    while (!gl.getProgramParameter(program, parallel.COMPLETION_STATUS_KHR)) {
+      if (gl.isContextLost()) return null
+      await new Promise(requestAnimationFrame)
+    }
+  }
   // A shader's own status is asked for only when linking fails: every such question waits for
   // the GPU, and a program that linked has answered it.
   if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
@@ -1865,8 +1874,7 @@ function createEngine(): GlassEngine | null {
    * two pictures mixed: `was`, what it held when that began, and `next`, the new one. `since`:
    * when it began (0 = it is not under way), `over`: how long it takes (ms), `even`: at an even
    * pace (`live` glass, whose pictures follow one another) and not as a breath, `dx`, `dy`:
-   * where `was` lies from the new picture, in its widths and heights. `glance`: the last picture
-   * taken, very small, to tell whether the next one shows anything new.
+   * where `was` lies from the new picture, in its widths and heights.
    */
   type Mirrored = {
     pic: Picture
@@ -1877,7 +1885,6 @@ function createEngine(): GlassEngine | null {
     even: boolean
     dx: number
     dy: number
-    glance: Uint8ClampedArray | null
     w: number
     h: number
     at: number
@@ -1895,35 +1902,6 @@ function createEngine(): GlassEngine | null {
   const AROUND_SCALE = 0.5
   /** The views whose picture of the surroundings is going over to a new one: each is drawn on every frame until it has. */
   const turning = new Set<GlassView>()
-  /**
-   * A picture at a glance: a quarter of its size each way, which is still finer than the glass
-   * ever sees it (the rim reads it blurred over its reach). Two pictures alike at a glance, to
-   * within `GLANCE_APART` levels of 255, show the same on the rim: the new one starts no fade.
-   * The canvas only grows, and is read on the CPU (it is never drawn on the GPU).
-   */
-  const GLANCE = 0.25
-  const GLANCE_APART = 2
-  const glance = document.createElement('canvas')
-  const glanceCtx = glance.getContext('2d', { willReadFrequently: true })
-  const glanceOf = (from: HTMLCanvasElement) => {
-    if (!glanceCtx) return null
-    const w = Math.max(1, Math.round(from.width * GLANCE))
-    const h = Math.max(1, Math.round(from.height * GLANCE))
-    if (glance.width < w || glance.height < h) {
-      glance.width = Math.max(glance.width, w)
-      glance.height = Math.max(glance.height, h)
-    }
-    glanceCtx.globalCompositeOperation = 'copy'
-    glanceCtx.imageSmoothingQuality = 'high'
-    // ('copy' clears the whole canvas first: what is read is this picture alone.)
-    glanceCtx.drawImage(from, 0, 0, from.width, from.height, 0, 0, w, h)
-    return glanceCtx.getImageData(0, 0, w, h).data
-  }
-  const unlike = (a: Uint8ClampedArray, b: Uint8ClampedArray) => {
-    if (a.length !== b.length) return true
-    for (let i = 0; i < a.length; i++) if (Math.abs(a[i] - b[i]) > GLANCE_APART) return true
-    return false
-  }
   /**
    * What mixes two pictures of the surroundings into a third (MIX), made when glass first takes
    * such a picture: a program of a few lines and the framebuffer it draws through. null = it could not be
@@ -2114,12 +2092,16 @@ function createEngine(): GlassEngine | null {
     const fixed = ABSOLUTE.test(css) && !/currentcolor/i.test(css)
     const known = fixed ? resolved.get(css) : undefined
     if (known) return [known[0], known[1], known[2], known[3]]
-    const span = document.createElement('span')
-    span.style.color = css
-    // Measured on <body>, never inside a host whose children are observed.
-    document.body.appendChild(span)
-    const computed = getComputedStyle(span).color
-    span.remove()
+    // Canvas accepts absolute CSS colours directly. Only relative ones need
+    // a DOM measurement (which can invalidate layout for the next surface).
+    let computed = css
+    if (!fixed) {
+      const span = document.createElement('span')
+      span.style.color = css
+      document.body.appendChild(span)
+      computed = getComputedStyle(span).color
+      span.remove()
+    }
     probe.clearRect(0, 0, 1, 1)
     probe.fillStyle = computed
     probe.fillRect(0, 0, 1, 1)
@@ -2771,7 +2753,6 @@ function createEngine(): GlassEngine | null {
             even: false,
             dx: 0,
             dy: 0,
-            glance: null,
             w: 0,
             h: 0,
             at: 0,
@@ -2827,8 +2808,9 @@ function createEngine(): GlassEngine | null {
         if (a.since && now - a.since >= a.over) settle(a)
         const over = Math.max(0, f.live ? Math.min(MIRROR.fade, AROUND_EVERY) : MIRROR.fade)
         const same = a.pic.tex !== null && a.w === aw && a.h === ah && a.reach === reach
-        const glanced = over > 0 ? glanceOf(around.canvas) : null
-        if (same && glanced && a.glance && unlike(glanced, a.glance) && mixerOf()) {
+        // Blend successive reflections on the GPU. Comparing them with getImageData
+        // forced a synchronous readback for every new control during scroll.
+        if (same && over > 0 && mixerOf()) {
           begun = true
           a.since = now
           a.over = over
@@ -2836,7 +2818,6 @@ function createEngine(): GlassEngine | null {
           a.dx = ((m.left - a.left) * AROUND_SCALE) / aw
           a.dy = (-(m.top - a.top) * AROUND_SCALE) / ah
         } else if (!same) a.since = 0
-        a.glance = glanced
         a.w = aw
         a.h = ah
         a.at = now
@@ -3524,7 +3505,8 @@ function createEngine(): GlassEngine | null {
     }
     pulls.clear()
     startCoast()
-    engine = undefined
+    engine = null
+    preparing = undefined
   })
 
   return {
@@ -3585,11 +3567,14 @@ function createEngine(): GlassEngine | null {
   }
 }
 
-let engine: GlassEngine | null | undefined
+let engine: GlassEngine | null = null
+let preparing: Promise<GlassEngine | null> | undefined
 
-/** The shared engine (created on first use, client only). `null` = no WebGL2: use the CSS look. */
+export function prepareGlassEngine() {
+  return preparing ??= createEngine().then(result => engine = result)
+}
+
+/** Synchronous access for layers after prepareGlassEngine has settled. */
 export function getGlassEngine(): GlassEngine | null {
-  if (typeof window === 'undefined') return null
-  if (engine === undefined) engine = createEngine()
   return engine
 }

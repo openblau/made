@@ -1,4 +1,5 @@
-import { staticReason } from './cockpit-loader.js';
+import { afterLoadAndIdle, staticReason } from './cockpit-loader.js';
+import { initQrDownload } from './qr-download.js';
 
 export function clampIndex(value, length) {
   return Math.max(0, Math.min(Math.max(length - 1, 0), value));
@@ -40,7 +41,9 @@ function initGlass() {
   function load() {
     if (simple.matches) return;
     simple.removeEventListener('change', load);
-    import('./glass-controls.ts').then(({ initGlassControls }) => initGlassControls(simple))
+    afterLoadAndIdle(window)
+      .then(() => import('./glass-controls.ts'))
+      .then(({ initGlassControls }) => initGlassControls(simple))
       .catch((error) => console.warn('Using CSS glass', error));
   }
   simple.addEventListener('change', load);
@@ -49,19 +52,17 @@ function initGlass() {
 
 function revealOnce(elements, options) {
   if (typeof IntersectionObserver !== 'function') {
-    for (const element of elements) element.dataset.revealed = 'true';
+    for (const element of elements) element.dataset.revealed = 'visible';
     return;
   }
   const observer = new IntersectionObserver((entries) => {
     for (const entry of entries) {
       if (!entry.isIntersecting) continue;
       const target = entry.target;
-      target.dataset.revealed = 'true';
-      if (target.hasAttribute('data-reveal')) {
-        target.addEventListener('animationend', () => {
-          if (target.dataset.revealed === 'true') target.dataset.revealed = 'done';
-        }, { once: true });
-      }
+      // An anchor, scroll restoration or a fast scroll can put the section
+      // on screen before this callback. Never fade visible content back out.
+      const { top, bottom } = entry.boundingClientRect;
+      target.dataset.revealed = top >= innerHeight || bottom <= 0 ? 'enter' : 'visible';
       observer.unobserve(target);
     }
   }, options);
@@ -109,21 +110,35 @@ function selectionGlass(root) {
 function initShowcase(root) {
   const buttons = [...root.querySelectorAll('button[aria-controls]')];
   const slides = buttons.map((button) => document.getElementById(button.getAttribute('aria-controls')));
+  const images = slides.map(slide => slide.querySelector('img'));
   const moveGlass = selectionGlass(root);
-  const select = (index, animate = false) => {
-    slides.forEach((slide, i) => { slide.hidden = i !== index; });
+  let selected;
+  const select = async (index, interaction = false) => {
+    if (index === selected) return;
+    selected = index;
     buttons.forEach((button, i) => {
       button.setAttribute('aria-selected', String(i === index));
       button.tabIndex = i === index ? 0 : -1;
     });
-    moveGlass(buttons[index], animate);
+    moveGlass(buttons[index], interaction);
+    // Respond to the input immediately, but keep the previous image on
+    // screen until the selected one can paint. Newer choices take priority.
+    if (interaction && slides[index].hidden) {
+      const image = images[index];
+      image.loading = 'eager';
+      try { await image.decode(); } catch { /* Still show the caption and alternative text. */ }
+      if (selected !== index) return;
+    }
+    slides.forEach((slide, i) => { slide.hidden = i !== index; });
+    root.querySelector('[role="tablist"]').dispatchEvent(new Event('glass-repaint'));
   };
 
   for (const [index, button] of buttons.entries()) {
     button.id = slides[index].id + '-tab';
     slides[index].setAttribute('role', 'tabpanel');
     slides[index].setAttribute('aria-labelledby', button.id);
-    button.addEventListener('click', (event) => select(index, event.detail > 0));
+    button.addEventListener('pointerdown', () => { images[index].loading = 'eager'; });
+    button.addEventListener('click', () => select(index, true));
     button.addEventListener('keydown', (event) => {
       const destinations = {
         ArrowLeft: index - 1,
@@ -136,7 +151,7 @@ function initShowcase(root) {
       if (!Object.hasOwn(destinations, event.key)) return;
       event.preventDefault();
       const next = clampIndex(destinations[event.key], buttons.length);
-      select(next);
+      select(next, true);
       buttons[next].focus();
     });
   }
@@ -148,8 +163,8 @@ function initShowcase(root) {
     root.closest('section').scrollIntoView({ behavior: 'instant' });
   };
   select(buttons.findIndex((button) => button.getAttribute('aria-selected') === 'true'));
-  fromHash();
   window.addEventListener('hashchange', fromHash);
+  return fromHash;
 }
 
 function initPreview() {
@@ -203,15 +218,16 @@ function initCopyCommands() {
 
 export function initInteractions() {
   const reducedMotion = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  document.documentElement.dataset.enhanced = 'true';
-  document.documentElement.dataset.motion = reducedMotion ? 'reduced' : 'ready';
   initHeader();
   initSky();
   if (!reducedMotion) {
-    revealOnce(document.querySelectorAll('[data-reveal]'), { threshold: 0.12, rootMargin: '0px 0px -7% 0px' });
+    revealOnce(document.querySelectorAll('[data-reveal]'), { rootMargin: '80px 0px' });
   }
-  for (const root of document.querySelectorAll('[data-showcase]')) initShowcase(root);
+  const showLinkedSlides = Array.from(document.querySelectorAll('[data-showcase]'), initShowcase);
+  document.documentElement.dataset.enhanced = 'true';
+  for (const showLinked of showLinkedSlides) showLinked();
   initPreview();
+  initQrDownload();
   // Avoid fetching all the full-resolution workspace images on first paint.
   revealOnce(document.querySelectorAll('[data-capture]'), { rootMargin: '240px 0px' });
   initCopyCommands();

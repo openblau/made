@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { afterLoadAndIdle, startPilot, staticReason } from '../src/scripts/cockpit-loader.js';
+import { afterLoadAndIdle, afterScroll, startPilot, staticReason } from '../src/scripts/cockpit-loader.js';
 
 function environment(overrides = {}) {
   const calls = { load: 0, init: 0 };
@@ -126,6 +126,28 @@ test('idle scheduling has a timer fallback after an earlier load event', async (
   assert.equal(typeof onTimeout, 'function');
   onTimeout();
   await scheduled;
+});
+
+test('footer startup waits for the last scroll event and removes the temporary listener', async () => {
+  const win = new EventTarget();
+  const timers = new Set();
+  win.setTimeout = callback => {
+    const timer = { callback };
+    timers.add(timer);
+    return timer;
+  };
+  win.clearTimeout = timer => timers.delete(timer);
+  const quiet = afterScroll(win);
+  const [first] = timers;
+  win.dispatchEvent(new Event('scroll'));
+  assert.equal(timers.size, 1);
+  assert.ok(!timers.has(first));
+  const [last] = timers;
+  timers.clear();
+  last.callback();
+  await quiet;
+  win.dispatchEvent(new Event('scroll'));
+  assert.equal(timers.size, 0);
 });
 
 test('the graphics probe requires WebGL2 and releases a successful context', async () => {

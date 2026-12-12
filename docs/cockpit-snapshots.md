@@ -136,11 +136,12 @@ import PilotScreenshot from './PilotScreenshot.astro';
 />
 ```
 
-The component follows the operating system by default and the site's manual
-light/dark selection after the theme controller initializes. It respects the
-`/made` base path, reserves the image's aspect ratio, and lazy-loads by default.
-For a hero image use `loading="eager"`; for custom capture dimensions pass the
-actual pixel `width` and `height`.
+Astro generates full-resolution lossless WebP files from the PNGs at build
+time. The web tests compare the decoded pixels in both appearances. The
+component respects the `/made` base path and the site's theme preference.
+The head preloads the workspace in the selected appearance. Other captures
+load on approach. For custom dimensions pass the actual pixel `width` and
+`height`.
 
 The generated `index.html` gallery is a local review artifact, not a website
 page. Its inline filter script violates the website's Content Security Policy,

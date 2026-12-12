@@ -4,7 +4,7 @@ interface Props {
   alt: string;
   width?: number;
   height?: number;
-  loading?: 'eager' | 'lazy';
+  priority?: boolean;
   class?: string;
 }
 
@@ -13,7 +13,7 @@ const {
   alt,
   width = 2880,
   height = 1920,
-  loading = 'lazy',
+  priority = false,
   class: className,
 } = Astro.props;
 
@@ -21,7 +21,9 @@ if (!/^[a-z][a-z-]*$/.test(scene)) {
   throw new Error(`Invalid Pilot screenshot scene: ${scene}`);
 }
 const base = import.meta.env.BASE_URL.replace(/\/$/, '');
-const source = (theme: 'light' | 'dark') => `${base}/screenshots/cockpit/cockpit-${scene}-${theme}.png`;
+// The head starts the workspace download. Lazy loading keeps a hidden
+// OS variant from downloading when a saved theme takes precedence.
+const source = (theme: 'light' | 'dark') => `${base}/screenshots/cockpit/cockpit-${scene}-${theme}.webp`;
 ---
 
 <div class:list={['product-shot', className]}>
@@ -32,8 +34,8 @@ const source = (theme: 'light' | 'dark') => `${base}/screenshots/cockpit/cockpit
       {alt}
       {width}
       {height}
-      {loading}
-      fetchpriority={loading === 'eager' ? 'high' : undefined}
+      loading="lazy"
+      fetchpriority={priority ? 'high' : undefined}
       decoding="async"
     />
   </picture>

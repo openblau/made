@@ -209,11 +209,19 @@ function sceneDependencies(state) {
       state.renderers.push(this);
     }
 
+    textures = new Set();
+    initTexture(texture) {
+      assert.ok(!this.textures.has(texture), 'upload each texture only once');
+      this.textures.add(texture);
+    }
+    async compileAsync() { this.compiled = true; }
     setPixelRatio() {}
     setSize() {}
     setRenderTarget(target) { this.renderTarget = target; }
 
     render(scene, camera) {
+      assert.equal(this.compiled, true);
+      assert.equal(this.textures.size, 4);
       this.camera = camera;
       this.renderCalls++;
       this.scene = scene;
@@ -271,7 +279,7 @@ function sceneDependencies(state) {
     }
   }
 
-  return { Renderer, EnvironmentGenerator };
+  return { Renderer, EnvironmentGenerator, nextFrame: async () => {} };
 }
 
 function assertFailedSceneRolledBack(browser, state, attempt) {
@@ -298,7 +306,21 @@ function assertFailedSceneRolledBack(browser, state, attempt) {
   assert.equal(browser.frames.size, 0);
 }
 
-test('mid-initialization render failures roll back the real scene and permit repeated retries', (t) => {
+test('overlapping startup calls share the pending renderer until its first draw', async (t) => {
+  const browser = browserEnvironment(t);
+  const state = { renderers: [], environmentGenerators: [], environmentTargets: [] };
+  const dependencies = sceneDependencies(state);
+  const first = initPilot(browser.root, dependencies);
+  const second = initPilot(browser.root, dependencies);
+  assert.equal(state.renderers.length, 1);
+  assert.equal(state.renderers[0].renderCalls, 0);
+  const cockpit = await first;
+  assert.equal(await second, cockpit);
+  assert.equal(state.renderers[0].renderCalls, 1);
+  cockpit.dispose();
+});
+
+test('mid-initialization render failures roll back the real scene and permit repeated retries', async (t) => {
   const browser = browserEnvironment(t);
   const state = {
     renderFailures: 2,
@@ -309,16 +331,16 @@ test('mid-initialization render failures roll back the real scene and permit rep
   const dependencies = sceneDependencies(state);
 
   for (let attempt = 1; attempt <= 2; attempt++) {
-    assert.throws(
+    await assert.rejects(
       () => initPilot(browser.root, dependencies),
       /induced initial render failure/,
     );
     assertFailedSceneRolledBack(browser, state, attempt);
   }
 
-  const cockpit = initPilot(browser.root, dependencies);
+  const cockpit = await initPilot(browser.root, dependencies);
   assert.ok(cockpit);
-  assert.equal(initPilot(browser.root, dependencies), cockpit);
+  assert.equal(await initPilot(browser.root, dependencies), cockpit);
   assert.equal(state.renderers.length, 3);
   assert.equal(state.renderers[2].contextLosses, 0);
   assert.equal(cockpit.running, false);
@@ -348,7 +370,7 @@ test('mid-initialization render failures roll back the real scene and permit rep
   browser.assertListenersRemoved();
 });
 
-test('environment failure after output allocation uses a fresh canvas on retry', (t) => {
+test('environment failure after output allocation uses a fresh canvas on retry', async (t) => {
   const browser = browserEnvironment(t);
   const root = browser.root;
   const failedCanvas = root.sceneCanvas;
@@ -363,7 +385,7 @@ test('environment failure after output allocation uses a fresh canvas on retry',
   };
   const dependencies = sceneDependencies(state);
 
-  assert.throws(
+  await assert.rejects(
     () => initPilot(root, dependencies),
     /induced environment generation failure/,
   );
@@ -390,7 +412,7 @@ test('environment failure after output allocation uses a fresh canvas on retry',
   assert.equal(browser.frames.size, 0);
   browser.assertListenersRemoved();
 
-  const cockpit = initPilot(root, dependencies);
+  const cockpit = await initPilot(root, dependencies);
   assert.ok(cockpit);
   assert.equal(state.renderers.length, 2);
   assert.equal(state.renderers[1].canvas, retryCanvas);
@@ -405,11 +427,11 @@ test('environment failure after output allocation uses a fresh canvas on retry',
   browser.assertListenersRemoved();
 });
 
-test('footer pointer steers the camera and moving away recenters it without capturing touch', (t) => {
+test('footer pointer steers the camera and moving away recenters it without capturing touch', async (t) => {
   const browser = browserEnvironment(t);
   browser.motionPreference.matches = false;
   const state = { renderers: [], environmentGenerators: [], environmentTargets: [] };
-  const cockpit = initPilot(browser.root, sceneDependencies(state));
+  const cockpit = await initPilot(browser.root, sceneDependencies(state));
   t.after(() => cockpit.dispose());
   const { camera } = state.renderers[0];
   const move = (pointerType) => browser.root.footer.dispatchEvent(
@@ -435,13 +457,13 @@ test('footer pointer steers the camera and moving away recenters it without capt
   browser.assertListenersRemoved();
 });
 
-test('expanding Homebrew extends the sky and preserves the canvas buffer for liquid glass without shifting the gauges', (t) => {
+test('expanding Homebrew extends the sky and preserves the canvas buffer for liquid glass without shifting the gauges', async (t) => {
   const { root } = browserEnvironment(t);
   let height = 900;
   root.shell.clientHeight = 690;
   root.getBoundingClientRect = () => ({ left: 0, bottom: height, width: 1280, height });
   const state = { renderers: [], environmentGenerators: [], environmentTargets: [] };
-  const cockpit = initPilot(root, sceneDependencies(state));
+  const cockpit = await initPilot(root, sceneDependencies(state));
   t.after(() => cockpit.dispose());
   const { camera, scene, options } = state.renderers[0];
   assert.equal(options.preserveDrawingBuffer, true);
@@ -461,11 +483,11 @@ test('expanding Homebrew extends the sky and preserves the canvas buffer for liq
   assert.deepEqual(gaugePositions(), initial);
 });
 
-test('the cockpit screens stay within the glass and follow the round instruments', (t) => {
+test('the cockpit screens stay within the glass and follow the round instruments', async (t) => {
   const browser = browserEnvironment(t);
   browser.motionPreference.matches = false;
   const state = { renderers: [], environmentGenerators: [], environmentTargets: [] };
-  const cockpit = initPilot(browser.root, sceneDependencies(state));
+  const cockpit = await initPilot(browser.root, sceneDependencies(state));
   t.after(() => cockpit.dispose());
   const { scene, camera } = state.renderers[0];
   const display = scene.getObjectByName('attitude-display');

@@ -1,7 +1,9 @@
 import { readFile, stat } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import sharp from 'sharp';
 
 const dist = fileURLToPath(new URL('../dist/', import.meta.url));
 
@@ -108,6 +110,44 @@ test('the landing page groups sidebar tools, inspector panels, and new tab choic
   assert.match(tabs, /workspace folder in Finder/);
 });
 
+test('the head selects and requests one matching workspace before the landing page mounts', async () => {
+  const html = await readFile(`${dist}index.html`, 'utf8');
+  const head = html.split('</head>')[0];
+  const script = await readFile(`${dist}theme-init.js`, 'utf8');
+  assert.match(head, /<meta name="color-scheme" content="light dark">/);
+  assert.match(head, /rel="preload" as="image"[^>]+href="\/made\/pilot-sky.webp"/);
+  const workspace = head.match(/<script src="\/made\/theme-init.js" data-workspace="([^"]+)"/)?.[1];
+  assert.ok(workspace);
+  for (const [saved, darkOS, expected] of [
+    ['dark', false, 'dark'], ['light', true, 'light'], [null, true, 'dark'], ['invalid', false, 'light'],
+  ]) {
+    const requests = [];
+    const dataset = {};
+    const scheme = {};
+    const source = { dataset: { appearance: 'dark' } };
+    let onParsed;
+    runInNewContext(script, {
+      document: {
+        documentElement: { dataset },
+        currentScript: { dataset: { workspace } },
+        querySelector: () => scheme,
+        querySelectorAll: selector => selector === 'source[data-appearance]' ? [source] : [],
+        addEventListener: (name, listener) => { if (name === 'DOMContentLoaded') onParsed = listener; },
+      },
+      window: { localStorage: { getItem: () => saved }, matchMedia: () => ({ matches: darkOS }) },
+      Image: class { set src(url) { requests.push([url, this.fetchPriority]); } },
+    });
+    assert.equal(scheme.content, expected);
+    assert.equal(dataset.theme, expected);
+    assert.equal(dataset.enhanced, 'pending');
+    assert.deepEqual(requests, [[`/made/screenshots/cockpit/cockpit-workspace-${expected}.webp`, 'high']]);
+    assert.ok(html.includes(`"${requests[0][0]}"`));
+    onParsed();
+    assert.equal(dataset.enhanced, undefined, 'a missing site module restores the static gallery');
+    assert.equal(source.media, expected === 'dark' ? 'all' : 'not all');
+  }
+});
+
 test('every selected native capture ships in both appearances', async () => {
   const scenes = ['workspace', 'browser', 'actions', 'agentic-use', 'notes', 'remote-desktop', 'docker', 'runners',
     'mockups', 'tasks', 'pull-requests', 'usage', 'editor', 'device'];
@@ -116,16 +156,21 @@ test('every selected native capture ships in both appearances', async () => {
   const captures = [...scenes, 'actions', 'agentic-use'];
   assert.equal((html.match(/data-theme-picture/g) ?? []).length, captures.length);
   for (const appearance of ['light', 'dark']) {
-    const images = [...html.matchAll(new RegExp(`/cockpit-([a-z-]+)-${appearance}\\.png`, 'g'))];
+    const images = [...html.matchAll(new RegExp(`/cockpit-([a-z-]+)-${appearance}\\.webp`, 'g'))];
     assert.deepEqual(images.map(([, name]) => name).sort(), [...captures].sort());
   }
   assert.equal((html.match(/data-appearance="dark"/g) ?? []).length, captures.length);
   for (const scene of scenes) {
     for (const appearance of ['light', 'dark']) {
-      const path = `${dist}screenshots/cockpit/cockpit-${scene}-${appearance}.png`;
+      const path = `screenshots/cockpit/cockpit-${scene}-${appearance}`;
       const attr = appearance === 'light' ? 'src' : 'srcset';
-      assert.ok(html.includes(`${attr}="/made/screenshots/cockpit/cockpit-${scene}-${appearance}.png"`));
-      assert.ok((await stat(path)).size > 100_000, `${scene} ${appearance} ships as a real capture`);
+      assert.ok(html.includes(`${attr}="/made/${path}.webp"`));
+      const source = `${dist}${path}.png`;
+      const optimized = `${dist}${path}.webp`;
+      assert.ok((await stat(source)).size > 100_000, `${scene} ${appearance} ships as a real capture`);
+      assert.ok((await stat(optimized)).size < (await stat(source)).size, `${path} saves bytes`);
+      const pixels = file => sharp(file).ensureAlpha().raw().toBuffer();
+      assert.ok((await pixels(source)).equals(await pixels(optimized)), `${path} preserves every pixel`);
     }
   }
 });
@@ -150,6 +195,8 @@ test('the stylesheet serves both color schemes without decorative strokes', asyn
   const css = (await Promise.all(hrefs.map((href) => readFile(`${dist}${href.slice('/made/'.length)}`, 'utf8')))).join('\n');
   assert.match(css, /color-scheme:\s*light dark/, 'the root opts into both schemes');
   assert.match(css, /light-dark\(/, 'semantic tokens resolve per scheme');
+  assert.match(css, /font-display:\s*optional/, 'a delayed font cannot swap in after first paint');
+  assert.doesNotMatch(css, /figure[^{}]*\{[^{}]*animation:/, 'mounting must not replay an entrance on visible slides');
   assert.doesNotMatch(css, /border(?:-(?:top|right|bottom|left|color|width))?:\s*(?!0\b|none)[^;}]*/, 'no element draws a border');
   assert.match(html, /<meta name="theme-color" data-theme-color="light" media="\(prefers-color-scheme: light\)"/);
   assert.match(html, /<meta name="theme-color" data-theme-color="dark" media="\(prefers-color-scheme: dark\)"/);

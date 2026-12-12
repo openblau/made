@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { createFlight, advanceFlight } from './flight.js';
 import { buildInstruments } from './flight-instruments.js';
-import { createPilotController, disposePilotResources } from './cockpit-lifecycle.js';
+import { createPilotController, disposePilotResources, pilotResources } from './cockpit-lifecycle.js';
 
 const activePilots = new WeakMap();
 const clamp = (v) => THREE.MathUtils.clamp(v, -1, 1);
@@ -68,12 +68,25 @@ function advanceClouds(base, veil, time) {
   veil.visible = veil.material.opacity > 0;
 }
 
-export function initPilot(root = document, {
-  Renderer = THREE.WebGLRenderer,
-  EnvironmentGenerator = THREE.PMREMGenerator,
-} = {}) {
+export async function initPilot(root = document, options) {
+  // Concurrent visitors to the same canvas share a single renderer, including
+  // while its programs are compiling. Successful startup stores the controller.
   const existing = activePilots.get(root);
   if (existing) return existing;
+  const pending = createPilot(root, options);
+  activePilots.set(root, pending);
+  try {
+    return await pending;
+  } finally {
+    if (activePilots.get(root) === pending) activePilots.delete(root);
+  }
+}
+
+async function createPilot(root, {
+  Renderer = THREE.WebGLRenderer,
+  EnvironmentGenerator = THREE.PMREMGenerator,
+  nextFrame = () => new Promise(requestAnimationFrame),
+} = {}) {
   const sceneCanvas = root.querySelector('[data-cockpit-scene]');
   const skyImage = root.querySelector('[data-cockpit-sky]');
   const shellImage = root.querySelector('[data-cockpit-shell]');
@@ -116,6 +129,9 @@ export function initPilot(root = document, {
     renderer.setPixelRatio(pixelRatio);
     const sky = skyDome(skyImage);
     scene.add(sky);
+    await nextFrame();
+    renderer.initTexture(sky.material.map);
+    await nextFrame();
     const environment = new EnvironmentGenerator(renderer);
     try {
       environmentTarget = environment.fromScene(scene, 0.035, 0.1, 100);
@@ -123,6 +139,7 @@ export function initPilot(root = document, {
     } finally {
       environment.dispose();
     }
+    await nextFrame();
     const veil = sky.clone();
     veil.material = sky.material.clone();
     veil.material.transparent = true;
@@ -135,6 +152,16 @@ export function initPilot(root = document, {
     const sun = new THREE.DirectionalLight(0xffedd6, 2.4);
     sun.position.set(2, 3, 1);
     scene.add(sun);
+
+    // Keep the static sky on screen during compilation. Upload each distinct
+    // texture on its own frame instead of blocking the first visible draw.
+    await renderer.compileAsync(scene, camera);
+    for (const texture of pilotResources(scene).textures) {
+      if (texture === sky.material.map) continue;
+      await nextFrame();
+      renderer.initTexture(texture);
+    }
+    await nextFrame();
 
     let time = 0;
     let targetX = 0, targetY = 0;

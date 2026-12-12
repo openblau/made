@@ -53,6 +53,24 @@ export function afterLoadAndIdle(win = window) {
   });
 }
 
+// requestIdleCallback can run between two scroll frames. Wait for scrolling
+// to settle before the first Three.js draw compiles shaders and uploads textures.
+export function afterScroll(win = window) {
+  return new Promise(resolve => {
+    let timer;
+    const done = () => {
+      win.removeEventListener('scroll', restart);
+      resolve();
+    };
+    const restart = () => {
+      win.clearTimeout(timer);
+      timer = win.setTimeout(done, 120);
+    };
+    win.addEventListener('scroll', restart, { passive: true });
+    restart();
+  });
+}
+
 /**
  * Loads and starts the scene unless this visit gets the static fallback.
  * `load` returns the scene module; its `initPilot(root)` returns a truthy
@@ -75,7 +93,7 @@ export async function startPilot(root, env) {
       return 'no-webgl';
     }
     const { initPilot } = await env.load();
-    const started = initPilot(root);
+    const started = await initPilot(root);
     root.dataset.cockpitState = started ? 'ready' : 'static';
     return started ? 'ready' : 'no-webgl';
   } catch (error) {
@@ -90,8 +108,7 @@ export function loadPilotWhenIdle() {
   if (!(root instanceof HTMLElement)) return Promise.resolve('missing');
   return startPilot(root, {
     navigator,
-    reducedMotion: () => matchMedia('(prefers-reduced-motion: reduce)').matches,
-    hasWebGL: () => probeWebGL(document),
+    hasWebGL: () => !!document.querySelector('[data-glass-ready]') || probeWebGL(document),
     whenReady: () => afterLoadAndIdle(window),
     load: async () => {
       const [scene] = await Promise.all([
@@ -103,6 +120,7 @@ export function loadPilotWhenIdle() {
           return image.decode();
         }),
       ]);
+      await afterScroll();
       return scene;
     },
     // Decorative only: surface the failure for debugging, never to the user.

@@ -139,7 +139,7 @@ for (const fullPath of allFiles) {
   else if (ext === '.css') category = 'css';
   else if (ext === '.js' || ext === '.mjs') category = `js_${scriptGroupByRel.get(rel) ?? 'other'}`;
   else if (ext === '.woff2' || ext === '.woff') category = 'fonts';
-  else if (rel.startsWith('screenshots/cockpit/') && ext === '.png') category = 'cockpit_screenshots';
+  else if (rel.startsWith('screenshots/cockpit/') && ext === '.webp') category = 'cockpit_screenshots';
   else if (rel.startsWith('apps/') && ext === '.webp') category = 'app_webp';
   else if (ext === '.jpg' || ext === '.jpeg' || ext === '.png' || ext === '.webp' || ext === '.svg') category = 'other_images';
 
@@ -192,7 +192,7 @@ const latinFontRel = fileRecords.find((f) => f.category === 'fonts' && f.rel.inc
 const lazyIconRels = ['apps/Copilot.webp', 'apps/Walkie.webp', 'apps/Trigger.webp', 'apps/Drone.webp'];
 
 function themeTransfer(theme) {
-  const hero = `screenshots/cockpit/cockpit-workspace-${theme}.png`;
+  const hero = `screenshots/cockpit/cockpit-workspace-${theme}.webp`;
   const criticalRels = [
     'index.html',
     ...cssRels,
@@ -204,7 +204,7 @@ function themeTransfer(theme) {
     'favicon.svg',
   ];
   const screenshotRels = fileRecords
-    .filter((f) => f.category === 'cockpit_screenshots' && f.rel !== hero && f.rel.endsWith(`-${theme}.png`))
+    .filter((f) => f.category === 'cockpit_screenshots' && f.rel !== hero && f.rel.endsWith(`-${theme}.webp`))
     .map((f) => f.rel);
   const critical = sumFiles(criticalRels);
   const deferredJs = sumFiles(deferredJsRels);
@@ -261,7 +261,7 @@ addMetric(metrics, 'web.js.glass_raw_bytes', categoryTotals.js_glass.raw, 'bytes
 });
 addMetric(metrics, 'web.js.glass_gzip_bytes', categoryTotals.js_glass.gzip, 'bytes', 'Web Deferred JS', 'Liquid Glass renderer gzip -9 bytes', categoryTotals.js_glass);
 addMetric(metrics, 'web.js.unreferenced_raw_bytes', categoryTotals.js_unreferenced.raw, 'bytes', 'Web Dead Assets', 'Unreferenced JS uploaded to Workers Assets (unused React client entry)', categoryTotals.js_unreferenced);
-addMetric(metrics, 'web.media.cockpit_screenshots_raw_bytes', categoryTotals.cockpit_screenshots.raw, 'bytes', 'Native cockpit PNG screenshots (2880x1920) total bytes', categoryTotals.cockpit_screenshots);
+addMetric(metrics, 'web.media.cockpit_screenshots_raw_bytes', categoryTotals.cockpit_screenshots.raw, 'bytes', 'Lossless WebP screenshots (2880x1920) total bytes', categoryTotals.cockpit_screenshots);
 addMetric(metrics, 'web.transfer.critical_dark_brotli_bytes', darkTransfer.critical.brotli, 'bytes', 'Web Transfer Payloads', 'Single-visit dark-theme first-paint/LCP critical transfer (Brotli-11)', darkTransfer.critical);
 addMetric(metrics, 'web.transfer.critical_light_brotli_bytes', lightTransfer.critical.brotli, 'bytes', 'Web Transfer Payloads', 'Single-visit light-theme first-paint/LCP critical transfer (Brotli-11)', lightTransfer.critical);
 addMetric(metrics, 'web.transfer.full_scroll_dark_brotli_bytes', darkTransfer.fullScroll.brotli, 'bytes', 'Web Transfer Payloads', 'Single-visit dark-theme full-page scroll transfer including screenshots & Three.js (Brotli-11)', darkTransfer.fullScroll);

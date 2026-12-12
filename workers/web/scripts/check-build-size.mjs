@@ -3,12 +3,11 @@
  * module graph the built HTML actually references (see script-graph.mjs):
  *
  *   initial  - <script src>/modulepreload entries and their static imports.
- *              This is the critical path for theme, downloads, and the cockpit
+ *              This is the critical path for theme, navigation, and the cockpit
  *              loader and must stay free of Three.js and the glass renderer.
- *              Measured at 7,712 raw / 3,690 gzip bytes.
- *   deferred - cockpit and interactions, measured at 549,835 raw / 138,672 gzip.
- *   glass    - separate idle import for WebGL glass, measured at 104,772 raw /
- *              37,876 gzip. Track it separately to retain the cockpit limit.
+ *   deferred - cockpit and interactions.
+ *   glass    - separate idle import for WebGL glass. Track it separately to
+ *              retain the cockpit limit.
  *
  * Thresholds leave headroom for ordinary bundle churn; raw and gzip -9 are
  * both enforced. Modules no page references are reported but not counted.

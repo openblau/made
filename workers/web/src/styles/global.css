@@ -1,3 +1,12 @@
+/* Use the preloaded face on first paint. A late font must not move the
+   navigation and force every glass surface to be measured again. */
+@font-face {
+  font-family: "Geist Variable";
+  font-weight: 100 900;
+  font-display: optional;
+  src: url("@fontsource-variable/geist/files/geist-latin-wght-normal.woff2") format("woff2");
+}
+
 :root {
   color-scheme: light dark;
   --page: light-dark(#f6f8fc, #0a0d14);
@@ -83,7 +92,7 @@ p { color: var(--secondary); line-height: 1.55; text-wrap: pretty; }
 }
 .section-heading { margin-bottom: clamp(1.5rem, 3vw, 2.5rem); }
 .eyebrow { margin-bottom: 0.65rem; color: var(--accent); font-size: 0.95rem; font-weight: 570; }
-[data-motion="ready"] [data-reveal][data-revealed="true"] { animation: enter 500ms var(--ease-out); }
+[data-reveal][data-revealed="enter"] { animation: enter 500ms var(--ease-out); }
 @keyframes enter { from { opacity: 0; transform: translateY(0.7rem); } }
 
 /* Liquid Glass host contract (bilalgursen/liquid-glass) and minimal no-WebGL fallback. */
@@ -198,7 +207,8 @@ p { color: var(--secondary); line-height: 1.55; text-wrap: pretty; }
   overflow: hidden;
   pointer-events: none;
   mask-image: linear-gradient(black 66%, transparent);
-  background: light-dark(#96c8ff, #082046);
+  /* Match the incoming sky under the same light/dark wash while it decodes. */
+  background: linear-gradient(#5b97ea 10%, #75aef6 30%, #b3ccea 50%, #9da1be);
 }
 .hero__clouds { position: absolute; inset: 0; }
 .hero__clouds img { width: 100%; height: 100%; }
@@ -262,6 +272,14 @@ p { color: var(--secondary); line-height: 1.55; text-wrap: pretty; }
 /* One native capture and one caption per workflow at every size. */
 .workflow { width: min(100%, 66rem); margin: clamp(2.25rem, 5.5svh, 4rem) auto 0; }
 .product-shot picture, .product-shot img { display: block; width: 100%; height: auto; border-radius: inherit; }
+.workflow__window picture { aspect-ratio: 3 / 2; }
+/* Before initTheme sets source.media, the browser only knows the OS theme. */
+@media (prefers-color-scheme: light) {
+  [data-theme="dark"] [data-theme-picture] source[media^="("] + img { display: none; }
+}
+@media (prefers-color-scheme: dark) {
+  [data-theme="light"] [data-theme-picture] source[media^="("] + img { display: none; }
+}
 .product-shot { position: relative; background: var(--surface); }
 .workflow__window {
   --inset: clamp(0.45rem, 1vw, 0.825rem);
@@ -299,7 +317,8 @@ p { color: var(--secondary); line-height: 1.55; text-wrap: pretty; }
 .sidebar-demo__controls, .workflow__controls { isolation: isolate; }
 [data-showcase] button[aria-controls] { position: relative; -webkit-user-select: none; user-select: none; }
 [data-showcase] button[aria-controls]:active { transform: none; }
-.selection-glass {
+.selection-glass, [data-enhanced]:not([data-enhanced="true"]) [role="tab"][aria-selected="true"]::before {
+  content: "";
   position: absolute;
   z-index: -1;
   inset: 0;
@@ -315,8 +334,7 @@ p { color: var(--secondary); line-height: 1.55; text-wrap: pretty; }
 .workflow figure + figure { margin-top: 3rem; }
 [data-enhanced] .workflow { display: grid; grid-template-rows: auto auto auto; }
 [data-enhanced] .workflow__controls { display: flex; grid-area: 2 / 1; z-index: 1; }
-[data-enhanced="pending"] [data-showcase] figure:not([data-initial="true"]) { display: none; }
-[data-enhanced="pending"] :is(.workflow__controls, .sidebar-demo__controls) { visibility: hidden; }
+[data-enhanced]:not([data-enhanced="true"]) [data-showcase] figure:not([data-initial="true"]) { display: none; }
 [data-enhanced] .workflow__slides, [data-enhanced] .workflow figure {
   display: grid;
   grid-template-rows: subgrid;
@@ -335,8 +353,6 @@ p { color: var(--secondary); line-height: 1.55; text-wrap: pretty; }
     margin: min(40vw, 29rem) auto 0;
   }
 }
-[data-motion="ready"] [data-showcase] figure:not([hidden]) { animation: appear 260ms var(--ease-out); }
-@keyframes appear { from { opacity: 0.65; } }
 
 /* Replace the captured sidebar with the interactive one. The full image
    stays available in the zoom dialog and in the script-free layout. */
@@ -457,7 +473,11 @@ p { color: var(--secondary); line-height: 1.55; text-wrap: pretty; }
   transform: translateY(calc(-100% * 53 / 960));
   border-radius: 0;
 }
-.inspector-card picture { mask-image: linear-gradient(black 75%, transparent); height: 100%; }
+.inspector-card picture { height: 100%; }
+/* Fade to the same opaque backing with a single gradient. Masking all four
+   images requires copying the header's backdrop twice per card during scroll. */
+.inspector-card .product-shot button { background: linear-gradient(transparent 75%, var(--tonal)); }
+.inspector-card picture:has(+ button[hidden]) { mask-image: linear-gradient(black 75%, transparent); }
 .tab-groups { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .tab-group { padding: var(--inset); }
 .tab-group__visual {
@@ -872,6 +892,7 @@ dialog::backdrop { background: rgb(0 0 0 / 0.32); }
   .site-header__inner { display: flex; justify-content: space-between; padding: 0.375rem 0.5rem 0.375rem 1.25rem; }
   .site-header__actions { gap: 0.25rem; }
   .site-header .menu-toggle { display: inline-flex; }
+  [data-enhanced="pending"] .site-header .menu-toggle[hidden] { display: inline-flex !important; }
   .site-header__nav {
     display: none;
     position: absolute;

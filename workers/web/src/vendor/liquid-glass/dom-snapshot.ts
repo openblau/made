@@ -93,6 +93,14 @@ function placeOf(position: string, freeX: number, freeY: number): [number, numbe
 
 const verdicts = new WeakMap<Drawable, { key: string; ok: boolean }>()
 
+/** Our output canvases only receive copies of the renderer's own WebGL
+ * buffer. Avoid reading them back to the CPU when glass overlaps glass. */
+export function createGlassCanvas() {
+  const canvas = document.createElement('canvas')
+  verdicts.set(canvas, { key: '', ok: true })
+  return canvas
+}
+
 /**
  * Is this source safe to draw? One image without CORS (or an SVG, in some browsers)
  * taints the whole canvas and WebGL can then no longer read it, so each source is
@@ -219,6 +227,14 @@ function bitmapFor(image: HTMLImageElement, src: string, onStale?: () => void): 
   return null
 }
 
+/** Prepare the first backdrop before any lens can display a blank texture. */
+export function prepareBackdrop(image: HTMLImageElement) {
+  return new Promise<void>(resolve => {
+    const src = image.currentSrc || image.src
+    if (!image.complete || !image.naturalWidth || !isClean(image, src) || bitmapFor(image, src, resolve)) resolve()
+  })
+}
+
 /** Draws an image or a video frame into its box the way `object-fit` and `object-position` place it. */
 function drawFitted(ctx: CanvasRenderingContext2D, source: Drawable, sw: number, sh: number, box: Box, radius: Radius, style: CSSStyleDeclaration) {
   const fit = style.objectFit
@@ -263,14 +279,14 @@ function drawSvg(ctx: CanvasRenderingContext2D, svg: SVGSVGElement, color: strin
       const style = getComputedStyle(original)
       const target = clones[i] as SVGElement
       target.removeAttribute('class')
-      target.style.fill = style.fill
-      target.style.stroke = style.stroke
-      target.style.animation = 'none'
+      target.setAttribute('fill', style.fill)
+      target.setAttribute('stroke', style.stroke)
+      target.setAttribute('stroke-width', style.strokeWidth)
     })
     clone.setAttribute('xmlns', 'http://www.w3.org/2000/svg')
     clone.setAttribute('width', String(box.w))
     clone.setAttribute('height', String(box.h))
-    clone.style.color = color
+    clone.setAttribute('color', color)
     const image = new Image()
     image.src = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(new XMLSerializer().serializeToString(clone))}`
     entry = { key, image }
