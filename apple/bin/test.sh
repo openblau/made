@@ -100,6 +100,7 @@ drone_execution() {
   "$APPLE_ROOT/bin/test-drone-tools.sh"
   "$APPLE_ROOT/bin/test-drone-worker.sh"
   "$APPLE_ROOT/bin/test-drone-worker.sh" --tool-replay-authorization
+  "$APPLE_ROOT/bin/test-drone-fleet-smoke.sh"
 }
 
 case "$SUITE" in

@@ -11,13 +11,14 @@ refraction, and platform masks are rendered by Apple.
 | Pilot · macOS | `Pilot` | [Pilot.icon](Icons/Pilot.icon/) | Attitude indicator | 4 / 10 |
 | Copilot · iPadOS | `Copilot` | [Copilot.icon](Icons/Copilot.icon/) | Heading indicator | 4 / 7 |
 | Walkie · iPhone | `Walkie` | [Walkie.icon](Icons/Walkie.icon/) | Signal meter | 4 / 6 |
-| Drone · worker | `droned` is a command-line tool | [Drone.icon](Icons/Drone.icon/) | Radar scope | 4 / 8 |
+| Drone · macOS | `DroneApp` | [Drone.icon](Icons/Drone.icon/) | Radar scope | 4 / 8 |
 | Trigger · watchOS | `Wingman Watch App` | [Trigger.icon](Icons/Trigger.icon/) | Guarded push button | 4 / 5 |
 
-The four app targets include their `.icon` as a resource and select its name
+The five app targets include their `.icon` as a resource and select its name
 through `ASSETCATALOG_COMPILER_APPICON_NAME` in `apple/project.yml`. Xcode compiles
-the document for each platform and size. Drone has no application icon slot;
-its source is ready for future use. Every gauge stays inside the watchOS circle,
+the document for each platform and size. Drone also draws a monochrome menu bar
+radar in [DroneRadar.swift](../Sources/DroneApp/DroneRadar.swift).
+Every gauge stays inside the watchOS circle,
 so all five sources support circular previews.
 
 ## Layer structure
@@ -101,7 +102,7 @@ and [Say hello to Icon Composer](https://developer.apple.com/videos/play/wwdc202
 ## Legacy raster source
 
 `AppIconMaster.png` remains the authoritative 1024×1024 opaque sRGB source for
-the retained, unselected `AppIcon` catalogs in all four apps.
+the retained, unselected `AppIcon` catalogs in the original four apps.
 Its SHA-256 is `43621e02055dce6da8352f2b7184d1f9d5aeb907511782d815ebb191e0c2662f`.
 
 Regenerate both the native SVG geometry and legacy catalog slots with:

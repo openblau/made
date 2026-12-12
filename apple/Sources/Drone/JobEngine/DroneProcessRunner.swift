@@ -358,6 +358,7 @@ enum DroneProcessRunner {
         currentDirectory: URL,
         environment: [String: String],
         control: DroneProcessGroupControl,
+        outputScrubber: DroneSecretScrubber? = nil,
         beforeLaunch: () throws -> Void = {},
         onLaunch: (DroneProcessGroupRecord) throws -> Void = { _ in },
         onOutput: @escaping (DroneJobStream, Data) throws -> Void,
@@ -417,15 +418,18 @@ enum DroneProcessRunner {
             childPID: pid
         )
 
+        let activeScrubber = outputScrubber?.hasPatterns == true ? outputScrubber : nil
         let stdout = DroneProcessOutputCapture(
             stream: .standardOutput,
             limit: operation.standardOutputLimit,
+            scrubber: activeScrubber?.makeStreamingScrubber(),
             onOutput: onOutput,
             onTruncated: onTruncated
         )
         let stderr = DroneProcessOutputCapture(
             stream: .standardError,
             limit: operation.standardErrorLimit,
+            scrubber: activeScrubber?.makeStreamingScrubber(),
             onOutput: onOutput,
             onTruncated: onTruncated
         )
@@ -474,6 +478,14 @@ enum DroneProcessRunner {
                 .milliseconds(100)
             )
             waker.wait(timeout: wait)
+        }
+        if handlerError == nil {
+            do {
+                try stdout.flush()
+                try stderr.flush()
+            } catch {
+                handlerError = error
+            }
         }
         if let handlerError { throw handlerError }
         guard let waitStatus else {
@@ -572,7 +584,15 @@ enum DroneProcessRunner {
         let childEnvironment = environmentValues.map { strdup($0) }
         defer {
             for value in arguments { free(value) }
-            for value in childEnvironment { free(value) }
+            for value in childEnvironment {
+                if let value {
+                    let length = strlen(value)
+                    if length > 0 {
+                        _ = memset_s(value, length, 0, length)
+                    }
+                    free(value)
+                }
+            }
         }
         var argumentPointers = arguments
         argumentPointers.append(nil)
@@ -635,6 +655,8 @@ private final class NonblockingPipe {
 private final class DroneProcessOutputCapture {
     let stream: DroneJobStream
     private let limit: Int
+    private var scrubber: DroneStreamingSecretScrubber?
+    private var flushedScrubber = false
     private let onOutput: (DroneJobStream, Data) throws -> Void
     private let onTruncated: (DroneJobStream) throws -> Void
     private var buffer = [UInt8](repeating: 0, count: 4_096)
@@ -645,11 +667,13 @@ private final class DroneProcessOutputCapture {
     init(
         stream: DroneJobStream,
         limit: Int,
+        scrubber: DroneStreamingSecretScrubber? = nil,
         onOutput: @escaping (DroneJobStream, Data) throws -> Void,
         onTruncated: @escaping (DroneJobStream) throws -> Void
     ) {
         self.stream = stream
         self.limit = limit
+        self.scrubber = scrubber
         self.onOutput = onOutput
         self.onTruncated = onTruncated
     }
@@ -664,32 +688,69 @@ private final class DroneProcessOutputCapture {
             }
             if bytesRead == 0 {
                 reachedEOF = true
+                try flush()
                 return
             }
             if bytesRead < 0 {
                 if errno == EINTR { continue }
-                if errno != EAGAIN && errno != EWOULDBLOCK { reachedEOF = true }
+                if errno != EAGAIN && errno != EWOULDBLOCK {
+                    reachedEOF = true
+                    try flush()
+                }
                 return
             }
             if !truncated {
-                let remaining = max(0, limit - retainedBytes)
-                let retainedCount = min(bytesRead, remaining)
-                if retainedCount > 0 {
-                    let chunk = buffer.withUnsafeBytes { raw -> Data in
+                if scrubber != nil {
+                    let rawChunk = buffer.withUnsafeBytes { raw -> Data in
                         guard let base = raw.baseAddress else { return Data() }
-                        return Data(bytes: base, count: retainedCount)
+                        return Data(bytes: base, count: bytesRead)
                     }
-                    try onOutput(stream, chunk)
-                    retainedBytes += retainedCount
-                }
-                if bytesRead > remaining {
-                    truncated = true
-                    try onTruncated(stream)
+                    let scrubbed = scrubber?.scrub(rawChunk) ?? rawChunk
+                    if !scrubbed.isEmpty {
+                        try deliver(scrubbed)
+                    }
+                } else {
+                    let remaining = max(0, limit - retainedBytes)
+                    let retainedCount = min(bytesRead, remaining)
+                    if retainedCount > 0 {
+                        let chunk = buffer.withUnsafeBytes { raw -> Data in
+                            guard let base = raw.baseAddress else { return Data() }
+                            return Data(bytes: base, count: retainedCount)
+                        }
+                        try onOutput(stream, chunk)
+                        retainedBytes += retainedCount
+                    }
+                    if bytesRead > remaining {
+                        truncated = true
+                        try onTruncated(stream)
+                    }
                 }
             }
             if bytesRead == buffer.count && buffer.count < maxChunk {
                 buffer = [UInt8](repeating: 0, count: maxChunk)
             }
+        }
+    }
+
+    func flush() throws {
+        guard !flushedScrubber else { return }
+        flushedScrubber = true
+        guard !truncated, let tail = scrubber?.finish(), !tail.isEmpty else { return }
+        try deliver(tail)
+    }
+
+    private func deliver(_ data: Data) throws {
+        guard !truncated else { return }
+        let remaining = max(0, limit - retainedBytes)
+        let retainedCount = min(data.count, remaining)
+        if retainedCount > 0 {
+            let slice = retainedCount == data.count ? data : Data(data.prefix(retainedCount))
+            try onOutput(stream, slice)
+            retainedBytes += retainedCount
+        }
+        if data.count > remaining {
+            truncated = true
+            try onTruncated(stream)
         }
     }
 }

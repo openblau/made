@@ -202,6 +202,46 @@ struct DroneRecord: Codable, Equatable, Identifiable, Sendable {
         lastKnownStatus = .online
         lastConnectedAt = date
     }
+
+    /// Validated hostname identifier suitable for `DroneWorktreeRecord` and
+    /// `DroneFleetNodeSnapshot` (no whitespace, `/`, `@`, or NUL bytes; <= 253 UTF-8 bytes).
+    var fleetHostname: String {
+        for endpoint in endpoints {
+            switch endpoint {
+            case .hostPort(let host, _):
+                if Self.isValidFleetHostname(host) { return host }
+            case .bonjour(let name, _, _):
+                let sanitized = Self.sanitizedFleetHostname(name)
+                if Self.isValidFleetHostname(sanitized) { return sanitized }
+            }
+        }
+        let fallback = Self.sanitizedFleetHostname(name)
+        return Self.isValidFleetHostname(fallback) ? fallback : id.uuidString
+    }
+
+    private static func isValidFleetHostname(_ value: String) -> Bool {
+        !value.isEmpty
+            && value.utf8.count <= 253
+            && !value.contains(where: { $0.isWhitespace || $0 == "/" || $0 == "@" })
+            && !value.utf8.contains(0)
+    }
+
+    private static func sanitizedFleetHostname(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var scalars: [UnicodeScalar] = []
+        scalars.reserveCapacity(min(trimmed.unicodeScalars.count, 253))
+        for scalar in trimmed.unicodeScalars {
+            if scalar.value == 0 { continue }
+            if CharacterSet.whitespacesAndNewlines.contains(scalar) || scalar == "/" || scalar == "@" {
+                scalars.append("-")
+            } else {
+                scalars.append(scalar)
+            }
+        }
+        let cleaned = String(String.UnicodeScalarView(scalars))
+        if cleaned.utf8.count <= 253 { return cleaned }
+        return String(cleaned.utf8.prefix(253)) ?? ""
+    }
 }
 
 enum DroneRegistryError: Error, Equatable {
@@ -284,6 +324,12 @@ struct DroneDiagnostics: Equatable, Sendable {
     var connectAttempts = 0
     var successfulConnections = 0
     var lastHeartbeatAt: Date?
+    var lastMachineHeartbeatAt: Date?
+    var machineStatus: DroneMachineStatus?
+    var activeJobId: String?
+    var linkClass: DroneLinkClass?
+    var throughputMbps: Double?
+    var latencyMs: Double?
     var lastIssue: DroneConnectionIssue?
     var lastEndpoint: DroneEndpoint?
     var entries: [DroneDiagnosticEntry] = []
@@ -294,4 +340,124 @@ struct DroneDiagnostics: Equatable, Sendable {
             entries.removeFirst(entries.count - Self.maxEntries)
         }
     }
+}
+
+/// Errors raised by Pilot-side fleet offload orchestration (§2, §6, §7, §8).
+enum DroneFleetOffloadError: Error, Equatable, Sendable {
+    case droneNotFound(UUID)
+    case droneNotConnected(UUID)
+    case droneDraining(UUID)
+    case syncFailed(code: String, retryable: Bool, retryAfterMs: Int?)
+    case workspaceLockedExhausted(workspaceId: String, attempts: Int, lastRetryAfterMs: Int?)
+    case tipMismatch(expected: String, actual: String)
+    case invalidHarvestArtifact
+    case harvestChecksumMismatch(expected: String, actual: String)
+    case harvestSizeMismatch(expected: Int, actual: Int)
+    case harvestArchiveTooLarge(bytes: Int, limit: Int)
+    case unexpectedResponse
+}
+
+/// Result of a Pilot → Drone git-bundle `toolSync` operation (§2, §6, §9).
+struct DroneWorkspaceSyncOutcome: Equatable, Sendable {
+    let droneID: UUID
+    let droneHostname: String
+    let workspaceId: String
+    let tip: String
+    let baseRef: String?
+    let compression: DroneBundleCompression
+    let objectCount: Int
+    let wasUpToDate: Bool
+    let attempts: Int
+    let worktreeRecord: DroneWorktreeRecord
+}
+
+/// Verified harvest tar archive retrieved from a Drone via `toolRead` (§8).
+struct DroneFetchedHarvest: Equatable, Sendable {
+    let droneID: UUID
+    let artifact: DroneHarvestArtifact
+    let archiveData: Data
+    let sha256: String
+    let savedURL: URL?
+}
+
+/// Pilot-side request to schedule, sync, and start an offloaded agent job (§2, §4, §7, §8).
+struct DroneAgentJobRequest: Equatable, Sendable {
+    let id: UUID
+    let repoURL: URL
+    let workspaceID: UUID
+    let workspaceKey: String?
+    let environment: [String: String]
+    let envReferences: [String: String]?
+    let harness: String?
+    let commandTemplate: [String]?
+    let harvest: DroneHarvestSpec?
+    let columns: UInt16
+    let rows: UInt16
+    let priority: Int
+    let estimatedDurationSeconds: TimeInterval?
+
+    init(
+        id: UUID = UUID(),
+        repoURL: URL,
+        workspaceID: UUID = DroneWorkspaceIDs.default,
+        workspaceKey: String? = nil,
+        environment: [String: String] = [:],
+        envReferences: [String: String]? = nil,
+        harness: String? = nil,
+        commandTemplate: [String]? = nil,
+        harvest: DroneHarvestSpec? = nil,
+        columns: UInt16 = 80,
+        rows: UInt16 = 24,
+        priority: Int = 0,
+        estimatedDurationSeconds: TimeInterval? = nil
+    ) {
+        self.id = id
+        self.repoURL = repoURL
+        self.workspaceID = workspaceID
+        self.workspaceKey = workspaceKey
+        self.environment = environment
+        self.envReferences = envReferences
+        self.harness = harness
+        self.commandTemplate = commandTemplate
+        self.harvest = harvest
+        self.columns = columns
+        self.rows = rows
+        self.priority = priority
+        self.estimatedDurationSeconds = estimatedDurationSeconds
+    }
+
+    var effectiveWorkspaceId: String {
+        workspaceKey ?? workspaceID.uuidString
+    }
+
+    var createBody: DroneCreateBody {
+        DroneCreateBody(
+            workspaceID: workspaceID,
+            environment: environment,
+            columns: columns,
+            rows: rows,
+            workspaceKey: workspaceKey,
+            envReferences: envReferences,
+            harness: harness,
+            commandTemplate: commandTemplate,
+            harvest: harvest
+        )
+    }
+}
+
+/// Result of a dispatched offloaded agent job after `toolSync` + `create` + `worktrees.json` update.
+struct DroneAgentDispatchedJob: Equatable, Sendable {
+    let requestID: UUID
+    let droneID: UUID
+    let droneHostname: String
+    let workspaceId: String
+    let sessionID: DroneSessionID
+    let syncOutcome: DroneWorkspaceSyncOutcome
+    let worktreeRecord: DroneWorktreeRecord
+}
+
+/// Scheduling and dispatch outcome for `DroneStore.offloadAgentJob(...)`.
+enum DroneAgentOffloadOutcome: Equatable, Sendable {
+    case dispatched(DroneAgentDispatchedJob)
+    case queued(requestID: UUID, position: Int, estimatedWaitSeconds: TimeInterval?)
 }

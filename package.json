@@ -41,6 +41,7 @@
     "made": "bun run pilot",
     "screenshots:pilot": "apple/bin/capture-pilot-scenes.py",
     "pilot": "apple/bin/install-pilot-chromium.sh --quit-running && open /Applications/Pilot.app",
+    "drone": "apple/bin/run-drone.sh",
     "walkie": "apple/bin/deploy-mobile-app.sh walkie",
     "copilot": "apple/bin/deploy-mobile-app.sh copilot",
     "ci": "bun run lint && bun run check && bun run test && bun run build && bun run audit",

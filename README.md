@@ -1,7 +1,7 @@
 # made
 
 **made** (Multimodal Agentic Development Environment) is a native Apple
-development environment: four companion apps, a public website, and an optional
+development environment: five Apple apps, a public website, and an optional
 rendezvous relay.
 
 - **Pilot** (macOS, internal target `Pilot`) combines terminals, editing, browser previews, GitHub work,
@@ -15,6 +15,9 @@ rendezvous relay.
   Stage Manager; see [the display policy](docs/plotter-display-policy.md).
 - **Trigger** (watchOS, internal target `Wingman`) sends live, short-lived terminal control gestures
   through its paired Walkie.
+- **Drone** (macOS, internal target `DroneApp`) runs Pilot work on another Mac.
+  Click the menu bar radar to [set up the worker](docs/drone-rollout.md#menu-bar-app),
+  approve pairing, and check live activity.
 - **blau.app** is the parent Next.js/OpenNext site, maintained and deployed
   separately in [joeblau/blau](https://github.com/joeblau/blau).
 - **Web** is the static Astro site at [blau.app/made](https://blau.app/made).
@@ -148,6 +151,7 @@ at the narrowest declaration and explain why; do not grow the baseline.
 ```bash
 # Build, install, and launch the desktop, phone, and tablet apps
 bun pilot
+bun drone
 bun walkie
 bun copilot
 

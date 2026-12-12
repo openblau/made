@@ -29,6 +29,20 @@
             buildForAnalyzing = "YES">
             <BuildableReference
                BuildableIdentifier = "primary"
+               BlueprintIdentifier = "0F6D498A050EDE658C8A75B6"
+               BuildableName = "Drone.app"
+               BlueprintName = "DroneApp"
+               ReferencedContainer = "container:made.xcodeproj">
+            </BuildableReference>
+         </BuildActionEntry>
+         <BuildActionEntry
+            buildForTesting = "YES"
+            buildForRunning = "YES"
+            buildForProfiling = "YES"
+            buildForArchiving = "YES"
+            buildForAnalyzing = "YES">
+            <BuildableReference
+               BuildableIdentifier = "primary"
                BlueprintIdentifier = "4387E8307303DC5771055964"
                BuildableName = "drone"
                BlueprintName = "DroneCLI"

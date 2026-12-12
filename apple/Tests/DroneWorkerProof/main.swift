@@ -604,7 +604,14 @@ extension DroneWorkerProof {
             _ = try await waitForResponse(requestID, kind: .toolAccepted, observed: next.observed)
             next.transport.disconnect(connection)
             next.observed.clearConnection()
-            try await Task.sleep(for: .milliseconds(200))
+            // The stream and the job's process group finish independently.
+            let deadline = ContinuousClock.now + .seconds(4)
+            while ContinuousClock.now < deadline {
+                if await service.machineStateSnapshot().isAcceptingWork, await service.activitySummary().runningJobs == 0 { break }
+                try await Task.sleep(for: .milliseconds(15))
+            }
+            let activity = await service.activitySummary()
+            expect(activity.runningJobs == 0, "finished job still reported as running after disconnect")
             next.transport.connect(peerID: next.peerID, host: "127.0.0.1", port: port)
             var replacement: DroneConnectionID?
             for _ in 0..<200 {
@@ -646,9 +653,6 @@ extension DroneWorkerProof {
         another.transport.stop()
     }
 
-}
-
-extension DroneWorkerProof {
     private static func verifyControllerGrants(
         controller: DroneLANTransport,
         connectionID: DroneConnectionID,
@@ -857,9 +861,6 @@ extension DroneWorkerProof {
         }
     }
 
-}
-
-extension DroneWorkerProof {
     private static func verifyOwnerControl(service: DroneWorkerService, port: UInt16, workspace: URL) async throws {
         guard let index = CommandLine.arguments.firstIndex(of: "--proof-cli"),
               CommandLine.arguments.indices.contains(index + 1) else {
@@ -880,6 +881,11 @@ extension DroneWorkerProof {
         let listed = try await runCLI(cli, arguments: ["controllers"], root: root)
         expect(listed.status == 0 && String(decoding: listed.output, as: UTF8.self).contains(controller.controllerID.uuidString),
                "owner cannot discover connected controller IDs")
+        let menu = try await Task.detached {
+            try DroneControlClient(paths: paths).send(DroneControlRequest(command: "controllers"))
+        }.value
+        expect(menu.controllers?.contains(controller.controllerID) == true && menu.activity != nil,
+               "menu did not receive live activity and controller state over the local socket")
         let grantArgs = [
             "grant-tools", controller.controllerID.uuidString, DroneWorkspaceIDs.default.uuidString, "files", "60",
         ]
@@ -996,9 +1002,6 @@ extension DroneWorkerProof {
         expect(!stopped.listenerReady && stopped.paired, "stop lost pin evidence or reported ready")
     }
 
-}
-
-extension DroneWorkerProof {
     private static func startTrackedProcess(
         controller: DroneLANTransport,
         connectionID: DroneConnectionID,
@@ -1120,9 +1123,6 @@ extension DroneWorkerProof {
         expect(pumpTasks[2].isCancelled, "stop left pump running")
     }
 
-}
-
-extension DroneWorkerProof {
     private static func verifyIssuedLeases(
         controller: DroneLANTransport,
         connectionID: DroneConnectionID,

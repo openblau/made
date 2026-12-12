@@ -18,8 +18,68 @@ private final class DroneWorkspaceMutationLocks: @unchecked Sendable {
     }
 }
 
+private final class DroneDynamicWorkspaceRoots: @unchecked Sendable {
+    private let lock = NSLock()
+    private var rootsByKey: [String: URL] = [:]
+    private var rootsByUUID: [UUID: URL] = [:]
+    private var mappedUUIDByKey: [String: UUID] = [:]
+
+    func register(_ canonicalRoot: URL, workspaceId: String, mappedWorkspaceID: UUID?) {
+        lock.withLock {
+            rootsByKey[workspaceId] = canonicalRoot
+            if let mappedWorkspaceID {
+                rootsByUUID[mappedWorkspaceID] = canonicalRoot
+                mappedUUIDByKey[workspaceId] = mappedWorkspaceID
+            }
+            if let parsedUUID = UUID(uuidString: workspaceId) {
+                rootsByUUID[parsedUUID] = canonicalRoot
+                if mappedUUIDByKey[workspaceId] == nil {
+                    mappedUUIDByKey[workspaceId] = parsedUUID
+                }
+            }
+        }
+    }
+
+    func unregister(workspaceId: String) {
+        lock.withLock {
+            rootsByKey.removeValue(forKey: workspaceId)
+            if let mapped = mappedUUIDByKey.removeValue(forKey: workspaceId) {
+                rootsByUUID.removeValue(forKey: mapped)
+            }
+            if let parsed = UUID(uuidString: workspaceId) {
+                rootsByUUID.removeValue(forKey: parsed)
+            }
+        }
+    }
+
+    func root(forKey key: String) -> URL? {
+        lock.withLock { rootsByKey[key] }
+    }
+
+    func root(forUUID id: UUID) -> URL? {
+        lock.withLock { rootsByUUID[id] ?? rootsByKey[id.uuidString] }
+    }
+
+    func contains(workspaceID: UUID) -> Bool {
+        lock.withLock { rootsByUUID[workspaceID] != nil || rootsByKey[workspaceID.uuidString] != nil }
+    }
+
+    func isMapped(workspaceKey: String, to leaseWorkspaceID: UUID) -> Bool {
+        lock.withLock {
+            if let mapped = mappedUUIDByKey[workspaceKey], mapped == leaseWorkspaceID {
+                return true
+            }
+            if let parsed = UUID(uuidString: workspaceKey), parsed == leaseWorkspaceID {
+                return true
+            }
+            return false
+        }
+    }
+}
+
 struct DroneWorkspaceRegistry: Sendable {
     private let roots: [UUID: URL]
+    private let dynamicRoots = DroneDynamicWorkspaceRoots()
     private let maximumPathBytes: Int
 
     init(workspaces: [UUID: URL], maximumPathBytes: Int = 4_096) throws {
@@ -36,7 +96,52 @@ struct DroneWorkspaceRegistry: Sendable {
         self.maximumPathBytes = maximumPathBytes
     }
 
-    func root(for id: UUID) throws -> URL {
+    func contains(workspaceID: UUID) -> Bool {
+        roots[workspaceID] != nil || dynamicRoots.contains(workspaceID: workspaceID)
+    }
+
+    func registerSyncedWorktree(
+        _ root: URL,
+        forWorkspaceId workspaceId: String,
+        mappedWorkspaceID: UUID? = nil
+    ) throws {
+        do {
+            try DroneToolValidation.validate(workspaceId: workspaceId)
+        } catch {
+            throw DroneJobError.invalidRequest
+        }
+        let canonical = root.resolvingSymlinksInPath().standardizedFileURL
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: canonical.path, isDirectory: &isDirectory),
+              isDirectory.boolValue
+        else { throw DroneJobError.unauthorized }
+        dynamicRoots.register(canonical, workspaceId: workspaceId, mappedWorkspaceID: mappedWorkspaceID)
+    }
+
+    func unregisterSyncedWorktree(forWorkspaceId workspaceId: String) {
+        dynamicRoots.unregister(workspaceId: workspaceId)
+    }
+
+    func allowsHarvestAccess(workspaceKey: String, leaseWorkspaceID: UUID) -> Bool {
+        if workspaceKey.lowercased() == leaseWorkspaceID.uuidString.lowercased() {
+            return contains(workspaceID: leaseWorkspaceID)
+        }
+        return dynamicRoots.isMapped(workspaceKey: workspaceKey, to: leaseWorkspaceID)
+    }
+
+    func root(for id: UUID, workspaceKey: String? = nil) throws -> URL {
+        if let workspaceKey {
+            if let synced = dynamicRoots.root(forKey: workspaceKey) {
+                return synced
+            }
+            if workspaceKey.lowercased() == id.uuidString.lowercased(), let staticRoot = roots[id] {
+                return staticRoot
+            }
+            throw DroneJobError.syncRequired
+        }
+        if let synced = dynamicRoots.root(forUUID: id) {
+            return synced
+        }
         guard let root = roots[id] else { throw DroneJobError.unauthorized }
         return root
     }
@@ -44,9 +149,10 @@ struct DroneWorkspaceRegistry: Sendable {
     func resolve(
         _ relativePath: String,
         workspaceID: UUID,
+        workspaceKey: String? = nil,
         allowMissingLeaf: Bool = false
     ) throws -> URL {
-        let root = try root(for: workspaceID)
+        let root = try root(for: workspaceID, workspaceKey: workspaceKey)
         try validateRelativePath(relativePath)
         let candidate = root.appendingPathComponent(relativePath).standardizedFileURL
         let canonical: URL
@@ -84,21 +190,42 @@ enum DroneJobRequestValidator {
               })
         else { throw DroneJobError.invalidRequest }
         try DroneAuthorization.validateEnvironment(create.request.environment)
+        try DroneAuthorization.validateEnvironmentReferences(create.request.environmentReferences)
+        if let workspaceKey = create.request.workspaceKey {
+            do {
+                try DroneToolValidation.validate(workspaceId: workspaceKey)
+            } catch {
+                throw DroneJobError.invalidRequest
+            }
+        }
+        if let harvest = create.request.harvest {
+            do {
+                try DroneToolValidation.validate(harvest: harvest)
+            } catch DroneProtocolError.resourceLimit {
+                throw DroneJobError.resourceLimit
+            } catch {
+                throw DroneJobError.invalidRequest
+            }
+        }
+        let hasEnvReferences = create.request.environmentReferences?.isEmpty == false
         switch create.request.operation {
         case .process(let operation):
             try validate(operation, limits: limits)
         case .readFile(let operation):
-            try requireNoEnvironment(create.request.environment)
+            try requireNoEnvironment(create.request.environment, hasReferences: hasEnvReferences)
             guard operation.maximumBytes >= 0,
                   operation.maximumBytes <= limits.maximumFileBytes
             else { throw DroneJobError.resourceLimit }
+            if let offset = operation.offset {
+                guard offset <= DroneLimits.maxToolReadOffset else { throw DroneJobError.resourceLimit }
+            }
         case .writeFile(let operation):
-            try requireNoEnvironment(create.request.environment)
+            try requireNoEnvironment(create.request.environment, hasReferences: hasEnvReferences)
             guard operation.data.count <= limits.maximumFileBytes else {
                 throw DroneJobError.resourceLimit
             }
         case .conditionalEdit(let operation):
-            try requireNoEnvironment(create.request.environment)
+            try requireNoEnvironment(create.request.environment, hasReferences: hasEnvReferences)
             guard !operation.oldData.isEmpty,
                   operation.oldData.count <= limits.maximumFileBytes,
                   operation.newData.count <= limits.maximumFileBytes,
@@ -111,17 +238,19 @@ enum DroneJobRequestValidator {
                 }
             }
         case .listDirectory(let operation):
-            try requireNoEnvironment(create.request.environment)
+            try requireNoEnvironment(create.request.environment, hasReferences: hasEnvReferences)
             guard operation.maximumEntries > 0,
                   operation.maximumEntries <= limits.maximumDirectoryEntries
             else { throw DroneJobError.resourceLimit }
         case .gitStatus(let operation):
+            guard !hasEnvReferences else { throw DroneJobError.unauthorized }
             try validateGit(
                 timeoutMilliseconds: operation.timeoutMilliseconds,
                 outputLimit: operation.outputLimit,
                 limits: limits
             )
         case .gitDiff(let operation):
+            guard !hasEnvReferences else { throw DroneJobError.unauthorized }
             try validateGit(
                 timeoutMilliseconds: operation.timeoutMilliseconds,
                 outputLimit: operation.outputLimit,
@@ -170,8 +299,11 @@ enum DroneJobRequestValidator {
         else { throw DroneJobError.resourceLimit }
     }
 
-    private static func requireNoEnvironment(_ environment: [String: String]) throws {
-        guard environment.isEmpty else { throw DroneJobError.invalidRequest }
+    private static func requireNoEnvironment(
+        _ environment: [String: String],
+        hasReferences: Bool = false
+    ) throws {
+        guard environment.isEmpty, !hasReferences else { throw DroneJobError.invalidRequest }
     }
 }
 
@@ -192,11 +324,25 @@ enum DroneWorkspaceOperations {
     static func readFile(
         workspace: DroneWorkspaceRegistry,
         workspaceID: UUID,
+        workspaceKey: String? = nil,
         operation: DroneReadFileOperation
     ) throws -> Data {
-        let url = try workspace.resolve(operation.relativePath, workspaceID: workspaceID)
+        let url = try workspace.resolve(
+            operation.relativePath,
+            workspaceID: workspaceID,
+            workspaceKey: workspaceKey
+        )
         let values = try url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
         guard values.isRegularFile == true else { throw DroneJobError.invalidRequest }
+        if let offset = operation.offset {
+            if let size = values.fileSize, offset >= UInt64(max(0, size)) {
+                return Data()
+            }
+            let handle = try FileHandle(forReadingFrom: url)
+            defer { try? handle.close() }
+            try handle.seek(toOffset: offset)
+            return try handle.read(upToCount: operation.maximumBytes) ?? Data()
+        }
         if let size = values.fileSize, size > operation.maximumBytes {
             throw DroneJobError.resourceLimit
         }
@@ -210,22 +356,30 @@ enum DroneWorkspaceOperations {
     static func writeFile(
         workspace: DroneWorkspaceRegistry,
         workspaceID: UUID,
+        workspaceKey: String? = nil,
         operation: DroneWriteFileOperation
     ) throws -> Int {
         try DroneWorkspaceMutationLocks.shared.withLock(workspaceID: workspaceID) {
-            try writeFileUnlocked(workspace: workspace, workspaceID: workspaceID, operation: operation)
+            try writeFileUnlocked(
+                workspace: workspace,
+                workspaceID: workspaceID,
+                workspaceKey: workspaceKey,
+                operation: operation
+            )
         }
     }
 
     static func conditionalEdit(
         workspace: DroneWorkspaceRegistry,
         workspaceID: UUID,
+        workspaceKey: String? = nil,
         operation: DroneConditionalEditOperation
     ) throws -> DroneFileEditResult {
         try DroneWorkspaceMutationLocks.shared.withLock(workspaceID: workspaceID) {
             let data = try readFile(
                 workspace: workspace,
                 workspaceID: workspaceID,
+                workspaceKey: workspaceKey,
                 operation: DroneReadFileOperation(
                     relativePath: operation.relativePath,
                     maximumBytes: operation.maximumBytes
@@ -243,6 +397,7 @@ enum DroneWorkspaceOperations {
             _ = try writeFileUnlocked(
                 workspace: workspace,
                 workspaceID: workspaceID,
+                workspaceKey: workspaceKey,
                 operation: DroneWriteFileOperation(relativePath: operation.relativePath, data: updated)
             )
             return DroneFileEditResult(bytesWritten: updated.count, sha256: digest(updated))
@@ -252,12 +407,14 @@ enum DroneWorkspaceOperations {
     private static func writeFileUnlocked(
         workspace: DroneWorkspaceRegistry,
         workspaceID: UUID,
+        workspaceKey: String? = nil,
         operation: DroneWriteFileOperation
     ) throws -> Int {
         guard operation.relativePath != "." else { throw DroneJobError.invalidRequest }
         let url = try workspace.resolve(
             operation.relativePath,
             workspaceID: workspaceID,
+            workspaceKey: workspaceKey,
             allowMissingLeaf: true
         )
         if FileManager.default.fileExists(atPath: url.path) {
@@ -285,9 +442,14 @@ enum DroneWorkspaceOperations {
     static func listDirectory(
         workspace: DroneWorkspaceRegistry,
         workspaceID: UUID,
+        workspaceKey: String? = nil,
         operation: DroneListDirectoryOperation
     ) throws -> [DroneDirectoryEntry] {
-        let url = try workspace.resolve(operation.relativePath, workspaceID: workspaceID)
+        let url = try workspace.resolve(
+            operation.relativePath,
+            workspaceID: workspaceID,
+            workspaceKey: workspaceKey
+        )
         let values = try url.resourceValues(forKeys: [.isDirectoryKey])
         guard values.isDirectory == true else { throw DroneJobError.invalidRequest }
         let keys: [URLResourceKey] = [

@@ -730,7 +730,7 @@ jobs:
             shasum -a 256 Pilot.dmg > Pilot.dmg.sha256
             shasum -a 256 -c Pilot.dmg.sha256
           )
-      - name: Package and notarize the universal Drone tools
+      - name: Package and notarize Drone.app and the universal Drone tools
         shell: bash
         env:
           BLAU_DRONE_DERIVED_DATA: ${{ runner.temp }}/drone-release
@@ -741,15 +741,22 @@ jobs:
           for tool in drone droned; do
             codesign --force --timestamp --options runtime --sign "$MACOS_SIGNING_IDENTITY" "$package/$tool"
             codesign --verify --strict "$package/$tool"
+            ditto "$package/$tool" "$package/Drone.app/Contents/Helpers/$tool"
           done
+          codesign --force --timestamp --options runtime --sign "$MACOS_SIGNING_IDENTITY" "$package/Drone.app"
+          codesign --verify --strict --deep "$package/Drone.app"
           cd "$RUNNER_TEMP/apple-release"
-          ditto -c -k "$package" Drone.zip
-          xcrun notarytool submit Drone.zip \
+          ditto -c -k "$package" "$RUNNER_TEMP/Drone-for-notary.zip"
+          xcrun notarytool submit "$RUNNER_TEMP/Drone-for-notary.zip" \
             --key "$APP_STORE_CONNECT_KEY_PATH" \
             --key-id "$APP_STORE_CONNECT_KEY_ID" \
             --issuer "$APP_STORE_CONNECT_ISSUER_ID" \
             --wait --timeout 45m --output-format json > "$RUNNER_TEMP/drone-notary.json"
           jq -e '.status == "Accepted"' "$RUNNER_TEMP/drone-notary.json"
+          xcrun stapler staple "$package/Drone.app"
+          xcrun stapler validate "$package/Drone.app"
+          spctl --assess --type execute "$package/Drone.app"
+          ditto -c -k "$package" Drone.zip
           shasum -a 256 Drone.zip > Drone.zip.sha256
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

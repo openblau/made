@@ -8,7 +8,7 @@ final class DroneJobEngine: @unchecked Sendable {
     }
 
     private let store: DroneJobStore
-    private let workspaces: DroneWorkspaceRegistry
+    let workspaces: DroneWorkspaceRegistry
     private let limits: DroneJobEngineLimits
     private let gitExecutablePath: String
     private let controlsLock = NSCondition()
@@ -17,6 +17,8 @@ final class DroneJobEngine: @unchecked Sendable {
     private var controls: [DroneJobID: DroneProcessGroupControl] = [:]
     private let purgeTimer: any DispatchSourceTimer
     private let processGroupMembers: DroneProcessGroupMembers
+    private let secretLookup: (@Sendable (String) throws -> String)?
+    private let harvestManager: DroneHarvestManager?
 
     /// `purgeInterval` bounds how long a finished record may outlive the
     /// idempotency lifetime (or its controller's revocation) on disk and in
@@ -30,7 +32,9 @@ final class DroneJobEngine: @unchecked Sendable {
         gitExecutablePath: String = "/usr/bin/git",
         purgeInterval: TimeInterval = 15 * 60,
         now: @escaping @Sendable () -> TimeInterval = { Date().timeIntervalSince1970 },
-        processGroupMembers: @escaping DroneProcessGroupMembers = { DroneProcessTable.liveMembers(ofGroup: $0) }
+        processGroupMembers: @escaping DroneProcessGroupMembers = { DroneProcessTable.liveMembers(ofGroup: $0) },
+        secretLookup: (@Sendable (String) throws -> String)? = nil,
+        harvestManager: DroneHarvestManager? = nil
     ) throws {
         guard limits.maximumJobsPerController > 0,
               limits.maximumConcurrentJobs > 0,
@@ -46,6 +50,8 @@ final class DroneJobEngine: @unchecked Sendable {
         self.processGroupMembers = processGroupMembers
         self.workspaces = workspaces
         self.gitExecutablePath = gitExecutablePath
+        self.secretLookup = secretLookup
+        self.harvestManager = harvestManager
         let store = try DroneJobStore(stateURL: stateURL, limits: limits, now: now)
         self.store = store
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
@@ -81,6 +87,12 @@ final class DroneJobEngine: @unchecked Sendable {
     /// gone, kept even after the job records expire; nonzero is unhealthy
     /// storage (#441).
     var unverifiedProcessGroupCount: Int { store.unverifiedProcessGroupCount }
+
+    var runningJobCount: Int {
+        controlsLock.lock()
+        defer { controlsLock.unlock() }
+        return controls.count
+    }
 
     func createJob(_ create: DroneJobCreate) throws -> DroneJobSnapshot {
         do {
@@ -199,16 +211,59 @@ final class DroneJobEngine: @unchecked Sendable {
         if stopping { control.cancel() }
         controls[id] = control
         DispatchQueue.global(qos: .utility).async { [self] in
+            var deferredRelease = false
             defer {
-                controlsLock.lock()
-                controls.removeValue(forKey: id)
-                controlsLock.broadcast()
-                controlsLock.unlock()
+                if !deferredRelease {
+                    releaseControl(id: id)
+                }
             }
             do {
                 let snapshot = try store.beginExecution(id: id)
                 if snapshot.cancellationRequested { control.cancel() }
                 let outcome = try execute(job: snapshot, control: control)
+                if outcome.state == .completed,
+                   let harvestSpec = snapshot.request.harvest,
+                   let harvestManager {
+                    let workspaceRoot = try workspaces.root(
+                        for: snapshot.request.workspaceID,
+                        workspaceKey: snapshot.request.workspaceKey
+                    )
+                    let workspaceId = snapshot.request.effectiveWorkspaceId
+                    let jobId = id.rawValue.uuidString
+                    let survived = control.processGroupSurvived
+                    deferredRelease = true
+                    Task { [self] in
+                        defer { releaseControl(id: id) }
+                        do {
+                            let artifact = try await harvestManager.harvest(
+                                workspaceRoot: workspaceRoot,
+                                workspaceId: workspaceId,
+                                jobId: jobId,
+                                spec: harvestSpec
+                            )
+                            try store.finish(
+                                id: id,
+                                state: outcome.state,
+                                result: outcome.result,
+                                failure: outcome.failure,
+                                processGroupSurvived: survived,
+                                harvestArtifact: artifact
+                            )
+                        } catch {
+                            try? store.finish(
+                                id: id,
+                                state: .failed,
+                                result: outcome.result,
+                                failure: DroneJobFailure(
+                                    code: .harvestFailed,
+                                    message: "Harvest packaging failed."
+                                ),
+                                processGroupSurvived: survived
+                            )
+                        }
+                    }
+                    return
+                }
                 // The runner has already killed the group and waited for it
                 // to disappear; a survivor is recorded on the job (#441).
                 try store.finish(
@@ -219,19 +274,35 @@ final class DroneJobEngine: @unchecked Sendable {
                     processGroupSurvived: control.processGroupSurvived
                 )
             } catch {
-                let code: DroneJobFailureCode = switch operationKind(for: id) {
-                case .process, .gitStatus, .gitDiff: .launchFailed
-                default: .operationFailed
+                let failure: DroneJobFailure
+                if (error as? DroneJobError) == .secretResolutionFailed {
+                    failure = DroneJobFailure(
+                        code: .secretResolutionFailed,
+                        message: "Secret resolution failed."
+                    )
+                } else {
+                    let code: DroneJobFailureCode = switch operationKind(for: id) {
+                    case .process, .gitStatus, .gitDiff: .launchFailed
+                    default: .operationFailed
+                    }
+                    failure = DroneJobFailure(code: code, message: String(describing: error))
                 }
                 try? store.finish(
                     id: id,
                     state: .failed,
                     result: nil,
-                    failure: DroneJobFailure(code: code, message: String(describing: error)),
+                    failure: failure,
                     processGroupSurvived: control.processGroupSurvived
                 )
             }
         }
+    }
+
+    private func releaseControl(id: DroneJobID) {
+        controlsLock.lock()
+        controls.removeValue(forKey: id)
+        controlsLock.broadcast()
+        controlsLock.unlock()
     }
 
     private func execute(job: DroneJobSnapshot, control: DroneProcessGroupControl) throws -> ExecutionOutcome {
@@ -239,24 +310,47 @@ final class DroneJobEngine: @unchecked Sendable {
             return ExecutionOutcome(state: .cancelled, result: nil, failure: nil)
         }
         let id = job.id
-        let environment = try DroneJobEnvironment.make(requested: job.request.environment)
+        let baseEnvironment = try DroneJobEnvironment.make(requested: job.request.environment)
         switch job.request.operation {
         case .process(let operation):
             let directory = try workspaces.resolve(
                 operation.relativeDirectory,
-                workspaceID: job.request.workspaceID
+                workspaceID: job.request.workspaceID,
+                workspaceKey: job.request.workspaceKey
             )
+            let spawnEnvironment: [String: String]
+            let outputScrubber: DroneSecretScrubber?
+            if let envReferences = job.request.environmentReferences, !envReferences.isEmpty {
+                guard let secretLookup else { throw DroneJobError.secretResolutionFailed }
+                let resolved: DroneSpawnEnvironment
+                do {
+                    resolved = try DroneSpawnEnvironmentBuilder().build(
+                        baseEnvironment: baseEnvironment,
+                        environmentReferences: envReferences,
+                        secretLookup: secretLookup
+                    )
+                } catch {
+                    throw DroneJobError.secretResolutionFailed
+                }
+                spawnEnvironment = resolved.environment
+                outputScrubber = resolved.scrubber
+            } else {
+                spawnEnvironment = baseEnvironment
+                outputScrubber = nil
+            }
             return try runProcess(
                 operation,
                 id: id,
                 directory: directory,
-                environment: environment,
+                environment: spawnEnvironment,
+                outputScrubber: outputScrubber,
                 control: control
             )
         case .readFile(let operation):
             let data = try DroneWorkspaceOperations.readFile(
                 workspace: workspaces,
                 workspaceID: job.request.workspaceID,
+                workspaceKey: job.request.workspaceKey,
                 operation: operation
             )
             return ExecutionOutcome(state: .completed, result: .file(data), failure: nil)
@@ -264,6 +358,7 @@ final class DroneJobEngine: @unchecked Sendable {
             let count = try DroneWorkspaceOperations.writeFile(
                 workspace: workspaces,
                 workspaceID: job.request.workspaceID,
+                workspaceKey: job.request.workspaceKey,
                 operation: operation
             )
             return ExecutionOutcome(state: .completed, result: .bytesWritten(count), failure: nil)
@@ -271,6 +366,7 @@ final class DroneJobEngine: @unchecked Sendable {
             let result = try DroneWorkspaceOperations.conditionalEdit(
                 workspace: workspaces,
                 workspaceID: job.request.workspaceID,
+                workspaceKey: job.request.workspaceKey,
                 operation: operation
             )
             return ExecutionOutcome(state: .completed, result: .fileEdit(result), failure: nil)
@@ -278,6 +374,7 @@ final class DroneJobEngine: @unchecked Sendable {
             let entries = try DroneWorkspaceOperations.listDirectory(
                 workspace: workspaces,
                 workspaceID: job.request.workspaceID,
+                workspaceKey: job.request.workspaceKey,
                 operation: operation
             )
             return ExecutionOutcome(state: .completed, result: .directory(entries), failure: nil)
@@ -297,9 +394,11 @@ final class DroneJobEngine: @unchecked Sendable {
                 id: id,
                 directory: workspaces.resolve(
                     operation.relativeDirectory,
-                    workspaceID: job.request.workspaceID
+                    workspaceID: job.request.workspaceID,
+                    workspaceKey: job.request.workspaceKey
                 ),
-                environment: environment,
+                environment: baseEnvironment,
+                outputScrubber: nil,
                 control: control
             )
         case .gitDiff(let operation):
@@ -318,9 +417,11 @@ final class DroneJobEngine: @unchecked Sendable {
                 id: id,
                 directory: workspaces.resolve(
                     operation.relativeDirectory,
-                    workspaceID: job.request.workspaceID
+                    workspaceID: job.request.workspaceID,
+                    workspaceKey: job.request.workspaceKey
                 ),
-                environment: environment,
+                environment: baseEnvironment,
+                outputScrubber: nil,
                 control: control
             )
         }
@@ -331,6 +432,7 @@ final class DroneJobEngine: @unchecked Sendable {
         id: DroneJobID,
         directory: URL,
         environment: [String: String],
+        outputScrubber: DroneSecretScrubber?,
         control: DroneProcessGroupControl
     ) throws -> ExecutionOutcome {
         let outcome = try DroneProcessRunner.run(
@@ -338,6 +440,7 @@ final class DroneJobEngine: @unchecked Sendable {
             currentDirectory: directory,
             environment: environment,
             control: control,
+            outputScrubber: outputScrubber,
             beforeLaunch: { [store] in
                 try store.markLaunching(id: id)
             },
@@ -397,34 +500,51 @@ final class DroneJobEngine: @unchecked Sendable {
         case .process(let operation):
             _ = try workspaces.resolve(
                 operation.relativeDirectory,
-                workspaceID: request.workspaceID
+                workspaceID: request.workspaceID,
+                workspaceKey: request.workspaceKey
             )
         case .readFile(let operation):
-            _ = try workspaces.resolve(operation.relativePath, workspaceID: request.workspaceID)
+            _ = try workspaces.resolve(
+                operation.relativePath,
+                workspaceID: request.workspaceID,
+                workspaceKey: request.workspaceKey
+            )
         case .writeFile(let operation):
             _ = try workspaces.resolve(
                 operation.relativePath,
                 workspaceID: request.workspaceID,
+                workspaceKey: request.workspaceKey,
                 allowMissingLeaf: true
             )
         case .conditionalEdit(let operation):
-            _ = try workspaces.resolve(operation.relativePath, workspaceID: request.workspaceID)
+            _ = try workspaces.resolve(
+                operation.relativePath,
+                workspaceID: request.workspaceID,
+                workspaceKey: request.workspaceKey
+            )
         case .listDirectory(let operation):
-            _ = try workspaces.resolve(operation.relativePath, workspaceID: request.workspaceID)
+            _ = try workspaces.resolve(
+                operation.relativePath,
+                workspaceID: request.workspaceID,
+                workspaceKey: request.workspaceKey
+            )
         case .gitStatus(let operation):
             _ = try workspaces.resolve(
                 operation.relativeDirectory,
-                workspaceID: request.workspaceID
+                workspaceID: request.workspaceID,
+                workspaceKey: request.workspaceKey
             )
         case .gitDiff(let operation):
             _ = try workspaces.resolve(
                 operation.relativeDirectory,
-                workspaceID: request.workspaceID
+                workspaceID: request.workspaceID,
+                workspaceKey: request.workspaceKey
             )
             if let path = operation.relativePath {
                 _ = try workspaces.resolve(
                     path,
                     workspaceID: request.workspaceID,
+                    workspaceKey: request.workspaceKey,
                     allowMissingLeaf: true
                 )
             }

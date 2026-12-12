@@ -51,8 +51,8 @@ struct DroneSupervisorTiming: Sendable {
     var now: @Sendable () -> ContinuousClock.Instant
 
     init(
-        heartbeatInterval: Duration = .seconds(DroneLimits.heartbeatInterval),
-        heartbeatTimeout: Duration = .seconds(DroneLimits.heartbeatTimeout),
+        heartbeatInterval: Duration = .seconds(DroneLimits.machineHeartbeatInterval),
+        heartbeatTimeout: Duration = .seconds(DroneLimits.machineHeartbeatTimeout),
         sleep: @escaping @Sendable (Duration) async throws -> Void = {
             try await Task.sleep(for: $0)
         },

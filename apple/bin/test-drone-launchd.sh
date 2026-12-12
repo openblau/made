@@ -39,6 +39,14 @@ DISABLE_SWIFTLINT=1 xcodebuild build -quiet \
   DEVELOPMENT_TEAM= \
   ENABLE_HARDENED_RUNTIME=NO
 
+app="$PRODUCTS/Drone.app"
+[[ "$(plutil -extract LSUIElement raw "$app/Contents/Info.plist")" == true ]]
+[[ "$(plutil -extract CFBundleIconName raw "$app/Contents/Info.plist")" == Drone ]]
+codesign --verify --deep --strict "$app"
+for tool in drone droned; do
+  cmp "$PRODUCTS/$tool" "$app/Contents/Helpers/$tool"
+done
+
 # Direct shutdown must complete without launchd's eventual SIGKILL fallback.
 /usr/bin/env -u BLAU_DRONE_WORKSPACE -u BLAU_DRONE_PERMISSIONS \
   BLAU_DRONE_ROOT="$MANUAL_ROOT" "$PRODUCTS/droned" &
@@ -102,7 +110,9 @@ chmod 600 "$ROOT/state/pairings/test-peer"
 paired_status="$(wait_for_state disabled)"
 [[ "$paired_status" != *"$SECRET"* ]]
 [[ "$paired_status" != *"test-peer"* ]]
-"$DRONE" doctor >/dev/null
+# These fixtures install the worker with execution disabled, without running
+# the optional Homebrew agent bootstrap. Check the worker itself here.
+"$DRONE" doctor --skip-brew-check
 
 "$DRONE" install
 wait_for_state disabled >/dev/null
@@ -145,7 +155,7 @@ fi
 "$DRONE" start
 wait_for_state disabled >/dev/null
 running_pid="$(worker_pid)"
-"$DRONE" doctor >/dev/null
+"$DRONE" doctor --skip-brew-check
 log_bytes=0
 for log_file in "$ROOT"/logs/*; do
   [[ -f "$log_file" ]] || continue
@@ -175,7 +185,7 @@ fi
 "$DRONE" install --permissions terminal,jobs >/dev/null
 wait_for_state disabled >/dev/null
 grep -Fq "terminal,jobs" "$ROOT/LaunchAgents/$LABEL.plist"
-"$DRONE" doctor >/dev/null
+"$DRONE" doctor --skip-brew-check
 "$DRONE" uninstall >/dev/null
 wait_for_state stopped >/dev/null
 

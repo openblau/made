@@ -37,6 +37,7 @@ struct DroneStoredJob: Codable, Equatable {
     /// (`DroneUnverifiedProcessGroup`), so this record still expires and is
     /// deleted on revocation like any other finished record.
     var processGroupUnverified: Bool?
+    var harvestArtifact: DroneHarvestArtifact?
 
     var snapshot: DroneJobSnapshot {
         snapshot(earliestRetainedSequence: events.first?.sequence ?? latestSequence + 1)
@@ -56,7 +57,8 @@ struct DroneStoredJob: Codable, Equatable {
             latestSequence: latestSequence,
             earliestRetainedSequence: earliestRetainedSequence,
             droppedEventCount: droppedEventCount,
-            cancellationRequested: cancellationRequested
+            cancellationRequested: cancellationRequested,
+            harvestArtifact: harvestArtifact
         )
     }
 
@@ -510,7 +512,8 @@ final class DroneJobStore: @unchecked Sendable {
         state: DroneJobState,
         result: DroneJobResult?,
         failure: DroneJobFailure?,
-        processGroupSurvived: Bool = false
+        processGroupSurvived: Bool = false,
+        harvestArtifact: DroneHarvestArtifact? = nil
     ) throws {
         // Write the worker-owned evidence before the record turns terminal,
         // so no later deletion of the record can lose it.
@@ -526,6 +529,7 @@ final class DroneJobStore: @unchecked Sendable {
                 entry.job.state = finalState
                 entry.job.result = result
                 entry.job.failure = finalState == .failed ? failure : nil
+                entry.job.harvestArtifact = harvestArtifact
                 try appendEventInMemory(.state(finalState), timestamp: timestamp, to: entry)
                 entry.job.updatedAt = timestamp
                 try compactAndPersistLocked(entry)

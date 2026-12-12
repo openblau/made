@@ -37,7 +37,8 @@ final class DroneSettingsViewController: NSViewController {
         let retry = NativeSettingsButton("Retry") { [weak self] in self?.store.discovery.retry() }
         retry.toolTip = "Retry Discovery"
         let add = NativeSettingsButton("Add by Address…") { [weak self] in self?.addManual() }
-        discoveryRow = NativeSettingsUI.formRow("Local Network", subtitle: discoveryStatus, icon: "network", accessories: [retry, add])
+        add.toolTip = "Add a Drone by LAN IP, Tailscale IP (100.x.y.z / fd7a:…), or MagicDNS hostname over Noise-encrypted TCP."
+        discoveryRow = NativeSettingsUI.formRow("Local Network & Tailscale", subtitle: discoveryStatus, icon: "network", accessories: [retry, add])
         let discover = NativeSettingsUI.group("Discover", box: discovered)
         discover.toolTip = "Bonjour names, addresses, and protocol advertisements are hints only. A Drone becomes connected only after authenticated identity and capability negotiation."
         NativeSettingsUI.fillWidth(discover, in: body)
@@ -85,7 +86,11 @@ final class DroneSettingsViewController: NSViewController {
         }
         for record in records {
             rows[record.id]?.update(
-                record: record, state: store.states[record.id] ?? .pairing,
+                record: record,
+                state: store.states[record.id] ?? .pairing,
+                machineStatus: store.machineStatuses[record.id],
+                activeJobId: store.activeJobIDs[record.id],
+                benchmark: store.benchmarks[record.id],
                 forgetting: store.forgettingIDs.contains(record.id)
             )
         }
@@ -143,10 +148,15 @@ final class DroneSettingsViewController: NSViewController {
     }
 
     private func addManual() {
+        let defaultPortText = "\(DroneTailscaleResolver.defaultPort)"
         let form = NativeSettingsFormController(
             title: "Add Drone by Address",
-            detail: "The address is only a connection hint. Pairing and pinned identity verification are required before work can be sent.",
-            fields: [.init(title: "Display name (optional)"), .init(title: "Hostname or IP address"), .init(title: "Port")],
+            detail: "Enter a LAN host, Tailscale IP (100.x.y.z or fd7a:…), or MagicDNS hostname. All links use Noise-encrypted TCP and require pairing and pinned identity verification.",
+            fields: [
+                .init(title: "Display name (optional)", placeholder: "Mac mini"),
+                .init(title: "Hostname, Tailscale IP, or MagicDNS", placeholder: "100.64.0.10 or mini.tailnet.ts.net"),
+                .init(title: "Port (default \(defaultPortText))", placeholder: defaultPortText),
+            ],
             confirmTitle: "Add and Pair"
         ) { [weak self] values in
             guard let self else { return "This settings window is no longer available." }
@@ -189,13 +199,30 @@ final class DroneSettingsViewController: NSViewController {
     }
 
     private static func describe(_ error: any Error) -> String {
+        if let tailscaleError = error as? DroneTailscaleResolverError {
+            switch tailscaleError {
+            case .emptyHost, .hostTooLong, .invalidHost:
+                return "Enter a valid LAN host, Tailscale IP (100.x.y.z or fd7a:…), or MagicDNS hostname."
+            case .invalidPort:
+                return "Enter a port from 1 to 65535 (or leave blank for \(DroneTailscaleResolver.defaultPort))."
+            case .disallowedAddress:
+                return "Unspecified, broadcast, and multicast addresses cannot be used as Drone endpoints."
+            case .invalidTailnetDomain:
+                return "Enter a valid Tailscale MagicDNS domain (for example tailnet.ts.net)."
+            case .hostListFull(let limit):
+                return "Pilot supports at most \(limit) saved Drone hosts."
+            case .persistenceFailed:
+                return "Pilot could not save the Tailscale Drone host list."
+            }
+        }
         switch error as? DroneRegistryError {
-        case .invalidName: "Enter a name between 1 and 80 UTF-8 bytes."
-        case .invalidEndpoint: "Enter a valid hostname or IP address and a port from 1 to 65535."
-        case .registryFull: "Pilot supports at most \(DroneLimits.maxPairedWorkers) saved Drones."
-        case .duplicateDrone: "This discovered Drone is already saved."
-        case .persistenceUnavailable: "The saved registry is read-only because it could not be loaded."
-        default: "Pilot could not save the Drone registry. Check disk permissions and available space."
+        case .invalidName: return "Enter a name between 1 and 80 UTF-8 bytes."
+        case .invalidEndpoint:
+            return "Enter a valid hostname, Tailscale IP, or MagicDNS address and a port from 1 to 65535."
+        case .registryFull: return "Pilot supports at most \(DroneLimits.maxPairedWorkers) saved Drones."
+        case .duplicateDrone: return "This discovered Drone is already saved."
+        case .persistenceUnavailable: return "The saved registry is read-only because it could not be loaded."
+        default: return "Pilot could not save the Drone registry. Check disk permissions and available space."
         }
     }
 }
@@ -253,12 +280,24 @@ private final class NativeDroneRow: NSView {
         actions[sender.tag]()
     }
 
-    func update(record: DroneRecord, state: DroneConnectionState, forgetting: Bool) {
+    func update(
+        record: DroneRecord,
+        state: DroneConnectionState,
+        machineStatus: DroneMachineStatus?,
+        activeJobId: String?,
+        benchmark: DroneThroughputBenchmarkResult?,
+        forgetting: Bool
+    ) {
         name.stringValue = record.name
         summary.stringValue = ([record.hardware.displayText] + record.endpoints.map(\.displayText))
             .filter { !$0.isEmpty }.joined(separator: " · ")
         summary.isHidden = summary.stringValue.isEmpty
-        let presentation = Self.presentation(state)
+        let presentation = Self.presentation(
+            state,
+            machineStatus: machineStatus,
+            activeJobId: activeJobId,
+            benchmark: benchmark
+        )
         status.stringValue = presentation.0
         status.textColor = presentation.2
         // Healthy Drones need no explanation; problems keep their recovery hint.
@@ -272,18 +311,52 @@ private final class NativeDroneRow: NSView {
         detail.isHidden = detail.stringValue.isEmpty
         for index in [0, 2, 3] { menuItems[index].isEnabled = !forgetting }
     }
-    private static func presentation(_ state: DroneConnectionState) -> (String, String, NSColor) {
+
+    private static func presentation(
+        _ state: DroneConnectionState,
+        machineStatus: DroneMachineStatus?,
+        activeJobId: String?,
+        benchmark: DroneThroughputBenchmarkResult?
+    ) -> (String, String, NSColor) {
         switch state {
-        case .pairing: ("Pairing required", DroneConnectionIssue.pairingRequired.recoveryInstruction, .systemOrange)
-        case .connecting(let attempt): ("Connecting", "Identity and protocol probe, attempt \(attempt). Nothing is sent before authentication.", .systemBlue)
+        case .pairing:
+            return ("Pairing required", DroneConnectionIssue.pairingRequired.recoveryInstruction, .systemOrange)
+        case .connecting(let attempt):
+            return ("Connecting", "Identity and protocol probe, attempt \(attempt). Nothing is sent before authentication.", .systemBlue)
         case .connected(let peer):
-            ("Connected", "Protocol \(peer.hello.selectedVersion.map(String.init) ?? "unknown") · \(peer.hello.capabilities.joined(separator: ", "))", .systemGreen)
+            var parts = [
+                "Protocol \(peer.hello.selectedVersion.map(String.init) ?? "unknown")",
+                peer.hello.capabilities.joined(separator: ", "),
+            ]
+            if let activeJobId {
+                parts.append("Job \(activeJobId)")
+            }
+            if let benchmark, !benchmark.isExpired() {
+                parts.append(
+                    "\(benchmark.linkClass.rawValue) (\(String(format: "%.0f", benchmark.throughputMbps)) Mbps, \(String(format: "%.1f", benchmark.latencyMs)) ms)"
+                )
+            }
+            let tooltip = parts.filter { !$0.isEmpty }.joined(separator: " · ")
+            switch machineStatus {
+            case .busy:
+                return ("Busy", tooltip, .systemOrange)
+            case .syncing:
+                return ("Syncing", tooltip, .systemBlue)
+            case .draining:
+                return ("Draining", tooltip, .systemOrange)
+            case .idle, nil:
+                return ("Connected", tooltip, .systemGreen)
+            }
         case .offline(let issue, let attempt):
-            (issue.title, issue.recoveryInstruction + (attempt.map { " Automatic retry \($0) is scheduled." } ?? ""), .systemOrange)
-        case .unauthorized(let issue): (issue.title, issue.recoveryInstruction, .systemRed)
-        case .incompatible: ("Incompatible", DroneConnectionIssue.incompatible.recoveryInstruction, .systemRed)
-        case .busy(let attempt): ("Busy", "\(DroneConnectionIssue.busy.recoveryInstruction) Retry \(attempt) is scheduled.", .systemOrange)
-        case .forgetting: ("Forgetting", "Closing the connection and revoking the local pin.", .secondaryLabelColor)
+            return (issue.title, issue.recoveryInstruction + (attempt.map { " Automatic retry \($0) is scheduled." } ?? ""), .systemOrange)
+        case .unauthorized(let issue):
+            return (issue.title, issue.recoveryInstruction, .systemRed)
+        case .incompatible:
+            return ("Incompatible", DroneConnectionIssue.incompatible.recoveryInstruction, .systemRed)
+        case .busy(let attempt):
+            return ("Busy", "\(DroneConnectionIssue.busy.recoveryInstruction) Retry \(attempt) is scheduled.", .systemOrange)
+        case .forgetting:
+            return ("Forgetting", "Closing the connection and revoking the local pin.", .secondaryLabelColor)
         }
     }
 }
@@ -295,6 +368,7 @@ private final class DroneDiagnosticsViewController: NSViewController {
     private let text = NativeSettingsTextView()
     private let heading = NativeSettingsUI.label("", size: 20, weight: .semibold)
     private let observation = NativeSettingsObservation()
+    private var benchmarkButton: NSButton?
     init(store: DroneStore, id: UUID) {
         self.store = store
         self.id = id
@@ -315,9 +389,14 @@ private final class DroneDiagnosticsViewController: NSViewController {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(self.text.string, forType: .string)
         }
+        let benchmark = NativeSettingsButton("Run Benchmark") { [weak self] in
+            guard let self else { return }
+            Task { _ = try? await self.store.runBenchmark(for: self.id) }
+        }
+        benchmarkButton = benchmark
         let done = NativeSettingsButton("Done") { [weak self] in guard let self else { return }; self.dismiss(self) }
         done.keyEquivalent = "\r"
-        let stack = NativeSettingsUI.column([heading, scroll, NativeSettingsUI.row([copy, NativeSettingsUI.spacer(), done])])
+        let stack = NativeSettingsUI.column([heading, scroll, NativeSettingsUI.row([copy, benchmark, NativeSettingsUI.spacer(), done])])
         NativeSettingsUI.fillWidth(NSView(), in: stack)
         view = NSView()
         NativeSettingsUI.pin(stack, to: view, inset: 24)
@@ -332,17 +411,40 @@ private final class DroneDiagnosticsViewController: NSViewController {
         guard let record = store.records.first(where: { $0.id == id }) else {
             heading.stringValue = "Drone removed"
             text.string = "This Drone is no longer saved."
+            benchmarkButton?.isEnabled = false
             return
         }
         let state = store.states[id] ?? .pairing
+        benchmarkButton?.isEnabled = state.isConnected
         let diagnostics = store.diagnostics[id] ?? DroneDiagnostics()
+        let resolvedEndpoint = store.resolvedEndpoint(for: id)
+        let machineStatus = store.machineStatuses[id] ?? diagnostics.machineStatus
+        let activeJob = store.activeJobIDs[id] ?? diagnostics.activeJobId
+        let benchmarkSummary: String
+        if let bench = store.benchmarks[id], !bench.isExpired() {
+            benchmarkSummary = "\(bench.linkClass.rawValue) · \(String(format: "%.1f", bench.throughputMbps)) Mbps · \(String(format: "%.2f", bench.latencyMs)) ms · compression \(bench.recommendedBundleCompression.rawValue)"
+        } else {
+            benchmarkSummary = "Not measured (or expired)"
+        }
+        let hostWorktrees = store.worktreeRecords.values
+            .filter { $0.droneHostname.lowercased() == record.fleetHostname.lowercased() }
+            .sorted { $0.workspaceId < $1.workspaceId }
+        let worktreeSummary = hostWorktrees.isEmpty
+            ? "None"
+            : hostWorktrees.map { "\($0.workspaceId)@\(String($0.lastSyncedTip.prefix(12)))" }.joined(separator: ", ")
+
         heading.stringValue = "\(record.name) Diagnostics"
         let header = [
             "Drone: \(record.name)", "Drone ID: \(record.id.uuidString)", "State: \(state)",
+            "Machine status: \(machineStatus?.rawValue ?? "unknown")",
+            "Active job: \(activeJob ?? "None")",
             "Generation: \(diagnostics.generation)", "Connect attempts: \(diagnostics.connectAttempts)",
             "Successful connections: \(diagnostics.successfulConnections)",
             "Verified identity: \(record.verifiedIdentityFingerprint ?? "Not paired")",
             "Endpoint: \(diagnostics.lastEndpoint?.displayText ?? "None")",
+            "Address kind: \(resolvedEndpoint?.addressKind.rawValue ?? "bonjour") (Noise-encrypted TCP)",
+            "Benchmark: \(benchmarkSummary)",
+            "Synced worktrees: \(worktreeSummary)",
             "Last issue: \(diagnostics.lastIssue?.title ?? "None")", "", "Recent non-secret events"
         ]
         let events = diagnostics.entries.map { "\($0.timestamp.formatted(date: .omitted, time: .standard)) · \($0.event)" }

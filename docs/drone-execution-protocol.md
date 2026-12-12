@@ -8,8 +8,13 @@ Tracking: [#317](https://github.com/joeblau/made/issues/317),
 
 The baseline below specifies the trust and transport contract. #335 added
 Drone destinations, launchd service, remote PTYs, durable jobs, and typed tools.
-These implementations do not yet establish production rollout readiness. See
-the tool contract and implementation limits below and the
+The Pilot-to-Drone fleet offload extension (`fleet.v1`) builds on this contract
+with git-bundle worktree sync (`toolSync`), Keychain-backed secret references
+(`envReferences`), the `agent` grant tier, 64 MiB throughput benchmarking,
+10-second machine status heartbeats, and post-job harvest packaging. These
+implementations do not yet establish production rollout readiness. See the tool
+contract, fleet offload extensions, and implementation limits below, the
+[Drone fleet offload architecture and runbook](drone-fleet-offload.md), and the
 [controlled rollout guide](drone-rollout.md).
 
 ## Decision and roles
@@ -114,7 +119,12 @@ capabilities are ignored; unknown message kinds or an unsupported envelope
 version fail validation and close the connection after an authenticated
 protocol error when one can be sent.
 
-Version 1 is the only version defined here. New optional capabilities and new
+Version 1 is the only version defined here. `DroneProtocol.supportedCapabilities`
+advertises `terminal.v1`, `tools.v1`, `binary.v1`, and `fleet.v1`. When both
+peers negotiate `binary.v1`, binary-heavy envelopes (`output`, `input`,
+`toolOutput`, `toolReadResult`, `toolEdit`, `toolSync`, and `benchmarkProbe`)
+use compact binary framing prefixed with magic byte `0x01`, while smaller
+control envelopes stay canonical JSON. New optional capabilities and new
 message kinds require a negotiated capability; changing the meaning or retry
 semantics of an existing kind requires a protocol major-version bump.
 Receivers may ignore unknown JSON object fields but must enforce all known
@@ -148,7 +158,7 @@ Swift schema is `DroneEnvelope`; the required shape is:
 
 | Kind | Body | Required correlation/state |
 | --- | --- | --- |
-| `create` | workspace ID, allowed environment, columns, rows | request + idempotency key; no session yet |
+| `create` | workspace ID, allowed environment, columns, rows; optional `workspaceKey`, `envReferences`, `harness`, `commandTemplate`, `harvest` | request + idempotency key; no session yet; workspace must be synced when fleet sync is active |
 | `created` | empty | original request + assigned session |
 | `attach` | last received output sequence/byte offset | request + existing session |
 | `attached` | empty | attach request + session |
@@ -161,8 +171,14 @@ Swift schema is `DroneEnvelope`; the required shape is:
 | `reconnect` / `reconnected` | resume sequence/offset | request + detached session |
 | `resync` / `ack` | empty | request + session; reset replay to a fresh visible snapshot |
 | `ack` | empty | accepted input/resize/resync request + session |
-| `heartbeat` | empty | authenticated connection liveness only |
-| `error` | stable error code and retryable flag | related request/session when available |
+| `heartbeat` | empty (legacy liveness) or `DroneHeartbeatBody` (`status`: `idle` / `busy` / `syncing` / `draining`, optional `active_job_id`) | authenticated connection liveness and machine status every 10 s |
+| `error` | stable error code, retryable flag, optional `retry_after_ms` | related request/session when available |
+| `toolSync` | `workspace_id`, git bundle bytes, `tip`, optional `base_ref`, `compression` (`none` / `zstd`), optional chunk framing (`transfer_id`, `chunk_index`, `total_chunks`, `total_bytes`, `bundle_sha256`) | request + lease + idempotency key; requires `git` lease permission |
+| `toolSyncChunkAck` | `transfer_id`, `chunk_index`, `received_bytes` | non-final chunk ack for multi-chunk `toolSync` |
+| `toolSyncResult` | `status` (`"ok"`), `tip`, `object_count` | final `toolSync` completion ack |
+| `benchmarkProbe` | `probe_id`, `chunk_index`, `total_chunks`, `total_bytes`, `payload` | request ID; authenticated link throughput probe |
+| `benchmarkAck` | `probe_id`, `chunk_index`, `received_bytes`, `total_received_bytes`, `complete`, optional `server_processing_ms` | request ID; chunk/completion acknowledgement |
+| `harvestReady` | `DroneHarvestArtifact` (`job_id`, `workspace_id`, `archive_path`, `included_paths`, `byte_count`, optional `sha256`, `created_at`) | session notification that a staged tar archive is ready for `toolRead` |
 
 `DroneProtocolCodec` is the authority for field requirements. `DroneWire` and
 `DroneSecureChannel` enforce bounds before JSON decoding or state mutation.
@@ -259,16 +275,29 @@ These are worker/controller protocol requirements, not UI hints:
 | Worker sessions / concurrent jobs | 64 live sessions and 32 running jobs; excess create returns `resourceLimit` |
 | Connections | 8 per worker and one active attachment per session; excess/surplus connections rejected |
 | Idempotency records | 1,024 per pairing, 24-hour TTL; fail new creates when full; 2 MiB catalog budget per pairing |
-| Heartbeats | every 5 seconds; no valid record for 15 seconds closes transport only |
+| Heartbeats | transport liveness every 5 s (15 s timeout); fleet machine status heartbeat every 10 s (30 s timeout) carrying `status` and optional `active_job_id`; timeout closes transport only |
 | Handshake / request deadlines | 8 seconds / 30 seconds; deadlines never terminate detached execution |
 | Environment | at most 32 entries; 64-byte names and 4 KiB values |
+| Secret environment references (`envReferences`) | at most 16 entries; 1–128 byte ASCII reference names; resolved strictly in memory from local Keychain |
+| `toolSync` bundle transfer | 512 KiB max per chunk, 256 MiB max total bundle, up to 2,048 chunks; `retry_after_ms` bounded to 3,600,000 ms |
+| Throughput benchmark probe | 64 MiB default/max total probe, 256 KiB default / 512 KiB max chunk, up to 2,048 chunks; 24-hour TTL or invalidated on reconnect |
+| Agent harness jobs (`agent` grant) | separate quota bucket: 4 concurrent default (16 ceiling), 3,600 s duration default (14,400 s ceiling), 4 GiB memory default (64 GiB ceiling), 16 MiB output default (64 MiB ceiling); tool lease max lifetime 3,600 s |
+| Harvest packaging | at most 64 relative/glob patterns, 1,024 included paths, and 64 MiB tar archive (`toolRead` offset capped at 1 GiB) |
 
 Only `HOME`, `LANG`, `LC_ALL`, `PATH`, `TERM`, `COLORTERM`, and `TMPDIR` may be
-requested. The worker may further restrict or replace values. Provider tokens,
-Keychain items, SSH agents, arbitrary `*_KEY`, `*_TOKEN`, and `*_SECRET` values
-are never inherited or forwarded. A future secret API must use worker-local,
-short-lived references with explicit user approval; secrets must not appear in
-frames, logs, diagnostics, idempotency records, or persisted request JSON.
+requested directly in `environment`. The worker may further restrict or replace
+values. Provider tokens, Keychain items, SSH agents, and arbitrary secret
+values are never forwarded on the wire. Instead, `create` and `toolRun` accept
+an optional `envReferences` map (`[envVarName: secretReferenceName]`) that
+requires the `agent` permission tier: the worker validates every target
+environment variable name against `DroneAuthorization.isValidSecretEnvironmentName`
+(blocking `PATH`, `HOME`, `SHELL`, `DYLD_*`, `LD_*`, `BASH_FUNC_*`, `GIT_SSH*`,
+`NODE_OPTIONS`, `PYTHONPATH`, and other process-hijack variables), resolves
+each named reference from the drone user's login Keychain solely in memory at
+child-process spawn, and passes the decrypted values to `DroneSecretScrubber`
+so matching lines (including ANSI-split, URL, Base64, and hex-encoded variants)
+are stripped before bytes reach wire frames, logs, diagnostics, idempotency
+records, or persisted request JSON.
 
 Backpressure applies at the worker PTY/job reader. A slow attached client must
 not grow memory without bound: coalesce only where semantics permit, otherwise
@@ -323,12 +352,90 @@ A future Claude or other provider adapter should map tools as follows:
 
 | Provider operation | Typed operation | Adapter responsibility |
 | --- | --- | --- |
-| Read a file | `read` / `toolRead` | Relative path, bounded bytes, handle truncation |
+| Read a file | `read` / `toolRead` | Relative path, bounded bytes, optional `offset` for chunked reads (including staged harvest archives), handle truncation |
 | Replace text | `edit` / `toolEdit` | Unique old bytes, optional SHA-256 precondition, stable retry key |
-| Build or test | `run` / `toolRun` | Executable and argument vector, timeout and output budget |
+| Build or test | `run` / `toolRun` | Executable and argument vector, optional `envReferences` (requires `jobs` + `agent` lease), timeout and output budget |
 | Inspect changes | `diff` / `toolDiff` | Relative paths, bounded diff output |
+| Sync git worktree | `toolSync` | Git bundle bytes (`refs/sync/<workspace_id>` delta or full), advertised `tip`, compression policy, chunked transfer ack handling |
 | Resume output | `toolAttach` | Original request ID, next sequence and per-stream offsets |
 | Cancel | `cancel` / `toolCancel` | Original operation request ID, retain job outcome |
+
+### Fleet offload protocol extensions (`fleet.v1`)
+
+1. **Worktree sync (`toolSync`):** Pilot maintains a per-workspace tracking ref
+   `refs/sync/<workspace_id>` at the last acknowledged commit SHA and cuts a git
+   bundle (`git bundle create <file> <base_ref>..HEAD`, or a full bundle on
+   first sync). Bundles larger than `DroneLimits.maxSyncChunkBytes` (512 KiB)
+   are split into ordered chunks carrying `transfer_id`, `chunk_index`,
+   `total_chunks`, `total_bytes`, and `bundle_sha256`; the worker returns
+   `toolSyncChunkAck` per non-final chunk and `toolSyncResult` (`{status: "ok",
+   tip, object_count}`) on completion. On the Drone side, `DroneWorkspaceSyncEngine`
+   verifies the bundle header and advertised `tip` before touching git state,
+   runs `git clone --mirror` on first sync or `git fetch <bundle> '+refs/*:refs/*'`
+   on subsequent syncs, fast-forwards the working branch to `tip`, and resets
+   the working tree (`git checkout -f`). Failure codes (`DroneWireErrorCode`):
+   - `tip_mismatch` (non-retryable): advertised `tip` does not match the bundle
+     `HEAD`; rejected before fetching.
+   - `bundle_apply_failed` (non-retryable): corrupt bundle, checksum mismatch,
+     decompression failure, or rejected git fetch; working tree remains at old tip.
+   - `workspace_locked` (retryable, includes `retry_after_ms`): an active job
+     or competing sync holds the unified machine gate; callers back off and retry.
+   - `sync_required` (non-retryable): a `create` envelope arrived for a workspace
+     before a clean `toolSync` completed (job ordering gate).
+   - `drone_draining` (retryable on another node): the worker is draining for
+     maintenance and refuses new syncs and jobs.
+
+2. **`agent` grant tier and `envReferences`:** `DroneControllerPermissions`
+   defines `.agent` as a dedicated grant tier beyond `.terminal`, `.files`,
+   `.jobs`, and `.git` (not included in `.all`; explicit opt-in required). Any
+   `create` with a `harness` or `envReferences` requires `.agent`; any `toolRun`
+   with `envReferences` requires both `.jobs` and `.agent` on its worker-issued
+   `DroneToolLease` (which allows lifetimes up to `DroneLimits.maxAgentDurationSeconds`
+   = 3,600 s when `.agent` is granted, versus 900 s for standard tool leases).
+   `create` carries `harness` (e.g., `claude-code`, `codex`, `cursor-cli`,
+   `antigravity-cli`, `grok-build`, `opencode`) and optional `commandTemplate`,
+   resolved locally by `DroneAgentHarnessRegistry` against `harnesses.json` and
+   gated by an independent `DroneAgentQuotaGate` (`DroneAgentResourceCaps`).
+   Unavailable binaries/harnesses fail with `harness_unavailable`; Keychain
+   lookup errors fail with `secret_resolution_failed`.
+
+3. **64 MiB throughput benchmark (`benchmarkProbe` / `benchmarkAck`):** Pilot
+   runs a lightweight RTT ping followed by streaming up to 64 MiB of probe
+   chunks (`DroneBenchmarkConstants.defaultTotalBytes = 64 MiB`, default 256 KiB
+   chunks, max 512 KiB chunks) across the Noise channel. The Drone responds
+   with `benchmarkAck` carrying echoed byte counts and server processing timing.
+   `DroneLinkClassifier` classifies the result into `local` (`latency_ms < 5`
+   and `throughput_mbps > 500`), `tailnet` (`latency_ms <= 50`), or `remote`
+   (`latency_ms > 50`). Results expire after 24 hours (`expires_at`) or
+   immediately on reconnect (`DroneBenchmarkCache`). Bundle wire compression
+   follows `DroneBundleCompressionPolicy`: `local` links ship uncompressed
+   bundles (`compression: "none"`), while `tailnet`, `remote`, and unbenchmarked
+   or expired links always ship zstd-compressed bundles (`compression: "zstd"`)
+   regardless of drone advertisement.
+
+4. **Machine status heartbeats and unified workspace gate:** On a 10-second
+   cadence (`DroneProtocol.heartbeatIntervalSeconds`, 30-second timeout),
+   workers emit `heartbeat` envelopes carrying `DroneHeartbeatBody` (`status`:
+   `idle` | `busy` | `syncing` | `draining`, plus optional `active_job_id`,
+   which must be `nil` when `idle`). Legacy empty heartbeat bodies remain
+   accepted for backward compatibility. On the worker, `DroneMachineStateMachine`
+   / `DroneMachineStateGate` unify workspace locking and machine busy state into
+   a single gate so a `busy`, `syncing`, or `draining` drone never accepts new
+   work.
+
+5. **Post-job harvest spec (`harvest` / `harvestReady`):** `create` accepts an
+   optional `DroneHarvestSpec` (`patterns`: 1–64 relative paths or globs,
+   `discard_unharvested`: default `true`). On job completion,
+   `DroneHarvestManager` validates symlink containment, packages matching files
+   into a deterministic tar archive capped at 64 MiB / 1,024 files under
+   `.drone-harvest/<workspace_id>/<job_id>/harvest.tar`, and reports
+   `DroneHarvestArtifact` in `harvestReady` and `DroneToolCompletionBody.harvestArtifact`.
+   Pilot fetches the archive in bounded slices via `toolRead` (using `offset`)
+   before the next `toolSync` invokes `discardUnharvested` and wipes the tree.
+
+See [Drone fleet offload architecture and runbook](drone-fleet-offload.md) for
+the full end-to-end architecture, Pilot-side `worktrees.json` recovery map,
+Tailscale addressing, and the 9-step fleet smoke test sequence.
 
 `DroneAgentDriver` demonstrates read/edit/build/test/diff orchestration without
 an interactive terminal. Adapters must preserve idempotency keys across retries,

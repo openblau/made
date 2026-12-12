@@ -15,7 +15,7 @@ enum DroneToolClientError: Error, Equatable, Sendable {
     case responseMismatch
     case outputGap
     case outputLimit
-    case remote(code: String, retryable: Bool)
+    case remote(code: String, retryable: Bool, retryAfterMs: Int? = nil)
     case ambiguous(requestID: UUID, idempotencyKey: String)
 }
 
@@ -45,12 +45,13 @@ struct DroneToolClient: Sendable {
     func read(
         path: String,
         maxBytes: Int = DroneLimits.maxToolReadBytes,
+        offset: UInt64? = nil,
         idempotencyKey: String = Self.makeIdempotencyKey()
     ) async throws -> DroneToolReadResult {
         let request = makeRequest(
             kind: .toolRead,
             idempotencyKey: idempotencyKey,
-            body: .toolRead(DroneToolReadRequest(path: path, maxBytes: maxBytes))
+            body: .toolRead(DroneToolReadRequest(path: path, maxBytes: maxBytes, offset: offset))
         )
         let response = try await performUnary(request, expectedKind: .toolReadResult)
         guard case .toolReadResult(let result) = response.body else {
@@ -122,8 +123,55 @@ struct DroneToolClient: Sendable {
         _ = try await performUnary(request, expectedKind: .toolCancelled)
     }
 
+    func toolSync(
+        _ sync: DroneToolSyncRequest,
+        maxChunkBytes: Int = DroneLimits.maxSyncChunkBytes,
+        idempotencyKey: String = Self.makeIdempotencyKey()
+    ) async throws -> DroneToolSyncResult {
+        guard DroneEnvelope.isValidIdempotencyKey(idempotencyKey) else {
+            throw DroneProtocolError.invalidIdentifier
+        }
+        let chunks = try sync.chunked(maxChunkBytes: maxChunkBytes)
+        for chunk in chunks {
+            let chunkKey = Self.chunkIdempotencyKey(
+                base: idempotencyKey,
+                chunkIndex: chunk.chunkIndex,
+                totalChunks: chunk.totalChunks
+            )
+            let request = makeRequest(
+                kind: .toolSync,
+                idempotencyKey: chunkKey,
+                body: .toolSync(chunk)
+            )
+            if chunk.isFinalChunk {
+                let response = try await performUnary(request, expectedKind: .toolSyncResult)
+                guard case .toolSyncResult(let result) = response.body else {
+                    throw DroneToolClientError.unexpectedResponse
+                }
+                return result
+            }
+            let response = try await performUnary(request, expectedKind: .toolSyncChunkAck)
+            guard case .toolSyncChunkAck(let ack) = response.body,
+                  ack.transferId == chunk.transferId,
+                  ack.chunkIndex == chunk.chunkIndex
+            else { throw DroneToolClientError.responseMismatch }
+        }
+        throw DroneToolClientError.unexpectedResponse
+    }
+
     static func makeIdempotencyKey() -> String {
         (UUID().uuidString + UUID().uuidString).replacingOccurrences(of: "-", with: "")
+    }
+
+    private static func chunkIdempotencyKey(
+        base: String,
+        chunkIndex: Int,
+        totalChunks: Int
+    ) -> String {
+        guard totalChunks > 1 else { return base }
+        let suffix = "-c\(chunkIndex)"
+        let maxPrefix = 128 - suffix.utf8.count
+        return String(base.prefix(maxPrefix)) + suffix
     }
 
     private func makeRequest(
@@ -284,7 +332,11 @@ struct DroneToolClient: Sendable {
         guard response.requestID == requestID, case .error(let error) = response.body else {
             throw DroneToolClientError.responseMismatch
         }
-        throw DroneToolClientError.remote(code: error.code, retryable: error.retryable)
+        throw DroneToolClientError.remote(
+            code: error.code,
+            retryable: error.retryable,
+            retryAfterMs: error.retryAfterMs
+        )
     }
 
     private func requireRequestID(_ request: DroneEnvelope) throws -> UUID {

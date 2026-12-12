@@ -16,6 +16,9 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Shared/DroneLANTransport.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneTerminal.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneToolProtocol.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneGitBundleSync.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneThroughputBenchmark.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneFleetScheduler.swift" \
   "$APPLE_ROOT/Sources/Shared/PeerSyncAuthentication.swift" \
   "$APPLE_ROOT/Sources/Shared/SecureChannel/CryptoCore.swift" \
   "$APPLE_ROOT/Sources/Shared/SecureChannel/DeviceIdentity.swift" \
@@ -26,6 +29,8 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneModels.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneTransport.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneLANTransportFactory.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DroneWorktreeRegistry.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DroneTailscaleResolver.swift" \
   "$APPLE_ROOT/Tests/DroneRevocationProof/main.swift"
 
 "$BUILD_DIR/DroneRevocationProof"

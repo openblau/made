@@ -12,12 +12,19 @@ xcrun swiftc \
   -o "$BUILD_DIR/DroneJobToolProof" \
   "$APPLE_ROOT/Sources/Shared/DroneProtocol.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneToolProtocol.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneGitBundleSync.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneThroughputBenchmark.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneFleetScheduler.swift" \
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneJobModels.swift" \
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneWorkspace.swift" \
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneJobStore.swift" \
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneProcessRunner.swift" \
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneJobEngine.swift" \
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneJobToolEngine.swift" \
+  "$APPLE_ROOT/Sources/Drone/JobEngine/DroneSecretScrubber.swift" \
+  "$APPLE_ROOT/Sources/Drone/JobEngine/DroneWorkspaceSync.swift" \
+  "$APPLE_ROOT/Sources/Drone/JobEngine/DroneAgentHarnessRegistry.swift" \
+  "$APPLE_ROOT/Sources/Drone/JobEngine/DroneHarvestManager.swift" \
   "$APPLE_ROOT/Tests/DroneJobToolProof/main.swift"
 
 "$BUILD_DIR/DroneJobToolProof"

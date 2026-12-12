@@ -699,6 +699,18 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         sessions.values.filter { $0.record.closedAt == nil && !$0.record.exited }
     }
 
+    /// Sample in-memory PTY activity without spawning tmux on every menu refresh.
+    func activityCounts() -> (live: Int, attached: Int, recentOutput: Bool) {
+        let live = liveSessions
+        let attached = live.filter { $0.attachment != nil }
+        let now = Date().timeIntervalSince1970
+        let recent = attached.contains { session in
+            guard let timestamp = session.record.lastOutputTimestamp else { return false }
+            return (0...4).contains(now - timestamp)
+        }
+        return (live.count, attached.count, recent)
+    }
+
     private func snapshot(_ session: Session) -> DroneTerminalSnapshot {
         let state: DroneTerminalRuntimeState
         if session.record.closedAt != nil {

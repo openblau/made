@@ -29,6 +29,8 @@ enum DroneDaemonMain {
 final class DroneDaemon {
     private let paths: DronePaths
     private let log: DroneLog
+    private let machineGate: DroneMachineStateGate
+    private let secretStore: DroneKeychainSecretStore
     private var listener: Int32 = -1
     private var acceptSource: DispatchSourceRead?
     private var signalSources: [DispatchSourceSignal] = []
@@ -42,15 +44,27 @@ final class DroneDaemon {
         try paths.validateSocketPath()
         if let suppliedService {
             workerService = suppliedService
-        } else if let workspace = paths.workspace {
-            workerService = try DroneWorkerService(
-                workspace: workspace,
-                stateDirectory: paths.state.appendingPathComponent("execution", isDirectory: true),
-                permissions: Self.permissionsFromEnvironment(),
-                onAudit: log.record
-            )
+            machineGate = suppliedService.machineGate
+            secretStore = suppliedService.secretStore
         } else {
-            workerService = nil
+            let gate = (try? DroneMachineStateGate.restore(persistenceURL: paths.machineStateFile))
+                ?? DroneMachineStateGate(persistenceURL: paths.machineStateFile)
+            let store = DroneKeychainSecretStore(paths: paths)
+            machineGate = gate
+            secretStore = store
+            if let workspace = paths.workspace {
+                workerService = try DroneWorkerService(
+                    workspace: workspace,
+                    stateDirectory: paths.state.appendingPathComponent("execution", isDirectory: true),
+                    permissions: Self.permissionsFromEnvironment(),
+                    onAudit: log.record,
+                    paths: paths,
+                    machineGate: gate,
+                    secretStore: store
+                )
+            } else {
+                workerService = nil
+            }
         }
     }
 
@@ -116,7 +130,10 @@ final class DroneDaemon {
         }
         guard client >= 0 else { return }
         _ = fcntl(client, F_SETFD, FD_CLOEXEC)
-        var timeout = timeval(tv_sec: 2, tv_usec: 0)
+        // Closing the menu while a refresh is in flight must never kill the worker.
+        var noSignal: Int32 = 1
+        _ = setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size))
+        var timeout = timeval(tv_sec: 10, tv_usec: 0)
         _ = setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         _ = setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         var uid = uid_t()
@@ -126,15 +143,62 @@ final class DroneDaemon {
             return
         }
 
-        Task { [workerService, paths, log] in
+        Task { [workerService, paths, log, machineGate, secretStore] in
             defer { _ = Darwin.close(client) }
             do {
                 let data = try DroneUnixSocket.readLine(from: client, maximum: DroneControlCodec.maximumBytes)
                 let request = try JSONDecoder().decode(DroneControlRequest.self, from: data)
                 try request.validate()
                 var lease: DroneControlToolLease?
+                var benchmarkSummary: DroneControlBenchmarkSummary?
+                var includeSecretReferences = false
                 switch request.command {
                 case "status", "controllers": break
+                case "drain":
+                    if let workerService {
+                        _ = await workerService.drain()
+                    } else {
+                        _ = machineGate.drain()
+                        log.record("machine.draining")
+                    }
+                case "resume":
+                    if let workerService {
+                        _ = await workerService.resume()
+                    } else {
+                        _ = machineGate.resume()
+                        log.record("machine.resumed")
+                    }
+                case "bench":
+                    guard let workerService else { throw DroneWorkerError.invalidResponse }
+                    benchmarkSummary = try await workerService.runLocalBenchmark(bytes: request.benchBytes)
+                case "secrets-list":
+                    includeSecretReferences = true
+                case "secrets-register":
+                    guard let secretName = request.secretName else { throw DroneWorkerError.invalidArguments }
+                    _ = try secretStore.registerSecretReference(name: secretName)
+                    log.record("secrets.registered")
+                    includeSecretReferences = true
+                case "secrets-remove":
+                    guard let secretName = request.secretName else { throw DroneWorkerError.invalidArguments }
+                    try secretStore.deleteSecret(name: secretName)
+                    log.record("secrets.removed")
+                    includeSecretReferences = true
+                case "secrets-verify":
+                    if let secretName = request.secretName {
+                        _ = try secretStore.verifySecret(name: secretName)
+                    } else {
+                        _ = try secretStore.verifyAllSecrets()
+                    }
+                    log.record("secrets.verified")
+                    includeSecretReferences = true
+                case "secrets-revoke":
+                    if let secretName = request.secretName {
+                        try secretStore.deleteSecret(name: secretName)
+                    } else {
+                        _ = try secretStore.revokeAllSecrets()
+                    }
+                    log.record("secrets.revoked")
+                    includeSecretReferences = true
                 case "approve":
                     guard let requestID = request.requestID, let workerService else {
                         throw DroneWorkerError.invalidResponse
@@ -157,13 +221,38 @@ final class DroneDaemon {
                     lease = try await workerService.ownerControl(request)
                 default: throw DroneWorkerError.invalidResponse
                 }
-                let health = await workerService?.healthSnapshot()
+                let health = await workerService?.healthSnapshot(allowCachedProbe: request.command == "controllers")
                 var status = DroneControlResponse(paths: paths, workerHealth: health)
                 status.toolLease = lease
+                let machineSnapshot = await workerService?.machineStateSnapshot() ?? machineGate.snapshot()
+                status.machineStatus = machineSnapshot.status
+                status.drainRequested = machineSnapshot.drainRequested
+                status.activeJobId = machineSnapshot.activeJobId
                 if let workerService {
                     status.approvals = await workerService.approvalSummaries()
                     if request.command == "controllers" {
                         status.controllers = await workerService.connectedControllerIDs()
+                        status.activity = await workerService.activitySummary()
+                    }
+                    if request.command == "status" {
+                        let synced = await workerService.syncedWorkspaceSummaries()
+                        if !synced.isEmpty { status.syncedWorkspaces = synced }
+                    }
+                    if let benchmarkSummary {
+                        status.benchmarkSummary = benchmarkSummary
+                    } else if request.command != "controllers" {
+                        status.benchmarkSummary = await workerService.benchmarkSummary()
+                    }
+                }
+                if request.command != "controllers", let bootstrapRecord = try? DroneBootstrapRecord.load(from: paths.bootstrapManifest) {
+                    status.bootstrapState = bootstrapRecord.controlBootstrapState(
+                        brewfileCheckPassed: bootstrapRecord.isBootstrapped
+                    )
+                }
+                if request.command != "controllers", let references = try? secretStore.listSecretReferenceMetadata() {
+                    status.secretReferenceCount = references.count
+                    if includeSecretReferences {
+                        status.secretReferences = references
                     }
                 }
                 var response = try DroneControlCodec.encode(status)
@@ -188,8 +277,10 @@ final class DroneDaemon {
     }
 
     private static func permissionsFromEnvironment() -> DroneControllerPermissions {
-        let names = (ProcessInfo.processInfo.environment["BLAU_DRONE_PERMISSIONS"] ?? "")
-            .split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        let raw = (ProcessInfo.processInfo.environment["BLAU_DRONE_PERMISSIONS"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw == "all" { return .all }
+        let names = raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
         return permissions(from: names)
     }
 
@@ -199,6 +290,7 @@ final class DroneDaemon {
         if names.contains("jobs") { permissions.insert(.jobs) }
         if names.contains("files") { permissions.insert(.files) }
         if names.contains("git") { permissions.insert(.git) }
+        if names.contains("agent") { permissions.insert(.agent) }
         return permissions
     }
 

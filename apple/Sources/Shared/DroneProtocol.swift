@@ -20,6 +20,18 @@ enum DroneWorkspaceIDs {
     static let `default` = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
 }
 
+enum DroneProtocol {
+    static let heartbeatIntervalSeconds: TimeInterval = 10
+    static let heartbeatTimeoutSeconds: TimeInterval = 30
+    static let fleetCapability = "fleet.v1"
+    static let supportedCapabilities: [String] = [
+        "terminal.v1",
+        "tools.v1",
+        "binary.v1",
+        "fleet.v1",
+    ]
+}
+
 enum DroneLimits {
     static let protocolVersion: UInt16 = 1
     static let maxFrameBytes = 1_048_576
@@ -38,17 +50,22 @@ enum DroneLimits {
     static let idempotencyLifetime: TimeInterval = 24 * 60 * 60
     static let heartbeatInterval: TimeInterval = 5
     static let heartbeatTimeout: TimeInterval = 15
+    static let machineHeartbeatInterval: TimeInterval = DroneProtocol.heartbeatIntervalSeconds
+    static let machineHeartbeatTimeout: TimeInterval = DroneProtocol.heartbeatTimeoutSeconds
     static let handshakeTimeout: TimeInterval = 8
     static let requestTimeout: TimeInterval = 30
     static let maxEnvironmentEntries = 32
     static let maxEnvironmentNameBytes = 64
     static let maxEnvironmentValueBytes = 4 * 1_024
+    static let maxEnvironmentReferences = 16
+    static let maxSecretReferenceNameBytes = 128
     static let maxCapabilities = 32
     static let maxCapabilityBytes = 64
     static let maxProtocolVersions = 8
     static let maxTerminalColumns: UInt16 = 500
     static let maxTerminalRows: UInt16 = 200
     static let maxToolReadBytes = 512 * 1_024
+    static let maxToolReadOffset: UInt64 = 1_024 * 1_024 * 1_024
     static let maxToolEditBytes = 256 * 1_024
     static let maxToolOperationBytes = 1_048_576
     static let maxToolPathBytes = 512
@@ -60,6 +77,26 @@ enum DroneLimits {
     static let maxToolDiffPaths = 64
     static let maxToolDiffContextLines = 100
     static let maxToolReconnectAttempts = 1
+    static let maxWorkspaceIdBytes = 128
+    static let maxSyncChunkBytes = 512 * 1_024
+    static let maxToolSyncTotalBytes = 256 * 1_024 * 1_024
+    static let maxSyncChunks = 2_048
+    static let maxRetryAfterMs = 3_600_000
+    static let maxHarnessNameBytes = 64
+    static let maxCommandTemplateArgs = 64
+    static let maxCommandTemplateArgBytes = 4 * 1_024
+    static let maxCommandTemplateTotalBytes = 64 * 1_024
+    static let maxConcurrentAgentJobs = 4
+    static let maxConcurrentAgentJobsCeiling = 16
+    static let maxAgentDurationSeconds: TimeInterval = 60 * 60
+    static let maxAgentDurationSecondsCeiling: TimeInterval = 4 * 60 * 60
+    static let maxAgentMemoryBytes: Int64 = 4 * 1_024 * 1_024 * 1_024
+    static let maxAgentMemoryBytesCeiling: Int64 = 64 * 1_024 * 1_024 * 1_024
+    static let maxAgentOutputBytes = 16 * 1_024 * 1_024
+    static let maxAgentOutputBytesCeiling = 64 * 1_024 * 1_024
+    static let maxHarvestPatterns = 64
+    static let maxHarvestIncludedPaths = 1_024
+    static let maxHarvestArchiveBytes = 64 * 1_024 * 1_024
 }
 
 struct DroneHello: Codable, Equatable, Sendable {
@@ -102,7 +139,7 @@ struct DroneHello: Codable, Equatable, Sendable {
         return DroneHello(
             supportedVersions: [DroneLimits.protocolVersion],
             capabilities: capabilities.filter {
-                $0 == "terminal.v1" || $0 == "tools.v1" || $0 == "binary.v1"
+                DroneProtocol.supportedCapabilities.contains($0)
             },
             selectedVersion: DroneLimits.protocolVersion
         )
@@ -114,6 +151,41 @@ struct DroneCreateBody: Codable, Equatable, Sendable {
     let environment: [String: String]
     let columns: UInt16
     let rows: UInt16
+    let workspaceKey: String?
+    let envReferences: [String: String]?
+    let harness: String?
+    let commandTemplate: [String]?
+    let harvest: DroneHarvestSpec?
+
+    init(
+        workspaceID: UUID,
+        environment: [String: String],
+        columns: UInt16,
+        rows: UInt16,
+        workspaceKey: String? = nil,
+        envReferences: [String: String]? = nil,
+        harness: String? = nil,
+        commandTemplate: [String]? = nil,
+        harvest: DroneHarvestSpec? = nil
+    ) {
+        self.workspaceID = workspaceID
+        self.environment = environment
+        self.columns = columns
+        self.rows = rows
+        self.workspaceKey = workspaceKey
+        self.envReferences = envReferences
+        self.harness = harness
+        self.commandTemplate = commandTemplate
+        self.harvest = harvest
+    }
+
+    var effectiveWorkspaceId: String {
+        workspaceKey ?? workspaceID.uuidString
+    }
+
+    var requiresAgentGrant: Bool {
+        harness != nil || (envReferences?.isEmpty == false)
+    }
 }
 
 struct DroneAttachBody: Codable, Equatable, Sendable {
@@ -155,6 +227,52 @@ struct DroneOutputBody: Codable, Equatable, Sendable {
 struct DroneErrorBody: Codable, Equatable, Sendable {
     let code: String
     let retryable: Bool
+    let retryAfterMs: Int?
+
+    private enum CodingKeys: String, CodingKey {
+        case code, retryable
+        case retryAfterMs = "retry_after_ms"
+    }
+
+    init(code: String, retryable: Bool, retryAfterMs: Int? = nil) {
+        self.code = code
+        self.retryable = retryable
+        self.retryAfterMs = retryAfterMs
+    }
+}
+
+enum DroneMachineStatus: String, Codable, Equatable, Hashable, Sendable {
+    case idle
+    case busy
+    case syncing
+    case draining
+}
+
+struct DroneHeartbeatBody: Codable, Equatable, Sendable {
+    let status: DroneMachineStatus
+    let activeJobId: String?
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case activeJobId = "active_job_id"
+    }
+
+    init(status: DroneMachineStatus, activeJobId: String? = nil) {
+        self.status = status
+        self.activeJobId = activeJobId
+    }
+
+    func validate() throws {
+        if status == .idle, activeJobId != nil {
+            throw DroneProtocolError.malformedMessage
+        }
+        if let activeJobId {
+            guard (1 ... 128).contains(activeJobId.utf8.count),
+                  !activeJobId.utf8.contains(0),
+                  activeJobId.utf8.allSatisfy({ $0 >= 0x21 && $0 <= 0x7E })
+            else { throw DroneProtocolError.invalidIdentifier }
+        }
+    }
 }
 
 struct DroneEmptyBody: Codable, Equatable, Sendable {}
@@ -198,6 +316,12 @@ enum DroneMessageKind: String, Codable, Sendable {
     case toolCancelled
     case toolAttach
     case toolAttached
+    case toolSync
+    case toolSyncChunkAck
+    case toolSyncResult
+    case benchmarkProbe
+    case benchmarkAck
+    case harvestReady
 }
 
 enum DroneProtocolError: Error, Equatable {
@@ -226,6 +350,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case resize(DroneResizeBody)
         case output(DroneOutputBody)
         case error(DroneErrorBody)
+        case heartbeat(DroneHeartbeatBody)
         case toolRead(DroneToolReadRequest)
         case toolReadResult(DroneToolReadResult)
         case toolEdit(DroneToolEditRequest)
@@ -236,6 +361,12 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case toolCompletion(DroneToolCompletionBody)
         case toolAttach(DroneToolAttachBody)
         case toolCancel(DroneToolCancelBody)
+        case toolSync(DroneToolSyncRequest)
+        case toolSyncChunkAck(DroneToolSyncChunkAck)
+        case toolSyncResult(DroneToolSyncResult)
+        case benchmarkProbe(DroneBenchmarkProbeRequest)
+        case benchmarkAck(DroneBenchmarkProbeAck)
+        case harvestReady(DroneHarvestArtifact)
     }
 
     let version: UInt16
@@ -283,49 +414,46 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         lease = try container.decodeIfPresent(DroneToolLease.self, forKey: .lease)
         idempotencyKey = try container.decodeIfPresent(String.self, forKey: .idempotencyKey)
         switch kind {
-        case .create:
-            body = .create(try container.decode(DroneCreateBody.self, forKey: .body))
+        case .create: body = .create(try container.decode(DroneCreateBody.self, forKey: .body))
         case .attach, .reconnect, .acknowledge:
             body = .attach(try container.decode(DroneAttachBody.self, forKey: .body))
-        case .input:
-            body = .input(try container.decode(DroneInputBody.self, forKey: .body))
-        case .fastCommand:
-            body = .fastCommand(try container.decode(DroneFastCommandBody.self, forKey: .body))
-        case .activityReport:
-            body = .activityReport(try container.decode(DroneActivityBody.self, forKey: .body))
+        case .input: body = .input(try container.decode(DroneInputBody.self, forKey: .body))
+        case .fastCommand: body = .fastCommand(try container.decode(DroneFastCommandBody.self, forKey: .body))
+        case .activityReport: body = .activityReport(try container.decode(DroneActivityBody.self, forKey: .body))
         case .workingDirectoryReport:
-            body = .workingDirectoryReport(
-                try container.decode(DroneWorkingDirectoryBody.self, forKey: .body)
+            body = .workingDirectoryReport(try container.decode(DroneWorkingDirectoryBody.self, forKey: .body))
+        case .resize: body = .resize(try container.decode(DroneResizeBody.self, forKey: .body))
+        case .output: body = .output(try container.decode(DroneOutputBody.self, forKey: .body))
+        case .error: body = .error(try container.decode(DroneErrorBody.self, forKey: .body))
+        case .toolRead: body = .toolRead(try container.decode(DroneToolReadRequest.self, forKey: .body))
+        case .toolReadResult: body = .toolReadResult(try container.decode(DroneToolReadResult.self, forKey: .body))
+        case .toolEdit: body = .toolEdit(try container.decode(DroneToolEditRequest.self, forKey: .body))
+        case .toolEditResult: body = .toolEditResult(try container.decode(DroneToolEditResult.self, forKey: .body))
+        case .toolRun: body = .toolRun(try container.decode(DroneToolProcessRequest.self, forKey: .body))
+        case .toolDiff: body = .toolDiff(try container.decode(DroneToolDiffRequest.self, forKey: .body))
+        case .toolOutput: body = .toolOutput(try container.decode(DroneToolOutputBody.self, forKey: .body))
+        case .toolCompletion: body = .toolCompletion(try container.decode(DroneToolCompletionBody.self, forKey: .body))
+        case .toolAttach: body = .toolAttach(try container.decode(DroneToolAttachBody.self, forKey: .body))
+        case .toolCancel: body = .toolCancel(try container.decode(DroneToolCancelBody.self, forKey: .body))
+        case .toolSync: body = .toolSync(try container.decode(DroneToolSyncRequest.self, forKey: .body))
+        case .toolSyncChunkAck:
+            body = .toolSyncChunkAck(try container.decode(DroneToolSyncChunkAck.self, forKey: .body))
+        case .toolSyncResult: body = .toolSyncResult(try container.decode(DroneToolSyncResult.self, forKey: .body))
+        case .benchmarkProbe:
+            body = .benchmarkProbe(try container.decode(DroneBenchmarkProbeRequest.self, forKey: .body))
+        case .benchmarkAck: body = .benchmarkAck(try container.decode(DroneBenchmarkProbeAck.self, forKey: .body))
+        case .harvestReady: body = .harvestReady(try container.decode(DroneHarvestArtifact.self, forKey: .body))
+        case .heartbeat:
+            let heartbeatContainer = try container.nestedContainer(
+                keyedBy: DroneHeartbeatBody.CodingKeys.self,
+                forKey: .body
             )
-        case .resize:
-            body = .resize(try container.decode(DroneResizeBody.self, forKey: .body))
-        case .output:
-            body = .output(try container.decode(DroneOutputBody.self, forKey: .body))
-        case .error:
-            body = .error(try container.decode(DroneErrorBody.self, forKey: .body))
-        case .toolRead:
-            body = .toolRead(try container.decode(DroneToolReadRequest.self, forKey: .body))
-        case .toolReadResult:
-            body = .toolReadResult(try container.decode(DroneToolReadResult.self, forKey: .body))
-        case .toolEdit:
-            body = .toolEdit(try container.decode(DroneToolEditRequest.self, forKey: .body))
-        case .toolEditResult:
-            body = .toolEditResult(try container.decode(DroneToolEditResult.self, forKey: .body))
-        case .toolRun:
-            body = .toolRun(try container.decode(DroneToolProcessRequest.self, forKey: .body))
-        case .toolDiff:
-            body = .toolDiff(try container.decode(DroneToolDiffRequest.self, forKey: .body))
-        case .toolOutput:
-            body = .toolOutput(try container.decode(DroneToolOutputBody.self, forKey: .body))
-        case .toolCompletion:
-            body = .toolCompletion(try container.decode(DroneToolCompletionBody.self, forKey: .body))
-        case .toolAttach:
-            body = .toolAttach(try container.decode(DroneToolAttachBody.self, forKey: .body))
-        case .toolCancel:
-            body = .toolCancel(try container.decode(DroneToolCancelBody.self, forKey: .body))
+            body = heartbeatContainer.allKeys.isEmpty
+                ? .empty
+                : .heartbeat(try container.decode(DroneHeartbeatBody.self, forKey: .body))
         case .created, .attached, .detached, .closed, .cancelled, .reconnected,
              .detach, .close, .cancel, .resync, .activity, .workingDirectory,
-             .ack, .heartbeat, .toolAccepted, .toolCancelled, .toolAttached:
+             .ack, .toolAccepted, .toolCancelled, .toolAttached:
             _ = try container.decode(DroneEmptyBody.self, forKey: .body)
             body = .empty
         }
@@ -340,46 +468,33 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         try container.encodeIfPresent(lease, forKey: .lease)
         try container.encodeIfPresent(idempotencyKey, forKey: .idempotencyKey)
         switch body {
-        case .empty:
-            try container.encode(DroneEmptyBody(), forKey: .body)
-        case .create(let value):
-            try container.encode(value, forKey: .body)
-        case .attach(let value):
-            try container.encode(value, forKey: .body)
-        case .input(let value):
-            try container.encode(value, forKey: .body)
-        case .fastCommand(let value):
-            try container.encode(value, forKey: .body)
-        case .activityReport(let value):
-            try container.encode(value, forKey: .body)
-        case .workingDirectoryReport(let value):
-            try container.encode(value, forKey: .body)
-        case .resize(let value):
-            try container.encode(value, forKey: .body)
-        case .output(let value):
-            try container.encode(value, forKey: .body)
-        case .error(let value):
-            try container.encode(value, forKey: .body)
-        case .toolRead(let value):
-            try container.encode(value, forKey: .body)
-        case .toolReadResult(let value):
-            try container.encode(value, forKey: .body)
-        case .toolEdit(let value):
-            try container.encode(value, forKey: .body)
-        case .toolEditResult(let value):
-            try container.encode(value, forKey: .body)
-        case .toolRun(let value):
-            try container.encode(value, forKey: .body)
-        case .toolDiff(let value):
-            try container.encode(value, forKey: .body)
-        case .toolOutput(let value):
-            try container.encode(value, forKey: .body)
-        case .toolCompletion(let value):
-            try container.encode(value, forKey: .body)
-        case .toolAttach(let value):
-            try container.encode(value, forKey: .body)
-        case .toolCancel(let value):
-            try container.encode(value, forKey: .body)
+        case .empty: try container.encode(DroneEmptyBody(), forKey: .body)
+        case .create(let value): try container.encode(value, forKey: .body)
+        case .attach(let value): try container.encode(value, forKey: .body)
+        case .input(let value): try container.encode(value, forKey: .body)
+        case .fastCommand(let value): try container.encode(value, forKey: .body)
+        case .activityReport(let value): try container.encode(value, forKey: .body)
+        case .workingDirectoryReport(let value): try container.encode(value, forKey: .body)
+        case .resize(let value): try container.encode(value, forKey: .body)
+        case .output(let value): try container.encode(value, forKey: .body)
+        case .error(let value): try container.encode(value, forKey: .body)
+        case .heartbeat(let value): try container.encode(value, forKey: .body)
+        case .toolRead(let value): try container.encode(value, forKey: .body)
+        case .toolReadResult(let value): try container.encode(value, forKey: .body)
+        case .toolEdit(let value): try container.encode(value, forKey: .body)
+        case .toolEditResult(let value): try container.encode(value, forKey: .body)
+        case .toolRun(let value): try container.encode(value, forKey: .body)
+        case .toolDiff(let value): try container.encode(value, forKey: .body)
+        case .toolOutput(let value): try container.encode(value, forKey: .body)
+        case .toolCompletion(let value): try container.encode(value, forKey: .body)
+        case .toolAttach(let value): try container.encode(value, forKey: .body)
+        case .toolCancel(let value): try container.encode(value, forKey: .body)
+        case .toolSync(let value): try container.encode(value, forKey: .body)
+        case .toolSyncChunkAck(let value): try container.encode(value, forKey: .body)
+        case .toolSyncResult(let value): try container.encode(value, forKey: .body)
+        case .benchmarkProbe(let value): try container.encode(value, forKey: .body)
+        case .benchmarkAck(let value): try container.encode(value, forKey: .body)
+        case .harvestReady(let value): try container.encode(value, forKey: .body)
         }
     }
 
@@ -401,7 +516,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
                   case .create(let value) = body
             else { throw DroneProtocolError.malformedMessage }
             try Self.validate(rows: value.rows, columns: value.columns)
-            try DroneAuthorization.validateEnvironment(value.environment)
+            try DroneAuthorization.validateCreateFields(value)
         case .created:
             try validateResponse(sessionRequired: true, idempotencyRequired: true)
             guard case .empty = body else { throw DroneProtocolError.malformedMessage }
@@ -456,18 +571,46 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
                 throw DroneProtocolError.malformedMessage
             }
         case .heartbeat:
-            guard requestID == nil, sessionID == nil, idempotencyKey == nil,
-                  case .empty = body
-            else { throw DroneProtocolError.malformedMessage }
+            guard requestID == nil, sessionID == nil, idempotencyKey == nil else {
+                throw DroneProtocolError.malformedMessage
+            }
+            switch body {
+            case .empty:
+                break
+            case .heartbeat(let heartbeat):
+                try heartbeat.validate()
+            default:
+                throw DroneProtocolError.malformedMessage
+            }
         case .error:
             guard case .error(let value) = body,
                   !value.code.isEmpty,
                   value.code.utf8.count <= 64,
                   value.code.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" })
             else { throw DroneProtocolError.malformedMessage }
+            if let retryAfterMs = value.retryAfterMs {
+                guard (0 ... DroneLimits.maxRetryAfterMs).contains(retryAfterMs) else {
+                    throw DroneProtocolError.malformedMessage
+                }
+            }
+        case .benchmarkProbe:
+            guard requestID != nil, sessionID == nil, idempotencyKey == nil,
+                  case .benchmarkProbe(let value) = body
+            else { throw DroneProtocolError.malformedMessage }
+            try DroneToolValidation.validate(benchmarkProbe: value)
+        case .benchmarkAck:
+            guard requestID != nil, sessionID == nil, idempotencyKey == nil,
+                  case .benchmarkAck(let value) = body
+            else { throw DroneProtocolError.malformedMessage }
+            try DroneToolValidation.validate(benchmarkAck: value)
+        case .harvestReady:
+            guard requestID == nil, sessionID != nil, idempotencyKey == nil,
+                  case .harvestReady(let value) = body
+            else { throw DroneProtocolError.malformedMessage }
+            try DroneToolValidation.validate(harvestArtifact: value)
         case .toolRead, .toolReadResult, .toolEdit, .toolEditResult, .toolRun, .toolDiff,
              .toolAccepted, .toolOutput, .toolCompletion, .toolCancel, .toolCancelled,
-             .toolAttach, .toolAttached:
+             .toolAttach, .toolAttached, .toolSync, .toolSyncChunkAck, .toolSyncResult:
             try validateTool()
         }
     }
@@ -520,6 +663,15 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
             guard case .toolCancel = body else { throw DroneProtocolError.malformedMessage }
         case .toolAttach:
             guard case .toolAttach = body else { throw DroneProtocolError.malformedMessage }
+        case .toolSync:
+            guard case .toolSync(let value) = body else { throw DroneProtocolError.malformedMessage }
+            try DroneToolValidation.validate(sync: value)
+        case .toolSyncChunkAck:
+            guard case .toolSyncChunkAck(let value) = body else { throw DroneProtocolError.malformedMessage }
+            try DroneToolValidation.validate(syncChunkAck: value)
+        case .toolSyncResult:
+            guard case .toolSyncResult(let value) = body else { throw DroneProtocolError.malformedMessage }
+            try DroneToolValidation.validate(syncResult: value)
         default:
             throw DroneProtocolError.malformedMessage
         }
@@ -634,15 +786,17 @@ enum DroneProtocolCodec {
         return hello
     }
 
-    private enum BinaryKind: UInt8 {
+    enum BinaryKind: UInt8 {
         case output = 1
         case input = 2
         case toolOutput = 3
         case toolReadResult = 4
         case toolEdit = 5
+        case toolSync = 6
+        case benchmarkProbe = 7
     }
 
-    private static let leaseBinaryBytes = 88
+    static let leaseBinaryBytes = 88
 
     private static func encodeBinaryIfSupported(_ envelope: DroneEnvelope) throws -> Data? {
         switch (envelope.kind, envelope.body) {
@@ -750,6 +904,12 @@ enum DroneProtocolCodec {
             appendBE32(newLength, to: &out)
             out.append(body.newData)
             return out
+
+        case (.toolSync, .toolSync(let body)):
+            return encodeBinaryToolSync(envelope, body: body)
+
+        case (.benchmarkProbe, .benchmarkProbe(let body)):
+            return encodeBinaryBenchmarkProbe(envelope, body: body)
 
         default:
             return nil
@@ -935,14 +1095,20 @@ enum DroneProtocolCodec {
                     newData: newData
                 ))
             )
+
+        case .toolSync:
+            return try decodeBinaryToolSync(data, b2: b2, b3: b3)
+
+        case .benchmarkProbe:
+            return try decodeBinaryBenchmarkProbe(data, b2: b2, b3: b3)
         }
     }
 
-    private static func appendUUID(_ uuid: UUID, to data: inout Data) {
+    static func appendUUID(_ uuid: UUID, to data: inout Data) {
         withUnsafeBytes(of: uuid.uuid) { data.append(contentsOf: $0) }
     }
 
-    private static func readUUID(_ data: Data, at offset: Int) -> UUID {
+    static func readUUID(_ data: Data, at offset: Int) -> UUID {
         let bytes: uuid_t = (
             data[offset], data[offset + 1], data[offset + 2], data[offset + 3],
             data[offset + 4], data[offset + 5], data[offset + 6], data[offset + 7],
@@ -952,7 +1118,7 @@ enum DroneProtocolCodec {
         return UUID(uuid: bytes)
     }
 
-    private static func appendLease(_ lease: DroneToolLease, to data: inout Data) {
+    static func appendLease(_ lease: DroneToolLease, to data: inout Data) {
         appendUUID(lease.id, to: &data)
         appendUUID(lease.controllerID, to: &data)
         appendUUID(lease.droneID, to: &data)
@@ -961,7 +1127,7 @@ enum DroneProtocolCodec {
         appendBE64(lease.expiresAt.bitPattern, to: &data)
     }
 
-    private static func readLease(_ data: Data, at offset: Int) -> DroneToolLease {
+    static func readLease(_ data: Data, at offset: Int) -> DroneToolLease {
         DroneToolLease(
             id: readUUID(data, at: offset),
             controllerID: readUUID(data, at: offset + 16),
@@ -972,33 +1138,33 @@ enum DroneProtocolCodec {
         )
     }
 
-    private static func appendBE16(_ value: UInt16, to data: inout Data) {
+    static func appendBE16(_ value: UInt16, to data: inout Data) {
         var big = value.bigEndian
         withUnsafeBytes(of: &big) { data.append(contentsOf: $0) }
     }
 
-    private static func appendBE32(_ value: UInt32, to data: inout Data) {
+    static func appendBE32(_ value: UInt32, to data: inout Data) {
         var big = value.bigEndian
         withUnsafeBytes(of: &big) { data.append(contentsOf: $0) }
     }
 
-    private static func appendBE64(_ value: UInt64, to data: inout Data) {
+    static func appendBE64(_ value: UInt64, to data: inout Data) {
         var big = value.bigEndian
         withUnsafeBytes(of: &big) { data.append(contentsOf: $0) }
     }
 
-    private static func readBE16(_ data: Data, at offset: Int) -> UInt16 {
+    static func readBE16(_ data: Data, at offset: Int) -> UInt16 {
         (UInt16(data[offset]) << 8) | UInt16(data[offset + 1])
     }
 
-    private static func readBE32(_ data: Data, at offset: Int) -> UInt32 {
+    static func readBE32(_ data: Data, at offset: Int) -> UInt32 {
         (UInt32(data[offset]) << 24)
             | (UInt32(data[offset + 1]) << 16)
             | (UInt32(data[offset + 2]) << 8)
             | UInt32(data[offset + 3])
     }
 
-    private static func readBE64(_ data: Data, at offset: Int) -> UInt64 {
+    static func readBE64(_ data: Data, at offset: Int) -> UInt64 {
         (UInt64(readBE32(data, at: offset)) << 32) | UInt64(readBE32(data, at: offset + 4))
     }
 }
@@ -1009,12 +1175,22 @@ struct DroneControllerPermissions: OptionSet, Sendable {
     static let jobs = DroneControllerPermissions(rawValue: 1 << 1)
     static let files = DroneControllerPermissions(rawValue: 1 << 2)
     static let git = DroneControllerPermissions(rawValue: 1 << 3)
+    static let agent = DroneControllerPermissions(rawValue: 1 << 4)
     static let all: DroneControllerPermissions = [.terminal, .jobs, .files, .git]
+    static let allWithAgent: DroneControllerPermissions = [.terminal, .jobs, .files, .git, .agent]
 }
 
 enum DroneAuthorization {
     static let allowedEnvironmentNames: Set<String> = [
         "HOME", "LANG", "LC_ALL", "PATH", "TERM", "COLORTERM", "TMPDIR",
+    ]
+
+    static let forbiddenSecretEnvironmentNames: Set<String> = [
+        "PATH", "HOME", "SHELL", "USER", "LOGNAME", "TMPDIR", "IFS", "ENV",
+        "BASH_ENV", "ZDOTDIR", "CDPATH", "GIT_SSH", "GIT_SSH_COMMAND",
+        "GIT_ASKPASS", "SSH_ASKPASS", "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR",
+        "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+        "NODE_OPTIONS", "PYTHONSTARTUP", "PYTHONPATH", "RUBYOPT", "PERL5OPT",
     ]
 
     static func validateEnvironment(_ environment: [String: String]) throws {
@@ -1030,11 +1206,74 @@ enum DroneAuthorization {
         }
     }
 
+    static func validateEnvironmentReferences(_ references: [String: String]?) throws {
+        guard let references, !references.isEmpty else { return }
+        guard references.count <= DroneLimits.maxEnvironmentReferences else {
+            throw DroneProtocolError.resourceLimit
+        }
+        for (envName, secretRef) in references {
+            guard isValidSecretEnvironmentName(envName),
+                  isValidSecretReferenceName(secretRef)
+            else { throw DroneProtocolError.unauthorized }
+        }
+    }
+
+    static func isValidSecretEnvironmentName(_ name: String) -> Bool {
+        let bytes = Array(name.utf8)
+        guard (1 ... DroneLimits.maxEnvironmentNameBytes).contains(bytes.count),
+              let first = bytes.first,
+              (65 ... 90).contains(first) || first == 95
+        else { return false }
+        guard bytes.allSatisfy({
+            (65 ... 90).contains($0) || (48 ... 57).contains($0) || $0 == 95
+        }) else { return false }
+        guard !allowedEnvironmentNames.contains(name),
+              !forbiddenSecretEnvironmentNames.contains(name),
+              !name.hasPrefix("DYLD_"),
+              !name.hasPrefix("LD_"),
+              !name.hasPrefix("BASH_FUNC_")
+        else { return false }
+        return true
+    }
+
+    static func isValidSecretReferenceName(_ reference: String) -> Bool {
+        let bytes = Array(reference.utf8)
+        guard (1 ... DroneLimits.maxSecretReferenceNameBytes).contains(bytes.count),
+              let first = bytes.first,
+              isASCIIAlphaNum(first)
+        else { return false }
+        return bytes.allSatisfy {
+            isASCIIAlphaNum($0) || $0 == 46 || $0 == 45 || $0 == 95
+        } && !reference.contains("..")
+    }
+
+    static func validateCreateFields(_ create: DroneCreateBody) throws {
+        try validateEnvironment(create.environment)
+        try validateEnvironmentReferences(create.envReferences)
+        if let workspaceKey = create.workspaceKey {
+            try DroneToolValidation.validate(workspaceId: workspaceKey)
+        }
+        if let harness = create.harness {
+            try DroneToolValidation.validate(harness: harness)
+        }
+        if let commandTemplate = create.commandTemplate {
+            guard create.harness != nil else { throw DroneProtocolError.malformedMessage }
+            try DroneToolValidation.validate(commandTemplate: commandTemplate)
+        }
+        if let harvest = create.harvest {
+            try DroneToolValidation.validate(harvest: harvest)
+        }
+    }
+
     static func authorize(create: DroneCreateBody, registeredWorkspaces: Set<UUID>) throws {
         guard registeredWorkspaces.contains(create.workspaceID) else {
             throw DroneProtocolError.unauthorized
         }
-        try validateEnvironment(create.environment)
+        try validateCreateFields(create)
+    }
+
+    private static func isASCIIAlphaNum(_ byte: UInt8) -> Bool {
+        (48 ... 57).contains(byte) || (65 ... 90).contains(byte) || (97 ... 122).contains(byte)
     }
 }
 
