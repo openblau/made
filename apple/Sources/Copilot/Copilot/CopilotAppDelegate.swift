@@ -17,7 +17,22 @@ final class CopilotAppDelegate: UIResponder, UIApplicationDelegate {
     func application(_ application: UIApplication,
                      didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
         StartupBenchmarkProbe.shared.mark("did_finish_launching")
+        NotificationCenter.default.addObserver(self, selector: #selector(restoreWindowIfNeeded),
+                                               name: UIScene.willEnterForegroundNotification, object: nil)
         return true
+    }
+
+    /// An upgrade from the SwiftUI app can restore a saved scene with its
+    /// previous delegate. UIKit skips configurationForConnecting on restore,
+    /// leaving that session without a window for the new split controller.
+    @objc private func restoreWindowIfNeeded(_ notification: Notification) {
+        guard let scene = notification.object as? UIWindowScene,
+              scene.session.role == .windowApplication,
+              !(scene.delegate is CopilotSceneDelegate),
+              !scene.windows.contains(where: { $0.rootViewController != nil }) else { return }
+        let delegate = CopilotSceneDelegate()
+        scene.delegate = delegate
+        delegate.installWindow(in: scene)
     }
 
     /// Starts cached state hydration and the encrypted Pilot link right after
@@ -43,6 +58,11 @@ final class CopilotSceneDelegate: UIResponder, UIWindowSceneDelegate {
 
     func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options connectionOptions: UIScene.ConnectionOptions) {
         guard let scene = scene as? UIWindowScene else { return }
+        installWindow(in: scene)
+        if let url = connectionOptions.urlContexts.first?.url { root?.open(url) }
+    }
+
+    fileprivate func installWindow(in scene: UIWindowScene) {
         let store = CopilotAppDelegate.store
         StartupBenchmarkProbe.shared.mark("store_ready")
         let root = CopilotSplitViewController(store: store)
@@ -56,7 +76,6 @@ final class CopilotSceneDelegate: UIResponder, UIWindowSceneDelegate {
         DispatchQueue.main.async {
             CopilotAppDelegate.startAfterFirstFrame()
         }
-        if let url = connectionOptions.urlContexts.first?.url { root.open(url) }
     }
 
     func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
@@ -70,6 +89,50 @@ final class CopilotSceneDelegate: UIResponder, UIWindowSceneDelegate {
 
     func sceneDidEnterBackground(_ scene: UIScene) {
         CopilotAppDelegate.store.flushPersistence()
+    }
+}
+
+/// Draw behind the collection, so scrolling never moves the tint or
+/// introduces a second glass layer inside a native split-view column.
+@MainActor
+final class CopilotPanelBackground: UIView {
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        isOpaque = false
+        isUserInteractionEnabled = false
+        contentMode = .redraw
+        registerForTraitChanges([UITraitAccessibilityContrast.self, UITraitLayoutDirection.self,
+                                 UITraitUserInterfaceStyle.self]) { (view: CopilotPanelBackground, _) in
+            view.setNeedsDisplay()
+        }
+        NotificationCenter.default.addObserver(self, selector: #selector(setNeedsDisplay as () -> Void),
+                                              name: UIAccessibility.reduceTransparencyStatusDidChangeNotification, object: nil)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func tintColorDidChange() {
+        super.tintColorDidChange()
+        setNeedsDisplay()
+    }
+
+    override func draw(_ rect: CGRect) {
+        guard !UIAccessibility.isReduceTransparencyEnabled, traitCollection.accessibilityContrast != .high,
+              let context = UIGraphicsGetCurrentContext(),
+              let gradient = CGGradient(colorsSpace: nil, colors: [
+                tintColor.withAlphaComponent(LiquidGlassMetrics.glowOpacity).cgColor,
+                tintColor.withAlphaComponent(0).cgColor
+              ] as CFArray, locations: nil) else { return }
+        let start = CGPoint(x: effectiveUserInterfaceLayoutDirection == .rightToLeft ? bounds.maxX : 0, y: 0)
+        context.drawRadialGradient(gradient, startCenter: start, startRadius: 0,
+                                   endCenter: start, endRadius: LiquidGlassMetrics.glowRadius, options: [])
+    }
+
+    static func install(in view: UIView) {
+        let glow = CopilotPanelBackground(frame: view.bounds)
+        glow.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        view.insertSubview(glow, at: 0)
     }
 }
 
@@ -281,7 +344,14 @@ final class CopilotSplitViewController: UISplitViewController, UISplitViewContro
     }
 
     private func presentSettings() {
-        presentSheet(UIHostingController(rootView: SettingsScreen()))
+        let settings = UIHostingController(rootView: SettingsScreen())
+        // Copilot shows just the About section. Leave the full form sheet
+        // available for accessibility sizes, where values may wrap.
+        if !traitCollection.preferredContentSizeCategory.isAccessibilityCategory {
+            let height = UIFontMetrics.default.scaledValue(for: 300, compatibleWith: traitCollection)
+            settings.preferredContentSize = CGSize(width: 480, height: max(300, height))
+        }
+        presentSheet(settings)
     }
 
     private func presentDashboard(_ family: DashboardFamily) {

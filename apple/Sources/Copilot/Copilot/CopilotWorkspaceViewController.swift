@@ -34,7 +34,8 @@ final class CopilotWorkspaceViewController: UIViewController {
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemBackground
+        view.backgroundColor = .systemGroupedBackground
+        CopilotPanelBackground.install(in: view)
         view.accessibilityIdentifier = "kneeboard.workspace"
         navigationItem.largeTitleDisplayMode = .never
         inspectorButton.accessibilityLabel = "Inspector"
@@ -177,7 +178,7 @@ final class CopilotWorkspaceViewController: UIViewController {
         for pane in panes {
             guard let view = paneViews[pane.id] else { continue }
             if pane.isCollapsed {
-                sizeConstraints.append(dimension(view).constraint(equalToConstant: CopilotPaneView.headerHeight))
+                sizeConstraints.append(dimension(view).constraint(equalToConstant: CopilotPaneView.collapsedLength))
             } else if pane.id != first.id {
                 let ratio = usesFractions ? CGFloat((pane.sizeFraction ?? 1) / (first.sizeFraction ?? 1)) : 1
                 let constraint = dimension(view).constraint(equalTo: dimension(firstView), multiplier: ratio)
@@ -211,6 +212,7 @@ final class CopilotWorkspaceViewController: UIViewController {
 @MainActor
 final class CopilotPaneView: UIView {
     static let headerHeight: CGFloat = 44
+    static let collapsedLength = headerHeight + 2 * LiquidGlassMetrics.Spacing.xSmall
 
     private struct RenderState: Equatable {
         let pane: CopilotSync.Pane
@@ -223,7 +225,7 @@ final class CopilotPaneView: UIView {
     var onSelect: () -> Void = {}
     var onClose: () -> Void = {}
 
-    private let header = UIView()
+    private let header = UIVisualEffectView(effect: UIGlassEffect(style: .regular))
     private let icon = UIImageView()
     private let titleLabel = UILabel()
     private let closeButton = UIButton(type: .system)
@@ -232,18 +234,21 @@ final class CopilotPaneView: UIView {
     private let kindLabel = UILabel()
     private let detailLabel = UILabel()
     private let statusLabel = UILabel()
+    private let statusIcon = UIImageView()
+    private let status = UIStackView()
     private let noteLabel = UILabel()
     private var renderedState: RenderState?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        backgroundColor = .secondarySystemBackground
-        layer.cornerRadius = LiquidGlassMetrics.Radius.card
+        backgroundColor = .secondarySystemGroupedBackground
+        layer.cornerRadius = LiquidGlassMetrics.Radius.panel
         layer.cornerCurve = .continuous
         layer.borderWidth = 1
         clipsToBounds = true
 
         header.translatesAutoresizingMaskIntoConstraints = false
+        header.cornerConfiguration = .capsule()
         icon.contentMode = .scaleAspectFit
         icon.tintColor = .secondaryLabel
         icon.preferredSymbolConfiguration = .init(textStyle: .subheadline)
@@ -256,7 +261,7 @@ final class CopilotPaneView: UIView {
         closeButton.addTarget(self, action: #selector(closeTapped), for: .touchUpInside)
         for view in [icon, titleLabel, closeButton] as [UIView] {
             view.translatesAutoresizingMaskIntoConstraints = false
-            header.addSubview(view)
+            header.contentView.addSubview(view)
         }
 
         body.axis = .vertical
@@ -264,46 +269,63 @@ final class CopilotPaneView: UIView {
         body.spacing = LiquidGlassMetrics.Spacing.xSmall
         body.translatesAutoresizingMaskIntoConstraints = false
         glyph.contentMode = .scaleAspectFit
-        glyph.tintColor = .tertiaryLabel
+        glyph.tintColor = .secondaryLabel
         glyph.preferredSymbolConfiguration = .init(pointSize: 40, weight: .regular)
         kindLabel.font = .preferredFont(forTextStyle: .headline)
         detailLabel.font = .monospacedSystemFont(ofSize: UIFont.preferredFont(forTextStyle: .footnote).pointSize, weight: .regular)
         detailLabel.textColor = .secondaryLabel
         detailLabel.lineBreakMode = .byTruncatingMiddle
-        statusLabel.font = .preferredFont(forTextStyle: .subheadline)
+        statusLabel.font = .preferredFont(forTextStyle: .footnote).withWeight(.medium)
+        status.addArrangedSubview(statusIcon)
+        status.addArrangedSubview(statusLabel)
+        status.alignment = .center
+        status.spacing = LiquidGlassMetrics.Spacing.xxSmall
+        status.isLayoutMarginsRelativeArrangement = true
+        status.directionalLayoutMargins = .init(top: 5, leading: 10, bottom: 5, trailing: 10)
+        status.layer.cornerRadius = LiquidGlassMetrics.Radius.card
+        status.layer.cornerCurve = .continuous
+        statusIcon.preferredSymbolConfiguration = .init(textStyle: .footnote)
+        statusIcon.setContentCompressionResistancePriority(.required, for: .horizontal)
+        statusIcon.isAccessibilityElement = false
         noteLabel.font = .preferredFont(forTextStyle: .footnote)
-        noteLabel.textColor = .tertiaryLabel
+        noteLabel.textColor = .secondaryLabel
         for label in [kindLabel, detailLabel, statusLabel, noteLabel] {
             label.adjustsFontForContentSizeCategory = true
             label.textAlignment = .center
             label.numberOfLines = label === detailLabel ? 1 : 0
         }
-        for view in [glyph, kindLabel, detailLabel, statusLabel, noteLabel] as [UIView] { body.addArrangedSubview(view) }
+        for view in [glyph, kindLabel, detailLabel, status, noteLabel] as [UIView] { body.addArrangedSubview(view) }
         body.setCustomSpacing(LiquidGlassMetrics.Spacing.small, after: glyph)
 
         addSubview(header)
         addSubview(body)
         let inset = LiquidGlassMetrics.Spacing.small
+        let margin = LiquidGlassMetrics.Spacing.xSmall
         let centered = body.centerYAnchor.constraint(equalTo: centerYAnchor, constant: Self.headerHeight / 2)
         centered.priority = .defaultLow
+        // Keep a 44-point close target on a collapsed vertical strip. The
+        // title and summary may have no room during a split-view resize.
+        let titleEnd = titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: closeButton.leadingAnchor, constant: -margin)
+        let summaryTop = body.topAnchor.constraint(greaterThanOrEqualTo: header.bottomAnchor, constant: inset)
+        let summaryBottom = body.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -inset)
+        for constraint in [titleEnd, summaryTop, summaryBottom] { constraint.priority = .init(999) }
         NSLayoutConstraint.activate([
-            header.topAnchor.constraint(equalTo: topAnchor),
-            header.leadingAnchor.constraint(equalTo: leadingAnchor),
-            header.trailingAnchor.constraint(equalTo: trailingAnchor),
+            header.topAnchor.constraint(equalTo: topAnchor, constant: margin),
+            header.leadingAnchor.constraint(equalTo: leadingAnchor, constant: margin),
+            header.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -margin),
             header.heightAnchor.constraint(equalToConstant: Self.headerHeight),
             icon.leadingAnchor.constraint(equalTo: header.leadingAnchor, constant: inset),
             icon.centerYAnchor.constraint(equalTo: header.centerYAnchor),
             icon.widthAnchor.constraint(equalToConstant: 22),
             titleLabel.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: LiquidGlassMetrics.Spacing.xSmall),
             titleLabel.centerYAnchor.constraint(equalTo: header.centerYAnchor),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: closeButton.leadingAnchor, constant: -LiquidGlassMetrics.Spacing.xSmall),
+            titleEnd,
             closeButton.trailingAnchor.constraint(equalTo: header.trailingAnchor),
             closeButton.centerYAnchor.constraint(equalTo: header.centerYAnchor),
             closeButton.widthAnchor.constraint(equalToConstant: 44),
             closeButton.heightAnchor.constraint(equalToConstant: 44),
             centered,
-            body.topAnchor.constraint(greaterThanOrEqualTo: header.bottomAnchor, constant: inset),
-            body.bottomAnchor.constraint(lessThanOrEqualTo: bottomAnchor, constant: -inset),
+            summaryTop, summaryBottom,
             body.leadingAnchor.constraint(greaterThanOrEqualTo: leadingAnchor, constant: inset),
             body.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -inset),
             body.centerXAnchor.constraint(equalTo: centerXAnchor),
@@ -311,11 +333,18 @@ final class CopilotPaneView: UIView {
         addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(paneTapped)))
         isAccessibilityElement = false
         accessibilityIdentifier = "kneeboard.pane"
-        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (view: CopilotPaneView, _) in view.updateBorderColor() }
+        registerForTraitChanges([UITraitUserInterfaceStyle.self, UITraitAccessibilityContrast.self]) { (view: CopilotPaneView, _) in view.updateBorderColor() }
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { nil }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        let narrow = header.bounds.width < 100
+        titleLabel.isHidden = narrow
+        icon.isHidden = narrow && !closeButton.isHidden
+    }
 
     func configure(pane: CopilotSync.Pane, job: CopilotSync.Job?, isSelected: Bool, canClose: Bool, isOffline: Bool) {
         let nextState = RenderState(pane: pane, job: job, isSelected: isSelected, canClose: canClose, isOffline: isOffline)
@@ -335,14 +364,16 @@ final class CopilotPaneView: UIView {
         detailLabel.isHidden = pane.detail == nil
         if let job {
             statusLabel.text = "\(job.agentName) · \(job.statusText)"
-            statusLabel.textColor = CopilotSidebarViewController.tint(for: job)
+            let tint = CopilotSidebarViewController.tint(for: job)
+            statusIcon.image = UIImage(systemName: CopilotSidebarViewController.symbol(for: job))
+            statusIcon.tintColor = tint
+            status.backgroundColor = tint.withAlphaComponent(0.13)
         }
-        statusLabel.isHidden = job == nil
+        status.isHidden = job == nil
         noteLabel.text = isOffline ? "Last state synced from Pilot" : Self.note(for: pane.kind)
         body.isHidden = pane.isCollapsed
         if previous == nil || previous?.isSelected != isSelected {
-            layer.borderColor = (isSelected ? UIColor.tintColor : UIColor.separator).resolvedColor(with: traitCollection).cgColor
-            layer.borderWidth = isSelected ? 2 : 1
+            updateBorderColor()
         }
         header.accessibilityLabel = "\(pane.title), \(pane.kind.displayName)" + (isSelected ? ", selected" : "")
     }
@@ -356,8 +387,13 @@ final class CopilotPaneView: UIView {
     }
 
     private func updateBorderColor() {
-        let color = layer.borderWidth > 1 ? UIColor.tintColor : UIColor.separator
+        let selected = renderedState?.isSelected == true
+        let contrast = traitCollection.accessibilityContrast == .high
+        let color: UIColor = selected ? .tintColor : .separator
+        icon.tintColor = selected ? .tintColor : .secondaryLabel
+        glyph.tintColor = icon.tintColor
         layer.borderColor = color.resolvedColor(with: traitCollection).cgColor
+        layer.borderWidth = selected ? (contrast ? 3 : 1.5) : (contrast ? 1 : 0.5)
     }
 
     @objc private func paneTapped() { onSelect() }

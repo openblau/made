@@ -26,7 +26,15 @@ final class MockupsViewController: NSViewController, PilotPanePresenting, PilotP
     private var exportTask: Task<Void, Never>?
     private let center = MockupCenterView()
     private let devicePopup = NSPopUpButton(frame: .zero, pullsDown: false)
-    private let gallery = NSStackView()
+    // Presentation updates can populate the gallery before the rail loads.
+    private let gallery: NSStackView = {
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .centerX
+        stack.spacing = PilotPageLayout.controlGap
+        stack.edgeInsets = PilotPageLayout.panelInsets
+        return stack
+    }()
     private var layoutButtons: [MockupLayoutButton] = []
     private let screenPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let finishRow = NSStackView()
@@ -170,7 +178,6 @@ final class MockupsViewController: NSViewController, PilotPanePresenting, PilotP
         let inspector = PilotCardView(content: buildInspector(), padding: 0)
         let position = PilotCardView(content: buildPositionPanel(), padding: 0)
         for card in [rail, inspector, position] {
-            card.fillColor = PilotPageCard.fillColor
             card.cornerRadius = LiquidGlassMetrics.Radius.panel
             PilotPageCard.round(card, radius: card.cornerRadius)
         }
@@ -295,10 +302,6 @@ final class MockupsViewController: NSViewController, PilotPanePresenting, PilotP
         devicePopup.setAccessibilityIdentifier("mockups.device-picker")
         finishRow.orientation = .horizontal
         finishRow.spacing = PilotPageLayout.controlGap
-        gallery.orientation = .vertical
-        gallery.alignment = .centerX
-        gallery.spacing = PilotPageLayout.controlGap
-        gallery.edgeInsets = PilotPageLayout.panelInsets
         let scroll = Self.scrolling(gallery)
         scroll.setAccessibilityIdentifier("mockups.layouts")
         screenPopup.controlSize = .small

@@ -57,9 +57,8 @@ final class SetupViewController: NSViewController {
             stepButtons[step] = button
         }
         sidebar.addArrangedSubview(NativeSettingsUI.label("You can return to setup from the Pilot menu at any time.", size: 11, color: .secondaryLabelColor))
-        let sidebarContainer = NSVisualEffectView()
-        sidebarContainer.material = .sidebar
-        sidebarContainer.blendingMode = .behindWindow
+        let sidebarContainer = PilotPanelView()
+        let rail = PilotGlassView(content: sidebarContainer)
         sidebar.translatesAutoresizingMaskIntoConstraints = false
         sidebarContainer.addSubview(sidebar)
         NSLayoutConstraint.activate([
@@ -85,10 +84,10 @@ final class SetupViewController: NSViewController {
             navigation.bottomAnchor.constraint(equalTo: right.bottomAnchor, constant: -20),
             navigation.heightAnchor.constraint(greaterThanOrEqualToConstant: 32)
         ])
-        let split = NativeSettingsUI.row([sidebarContainer, right], spacing: 0)
+        let split = NativeSettingsUI.row([rail, right], spacing: 0)
         split.alignment = .top
-        NativeSettingsUI.pin(split, to: view)
-        sidebarContainer.heightAnchor.constraint(equalTo: split.heightAnchor).isActive = true
+        NativeSettingsUI.pin(split, to: view, inset: LiquidGlassMetrics.Spacing.xSmall)
+        rail.heightAnchor.constraint(equalTo: split.heightAnchor).isActive = true
         right.heightAnchor.constraint(equalTo: split.heightAnchor).isActive = true
         refresh()
     }

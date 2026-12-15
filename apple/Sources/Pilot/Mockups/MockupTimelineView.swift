@@ -21,6 +21,7 @@ final class MockupTimelineView: RRBackgroundView {
         super.init(frame: .zero)
         fillColor = PilotPageCard.fillColor
         PilotPageCard.round(self)
+        usesMaterial = true
         setAccessibilityIdentifier("mockups.timeline")
         setAccessibilityLabel("Animation timeline")
 

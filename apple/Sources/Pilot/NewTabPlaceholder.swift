@@ -789,6 +789,7 @@ final class PilotNewTabView: NSView {
         next.onHover = { [weak self] id in self?.setHighlight(id) }
         pageView?.removeFromSuperview()
         pageView = next
+        next.frame = pageHost.bounds
         pageHost.addSubview(next)
         renderContent(force: true)
         // `openingPath` isn't observable, so tracking must be re-armed for the

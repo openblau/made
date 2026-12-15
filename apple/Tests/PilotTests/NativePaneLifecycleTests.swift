@@ -489,7 +489,8 @@ final class NativePaneLifecycleTests: XCTestCase {
             let layer = try XCTUnwrap(slot.layer)
             XCTAssertTrue(layer.masksToBounds)
             XCTAssertEqual(layer.cornerRadius, expectedRadius, accuracy: 0.1)
-            XCTAssertNotNil(layer.backgroundColor)
+            let material = try XCTUnwrap(slot.subviews.compactMap { $0 as? PilotMaterialView }.first)
+            XCTAssertEqual(material.cornerRadius, expectedRadius, accuracy: 0.1)
         }
     }
 

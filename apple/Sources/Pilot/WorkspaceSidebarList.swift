@@ -79,6 +79,7 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
         table.headerView = nil
         table.autoresizingMask = [.width]
         table.style = .sourceList
+        table.backgroundColor = .clear
         table.dataSource = self
         table.delegate = self
         table.columnAutoresizingStyle = .lastColumnOnlyAutoresizingStyle
@@ -282,7 +283,8 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
         guard rows.indices.contains(row) else { return 28 * zoom }
         switch rows[row] {
         case .workspace, .job: return 44 * zoom
-        case .switcher: return 46 * zoom
+        case .switcher: return 48 * zoom
+        case .mode: return 32 * zoom
         default: return 28 * zoom
         }
     }
@@ -648,8 +650,8 @@ private final class WorkspaceSidebarCell: NSTableCellView {
         let zoom = PilotUIZoomController.shared.factor
         if lastConfiguredZoom != zoom {
             lastConfiguredZoom = zoom
-            name.font = PilotTypography.font(size: 12)
-            self.branch.font = PilotTypography.font(size: 10)
+            name.font = PilotTypography.font(size: 13, weight: .medium)
+            self.branch.font = PilotTypography.font(size: 11)
         }
         let targetLeading = 4 + indentation
         if nameLeading?.constant != targetLeading { nameLeading?.constant = targetLeading }

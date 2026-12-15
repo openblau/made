@@ -154,6 +154,7 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
         window.delegate = self
         splitController.onToggleInspector = { [weak self] in self?.toggleInspector() }
         splitController.splitView.isVertical = true
+        splitController.splitView.dividerStyle = .thin
         // v2: the inspector narrowed to 330–450pt; a fresh key keeps a
         // width saved under the old 440pt floor from overriding it.
         if isLive { splitController.splitView.autosaveName = surface == .main ? "cockpit-main-columns-v2" : "cockpit-extendo-columns-v2" }
@@ -165,18 +166,24 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
             sidebar.minimumThickness = 192
             sidebar.maximumThickness = 420
             sidebar.canCollapse = true
+            sidebar.collapseBehavior = .preferResizingSiblingsWithFixedSplitView
+            sidebar.titlebarSeparatorStyle = .none
             splitController.addSplitViewItem(sidebar)
             sidebarItem = sidebar
         }
         let content = NSSplitViewItem(viewController: bodyController)
+        // AppKit can float the two glass columns above the window. The
+        // body controller pins its content to the resulting safe area.
+        content.automaticallyAdjustsSafeAreaInsets = true
         content.minimumThickness = 260
         splitController.addSplitViewItem(content)
-        inspectorContainer.view = NSView()
+        inspectorContainer.view = PilotPanelView()
         inspectorItem = NSSplitViewItem(inspectorWithViewController: inspectorContainer)
         // Leave room for the pane launchers, annotation button, and inspector toggle.
         inspectorItem.minimumThickness = 330
         inspectorItem.maximumThickness = 450
         inspectorItem.canCollapse = true
+        inspectorItem.titlebarSeparatorStyle = .none
         inspectorItem.collapseBehavior = .preferResizingSiblingsWithFixedSplitView
         inspectorItem.isCollapsed = true
         splitController.addSplitViewItem(inspectorItem)
@@ -189,6 +196,7 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
         toolbar.centeredItemIdentifiers = [ToolbarID.feature]
         window.toolbar = toolbar
         window.toolbarStyle = .unified
+        window.titlebarAppearsTransparent = true
         window.titlebarSeparatorStyle = .none
         window.setFrame(requestedFrame, display: false)
         let frameName = surface == .main ? PilotWindowID.main : PilotWindowID.extendo
@@ -502,7 +510,14 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
         refreshInspector(animated: true)
         refreshToolbar()
     }
-    func toggleSidebar() { if let sidebarItem { sidebarItem.animator().isCollapsed.toggle() } }
+    func toggleSidebar() {
+        guard let sidebarItem else { return }
+        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            sidebarItem.isCollapsed.toggle()
+        } else {
+            sidebarItem.animator().isCollapsed.toggle()
+        }
+    }
     func toggleDrawing() { setDrawingActive(!isDrawingActive) }
     func setDrawingActive(_ enabled: Bool) {
         let enabled = enabled && selectedWorkspace != nil
@@ -842,7 +857,7 @@ private final class PilotSidebarContainer: NSViewController {
     }
     required init?(coder: NSCoder) { nil }
     override func loadView() {
-        view = NSView()
+        view = PilotPanelView()
         addChild(sidebar)
         let guide = view.safeAreaLayoutGuide
         let inset = PilotPageLayout.pageInsets.bottom
@@ -883,7 +898,7 @@ private final class PilotStatusBar: NSView {
     var isRecording = false { didSet { if oldValue != isRecording { rebuild() } } }
     private var stack: NSStackView?
     private weak var awakeButton: NSView?
-    private let surface = PilotGlassView(content: NSView(), cornerRadius: PilotPageCard.cornerRadius)
+    private let surface = PilotGlassView(content: NSView(), cornerRadius: PilotStatusBar.height / 2)
     private var popover: NSPopover?
     private var awakeObservation: PilotObservation?
     private let isLive: Bool

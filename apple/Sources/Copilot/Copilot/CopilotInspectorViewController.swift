@@ -54,7 +54,9 @@ final class CopilotInspectorViewController: UIViewController, UICollectionViewDe
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .systemGroupedBackground
+        view.backgroundColor = isSheet ? .systemGroupedBackground : .clear
+        CopilotPanelBackground.install(in: view)
+        collectionView.backgroundColor = .clear
         view.accessibilityIdentifier = "kneeboard.inspector"
         tabs.addTarget(self, action: #selector(tabChanged), for: .valueChanged)
         tabs.accessibilityIdentifier = "kneeboard.inspector.tabs"
@@ -122,7 +124,9 @@ final class CopilotInspectorViewController: UIViewController, UICollectionViewDe
 
     private func makeLayout() -> UICollectionViewLayout {
         UICollectionViewCompositionalLayout { [weak self] _, environment in
-            var configuration = UICollectionLayoutListConfiguration(appearance: .insetGrouped)
+            var configuration = UICollectionLayoutListConfiguration(appearance: .plain)
+            configuration.backgroundColor = .clear
+            configuration.showsSeparators = false
             configuration.trailingSwipeActionsConfigurationProvider = { [weak self] indexPath in
                 guard let self,
                       let item = self.dataSource.itemIdentifier(for: indexPath),
@@ -136,7 +140,10 @@ final class CopilotInspectorViewController: UIViewController, UICollectionViewDe
                 send.backgroundColor = .tintColor
                 return UISwipeActionsConfiguration(actions: [send])
             }
-            return NSCollectionLayoutSection.list(using: configuration, layoutEnvironment: environment)
+            let section = NSCollectionLayoutSection.list(using: configuration, layoutEnvironment: environment)
+            let inset = LiquidGlassMetrics.Spacing.small
+            section.contentInsets = .init(top: inset, leading: inset, bottom: inset, trailing: inset)
+            return section
         }
     }
 
@@ -152,6 +159,10 @@ final class CopilotInspectorViewController: UIViewController, UICollectionViewDe
     private func configure(_ cell: UICollectionViewListCell, for item: Item) {
         var content = UIListContentConfiguration.subtitleCell()
         content.textProperties.numberOfLines = 2
+        content.textProperties.font = .preferredFont(forTextStyle: .subheadline).withWeight(.semibold)
+        content.secondaryTextProperties.font = .preferredFont(forTextStyle: .footnote)
+        content.textToSecondaryTextVerticalPadding = LiquidGlassMetrics.Spacing.xxSmall
+        content.directionalLayoutMargins = .init(top: 12, leading: 12, bottom: 12, trailing: 12)
         content.secondaryTextProperties.color = .secondaryLabel
         content.imageProperties.preferredSymbolConfiguration = .init(textStyle: .body)
         var accessories: [UICellAccessory] = []
@@ -205,6 +216,13 @@ final class CopilotInspectorViewController: UIViewController, UICollectionViewDe
         case nil:
             break
         }
+        var card = UIBackgroundConfiguration.listCell()
+        card.backgroundColor = .secondarySystemGroupedBackground
+        card.cornerRadius = LiquidGlassMetrics.Radius.card
+        card.strokeColor = .separator
+        card.strokeWidth = 0.5
+        card.backgroundInsets = .init(top: 3, leading: 0, bottom: 3, trailing: 0)
+        cell.backgroundConfiguration = card
         cell.contentConfiguration = content
         cell.accessories = accessories
     }

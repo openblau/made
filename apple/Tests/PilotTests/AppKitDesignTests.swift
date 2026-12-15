@@ -6,6 +6,33 @@ import Testing
 @Suite("Native design and observation", .serialized)
 @MainActor
 struct AppKitDesignTests {
+    @Test("Grouped cards and list rows share native material surfaces")
+    func groupedContentMaterials() throws {
+        let content = NSView()
+        let card = PilotCardView(content: content)
+        #expect(card.content === content)
+        #expect(card.subviews.contains { $0 is PilotMaterialView })
+
+        for shape in [PilotCardRowView.Shape.card, .pageCard] {
+            let row = PilotCardRowView(shape: shape)
+            row.frame = NSRect(x: 0, y: 0, width: 320, height: 64)
+            row.layoutSubtreeIfNeeded()
+            let material = try #require(row.subviews.compactMap { $0 as? PilotMaterialView }.first)
+            #expect(material.frame == row.bounds.insetBy(dx: shape == .pageCard ? PilotPageLayout.listInsets.left : 4, dy: 3))
+            #expect(material.cornerRadius == (shape == .pageCard ? PilotPageCard.cornerRadius : PilotCardStyle.cornerRadius))
+        }
+        let well = PilotCardRowView(shape: .well)
+        #expect(!well.subviews.contains { $0 is PilotMaterialView })
+
+        let panel = RRBackgroundView(frame: NSRect(x: 0, y: 0, width: 320, height: 200))
+        panel.usesMaterial = true
+        #expect(!panel.isOpaque)
+        #expect(panel.subviews.contains { $0 is PilotMaterialView })
+        panel.usesMaterial = false
+        #expect(panel.isOpaque)
+        #expect(!panel.subviews.contains { $0 is PilotMaterialView })
+    }
+
     @Test("Content transitions keep controls interactive and do not accumulate animations")
     func nativeContentMotion() throws {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 200),

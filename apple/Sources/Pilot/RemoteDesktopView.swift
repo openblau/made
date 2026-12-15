@@ -356,7 +356,7 @@ private final class RemoteDesktopGridView: NSView {
 }
 
 @MainActor
-private final class RemoteDesktopDropView: NSView {
+private final class RemoteDesktopDropView: RRBackgroundView {
     var accept: (String) -> Bool = { _ in false }
     var showsEmptySurface = false { didSet { refreshSurface() } }
     override init(frame frameRect: NSRect) {
@@ -373,13 +373,12 @@ private final class RemoteDesktopDropView: NSView {
         refreshSurface()
     }
     private func refreshSurface() {
-        guard showsEmptySurface else { return }
         wantsLayer = true
+        usesMaterial = showsEmptySurface
         effectiveAppearance.performAsCurrentDrawingAppearance {
             PilotPageCard.round(self, radius: RemoteConnectionHeader.cornerRadius)
-            layer?.backgroundColor = PilotPageCard.fillColor.cgColor
             layer?.borderColor = NSColor.separatorColor.cgColor
-            layer?.borderWidth = 1
+            layer?.borderWidth = showsEmptySurface ? 1 : 0
         }
     }
     override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
@@ -434,6 +433,7 @@ private final class RemoteConnectionViewController: NSViewController, NSTextFiel
         view = surface
         surface.fillColor = PilotPageCard.fillColor
         PilotPageCard.round(surface, radius: RemoteConnectionHeader.cornerRadius)
+        surface.usesMaterial = true
         let header = RemoteConnectionHeader(id: connection.id, title: connection.displayTitle)
         header.setAccessibilityIdentifier("remote.card.header")
         header.onActivate = { [weak self] in self?.onActivate() }

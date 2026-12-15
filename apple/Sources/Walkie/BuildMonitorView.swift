@@ -108,6 +108,8 @@ struct BuildMonitorView: View {
             // settle instead of an instant swap (MOT-4).
             .animation(LiquidGlassMetrics.spring, value: monitor.followedRun?.id)
             .animation(LiquidGlassMetrics.spring, value: monitor.runIDs)
+            .scrollContentBackground(.hidden)
+            .panelBackground()
             .navigationTitle("Builds")
             // Inline like Walkie's other sheets (Dashboard, Settings, Speech
             // Storage) so every sheet shares one header treatment.

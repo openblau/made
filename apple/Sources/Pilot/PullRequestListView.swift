@@ -119,7 +119,7 @@ final class InspectorActionButton: NSButton {
         self.handler = handler
         super.init(frame: .zero)
         self.title = title
-        bezelStyle = .rounded
+        applyPilotGlassStyle()
         controlSize = .small
         target = self
         action = #selector(performHandler)
@@ -133,7 +133,7 @@ final class InspectorActionButton: NSButton {
 }
 @MainActor
 final class InspectorSectionHeader: NSView {
-    private let titleField = InspectorNativeUI.label("", weight: .medium, color: .secondaryLabelColor)
+    private let titleField = InspectorNativeUI.label("", weight: .semibold)
     private let icon = NSImageView()
     /// Only shown for a header that loads without offering a refresh button;
     /// otherwise the refresh button swaps itself for a spinner in place.
@@ -147,8 +147,8 @@ final class InspectorSectionHeader: NSView {
     private var lastZoom: Double = -1
     override init(frame: NSRect) {
         super.init(frame: frame)
-        icon.symbolConfiguration = .init(pointSize: 12, weight: .medium)
-        icon.contentTintColor = .secondaryLabelColor
+        icon.symbolConfiguration = .init(pointSize: 13, weight: .medium)
+        icon.contentTintColor = .controlAccentColor
         icon.setAccessibilityElement(false)
         titleField.lineBreakMode = .byTruncatingMiddle
         titleField.maximumNumberOfLines = 1
@@ -175,7 +175,7 @@ final class InspectorSectionHeader: NSView {
         let zoom = InspectorNativeUI.zoom(defaults: defaults)
         if lastZoom != zoom {
             lastZoom = zoom
-            titleField.font = InspectorNativeUI.font(12, weight: .medium, defaults: defaults)
+            titleField.font = InspectorNativeUI.font(13, weight: .semibold, defaults: defaults)
         }
         if lastSymbol != symbol {
             lastSymbol = symbol

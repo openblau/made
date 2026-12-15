@@ -264,7 +264,7 @@ struct SidebarFeatureVisibilityTests {
             controller.view.layoutSubtreeIfNeeded()
             let searchFrame = search.convert(search.bounds, to: nil)
             let sidebar = try #require(sections.enclosingScrollView?.superview)
-            #expect(sidebar is NSVisualEffectView)
+            #expect(sidebar is PilotPanelView)
             #expect(searchFrame.minX >= sidebar.convert(sidebar.bounds, to: nil).maxX)
             let title = try #require(descendants(controller.view).compactMap { $0 as? NSTextField }
                 .first { $0.identifier?.rawValue == "settings.pageTitle" })

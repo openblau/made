@@ -288,7 +288,10 @@ final class AgenticUseStackedPlot: AgenticUseFlippedView {
     private lazy var tooltip: PilotGlassView = {
         let content = NSView()
         RRUI.pin(tooltipLabel, to: content, inset: PilotPageLayout.sectionGap)
-        return PilotGlassView(content: content, cornerRadius: LiquidGlassMetrics.Radius.card)
+        let surface = PilotGlassView(content: content, cornerRadius: LiquidGlassMetrics.Radius.card)
+        // Hidden tooltips still lay out their label and its insets.
+        surface.setFrameSize(surface.fittingSize)
+        return surface
     }()
     override var acceptsFirstResponder: Bool { true }
 
@@ -467,8 +470,9 @@ final class AgenticUseStackedPlot: AgenticUseFlippedView {
         text.addAttribute(.font, value: AgenticUseLayout.font(.meta, weight: .semibold),
                           range: NSRange(location: 0, length: (lines[0] as NSString).length))
         tooltipLabel.attributedStringValue = text
-        tooltip.isHidden = false
         let padding = PilotPageLayout.sectionGap * 2
+        tooltip.isHidden = bounds.width <= padding
+        guard !tooltip.isHidden else { return }
         let width = min(bounds.width, ceil(text.size().width) + padding + 4)
         let textHeight = tooltipLabel.cell?.cellSize(forBounds: NSRect(x: 0, y: 0,
             width: max(1, width - padding), height: .greatestFiniteMagnitude)).height ?? text.size().height

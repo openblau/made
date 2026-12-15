@@ -84,6 +84,8 @@ final class DroneAppDelegate: NSObject, NSApplicationDelegate {
         let window = NSWindow(contentViewController: NSHostingController(rootView: view))
         window.title = model.status.installed ? "Drone Settings" : "Set Up Drone"
         window.styleMask = [.titled, .closable]
+        window.titlebarAppearsTransparent = true
+        window.titlebarSeparatorStyle = .none
         window.isReleasedWhenClosed = false
         window.center()
         settings = window

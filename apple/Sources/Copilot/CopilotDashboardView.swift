@@ -43,7 +43,7 @@ struct CopilotDashboardView: View {
                 // MOT-4).
                 .animation(reduceMotion ? nil : LiquidGlassMetrics.spring, value: selectedFamily)
             }
-            .background(Color(.systemGroupedBackground))
+            .panelBackground()
             .navigationTitle("Dashboard")
             .navigationBarTitleDisplayMode(.inline)
             .onAppear { mirror.loadDashboardsIfNeeded() }
@@ -164,21 +164,8 @@ struct CopilotDashboardView: View {
         // content on the same 20pt edge as the Live Activity panel below.
         .padding(LiquidGlassMetrics.Spacing.xxSmall)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Self.panelFill, in: Self.panelShape)
+        .groupedSurface()
     }
-
-    /// Grouped-content surface: white over the gray grouped background in
-    /// light mode, an elevated gray over black in dark mode. Plain
-    /// `.background` is black-on-black in dark mode and the panels vanish.
-    /// Content, not controls, so a semantic fill rather than glass.
-    private static let panelFill = Color(.secondarySystemGroupedBackground)
-
-    /// The shared card radius token, so both panels match the rest of the
-    /// apps' content cards.
-    private static let panelShape = RoundedRectangle(
-        cornerRadius: LiquidGlassMetrics.Radius.card,
-        style: .continuous
-    )
 
     private var activityControls: some View {
         let isActive = activities.activeFamilies.contains(selectedFamily)
@@ -221,7 +208,7 @@ struct CopilotDashboardView: View {
             }
         }
         .padding(LiquidGlassMetrics.Spacing.large)
-        .background(Self.panelFill, in: Self.panelShape)
+        .groupedSurface()
         // On/Off, the button tier, and the helper line change together.
         .animation(reduceMotion ? nil : LiquidGlassMetrics.spring, value: isActive)
         .animation(LiquidGlassMetrics.stateChange, value: isChangingActivity)

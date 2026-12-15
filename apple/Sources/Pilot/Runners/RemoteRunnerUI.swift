@@ -4,13 +4,32 @@ import Observation
 @MainActor
 class RRBackgroundView: NSView {
     var fillColor: NSColor = PilotPageLayout.backgroundColor { didSet { needsDisplay = true } }
-    override var isOpaque: Bool { true }
+    var usesMaterial = false { didSet { updateMaterial() } }
+    private var material: PilotMaterialView?
+    override var isOpaque: Bool { !usesMaterial }
     override func draw(_ dirtyRect: NSRect) {
+        guard !usesMaterial else { return }
         fillColor.setFill()
         bounds.intersection(dirtyRect).fill()
     }
+    override func layout() {
+        super.layout()
+        material?.cornerRadius = layer?.cornerRadius ?? LiquidGlassMetrics.Radius.card
+    }
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+    private func updateMaterial() {
+        if usesMaterial {
+            let material = self.material ?? PilotMaterialView(content: NSView(), cornerRadius: layer?.cornerRadius ?? LiquidGlassMetrics.Radius.card)
+            self.material = material
+            material.frame = bounds
+            material.autoresizingMask = [.width, .height]
+            if material.superview !== self { addSubview(material, positioned: .below, relativeTo: nil) }
+        } else {
+            material?.removeFromSuperview()
+        }
         needsDisplay = true
     }
 }
