@@ -43,7 +43,7 @@ final class CopilotSidebarViewController: UIViewController, UICollectionViewDele
     private let switcher = UISegmentedControl(items: ["Workspaces", "Inbox"])
     private lazy var collectionView = UICollectionView(frame: .zero, collectionViewLayout: makeLayout())
     private lazy var dataSource = makeDataSource()
-    private let statusButton = UIButton(configuration: .plain())
+    private let statusButton = UIButton(configuration: .glass())
     private lazy var statusMenuActions: [UIAction] = [
         UIAction(title: "Dashboards", image: UIImage(systemName: "rectangle.3.group")) { [weak self] _ in self?.onPresentDashboard() },
         UIAction(title: "Settings", image: UIImage(systemName: "gearshape")) { [weak self] _ in self?.onPresentSettings() },
@@ -74,7 +74,8 @@ final class CopilotSidebarViewController: UIViewController, UICollectionViewDele
 
     override func viewDidLoad() {
         super.viewDidLoad()
-        view.backgroundColor = .clear
+        view.backgroundColor = isCompact ? .systemGroupedBackground : .clear
+        CopilotPanelBackground.install(in: view)
         switcher.addTarget(self, action: #selector(modeChanged), for: .valueChanged)
         switcher.accessibilityIdentifier = "kneeboard.sidebar.mode"
         navigationItem.titleView = switcher
@@ -85,16 +86,25 @@ final class CopilotSidebarViewController: UIViewController, UICollectionViewDele
         collectionView.accessibilityIdentifier = "kneeboard.sidebar.list"
         collectionView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(collectionView)
+        // Keep the connection and its menu reachable while the list scrolls,
+        // leaving the full navigation bar width for Workspaces and Inbox.
+        statusButton.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(statusButton)
+        let guide = view.safeAreaLayoutGuide
+        let gap = LiquidGlassMetrics.Spacing.small
         NSLayoutConstraint.activate([
+            statusButton.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: gap),
+            statusButton.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -gap),
+            statusButton.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: -gap),
+            statusButton.heightAnchor.constraint(greaterThanOrEqualToConstant: 44),
             collectionView.topAnchor.constraint(equalTo: view.topAnchor),
-            collectionView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            collectionView.bottomAnchor.constraint(equalTo: statusButton.topAnchor, constant: -gap),
             collectionView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             collectionView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
         ])
 
         statusButton.showsMenuAsPrimaryAction = true
         statusButton.accessibilityIdentifier = "kneeboard.status"
-        navigationItem.leftBarButtonItem = UIBarButtonItem(customView: statusButton)
 
         observer = NotificationCenter.default.addObserver(forName: CopilotStore.didChange, object: store, queue: .main) { [weak self] notification in
             let changes = CopilotStore.changes(from: notification)
@@ -120,7 +130,7 @@ final class CopilotSidebarViewController: UIViewController, UICollectionViewDele
             pendingChanges.formUnion(filtered)
             return
         }
-        render(changes: filtered, animated: true)
+        render(changes: filtered, animated: !UIAccessibility.isReduceMotionEnabled)
     }
 
     // MARK: - Layout and cells
@@ -129,6 +139,7 @@ final class CopilotSidebarViewController: UIViewController, UICollectionViewDele
         UICollectionViewCompositionalLayout { [weak self] _, environment in
             var configuration = UICollectionLayoutListConfiguration(appearance: self?.isCompact == true ? .insetGrouped : .sidebar)
             configuration.headerMode = .supplementary
+            configuration.backgroundColor = .clear
             configuration.trailingSwipeActionsConfigurationProvider = { [weak self] indexPath in
                 self?.swipeActions(at: indexPath)
             }
@@ -172,7 +183,7 @@ final class CopilotSidebarViewController: UIViewController, UICollectionViewDele
             content.text = workspace.name
             content.secondaryText = workspace.branch.map { "⑂ \($0)" }
             content.secondaryTextProperties.color = .secondaryLabel
-            content.image = UIImage(systemName: workspace.isPinned ? "pin" : "square.stack.3d.up")
+            content.image = UIImage(systemName: workspace.isPinned ? "pin.fill" : "square.stack.3d.up")
             if workspace.openTaskCount > 0 {
                 accessories.append(.label(text: "\(workspace.openTaskCount)", options: .init(tintColor: .secondaryLabel)))
             }
@@ -363,12 +374,20 @@ final class CopilotSidebarViewController: UIViewController, UICollectionViewDele
         let connectionChanged = renderedStatusKey?.isConnected != key.isConnected
         renderedStatusKey = key
         if connectionChanged {
-            var configuration = UIButton.Configuration.plain()
+            var configuration = UIButton.Configuration.glass()
+            configuration.title = key.isConnected ? "Connected to Pilot" : "Pilot Offline"
+            configuration.indicator = .popup
+            configuration.imagePadding = LiquidGlassMetrics.Spacing.xSmall
+            configuration.titleLineBreakMode = .byTruncatingTail
+            configuration.imageColorTransformer = UIConfigurationColorTransformer { _ in
+                key.isConnected ? .systemGreen : .secondaryLabel
+            }
             configuration.image = UIImage(systemName: key.isConnected ? "dot.radiowaves.left.and.right" : "antenna.radiowaves.left.and.right.slash")
-            configuration.baseForegroundColor = key.isConnected ? .systemGreen : .secondaryLabel
+            configuration.baseForegroundColor = .label
             statusButton.configuration = configuration
             statusButton.accessibilityLabel = key.isConnected ? "Connected to Pilot" : "Not connected to Pilot"
         }
+        statusButton.accessibilityHint = "Show dashboards, settings and pairing options"
         statusButton.menu = UIMenu(title: key.menuTitle, children: statusMenuActions)
     }
 

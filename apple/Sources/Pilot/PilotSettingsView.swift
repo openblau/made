@@ -10,16 +10,17 @@ final class PilotSettingsViewController: NSViewController, NSTableViewDataSource
         let id: String
         let title: String
         let symbol: String
+        let tint: NSColor
         let searchTerms: String
     }
     private let sections = [
-        Section(id: SettingsTab.general, title: "General", symbol: "gearshape",
+        Section(id: SettingsTab.general, title: "General", symbol: "gearshape", tint: .systemGray,
                 searchTerms: "General identity keys about version updates setup permissions tools Chromium"),
-        Section(id: SettingsTab.sidebar, title: "Sidebar", symbol: "sidebar.left",
+        Section(id: SettingsTab.sidebar, title: "Sidebar", symbol: "sidebar.left", tint: .systemBlue,
                 searchTerms: (["Sidebar", "show", "hide"] + SidebarFeature.allCases.map(\.title)).joined(separator: " ")),
-        Section(id: SettingsTab.drones, title: "Drones", symbol: "antenna.radiowaves.left.and.right",
+        Section(id: SettingsTab.drones, title: "Drones", symbol: "antenna.radiowaves.left.and.right", tint: .systemIndigo,
                 searchTerms: "Drones remote workers pairing Bonjour"),
-        Section(id: SettingsTab.usage, title: "Usage", symbol: "chart.bar",
+        Section(id: SettingsTab.usage, title: "Usage", symbol: "chart.bar", tint: .systemTeal,
                 searchTerms: "Usage subscriptions API credits billing Claude Codex Kimi Grok Cursor Gemini Antigravity setup sign in")
     ]
     private let updater: SPUUpdater
@@ -44,11 +45,13 @@ final class PilotSettingsViewController: NSViewController, NSTableViewDataSource
     private var controllers: [String: NSViewController] = [:]
     private var defaultsObserver: NSObjectProtocol?
     private var headerHeight: NSLayoutConstraint?
+    private var sidebarListTop: NSLayoutConstraint?
     /// Pages visited in this window, for the toolbar's back/forward capsule.
     private(set) var history: [String] = []
     private(set) var historyIndex = -1
     private var isNavigatingHistory = false
-    static let sidebarWidth: CGFloat = 200
+    static let sidebarWidth: CGFloat = 208
+    static let sidebarInset = LiquidGlassMetrics.Spacing.xSmall
     /// The unified toolbar's height; the header band spans the title bar.
     static let defaultHeaderHeight: CGFloat = 52
 
@@ -90,7 +93,7 @@ final class PilotSettingsViewController: NSViewController, NSTableViewDataSource
     }
 
     override func loadView() {
-        view = NSView(frame: NSRect(origin: .zero, size: preferredContentSize))
+        view = PilotPanelView(frame: NSRect(origin: .zero, size: preferredContentSize))
         search.placeholderString = "Search"
         search.setAccessibilityLabel("Search Settings")
         search.delegate = self
@@ -115,24 +118,21 @@ final class PilotSettingsViewController: NSViewController, NSTableViewDataSource
         // A short list never shows a track, even with "Show scroll bars: Always".
         scroll.autohidesScrollers = true
         scroll.drawsBackground = false
-        // The sidebar runs the full window height, under the traffic lights.
-        let sidebar = NSVisualEffectView()
-        sidebar.material = .sidebar
-        sidebar.blendingMode = .behindWindow
-        sidebar.state = .followsWindowActiveState
-        let divider = NSBox()
-        divider.boxType = .separator
-        [scroll, noResults, divider].forEach {
+        let sidebar = PilotPanelView()
+        let rail = PilotGlassView(content: sidebar)
+        rail.identifier = .init("settings.sidebar")
+        [scroll, noResults].forEach {
             $0.translatesAutoresizingMaskIntoConstraints = false
             sidebar.addSubview($0)
         }
         let headerHeight = header.heightAnchor.constraint(equalToConstant: Self.defaultHeaderHeight)
         self.headerHeight = headerHeight
+        // Keep list constraints inside the rail when accessibility changes
+        // move its content between glass and an opaque backing.
+        let listTop = scroll.topAnchor.constraint(equalTo: sidebar.topAnchor, constant: Self.defaultHeaderHeight - Self.sidebarInset)
+        sidebarListTop = listTop
         NSLayoutConstraint.activate([
-            divider.topAnchor.constraint(equalTo: sidebar.topAnchor),
-            divider.bottomAnchor.constraint(equalTo: sidebar.bottomAnchor),
-            divider.trailingAnchor.constraint(equalTo: sidebar.trailingAnchor),
-            divider.widthAnchor.constraint(equalToConstant: 1),
+            listTop,
             scroll.leadingAnchor.constraint(equalTo: sidebar.leadingAnchor),
             scroll.trailingAnchor.constraint(equalTo: sidebar.trailingAnchor),
             scroll.bottomAnchor.constraint(equalTo: sidebar.bottomAnchor),
@@ -177,16 +177,16 @@ final class PilotSettingsViewController: NSViewController, NSTableViewDataSource
             $0.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview($0)
         }
-        [sidebar, content].forEach {
+        [rail, content].forEach {
             $0.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview($0)
         }
         NSLayoutConstraint.activate([
-            sidebar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            sidebar.topAnchor.constraint(equalTo: view.topAnchor),
-            sidebar.bottomAnchor.constraint(equalTo: view.bottomAnchor),
-            sidebar.widthAnchor.constraint(equalToConstant: Self.sidebarWidth),
-            content.leadingAnchor.constraint(equalTo: sidebar.trailingAnchor),
+            rail.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: Self.sidebarInset),
+            rail.topAnchor.constraint(equalTo: view.topAnchor, constant: Self.sidebarInset),
+            rail.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -Self.sidebarInset),
+            rail.widthAnchor.constraint(equalToConstant: Self.sidebarWidth),
+            content.leadingAnchor.constraint(equalTo: rail.trailingAnchor),
             content.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             content.topAnchor.constraint(equalTo: view.topAnchor),
             content.bottomAnchor.constraint(equalTo: view.bottomAnchor),
@@ -194,8 +194,6 @@ final class PilotSettingsViewController: NSViewController, NSTableViewDataSource
             header.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             header.topAnchor.constraint(equalTo: content.topAnchor),
             headerHeight,
-            // The page list starts below the traffic lights, level with the content.
-            scroll.topAnchor.constraint(equalTo: header.bottomAnchor),
             detail.leadingAnchor.constraint(equalTo: content.leadingAnchor),
             detail.trailingAnchor.constraint(equalTo: content.trailingAnchor),
             detail.topAnchor.constraint(equalTo: header.bottomAnchor),
@@ -237,6 +235,7 @@ final class PilotSettingsViewController: NSViewController, NSTableViewDataSource
         let frame = window.frame
         window.styleMask.insert(.fullSizeContentView)
         window.titlebarAppearsTransparent = true
+        window.titlebarSeparatorStyle = .none
         window.titleVisibility = .hidden
         if window.toolbar == nil {
             let toolbar = NSToolbar(identifier: "cockpit.settings")
@@ -253,7 +252,10 @@ final class PilotSettingsViewController: NSViewController, NSTableViewDataSource
     private func syncHeaderHeight() {
         guard let window = view.window, window.styleMask.contains(.fullSizeContentView) else { return }
         let height = window.frame.height - window.contentLayoutRect.height
-        if height > 0, abs((headerHeight?.constant ?? 0) - height) > 0.5 { headerHeight?.constant = height }
+        if height > 0, abs((headerHeight?.constant ?? 0) - height) > 0.5 {
+            headerHeight?.constant = height
+            sidebarListTop?.constant = height - Self.sidebarInset
+        }
     }
 
     func select(section id: String) {
@@ -300,6 +302,7 @@ final class PilotSettingsViewController: NSViewController, NSTableViewDataSource
         currentController = controller
         addChild(controller)
         NativeSettingsUI.pin(controller.view, to: detail)
+        PilotMotion.reveal(controller.view)
     }
 
     @objc func goBack(_ sender: Any?) { navigateHistory(by: -1) }
@@ -336,13 +339,19 @@ final class PilotSettingsViewController: NSViewController, NSTableViewDataSource
         field.lineBreakMode = .byTruncatingTail
         let icon = NSImageView(image: NSImage(systemSymbolName: section.symbol, accessibilityDescription: nil) ?? NSImage())
         let zoom = CGFloat(PilotUIZoomController.shared.factor)
-        icon.symbolConfiguration = .init(pointSize: 16 * zoom, weight: .regular)
-        icon.contentTintColor = .controlAccentColor
+        let size = 22 * zoom
+        icon.symbolConfiguration = .init(pointSize: 12 * zoom, weight: .semibold)
+        icon.contentTintColor = .white
+        icon.wantsLayer = true
+        icon.layer?.cornerRadius = size * 0.28
+        icon.layer?.cornerCurve = .continuous
+        icon.layer?.backgroundColor = section.tint.cgColor
+        icon.heightAnchor.constraint(equalToConstant: size).isActive = true
         icon.setAccessibilityElement(false)
         cell.textField = field
         cell.imageView = icon
         let stack = NativeSettingsUI.row([icon, field], spacing: 8)
-        icon.widthAnchor.constraint(equalToConstant: 24 * zoom).isActive = true
+        icon.widthAnchor.constraint(equalToConstant: size).isActive = true
         if section.id == currentSection { field.fontWeight = .semibold }
         NativeSettingsUI.pin(stack, to: cell)
         // Content sits inside the rounded selection (PilotSettingsSidebarRowView.selectionInset).
@@ -364,7 +373,7 @@ final class PilotSettingsViewController: NSViewController, NSTableViewDataSource
         search.currentEditor()?.font = search.font
         search.invalidateIntrinsicContentSize()
         let font = PilotTypography.font(size: 13)
-        table.rowHeight = max(28, font.ascender - font.descender + 13)
+        table.rowHeight = max(36, 22 * CGFloat(PilotUIZoomController.shared.factor) + 12, font.ascender - font.descender + 16)
         if isViewLoaded { table.reloadData(); reselectCurrentRow() }
     }
 
@@ -392,8 +401,7 @@ final class PilotSettingsViewController: NSViewController, NSTableViewDataSource
     }
 }
 
-/// Xcode's Settings sidebar keeps accent icons and primary text on a quiet
-/// rounded gray selection instead of the vibrant source-list highlight.
+/// Keep tile colors and label contrast stable when the selection moves.
 @MainActor
 private final class PilotSettingsSidebarRowView: NSTableRowView {
     static let selectionInset: CGFloat = 10
@@ -402,10 +410,14 @@ private final class PilotSettingsSidebarRowView: NSTableRowView {
     override func drawSelection(in dirtyRect: NSRect) {
         guard selectionHighlightStyle != .none else { return }
         let rect = bounds.insetBy(dx: Self.selectionInset, dy: 0)
-        let path = NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8)
-        let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
-        NSColor.labelColor.withAlphaComponent(reduceTransparency ? 0.16 : 0.1).setFill()
+        let radius = LiquidGlassMetrics.Radius.field
+        let path = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
+        NSColor.controlAccentColor.withAlphaComponent(0.15).setFill()
         path.fill()
+        if NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast {
+            NSColor.labelColor.setStroke()
+            path.stroke()
+        }
     }
 }
 

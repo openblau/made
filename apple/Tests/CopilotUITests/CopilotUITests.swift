@@ -51,6 +51,27 @@ final class CopilotUITests: XCTestCase {
         XCTAssertTrue(inspector.waitForExistence(timeout: 3))
     }
 
+    func testConnectionMenuOpensSettings() throws {
+        XCUIDevice.shared.orientation = .landscapeLeft
+        let app = launch()
+        let status = app.buttons["kneeboard.status"]
+        XCTAssertTrue(status.waitForExistence(timeout: 5))
+        XCTAssertTrue(status.isHittable)
+        status.tap()
+        let settings = app.buttons["Settings"].firstMatch
+        XCTAssertTrue(settings.waitForExistence(timeout: 3))
+        settings.tap()
+        let done = app.navigationBars["Settings"].buttons["Done"]
+        XCTAssertTrue(done.waitForExistence(timeout: 5))
+        let preview = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+        preview.name = "Copilot Settings"
+        preview.lifetime = .keepAlways
+        add(preview)
+        done.tap()
+        XCTAssertTrue(done.waitForNonExistence(timeout: 3))
+        XCTAssertTrue(status.isHittable)
+    }
+
     /// Display policy: every orientation keeps the workspace usable.
     func testWorkspaceRemainsUsableAcrossRotation() throws {
         let app = launch()

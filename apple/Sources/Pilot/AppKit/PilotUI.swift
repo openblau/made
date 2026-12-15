@@ -76,26 +76,46 @@ final class PilotCardRowView: NSTableRowView {
 
     private let horizontalInset: CGFloat
     private let maximumWidth: CGFloat?
+    private var material: PilotMaterialView?
 
     init(shape: Shape = .card, horizontalInset: CGFloat? = nil, maximumWidth: CGFloat? = nil) {
         self.maximumWidth = maximumWidth
         self.shape = shape
         self.horizontalInset = horizontalInset ?? (shape == .pageCard ? PilotPageLayout.listInsets.left : 4)
         super.init(frame: .zero)
+        if shape != .well {
+            let material = PilotMaterialView(content: NSView(), cornerRadius: shape == .pageCard ? PilotPageCard.cornerRadius : PilotCardStyle.cornerRadius)
+            self.material = material
+            addSubview(material)
+        }
     }
 
     required init?(coder: NSCoder) { nil }
 
+    override func layout() {
+        super.layout()
+        let card = cardGeometry
+        material?.frame = card.rect
+        material?.cornerRadius = card.radius
+    }
+
     override func drawBackground(in dirtyRect: NSRect) {
-        drawCard(selected: false)
+        material?.tintColor = nil
     }
 
     override func drawSelection(in dirtyRect: NSRect) {
         guard selectionHighlightStyle != .none else { return }
-        drawCard(selected: true)
+        let tint = NSColor.controlAccentColor.withAlphaComponent(isEmphasized ? 0.22 : 0.12)
+        if let material {
+            material.tintColor = tint
+            return
+        }
+        let card = cardGeometry
+        tint.setFill()
+        NSBezierPath(roundedRect: card.rect, xRadius: card.radius, yRadius: card.radius).fill()
     }
 
-    private func drawCard(selected: Bool) {
+    private var cardGeometry: (rect: NSRect, radius: CGFloat) {
         let inset = max(horizontalInset, (bounds.width - (maximumWidth ?? bounds.width)) / 2)
         let rect = bounds.insetBy(dx: inset, dy: 3)
         let radius: CGFloat = switch shape {
@@ -103,23 +123,7 @@ final class PilotCardRowView: NSTableRowView {
         case .card: PilotCardStyle.cornerRadius
         case .pageCard: PilotPageCard.cornerRadius
         }
-        let path = NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius)
-        switch shape {
-        case .card:
-            PilotCardStyle.fillColor.setFill()
-            path.fill()
-        case .pageCard:
-            PilotPageCard.fillColor.setFill()
-            path.fill()
-        case .well:
-            // No resting fill or edge: rows sit directly on the page and only
-            // the selection tint shows the capsule.
-            break
-        }
-        if selected {
-            NSColor.controlAccentColor.withAlphaComponent(isEmphasized ? 0.22 : 0.12).setFill()
-            path.fill()
-        }
+        return (rect, radius)
     }
 }
 
@@ -353,8 +357,7 @@ final class PilotActionButton: NSButton, PilotZoomRefreshable {
         onAction = action
         super.init(frame: .zero)
         self.title = title
-        bezelStyle = .rounded
-        if #available(macOS 26.0, *) { borderShape = .capsule }
+        applyPilotGlassStyle()
         if let systemImage {
             image = PilotSymbolCache.image(named: systemImage, accessibilityDescription: title)
             imagePosition = title.isEmpty ? .imageOnly : .imageLeading
@@ -559,18 +562,110 @@ private final class PilotTabDocument: NSView {
     override var isFlipped: Bool { true }
 }
 
-/// Opaque content surface; material belongs on navigation and controls.
+/// Let the split item supply the glass. A fixed wash stays behind scrolling
+/// content and out of the terminal, editor, and video rendering paths.
+@MainActor
+final class PilotPanelView: NSView, PilotAccessibilityRefreshable {
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        PilotSharedDisplayObservers.registerAccessibility(self)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
+    func applyAccessibilityDisplayOptions() { needsDisplay = true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency,
+              !NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast else { return }
+        let tint = NSColor.controlAccentColor
+        let origin = NSPoint(x: userInterfaceLayoutDirection == .rightToLeft ? bounds.maxX : bounds.minX,
+                             y: bounds.maxY)
+        NSGradient(starting: tint.withAlphaComponent(LiquidGlassMetrics.glowOpacity),
+                   ending: tint.withAlphaComponent(0))?
+            .draw(fromCenter: origin, radius: 0, toCenter: origin, radius: LiquidGlassMetrics.glowRadius, options: [])
+    }
+}
+
+/// Translucent grouped-content material with opaque accessibility fallbacks.
+@MainActor
+final class PilotMaterialView: NSView, PilotAccessibilityRefreshable {
+    let content: NSView
+    var tintColor: NSColor? { didSet { configureSurface() } }
+    var borderColor: NSColor = .separatorColor { didSet { configureSurface() } }
+    var cornerRadius: CGFloat { didSet { configureSurface() } }
+    private let effect = NSVisualEffectView()
+
+    init(
+        content: NSView,
+        cornerRadius: CGFloat = LiquidGlassMetrics.Radius.panel,
+        tintColor: NSColor? = nil
+    ) {
+        self.content = content
+        self.cornerRadius = cornerRadius
+        self.tintColor = tintColor
+        super.init(frame: .zero)
+        setAccessibilityElement(false)
+        effect.setAccessibilityElement(false)
+        effect.material = .popover
+        effect.blendingMode = .withinWindow
+        effect.wantsLayer = true
+        effect.layer?.cornerCurve = .continuous
+        effect.layer?.masksToBounds = true
+        addSubview(effect)
+        effect.cockpitPinToEdges(of: self)
+        effect.addSubview(content)
+        content.cockpitPinToEdges(of: effect)
+        configureSurface()
+        PilotSharedDisplayObservers.registerAccessibility(self)
+    }
+
+    required init?(coder: NSCoder) { nil }
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        configureSurface()
+    }
+
+    func applyAccessibilityDisplayOptions() {
+        configureSurface()
+    }
+
+    private func configureSurface() {
+        let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        let increaseContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        let opaque = reduceTransparency || increaseContrast
+        effect.state = opaque ? .inactive : .followsWindowActiveState
+        effect.layer?.cornerRadius = cornerRadius
+        effect.layer?.borderWidth = increaseContrast ? 1 : 0.5
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let edge = borderColor == .separatorColor ? NSColor.labelColor.withAlphaComponent(0.1) : borderColor
+            effect.layer?.borderColor = (increaseContrast ? NSColor.labelColor.withAlphaComponent(0.55) : edge).cgColor
+            let base = NSColor.controlBackgroundColor
+            let fill = tintColor.map { base.blended(withFraction: $0.alphaComponent, of: $0.withAlphaComponent(1)) ?? base }
+            effect.layer?.backgroundColor = opaque ? (fill ?? base).cgColor : tintColor?.cgColor
+        }
+    }
+}
+
+/// Grouped content on the shared page material; floating controls use glass.
 @MainActor
 final class PilotCardView: NSView {
     let content: NSView
-    var fillColor: NSColor = PilotPageCard.fillColor { didSet { refreshAppearance() } }
     var borderColor: NSColor = .separatorColor { didSet { refreshAppearance() } }
     var cornerRadius: CGFloat = LiquidGlassMetrics.Radius.card { didSet { refreshAppearance() } }
+    private let material: PilotMaterialView
 
     init(content: NSView, padding: CGFloat = LiquidGlassMetrics.Spacing.small) {
         self.content = content
+        material = PilotMaterialView(content: NSView(), cornerRadius: LiquidGlassMetrics.Radius.card)
         super.init(frame: .zero)
-        wantsLayer = true
+        addSubview(material)
+        material.cockpitPinToEdges(of: self)
         addSubview(content)
         content.cockpitPinToEdges(of: self, insets: NSEdgeInsets(top: padding, left: padding, bottom: padding, right: padding))
         refreshAppearance()
@@ -583,12 +678,8 @@ final class PilotCardView: NSView {
     }
 
     private func refreshAppearance() {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = fillColor.cgColor
-            layer?.borderColor = borderColor.cgColor
-            layer?.borderWidth = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 1 : 0.5
-            layer?.cornerRadius = cornerRadius
-        }
+        material.borderColor = borderColor
+        material.cornerRadius = cornerRadius
     }
 }
 
@@ -627,8 +718,9 @@ final class PilotGlassView: NSView, PilotAccessibilityRefreshable {
     }
 
     private func configureSurface() {
-        let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
-        if #available(macOS 26.0, *), !reduceTransparency {
+        let opaque = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+            || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        if #available(macOS 26.0, *), !opaque {
             let glass: NSGlassEffectView
             if let current = surface as? NSGlassEffectView {
                 glass = current
@@ -661,12 +753,15 @@ final class PilotGlassView: NSView, PilotAccessibilityRefreshable {
             }
             material.material = .popover
             material.blendingMode = .withinWindow
-            material.state = reduceTransparency ? .inactive : .followsWindowActiveState
+            material.state = opaque ? .inactive : .followsWindowActiveState
             material.wantsLayer = true
             material.layer?.cornerRadius = cornerRadius
             material.layer?.masksToBounds = true
             effectiveAppearance.performAsCurrentDrawingAppearance {
-                material.layer?.backgroundColor = reduceTransparency
+                material.layer?.cornerCurve = .continuous
+                material.layer?.borderWidth = opaque ? 1 : 0
+                material.layer?.borderColor = NSColor.separatorColor.cgColor
+                material.layer?.backgroundColor = opaque
                     ? NSColor.windowBackgroundColor.cgColor
                     : tintColor?.cgColor
             }

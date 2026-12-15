@@ -378,12 +378,12 @@ final class NativePilotWindowTests: XCTestCase {
         XCTAssertFalse(remote.view.isHiddenOrHasHiddenAncestor)
         let emptyLabel = try XCTUnwrap(descendants(remote.view).compactMap { $0 as? NSTextField }.first { $0.stringValue == "Empty Screen" })
         let emptySurface = try XCTUnwrap(emptyLabel.superview?.superview)
+        let materialSurface = try XCTUnwrap(emptySurface as? RRBackgroundView)
         for appearance in [NSAppearance.Name.aqua, .darkAqua, .accessibilityHighContrastAqua, .aqua] {
             window.appearance = NSAppearance(named: appearance)
             window.contentView?.layoutSubtreeIfNeeded()
-            var expected: CGColor?
-            emptySurface.effectiveAppearance.performAsCurrentDrawingAppearance { expected = PilotPageCard.fillColor.cgColor }
-            XCTAssertEqual(emptySurface.layer?.backgroundColor, expected)
+            XCTAssertTrue(materialSurface.usesMaterial)
+            XCTAssertNil(emptySurface.layer?.backgroundColor)
         }
         let remoteRect = remote.view.convert(remote.view.bounds, to: nil)
         XCTAssertEqual(remoteRect.minX, window.contentLayoutRect.minX, accuracy: 1)
@@ -413,7 +413,9 @@ final class NativePilotWindowTests: XCTestCase {
         defer { window.orderOut(nil); controller.windowWillClose(Notification(name: NSWindow.willCloseNotification)) }
         window.contentView?.layoutSubtreeIfNeeded()
         let split = try XCTUnwrap(window.contentViewController as? NSSplitViewController)
-        let body = split.splitViewItems[1].viewController.view
+        // AppKit keeps the outer split item full-width under floating
+        // columns. The visible workspace follows its animated safe area.
+        let body = try XCTUnwrap(split.splitViewItems[1].viewController.children.first?.view)
         let initialWidth = body.bounds.width
         let samples = SplitWidthSamples()
         body.postsFrameChangedNotifications = true

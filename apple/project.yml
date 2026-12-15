@@ -453,6 +453,7 @@ targets:
     platform: iOS
     sources:
       - Sources/Walkie
+      - Sources/Design
       - path: Brand/Icons/Walkie.icon
         type: file
         buildPhase: resources
@@ -533,6 +534,7 @@ targets:
     platform: iOS
     sources:
       - Sources/Copilot
+      - Sources/Design
       - path: Brand/Icons/Copilot.icon
         type: file
         buildPhase: resources
@@ -622,6 +624,8 @@ targets:
     platform: watchOS
     sources:
       - Sources/Wingman/Wingman Watch App
+      - Sources/Design
+      - Sources/Shared/LiquidGlassMetrics.swift
       - path: Brand/Icons/Trigger.icon
         type: file
         buildPhase: resources
@@ -646,6 +650,8 @@ targets:
     productName: Drone
     sources:
       - Sources/DroneApp
+      - Sources/Design
+      - Sources/Shared/LiquidGlassMetrics.swift
       - Sources/DroneSupport
       - path: Brand/Icons/Drone.icon
         type: file

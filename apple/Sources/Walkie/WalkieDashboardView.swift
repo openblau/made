@@ -37,11 +37,7 @@ struct WalkieDashboardView: View {
                         selectedCard
                             .padding(LiquidGlassMetrics.Spacing.medium)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            // Content card, not a control: a quiet fill instead of a
-                            // material that would stack on the sheet's glass.
-                            .background(.fill.quaternary, in: RoundedRectangle(
-                                cornerRadius: LiquidGlassMetrics.Radius.card, style: .continuous
-                            ))
+                            .groupedSurface()
                             .liquidGlassContainerShape()
 
                         if let error = model.persistenceError {
@@ -69,6 +65,7 @@ struct WalkieDashboardView: View {
                 // cross-fades and the layout settles with a spring (MOT-1/MOT-4).
                 .animation(LiquidGlassMetrics.spring, value: selectedFamily)
             }
+            .panelBackground()
             .navigationTitle("Dashboard")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

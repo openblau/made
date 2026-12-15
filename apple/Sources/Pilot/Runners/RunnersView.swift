@@ -714,10 +714,14 @@ private final class RunnerCardSurface: NSView {
     var onHover: (Bool, NSPoint) -> Void = { _, _ in }
     var onDoubleClick: () -> Void = {}
     private var tracking: NSTrackingArea?
+    private let material = PilotMaterialView(content: NSView(), cornerRadius: PilotPageCard.cornerRadius)
     override var acceptsFirstResponder: Bool { true }
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         PilotPageCard.round(self)
+        material.frame = bounds
+        material.autoresizingMask = [.width, .height]
+        addSubview(material)
         updateBackground(false)
     }
     required init?(coder: NSCoder) { nil }
@@ -742,10 +746,7 @@ private final class RunnerCardSurface: NSView {
     }
     override func accessibilityPerformPress() -> Bool { onDoubleClick(); return true }
     private func updateBackground(_ hovered: Bool) {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            let fill = PilotPageCard.fillColor
-            layer?.backgroundColor = (hovered ? fill.blended(withFraction: 0.08, of: .labelColor) ?? fill : fill).cgColor
-        }
+        material.tintColor = hovered ? NSColor.labelColor.withAlphaComponent(0.08) : nil
     }
 }
 

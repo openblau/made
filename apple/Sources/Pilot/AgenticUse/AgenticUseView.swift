@@ -53,7 +53,7 @@ final class AgenticUseViewController: NSViewController, PilotPanePresenting, Pil
         // The refresh circle is its own glass surface, so it is not wrapped in a group capsule.
         actions.setAccessibilityIdentifier("agentic-use.toolbar-actions")
         actions.addArrangedSubview(refreshButton)
-        warningDismiss.bezelStyle = .rounded
+        warningDismiss.applyPilotGlassStyle()
         warningDismiss.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Dismiss warning")
         warningDismiss.target = self
         warningDismiss.action = #selector(dismissWarning)
@@ -66,7 +66,7 @@ final class AgenticUseViewController: NSViewController, PilotPanePresenting, Pil
         stateDetail.alignment = .center
         stateDetail.textColor = .secondaryLabelColor
         stateDetail.isSelectable = true
-        stateAction.bezelStyle = .rounded
+        stateAction.applyPilotGlassStyle()
         stateAction.target = self
         stateAction.action = #selector(performStateAction)
         scroll.hasVerticalScroller = true
@@ -262,10 +262,14 @@ private final class AgenticUsePageView: RRBackgroundView {
 @MainActor
 class AgenticUseCardView: AgenticUseFlippedView {
     let titleLabel: NSTextField
+    private let material = PilotMaterialView(content: NSView(), cornerRadius: LiquidGlassMetrics.Radius.panel)
     init(title: String) {
         titleLabel = AgenticUseLayout.label(title, style: .title)
         super.init(frame: .zero)
         PilotPageCard.round(self, radius: LiquidGlassMetrics.Radius.panel)
+        material.frame = bounds
+        material.autoresizingMask = [.width, .height]
+        addSubview(material)
         titleLabel.setAccessibilityRole(.staticText)
         titleLabel.setAccessibilityRoleDescription("Heading")
         addSubview(titleLabel)
@@ -277,10 +281,6 @@ class AgenticUseCardView: AgenticUseFlippedView {
         titleLabel.font = AgenticUseLayout.font(.title, weight: .semibold)
         titleLabel.frame = NSRect(x: 16, y: 14, width: max(0, bounds.width - 32), height: 24 * AgenticUseLayout.zoom)
     }
-    override func draw(_ dirtyRect: NSRect) {
-        PilotPageCard.fillColor.setFill()
-        dirtyRect.fill()
-    }
 }
 
 @MainActor
@@ -290,7 +290,7 @@ final class AgenticUseActionButton: NSButton {
         self.handler = handler
         super.init(frame: .zero)
         self.title = title
-        bezelStyle = .rounded
+        applyPilotGlassStyle()
         controlSize = .small
         target = self
         action = #selector(invoke)

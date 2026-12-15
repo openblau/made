@@ -2,6 +2,13 @@ import Foundation
 
 /// Shared spacing, radius, and motion tokens for glass surfaces.
 enum LiquidGlassMetrics {
+    static let glowOpacity = 0.12
+    #if os(watchOS)
+    static let glowRadius: CGFloat = 160
+    #else
+    static let glowRadius: CGFloat = 320
+    #endif
+
     /// 4pt spacing grid (LAY-3). Use these instead of one-off literals.
     enum Spacing {
         static let xxSmall: CGFloat = 4

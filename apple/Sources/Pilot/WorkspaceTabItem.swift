@@ -2,7 +2,7 @@ import AppKit
 import UniformTypeIdentifiers
 
 @MainActor
-final class PilotPaneTab: NSView, NSDraggingSource {
+final class PilotPaneTab: NSView, NSDraggingSource, PilotAccessibilityRefreshable {
     /// Matches the inspector's Actions/Tasks/PRs/Usage picker, so pane
     /// headers and that picker share one row height across the window.
     static let baseHeight: CGFloat = 32
@@ -110,13 +110,26 @@ final class PilotPaneTab: NSView, NSDraggingSource {
         row = shellStack([closeButton, icon, title, status, accessorySpacer, hideButton], orientation: .horizontal, spacing: 4)
         row.distribution = .fill
         row.detachesHiddenViews = true
-        shellPin(row, to: self, inset: 4)
+        // During collapse the glass can become narrower than its hidden
+        // controls. Let the row keep its intrinsic width until expanded.
+        addSubview(row)
+        row.translatesAutoresizingMaskIntoConstraints = false
+        let inset = LiquidGlassMetrics.Spacing.xxSmall
+        let trailing = row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -inset)
+        trailing.priority = .init(999)
+        NSLayoutConstraint.activate([
+            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: inset),
+            trailing,
+            row.topAnchor.constraint(equalTo: topAnchor, constant: inset),
+            row.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -inset)
+        ])
         title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         title.setContentHuggingPriority(.defaultLow, for: .horizontal)
         status.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
         registerForDraggedTypes([NSPasteboard.PasteboardType(UTType.pilotPane.identifier)])
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
+        PilotSharedDisplayObservers.registerAccessibility(self)
         refresh()
     }
     required init?(coder: NSCoder) { nil }
@@ -225,9 +238,13 @@ final class PilotPaneTab: NSView, NSDraggingSource {
     }
 
     override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); updateAppearance() }
+    func applyAccessibilityDisplayOptions() { updateAppearance() }
+
     private func updateAppearance() {
         let selectedTint = NSColor.controlAccentColor.withAlphaComponent(0.17)
-        if #available(macOS 26.0, *), !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
+        let contrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        layer?.borderWidth = contrast ? 1 : 0
+        if !contrast && !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency {
             let surface: NSGlassEffectView
             if let current = glass as? NSGlassEffectView { surface = current } else {
                 // Behind the row: clicks and drags on the bare glass travel up
@@ -246,7 +263,10 @@ final class PilotPaneTab: NSView, NSDraggingSource {
             glass?.removeFromSuperview()
             glass = nil
             effectiveAppearance.performAsCurrentDrawingAppearance {
-                layer?.backgroundColor = (isSelected ? selectedTint : NSColor.quaternaryLabelColor.withAlphaComponent(0.08)).cgColor
+                let base = NSColor.controlBackgroundColor
+                let selected = base.blended(withFraction: 0.2, of: .controlAccentColor) ?? base
+                layer?.backgroundColor = (isSelected ? selected : base).cgColor
+                layer?.borderColor = (isSelected ? NSColor.controlAccentColor : NSColor.labelColor).cgColor
             }
         }
     }

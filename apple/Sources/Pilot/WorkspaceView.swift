@@ -418,6 +418,7 @@ private final class PilotPaneSlot: NSView {
     var onFocus: (() -> Void)?
     var onModeChange: (() -> Void)?
     private let content = NSView()
+    private let material = PilotMaterialView(content: NSView(), cornerRadius: PaneLayoutMetrics.panelCornerRadius)
     private var modePicker: PilotNewTabView?
     private weak var controller: NSViewController?
     private let reveal = ShellActionButton("Show Pane", symbol: "eye", perform: {})
@@ -436,6 +437,9 @@ private final class PilotPaneSlot: NSView {
         layer?.masksToBounds = true
         layer?.cornerRadius = PaneLayoutMetrics.panelCornerRadius
         layer?.cornerCurve = .continuous
+        material.frame = bounds
+        material.autoresizingMask = [.width, .height]
+        addSubview(material)
         refreshAppearance()
         // The header contains Auto Layout controls. Give it a valid initial
         // size before the first split-view layout resolves its actual frame.
@@ -463,9 +467,7 @@ private final class PilotPaneSlot: NSView {
     }
 
     private func refreshAppearance() {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = PilotPageCard.fillColor.cgColor
-        }
+        material.cornerRadius = layer?.cornerRadius ?? PaneLayoutMetrics.panelCornerRadius
     }
 
     func refreshOpeningChoice() {
@@ -556,6 +558,7 @@ private final class PilotPaneSlot: NSView {
             let padding = min(inset, min(bounds.width, bounds.height) / 2)
             let bubble = bounds.insetBy(dx: padding, dy: padding)
             layer?.cornerRadius = min(bubble.width, bubble.height) / 2 + padding
+            material.cornerRadius = layer?.cornerRadius ?? PaneLayoutMetrics.panelCornerRadius
             let vertical = bounds.height >= bounds.width
             let actions = collapsedActions.flatMap { $0.superview === self ? $0 : nil }
             let gap = TerminalFastCommandToolbarActions.glassSpacing
@@ -596,6 +599,7 @@ private final class PilotPaneSlot: NSView {
             tab.frame = NSRect(x: inset, y: top, width: max(0, bounds.width - 2 * inset), height: height)
         }
         layer?.cornerRadius = min(bounds.width / 2, height / 2 + top)
+        material.cornerRadius = layer?.cornerRadius ?? PaneLayoutMetrics.panelCornerRadius
         let contentTop = top + height
         // Layout must not read the SwiftData model: a deleted pane traps.
         if modePicker == nil, let underlay = controller as? PilotPaneHeaderUnderlaying {

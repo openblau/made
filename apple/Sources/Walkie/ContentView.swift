@@ -119,22 +119,21 @@ struct ContentView: View {
     var body: some View {
         NavigationStack {
             mainContent
+            .panelBackground()
+            .navigationBarTitleDisplayMode(.inline)
             // Connecting swaps the placeholder for the list: crossfade it.
             // Keyed on emptiness, never on `workspaces` (it syncs each second).
             .animation(LiquidGlassMetrics.stateChange, value: isPeerConnected)
             .animation(LiquidGlassMetrics.stateChange, value: workspaces.isEmpty)
             .toolbar {
                 deviceToolbar
-                // Settings/storage and the two dashboards are separate groups
-                // on the shared glass toolbar background.
-                ToolbarSpacer(.fixed, placement: .topBarLeading)
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .topBarTrailing) {
                     Button("Dashboard", systemImage: "square.grid.2x2") {
                         _ = ensureDashboardActivities()
                         showDashboard = true
                     }
                 }
-                ToolbarItem(placement: .topBarLeading) {
+                ToolbarItem(placement: .topBarTrailing) {
                     Button("Builds", systemImage: "hammer") { showBuildMonitor = true }
                 }
             }
@@ -311,7 +310,7 @@ struct ContentView: View {
         if !isPeerConnected && workspaces.isEmpty {
             ContentUnavailableView {
                 Label("Looking for Pilot…", systemImage: "antenna.radiowaves.left.and.right")
-                    .symbolEffect(.variableColor.iterative, options: .repeating)
+                    .symbolEffect(.variableColor.iterative, options: .repeating, isActive: !reduceMotion)
             } description: {
                 Text("Make sure Pilot is running on your Mac.")
                     .foregroundStyle(LegibleSecondaryText.color)
@@ -372,9 +371,26 @@ struct ContentView: View {
 
     @ViewBuilder
     private func workspaceRow(_ workspace: WorkspaceSummary, isHighlighted: Bool) -> some View {
-        HStack {
-            Text(workspace.name)
-                .fontWeight(isHighlighted ? .semibold : .regular)
+        let activeTab = workspace.tabs.first { $0.id == workspace.selectedTabID } ?? workspace.tabs.first
+        HStack(spacing: LiquidGlassMetrics.Spacing.small) {
+            Image(systemName: activeTab?.systemImageName ?? "square.stack.3d.up")
+                .font(.body.weight(.medium))
+                .foregroundStyle(isHighlighted ? Color.white : .accentColor)
+                .frame(width: 36, height: 36)
+                .background(isHighlighted ? LegibleAccent.color : Color.accentColor.opacity(0.1),
+                            in: RoundedRectangle(cornerRadius: LiquidGlassMetrics.Radius.field, style: .continuous))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: LiquidGlassMetrics.Spacing.xxSmall) {
+                Text(workspace.name)
+                    .font(.body.weight(isHighlighted ? .semibold : .medium))
+                    .lineLimit(1)
+                if let activeTab {
+                    Text(activeTab.title)
+                        .font(.caption)
+                        .foregroundStyle(LegibleSecondaryText.color)
+                        .lineLimit(1)
+                }
+            }
             Spacer()
             // Count sits trailing, like system list badges, so names share
             // one leading edge and counts share one trailing edge.
@@ -434,17 +450,16 @@ struct ContentView: View {
                 showSpeechStorage = true
             }
         }
-        // Device connection status, top-right.
-        // Status glyphs, not controls: keep them off the glass control layer
-        // so they don't read as tappable buttons.
-        ToolbarItemGroup(placement: .topBarTrailing) {
-            DeviceStatusToolbarIconsView(
-                watchDelegate: watchDelegate,
-                isPeerConnected: isPeerConnected,
-                demoMode: demoMode
-            )
+        ToolbarItem(placement: .principal) {
+            HStack(spacing: LiquidGlassMetrics.Spacing.small) {
+                DeviceStatusToolbarIconsView(
+                    watchDelegate: watchDelegate,
+                    isPeerConnected: isPeerConnected,
+                    demoMode: demoMode
+                )
+            }
+            .font(.subheadline.weight(.medium))
         }
-        .sharedBackgroundVisibility(.hidden)
     }
 
     @ViewBuilder
@@ -847,6 +862,8 @@ private struct DeviceStatusToolbarIconsView: View {
             Image(systemName: device.kind.systemImageName)
                 .symbolVariant(device.kind.usesFillVariant ? .fill : .none)
                 .foregroundStyle(device.isConnected ? .green : .secondary)
+                .accessibilityLabel(device.name ?? device.kind.displayName)
+                .accessibilityValue(device.isConnected ? "Connected" : "Disconnected")
                 .help(device.name ?? device.kind.displayName)
         }
     }
@@ -969,6 +986,8 @@ private struct SpeechModelStorageView: View {
                         .foregroundStyle(LegibleSecondaryText.color)
                 }
             }
+            .scrollContentBackground(.hidden)
+            .panelBackground()
             .navigationTitle("Speech Storage")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

@@ -243,9 +243,12 @@ final class BrowserStartPageViewController: NSViewController, NSTableViewDataSou
         cell.addSubview(content)
         let preferred = content.widthAnchor.constraint(equalToConstant: PilotChooserLayout.preferredWidth)
         preferred.priority = .defaultHigh
+        // Table cells can briefly be narrower than the badges during a split resize.
+        let available = content.widthAnchor.constraint(lessThanOrEqualTo: cell.widthAnchor, constant: -2 * PilotChooserLayout.sideInset)
+        available.priority = .init(999)
         NSLayoutConstraint.activate([
             preferred,
-            content.widthAnchor.constraint(lessThanOrEqualTo: cell.widthAnchor, constant: -2 * PilotChooserLayout.sideInset),
+            available,
             content.centerXAnchor.constraint(equalTo: cell.centerXAnchor),
             content.topAnchor.constraint(equalTo: cell.topAnchor),
             content.bottomAnchor.constraint(equalTo: cell.bottomAnchor),

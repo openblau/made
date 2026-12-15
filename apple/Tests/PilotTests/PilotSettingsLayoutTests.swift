@@ -3,7 +3,7 @@ import Sparkle
 import Testing
 @testable import Pilot
 
-/// Settings follows Xcode's layout: a full-height page sidebar, a toolbar row
+/// Settings follows Xcode's layout: an inset glass sidebar, a toolbar row
 /// with a back/forward capsule and the page title, and centered grouped cards.
 /// Set `MADE_SETTINGS_REVIEW_OUTPUT` to a directory to write review PNGs.
 @Suite("Settings layout", .serialized)
@@ -52,10 +52,14 @@ struct PilotSettingsLayoutTests {
         #expect(window.titleVisibility == .hidden)
         controller.view.layoutSubtreeIfNeeded()
         let sections = try #require(descendants(controller.view).compactMap { $0 as? NSTableView }.first)
-        let sidebar = try #require(sections.enclosingScrollView?.superview as? NSVisualEffectView)
-        let sidebarTop = sidebar.convert(sidebar.bounds, to: nil).maxY
+        let sidebar = try #require(view("settings.sidebar", in: controller.view) as? PilotGlassView)
+        #expect(sections.enclosingScrollView?.superview === sidebar.content)
+        let rail = sidebar.convert(sidebar.bounds, to: nil)
         let frameHeight = try #require(window.contentView?.superview).bounds.height
-        #expect(abs(sidebarTop - frameHeight) < 0.5, "Sidebar reaches the top edge: \(sidebarTop) vs \(frameHeight) content \(String(describing: window.contentView?.frame)) view \(controller.view.frame) layout \(window.contentLayoutRect) frame \(window.frame)")
+        let inset = PilotSettingsViewController.sidebarInset
+        #expect(abs(frameHeight - rail.maxY - inset) < 0.5)
+        #expect(abs(rail.minY - inset) < 0.5)
+        #expect(abs(rail.minX - inset) < 0.5)
         // The page list and the page content both start below the title bar.
         let titlebar = frameHeight - window.contentLayoutRect.height
         let list = try #require(sections.enclosingScrollView).convert(try #require(sections.enclosingScrollView).bounds, to: nil)

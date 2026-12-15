@@ -476,6 +476,13 @@ final class AgentInspectorViewController: NSViewController, NSMenuDelegate {
     override func loadView() {
         let drawer = AgentInspectorDrawerView()
         drawer.wantsLayer = true
+        drawer.layer?.cornerRadius = LiquidGlassMetrics.Radius.panel
+        drawer.layer?.cornerCurve = .continuous
+        drawer.layer?.masksToBounds = true
+        let backdrop = PilotGlassView(content: PilotPanelView())
+        backdrop.autoresizingMask = [.width, .height]
+        backdrop.frame = drawer.bounds
+        drawer.addSubview(backdrop)
         drawer.setAccessibilityIdentifier(Self.accessibilityIdentifierValue)
         drawer.setAccessibilityRole(.group); drawer.setAccessibilityLabel("Inspector")
         drawer.onLayout = { [weak self] in self?.layoutContent() }
@@ -484,9 +491,13 @@ final class AgentInspectorViewController: NSViewController, NSMenuDelegate {
         view = drawer
         handle.onBegin = { [weak self] in self.map { $0.dragStartWidth = $0.view.frame.width } }
         handle.onDrag = { [weak self] delta in self.map { $0.resize(to: $0.dragStartWidth - delta) } }
-        (titleLabel.textColor, agentLabel.textColor) = (AgentChatPalette.color(.textPrimary), AgentChatPalette.color(.textMuted))
+        (titleLabel.textColor, agentLabel.textColor) = (.labelColor, .secondaryLabelColor)
         (titleLabel.lineBreakMode, agentLabel.lineBreakMode) = (.byTruncatingTail, .byTruncatingTail)
-        (closeButton.image, closeButton.isBordered) = (NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close Inspector"), false)
+        closeButton.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close Inspector")
+        closeButton.imagePosition = .imageOnly
+        closeButton.applyPilotGlassStyle()
+        closeButton.borderShape = .circle
+        actionsButton.applyPilotGlassStyle()
         closeButton.setAccessibilityIdentifier("agent-chat.inspector.close")
         (closeButton.target, closeButton.action) = (self, #selector(closeClicked))
         (actionsButton.controlSize, actionsButton.menu) = (.small, NSMenu())
@@ -497,7 +508,7 @@ final class AgentInspectorViewController: NSViewController, NSMenuDelegate {
         (textView.textContainerInset, textView.autoresizingMask, textView.isVerticallyResizable) = (NSSize(width: 4, height: 6), [.width], true)
         textView.textContainer?.widthTracksTextView = true
         textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude)
-        textView.textColor = AgentChatPalette.color(.textPrimary)
+        textView.textColor = .labelColor
         zoomChanged()
         NotificationCenter.default.addObserver(self, selector: #selector(zoomChanged), name: .cockpitUIZoomDidChange, object: nil)
         textView.setAccessibilityIdentifier("agent-chat.inspector.text")
@@ -821,11 +832,7 @@ final class AgentInspectorDrawerView: NSView {
     var onTab: (Bool) -> Void = { _ in }
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
-    override var wantsUpdateLayer: Bool { true }
     override func layout() { super.layout(); onLayout() }
-    override func updateLayer() {
-        layer?.backgroundColor = AgentChatPalette.color(.card).cgColor
-    }
     override func keyDown(with event: NSEvent) { if !handleKey(event) { super.keyDown(with: event) } }
     override func cancelOperation(_ sender: Any?) { onEscape() }
     /// Esc (53) closes; Tab (48) / Shift-Tab cycles.

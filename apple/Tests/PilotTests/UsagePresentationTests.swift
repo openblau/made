@@ -78,13 +78,18 @@ struct UsagePresentationTests {
         window.contentViewController = controller
         window.orderFront(nil)
         defer { window.close() }
-        for (name, light) in [(NSAppearance.Name.aqua, true), (.darkAqua, false), (.aqua, true)] {
+        let material = try #require(descendants(kimi).compactMap { $0 as? PilotMaterialView }.first)
+        let effect = try #require(descendants(material).compactMap { $0 as? NSVisualEffectView }.first)
+        #expect(effect.material == .popover)
+        for name in [NSAppearance.Name.aqua, .darkAqua, .aqua] {
             window.appearance = NSAppearance(named: name)
             window.contentView?.layoutSubtreeIfNeeded()
             window.displayIfNeeded()
             kimi.displayIfNeeded()
-            let fill = try #require(kimi.layer?.backgroundColor.flatMap { NSColor(cgColor: $0)?.usingColorSpace(.sRGB) })
-            #expect(light ? fill.redComponent > 0.7 : fill.redComponent < 0.2)
+            #expect(kimi.layer?.backgroundColor == nil)
+            let opaque = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+                || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+            #expect(effect.state == (opaque ? .inactive : .followsWindowActiveState))
         }
         let bars = descendants(kimi).compactMap { $0 as? UsageProgressBar }
         #expect(bars.count == 2, "Subscription and extra spending have independent bars")

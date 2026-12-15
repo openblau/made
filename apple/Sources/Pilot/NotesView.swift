@@ -644,6 +644,7 @@ private final class NotesCanvasView: NSView {
         tabScroll.documentView = tabDocument
         editorContainer.fillColor = PilotPageCard.fillColor
         PilotPageCard.round(editorContainer)
+        editorContainer.usesMaterial = true
         tabScroll.drawsBackground = false
         tabScroll.hasHorizontalScroller = true
         tabScroll.autohidesScrollers = true
@@ -654,7 +655,7 @@ private final class NotesCanvasView: NSView {
         newNoteButton.setAccessibilityLabel("New Note")
         newNoteButton.setAccessibilityIdentifier("notes.new")
         emptyLabel.font = .systemFont(ofSize: 20, weight: .semibold)
-        emptyCreateButton.bezelStyle = .rounded
+        emptyCreateButton.applyPilotGlassStyle()
         toast.material = .popover
         toast.blendingMode = .withinWindow
         toast.state = .active

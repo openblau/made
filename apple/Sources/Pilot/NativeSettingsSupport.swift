@@ -108,23 +108,10 @@ enum NativeSettingsUI {
 
     static func section(_ title: String, _ views: [NSView]) -> NSView {
         let contents = column([PilotUI.label(title, role: .sectionTitle)] + views, spacing: 10)
-        let box = NSBox()
-        box.boxType = .custom
-        box.borderWidth = 1
-        box.borderColor = .separatorColor
-        box.fillColor = .controlBackgroundColor
-        box.cornerRadius = 10
-        box.contentViewMargins = NSSize(width: 14, height: 14)
-        box.contentView = contents
-        contents.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            box.widthAnchor.constraint(equalTo: contents.widthAnchor, constant: 28),
-            box.heightAnchor.constraint(equalTo: contents.heightAnchor, constant: 28)
-        ])
         for item in views where !(item is NSButton) {
             item.widthAnchor.constraint(equalTo: contents.widthAnchor).isActive = true
         }
-        return box
+        return PilotCardView(content: contents, padding: LiquidGlassMetrics.Spacing.medium)
     }
 
     static func error(_ message: String, in window: NSWindow?) {
@@ -145,7 +132,7 @@ enum NativeSettingsUI {
 }
 
 /// Xcode Settings–style grouped form building blocks: a bold header above
-/// each borderless rounded card, and rows with an optional accent icon, a
+/// each rounded card, and rows with an optional accent icon, a
 /// title with optional secondary line, and trailing status, actions or value.
 /// The page title lives in the Settings toolbar. Explanations belong in
 /// tooltips, not in paragraphs on the page.
@@ -285,25 +272,20 @@ final class NativeSettingsIconView: NSImageView {
     }
 }
 
-/// Borderless rounded card that draws inset hairline dividers between rows.
+/// Use the same surface for settings groups and workspace cards. Dividers
+/// stay inside the row margins so the outer edge remains continuous.
 @MainActor
 final class NativeSettingsGroupView: NSView {
-    static let rowInsets = NSEdgeInsets(top: 8, left: 12, bottom: 8, right: 14)
+    static let rowInsets = NSEdgeInsets(top: 8, left: 14, bottom: 8, right: 14)
     static let minimumRowHeight: CGFloat = 48
     private let stack = NSStackView()
-    private var contrastObserver: NSObjectProtocol?
 
     override init(frame: NSRect) {
         super.init(frame: frame)
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 0
-        NativeSettingsUI.pin(stack, to: self)
-        contrastObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.needsDisplay = true }
-        }
+        NativeSettingsUI.pin(PilotCardView(content: stack, padding: 0), to: self)
     }
     required init?(coder: NSCoder) { nil }
 
@@ -346,29 +328,6 @@ final class NativeSettingsGroupView: NSView {
             cell.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
     }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        needsDisplay = true
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        let radius = PilotCardStyle.cornerRadius
-        let path = NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius)
-        PilotCardStyle.fillColor.setFill()
-        path.fill()
-        // Increase Contrast restores an edge the quiet fill alone cannot give.
-        if NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast {
-            let edge = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: radius, yRadius: radius)
-            NSColor.separatorColor.setStroke()
-            edge.lineWidth = 1
-            edge.stroke()
-        }
-    }
-
-    isolated deinit {
-        if let contrastObserver { NSWorkspace.shared.notificationCenter.removeObserver(contrastObserver) }
-    }
 }
 
 final class NativeSettingsFlippedView: NSView {
@@ -383,7 +342,7 @@ final class NativeSettingsButton: NSButton {
         handler = { _ in action() }
         super.init(frame: .zero)
         self.title = title
-        bezelStyle = .rounded
+        applyPilotGlassStyle()
         target = self
         self.action = #selector(invoke)
         configureTypography()

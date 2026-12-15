@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import UIKit
 @testable import Copilot
 
 @Suite("Copilot replica store", .serialized)
@@ -107,5 +108,29 @@ struct CopilotStoreTests {
         #expect(offline.state.workspaces == [workspace])
         #expect(offline.selectedWorkspaceID == workspace.id)
         #expect(!offline.isConnected)
+    }
+}
+
+@Suite("Copilot pane geometry")
+@MainActor
+struct CopilotPaneLayoutTests {
+    @Test("The glass header keeps the close target inside both collapsed orientations")
+    func closeTarget() throws {
+        let pane = CopilotPaneView()
+        let id = UUID()
+        let strip = CopilotPaneView.collapsedLength
+        for size in [CGSize(width: 320, height: 480), CGSize(width: strip, height: 480),
+                     CGSize(width: 320, height: strip), CGSize(width: 320, height: 480)] {
+            let model = CopilotSync.Pane(id: id, kind: .terminal, title: "Terminal", isCollapsed: size.width == strip || size.height == strip)
+            pane.frame = CGRect(origin: .zero, size: size)
+            pane.configure(pane: model, job: nil, isSelected: true, canClose: true, isOffline: false)
+            pane.layoutIfNeeded()
+            let header = try #require(pane.subviews.compactMap { $0 as? UIVisualEffectView }.first)
+            let close = try #require(header.contentView.subviews.compactMap { $0 as? UIButton }.first)
+            let target = close.convert(close.bounds, to: pane)
+            #expect(pane.bounds.contains(target))
+            #expect(target.width >= 44 && target.height >= 44)
+            #expect(!close.isHidden)
+        }
     }
 }

@@ -25,7 +25,7 @@ struct DroneSettings: View {
     private let options = DronePermissionsPolicy.validNames
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: LiquidGlassMetrics.Spacing.medium) {
             HStack(spacing: 12) {
                 Image(nsImage: NSApp.applicationIconImage)
                     .resizable().frame(width: 56, height: 56).accessibilityHidden(true)
@@ -44,13 +44,17 @@ struct DroneSettings: View {
                     Button("Choose…") { chooseFolder() }
                 }
             }
-            Divider()
-            VStack(alignment: .leading, spacing: 9) {
-                Text("Allowed access").font(.headline)
+            .padding(LiquidGlassMetrics.Spacing.medium)
+            .groupedSurface()
+            VStack(alignment: .leading, spacing: LiquidGlassMetrics.Spacing.small) {
+                Label("Allowed access", systemImage: "lock.shield")
+                    .font(.headline)
                 DronePermissionPicker(options: options, selected: $permissions)
                 Text("You choose what to grant each Pilot when pairing. Jobs, agents and terminals run as your user and can access files outside this folder.")
                     .font(.callout).foregroundStyle(.secondary)
             }
+            .padding(LiquidGlassMetrics.Spacing.medium)
+            .groupedSurface()
             if !hasTmux {
                 VStack(alignment: .leading, spacing: 6) {
                     Label("Install tmux in Terminal to enable Drone.", systemImage: "exclamationmark.triangle")
@@ -71,13 +75,17 @@ struct DroneSettings: View {
                 Button(model.status.installed ? "Apply & Restart…" : "Install & Start") {
                     if model.status.installed { confirmRestart = true } else { install() }
                 }
+                .buttonStyle(.glassProminent)
                 .keyboardShortcut(.defaultAction)
                 .disabled(folder == nil || permissions.isEmpty || !hasTmux)
             }
         }
+        .buttonStyle(.glass)
+        .buttonBorderShape(.capsule)
         .disabled(model.busy)
         .padding(24)
-        .frame(width: 448, alignment: .leading)
+        .frame(width: 480, alignment: .leading)
+        .background { PanelGlow().ignoresSafeArea() }
         .fixedSize(horizontal: false, vertical: true)
         .alert("Restart this worker?", isPresented: $confirmRestart) {
             Button("Cancel", role: .cancel) {}

@@ -372,6 +372,7 @@ private final class NativeProviderUsageCard: NSView {
     var enable: (() -> Void)?
     var openSettings: (() -> Void)?
 
+    private let material = PilotMaterialView(content: NSView(), cornerRadius: PilotCardStyle.cornerRadius)
     private var state: ProviderState?
     private var rows: [Row] = []
     private var countdowns: [(field: NSTextField, deadline: Date, retry: Bool)] = []
@@ -413,15 +414,12 @@ private final class NativeProviderUsageCard: NSView {
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = PilotCardStyle.cornerRadius
+        material.frame = bounds
+        material.autoresizingMask = [.width, .height]
+        addSubview(material)
         setAccessibilityElement(false)
     }
     required init?(coder: NSCoder) { nil }
-
-    override func updateLayer() {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = PilotCardStyle.fillColor.cgColor
-        }
-    }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
@@ -440,7 +438,7 @@ private final class NativeProviderUsageCard: NSView {
     func update(state newState: ProviderState, force: Bool) {
         guard force || state != newState else { return }
         state = newState
-        subviews.forEach { $0.removeFromSuperview() }
+        subviews.filter { $0 !== material }.forEach { $0.removeFromSuperview() }
         rows.removeAll(keepingCapacity: true)
         countdowns.removeAll(keepingCapacity: true)
 

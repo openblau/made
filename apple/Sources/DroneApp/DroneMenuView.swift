@@ -12,8 +12,15 @@ struct DroneMenuView: View {
         VStack(alignment: .leading, spacing: 14) {
             header
             if let response = status.response, response.executionEnabled, status.phase != .incompatible {
-                counters(response)
-                if status.approvals.isEmpty { DroneResourceMeters() }
+                VStack(spacing: LiquidGlassMetrics.Spacing.small) {
+                    counters(response)
+                    if status.approvals.isEmpty {
+                        Divider()
+                        DroneResourceMeters()
+                    }
+                }
+                .padding(LiquidGlassMetrics.Spacing.small)
+                .groupedSurface()
             }
             if let request = status.approvals.first {
                 DronePairingCard(model: model, request: request)
@@ -38,12 +45,17 @@ struct DroneMenuView: View {
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            controls
+            GlassEffectContainer(spacing: LiquidGlassMetrics.Spacing.xSmall) {
+                controls
+                    .buttonStyle(.glass)
+                    .buttonBorderShape(.capsule)
+            }
             Divider()
             footer
         }
         .padding(16)
-        .frame(width: 336, alignment: .leading)
+        .frame(width: 364, alignment: .leading)
+        .background { PanelGlow() }
         .fixedSize(horizontal: false, vertical: true)
         .disabled(model.busy)
         .onAppear { model.monitor(expanded: true) }
@@ -99,15 +111,13 @@ struct DroneMenuView: View {
                 .help(response.activity.map { "\($0.attachedTerminals) attached of \($0.liveTerminals) open" }
                       ?? "Activity counts require an updated worker")
         }
-        .padding(.vertical, 12)
         .fixedSize(horizontal: false, vertical: true)
-        .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 14))
     }
 
     private func counter(_ title: String, symbol: String, count: Int?) -> some View {
         VStack(spacing: 5) {
             HStack(spacing: 5) {
-                Image(systemName: symbol).foregroundStyle(.secondary).accessibilityHidden(true)
+                Image(systemName: symbol).foregroundStyle(.tint).accessibilityHidden(true)
                 Text(count.map(String.init) ?? "—").font(.title3.weight(.semibold)).monospacedDigit()
             }
             Text(title).font(.callout).foregroundStyle(.secondary)
@@ -122,10 +132,13 @@ struct DroneMenuView: View {
         if needsSetup {
             Button(action: openSettings) {
                 Text("Set Up Drone…").frame(maxWidth: .infinity)
-            }.buttonStyle(.borderedProminent).controlSize(.large)
+            }.buttonStyle(.glassProminent).controlSize(.large)
         } else if status.phase == .stopped {
-            Button("Start Worker", systemImage: "play.fill") { model.perform(.start) }
-                .buttonStyle(.borderedProminent)
+            Button { model.perform(.start) } label: {
+                Label("Start Worker", systemImage: "play.fill").frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.glassProminent)
+            .controlSize(.large)
         } else if status.installed {
             if confirmingStop {
                 VStack(alignment: .leading, spacing: 8) {
@@ -172,7 +185,8 @@ struct DroneMenuView: View {
                 .help("Quit the menu bar app and keep the worker running")
                 .keyboardShortcut("q")
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.borderless)
+        .foregroundStyle(.secondary)
         .font(.callout)
     }
 }
@@ -235,12 +249,13 @@ private struct DronePairingCard: View {
             HStack {
                 Spacer()
                 Button("Reject") { respond(approve: false) }
+                    .buttonStyle(.glass)
                 Button(selected.isEmpty ? "Pair Only" : "Pair & Grant") { respond(approve: true) }
-                    .buttonStyle(.borderedProminent)
+                    .buttonStyle(.glassProminent)
             }
         }
         .padding(12)
-        .background(.quaternary.opacity(0.55), in: RoundedRectangle(cornerRadius: 14))
+        .groupedSurface()
     }
 
     private func respond(approve: Bool) {

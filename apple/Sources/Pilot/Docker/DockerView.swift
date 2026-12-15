@@ -119,9 +119,11 @@ final class DockerViewController: NSViewController, NSTableViewDataSource, NSTab
         dismissError.bezelStyle = .rounded
         dismissError.target = self
         dismissError.action = #selector(clearError)
+        retry.applyPilotGlassStyle()
         retry.target = self
         retry.isEnabled = isLive
         retry.action = #selector(reconnect)
+        openDocker.applyPilotGlassStyle()
         openDocker.target = self
         openDocker.isEnabled = isLive
         openDocker.action = #selector(launchDocker)
@@ -499,8 +501,9 @@ private final class DockerActionButton: NSButton {
             image = DockerSymbolCache.image(named: symbol, accessibilityDescription: title)
             imagePosition = .imageOnly
         }
-        bezelStyle = .rounded
+        isBordered = false
         controlSize = .small
+        contentTintColor = .labelColor
         toolTip = title
         target = self
         action = #selector(invoke)

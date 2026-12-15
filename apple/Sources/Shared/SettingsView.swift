@@ -16,20 +16,25 @@ import SwiftUI
 struct SettingsSections: View {
     /// Provided by Walkie; absent on Copilot.
     @Environment(SecureIdentity.self) private var identity: SecureIdentity?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         if let identity {
             Section {
-                LabeledContent("This device") {
+                LabeledContent {
                     keyValue(identity.localPublicKey, placeholder: "Generating…")
+                } label: {
+                    Label("This device", systemImage: "iphone")
                 }
-                LabeledContent("Paired device") {
+                LabeledContent {
                     if let peer = identity.peerPublicKey {
                         keyValue(peer, tint: .green)
                     } else {
                         Text("Waiting to sync…")
                             .legibleSecondaryRowText()
                     }
+                } label: {
+                    Label("Paired device", systemImage: "laptopcomputer")
                 }
                 // The only control: roll a new identity key and push it to the
                 // paired device over the encrypted channel. Everything else is
@@ -41,6 +46,8 @@ struct SettingsSections: View {
                 }
             } header: {
                 HStack(spacing: LiquidGlassMetrics.Spacing.xSmall) {
+                    Text("Identity & Keys")
+                    Spacer(minLength: 0)
                     if identity.isSynced {
                         // A status badge (content), not a control: tinted fill,
                         // no glass. The green glyph carries the state; the
@@ -60,11 +67,12 @@ struct SettingsSections: View {
                         .textCase(nil)
                         .transition(.opacity.combined(with: .scale(scale: 0.9)))
                     }
-                    Text("Identity & Keys")
                 }
+                .textCase(nil)
+                .font(.headline)
                 // The "Synced" caption keeps its explicit primary style.
                 .legibleSectionText()
-                .animation(LiquidGlassMetrics.spring, value: identity.isSynced)
+                .animation(reduceMotion ? nil : LiquidGlassMetrics.spring, value: identity.isSynced)
             } footer: {
                 Text("Your device key is generated automatically and exchanged with your paired device over the encrypted connection — no setup required.")
                     .legibleSectionText()
@@ -72,20 +80,22 @@ struct SettingsSections: View {
         }
 
         Section {
-            aboutRow("App", AppInfo.name)
-            aboutRow("Version", AppInfo.version)
-            aboutRow("Build", AppInfo.build)
+            aboutRow("App", AppInfo.name, symbol: "app")
+            aboutRow("Version", AppInfo.version, symbol: "tag")
+            aboutRow("Build", AppInfo.build, symbol: "hammer")
         } header: {
-            Text("About").legibleSectionText()
+            Text("About").font(.headline).textCase(nil).legibleSectionText()
         }
     }
 
     /// A value row whose value stays secondary, in the legible gray on iOS:
     /// the system `LabeledContent` value gray (138,138,142) is 3.5:1 on a
     /// white row (TYPE-3).
-    private func aboutRow(_ title: LocalizedStringKey, _ value: String) -> some View {
-        LabeledContent(title) {
-            Text(value).legibleSecondaryRowText()
+    private func aboutRow(_ title: LocalizedStringKey, _ value: String, symbol: String) -> some View {
+        LabeledContent {
+            Text(value).monospacedDigit().legibleSecondaryRowText()
+        } label: {
+            Label(title, systemImage: symbol)
         }
     }
 
@@ -105,7 +115,7 @@ struct SettingsSections: View {
 }
 
 #if os(iOS)
-/// Self-contained "•••" button for the iOS apps (Walkie, Copilot): tapping it
+/// Self-contained settings button for the iOS apps (Walkie, Copilot): tapping it
 /// presents the shared settings in a sheet. Owns its own presentation state, so
 /// a host only needs to drop it into a toolbar or overlay.
 struct SettingsButton: View {
@@ -115,7 +125,7 @@ struct SettingsButton: View {
         Button {
             isPresented = true
         } label: {
-            Image(systemName: "ellipsis")
+            Image(systemName: "gearshape")
         }
         .accessibilityLabel("Settings")
         .sheet(isPresented: $isPresented) {
@@ -134,6 +144,8 @@ struct SettingsScreen: View {
             Form {
                 SettingsSections()
             }
+            .scrollContentBackground(.hidden)
+            .panelBackground()
             .navigationTitle("Settings")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {

@@ -147,6 +147,7 @@ private final class TrackpadDragController {
 
 struct TrackpadView: View {
     let syncService: PeerSyncService?
+    @Environment(\.verticalSizeClass) private var verticalSizeClass
     @State private var dragController = TrackpadDragController()
 
     var body: some View {
@@ -156,13 +157,22 @@ struct TrackpadView: View {
         // with system vibrancy instead of being sampled beneath it.
         // Primary, not secondary: glass vibrancy pulled the secondary
         // caption to about 3:1 in both appearances (TYPE-3).
-        Text("Trackpad")
-            .font(.caption)
-            .foregroundStyle(.primary)
-            .frame(maxWidth: .infinity)
-            .frame(height: 200)
-            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 32, style: .continuous))
-            .contentShape(Rectangle())
+        VStack(spacing: LiquidGlassMetrics.Spacing.xxSmall) {
+            Image(systemName: "hand.point.up.left")
+                .font(.title3.weight(.medium))
+                .foregroundStyle(.tint)
+                .accessibilityHidden(true)
+            Text("Trackpad")
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.primary)
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: verticalSizeClass == .compact ? 96 : 200)
+        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: LiquidGlassMetrics.Spacing.xxLarge, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: LiquidGlassMetrics.Spacing.xxLarge, style: .continuous))
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Trackpad")
+        .accessibilityHint("Drag to move pointer, tap to click")
             .gesture(
                 DragGesture(minimumDistance: 1)
                     .onChanged { value in

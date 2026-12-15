@@ -54,6 +54,7 @@ struct VolumeScrollListView<Item: Identifiable, RowContent: View>: View {
                 }
             }
             .listStyle(.insetGrouped)
+            .scrollContentBackground(.hidden)
             .overlay {
                 VolumeHiderView { volumeView in
                     volumeObserver.attach(volumeView: volumeView)
@@ -116,7 +117,7 @@ struct VolumeScrollListView<Item: Identifiable, RowContent: View>: View {
             } header: {
                 // "Pinned"/"Workspaces" in the legible gray: the system
                 // header gray is 3.3:1 on the light grouped background.
-                Text(title).legibleSectionText()
+                Text(title).font(.headline).textCase(nil).legibleSectionText()
             }
         } else {
             rows(for: section.items)
@@ -131,9 +132,8 @@ struct VolumeScrollListView<Item: Identifiable, RowContent: View>: View {
                 // Accent wash marks the volume-button cursor; a state signal,
                 // not decoration (COL-4), and announced as the selection.
                 .listRowBackground(
-                    isHighlighted
-                        ? Color.accentColor.opacity(0.2)
-                        : nil
+                    Color(uiColor: .secondarySystemGroupedBackground)
+                        .overlay(Color.accentColor.opacity(isHighlighted ? 0.13 : 0))
                 )
                 .accessibilityAddTraits(isHighlighted ? .isSelected : [])
                 .id(item.id)
