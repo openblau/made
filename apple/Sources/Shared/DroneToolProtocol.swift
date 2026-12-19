@@ -717,6 +717,7 @@ struct DroneBenchmarkProbeAck: Codable, Equatable, Sendable {
     let totalReceivedBytes: Int
     let complete: Bool
     let serverProcessingMs: Double?
+    let payloadSHA256: String?
 
     private enum CodingKeys: String, CodingKey {
         case probeId = "probe_id"
@@ -725,15 +726,12 @@ struct DroneBenchmarkProbeAck: Codable, Equatable, Sendable {
         case totalReceivedBytes = "total_received_bytes"
         case complete
         case serverProcessingMs = "server_processing_ms"
+        case payloadSHA256 = "payload_sha256"
     }
 
     init(
-        probeId: UUID,
-        chunkIndex: Int,
-        receivedBytes: Int,
-        totalReceivedBytes: Int,
-        complete: Bool,
-        serverProcessingMs: Double? = nil
+        probeId: UUID, chunkIndex: Int, receivedBytes: Int, totalReceivedBytes: Int,
+        complete: Bool, serverProcessingMs: Double? = nil, payloadSHA256: String? = nil
     ) {
         self.probeId = probeId
         self.chunkIndex = chunkIndex
@@ -741,6 +739,7 @@ struct DroneBenchmarkProbeAck: Codable, Equatable, Sendable {
         self.totalReceivedBytes = totalReceivedBytes
         self.complete = complete
         self.serverProcessingMs = serverProcessingMs
+        self.payloadSHA256 = payloadSHA256
     }
 }
 
@@ -1072,6 +1071,8 @@ enum DroneToolValidation {
               let first = bytes.first,
               isASCIIAlphaNum(first),
               !workspaceId.contains(".."),
+              !workspaceId.hasSuffix("."),
+              !workspaceId.lowercased().hasSuffix(".lock"),
               bytes.allSatisfy({ isASCIIAlphaNum($0) || $0 == 46 || $0 == 45 || $0 == 95 })
         else { throw DroneProtocolError.invalidIdentifier }
     }
@@ -1176,6 +1177,9 @@ enum DroneToolValidation {
         else { throw DroneProtocolError.resourceLimit }
         for pattern in spec.patterns {
             try validate(path: pattern)
+            guard !pattern.contains("***"),
+                  pattern.unicodeScalars.count(where: { $0 == "*" || $0 == "?" }) <= 16
+            else { throw DroneProtocolError.malformedMessage }
         }
     }
 
@@ -1215,6 +1219,11 @@ enum DroneToolValidation {
         else { throw DroneProtocolError.malformedMessage }
         if let processingMs = ack.serverProcessingMs {
             guard processingMs.isFinite, processingMs >= 0 else {
+                throw DroneProtocolError.malformedMessage
+            }
+        }
+        if let sha = ack.payloadSHA256 {
+            guard sha.count == 64, sha.allSatisfy({ $0.isASCII && $0.isHexDigit }) else {
                 throw DroneProtocolError.malformedMessage
             }
         }

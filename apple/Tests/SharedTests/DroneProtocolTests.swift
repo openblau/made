@@ -249,6 +249,47 @@ final class DroneProtocolTests: XCTestCase {
             pinnedControllerKey: controllerKey.publicKey,
             message: validStart.message
         ))
+
+        let richWorkerHello = DroneHello(
+            capabilities: DroneProtocol.supportedCapabilities,
+            displayName: "Mini 1",
+            hostName: "mini-1.local",
+            hardwareModel: "Mac mini (2024)",
+            processor: "Apple M4 Pro"
+        )
+        let richStart = try DroneHandshake.start(
+            localKey: controllerKey,
+            pinnedWorkerKey: workerKey.publicKey,
+            hello: DroneHello(capabilities: DroneProtocol.supportedCapabilities)
+        )
+        let richAccepted = try DroneHandshake.accept(
+            localKey: workerKey,
+            pinnedControllerKey: controllerKey.publicKey,
+            message: richStart.message,
+            hello: richWorkerHello
+        )
+        let received = try richStart.pending.receive(richAccepted.response)
+        XCTAssertEqual(received.peerHello.displayName, "Mini 1")
+        XCTAssertEqual(received.peerHello.hostName, "mini-1.local")
+        XCTAssertEqual(received.peerHello.hardwareModel, "Mac mini (2024)")
+        XCTAssertEqual(received.peerHello.processor, "Apple M4 Pro")
+
+        XCTAssertThrowsError(try DroneHello(displayName: "bad\nname").validate())
+        XCTAssertThrowsError(try DroneHello(displayName: String(repeating: "a", count: 81)).validate())
+
+        let metadata = DroneBonjourMetadata(
+            displayName: "  💻\tMini\n1  ",
+            hostName: "mini-1.local",
+            hardwareModel: "Mac mini (2024)",
+            processor: "Apple M4 Pro"
+        )
+        XCTAssertEqual(metadata.txtDictionary(), [
+            "version": "1",
+            "name": "💻 Mini 1",
+            "host": "mini-1.local",
+            "model": "Mac mini (2024)",
+            "chip": "Apple M4 Pro",
+        ])
     }
 
     private func makeCreate(idempotencyKey: String) -> DroneEnvelope {

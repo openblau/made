@@ -40,8 +40,10 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Shared/SecureChannel/SecurePairingStore.swift" \
   "$APPLE_ROOT/Sources/DroneSupport/"*.swift \
   "$APPLE_ROOT/Sources/Drone/JobEngine/"*.swift \
+  "$APPLE_ROOT/Sources/Droned/DroneWorkerPairings.swift" \
   "$APPLE_ROOT/Sources/Droned/DroneWorkerService.swift" \
   "$APPLE_ROOT/Sources/Droned/DroneDaemon.swift" \
+  "$APPLE_ROOT/Tests/DroneWorkerProof/PairingCLIProof.swift" \
   "$APPLE_ROOT/Tests/DroneWorkerProof/StorageQuarantineProof.swift" \
   "$APPLE_ROOT/Tests/DroneWorkerProof/main.swift"
 
@@ -49,12 +51,18 @@ xcrun swiftc -parse-as-library -swift-version 6 -o "$BUILD_DIR/drone" \
   "$APPLE_ROOT/Sources/DroneSupport/"*.swift \
   "$APPLE_ROOT/Sources/DroneCLI/DroneCLI.swift"
 
-"$BUILD_DIR/DroneWorkerProof" "$@" --proof-cli "$BUILD_DIR/drone"
+run_proof() {
+  "$BUILD_DIR/DroneWorkerProof" "$@" --proof-cli "$BUILD_DIR/drone"
+  if [[ $# -eq 0 || "${1:-}" == "--tool-replay-authorization" ]]; then
+    for review_case in expiry disconnect stale-approval pair-cli durable-replay; do
+      "$BUILD_DIR/DroneWorkerProof" --review-case "$review_case" --proof-cli "$BUILD_DIR/drone"
+    done
+  fi
+}
 
-# Run review regressions in the normal worker lane as well as the isolated
-# authorization mode. A single --review-case remains available for iteration.
-if [[ $# -eq 0 || "${1:-}" == "--tool-replay-authorization" ]]; then
-  for review_case in expiry disconnect stale-approval durable-replay; do
-    "$BUILD_DIR/DroneWorkerProof" --review-case "$review_case" --proof-cli "$BUILD_DIR/drone"
-  done
+if [[ $# == 1 && "$1" == --all ]]; then
+  run_proof
+  run_proof --tool-replay-authorization
+else
+  run_proof "$@"
 fi

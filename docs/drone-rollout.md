@@ -40,34 +40,43 @@ menu shows dashes until you update the worker.
 
 ## Quick bootstrap (one step)
 
-On a worker Mac running macOS 26 or later:
+On a new worker running macOS 26 or later, install the Homebrew formula and start setup.
 
-- **With Homebrew:**
-  ```bash
-  brew install joeblau/hb/drone && drone setup
-  ```
-- **With the bootstrap script (uses Homebrew if present, or downloads and verifies the notarized `Drone.zip` release):**
-  ```bash
-  curl -fsSL https://blau.app/made/install-drone.sh | sh
-  ```
-- **Non-interactive / scripted setup:**
-  ```bash
-  brew install joeblau/hb/drone && drone setup --workspace ~/Developer --permissions all --no-pair --yes
-  # or:
-  curl -fsSL https://blau.app/made/install-drone.sh | sh -s -- --workspace ~/Developer --permissions all --no-pair --yes
-  ```
+```bash
+brew install joeblau/hb/drone && drone setup
+```
 
-`drone setup` checks for `tmux`, runs the one-time Homebrew agent harness
-bootstrap from the canonical Brewfile, configures the authorized workspace and
-permission ceiling (defaulting to the existing workspace on upgrade, `~/Developer`
-if present, or `$HOME`), installs and starts the per-user `app.blau.drone`
-LaunchAgent, verifies health with `drone doctor`, and enters live pairing
-(`drone pair`) so you can approve and grant Pilot with a single confirmation.
+On an existing worker, let active jobs finish, then upgrade and refresh the
+LaunchAgent. The service runs its own copy of the binaries. These commands
+start a fresh jobs-only pairing after the upgrade.
 
-## Agent harness Brewfile bootstrap
+```bash
+brew update && brew upgrade joeblau/hb/drone && \
+  drone setup --no-pair --yes && drone pair --grant jobs
+```
 
-On first launch, `drone setup` runs `brew bundle --no-upgrade` once from the
-canonical manifest ([packaging/drone/Brewfile](../packaging/drone/Brewfile)):
+New Homebrew installations default to
+`~/Developer/Drone` with `jobs` only. Jobs run as your
+macOS user and can access files outside that folder. Use `--name`,
+`--workspace`, and `--permissions` (or `BLAU_DRONE_NAME`,
+`BLAU_DRONE_WORKSPACE`, and `BLAU_DRONE_PERMISSIONS`) to choose other
+settings. Re-running setup preserves the installed name, workspace,
+permissions, and listener port unless you override them with flags or
+environment variables. By default, Bonjour advertises this Mac's name, local
+hostname, model, and chip as untrusted discovery hints so Pilot can tell
+machines apart before pairing.
+
+Setup checks for `tmux`, starts the per-user LaunchAgent, runs health checks
+and offers pairing. Verify the code before granting access. Use `--no-pair`
+to defer pairing and `--yes` to accept the workspace without a prompt.
+Neither flag approves a controller.
+
+## Optional agent tools
+
+To install the six agent tools, run `drone setup --install-agent-tools`
+on the worker. The first opt-in runs `brew bundle --no-upgrade` with the
+[Drone Brewfile](../packaging/drone/Brewfile). Grant `agent` permission
+separately if needed.
 
 ```brewfile
 # Drone node agent harnesses
@@ -81,13 +90,12 @@ brew "opencode"          # homebrew-core, tracks v2, pulls ripgrep
 
 The bootstrapper records the installed package versions and Brewfile SHA-256 in
 `bootstrap-manifest.json` (mode `0600`) under the private worker state directory.
-Once `bootstrapped_at` is recorded, `drone setup` never touches Homebrew again;
-the OS (`launchd`) owns all subsequent updates.
+Once `bootstrapped_at` is recorded, setup skips subsequent bundle installs.
 
-`drone doctor` checks that every harness binary (`claude`, `codex`,
-`cursor-agent`, `agy`, `grok`, `opencode`) resolves as an executable on `PATH`
-and runs `brew bundle check` as the pass-fail gate. Both must succeed for the
-bootstrap gate to report `ok`.
+After opt-in or with `--brewfile`, `drone doctor` checks that
+every harness binary (`claude`, `codex`, `cursor-agent`, `agy`, `grok`,
+`opencode`) resolves as an executable on `PATH` and runs `brew bundle check`
+as the pass-fail gate. Both must succeed for the bootstrap gate to report `ok`.
 
 ## Keychain-backed secrets (`drone setup --secrets` / `drone secrets add`)
 
@@ -212,17 +220,18 @@ or unmanaged shell loop.
    connections traverse the identical pinned Noise IK TCP code path with no
    hardcoded IPs. Discovery and DNS names are only reachability hints and are
    never identity or authorization.
-3. For interactive pairing, run `drone pair` (run automatically at the end of
-   `drone setup`). Compare the verification code shown by Pilot with the code
-   printed by `drone pair`, click **Approve** in Pilot, and confirm on the
-   worker to approve and grant permissions in one step.
+3. For jobs only, run `drone pair --grant jobs` on the worker before choosing
+   **Pair** in Pilot. Interactive setup already waits for the first pairing.
+   For an existing entry, choose **Pair Again** in a Pilot build that supports
+   it. Approve on both Macs only if the verification codes match. Both sides
+   must be updated for the two-minute window. Older builds allow eight seconds.
 4. For manual/scripted pairing, compare the verification code printed by
    `drone pairings` on the worker and approve on both sides: **Approve** in
    Pilot and `drone approve <request-id>` (or `drone approve <request-id> --grant all`)
    on the worker. Use `drone reject` or **Reject** for an unexpected identity.
    A changed key requires a fresh approval and never replaces the old pin
    implicitly.
-5. Confirm the worker shows Connected before selecting it in **New Terminal**.
+5. Confirm **Connected** in Pilot. Terminals require a separate `terminal` grant.
    Offline, unauthorized, incompatible, and busy workers remain visible but
    cannot be selected. Pilot never substitutes Local or another Drone.
 

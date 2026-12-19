@@ -239,7 +239,8 @@ final class DroneJobEngine: @unchecked Sendable {
                                 workspaceRoot: workspaceRoot,
                                 workspaceId: workspaceId,
                                 jobId: jobId,
-                                spec: harvestSpec
+                                spec: harvestSpec,
+                                ownerControllerId: snapshot.controllerID
                             )
                             try store.finish(
                                 id: id,
@@ -285,7 +286,12 @@ final class DroneJobEngine: @unchecked Sendable {
                     case .process, .gitStatus, .gitDiff: .launchFailed
                     default: .operationFailed
                     }
-                    failure = DroneJobFailure(code: code, message: String(describing: error))
+                    let safeMessage: String = if error is DroneJobError || error is DroneProtocolError {
+                        String(describing: error)
+                    } else {
+                        "Operation failed."
+                    }
+                    failure = DroneJobFailure(code: code, message: safeMessage)
                 }
                 try? store.finish(
                     id: id,

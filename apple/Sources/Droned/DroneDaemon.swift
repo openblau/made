@@ -74,8 +74,24 @@ final class DroneDaemon {
         // instead of the default action killing the process.
         installSignalHandlers()
         try startControlListener()
-        let bonjourID = try bonjourInstanceID()
-        Task { [workerService] in await workerService?.start(bonjourInstanceID: bonjourID) }
+        if let workerService {
+            let identity = DroneMachineIdentity.current(configuredName: paths.displayName)
+            let bonjourID = try bonjourInstanceID(identity: identity)
+            let bonjourMetadata = DroneBonjourMetadata(
+                displayName: identity.displayName,
+                hostName: identity.hostName,
+                hardwareModel: identity.hardwareModel,
+                processor: identity.processor
+            )
+            let listenPort = paths.listenPort ?? 0
+            Task {
+                await workerService.start(
+                    port: listenPort,
+                    bonjourInstanceID: bonjourID,
+                    bonjourMetadata: bonjourMetadata
+                )
+            }
+        }
         log.record("daemon.started")
         CFRunLoopRun()
     }
@@ -230,8 +246,10 @@ final class DroneDaemon {
                 status.activeJobId = machineSnapshot.activeJobId
                 if let workerService {
                     status.approvals = await workerService.approvalSummaries()
+                    status.listeningPort = await workerService.listeningPort
                     if request.command == "controllers" {
                         status.controllers = await workerService.connectedControllerIDs()
+                        status.pairingProgress = await workerService.pairingProgress()
                         status.activity = await workerService.activitySummary()
                     }
                     if request.command == "status" {
@@ -264,14 +282,18 @@ final class DroneDaemon {
         }
     }
 
-    private func bonjourInstanceID() throws -> String {
+    private func bonjourInstanceID(identity: DroneMachineIdentity) throws -> String {
         let url = paths.configuration.appendingPathComponent("bonjour-id")
         if let data = try? Data(contentsOf: url),
            let identifier = String(data: data, encoding: .utf8),
            (16 ... 64).contains(identifier.utf8.count) {
             return identifier
         }
-        let identifier = "drone-\(UUID().uuidString)"
+        let identifier = DroneMachineIdentity.makeBonjourInstanceID(
+            configuredName: paths.displayName,
+            hostName: identity.hostName,
+            fallbackName: identity.displayName
+        )
         try DroneFileSystem.writeAtomically(Data(identifier.utf8), to: url, mode: 0o600)
         return identifier
     }

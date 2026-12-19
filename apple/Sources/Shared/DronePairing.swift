@@ -251,7 +251,8 @@ struct DronePairingAnnouncement: Equatable, Sendable {
     func request(
         localKey: Curve25519.KeyAgreement.PrivateKey,
         peerID: DronePeerID,
-        existingPin: Curve25519.KeyAgreement.PublicKey?
+        existingPin: Curve25519.KeyAgreement.PublicKey?,
+        id: UUID = UUID()
     ) throws -> DronePairingRequest {
         guard publicKey.rawRepresentation != localKey.publicKey.rawRepresentation else {
             throw DronePairingError.selfPairing
@@ -262,6 +263,7 @@ struct DronePairingAnnouncement: Equatable, Sendable {
             throw DronePairingError.invalidPublicKey
         }
         return DronePairingRequest(
+            id: id,
             peerID: peerID,
             peerPublicKey: publicKey.rawRepresentation,
             verificationCode: code,

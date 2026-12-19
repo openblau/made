@@ -1,5 +1,5 @@
 enum DroneVersion {
-    static let marketing = "1.0.0"
+    static let marketing = "0.0.5.1"
     static let build = "1"
     static let protocolVersion: UInt16 = 1
     static let control = 1
