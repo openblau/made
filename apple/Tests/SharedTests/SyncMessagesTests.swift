@@ -266,6 +266,81 @@ struct SyncMessagesTests {
             #expect(speech.text == "Run the tests")
         }
     }
+
+    @Test("Legacy TabSummary JSON decodes with sensible defaults")
+    func legacyTabSummaryDefaults() throws {
+        let id = UUID()
+        let json = """
+        {"id":"\(id.uuidString)","title":"Terminal","systemImageName":"terminal"}
+        """
+        let tab = try decoder.decode(TabSummary.self, from: Data(json.utf8))
+        #expect(tab.id == id)
+        #expect(tab.title == "Terminal")
+        #expect(tab.systemImageName == "terminal")
+        #expect(tab.kind == nil)
+        #expect(tab.subtitle == nil)
+        #expect(tab.statusText == nil)
+        #expect(!tab.isActive)
+        #expect(tab.badgeCount == 0)
+    }
+
+    @Test("ObserveWorkspace and WorkspaceDetailSnapshot round-trip")
+    func workspaceDetailSyncRoundTrip() throws {
+        let workspaceID = UUID()
+        let terminalID = UUID()
+        let chatID = UUID()
+
+        let observe = SyncMessage.observeWorkspace(ObserveWorkspace(workspaceID: workspaceID))
+        let decodedObserve = try decoder.decode(SyncMessage.self, from: encoder.encode(observe))
+        if case .observeWorkspace(let req) = decodedObserve {
+            #expect(req.workspaceID == workspaceID)
+        } else {
+            Issue.record("Expected observeWorkspace case")
+        }
+
+        let detail = WorkspaceDetailSnapshot(
+            workspaceID: workspaceID,
+            workspaceName: "made",
+            selectedPaneID: chatID,
+            panes: [
+                PaneSnapshot(
+                    id: terminalID,
+                    kind: .terminal,
+                    title: "Terminal",
+                    systemImageName: "terminal",
+                    subtitle: "Claude",
+                    statusText: "Working",
+                    isActive: true,
+                    terminalText: "$ swift test\nAll passed",
+                    location: "~/Developer/made",
+                    agentName: "Claude"
+                ),
+                PaneSnapshot(
+                    id: chatID,
+                    kind: .agentChat,
+                    title: "Agent Chat",
+                    systemImageName: "bubble.left.and.text.bubble.right",
+                    subtitle: "Codex",
+                    statusText: "Ready",
+                    agentName: "Codex",
+                    agentMessages: [
+                        WalkieAgentMessage(id: "m1", role: .user, body: "Ship it"),
+                        WalkieAgentMessage(id: "m2", role: .assistant, body: "Done."),
+                    ],
+                    pendingApprovalCount: 1
+                ),
+            ]
+        )
+        let decodedDetail = try decoder.decode(
+            SyncMessage.self,
+            from: encoder.encode(SyncMessage.workspaceDetail(detail))
+        )
+        if case .workspaceDetail(let snapshot) = decodedDetail {
+            #expect(snapshot == detail)
+        } else {
+            Issue.record("Expected workspaceDetail case")
+        }
+    }
 }
 
 @Suite("AudioOutputDevice")

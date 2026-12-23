@@ -7,15 +7,15 @@ or attached phone is needed.
 
 ## Capture
 
-Use the repository's Xcode prerequisites from [README](../README.md). From the
-repository root:
+Use the repository's Xcode prerequisites from [README](../README.md). Run the following commands from the
+repository root.
 
 ```sh
 # List the scene IDs without building anything.
 apple/bin/capture-pilot-scenes.py --list
 
 # Build once, then export all 14 scenes in both appearances at 2×.
-bun run screenshots:cockpit
+bun run screenshots:pilot
 
 # Iterate on selected scenes using the previous build.
 apple/bin/capture-pilot-scenes.py --skip-build --scenes notes,actions,usage
@@ -25,20 +25,25 @@ apple/bin/capture-pilot-scenes.py --scenes browser,device --appearance dark \
   --width 1600 --height 1000 --scale 2
 
 # Export assets into the existing website's public directory.
-apple/bin/capture-pilot-scenes.py \
-  --output workers/web/public/screenshots/cockpit
+bun run screenshots:pilot
+src=apple/.build/snapshots/output
+dest=workers/web/public/screenshots/cockpit
+jq -r '.assets[].file' "$src/manifest.json" | while read -r name; do
+  cp "$src/$name" "$dest/"
+done
+cp "$src/manifest.json" "$dest/"
 ```
 
 The default destination is `apple/.build/snapshots/output/`. Open its `index.html`
 to compare appearances and inspect images at full size. That directory is ignored
-by Git; only intentionally exported website assets need to be checked in.
+by Git. Only intentionally exported website assets need to be checked in.
 
 Default images are 2880 × 1920 pixels (1440 × 960 logical points). `--width`
 accepts 1280–2560, `--height` 800–1600, and `--scale` 1 or 2. The desktop's own
-appearance is not changed. Keep the same Xcode/macOS version for pixel comparisons;
-native typography and controls can change between OS releases.
+appearance is not changed. Keep the same Xcode/macOS version for pixel comparisons.
+Native typography and controls can change between OS releases.
 
-A successful run produces:
+A successful run produces these files.
 
 - `cockpit-<scene>-light.png` and `cockpit-<scene>-dark.png`.
 - `manifest.json`, with the exact captured set, pixel dimensions, scale, alt
@@ -47,10 +52,10 @@ A successful run produces:
 
 The script validates PNG dimensions and the complete requested scene matrix
 before copying assets into the destination. A failed run leaves the previous
-export intact. A partial run replaces the manifest with that run's subset;
-previous PNGs and unrelated files are retained. Run the full catalog for a
+export intact. A partial run replaces the manifest with that run's subset.
+Previous PNGs and unrelated files are retained. Run the full catalog for a
 complete website manifest. Build and capture logs live in
-`apple/.build/snapshots/`; use `--derived-data` to choose another build cache.
+`apple/.build/snapshots/`. Use `--derived-data` to choose another build cache.
 `--skip-build` requires a successful earlier build and does not compile edits.
 
 ## Scenes
@@ -75,14 +80,11 @@ complete website manifest. Build and capture logs live in
 ## What is real and what is a fixture
 
 [SnapshotWorkbench](../apple/Tests/PilotTests/Snapshots/SnapshotWorkbench.swift)
-composes the production Notes editor, Docker view, runner cards, Mock-ups
-studio, usage dashboard, and all four inspector panels. The capture-only sidebar, tab strips,
-window chrome, and
-terminal/editor/browser/remote/device surfaces are native AppKit stand-ins. They show
-fictional work; they are not live terminal emulation, browser rendering, VNC,
-or device capture. This distinction lets screenshots remain useful without
-starting processes or connecting to machines. The harness does not capture or
-sanitize the user's existing desktop.
+uses Pilot’s production window controller, split view, sidebar, toolbar, pane
+tabs and inspector. Notes, Docker, Runners, Mock-ups and the usage dashboard
+use their production views. The terminal output, source code, web content,
+remote screens and phone screens use fictional AppKit previews. They never
+open a live shell, browser or remote session.
 
 [SnapshotFixtures](../apple/Tests/PilotTests/Snapshots/SnapshotFixtures.swift)
 contains the fictional Orbit and Atlas projects. It uses an in-memory SwiftData
@@ -91,15 +93,24 @@ fixed history dates, and no real credentials. Task ages and plan reset times are
 omitted rather than tied to today's clock. The temporary preferences suite is
 removed after each run.
 
-Captures render an AppKit controller hierarchy, which includes native scroll
-views and the Notes text editor. Production panels use injected fixture stores;
-engine previews never create live sessions.
-Native glass and sidebar-selection effects require the window-server compositor;
-the capture shell uses opaque equivalents so exported controls stay legible
-without screen-recording permission or visible capture windows.
-The capture test is skipped during normal unit tests unless the export script
-supplies its output environment. Catalog and fixture validation still run in the
-normal macOS test suite.
+[SnapshotCapture](../apple/Tests/PilotTests/Snapshots/SnapshotCapture.swift)
+orders each test window on the macOS window server so Liquid Glass, materials
+and sidebar selection appear in the image. ScreenCaptureKit captures only the
+fixture window in the test process, even when another window covers it.
+The harness requires a logged-in graphical session. It leaves the desktop
+appearance and accessibility settings alone, so Reduce Transparency and
+Increase Contrast also apply to the captures.
+
+The normal Pilot test suite attaches both appearances of every catalog scene
+to the test result. It rejects blank or transparent frames. Set
+`MADE_SNAPSHOT_OUTPUT` to also write PNGs and a manifest to a directory.
+Use the export command above for the local gallery.
+
+For the live chat controls, open `NativeAgentChatPresentationTests` in the
+Xcode test report. The composer test attaches the empty input, a draft and
+the conversation after sending in both appearances at 160, 280, 560, 710
+and 1000 points. The 710-point examples use Codex. Set
+`MADE_TOOL_REVIEW_OUTPUT` in the test process to save these PNGs separately.
 
 ## Add or change a scene
 
@@ -115,7 +126,7 @@ normal macOS test suite.
    and the scene table above.
 
 The CLI reads scene IDs from the Swift catalog so its list and validation use
-one authoritative source. Keep new service dependencies injectable; fixtures
+one authoritative source. Keep new service dependencies injectable. Fixtures
 must never fall through to a live client.
 
 ## Embed on the landing page
@@ -145,6 +156,6 @@ load on approach. For custom dimensions pass the actual pixel `width` and
 
 The generated `index.html` gallery is a local review artifact, not a website
 page. Its inline filter script violates the website's Content Security Policy,
-so it must not be copied into the deployable site; the website uses only the
+so it must not be copied into the deployable site. The website uses only the
 PNG captures and `manifest.json`. The default local gallery remains available
 under `apple/.build/snapshots/output/`.

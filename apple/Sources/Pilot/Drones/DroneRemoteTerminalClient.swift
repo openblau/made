@@ -106,6 +106,20 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
         return directory.path
     }
 
+    // The worker waits for the foreground job to exit before submitting the
+    // command. Separate cancel and input messages can race that transition.
+    func runFastCommand(_ command: String, for reference: DroneTerminalSessionReference) async throws {
+        try validate(reference)
+        let response = try await request(
+            kind: .fastCommand,
+            sessionID: DroneSessionID(rawValue: reference.sessionID),
+            body: .fastCommand(DroneFastCommandBody(command: command))
+        )
+        guard response.kind == .ack, response.sessionID?.rawValue == reference.sessionID else {
+            throw DroneRemoteTerminalError.remote(code: "remoteRejected")
+        }
+    }
+
     func interrupt(_ reference: DroneTerminalSessionReference) async throws {
         try validate(reference)
         _ = try await request(

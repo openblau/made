@@ -1,12 +1,38 @@
 import AppKit
 import SwiftData
 
-enum TerminalToolbarSelection {
-    static func pane(for pane: Pane?) -> Pane? {
+/// Capture the target and text together before AppKit can change the selection
+/// or replace the toolbar. A collapsed terminal still owns its command.
+@MainActor
+struct TerminalFastCommand {
+    private static var running = Set<UUID>()
+    private let pane: Pane
+    private let command: String
+
+    init?(pane: Pane?) {
         guard let pane,
-              !pane.isCollapsed,
-              pane.kind == .terminal else { return nil }
-        return pane
+              pane.kind == .terminal, !pane.isChoosingMode,
+              let command = TerminalFastCommandStore.executableCommand(for: pane.id) else { return nil }
+        self.pane = pane
+        self.command = command
+    }
+
+    @discardableResult
+    func run(using provider: TerminalSessionProvider = .shared) async -> Bool {
+        let id = pane.id
+        guard Self.running.insert(id).inserted else { return false }
+        defer { Self.running.remove(id) }
+        let session = provider.session(for: pane)
+        if let local = session as? LocalTerminalSession {
+            guard await PersistentTerminalSession.prepareForFastCommand(
+                sessionName: local.persistentSessionName, workingDirectory: pane.currentDirectory
+            ) else { return false }
+        } else {
+            // A restored Drone pane may have no attached view to bind its session.
+            guard (try? await provider.restore(pane: pane)) != nil else { return false }
+        }
+        guard provider.isCurrent(session.identity, for: pane), !Task.isCancelled else { return false }
+        return await session.runFastCommand(command)
     }
 }
 
@@ -35,7 +61,6 @@ final class TerminalFastCommandToolbarField: NSView, NSTextFieldDelegate {
             field.trailingAnchor.constraint(equalTo: trailingAnchor),
             field.centerYAnchor.constraint(equalTo: centerYAnchor),
             heightAnchor.constraint(greaterThanOrEqualTo: field.heightAnchor),
-            widthAnchor.constraint(greaterThanOrEqualToConstant: 220),
         ])
         NotificationCenter.default.addObserver(self, selector: #selector(updateFont), name: .cockpitUIZoomDidChange, object: nil)
     }
@@ -45,7 +70,11 @@ final class TerminalFastCommandToolbarField: NSView, NSTextFieldDelegate {
     override var intrinsicContentSize: NSSize { NSSize(width: 360, height: 28) }
 
     func controlTextDidChange(_ obj: Notification) {
-        TerminalFastCommandStore.setCommand(field.stringValue, for: pane.id)
+        saveCommand()
+    }
+
+    private func saveCommand() {
+        TerminalFastCommandStore.setCommand(field.currentEditor()?.string ?? field.stringValue, for: pane.id)
     }
 
     @objc private func updateFont() {
@@ -53,8 +82,9 @@ final class TerminalFastCommandToolbarField: NSView, NSTextFieldDelegate {
     }
 
     @objc private func run() {
-        guard let command = TerminalFastCommandStore.executableCommand(from: field.stringValue) else { return }
-        Task { [pane] in _ = await pane.terminalSession.runFastCommand(command) }
+        saveCommand()
+        guard let command = TerminalFastCommand(pane: pane) else { return }
+        Task { await command.run() }
     }
 
     isolated deinit { NotificationCenter.default.removeObserver(self) }
@@ -67,7 +97,7 @@ final class TerminalFastCommandToolbarActions: NSView {
     private let play = NSButton(image: NSImage(systemSymbolName: "play.fill", accessibilityDescription: "Run Fast Command")!, target: nil, action: nil)
     private let stopButton = NSButton(image: NSImage(systemSymbolName: "stop.fill", accessibilityDescription: "Stop Terminal Process")!, target: nil, action: nil)
     private let spinner = NSProgressIndicator()
-    private let stack = NSStackView()
+    private static let buttonSize: CGFloat = 28
     private var activity: TerminalProcessActivity = .idle
     private var pollingTask: Task<Void, Never>?
     private var actionTask: Task<Void, Never>?
@@ -93,11 +123,7 @@ final class TerminalFastCommandToolbarActions: NSView {
             button.isBordered = false
             button.imagePosition = .imageOnly
             button.symbolConfiguration = .init(pointSize: 13, weight: .medium)
-            button.translatesAutoresizingMaskIntoConstraints = false
-            NSLayoutConstraint.activate([
-                button.widthAnchor.constraint(equalToConstant: 28),
-                button.heightAnchor.constraint(equalToConstant: 28),
-            ])
+            addSubview(button)
         }
         play.target = self
         play.action = #selector(run)
@@ -110,14 +136,8 @@ final class TerminalFastCommandToolbarActions: NSView {
         spinner.style = .spinning
         spinner.controlSize = .small
         spinner.isDisplayedWhenStopped = false
-        for view in [play, stopButton, spinner] { stack.addArrangedSubview(view) }
-        // The spinner only takes space while an action runs.
-        stack.detachesHiddenViews = true
-        stack.spacing = 2
-        stack.orientation = .horizontal
-        stack.frame = bounds
-        stack.autoresizingMask = [.width, .height]
-        addSubview(stack)
+        spinner.sizeToFit()
+        addSubview(spinner)
         NotificationCenter.default.addObserver(self, selector: #selector(refreshControls), name: UserDefaults.didChangeNotification, object: nil)
         refreshControls()
     }
@@ -125,12 +145,11 @@ final class TerminalFastCommandToolbarActions: NSView {
     required init?(coder: NSCoder) { nil }
 
     /// Horizontal in the terminal toolbar; vertical in a hidden pane's strip.
-    var orientation: NSUserInterfaceLayoutOrientation {
-        get { stack.orientation }
-        set {
-            guard stack.orientation != newValue else { return }
-            stack.orientation = newValue
+    var orientation: NSUserInterfaceLayoutOrientation = .horizontal {
+        didSet {
+            guard oldValue != orientation else { return }
             invalidateIntrinsicContentSize()
+            needsLayout = true
         }
     }
 
@@ -148,21 +167,36 @@ final class TerminalFastCommandToolbarActions: NSView {
                     button.isBordered = false
                 }
             }
-            stack.spacing = usesGlassCircles ? Self.glassSpacing : 2
             invalidateIntrinsicContentSize()
+            needsLayout = true
         }
     }
     static let glassSpacing: CGFloat = 6
 
-    /// Length along `orientation` for the visible buttons (plus the spinner
-    /// while an action runs).
     var preferredLength: CGFloat {
-        let count: CGFloat = isRunningAction ? 3 : 2
-        return 28 * count + stack.spacing * (count - 1)
+        2 * Self.buttonSize + (usesGlassCircles ? Self.glassSpacing : 2)
     }
 
     override var intrinsicContentSize: NSSize {
-        orientation == .horizontal ? NSSize(width: preferredLength, height: 28) : NSSize(width: 28, height: preferredLength)
+        orientation == .horizontal
+            ? NSSize(width: preferredLength, height: Self.buttonSize)
+            : NSSize(width: Self.buttonSize, height: preferredLength)
+    }
+
+    override var isFlipped: Bool { true }
+
+    // The strip changes both axes in a single layout pass. Position the two
+    // fixed targets together so neither is squeezed during that transition.
+    override func layout() {
+        super.layout()
+        let side = Self.buttonSize
+        let step = preferredLength - side
+        play.frame = NSRect(x: 0, y: 0, width: side, height: side)
+        stopButton.frame = play.frame.offsetBy(dx: orientation == .horizontal ? step : 0,
+                                               dy: orientation == .vertical ? step : 0)
+        stopButton.isHidden = !bounds.contains(stopButton.frame)
+        spinner.setFrameOrigin(NSPoint(x: play.frame.midX - spinner.frame.width / 2,
+                                       y: play.frame.midY - spinner.frame.height / 2))
     }
 
     override func viewDidMoveToWindow() {
@@ -171,6 +205,7 @@ final class TerminalFastCommandToolbarActions: NSView {
         pollingTask?.cancel()
         pollingTask = nil
         guard window != nil else { return }
+        refreshControls()
         let request = generation
         let session = pane.terminalSession
         pollingTask = Task { [weak self] in
@@ -187,7 +222,7 @@ final class TerminalFastCommandToolbarActions: NSView {
     }
 
     @objc private func refreshControls() {
-        let command = TerminalFastCommandStore.executableCommand(from: TerminalFastCommandStore.command(for: paneID))
+        let command = TerminalFastCommandStore.executableCommand(for: paneID)
         let canRun = !isRunningAction && command != nil
         if play.isEnabled != canRun { play.isEnabled = canRun }
         let presentation = Self.runButtonPresentation(command: command, activity: activity)
@@ -200,17 +235,15 @@ final class TerminalFastCommandToolbarActions: NSView {
         let canStop = !isRunningAction && activity == .running
         if stopButton.isEnabled != canStop { stopButton.isEnabled = canStop }
         if spinner.isHidden == isRunningAction {
+            play.isHidden = isRunningAction
             spinner.isHidden = !isRunningAction
             if isRunningAction { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
-            invalidateIntrinsicContentSize()
-            superview?.needsLayout = true
         }
     }
 
     @objc private func run() {
-        guard !isRunningAction,
-              let command = TerminalFastCommandStore.executableCommand(from: TerminalFastCommandStore.command(for: paneID)) else { return }
-        perform { [pane] in _ = await pane.terminalSession.runFastCommand(command) }
+        guard !isRunningAction, let command = TerminalFastCommand(pane: pane) else { return }
+        perform { await command.run() }
     }
 
     @objc private func stop() {
@@ -238,18 +271,33 @@ final class TerminalFastCommandToolbarActions: NSView {
 
 @MainActor
 final class TerminalFastCommandToolbarView: NSStackView {
+    private let field: TerminalFastCommandToolbarField
+    private let actions: TerminalFastCommandToolbarActions
+
     init(pane: Pane) {
+        field = TerminalFastCommandToolbarField(pane: pane)
+        actions = TerminalFastCommandToolbarActions(pane: pane)
         super.init(frame: .zero)
         orientation = .horizontal
         alignment = .centerY
         spacing = 6
         // Leave room for the field's focus ring inside the toolbar's glass.
         edgeInsets = NSEdgeInsets(top: 4, left: 10, bottom: 4, right: 10)
-        addArrangedSubview(TerminalFastCommandToolbarField(pane: pane))
-        addArrangedSubview(TerminalFastCommandToolbarActions(pane: pane))
+        addArrangedSubview(field)
+        addArrangedSubview(actions)
+        actions.setContentCompressionResistancePriority(.required, for: .horizontal)
     }
 
     required init?(coder: NSCoder) { nil }
+
+    override func layout() {
+        // A required minimum on the text field makes AppKit break button
+        // widths when the toolbar shrinks. Keep the same editor for expansion.
+        let fieldWidth = bounds.width - edgeInsets.left - edgeInsets.right - spacing - actions.preferredLength
+        let hideField = fieldWidth < 120
+        if field.isHidden != hideField { field.isHidden = hideField }
+        super.layout()
+    }
 }
 
 /// All destructive terminal UI actions pass through this gate. Check live

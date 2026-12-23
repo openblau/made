@@ -196,6 +196,42 @@ struct PilotWalkieDeliveryTests {
         }
     }
 
+    @Test("Agent Chat dictation populates the draft and Execute submits when ready")
+    func agentChatDeliveryDraftAndSend() async throws {
+        try await withFixture { store, workspace, _ in
+            let chatPane = Pane(kind: .agentChat, sortOrder: 1)
+            workspace.panes.append(chatPane)
+            let session = AgentChatSession(
+                paneID: chatPane.id,
+                agent: .claude,
+                workingDirectory: "/tmp"
+            )
+            let delivery = PilotWalkieDelivery(
+                store: store,
+                terminalPaneID: { _ in nil },
+                agentChatPaneID: { _ in chatPane.id },
+                agentChatSession: { id in id == chatPane.id ? session : nil }
+            )
+            let recordingID = UUID()
+            var state = PilotWalkieInputState()
+            delivery.start(.init(control: .start, workspaceID: workspace.id, recordingID: recordingID), state: &state)
+            #expect(await delivery.receive(
+                .init(workspaceID: workspace.id, text: "Run the unit tests", recordingID: recordingID),
+                state: &state
+            ))
+            #expect(session.draft == "Run the unit tests")
+
+            // A second dictation appends cleanly with a single space.
+            let secondID = UUID()
+            delivery.start(.init(control: .start, workspaceID: workspace.id, recordingID: secondID), state: &state)
+            #expect(await delivery.receive(
+                .init(workspaceID: workspace.id, text: "and fix any failures", recordingID: secondID),
+                state: &state
+            ))
+            #expect(session.draft == "Run the unit tests and fix any failures")
+        }
+    }
+
     @Test("Terminal replacement rejects captured dictation without input or reconnect")
     func replacementSessionFailsClosed() async throws {
         try await withFixture { store, workspace, _ in
@@ -316,7 +352,7 @@ private final class DeliveryRecorder {
 
     private func isAvailable(_ target: PilotWalkieInputState.Target) -> Bool {
         switch target.destination {
-        case .terminal: return true
+        case .terminal, .agentChat: return true
         case .remoteDesktop(let connectionID, let sessionID): return sessions[connectionID] == sessionID
         }
     }

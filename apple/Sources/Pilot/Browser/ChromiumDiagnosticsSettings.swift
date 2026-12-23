@@ -6,11 +6,11 @@ import AppKit
 /// Checked-in Swift constants mirrored from
 /// `apple/Packages/ChromiumKit/cef-artifacts.json`.
 enum ChromiumArtifactRevision {
-    static let releaseID = "150.0.14-g7c1aa68-chromium-150.0.7871.129-blau.1"
-    static let cefVersion = "150.0.14+g7c1aa68+chromium-150.0.7871.129"
-    static let cefCommit = "7c1aa68455db1f1fad159c2b83070ad318212b3d"
-    static let chromiumVersion = "150.0.7871.129"
-    static let chromiumCommit = "e69b30bba288603e514cffb4c79c359cac68e923"
+    static let releaseID = "158.0.7-g8900448-chromium-158.0.8127.108-blau.1"
+    static let cefVersion = "158.0.7+g8900448+chromium-158.0.8127.108"
+    static let cefCommit = "89004482e7003e635a6178275ac8c294c1512103"
+    static let chromiumVersion = "158.0.8127.108"
+    static let chromiumCommit = "5ff9b21a37fbc784561076fb23670ae4694bb605"
 }
 
 enum ChromiumRuntimeStatus: Equatable, Sendable {

@@ -72,7 +72,6 @@ enum DroneWorkerProof {
         }
         guard let port else { throw ProofError.failed("worker did not listen") }
         controller.pair(peerID: peerID, host: "127.0.0.1", port: port)
-
         var connectionID: DroneConnectionID?
         for _ in 0..<400 {
             for approval in await service.approvalSummaries() {
@@ -97,8 +96,9 @@ enum DroneWorkerProof {
                         controller: controller, connectionID: connectionID, controllerID: controllerID,
                         service: service, observed: observed, port: port
                     )
-                case "stale-approval":
-                    try await verifyStaleApproval(service: service, port: port)
+                case "stale-approval": try await verifyStaleApproval(service: service, port: port)
+                case "pair-cli":
+                    try await verifyPairCLI(service: service, port: port, workspace: workspace, pins: workerPairingStorage)
                 case "durable-replay":
                     try await verifyDurableWorkerRestart(
                         controller: controller,

@@ -76,33 +76,33 @@ is authoritative and contains these exact inputs:
 
 | Field | Value |
 | --- | --- |
-| CEF version | `150.0.14+g7c1aa68+chromium-150.0.7871.129` |
-| CEF commit | `7c1aa68455db1f1fad159c2b83070ad318212b3d` |
-| Chromium commit | `e69b30bba288603e514cffb4c79c359cac68e923` |
-| Sandbox compatibility ID | `6c5b35ad81055c14` |
-| Release date | 2026-07-20 |
+| CEF version | `158.0.7+g8900448+chromium-158.0.8127.108` |
+| CEF commit | `89004482e7003e635a6178275ac8c294c1512103` |
+| Chromium commit | `5ff9b21a37fbc784561076fb23670ae4694bb605` |
+| Sandbox compatibility ID | `289b33a8be8a12a3` |
+| Release date | 2026-12-03 |
 
 ### macOS arm64
 
 - Archive:
-  `cef_binary_150.0.14+g7c1aa68+chromium-150.0.7871.129_macosarm64_minimal.tar.bz2`
+  `cef_binary_158.0.7+g8900448+chromium-158.0.8127.108_macosarm64_minimal.tar.bz2`
 - URL:
-  `https://cef-builds.spotifycdn.com/cef_binary_150.0.14%2Bg7c1aa68%2Bchromium-150.0.7871.129_macosarm64_minimal.tar.bz2`
-- Size: `124572272` bytes
-- Upstream SHA-1: `47baa745213c938861861f0f3f65c6dd03e7254e`
+  `https://cef-builds.spotifycdn.com/cef_binary_158.0.7%2Bg8900448%2Bchromium-158.0.8127.108_macosarm64_minimal.tar.bz2`
+- Size: `140860980` bytes
+- Upstream SHA-1: `065a3f6ef3b792f634a000043e66904435a40b9f`
 - Acceptance SHA-256:
-  `293048b4f49e0853f2e13394ef3d57d55da7733340e51407e38d826b8ab5a200`
+  `45a375d112040bd5b1aa38df1dedb6152b5bc44fd5cf5ee5fca85a3050aa7647`
 
 ### macOS x86_64
 
 - Archive:
-  `cef_binary_150.0.14+g7c1aa68+chromium-150.0.7871.129_macosx64_minimal.tar.bz2`
+  `cef_binary_158.0.7+g8900448+chromium-158.0.8127.108_macosx64_minimal.tar.bz2`
 - URL:
-  `https://cef-builds.spotifycdn.com/cef_binary_150.0.14%2Bg7c1aa68%2Bchromium-150.0.7871.129_macosx64_minimal.tar.bz2`
-- Size: `130699221` bytes
-- Upstream SHA-1: `c0591785a04404e2301cb1e216b6508231445dde`
+  `https://cef-builds.spotifycdn.com/cef_binary_158.0.7%2Bg8900448%2Bchromium-158.0.8127.108_macosx64_minimal.tar.bz2`
+- Size: `149281486` bytes
+- Upstream SHA-1: `7bbdda4e68b311ad5b62aa163b64e3afbfd870c1`
 - Acceptance SHA-256:
-  `a5c202571d18ee0ab2f65771c3b00baad5e954e5cf9c69bd9ad42bdb9016ec80`
+  `6f1e4bd48023e639dbdca3fa16beaffcefe2903fdace7cb45a1e5a0a7295acd8`
 
 The upstream index publishes the size and SHA-1. Pilot additionally requires
 the independently computed SHA-256 above. Fetching fails before extraction if
@@ -210,11 +210,13 @@ Pilot.app/
 ```
 
 The manifest, not ad hoc build-script conditionals, defines required helpers.
-Helper bundle names come from the manifest rather than from the app's
-executable name: ChromiumKit passes the base helper path to CEF explicitly
-(`browser_subprocess_path`), so the `Pilot Helper` bundles keep working inside
-`Pilot.app`, and renaming them is a ChromiumKit lock change with its own
-immutable runtime release rather than an app-target setting.
+Helper bundle names match Pilot's executable name (`Pilot Helper.app`,
+`Pilot Helper (Renderer).app`, `Pilot Helper (GPU).app`, and sibling roles) so
+CEF performs its native macOS role-specific helper resolution with per-role
+entitlements (`browser_subprocess_path` is left unset because setting it forces
+all child roles onto the single entitlement-free base helper). Renaming the
+helpers is a ChromiumKit lock change with its own immutable runtime release
+rather than an app-target setting.
 Archive validation rejects missing helpers, unexpected helpers, mismatched
 architectures, incorrect bundle identifiers, unsafe entitlements, invalid
 signatures, and production sandbox-disable switches.

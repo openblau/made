@@ -3,9 +3,9 @@ import SwiftData
 import Testing
 @testable import Pilot
 
-/// Pinning appends to the end of the pinned section; unpinning jumps to the
-/// top of the unpinned section. The two directions are deliberately not
-/// symmetric, so both are covered here.
+/// Pinning appends to the end of the pinned section. Unpinning restores the
+/// saved sidebar location, while workspaces pinned before locations were
+/// recorded return to the top of the unpinned section.
 @Suite("Workspace pin ordering", .serialized)
 @MainActor
 struct WorkspacePinOrderingTests {
@@ -26,17 +26,26 @@ struct WorkspacePinOrderingTests {
         #expect(names(ofPinned: true, in: store) == ["Alpha", "Beta", "Gamma"])
     }
 
-    @Test("Unpinning moves to the top of the unpinned section")
-    func unpinningPrependsToUnpinnedSection() throws {
+    @Test("Unpinning restores the previous top-level position")
+    func unpinningRestoresTopLevelPosition() throws {
         let fixture = try makeFixture(names: ["Alpha", "Beta", "Gamma"])
         let store = fixture.store
 
-        store.togglePin(fixture.workspaces[0]) // Alpha pinned
-        store.togglePin(fixture.workspaces[0]) // Alpha unpinned again
+        store.togglePin(fixture.workspaces[1])
+        store.togglePin(fixture.workspaces[1])
 
-        // Alpha returns above Beta and Gamma, which were never pinned.
         #expect(names(ofPinned: false, in: store) == ["Alpha", "Beta", "Gamma"])
         #expect(names(ofPinned: true, in: store).isEmpty)
+    }
+
+    @Test("Unpinning a previously pinned workspace without a saved location uses the top")
+    func unpinningWithoutSavedLocationPrepends() throws {
+        let fixture = try makeFixture(names: ["Alpha", "Beta", "Gamma"])
+        fixture.workspaces[2].isPinned = true
+
+        fixture.store.togglePin(fixture.workspaces[2])
+
+        #expect(names(ofPinned: false, in: fixture.store) == ["Gamma", "Alpha", "Beta"])
     }
 
     @Test("Pinned workspaces sort ahead of unpinned ones")
@@ -49,7 +58,30 @@ struct WorkspacePinOrderingTests {
         #expect(store.workspaces.map(\.name) == ["Gamma", "Alpha", "Beta"])
     }
 
-    @Test("Moving groups never moves them above Pinned and unpinning returns to the top")
+    @Test("Unpinning restores the previous group and member position after reopening")
+    func unpinningRestoresPersistedGroupLocation() throws {
+        let fixture = try makeFixture(names: ["Alpha", "Beta", "Gamma", "Delta"])
+        let suite = "WorkspacePinOrderingTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let groups = WorkspaceGroups(defaults: defaults)
+        let store = WorkspaceStore(modelContext: fixture.container.mainContext, workspaceGroups: groups)
+        let group = groups.add(name: "Project", workspaceIDs: store.unpinnedWorkspaceIDs)
+        store.moveWorkspace(fixture.workspaces[1], toGroup: group)
+        store.moveWorkspace(fixture.workspaces[2], toGroup: group)
+        store.moveWorkspace(fixture.workspaces[3], toGroup: group, at: 1)
+
+        store.togglePin(fixture.workspaces[1])
+        let restoredGroups = WorkspaceGroups(defaults: defaults)
+        let restoredStore = WorkspaceStore(modelContext: fixture.container.mainContext, workspaceGroups: restoredGroups)
+        restoredStore.togglePin(fixture.workspaces[1])
+
+        let ids = fixture.workspaces.map(\.id)
+        #expect(restoredGroups.group(group)?.workspaceIDs == [ids[1], ids[3], ids[2]])
+        #expect(names(ofPinned: false, in: restoredStore) == ["Alpha", "Beta", "Delta", "Gamma"])
+    }
+
+    @Test("Moving groups never moves them above Pinned and unpinning restores its position")
     func groupsStayBelowPinned() throws {
         let fixture = try makeFixture(names: ["Alpha", "Beta", "Gamma"])
         let suite = "WorkspacePinOrderingTests.\(UUID().uuidString)"

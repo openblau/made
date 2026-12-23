@@ -1,5 +1,8 @@
 import Darwin
 import Foundation
+#if os(macOS)
+import Security
+#endif
 
 public enum DashboardSnapshotStoreError: Error, Equatable {
     case appGroupUnavailable(String)
@@ -8,6 +11,25 @@ public enum DashboardSnapshotStoreError: Error, Equatable {
 
 public struct DashboardSnapshotStore: Sendable {
     public static let maxSnapshotBytes = 512 * 1_024
+
+    /// Resolved macOS App Group shared between `Pilot` and `PilotWidgets`.
+    /// Uses the signed `com.apple.security.application-groups` entitlement so
+    /// team-prefixed Developer ID builds (`<TeamID>.app.blau.pilot`) and ad-hoc
+    /// CI builds stay aligned without requiring a provisioning profile.
+    public static let pilotAppGroup: String = {
+        #if os(macOS)
+        if let task = SecTaskCreateFromSelf(nil),
+           let value = SecTaskCopyValueForEntitlement(
+               task,
+               "com.apple.security.application-groups" as CFString,
+               nil
+           ) as? [String],
+           let group = value.first(where: { !$0.isEmpty }) {
+            return group
+        }
+        #endif
+        return "K78G42H4U2.app.blau.pilot"
+    }()
 
     public let appGroup: String?
     private let directory: URL?

@@ -39,12 +39,12 @@ final class SimulatorPaneViewController: CapturePaneController {
             present(key: "tooling") {
                 CapturePaneMessage("Full Xcode Required", symbol: "wrench.and.screwdriver",
                     detail: "The iOS Simulator needs a full Xcode install. Install Xcode, then run:\nsudo xcode-select -s /Applications/Xcode.app/Contents/Developer",
-                    dark: true, actions: [CapturePaneAction(title: "Refresh", symbol: "arrow.clockwise", perform: { [weak self] in self?.session.refreshDevices() })])
+                    actions: [CapturePaneAction(title: "Refresh", symbol: "arrow.clockwise", perform: { [weak self] in self?.session.refreshDevices() })])
             }
         case .booting(let name):
-            present(key: "booting-\(name)") { CapturePaneMessage("Booting \(name)…", symbol: "iphone", loading: true, dark: true) }
+            present(key: "booting-\(name)") { CapturePaneMessage("Booting \(name)…", symbol: "iphone", loading: true) }
         case .starting(let name):
-            present(key: "starting-\(name)") { CapturePaneMessage("Connecting to \(name)…", symbol: "iphone", loading: true, dark: true) }
+            present(key: "starting-\(name)") { CapturePaneMessage("Connecting to \(name)…", symbol: "iphone", loading: true) }
         case .failed(let message):
             let canRetry = session.canRetry
             present(key: "failed-\(message)-\(canRetry)") {
@@ -53,7 +53,7 @@ final class SimulatorPaneViewController: CapturePaneController {
                     actions.append(CapturePaneAction(title: "Retry", symbol: "arrow.clockwise", perform: { [weak self] in self?.session.retry() }))
                 }
                 actions.append(CapturePaneAction(title: "Back to Devices", symbol: "list.bullet", perform: { [weak self] in self?.session.chooseAnotherDevice() }))
-                return CapturePaneMessage("Simulator Unavailable", symbol: "exclamationmark.triangle", detail: message, dark: true, actions: actions)
+                return CapturePaneMessage("Simulator Unavailable", symbol: "exclamationmark.triangle", detail: message, actions: actions)
             }
         }
     }

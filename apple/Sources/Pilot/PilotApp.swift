@@ -1,4 +1,5 @@
 import AppKit
+import OSLog
 import Sparkle
 import SwiftData
 
@@ -6,6 +7,7 @@ import SwiftData
 @MainActor
 final class PilotApp {
     private static let cachedHostDisplayNameKey = "pilot.cachedHostDisplayName"
+    private static let updaterLogger = Logger(subsystem: "app.blau.pilot", category: "Updater")
 
     let modelContainer: ModelContainer
     let preferences: UserDefaults
@@ -140,6 +142,8 @@ final class PilotApp {
     private var didSchedulePostLaunch = false
     private var postLaunchTask: Task<Void, Never>?
     var syncTimer: Timer?
+    var observedWalkieWorkspaceID: UUID?
+    var lastWalkieDetailSnapshot: WorkspaceDetailSnapshot?
     var mainWindow: PilotWindowController?
     var extensionWindow: PilotWindowController?
     private var settingsWindow: NSWindowController?
@@ -578,7 +582,11 @@ final class PilotApp {
               !UserDefaults.standard.bool(forKey: "demoMode") else { return }
         didStartServices = true
         PilotAppDelegate.ensureChromiumIntegrationInstalled()
-        try? updaterController.updater.start()
+        do {
+            try updaterController.updater.start()
+        } catch {
+            Self.updaterLogger.error("Failed to start Sparkle updater: \(error.localizedDescription, privacy: .public)")
+        }
         RepositoryPollingEnvironmentMonitor.shared.start()
         headphoneDetector.start()
         actionWatcher.start(store: store)
@@ -663,6 +671,8 @@ final class PilotApp {
                 sendLocalDeviceStatus(); secureIdentity.refreshPeer(); secureIdentity.announce()
             } else {
                 walkieDeliveryQueue.reset()
+                observedWalkieWorkspaceID = nil
+                lastWalkieDetailSnapshot = nil
             }
         }
         let audioDescription = String(describing: headphoneDetector.audioOutput)

@@ -192,18 +192,25 @@ final class MockupLightPad: NSView {
         NSColor(white: 0.08, alpha: 1).setFill()
         NSBezierPath(roundedRect: device, xRadius: width * 0.16, yRadius: width * 0.16).fill()
         context.restoreGState()
-        guard shadow.isVisible else { return }
-        let centre = CGPoint(x: bounds.minX + shadow.lightX * bounds.width, y: bounds.minY + shadow.lightY * bounds.height)
-        let knob = CGRect(x: centre.x - Self.knob / 2, y: centre.y - Self.knob / 2, width: Self.knob, height: Self.knob)
-        NSColor(white: 1, alpha: 0.92).setFill()
-        NSBezierPath(ovalIn: knob).fill()
-        NSColor(white: 0, alpha: 0.25).setStroke()
-        NSBezierPath(ovalIn: knob.insetBy(dx: 0.5, dy: 0.5)).stroke()
-        if let sun = NSImage(systemSymbolName: "sun.max.fill", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 13, weight: .semibold).applying(.init(paletteColors: [.black]))) {
-            sun.draw(in: CGRect(x: centre.x - sun.size.width / 2, y: centre.y - sun.size.height / 2,
-                                width: sun.size.width, height: sun.size.height))
+        if shadow.isVisible {
+            let centre = CGPoint(x: bounds.minX + shadow.lightX * bounds.width, y: bounds.minY + shadow.lightY * bounds.height)
+            let knob = CGRect(x: centre.x - Self.knob / 2, y: centre.y - Self.knob / 2, width: Self.knob, height: Self.knob)
+            NSColor(white: 1, alpha: 0.92).setFill()
+            NSBezierPath(ovalIn: knob).fill()
+            NSColor(white: 0, alpha: 0.25).setStroke()
+            NSBezierPath(ovalIn: knob.insetBy(dx: 0.5, dy: 0.5)).stroke()
+            if let sun = NSImage(systemSymbolName: "sun.max.fill", accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 13, weight: .semibold).applying(.init(paletteColors: [.black]))) {
+                sun.draw(in: CGRect(x: centre.x - sun.size.width / 2, y: centre.y - sun.size.height / 2,
+                                    width: sun.size.width, height: sun.size.height))
+            }
         }
+        PilotSurfaceStroke.color(appearance: effectiveAppearance).setStroke()
+        let inset = PilotSurfaceStroke.width / 2
+        let border = NSBezierPath(roundedRect: bounds.insetBy(dx: inset, dy: inset),
+                                  xRadius: max(0, 10 - inset), yRadius: max(0, 10 - inset))
+        border.lineWidth = PilotSurfaceStroke.width
+        border.stroke()
     }
 
     override func mouseDown(with event: NSEvent) { moveLight(event) }

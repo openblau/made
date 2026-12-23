@@ -5,7 +5,10 @@ import Observation
 class RRBackgroundView: NSView {
     var fillColor: NSColor = PilotPageLayout.backgroundColor { didSet { needsDisplay = true } }
     var usesMaterial = false { didSet { updateMaterial() } }
+    var borderColor: NSColor = .separatorColor { didSet { borderOverlay?.borderColor = borderColor } }
+    var borderWidth: CGFloat? { didSet { borderOverlay?.lineWidth = borderWidth } }
     private var material: PilotMaterialView?
+    private var borderOverlay: PilotSurfaceBorderView?
     override var isOpaque: Bool { !usesMaterial }
     override func draw(_ dirtyRect: NSRect) {
         guard !usesMaterial else { return }
@@ -14,7 +17,9 @@ class RRBackgroundView: NSView {
     }
     override func layout() {
         super.layout()
-        material?.cornerRadius = layer?.cornerRadius ?? LiquidGlassMetrics.Radius.card
+        let radius = layer?.cornerRadius ?? LiquidGlassMetrics.Radius.card
+        material?.cornerRadius = radius
+        borderOverlay?.cornerRadius = radius
     }
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
@@ -22,13 +27,26 @@ class RRBackgroundView: NSView {
     }
     private func updateMaterial() {
         if usesMaterial {
-            let material = self.material ?? PilotMaterialView(content: NSView(), cornerRadius: layer?.cornerRadius ?? LiquidGlassMetrics.Radius.card)
+            let radius = layer?.cornerRadius ?? LiquidGlassMetrics.Radius.card
+            let material = self.material ?? PilotMaterialView(content: NSView(), cornerRadius: radius)
+            material.showsBorder = false
             self.material = material
             material.frame = bounds
             material.autoresizingMask = [.width, .height]
             if material.superview !== self { addSubview(material, positioned: .below, relativeTo: nil) }
+            let border = self.borderOverlay ?? PilotSurfaceBorderView(
+                cornerRadius: radius, borderColor: borderColor, lineWidth: borderWidth
+            )
+            self.borderOverlay = border
+            border.cornerRadius = radius
+            border.borderColor = borderColor
+            border.lineWidth = borderWidth
+            border.frame = bounds
+            border.autoresizingMask = [.width, .height]
+            if border.superview !== self { addSubview(border, positioned: .above, relativeTo: nil) }
         } else {
             material?.removeFromSuperview()
+            borderOverlay?.removeFromSuperview()
         }
         needsDisplay = true
     }

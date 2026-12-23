@@ -158,6 +158,14 @@ enum DroneBootstrapManifest {
         return result
     }
 
+    static func defaultRunnerEnvironment(
+        base: [String: String] = ProcessInfo.processInfo.environment
+    ) -> [String: String] {
+        var environment = base
+        environment["PATH"] = defaultSearchPaths(environment: base).joined(separator: ":")
+        return environment
+    }
+
     /// Locates an executable regular file (following symlinks) named `binary` across `searchPaths`.
     static func locateExecutable(_ binary: String, in searchPaths: [String]) -> String? {
         guard isSafeBinaryName(binary) else { return nil }
@@ -415,6 +423,41 @@ enum DroneBootstrapError: Error, Equatable, Sendable {
     case versionQueryFailed(command: String, exitCode: Int32, output: String)
 }
 
+enum DroneBootstrapErrorFormatter {
+    static func describe(_ error: DroneBootstrapError) -> String {
+        switch error {
+        case .brewNotFound:
+            return "Homebrew ('brew') was not found on PATH; install Homebrew or pass --skip-brew-bundle"
+        case .invalidExecutable(let executable):
+            return "invalid bootstrap executable: \(executable)"
+        case .invalidTimeout:
+            return "invalid bootstrap timeout configuration"
+        case .unsafeManifestFile:
+            return "bootstrap manifest failed ownership or file-safety checks"
+        case .unsafeBrewfile:
+            return "Brewfile failed ownership, size, or file-safety checks"
+        case .corruptManifest:
+            return "bootstrap manifest is corrupt or has an unsupported schema version"
+        case .manifestTooLarge:
+            return "bootstrap manifest exceeds maximum allowed size"
+        case .commandLaunchFailed(let executable, let message):
+            return "failed to launch '\(executable)': \(message)"
+        case .commandTimedOut(let executable, _, let timeout):
+            return "bootstrap command '\(executable)' timed out after \(Int(timeout))s"
+        case .brewBundleFailed(let exitCode, let output):
+            if output.isEmpty {
+                return "brew bundle failed with exit code \(exitCode)"
+            }
+            return "brew bundle failed (exit \(exitCode)): \(output)"
+        case .versionQueryFailed(let command, let exitCode, let output):
+            if output.isEmpty {
+                return "'\(command)' failed with exit code \(exitCode)"
+            }
+            return "'\(command)' failed (exit \(exitCode)): \(output)"
+        }
+    }
+}
+
 enum DroneBootstrapOutcome: Equatable, Sendable {
     case bootstrapped(DroneBootstrapRecord)
     case alreadyBootstrapped(DroneBootstrapRecord)
@@ -530,7 +573,7 @@ struct DroneSystemBootstrapCommandRunner: DroneBootstrapCommandRunner {
 
     init(
         maxOutputBytes: Int = DroneBootstrapManifest.maxCommandOutputBytes,
-        baseEnvironment: [String: String] = ProcessInfo.processInfo.environment
+        baseEnvironment: [String: String] = DroneBootstrapManifest.defaultRunnerEnvironment()
     ) {
         self.maxOutputBytes = max(1_024, min(maxOutputBytes, 8 * 1_024 * 1_024))
         self.baseEnvironment = baseEnvironment

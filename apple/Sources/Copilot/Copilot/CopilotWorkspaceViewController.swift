@@ -35,7 +35,6 @@ final class CopilotWorkspaceViewController: UIViewController {
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemGroupedBackground
-        CopilotPanelBackground.install(in: view)
         view.accessibilityIdentifier = "kneeboard.workspace"
         navigationItem.largeTitleDisplayMode = .never
         inspectorButton.accessibilityLabel = "Inspector"
@@ -389,11 +388,17 @@ final class CopilotPaneView: UIView {
     private func updateBorderColor() {
         let selected = renderedState?.isSelected == true
         let contrast = traitCollection.accessibilityContrast == .high
-        let color: UIColor = selected ? .tintColor : .separator
+        let isDark = traitCollection.userInterfaceStyle == .dark
+        let restingAlpha = contrast
+            ? LiquidGlassMetrics.Stroke.increasedContrastOpacity
+            : (isDark ? LiquidGlassMetrics.Stroke.darkOpacity : LiquidGlassMetrics.Stroke.lightOpacity)
+        let color: UIColor = selected ? .tintColor : UIColor.label.withAlphaComponent(restingAlpha)
         icon.tintColor = selected ? .tintColor : .secondaryLabel
         glyph.tintColor = icon.tintColor
         layer.borderColor = color.resolvedColor(with: traitCollection).cgColor
-        layer.borderWidth = selected ? (contrast ? 3 : 1.5) : (contrast ? 1 : 0.5)
+        layer.borderWidth = selected
+            ? (contrast ? 3 : 1.5)
+            : (contrast ? LiquidGlassMetrics.Stroke.increasedContrastWidth : LiquidGlassMetrics.Stroke.width)
     }
 
     @objc private func paneTapped() { onSelect() }

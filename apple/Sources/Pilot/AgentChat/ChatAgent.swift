@@ -3,7 +3,7 @@ import Observation
 
 /// A coding agent the chat pane can drive over the Agent Client Protocol.
 ///
-/// Cursor, Grok, and Kimi speak ACP natively. Claude Code and Codex speak it through the
+/// Cursor, Grok, Kimi, and Antigravity speak ACP natively. Claude Code and Codex use the
 /// ACP project's adapters, which wrap the Claude Agent SDK and `codex
 /// app-server` and are pointed at the user's installed CLI so a chat session
 /// behaves — and caches — like that CLI's TUI.
@@ -13,6 +13,7 @@ enum ChatAgent: String, CaseIterable, Identifiable, Sendable {
     case codex
     case kimi
     case grok
+    case gemini
 
     var id: String { rawValue }
 
@@ -23,6 +24,7 @@ enum ChatAgent: String, CaseIterable, Identifiable, Sendable {
         case .codex: .codex
         case .kimi: .kimi
         case .grok: .grok
+        case .gemini: .gemini
         }
     }
 
@@ -75,6 +77,9 @@ enum ChatAgent: String, CaseIterable, Identifiable, Sendable {
         case .grok:
             LaunchPlan(executableName: "grok", arguments: ["agent", "stdio"], wrappedCLI: nil,
                        installCommand: "See https://docs.x.ai/build/overview to install Grok Build")
+        case .gemini:
+            LaunchPlan(executableName: "agy", arguments: ["acp"], wrappedCLI: nil,
+                       installCommand: "See https://antigravity.google/docs/cli to install Antigravity CLI")
         }
     }
 
@@ -87,6 +92,7 @@ enum ChatAgent: String, CaseIterable, Identifiable, Sendable {
         case .codex: "codex login"
         case .kimi: "kimi login"
         case .grok: "grok login"
+        case .gemini: "agy login"
         }
     }
 

@@ -661,6 +661,8 @@ private final class NotesCanvasView: NSView {
         toast.state = .active
         toast.wantsLayer = true
         toast.layer?.cornerRadius = 18
+        toast.layer?.masksToBounds = true
+        PilotSurfaceStroke.apply(to: toast.layer, cornerRadius: 18, appearance: effectiveAppearance)
         toast.isHidden = true
         toastLabel.alignment = .center
         toast.addSubview(toastLabel)
@@ -722,6 +724,11 @@ private final class NotesCanvasView: NSView {
         emptyLabel.font = .systemFont(ofSize: 20 * zoom, weight: .semibold)
         emptyCreateButton.font = .systemFont(ofSize: 13 * zoom)
         needsLayout = true
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        PilotSurfaceStroke.apply(to: toast.layer, cornerRadius: 18, appearance: effectiveAppearance)
     }
 
     override func draw(_ dirtyRect: NSRect) {

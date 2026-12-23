@@ -5,15 +5,65 @@ import CoreMediaIO
 import Foundation
 
 struct IOSCaptureDevice: Identifiable, Sendable, Equatable {
+    enum Readiness: Sendable, Equatable {
+        /// Published in CoreMediaIO and ready to stream immediately.
+        case ready
+        /// Physically connected on USB; unlock and tap Trust on the device.
+        case needsTrust
+        /// Physically connected and paired on USB; screen capture not yet published in CMIO.
+        case usbOnly
+        /// CoreMediaIO reports dead/streaming error; targeted USB re-enumeration can heal it.
+        case wedged
+    }
+
+    /// Stable canonical identifier: hardware UDID when known, else CoreMediaIO uniqueID.
     let id: String
     let name: String
     let modelID: String
+    /// Hardware UDID (`00008150-0011055E0240401C`) from IOKit/MobileDevice when known.
+    let udid: String?
+    /// Raw IOKit USB serial number (no hyphens), used for targeted per-device USB re-enumeration.
+    let usbSerial: String?
+    /// CoreMediaIO `AVCaptureDevice.uniqueID` when published by `iOSScreenCaptureAssistant`.
+    let cmioUniqueID: String?
+    /// Live CoreMediaIO `CMIOObjectID` when published.
+    let cmioObjectID: UInt32?
+    let readiness: Readiness
+
+    init(
+        id: String,
+        name: String,
+        modelID: String,
+        udid: String? = nil,
+        usbSerial: String? = nil,
+        cmioUniqueID: String? = nil,
+        cmioObjectID: UInt32? = nil,
+        readiness: Readiness = .ready
+    ) {
+        self.id = id
+        self.name = name
+        self.modelID = modelID
+        self.udid = udid
+        self.usbSerial = usbSerial
+        self.cmioUniqueID = cmioUniqueID ?? (udid == nil ? id : nil)
+        self.cmioObjectID = cmioObjectID
+        self.readiness = readiness
+    }
 
     var detail: String? {
-        let trimmedModel = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedModel.isEmpty,
-              trimmedModel.localizedCaseInsensitiveCompare(name) != .orderedSame else { return nil }
-        return trimmedModel
+        switch readiness {
+        case .needsTrust:
+            return "Unlock & tap Trust on device"
+        case .usbOnly:
+            return "Connected over USB · Waking capture"
+        case .wedged:
+            return "Reconnecting USB capture"
+        case .ready:
+            let trimmedModel = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedModel.isEmpty,
+                  trimmedModel.localizedCaseInsensitiveCompare(name) != .orderedSame else { return nil }
+            return trimmedModel
+        }
     }
 }
 

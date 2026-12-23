@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Render the native Pilot scene catalog without desktop capture permissions."""
+"""Render Pilot's fixture windows with the macOS compositor, without desktop capture permissions."""
 
 import argparse
 import html
@@ -102,15 +102,30 @@ def write_gallery(directory, manifest):
                      f'<figcaption>{html.escape(asset["scene"])} · {asset["appearance"]}</figcaption></figure>')
     (directory / "index.html").write_text('''<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>Pilot captures</title>
-<style>body{font:15px system-ui;margin:32px;background:#18191c;color:#eee}h1{font-size:28px}
-nav{display:flex;gap:12px;margin:24px 0}button{font:inherit;padding:8px 16px;cursor:pointer}
+<style>
+:root{color-scheme:light dark;font:15px system-ui;background:light-dark(#f2f5fa,#191b21);color:light-dark(#172333,#eef3f9)}
+body{max-width:1800px;margin:auto;padding:clamp(16px,3vw,48px)}
+h1{font-size:28px;margin:0}p,figcaption{color:light-dark(#485768,#bcc7d8)}
+nav{display:flex;gap:4px;margin:24px 0;border-radius:28px;padding:4px;width:fit-content;
+background:light-dark(#ffffffc0,#ffffff12);box-shadow:inset 0 0 0 1px #8290a338}
+button{font:inherit;padding:7px 18px;border:0;color:inherit;border-radius:22px;background:none;cursor:pointer}
+button[aria-pressed=true]{background:light-dark(#fff,#485261);box-shadow:0 1px 5px #10182024}
 main{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(560px,100%),1fr));gap:24px}
-figure{margin:0}img{display:block;width:100%;height:auto;border-radius:10px}figcaption{padding:12px 0;color:#aaa}
-[hidden]{display:none}</style><h1>Pilot captures</h1><p>Native panels · fictional project data · light and dark</p>
-<nav aria-label="Appearance"><button onclick="filter('all')">Both</button><button onclick="filter('light')">Light</button>
-<button onclick="filter('dark')">Dark</button></nav><main>''' + "\n".join(cards) + '''</main>
-<script>function filter(theme){document.querySelectorAll('figure').forEach(card=>{
-card.hidden=theme!=='all'&&card.dataset.theme!==theme})}</script></html>''')
+figure{margin:0}img{display:block;width:100%;height:auto;border-radius:1.7% / 2.55%;box-shadow:0 6px 22px #1321381c}
+figcaption{padding:12px 0;text-transform:capitalize}[hidden]{display:none}
+</style><h1>Pilot captures</h1><p>Native windows with fictional project data</p>
+<nav aria-label="Appearance"><button data-filter="all" aria-pressed="true">Both</button>
+<button data-filter="light" aria-pressed="false">Light</button>
+<button data-filter="dark" aria-pressed="false">Dark</button></nav><main>''' + "\n".join(cards) + '''</main>
+<script>
+const buttons=document.querySelectorAll('button');
+buttons.forEach(button=>button.onclick=()=>{
+  const theme=button.dataset.filter;
+  document.documentElement.style.colorScheme=theme==='all'?'light dark':theme;
+  buttons.forEach(item=>item.setAttribute('aria-pressed',String(item===button)));
+  document.querySelectorAll('figure').forEach(card=>card.hidden=theme!=='all'&&card.dataset.theme!==theme);
+});
+</script></html>''')
 
 
 def main():

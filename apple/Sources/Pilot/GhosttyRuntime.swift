@@ -1,6 +1,7 @@
 import AppKit
 import GhosttyKit
 import Synchronization
+import UniformTypeIdentifiers
 
 // MARK: - Ghostty App Singleton
 
@@ -36,6 +37,9 @@ final class GhosttyRuntime: @unchecked Sendable {
         let onNeedsDisplay: @Sendable () -> Void
         let onWorkingDirectoryDidChange: @Sendable (String) -> Void
         let onBellDidRing: @Sendable () -> Void
+        let onMouseShapeDidChange: @Sendable (ghostty_action_mouse_shape_e) -> Void
+        let onMouseOverLinkDidChange: @Sendable (String?) -> Void
+        let onOpenURL: @Sendable (String, ghostty_action_open_url_kind_e) -> Void
     }
 
     private static let libraryInitialized = Mutex(false)
@@ -57,7 +61,7 @@ final class GhosttyRuntime: @unchecked Sendable {
         return loaded
     }
 
-    private static func ensureLibraryInitialized() {
+    static func ensureLibraryInitialized() {
         let shouldInit = libraryInitialized.withLock { initialized in
             if initialized { return false }
             initialized = true
@@ -75,22 +79,39 @@ final class GhosttyRuntime: @unchecked Sendable {
         }
     }
     static let shared = GhosttyRuntime()
-    static let terminalBackgroundColor = PilotPageCard.darkFillColor
-    static let terminalBackgroundHex = "#" + String(repeating: String(format: "%02x", PilotPageCard.darkFillChannel), count: 3)
-    static var terminalOverrideConfig: String {
-        """
-        background = \(terminalBackgroundHex)
+    // Ghostty still needs logical background/foreground colors for terminal
+    // queries, selection and ANSI contrast. Only its default background is
+    // transparent. Explicit cell fills (editors, diffs) remain intact. The
+    // backing pane supplies both the material and its accessibility fallback.
+    static func terminalOverrideConfig(dark: Bool) -> String {
+        // Ghostty's contrast shader sees black behind transparent pixels.
+        // Supply readable ANSI text colors for a light pane directly.
+        let lightPalette = [
+            "20242c", "ac2635", "176033", "775106", "134da0", "823997", "006069", "f3f5fa",
+            "4e5664", "bb3141", "117042", "8a5700", "125bb6", "913da5", "006c73", "ffffff",
+        ]
+        let colors = lightPalette.enumerated().map { "palette = \($0.offset)=#\($0.element)" }
+        return """
+        background = \(dark ? "#24262a" : "#f4f6fa")
+        foreground = \(dark ? "#ebeef3" : "#1b2029")
+        background-opacity = 0
+        background-opacity-cells = false
+        minimum-contrast = \(dark ? "4.5" : "1")
+        \(dark ? "" : colors.joined(separator: "\n"))
         macos-option-as-alt = true
         mouse-scroll-multiplier = precision:1,discrete:1
         mouse-shift-capture = never
+        link-url = true
+        link-previews = true
         """
     }
+    let initialDark = NSAppearance.currentDrawing().bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
     private static let defaultTerminalFontSizePoints: CGFloat = 13.0
     private static let nativeDisplayModeFlag: UInt32 = 0x02000000
     private static let displaySizeCache = Mutex<[CGDirectDisplayID: CGSize]>([:])
 
     private(set) var app: ghostty_app_t?
-    private(set) var config: ghostty_config_t?
+    private var baseConfig: ghostty_config_t?
     private(set) var baseFontSizePoints: CGFloat = 13.0
     private let surfaceHandlers = Mutex<[UInt: SurfaceHandlers]>([:])
 
@@ -111,12 +132,17 @@ final class GhosttyRuntime: @unchecked Sendable {
         // Initialize the Ghostty library
         Self.ensureLibraryInitialized()
 
-        // Create and finalize config
-        guard let cfg = ghostty_config_new() else { return }
-        ghostty_config_load_default_files(cfg)
+        // Keep a pristine copy for appearance and zoom changes. Cloning a
+        // light override would carry its ANSI colors over into dark mode.
+        guard let base = ghostty_config_new() else { return }
+        ghostty_config_load_default_files(base)
+        baseConfig = base
+        guard let cfg = ghostty_config_clone(base) else { return }
+        defer { ghostty_config_free(cfg) }
 
-        // Force a stable dark terminal background regardless of macOS appearance.
-        let bgConfigPath = Self.writeBackgroundConfig()
+        let bgConfigPath = Self.writeOverrideConfig(
+            named: "ghostty-bg-\(UUID().uuidString)", content: Self.terminalOverrideConfig(dark: initialDark)
+        )
         if let bgConfigPath {
             bgConfigPath.withCString { path in
                 ghostty_config_load_file(cfg, path)
@@ -124,7 +150,6 @@ final class GhosttyRuntime: @unchecked Sendable {
         }
 
         ghostty_config_finalize(cfg)
-        self.config = cfg
         self.baseFontSizePoints = Self.resolvedBaseFontSize(from: cfg)
 
         // Clean up temp file
@@ -216,26 +241,20 @@ final class GhosttyRuntime: @unchecked Sendable {
         baseFontSizePoints * Self.displayModeFontScale(for: screen) * userZoomFactor
     }
 
-    func updatedConfig(overridingFontSize fontSize: CGFloat) -> ghostty_config_t? {
-        guard let config, let updatedConfig = ghostty_config_clone(config) else { return nil }
+    func updatedConfig(fontSize: CGFloat, dark: Bool) -> ghostty_config_t? {
+        guard let baseConfig, let updatedConfig = ghostty_config_clone(baseConfig) else { return nil }
 
-        let overridePath = Self.writeOverrideConfig(
-            named: "ghostty-font-\(ProcessInfo.processInfo.processIdentifier)-\(UUID().uuidString)",
-            content: "font-size = \(String(format: "%.2f", fontSize))\n"
-        )
-
-        if let overridePath {
-            overridePath.withCString { path in
-                ghostty_config_load_file(updatedConfig, path)
-            }
+        let size = String(format: "%.2f", fontSize)
+        guard let overridePath = Self.writeOverrideConfig(
+            named: "ghostty-surface-\(UUID().uuidString)",
+            content: Self.terminalOverrideConfig(dark: dark) + "\nfont-size = \(size)\n"
+        ) else {
+            ghostty_config_free(updatedConfig)
+            return nil
         }
-
+        defer { try? FileManager.default.removeItem(atPath: overridePath) }
+        overridePath.withCString { ghostty_config_load_file(updatedConfig, $0) }
         ghostty_config_finalize(updatedConfig)
-
-        if let overridePath {
-            try? FileManager.default.removeItem(atPath: overridePath)
-        }
-
         return updatedConfig
     }
 
@@ -321,8 +340,49 @@ final class GhosttyRuntime: @unchecked Sendable {
                 handler.onBellDidRing()
             }
             return true
-        case GHOSTTY_ACTION_SET_TITLE, GHOSTTY_ACTION_CELL_SIZE, GHOSTTY_ACTION_MOUSE_SHAPE,
-             GHOSTTY_ACTION_MOUSE_VISIBILITY, GHOSTTY_ACTION_MOUSE_OVER_LINK,
+        case GHOSTTY_ACTION_MOUSE_SHAPE:
+            guard target.tag == GHOSTTY_TARGET_SURFACE else { return true }
+            let surfaceID = UInt(bitPattern: target.target.surface)
+            if let handler = GhosttyRuntime.shared.surfaceHandler(for: surfaceID) {
+                handler.onMouseShapeDidChange(action.action.mouse_shape)
+            }
+            return true
+        case GHOSTTY_ACTION_MOUSE_OVER_LINK:
+            guard target.tag == GHOSTTY_TARGET_SURFACE else { return true }
+            let surfaceID = UInt(bitPattern: target.target.surface)
+            let url = decodeUTF8(
+                pointer: action.action.mouse_over_link.url,
+                length: Int(action.action.mouse_over_link.len)
+            )
+            if let handler = GhosttyRuntime.shared.surfaceHandler(for: surfaceID) {
+                handler.onMouseOverLinkDidChange(url)
+            }
+            return true
+        case GHOSTTY_ACTION_OPEN_URL:
+            let openURL = action.action.open_url
+            guard let rawURL = decodeUTF8(pointer: openURL.url, length: Int(openURL.len)) else {
+                return false
+            }
+            let kind = openURL.kind
+            if target.tag == GHOSTTY_TARGET_SURFACE {
+                let surfaceID = UInt(bitPattern: target.target.surface)
+                if let handler = GhosttyRuntime.shared.surfaceHandler(for: surfaceID) {
+                    handler.onOpenURL(rawURL, kind)
+                    return true
+                }
+            }
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    _ = GhosttyTerminalLinkOpener.open(rawURL, kind: kind, workingDirectory: nil)
+                }
+            } else {
+                DispatchQueue.main.async {
+                    _ = GhosttyTerminalLinkOpener.open(rawURL, kind: kind, workingDirectory: nil)
+                }
+            }
+            return true
+        case GHOSTTY_ACTION_SET_TITLE, GHOSTTY_ACTION_CELL_SIZE,
+             GHOSTTY_ACTION_MOUSE_VISIBILITY,
              GHOSTTY_ACTION_RENDERER_HEALTH,
              GHOSTTY_ACTION_SCROLLBAR, GHOSTTY_ACTION_COLOR_CHANGE,
              GHOSTTY_ACTION_CONFIG_CHANGE:
@@ -332,13 +392,14 @@ final class GhosttyRuntime: @unchecked Sendable {
         }
     }
 
-    /// Writes a temporary Ghostty config file that forces a consistent dark
-    /// terminal background to avoid light empty regions in terminal panes.
-    private static func writeBackgroundConfig() -> String? {
-        return writeOverrideConfig(
-            named: "ghostty-bg-\(ProcessInfo.processInfo.processIdentifier)",
-            content: terminalOverrideConfig
-        )
+    /// Ghostty's `open_url` and `mouse_over_link` slices carry explicit byte
+    /// lengths and are not guaranteed to be NUL-terminated. Copy them
+    /// synchronously before returning from `action_cb`.
+    private static func decodeUTF8(pointer: UnsafePointer<CChar>?, length: Int) -> String? {
+        guard let pointer, length > 0 else { return nil }
+        return pointer.withMemoryRebound(to: UInt8.self, capacity: length) { bytes in
+            String(decoding: UnsafeBufferPointer(start: bytes, count: length), as: UTF8.self)
+        }
     }
 
     private static func writeOverrideConfig(named name: String, content: String) -> String? {
@@ -464,6 +525,512 @@ final class GhosttyRuntime: @unchecked Sendable {
 
     deinit {
         if let app { ghostty_app_free(app) }
-        if let config { ghostty_config_free(config) }
+        if let baseConfig { ghostty_config_free(baseConfig) }
+    }
+}
+
+// MARK: - Terminal Links & Cursors
+
+enum GhosttyTerminalLinkPolicy {
+    /// Modifiers Ghostty requires to resolve/open a link under the pointer.
+    /// Pilot's local tmux panes enable `mouse on` with `mouse-shift-capture = never`,
+    /// so Ghostty needs `SHIFT` to bypass application mouse capture and strips
+    /// `SHIFT` before checking for `SUPER`.
+    static func linkProbeModifiers(isMouseCaptured: Bool) -> ghostty_input_mods_e {
+        if isMouseCaptured {
+            return ghostty_input_mods_e(rawValue: GHOSTTY_MODS_SUPER.rawValue | GHOSTTY_MODS_SHIFT.rawValue)
+        }
+        return GHOSTTY_MODS_SUPER
+    }
+
+    /// Plain hover and ⌘-hover highlight links and show a pointing-hand cursor.
+    /// Holding Shift, Control, or Option (or dragging with a button pressed)
+    /// keeps normal terminal selection and mouse reporting behavior.
+    static func shouldProbeLinkOnHover(
+        modifierFlags: NSEvent.ModifierFlags,
+        pressedMouseButtons: Int
+    ) -> Bool {
+        guard pressedMouseButtons == 0 else { return false }
+        return modifierFlags.isDisjoint(with: [.shift, .control, .option])
+    }
+
+    /// Single non-dragged clicks open links with no modifiers, ⌘, or ⇧⌘.
+    /// Plain ⇧-click (without ⌘), Control/Option clicks, drags, and multi-clicks
+    /// stay reserved for text selection and terminal mouse events.
+    static func shouldAttemptLinkClick(
+        clickCount: Int,
+        dragDistance: Double,
+        modifierFlags: NSEvent.ModifierFlags
+    ) -> Bool {
+        guard clickCount == 1,
+              dragDistance < GhosttyCapturedMouseSelectionPolicy.dragThreshold else {
+            return false
+        }
+        guard modifierFlags.isDisjoint(with: [.control, .option]) else {
+            return false
+        }
+        if modifierFlags.contains(.shift) && !modifierFlags.contains(.command) {
+            return false
+        }
+        return true
+    }
+}
+
+enum GhosttyTerminalLinkOpener {
+    private static let blockedSchemes: Set<String> = ["javascript", "data", "vbscript"]
+
+    /// Resolves a raw terminal link target (OSC 8 URI, matched plain URL, or
+    /// local file path) into a safe URL suitable for `NSWorkspace.shared.open`.
+    static func resolveURL(
+        from raw: String,
+        workingDirectory: String?,
+        localHostName: String = ProcessInfo.processInfo.hostName,
+        fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
+    ) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+
+        if let scheme = leadingScheme(in: trimmed) {
+            if blockedSchemes.contains(scheme) { return nil }
+            if scheme == "file" {
+                return resolveFileURI(trimmed, localHostName: localHostName, fileExists: fileExists)
+            }
+            return resolveExternalURI(trimmed)
+        }
+
+        return resolveLocalPath(trimmed, workingDirectory: workingDirectory, fileExists: fileExists)
+    }
+
+    @MainActor
+    @discardableResult
+    static func open(
+        _ raw: String,
+        kind: ghostty_action_open_url_kind_e,
+        workingDirectory: String?
+    ) -> Bool {
+        guard let url = resolveURL(from: raw, workingDirectory: workingDirectory) else {
+            return false
+        }
+        return openResolvedURL(url, kind: kind)
+    }
+
+    @MainActor
+    private static func openResolvedURL(_ url: URL, kind: ghostty_action_open_url_kind_e) -> Bool {
+        let workspace = NSWorkspace.shared
+        if url.isFileURL,
+           kind == GHOSTTY_ACTION_OPEN_URL_KIND_TEXT,
+           workspace.urlForApplication(toOpen: url) == nil,
+           let textApp = workspace.urlForApplication(toOpen: .plainText) {
+            workspace.open([url], withApplicationAt: textApp, configuration: NSWorkspace.OpenConfiguration())
+            return true
+        }
+        if workspace.open(url) {
+            return true
+        }
+        var isDirectory = ObjCBool(false)
+        if url.isFileURL,
+           FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
+           !isDirectory.boolValue,
+           let textApp = workspace.urlForApplication(toOpen: .plainText) {
+            workspace.open([url], withApplicationAt: textApp, configuration: NSWorkspace.OpenConfiguration())
+            return true
+        }
+        return false
+    }
+
+    private static func leadingScheme(in value: String) -> String? {
+        guard let colon = value.firstIndex(of: ":") else { return nil }
+        let candidate = value[..<colon]
+        guard candidate.count >= 2,
+              let first = candidate.unicodeScalars.first,
+              (first >= "A" && first <= "Z") || (first >= "a" && first <= "z") else {
+            return nil
+        }
+        for scalar in candidate.unicodeScalars.dropFirst() {
+            let valid = (scalar >= "A" && scalar <= "Z")
+                || (scalar >= "a" && scalar <= "z")
+                || (scalar >= "0" && scalar <= "9")
+                || scalar == "+" || scalar == "-" || scalar == "."
+            if !valid { return nil }
+        }
+        let remainder = value[value.index(after: colon)...]
+        // Distinguish bare `Filename:42` / `Filename:42:10` references from
+        // opaque URI schemes such as `mailto:user@example.com`.
+        if !remainder.hasPrefix("//"), isLineColumnSuffix(remainder) {
+            return nil
+        }
+        return candidate.lowercased()
+    }
+
+    private static func isLineColumnSuffix(_ value: Substring) -> Bool {
+        guard !value.isEmpty else { return false }
+        let parts = value.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count == 1 || parts.count == 2 else { return false }
+        return parts.allSatisfy { !$0.isEmpty && $0.allSatisfy(\.isASCII) && $0.allSatisfy(\.isNumber) }
+    }
+
+    private static func resolveFileURI(
+        _ raw: String,
+        localHostName: String,
+        fileExists: (String) -> Bool
+    ) -> URL? {
+        if let components = URLComponents(string: raw),
+           components.scheme?.lowercased() == "file" {
+            let host = components.host ?? ""
+            let decodedPath = components.path
+            guard isAllowedLocalFileHost(host, localHostName: localHostName),
+                  decodedPath.hasPrefix("/") else {
+                return nil
+            }
+            if let fragment = components.fragment, !fragment.isEmpty {
+                let literalWithFragment = decodedPath + "#" + fragment
+                if !fileExists(decodedPath), fileExists(literalWithFragment) {
+                    return URL(fileURLWithPath: literalWithFragment)
+                }
+            }
+            let resolvedPath = stripLineSuffixIfNeeded(decodedPath, fileExists: fileExists)
+            return URL(fileURLWithPath: resolvedPath)
+        }
+
+        let afterScheme = raw.dropFirst("file:".count)
+        let host: String
+        let rawPathWithExtras: String
+        if afterScheme.hasPrefix("//") {
+            let remainder = afterScheme.dropFirst(2)
+            guard let slashIndex = remainder.firstIndex(of: "/") else { return nil }
+            host = String(remainder[..<slashIndex])
+            rawPathWithExtras = String(remainder[slashIndex...])
+        } else if afterScheme.hasPrefix("/") {
+            host = ""
+            rawPathWithExtras = String(afterScheme)
+        } else {
+            return nil
+        }
+
+        guard isAllowedLocalFileHost(host, localHostName: localHostName) else { return nil }
+        let decodedFull = rawPathWithExtras.removingPercentEncoding ?? rawPathWithExtras
+        if fileExists(decodedFull) {
+            return URL(fileURLWithPath: decodedFull)
+        }
+        let strippedExtras = rawPathWithExtras.split(
+            maxSplits: 1,
+            omittingEmptySubsequences: false,
+            whereSeparator: { $0 == "#" || $0 == "?" }
+        ).first.map(String.init) ?? rawPathWithExtras
+        let decodedPath = strippedExtras.removingPercentEncoding ?? strippedExtras
+        guard decodedPath.hasPrefix("/") else { return nil }
+        let resolvedPath = stripLineSuffixIfNeeded(decodedPath, fileExists: fileExists)
+        return URL(fileURLWithPath: resolvedPath)
+    }
+
+    private static func isAllowedLocalFileHost(_ host: String, localHostName: String) -> Bool {
+        if host.isEmpty { return true }
+        let loweredHost = host.lowercased()
+        if loweredHost == "localhost" { return true }
+        let loweredLocal = localHostName.lowercased()
+        if !loweredLocal.isEmpty, loweredHost == loweredLocal { return true }
+        let shortHost = loweredHost.hasSuffix(".local")
+            ? String(loweredHost.dropLast(".local".count))
+            : loweredHost
+        let shortLocal = loweredLocal.hasSuffix(".local")
+            ? String(loweredLocal.dropLast(".local".count))
+            : loweredLocal
+        return !shortLocal.isEmpty && shortHost == shortLocal
+    }
+
+    private static func resolveExternalURI(_ raw: String) -> URL? {
+        let url = URL(string: raw) ?? URL(string: raw, encodingInvalidCharacters: true)
+        guard let url,
+              let scheme = url.scheme?.lowercased(),
+              !blockedSchemes.contains(scheme) else {
+            return nil
+        }
+        if scheme == "http" || scheme == "https" {
+            guard let host = url.host, !host.isEmpty else { return nil }
+        }
+        return url
+    }
+
+    private static func resolveLocalPath(
+        _ raw: String,
+        workingDirectory: String?,
+        fileExists: (String) -> Bool
+    ) -> URL? {
+        if raw.hasPrefix("/") || raw.hasPrefix("~/") {
+            let expandedRaw = NSString(string: raw).expandingTildeInPath
+            if fileExists(expandedRaw) {
+                return URL(fileURLWithPath: expandedRaw)
+            }
+            let stripped = stripFragmentAndQuery(expandedRaw)
+            let resolved = stripLineSuffixIfNeeded(stripped, fileExists: fileExists)
+            return URL(fileURLWithPath: resolved)
+        }
+
+        guard let workingDirectory else { return nil }
+        let trimmedDir = workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedDir.isEmpty else { return nil }
+        let baseDir = NSString(string: trimmedDir).expandingTildeInPath
+        let baseURL = URL(fileURLWithPath: baseDir, isDirectory: true)
+
+        let directCandidate = URL(fileURLWithPath: raw, relativeTo: baseURL).standardizedFileURL.path
+        if fileExists(directCandidate) {
+            return URL(fileURLWithPath: directCandidate)
+        }
+
+        let strippedCandidate = URL(
+            fileURLWithPath: stripFragmentAndQuery(raw),
+            relativeTo: baseURL
+        ).standardizedFileURL.path
+        let resolved = stripLineSuffixIfNeeded(strippedCandidate, fileExists: fileExists)
+        guard fileExists(resolved) else { return nil }
+        return URL(fileURLWithPath: resolved)
+    }
+
+    private static func stripFragmentAndQuery(_ path: String) -> String {
+        path.split(
+            maxSplits: 1,
+            omittingEmptySubsequences: false,
+            whereSeparator: { $0 == "#" || $0 == "?" }
+        ).first.map(String.init) ?? path
+    }
+
+    private static func stripLineSuffixIfNeeded(_ path: String, fileExists: (String) -> Bool) -> String {
+        guard !fileExists(path) else { return path }
+        guard let stripped = strippingLineColumnSuffix(path), fileExists(stripped) else {
+            return path
+        }
+        return stripped
+    }
+
+    private static func strippingLineColumnSuffix(_ path: String) -> String? {
+        guard let lastColon = path.lastIndex(of: ":") else { return nil }
+        let trailing = path[path.index(after: lastColon)...]
+        guard !trailing.isEmpty, trailing.allSatisfy(\.isASCII), trailing.allSatisfy(\.isNumber) else {
+            return nil
+        }
+        let prefix = String(path[..<lastColon])
+        guard !prefix.isEmpty else { return nil }
+        if let prevColon = prefix.lastIndex(of: ":") {
+            let middle = prefix[prefix.index(after: prevColon)...]
+            if !middle.isEmpty, middle.allSatisfy(\.isASCII), middle.allSatisfy(\.isNumber) {
+                let withoutBoth = String(prefix[..<prevColon])
+                if !withoutBoth.isEmpty {
+                    return withoutBoth
+                }
+            }
+        }
+        return prefix
+    }
+}
+
+enum GhosttyMouseCursor {
+    @MainActor
+    static func cursor(for shape: ghostty_action_mouse_shape_e, isHoveringLink: Bool) -> NSCursor {
+        if isHoveringLink {
+            return .pointingHand
+        }
+        switch shape {
+        case GHOSTTY_MOUSE_SHAPE_POINTER:
+            return .pointingHand
+        case GHOSTTY_MOUSE_SHAPE_TEXT:
+            return .iBeam
+        case GHOSTTY_MOUSE_SHAPE_VERTICAL_TEXT:
+            return .iBeamCursorForVerticalLayout
+        case GHOSTTY_MOUSE_SHAPE_CROSSHAIR:
+            return .crosshair
+        case GHOSTTY_MOUSE_SHAPE_GRAB:
+            return .openHand
+        case GHOSTTY_MOUSE_SHAPE_GRABBING:
+            return .closedHand
+        case GHOSTTY_MOUSE_SHAPE_NOT_ALLOWED, GHOSTTY_MOUSE_SHAPE_NO_DROP:
+            return .operationNotAllowed
+        case GHOSTTY_MOUSE_SHAPE_COPY:
+            return .dragCopy
+        case GHOSTTY_MOUSE_SHAPE_ALIAS:
+            return .dragLink
+        case GHOSTTY_MOUSE_SHAPE_CONTEXT_MENU:
+            return .contextualMenu
+        case GHOSTTY_MOUSE_SHAPE_EW_RESIZE, GHOSTTY_MOUSE_SHAPE_COL_RESIZE:
+            return .resizeLeftRight
+        case GHOSTTY_MOUSE_SHAPE_NS_RESIZE, GHOSTTY_MOUSE_SHAPE_ROW_RESIZE:
+            return .resizeUpDown
+        case GHOSTTY_MOUSE_SHAPE_N_RESIZE:
+            return .resizeUp
+        case GHOSTTY_MOUSE_SHAPE_S_RESIZE:
+            return .resizeDown
+        case GHOSTTY_MOUSE_SHAPE_E_RESIZE:
+            return .resizeRight
+        case GHOSTTY_MOUSE_SHAPE_W_RESIZE:
+            return .resizeLeft
+        default:
+            return .arrow
+        }
+    }
+}
+
+struct GhosttyTerminalLinkState {
+    struct ActiveLeftMouseDown {
+        let x: Double
+        let y: Double
+        let clickCount: Int
+        let modifierFlags: NSEvent.ModifierFlags
+        let linkURL: String?
+        var didDrag = false
+    }
+
+    var currentMouseShape: ghostty_action_mouse_shape_e = GHOSTTY_MOUSE_SHAPE_TEXT
+    var hoveredLinkURL: String?
+    var didOpenURLDuringCurrentClick = false
+    var activeLeftMouseDown: ActiveLeftMouseDown?
+    var openURLHandler: (@MainActor (String, ghostty_action_open_url_kind_e, String?) -> Bool)?
+}
+
+extension GhosttyMetalView {
+    var resolvedCursor: NSCursor {
+        GhosttyMouseCursor.cursor(
+            for: linkState.currentMouseShape,
+            isHoveringLink: linkState.hoveredLinkURL != nil
+        )
+    }
+
+    func handleMouseShapeDidChange(_ shape: ghostty_action_mouse_shape_e) {
+        guard linkState.currentMouseShape != shape else { return }
+        linkState.currentMouseShape = shape
+        syncCursorIfPointerInside()
+    }
+
+    func handleMouseOverLinkDidChange(_ url: String?) {
+        let normalized = url?.isEmpty == false ? url : nil
+        guard linkState.hoveredLinkURL != normalized else { return }
+        linkState.hoveredLinkURL = normalized
+        syncCursorIfPointerInside()
+    }
+
+    func handleOpenURL(_ rawURL: String, kind: ghostty_action_open_url_kind_e) {
+        linkState.didOpenURLDuringCurrentClick = true
+        if let openURLHandler = linkState.openURLHandler {
+            _ = openURLHandler(rawURL, kind, currentWorkingDirectory)
+            return
+        }
+        _ = GhosttyTerminalLinkOpener.open(
+            rawURL,
+            kind: kind,
+            workingDirectory: currentWorkingDirectory
+        )
+    }
+
+    func syncCursorIfPointerInside() {
+        guard let window, window.isVisible else { return }
+        let pointInView = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        guard bounds.contains(pointInView) else { return }
+        resolvedCursor.set()
+        window.invalidateCursorRects(for: self)
+    }
+
+    func updateHoverLink(
+        surface: ghostty_surface_t,
+        x: Double,
+        y: Double,
+        modifierFlags: NSEvent.ModifierFlags,
+        forceRefresh: Bool = false
+    ) {
+        let eventMods = ghosttyModsForLink(modifierFlags)
+        guard GhosttyTerminalLinkPolicy.shouldProbeLinkOnHover(
+            modifierFlags: modifierFlags,
+            pressedMouseButtons: NSEvent.pressedMouseButtons
+        ) else {
+            if forceRefresh, linkState.hoveredLinkURL != nil {
+                ghostty_surface_mouse_pos(surface, -1, -1, eventMods)
+            }
+            ghostty_surface_mouse_pos(surface, x, y, eventMods)
+            return
+        }
+
+        let isCaptured = ghostty_surface_mouse_captured(surface)
+        let probeMods = GhosttyTerminalLinkPolicy.linkProbeModifiers(isMouseCaptured: isCaptured)
+        if forceRefresh {
+            ghostty_surface_mouse_pos(surface, -1, -1, probeMods)
+        }
+        ghostty_surface_mouse_pos(surface, x, y, probeMods)
+        if linkState.hoveredLinkURL == nil, probeMods.rawValue != eventMods.rawValue {
+            ghostty_surface_mouse_pos(surface, x, y, eventMods)
+        }
+    }
+
+    func refreshHoverLinkAtCurrentPointer(modifierFlags: NSEvent.ModifierFlags) {
+        guard let surface, let window, window.isVisible else { return }
+        guard NSEvent.pressedMouseButtons == 0 else { return }
+        let pointInView = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        guard bounds.contains(pointInView) else { return }
+        updateHoverLink(
+            surface: surface,
+            x: Double(pointInView.x),
+            y: Double(bounds.height - pointInView.y),
+            modifierFlags: modifierFlags,
+            forceRefresh: true
+        )
+    }
+
+    /// Queries the live terminal grid while Ghostty's left button is still up.
+    /// Never call this after `GHOSTTY_MOUSE_PRESS` has been sent to Ghostty,
+    /// because moving the pointer to `(-1, -1)` while pressed would drag a
+    /// selection toward the top-left corner.
+    func probeLiveLinkBeforePress(
+        surface: ghostty_surface_t,
+        x: Double,
+        y: Double,
+        isMouseCaptured: Bool
+    ) -> String? {
+        let probeMods = GhosttyTerminalLinkPolicy.linkProbeModifiers(isMouseCaptured: isMouseCaptured)
+        ghostty_surface_mouse_pos(surface, -1, -1, probeMods)
+        ghostty_surface_mouse_pos(surface, x, y, probeMods)
+        return linkState.hoveredLinkURL
+    }
+
+    /// Attempts to open a link on a deferred (mouse-captured) single click.
+    /// Probes the live grid before sending any press/release to Ghostty; if no
+    /// link is present under the click, returns `false` without emitting mouse
+    /// button events so the caller can forward the normal click to tmux/TUI.
+    func attemptOpenDeferredLinkClick(
+        surface: ghostty_surface_t,
+        x: Double,
+        y: Double,
+        isMouseCaptured: Bool
+    ) -> Bool {
+        guard let targetURL = probeLiveLinkBeforePress(
+            surface: surface,
+            x: x,
+            y: y,
+            isMouseCaptured: isMouseCaptured
+        ) else {
+            return false
+        }
+
+        let probeMods = GhosttyTerminalLinkPolicy.linkProbeModifiers(isMouseCaptured: isMouseCaptured)
+        linkState.didOpenURLDuringCurrentClick = false
+        _ = ghostty_surface_mouse_button(surface, GHOSTTY_MOUSE_PRESS, GHOSTTY_MOUSE_LEFT, probeMods)
+        _ = ghostty_surface_mouse_button(surface, GHOSTTY_MOUSE_RELEASE, GHOSTTY_MOUSE_LEFT, probeMods)
+        if !linkState.didOpenURLDuringCurrentClick {
+            handleOpenURL(targetURL, kind: GHOSTTY_ACTION_OPEN_URL_KIND_UNKNOWN)
+        }
+        return true
+    }
+
+    /// Completes a non-deferred single click that started on a link (e.g. plain
+    /// shell without tmux mouse capture, or an explicit ⇧⌘+click).
+    func completeActiveLinkClick(
+        surface: ghostty_surface_t,
+        active: GhosttyTerminalLinkState.ActiveLeftMouseDown,
+        isMouseCaptured: Bool
+    ) -> Bool {
+        guard let targetURL = active.linkURL else { return false }
+        let probeMods = GhosttyTerminalLinkPolicy.linkProbeModifiers(isMouseCaptured: isMouseCaptured)
+        linkState.didOpenURLDuringCurrentClick = false
+        ghostty_surface_mouse_pos(surface, active.x, active.y, probeMods)
+        _ = ghostty_surface_mouse_button(surface, GHOSTTY_MOUSE_RELEASE, GHOSTTY_MOUSE_LEFT, probeMods)
+        if !linkState.didOpenURLDuringCurrentClick {
+            handleOpenURL(targetURL, kind: GHOSTTY_ACTION_OPEN_URL_KIND_UNKNOWN)
+        }
+        return true
     }
 }

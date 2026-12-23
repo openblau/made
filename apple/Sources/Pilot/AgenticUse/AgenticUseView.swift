@@ -263,13 +263,18 @@ private final class AgenticUsePageView: RRBackgroundView {
 class AgenticUseCardView: AgenticUseFlippedView {
     let titleLabel: NSTextField
     private let material = PilotMaterialView(content: NSView(), cornerRadius: LiquidGlassMetrics.Radius.panel)
+    private let borderOverlay = PilotSurfaceBorderView(cornerRadius: LiquidGlassMetrics.Radius.panel)
     init(title: String) {
         titleLabel = AgenticUseLayout.label(title, style: .title)
         super.init(frame: .zero)
         PilotPageCard.round(self, radius: LiquidGlassMetrics.Radius.panel)
+        material.showsBorder = false
         material.frame = bounds
         material.autoresizingMask = [.width, .height]
         addSubview(material)
+        borderOverlay.frame = bounds
+        borderOverlay.autoresizingMask = [.width, .height]
+        addSubview(borderOverlay)
         titleLabel.setAccessibilityRole(.staticText)
         titleLabel.setAccessibilityRoleDescription("Heading")
         addSubview(titleLabel)

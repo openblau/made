@@ -5,7 +5,7 @@
 #
 # Both scripts build the artifact-free Debug configuration with signing
 # disabled, frozen package versions, and SwiftLint off. They also share one
-# derived-data directory per platform, so build-ci.sh followed by test.sh all
+# derived-data directory per platform, so build-ci.sh then test.sh all --serial
 # compiles each app and test host once. Chromium-configuration and release
 # builds use their own derived data and never read these directories.
 

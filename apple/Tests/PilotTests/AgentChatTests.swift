@@ -293,7 +293,7 @@ struct AgentChatTests {
 
     @Test
     func configurationPointsAdaptersAtTheInstalledCLI() throws {
-        let bin = try temporaryBin(executables: ["claude-agent-acp", "claude", "grok", "cursor-agent", "agent"])
+        let bin = try temporaryBin(executables: ["claude-agent-acp", "claude", "grok", "cursor-agent", "agent", "agy"])
         defer { try? FileManager.default.removeItem(at: bin) }
 
         let claude = try ChatAgentLauncher.configuration(
@@ -314,6 +314,13 @@ struct AgentChatTests {
         ).get()
         #expect(cursor.executable == bin.appendingPathComponent("cursor-agent"))
         #expect(cursor.arguments == ["acp"])
+
+        let gemini = try ChatAgentLauncher.configuration(
+            for: .gemini, workingDirectory: "/tmp", shellEnvironment: ["PATH": bin.path], fallbackDirectories: []
+        ).get()
+        #expect(gemini.executable == bin.appendingPathComponent("agy"))
+        #expect(gemini.arguments == ["acp"])
+        #expect(ChatAgent.gemini.loginCommand == "agy login")
     }
 
     @Test

@@ -1,26 +1,9 @@
 import SwiftUI
 
-/// One stationary wash behind a column or presentation. The controls above
-/// it use the system glass styles, while data rows stay on a quiet surface.
-struct PanelGlow: View {
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorSchemeContrast) private var contrast
-
-    var body: some View {
-        if !reduceTransparency && contrast != .increased {
-            RadialGradient(
-                colors: [.accentColor.opacity(LiquidGlassMetrics.glowOpacity), .clear],
-                center: .topLeading, startRadius: 0, endRadius: LiquidGlassMetrics.glowRadius
-            )
-            .allowsHitTesting(false)
-            .accessibilityHidden(true)
-        }
-    }
-}
-
 private struct GroupedSurface: ViewModifier {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.colorScheme) private var colorScheme
 
     private var fill: Color {
         #if os(iOS)
@@ -34,12 +17,27 @@ private struct GroupedSurface: ViewModifier {
         #endif
     }
 
+    private var strokeOpacity: Double {
+        if contrast == .increased {
+            return LiquidGlassMetrics.Stroke.increasedContrastOpacity
+        }
+        return colorScheme == .dark
+            ? LiquidGlassMetrics.Stroke.darkOpacity
+            : LiquidGlassMetrics.Stroke.lightOpacity
+    }
+
+    private var strokeWidth: CGFloat {
+        contrast == .increased
+            ? LiquidGlassMetrics.Stroke.increasedContrastWidth
+            : LiquidGlassMetrics.Stroke.width
+    }
+
     func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: LiquidGlassMetrics.Radius.card, style: .continuous)
         content
             .background(fill, in: shape)
             .overlay {
-                shape.strokeBorder(.primary.opacity(contrast == .increased ? 0.55 : 0.08))
+                shape.strokeBorder(.primary.opacity(strokeOpacity), lineWidth: strokeWidth)
                     .allowsHitTesting(false)
             }
     }
@@ -54,11 +52,7 @@ extension View {
     #if os(iOS)
     func panelBackground() -> some View {
         background {
-            ZStack {
-                Color(uiColor: .systemGroupedBackground)
-                PanelGlow()
-            }
-            .ignoresSafeArea()
+            Color(uiColor: .systemGroupedBackground).ignoresSafeArea()
         }
     }
     #endif

@@ -1,9 +1,9 @@
 # Agent Chat pane
 
-Pilot's **Agent Chat** pane drives a coding agent — Claude Code, Codex, Kimi
-Code, or Grok Build — through a native chat UI instead of the agent's terminal
-UI. It speaks the [Agent Client Protocol](https://agentclientprotocol.com)
-(ACP, v1): JSON-RPC 2.0, one message per line, over the agent's stdin/stdout.
+Pilot's **Agent Chat** pane provides a native chat UI for Claude Code, Cursor,
+Codex, Kimi Code, Grok Build, and Gemini through Antigravity. It speaks
+the [Agent Client Protocol](https://agentclientprotocol.com) (ACP, v1) using
+one JSON-RPC 2.0 message per line over the agent's stdin/stdout.
 
 Source: `apple/Sources/Pilot/AgentChat/`. Tests: `AgentChatTests`,
 `AgentTranscriptTests`, `AgentToolVerbTests`, `AgentRedactionTests`,
@@ -14,9 +14,11 @@ Source: `apple/Sources/Pilot/AgentChat/`. Tests: `AgentChatTests`,
 | Agent  | Command                | Notes |
 |--------|------------------------|-------|
 | Claude | `claude-agent-acp`     | ACP adapter around the Claude Agent SDK. `CLAUDE_CODE_EXECUTABLE` points it at the user's installed `claude`. |
+| Cursor | `cursor-agent acp`     | Native ACP. |
 | Codex  | `codex-acp`            | ACP adapter around `codex app-server`. `CODEX_PATH` points it at the user's installed `codex`. |
 | Kimi   | `kimi acp`             | Native ACP. |
 | Grok   | `grok agent stdio`     | Native ACP. |
+| Gemini | `agy acp`              | Native ACP through Antigravity CLI. Sign in with `agy login` in a terminal. |
 
 Pilot never downloads or bundles the adapters. When one is missing, the pane
 shows the exact pinned install command (`@agentclientprotocol/claude-agent-acp@0.101.0`,
@@ -493,22 +495,21 @@ deleted. Removing an unsent chip also removes its copy.
 
 ### Model picker
 
-The composer's model trigger (`agent-chat.agent`, "Model and provider") reads
-`{provider mark} {model} {reasoning level}`, for example "6.1 Sol Low"; the
-reasoning part is omitted when the agent has no `thought_level` option, and
-compact composers show the provider mark alone. It opens a transient popover
-above itself with:
+The composer's model trigger (`agent-chat.agent`, "Model and provider") shows
+the provider mark, model, and reasoning level when available, for example
+"6.1 Sol Low". Compact composers show the provider mark alone. The trigger
+opens a Liquid Glass card above the composer. A blue glass dot marks the
+current model and reasoning level.
 
-- a rail with a Favorites tab and one tab per agent, starting on the running
-  agent;
-- a searchable model list (case- and diacritic-insensitive, on name and ID)
-  showing four rows until **Show more**, grouped options under
-  section headers, and a ☆/★ favorite toggle on hover or in the context menu;
-- a Reasoning column for the running agent's `thought_level` option;
-- a footer with Standard | Fast (a `model_config` on/off option named "fast")
-  and the session mode menu. Both are hidden when the agent does not advertise
-  them, and the reasoning column and footer appear only on the running agent's
-  tab.
+- The right rail opens on the running agent. Select another provider or
+  Favorites to browse its models.
+- Search by name or ID, ignoring case and diacritics. The list shows the first
+  four models and keeps the current selection visible. **Show more** reveals
+  the remaining models. Hover over a row or open its context menu to star it.
+- Click a grid cell to select a model and reasoning level together. Models
+  without a `thought_level` option have a Default column.
+- The running agent's tab shows speed and session mode controls in the footer
+  when the agent offers them.
 
 Typing searches, ↑/↓ and Return pick a row, Tab moves from the list to the
 reasoning column and the footer, and Esc closes the popover. Closing returns

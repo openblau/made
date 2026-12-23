@@ -151,9 +151,8 @@ struct AgentChatMediaTests {
         let controller = AgentChatPaneViewController(pane: pane, session: session)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 280, height: 600), styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        window.contentViewController = controller
+        SnapshotCapture.mountPane(controller, in: window)
         window.setContentSize(NSSize(width: 280, height: 600))
-        window.appearance = NSAppearance(named: .darkAqua)
         defer { controller.closePane(); window.close() }
         controller.updatePresentation(isActive: true, isSelected: false)
         let composer = try #require(descendants(controller.view).compactMap { $0 as? AgentChatComposerTextView }.first)
@@ -174,11 +173,7 @@ struct AgentChatMediaTests {
         if let destination = ProcessInfo.processInfo.environment["MADE_TOOL_REVIEW_OUTPUT"] {
             let output = URL(fileURLWithPath: destination)
             try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
-            let bitmap = try #require(controller.view.bitmapImageRepForCachingDisplay(in: controller.view.bounds))
-            controller.view.effectiveAppearance.performAsCurrentDrawingAppearance {
-                controller.view.cacheDisplay(in: controller.view.bounds, to: bitmap)
-            }
-            try #require(bitmap.representation(using: .png, properties: [:])).write(to: output.appendingPathComponent("agent-media-chip.png"))
+            try await SnapshotCapture.writeBoth(window, to: output, name: "agent-media-chip")
         }
         remove.performClick(nil)
         #expect(session.attachments.isEmpty)

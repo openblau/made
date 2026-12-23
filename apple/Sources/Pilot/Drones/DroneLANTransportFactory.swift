@@ -7,11 +7,15 @@ final class DroneLANTransportFactory: DroneTransportFactory {
     private let transport: DroneLANTransport
     private let identityStore: DroneIdentityStore
     private let pairingStore: DronePairingStore
+    private let enrollmentKeyStore: DroneFleetEnrollmentKeyStore?
     private let tailscaleResolver: DroneTailscaleResolver?
     private let router = ConnectionRouter()
     private struct PendingConnection {
         let peerID: DronePeerID
+        let expectedIdentityFingerprint: String?
+        let isAutoEnroll: Bool
         let continuation: CheckedContinuation<any DroneConnection, any Error>
+        var requestedApproval = false
     }
     private var pendingConnections: [DroneConnectionID: PendingConnection] = [:]
     private var connections: [DroneConnectionID: DroneLANConnection] = [:]
@@ -21,12 +25,15 @@ final class DroneLANTransportFactory: DroneTransportFactory {
         transport: DroneLANTransport? = nil,
         identityStore: DroneIdentityStore? = nil,
         pairingStore: DronePairingStore? = nil,
+        enrollmentKeyStore: DroneFleetEnrollmentKeyStore? = nil,
         tailscaleResolver: DroneTailscaleResolver? = nil
     ) {
+        let usesDefaultKeychainStores = transport == nil && identityStore == nil && pairingStore == nil
         let identity = identityStore ?? DroneIdentityStore(role: .controller)
         let store = pairingStore ?? DronePairingStore(role: .controller)
         self.identityStore = identity
         self.pairingStore = store
+        self.enrollmentKeyStore = enrollmentKeyStore ?? (usesDefaultKeychainStores ? DroneFleetEnrollmentKeyStore() : nil)
         self.tailscaleResolver = tailscaleResolver
         self.transport = transport ?? DroneLANTransport(
             role: .controller,
@@ -45,6 +52,35 @@ final class DroneLANTransportFactory: DroneTransportFactory {
 
     func authenticatedControllerID() throws -> UUID {
         try identityStore.loadOrCreatePeerID().rawValue
+    }
+
+    func fleetEnrollmentToken() throws -> String {
+        guard let enrollmentKeyStore else { throw DroneTransportError.transportUnavailable }
+        let controllerID = try identityStore.loadOrCreatePeerID()
+        let localKey = try identityStore.loadOrCreate()
+        let enrollmentKey = try enrollmentKeyStore.loadOrCreate()
+        return try DroneFleetEnrollment.encodeToken(
+            controllerID: controllerID,
+            controllerPublicKey: localKey.publicKey,
+            enrollmentKey: enrollmentKey
+        )
+    }
+
+    func rotateFleetEnrollmentToken() throws -> String {
+        guard let enrollmentKeyStore else { throw DroneTransportError.transportUnavailable }
+        let controllerID = try identityStore.loadOrCreatePeerID()
+        let localKey = try identityStore.loadOrCreate()
+        let enrollmentKey = try enrollmentKeyStore.rotate()
+        return try DroneFleetEnrollment.encodeToken(
+            controllerID: controllerID,
+            controllerPublicKey: localKey.publicKey,
+            enrollmentKey: enrollmentKey
+        )
+    }
+
+    func activeFleetTag() -> String? {
+        guard let enrollmentKeyStore, let key = try? enrollmentKeyStore.load() else { return nil }
+        return DroneFleetEnrollment.fleetTag(for: key)
     }
 
     func resolveEndpoint(_ endpoint: DroneEndpoint) async throws -> DroneResolvedEndpoint? {
@@ -116,6 +152,63 @@ final class DroneLANTransportFactory: DroneTransportFactory {
         } else {
             lastResolvedEndpoints.removeValue(forKey: request.droneID)
         }
+        let fleetKey = try? enrollmentKeyStore?.load()
+        if request.requestPairing {
+            return try await attempt(request, resolved: normalizedHostPort, mode: .pair)
+        }
+        if request.autoEnroll, existingPin == nil, let fleetKey {
+            return try await attempt(request, resolved: normalizedHostPort, mode: .autoEnroll(fleetKey))
+        }
+        guard let existingPin else {
+            return try await attempt(request, resolved: normalizedHostPort, mode: .pair)
+        }
+        do {
+            return try await attempt(request, resolved: normalizedHostPort, mode: .connect)
+        } catch DroneTransportError.disconnected {
+            try Task.checkCancellation()
+            if request.expectedIdentityFingerprint == nil {
+                // Pilot saves its pin on local approval. If the worker never confirmed,
+                // an ordinary reconnect closes before the first authenticated hello.
+                // Offer one new two-sided approval, only for the original identity.
+                guard try pairingStore.pinnedKey(for: peerID)?.rawRepresentation == existingPin.rawRepresentation else {
+                    throw DroneTransportError.identityMismatch
+                }
+                if let fleetKey, request.autoEnroll {
+                    return try await attempt(request, resolved: normalizedHostPort, mode: .autoEnroll(fleetKey))
+                }
+                return try await attempt(request, resolved: normalizedHostPort, mode: .pair)
+            }
+            if let fleetKey {
+                // A verified Drone may have been reset and re-enrolled with our fleet
+                // token. Probe silently with BLAUDRONEPAIR2 (non-enrolled or rogue peers
+                // reject without prompting and without touching the saved pin).
+                do {
+                    return try await attempt(request, resolved: normalizedHostPort, mode: .autoEnroll(fleetKey))
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    throw DroneTransportError.disconnected
+                }
+            }
+            throw DroneTransportError.disconnected
+        }
+    }
+
+    private enum AttemptMode {
+        case connect
+        case pair
+        case autoEnroll(Data)
+
+        var isAutoEnroll: Bool {
+            if case .autoEnroll = self { return true }
+            return false
+        }
+    }
+
+    private func attempt(
+        _ request: DroneTransportRequest, resolved: DroneResolvedEndpoint?, mode: AttemptMode
+    ) async throws -> any DroneConnection {
+        let peerID = DronePeerID(rawValue: request.droneID)
         let id = DroneConnectionID()
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
@@ -123,31 +216,47 @@ final class DroneLANTransportFactory: DroneTransportFactory {
                     continuation.resume(throwing: CancellationError())
                     return
                 }
-                pendingConnections[id] = PendingConnection(peerID: peerID, continuation: continuation)
+                pendingConnections[id] = PendingConnection(
+                    peerID: peerID, expectedIdentityFingerprint: request.expectedIdentityFingerprint,
+                    isAutoEnroll: mode.isAutoEnroll,
+                    continuation: continuation
+                )
                 switch request.endpoint {
                 case .hostPort:
-                    guard let resolved = normalizedHostPort, resolved.addressKind.usesNoiseTCPTransport else {
+                    guard let resolved, resolved.addressKind.usesNoiseTCPTransport else {
                         cancel(id, error: DroneTransportError.connectionFailed)
                         return
                     }
-                    if existingPin == nil {
+                    switch mode {
+                    case .pair:
                         transport.pair(
                             peerID: peerID, host: resolved.host, port: resolved.port,
                             connectionID: id, hello: request.hello
                         )
-                    } else {
+                    case .autoEnroll(let fleetKey):
+                        transport.autoEnroll(
+                            peerID: peerID, host: resolved.host, port: resolved.port,
+                            enrollmentKey: fleetKey, connectionID: id, hello: request.hello
+                        )
+                    case .connect:
                         transport.connect(
                             peerID: peerID, host: resolved.host, port: resolved.port,
                             connectionID: id, hello: request.hello
                         )
                     }
                 case .bonjour(let name, let type, let domain):
-                    if existingPin == nil {
+                    switch mode {
+                    case .pair:
                         transport.pair(
                             peerID: peerID, serviceName: name, type: type, domain: domain,
                             connectionID: id, hello: request.hello
                         )
-                    } else {
+                    case .autoEnroll(let fleetKey):
+                        transport.autoEnroll(
+                            peerID: peerID, serviceName: name, type: type, domain: domain,
+                            enrollmentKey: fleetKey, connectionID: id, hello: request.hello
+                        )
+                    case .connect:
                         transport.connect(
                             peerID: peerID, serviceName: name, type: type, domain: domain,
                             connectionID: id, hello: request.hello
@@ -208,8 +317,12 @@ final class DroneLANTransportFactory: DroneTransportFactory {
                 }
                 let peer = DroneAuthenticatedPeer(
                     identityFingerprint: key.rawRepresentation.base64EncodedString(),
-                    hardware: .unknown,
-                    hello: hello
+                    hardware: DroneHardwarePresentation(
+                        model: hello.hardwareModel ?? "",
+                        processor: hello.processor ?? ""
+                    ),
+                    hello: hello,
+                    authenticatedViaFleetEnrollment: pending.isAutoEnroll
                 )
                 try peer.validate()
                 let router = self.router
@@ -234,17 +347,31 @@ final class DroneLANTransportFactory: DroneTransportFactory {
         case .envelope(let id, _, let envelope):
             router.deliver(envelope, for: id)
         case .pairingRequired(let request):
+            // Controller approval IDs identify the exact local connection. Ignore
+            // late events from a canceled attempt even when the peer is the same.
+            let id = DroneConnectionID(rawValue: request.id)
+            guard let pending = pendingConnections[id], pending.peerID == request.peerID else { return }
+            let expected = pending.expectedIdentityFingerprint
+            guard !request.isKeyChange, expected == nil || expected == request.peerPublicKey.base64EncodedString() else {
+                cancel(id, error: DroneTransportError.identityMismatch)
+                return
+            }
+            pendingConnections[id]?.requestedApproval = true
             onPairingRequest?(request)
         case .disconnected(let id, _):
             router.remove(id)
             connections[id]?.close()
-            pendingConnections.removeValue(forKey: id)?.continuation.resume(throwing: DroneTransportError.disconnected)
+            if let pending = pendingConnections.removeValue(forKey: id) {
+                let issue: DroneTransportError = pending.requestedApproval ? .pairingRequired : .disconnected
+                pending.continuation.resume(throwing: issue)
+            }
         case .failed(let id, let failure):
             // Listener/global events must not terminate unrelated controller attempts.
             guard let id else { return }
             router.remove(id)
             connections[id]?.close()
-            cancel(id, error: Self.error(for: failure))
+            let endedPairing = failure == .disconnected && pendingConnections[id]?.requestedApproval == true
+            cancel(id, error: endedPairing ? .pairingRequired : Self.error(for: failure))
         }
     }
 
@@ -256,6 +383,7 @@ final class DroneLANTransportFactory: DroneTransportFactory {
         case .peerRevoked: .revoked
         case .connectionLimit: .busy
         case .authentication: .unauthorized
+        case .timedOut: .timedOut
         case .disconnected: .disconnected
         }
     }

@@ -11,7 +11,9 @@ on `main` into one coordinated Apple release:
 - Copilot, including Copilot widgets, is uploaded to App Store Connect for
   TestFlight.
 - The public GitHub Release is created only after the notarized macOS artifact
-  and both TestFlight uploads succeed.
+  and both TestFlight uploads succeed on tag pushes. Manual `workflow_dispatch`
+  runs can set `skip_testflight: true` to cut a macOS-only Pilot and Drone
+  release without waiting on iOS/iPadOS TestFlight.
 
 The semantic version comes from the tag. `GITHUB_RUN_NUMBER` and
 `GITHUB_RUN_ATTEMPT` form the Apple build number, so retrying a workflow does
@@ -20,11 +22,16 @@ not reuse a build number that App Store Connect may already have accepted.
 ## Homebrew distribution
 
 The macOS job also signs the universal `drone` and `droned` executables and
-submits their ZIP to Apple for notarization. After publication, the Homebrew
-job downloads the release assets, verifies their checksums, and updates the
-Pilot cask and Drone formula together in `joeblau/homebrew-hb`. Configure
-`HOMEBREW_TAP_TOKEN` as a fine-grained token with Contents write access to
-that tap. If the tap update fails, rerun the failed job after correcting access.
+submits their ZIP to Apple for notarization. `joeblau/homebrew-hb` runs a
+pull-based updater workflow (`pilot.yml` / `bin/update-pilot`) that checks
+`openblau/made`'s latest release, independently verifies the SHA-256 checksums,
+Developer ID signatures, notarization staples, Gatekeeper assessment, and
+universal architectures of `Pilot.dmg` and `Drone.zip`, and updates
+`Casks/pilot.rb` and `Formula/drone.rb` using its own `GITHUB_TOKEN` (no
+cross-repo PAT required). Optionally, if `HOMEBREW_TAP_TOKEN` (fine-grained
+token with Contents write access to `joeblau/homebrew-hb`) is configured in the
+`apple-release` environment, the `homebrew` job pushes the rendered recipes
+immediately after publication.
 
 Once the first release containing both assets is published and the tap updates:
 
@@ -58,7 +65,7 @@ The website's macOS download button opens the latest public app release. It
 remains usable before the first disk-image release; older releases supply a
 ZIP. Each new release includes `Pilot.dmg`, containing `Pilot.app`, an
 Applications shortcut, and installation instructions. The stable direct URL is
-`https://github.com/joeblau/made/releases/latest/download/Pilot.dmg` once the
+`https://github.com/openblau/made/releases/latest/download/Pilot.dmg` once the
 first release with this asset is published. Never point the website at an
 asset that has not been published yet.
 
@@ -96,10 +103,20 @@ relaunch without prompts, reopen setup, and pair a real companion. Verify both
 Apple silicon and Intel artifacts in the release gates. Local unsigned tests
 cannot validate Gatekeeper or persistent TCC grants.
 
+For a local Developer ID signed build, Sparkle appcast, DMG, and Homebrew Cask
+dry-run (or notarized local release), run:
+
+```bash
+# Local Developer ID archive, validation, Sparkle appcast, signed DMG, and cask:
+apple/bin/release-pilot.sh --version 1.0.0
+
+# Same, plus Apple notarization and stapling via a stored notarytool profile:
+apple/bin/release-pilot.sh --version 1.0.0 --notarize --notary-profile made-notary
+```
+
 For a packaging-only smoke test, run
 `apple/bin/package-macos-dmg.sh /path/to/Pilot.app /tmp/Pilot.dmg`, then
 mount the image read-only and check the app, Applications link, and instructions.
-This does not sign or notarize a local build; the release workflow does both.
 
 ## App Store Connect records
 
@@ -169,7 +186,7 @@ then push the version tag. Pull-request CI only tests a merge preview, so every
 push to `main` also runs CI with all gates selected. Before it builds or signs
 anything, the release workflow requires a successful `push` or
 `workflow_dispatch` CI run of the exact tagged commit in which `apple-lint` and
-`apple-build-test` (`apple/bin/test.sh all`) both succeeded. It waits for a run
+`apple-build-test` (the aggregate of all Apple build, unit, and proof jobs) both succeeded. It waits for a run
 still in progress and refuses the tag when that run fails or skips either job.
 For a commit that has no CI run, dispatch `ci.yml` on the tag
 (`gh workflow run ci.yml --ref v1.2.3`) and re-run the release once it passes.
@@ -219,8 +236,8 @@ workflow's own check against stubbed release listings.
 
 The disk image is created after appcast generation so the signed feed continues
 to select only the versioned ZIP. Checksums are generated after stapling, and
-publication requires all five assets. The release notes include installation
-steps and the minimum macOS version.
+publication requires all seven assets. The release notes include Homebrew Cask
+and manual installation steps and the minimum macOS version.
 
 The first release containing Sparkle must still be installed manually. Once
 that version is running, later semantic releases appear automatically and can
@@ -259,10 +276,15 @@ the App Store remain explicit App Store Connect operations.
 
 If both TestFlight jobs succeed but Pilot fails, merge the Pilot fix and run
 **Apple Release** manually from `main`. Supply the unchanged release tag and
-the failed release run ID. The workflow verifies that both TestFlight jobs in
-that run succeeded for the exact tagged commit, then runs only Pilot and
-publishes the GitHub Release. This recovery path never moves the tag or uploads
-the mobile builds again.
+the failed release run ID (with `skip_testflight: false`). The workflow verifies
+that both TestFlight jobs in that run succeeded for the exact tagged commit,
+then runs only Pilot and publishes the GitHub Release. This recovery path never
+moves the tag or uploads the mobile builds again.
+
+To cut a macOS-only release of Pilot and Drone without waiting on mobile
+TestFlight uploads, push the `vMAJOR.MINOR.PATCH` tag on `main` (or use an
+existing tag on `main`) and dispatch **Apple Release** with
+`skip_testflight: true`.
 
 Do not move or reuse a release tag. If a release needs another binary, make a
 new version tag. A workflow retry receives a new build number automatically.

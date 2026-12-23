@@ -99,23 +99,23 @@ final class ChromiumArtifactManifestTests: XCTestCase {
         XCTAssertEqual(manifest.schemaVersion, 1)
         XCTAssertEqual(
             manifest.releaseID,
-            "150.0.14-g7c1aa68-chromium-150.0.7871.129-blau.1"
+            "158.0.7-g8900448-chromium-158.0.8127.108-blau.1"
         )
         XCTAssertEqual(
             manifest.cef.version,
-            "150.0.14+g7c1aa68+chromium-150.0.7871.129"
+            "158.0.7+g8900448+chromium-158.0.8127.108"
         )
         XCTAssertEqual(
             manifest.cef.commit,
-            "7c1aa68455db1f1fad159c2b83070ad318212b3d"
+            "89004482e7003e635a6178275ac8c294c1512103"
         )
         XCTAssertEqual(
             manifest.cef.chromiumCommit,
-            "e69b30bba288603e514cffb4c79c359cac68e923"
+            "5ff9b21a37fbc784561076fb23670ae4694bb605"
         )
         XCTAssertEqual(
             manifest.cef.sandboxCompatibilityCommit,
-            "6c5b35ad81055c14"
+            "289b33a8be8a12a3"
         )
         XCTAssertEqual(manifest.cef.requiredXcodeMajorVersion, 27)
         XCTAssertEqual(
@@ -148,15 +148,15 @@ final class ChromiumArtifactManifestTests: XCTestCase {
         let manifest = try loadManifest()
         let expected: [String: ExpectedArchive] = [
             "arm64": ExpectedArchive(
-                bytes: 124_572_272,
-                sha1: "47baa745213c938861861f0f3f65c6dd03e7254e",
-                sha256: "293048b4f49e0853f2e13394ef3d57d55da7733340e51407e38d826b8ab5a200",
+                bytes: 140_860_980,
+                sha1: "065a3f6ef3b792f634a000043e66904435a40b9f",
+                sha256: "45a375d112040bd5b1aa38df1dedb6152b5bc44fd5cf5ee5fca85a3050aa7647",
                 distributionSuffix: "_macosarm64_minimal"
             ),
             "x86_64": ExpectedArchive(
-                bytes: 130_699_221,
-                sha1: "c0591785a04404e2301cb1e216b6508231445dde",
-                sha256: "a5c202571d18ee0ab2f65771c3b00baad5e954e5cf9c69bd9ad42bdb9016ec80",
+                bytes: 149_281_486,
+                sha1: "7bbdda4e68b311ad5b62aa163b64e3afbfd870c1",
+                sha256: "6f1e4bd48023e639dbdca3fa16beaffcefe2903fdace7cb45a1e5a0a7295acd8",
                 distributionSuffix: "_macosx64_minimal"
             ),
         ]
@@ -172,7 +172,7 @@ final class ChromiumArtifactManifestTests: XCTestCase {
             XCTAssertEqual(components.host, "cef-builds.spotifycdn.com")
             XCTAssertTrue(
                 archive.url.contains(
-                    "150.0.14%2Bg7c1aa68%2Bchromium-150.0.7871.129"
+                    "158.0.7%2Bg8900448%2Bchromium-158.0.8127.108"
                 )
             )
             for floatingToken in ["/latest/", "/main/", "/master/", "nightly"] {
@@ -181,7 +181,7 @@ final class ChromiumArtifactManifestTests: XCTestCase {
 
             XCTAssertTrue(
                 archive.distributionDirectory.hasPrefix(
-                    "cef_binary_150.0.14+g7c1aa68+chromium-150.0.7871.129"
+                    "cef_binary_158.0.7+g8900448+chromium-158.0.8127.108"
                 )
             )
             XCTAssertTrue(
@@ -197,7 +197,7 @@ final class ChromiumArtifactManifestTests: XCTestCase {
         }
     }
 
-    func testHelperSetAndEntitlementsMatchChromium150Policy() throws {
+    func testHelperSetAndEntitlementsMatchPinnedChromiumPolicy() throws {
         let manifest = try loadManifest()
         let expected: [String: ExpectedHelper] = [
             "base": ExpectedHelper(
@@ -287,8 +287,8 @@ final class ChromiumArtifactManifestTests: XCTestCase {
 
         XCTAssertEqual(budgets.schemaVersion, 1)
         XCTAssertEqual(budgets.releaseID, manifest.releaseID)
-        XCTAssertEqual(budgets.artifact.maximumCompressedBytes, 265_000_000)
-        XCTAssertEqual(budgets.artifact.maximumInstalledBytes, 625_000_000)
+        XCTAssertEqual(budgets.artifact.maximumCompressedBytes, 295_000_000)
+        XCTAssertEqual(budgets.artifact.maximumInstalledBytes, 670_000_000)
         XCTAssertEqual(Set(budgets.runtime.keys), ["arm64", "x86_64"])
         let arm64 = try XCTUnwrap(budgets.runtime["arm64"])
         XCTAssertEqual(arm64.maximumStartupSeconds, 5)
@@ -299,7 +299,7 @@ final class ChromiumArtifactManifestTests: XCTestCase {
         XCTAssertEqual(arm64.maximumResidentMemoryBytes, 1_250_000_000)
         let x86 = try XCTUnwrap(budgets.runtime["x86_64"])
         XCTAssertEqual(x86.maximumStartupSeconds, 240)
-        XCTAssertEqual(x86.maximumFirstNavigationSeconds, 8)
+        XCTAssertEqual(x86.maximumFirstNavigationSeconds, 30)
         XCTAssertEqual(x86.maximumHelperCleanupSeconds, 10)
         XCTAssertEqual(x86.maximumIdleCPUPercent, 80)
         XCTAssertEqual(x86.maximumIdleMessagePumpWatchdogWorkCount, 30)

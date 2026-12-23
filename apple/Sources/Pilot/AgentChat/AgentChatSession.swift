@@ -164,6 +164,17 @@ final class AgentChatSession {
         return firstSubagent { $0.lifecycle == .background || $0.lifecycle == .running } != nil
     }
 
+    /// True while the agent is booting, actively executing a turn without an
+    /// open approval prompt, or running background subagents.
+    var isWorking: Bool {
+        switch phase {
+        case .starting: true
+        case .prompting: pendingPermission == nil
+        case .ready: pendingPermission == nil && hasBackgroundAgents
+        case .idle, .needsSetup, .failed: false
+        }
+    }
+
     var canSteer: Bool { isTurnRunning && agentInfo?.supportsSteering == true }
 
     /// "Send again" is available once a prompt was sent and the agent is idle.

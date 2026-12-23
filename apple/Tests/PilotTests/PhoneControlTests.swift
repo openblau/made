@@ -99,14 +99,50 @@ struct PhoneControlTests {
         #expect(switcher.last?.delay == 0.9, "holds so the switcher opens before release")
     }
 
-    @MainActor
-    @Test("Trackpad scrolling drags with the content and stays on screen")
+    @Test("Trackpad, mouse wheel, and synthetic scrolls send one swipe per gesture")
     func scrollMapping() {
-        let anchor = PhonePoint(x: 0.5, y: 0.5)
-        let moved = DeviceCaptureHostView.scrolled(anchor, by: CGSize(width: 50, height: -100), in: CGSize(width: 200, height: 400))
-        #expect(abs(moved.x - 0.75) < 1e-9 && abs(moved.y - 0.25) < 1e-9)
-        #expect(DeviceCaptureHostView.scrolled(anchor, by: CGSize(width: 9_999, height: 9_999), in: CGSize(width: 200, height: 400))
-            == PhonePoint(x: 1, y: 1))
+        var scroll = PhonePreviewScroll()
+        func swipe(_ delta: CGPoint, _ phase: NSEvent.Phase, time: Double = 0, momentum: NSEvent.Phase = []) -> PhoneSwipeDirection? {
+            scroll.consume(delta: delta, phase: phase, momentum: momentum, precise: !phase.isEmpty, timestamp: time)
+        }
+        #expect(swipe(CGPoint(x: 2, y: -6), .began) == nil)
+        #expect(swipe(CGPoint(x: 0, y: -6), .changed) == .up)
+        #expect(swipe(CGPoint(x: 0, y: -90), .changed) == nil)
+        #expect(swipe(.zero, .ended) == nil)
+        #expect(swipe(CGPoint(x: 20, y: 0), [], momentum: .changed) == nil)
+        #expect(swipe(CGPoint(x: 0, y: 1), [], time: 1) == .down)
+        #expect(swipe(CGPoint(x: 0, y: 1), [], time: 1.1) == nil)
+        #expect(swipe(CGPoint(x: -1, y: 0), [], time: 1.4) == .left)
+        #expect(swipe(CGPoint(x: 20, y: 1), .began) == .right)
+    }
+
+    @Test("Pasting validates the entire line before producing US HID keys")
+    func textKeys() throws {
+        let text = try #require(PhoneText("aA0 !?"))
+        #expect(text.keys.map(\.usage) == [4, 4, 0x27, 0x2C, 0x1E, 0x38])
+        #expect(text.keys.map(\.modifiers) == [0, 2, 0, 0, 2, 2])
+        let printable = String(decoding: Array(UInt8(32)...126), as: UTF8.self)
+        #expect(PhoneText(printable)?.keys.count == 95)
+        #expect(PhoneText(String(repeating: "z", count: 500)) != nil)
+        for rejected in ["", "abc\n", "abc\r", "a\tb", "café", "👍", String(repeating: "z", count: 501)] {
+            #expect(PhoneText(rejected) == nil)
+        }
+    }
+
+    @Test("A drag interpolates a complete path and taps release at the original position")
+    func directInput() throws {
+        let start = PhonePoint(x: 0.25, y: 0.4)
+        let end = PhonePoint(x: 0.68, y: 0.8)
+        let path = PhoneGesturePath.drag(from: start, to: end)
+        #expect(path.first?.point == start)
+        #expect(path.last?.point == end)
+        #expect(path.last?.pressed == false)
+        #expect(path.filter(\.pressed).count == 15)
+        #expect(path.allSatisfy { $0.point.isValid })
+        let tap = PhoneGesturePath.tap(at: start, held: 0.07)
+        #expect(tap.map(\.pressed) == [false, true, false])
+        #expect(tap.allSatisfy { $0.point == start })
+        #expect(PhoneGesturePath.tap(at: end, held: 0.8).last?.delay == 0.8)
     }
 
     // MARK: Phone identity
@@ -119,7 +155,8 @@ struct PhoneControlTests {
         #expect(PhoneControl.match(phones, captureID: "00008110001a2b3c4d5e6f70", captureName: nil) == first)
         #expect(PhoneControl.match(phones, captureID: "unrelated", captureName: "Joe’s iPhone") == second)
         #expect(PhoneControl.match(phones, captureID: nil, captureName: nil) == nil, "ambiguous phones never guess")
-        #expect(PhoneControl.match([first], captureID: nil, captureName: "Other") == first)
+        #expect(PhoneControl.match([first], captureID: nil, captureName: "Other") == nil)
+        #expect(PhoneControl.match([second], captureID: first.udid, captureName: second.name) == nil)
         #expect(PhoneControl.match([], captureID: "x", captureName: "y") == nil)
     }
 
@@ -132,6 +169,25 @@ struct PhoneControlTests {
         #expect(PhoneControl.normalizedAddress("A4:C3:F0:12:34:56:78") == nil)
         #expect(PhoneControl.normalizedAddress(nil) == nil)
         #expect(PhoneControl.formatted("a4c3f0123456") == "A4:C3:F0:12:34:56")
+    }
+
+    @Test("Video gestures travel in opposite directions and release the pointer")
+    func videoGestures() throws {
+        for direction in PhoneSwipeDirection.allCases {
+            let path = direction.path
+            let start = try #require(path.first)
+            let end = try #require(path.last)
+            let dx = end.point.x - start.point.x
+            let dy = end.point.y - start.point.y
+            switch direction {
+            case .up: #expect(dy < 0 && dx == 0)
+            case .down: #expect(dy > 0 && dx == 0)
+            case .left: #expect(dx < 0 && dy == 0)
+            case .right: #expect(dx > 0 && dy == 0)
+            }
+            #expect(path.contains { $0.pressed })
+            #expect(!end.pressed)
+        }
     }
 
     // MARK: Control channel
@@ -168,9 +224,29 @@ struct PhoneControlTests {
     func inputRequiresConnection() {
         let control = PhoneControl()
         #expect(control.status == .off)
-        control.send(.down(PhonePoint(x: 0.5, y: 0.5)))
-        control.send(.gesture(PhoneGesturePath.home()))
+        #expect(!control.send(.gesture(PhoneSwipeDirection.left.path), to: nil))
+        control.send(.gesture(PhoneGesturePath.home()), to: nil)
         #expect(control.status == .off)
-        #expect(!control.isActive(for: UUID()))
+        #expect(control.paneID == nil)
+    }
+
+    @MainActor
+    @Test("A live USB preview claims control automatically until another phone is selected or it detaches")
+    func automaticControl() {
+        let control = PhoneControl()
+        let first = UUID()
+        let second = UUID()
+        control.activate(paneID: first, captureID: "one", name: "SR1", selected: false)
+        #expect(control.paneID == first)
+        #expect(control.status != .off)
+        control.activate(paneID: second, captureID: "two", name: "SR2", selected: false)
+        #expect(control.paneID == first)
+        control.activate(paneID: second, captureID: "two", name: "SR2", selected: true)
+        #expect(control.paneID == second)
+        control.stop(for: first)
+        #expect(control.paneID == second)
+        control.stop(for: second)
+        #expect(control.status == .off)
+        #expect(control.paneID == nil)
     }
 }

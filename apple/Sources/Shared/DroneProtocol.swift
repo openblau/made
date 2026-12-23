@@ -62,6 +62,7 @@ enum DroneLimits {
     static let machineHeartbeatInterval: TimeInterval = DroneProtocol.heartbeatIntervalSeconds
     static let machineHeartbeatTimeout: TimeInterval = DroneProtocol.heartbeatTimeoutSeconds
     static let handshakeTimeout: TimeInterval = 8
+    static let pairingApprovalTimeout: TimeInterval = 120
     static let requestTimeout: TimeInterval = 30
     static let maxEnvironmentEntries = 32
     static let maxEnvironmentNameBytes = 64
@@ -109,47 +110,48 @@ enum DroneLimits {
 }
 
 struct DroneHello: Codable, Equatable, Sendable {
-    let supportedVersions: [UInt16]
-    let capabilities: [String]
-    let selectedVersion: UInt16?
+    static let maxDisplayNameBytes = 80; static let maxMetadataFieldBytes = 128
+    let supportedVersions: [UInt16]; let capabilities: [String]; let selectedVersion: UInt16?
+    let displayName: String?; let hostName: String?; let hardwareModel: String?; let processor: String?
 
     init(
-        supportedVersions: [UInt16] = [DroneLimits.protocolVersion],
-        capabilities: [String] = ["terminal.v1"],
-        selectedVersion: UInt16? = nil
+        supportedVersions: [UInt16] = [DroneLimits.protocolVersion], capabilities: [String] = ["terminal.v1"],
+        selectedVersion: UInt16? = nil, displayName: String? = nil, hostName: String? = nil,
+        hardwareModel: String? = nil, processor: String? = nil
     ) {
-        self.supportedVersions = supportedVersions
-        self.capabilities = capabilities
-        self.selectedVersion = selectedVersion
+        self.supportedVersions = supportedVersions; self.capabilities = capabilities
+        self.selectedVersion = selectedVersion; self.displayName = displayName
+        self.hostName = hostName; self.hardwareModel = hardwareModel; self.processor = processor
     }
 
     func validate() throws {
-        guard !supportedVersions.isEmpty,
-              supportedVersions.count <= DroneLimits.maxProtocolVersions,
+        guard !supportedVersions.isEmpty, supportedVersions.count <= DroneLimits.maxProtocolVersions,
               Set(supportedVersions).count == supportedVersions.count,
-              capabilities.count <= DroneLimits.maxCapabilities,
-              Set(capabilities).count == capabilities.count,
-              capabilities.allSatisfy({
-                  !$0.isEmpty && $0.utf8.count <= DroneLimits.maxCapabilityBytes
+              capabilities.count <= DroneLimits.maxCapabilities, Set(capabilities).count == capabilities.count,
+              capabilities.allSatisfy({ !$0.isEmpty && $0.utf8.count <= DroneLimits.maxCapabilityBytes }),
+              displayName.map({ Self.isValidMetadataField($0, maxBytes: Self.maxDisplayNameBytes) }) ?? true,
+              [hostName, hardwareModel, processor].compactMap({ $0 }).allSatisfy({
+                  Self.isValidMetadataField($0, maxBytes: Self.maxMetadataFieldBytes)
               })
         else { throw DroneProtocolError.malformedMessage }
-        if let selectedVersion {
-            guard supportedVersions.contains(selectedVersion) else {
-                throw DroneProtocolError.negotiationFailed
-            }
+        if let selectedVersion, !supportedVersions.contains(selectedVersion) {
+            throw DroneProtocolError.negotiationFailed
         }
+    }
+
+    private static func isValidMetadataField(_ value: String, maxBytes: Int) -> Bool {
+        !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && value.utf8.count <= maxBytes
+            && value.unicodeScalars.allSatisfy { $0.value >= 0x20 && $0.value != 0x7F }
     }
 
     func response() throws -> DroneHello {
         try validate()
-        guard selectedVersion == nil,
-              supportedVersions.contains(DroneLimits.protocolVersion)
-        else { throw DroneProtocolError.negotiationFailed }
+        guard selectedVersion == nil, supportedVersions.contains(DroneLimits.protocolVersion) else {
+            throw DroneProtocolError.negotiationFailed
+        }
         return DroneHello(
             supportedVersions: [DroneLimits.protocolVersion],
-            capabilities: capabilities.filter {
-                DroneProtocol.supportedCapabilities.contains($0)
-            },
+            capabilities: capabilities.filter { DroneProtocol.supportedCapabilities.contains($0) },
             selectedVersion: DroneLimits.protocolVersion
         )
     }

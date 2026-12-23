@@ -192,7 +192,7 @@ struct AgentChatPaneTests {
         #expect(approval.decision == .chose(optionID: "allow", name: "Allow once", allows: true))
         let recordView = try #require(controller.table.view(atColumn: 0, row: recordRow, makeIfNecessary: true) as? ApprovalRecordView)
         #expect(recordView.statusLabel.stringValue == "Auto-approved · Allow once")
-        try await captureReview(harness, name: "agent-chat-auto-approve.png")
+        try await captureReview(harness, name: "agent-chat-auto-approve")
 
         // Off needs no confirmation.
         control.toggle.performClick(nil)
@@ -218,13 +218,10 @@ struct AgentChatPaneTests {
         guard let destination = ProcessInfo.processInfo.environment["MADE_TOOL_REVIEW_OUTPUT"] else { return }
         // Let the switch finish its toggle animation before the snapshot.
         try await Task.sleep(for: .milliseconds(500))
-        let view = harness.controller.view
         harness.layout()
         let output = URL(fileURLWithPath: destination)
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
-        let bitmap = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
-        view.effectiveAppearance.performAsCurrentDrawingAppearance { view.cacheDisplay(in: view.bounds, to: bitmap) }
-        try #require(bitmap.representation(using: .png, properties: [:])).write(to: output.appendingPathComponent(name))
+        try await SnapshotCapture.writeBoth(harness.window, to: output, name: name)
     }
 
     @Test("The context meter leaves the composer for a disabled item in the Conversation menu")
@@ -395,7 +392,7 @@ private struct Harness {
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: 720), styleMask: [.titled],
                           backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        window.contentViewController = controller
+        SnapshotCapture.mountPane(controller, in: window)
         window.setContentSize(NSSize(width: width, height: 720))
         controller.updatePresentation(isActive: true, isSelected: true)
         composer = try #require(Self.descendants(of: controller.view).compactMap { $0 as? AgentChatComposerTextView }.first)

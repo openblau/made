@@ -374,12 +374,8 @@ private final class RemoteDesktopDropView: RRBackgroundView {
     }
     private func refreshSurface() {
         wantsLayer = true
+        PilotPageCard.round(self, radius: RemoteConnectionHeader.cornerRadius)
         usesMaterial = showsEmptySurface
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            PilotPageCard.round(self, radius: RemoteConnectionHeader.cornerRadius)
-            layer?.borderColor = NSColor.separatorColor.cgColor
-            layer?.borderWidth = showsEmptySurface ? 1 : 0
-        }
     }
     override func draggingEntered(_ sender: any NSDraggingInfo) -> NSDragOperation {
         sender.draggingPasteboard.string(forType: .string).flatMap(UUID.init(uuidString:)) == nil ? [] : .move
@@ -506,8 +502,10 @@ private final class RemoteConnectionViewController: NSViewController, NSTextFiel
     func setSelected(_ selected: Bool) {
         self.selected = selected
         if isViewLoaded {
-            view.layer?.borderColor = NSColor.controlAccentColor.cgColor
-            view.layer?.borderWidth = selected ? 2 : 0
+            if let surface = view as? RRBackgroundView {
+                surface.borderColor = selected ? .controlAccentColor : .separatorColor
+                surface.borderWidth = selected ? 2 : nil
+            }
             primary?.keyEquivalent = selected ? "\r" : ""
             cancel?.keyEquivalent = selected ? "\u{1b}" : ""
         }

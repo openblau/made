@@ -101,14 +101,23 @@ final class AgentChatComposerTextView: NSTextView {
     }
 }
 
-/// One quiet surface for the draft and its actions; the conversation remains
-/// on the pane background above it.
+/// One glass surface behind the draft, attachments and actions. Keeping
+/// controls outside the effect preserves focus when accessibility changes.
 @MainActor
 final class AgentChatComposerCard: NSView {
     var onPasteMedia: ((NSPasteboard) -> Bool)?
-    private var receivingDrop = false { didSet { needsDisplay = true } }
+    private let glass = PilotGlassView(content: PilotPanelView())
+    private var receivingDrop = false {
+        didSet {
+            guard receivingDrop != oldValue else { return }
+            glass.tintColor = receivingDrop ? NSColor.controlAccentColor.withAlphaComponent(0.25) : nil
+        }
+    }
+
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
+        addSubview(glass)
+        glass.cockpitPinToEdges(of: self)
         setAccessibilityIdentifier("agent-chat.composer-card")
         registerForDraggedTypes(AgentChatMediaPasteboard.types)
     }
@@ -126,16 +135,6 @@ final class AgentChatComposerCard: NSView {
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
         receivingDrop = false
         return onPasteMedia?(sender.draggingPasteboard) ?? false
-    }
-
-    override func draw(_ dirtyRect: NSRect) {
-        let path = NSBezierPath(roundedRect: bounds, xRadius: 24, yRadius: 24)
-        AgentChatPalette.color(.card).setFill()
-        path.fill()
-        if receivingDrop {
-            AgentChatPalette.color(.live).withAlphaComponent(0.14).setFill()
-            path.fill()
-        }
     }
 }
 
@@ -181,7 +180,7 @@ final class AgentChatSendButton: NSButton {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        let fill: NSColor = isEnabled ? AgentChatPalette.color(.live) : AgentChatPalette.color(.hover)
+        let fill: NSColor = isEnabled ? AgentChatPalette.color(.live) : .labelColor.withAlphaComponent(0.07)
         (isHighlighted ? fill.withAlphaComponent(0.75) : fill).setFill()
         NSBezierPath(ovalIn: bounds).fill()
         super.draw(dirtyRect)

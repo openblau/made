@@ -93,16 +93,165 @@ final class DeviceCaptureLifecycleTests: XCTestCase {
     @MainActor
     func testUSBPreviewIsConnectedBeforeStartupAndReusedByTheHost() {
         let session = DeviceCaptureSession(paneID: UUID())
-        let preview = session.previewLayer
-        XCTAssertTrue(preview.session === session.session)
-        XCTAssertFalse(session.session.isRunning)
+        let display = session.displayLayer
+        XCTAssertEqual(display.videoGravity, .resizeAspect)
 
         let host = DeviceCaptureHostView(session: session)
         host.frame = CGRect(x: 0, y: 0, width: 480, height: 700)
         host.layoutSubtreeIfNeeded()
-        XCTAssertTrue(preview.superlayer === host.layer)
-        XCTAssertTrue(preview.session === session.session)
-        XCTAssertEqual(preview.frame, host.bounds)
+        XCTAssertTrue(display.superlayer === host.layer)
+        XCTAssertEqual(display.frame, host.bounds)
+    }
+
+    @MainActor
+    func testPhoneCoordinatesExcludeLetterboxAndClampAnOngoingDrag() {
+        let image = CGRect(x: 100, y: 20, width: 200, height: 400)
+        XCTAssertEqual(DeviceCaptureHostView.phonePoint(at: CGPoint(x: 150, y: 320), in: image), PhonePoint(x: 0.25, y: 0.25))
+        XCTAssertNil(DeviceCaptureHostView.phonePoint(at: CGPoint(x: 50, y: 220), in: image))
+        XCTAssertEqual(DeviceCaptureHostView.phonePoint(at: CGPoint(x: 50, y: 220), in: image, clamp: true), PhonePoint(x: 0, y: 0.5))
+    }
+
+    @MainActor
+    func testLivePreviewUsesConcentricHomeTextAndSendBar() throws {
+        let session = DeviceCaptureSession(paneID: UUID())
+        session.deviceName = "SR1"
+        session.deviceUniqueID = "phone-a"
+        session.status = .streaming
+        let host = DeviceCaptureHostView(session: session)
+        let group = host.group(identifier: "device.SR1", label: "SR1, Drawing, live iPhone screen")
+        XCTAssertEqual(group.accessibilityRole(), .group)
+        XCTAssertEqual(group.accessibilityLabel(), "SR1, Drawing, live iPhone screen")
+        XCTAssertEqual(host.accessibilityIdentifier(), "device.SR1.screen")
+        let bar = try XCTUnwrap(group.subviews.first { $0 !== host })
+        let glass = try XCTUnwrap(bar.subviews.compactMap { $0 as? PilotGlassView }.first)
+        let row = try XCTUnwrap(bar.subviews.compactMap { $0 as? NSStackView }.first)
+        XCTAssertEqual(row.arrangedSubviews.map { $0.accessibilityIdentifier() },
+                       ["device.SR1.home", "device.SR1.text", "device.SR1.send"])
+        let controls = row.arrangedSubviews.compactMap { $0 as? NSControl }
+        let field = try XCTUnwrap(controls.compactMap { $0 as? NSTextField }.first)
+        let send = try XCTUnwrap(controls.last as? NSButton)
+        XCTAssertEqual(field.accessibilityLabel(), "Forward text to SR1")
+        XCTAssertFalse(field.isBezeled || field.drawsBackground)
+        XCTAssertTrue(send.target === field)
+        XCTAssertEqual(send.action, field.action)
+        for width in [CGFloat(PaneSizing.minimumPaneLength), 465] {
+            group.frame = NSRect(x: 0, y: 0, width: width, height: 720)
+            group.layoutSubtreeIfNeeded()
+            XCTAssertEqual(bar.frame.minX, LiquidGlassMetrics.Spacing.xSmall, accuracy: 0.5)
+            XCTAssertEqual(bar.frame.minY, bar.frame.minX, accuracy: 0.5)
+            XCTAssertEqual(width - bar.frame.maxX, bar.frame.minX, accuracy: 0.5)
+            XCTAssertEqual(bar.frame.height, PilotPaneTab.preferredHeight, accuracy: 0.5)
+            XCTAssertEqual(glass.cornerRadius, bar.frame.height / 2, accuracy: 0.5)
+            XCTAssertEqual(send.frame.width, send.frame.height, accuracy: 0.5)
+            XCTAssertEqual(send.frame.width, bar.frame.height - 2 * LiquidGlassMetrics.Spacing.xxSmall, accuracy: 0.5)
+            XCTAssertGreaterThan(field.frame.width, 0)
+        }
+        host.controlStatus = .preparing("Connecting…")
+        XCTAssertTrue(controls.allSatisfy { !$0.isEnabled && !$0.isHidden })
+        XCTAssertTrue(host.subviews.isEmpty)
+        host.controlStatus = .failed("Could not open a trusted iPhone session.")
+        XCTAssertTrue(controls.allSatisfy { !$0.isEnabled && !$0.isHidden })
+        XCTAssertTrue(host.subviews.isEmpty)
+        host.controlStatus = .connected(phoneName: "SR1")
+        XCTAssertTrue(host.accessibilityCustomActions()?.isEmpty == true)
+        host.destination = .init(paneID: UUID(), captureID: "phone-a", address: "aabbccddeeff", connectionID: UUID())
+        XCTAssertTrue(controls.allSatisfy { $0.isEnabled && !$0.isHidden })
+        XCTAssertEqual(host.accessibilityCustomActions()?.map(\.name),
+                       ["Swipe up", "Swipe down", "Swipe left", "Swipe right", "Paste from Mac", "Paste from Device"])
+        field.stringValue = "unfinished"
+        host.destination = nil
+        XCTAssertTrue(field.stringValue.isEmpty)
+        XCTAssertTrue(controls.allSatisfy { !$0.isEnabled && !$0.isHidden })
+        XCTAssertTrue(host.accessibilityCustomActions()?.isEmpty == true)
+    }
+
+    @MainActor
+    func testAndroidLivePreviewUsesConcentricHomeTextAndSendBar() throws {
+        let session = AndroidDeviceSession(target: .device)
+        session.connectedSerial = "emulator-5554"
+        session.connectedName = "Pixel 9"
+        session.status = .streaming
+        var commands: [AndroidInputCommand] = []
+        session.onSendCommand = { commands.append($0) }
+
+        let host = AndroidCaptureHostView(session: session)
+        var errors: [String] = []
+        host.showError = { errors.append($0) }
+        let group = host.group(identifier: "android.pixel", label: "Pixel 9, live Android screen")
+        XCTAssertEqual(group.accessibilityRole(), .group)
+        XCTAssertEqual(group.accessibilityLabel(), "Pixel 9, live Android screen")
+        XCTAssertEqual(host.accessibilityIdentifier(), "android.pixel.screen")
+
+        let bar = try XCTUnwrap(group.subviews.first { $0 !== host })
+        let glass = try XCTUnwrap(bar.subviews.compactMap { $0 as? PilotGlassView }.first)
+        let row = try XCTUnwrap(bar.subviews.compactMap { $0 as? NSStackView }.first)
+        XCTAssertEqual(row.arrangedSubviews.map { $0.accessibilityIdentifier() },
+                       ["android.pixel.home", "android.pixel.text", "android.pixel.send"])
+        let controls = row.arrangedSubviews.compactMap { $0 as? NSControl }
+        let home = try XCTUnwrap(controls.first as? NSButton)
+        let field = try XCTUnwrap(controls.compactMap { $0 as? NSTextField }.first)
+        let send = try XCTUnwrap(controls.last as? NSButton)
+        XCTAssertEqual(field.accessibilityLabel(), "Forward text to Pixel 9")
+        XCTAssertEqual(send.accessibilityLabel(), "Send text to Pixel 9")
+        XCTAssertFalse(field.isBezeled || field.drawsBackground)
+        XCTAssertTrue(send.target === field)
+        XCTAssertEqual(send.action, field.action)
+        XCTAssertTrue(controls.allSatisfy { $0.isEnabled && !$0.isHidden })
+
+        for width in [CGFloat(PaneSizing.minimumPaneLength), 465] {
+            group.frame = NSRect(x: 0, y: 0, width: width, height: 720)
+            group.layoutSubtreeIfNeeded()
+            XCTAssertEqual(bar.frame.minX, LiquidGlassMetrics.Spacing.xSmall, accuracy: 0.5)
+            XCTAssertEqual(bar.frame.minY, bar.frame.minX, accuracy: 0.5)
+            XCTAssertEqual(width - bar.frame.maxX, bar.frame.minX, accuracy: 0.5)
+            XCTAssertEqual(bar.frame.height, PilotPaneTab.preferredHeight, accuracy: 0.5)
+            XCTAssertEqual(glass.cornerRadius, bar.frame.height / 2, accuracy: 0.5)
+            XCTAssertEqual(send.frame.width, send.frame.height, accuracy: 0.5)
+            XCTAssertEqual(send.frame.width, bar.frame.height - 2 * LiquidGlassMetrics.Spacing.xxSmall, accuracy: 0.5)
+            XCTAssertGreaterThan(field.frame.width, 0)
+        }
+
+        home.performClick(nil)
+        XCTAssertEqual(commands, [.keyevent(AndroidKeyMap.Keycode.home)])
+
+        field.stringValue = "hello world"
+        send.performClick(nil)
+        XCTAssertEqual(commands.last, AndroidInputCommand.text("hello world").command)
+        XCTAssertTrue(field.stringValue.isEmpty)
+        XCTAssertTrue(errors.isEmpty)
+
+        // Untypeable characters leave the draft intact and report an error.
+        field.stringValue = "€€€"
+        send.performClick(nil)
+        XCTAssertEqual(field.stringValue, "€€€")
+        XCTAssertEqual(errors, ["Those characters can’t be typed over adb."])
+
+        // Mixed text forwards the allowed characters and flags dropped characters.
+        let beforeNotice = session.droppedTextNoticeCount
+        field.stringValue = "ok €"
+        send.performClick(nil)
+        XCTAssertEqual(commands.last, AndroidInputCommand.text("ok €").command)
+        XCTAssertEqual(session.droppedTextNoticeCount, beforeNotice + 1)
+        XCTAssertTrue(field.stringValue.isEmpty)
+
+        // Disconnecting clears any draft and disables the bar.
+        field.stringValue = "unfinished"
+        session.status = .picking
+        host.updateControls()
+        XCTAssertTrue(field.stringValue.isEmpty)
+        XCTAssertTrue(controls.allSatisfy { !$0.isEnabled && !$0.isHidden })
+    }
+
+    @MainActor
+    func testUSBToolbarOnlyContainsCaptureAndDeviceTools() {
+        let pane = Pane(kind: .device)
+        let registry = DeviceCaptureRegistry.shared
+        defer { registry.remove(paneID: pane.id) }
+        let controller = DevicePaneViewController(pane: pane)
+        registry.session(for: pane.id).status = .streaming
+        XCTAssertEqual(controller.toolbarActions().map(\.title), [
+            "Record Screen", "Take Screenshot", "Copy Screenshot", "Choose Device", "Share Wirelessly…", "Developer Tools",
+        ])
     }
 
     @MainActor

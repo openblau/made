@@ -313,6 +313,7 @@ protocol DroneTerminalClient: AnyObject, Sendable {
         for reference: DroneTerminalSessionReference
     ) async throws -> TerminalProcessActivity
     func currentDirectory(for reference: DroneTerminalSessionReference) async throws -> String?
+    func runFastCommand(_ command: String, for reference: DroneTerminalSessionReference) async throws
     func interrupt(_ reference: DroneTerminalSessionReference) async throws
     func detach(_ reference: DroneTerminalSessionReference) async throws
     func close(_ reference: DroneTerminalSessionReference) async throws
@@ -695,6 +696,17 @@ final class DroneTerminalSession: PilotTerminalSession, @unchecked Sendable {
     func interrupt() async -> Bool {
         do {
             try await client.interrupt(reference())
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    func runFastCommand(_ command: String) async -> Bool {
+        guard let command = TerminalFastCommandStore.executableCommand(from: command) else { return false }
+        do {
+            _ = try await restore(workingDirectory: nil)
+            try await client.runFastCommand(command, for: reference())
             return true
         } catch {
             return false

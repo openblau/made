@@ -635,7 +635,7 @@ private final class InspectorRepositoryListView: NSView, NSTableViewDataSource, 
         if let reused = tableView.makeView(withIdentifier: Self.rowViewIdentifier, owner: self) as? PilotCardRowView {
             return reused
         }
-        let rowView = PilotCardRowView(horizontalInset: 4 + InspectorRepositoryTableView.inset)
+        let rowView = PilotCardRowView(shape: .inspector, horizontalInset: 4 + InspectorRepositoryTableView.inset)
         rowView.identifier = Self.rowViewIdentifier
         return rowView
     }

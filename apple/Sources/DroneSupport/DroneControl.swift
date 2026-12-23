@@ -5,7 +5,8 @@ enum DronePermissionsPolicy {
     static let allNames = ["terminal", "jobs", "files", "git"]
     static let validNames = ["terminal", "jobs", "files", "git", "agent"]
     static let toolNames = ["files", "jobs", "git", "agent"]
-    static let defaultPolicy = allNames.joined(separator: ",")
+    static let defaultNames = ["jobs"]
+    static let defaultPolicy = defaultNames.joined(separator: ",")
 
     /// Parses a comma-separated permission set or `"all"` into canonical
     /// validated names. Rejects empty, duplicate, or unknown entries.
@@ -189,7 +190,7 @@ struct DroneControlRequest: Codable, Equatable, Sendable {
     func validate() throws {
         guard version == DroneVersion.control else { throw DroneWorkerError.unsupportedControlVersion }
         switch command {
-        case "status", "controllers", "drain", "resume", "secrets-list":
+        case "status", "controllers", "drain", "resume", "secrets-list", "reload-trusted":
             guard hasNoOptionalArguments else { throw DroneWorkerError.invalidArguments }
         case "bench":
             guard requestID == nil, controllerID == nil, workspaceID == nil,
@@ -337,6 +338,10 @@ enum DroneOwnerCommand {
     }
 }
 
+enum DronePairingProgress: String, Codable, Sendable {
+    case waitingForPilot, connected, grantFailed
+}
+
 struct DroneApprovalSummary: Codable, Equatable, Sendable {
     let requestID: UUID
     let verificationCode: String
@@ -367,6 +372,7 @@ struct DroneControlResponse: Codable, Equatable, Sendable {
     let workerHealth: DroneWorkerHealthSnapshot?
     var approvals: [DroneApprovalSummary]
     var controllers: [UUID]?
+    var pairingProgress: [UUID: DronePairingProgress]?
     var activity: DroneActivitySummary?
     var toolLease: DroneControlToolLease?
     var machineStatus: DroneControlMachineStatus?
@@ -466,6 +472,10 @@ struct DroneControlClient {
 
     func revokeSecretReferences(name: String? = nil) throws -> DroneControlResponse {
         try send(DroneControlRequest(command: "secrets-revoke", secretName: name))
+    }
+
+    func reloadTrustedControllers() throws -> DroneControlResponse {
+        try send(DroneControlRequest(command: "reload-trusted"))
     }
 
     func send(_ controlRequest: DroneControlRequest) throws -> DroneControlResponse {

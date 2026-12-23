@@ -58,14 +58,73 @@ struct TerminalAgentTests {
             arguments: ["python3", "/opt/homebrew/lib/python3.12/site-packages/aider/main.py"]
         )
         #expect(agent == .aider)
+        #expect(TerminalAgent.match(
+            executablePath: "/opt/homebrew/bin/python3",
+            arguments: ["python3", "-m", "aider"]
+        ) == .aider)
     }
 
     @Test
     func matchesGoogleAgents() {
         #expect(TerminalAgent.match(executablePath: "/Users/j/.local/bin/agy", arguments: ["agy"]) == .agy)
+        #expect(TerminalAgent.match(
+            executablePath: "/opt/homebrew/Caskroom/antigravity-cli/1.2.0/agy",
+            arguments: ["agy"]
+        ) == .agy)
         #expect(TerminalAgent.match(executablePath: "/usr/local/bin/node", arguments: [
             "node", "/usr/local/lib/node_modules/@google/gemini-cli/bundle/gemini.js",
         ]) == .gemini)
+        #expect(TerminalAgent.match(executablePath: "/usr/local/bin/node", arguments: [
+            "node", "--no-warnings", "/usr/local/lib/node_modules/@google/gemini-cli/bundle/gemini.js",
+        ]) == .gemini)
+    }
+
+    // MARK: - Cursor
+
+    @Test
+    func matchesCursorCLIWithoutMatchingIDELauncher() {
+        // The `agent` and `cursor-agent` symlinks exec the bundled node binary
+        // inside `~/.local/share/cursor-agent/versions/<ver>/`.
+        #expect(TerminalAgent.match(
+            executablePath: "/Users/j/.local/share/cursor-agent/versions/2026.12.01/node",
+            arguments: [
+                "/Users/j/.local/bin/agent",
+                "--disable-sigusr1",
+                "--use-system-ca",
+                "/Users/j/.local/share/cursor-agent/versions/2026.12.01/index.js",
+            ]
+        ) == .cursor)
+        #expect(TerminalAgent.match(
+            executablePath: "/usr/local/bin/node",
+            arguments: [
+                "node",
+                "--disable-sigusr1",
+                "--use-system-ca",
+                "/Users/j/.local/share/cursor-agent/versions/2026.12.01/index.js",
+            ]
+        ) == .cursor)
+        #expect(TerminalAgent.match(
+            executablePath: "/opt/homebrew/bin/cursor-agent",
+            arguments: ["cursor-agent"]
+        ) == .cursor)
+        #expect(TerminalAgent.match(
+            executablePath: "/usr/local/bin/cursor",
+            arguments: ["cursor", "."]
+        ) == nil)
+    }
+
+    // MARK: - OpenCode
+
+    @Test
+    func matchesOpenCodeInstalls() {
+        #expect(TerminalAgent.match(
+            executablePath: "/opt/homebrew/bin/opencode",
+            arguments: ["opencode"]
+        ) == .opencode)
+        #expect(TerminalAgent.match(
+            executablePath: "/usr/local/bin/node",
+            arguments: ["node", "/usr/local/lib/node_modules/opencode-ai/bin/opencode"]
+        ) == .opencode)
     }
 
     // MARK: - Kimi
@@ -100,6 +159,18 @@ struct TerminalAgentTests {
             arguments: ["/Users/j/.local/bin/grok"]
         )
         #expect(agent == .grok)
+        #expect(TerminalAgent.match(
+            executablePath: "/Users/j/.grok/bin/grok-1.0.96",
+            arguments: ["/Users/j/.grok/bin/grok-1.0.96"]
+        ) == .grok)
+        #expect(TerminalAgent.match(
+            executablePath: "/usr/local/bin/grok-1.0.96",
+            arguments: ["grok-1.0.96"]
+        ) == .grok)
+        #expect(TerminalAgent.match(
+            executablePath: "/opt/homebrew/Caskroom/grok-build/1.0.0/grok",
+            arguments: ["grok"]
+        ) == .grok)
     }
 
     @Test
@@ -126,22 +197,28 @@ struct TerminalAgentTests {
 
     @Test
     func doesNotMatchArbitraryArgumentsOfNonRuntime() {
-        let agent = TerminalAgent.match(
+        #expect(TerminalAgent.match(
             executablePath: "/bin/cat",
             arguments: ["cat", "/Users/j/.claude/settings.json"]
-        )
-        #expect(agent == nil)
+        ) == nil)
+        #expect(TerminalAgent.match(
+            executablePath: "/bin/cat",
+            arguments: ["cat", "/Users/j/.grok/config.json"]
+        ) == nil)
     }
 
     /// Component matching must not fire on a directory that merely embeds an
-    /// agent name inside a longer word.
+    /// agent name inside a longer word, nor on non-version hyphenated binaries.
     @Test
     func doesNotMatchSubstringOfLongerPathComponent() {
-        let agent = TerminalAgent.match(
+        #expect(TerminalAgent.match(
             executablePath: "/Users/j/src/notclaude/build/run",
             arguments: ["/Users/j/src/notclaude/build/run"]
-        )
-        #expect(agent == nil)
+        ) == nil)
+        #expect(TerminalAgent.match(
+            executablePath: "/usr/local/bin/claude-desktop",
+            arguments: ["claude-desktop"]
+        ) == nil)
     }
 
     @Test
@@ -151,16 +228,32 @@ struct TerminalAgentTests {
 
     @Test
     func doesNotMatchBareScriptRuntime() {
-        let agent = TerminalAgent.match(
+        #expect(TerminalAgent.match(
             executablePath: "/usr/local/bin/node",
             arguments: ["node", "/Users/j/src/app/server.js"]
-        )
-        #expect(agent == nil)
+        ) == nil)
+        #expect(TerminalAgent.match(
+            executablePath: "/usr/local/bin/node",
+            arguments: ["node", "/Users/j/src/app/server.js", "--claude"]
+        ) == nil)
+        #expect(TerminalAgent.match(
+            executablePath: "/opt/homebrew/bin/python3",
+            arguments: ["python3", "-c", "import claude"]
+        ) == nil)
     }
 
     @Test
     func returnsNilWithoutAnyProcessInformation() {
         #expect(TerminalAgent.match(executablePath: nil, arguments: []) == nil)
+    }
+
+    @Test("Every ChatAgent CLI executable resolves to a TerminalAgent")
+    func coversEveryChatAgentCLI() {
+        for chatAgent in ChatAgent.allCases {
+            let cliName = chatAgent.launchPlan.wrappedCLI?.name ?? chatAgent.launchPlan.executableName
+            let matched = TerminalAgent.match(executablePath: "/usr/local/bin/\(cliName)", arguments: [cliName])
+            #expect(matched != nil, "Missing TerminalAgent matching for ChatAgent.\(chatAgent.rawValue) (\(cliName))")
+        }
     }
 }
 
@@ -280,6 +373,181 @@ struct TerminalProcessActivityTests {
         )
     }
 
+    @Test("Codex active turn is detected even while its composer cursor is visible")
+    func classifiesCodexActivityWithVisibleComposer() {
+        #expect(TerminalAgent.codex.needsVisibleTerminalContentsForActivity)
+        let activeContents = """
+        • All 22 local test suites passed.
+
+        • Testing local state detection (16m 03s • esc to interrupt) • 1 background t...
+          └ Tip: Use /hooks to view and manage lifecycle hooks.
+
+
+        › Ask Codex to do anything
+
+          GPT-5.3-Astra xhigh fast · ~/Developer/joeblau/src/shortreel · Build multi-
+          phone Skydive support · Main [default]
+          ← for agents              Goal achieved (9m) · ▲ 1 warning · f2 to view
+        """
+        let idleContents = """
+        • All 22 local test suites passed.
+
+        › Ask Codex to do anything
+
+          GPT-5.3-Astra xhigh fast · ~/Developer/joeblau/src/shortreel · Main [default]
+        """
+        #expect(
+            TerminalAgent.codex.activity(
+                cursorVisible: true,
+                visibleTerminalContents: activeContents
+            ) == .running
+        )
+        #expect(
+            TerminalAgent.codex.activity(
+                cursorVisible: true,
+                visibleTerminalContents: idleContents
+            ) == .idle
+        )
+        #expect(TerminalAgent.codex.activity(cursorVisible: false) == .running)
+    }
+
+    @Test("Trailing blank tmux rows do not hide inline TUI status lines, while interior blanks still isolate scrollback")
+    func stripsTrailingBlankRowsOnly() {
+        let freshCodexPane = """
+        • Working (12s • esc to interrupt)
+        › Ask Codex to do anything
+        """ + String(repeating: "\n", count: 25)
+        #expect(
+            TerminalAgent.codex.activity(
+                cursorVisible: true,
+                visibleTerminalContents: freshCodexPane
+            ) == .running
+        )
+
+        let freshClaudePane = """
+        ❯
+        ⏵⏵ bypass permissions on · esc to interrupt
+        """ + String(repeating: "\n", count: 20)
+        #expect(
+            TerminalAgent.claude.activity(
+                cursorVisible: true,
+                visibleTerminalContents: freshClaudePane
+            ) == .running
+        )
+
+        let altScreenWithOldMention = """
+        Here is the snippet: esc to interrupt
+        """ + String(repeating: "\n", count: 20) + """
+        › Ask Codex to do anything
+        """
+        #expect(
+            TerminalAgent.codex.activity(
+                cursorVisible: true,
+                visibleTerminalContents: altScreenWithOldMention
+            ) == .idle
+        )
+    }
+
+    @Test("Cursor CLI distinguishes idle from active Ink TUI states")
+    func classifiesCursorActivity() {
+        #expect(TerminalAgent.cursor.needsVisibleTerminalContentsForActivity)
+        let idleContents = """
+        ┌─────────────────────────────────────────────────┐
+        │ → Plan, search, build anything                  │
+        └─────────────────────────────────────────────────┘
+          Auto · /commands · @files
+        """
+        let activeStopHint = """
+        ⠰⠰ Working  12s · 1.2k tokens
+        ┌─────────────────────────────────────────────────┐
+        │ → Add a follow-up                ctrl+c to stop │
+        └─────────────────────────────────────────────────┘
+        """
+        let activeSpinnerWhileTyping = """
+        ⠀⠞ Thinking  8s · 400 tokens
+          Tip: Use /run-everything for Run Everything.
+        ┌─────────────────────────────────────────────────┐
+        │ → also add unit tests                           │
+        └─────────────────────────────────────────────────┘
+        """
+        #expect(
+            TerminalAgent.cursor.activity(
+                cursorVisible: false,
+                visibleTerminalContents: idleContents
+            ) == .idle
+        )
+        #expect(
+            TerminalAgent.cursor.activity(
+                cursorVisible: false,
+                visibleTerminalContents: activeStopHint
+            ) == .running
+        )
+        #expect(
+            TerminalAgent.cursor.activity(
+                cursorVisible: false,
+                visibleTerminalContents: activeSpinnerWhileTyping
+            ) == .running
+        )
+    }
+
+    @Test("OpenCode distinguishes idle from active footer hints")
+    func classifiesOpenCodeActivity() {
+        #expect(TerminalAgent.opencode.needsVisibleTerminalContentsForActivity)
+        let idleContents = """
+        ┃ Ask anything...
+          tab agents   ctrl+p commands
+        """
+        let activeContents = """
+        ┃ Ask anything...
+          esc interrupt   ctrl+p commands
+        """
+        let armedInterruptContents = """
+        ┃ Ask anything...
+          press ESC again to interrupt
+        """
+        #expect(
+            TerminalAgent.opencode.activity(
+                cursorVisible: false,
+                visibleTerminalContents: idleContents
+            ) == .idle
+        )
+        #expect(
+            TerminalAgent.opencode.activity(
+                cursorVisible: false,
+                visibleTerminalContents: activeContents
+            ) == .running
+        )
+        #expect(
+            TerminalAgent.opencode.activity(
+                cursorVisible: false,
+                visibleTerminalContents: armedInterruptContents
+            ) == .running
+        )
+    }
+
+    @Test("Grok cancel-turn hint counts as active work")
+    func classifiesGrokCancelHint() {
+        let contents = """
+        ╭──────────────────────────────╮
+        │ ❯ Add tests                  │
+        ╰──────────────────────────────╯
+        Ctrl+c to cancel the turn
+        """
+        #expect(
+            TerminalAgent.grok.activity(
+                cursorVisible: false,
+                visibleTerminalContents: contents
+            ) == .running
+        )
+    }
+
+    @Test("Aider reads native cursor visibility without capturing terminal contents")
+    func classifiesAiderActivity() {
+        #expect(!TerminalAgent.aider.needsVisibleTerminalContentsForActivity)
+        #expect(TerminalAgent.aider.activity(cursorVisible: true) == .idle)
+        #expect(TerminalAgent.aider.activity(cursorVisible: false) == .running)
+    }
+
     @Test("Kimi status distinguishes an active coder from its idle model label")
     func classifiesKimiStatus() {
         let idleContents = """
@@ -321,8 +589,9 @@ struct TerminalFastCommandTests {
         TerminalFastCommandStore.setCommand("bun dev", for: firstPaneID, defaults: defaults)
         TerminalFastCommandStore.setCommand("swift test", for: secondPaneID, defaults: defaults)
 
-        #expect(TerminalFastCommandStore.command(for: firstPaneID, defaults: defaults) == "bun dev")
-        #expect(TerminalFastCommandStore.command(for: secondPaneID, defaults: defaults) == "swift test")
+        let reopened = try #require(UserDefaults(suiteName: suiteName))
+        #expect(TerminalFastCommandStore.command(for: firstPaneID, defaults: reopened) == "bun dev")
+        #expect(TerminalFastCommandStore.command(for: secondPaneID, defaults: reopened) == "swift test")
 
         TerminalFastCommandStore.removeCommand(for: firstPaneID, defaults: defaults)
         #expect(TerminalFastCommandStore.command(for: firstPaneID, defaults: defaults).isEmpty)
@@ -333,6 +602,25 @@ struct TerminalFastCommandTests {
     func executableCommandsAreTrimmed() {
         #expect(TerminalFastCommandStore.executableCommand(from: "  bun dev  ") == "bun dev")
         #expect(TerminalFastCommandStore.executableCommand(from: "\n\t ") == nil)
+    }
+
+    @MainActor
+    @Test("The shortcut follows a collapsed terminal, excluding new tabs and other pane kinds")
+    func collapsedCommandSelection() {
+        let pane = Pane(kind: .terminal)
+        pane.isCollapsed = true
+        defer {
+            pane.isChoosingMode = false
+            TerminalFastCommandStore.removeCommand(for: pane.id)
+        }
+        #expect(TerminalFastCommand(pane: pane) == nil)
+        TerminalFastCommandStore.setCommand("make test", for: pane.id)
+        #expect(TerminalFastCommand(pane: pane) != nil)
+        pane.isChoosingMode = true
+        #expect(TerminalFastCommand(pane: pane) == nil)
+        pane.isChoosingMode = false
+        pane.kind = .editor
+        #expect(TerminalFastCommand(pane: pane) == nil)
     }
 
     @Test("A running process turns the run button into restart")

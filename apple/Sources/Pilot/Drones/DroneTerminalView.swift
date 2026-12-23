@@ -22,7 +22,7 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
     private var renderedContents = ""
     private var outputAttributes: [NSAttributedString.Key: Any] = [
         .font: PilotTypography.font(size: 13, monospaced: true),
-        .foregroundColor: NSColor.white,
+        .foregroundColor: NSColor.labelColor,
     ]
     private var lastRenderInstant: ContinuousClock.Instant?
     private var coalescedRenderTask: Task<Void, Never>?
@@ -54,8 +54,8 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
         output.isEditable = false
         output.isSelectable = true
         output.font = PilotTypography.font(size: 13, monospaced: true)
-        output.backgroundColor = .black
-        output.textColor = .white
+        output.drawsBackground = false
+        output.textColor = .labelColor
         output.textContainerInset = NSSize(width: 12, height: 12)
         output.autoresizingMask = [.width]
         output.isVerticallyResizable = true
@@ -65,9 +65,13 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
         scroll.documentView = output
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
-        scroll.drawsBackground = true
-        scroll.backgroundColor = .black
+        scroll.drawsBackground = false
+        retryButton.applyPilotGlassStyle()
+        sendButton.applyPilotGlassStyle()
         input.placeholderString = "Remote command"
+        input.isBezeled = false
+        input.isBordered = false
+        input.drawsBackground = false
         input.font = PilotTypography.font(size: 13, monospaced: true)
         input.delegate = self
         input.target = self
@@ -76,9 +80,16 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
         sendButton.target = self
         sendButton.action = #selector(send)
         sendButton.setAccessibilityLabel("Send Remote Command")
-        let commands = NSStackView(views: [input, sendButton])
+        let field = PilotGlassView(content: PilotPanelView(), cornerRadius: 18)
+        field.addSubview(input)
+        input.cockpitPinToEdges(of: field, insets: NSEdgeInsets(top: 9, left: 14, bottom: 9, right: 14))
+        let commands = NSStackView(views: [field, sendButton])
         commands.orientation = .horizontal
+        commands.distribution = .fill
         commands.spacing = 8
+        input.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        input.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        sendButton.setContentHuggingPriority(.required, for: .horizontal)
         for child in [header, scroll, commands] {
             child.translatesAutoresizingMaskIntoConstraints = false
             container.addSubview(child)
@@ -107,7 +118,7 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
         output.font = monospaced
         outputAttributes = [
             .font: monospaced,
-            .foregroundColor: NSColor.white,
+            .foregroundColor: NSColor.labelColor,
         ]
         input.font = monospaced
         sendButton.font = PilotTypography.font(size: 13)

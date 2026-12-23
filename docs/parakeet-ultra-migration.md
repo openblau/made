@@ -1,7 +1,12 @@
 # Parakeet v3 Ultra in Walkie
 
-Walkie uses Moondream Parakeet Ultra, the post-trained NVIDIA Parakeet TDT
-0.6B v3 model, through FluidAudio 0.17.7. The exact runtime selection is
+> **Historical note:** Walkie now uses Apple's native iOS 26 `SpeechAnalyzer` /
+> `SpeechTranscriber` on-device speech engine (`Speech.framework`), removing
+> the `FluidAudio` dependency and 630 MB app-private Parakeet download. The
+> migration notes below remain as historical context.
+
+Walkie previously used Moondream Parakeet Ultra, the post-trained NVIDIA Parakeet TDT
+0.6B v3 model, through FluidAudio 0.17.7. The exact runtime selection was
 `AsrModelVersion.ultra`, with weights from
 [FluidInference/parakeet-ultra-coreml](https://huggingface.co/FluidInference/parakeet-ultra-coreml).
 The model supports the same 25 languages as v3; transcription uses automatic

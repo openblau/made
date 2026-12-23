@@ -3,23 +3,25 @@ import SwiftUI
 struct DroneSettings: View {
     let model: DroneMenuModel
     let finish: (Bool) -> Void
-    @State private var folder: URL?
+    @State private var displayName: String
+    @State private var folder: URL
     @State private var permissions: Set<String>
     @State private var hasTmux = Self.tmuxAvailable
+    @State private var installAgentTools = false
+    @State private var enrollToken = ""
     @State private var confirmRestart = false
 
     init(model: DroneMenuModel, finish: @escaping (Bool) -> Void) {
         self.model = model
         self.finish = finish
-        _folder = State(initialValue: model.status.workspace)
+        _displayName = State(initialValue: model.status.displayName ?? model.computerName)
+        _folder = State(initialValue: model.status.workspace ?? DroneWorkspaceResolver.defaultWorkspace())
         let installed = model.status.permissions
-        _permissions = State(initialValue: installed.isEmpty ? ["jobs"] : Set(installed))
+        _permissions = State(initialValue: Set(installed.isEmpty ? DronePermissionsPolicy.defaultNames : installed))
     }
 
     private static var tmuxAvailable: Bool {
-        ["/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "/usr/bin/tmux"].contains {
-            FileManager.default.isExecutableFile(atPath: $0)
-        }
+        DroneBootstrapManifest.locateExecutable("tmux", in: DroneBootstrapManifest.defaultSearchPaths()) != nil
     }
 
     private let options = DronePermissionsPolicy.validNames
@@ -31,15 +33,26 @@ struct DroneSettings: View {
                     .resizable().frame(width: 56, height: 56).accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Run work on this Mac").font(.title2.weight(.semibold))
-                    Text("The worker starts at login and keeps running when you quit the menu bar app.")
-                        .foregroundStyle(.secondary)
+                    Text(
+                        "The worker starts at login and keeps running when you quit the menu bar app."
+                    )
+                    .foregroundStyle(.secondary)
                 }
             }
             VStack(alignment: .leading, spacing: 8) {
+                Text("Name").font(.headline)
+                TextField(model.computerName, text: $displayName)
+                    .textFieldStyle(.roundedBorder)
+                Text("Shown in Pilot when discovering this Mac on your local network.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            .padding(LiquidGlassMetrics.Spacing.medium)
+            .groupedSurface()
+            VStack(alignment: .leading, spacing: 8) {
                 Text("Workspace").font(.headline)
                 HStack {
-                    Label(folder?.path(percentEncoded: false) ?? "Choose a project folder", systemImage: "folder")
-                        .lineLimit(1).truncationMode(.middle).help(folder?.path ?? "")
+                    Label(folder.path(percentEncoded: false), systemImage: "folder")
+                        .lineLimit(1).truncationMode(.middle).help(folder.path)
                     Spacer()
                     Button("Choose…") { chooseFolder() }
                 }
@@ -55,6 +68,19 @@ struct DroneSettings: View {
             }
             .padding(LiquidGlassMetrics.Spacing.medium)
             .groupedSurface()
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Auto-pair token (optional)").font(.headline)
+                TextField("blau-drone-enroll-v1:…", text: $enrollToken)
+                    .textFieldStyle(.roundedBorder)
+                Text("Paste from Pilot → Settings → Drones to auto-pair and reconnect automatically on restart.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
+            .padding(LiquidGlassMetrics.Spacing.medium)
+            .groupedSurface()
+            if !model.status.bootstrapped {
+                Toggle("Install optional agent tools with Homebrew", isOn: $installAgentTools)
+                    .toggleStyle(.checkbox)
+            }
             if !hasTmux {
                 VStack(alignment: .leading, spacing: 6) {
                     Label("Install tmux in Terminal to enable Drone.", systemImage: "exclamationmark.triangle")
@@ -66,10 +92,21 @@ struct DroneSettings: View {
                 }
             }
             if let error = model.error {
-                Text(error).foregroundStyle(.red)
+                Text(error)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             HStack {
-                if model.busy { ProgressView().controlSize(.small) }
+                if model.busy {
+                    ProgressView().controlSize(.small)
+                    Text(
+                        installAgentTools
+                            ? "Installing worker and agent tools…"
+                            : "Applying settings…"
+                    )
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                }
                 Spacer()
                 Button("Cancel") { finish(false) }.keyboardShortcut(.cancelAction)
                 Button(model.status.installed ? "Apply & Restart…" : "Install & Start") {
@@ -77,7 +114,7 @@ struct DroneSettings: View {
                 }
                 .buttonStyle(.glassProminent)
                 .keyboardShortcut(.defaultAction)
-                .disabled(folder == nil || permissions.isEmpty || !hasTmux)
+                .disabled(permissions.isEmpty || !hasTmux)
             }
         }
         .buttonStyle(.glass)
@@ -85,7 +122,6 @@ struct DroneSettings: View {
         .disabled(model.busy)
         .padding(24)
         .frame(width: 480, alignment: .leading)
-        .background { PanelGlow().ignoresSafeArea() }
         .fixedSize(horizontal: false, vertical: true)
         .alert("Restart this worker?", isPresented: $confirmRestart) {
             Button("Cancel", role: .cancel) {}
@@ -102,14 +138,28 @@ struct DroneSettings: View {
         panel.canCreateDirectories = true
         panel.directoryURL = folder
         panel.prompt = "Choose Workspace"
-        if panel.runModal() == .OK { folder = panel.url?.resolvingSymlinksInPath() }
+        if panel.runModal() == .OK, let selected = panel.url { folder = selected.resolvingSymlinksInPath() }
     }
 
     private func install() {
-        guard let folder else { return }
         hasTmux = Self.tmuxAvailable
         guard hasTmux else { return }
-        model.perform(.configure(folder, options.filter(permissions.contains))) { finish(true) }
+        let trimmed = DroneMachineIdentity.sanitizeDisplayName(displayName)
+        let customName = (trimmed == nil || (model.status.displayName == nil && trimmed == model.computerName))
+            ? nil : trimmed
+        let trimmedToken = enrollToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedToken.isEmpty,
+           (try? DroneTrustedControllerParser.parseTrustedControllerSpec(
+               trimmedToken, permissions: options.filter(permissions.contains)
+           )) == nil {
+            model.error = "Invalid auto-pair token. Copy the command or token from Pilot → Settings → Drones."
+            return
+        }
+        model.perform(.configure(
+            folder, options.filter(permissions.contains), customName,
+            installAgentTools: installAgentTools,
+            enrollToken: trimmedToken.isEmpty ? nil : trimmedToken
+        )) { finish(true) }
     }
 }
 

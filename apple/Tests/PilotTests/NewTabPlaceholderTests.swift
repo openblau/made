@@ -418,7 +418,7 @@ struct NewTabPlaceholderTests {
     }
 
     @Test("Long site lists scroll and keep each name, port badge, and shortcut on one line inside its card")
-    func siteCardLayout() throws {
+    func siteCardLayout() async throws {
         let pane = Pane(kind: .terminal)
         pane.isChoosingMode = true
         pane.openingPath = [.root, .browser, .browserServers(.webKit)]
@@ -437,7 +437,7 @@ struct NewTabPlaceholderTests {
         defer { window.close() }
         func descendants(_ root: NSView) -> [NSView] { [root] + root.subviews.flatMap(descendants) }
         for (appearance, name) in [(NSAppearance.Name.darkAqua, "dark"), (.aqua, "light")] {
-            view.appearance = NSAppearance(named: appearance)
+            window.appearance = NSAppearance(named: appearance)
             view.layoutSubtreeIfNeeded()
             let scroll = try #require(descendants(view).compactMap { $0 as? NSScrollView }.first)
             #expect((scroll.documentView?.frame.height ?? 0) > scroll.contentSize.height)
@@ -453,28 +453,21 @@ struct NewTabPlaceholderTests {
             #expect(abs(port.frame.midY - title.frame.midY) < 1, "Name and port share one line")
             #expect(card.bounds.contains(title.frame) && card.bounds.contains(port.frame))
             #expect(labels.first { $0.stringValue == "localhost:3000" }?.isHidden ?? true, "No second address line")
-            try capture(view, name: "sites-\(name)")
+            try await capture(window, name: "sites-\(name)")
         }
         #expect(view.pop() && view.pop())
         for (appearance, name) in [(NSAppearance.Name.darkAqua, "dark"), (.aqua, "light")] {
-            view.appearance = NSAppearance(named: appearance)
+            window.appearance = NSAppearance(named: appearance)
             view.layoutSubtreeIfNeeded()
-            try capture(view, name: "shortcuts-\(name)")
+            try await capture(window, name: "shortcuts-\(name)")
         }
     }
 
-    private func capture(_ view: NSView, name: String) throws {
+    private func capture(_ window: NSWindow, name: String) async throws {
         guard let path = ProcessInfo.processInfo.environment["MADE_NEW_TAB_REVIEW_OUTPUT"] else { return }
         let directory = URL(fileURLWithPath: path)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        view.wantsLayer = true
-        view.effectiveAppearance.performAsCurrentDrawingAppearance {
-            view.layer?.backgroundColor = NSColor.windowBackgroundColor.cgColor
-        }
-        view.displayIfNeeded()
-        let bitmap = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
-        view.effectiveAppearance.performAsCurrentDrawingAppearance { view.cacheDisplay(in: view.bounds, to: bitmap) }
-        try #require(bitmap.representation(using: .png, properties: [:])).write(to: directory.appendingPathComponent(name + ".png"))
+        try await SnapshotCapture.png(window).write(to: directory.appendingPathComponent(name + ".png"))
     }
 
     private func waitUntil(_ condition: @MainActor () async -> Bool) async throws {

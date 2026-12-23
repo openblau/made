@@ -309,13 +309,12 @@ struct AgentChatInspectorGalleryTests {
     }
 
     @Test("The drawer overlays the transcript at 360 and 900 points", arguments: [360.0, 900.0])
-    func overlayWidths(argument: Double) throws {
+    func overlayWidths(argument: Double) async throws {
         let width = CGFloat(argument)
         for (appearance, label) in [(NSAppearance.Name.aqua, "light"), (.darkAqua, "dark")] {
             let host = NSView(frame: NSRect(x: 0, y: 0, width: width, height: 560))
             host.appearance = NSAppearance(named: appearance)
             host.wantsLayer = true
-            host.effectiveAppearance.performAsCurrentDrawingAppearance { host.layer?.backgroundColor = AgentChatPalette.color(.thread).cgColor }
             let table = NSView(frame: host.bounds)
             host.addSubview(table)
             let (inspector, _) = makeInspector()
@@ -341,7 +340,7 @@ struct AgentChatInspectorGalleryTests {
             inspector.resize(to: 360)
             let scroll = try #require(inspector.view.subviews.compactMap { $0 as? NSScrollView }.first)
             #expect(scroll.frame.maxY <= inspector.view.bounds.height && scroll.frame.height > 100)
-            try capture(host, name: "agent-inspector-\(Int(width))-\(label)")
+            try await capture(host, name: "agent-inspector-\(Int(width))-\(label)")
             if width < 560 {
                 inspector.scrim.mouseDown(with: try #require(NSEvent.mouseEvent(
                     with: .leftMouseDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
@@ -584,13 +583,10 @@ struct AgentChatInspectorGalleryTests {
                                       characters: characters, charactersIgnoringModifiers: characters, isARepeat: false, keyCode: code))
     }
 
-    private func capture(_ view: NSView, name: String) throws {
+    private func capture(_ view: NSView, name: String) async throws {
         guard let destination = ProcessInfo.processInfo.environment["MADE_TOOL_REVIEW_OUTPUT"] else { return }
         let output = URL(fileURLWithPath: destination)
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
-        view.layoutSubtreeIfNeeded()
-        let bitmap = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
-        view.effectiveAppearance.performAsCurrentDrawingAppearance { view.cacheDisplay(in: view.bounds, to: bitmap) }
-        try #require(bitmap.representation(using: .png, properties: [:])).write(to: output.appendingPathComponent(name + ".png"))
+        try await SnapshotCapture.png(view).write(to: output.appendingPathComponent(name + ".png"))
     }
 }

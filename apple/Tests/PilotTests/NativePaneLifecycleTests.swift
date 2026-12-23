@@ -8,7 +8,8 @@ final class NativePaneLifecycleTests: XCTestCase {
 
     @MainActor
     func testRetiredWorkspaceCanFinishLayoutAfterItsModelIsDeleted() throws {
-        let (container, workspace, _) = try singlePaneFixture()
+        let (container, workspace, pane) = try singlePaneFixture()
+        let retiredPaneID = pane.id
         let cache = PilotPaneControllerCache()
         let presentation = PilotWorkspaceViewController(
             workspace: workspace, projectID: workspace.id, surface: .main, cache: cache,
@@ -19,6 +20,9 @@ final class NativePaneLifecycleTests: XCTestCase {
         cache.closeAll()
         container.mainContext.delete(workspace)
         try container.mainContext.save()
+        presentation.onSelectionChange = { XCTFail("Retired panes must ignore New Tab notifications") }
+        NotificationCenter.default.post(name: .paneDidReturnToNewTab, object: retiredPaneID)
+        NotificationCenter.default.post(name: .paneDidReturnToNewTab, object: UUID())
         // An in-flight native split animation can retain this detached view.
         // Its final layout must use the last geometry, not deleted SwiftData.
         for width in [900.0, 700.0, 1000.0] {
@@ -123,11 +127,59 @@ final class NativePaneLifecycleTests: XCTestCase {
         }
         let play = try control("terminal.fast-command.play")
         let stop = try control("terminal.fast-command.stop")
+        XCTAssertEqual(play.bounds.size, NSSize(width: 28, height: 28))
+        XCTAssertEqual(stop.bounds.size, play.bounds.size)
         let playFrame = play.convert(play.bounds, to: presentation.view)
         let stopFrame = stop.convert(stop.bounds, to: presentation.view)
         XCTAssertEqual(playFrame.midX, stopFrame.midX, accuracy: 1, "Controls share one column")
         XCTAssertGreaterThan(abs(playFrame.midY - stopFrame.midY), 20, "Play and Stop are stacked vertically")
         XCTAssertLessThan(playFrame.maxX, 80, "Controls live in the hidden pane's narrow strip")
+
+        workspace.axis = .horizontal
+        presentation.refresh(isActive: true)
+        presentation.view.layoutSubtreeIfNeeded()
+        let horizontalPlay = try control("terminal.fast-command.play")
+        let horizontalStop = try control("terminal.fast-command.stop")
+        XCTAssertTrue(horizontalPlay === play && horizontalStop === stop)
+        XCTAssertEqual(horizontalPlay.bounds.size, playFrame.size)
+        XCTAssertEqual(horizontalStop.bounds.size, stopFrame.size)
+        XCTAssertEqual(horizontalPlay.frame.midY, horizontalStop.frame.midY, accuracy: 1)
+        XCTAssertGreaterThan(horizontalStop.frame.minX, horizontalPlay.frame.maxX)
+    }
+
+    @MainActor
+    func testCompressedToolbarKeepsFastCommandButtonsAndRestoresField() throws {
+        let terminal = Pane(kind: .terminal)
+        defer { TerminalFastCommandStore.removeCommand(for: terminal.id) }
+        let toolbar = TerminalFastCommandToolbarView(pane: terminal)
+        let field = try XCTUnwrap(toolbar.arrangedSubviews.first as? TerminalFastCommandToolbarField)
+        let actions = try XCTUnwrap(toolbar.arrangedSubviews.last as? TerminalFastCommandToolbarActions)
+        let play = try XCTUnwrap(actions.subviews.first { $0.accessibilityIdentifier() == "terminal.fast-command.play" } as? NSButton)
+        let stop = try XCTUnwrap(actions.subviews.first { $0.accessibilityIdentifier() == "terminal.fast-command.stop" } as? NSButton)
+        let host = NSView(frame: NSRect(x: 0, y: 0, width: 500, height: 36))
+        host.addSubview(toolbar)
+        toolbar.translatesAutoresizingMaskIntoConstraints = false
+        let width = toolbar.widthAnchor.constraint(equalToConstant: 480)
+        NSLayoutConstraint.activate([width, toolbar.heightAnchor.constraint(equalToConstant: 36)])
+        host.layoutSubtreeIfNeeded()
+        XCTAssertFalse(play.isEnabled)
+        field.field.stringValue = "make serve"
+        field.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
+        width.constant = 100
+        host.layoutSubtreeIfNeeded()
+        XCTAssertTrue(toolbar.detachedViews.contains(field))
+        XCTAssertTrue(play.isEnabled)
+        for button in [play, stop] {
+            XCTAssertTrue(button.isDescendant(of: toolbar))
+            XCTAssertFalse(button.isHiddenOrHasHiddenAncestor)
+            XCTAssertEqual(button.bounds.size, NSSize(width: 28, height: 28))
+            XCTAssertTrue(toolbar.bounds.contains(button.convert(button.bounds, to: toolbar)))
+        }
+        width.constant = 480
+        host.layoutSubtreeIfNeeded()
+        XCTAssertTrue(field.isDescendant(of: toolbar))
+        XCTAssertFalse(field.isHiddenOrHasHiddenAncestor)
+        XCTAssertEqual(field.field.stringValue, "make serve")
     }
 
     @MainActor

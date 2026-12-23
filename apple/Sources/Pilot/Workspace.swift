@@ -160,6 +160,10 @@ enum TerminalFastCommandStore {
         return trimmed.isEmpty ? nil : trimmed
     }
 
+    static func executableCommand(for paneID: UUID) -> String? {
+        executableCommand(from: command(for: paneID))
+    }
+
     static func preferenceKey(for paneID: UUID) -> String {
         keyPrefix + paneID.uuidString.lowercased()
     }
@@ -190,13 +194,25 @@ enum PersistentTerminalSession {
         "/usr/bin/tmux",
     ]
 
+    /// Server-scoped options run before `new-session` so the first attaching client
+    /// inherits `hyperlinks` (tmux strips OSC 8 hyperlinks without it). Slot `[99]`
+    /// stays idempotent without overwriting the user's lower-indexed rules.
+    static let serverOptions = [
+        "start-server", ";", "set-option", "-sq", "terminal-features[99]", "*:hyperlinks", ";",
+    ]
+    static let sessionOptions = [
+        ";", "set-option", "status", "off", ";", "set-option", "mouse", "on",
+        ";", "set-environment", "-gu", "NO_COLOR", ";", "set-environment", "-u", "NO_COLOR",
+        ";", "set-environment", "COLORTERM", "truecolor",
+    ]
+
     /// The command Ghostty launches for a local pane: one tmux client that
     /// attaches to the pane's session, creating it first if needed.
     ///
     /// Ghostty runs it in place of an interactive shell, so the user's shell
     /// startup files run once (in the tmux pane) rather than twice. The
-    /// session options ride the same client invocation as a `\;` chain, so a
-    /// new terminal costs one tmux process instead of seven.
+    /// server and session options ride the same client invocation as a `\;`
+    /// chain, so a new terminal costs one tmux process instead of several.
     static func bootstrapCommand(sessionName: String, workingDirectory: String?) -> String? {
         guard let tmuxPath = tmuxExecutablePath() else { return nil }
         let name = shellEscape(sessionName)
@@ -211,13 +227,10 @@ enum PersistentTerminalSession {
         // would make tmux refuse to attach as a nested client.
         // No leading `exec`: Ghostty on macOS already runs the command as
         // `bash -c "exec -l <command>"`.
-        return "env -u NO_COLOR -u TMUX \(shellEscape(tmuxPath)) new-session -A -s \(name)\(directory)"
-            + " -e COLORTERM=truecolor"
-            + " \\; set-option status off"
-            + " \\; set-option mouse on"
-            + " \\; set-environment -gu NO_COLOR"
-            + " \\; set-environment -u NO_COLOR"
-            + " \\; set-environment COLORTERM truecolor"
+        let serverPrefix = serverOptions.map(shellEscape).joined(separator: " ")
+        let sessionSuffix = sessionOptions.map(shellEscape).joined(separator: " ")
+        return "env -u NO_COLOR -u TMUX \(shellEscape(tmuxPath)) \(serverPrefix)"
+            + " new-session -A -s \(name)\(directory) -e COLORTERM=truecolor \(sessionSuffix)"
     }
 
     static func closeSession(sessionName: String) async -> Bool {
@@ -398,7 +411,7 @@ enum PersistentTerminalSession {
             _ = try await ProcessRunner.run(
                 ProcessInvocation(
                     executableURL: URL(fileURLWithPath: tmuxPath),
-                    arguments: ["send-keys", "-t", sessionName] + keys,
+                    arguments: ["send-keys", "-t", "=\(sessionName):"] + keys,
                     timeout: .seconds(2),
                     standardOutputLimit: 1_024,
                     standardErrorLimit: 4_096
@@ -419,7 +432,7 @@ enum PersistentTerminalSession {
             _ = try await ProcessRunner.run(
                 ProcessInvocation(
                     executableURL: URL(fileURLWithPath: tmuxPath),
-                    arguments: ["send-keys", "-l", "-t", sessionName, "--", text],
+                    arguments: ["send-keys", "-l", "-t", "=\(sessionName):", "--", text],
                     timeout: .seconds(2),
                     standardOutputLimit: 1_024,
                     standardErrorLimit: 4_096

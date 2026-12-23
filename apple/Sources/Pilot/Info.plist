@@ -28,7 +28,7 @@
 	<key>SUEnableInstallerLauncherService</key>
 	<true/>
 	<key>SUFeedURL</key>
-	<string>https://github.com/joeblau/made/releases/latest/download/appcast.xml</string>
+	<string>https://github.com/openblau/made/releases/latest/download/appcast.xml</string>
 	<key>SUPublicEDKey</key>
 	<string>BIQoEzT2ALEKrU/qHI6ZCBZXrHMmq+GQxRgy9dCpEBg=</string>
 	<key>SURequireSignedFeed</key>

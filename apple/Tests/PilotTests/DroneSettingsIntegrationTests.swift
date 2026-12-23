@@ -93,6 +93,67 @@ final class DroneSettingsIntegrationTests: XCTestCase {
         XCTAssertTrue(reopenedTransport.revokedIDs.isEmpty)
     }
 
+    func testPairAgainKeepsEachSavedDroneAndItsApprovalIndependent() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let persistence = DroneRegistryPersistence(url: directory.appendingPathComponent("drones.json"))
+        let records = ["38F7E45E", "FAC4C22E"].map { prefix in
+            let service = "drone-\(prefix)-4348-48ED-9A9B-22AB6051ED5C"
+            var record = DroneRecord(name: service, endpoints: [.bonjour(name: service, type: "_blau-drone._tcp", domain: "local.")])
+            record.lastKnownStatus = .unauthorized
+            return record
+        }
+        try persistence.save(records)
+        let transport = DroneSettingsFakeTransport()
+        let store = Self.makeStore(persistence: persistence, transport: transport)
+        let (controller, window) = Self.present(store: store)
+        defer { store.stop(); window.close() }
+        window.setContentSize(NSSize(width: 580, height: 520))
+        let first = try XCTUnwrap(actionButton(for: "Drone 38F7E45E", in: controller).target as? NSView)
+        let second = try XCTUnwrap(actionButton(for: "Drone FAC4C22E", in: controller).target as? NSView)
+        func button(_ title: String, _ row: NSView) throws -> NSButton {
+            try XCTUnwrap(descendants(of: row).compactMap { $0 as? NSButton }.first { $0.title == title && !$0.isHiddenOrHasHiddenAncestor })
+        }
+        func contains(_ text: String, _ row: NSView) -> Bool {
+            descendants(of: row).compactMap { $0 as? NSTextField }.contains { $0.stringValue == text && !$0.isHiddenOrHasHiddenAncestor }
+        }
+        XCTAssertTrue(contains("drone pair --grant jobs", controller.view))
+        XCTAssertTrue(contains("Needs approval", first))
+        XCTAssertFalse(contains(records[0].name, first))
+        try button("Pair Again", first).performClick(nil)
+        try button("Pair Again", second).performClick(nil)
+        var ready = await waitUntil { contains("111111", first) && contains("222222", second) }
+        XCTAssertTrue(ready)
+        guard ready else { return }
+        XCTAssertFalse(contains("222222", first))
+        let stale = try button("Approve", first)
+        try button("Approve", second).performClick(nil)
+        ready = await waitUntil { contains("Waiting for Drone", second) }
+        XCTAssertTrue(ready)
+        XCTAssertTrue(contains("222222", second))
+        let firstRequest = try XCTUnwrap(transport.requests.first { $0.peerID.rawValue == records[0].id })
+        let secondRequest = try XCTUnwrap(transport.requests.first { $0.peerID.rawValue == records[1].id })
+        XCTAssertEqual(transport.approved, [secondRequest.id])
+        transport.ended.insert(firstRequest.id)
+        ready = await waitUntil { contains("Pairing required", first) }
+        XCTAssertTrue(ready)
+        XCTAssertFalse(contains("111111", first))
+        XCTAssertTrue(contains("222222", second))
+        try button("Pair Again", first).performClick(nil)
+        ready = await waitUntil { contains("333333", first) }
+        XCTAssertTrue(ready)
+        stale.performClick(nil)
+        XCTAssertEqual(transport.approved, [secondRequest.id])
+        try button("Cancel", second).performClick(nil)
+        XCTAssertNil(store.awaitingWorkerApproval[records[1].id])
+        try button("Reject", first).performClick(nil)
+        ready = await waitUntil { contains("Pairing required", first) && contains("Pairing required", second) }
+        XCTAssertTrue(ready)
+        XCTAssertTrue(transport.revokedIDs.isEmpty)
+        XCTAssertEqual(try persistence.load().map(\.id), records.map(\.id))
+    }
+
     private static func makeStore(
         persistence: DroneRegistryPersistence,
         transport: DroneSettingsFakeTransport
@@ -194,12 +255,28 @@ final class DroneSettingsIntegrationTests: XCTestCase {
 
 @MainActor
 private final class DroneSettingsFakeTransport: DroneTransportFactory {
+    var onPairingRequest: ((DronePairingRequest) -> Void)?
+    var ended: Set<UUID> = []
+    private(set) var requests: [DronePairingRequest] = []
+    private(set) var approved: [UUID] = []
     private(set) var connectedIDs: [UUID] = []
     private(set) var revokedIDs: [UUID] = []
 
     func connect(_ request: DroneTransportRequest) async throws -> any DroneConnection {
         connectedIDs.append(request.droneID)
-        throw DroneTransportError.connectionFailed
+        guard request.requestPairing else { throw DroneTransportError.connectionFailed }
+        let approval = DronePairingRequest(
+            peerID: DronePeerID(rawValue: request.droneID), peerPublicKey: Data(),
+            verificationCode: String(repeating: String(requests.count + 1), count: 6), isKeyChange: false
+        )
+        requests.append(approval)
+        onPairingRequest?(approval)
+        while !ended.contains(approval.id) { try await Task.sleep(for: .milliseconds(10)) }
+        throw DroneTransportError.pairingRequired
+    }
+
+    func resolvePairing(requestID: UUID, approved: Bool) {
+        if approved { self.approved.append(requestID) } else { ended.insert(requestID) }
     }
 
     func revoke(droneID: UUID) async throws {

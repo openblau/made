@@ -61,7 +61,7 @@ public struct ActionsDashboardWidget: Widget {
     private let urlScheme: String
 
     public init() {
-        self.init(appGroup: "group.app.blau.pilot", urlScheme: "cockpit")
+        self.init(appGroup: DashboardSnapshotStore.pilotAppGroup, urlScheme: "cockpit")
     }
 
     public init(appGroup: String, urlScheme: String) {
@@ -89,7 +89,7 @@ public struct UsageDashboardWidget: Widget {
     private let urlScheme: String
 
     public init() {
-        self.init(appGroup: "group.app.blau.pilot", urlScheme: "cockpit")
+        self.init(appGroup: DashboardSnapshotStore.pilotAppGroup, urlScheme: "cockpit")
     }
 
     public init(appGroup: String, urlScheme: String) {
@@ -117,7 +117,7 @@ public struct RunnersDashboardWidget: Widget {
     private let urlScheme: String
 
     public init() {
-        self.init(appGroup: "group.app.blau.pilot", urlScheme: "cockpit")
+        self.init(appGroup: DashboardSnapshotStore.pilotAppGroup, urlScheme: "cockpit")
     }
 
     public init(appGroup: String, urlScheme: String) {

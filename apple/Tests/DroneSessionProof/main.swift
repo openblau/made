@@ -69,6 +69,8 @@ enum DroneSessionProof {
         await wait { display.latest == "✓!" }
         precondition(next.visibleContents() == "✓!", "replacement display did not follow output")
         try await routingProof(store: store, id: id, generation: next.identity.generation)
+        let commands = factory.connections[1].sent.filter { $0.kind == .fastCommand }
+        precondition(commands.count == 1 && commands[0].body == .fastCommand(DroneFastCommandBody(command: "make test")))
         precondition(!factory.connections[1].sent.contains(where: { $0.kind == .create }), "reattach created another session")
         precondition(factory.connections[1].sent.contains(where: { $0.kind == .input }), "replacement did not receive input")
         precondition(originalConnection.sent.filter { $0.kind == .input }.count == 1)
@@ -104,6 +106,7 @@ enum DroneSessionProof {
         let secondRef = DroneTerminalSessionReference(droneID: id, sessionID: secondID, generation: generation)
         await client.setOutputHandler({ first.append($0) != nil }, for: firstRef)
         await client.setOutputHandler({ second.append($0) != nil }, for: secondRef)
+        try await client.runFastCommand("make test", for: secondRef)
         await client.handle(DroneEnvelope(kind: .output, sessionID: DroneSessionID(rawValue: firstID),
                                           body: .output(DroneOutputBody(sequence: 0, offset: 0,
                                                                        data: Data("one".utf8), isFinal: false))))
@@ -116,6 +119,10 @@ enum DroneSessionProof {
         do {
             try await client.sendInput(Data("stale".utf8), to: stale)
             fatalError("stale client reference accepted")
+        } catch TerminalSessionFailure.staleGeneration {}
+        do {
+            try await client.runFastCommand("stale", for: stale)
+            fatalError("stale client ran a fast command")
         } catch TerminalSessionFailure.staleGeneration {}
         let oversized = DroneOutputBody(sequence: 1, offset: 3, data: Data(repeating: 65, count: 300 * 1_024), isFinal: false)
         _ = first.append(oversized)
@@ -354,6 +361,9 @@ private final class SessionConnection: DroneConnection, @unchecked Sendable {
             envelopes.append(envelope)
         }
         if envelope.kind == .attach && lock.withLock({ holdAttach }) { return }
+        if envelope.kind == .fastCommand {
+            continuation.yield(DroneEnvelope(kind: .ack, requestID: envelope.requestID, sessionID: envelope.sessionID))
+        }
         if envelope.kind == .create || envelope.kind == .attach {
             continuation.yield(DroneEnvelope(kind: envelope.kind == .create ? .created : .attached,
                                              requestID: envelope.requestID,
@@ -539,6 +549,9 @@ private final class SessionRaceClient: DroneTerminalClient, @unchecked Sendable 
         .idle
     }
     func currentDirectory(for reference: DroneTerminalSessionReference) async throws -> String? { nil }
+    func runFastCommand(_ command: String, for reference: DroneTerminalSessionReference) async throws {
+        throw DroneRemoteTerminalError.remote(code: "remoteRejected")
+    }
     func interrupt(_ reference: DroneTerminalSessionReference) async throws {}
     func detach(_ reference: DroneTerminalSessionReference) async throws {}
 }

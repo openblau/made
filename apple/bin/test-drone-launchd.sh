@@ -30,7 +30,7 @@ DISABLE_SWIFTLINT=1 xcodebuild build -quiet \
   -configuration Debug \
   -destination "platform=macOS,arch=$(uname -m)" \
   -derivedDataPath "$DERIVED_DATA" \
-  -clonedSourcePackagesDirPath "${TMPDIR:-/tmp}/blau-source-packages" \
+  -clonedSourcePackagesDirPath "${BLAU_SOURCE_PACKAGES:-${TMPDIR:-/tmp}/blau-source-packages}" \
   -onlyUsePackageVersionsFromResolvedFile \
   -skipPackagePluginValidation \
   CODE_SIGNING_ALLOWED=YES \

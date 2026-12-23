@@ -5,6 +5,7 @@ import Foundation
 struct PilotWalkieInputState {
     enum Destination: Equatable {
         case terminal(paneID: UUID)
+        case agentChat(paneID: UUID)
         case remoteDesktop(connectionID: UUID, sessionID: UUID)
     }
 
@@ -32,8 +33,12 @@ struct PilotWalkieInputState {
         }
 
         var paneID: UUID? {
-            guard case .terminal(let paneID) = destination else { return nil }
-            return paneID
+            switch destination {
+            case .terminal(let paneID), .agentChat(let paneID):
+                return paneID
+            case .remoteDesktop:
+                return nil
+            }
         }
     }
 

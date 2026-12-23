@@ -248,11 +248,45 @@ struct AgentChatSessionTests {
         session.draft = "go"
         session.send()
         try await waitUntil { session.phase == .ready && session.hasBackgroundAgents }
+        #expect(session.phase.isRunning)
+        #expect(session.isWorking)
         try await waitUntil { if case .failed = session.phase { true } else { false } }
         let card = session.transcript.items.compactMap { if case .subagent(let card) = $0.content { card } else { nil } }.first
         #expect(card?.lifecycle == .cancelled)
         #expect(session.transcript.stepStats(of: "c1").running == 0)
         #expect(!session.hasBackgroundAgents)
+        #expect(!session.phase.isRunning)
+        #expect(!session.isWorking)
+    }
+
+    @Test
+    func workingStateTracksTurnAndApprovalBlockers() async throws {
+        let session = makeSession(script(#"""
+        read -r _
+        ask 9 s1
+        read -r _
+        stop 3 end_turn
+        read -r _
+        """#))
+        defer { session.shutDown() }
+        #expect(!session.phase.isRunning)
+        #expect(!session.isWorking)
+
+        session.start()
+        try await waitUntil { session.phase == .ready }
+        #expect(session.phase.isRunning)
+        #expect(!session.isWorking)
+
+        session.draft = "run check"
+        session.send()
+        try await waitUntil { session.pendingPermission != nil }
+        let permission = try #require(session.pendingPermission)
+        #expect(session.phase == .prompting)
+        #expect(!session.isWorking, "a turn paused for user approval is blocked, not actively working")
+
+        session.answerPermission(permission, optionID: "yes")
+        try await waitUntil { session.phase == .ready }
+        #expect(!session.isWorking)
     }
 
     @Test

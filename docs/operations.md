@@ -50,7 +50,9 @@ system `/bin/bash` 3.2 and BSD userland; keep workflow shell portable to both.
   writable directory the apps search (`/opt/homebrew/bin` on the minis).
 - **Isolation.** The minis are persistent and run two runners per machine, so
   the same script gives each job its own `TMPDIR` and derived data under
-  `RUNNER_TEMP`. CI keeps SwiftPM checkouts in a per-runner directory under
+  `RUNNER_TEMP`. The unit-test jobs retain incremental build products in
+  a per-runner, repository, Xcode build, and suite directory under
+  `~/Library/Caches/blau-ci/`. CI keeps SwiftPM checkouts in a per-runner directory under
   `~/Library/Caches/blau-ci/` instead of `actions/cache`, because SwiftPM
   records absolute workspace paths; release jobs resolve packages from scratch.
   Signing jobs prepend a temporary keychain to the search list and delete it

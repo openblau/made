@@ -7,9 +7,9 @@ release workflow's environment approval remains the second security sign-off
 described in the
 [Chromium update and emergency runbook](chromium-update-runbook.md).
 
-Review date: 2026-07-29
+Review date: 2026-12-16
 
-Release under review: `150.0.14-g7c1aa68-chromium-150.0.7871.129-blau.1`
+Release under review: `158.0.7-g8900448-chromium-158.0.8127.108-blau.1`
 
 ## Scope
 
@@ -18,7 +18,7 @@ optional Chromium engine: navigation, popups, external schemes, downloads,
 file selection, origin permissions, DevTools, command-line switches, profile
 location and deletion, diagnostics redaction, bridge-level CEF enforcement,
 helper sandboxing and entitlements, and the Browser Annotate capability. It
-covers release ID `150.0.14-g7c1aa68-chromium-150.0.7871.129-blau.1` only;
+covers release ID `158.0.7-g8900448-chromium-158.0.8127.108-blau.1` only;
 any CEF update re-opens it (see Re-review triggers).
 
 ## Reviewed components and verdicts

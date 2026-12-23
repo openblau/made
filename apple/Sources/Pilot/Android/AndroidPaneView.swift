@@ -62,6 +62,7 @@ private final class AndroidPanePresentationCoordinator {
 
 @MainActor
 final class AndroidPaneViewController: CapturePaneController {
+    private let pane: Pane
     private let session: AndroidDeviceSession
     private let presentationID = UUID()
     private var copiedCount: Int
@@ -74,6 +75,7 @@ final class AndroidPaneViewController: CapturePaneController {
     private var captureHost: AndroidCaptureHostView?
 
     override init(pane: Pane) {
+        self.pane = pane
         AndroidDeviceRegistry.shared.configure(target: pane.androidTarget, for: pane.id)
         session = AndroidDeviceRegistry.shared.session(for: pane.id)
         copiedCount = session.clipboardCopyCount
@@ -119,31 +121,40 @@ final class AndroidPaneViewController: CapturePaneController {
             droppedCount = session.droppedTextNoticeCount
             showToast("Some characters can’t be typed over adb", symbol: "keyboard.badge.ellipsis", duration: .milliseconds(2500))
         }
+        if session.status != .streaming { captureHost?.updateControls() }
         switch session.status {
         case .streaming:
-            present(key: "streaming") {
-                let host = captureHost ?? AndroidCaptureHostView(session: session)
+            let serial = session.connectedSerial ?? "device"
+            let name = session.connectedName ?? "Android"
+            let label = [name, pane.workspace?.name, "live Android screen"].compactMap { $0 }.joined(separator: ", ")
+            present(key: "streaming-\(serial)") {
+                let host = AndroidCaptureHostView(session: session)
+                host.showError = { [weak self] message in
+                    self?.showToast(message, symbol: "exclamationmark.triangle", duration: .seconds(3), color: .systemOrange)
+                }
                 captureHost = host
-                return host
+                return host.group(identifier: "android.\(paneID.uuidString).\(serial)", label: label)
             }
+            captureHost?.superview?.setAccessibilityLabel(label)
+            captureHost?.updateControls()
         case .picking:
             renderPicker()
         case .adbMissing:
             present(key: "adb") {
                 CapturePaneMessage("adb Required", symbol: "wrench.and.screwdriver",
-                    detail: "Mirroring needs Android platform-tools. Install with:\nbrew install --cask android-platform-tools\n\nor install Android Studio, then Refresh.", dark: true,
+                    detail: "Mirroring needs Android platform-tools. Install with:\nbrew install --cask android-platform-tools\n\nor install Android Studio, then Refresh.",
                     actions: [CapturePaneAction(title: "Refresh", symbol: "arrow.clockwise", perform: { [weak self] in self?.session.refreshDevices() })])
             }
         case .booting(let name):
             present(key: "booting-\(name)") {
-                CapturePaneMessage("Starting \(name)…", symbol: "apps.iphone", detail: "The emulator can take a minute to boot.", loading: true, dark: true,
+                CapturePaneMessage("Starting \(name)…", symbol: "apps.iphone", detail: "The emulator can take a minute to boot.", loading: true,
                     actions: [CapturePaneAction(title: "Back to Devices", symbol: "list.bullet", perform: { [weak self] in self?.session.chooseAnotherDevice() })])
             }
         case .connecting(let name):
-            present(key: "connecting-\(name)") { CapturePaneMessage("Connecting to \(name)…", symbol: "smartphone", loading: true, dark: true) }
+            present(key: "connecting-\(name)") { CapturePaneMessage("Connecting to \(name)…", symbol: "smartphone", loading: true) }
         case .failed(let message):
             present(key: "failed-\(message)") {
-                CapturePaneMessage("Device Unavailable", symbol: "exclamationmark.triangle", detail: message, dark: true, actions: [
+                CapturePaneMessage("Device Unavailable", symbol: "exclamationmark.triangle", detail: message, actions: [
                     CapturePaneAction(title: "Retry", symbol: "arrow.clockwise", perform: { [weak self] in self?.session.retry() }),
                     CapturePaneAction(title: "Back to Devices", symbol: "list.bullet", perform: { [weak self] in self?.session.chooseAnotherDevice() }),
                 ])
@@ -217,10 +228,12 @@ final class AndroidPaneViewController: CapturePaneController {
 
 final class AndroidCaptureHostView: NSView {
     private let session: AndroidDeviceSession
+    private let bar = PhoneControlBar()
     private var classifier = AndroidGestureClassifier()
     private var pressed = false
     private var screenDrag = DeviceScreenDragGesture()
     private var lastNormalized: (Double, Double)?
+    var showError: ((String) -> Void)?
 
     init(session: AndroidDeviceSession) {
         self.session = session
@@ -238,8 +251,90 @@ final class AndroidCaptureHostView: NSView {
     @MainActor required init?(coder: NSCoder) { nil }
 
     override var isFlipped: Bool { true }
-    override var acceptsFirstResponder: Bool { true }
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override var acceptsFirstResponder: Bool { session.status == .streaming }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { session.status == .streaming }
+
+    func group(identifier: String, label: String) -> NSView {
+        let name = session.connectedName ?? "Android"
+        let group = NSView()
+        group.setAccessibilityElement(true)
+        group.setAccessibilityRole(.group)
+        group.setAccessibilityIdentifier(identifier)
+        group.setAccessibilityLabel(label)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.image)
+        setAccessibilityIdentifier(identifier + ".screen")
+        setAccessibilityLabel("\(name) screen")
+        bar.home.setAccessibilityIdentifier(identifier + ".home")
+        bar.home.onAction = { [weak self] in self?.sendHome() }
+        bar.field.setAccessibilityIdentifier(identifier + ".text")
+        bar.field.setAccessibilityLabel("Forward text to \(name)")
+        bar.field.forward = { [weak self] text in self?.forward(text) == true }
+        bar.send.setAccessibilityIdentifier(identifier + ".send")
+        bar.send.setAccessibilityLabel("Send text to \(name)")
+        for view in [self as NSView, bar] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            group.addSubview(view)
+        }
+        let inset = LiquidGlassMetrics.Spacing.xSmall
+        NSLayoutConstraint.activate([
+            leadingAnchor.constraint(equalTo: group.leadingAnchor), trailingAnchor.constraint(equalTo: group.trailingAnchor),
+            topAnchor.constraint(equalTo: group.topAnchor), bottomAnchor.constraint(equalTo: bar.topAnchor),
+            bar.leadingAnchor.constraint(equalTo: group.leadingAnchor, constant: inset),
+            bar.trailingAnchor.constraint(equalTo: group.trailingAnchor, constant: -inset),
+            bar.bottomAnchor.constraint(equalTo: group.bottomAnchor, constant: -inset),
+        ])
+        updateControls()
+        return group
+    }
+
+    func updateControls() {
+        let ready = session.status == .streaming
+        if !ready { bar.field.resetDraft() }
+        bar.home.isEnabled = ready
+        bar.field.isEnabled = ready
+        bar.send.isEnabled = ready
+        setAccessibilityHelp(ready
+            ? "Click to tap, drag or scroll to swipe, right-click for Back, and type to send keys. Command-drag exports the screen."
+            : "Connect an Android device or emulator to control it.")
+        if ready {
+            setAccessibilityCustomActions([
+                NSAccessibilityCustomAction(name: "Paste from Mac") { [weak self] in
+                    guard let self else { return false }
+                    return self.forward(NSPasteboard.general.string(forType: .string))
+                },
+            ])
+        } else {
+            setAccessibilityCustomActions([])
+        }
+    }
+
+    private func sendHome() {
+        guard !isHiddenOrHasHiddenAncestor, session.status == .streaming else { return }
+        session.sendKeycode(AndroidKeyMap.Keycode.home)
+    }
+
+    @discardableResult
+    private func forward(_ line: String?) -> Bool {
+        guard let line, !line.isEmpty else { return false }
+        switch session.forwardText(line) {
+        case .sent:
+            return true
+        case .empty:
+            return false
+        case .notReady:
+            showError?("Android input isn’t ready. Try again.")
+            return false
+        case .untypeable:
+            showError?("Those characters can’t be typed over adb.")
+            return false
+        }
+    }
+
+    @objc func paste(_ sender: Any?) {
+        guard window?.firstResponder === self, !pressed, session.status == .streaming else { return }
+        _ = forward(NSPasteboard.general.string(forType: .string))
+    }
 
     override func layout() {
         super.layout()
@@ -335,7 +430,7 @@ final class AndroidCaptureHostView: NSView {
     override func keyDown(with event: NSEvent) {
         if event.modifierFlags.contains(.command) {
             if event.charactersIgnoringModifiers == "v" {
-                session.pasteFromClipboard()
+                _ = forward(NSPasteboard.general.string(forType: .string))
                 return
             }
             super.keyDown(with: event)

@@ -47,6 +47,7 @@ jobs:
           filters: |
             apple:
               - 'apple/**'
+              - 'bin/test-unit.sh'
               - '.github/workflows/ci.yml'
               - '.github/workflows/ghosttykit-bootstrap.yml'
               - '.github/workflows/chromiumkit-bootstrap.yml'
@@ -58,6 +59,7 @@ jobs:
               - '.github/workflows/ci.yml'
             workers:
               - 'workers/**'
+              - 'bin/test-unit.sh'
               - 'package.json'
               - 'bun.lock'
               - 'turbo.json'
@@ -100,8 +102,17 @@ jobs:
         with:
           path: ~/.bun/install/cache
           key: bun-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock') }}
+      - name: Reuse worker build outputs
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .turbo/cache
+          key: workers-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'turbo.json') }}-${{ hashFiles('workers/**', 'package.json') }}
+          restore-keys: |
+            workers-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'turbo.json') }}-
       - run: bun install --frozen-lockfile
-      - run: bun run ci
+      - name: Compile and run worker unit tests
+        run: bun run test
+      - run: bun run ci:checks
 
   apple-lint:
     needs: changes
@@ -131,7 +142,12 @@ jobs:
             apple/bin/lint-swift.sh --all
           fi
 
-  apple-build-test:
+  apple-check:
+    name: Apple / ${{ matrix.lane }}
+    strategy:
+      fail-fast: false
+      matrix:
+        lane: [unit-pilot-media, unit-pilot-windows, unit-pilot-workspaces, unit-pilot-rest, unit-shared, unit-plotter, unit-drone, build, proof-transport, proof-execution, proof-worker, drone-launchd]
     needs: changes
     # Public repo: fork pull requests never run on the self-hosted minis.
     if: needs.changes.outputs.apple == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
@@ -167,20 +183,39 @@ jobs:
         run: |
           xcodebuild -version
           xcodebuild -version | grep -E '^Xcode 27\.'
+      - name: Identify the AirPlay helper toolchain
+        if: matrix.lane == 'build' || startsWith(matrix.lane, 'unit-pilot')
+        id: sdk
+        run: echo "build=$(xcrun --sdk macosx --show-sdk-build-version)" >> "$GITHUB_OUTPUT"
+      - name: Reuse the compiled AirPlay helper and bundled sources
+        if: matrix.lane == 'build' || startsWith(matrix.lane, 'unit-pilot')
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            apple/Packages/AirPlayReceiver/.build/PilotAirPlayReceiver
+            apple/Packages/AirPlayReceiver/.build/fingerprint
+            apple/Packages/AirPlayReceiver/.build/downloads
+            apple/Packages/AirPlayReceiver/.build/arm64/UxPlay-*/LICENSE
+            apple/Packages/AirPlayReceiver/.build/arm64/libplist-*/COPYING
+            apple/Packages/AirPlayReceiver/.build/arm64/openssl-*/LICENSE.txt
+          key: airplay-${{ runner.arch }}-${{ steps.sdk.outputs.build }}-${{ hashFiles('apple/bin/build-airplay-receiver.sh', 'apple/Packages/AirPlayReceiver/main.cpp', 'apple/Packages/AirPlayReceiver/tests.cpp', 'apple/Packages/AirPlayReceiver/bounds.patch') }}
       - name: Validate Chromium artifact lock
+        if: matrix.lane == 'build'
         run: |
           bash apple/bin/package-chromiumkit.sh manifest
           bash apple/bin/test-chromiumkit-update-rollback.sh
           bash apple/bin/test-cockpit-build.sh
       - name: Validate application icons
+        if: matrix.lane == 'build'
         run: apple/bin/app-icon-tool.swift validate
       - name: Verify generated Xcode project
+        if: matrix.lane == 'build'
         run: apple/bin/install-xcodegen.sh check-committed
       - name: Validate Apple CI script orchestration
+        if: matrix.lane == 'build'
         run: bash apple/bin/test-apple-ci-scripts.sh
-      # build-ci.sh and test.sh share per-platform derived data so the test
-      # step reuses the compiled Pilot, Walkie, and Copilot hosts.
       - name: Compile every application
+        if: matrix.lane == 'build'
         run: apple/bin/build-ci.sh
       # The Drone terminal proof drives real tmux sessions. Build tmux from
       # SHA-256 pinned sources rather than a runner-dependent Homebrew bottle,
@@ -191,6 +226,7 @@ jobs:
       # place, so a concurrent job never sees a partial binary); elsewhere it
       # falls back to sudo into /usr/local/bin.
       - name: Install pinned tmux
+        if: startsWith(matrix.lane, 'unit-pilot') || startsWith(matrix.lane, 'proof-')
         run: |
           tmux_binary="$(apple/bin/install-tmux.sh path)"
           installed=""
@@ -209,8 +245,47 @@ jobs:
           apple/bin/install-tmux.sh verify
       # The minis' runners are LaunchDaemons, and XCTest only reaches
       # testmanagerd from the console user's GUI session.
-      - name: Run unit tests
-        run: .github/scripts/run-in-gui-session.sh apple/bin/test.sh all
+      - name: Run Apple test lane
+        if: matrix.lane != 'build'
+        env:
+          LANE: ${{ matrix.lane }}
+        run: |
+          if [[ "$LANE" == unit-* ]]; then
+            # SwiftPM and Xcode record absolute paths. Only this runner can
+            # reuse these products. Each scheme has its own build database.
+            xcode_build="$(xcodebuild -version | awk '/Build version/ {print $3}')"
+            BLAU_DERIVED_DATA="$(dirname "$BLAU_SOURCE_PACKAGES")/$GITHUB_REPOSITORY/unit-tests/$xcode_build"
+            export BLAU_DERIVED_DATA
+            # One job occupies a runner at a time. A Pilot shard scheduled
+            # here next can reuse the identical Pilot host and test bundle.
+            if [[ "$LANE" == unit-pilot-* ]]; then
+              export BLAU_PILOT_DERIVED_DATA="$BLAU_DERIVED_DATA/PilotTests"
+            fi
+            # Two agents on one mini share the same console user. Give each
+            # runner its own reusable simulator so parallel runs never install
+            # two versions of the same test host onto one device.
+            export BLAU_UNIT_SIMULATOR_NAME="made-$RUNNER_NAME-$LANE-$xcode_build"
+          fi
+          started=$SECONDS
+          status=0
+          .github/scripts/run-in-gui-session.sh apple/bin/test.sh "$LANE" || status=$?
+          elapsed=$((SECONDS - started))
+          echo "Apple $LANE took ${elapsed}s including compilation (exit $status)." >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$LANE" == unit-* && "$elapsed" -ge 120 ]]; then
+            echo "::warning::$LANE exceeded the unit-test budget at ${elapsed}s."
+          fi
+          exit "$status"
+
+  # The release workflow requires this exact job name on the tagged commit.
+  apple-build-test:
+    needs: apple-check
+    if: ${{ !cancelled() && needs.apple-check.result != 'skipped' }}
+    runs-on: [self-hosted, macOS, ARM64, macmini]
+    steps:
+      - name: Require every Apple build, unit suite, and integration proof
+        env:
+          RESULT: ${{ needs.apple-check.result }}
+        run: test "$RESULT" = success
 
   # Exercises the signed Chromium assembly + validation path on every PR so
   # signing regressions surface here instead of at release time. Signs ad-hoc;
@@ -370,8 +445,11 @@ jobs:
             "$derived_data/Build/Products/Chromium/Pilot.app"
 
   complete:
+    permissions:
+      actions: read
+      contents: read
     if: always()
-    needs: [changes, docs, workers, apple-lint, apple-build-test, chromium-runtime, apple-chromium-smoke]
+    needs: [changes, docs, workers, apple-lint, apple-check, apple-build-test, chromium-runtime, apple-chromium-smoke]
     runs-on: [self-hosted, macOS, ARM64, macmini]
     steps:
       - name: Require every selected gate
@@ -390,3 +468,29 @@ jobs:
             exit 1
           fi
           echo "Selected CI gates passed: $RESULTS"
+      - name: Report unit-test wall time across runners
+        if: ${{ !cancelled() && (needs.apple-check.result != 'skipped' || needs.workers.result != 'skipped') }}
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Use step timestamps from this attempt. This includes staggered job
+          # starts and excludes the independent app build, proof, and lint jobs.
+          timing=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" |
+            jq -r '
+              [.jobs[] as $job | $job.steps[] |
+               select((.conclusion == "success" or .conclusion == "failure") and
+                 ((.name == "Run Apple test lane" and ($job.name | startswith("Apple / unit-"))) or
+                   .name == "Compile and run worker unit tests")) |
+               {start: (.started_at | fromdateiso8601), end: (.completed_at | fromdateiso8601)}] |
+              if length > 0 then
+                [length, ((map(.end) | max) - (map(.start) | min))] | @tsv
+              else empty end
+            ')
+          if [[ -n "$timing" ]]; then
+            read -r count seconds <<< "$timing"
+            echo "Unit-test wall time across $count jobs in this attempt was ${seconds}s (target <120s)." >> "$GITHUB_STEP_SUMMARY"
+            if (( seconds >= 120 )); then
+              echo "::warning::Unit tests exceeded the two-minute fleet budget at ${seconds}s."
+            fi
+          fi

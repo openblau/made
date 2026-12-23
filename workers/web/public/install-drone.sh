@@ -5,7 +5,7 @@ set -eu
 #
 # Usage:
 #   curl -fsSL https://blau.app/made/install-drone.sh | sh
-#   curl -fsSL https://blau.app/made/install-drone.sh | sh -s -- --workspace ~/Developer --permissions all
+#   curl -fsSL https://blau.app/made/install-drone.sh | sh -s -- --workspace ~/Developer/Drone --permissions jobs
 #
 # Installs `drone`, `droned`, and `tmux` (via Homebrew when available, or via
 # SHA-256- and codesign-verified GitHub release archives), then runs `drone setup`
@@ -20,8 +20,11 @@ usage() {
 Usage: install-drone.sh [options]
 
 Options:
-  -w, --workspace <dir>      Authorized workspace directory for Drone
-  -p, --permissions <list>   Permission ceiling (comma-separated: terminal,jobs,files,git or all)
+  -w, --workspace <dir>      Authorized workspace directory for Drone (default: ~/Developer/Drone)
+  -p, --permissions <list>   Permission ceiling (default: jobs, accepts terminal,jobs,files,git,agent or all)
+  -n, --name <label>         Display name advertised in Pilot (default: this Mac's Computer Name)
+      --install-agent-tools  Install the optional Homebrew agent tools
+      --skip-brew-bundle     Skip agent tool installation and checks
       --no-pair              Skip interactive Pilot pairing after install
   -y, --yes                  Accept defaults without prompting
       --no-brew              Download notarized Drone.zip directly instead of using Homebrew
@@ -104,6 +107,8 @@ trap cleanup EXIT INT TERM
 
 WORKSPACE=""
 PERMISSIONS=""
+DRONE_NAME=""
+AGENT_TOOLS=""
 NO_PAIR=0
 ASSUME_YES=0
 NO_BREW=0
@@ -130,6 +135,21 @@ while [ "$#" -gt 0 ]; do
     --permissions=*)
       PERMISSIONS="${1#--permissions=}"
       [ -n "$PERMISSIONS" ] || fail "Empty value for --permissions."
+      shift
+      ;;
+    -n|--name)
+      require_value "$@"
+      DRONE_NAME="$2"
+      shift 2
+      ;;
+    --name=*)
+      DRONE_NAME="${1#--name=}"
+      [ -n "$DRONE_NAME" ] || fail "Empty value for --name."
+      shift
+      ;;
+    --install-agent-tools|--skip-brew-bundle)
+      [ -z "$AGENT_TOOLS" ] || fail "Choose one agent tool option."
+      AGENT_TOOLS="$1"
       shift
       ;;
     --no-pair)
@@ -238,6 +258,27 @@ if [ -z "$DRONE_BIN" ]; then
   DRONE_BIN="$EXTRACT_DIR/drone"
 fi
 
+# The Homebrew source snapshot predates opt-in agent tools. Give that
+# CLI the same fresh-install defaults while leaving configured workers alone.
+if [ "$INSTALLED_VIA_BREW" -eq 1 ]; then
+  cli_help="$("$DRONE_BIN" --help)"
+  case "$cli_help" in
+    *--install-agent-tools*) ;;
+    *--skip-brew-bundle*)
+      agent_plist="${BLAU_DRONE_ROOT:-$HOME/Library}/LaunchAgents/${BLAU_DRONE_LABEL:-app.blau.drone}.plist"
+      if [ ! -f "$agent_plist" ]; then
+        if [ -z "$WORKSPACE" ] && [ -z "${BLAU_DRONE_WORKSPACE:-}" ]; then WORKSPACE="$HOME/Developer/Drone"; fi
+        if [ -z "$PERMISSIONS" ] && [ -z "${BLAU_DRONE_PERMISSIONS:-}" ]; then PERMISSIONS="jobs"; fi
+      fi
+      if [ "$AGENT_TOOLS" = "--install-agent-tools" ]; then
+        AGENT_TOOLS=""
+      else
+        AGENT_TOOLS="--skip-brew-bundle"
+      fi
+      ;;
+  esac
+fi
+
 # Build setup arguments safely using the positional parameters.
 set -- setup
 if [ -n "$WORKSPACE" ]; then
@@ -245,6 +286,12 @@ if [ -n "$WORKSPACE" ]; then
 fi
 if [ -n "$PERMISSIONS" ]; then
   set -- "$@" --permissions "$PERMISSIONS"
+fi
+if [ -n "$DRONE_NAME" ]; then
+  set -- "$@" --name "$DRONE_NAME"
+fi
+if [ -n "$AGENT_TOOLS" ]; then
+  set -- "$@" "$AGENT_TOOLS"
 fi
 if [ "$NO_PAIR" -eq 1 ]; then
   set -- "$@" --no-pair
@@ -273,7 +320,7 @@ if [ "$INSTALLED_VIA_BREW" -eq 0 ]; then
     case ":${PATH:-}:" in
       *":${LOCAL_BIN}:"*) ;;
       *)
-        printf 'Linked CLI at %s/drone (add %s to your PATH to run `drone` directly).\n' "$LOCAL_BIN" "$LOCAL_BIN"
+        printf 'Linked CLI at %s/drone (add %s to your PATH to run drone directly).\n' "$LOCAL_BIN" "$LOCAL_BIN"
         ;;
     esac
   fi

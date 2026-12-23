@@ -66,9 +66,40 @@ extension PilotApp {
         )?.id)
     }
 
+    func activeDictationPane(
+        in workspaceID: UUID?,
+        on surface: WorkspacePaneSurface
+    ) -> Pane? {
+        guard let workspaceID,
+              let mainWorkspace = store.workspaces.first(where: { $0.id == workspaceID }) else {
+            return nil
+        }
+
+        var extensionWorkspace: Workspace?
+        if surface == .extension {
+            if extensionWorkspaceController.selectedSourceID != workspaceID
+                || extensionWorkspaceController.workspace(forSourceID: workspaceID) == nil {
+                extensionWorkspaceController.synchronize(with: mainWorkspace)
+            }
+            extensionWorkspace = extensionWorkspaceController.workspace(forSourceID: workspaceID)
+        }
+
+        return PilotRemoteInputRoutingPolicy.dictationPane(
+            on: surface,
+            mainWorkspace: mainWorkspace,
+            extensionWorkspace: extensionWorkspace
+        )
+    }
+
     var walkieDelivery: PilotWalkieDelivery {
         PilotWalkieDelivery(store: store, terminalPaneID: { [self] workspaceID in
-            activeTerminalPane(in: workspaceID, on: remoteInputSurface())?.id
+            guard let pane = activeDictationPane(in: workspaceID, on: remoteInputSurface()),
+                  pane.kind == .terminal else { return nil }
+            return pane.id
+        }, agentChatPaneID: { [self] workspaceID in
+            guard let pane = activeDictationPane(in: workspaceID, on: remoteInputSurface()),
+                  pane.kind == .agentChat else { return nil }
+            return pane.id
         }, terminalSession: { [self] paneID in
             for workspace in store.workspaces {
                 let companion = extensionWorkspaceController.workspace(forSourceID: workspace.id)
@@ -87,16 +118,17 @@ extension PilotApp {
             return
         }
         store.selectWorkspace(workspaceID)
-        guard let terminalPane = activeTerminalPane(in: workspaceID, on: surface) else { return }
-        terminalPane.workspace?.selectedPaneID = terminalPane.id
+        guard let dictationPane = activeDictationPane(in: workspaceID, on: surface) else { return }
+        dictationPane.workspace?.selectedPaneID = dictationPane.id
+        guard dictationPane.kind == .terminal else { return }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
             guard let self else { return }
             // Rapid volume taps can select another workspace before the native controller
             // attaches its view. An older delayed focus must not undo them.
             guard store.selectedWorkspaceID == workspaceID,
-                  terminalPane.workspace?.selectedPaneID == terminalPane.id,
+                  dictationPane.workspace?.selectedPaneID == dictationPane.id,
                   remoteInputSurface() == surface else { return }
-            _ = GhosttyMetalView.focus(paneID: terminalPane.id)
+            _ = GhosttyMetalView.focus(paneID: dictationPane.id)
         }
     }
 
@@ -193,6 +225,7 @@ extension PilotApp {
             case .selectTab(let sel):
                 if sel.workspaceID == WorkspaceStore.remoteDesktopWorkspaceID {
                     _ = store.selectRemoteDesktopTab(sel.tabID)
+                    publishWalkieDetailIfNeeded(force: true)
                     return
                 }
                 // Focus the workspace and tab selected on Walkie.
@@ -208,7 +241,13 @@ extension PilotApp {
                         _ = GhosttyMetalView.focus(paneID: sel.tabID)
                     }
                 }
-            case .workspaceState, .buildRunUpdate:
+                publishWalkieDetailIfNeeded(force: true)
+            case .observeWorkspace(let request):
+                observedWalkieWorkspaceID = request.workspaceID
+                lastWalkieDetailSnapshot = nil
+                publishWalkieDetailIfNeeded(force: true)
+                return
+            case .workspaceState, .workspaceDetail, .buildRunUpdate:
                 return
             case .deviceStatus(let status):
                 peerDeviceStatus = status
@@ -258,31 +297,44 @@ extension PilotApp {
                     lastBroadcast.selectedID = nil
                     lastBroadcast.runs = nil
                     lastBroadcast.dashboard = nil
+                    observedWalkieWorkspaceID = nil
+                    lastWalkieDetailSnapshot = nil
                     return
                 }
                 let summaries = store.syncSummaries
                 let selectedID = store.selectedSyncWorkspaceID
                 let runs = actionWatcher.recentRuns
                 let dashboard = dashboardPublisher.envelope
-                guard summaries != lastBroadcast.summaries
-                        || selectedID != lastBroadcast.selectedID
-                        || runs != lastBroadcast.runs
-                        || dashboard != lastBroadcast.dashboard else { return }
-                lastBroadcast.summaries = summaries
-                lastBroadcast.selectedID = selectedID
-                lastBroadcast.runs = runs
-                lastBroadcast.dashboard = dashboard
-                let state = WorkspaceState(
-                    workspaces: summaries,
-                    selectedWorkspaceID: selectedID,
-                    workflowRuns: runs,
-                    actionsDashboard: dashboard.actions,
-                    usageDashboard: dashboard.usage,
-                    runnersDashboard: dashboard.runners
-                )
-                syncService.send(.workspaceState(state))
+                if summaries != lastBroadcast.summaries
+                    || selectedID != lastBroadcast.selectedID
+                    || runs != lastBroadcast.runs
+                    || dashboard != lastBroadcast.dashboard {
+                    lastBroadcast.summaries = summaries
+                    lastBroadcast.selectedID = selectedID
+                    lastBroadcast.runs = runs
+                    lastBroadcast.dashboard = dashboard
+                    let state = WorkspaceState(
+                        workspaces: summaries,
+                        selectedWorkspaceID: selectedID,
+                        workflowRuns: runs,
+                        actionsDashboard: dashboard.actions,
+                        usageDashboard: dashboard.usage,
+                        runnersDashboard: dashboard.runners
+                    )
+                    syncService.send(.workspaceState(state))
+                }
+                publishWalkieDetailIfNeeded(force: false)
             }
         }
+    }
+
+    func publishWalkieDetailIfNeeded(force: Bool) {
+        guard syncService.isConnected,
+              let workspaceID = observedWalkieWorkspaceID,
+              let snapshot = store.walkieDetailSnapshot(for: workspaceID) else { return }
+        guard force || snapshot != lastWalkieDetailSnapshot else { return }
+        lastWalkieDetailSnapshot = snapshot
+        syncService.send(.workspaceDetail(snapshot))
     }
 
     func openDashboard(_ url: URL) {

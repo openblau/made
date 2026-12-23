@@ -21,6 +21,7 @@ struct AgentModelPickerIntegrationTests {
         Label(agent: .kimi, model: "K3.1 Pro Highspeed 2x Usage Cost", reasoning: "High"),
         Label(agent: .grok, model: "Grok 4.7 Fast", reasoning: "Medium"),
         Label(agent: .cursor, model: "grok-4.7", reasoning: nil),
+        Label(agent: .gemini, model: "Gemini 4 Neon", reasoning: "High"),
     ]
 
     @Test("Opening the picker automatically loads unused providers without changing the conversation")
@@ -41,7 +42,7 @@ struct AgentModelPickerIntegrationTests {
         #expect(view.state.rows.first?.isEnabled == false)
         try await harness.waitUntil { ChatAgent.allCases.allSatisfy { catalog.snapshot(for: $0) != nil } }
         try await harness.waitUntil { view.state.rows.first?.isPlaceholder == false }
-        for agent in [ChatAgent.claude, .codex] {
+        for agent in [ChatAgent.claude, .codex, .gemini] {
             picker.handle(.selectTab(.agent(agent)))
             let expected = try #require(ACPSessionConfig(ACPProbeFixtures.result(agent))?.model)
             #expect(view.state.rows.map(\.modelID) == expected.choices.map(\.id))
@@ -117,7 +118,7 @@ struct AgentModelPickerIntegrationTests {
         #expect(FileManager.default.fileExists(atPath: directory.appendingPathComponent("stopped").path))
     }
 
-    @Test("Installed Anthropic and OpenAI agents populate the picker", arguments: [ChatAgent.claude, .codex])
+    @Test("Installed agents populate the picker", arguments: [ChatAgent.claude, .codex, .gemini])
     func installedAgentReview(agent: ChatAgent) async throws {
         guard let path = ProcessInfo.processInfo.environment["MADE_MODEL_DISCOVERY_REVIEW"] else { return }
         let harness = try Harness(.cursor)
@@ -134,12 +135,9 @@ struct AgentModelPickerIntegrationTests {
         let controller = try #require(picker.picker)
         #expect(!controller.state.rows.isEmpty && controller.state.rows.allSatisfy { !$0.isPlaceholder && $0.isEnabled })
         controller.view.layoutSubtreeIfNeeded()
-        let view = controller.view
-        let bitmap = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
-        view.cacheDisplay(in: view.bounds, to: bitmap)
         let directory = URL(fileURLWithPath: path)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        try #require(bitmap.representation(using: .png, properties: [:])).write(to: directory.appendingPathComponent(agent.rawValue + ".png"))
+        try await SnapshotCapture.png(controller.view).write(to: directory.appendingPathComponent(agent.rawValue + ".png"))
     }
 
     @Test("The trigger reads `{model} {reasoning}` for each agent, and session/new fills the catalog", arguments: labels)
@@ -365,6 +363,33 @@ struct AgentModelPickerIntegrationTests {
         try await harness.waitUntil { picker.trigger.agent == .codex && picker.trigger.label.stringValue == "6 Luna Low" }
     }
 
+    @Test("The Gemini tab switches to Antigravity and selects the advertised model and thought level")
+    func selectGemini() async throws {
+        let harness = try Harness(.claude)
+        defer { harness.close() }
+        let gemini = try ACPProbeFixtures.result(.gemini)
+        let model = "gemini-4-carbon"
+        try harness.files.reply(.gemini, 1, options(gemini, current: ["model": model]))
+        try harness.files.reply(.gemini, 2, options(gemini, current: ["model": model, "thought_level": "low"]))
+        try await harness.waitUntil { harness.session.phase == .ready }
+        harness.layout()
+        let picker = harness.controller.modelPicker
+        picker.show()
+        let view = try #require(picker.picker)
+        let tab = try #require(view.railButtons.first { $0.kind == .agent(.gemini) })
+        #expect(tab.accessibilityLabel() == "Gemini" && tab.image != nil)
+        tab.performClick(nil)
+        try await harness.waitUntil { view.visibleRows.contains { $0.modelID == model } }
+        let row = try #require(view.visibleRows.firstIndex { $0.modelID == model })
+        let low = try #require(view.state.reasoning.firstIndex { $0.id == "low" })
+        view.effortCells[row][low].performClick(nil)
+        try await harness.waitUntil { picker.trigger.label.stringValue == "Gemini 4 Carbon Low" }
+        #expect(harness.session.agent == .gemini && picker.trigger.agent == .gemini)
+        #expect(try harness.requests(.gemini) == [
+            ["configId": "model", "value": model], ["configId": "thought_level", "value": "low"],
+        ])
+    }
+
     @Test("A running-agent model is enabled only while the session can select it, on every tab")
     func runningAgentRowsMatchWhatTheSessionCanSelect() async throws {
         let harness = try Harness(.codex)
@@ -417,7 +442,7 @@ struct AgentModelPickerIntegrationTests {
         #expect(reopened.modeButton.isUnrestricted)
     }
 
-    @Test("The popover paints under its arrow and keeps the content inside the chrome's safe area")
+    @Test("The popover keeps the full glass card inside its safe area")
     func popoverUsesFullSizeContent() async throws {
         let harness = try Harness(.codex)
         defer { harness.close() }
@@ -430,7 +455,7 @@ struct AgentModelPickerIntegrationTests {
         #expect(popover.hasFullSizeContent)
         view.view.layoutSubtreeIfNeeded()
         let insets = view.view.safeAreaInsets
-        #expect(view.root.frame == view.view.safeAreaRect)
+        #expect(view.root.convert(view.root.bounds, to: view.view) == view.view.safeAreaRect)
         #expect(view.preferredContentSize.width == view.metrics.width + insets.left + insets.right)
         #expect(view.preferredContentSize.height == view.metrics.height(footer: true) + insets.top + insets.bottom)
         picker.close()
@@ -567,7 +592,7 @@ private struct Harness {
         window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 720, height: 720), styleMask: [.titled],
                           backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        window.contentViewController = controller
+        SnapshotCapture.mountPane(controller, in: window)
         window.setContentSize(NSSize(width: 720, height: 720))
         // A popover needs an on-screen positioning view.
         window.orderFront(nil)

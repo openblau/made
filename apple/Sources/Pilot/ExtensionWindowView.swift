@@ -72,6 +72,29 @@ enum PilotRemoteInputRoutingPolicy {
         }
         return workspace.frontmostTerminalPane
     }
+
+    /// Resolves the preferred dictation input pane: an active Agent Chat or
+    /// Terminal pane if focused, otherwise falling back to the frontmost
+    /// terminal or first visible Agent Chat pane.
+    static func dictationPane(
+        on surface: WorkspacePaneSurface,
+        mainWorkspace: Workspace?,
+        extensionWorkspace: Workspace?
+    ) -> Pane? {
+        let workspace = surface == .main ? mainWorkspace : extensionWorkspace
+        guard let workspace else { return nil }
+
+        if let selectedPane = workspace.selectedPane,
+           selectedPane.kind == .terminal || selectedPane.kind == .agentChat,
+           !selectedPane.isCollapsed,
+           !selectedPane.isChoosingMode {
+            return selectedPane
+        }
+        if let terminal = workspace.frontmostTerminalPane {
+            return terminal
+        }
+        return workspace.sortedPanes.first { $0.kind == .agentChat && !$0.isCollapsed && !$0.isChoosingMode }
+    }
 }
 
 @MainActor

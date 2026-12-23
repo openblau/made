@@ -74,10 +74,16 @@ struct DroneCLIError: Error {
 
 struct DroneCLI {
     static let usage = """
-    usage: drone setup [--workspace <dir>] [--permissions <list|all>] [--port <1-65535>] [--no-pair] [--yes]
-                       [--secrets] [--secret <NAME=VALUE|NAME>] [--skip-brew-bundle]
-           drone install [--workspace <dir>] [--permissions <list|all>] [--port <1-65535>]
+    usage: drone setup [--workspace <dir>] [--permissions <list|all>] [--port <1-65535>] [--name <label>]
+                       [--enroll <token> | --trust-controller <uuid:pubkey>]
+                       [--no-pair] [--yes] [--secrets] [--secret <NAME=VALUE|NAME>]
+                       [--install-agent-tools | --skip-brew-bundle]
+           drone install [--workspace <dir>] [--permissions <list|all>] [--port <1-65535>] [--name <label>]
            drone pair [--grant <list|all> | --no-grant]
+           drone enroll <token> [--grant <list|all>]
+           drone trust <controller-uuid:base64-pubkey> [--grant <list|all>]
+           drone untrust <controller-uuid>
+           drone trusted
            drone secrets <add <name> [value] | list | remove <name> | verify [name]>
            drone doctor [--skip-brew-check | --brewfile <path>]
            drone doctor --bench [--local | --host <host> [--port <port>]] [--bytes <n>]
@@ -88,6 +94,10 @@ struct DroneCLI {
            drone revoke-grants <controller-uuid> <terminal,files,jobs,git,agent|all>
            drone grant-tools <controller-uuid> <workspace-uuid> <files,jobs,git,agent> <seconds:1-900|1-3600>
            drone revoke <controller-uuid | --secrets>
+
+    New workers use ~/Developer/Drone and allow jobs only. Pairing requires approval
+    unless a Pilot controller is explicitly enrolled or trusted.
+    Use --install-agent-tools to install the optional Homebrew bundle.
     """
 
     private let paths: DronePaths
@@ -117,6 +127,24 @@ struct DroneCLI {
         case "pair":
             let options = try parseUsage { try DronePairOptions.parse(tail) }
             try runPairCommand(options: options)
+        case "enroll":
+            let options = try parseUsage {
+                try DroneTrustedControllerCLIOptions.parse(tail, requireEnrollmentToken: true)
+            }
+            try runTrustCommand(options: options, requireEnrollmentToken: true)
+        case "trust":
+            let options = try parseUsage {
+                try DroneTrustedControllerCLIOptions.parse(tail, requireEnrollmentToken: false)
+            }
+            try runTrustCommand(options: options, requireEnrollmentToken: false)
+        case "untrust":
+            guard tail.count == 1, let controllerID = UUID(uuidString: tail[0]) else {
+                throw DroneCLIUsageError.unexpectedArguments
+            }
+            try runUntrustCommand(controllerID: controllerID)
+        case "trusted":
+            guard tail.isEmpty else { throw DroneCLIUsageError.unexpectedArguments }
+            try runTrustedListCommand()
         case "secrets":
             let secretsCommand = try parseUsage { try DroneSecretsCommand.parse(tail) }
             try runSecretsCommand(secretsCommand)
@@ -324,7 +352,8 @@ struct DroneCLI {
         let targetPaths = paths.configured(
             workspace: workspaceURL,
             permissionsPolicy: permissionsPolicy,
-            listenPort: options.port
+            listenPort: options.port,
+            displayName: options.name
         )
         try DroneInstaller(paths: targetPaths, launchd: launchd).install(source: sourceDirectory())
         print("installed \(targetPaths.label); execution \(targetPaths.workspace == nil ? "disabled" : "enabled")")
@@ -336,21 +365,36 @@ struct DroneCLI {
         }
         let interactive = isatty(STDIN_FILENO) != 0 && !options.assumeYes
         let workspaceURL = try resolveSetupWorkspace(options: options, interactive: interactive)
-        let permissionsList = try resolveSetupPermissions(options: options)
+        let permissionsList = try parseUsage { try options.resolvedPermissions(paths: paths) }
         let permissionsCSV = permissionsList.joined(separator: ",")
         let targetPaths = paths.configured(
             workspace: workspaceURL,
             permissionsPolicy: permissionsCSV,
-            listenPort: options.port
+            listenPort: options.resolvedPort(paths: paths),
+            displayName: options.resolvedDisplayName(paths: paths)
         )
+
+        var enrolledRecord: DroneTrustedControllerRecord?
+        if let spec = options.resolvedTrustedControllerSpec() {
+            try targetPaths.prepareWorkerDirectories()
+            let record = try parseUsage {
+                try DroneTrustedControllerParser.parseTrustedControllerSpec(spec, permissions: permissionsList)
+            }
+            _ = try DroneTrustedControllerStore(paths: targetPaths).upsert(record)
+            enrolledRecord = record
+        }
 
         try DroneInstaller(paths: targetPaths, launchd: launchd).install(source: sourceDirectory())
 
         let bootstrapOutcome: DroneBootstrapOutcome?
-        if options.skipBrewBundle {
-            bootstrapOutcome = nil
+        if options.shouldInstallAgentTools {
+            let outcome = try DroneBootstrapper(paths: targetPaths).bootstrapOnceIfNeeded()
+            bootstrapOutcome = outcome
+            if !outcome.wasAlreadyBootstrapped, permissionsList.contains("agent") {
+                try launchd.restart()
+            }
         } else {
-            bootstrapOutcome = try DroneBootstrapper(paths: targetPaths).bootstrapOnceIfNeeded()
+            bootstrapOutcome = nil
         }
 
         let storedSecrets = try configureSetupSecrets(
@@ -359,7 +403,7 @@ struct DroneCLI {
             interactive: interactive
         )
 
-        let doctorOptions = DroneDoctorOptions(skipBrewCheck: options.skipBrewBundle)
+        let doctorOptions = DroneDoctorOptions(skipBrewCheck: !options.shouldInstallAgentTools)
         guard let ready = waitForReady(launchd: launchd, timeout: 10) else {
             let report = doctor(launchd: launchd, options: doctorOptions)
             print(report.rendered)
@@ -384,6 +428,12 @@ struct DroneCLI {
             storedSecrets: storedSecrets,
             permissionsList: permissionsList
         )
+        if let enrolledRecord {
+            _ = try? DroneControlClient(paths: targetPaths, timeout: 5).reloadTrustedControllers()
+            let mode = enrolledRecord.enrollmentKeyBase64 != nil ? "auto-pair enrollment" : "pre-trusted key"
+            print("Trusted Pilot \(enrolledRecord.controllerID.uuidString) configured (\(mode); grants: \(enrolledRecord.permissions.joined(separator: ","))).")
+            return
+        }
         guard !options.skipPairing else { return }
         if ready.response?.paired == true {
             print("Already paired with a Pilot controller. Run 'drone pair' anytime to pair another Mac.")
@@ -393,7 +443,7 @@ struct DroneCLI {
             print("")
             try pairInteractive(grantPermissions: permissionsList)
         } else {
-            print("Next: open Pilot > Settings > Drones > Pair, then run 'drone pair' on this Mac.")
+            print("Run 'drone pair' on this Mac, then choose Pair or Pair Again in Pilot > Settings > Drones.")
         }
     }
 
@@ -443,8 +493,10 @@ struct DroneCLI {
         storedSecrets: [DroneSecretVerificationResult],
         permissionsList: [String]
     ) {
+        let identity = DroneMachineIdentity.current(configuredName: targetPaths.displayName)
         var lines = [
             "Drone is installed and running",
+            "  Name:        \(identity.displayName)",
             "  Workspace:   \(workspaceURL.path)",
             "  Permissions: \(permissionsCSV)",
             "  Service:     \(targetPaths.label) (LaunchAgent, starts at login)",
@@ -458,7 +510,7 @@ struct DroneCLI {
                 lines.append("  Bootstrap:   completed (\(count) harnesses recorded)")
             }
         } else {
-            lines.append("  Bootstrap:   skipped (--skip-brew-bundle)")
+            lines.append("  Agent tools: unchanged (use --install-agent-tools to install)")
         }
         if !storedSecrets.isEmpty {
             let names = storedSecrets.map(\.name).joined(separator: ", ")
@@ -516,17 +568,45 @@ struct DroneCLI {
         return chosen.standardizedFileURL.resolvingSymlinksInPath()
     }
 
-    private func resolveSetupPermissions(options: DroneSetupOptions) throws -> [String] {
-        if let permissions = options.permissions { return permissions }
-        if let envPermissions = paths.permissionsPolicy,
-           !envPermissions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return try parseUsage { try DronePermissionsPolicy.parse(envPermissions) }
+    private func runTrustCommand(options: DroneTrustedControllerCLIOptions, requireEnrollmentToken: Bool) throws {
+        try paths.prepareWorkerDirectories()
+        let grants: [String]
+        if let explicit = options.grantPermissions {
+            grants = explicit
+        } else if let configured = DroneWorkspaceResolver.installedPermissionsPolicy(launchAgentURL: paths.launchAgent)
+            ?? paths.permissionsPolicy {
+            grants = try parseUsage { try DronePermissionsPolicy.parse(configured) }
+        } else {
+            grants = DronePermissionsPolicy.defaultNames
         }
-        if let installed = DroneWorkspaceResolver.installedPermissionsPolicy(launchAgentURL: paths.launchAgent),
-           let parsed = try? DronePermissionsPolicy.parse(installed) {
-            return parsed
+        let record = try parseUsage {
+            requireEnrollmentToken
+                ? try DroneTrustedControllerParser.parseEnrollmentToken(options.spec, permissions: grants)
+                : try DroneTrustedControllerParser.parseTrustedControllerSpec(options.spec, permissions: grants)
         }
-        return DronePermissionsPolicy.allNames
+        _ = try DroneTrustedControllerStore(paths: paths).upsert(record)
+        let reloaded = (try? DroneControlClient(paths: paths, timeout: 5).reloadTrustedControllers()) != nil
+        let verb = record.enrollmentKeyBase64 != nil ? "enrolled" : "trusted"
+        let liveNote = reloaded ? " (applied to running worker)" : " (will apply when worker starts)"
+        print("\(verb) \(record.controllerID.uuidString) grants=\(record.permissions.joined(separator: ","))\(liveNote)")
+    }
+
+    private func runUntrustCommand(controllerID: UUID) throws {
+        let removed = try DroneTrustedControllerStore(paths: paths).remove(controllerID: controllerID)
+        _ = try? DroneControlClient(paths: paths, timeout: 5).reloadTrustedControllers()
+        if removed {
+            print("removed trusted controller \(controllerID.uuidString)")
+        } else {
+            print("controller \(controllerID.uuidString) was not in trusted list")
+        }
+    }
+
+    private func runTrustedListCommand() throws {
+        let records = try DroneTrustedControllerStore(paths: paths).load()
+        for record in records {
+            let mode = record.enrollmentKeyBase64 != nil ? "auto-pair" : "key-only"
+            print("\(record.controllerID.uuidString) mode=\(mode) grants=\(record.permissions.joined(separator: ","))")
+        }
     }
 
     private func runPairCommand(options: DronePairOptions) throws {
@@ -538,10 +618,10 @@ struct DroneCLI {
         } else {
             let configured = DroneWorkspaceResolver.installedPermissionsPolicy(launchAgentURL: paths.launchAgent)
                 ?? paths.permissionsPolicy
-            if let configured, let parsed = try? DronePermissionsPolicy.parse(configured) {
-                grantPermissions = parsed
+            if let configured {
+                grantPermissions = try parseUsage { try DronePermissionsPolicy.parse(configured) }
             } else {
-                grantPermissions = DronePermissionsPolicy.allNames
+                grantPermissions = DronePermissionsPolicy.defaultNames
             }
         }
         try pairInteractive(grantPermissions: grantPermissions)
@@ -558,13 +638,20 @@ struct DroneCLI {
         guard initialStatus.executionEnabled else {
             throw DroneCLIError("worker execution is disabled; run 'drone setup' first")
         }
-        let hostName = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+        let configuredName = paths.displayName
+            ?? DroneWorkspaceResolver.installedDisplayName(launchAgentURL: paths.launchAgent)
+        let hostName = DroneMachineIdentity.current(configuredName: configuredName).displayName
         print("Waiting for Pilot to pair…")
-        print("In Pilot, open Settings > Drones and click Pair on \"\(hostName)\".")
+        var label = hostName
+        let bonjourID = paths.configuration.appendingPathComponent("bonjour-id")
+        if let service = try? String(contentsOf: bonjourID, encoding: .utf8), service.hasPrefix("drone-"),
+           let id = UUID(uuidString: String(service.dropFirst("drone-".count))) {
+            label += " (Drone \(id.uuidString.prefix(8)))"
+        }
+        print("In Pilot, open Settings > Drones. Choose Pair or Pair Again for \(label).")
         print("Press Ctrl+C to stop.")
         fflush(stdout)
 
-        let baselineControllers = Set((try? client.send(DroneControlRequest(command: "controllers")).controllers) ?? [])
         var handledRequests: Set<UUID> = []
         while true {
             let current = try client.status()
@@ -583,6 +670,12 @@ struct DroneCLI {
                     actionDescription = "Approve pairing"
                 }
                 let answer = promptLine("Confirm this code matches Pilot. \(actionDescription)? [y/N] ")
+                guard try client.status().approvals.contains(where: { $0.requestID == approval.requestID }) else {
+                    print("This request ended. Choose Pair Again in Pilot and compare the codes again.")
+                    guard answer != nil else { return }
+                    fflush(stdout)
+                    continue
+                }
                 let normalized = answer?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
                 if normalized == "y" || normalized == "yes" {
                     _ = try client.send(DroneControlRequest(
@@ -592,21 +685,24 @@ struct DroneCLI {
                     ))
                     print("Approved on this Mac. Waiting for Pilot to finish connecting…")
                     fflush(stdout)
-                    if waitForControllerConnection(
-                        client: client,
-                        requestID: approval.requestID,
-                        baselineControllers: baselineControllers,
-                        timeout: 30
-                    ) {
+                    switch waitForControllerConnection(client: client, requestID: approval.requestID) {
+                    case .connected:
                         if let grantPermissions {
                             print("Paired and granted (\(grantPermissions.joined(separator: ","))). This Mac is ready in Pilot.")
                         } else {
                             print("Paired. Run 'drone grant <controller-uuid> terminal' when ready to authorize work.")
                         }
                         return
+                    case .grantFailed:
+                        throw DroneCLIError("Pilot connected, but access could not be granted. Run 'drone doctor'.")
+                    case .ended:
+                        print("Pairing ended. Choose Pair Again in Pilot. Waiting for a new code…")
+                        fflush(stdout)
+                        continue
+                    case .unknown:
+                        print("Approved on this Mac. Check for Connected in Pilot and run 'drone status' to verify.")
+                        return
                     }
-                    print("Approved, but Pilot has not finished connecting yet. Confirm Approve in Pilot, then check 'drone status'.")
-                    return
                 }
                 _ = try client.send(DroneControlRequest(command: "reject", requestID: approval.requestID))
                 print("Rejected pairing request.")
@@ -630,24 +726,26 @@ struct DroneCLI {
         return nil
     }
 
-    private func waitForControllerConnection(
-        client: DroneControlClient,
-        requestID: UUID,
-        baselineControllers: Set<UUID>,
-        timeout: TimeInterval
-    ) -> Bool {
-        let deadline = Date().addingTimeInterval(timeout)
+    private enum PairingResult { case connected, ended, grantFailed, unknown }
+
+    private func waitForControllerConnection(client: DroneControlClient, requestID: UUID) -> PairingResult {
+        // The daemon owns the approval deadline. Bound polling if it stops responding.
+        let deadline = Date().addingTimeInterval(130)
         while Date() < deadline {
             if let response = try? client.send(DroneControlRequest(command: "controllers")) {
-                let connected = Set(response.controllers ?? [])
-                let requestPending = response.approvals.contains { $0.requestID == requestID }
-                if !requestPending && (!connected.subtracting(baselineControllers).isEmpty || (baselineControllers.isEmpty && !connected.isEmpty)) {
-                    return true
+                // Older workers only expose a list of controllers. An unrelated
+                // connection cannot tell us whether this request succeeded.
+                guard let progress = response.pairingProgress else { return .unknown }
+                switch progress[requestID] {
+                case .connected: return .connected
+                case .waitingForPilot: break
+                case .grantFailed: return .grantFailed
+                case nil: return .ended
                 }
             }
             usleep(200_000)
         }
-        return false
+        return .unknown
     }
 
     private func promptLine(_ prompt: String) -> String? {
@@ -749,7 +847,7 @@ struct DroneCLI {
         let signatures = base.installed && DroneSignatureVerifier.verify(paths: paths)
         let log = DroneLog(paths: paths)
         let bootstrapReport: DroneBootstrapDoctorReport?
-        if options.skipBrewCheck {
+        if !options.shouldCheckAgentTools(paths: paths) {
             bootstrapReport = nil
         } else {
             let explicitBrewfile = options.brewfilePath.map {
@@ -974,41 +1072,6 @@ enum DroneSecretInputReader {
             } else {
                 throw DroneCLIError("failed to read secret input from stdin")
             }
-        }
-    }
-}
-
-enum DroneBootstrapErrorFormatter {
-    static func describe(_ error: DroneBootstrapError) -> String {
-        switch error {
-        case .brewNotFound:
-            return "Homebrew ('brew') was not found on PATH; install Homebrew or pass --skip-brew-bundle"
-        case .invalidExecutable(let executable):
-            return "invalid bootstrap executable: \(executable)"
-        case .invalidTimeout:
-            return "invalid bootstrap timeout configuration"
-        case .unsafeManifestFile:
-            return "bootstrap manifest failed ownership or file-safety checks"
-        case .unsafeBrewfile:
-            return "Brewfile failed ownership, size, or file-safety checks"
-        case .corruptManifest:
-            return "bootstrap manifest is corrupt or has an unsupported schema version"
-        case .manifestTooLarge:
-            return "bootstrap manifest exceeds maximum allowed size"
-        case .commandLaunchFailed(let executable, let message):
-            return "failed to launch '\(executable)': \(message)"
-        case .commandTimedOut(let executable, _, let timeout):
-            return "bootstrap command '\(executable)' timed out after \(Int(timeout))s"
-        case .brewBundleFailed(let exitCode, let output):
-            if output.isEmpty {
-                return "brew bundle failed with exit code \(exitCode)"
-            }
-            return "brew bundle failed (exit \(exitCode)): \(output)"
-        case .versionQueryFailed(let command, let exitCode, let output):
-            if output.isEmpty {
-                return "'\(command)' failed with exit code \(exitCode)"
-            }
-            return "'\(command)' failed (exit \(exitCode)): \(output)"
         }
     }
 }

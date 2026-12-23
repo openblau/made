@@ -684,11 +684,13 @@ private final class WorkspaceSidebarCell: NSTableCellView {
             if status.activity == .running { running.insert(pane.id) }
         }
         // Agent Chat panes count too: a live session is started, and it is
-        // working while a turn runs or its background subagents do.
+        // working while booting, running a turn (without an approval blocker),
+        // or keeping background subagents active.
         for pane in workspace.panes where pane.kind == .agentChat {
-            guard let session = AgentChatRegistry.shared.existingSession(for: pane.id) else { continue }
+            guard let session = AgentChatRegistry.shared.existingSession(for: pane.id),
+                  session.phase.isRunning else { continue }
             started += 1
-            if session.phase == .prompting || session.hasBackgroundAgents { running.insert(pane.id) }
+            if session.isWorking { running.insert(pane.id) }
         }
         coldTicks = 2
         runningPaneIDs = running

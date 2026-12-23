@@ -39,7 +39,7 @@ Xcode simulators, Android tools, and Docker are optional integrations.
 You can reopen setup from Pilot > Set Up Pilot.
 Updates are available from Pilot > Check for Updates.
 
-Help and source: https://github.com/joeblau/made
+Help and source: https://github.com/openblau/made
 EOF
 hdiutil create -quiet -volname Pilot -srcfolder "$work/contents" \
   -format UDZO -fs HFS+ "$output"

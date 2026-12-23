@@ -115,6 +115,19 @@ struct DroneAuthenticatedPeer: Equatable, Sendable {
     var identityFingerprint: String
     var hardware: DroneHardwarePresentation
     var hello: DroneHello
+    var authenticatedViaFleetEnrollment: Bool
+
+    init(
+        identityFingerprint: String,
+        hardware: DroneHardwarePresentation,
+        hello: DroneHello,
+        authenticatedViaFleetEnrollment: Bool = false
+    ) {
+        self.identityFingerprint = identityFingerprint
+        self.hardware = hardware
+        self.hello = hello
+        self.authenticatedViaFleetEnrollment = authenticatedViaFleetEnrollment
+    }
 
     func validate() throws {
         guard !identityFingerprint.isEmpty,
@@ -194,13 +207,26 @@ struct DroneRecord: Codable, Equatable, Identifiable, Sendable {
     }
 
     mutating func applyAuthenticatedPeer(_ peer: DroneAuthenticatedPeer, at date: Date) {
-        hardware = peer.hardware
+        if !peer.hardware.displayText.isEmpty || hardware.displayText.isEmpty {
+            hardware = peer.hardware
+        }
+        if Self.isLegacyGeneratedName(name),
+           let advertised = peer.hello.displayName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !advertised.isEmpty, advertised.utf8.count <= 80 {
+            name = advertised
+        }
         capabilities = peer.hello.capabilities
         supportedVersions = peer.hello.supportedVersions
         negotiatedVersion = peer.hello.selectedVersion
         verifiedIdentityFingerprint = peer.identityFingerprint
         lastKnownStatus = .online
         lastConnectedAt = date
+    }
+
+    static func isLegacyGeneratedName(_ value: String) -> Bool {
+        guard value.hasPrefix("drone-") else { return false }
+        let remainder = String(value.dropFirst("drone-".count))
+        return UUID(uuidString: remainder) != nil
     }
 
     /// Validated hostname identifier suitable for `DroneWorktreeRecord` and

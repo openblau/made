@@ -7,8 +7,22 @@ cask "pilot" do
   desc "Native workspace for coding agents, terminals, and previews"
   homepage "https://blau.app/made"
 
+  livecheck do
+    url :url
+    strategy :github_latest
+  end
+
   auto_updates true
   depends_on macos: :tahoe
 
   app "Pilot.app"
+
+  zap trash: [
+    "~/Library/Application Support/Pilot",
+    "~/Library/Caches/app.blau.pilot",
+    "~/Library/Group Containers/K78G42H4U2.app.blau.pilot",
+    "~/Library/HTTPStorages/app.blau.pilot",
+    "~/Library/Preferences/app.blau.pilot.plist",
+    "~/Library/Saved Application State/app.blau.pilot.savedState",
+  ]
 end

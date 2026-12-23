@@ -38,12 +38,10 @@ final class DeviceCaptureRegistry {
         sessions[paneID]
     }
 
-    /// Releases window-bound capture while preserving both the pane's explicit
-    /// device choice and this session's serial executor. A quick hide/show can
-    /// then enqueue its restart behind the in-flight stop instead of creating a
-    /// second `AVCaptureSession` while the first is still tearing down.
+    /// Pauses pane-bound rendering and audio while keeping the shared per-UDID
+    /// USB capture stream warm across workspace switches (zero USB re-enumeration).
     func suspend(paneID: UUID) {
-        sessions[paneID]?.stop()
+        sessions[paneID]?.suspendPresentation()
         wirelessSessions[paneID]?.stop()
     }
 
@@ -55,6 +53,7 @@ final class DeviceCaptureRegistry {
     /// Clears the durable choice and evicts its stopped runtime session.
     /// Deletion transactions call this only after their SwiftData save succeeds.
     func clearPreference(paneID: UUID) {
+        PhoneControl.shared.stop(for: paneID)
         sessions.removeValue(forKey: paneID)?.stop()
         wirelessSessions.removeValue(forKey: paneID)?.stop()
         let defaults = UserDefaults.standard

@@ -55,7 +55,6 @@ struct DroneMenuView: View {
         }
         .padding(16)
         .frame(width: 364, alignment: .leading)
-        .background { PanelGlow() }
         .fixedSize(horizontal: false, vertical: true)
         .disabled(model.busy)
         .onAppear { model.monitor(expanded: true) }
@@ -75,7 +74,7 @@ struct DroneMenuView: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text("Drone").font(.title3.weight(.semibold))
-                Text(model.computerName).foregroundStyle(.secondary).font(.callout).lineLimit(1)
+                Text(status.displayName ?? model.computerName).foregroundStyle(.secondary).font(.callout).lineLimit(1)
             }
             Spacer(minLength: 0)
             if model.busy {

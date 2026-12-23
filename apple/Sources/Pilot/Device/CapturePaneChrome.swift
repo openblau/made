@@ -268,7 +268,7 @@ final class CaptureDevicePicker: RRBackgroundView, NSTableViewDataSource, NSTabl
     init() {
         super.init(frame: .zero)
         wantsLayer = true
-        fillColor = PilotPageCard.fillColor
+        usesMaterial = true
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.maximumNumberOfLines = 1
         titleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -500,8 +500,8 @@ final class CapturePaneMessage: NSView {
     let contentKey: String
     private let wordFloor: CGFloat
 
-    init(_ title: String, symbol: String, detail: String? = nil, loading: Bool = false, dark: Bool = false, actions: [CapturePaneAction] = []) {
-        contentKey = ([title, symbol, detail ?? "", "\(loading)", "\(dark)"]
+    init(_ title: String, symbol: String, detail: String? = nil, loading: Bool = false, actions: [CapturePaneAction] = []) {
+        contentKey = ([title, symbol, detail ?? "", "\(loading)"]
             + actions.map { "\($0.title)|\($0.symbol)|\($0.enabled)|\($0.selected)" }).joined(separator: "\u{1F}")
         titleLabel = PilotUI.label(title, size: 17, weight: .semibold)
         detailLabel = PilotUI.label(detail ?? "", size: 12, color: .secondaryLabelColor)
@@ -521,7 +521,6 @@ final class CapturePaneMessage: NSView {
         stack.spacing = 12
         stack.alignment = .centerX
         super.init(frame: .zero)
-        if dark { appearance = NSAppearance(named: .darkAqua) }
         if loading {
             let spinner = NSProgressIndicator()
             spinner.style = .spinning
@@ -583,4 +582,150 @@ final class DevicePaneToast: NSView {
 
     required init?(coder: NSCoder) { nil }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+/// Mirrors the workspace tab's glass capsule and insets. The text field
+/// shares its surface, keeping the entire middle of the bar editable.
+@MainActor
+final class PhoneControlBar: NSView, PilotZoomRefreshable {
+    let home = CaptureActionButton(CapturePaneAction(title: "Home", symbol: "house", perform: {}), iconOnly: true)
+    let field = PhoneForwardField()
+    let send = PhoneSendButton(frame: .zero)
+    private let glass = PilotGlassView(content: NSView())
+    private lazy var barHeight = heightAnchor.constraint(equalToConstant: PilotPaneTab.preferredHeight)
+    private lazy var diameter = send.widthAnchor.constraint(equalToConstant: 0)
+
+    init() {
+        super.init(frame: .zero)
+        addSubview(glass)
+        glass.cockpitPinToEdges(of: self)
+        home.bezelStyle = .glass
+        home.borderShape = .capsule
+        home.symbolConfiguration = .init(pointSize: 12, weight: .medium)
+        send.target = field
+        send.action = #selector(PhoneForwardField.submit)
+        let inset = LiquidGlassMetrics.Spacing.xxSmall
+        let row = shellStack([home, field, send], orientation: .horizontal, spacing: inset)
+        addSubview(row)
+        row.translatesAutoresizingMaskIntoConstraints = false
+        applyUIZoom()
+        barHeight.priority = .init(999)
+        let trailing = row.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -inset)
+        trailing.priority = .init(999)
+        NSLayoutConstraint.activate([
+            barHeight, diameter, send.heightAnchor.constraint(equalTo: send.widthAnchor),
+            home.widthAnchor.constraint(equalToConstant: 32), home.heightAnchor.constraint(equalToConstant: 24),
+            row.leadingAnchor.constraint(equalTo: leadingAnchor, constant: inset), trailing,
+            row.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+        PilotSharedDisplayObservers.registerZoom(self)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func applyUIZoom() {
+        let height = PilotPaneTab.preferredHeight
+        barHeight.constant = height
+        diameter.constant = height - 2 * LiquidGlassMetrics.Spacing.xxSmall
+        glass.cornerRadius = height / 2
+        field.font = PilotTypography.font(size: 12)
+    }
+}
+
+@MainActor
+final class PhoneSendButton: NSButton {
+    override var alignmentRectInsets: NSEdgeInsets { .init(top: 0, left: 0, bottom: 0, right: 0) }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        title = ""
+        isBordered = false
+        setButtonType(.momentaryPushIn)
+        image = NSImage(systemSymbolName: "arrow.up", accessibilityDescription: nil)
+        symbolConfiguration = .init(pointSize: 13, weight: .semibold)
+        imagePosition = .imageOnly
+        contentTintColor = .white
+        toolTip = "Send text (Return)"
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let blue = NSColor.systemBlue
+        blue.withAlphaComponent(isEnabled ? (isHighlighted ? 0.75 : 1) : 0.4).setFill()
+        NSBezierPath(ovalIn: bounds).fill()
+        super.draw(dirtyRect)
+    }
+}
+
+/// The field handles its own paste and accessibility events. Typing stays
+/// local until Return. A complete pasted line is forwarded without Return.
+@MainActor
+final class PhoneForwardField: NSTextField {
+    var forward: ((String) -> Bool)?
+
+    init() {
+        super.init(frame: .zero)
+        cell = Cell(textCell: "")
+        isEditable = true
+        usesSingleLineMode = true
+        isBezeled = false
+        isBordered = false
+        drawsBackground = false
+        focusRingType = .none
+        placeholderString = "Forward text"
+        setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        setContentHuggingPriority(.defaultLow, for: .horizontal)
+        setAccessibilityHelp("Paste a line, or type and press Return to send it without submitting.")
+        target = self
+        action = #selector(submit)
+        (cell as? NSTextFieldCell)?.sendsActionOnEndEditing = false
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    func resetDraft() {
+        stringValue = ""
+        currentEditor()?.string = ""
+    }
+
+    @objc func submit() { sendLine(currentEditor()?.string ?? stringValue) }
+
+    private func sendLine(_ line: String) {
+        guard isEnabled, !line.isEmpty, forward?(line) == true else { return }
+        resetDraft()
+    }
+
+    private func insertAndForward(_ text: String) {
+        guard !text.isEmpty else { return }
+        guard let editor = currentEditor() else { sendLine(text); return }
+        sendLine((editor.string as NSString).replacingCharacters(in: editor.selectedRange, with: text))
+    }
+
+    override func setAccessibilityValue(_ value: Any?) {
+        guard let text = value as? String, isEnabled else { return }
+        if text.isEmpty { resetDraft() } else { sendLine(text) }
+    }
+
+    override func setAccessibilitySelectedText(_ text: String?) {
+        if let text, !text.isEmpty { insertAndForward(text) } else { super.setAccessibilitySelectedText(text) }
+    }
+
+    private final class Cell: NSTextFieldCell {
+        private lazy var editor = Editor.fieldEditor()
+        override func fieldEditor(for controlView: NSView) -> NSTextView? {
+            editor.field = controlView as? PhoneForwardField
+            return editor
+        }
+    }
+
+    private final class Editor: NSTextView {
+        weak var field: PhoneForwardField?
+
+        override func paste(_ sender: Any?) {
+            if let text = NSPasteboard.general.string(forType: .string) { field?.insertAndForward(text) }
+        }
+
+        override func pasteAsPlainText(_ sender: Any?) { paste(sender) }
+    }
 }

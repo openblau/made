@@ -20,10 +20,7 @@ final class TerminalPaneViewController: NSViewController, PilotPanePresenting, P
     required init?(coder: NSCoder) { nil }
 
     override func loadView() {
-        let container = NSView()
-        container.wantsLayer = true
-        container.layer?.backgroundColor = GhosttyRuntime.terminalBackgroundColor.cgColor
-        view = container
+        view = NSView()
         let destination = pane.terminalDestination
         if destination.kind == .drone, destination.isValid {
             let controller = DroneTerminalViewController(pane: pane)
@@ -60,7 +57,7 @@ final class TerminalPaneViewController: NSViewController, PilotPanePresenting, P
 
     private func installError(_ message: String) {
         let error = NSTextField(wrappingLabelWithString: message)
-        error.textColor = .white
+        error.textColor = .labelColor
         install(error)
     }
 

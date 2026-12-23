@@ -34,15 +34,11 @@ final class SetupPresentationTests: XCTestCase {
                 content.frame = window.contentLayoutRect
                 content.layoutSubtreeIfNeeded()
                 try await Task.sleep(for: .milliseconds(100))
-                content.displayIfNeeded()
-                let bitmap = try XCTUnwrap(content.bitmapImageRepForCachingDisplay(in: content.bounds))
-                content.cacheDisplay(in: content.bounds, to: bitmap)
-                let image = NSImage(size: content.bounds.size)
-                image.addRepresentation(bitmap)
+                let png = try await SnapshotCapture.png(window)
                 XCTAssertEqual(content.bounds.size, size)
                 XCTAssertFalse(containsHostingView(content), "Setup must not embed a SwiftUI hosting hierarchy")
                 XCTAssertFalse(containsHostingController(controller), "Setup must not embed a SwiftUI hosting controller")
-                let attachment = XCTAttachment(image: image)
+                let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
                 attachment.name = "Setup-\(step)-\(appearanceName.rawValue)"
                 attachment.lifetime = .keepAlways
                 add(attachment)

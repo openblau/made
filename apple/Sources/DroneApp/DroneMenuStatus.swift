@@ -23,18 +23,26 @@ struct DroneMenuStatus: Equatable, Sendable {
     let response: DroneControlResponse?
     let workspace: URL?
     let permissions: [String]
+    let displayName: String?
+    let bootstrapped: Bool
+    let bootstrapHarnessCount: Int
 
     static let checking = DroneMenuStatus(phase: .checking)
 
     init(
         phase: Phase, installed: Bool = false, response: DroneControlResponse? = nil,
-        workspace: URL? = nil, permissions: [String] = []
+        workspace: URL? = nil, permissions: [String] = [],
+        displayName: String? = nil,
+        bootstrapped: Bool = false, bootstrapHarnessCount: Int = 0
     ) {
         self.phase = phase
         self.installed = installed
         self.response = response
         self.workspace = workspace
         self.permissions = permissions
+        self.displayName = displayName
+        self.bootstrapped = bootstrapped
+        self.bootstrapHarnessCount = bootstrapHarnessCount
     }
 
     static func phase(for response: DroneControlResponse) -> Phase {
@@ -92,9 +100,25 @@ struct DroneMenuStatus: Equatable, Sendable {
 /// Serializes blocking local socket and launchctl calls away from the main actor.
 actor DroneLocalWorker {
     let paths: DronePaths
+    private let defaultWorkspace: URL
+    private let helpersDirectory: URL
+    private let makeLaunchd: @Sendable (DronePaths) -> any DroneLaunchdManaging
+    private let runBootstrap: @Sendable (DronePaths) throws -> DroneBootstrapOutcome
 
-    init(paths: DronePaths = DronePaths()) {
+    init(
+        paths: DronePaths = DronePaths(),
+        defaultWorkspace: URL = DroneWorkspaceResolver.defaultWorkspace(),
+        helpersDirectory: URL = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers", isDirectory: true),
+        makeLaunchd: @escaping @Sendable (DronePaths) -> any DroneLaunchdManaging = { DroneLaunchd(paths: $0) },
+        runBootstrap: @escaping @Sendable (DronePaths) throws -> DroneBootstrapOutcome = {
+            try DroneBootstrapper(paths: $0).bootstrapOnceIfNeeded()
+        }
+    ) {
         self.paths = paths
+        self.defaultWorkspace = defaultWorkspace.standardizedFileURL.resolvingSymlinksInPath()
+        self.helpersDirectory = helpersDirectory
+        self.makeLaunchd = makeLaunchd
+        self.runBootstrap = runBootstrap
     }
 
     func read() -> DroneMenuStatus {
@@ -102,6 +126,8 @@ actor DroneLocalWorker {
         let workspace = DroneWorkspaceResolver.installedWorkspace(launchAgentURL: paths.launchAgent)
         let permissions = DroneWorkspaceResolver.installedPermissionsPolicy(launchAgentURL: paths.launchAgent)
             .flatMap { try? DronePermissionsPolicy.parse($0) } ?? []
+        let displayName = DroneWorkspaceResolver.installedDisplayName(launchAgentURL: paths.launchAgent)
+        let bootstrapRecord = try? DroneBootstrapRecord.load(from: paths.bootstrapManifest)
         let response: DroneControlResponse?
         let phase: DroneMenuStatus.Phase
         do {
@@ -114,34 +140,63 @@ actor DroneLocalWorker {
             case DroneWorkerError.unsupportedControlVersion: phase = .incompatible
             case DroneWorkerError.notInstalled where !installed: phase = .setup
             case DroneWorkerError.notInstalled:
-                phase = (try? DroneLaunchd(paths: paths).isLoaded) == false ? .stopped : .unhealthy
+                phase = (try? makeLaunchd(paths).isLoaded) == false ? .stopped : .unhealthy
             default: phase = .unhealthy
             }
         }
         return DroneMenuStatus(
-            phase: phase, installed: installed, response: response, workspace: workspace, permissions: permissions
+            phase: phase, installed: installed, response: response, workspace: workspace, permissions: permissions,
+            displayName: displayName,
+            bootstrapped: bootstrapRecord?.isBootstrapped ?? false,
+            bootstrapHarnessCount: bootstrapRecord?.installedVersions.count ?? 0
         )
     }
 
     enum Action: Sendable {
-        case configure(URL, [String])
+        case configure(URL, [String], String? = nil, installAgentTools: Bool = false, enrollToken: String? = nil)
         case start, stop
         case control(DroneControlRequest)
     }
 
     func perform(_ action: Action) throws {
-        let launchd = DroneLaunchd(paths: paths)
         switch action {
-        case .configure(let folder, let permissions):
+        case .configure(let folder, let permissions, let displayName, let installAgentTools, let enrollToken):
             let policy = try DronePermissionsPolicy.parse(permissions.joined(separator: ","))
-            guard try folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else {
+            let normalizedFolder = folder.standardizedFileURL.resolvingSymlinksInPath()
+            if normalizedFolder.path == defaultWorkspace.path {
+                try FileManager.default.createDirectory(at: normalizedFolder, withIntermediateDirectories: true)
+            }
+            guard try normalizedFolder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else {
                 throw DroneWorkerError.invalidArguments
             }
-            let configured = paths.configured(workspace: folder, permissionsPolicy: policy.joined(separator: ","))
-            let helpers = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers", isDirectory: true)
-            try DroneInstaller(paths: configured, launchd: launchd).install(source: helpers)
-        case .start: try launchd.start()
-        case .stop: try launchd.stop()
+            let configured = paths.configured(
+                workspace: normalizedFolder,
+                permissionsPolicy: policy.joined(separator: ","),
+                listenPort: paths.listenPort ?? DroneWorkspaceResolver.installedPort(launchAgentURL: paths.launchAgent),
+                displayName: DroneMachineIdentity.sanitizeDisplayName(displayName)
+            )
+            if let rawToken = enrollToken?.trimmingCharacters(in: .whitespacesAndNewlines), !rawToken.isEmpty {
+                try configured.prepareWorkerDirectories()
+                let record = try DroneTrustedControllerParser.parseTrustedControllerSpec(rawToken, permissions: policy)
+                _ = try DroneTrustedControllerStore(paths: configured).upsert(record)
+            }
+            let launchd = makeLaunchd(configured)
+            try DroneInstaller(paths: configured, launchd: launchd).install(source: helpersDirectory)
+            guard installAgentTools else { return }
+            let outcome = try runBootstrap(configured)
+            if !outcome.wasAlreadyBootstrapped, policy.contains("agent") {
+                try launchd.stop()
+                try launchd.bootstrap()
+            }
+        case .start:
+            let launchd = makeLaunchd(paths)
+            if let systemLaunchd = launchd as? DroneLaunchd {
+                try systemLaunchd.start()
+            } else {
+                try launchd.bootstrap()
+            }
+        case .stop:
+            try makeLaunchd(paths).stop()
         case .control(let request):
             _ = try DroneControlClient(paths: paths, timeout: 10).send(request)
         }

@@ -189,7 +189,10 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
         splitController.addSplitViewItem(inspectorItem)
         splitController.view.frame = NSRect(origin: .zero, size: window.contentLayoutRect.size)
         window.contentViewController = splitController
-        let toolbar = NSToolbar(identifier: NSToolbar.Identifier("cockpit.toolbar.\(surface.rawValue)"))
+        // AppKit synchronizes toolbars with the same identifier. Independent
+        // fixtures can show different pages and have different item counts.
+        let toolbarID = isLive ? "cockpit.toolbar.\(surface.rawValue)" : UUID().uuidString
+        let toolbar = NSToolbar(identifier: NSToolbar.Identifier(toolbarID))
         toolbar.delegate = self
         toolbar.allowsUserCustomization = false
         toolbar.displayMode = .iconOnly

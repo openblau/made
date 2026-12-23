@@ -253,28 +253,60 @@ final class DroneLifecycleTests: XCTestCase {
         XCTAssertThrowsError(try invalidReject.validate())
     }
 
+    func testFreshSetupLimitsPermissionsAndLeavesAgentToolsOptional() throws {
+        let paths = makePaths()
+        XCTAssertEqual(DronePermissionsPolicy.defaultNames, ["jobs"])
+        XCTAssertEqual(DronePermissionsPolicy.defaultPolicy, "jobs")
+
+        let options = try DroneSetupOptions.parse(["--yes"])
+        XCTAssertEqual(try options.resolvedPermissions(paths: paths), ["jobs"])
+        XCTAssertNil(options.resolvedPort(paths: paths))
+        XCTAssertNil(options.agentTools)
+        XCTAssertFalse(options.shouldInstallAgentTools)
+        XCTAssertEqual(try DroneSetupOptions.parse(["--install-agent-tools"]).agentTools, .install)
+        XCTAssertTrue(try DroneSetupOptions.parse(["--install-agent-tools"]).shouldInstallAgentTools)
+        XCTAssertEqual(try DroneSetupOptions.parse(["--skip-brew-bundle"]).agentTools, .skip)
+        XCTAssertFalse(try DroneSetupOptions.parse(["--skip-brew-bundle"]).shouldInstallAgentTools)
+        XCTAssertThrowsError(try DroneSetupOptions.parse(["--skip-brew-bundle", "--install-agent-tools"]))
+        XCTAssertThrowsError(try DroneSetupOptions.parse(["--install-agent-tools", "--skip-brew-bundle"]))
+        XCTAssertThrowsError(try DroneSetupOptions.parse(["--skip-brew-bundle", "--skip-brew-bundle"]))
+
+        XCTAssertFalse(DroneDoctorOptions().shouldCheckAgentTools(paths: paths))
+        XCTAssertTrue(DroneDoctorOptions(brewfilePath: "/tmp/Brewfile").shouldCheckAgentTools(paths: paths))
+        try paths.prepareWorkerDirectories()
+        try Data().write(to: paths.bootstrapManifest)
+        XCTAssertTrue(DroneDoctorOptions().shouldCheckAgentTools(paths: paths))
+        XCTAssertFalse(DroneDoctorOptions(skipBrewCheck: true).shouldCheckAgentTools(paths: paths))
+    }
+
     func testWorkspaceResolverAndConfiguredPathsRoundTripLaunchAgent() throws {
         let fakeHome = temporaryRoot.appendingPathComponent("home", isDirectory: true)
         try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
-        XCTAssertEqual(
-            DroneWorkspaceResolver.defaultWorkspace(home: fakeHome),
-            fakeHome.standardizedFileURL.resolvingSymlinksInPath()
-        )
         let developer = fakeHome.appendingPathComponent("Developer", isDirectory: true)
-        try FileManager.default.createDirectory(at: developer, withIntermediateDirectories: true)
+        let expected = developer.appendingPathComponent("Drone", isDirectory: true)
+            .standardizedFileURL.resolvingSymlinksInPath()
+        XCTAssertEqual(DroneWorkspaceResolver.defaultWorkspace(home: fakeHome), expected)
         XCTAssertEqual(
-            DroneWorkspaceResolver.defaultWorkspace(home: fakeHome),
-            developer.standardizedFileURL.resolvingSymlinksInPath()
+            DroneWorkspaceResolver.defaultWorkspace(home: URL(fileURLWithPath: "/Users/admin", isDirectory: true)).path,
+            "/Users/admin/Developer/Drone"
         )
+        try FileManager.default.createDirectory(at: developer, withIntermediateDirectories: true)
+        XCTAssertEqual(DroneWorkspaceResolver.defaultWorkspace(home: fakeHome), expected)
         XCTAssertEqual(
             DroneWorkspaceResolver.expandPath("~/Developer", home: fakeHome),
             developer.standardizedFileURL.resolvingSymlinksInPath()
         )
 
         let base = makePaths()
-        let configured = base.configured(workspace: developer, permissionsPolicy: "terminal,jobs")
+        let configured = base.configured(
+            workspace: developer,
+            permissionsPolicy: "terminal,jobs",
+            listenPort: 9443,
+            displayName: "Mini 1"
+        )
         XCTAssertEqual(configured.workspace, developer.standardizedFileURL.resolvingSymlinksInPath())
         XCTAssertEqual(configured.permissionsPolicy, "terminal,jobs")
+        XCTAssertEqual(configured.displayName, "Mini 1")
         try configured.prepareInstallationDirectories()
         let plist = try DroneLaunchAgent.encode(paths: configured)
         try DroneFileSystem.writeAtomically(plist, to: configured.launchAgent, mode: 0o644)
@@ -286,6 +318,58 @@ final class DroneLifecycleTests: XCTestCase {
             DroneWorkspaceResolver.installedPermissionsPolicy(launchAgentURL: configured.launchAgent),
             "terminal,jobs"
         )
+        XCTAssertEqual(
+            DroneWorkspaceResolver.installedDisplayName(launchAgentURL: configured.launchAgent),
+            "Mini 1"
+        )
+        let setup = try DroneSetupOptions.parse([])
+        XCTAssertEqual(try setup.resolvedPermissions(paths: base), ["terminal", "jobs"])
+        XCTAssertEqual(setup.resolvedPort(paths: base), 9443)
+        XCTAssertEqual(setup.resolvedDisplayName(paths: base), "Mini 1")
+        let environment = base.configured(
+            workspace: nil,
+            permissionsPolicy: "files",
+            listenPort: 9444,
+            displayName: "Env Mini"
+        )
+        XCTAssertEqual(try setup.resolvedPermissions(paths: environment), ["files"])
+        XCTAssertEqual(setup.resolvedPort(paths: environment), 9444)
+        XCTAssertEqual(setup.resolvedDisplayName(paths: environment), "Env Mini")
+        let explicit = try DroneSetupOptions.parse(["-p", "git", "--port", "9445", "--name", "Flag Mini"])
+        XCTAssertEqual(try explicit.resolvedPermissions(paths: environment), ["git"])
+        XCTAssertEqual(explicit.resolvedPort(paths: environment), 9445)
+        XCTAssertEqual(explicit.resolvedDisplayName(paths: environment), "Flag Mini")
+        XCTAssertThrowsError(try DroneSetupOptions.parse(["--name", "   "]))
+        XCTAssertThrowsError(try DroneInstallOptions.parse(["--name="]))
+    }
+
+    func testMachineIdentityGeneratesReadableBonjourInstanceIDsAndSanitizesNames() {
+        let hostBased = DroneMachineIdentity.makeBonjourInstanceID(
+            hostName: "Joes-Mac-Mini.local",
+            fallbackName: "Joe's Mac mini",
+            randomHex: "a1b2c3d4e5f67890"
+        )
+        XCTAssertEqual(hostBased, "joes-mac-mini-a1b2c3d4e5f6")
+        XCTAssertTrue((16 ... 63).contains(hostBased.utf8.count))
+
+        let customNamed = DroneMachineIdentity.makeBonjourInstanceID(
+            configuredName: "Build Mini #2",
+            hostName: "mac-mini.local",
+            randomHex: "deadbeef12345678"
+        )
+        XCTAssertEqual(customNamed, "build-mini-2-deadbeef1234")
+
+        let emojiFallback = DroneMachineIdentity.makeBonjourInstanceID(
+            configuredName: "💻",
+            hostName: nil,
+            fallbackName: "💻",
+            randomHex: "0123456789abcdef"
+        )
+        XCTAssertEqual(emojiFallback, "drone-0123456789ab")
+        XCTAssertTrue((16 ... 63).contains(emojiFallback.utf8.count))
+
+        XCTAssertEqual(DroneMachineIdentity.sanitizeDisplayName("  💻\tMini\n1 \u{0007} "), "💻 Mini 1")
+        XCTAssertNil(DroneMachineIdentity.sanitizeDisplayName(" \n\t "))
     }
 
     private func makePaths() -> DronePaths {

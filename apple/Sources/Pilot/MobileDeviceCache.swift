@@ -76,26 +76,22 @@ final class MobileDeviceCache {
         }
     }
 
-    /// Leave the first camera request to USB setup.
+    /// Starts the authoritative Apple USB control-plane + CMIO monitor so every
+    /// connected iPhone/iPad is cached immediately (even before camera TCC is granted).
     private func warmAppleDevices() {
-        guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized,
-              inFlight.insert(.apple).inserted else { return }
+        guard inFlight.insert(.apple).inserted else { return }
+        AppleDeviceSupervisor.shared.startMonitoring()
         Task {
-            let result = await DeviceCaptureSession.loadDevices()
+            let devices = await AppleDeviceSupervisor.shared.refreshInventory()
             inFlight.remove(.apple)
-            record(appleDevices: result.options)
+            record(appleDevices: devices)
         }
     }
 
-    /// Keeps the USB list current between pickers: macOS publishes a phone
-    /// that was already plugged in a beat after the CMIO switch flips.
+    /// Hot-plug monitoring is owned by `AppleDeviceSupervisor` (IOKit + MobileDevice + CMIO).
     private func observeCaptureHotPlug() {
         guard !observesCaptureHotPlug else { return }
         observesCaptureHotPlug = true
-        for name in [AVCaptureDevice.wasConnectedNotification, AVCaptureDevice.wasDisconnectedNotification] {
-            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { _ in
-                MainActor.assumeIsolated { MobileDeviceCache.shared.warmAppleDevices() }
-            }
-        }
+        AppleDeviceSupervisor.shared.startMonitoring()
     }
 }

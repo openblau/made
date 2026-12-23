@@ -125,7 +125,7 @@ final class DroneAppDelegate: NSObject, NSApplicationDelegate {
 @MainActor
 final class DroneMenuModel {
     let worker = DroneLocalWorker()
-    let computerName = Host.current().localizedName ?? "This Mac"
+    let computerName = DroneMachineIdentity.current().displayName
     var status = DroneMenuStatus.checking
     var error: String?
     private(set) var busy = false
@@ -171,6 +171,10 @@ final class DroneMenuModel {
             do {
                 try await worker.perform(action)
                 onSuccess?()
+            } catch DroneBootstrapError.brewNotFound {
+                self.error = "Worker installed, but Homebrew wasn’t found to bootstrap the 6 agent harnesses. Install Homebrew and try again."
+            } catch let bootstrapError as DroneBootstrapError {
+                self.error = "Worker installed, but \(DroneBootstrapErrorFormatter.describe(bootstrapError))."
             } catch {
                 switch action {
                 case .control: self.error = "The request failed or expired. Check the connection and try again."

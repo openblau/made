@@ -29,7 +29,8 @@ session. Revoking that identity closes all of its connections.
 A controller registry must support at least 15 independently paired workers;
 the v1 resource budget reserves 32 worker slots. Each worker is paired and
 revoked independently. Bonjour `_blau-drone._tcp` advertisements contain only a
-random, rotatable service instance identifier and protocol TXT version. Names,
+readable, rotatable service instance identifier (`<slug>-<random-hex>`) and
+bounded TXT discovery hints (`version`, `name`, `host`, `model`, `chip`). Names,
 hostnames, TXT records, IP addresses, and reachability are discovery hints,
 never identity or authorization.
 
@@ -102,12 +103,20 @@ pin and immediately cancels every active connection for that local peer ID;
 normal reconnect remains blocked until another approval ceremony. Transport
 disconnects do not mutate `DroneSessionID`, `DroneJobID`, or terminal state.
 
-The listener enforces the eight-connection budget before authentication, an
-8-second handshake deadline, five-second heartbeats, and a 15-second valid-record
-timeout. Optional Bonjour publication accepts only a random/rotatable service
-instance identifier and publishes the protocol version TXT value. It never
-publishes names, pins, identity keys, registry IDs, or session material. No
-transport diagnostics contain keys or payloads.
+The listener limits unauthenticated connections to eight. The normal handshake
+deadline is eight seconds. A valid pairing announcement starts a single
+two-minute window for both owners to approve and finish the handshake. A
+second announcement cannot extend it. If a worker disconnects before the
+first authenticated connection, Pilot can request approval again for the
+same pinned identity. A previously verified connection never falls back to
+fresh approval on disconnect.
+
+Established connections use five-second heartbeats and a 15-second valid-record
+timeout. Optional Bonjour publication accepts only a rotatable ASCII service
+instance identifier and publishes bounded TXT discovery hints (`version`,
+`name`, `host`, `model`, `chip`). It never publishes pins, identity keys,
+registry IDs, workspace paths, or session material. No transport diagnostics
+contain keys or payloads.
 
 ## Version and capability negotiation
 

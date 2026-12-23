@@ -30,13 +30,38 @@ enum WorkspaceSidebarRowItem: Hashable, Identifiable, Sendable {
 final class WorkspaceGroups {
     private(set) var groups: [WorkspaceGroup] = []
     private var order: [WorkspaceSidebarItem] = []
+    private var prePinLocations: [UUID: PrePinLocation] = [:]
     @ObservationIgnored private(set) var version: UInt64 = 0
     @ObservationIgnored private let defaults: UserDefaults
     private static let storageKey = "workspaceGroups.v1"
 
+    private struct PrePinLocation: Codable {
+        var groupID: UUID?
+        var offset: Int
+        var nextItem: WorkspaceSidebarItem?
+    }
+
     private struct Layout: Codable {
         var groups: [WorkspaceGroup]
         var order: [WorkspaceSidebarItem]
+        var prePinLocations: [UUID: PrePinLocation] = [:]
+
+        private enum CodingKeys: String, CodingKey {
+            case groups, order, prePinLocations
+        }
+
+        init(groups: [WorkspaceGroup], order: [WorkspaceSidebarItem], prePinLocations: [UUID: PrePinLocation] = [:]) {
+            self.groups = groups
+            self.order = order
+            self.prePinLocations = prePinLocations
+        }
+
+        init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            groups = try container.decode([WorkspaceGroup].self, forKey: .groups)
+            order = try container.decode([WorkspaceSidebarItem].self, forKey: .order)
+            prePinLocations = try container.decodeIfPresent([UUID: PrePinLocation].self, forKey: .prePinLocations) ?? [:]
+        }
     }
 
     init(defaults: UserDefaults = .standard) {
@@ -46,6 +71,7 @@ final class WorkspaceGroups {
             let layout = Self.normalized(decoded)
             _groups = layout.groups
             _order = layout.order
+            _prePinLocations = layout.prePinLocations
         }
     }
 
@@ -65,7 +91,7 @@ final class WorkspaceGroups {
         }
         var seenItems = Set<WorkspaceSidebarItem>()
         let order = layout.order.filter { seenItems.insert($0).inserted }
-        return Layout(groups: groups, order: order)
+        return Layout(groups: groups, order: order, prePinLocations: layout.prePinLocations)
     }
 
     func items(workspaceIDs: [UUID]) -> [WorkspaceSidebarItem] {
@@ -196,15 +222,65 @@ final class WorkspaceGroups {
         save()
     }
 
+    func pin(_ workspaceID: UUID, workspaceIDs: [UUID]) {
+        let topLevel = items(workspaceIDs: workspaceIDs)
+        if let groupIndex = groups.firstIndex(where: { $0.workspaceIDs.contains(workspaceID) }) {
+            let members = groups[groupIndex].workspaceIDs
+            let offset = members.firstIndex(of: workspaceID) ?? members.count
+            let nextItem = offset + 1 < members.count ? WorkspaceSidebarItem.workspace(members[offset + 1]) : nil
+            prePinLocations[workspaceID] = PrePinLocation(groupID: groups[groupIndex].id, offset: offset, nextItem: nextItem)
+        } else if let offset = topLevel.firstIndex(of: .workspace(workspaceID)) {
+            let nextItem = offset + 1 < topLevel.count ? topLevel[offset + 1] : nil
+            prePinLocations[workspaceID] = PrePinLocation(groupID: nil, offset: offset, nextItem: nextItem)
+        }
+        removeWorkspace(workspaceID)
+        save()
+    }
+
+    func unpin(_ workspaceID: UUID, workspaceIDs: [UUID]) {
+        guard let location = prePinLocations.removeValue(forKey: workspaceID) else {
+            place(workspaceID, in: nil, workspaceIDs: workspaceIDs, atTop: true)
+            return
+        }
+        if let groupID = location.groupID {
+            guard let groupIndex = groups.firstIndex(where: { $0.id == groupID }) else {
+                place(workspaceID, in: nil, workspaceIDs: workspaceIDs, atTop: true)
+                return
+            }
+            removeWorkspace(workspaceID)
+            let members = groups[groupIndex].workspaceIDs
+            let nextWorkspaceID = location.nextItem.flatMap { item -> UUID? in
+                guard case .workspace(let id) = item else { return nil }
+                return id
+            }
+            let destination = nextWorkspaceID.flatMap { members.firstIndex(of: $0) }
+                ?? min(max(0, location.offset), members.count)
+            groups[groupIndex].workspaceIDs.insert(workspaceID, at: destination)
+        } else {
+            removeWorkspace(workspaceID)
+            order = items(workspaceIDs: workspaceIDs).filter { $0 != .workspace(workspaceID) }
+            let destination = location.nextItem.flatMap { order.firstIndex(of: $0) }
+                ?? min(max(0, location.offset), order.count)
+            order.insert(.workspace(workspaceID), at: destination)
+        }
+        save()
+    }
+
     func forget(_ id: UUID) {
+        prePinLocations[id] = nil
+        removeWorkspace(id)
+        save()
+    }
+
+    private func removeWorkspace(_ id: UUID) {
         order.removeAll { $0 == .workspace(id) }
         for index in groups.indices { groups[index].workspaceIDs.removeAll { $0 == id } }
-        save()
     }
 
     private func save() {
         version &+= 1
-        guard let data = try? JSONEncoder().encode(Layout(groups: groups, order: order)) else { return }
+        let layout = Layout(groups: groups, order: order, prePinLocations: prePinLocations)
+        guard let data = try? JSONEncoder().encode(layout) else { return }
         defaults.set(data, forKey: Self.storageKey)
     }
 }

@@ -85,6 +85,36 @@ struct WalkieWorkspaceSyncTests {
         }
     }
 
+    @Test("Walkie detail snapshots reflect workspace panes and strip ANSI escapes with bounds")
+    func detailSnapshotAndTerminalBounds() throws {
+        try withStore { store, workspaces, connections in
+            let workspace = workspaces[0]
+            let chatPane = Pane(kind: .agentChat, sortOrder: 1)
+            let browserPane = Pane(kind: .browser, sortOrder: 2)
+            browserPane.browserState?.urlText = "https://example.com/docs"
+            browserPane.browserState?.title = "Example Docs"
+            workspace.panes.append(chatPane)
+            workspace.panes.append(browserPane)
+            workspace.selectedPaneID = chatPane.id
+
+            let detail = try #require(store.walkieDetailSnapshot(for: workspace.id))
+            #expect(detail.workspaceID == workspace.id)
+            #expect(detail.workspaceName == "Alpha")
+            #expect(detail.selectedPaneID == chatPane.id)
+            #expect(detail.panes.map(\.kind) == [.terminal, .agentChat, .browser])
+            #expect(detail.panes[2].urlString == "https://example.com/docs")
+            #expect(detail.panes[2].subtitle == "Example Docs")
+
+            let remoteDetail = try #require(store.walkieDetailSnapshot(for: WorkspaceStore.remoteDesktopWorkspaceID))
+            #expect(remoteDetail.panes.map(\.id) == connections.map(\.id))
+            #expect(remoteDetail.panes.allSatisfy { $0.kind == .remoteDesktop })
+
+            let noisy = "\u{1B}[32m$ echo ok\u{1B}[0m   \r\nok\n\n\n"
+            let cleaned = WalkiePaneSnapshotBuilder.boundedTerminalText(noisy, maxLines: 10, maxBytes: 128)
+            #expect(cleaned == "$ echo ok\nok")
+        }
+    }
+
     private func withStore(
         includeConnections: Bool = true,
         _ body: (WorkspaceStore, [Workspace], [RemoteDesktopConnection]) throws -> Void

@@ -65,5 +65,5 @@ run_step() {
 }
 
 run_step build "$REPO_ROOT/apple/bin/build-ci.sh"
-run_step test "$REPO_ROOT/apple/bin/test.sh" all
+run_step test "$REPO_ROOT/apple/bin/test.sh" all --serial
 cat "$EVIDENCE_DIR/steps.tsv" "$EVIDENCE_DIR/totals.tsv"

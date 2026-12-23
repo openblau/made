@@ -6,7 +6,7 @@
 	<true/>
 	<key>com.apple.security.application-groups</key>
 	<array>
-		<string>group.app.blau.pilot</string>
+		<string>$(TeamIdentifierPrefix)app.blau.pilot</string>
 	</array>
 </dict>
 </plist>

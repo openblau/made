@@ -1,8 +1,7 @@
 import AppKit
 
-// Building blocks of the model picker popover. Every surface draws in
-// `draw(_:)` so gallery snapshots capture it, and every control keeps native
-// focus, keyboard activation and accessibility.
+// Building blocks of the model picker popover. Controls keep native focus,
+// keyboard activation and accessibility over the glass surface.
 
 extension AgentChatPalette.Token {
     /// Popover surface: near-black in dark (the reference), white in light.
@@ -218,41 +217,54 @@ final class AgentModelEffortCell: NSButton {
         let lit = selected || (hovering && isEnabled)
         if lit && glass == nil {
             let lens = NSGlassEffectView()
-            lens.style = .regular
+            lens.style = .clear
+            if #available(macOS 27.0, *) { lens.effectIsInteractive = true }
+            lens.contentView = AgentModelSelectionSheen()
             lens.setAccessibilityElement(false)
             addSubview(lens)
             glass = lens
         }
         glass?.isHidden = !lit
-        glass?.tintColor = NSColor.controlAccentColor.withAlphaComponent(selected ? 0.52 : 0.24)
+        glass?.tintColor = NSColor.systemBlue.withAlphaComponent(selected ? 0.85 : 0.2)
+        glass?.contentView?.isHidden = !selected
         needsLayout = true
         needsDisplay = true
     }
+
     override func layout() {
         super.layout()
-        let diameter = min(bounds.width, bounds.height) * 0.58
-        glass?.frame = NSRect(x: bounds.midX - diameter / 2, y: bounds.midY - diameter / 2, width: diameter, height: diameter)
-        glass?.cornerRadius = diameter / 2
+        guard let glass else { return }
+        let diameter = min(bounds.width, bounds.height) * (selected ? 0.64 : 0.5)
+        glass.frame = NSRect(x: bounds.midX - diameter / 2, y: bounds.midY - diameter / 2, width: diameter, height: diameter)
+        glass.cornerRadius = diameter / 2
+        glass.contentView?.frame = glass.bounds
     }
+
     override func draw(_ dirtyRect: NSRect) {
-        if selected || (hovering && isEnabled) {
-            let color = NSColor.controlAccentColor
-            let diameter = min(bounds.width, bounds.height)
-            NSGradient(starting: color.withAlphaComponent(0.40), ending: color.withAlphaComponent(0))?
-                .draw(in: NSBezierPath(ovalIn: NSRect(x: bounds.midX - diameter / 2, y: bounds.midY - diameter / 2, width: diameter, height: diameter)), relativeCenterPosition: .zero)
-            if let lens = glass {
-                let path = NSBezierPath(roundedRect: lens.frame, xRadius: lens.cornerRadius, yRadius: lens.cornerRadius)
-                color.withAlphaComponent(selected ? 0.62 : 0.27).setFill()
-                path.fill()
-                NSColor.labelColor.withAlphaComponent(0.45).setStroke()
-                path.stroke()
-            }
-        } else {
-            NSColor.labelColor.withAlphaComponent(isEnabled ? 0.32 : 0.12).setFill()
-            let width = min(bounds.width * 0.3, bounds.height * 0.42)
-            let rect = NSRect(x: bounds.midX - width / 2, y: bounds.midY - 2, width: width, height: 4)
-            NSBezierPath(roundedRect: rect, xRadius: 2, yRadius: 2).fill()
+        guard !selected, !hovering || !isEnabled else { return }
+        NSColor.labelColor.withAlphaComponent(isEnabled ? 0.32 : 0.12).setFill()
+        let width = min(bounds.width * 0.3, bounds.height * 0.42)
+        let rect = NSRect(x: bounds.midX - width / 2, y: bounds.midY - 2, width: width, height: 4)
+        NSBezierPath(roundedRect: rect, xRadius: 2, yRadius: 2).fill()
+    }
+}
+
+/// A small reflection keeps the selected lens distinct from the hover preview
+/// even over a uniform backdrop. The glass itself supplies the blue tint.
+private final class AgentModelSelectionSheen: NSView {
+    override func draw(_ dirtyRect: NSRect) {
+        let circle = NSBezierPath(ovalIn: bounds.insetBy(dx: 0.5, dy: 0.5))
+        let reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        if window == nil || reduceTransparency {
+            NSColor.systemBlue.setFill()
+            circle.fill()
+            if reduceTransparency { return }
         }
+        NSGradient(colors: [NSColor.white.withAlphaComponent(0.55), .systemBlue.withAlphaComponent(0.36),
+                            .systemBlue.withAlphaComponent(0.24), .cyan.withAlphaComponent(0.36)])?
+            .draw(in: circle, angle: -70)
+        NSColor.white.withAlphaComponent(0.35).setStroke()
+        circle.stroke()
     }
 }
 

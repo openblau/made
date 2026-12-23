@@ -92,50 +92,6 @@ final class CopilotSceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 }
 
-/// Draw behind the collection, so scrolling never moves the tint or
-/// introduces a second glass layer inside a native split-view column.
-@MainActor
-final class CopilotPanelBackground: UIView {
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        backgroundColor = .clear
-        isOpaque = false
-        isUserInteractionEnabled = false
-        contentMode = .redraw
-        registerForTraitChanges([UITraitAccessibilityContrast.self, UITraitLayoutDirection.self,
-                                 UITraitUserInterfaceStyle.self]) { (view: CopilotPanelBackground, _) in
-            view.setNeedsDisplay()
-        }
-        NotificationCenter.default.addObserver(self, selector: #selector(setNeedsDisplay as () -> Void),
-                                              name: UIAccessibility.reduceTransparencyStatusDidChangeNotification, object: nil)
-    }
-
-    required init?(coder: NSCoder) { nil }
-
-    override func tintColorDidChange() {
-        super.tintColorDidChange()
-        setNeedsDisplay()
-    }
-
-    override func draw(_ rect: CGRect) {
-        guard !UIAccessibility.isReduceTransparencyEnabled, traitCollection.accessibilityContrast != .high,
-              let context = UIGraphicsGetCurrentContext(),
-              let gradient = CGGradient(colorsSpace: nil, colors: [
-                tintColor.withAlphaComponent(LiquidGlassMetrics.glowOpacity).cgColor,
-                tintColor.withAlphaComponent(0).cgColor
-              ] as CFArray, locations: nil) else { return }
-        let start = CGPoint(x: effectiveUserInterfaceLayoutDirection == .rightToLeft ? bounds.maxX : 0, y: 0)
-        context.drawRadialGradient(gradient, startCenter: start, startRadius: 0,
-                                   endCenter: start, endRadius: LiquidGlassMetrics.glowRadius, options: [])
-    }
-
-    static func install(in view: UIView) {
-        let glow = CopilotPanelBackground(frame: view.bounds)
-        glow.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        view.insertSubview(glow, at: 0)
-    }
-}
-
 /// Sidebar | workspace | inspector. The sidebar and inspector show and hide
 /// on their own here; Pilot's columns are not involved.
 @MainActor

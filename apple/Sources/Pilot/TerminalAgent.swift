@@ -7,21 +7,25 @@ import Foundation
 enum TerminalAgent: String, CaseIterable, Sendable {
     case claude
     case codex
+    case cursor
     case gemini
     case agy
     case aider
     case kimi
     case grok
+    case opencode
 
     var displayName: String {
         switch self {
         case .claude: "Claude"
         case .codex: "Codex"
+        case .cursor: "Cursor"
         case .gemini: "Gemini"
         case .agy: "Antigravity"
         case .aider: "Aider"
         case .kimi: "Kimi"
         case .grok: "Grok"
+        case .opencode: "OpenCode"
         }
     }
 
@@ -33,60 +37,88 @@ enum TerminalAgent: String, CaseIterable, Sendable {
         switch self {
         case .claude: ["claude-code", "claude"]
         case .codex: ["codex-cli", "codex"]
+        // Match the CLI agent (`cursor-agent` / `cursor-cli`), never the bare
+        // `cursor` IDE launcher (`cursor .`).
+        case .cursor: ["cursor-agent", "cursor-cli", "cursor-agent-sea"]
         case .gemini: ["gemini-cli", "gemini"]
-        case .agy: ["agy"]
-        case .aider: ["aider"]
+        case .agy: ["antigravity-cli", "agy"]
+        case .aider: ["aider", "aider-chat"]
         // Installs to `~/.kimi-code/bin/kimi` but execs with argv[0]
         // `kimi-code`, so neither name alone covers both halves.
         case .kimi: ["kimi-code", "kimi-cli", "kimi"]
-        // Native installs exec `~/.local/bin/grok`; npm installs exec a
-        // runtime against the `grok-cli` package script.
-        case .grok: ["grok-cli", "grok"]
+        // Native installs symlink `~/.local/bin/grok` -> `~/.grok/bin/grok-<ver>`;
+        // Homebrew installs `grok-build`; npm installs exec `grok-cli`.
+        case .grok: [".grok", "grok-build", "grok-cli", "grok"]
+        case .opencode: ["opencode", "opencode-ai", ".opencode"]
         }
     }
 
-    /// Runtimes whose first argument names the real program. Only these get
+    /// Runtimes whose script argument names the real program. Only these get
     /// their argv inspected, so an editor opened on `claude.md` isn't mistaken
     /// for the agent itself.
     private static let scriptRuntimes: Set<String> = [
         "node", "bun", "deno", "python", "python3", "ruby",
     ]
 
+    /// Flags indicating inline code rather than a script path.
+    private static let inlineCodeFlags: Set<String> = [
+        "-c", "-e", "--eval", "-p", "--print",
+    ]
+
+    /// Maximum argv entries read for script runtimes (handles leading runtime
+    /// flags such as `node --disable-sigusr1 --use-system-ca …/index.js`).
+    private static let maxScriptArguments = 8
+
     /// Depth of the process walk below the recorded shell. An agent launched
     /// straight from the prompt is depth 1; a couple of extra levels cover
     /// wrappers like `env`, `npx`, or a nested shell.
     private static let maxDepth = 4
 
-    /// These agents can leave the cursor visible during a turn or hidden
-    /// while idle. Read their status text to identify ongoing work.
+    /// Every TUI agent either leaves the cursor visible during a turn (Claude,
+    /// Codex, Gemini) or hides the native cursor while idle (Cursor, Grok,
+    /// Kimi, Antigravity, OpenCode). Read their status text to identify
+    /// ongoing work. Only line-oriented Aider relies solely on the cursor.
     var needsVisibleTerminalContentsForActivity: Bool {
-        self == .claude || self == .grok || self == .kimi || self == .agy || self == .gemini
+        self != .aider
     }
 
     func activity(
         cursorVisible: Bool,
         visibleTerminalContents: String? = nil
     ) -> TerminalProcessActivity {
-        // Only inspect the status area. Completed responses can contain words
-        // such as "thinking" or "running" higher in the viewport, and a
-        // background command is not the same thing as an active agent turn.
-        let statusLines = visibleTerminalContents?
-            .split(separator: "\n", omittingEmptySubsequences: false)
-            .suffix(14)
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? []
+        // Only inspect the status area. Strip trailing blank rows that
+        // `tmux capture-pane` emits below inline TUIs in tall panes, while
+        // keeping interior blank lines intact so completed responses higher
+        // in an alt-screen viewport never slide down into the status slice.
+        let statusLines = Self.recentStatusLines(from: visibleTerminalContents)
         switch self {
         case .claude:
-            // Claude's footer is authoritative when a background task or
-            // subagent leaves the input composer usable during the turn.
-            let isActive = statusLines.suffix(4).contains { line in
+            // Claude's footer/status line is authoritative when an active turn
+            // or background subagent leaves the input composer usable.
+            let isActive = statusLines.suffix(6).contains { line in
                 line.contains("esc to interrupt")
             }
             return !cursorVisible || isActive ? .running : .idle
+        case .codex:
+            // Codex keeps its composer cursor visible while a turn runs so the
+            // user can queue follow-ups, rendering `(elapsed • esc to interrupt)`
+            // above the tip line and composer.
+            let isActive = statusLines.contains { line in
+                line.contains("esc to interrupt")
+            }
+            return !cursorVisible || isActive ? .running : .idle
+        case .cursor:
+            // Cursor CLI's Ink TUI hides the native cursor while idle and
+            // renders `ctrl+c to stop` inside the prompt bar plus a Braille
+            // spinner status line (`Working` / `Thinking` / `Composing` /
+            // `Summarizing`) whenever processing.
+            return Self.isCursorActive(in: statusLines) ? .running : .idle
         case .grok:
             let activeStatusMarkers = [
                 "command still running",
                 "commands still running",
                 "compacting",
+                "ctrl+c to cancel",
                 "responding",
                 "retrying (",
                 "running tool",
@@ -114,9 +146,54 @@ enum TerminalAgent: String, CaseIterable, Sendable {
         case .gemini:
             let isResponding = statusLines.contains { $0.contains("(esc to cancel, ") }
             return !cursorVisible || isResponding ? .running : .idle
-        case .codex, .aider:
+        case .opencode:
+            // OpenCode's TUI hides the native cursor while idle and renders
+            // its interrupt hint in the prompt footer while a turn is active.
+            let isActive = statusLines.suffix(6).contains { line in
+                line.contains("esc interrupt")
+                    || line.contains("esc again to interrupt")
+                    || line.contains("esc to interrupt")
+                    || line.contains("ctrl+c interrupt")
+            }
+            return isActive ? .running : .idle
+        case .aider:
             return cursorVisible ? .idle : .running
         }
+    }
+
+    private static func recentStatusLines(from visibleTerminalContents: String?) -> [String] {
+        guard let visibleTerminalContents else { return [] }
+        var lines = visibleTerminalContents.split(separator: "\n", omittingEmptySubsequences: false)
+        while let last = lines.last, last.allSatisfy(\.isWhitespace) {
+            lines.removeLast()
+        }
+        return lines.suffix(14).map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+    }
+
+    private static func isCursorActive(in statusLines: [String]) -> Bool {
+        let spinnerStatuses = ["thinking", "summarizing", "composing", "working", "generating"]
+        return statusLines.contains { line in
+            if line.contains("ctrl+c to stop")
+                || line.contains("esc to stop")
+                || line.contains("esc to interrupt") {
+                return true
+            }
+            let afterSpinner = line.drop(while: isBrailleSpinnerCharacter)
+            guard afterSpinner.startIndex > line.startIndex else { return false }
+            let rest = afterSpinner.drop(while: \.isWhitespace)
+            return spinnerStatuses.contains { status in
+                guard rest.hasPrefix(status) else { return false }
+                let nextIndex = rest.index(rest.startIndex, offsetBy: status.count)
+                return nextIndex == rest.endIndex || !rest[nextIndex].isLetter
+            }
+        }
+    }
+
+    private static func isBrailleSpinnerCharacter(_ character: Character) -> Bool {
+        guard let scalar = character.unicodeScalars.first, character.unicodeScalars.count == 1 else {
+            return false
+        }
+        return (0x2800...0x28FF).contains(scalar.value)
     }
 
     /// The first agent found among `pid`'s descendants, or `nil` if none is
@@ -139,7 +216,10 @@ enum TerminalAgent: String, CaseIterable, Sendable {
         if let execPath, let direct = matchCandidate(execPath) {
             return direct
         }
-        return match(executablePath: nil, arguments: processArguments(of: pid))
+        return match(
+            executablePath: execPath,
+            arguments: processArguments(of: pid, executablePath: execPath)
+        )
     }
 
     /// The agent identified by a process's executable path and argument vector,
@@ -156,10 +236,43 @@ enum TerminalAgent: String, CaseIterable, Sendable {
             // A script runtime's own name never identifies the agent, but the
             // script it was handed does. Restricting argv inspection to these
             // keeps `vim /tmp/claude.md` from reading as the agent itself.
-            if scriptRuntimes.contains(basename(argv0).lowercased()), arguments.count > 1,
-               let matched = matchCandidate(arguments[1]) {
+            let argv0Runtime = basename(argv0).lowercased()
+            let execRuntime = executablePath.map { basename($0).lowercased() }
+            if let runtime = scriptRuntimes.contains(argv0Runtime)
+                ? argv0Runtime
+                : (execRuntime.flatMap { scriptRuntimes.contains($0) ? $0 : nil }),
+               let target = scriptTarget(in: arguments, runtime: runtime),
+               let matched = matchCandidate(target) {
                 return matched
             }
+        }
+        return nil
+    }
+
+    /// Extracts the script path (or Python `-m` module name) handed to a script
+    /// runtime, skipping leading runtime flags (`--no-warnings`,
+    /// `--disable-sigusr1`, etc.) while stopping before inline-code flags
+    /// (`-c`, `-e`, `--eval`) and never inspecting arguments after the script.
+    private static func scriptTarget(in arguments: [String], runtime: String) -> String? {
+        let isPython = runtime == "python" || runtime == "python3"
+        let limit = min(arguments.count, maxScriptArguments)
+        var index = 1
+        while index < limit {
+            let arg = arguments[index]
+            if inlineCodeFlags.contains(arg) { return nil }
+            if isPython, arg == "-m" {
+                let next = index + 1
+                return next < limit ? arguments[next] : nil
+            }
+            if arg == "--" {
+                let next = index + 1
+                return next < limit ? arguments[next] : nil
+            }
+            if arg.hasPrefix("-") {
+                index += 1
+                continue
+            }
+            return arg
         }
         return nil
     }
@@ -170,13 +283,29 @@ enum TerminalAgent: String, CaseIterable, Sendable {
         let name = components.last ?? Substring(candidate)
         // Match whole path components so `claude` hits `…/claude-code/cli.js`
         // and `…/share/claude/versions/2.1.215`, but not `…/notclaude/run.js`.
+        // Also match version-suffixed binaries (`grok-1.0.96`) without matching
+        // unrelated tools (`claude-desktop`, `cursor`).
         for agent in TerminalAgent.allCases {
-            if name == agent.rawValue { return agent }
-            if agent.pathFragments.contains(where: { fragment in components.contains(where: { $0 == fragment }) }) {
+            if agent.pathFragments.contains(where: { fragment in
+                components.contains { $0 == fragment }
+                    || matchesVersionedBinary(name: name, fragment: fragment)
+            }) {
                 return agent
             }
         }
         return nil
+    }
+
+    private static func matchesVersionedBinary(name: Substring, fragment: String) -> Bool {
+        guard !fragment.hasPrefix("."),
+              name.count > fragment.count + 1,
+              name.hasPrefix(fragment) else {
+            return false
+        }
+        let dashIndex = name.index(name.startIndex, offsetBy: fragment.count)
+        guard name[dashIndex] == "-" else { return false }
+        let versionChar = name[name.index(after: dashIndex)]
+        return versionChar.isASCII && versionChar.isNumber
     }
 
     private static func basename(_ path: String) -> String {
@@ -185,9 +314,10 @@ enum TerminalAgent: String, CaseIterable, Sendable {
 
     private static func executablePath(of pid: pid_t) -> String? {
         // `PROC_PIDPATHINFO_MAXSIZE` is a macro that doesn't import into Swift.
-        var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
-        guard proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return nil }
-        return String(cString: buffer)
+        var buffer = [UInt8](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
+        guard length > 0 else { return nil }
+        return String(decoding: buffer.prefix(Int(length)), as: UTF8.self)
     }
 
     private static func childPIDs(of pid: pid_t) -> [pid_t] {
@@ -208,7 +338,7 @@ enum TerminalAgent: String, CaseIterable, Sendable {
     /// Reads a process's argument vector via `KERN_PROCARGS2`. The buffer holds
     /// `argc` as an `Int32`, then the NUL-terminated exec path, then NUL
     /// padding, then `argc` NUL-terminated arguments.
-    private static func processArguments(of pid: pid_t) -> [String] {
+    private static func processArguments(of pid: pid_t, executablePath: String?) -> [String] {
         var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
         var size = 0
         guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, size > MemoryLayout<Int32>.size else { return [] }
@@ -223,16 +353,19 @@ enum TerminalAgent: String, CaseIterable, Sendable {
         while index < size, buffer[index] != 0 { index += 1 }
         while index < size, buffer[index] == 0 { index += 1 }
 
+        let execIsScriptRuntime = executablePath.map {
+            scriptRuntimes.contains(basename($0).lowercased())
+        } ?? false
+        var maxNeeded = execIsScriptRuntime ? maxScriptArguments : 1
         var arguments: [String] = []
-        arguments.reserveCapacity(2)
-        var maxNeeded = 1
+        arguments.reserveCapacity(maxNeeded)
         var start = index
         while index < size, arguments.count < min(Int(argc), maxNeeded) {
             if buffer[index] == 0 {
                 if index > start, let argument = String(bytes: buffer[start..<index], encoding: .utf8) {
                     arguments.append(argument)
                     if arguments.count == 1, scriptRuntimes.contains(basename(argument).lowercased()) {
-                        maxNeeded = 2
+                        maxNeeded = maxScriptArguments
                     }
                 }
                 start = index + 1

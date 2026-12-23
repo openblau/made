@@ -310,6 +310,7 @@ final class EditorPaneViewController: NSViewController, PilotPanePresenting, Pil
         return SourceEditorConfiguration(
             appearance: .init(
                 theme: PilotEditorTheme.theme(for: view.effectiveAppearance),
+                useThemeBackground: false,
                 font: .monospacedSystemFont(ofSize: 12 * zoom, weight: .regular),
                 wrapLines: true
             ),
@@ -322,9 +323,10 @@ final class EditorPaneViewController: NSViewController, PilotPanePresenting, Pil
         guard isViewLoaded else { return }
         paletteWidth.constant = PilotChooserLayout.preferredWidth
         view.effectiveAppearance.performAsCurrentDrawingAppearance {
-            view.layer?.backgroundColor = PilotPageCard.fillColor.cgColor
             errorRow.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
         }
+        PilotSurfaceStroke.apply(to: errorRow.layer, cornerRadius: 8, appearance: view.effectiveAppearance)
+        PilotSurfaceStroke.apply(to: palette.layer, cornerRadius: 12, appearance: view.effectiveAppearance)
         searchField.font = PilotTypography.font(size: NSFont.systemFontSize)
         results.rowHeight = 42 * PilotUIZoomController.shared.factor
         refreshFinder()
@@ -474,6 +476,7 @@ final class EditorPaneViewController: NSViewController, PilotPanePresenting, Pil
         errorRow.wantsLayer = true
         errorRow.layer?.cornerRadius = 8
         errorRow.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
+        PilotSurfaceStroke.apply(to: errorRow.layer, cornerRadius: 8, appearance: view.effectiveAppearance)
         errorLabel.maximumNumberOfLines = 3
         errorLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let dismiss = NSButton(image: NSImage(systemSymbolName: "xmark", accessibilityDescription: "Dismiss error")!,
@@ -499,6 +502,7 @@ final class EditorPaneViewController: NSViewController, PilotPanePresenting, Pil
         palette.wantsLayer = true
         palette.layer?.cornerRadius = 12
         palette.layer?.masksToBounds = true
+        PilotSurfaceStroke.apply(to: palette.layer, cornerRadius: 12, appearance: view.effectiveAppearance)
         palette.translatesAutoresizingMaskIntoConstraints = false
         palette.isHidden = true
         view.addSubview(palette)

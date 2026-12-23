@@ -116,6 +116,20 @@ struct PilotSettingsLayoutTests {
         #expect(headers == ["About", "Setup", "Identity & Keys", "Chromium"])
     }
 
+    @Test("General settings toggles Sparkle automatic update checks")
+    func automaticUpdatesToggle() throws {
+        let fixture = Fixture()
+        defer { fixture.cleanUp() }
+        let original = fixture.updater.updater.automaticallyChecksForUpdates
+        defer { fixture.updater.updater.automaticallyChecksForUpdates = original }
+        let (controller, window) = fixture.present()
+        defer { window.orderOut(nil); window.close() }
+        let toggle = try #require(view("settings.updates.automatic", in: controller.view) as? NSSwitch)
+        #expect((toggle.state == .on) == original)
+        toggle.performClick(nil)
+        #expect(fixture.updater.updater.automaticallyChecksForUpdates == !original)
+    }
+
     @Test("Review screenshots", .enabled(if: ProcessInfo.processInfo.environment["MADE_SETTINGS_REVIEW_OUTPUT"] != nil))
     func reviewScreenshots() async throws {
         let output = URL(fileURLWithPath: try #require(ProcessInfo.processInfo.environment["MADE_SETTINGS_REVIEW_OUTPUT"]))
@@ -133,10 +147,8 @@ struct PilotSettingsLayoutTests {
                 frame.layoutSubtreeIfNeeded()
                 try await Task.sleep(for: .milliseconds(250))
                 frame.displayIfNeeded()
-                let bitmap = try #require(frame.bitmapImageRepForCachingDisplay(in: frame.bounds))
-                frame.effectiveAppearance.performAsCurrentDrawingAppearance { frame.cacheDisplay(in: frame.bounds, to: bitmap) }
                 let suffix = appearance == .darkAqua ? "dark" : "light"
-                try #require(bitmap.representation(using: .png, properties: [:]))
+                try await SnapshotCapture.png(window)
                     .write(to: output.appendingPathComponent("settings-\(name)-\(suffix).png"))
             }
         }

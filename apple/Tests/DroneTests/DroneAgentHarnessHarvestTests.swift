@@ -769,7 +769,9 @@ struct DroneDetachedAgentSmokeTests {
 
         // Simulate disconnect: detached process keeps running and completes phase 2.
         try Data("go\n".utf8).write(to: workDir.appendingPathComponent(".continue-phase2"))
-        try await waitUntil(timeoutSeconds: 10) {
+        // The stub reports exit only after its reader drains the pipe and
+        // reaps the child. Parallel simulator boots can delay that callback.
+        try await waitUntil(timeoutSeconds: 30) {
             tmuxStub.hasExited(sessionName: launched.tmuxTarget.sessionName)
         }
 

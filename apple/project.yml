@@ -37,9 +37,6 @@ packages:
   Sparkle:
     url: https://github.com/sparkle-project/Sparkle.git
     exactVersion: "2.9.5"
-  FluidAudio:
-    url: https://github.com/FluidInference/FluidAudio.git
-    exactVersion: "0.17.7"
   CodeEditSourceEditor:
     path: Packages/CodeEditSourceEditor
   CodeEditLanguages:
@@ -193,6 +190,8 @@ targets:
       - path: Sources/PhoneHIDKit/include/PhoneHIDKit/PhoneHIDKit.h
         buildPhase: headers
         headerVisibility: public
+    dependencies:
+      - sdk: IOKit.framework
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.blau.phonehidkit
@@ -218,7 +217,7 @@ targets:
           - "DashboardPresentation.swift"
           - "DashboardWidgets.swift"
       - path: Sources/Shared
-        # Audio capture + Parakeet transcription live on Walkie now —
+        # Audio capture + on-device speech transcription live on Walkie —
         # Pilot just receives the finished text over the sync channel.
         # Daemon-only PTY/tmux/driver code and watchOS retry state stay out of Pilot.
         excludes:
@@ -303,6 +302,12 @@ targets:
         Debug:
           CODE_SIGN_STYLE: Automatic
           CODE_SIGN_IDENTITY: "Apple Development"
+        Release:
+          CODE_SIGN_STYLE: Automatic
+          CODE_SIGN_INJECT_BASE_ENTITLEMENTS: false
+          ENABLE_HARDENED_RUNTIME: true
+          ARCHS: "arm64 x86_64"
+          ONLY_ACTIVE_ARCH: false
         Chromium:
           CODE_SIGN_STYLE: Automatic
           CODE_SIGN_INJECT_BASE_ENTITLEMENTS: false
@@ -364,10 +369,9 @@ targets:
         # Xcode embeds the linked Sparkle binary product implicitly; this
         # phase re-signs that copy in place (see embed-sparkle.sh). The inputs
         # order the phase after Xcode's copy/sign-on-copy; no outputFiles are
-        # declared, so the phase still runs on every build (the signing
-        # identity differs between lanes: ad-hoc smoke, Apple Development,
-        # Developer ID).
-        basedOnDependencyAnalysis: true
+        # declared, so the phase runs on every build (the signing identity
+        # differs between lanes: ad-hoc smoke, Apple Development, Developer ID).
+        basedOnDependencyAnalysis: false
         inputFiles:
           - "$(TARGET_BUILD_DIR)/$(WRAPPER_NAME)/Contents/Frameworks/Sparkle.framework"
           - "$(TARGET_BUILD_DIR)/$(WRAPPER_NAME)/Contents/Frameworks/Sparkle.framework/Versions/Current/_CodeSignature/CodeResources"
@@ -439,6 +443,12 @@ targets:
         CODE_SIGN_ENTITLEMENTS: Sources/PilotWidgets/PilotWidgets.entitlements
         SKIP_INSTALL: true
       configs:
+        Release:
+          CODE_SIGN_STYLE: Automatic
+          CODE_SIGN_INJECT_BASE_ENTITLEMENTS: false
+          ENABLE_HARDENED_RUNTIME: true
+          ARCHS: "arm64 x86_64"
+          ONLY_ACTIVE_ARCH: false
         # Embedded in the Chromium Pilot bundle, so it follows the same
         # reviewed signing policy validate-chromium-archive.sh enforces.
         Chromium:
@@ -498,8 +508,6 @@ targets:
       - target: WalkieWidgets
         embed: true
       - target: Wingman Watch App
-      - package: FluidAudio
-        product: FluidAudio
 
   WalkieWidgets:
     type: app-extension

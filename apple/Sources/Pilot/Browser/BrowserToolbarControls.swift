@@ -207,7 +207,9 @@ final class BrowserToolbarView: NSView, NSTextFieldDelegate {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window == nil { state.isAddressEditing = false }
+        // During teardown the backing store can already be gone. Only
+        // synchronize persistent URL and navigation state when attached.
+        guard window != nil else { state.isAddressEditing = false; return }
         synchronize()
     }
 

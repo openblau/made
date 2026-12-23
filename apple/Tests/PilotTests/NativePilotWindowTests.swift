@@ -5,7 +5,7 @@ import XCTest
 
 final class NativePilotWindowTests: XCTestCase {
     @MainActor
-    func testGlobalPageControlsUseTheCenteredToolbarAndRetainFiltersAcrossPages() throws {
+    func testGlobalPageControlsUseTheCenteredToolbarAndRetainFiltersAcrossPages() async throws {
         let fixture = try Fixture()
         defer { fixture.cleanUp() }
         let notes = NotesViewController(store: fixture.store, defaults: fixture.defaults)
@@ -38,10 +38,7 @@ final class NativePilotWindowTests: XCTestCase {
             try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
             window.makeFirstResponder(search)
             window.contentView?.superview?.layoutSubtreeIfNeeded()
-            let controls = docker.pageToolbarView
-            let bitmap = try XCTUnwrap(controls.bitmapImageRepForCachingDisplay(in: controls.bounds))
-            controls.effectiveAppearance.performAsCurrentDrawingAppearance { controls.cacheDisplay(in: controls.bounds, to: bitmap) }
-            try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: output.appendingPathComponent("docker-toolbar.png"))
+            try await SnapshotCapture.png(window).write(to: output.appendingPathComponent("docker-toolbar.png"))
         }
         search.stringValue = "redis"
         docker.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: search))
@@ -274,11 +271,7 @@ final class NativePilotWindowTests: XCTestCase {
         XCTAssertGreaterThan(split.splitViewItems[0].viewController.view.bounds.width, 150)
         XCTAssertGreaterThan(split.splitViewItems[1].viewController.view.bounds.width, 300)
 
-        for view in views.reversed() { view.displayIfNeeded() }
-        root.displayIfNeeded()
-        let bitmap = try XCTUnwrap(root.bitmapImageRepForCachingDisplay(in: root.bounds))
-        root.cacheDisplay(in: root.bounds, to: bitmap)
-        let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        let png = try await SnapshotCapture.png(window)
         XCTAssertGreaterThan(png.count, 10_000)
         let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
         attachment.name = "cockpit-native-window-notes.png"
@@ -298,6 +291,7 @@ final class NativePilotWindowTests: XCTestCase {
         fixture.store.addWorkingWorkspace()
         let workspace = try XCTUnwrap(fixture.store.selectedWorkspace)
         let paneController = FixturePaneController()
+        paneController.view = SnapshotTerminal(variant: .agent)
         let controller = fixture.window(paneFactory: { _, _ in paneController })
         controller.inspectorFactory = { workspace in
             InspectorViewController(workspace: workspace, usageStore: UsageStore(defaults: fixture.defaults),
@@ -339,10 +333,7 @@ final class NativePilotWindowTests: XCTestCase {
             let visibleItems = toolbar.visibleItems?.map(\.itemIdentifier) ?? []
             XCTAssertTrue(visibleItems.contains(.init("cockpit.launcher")), "The launchers must fit above the inspector")
             XCTAssertTrue(visibleItems.contains(.init("cockpit.draw")), "Annotate must remain visible beside the launchers")
-            frame.displayIfNeeded()
-            let bitmap = try XCTUnwrap(frame.bitmapImageRepForCachingDisplay(in: frame.bounds))
-            frame.cacheDisplay(in: frame.bounds, to: bitmap)
-            let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+            let png = try await SnapshotCapture.png(window)
             let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
             attachment.name = "cockpit-glass-\(appearance.rawValue).png"
             attachment.lifetime = .keepAlways
@@ -409,6 +400,9 @@ final class NativePilotWindowTests: XCTestCase {
             return FixturePaneController()
         }
         let window = try XCTUnwrap(controller.window)
+        // AppKit can coalesce every frame of an occluded window. Keep this
+        // fixture visible when another runner is sharing the console.
+        window.level = .floating
         controller.showWindow(nil)
         defer { window.orderOut(nil); controller.windowWillClose(Notification(name: NSWindow.willCloseNotification)) }
         window.contentView?.layoutSubtreeIfNeeded()
@@ -417,6 +411,12 @@ final class NativePilotWindowTests: XCTestCase {
         // columns. The visible workspace follows its animated safe area.
         let body = try XCTUnwrap(split.splitViewItems[1].viewController.children.first?.view)
         let initialWidth = body.bounds.width
+        window.displayIfNeeded()
+        CATransaction.flush()
+        let displayDeadline = ContinuousClock.now + .seconds(3)
+        while let layer = body.layer, layer.presentation() == nil, ContinuousClock.now < displayDeadline {
+            try await Task.sleep(for: .milliseconds(16))
+        }
         let samples = SplitWidthSamples()
         body.postsFrameChangedNotifications = true
         let observer = NotificationCenter.default.addObserver(
@@ -429,9 +429,19 @@ final class NativePilotWindowTests: XCTestCase {
         for presented in [true, false] {
             samples.widths.removeAll()
             let before = body.bounds.width
+            // Core Animation can animate the presentation layer between two
+            // AppKit frame notifications. Sample the geometry actually drawn.
+            let displaySamples = Task { @MainActor in
+                while !Task.isCancelled {
+                    if let width = body.layer?.presentation()?.bounds.width { samples.widths.append(width) }
+                    try? await Task.sleep(for: .milliseconds(16))
+                }
+            }
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 NSAnimationContext.runAnimationGroup { context in
-                    context.duration = 0.4
+                    // A shared runner can miss a frame while other test hosts
+                    // launch. Give AppKit time to deliver intermediate geometry.
+                    context.duration = 1.0
                     controller.toggleInspector()
                     // Model observation and window activation can refresh while moving.
                     controller.refresh()
@@ -439,6 +449,8 @@ final class NativePilotWindowTests: XCTestCase {
                     continuation.resume()
                 }
             }
+            displaySamples.cancel()
+            await displaySamples.value
             window.contentView?.layoutSubtreeIfNeeded()
             let after = body.bounds.width
             XCTAssertEqual(workspace.isInspectorPresented, presented)
@@ -732,15 +744,11 @@ final class NativePilotWindowTests: XCTestCase {
         let window = try XCTUnwrap(controller.window)
         controller.showWindow(nil)
         defer { window.orderOut(nil); controller.windowWillClose(Notification(name: NSWindow.willCloseNotification)) }
-        func capture(_ view: NSView, _ name: String) throws {
+        func capture(_ window: NSWindow, _ name: String) async throws {
             guard let destination = ProcessInfo.processInfo.environment["MADE_TOOL_REVIEW_OUTPUT"] else { return }
             let output = URL(fileURLWithPath: destination)
             try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
-            view.layoutSubtreeIfNeeded()
-            view.displayIfNeeded()
-            let bitmap = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
-            view.effectiveAppearance.performAsCurrentDrawingAppearance { view.cacheDisplay(in: view.bounds, to: bitmap) }
-            try XCTUnwrap(bitmap.representation(using: .png, properties: [:])).write(to: output.appendingPathComponent(name + ".png"))
+            try await SnapshotCapture.png(window).write(to: output.appendingPathComponent(name + ".png"))
         }
         try await Task.sleep(for: .milliseconds(250))
         for width in [1000.0, 1440.0] {
@@ -763,7 +771,14 @@ final class NativePilotWindowTests: XCTestCase {
             XCTAssertGreaterThan(local.tableColumns[0].width, viewportWidth - 24,
                                  "The single column should fill the viewport, allowing native row insets")
             XCTAssertLessThanOrEqual(local.tableColumns[0].width, viewportWidth)
-            try capture(try XCTUnwrap(root.superview), "tool-panes-\(Int(width))")
+            if ProcessInfo.processInfo.environment["MADE_TOOL_REVIEW_OUTPUT"] != nil {
+                let prior = window.appearance
+                defer { window.appearance = prior }
+                for (appearance, suffix) in [(NSAppearance.Name.aqua, "light"), (.darkAqua, "dark")] {
+                    window.appearance = NSAppearance(named: appearance)
+                    try await capture(window, "tool-panes-\(Int(width))-\(suffix)")
+                }
+            }
         }
         var created: [URL?] = []
         let sheet = NewWorkspaceSheet(finder: DirectoryFinder(root: directory.path)) { created.append($0) }
@@ -796,7 +811,7 @@ final class NativePilotWindowTests: XCTestCase {
                     XCTAssertGreaterThanOrEqual(label.bounds.height + 1, textHeight)
                 }
             }
-            try capture(content, "new-workspace-zoom-\(zoom)")
+            try await capture(sheetWindow, "new-workspace-zoom-\(zoom)")
         }
         for appearance in [NSAppearance.Name.aqua, .darkAqua] {
             sheetWindow.appearance = NSAppearance(named: appearance)
@@ -805,7 +820,7 @@ final class NativePilotWindowTests: XCTestCase {
             for button in descendants(content).compactMap({ $0 as? NSButton }).filter({ !$0.isHiddenOrHasHiddenAncestor }) {
                 XCTAssertTrue(content.bounds.contains(button.convert(button.bounds, to: content)))
             }
-            try capture(content, "new-workspace-\(appearance.rawValue)")
+            try await capture(sheetWindow, "new-workspace-\(appearance.rawValue)")
         }
         search.stringValue = "app"
         sheet.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: search))
@@ -819,7 +834,7 @@ final class NativePilotWindowTests: XCTestCase {
         _ = search.sendAction(search.action, to: search.target)
         XCTAssertTrue(created.isEmpty, "Typing a query must not create a workspace")
         XCTAssertNotNil(sheet.window?.sheetParent, "The sheet stays open while searching")
-        try capture(content, "new-workspace-results")
+        try await capture(sheetWindow, "new-workspace-results")
         PilotUIZoomController.shared.factor = 2
         let expandedDeadline = ContinuousClock.now.advanced(by: .seconds(1))
         while results.rowHeight != 88, ContinuousClock.now < expandedDeadline {
@@ -828,7 +843,7 @@ final class NativePilotWindowTests: XCTestCase {
         content.layoutSubtreeIfNeeded()
         XCTAssertEqual(search.stringValue, "app")
         XCTAssertGreaterThanOrEqual(results.selectedRow, 0)
-        try capture(content, "new-workspace-results-zoom-2")
+        try await capture(sheetWindow, "new-workspace-results-zoom-2")
         let create = try XCTUnwrap(descendants(content).compactMap { $0 as? NSButton }.first { $0.title == "Create" })
         XCTAssertTrue(content.bounds.contains(create.convert(create.bounds, to: content)))
         create.performClick(nil)

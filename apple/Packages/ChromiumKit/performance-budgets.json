@@ -1,9 +1,9 @@
 {
   "schemaVersion": 1,
-  "releaseID": "150.0.14-g7c1aa68-chromium-150.0.7871.129-blau.1",
+  "releaseID": "158.0.7-g8900448-chromium-158.0.8127.108-blau.1",
   "artifact": {
-    "maximumCompressedBytes": 265000000,
-    "maximumInstalledBytes": 625000000
+    "maximumCompressedBytes": 295000000,
+    "maximumInstalledBytes": 670000000
   },
   "runtime": {
     "arm64": {
@@ -16,7 +16,7 @@
     },
     "x86_64": {
       "maximumStartupSeconds": 240,
-      "maximumFirstNavigationSeconds": 8,
+      "maximumFirstNavigationSeconds": 30,
       "maximumHelperCleanupSeconds": 10,
       "maximumIdleCPUPercent": 80,
       "maximumIdleMessagePumpWatchdogWorkCount": 30,

@@ -11,11 +11,158 @@ struct WorkspaceSummary: Identifiable, Codable, Sendable, Hashable {
     var selectedTabID: UUID? = nil
 }
 
-/// One pane within a workspace, shown as a tab in Walkie's tab selector.
+enum WalkiePaneKind: String, Codable, Sendable, Hashable {
+    case terminal
+    case agentChat
+    case browser
+    case editor
+    case device
+    case simulator
+    case android
+    case remoteDesktop
+}
+
+/// One pane within a workspace, shown as a tab in Walkie's panel switcher
+/// and project pager.
 struct TabSummary: Identifiable, Codable, Sendable, Hashable {
     let id: UUID
     var title: String
     var systemImageName: String
+    var kind: WalkiePaneKind?
+    var subtitle: String?
+    var statusText: String?
+    var isActive: Bool
+    var badgeCount: Int
+
+    init(
+        id: UUID,
+        title: String,
+        systemImageName: String,
+        kind: WalkiePaneKind? = nil,
+        subtitle: String? = nil,
+        statusText: String? = nil,
+        isActive: Bool = false,
+        badgeCount: Int = 0
+    ) {
+        self.id = id
+        self.title = title
+        self.systemImageName = systemImageName
+        self.kind = kind
+        self.subtitle = subtitle
+        self.statusText = statusText
+        self.isActive = isActive
+        self.badgeCount = badgeCount
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(UUID.self, forKey: .id)
+        title = try container.decode(String.self, forKey: .title)
+        systemImageName = try container.decode(String.self, forKey: .systemImageName)
+        kind = try container.decodeIfPresent(WalkiePaneKind.self, forKey: .kind)
+        subtitle = try container.decodeIfPresent(String.self, forKey: .subtitle)
+        statusText = try container.decodeIfPresent(String.self, forKey: .statusText)
+        isActive = try container.decodeIfPresent(Bool.self, forKey: .isActive) ?? false
+        badgeCount = try container.decodeIfPresent(Int.self, forKey: .badgeCount) ?? 0
+    }
+}
+
+/// Tells Pilot which workspace Walkie has drilled into so Pilot streams
+/// bounded live pane snapshots only while that view is active.
+struct ObserveWorkspace: Codable, Sendable, Equatable {
+    let workspaceID: UUID?
+}
+
+struct WalkieAgentMessage: Identifiable, Codable, Sendable, Hashable {
+    enum Role: String, Codable, Sendable, Hashable {
+        case user
+        case assistant
+        case tool
+        case status
+        case approval
+    }
+
+    let id: String
+    let role: Role
+    var title: String?
+    var body: String
+    var isRunning: Bool
+
+    init(
+        id: String,
+        role: Role,
+        title: String? = nil,
+        body: String,
+        isRunning: Bool = false
+    ) {
+        self.id = id
+        self.role = role
+        self.title = title
+        self.body = body
+        self.isRunning = isRunning
+    }
+}
+
+struct PaneSnapshot: Identifiable, Codable, Sendable, Hashable {
+    let id: UUID
+    let kind: WalkiePaneKind
+    var title: String
+    var systemImageName: String
+    var subtitle: String?
+    var statusText: String?
+    var isActive: Bool
+    var badgeCount: Int
+    var terminalText: String?
+    var location: String?
+    var agentName: String?
+    var agentMessages: [WalkieAgentMessage]?
+    var pendingApprovalCount: Int
+    var urlString: String?
+    var loadProgress: Double?
+    var editorText: String?
+
+    init(
+        id: UUID,
+        kind: WalkiePaneKind,
+        title: String,
+        systemImageName: String,
+        subtitle: String? = nil,
+        statusText: String? = nil,
+        isActive: Bool = false,
+        badgeCount: Int = 0,
+        terminalText: String? = nil,
+        location: String? = nil,
+        agentName: String? = nil,
+        agentMessages: [WalkieAgentMessage]? = nil,
+        pendingApprovalCount: Int = 0,
+        urlString: String? = nil,
+        loadProgress: Double? = nil,
+        editorText: String? = nil
+    ) {
+        self.id = id
+        self.kind = kind
+        self.title = title
+        self.systemImageName = systemImageName
+        self.subtitle = subtitle
+        self.statusText = statusText
+        self.isActive = isActive
+        self.badgeCount = badgeCount
+        self.terminalText = terminalText
+        self.location = location
+        self.agentName = agentName
+        self.agentMessages = agentMessages
+        self.pendingApprovalCount = pendingApprovalCount
+        self.urlString = urlString
+        self.loadProgress = loadProgress
+        self.editorText = editorText
+    }
+}
+
+struct WorkspaceDetailSnapshot: Codable, Sendable, Hashable {
+    let workspaceID: UUID
+    let workspaceName: String
+    let selectedPaneID: UUID?
+    let panes: [PaneSnapshot]
 }
 
 enum VoiceRecordControl: String, Codable, Sendable {
@@ -71,6 +218,10 @@ enum SyncMessage: Codable, Sendable {
     /// two sides exchange keys automatically over the encrypted Multipeer
     /// channel — no manual entry (issue #51).
     case deviceKey(DeviceKeyAnnounce)
+    /// Walkie -> Pilot: subscribe/unsubscribe to live pane snapshots for a workspace.
+    case observeWorkspace(ObserveWorkspace)
+    /// Pilot -> Walkie: bounded live pane snapshots for the observed workspace.
+    case workspaceDetail(WorkspaceDetailSnapshot)
 
     private static let compactMouseMoveTag: UInt8 = 0x01
     private static let compactMouseMoveBytes = 1 + 4 + 4

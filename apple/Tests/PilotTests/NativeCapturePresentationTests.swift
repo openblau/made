@@ -264,6 +264,93 @@ final class NativeCapturePresentationTests: XCTestCase {
         XCTAssertTrue(undo.isEnabled)
         undo.performClick(nil)
         XCTAssertTrue(try XCTUnwrap(controller.markupController.markup).contentsRenderFrame.isEmpty)
+        XCTAssertFalse(undo.isEnabled)
+    }
+
+    func testDrawingStackUndoesAndRedoesEachStepAcrossResizesAndMenuActions() async throws {
+        let controller = InkOverlayViewController(onDismiss: {})
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 600),
+                              styleMask: [.titled, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = NSView(frame: NSRect(x: 0, y: 0, width: 900, height: 600))
+        let frame = try XCTUnwrap(window.contentView?.superview)
+        controller.view.autoresizingMask = [.width, .height]
+        frame.addSubview(controller.view, positioned: .above, relativeTo: nil)
+        controller.view.frame = frame.bounds
+        window.makeKeyAndOrderFront(nil)
+        defer { controller.view.removeFromSuperview(); window.orderOut(nil) }
+        frame.layoutSubtreeIfNeeded()
+        try await waitUntil("the canvas to get its markup") {
+            controller.markupController.markup.map { !$0.bounds.isEmpty } ?? false
+        }
+
+        let undoManager = try XCTUnwrap(controller.undoManager)
+        let undo = try XCTUnwrap(buttons(in: controller.view).first { $0.toolTip == "Undo annotation" })
+        XCTAssertFalse(undo.isEnabled)
+        XCTAssertEqual(undoManager.groupingLevel, 0)
+
+        func pushStroke(from start: CGPoint, to end: CGPoint) throws {
+            var markup = try XCTUnwrap(controller.markupController.markup)
+            let ink = PKInk(.pen, color: .systemRed)
+            let points = [
+                PKStrokePoint(location: start, timeOffset: 0, size: CGSize(width: 4, height: 4),
+                              opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2),
+                PKStrokePoint(location: end, timeOffset: 0.1, size: CGSize(width: 4, height: 4),
+                              opacity: 1, force: 1, azimuth: 0, altitude: .pi / 2),
+            ]
+            let stroke = PKStroke(ink: ink, path: PKStrokePath(controlPoints: points, creationDate: Date()))
+            markup.append(contentsOf: PKDrawing(strokes: [stroke]))
+            controller.markupController.markup = markup
+            // Mirror PaperKit's out-of-process delegate callback reporting the edit.
+            controller.paperMarkupViewControllerDidChangeMarkup(controller.markupController)
+        }
+
+        try pushStroke(from: CGPoint(x: 80, y: 80), to: CGPoint(x: 180, y: 120))
+        try pushStroke(from: CGPoint(x: 80, y: 180), to: CGPoint(x: 220, y: 220))
+        // Resizing mid-session must not add a no-op undo entry.
+        window.setContentSize(NSSize(width: 820, height: 560))
+        frame.layoutSubtreeIfNeeded()
+        try pushStroke(from: CGPoint(x: 80, y: 280), to: CGPoint(x: 260, y: 320))
+
+        XCTAssertEqual(undoManager.groupingLevel, 0)
+        XCTAssertTrue(undo.isEnabled)
+        if #available(macOS 27.0, *) {
+            XCTAssertEqual(controller.markupController.markup?.subelements.strokes.count, 3)
+        }
+
+        // Each click on the Undo button must undo strictly one stroke, not all of them.
+        undo.performClick(nil)
+        XCTAssertEqual(undoManager.groupingLevel, 0)
+        XCTAssertTrue(undo.isEnabled)
+        if #available(macOS 27.0, *) {
+            XCTAssertEqual(controller.markupController.markup?.subelements.strokes.count, 2)
+        }
+
+        // Responder-chain Edit > Undo / Redo must reach the overlay even when mounted on NSThemeFrame.
+        let undoItem = NSMenuItem(title: "Undo", action: #selector(InkOverlayViewController.undo(_:)), keyEquivalent: "z")
+        let redoItem = NSMenuItem(title: "Redo", action: #selector(InkOverlayViewController.redo(_:)), keyEquivalent: "Z")
+        XCTAssertTrue(controller.validateMenuItem(undoItem))
+        XCTAssertTrue(controller.validateMenuItem(redoItem))
+
+        controller.undo(undoItem)
+        XCTAssertEqual(undoManager.groupingLevel, 0)
+        if #available(macOS 27.0, *) {
+            XCTAssertEqual(controller.markupController.markup?.subelements.strokes.count, 1)
+        }
+
+        controller.redo(redoItem)
+        XCTAssertEqual(undoManager.groupingLevel, 0)
+        if #available(macOS 27.0, *) {
+            XCTAssertEqual(controller.markupController.markup?.subelements.strokes.count, 2)
+        }
+
+        undo.performClick(nil)
+        undo.performClick(nil)
+        XCTAssertEqual(undoManager.groupingLevel, 0)
+        XCTAssertFalse(undo.isEnabled)
+        XCTAssertTrue(try XCTUnwrap(controller.markupController.markup).contentsRenderFrame.isEmpty)
+        XCTAssertFalse(controller.validateMenuItem(undoItem))
+        XCTAssertTrue(controller.validateMenuItem(redoItem))
     }
 
     func testNativeMarkupSurvivesResizeAndDismissClearsItOnce() async throws {
@@ -296,9 +383,7 @@ final class NativeCapturePresentationTests: XCTestCase {
         controller.view.layoutSubtreeIfNeeded()
         XCTAssertEqual(controller.markupController.markup?.contentsRenderFrame, original)
         XCTAssertEqual(controller.markupController.markup?.bounds.size, controller.view.bounds.size)
-        let bitmap = try XCTUnwrap(controller.view.bitmapImageRepForCachingDisplay(in: controller.view.bounds))
-        controller.view.cacheDisplay(in: controller.view.bounds, to: bitmap)
-        let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        let png = try await SnapshotCapture.png(window)
         let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
         attachment.name = "native-annotation-picker.png"
         attachment.lifetime = .keepAlways

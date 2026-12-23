@@ -408,13 +408,12 @@ final class NewTabLiveSource: NewTabContentSource {
             let session = SimulatorRegistry.shared.session(for: paneID)
             if session.status == .picking, !session.isRefreshing { session.refreshDevices() }
         case .devices(.apple):
-            // Wireless choices don't use the camera. Request first-time
-            // access only when the user opens the USB setup pane.
-            guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else { return }
+            // Start USB control-plane + CMIO discovery without prompting for
+            // Camera TCC while browsing, so every wired iPhone/iPad is listed.
             NewTabProbes.mark(.device, paneID: paneID)
             let session = DeviceCaptureRegistry.shared.session(for: paneID)
-            session.start()
-            poll { if session.status == .picking, !session.isRefreshing { session.refreshDevices() } }
+            session.startForPicker()
+            poll { if session.status == .picking, !session.isRefreshing, session.devices.isEmpty { session.refreshDevices() } }
         case .simulators(.google), .devices(.google):
             NewTabProbes.mark(.android, paneID: paneID)
             let target: AndroidPaneTarget = page == .simulators(.google) ? .simulator : .device
@@ -554,13 +553,19 @@ final class NewTabLiveSource: NewTabContentSource {
                       symbol: "airplay.video", shortcut: "w", action: .open(.appleWireless)),
         ]
         let usbSetup = openPaneRow(.device, nil, title: "Open USB Device Setup")
-        guard let session = DeviceCaptureRegistry.shared.existingSession(for: paneID), !session.isCameraPermissionDenied else {
+        guard let session = DeviceCaptureRegistry.shared.existingSession(for: paneID) else {
             return NewTabContent(rows: [usbSetup] + wireless,
                                  message: NewTabMessage(title: "USB Device Setup",
                                                         detail: "Allow camera access in USB setup to list wired devices."))
         }
         let rows = session.devices.map { device in
             NewTabRow(id: device.id, title: device.name, detail: device.detail, symbol: "apps.iphone", action: .open(.appleDevice(device)))
+        }
+        if session.isCameraPermissionDenied {
+            let choices = rows.isEmpty ? [usbSetup] : NewTabMenu.numbered(rows) + [usbSetup]
+            return NewTabContent(rows: choices + wireless,
+                                 message: NewTabMessage(title: "USB Device Setup",
+                                                        detail: "Allow camera access in USB setup to mirror wired devices."))
         }
         let message: NewTabMessage?
         if !rows.isEmpty {
@@ -1291,7 +1296,9 @@ final class NewTabKeyBadge: NSView {
 
     override func layout() {
         super.layout()
-        layer?.cornerRadius = min(bounds.width, bounds.height) / 2
+        let radius = min(bounds.width, bounds.height) / 2
+        layer?.cornerRadius = radius
+        PilotSurfaceStroke.apply(to: layer, cornerRadius: radius, appearance: effectiveAppearance)
         let height = label.intrinsicContentSize.height
         label.frame = NSRect(x: 0, y: (bounds.height - height) / 2, width: bounds.width, height: height)
     }
@@ -1306,5 +1313,7 @@ final class NewTabKeyBadge: NSView {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
         }
+        let radius = min(bounds.width, bounds.height) / 2
+        PilotSurfaceStroke.apply(to: layer, cornerRadius: radius > 0 ? radius : 6, appearance: effectiveAppearance)
     }
 }

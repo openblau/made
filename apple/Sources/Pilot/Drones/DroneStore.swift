@@ -33,6 +33,7 @@ final class DroneStore {
     private(set) var states: [UUID: DroneConnectionState] = [:]
     private(set) var diagnostics: [UUID: DroneDiagnostics] = [:]
     private(set) var pairingRequests: [UUID: DronePairingRequest] = [:]
+    private(set) var awaitingWorkerApproval: [UUID: DronePairingRequest] = [:]
     private(set) var forgettingIDs: Set<UUID> = []
     private(set) var persistenceError: String?
     private(set) var machineStatuses: [UUID: DroneMachineStatus] = [:]
@@ -55,7 +56,7 @@ final class DroneStore {
     @ObservationIgnored var onHarvestAvailable: ((UUID, DroneHarvestArtifact) -> Void)?
 
     @ObservationIgnored private let persistence: DroneRegistryPersistence
-    @ObservationIgnored private let transport: any DroneTransportFactory
+    @ObservationIgnored let transport: any DroneTransportFactory
     @ObservationIgnored private let timing: DroneSupervisorTiming
     @ObservationIgnored private let date: () -> Date
     @ObservationIgnored private let makeID: () -> UUID
@@ -72,6 +73,7 @@ final class DroneStore {
     @ObservationIgnored private var activeWorkspaceByJobID: [String: String] = [:]
     @ObservationIgnored private var harvestInsertionOrder: [String] = []
     @ObservationIgnored private var recoveryTask: Task<Void, Never>?
+    @ObservationIgnored private var forgottenDiscoveryIDs: Set<String> = []
     @ObservationIgnored private var isRunning = false
     @ObservationIgnored private var isRegistryReadOnly = false
 
@@ -96,15 +98,33 @@ final class DroneStore {
     ) {
         let resolvedTailscale = tailscaleResolver
             ?? DroneTailscaleResolver(storageURL: persistence.tailscaleHostsURL)
+        let isProductionPersistence = persistence.url.standardizedFileURL
+            == DroneRegistryPersistence.production().url.standardizedFileURL
         let resolvedWorktreeRegistry: DroneWorktreeRegistry
         if let worktreeRegistry {
             resolvedWorktreeRegistry = worktreeRegistry
-        } else if persistence.url.standardizedFileURL == DroneRegistryPersistence.production().url.standardizedFileURL {
+        } else if isProductionPersistence {
             resolvedWorktreeRegistry = .production()
         } else {
             resolvedWorktreeRegistry = DroneWorktreeRegistry(fileURL: persistence.worktreeRegistryURL)
         }
-        let resolvedTransport = transport ?? DroneLANTransportFactory(tailscaleResolver: resolvedTailscale)
+        let resolvedTransport: any DroneTransportFactory
+        if let transport {
+            resolvedTransport = transport
+        } else {
+            let fileStorage = DroneFilePairingStorage(
+                identityDirectory: persistence.droneIdentityDirectoryURL,
+                pairingsDirectory: persistence.dronePairingsDirectoryURL,
+                legacyFallback: isProductionPersistence ? KeychainPairingSecretStorage() : nil
+            )
+            _ = fileStorage.migrateLegacyAccountsIfNeeded(role: .controller)
+            resolvedTransport = DroneLANTransportFactory(
+                identityStore: DroneIdentityStore(role: .controller, storage: fileStorage),
+                pairingStore: DronePairingStore(role: .controller, storage: fileStorage),
+                enrollmentKeyStore: DroneFleetEnrollmentKeyStore(storage: fileStorage),
+                tailscaleResolver: resolvedTailscale
+            )
+        }
 
         self.persistence = persistence
         self.transport = resolvedTransport
@@ -130,7 +150,9 @@ final class DroneStore {
             installSupervisor(for: record)
         }
         resolvedTransport.onPairingRequest = { [weak self] request in
-            self?.pairingRequests[request.id] = request
+            guard let self, case .connecting = states[request.peerID.rawValue] else { return }
+            clearPairingRequests(for: request.peerID.rawValue)
+            pairingRequests[request.id] = request
         }
         discovery.onCandidatesChange = { [weak self] candidates in
             self?.applyDiscoveredCandidates(candidates)
@@ -147,15 +169,30 @@ final class DroneStore {
         return discovery.candidates.filter { !savedDiscoveryIDs.contains($0.id) }
     }
 
+    private func clearPairingRequests(for id: UUID) {
+        awaitingWorkerApproval.removeValue(forKey: id)
+        guard pairingRequests.values.contains(where: { $0.peerID.rawValue == id }) else { return }
+        pairingRequests = pairingRequests.filter { $0.value.peerID.rawValue != id }
+    }
+
     func resolvePairing(requestID: UUID, approved: Bool) {
-        pairingRequests.removeValue(forKey: requestID)
+        guard let request = pairingRequests.removeValue(forKey: requestID) else { return }
+        if approved { awaitingWorkerApproval[request.peerID.rawValue] = request }
         transport.resolvePairing(requestID: requestID, approved: approved)
+    }
+
+    func cancelPairing(id: UUID, requestID: UUID) {
+        guard awaitingWorkerApproval[id]?.id == requestID else { return }
+        supervisors[id]?.cancelPairing()
     }
 
     func start() {
         guard !isRunning else { return }
         isRunning = true
         supervisors.values.forEach { $0.start() }
+        if discovery.isNetworkEnabled {
+            discovery.start()
+        }
     }
 
     func stop() {
@@ -171,7 +208,14 @@ final class DroneStore {
     }
 
     func stopDiscovery() {
+        // Keep background discovery active while the store is running so
+        // rebooted or newly enrolled fleet Drones reconnect automatically.
+        guard !isRunning else { return }
         discovery.stop()
+    }
+
+    func clearForgottenDiscoverySuppression() {
+        forgottenDiscoveryIDs.removeAll()
     }
 
     @discardableResult
@@ -194,10 +238,13 @@ final class DroneStore {
 
     @discardableResult
     func pair(_ candidate: DroneDiscoveryCandidate) throws -> UUID {
-        try add(
+        forgottenDiscoveryIDs.remove(candidate.id)
+        let matchesFleet = candidate.fleetTag != nil && candidate.fleetTag == transport.activeFleetTag()
+        return try add(
             name: candidate.displayName,
             endpoints: [candidate.endpoint],
-            discoveryID: candidate.id
+            discoveryID: candidate.id,
+            autoEnroll: matchesFleet
         )
     }
 
@@ -214,18 +261,27 @@ final class DroneStore {
         }
     }
 
-    func retry(id: UUID) {
+    func retry(id: UUID, requestPairing: Bool = false) {
         guard !forgettingIDs.contains(id) else { return }
+        if requestPairing {
+            switch states[id] {
+            case .pairing, .offline, .unauthorized(.unauthorized), .unauthorized(.revoked): break
+            default: return
+            }
+        }
+        clearPairingRequests(for: id)
         markBenchmarkInvalidatedOnReconnect(for: id)
         fleetScheduler.removeNode(droneId: id)
         machineStatuses.removeValue(forKey: id)
         activeJobIDs.removeValue(forKey: id)
-        supervisors[id]?.retry()
+        supervisors[id]?.retry(requestPairing: requestPairing)
     }
 
     func forget(id: UUID) async {
         guard !forgettingIDs.contains(id), supervisors[id] != nil else { return }
-        let removedEndpoints = records.first(where: { $0.id == id })?.endpoints ?? []
+        let removedRecord = records.first(where: { $0.id == id })
+        let removedEndpoints = removedRecord?.endpoints ?? []
+        let removedDiscoveryID = removedRecord?.discoveryID
         forgettingIDs.insert(id)
         var pinRevoked = false
         supervisors[id]?.stop()
@@ -240,6 +296,7 @@ final class DroneStore {
                 records.remove(at: index)
             }
             supervisors.removeValue(forKey: id)
+            if let removedDiscoveryID { forgottenDiscoveryIDs.insert(removedDiscoveryID) }
             states.removeValue(forKey: id)
             diagnostics.removeValue(forKey: id)
             machineStatuses.removeValue(forKey: id)
@@ -276,23 +333,51 @@ final class DroneStore {
             else { return false }
             return $0.endpoints != [candidate.endpoint]
         }.map(\.id)
-        guard !changedIDs.isEmpty else { return }
-        do {
-            try mutateRegistry { records in
-                for index in records.indices {
-                    guard let discoveryID = records[index].discoveryID,
-                          let candidate = byDiscoveryID[discoveryID]
-                    else { continue }
-                    records[index].endpoints = [candidate.endpoint]
+        if !changedIDs.isEmpty {
+            do {
+                try mutateRegistry { records in
+                    for index in records.indices {
+                        guard let discoveryID = records[index].discoveryID,
+                              let candidate = byDiscoveryID[discoveryID]
+                        else { continue }
+                        records[index].endpoints = [candidate.endpoint]
+                    }
                 }
+                for id in changedIDs {
+                    guard let record = records.first(where: { $0.id == id }) else { continue }
+                    guard !forgettingIDs.contains(id) else { continue }
+                    supervisors[id]?.updateRecord(record)
+                }
+            } catch {
+                persistenceError = "The discovered address could not be saved. The previous endpoint remains active."
             }
-            for id in changedIDs {
-                guard let record = records.first(where: { $0.id == id }) else { continue }
-                guard !forgettingIDs.contains(id) else { continue }
-                supervisors[id]?.updateRecord(record)
+        }
+        let expectedFleetTag = transport.activeFleetTag()
+        for record in records where !forgettingIDs.contains(record.id) && !changedIDs.contains(record.id) {
+            guard let discoveryID = record.discoveryID, let candidate = byDiscoveryID[discoveryID] else { continue }
+            switch states[record.id] {
+            case .offline(_, let attempt) where attempt != nil:
+                supervisors[record.id]?.retry()
+            case .unauthorized(.unauthorized)
+                where expectedFleetTag != nil && candidate.fleetTag == expectedFleetTag:
+                supervisors[record.id]?.retry(autoEnroll: true)
+            default:
+                break
             }
-        } catch {
-            persistenceError = "The discovered address could not be saved. The previous endpoint remains active."
+        }
+        guard let expectedFleetTag else { return }
+        let savedDiscoveryIDs = Set(records.compactMap(\.discoveryID))
+        for candidate in candidates where candidate.fleetTag == expectedFleetTag {
+            guard !savedDiscoveryIDs.contains(candidate.id),
+                  !forgottenDiscoveryIDs.contains(candidate.id),
+                  records.count < DroneLimits.maxPairedWorkers
+            else { continue }
+            _ = try? add(
+                name: candidate.displayName,
+                endpoints: [candidate.endpoint],
+                discoveryID: candidate.id,
+                autoEnroll: true
+            )
         }
     }
 
@@ -326,7 +411,12 @@ final class DroneStore {
         )
     }
 
-    private func add(name: String, endpoints: [DroneEndpoint], discoveryID: String?) throws -> UUID {
+    private func add(
+        name: String,
+        endpoints: [DroneEndpoint],
+        discoveryID: String?,
+        autoEnroll: Bool = false
+    ) throws -> UUID {
         let name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, name.utf8.count <= 80 else {
             throw DroneRegistryError.invalidName
@@ -340,16 +430,17 @@ final class DroneStore {
         let record = DroneRecord(id: makeID(), name: name, endpoints: endpoints, discoveryID: discoveryID)
         try record.validate()
         try mutateRegistry { $0.append(record) }
-        installSupervisor(for: record)
+        installSupervisor(for: record, autoEnroll: autoEnroll)
         if isRunning { supervisors[record.id]?.start() }
         return record.id
     }
 
-    private func installSupervisor(for record: DroneRecord) {
+    private func installSupervisor(for record: DroneRecord, autoEnroll: Bool = false) {
         let supervisor = DroneWorkerSupervisor(
             record: record,
             transport: transport,
             timing: timing,
+            autoEnroll: autoEnroll,
             date: date,
             onUpdate: { [weak self] id in self?.publish(id) },
             onEnvelope: { [weak self] id, envelope in
@@ -382,6 +473,7 @@ final class DroneStore {
         guard let supervisor = supervisors[id] else { return }
         let previousState = states[id]
         if previousState != supervisor.state {
+            clearPairingRequests(for: id)
             states[id] = supervisor.state
         }
         if diagnostics[id] != supervisor.diagnostics {
@@ -417,7 +509,8 @@ final class DroneStore {
         switch state {
         case .connected(let peer):
             if let expected = previous.verifiedIdentityFingerprint,
-               expected != peer.identityFingerprint {
+               expected != peer.identityFingerprint,
+               !peer.authenticatedViaFleetEnrollment {
                 states[id] = .unauthorized(.identityMismatch)
                 return
             }
@@ -1368,107 +1461,5 @@ extension DroneStore {
     private func loadTailscaleConfiguration() async {
         _ = try? await tailscaleResolver.loadSavedHosts()
         tailnetDomain = await tailscaleResolver.tailnetDomain
-    }
-
-    private func resolveManualAddress(
-        host rawHost: String,
-        portText rawPort: String
-    ) throws -> DroneResolvedEndpoint {
-        let trimmedHost = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
-        let trimmedPort = rawPort.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedHost.isEmpty else {
-            throw DroneRegistryError.invalidEndpoint
-        }
-
-        if trimmedPort.isEmpty {
-            do {
-                return try DroneTailscaleResolver.resolve(
-                    trimmedHost,
-                    defaultPort: DroneTailscaleResolver.defaultPort,
-                    tailnetDomain: tailnetDomain
-                )
-            } catch {
-                throw DroneRegistryError.invalidEndpoint
-            }
-        }
-
-        guard trimmedPort.utf8.count <= 5,
-              trimmedPort.utf8.allSatisfy({ (48 ... 57).contains($0) }),
-              !(trimmedPort.count > 1 && trimmedPort.hasPrefix("0")),
-              let explicitPort = UInt16(trimmedPort),
-              explicitPort > 0
-        else {
-            throw DroneRegistryError.invalidEndpoint
-        }
-
-        do {
-            let resolved = try DroneTailscaleResolver.resolve(
-                trimmedHost,
-                defaultPort: explicitPort,
-                tailnetDomain: tailnetDomain
-            )
-            guard resolved.port == explicitPort else {
-                throw DroneRegistryError.invalidEndpoint
-            }
-            return resolved
-        } catch let error as DroneRegistryError {
-            throw error
-        } catch {
-            throw DroneRegistryError.invalidEndpoint
-        }
-    }
-}
-
-/// Non-isolated `DroneToolTransport` wrapper over `DroneRemoteTerminalClient` so
-/// synchronous metadata reads in `DroneToolClient.init` never violate actor isolation.
-private struct DroneStoreToolTransport: DroneToolTransport {
-    let authenticatedControllerID: UUID
-    let authenticatedDroneID: UUID
-    let capabilities: Set<String>
-    private let client: DroneRemoteTerminalClient
-
-    init(
-        droneID: UUID,
-        controllerID: UUID,
-        capabilities: Set<String>,
-        client: DroneRemoteTerminalClient
-    ) {
-        self.authenticatedControllerID = controllerID
-        self.authenticatedDroneID = droneID
-        self.capabilities = capabilities
-        self.client = client
-    }
-
-    func perform(
-        _ request: DroneEnvelope
-    ) async throws -> AsyncThrowingStream<DroneEnvelope, any Error> {
-        try await client.perform(request)
-    }
-}
-
-/// Serializes git bundle creation and `refs/sync/<workspace_id>` updates off `@MainActor`.
-private actor DroneGitBundleSyncExecutor {
-    private let planner: DroneGitBundleSyncPlanner
-
-    init(planner: DroneGitBundleSyncPlanner) {
-        self.planner = planner
-    }
-
-    func planSync(
-        repoURL: URL,
-        workspaceId: String,
-        compression: DroneBundleCompression,
-        forceFullBundle: Bool
-    ) throws -> DroneGitBundleSyncPlan {
-        try planner.planSync(
-            repoURL: repoURL,
-            workspaceId: workspaceId,
-            compression: compression,
-            forceFullBundle: forceFullBundle
-        )
-    }
-
-    func recordAckedSync(repoURL: URL, workspaceId: String, tip: String) throws {
-        try planner.recordAckedSync(repoURL: repoURL, workspaceId: workspaceId, tip: tip)
     }
 }

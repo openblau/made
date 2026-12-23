@@ -123,7 +123,11 @@ enum DroneHandshake {
         let negotiatedHello = DroneHello(
             supportedVersions: responseHello.supportedVersions,
             capabilities: negotiatedCapabilities,
-            selectedVersion: responseHello.selectedVersion
+            selectedVersion: responseHello.selectedVersion,
+            displayName: hello.displayName,
+            hostName: hello.hostName,
+            hardwareModel: hello.hardwareModel,
+            processor: hello.processor
         )
         let responded = try responder.respond(
             payload: DroneProtocolCodec.encodeHello(negotiatedHello)
