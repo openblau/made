@@ -2,51 +2,6 @@ import AppKit
 import CodeEditSourceEditor
 import Observation
 
-enum EditorViewportPolicy {
-    static let findPanelHeight: CGFloat = 28
-
-    static func normalizedWrappedScrollPosition(_ position: CGPoint?) -> CGPoint? {
-        guard var position else { return nil }
-        position.x = 0
-        return position
-    }
-
-    static func adjustedScrollPosition(
-        _ position: CGPoint?, findPanelWasVisible: Bool, findPanelIsVisible: Bool
-    ) -> CGPoint? {
-        guard findPanelWasVisible != findPanelIsVisible else { return position }
-        var position = position ?? .zero
-        position.y += findPanelIsVisible ? -findPanelHeight : findPanelHeight
-        return position
-    }
-}
-
-@MainActor
-enum EditorFindPanelHitTestingPolicy {
-    @discardableResult
-    static func bringFindPanelsToFront(in rootView: NSView) -> Int {
-        bringFindPanelsToFront(in: rootView) {
-            NSStringFromClass(type(of: $0)).hasSuffix(".NativeFindPanelView")
-        }
-    }
-
-    @discardableResult
-    static func bringFindPanelsToFront(
-        in rootView: NSView, matching isFindPanel: (NSView) -> Bool
-    ) -> Int {
-        var pending = [rootView]
-        var repairCount = 0
-        while let container = pending.popLast() {
-            pending.append(contentsOf: container.subviews)
-            for child in container.subviews where isFindPanel(child) && container.subviews.last !== child {
-                container.addSubview(child, positioned: .above, relativeTo: nil)
-                repairCount += 1
-            }
-        }
-        return repairCount
-    }
-}
-
 /// Owns the native editor and its document independently of attachment to a workspace window.
 @MainActor
 final class EditorPaneViewController: NSViewController, PilotPanePresenting, PilotPaneClosing, PilotPaneContextUpdating, PilotPaneInputFocusing,

@@ -64,9 +64,6 @@ struct AgentSessionConfigTests {
         #expect(config.fast?.id == expected.fastID)
         #expect(config.legacyModels?.choices.count == expected.legacyModels)
         #expect(config.legacyModes?.choices.count == expected.legacyModes)
-        // The compatibility accessors still read the model option.
-        #expect(ACPSessionResult.modelName(try ACPProbeFixtures.result(expected.agent)) == expected.model.name)
-        #expect(try ACPModelState(ACPProbeFixtures.result(expected.agent))?.currentID == expected.model.current)
     }
 
     @Test

@@ -4,8 +4,8 @@ Status: Accepted for implementation
 
 Date: 2026-07-28
 
-Tracking: [#184](https://github.com/joeblau/made/issues/184) and
-[#185](https://github.com/joeblau/made/issues/185)
+Tracking: [#184](https://github.com/openblau/made/issues/184) and
+[#185](https://github.com/openblau/made/issues/185)
 
 ## Decision
 

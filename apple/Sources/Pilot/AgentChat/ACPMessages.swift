@@ -138,29 +138,6 @@ struct ACPAgentInfo: Equatable, Sendable {
     }
 }
 
-enum ACPSessionResult {
-    /// Best-effort current model name; agents report it in different places.
-    static func modelName(_ result: JSONValue) -> String? {
-        ACPSessionConfig(result)?.model?.currentName
-    }
-}
-
-/// The model option, under its name from before `ACPSessionConfig`.
-typealias ACPModelState = ACPConfigOption
-
-extension ACPConfigOption {
-    /// The model option of a session result (config options first, then the
-    /// legacy models API). Never invents model IDs.
-    init?(_ sessionResult: JSONValue) {
-        guard let model = ACPSessionConfig(sessionResult)?.model else { return nil }
-        self = model
-    }
-
-    func request(sessionID: String, modelID: String) -> (method: String, params: JSONValue)? {
-        request(sessionID: sessionID, value: modelID)
-    }
-}
-
 // MARK: - Session updates
 
 enum ACPToolKind: String, Sendable {

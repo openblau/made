@@ -131,7 +131,7 @@ The following complete Apple build/test jobs ran on GitHub's `macos-26-arm64`
 image with Xcode 26.6 (17F113), clean DerivedData, and cached SwiftPM packages.
 GitHub's timestamps have one-second resolution.
 
-| Step | [Before](https://github.com/joeblau/made/actions/runs/36928564836/job/110591922182) | [After](https://github.com/joeblau/made/actions/runs/36931491398/job/110601649267) |
+| Step | [Before](https://github.com/openblau/made/actions/runs/36928564836/job/110591922182) | [After](https://github.com/openblau/made/actions/runs/36931491398/job/110601649267) |
 | --- | ---: | ---: |
 | Compile every application | 12 m 9 s | 11 m 20 s |
 | Run unit tests | 11 m 6 s | 6 m 49 s |

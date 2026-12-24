@@ -166,10 +166,19 @@ jobs:
         run: |
           set -euo pipefail
           dir="$RUNNER_TEMP/git-lfs"
-          zip="$dir/git-lfs.zip"
-          mkdir -p "$dir"
-          curl --fail --silent --show-error --location --retry 3 --output "$zip" \
-            "https://github.com/git-lfs/git-lfs/releases/download/v${GIT_LFS_VERSION}/git-lfs-darwin-arm64-v${GIT_LFS_VERSION}.zip"
+          cache_root="$HOME/Library/Caches/blau-ci/git-lfs/$GIT_LFS_VERSION-darwin-arm64"
+          zip="$cache_root/git-lfs.zip"
+          mkdir -p "$dir" "$cache_root"
+          download=""
+          trap 'status=$?; [[ -z "$download" ]] || rm -f "$download"; exit "$status"' EXIT
+          if [[ ! -f "$zip" ]]; then
+            download="$(mktemp "$cache_root/.download.XXXXXX")"
+            curl --fail --silent --show-error --location --retry 3 --output "$download" \
+              "https://github.com/git-lfs/git-lfs/releases/download/v${GIT_LFS_VERSION}/git-lfs-darwin-arm64-v${GIT_LFS_VERSION}.zip"
+            echo "${GIT_LFS_SHA256}  ${download}" | shasum -a 256 --check --strict
+            mv -f "$download" "$zip"
+            download=""
+          fi
           echo "${GIT_LFS_SHA256}  ${zip}" | shasum -a 256 --check --strict
           unzip -q -j -o "$zip" "git-lfs-${GIT_LFS_VERSION}/git-lfs" -d "$dir"
           "$dir/git-lfs" version
@@ -314,10 +323,19 @@ jobs:
         run: |
           set -euo pipefail
           dir="$RUNNER_TEMP/git-lfs"
-          zip="$dir/git-lfs.zip"
-          mkdir -p "$dir"
-          curl --fail --silent --show-error --location --retry 3 --output "$zip" \
-            "https://github.com/git-lfs/git-lfs/releases/download/v${GIT_LFS_VERSION}/git-lfs-darwin-arm64-v${GIT_LFS_VERSION}.zip"
+          cache_root="$HOME/Library/Caches/blau-ci/git-lfs/$GIT_LFS_VERSION-darwin-arm64"
+          zip="$cache_root/git-lfs.zip"
+          mkdir -p "$dir" "$cache_root"
+          download=""
+          trap 'status=$?; [[ -z "$download" ]] || rm -f "$download"; exit "$status"' EXIT
+          if [[ ! -f "$zip" ]]; then
+            download="$(mktemp "$cache_root/.download.XXXXXX")"
+            curl --fail --silent --show-error --location --retry 3 --output "$download" \
+              "https://github.com/git-lfs/git-lfs/releases/download/v${GIT_LFS_VERSION}/git-lfs-darwin-arm64-v${GIT_LFS_VERSION}.zip"
+            echo "${GIT_LFS_SHA256}  ${download}" | shasum -a 256 --check --strict
+            mv -f "$download" "$zip"
+            download=""
+          fi
           echo "${GIT_LFS_SHA256}  ${zip}" | shasum -a 256 --check --strict
           unzip -q -j -o "$zip" "git-lfs-${GIT_LFS_VERSION}/git-lfs" -d "$dir"
           "$dir/git-lfs" version
@@ -394,10 +412,19 @@ jobs:
         run: |
           set -euo pipefail
           dir="$RUNNER_TEMP/git-lfs"
-          zip="$dir/git-lfs.zip"
-          mkdir -p "$dir"
-          curl --fail --silent --show-error --location --retry 3 --output "$zip" \
-            "https://github.com/git-lfs/git-lfs/releases/download/v${GIT_LFS_VERSION}/git-lfs-darwin-arm64-v${GIT_LFS_VERSION}.zip"
+          cache_root="$HOME/Library/Caches/blau-ci/git-lfs/$GIT_LFS_VERSION-darwin-arm64"
+          zip="$cache_root/git-lfs.zip"
+          mkdir -p "$dir" "$cache_root"
+          download=""
+          trap 'status=$?; [[ -z "$download" ]] || rm -f "$download"; exit "$status"' EXIT
+          if [[ ! -f "$zip" ]]; then
+            download="$(mktemp "$cache_root/.download.XXXXXX")"
+            curl --fail --silent --show-error --location --retry 3 --output "$download" \
+              "https://github.com/git-lfs/git-lfs/releases/download/v${GIT_LFS_VERSION}/git-lfs-darwin-arm64-v${GIT_LFS_VERSION}.zip"
+            echo "${GIT_LFS_SHA256}  ${download}" | shasum -a 256 --check --strict
+            mv -f "$download" "$zip"
+            download=""
+          fi
           echo "${GIT_LFS_SHA256}  ${zip}" | shasum -a 256 --check --strict
           unzip -q -j -o "$zip" "git-lfs-${GIT_LFS_VERSION}/git-lfs" -d "$dir"
           "$dir/git-lfs" version

@@ -203,11 +203,10 @@ Release archives retain their timestamped signing policy.
 
 `bun walkie` selects an available physical iPhone, and `bun copilot` selects
 an available physical iPad. Connect and unlock the device, enable Developer
-Mode, and let Xcode manage development signing. `bun walkie` (alias
-`bun copilot`) builds the optimized Release configuration with the APNs
-sandbox environment that development signing requires; `bun copilot` builds
-Debug. If multiple matching devices
-are connected, select one with `--device`, for example
+Mode, and let Xcode manage development signing. `bun walkie` builds the
+optimized Release configuration with the APNs sandbox environment that
+development signing requires; `bun copilot` builds Debug. If multiple matching
+devices are connected, select one with `--device`, for example
 `bun copilot --device "My iPad"`. Set `BLAU_IOS_DEVICE` for the equivalent
 non-interactive selection.
 

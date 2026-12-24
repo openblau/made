@@ -377,7 +377,7 @@ struct ChromiumUserInteractionPolicyTests {
     }
 }
 
-@Suite("Chromium DevTools and launch switches")
+@Suite("Chromium DevTools")
 struct ChromiumLaunchSecurityPolicyTests {
     @Test
     func productionDevToolsAreLocalAndUserInitiatedOnly() {
@@ -389,42 +389,5 @@ struct ChromiumLaunchSecurityPolicyTests {
         #expect(policy.disposition(for: .page) == .deny)
         #expect(policy.disposition(for: .startup) == .deny)
         #expect(policy.disposition(for: .automation) == .deny)
-    }
-
-    @Test
-    func prohibitedSwitchesAreNormalizedAndReported() {
-        let arguments = [
-            "--no-sandbox",
-            "--IGNORE-CERTIFICATE-ERRORS=true",
-            "--remote-debugging-address=0.0.0.0",
-            "-user-data-dir /tmp/profile",
-            "--disable-web-security",
-        ]
-        let violations = ChromiumSwitchPolicy.violations(in: arguments)
-
-        #expect(violations.count == arguments.count)
-        #expect(Set(violations.map(\.name)) == Set([
-            "no-sandbox",
-            "ignore-certificate-errors",
-            "remote-debugging-address",
-            "user-data-dir",
-            "disable-web-security",
-        ]))
-        #expect(Set(violations.map(\.reason)) == Set([
-            .sandboxBypass,
-            .certificateBypass,
-            .remoteDebugging,
-            .profileEscape,
-            .webSecurityBypass,
-        ]))
-    }
-
-    @Test
-    func ordinaryNonSecuritySwitchesDoNotProduceProhibitedViolations() {
-        #expect(ChromiumSwitchPolicy.violations(in: [
-            "--lang=en-US",
-            "--log-severity=warning",
-            "--disable-extensions",
-        ]).isEmpty)
     }
 }

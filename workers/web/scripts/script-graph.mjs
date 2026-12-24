@@ -3,9 +3,8 @@
  * downloads. Starting from every <script src> and <link rel="modulepreload">
  * in the built HTML, static import edges form the initial (critical) graph;
  * dynamic import() targets and their static closure form the deferred graph.
- * Emitted modules no page reaches (for example the React client entry that
- * @astrojs/react writes even though QR codes render at build time) are
- * reported as unreferenced and never counted as a download.
+ * Emitted modules no page reaches are reported as unreferenced and never
+ * counted as a download.
  */
 import { readdir, readFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';

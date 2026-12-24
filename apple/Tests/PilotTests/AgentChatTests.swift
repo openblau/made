@@ -140,19 +140,6 @@ struct AgentChatTests {
     }
 
     @Test
-    func modelNameComesFromWhereEachAgentPutsIt() throws {
-        #expect(ACPSessionResult.modelName(try json(#"""
-        {"models":{"currentModelId":"m","availableModels":[{"modelId":"m","name":"Model M"}]}}
-        """#)) == "Model M")
-        #expect(ACPSessionResult.modelName(try json(#"""
-        {"configOptions":[{"id":"model","currentValue":"k3","options":[{"value":"k3","name":"kimi-k3"}]}]}
-        """#)) == "kimi-k3")
-        #expect(ACPSessionResult.modelName(try json(#"""
-        {"_meta":{"modelState":{"currentModelId":"grok-4.7-build-fast"}}}
-        """#)) == "grok-4.7-build-fast")
-    }
-
-    @Test
     func permissionRequestRequiresOptions() throws {
         let request = try #require(ACPPermissionRequest(requestID: "p", params: json(#"""
         {"sessionId":"s","toolCall":{"toolCallId":"t","title":"ls notes","kind":"execute"},

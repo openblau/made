@@ -24,7 +24,6 @@ public enum CopilotSync {
     public static let maxURLLength = 2_048
 
     private static let compressionMagic: UInt8 = 0x02
-    private static let compressionHeaderBytes = 5
     private static let compressionThreshold = 1_024
 
     static func text(_ value: String, max: Int = maxNameLength) -> String {

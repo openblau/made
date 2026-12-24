@@ -269,61 +269,6 @@ enum CMIOScreenCaptureProbe {
     }
 }
 
-/// Prevents the `.failed`-state background rescan from thrashing against an
-/// unchanged zombie CMIO device advertised by a wedged `iOSScreenCaptureAssistant`.
-///
-/// Once capture fails for a given CMIO device instance, passive polling waits
-/// until one of the following real recovery signals occurs:
-/// 1. The device disappears and later reappears (`sawAbsenceSinceFailure`), OR
-/// 2. CoreMediaIO assigns a different `CMIOObjectID` (the daemon restarted or
-///    re-enumerated the USB interface cleanly), AND the device is alive without
-///    a streaming error.
-///
-/// Explicit user actions (`Retry`, `Restart Capture Service…`, or selecting a
-/// device) clear the gate immediately.
-struct IOSCaptureStaleDeviceGate: Sendable, Equatable {
-    enum RescanDecision: Sendable, Equatable {
-        case wait
-        case reconnect
-    }
-
-    let uniqueID: String
-    let failedCMIOObjectID: UInt32?
-    private(set) var sawAbsenceSinceFailure: Bool
-
-    init(uniqueID: String, failedCMIOObjectID: UInt32?, sawAbsenceSinceFailure: Bool = false) {
-        self.uniqueID = uniqueID
-        self.failedCMIOObjectID = failedCMIOObjectID
-        self.sawAbsenceSinceFailure = sawAbsenceSinceFailure
-    }
-
-    mutating func markDeviceDisconnected() {
-        sawAbsenceSinceFailure = true
-    }
-
-    mutating func evaluateRescan(
-        devicePresent: Bool,
-        cmioSnapshot: CMIODeviceSnapshot?
-    ) -> RescanDecision {
-        guard devicePresent else {
-            sawAbsenceSinceFailure = true
-            return .wait
-        }
-        if let cmioSnapshot, !cmioSnapshot.isAlive || cmioSnapshot.hasStreamingError {
-            return .wait
-        }
-        if sawAbsenceSinceFailure {
-            return .reconnect
-        }
-        if let failedCMIOObjectID,
-           let currentID = cmioSnapshot?.objectID,
-           currentID != failedCMIOObjectID {
-            return .reconnect
-        }
-        return .wait
-    }
-}
-
 // MARK: - Capture coordinator
 
 /// Receives video + audio sample buffers off the capture queue and does two

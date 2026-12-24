@@ -136,7 +136,7 @@ struct BrowserNativePresentationTests {
         #expect(originalWebView.uiDelegate == nil)
     }
 
-    @Test("Blank-pane focus targets the local servers while explicit address focus still selects its own toolbar")
+    @Test("Blank-pane focus targets the local servers")
     func blankPaneFocusUsesItsLocalServers() throws {
         let pane = Pane(kind: .browser)
         let state = BrowserState()
@@ -144,12 +144,9 @@ struct BrowserNativePresentationTests {
         let controller = BrowserPaneViewController(pane: pane)
         let window = makeWindow()
         defer { controller.updatePresentation(isActive: false, isSelected: false); window.close() }
-        let otherToolbar = BrowserToolbarView(state: BrowserState())
         let ownToolbar = BrowserToolbarView(state: state)
-        otherToolbar.frame = NSRect(x: 0, y: 400, width: 640, height: 30)
         ownToolbar.frame = NSRect(x: 0, y: 440, width: 640, height: 30)
         controller.view.frame = NSRect(x: 0, y: 0, width: 640, height: 380)
-        window.contentView?.addSubview(otherToolbar)
         window.contentView?.addSubview(ownToolbar)
         window.contentView?.addSubview(controller.view)
         controller.updatePresentation(isActive: true, isSelected: true)
@@ -159,11 +156,6 @@ struct BrowserNativePresentationTests {
         #expect(window.firstResponder is NSTableView)
         #expect(addressField(in: ownToolbar)?.currentEditor() == nil)
         #expect(!state.needsAddressFocus)
-        #expect(BrowserAddressFocus.selectAddressField(in: window, ownedBy: state))
-        let address = try #require(addressField(in: ownToolbar))
-        let editor = try #require(address.currentEditor())
-        #expect(window.firstResponder === editor)
-        #expect(addressField(in: otherToolbar)?.currentEditor() == nil)
         #expect(controller.children.first is BrowserStartPageViewController)
         #expect(controller.children.count == 1)
     }

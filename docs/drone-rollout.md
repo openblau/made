@@ -401,7 +401,7 @@ Before a physical rollout, verify on at least two worker Macs:
 
 **Current rollout record:** the coordinator verified successful CI for the
 #335 implementation at `5d060f3f52dbf2ad9c236aca2e44176ec887f593`
-([run 41701765935](https://github.com/joeblau/made/actions/runs/41701765935)).
+([run 41701765935](https://github.com/openblau/made/actions/runs/41701765935)).
 This is historical automated evidence, not physical fleet acceptance or a test
 of subsequent changes. The two-worker-Mac matrix, full-screen-TUI checks,
 concurrent fleet load, sleep/wake, disk-pressure recovery, and signing/upgrade

@@ -1,17 +1,22 @@
 ---
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { Cuer } from 'cuer';
 import { COPILOT_TESTFLIGHT_URL, WALKIE_TESTFLIGHT_URL } from '../data/downloads';
 import Button from './ui/Button.astro';
+
+const walkieQr = renderToStaticMarkup(createElement(Cuer, { value: WALKIE_TESTFLIGHT_URL }));
+const copilotQr = renderToStaticMarkup(createElement(Cuer, { value: COPILOT_TESTFLIGHT_URL }));
 ---
 
 <dialog class="qr-dialog" data-qr-dialog data-glass="panel" data-glass-host aria-labelledby="qr-dialog-title">
   <p class="eyebrow">TestFlight</p>
   <h2 class="qr-dialog__title" id="qr-dialog-title" data-qr-title>Scan to install</h2>
   <div class="qr-dialog__code" data-qr-code="walkie">
-    <Cuer value={WALKIE_TESTFLIGHT_URL} />
+    <Fragment set:html={walkieQr} />
   </div>
   <div class="qr-dialog__code" data-qr-code="copilot" hidden>
-    <Cuer value={COPILOT_TESTFLIGHT_URL} />
+    <Fragment set:html={copilotQr} />
   </div>
   <p class="qr-dialog__hint">Point your camera at the code to open TestFlight.</p>
   <Button rounded variant="secondary" type="button" data-qr="close">Close</Button>

@@ -59,9 +59,7 @@ trustworthy (non-HTTPS, non-loopback) is recorded as deny.
 ### DevTools policy — enforced
 
 `ChromiumDevToolsPolicy.productionDefault` opens the managed local inspector
-only for a trusted user action and exposes no remote debugging endpoint.
-`ChromiumSwitchPolicy` rejects sandbox-disablement, certificate-bypass,
-web-security-bypass, remote-debugging, and profile-escape switches, and the
+only for a trusted user action and exposes no remote debugging endpoint. The
 bridge disables external command-line argument ingestion entirely.
 
 ### Certificate, authentication, and client-certificate handling — fail-closed

@@ -69,18 +69,18 @@ struct AgentChatMediaTests {
 
     @Test("Model discovery prefers grouped configuration choices and rejects unknown IDs")
     func modelDiscovery() throws {
-        let state = try #require(ACPModelState(json(#"""
+        let state = try #require(ACPSessionConfig(json(#"""
         {"models":{"currentModelId":"old","availableModels":[]},"configOptions":[
           {"id":"llm","category":"model","type":"select","currentValue":"opus","options":[
             {"group":"recommended","name":"Recommended","options":[
               {"value":"opus","name":"Opus","description":"Reasoning"},
               {"value":"sonnet","name":"Sonnet"}]}]}]}
-        """#)))
+        """#))?.model)
         #expect(state.currentName == "Opus")
         #expect(state.choices.map(\.name) == ["Opus", "Sonnet"])
         #expect(state.choices.first?.group == "Recommended")
-        #expect(state.request(sessionID: "s", modelID: "invented") == nil)
-        let request = try #require(state.request(sessionID: "s", modelID: "sonnet"))
+        #expect(state.request(sessionID: "s", value: "invented") == nil)
+        let request = try #require(state.request(sessionID: "s", value: "sonnet"))
         #expect(request.method == "session/set_config_option")
         #expect(request.params["configId"]?.stringValue == "llm")
         #expect(ACPAgentInfo([:]).supportsImages == false)

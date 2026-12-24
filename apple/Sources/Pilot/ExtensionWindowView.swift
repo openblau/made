@@ -104,29 +104,6 @@ final class ExtensionWindowVisibility {
     var isVisible = false
 }
 
-enum ExtensionWindowShortcut: Equatable {
-    case toggleDrawing
-
-    static func match(modifierFlags: NSEvent.ModifierFlags, characters: String?) -> Self? {
-        let routingFlags = modifierFlags.intersection([.command, .control, .option, .shift])
-        let key = characters?.lowercased()
-
-        switch (routingFlags, key) {
-        case ([.command, .shift], "d"): return .toggleDrawing
-        default: return nil
-        }
-    }
-}
-
-enum PilotWindowCloseMenuInstaller {
-    @MainActor static func stockCloseMenuItems(in menu: NSMenu) -> [NSMenuItem] {
-        menu.items.flatMap { item -> [NSMenuItem] in
-            if let submenu = item.submenu { return stockCloseMenuItems(in: submenu) }
-            return item.action == #selector(NSWindow.performClose(_:)) && item.keyEquivalent == "w" ? [item] : []
-        }
-    }
-}
-
 @MainActor
 @Observable
 final class ExtensionWorkspaceController {

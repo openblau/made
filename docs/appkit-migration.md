@@ -1,6 +1,6 @@
 # Pilot AppKit migration
 
-The migration tracker is [#339](https://github.com/joeblau/made/issues/339).
+The migration tracker is [#339](https://github.com/openblau/made/issues/339).
 The baseline is commit `513715f6fe218f11d3cf1829d038da0588931268`.
 This document records the presentation boundary and verification contract.
 The issues retain the implementation history; the release checklist below
@@ -198,7 +198,7 @@ they remain unresolved performance concerns recorded in #379. See the
 fixture limitations and excluded contended attempts.
 
 Implementation review is tracked in
-[PR #384](https://github.com/joeblau/made/pull/384). It links all 41 child tasks;
+[PR #384](https://github.com/openblau/made/pull/384). It links all 41 child tasks;
 merging the implementation and closing its task backlog do not mark remaining
 release acceptance criteria as complete. Local result bundles and screenshots are retained under the
 `/tmp/made-appkit-*` validation directories. The portable benchmark samples

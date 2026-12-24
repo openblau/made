@@ -1,10 +1,10 @@
 # Drone execution architecture and wire protocol
 
-Status: protocol baseline plus #335 execution foundation; #326–#328 acceptance remains open
+Status: protocol baseline plus #335 execution foundation; #326–#328 acceptance remains incomplete
 
-Tracking: [#317](https://github.com/joeblau/made/issues/317),
-[#318](https://github.com/joeblau/made/issues/318), and
-[#320](https://github.com/joeblau/made/issues/320)
+Tracking: [#317](https://github.com/openblau/made/issues/317),
+[#318](https://github.com/openblau/made/issues/318), and
+[#320](https://github.com/openblau/made/issues/320)
 
 The baseline below specifies the trust and transport contract. #335 added
 Drone destinations, launchd service, remote PTYs, durable jobs, and typed tools.

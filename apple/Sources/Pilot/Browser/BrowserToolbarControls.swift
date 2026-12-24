@@ -76,52 +76,6 @@ enum BrowserCommandSelection {
     }
 }
 
-/// AppKit bridge for Safari-style ⌘L behavior. Restricting the lookup to the
-/// key window is what lets Main and Extension expose simultaneous address
-/// fields without one window stealing focus from the other.
-@MainActor
-enum BrowserAddressFocus {
-    static func selectAddressFieldInKeyWindow() {
-        DispatchQueue.main.async {
-            guard let window = NSApp.keyWindow,
-                  let field = findAddressTextField(in: window.contentView)
-                    ?? findAddressTextField(in: window.contentView?.superview) else { return }
-            field.selectText(nil)
-        }
-    }
-
-    @discardableResult
-    static func selectAddressField(in window: NSWindow, ownedBy state: BrowserState) -> Bool {
-        guard window.attachedSheet == nil,
-              let toolbar = findToolbar(in: window.contentView?.superview ?? window.contentView, ownedBy: state)
-        else { return false }
-        return toolbar.focusAddressField()
-    }
-
-    private static func findToolbar(in view: NSView?, ownedBy state: BrowserState) -> BrowserToolbarView? {
-        guard let view, !view.isHiddenOrHasHiddenAncestor else { return nil }
-        if let toolbar = view as? BrowserToolbarView, toolbar.state === state { return toolbar }
-        for child in view.subviews {
-            if let toolbar = findToolbar(in: child, ownedBy: state) { return toolbar }
-        }
-        return nil
-    }
-
-    private static func findAddressTextField(in view: NSView?) -> NSTextField? {
-        guard let view else { return nil }
-        if let field = view as? NSTextField,
-           field.placeholderString == "URL" {
-            return field
-        }
-        for subview in view.subviews {
-            if let found = findAddressTextField(in: subview) {
-                return found
-            }
-        }
-        return nil
-    }
-}
-
 /// One native toolbar view per selected browser. Its address editor is never
 /// replaced by navigation observations while the user has an unsubmitted draft.
 @MainActor
