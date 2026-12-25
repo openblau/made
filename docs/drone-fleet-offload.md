@@ -162,7 +162,7 @@ a `create` envelope targeting that workspace is accepted (`requireSynced`).
 ## 5. Bootstrap and Brewfile (`DroneBootstrapManifest`)
 
 A fresh `drone setup` and **Install & Start** in Drone use
-`~/Developer/Drone`, allow jobs only and start a per-user
+`~/Developer/Drone`, allow terminals, jobs, files, and Git, and start a per-user
 `app.blau.drone` LaunchAgent. Use `drone setup --install-agent-tools`
 or select the Homebrew checkbox to run `brew bundle --no-upgrade`
 once with the [Drone Brewfile](../packaging/drone/Brewfile).

@@ -29,6 +29,8 @@ actor DroneWorkerService {
     private let grantStore: DroneControllerGrantStore
     private let trustedControllerStore: DroneTrustedControllerStore?
     private var controllerGrants: [UUID: DroneControllerPermissions] = [:]
+    /// Controllers granted everything the Drone allows, whatever that becomes.
+    private var ceilingFollowers: Set<UUID> = []
     private var trustedControllerGrants: [UUID: DroneControllerPermissions] = [:]
     private var approvals = DroneWorkerPairings()
     private var toolLeases: DroneToolLeaseRegistry
@@ -210,6 +212,7 @@ actor DroneWorkerService {
         grantStore = DroneControllerGrantStore(directory: stateDirectory.appendingPathComponent("grants", isDirectory: true))
         let loadedGrants = grantStore.load(pairingStore: self.pairingStore, ceiling: permissionCeiling)
         controllerGrants = loadedGrants.grants
+        ceilingFollowers = loadedGrants.followers
         var trustedLoadFailed = false
         if let trustedControllerStore {
             do {
@@ -220,6 +223,7 @@ actor DroneWorkerService {
                     pairingStore: self.pairingStore,
                     ceiling: permissionCeiling,
                     controllerGrants: &controllerGrants,
+                    followers: &ceilingFollowers,
                     grantStore: grantStore,
                     transport: self.transport
                 )
@@ -244,11 +248,14 @@ actor DroneWorkerService {
         guard !stopping, !revokedControllers.contains(controllerID), pairings.values.contains(controllerID),
               !requested.isEmpty, requested.isSubset(of: permissionCeiling) else { throw DroneProtocolError.unauthorized }
         let previous = controllerGrants[controllerID]
+        let previousFollowers = ceilingFollowers
         controllerGrants[controllerID] = requested
+        if requested == permissionCeiling { ceilingFollowers.insert(controllerID) } else { ceilingFollowers.remove(controllerID) }
         do {
-            try grantStore.save(controllerGrants)
+            try grantStore.save(controllerGrants, followers: ceilingFollowers)
         } catch {
             controllerGrants[controllerID] = previous
+            ceilingFollowers = previousFollowers
             storageHealthy = false
             onAudit?("grants.storageFailed")
             throw error
@@ -262,9 +269,12 @@ actor DroneWorkerService {
     func revokeControllerGrants(_ controllerID: UUID, permissions revoked: DroneControllerPermissions = .allWithAgent) async {
         guard !revoked.isEmpty else { return }
         approvals.revoke(controllerID: controllerID)
+        ceilingFollowers.remove(controllerID)
         controllerGrants[controllerID]?.subtract(revoked)
         if controllerGrants[controllerID]?.isEmpty == true { controllerGrants.removeValue(forKey: controllerID) }
-        do { try grantStore.save(controllerGrants) } catch { storageHealthy = false; onAudit?("grants.storageFailed") }
+        do {
+            try grantStore.save(controllerGrants, followers: ceilingFollowers)
+        } catch { storageHealthy = false; onAudit?("grants.storageFailed") }
         onAudit?("controller.grants.revoked")
         await disconnectRevokedPermissions(controllerID: controllerID, removed: revoked)
     }
@@ -408,6 +418,7 @@ actor DroneWorkerService {
             pairingStore: pairingStore,
             ceiling: permissionCeiling,
             controllerGrants: &controllerGrants,
+            followers: &ceilingFollowers,
             grantStore: grantStore,
             transport: transport
         )
@@ -447,6 +458,7 @@ actor DroneWorkerService {
         }
         approvals.revoke(controllerID: controllerID)
         controllerGrants.removeValue(forKey: controllerID)
+        ceilingFollowers.remove(controllerID)
         toolLeases.revoke(controllerID: controllerID)
         let connections = pairings.filter { $0.value == controllerID }.map(\.key)
         for connection in connections {
@@ -460,7 +472,7 @@ actor DroneWorkerService {
         toolHistoryOrder.removeAll { toolHistories[$0] == nil }
         onAudit?("controller.revoked")
         var grantSaveError: (any Error)?
-        do { try grantStore.save(controllerGrants) } catch { grantSaveError = error }
+        do { try grantStore.save(controllerGrants, followers: ceilingFollowers) } catch { grantSaveError = error }
         do {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
                 transport.revoke(DronePeerID(rawValue: controllerID)) {
@@ -500,7 +512,7 @@ actor DroneWorkerService {
         machineHeartbeatTask?.cancel()
         machineHeartbeatTask = nil
         for controller in Set(pairings.values) { toolLeases.revoke(controllerID: controller) }
-        approvals = DroneWorkerPairings(); controllerGrants.removeAll(); pairings.removeAll()
+        approvals = DroneWorkerPairings(); controllerGrants.removeAll(); ceilingFollowers.removeAll(); pairings.removeAll()
         for sessionID in Array(agentSessions.keys) {
             agentSessions[sessionID]?.monitorTask?.cancel(); agentSessions[sessionID]?.monitorTask = nil
             agentSessions[sessionID]?.finalizationTask?.cancel(); agentSessions[sessionID]?.finalizationTask = nil

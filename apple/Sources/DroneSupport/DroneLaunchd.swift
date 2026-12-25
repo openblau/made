@@ -439,10 +439,27 @@ struct DroneSetupOptions: Equatable, Sendable {
            !policy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return try DronePermissionsPolicy.parse(policy)
         }
-        if let policy = DroneWorkspaceResolver.installedPermissionsPolicy(launchAgentURL: paths.launchAgent) {
-            return try DronePermissionsPolicy.parse(policy)
+        guard let policy = DroneWorkspaceResolver.installedPermissionsPolicy(launchAgentURL: paths.launchAgent) else {
+            return DronePermissionsPolicy.defaultNames
         }
-        return DronePermissionsPolicy.defaultNames
+        let installed = try DronePermissionsPolicy.parse(policy)
+        // Pilot's setup command promises a working terminal, so enrolling adds
+        // the defaults. It never removes anything the owner added.
+        if enrollToken != nil {
+            return DronePermissionsPolicy.validNames.filter {
+                installed.contains($0) || DronePermissionsPolicy.defaultNames.contains($0)
+            }
+        }
+        return usesFormerDefault(installed, paths: paths) ? DronePermissionsPolicy.defaultNames : installed
+    }
+
+    /// Before 0.0.6 a Drone allowed only jobs unless told otherwise. A later
+    /// release that says `jobs` was told so, and keeps it.
+    func usesFormerDefault(_ installed: [String], paths: DronePaths) -> Bool {
+        guard installed == ["jobs"], let version = DroneWorkspaceResolver.installedVersion(current: paths.current) else {
+            return false
+        }
+        return version.compare("0.0.6", options: .numeric) == .orderedAscending
     }
 
     func resolvedPort(paths: DronePaths) -> UInt16? {
@@ -752,6 +769,15 @@ enum DroneWorkspaceResolver {
 
     static func installedPermissionsPolicy(launchAgentURL: URL) -> String? {
         installedEnvironment(launchAgentURL: launchAgentURL)?["BLAU_DRONE_PERMISSIONS"]
+    }
+
+    /// `current` links to `releases/<version>-<uuid>`.
+    static func installedVersion(current: URL) -> String? {
+        guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: current.path),
+              let version = (target as NSString).lastPathComponent.split(separator: "-").first,
+              version.allSatisfy({ $0.isNumber || $0 == "." })
+        else { return nil }
+        return String(version)
     }
 
     static func installedPort(launchAgentURL: URL) -> UInt16? {

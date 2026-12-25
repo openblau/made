@@ -306,7 +306,10 @@ final class DroneRegistryTests: XCTestCase {
 
         // Rotating the fleet token clears suppression and yields a fresh enroll command.
         let command = try store.autoPairCommand()
-        XCTAssertTrue(command.hasPrefix("drone enroll blau-drone-enroll-v1:"))
+        XCTAssertEqual(
+            command,
+            "brew update && brew install joeblau/hb/drone && drone setup --yes --enroll \(transport.enrollmentTokenValue)"
+        )
         _ = try store.rotateFleetEnrollmentToken()
         XCTAssertEqual(store.records.map(\.name), ["mini-m4-01"])
     }

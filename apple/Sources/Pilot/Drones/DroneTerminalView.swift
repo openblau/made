@@ -1,6 +1,7 @@
 import AppKit
 
-/// The existing Drone transcript/command interface, hosted directly by AppKit.
+/// A Drone terminal. With Ghostty available it is a real terminal, so full-screen
+/// programs such as Claude Code work; otherwise it falls back to a transcript.
 /// Remote execution stays owned by the pane's terminal session provider.
 @MainActor
 final class DroneTerminalViewController: NSViewController, PilotPanePresenting, PilotPaneClosing, NSTextFieldDelegate {
@@ -27,11 +28,37 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
     private var lastRenderInstant: ContinuousClock.Instant?
     private var coalescedRenderTask: Task<Void, Never>?
     private static let renderCoalesceInterval: Duration = .milliseconds(16)
+    private let restartButton = NSButton(title: "New Session", target: nil, action: nil)
+    private let makeSurface: ((String) -> GhosttyMetalView?)?
+    private var surface: GhosttyMetalView?
+    private var bridge: DroneTerminalBridge?
+    private var inputTask: Task<Void, Never>?
+    private var surfaceGrid: DroneResizeBody?
+    private var gridTask: Task<Void, Never>?
+    private let surfaceContainer = NSView()
+    /// Until a Drone connects, the surface shows only its local helper's login line.
+    private var surfaceHasConnected = false
+    private let setupCommand: () throws -> String
+    private var accessHelp: DroneTerminalAccessView?
+    /// The worker's tmux client announced its modes when it started, before
+    /// this surface existed. Set the ones it relies on, then ask for a redraw.
+    private static let surfacePrologue = Data("\u{1B}[!p\u{1B}[?1049h\u{1B}[H\u{1B}[2J\u{1B}[?1000h\u{1B}[?1002h\u{1B}[?1006h\u{1B}[?2004h".utf8)
+    /// The worker accepts 128 inputs a second; batch faster ones, such as mouse drags.
+    private static let inputInterval: Duration = .milliseconds(10)
+    private static let gridSettleTime: Duration = .milliseconds(100)
 
-    init(pane: Pane, provider: TerminalSessionProvider = .shared) {
+    init(
+        pane: Pane, provider: TerminalSessionProvider = .shared,
+        setupCommand: @escaping () throws -> String = { try DroneStore.shared.autoPairCommand() },
+        accessRetryInterval: Duration = .seconds(5),
+        makeSurface: ((String) -> GhosttyMetalView?)? = nil
+    ) {
         self.pane = pane
+        self.setupCommand = setupCommand
+        self.makeSurface = makeSurface
         presentation = DroneTerminalPresentation(pane: pane, provider: provider)
         super.init(nibName: nil, bundle: nil)
+        presentation.accessRetryInterval = accessRetryInterval
         presentation.onUpdate = { [weak self] in self?.refreshPresentation() }
     }
 
@@ -44,13 +71,21 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
         nameLabel.font = PilotTypography.font(size: 12, weight: .semibold)
         statusLabel.font = PilotTypography.font(size: 11)
         statusLabel.textColor = .secondaryLabelColor
+        // Truncate a long status rather than hold a narrow pane open.
+        statusLabel.lineBreakMode = .byTruncatingTail
+        statusLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let spacer = NSView()
-        let header = NSStackView(views: [nameLabel, spacer, statusLabel, retryButton])
+        let header = NSStackView(views: [nameLabel, spacer, statusLabel, restartButton, retryButton])
         header.orientation = .horizontal
         header.spacing = 8
         retryButton.target = self
         retryButton.action = #selector(reconnect)
         retryButton.isHidden = true
+        restartButton.target = self
+        restartButton.action = #selector(startNewSession)
+        restartButton.isHidden = true
+        restartButton.applyPilotGlassStyle()
+        restartButton.setAccessibilityIdentifier("terminal.remote-restart")
         output.isEditable = false
         output.isSelectable = true
         output.font = PilotTypography.font(size: 13, monospaced: true)
@@ -106,9 +141,51 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
             commands.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -8),
             commands.bottomAnchor.constraint(equalTo: container.bottomAnchor, constant: -8),
         ])
+        installSurface()
+        if surface != nil {
+            surfaceContainer.translatesAutoresizingMaskIntoConstraints = false
+            container.addSubview(surfaceContainer)
+            NSLayoutConstraint.activate([
+                surfaceContainer.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+                surfaceContainer.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+                surfaceContainer.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 8),
+                surfaceContainer.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            ])
+            scroll.isHidden = true
+            commands.isHidden = true
+        }
         NotificationCenter.default.addObserver(self, selector: #selector(updateFonts), name: .cockpitUIZoomDidChange, object: nil)
         updateFonts()
         updateControls()
+    }
+
+    private func installSurface() {
+        guard let makeSurface, let bridge = try? DroneTerminalBridge() else { return }
+        guard let surface = makeSurface(bridge.command) else { return bridge.close() }
+        inputTask?.cancel()
+        gridTask?.cancel()
+        self.surface?.dispose()
+        self.surface?.removeFromSuperview()
+        self.bridge = bridge
+        self.surface = surface
+        surfaceGrid = nil
+        surfaceHasConnected = false
+        surface.onGridSizeChange = { [weak self] columns, rows in
+            self?.surfaceGridDidChange(columns: columns, rows: rows)
+        }
+        surfaceContainer.addSubview(surface)
+        surface.cockpitPinToEdges(of: surfaceContainer)
+        surface.setPresentationActive(active)
+        presentation.onRawOutput = { bridge.write($0) }
+        presentation.onBind = { bridge.write(Self.surfacePrologue) }
+        inputTask = Task { [weak self, presentation] in
+            while let data = await bridge.readInput(), !Task.isCancelled {
+                await presentation.sendBytes(data)
+                try? await Task.sleep(for: Self.inputInterval)
+            }
+            guard let self, !Task.isCancelled, !closed, self.bridge === bridge else { return }
+            refreshPresentation()
+        }
     }
 
     @objc private func updateFonts() {
@@ -122,6 +199,7 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
         ]
         input.font = monospaced
         sendButton.font = PilotTypography.font(size: 13)
+        restartButton.font = PilotTypography.font(size: 13)
         retryButton.font = PilotTypography.font(size: 13)
     }
 
@@ -129,6 +207,7 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
         guard !closed else { return }
         if active != isActive { generation += 1 }
         active = isActive
+        surface?.setPresentationActive(isActive)
         if active {
             _ = view
             presentation.start()
@@ -147,13 +226,34 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
 
     func focusPaneInput() {
         guard !closed, isViewLoaded, let window = view.window else { return }
+        if let surface { return TerminalPaneInputFocus.move(to: surface, in: window) }
         TerminalPaneInputFocus.move(to: presentation.isConnected && input.isEnabled ? input : nil, in: window)
     }
 
     @objc private func reconnect() {
         guard active, !closed else { return }
         generation += 1
+        if bridge?.isClosed == true { installSurface() }
         presentation.retry()
+    }
+
+    /// Ghostty reports a new size at once but resizes its screen up to 25 ms
+    /// later. A local program learns the size after that; a Drone told sooner
+    /// would redraw onto the old grid and leave stale, wrongly wrapped text.
+    private func surfaceGridDidChange(columns: UInt16, rows: UInt16) {
+        gridTask?.cancel()
+        gridTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.gridSettleTime)
+            guard let self, !Task.isCancelled, !closed else { return }
+            surfaceGrid = DroneResizeBody(columns: min(columns, DroneLimits.maxTerminalColumns),
+                                          rows: min(rows, DroneLimits.maxTerminalRows))
+            resizeRemoteTerminal()
+        }
+    }
+
+    @objc private func startNewSession() {
+        guard active, !closed else { return }
+        pane.restartRemoteTerminal()
     }
 
     override func viewDidLayout() {
@@ -163,18 +263,48 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
 
     private func refreshPresentation(immediateRender: Bool = false) {
         guard isViewLoaded, !closed else { return }
-        statusLabel.stringValue = presentation.status
-        retryButton.isHidden = presentation.status == "Connecting…" || presentation.status == "Connected"
+        let displayLost = bridge?.isClosed == true
+        statusLabel.stringValue = displayLost ? "Display disconnected" : presentation.status
+        restartButton.isHidden = !presentation.hasEnded
+        retryButton.isHidden = !displayLost
+            && (presentation.hasEnded || presentation.status == "Connecting…" || presentation.status == "Connected")
         if !presentation.isConnected {
             resizeCoordinator.cancel()
             lastDimensions = nil
         }
-        if active { scheduleRenderOutput(immediate: immediateRender) }
+        if presentation.isConnected { surfaceHasConnected = true }
+        updateAccessHelp()
+        // Not `isHidden`: the surface must keep its size to report its grid.
+        surfaceContainer.alphaValue = surfaceHasConnected && accessHelp == nil ? 1 : 0
+        if active, surface == nil { scheduleRenderOutput(immediate: immediateRender) }
         updateControls()
         resizeRemoteTerminal()
     }
 
+    private func updateAccessHelp() {
+        guard presentation.needsTerminalAccess else {
+            accessHelp?.removeFromSuperview()
+            accessHelp = nil
+            return
+        }
+        guard accessHelp == nil else { return }
+        let help = DroneTerminalAccessView(droneName: nameLabel.stringValue, setupCommand: setupCommand)
+        help.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(help)
+        let width = help.widthAnchor.constraint(equalToConstant: 520)
+        // A preference only: it must not stop the pane or window from narrowing.
+        width.priority = .dragThatCannotResizeWindow
+        NSLayoutConstraint.activate([
+            width,
+            help.centerXAnchor.constraint(equalTo: scroll.centerXAnchor),
+            help.centerYAnchor.constraint(equalTo: scroll.centerYAnchor),
+            help.leadingAnchor.constraint(greaterThanOrEqualTo: view.leadingAnchor, constant: 16),
+        ])
+        accessHelp = help
+    }
+
     private func resizeRemoteTerminal() {
+        if surface != nil { return resizeRemoteToSurface() }
         guard active, presentation.isConnected, !closed, let font = output.font else { return }
         let characterWidth = font.maximumAdvancement.width
         let lineHeight = font.ascender - font.descender + font.leading
@@ -189,6 +319,20 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
         resizeCoordinator.resize { [weak self, presentation] in
             let resized = await presentation.resize(columns: columns, rows: rows)
             guard let self, lastDimensions == dimensions, !resized else { return }
+            lastDimensions = nil
+        }
+    }
+
+    /// The first resize of a connection also goes one row short and back, which
+    /// makes the worker's tmux client redraw the whole screen.
+    private func resizeRemoteToSurface() {
+        guard active, presentation.isConnected, !closed, let grid = surfaceGrid, grid != lastDimensions else { return }
+        let needsRedraw = lastDimensions == nil && grid.rows > 1
+        lastDimensions = grid
+        resizeCoordinator.resize { [weak self, presentation] in
+            if needsRedraw { _ = await presentation.resize(columns: grid.columns, rows: grid.rows - 1) }
+            let resized = await presentation.resize(columns: grid.columns, rows: grid.rows)
+            guard let self, lastDimensions == grid, !resized else { return }
             lastDimensions = nil
         }
     }
@@ -353,7 +497,13 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
         coalescedRenderTask = nil
         resizeCoordinator.cancel()
         presentation.onUpdate = nil
+        presentation.onRawOutput = nil
+        presentation.onBind = nil
         presentation.stop()
+        inputTask?.cancel()
+        gridTask?.cancel()
+        surface?.dispose()
+        bridge?.close()
         if isViewLoaded { updateControls() }
         NotificationCenter.default.removeObserver(self)
     }

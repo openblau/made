@@ -154,6 +154,7 @@ final class DroneLifecycleTests: XCTestCase {
         XCTAssertTrue(DroneFileSystem.hasMode(paths.launchAgent, mode: 0o644))
         let decoded = try PropertyListSerialization.propertyList(from: first, format: nil) as? NSDictionary
         XCTAssertEqual(decoded, DroneLaunchAgent.dictionary(paths: paths) as NSDictionary)
+        XCTAssertNotNil(DroneVersion.marketing.wholeMatch(of: /(0|[1-9]\d*)(\.(0|[1-9]\d*)){2}/))
         XCTAssertTrue(DroneVersion.report.contains("protocol 1"))
         XCTAssertTrue(DroneVersion.report.contains("execution opt-in"))
     }
@@ -253,13 +254,35 @@ final class DroneLifecycleTests: XCTestCase {
         XCTAssertThrowsError(try invalidReject.validate())
     }
 
-    func testFreshSetupLimitsPermissionsAndLeavesAgentToolsOptional() throws {
+    func testSetupReplacesOnlyTheFormerJobsOnlyDefault() throws {
         let paths = makePaths()
-        XCTAssertEqual(DronePermissionsPolicy.defaultNames, ["jobs"])
-        XCTAssertEqual(DronePermissionsPolicy.defaultPolicy, "jobs")
+        try paths.prepareInstallationDirectories()
+        func resolved(_ policy: String, installedBy version: String?, _ arguments: [String] = []) throws -> [String] {
+            let configured = paths.configured(workspace: nil, permissionsPolicy: policy)
+            try DroneFileSystem.writeAtomically(DroneLaunchAgent.encode(paths: configured), to: paths.launchAgent, mode: 0o644)
+            try? FileManager.default.removeItem(at: paths.current)
+            if let version {
+                try DroneFileSystem.replaceSymbolicLink(target: "releases/\(version)-\(UUID().uuidString)", at: paths.current)
+            }
+            return try DroneSetupOptions.parse(arguments).resolvedPermissions(paths: paths)
+        }
+        let defaults = DronePermissionsPolicy.defaultNames
+        XCTAssertEqual(try resolved("jobs", installedBy: "0.0.5.1"), defaults)
+        XCTAssertEqual(try resolved("jobs", installedBy: "0.0.5"), defaults)
+        // Anything else was chosen by the owner.
+        XCTAssertEqual(try resolved("jobs", installedBy: "0.0.6"), ["jobs"])
+        XCTAssertEqual(try resolved("jobs", installedBy: "0.0.10"), ["jobs"])
+        XCTAssertEqual(try resolved("jobs", installedBy: nil), ["jobs"])
+        XCTAssertEqual(try resolved("files,git", installedBy: "0.0.5.1"), ["files", "git"])
+        XCTAssertEqual(try resolved("jobs", installedBy: "0.0.5.1", ["--permissions", "jobs"]), ["jobs"])
+    }
+
+    func testFreshSetupAllowsTerminalsAndLeavesAgentToolsOptional() throws {
+        let paths = makePaths()
+        XCTAssertEqual(DronePermissionsPolicy.defaultPolicy, "terminal,jobs,files,git")
 
         let options = try DroneSetupOptions.parse(["--yes"])
-        XCTAssertEqual(try options.resolvedPermissions(paths: paths), ["jobs"])
+        XCTAssertEqual(try options.resolvedPermissions(paths: paths), DronePermissionsPolicy.defaultNames)
         XCTAssertNil(options.resolvedPort(paths: paths))
         XCTAssertNil(options.agentTools)
         XCTAssertFalse(options.shouldInstallAgentTools)

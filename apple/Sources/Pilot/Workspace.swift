@@ -847,7 +847,10 @@ final class Pane {
     /// Deletions perform it only after their save succeeds: a rollback cannot
     /// revive tmux, a fast command, an agent chat, or a capture session (#438).
     func prepareRuntimeTeardown() -> PaneRuntimeTeardown {
-        PaneRuntimeTeardown(paneID: id, kind: kind, terminalSession: kind.isTerminalTool ? terminalSession : nil)
+        PaneRuntimeTeardown(
+            paneID: id, kind: kind, terminalSession: kind.isTerminalTool ? terminalSession : nil,
+            parkedLocalSessionName: TerminalRunTargetStore.hasParkedLocalSession(paneID: id) ? persistentSessionName : nil
+        )
     }
 
     /// Suspends window-bound resources without destroying terminal execution.
@@ -861,7 +864,7 @@ final class Pane {
         Self.stopRuntimeResources(paneID: id, kind: kind, isDestructive: false)
     }
 
-    fileprivate static func stopRuntimeResources(paneID: UUID, kind paneKind: PaneKind, isDestructive: Bool) {
+    static func stopRuntimeResources(paneID: UUID, kind paneKind: PaneKind, isDestructive: Bool) {
         MainActor.assumeIsolated {
             switch paneKind {
             case .device, .simulator:
@@ -876,31 +879,13 @@ final class Pane {
             case .terminal, .agentChat:
                 if isDestructive {
                     TerminalFastCommandStore.removeCommand(for: paneID)
+                    TerminalRunTargetStore.remove(paneID: paneID)
                     AgentChatRegistry.shared.remove(paneID: paneID)
                 }
             case .browser, .editor:
                 break
             }
         }
-    }
-}
-
-/// A deleted pane's runtime, held by identifier rather than model so it stays
-/// valid after the save. Dropped unperformed when the save fails (#438).
-struct PaneRuntimeTeardown {
-    let paneID: UUID
-    let kind: PaneKind
-    fileprivate let terminalSession: (any PilotTerminalSession)?
-
-    @MainActor
-    func perform() {
-        // A placeholder may have started discovery while browsing device lists.
-        NewTabProbes.release(paneID: paneID, keeping: nil)
-        if let terminalSession {
-            TerminalSessionProvider.shared.invalidate(paneID: paneID, session: terminalSession)
-            Task { _ = await terminalSession.close() }
-        }
-        Pane.stopRuntimeResources(paneID: paneID, kind: kind, isDestructive: true)
     }
 }
 

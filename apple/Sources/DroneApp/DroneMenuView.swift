@@ -229,7 +229,13 @@ private struct DroneResourceMeters: View {
 private struct DronePairingCard: View {
     let model: DroneMenuModel
     let request: DroneApprovalSummary
-    @State private var selected = Set<String>()
+    @State private var selected: Set<String>
+
+    init(model: DroneMenuModel, request: DroneApprovalSummary) {
+        self.model = model
+        self.request = request
+        _selected = State(initialValue: Set(model.status.permissions))
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
@@ -249,7 +255,7 @@ private struct DronePairingCard: View {
                 Spacer()
                 Button("Reject") { respond(approve: false) }
                     .buttonStyle(.glass)
-                Button(selected.isEmpty ? "Pair Only" : "Pair & Grant") { respond(approve: true) }
+                Button(selected.isEmpty ? "Pair Without Access" : "Pair") { respond(approve: true) }
                     .buttonStyle(.glassProminent)
             }
         }

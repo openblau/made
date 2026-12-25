@@ -5,7 +5,9 @@ enum DronePermissionsPolicy {
     static let allNames = ["terminal", "jobs", "files", "git"]
     static let validNames = ["terminal", "jobs", "files", "git", "agent"]
     static let toolNames = ["files", "jobs", "git", "agent"]
-    static let defaultNames = ["jobs"]
+    /// Pairing is the gate; a paired Pilot can then use everything here. `agent`
+    /// stays opt-in because it lets jobs use the Drone's stored secrets.
+    static let defaultNames = allNames
     static let defaultPolicy = defaultNames.joined(separator: ",")
 
     /// Parses a comma-separated permission set or `"all"` into canonical
@@ -20,6 +22,26 @@ enum DronePermissionsPolicy {
               parts.allSatisfy({ validNames.contains($0) })
         else { throw DroneWorkerError.invalidArguments }
         return parts
+    }
+
+    /// Splits requested grants by the worker's own ceiling, which silently wins.
+    /// A missing or unreadable policy allows nothing, as in the worker.
+    static func partition(_ requested: [String], ceiling: String?) -> (allowed: [String], blocked: [String]) {
+        let ceiling = ceiling.flatMap { try? parse($0) } ?? []
+        return (requested.filter(ceiling.contains), requested.filter { !ceiling.contains($0) })
+    }
+
+    static func blockedGrantWarning(_ requested: [String], ceiling: String?) -> String? {
+        let blocked = partition(requested, ceiling: ceiling).blocked
+        guard !blocked.isEmpty else { return nil }
+        let current = ceiling.flatMap { try? parse($0) } ?? []
+        let needed = validNames.filter { current.contains($0) || requested.contains($0) }.joined(separator: ",")
+        return """
+        Warning: this Drone's settings allow \(current.isEmpty ? "nothing" : "only " + current.joined(separator: ",")), \
+        so these grants are blocked: \(blocked.joined(separator: ",")).
+        To allow them, run: drone setup --yes --permissions \(needed)
+        This restarts the worker and interrupts running jobs.
+        """
     }
 }
 

@@ -147,7 +147,7 @@ struct DroneMenuTests {
         )
         #expect(
             DroneWorkspaceResolver.installedPermissionsPolicy(launchAgentURL: paths.launchAgent)
-                == "jobs"
+                == DronePermissionsPolicy.defaultPolicy
         )
         #expect(
             DroneWorkspaceResolver.installedDisplayName(launchAgentURL: paths.launchAgent) == "Mini 1"
@@ -156,7 +156,7 @@ struct DroneMenuTests {
         let snapshot = await worker.read()
         #expect(snapshot.installed)
         #expect(snapshot.workspace?.path == defaultWorkspace.path)
-        #expect(snapshot.permissions == ["jobs"])
+        #expect(snapshot.permissions == DronePermissionsPolicy.defaultNames)
         #expect(snapshot.displayName == "Mini 1")
         #expect(!snapshot.bootstrapped)
         #expect(snapshot.bootstrapHarnessCount == 0)

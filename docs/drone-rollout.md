@@ -20,14 +20,15 @@ worker, workspace, and permissions in place until you apply changes.
 
 1. Click the radar in the menu bar and select **Set Up Drone**. Install `tmux`
    if prompted. Check the suggested name (defaults to this Mac's Computer
-   Name), workspace (`~/Developer/Drone`), and allowed operations (`jobs`).
+   Name), workspace (`~/Developer/Drone`), and allowed operations (terminals,
+   jobs, files, and Git).
    **Install & Start** installs the bundled worker and starts the per-user
    `app.blau.drone` LaunchAgent at login. Select **Install optional agent tools
    with Homebrew** to install the six agent tools. Credentials remain opt-in.
 2. In Pilot, open **Settings → Drones** and choose the worker. Compare the
-   code on both Macs. Approve in Pilot, then choose the permissions to grant
-   in Drone and click **Pair & Grant**. **Pair Only** gives a new Pilot no
-   execution permissions. Reject unexpected requests.
+   code on both Macs. Approve in Pilot, then click **Pair** in Drone. The Pilot
+   can use everything the Drone allows; clear a box first to allow it less.
+   Reject unexpected requests.
 3. Click the radar to check connected Pilot Macs, active jobs, open terminals,
    and system-wide CPU and memory usage. A sweep indicates running work,
    workspace sync, or recent output on an attached terminal. Reduce Motion
@@ -42,19 +43,23 @@ menu shows dashes until you update the worker.
 
 ## Quick bootstrap (one step)
 
-On a new worker running macOS 26 or later, install the Homebrew formula and start setup.
+In Pilot, open **Settings > Drones**, click **Copy Setup Command**, and paste it
+into Terminal on the other Mac, which needs macOS 26 or later and Homebrew:
 
 ```bash
-brew install joeblau/hb/drone && drone setup
+brew update && brew install joeblau/hb/drone && drone setup --yes --enroll <token>
 ```
 
-On an existing worker, let active jobs finish, then upgrade and refresh the
-LaunchAgent. The service runs its own copy of the binaries. For jobs only, run
+That installs or updates Drone, allows terminals, jobs, files, and Git, and pairs
+with that Pilot. There are no codes to compare and nothing to approve. The token is
+what proves the pairing, so treat it as a secret. On an existing Drone, let active
+jobs finish first, because the worker restarts. Requires Drone 0.0.6 or later.
 
-```bash
-brew update && brew upgrade joeblau/hb/drone && \
-  drone setup --no-pair --yes && drone pair --grant jobs
-```
+A Drone pane that is waiting for access offers the same command, and opens its
+terminal once the Drone allows it.
+
+To pair by comparing codes instead, run `drone setup` on the worker and choose
+**Pair** in Pilot.
 
 From this checkout, the installer also supports unattended setup.
 
@@ -63,8 +68,8 @@ sh packaging/install-drone.sh --no-pair --yes
 ```
 
 The CLI built from this checkout and the menu bar app both default to
-`~/Developer/Drone` with `jobs` only. Jobs run as your
-macOS user and can access files outside that folder. Use `--name`,
+`~/Developer/Drone` and allow `terminal,jobs,files,git`. Terminals and jobs run as
+your macOS user and can access files outside that folder. Use `--name`,
 `--workspace`, and `--permissions` (or `BLAU_DRONE_NAME`,
 `BLAU_DRONE_WORKSPACE`, and `BLAU_DRONE_PERMISSIONS`) to choose other
 settings. Re-running setup preserves the installed name, workspace,
@@ -72,6 +77,20 @@ permissions, and listener port unless you override them with flags or
 environment variables. By default, Bonjour advertises this Mac's name, local
 hostname, model, and chip as untrusted discovery hints so Pilot can tell
 machines apart before pairing.
+
+Pairing is the only gate. A paired Pilot can use whatever the Drone allows, and
+keeps up when you change that with `--permissions`. To allow one Pilot less, use
+`drone pair --grant`, `drone grant`, or `drone revoke-grants`; that choice then
+stays as you set it. `agent` is never on by default because it lets jobs use stored
+secrets.
+
+Before 0.0.6 a Drone allowed only jobs by default, and so did each pairing. Setup
+moves a Drone that still has that default to the new one and says so. A pairing
+that was granted only jobs then follows the Drone's settings, except for `agent`.
+To keep a Drone jobs-only, run `drone setup --permissions jobs`. Setup with
+`--enroll` adds the default operations to whatever is already allowed.
+`drone enroll <token> --grant <list>` changes only the pairing, and warns when the
+Drone's settings block a requested grant.
 
 Setup checks for `tmux`, starts the per-user LaunchAgent, runs health checks
 and offers pairing. Verify the code before granting access. Use `--no-pair`
@@ -203,12 +222,11 @@ with no workspace flag and no `BLAU_DRONE_WORKSPACE` installs the service with
 execution disabled.
 
 `BLAU_DRONE_WORKSPACE` registers the root used by typed workspace operations.
-`BLAU_DRONE_PERMISSIONS` is the owner-configured ceiling for local grants; it
-does not authorize every paired controller. Terminals and process jobs
+`BLAU_DRONE_PERMISSIONS` is the owner-configured ceiling: what a paired controller
+can use unless it was granted less. Terminals and process jobs
 intentionally run with the worker user's authority; they are not an OS sandbox.
-Use trusted controllers and grant only the capabilities required for the
-controlled rollout. Non-tool operations need an explicit per-controller grant,
-and typed tool calls additionally need a worker-issued lease from the local
+Pair only Macs you trust, and narrow the ceiling where a Drone should do less.
+Typed tool calls additionally need a worker-issued lease from the local
 approval/control path. The hardening and recovery checklist remains a
 prerequisite for broader rollout. Installation creates a per-user `app.blau.drone` LaunchAgent with
 `RunAtLoad`, crash supervision, restart throttling, private state directories,
@@ -228,7 +246,7 @@ or unmanaged shell loop.
    connections traverse the identical pinned Noise IK TCP code path with no
    hardcoded IPs. Discovery and DNS names are only reachability hints and are
    never identity or authorization.
-3. For jobs only, run `drone pair --grant jobs` on the worker before choosing
+3. Run `drone pair` on the worker before choosing
    **Pair** in Pilot. Interactive `drone setup` already waits for pairing.
    Compare the code on that Mac with the code in its **Saved Drones** row.
    If they match, type **y** on the worker and click **Approve** in Pilot.
@@ -236,23 +254,58 @@ or unmanaged shell loop.
    minutes. An older build on either Mac can limit this to eight seconds.
 4. For manual/scripted pairing, compare the verification code printed by
    `drone pairings` on the worker and approve on both sides: **Approve** in
-   Pilot and `drone approve <request-id>` (or `drone approve <request-id> --grant all`)
-   on the worker. Use `drone reject` or **Reject** for an unexpected identity.
+   Pilot and `drone approve <request-id>` on the worker. Add `--grant <list>` to
+   allow that Pilot less than the Drone's settings do. Use `drone reject` or **Reject** for an unexpected identity.
    A changed key requires a fresh approval and never replaces the old pin
    implicitly.
 5. Run `drone status` and check for **Connected** in Pilot. To recover from
-   interrupted pairing or **Unauthorized**, leave `drone pair --grant jobs`
+   interrupted pairing or **Unauthorized**, leave `drone pair`
    running on the worker, or restart it if it exited. Choose **Pair Again**
    on its saved row and compare the codes again. The saved identity stays
    in place. If Pilot reports **Identity changed**, verify the Mac separately.
    **Rescan** only refreshes discovery.
-   Opening a remote terminal also requires `terminal` permission.
 
 Each Pilot/controller and worker has independent key material in
 Keychain-protected storage. No fleet-wide key exists. Private keys and provider credentials must not be copied between workers or to
 Pilot. Registry and Bonjour metadata are separate from command output. Treat
 job output and file/diff results as sensitive: arbitrary executed programs can
 print secrets, and bounded output is not automatic redaction.
+
+## Choosing where a terminal runs
+
+The terminal toolbar and the Agent Chat composer have a **Run on** menu: Local
+(the default), Smart, then every paired Drone. Offline and draining Drones are
+listed but cannot be chosen.
+
+- **Raw terminals** move. The Fast Command, its Run and Stop buttons, and
+  anything typed go to the chosen Mac. The local tmux session keeps running and
+  returns when Local is chosen again. Leaving a Drone closes its session, after
+  a confirmation when a command may still be running.
+- **Agent Chat** stays on this Mac. Choosing a Drone opens a terminal there
+  beside the chat and starts the same agent's own CLI with the current draft.
+  Kimi Code has no option for a first message, so its draft stays in the
+  composer. Attachments are never sent.
+
+Smart considers connected Drones that are not draining, and prefers, in order: a
+Drone that is not busy or syncing, one with a recorded worktree for this project,
+the one used most recently for this project, the one used most recently at all,
+then the fleet's link ranking. Drones do not report free disk or memory, so those
+are not considered. Smart chooses again before a Fast Command if its Drone has
+disconnected or started draining.
+
+A Drone shell starts in the worker's workspace folder. Pilot then enters a folder
+with the project's name if one exists there. It does not clone or sync the
+project: that needs a tool lease, which only the worker's owner can issue. The
+Drone also needs the `terminal` permission below, tmux, and the agent CLI
+installed and signed in. If the Drone has not allowed terminals, the pane shows
+the setup command to run there instead of a terminal.
+
+Pilot renders the remote terminal with Ghostty, so full-screen programs work.
+Ghostty can only run a local process, so its child is `nc` on a Unix socket in a
+private `0700` directory. Pilot accepts one connection from the same user and
+removes the socket. Terminal bytes from a Drone are untrusted: they cannot change
+the pane's saved folder or resolve links against this Mac's folders. As with
+`ssh`, a remote program can set the clipboard but not read it.
 
 ## Owner-approved controller permissions and central tools
 
@@ -276,8 +329,9 @@ of those controllers and a nonempty subset of `terminal,files,jobs,git,agent`
 granted explicitly because it allows spawning long-running agent CLIs with
 Keychain secret references under separate `DroneAgentResourceCaps`); it
 replaces that controller's non-tool grant set. The requested permissions must
-also be enabled by `BLAU_DRONE_PERMISSIONS`. Pairing, connection, and UI
-visibility do not create a grant. `revoke-grants` removes only the named
+also be enabled by `BLAU_DRONE_PERMISSIONS`. Approving a pairing grants everything
+enabled there unless the approval names less; connecting or appearing in a list
+grants nothing. `revoke-grants` removes only the named
 permissions from that controller and works while it is disconnected. Removing
 `terminal` denies new terminal requests, detaches its attachments, and stops
 output delivery without terminating detached shells.

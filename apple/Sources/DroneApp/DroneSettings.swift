@@ -16,8 +16,8 @@ struct DroneSettings: View {
         self.finish = finish
         _displayName = State(initialValue: model.status.displayName ?? model.computerName)
         _folder = State(initialValue: model.status.workspace ?? DroneWorkspaceResolver.defaultWorkspace())
-        let installed = model.status.permissions
-        _permissions = State(initialValue: Set(installed.isEmpty ? DronePermissionsPolicy.defaultNames : installed))
+        let current = (try? DroneSetupOptions().resolvedPermissions(paths: DronePaths())) ?? DronePermissionsPolicy.defaultNames
+        _permissions = State(initialValue: Set(current))
     }
 
     private static var tmuxAvailable: Bool {
@@ -63,7 +63,7 @@ struct DroneSettings: View {
                 Label("Allowed access", systemImage: "lock.shield")
                     .font(.headline)
                 DronePermissionPicker(options: options, selected: $permissions)
-                Text("You choose what to grant each Pilot when pairing. Jobs, agents and terminals run as your user and can access files outside this folder.")
+                Text("A paired Pilot can use these. Jobs, agents and terminals run as your user and can access files outside this folder.")
                     .font(.callout).foregroundStyle(.secondary)
             }
             .padding(LiquidGlassMetrics.Spacing.medium)

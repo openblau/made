@@ -244,10 +244,25 @@ final class PilotWorkspaceViewController: NSViewController {
                 self.focusSelectedPane()
             }
         }
+        // Renames the header, and lays out a pane a chat opened on a Drone.
+        destinationObserver = NotificationCenter.default.addObserver(
+            forName: .terminalDestinationDidChange, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let id = note.object as? UUID else { return }
+            MainActor.assumeIsolated {
+                guard let self, self.layoutView.workspace != nil, self.panes[id] != nil else { return }
+                self.refresh(isActive: self.active)
+                self.onSelectionChange?()
+            }
+        }
     }
     required init?(coder: NSCoder) { nil }
-    isolated deinit { returnObserver.map(NotificationCenter.default.removeObserver) }
+    isolated deinit {
+        returnObserver.map(NotificationCenter.default.removeObserver)
+        destinationObserver.map(NotificationCenter.default.removeObserver)
+    }
     private var returnObserver: NSObjectProtocol?
+    private var destinationObserver: NSObjectProtocol?
     override func loadView() {
         let canvas = RRBackgroundView(frame: layoutView.frame)
         view = canvas

@@ -22,6 +22,7 @@ struct TerminalFastCommand {
         let id = pane.id
         guard Self.running.insert(id).inserted else { return false }
         defer { Self.running.remove(id) }
+        await DroneRunTargets.refreshSmartTarget(for: pane)
         let session = provider.session(for: pane)
         if let local = session as? LocalTerminalSession {
             guard await PersistentTerminalSession.prepareForFastCommand(
@@ -207,9 +208,10 @@ final class TerminalFastCommandToolbarActions: NSView {
         guard window != nil else { return }
         refreshControls()
         let request = generation
-        let session = pane.terminalSession
         pollingTask = Task { [weak self] in
             while !Task.isCancelled {
+                // Read each time: the pane can move to a Drone and back.
+                guard let session = self?.pane.terminalSession else { return }
                 let activity = await session.foregroundActivity(unavailableActivity: .idle)
                 guard let self, generation == request, window != nil else { return }
                 if self.activity != activity {
@@ -273,10 +275,18 @@ final class TerminalFastCommandToolbarActions: NSView {
 final class TerminalFastCommandToolbarView: NSStackView {
     private let field: TerminalFastCommandToolbarField
     private let actions: TerminalFastCommandToolbarActions
+    private let target: DroneRunTargetButton
+    private static let preferredWidth: CGFloat = 560
 
     init(pane: Pane) {
         field = TerminalFastCommandToolbarField(pane: pane)
         actions = TerminalFastCommandToolbarActions(pane: pane)
+        target = DroneRunTargetButton(
+            workspace: { [weak pane] in pane?.workspace },
+            selection: { [weak pane] in pane?.runTarget ?? .local },
+            droneName: { [weak pane] in pane?.terminalDestination.droneName },
+            onPick: { [weak pane] in if let pane { DroneRunTargets.select($0, for: pane) } }
+        )
         super.init(frame: .zero)
         orientation = .horizontal
         alignment = .centerY
@@ -284,8 +294,18 @@ final class TerminalFastCommandToolbarView: NSStackView {
         // Leave room for the field's focus ring inside the toolbar's glass.
         edgeInsets = NSEdgeInsets(top: 4, left: 10, bottom: 4, right: 10)
         addArrangedSubview(field)
+        addArrangedSubview(target)
         addArrangedSubview(actions)
+        target.widthAnchor.constraint(lessThanOrEqualToConstant: 180).isActive = true
         actions.setContentCompressionResistancePriority(.required, for: .horizontal)
+        actions.setContentHuggingPriority(.required, for: .horizontal)
+        target.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        field.setContentHuggingPriority(.init(1), for: .horizontal)
+        // The toolbar sizes this item from its constraints. Ask for the full
+        // width even while the field is hidden, or it could never come back.
+        let preferred = widthAnchor.constraint(equalToConstant: Self.preferredWidth)
+        preferred.priority = .init(NSLayoutConstraint.Priority.dragThatCannotResizeWindow.rawValue - 10)
+        preferred.isActive = true
     }
 
     required init?(coder: NSCoder) { nil }
@@ -293,7 +313,10 @@ final class TerminalFastCommandToolbarView: NSStackView {
     override func layout() {
         // A required minimum on the text field makes AppKit break button
         // widths when the toolbar shrinks. Keep the same editor for expansion.
-        let fieldWidth = bounds.width - edgeInsets.left - edgeInsets.right - spacing - actions.preferredLength
+        guard bounds.width > 0 else { return super.layout() }
+        let available = bounds.width - edgeInsets.left - edgeInsets.right - actions.preferredLength - spacing
+        target.showsTitle = available >= 240
+        let fieldWidth = available - target.fittingSize.width - spacing
         let hideField = fieldWidth < 120
         if field.isHidden != hideField { field.isHidden = hideField }
         super.layout()

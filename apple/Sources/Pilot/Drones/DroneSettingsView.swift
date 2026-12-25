@@ -34,19 +34,20 @@ final class DroneSettingsViewController: NSViewController {
         let savedSection = NativeSettingsUI.group(savedHeading, box: saved)
         savedSection.toolTip = "Offline and unauthorized Drones stay listed. Pilot never substitutes Local when a Drone is unavailable."
         NativeSettingsUI.fillWidth(savedSection, in: body)
-        let copyAutoPair = NativeSettingsButton("Copy Enroll Command") { [weak self] in self?.copyAutoPairCommand() }
-        copyAutoPair.toolTip = "Copy a one-time command to run on any Drone Mac so it pairs automatically and reconnects across restarts."
+        let copyAutoPair = NativeSettingsButton("Copy Setup Command") { [weak self] in self?.copyAutoPairCommand() }
+        copyAutoPair.toolTip = "Copy a command that installs or updates Drone on another Mac, allows terminals, jobs, files, and Git, and pairs it "
+            + "with this Pilot. It restarts an existing Drone. It contains a secret token."
         let rotateAutoPair = NativeSettingsButton("Rotate Token…") { [weak self] in self?.confirmRotateAutoPairToken() }
         rotateAutoPair.toolTip = "Invalidate previously copied enrollment tokens for new Drones."
         autoPair.setRows([NativeSettingsUI.formRow(
-            "Fleet Auto-Pair",
+            "One-Command Setup",
             subtitle: autoPairStatus,
             icon: "key.radiowaves.forward",
             accessories: [copyAutoPair, rotateAutoPair]
         )])
-        let autoPairSection = NativeSettingsUI.group("Auto-Pair on Restart & Setup", box: autoPair)
+        let autoPairSection = NativeSettingsUI.group("Add a Drone", box: autoPair)
         NativeSettingsUI.fillWidth(autoPairSection, in: body)
-        let command = "drone pair --grant jobs"
+        let command = "drone pair"
         let commandLabel = NativeSettingsUI.label(command, selectable: true)
         commandLabel.usesMonospacedFont = true
         let copy = NativeSettingsButton("Copy Command") {
@@ -54,7 +55,7 @@ final class DroneSettingsViewController: NSViewController {
             NSPasteboard.general.setString(command, forType: .string)
         }
         let hint = NativeSettingsUI.label(
-            "On the Drone Mac, approve in the menu bar or run this command in Terminal for jobs only.",
+            "To pair by comparing codes instead, approve in the Drone menu bar app or run this command on the Drone Mac.",
             size: 11, color: .secondaryLabelColor
         )
         pairingHelp.setRows([NativeSettingsUI.formRow(commandLabel, subtitle: hint, icon: "terminal", accessories: [copy])])
@@ -127,7 +128,7 @@ final class DroneSettingsViewController: NSViewController {
         if let tag = store.activeFleetTag {
             autoPairStatus.stringValue = "Active (fleet \(tag)). Drones enrolled with your token auto-pair and reconnect on restart."
         } else {
-            autoPairStatus.stringValue = "Copy an enroll command to run once on each Drone Mac for zero-touch pairing across restarts."
+            autoPairStatus.stringValue = "Run one command on another Mac to install Drone, pair it, and use its terminal here. No codes to compare."
         }
         let available = store.availableCandidates
         pairingHelp.isHidden = !records.isEmpty && available.isEmpty && !rows.values.contains { $0.showsPairingHelp }

@@ -5,7 +5,7 @@ set -eu
 #
 # Usage:
 #   curl -fsSL https://blau.app/made/install-drone.sh | sh
-#   curl -fsSL https://blau.app/made/install-drone.sh | sh -s -- --workspace ~/Developer/Drone --permissions jobs
+#   curl -fsSL https://blau.app/made/install-drone.sh | sh -s -- --workspace ~/Developer/Drone
 #
 # Installs `drone`, `droned`, and `tmux` (via Homebrew when available, or via
 # SHA-256- and codesign-verified GitHub release archives), then runs `drone setup`
@@ -21,7 +21,7 @@ Usage: install-drone.sh [options]
 
 Options:
   -w, --workspace <dir>      Authorized workspace directory for Drone (default: ~/Developer/Drone)
-  -p, --permissions <list>   Permission ceiling (default: jobs, accepts terminal,jobs,files,git,agent or all)
+  -p, --permissions <list>   What a paired Pilot can use (default: terminal,jobs,files,git; also accepts agent)
   -n, --name <label>         Display name advertised in Pilot (default: this Mac's Computer Name)
       --install-agent-tools  Install the optional Homebrew agent tools
       --skip-brew-bundle     Skip agent tool installation and checks
@@ -268,7 +268,7 @@ if [ "$INSTALLED_VIA_BREW" -eq 1 ]; then
       agent_plist="${BLAU_DRONE_ROOT:-$HOME/Library}/LaunchAgents/${BLAU_DRONE_LABEL:-app.blau.drone}.plist"
       if [ ! -f "$agent_plist" ]; then
         if [ -z "$WORKSPACE" ] && [ -z "${BLAU_DRONE_WORKSPACE:-}" ]; then WORKSPACE="$HOME/Developer/Drone"; fi
-        if [ -z "$PERMISSIONS" ] && [ -z "${BLAU_DRONE_PERMISSIONS:-}" ]; then PERMISSIONS="jobs"; fi
+        if [ -z "$PERMISSIONS" ] && [ -z "${BLAU_DRONE_PERMISSIONS:-}" ]; then PERMISSIONS="terminal,jobs,files,git"; fi
       fi
       if [ "$AGENT_TOOLS" = "--install-agent-tools" ]; then
         AGENT_TOOLS=""

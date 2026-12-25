@@ -3,43 +3,6 @@ import GhosttyKit
 
 // MARK: - Metal Surface NSView
 
-enum GhosttyScrollModifiers {
-    /// `ghostty_input_scroll_mods_t` is a packed byte, not a keyboard-modifier
-    /// bitset. Bit 0 marks pixel-precise input and bits 1...3 contain momentum.
-    static func packedValue(precision: Bool, momentumPhase: NSEvent.Phase) -> Int32 {
-        let momentum: Int32 = switch momentumPhase {
-        case .began: Int32(GHOSTTY_MOUSE_MOMENTUM_BEGAN.rawValue)
-        case .stationary: Int32(GHOSTTY_MOUSE_MOMENTUM_STATIONARY.rawValue)
-        case .changed: Int32(GHOSTTY_MOUSE_MOMENTUM_CHANGED.rawValue)
-        case .ended: Int32(GHOSTTY_MOUSE_MOMENTUM_ENDED.rawValue)
-        case .cancelled: Int32(GHOSTTY_MOUSE_MOMENTUM_CANCELLED.rawValue)
-        case .mayBegin: Int32(GHOSTTY_MOUSE_MOMENTUM_MAY_BEGIN.rawValue)
-        default: Int32(GHOSTTY_MOUSE_MOMENTUM_NONE.rawValue)
-        }
-
-        return (precision ? 1 : 0) | (momentum << 1)
-    }
-}
-
-enum GhosttyCapturedMouseSelectionPolicy {
-    static let dragThreshold: Double = 3.0
-
-    static func shouldDeferPress(
-        isMouseCaptured: Bool,
-        modifierFlags: NSEvent.ModifierFlags
-    ) -> Bool {
-        isMouseCaptured && !modifierFlags.contains(.shift)
-    }
-
-    static func shouldBeginSelection(clickCount: Int, dragDistance: Double) -> Bool {
-        clickCount > 1 || dragDistance >= dragThreshold
-    }
-
-    static func selectionModifiers(from modifiers: ghostty_input_mods_e) -> ghostty_input_mods_e {
-        ghostty_input_mods_e(rawValue: modifiers.rawValue | GHOSTTY_MODS_SHIFT.rawValue)
-    }
-}
-
 /// An NSView that hosts a Ghostty terminal surface with Metal rendering.
 /// The surface creates its own Metal renderer using the NSView's layer.
 @MainActor
@@ -95,12 +58,20 @@ class GhosttyMetalView: NSView, CALayerDelegate {
     private var lastReportedSurfaceVisibility: Bool?
     private var deferredLeftMouseDown: DeferredLeftMouseDown?
     var linkState = GhosttyTerminalLinkState()
-    var currentWorkingDirectory: String { pane.currentDirectory }
+    /// Relative links on a Drone never resolve against a folder on this Mac.
+    var currentWorkingDirectory: String { rendersRemote ? "" : pane.currentDirectory }
+    private let rendersRemote: Bool
+    /// The grid Ghostty chose for the current size and font.
+    var onGridSizeChange: ((_ columns: UInt16, _ rows: UInt16) -> Void)?
+    private var reportedGrid: (columns: UInt16, rows: UInt16)?
     private var markedTextStorage = NSMutableAttributedString()
     private var hasActivePreedit = false
 
-    init(app: ghostty_app_t, pane: Pane) {
+    /// `remoteCommand` renders a Drone terminal: it replaces the pane's local
+    /// session, and nothing the remote shell reports changes local pane state.
+    init(app: ghostty_app_t, pane: Pane, remoteCommand: String? = nil) {
         self.pane = pane
+        rendersRemote = remoteCommand != nil
         super.init(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
         wantsLayer = true
         layer?.isOpaque = false
@@ -119,8 +90,14 @@ class GhosttyMetalView: NSView, CALayerDelegate {
         // Persistent tmux sessions can outlive Pilot, which makes app-scoped
         // pid files stale after relaunch. Workspace asks tmux for each pane's
         // root shell pid instead.
-        let bootstrap = pane.terminalSession.bootstrap(workingDirectory: persistedDirectory)
-        guard case .local(let persistentSessionCommand) = bootstrap else { return }
+        let persistentSessionCommand: String?
+        if let remoteCommand {
+            persistentSessionCommand = remoteCommand
+        } else {
+            let bootstrap = pane.terminalSession.bootstrap(workingDirectory: persistedDirectory)
+            guard case .local(let command) = bootstrap else { return }
+            persistentSessionCommand = command
+        }
         // With tmux, Ghostty launches the attach command directly, so the
         // user's shell starts once, inside tmux. The OSC 7 ZDOTDIR hook is
         // only for the plain-shell fallback: handing its per-launch temp
@@ -156,7 +133,12 @@ class GhosttyMetalView: NSView, CALayerDelegate {
             UInt(bitPattern: surface),
             handlers: GhosttyRuntime.SurfaceHandlers(
                 onNeedsDisplay: { [weak self] in Self.dispatchToMain { self?.needsDisplay = true } },
-                onWorkingDirectoryDidChange: { [weak self] pwd in Self.dispatchToMain { self?.pane.setCurrentDirectory(pwd) } },
+                onWorkingDirectoryDidChange: { [weak self] pwd in
+                    Self.dispatchToMain {
+                        guard let self, !self.rendersRemote else { return }
+                        self.pane.setCurrentDirectory(pwd)
+                    }
+                },
                 onBellDidRing: { [weak self] in Self.dispatchToMain { self?.pane.incrementBellCount() } },
                 onMouseShapeDidChange: { [weak self] shape in Self.dispatchToMain { self?.handleMouseShapeDidChange(shape) } },
                 onMouseOverLinkDidChange: { [weak self] url in Self.dispatchToMain { self?.handleMouseOverLinkDidChange(url) } },
@@ -178,6 +160,7 @@ class GhosttyMetalView: NSView, CALayerDelegate {
     @objc private func handleUserZoomDidChange() {
         guard let surface else { return }
         applySurfaceStyleIfNeeded(surface: surface)
+        reportGridSize(surface)
         needsDisplay = true
     }
 
@@ -535,6 +518,16 @@ class GhosttyMetalView: NSView, CALayerDelegate {
             contentScaleX: contentScaleX,
             contentScaleY: contentScaleY
         )
+        reportGridSize(surface)
+    }
+
+    private func reportGridSize(_ surface: ghostty_surface_t) {
+        guard let onGridSizeChange else { return }
+        let size = ghostty_surface_size(surface)
+        guard size.columns > 0, size.rows > 0,
+              reportedGrid?.columns != size.columns || reportedGrid?.rows != size.rows else { return }
+        reportedGrid = (size.columns, size.rows)
+        onGridSizeChange(size.columns, size.rows)
     }
 
     // Text accumulated during keyDown via insertText

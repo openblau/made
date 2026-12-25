@@ -95,7 +95,8 @@ struct DroneCLI {
            drone grant-tools <controller-uuid> <workspace-uuid> <files,jobs,git,agent> <seconds:1-900|1-3600>
            drone revoke <controller-uuid | --secrets>
 
-    New workers use ~/Developer/Drone and allow jobs only. Pairing requires approval
+    New workers use ~/Developer/Drone and let a paired Pilot use terminals, jobs, files,
+    and Git. Use --permissions to allow less, or to add agent. Pairing requires approval
     unless a Pilot controller is explicitly enrolled or trusted.
     Use --install-agent-tools to install the optional Homebrew bundle.
     """
@@ -153,12 +154,15 @@ struct DroneCLI {
             try runDoctorCommand(options: options, launchd: launchd)
         case "approve":
             let options = try parseUsage { try DroneApproveOptions.parse(tail) }
+            let grants = try options.grantPermissions
+                ?? DroneWorkspaceResolver.installedPermissionsPolicy(launchAgentURL: paths.launchAgent)
+                .map(DronePermissionsPolicy.parse)
             _ = try DroneControlClient(paths: paths).send(DroneControlRequest(
                 command: "approve",
                 requestID: options.requestID,
-                permissions: options.grantPermissions
+                permissions: grants
             ))
-            if let grants = options.grantPermissions {
+            if let grants {
                 print("approved \(options.requestID.uuidString) (granting \(grants.joined(separator: ",")) on connect)")
             } else {
                 print("approved \(options.requestID.uuidString)")
@@ -367,6 +371,8 @@ struct DroneCLI {
         let workspaceURL = try resolveSetupWorkspace(options: options, interactive: interactive)
         let permissionsList = try parseUsage { try options.resolvedPermissions(paths: paths) }
         let permissionsCSV = permissionsList.joined(separator: ",")
+        let previousPermissions = DroneWorkspaceResolver.installedPermissionsPolicy(launchAgentURL: paths.launchAgent)
+            .flatMap { try? DronePermissionsPolicy.parse($0) }
         let targetPaths = paths.configured(
             workspace: workspaceURL,
             permissionsPolicy: permissionsCSV,
@@ -428,6 +434,10 @@ struct DroneCLI {
             storedSecrets: storedSecrets,
             permissionsList: permissionsList
         )
+        if options.permissions == nil, let previousPermissions, Set(previousPermissions) != Set(permissionsList) {
+            print("Paired Pilots can now use \(permissionsCSV) (was \(previousPermissions.joined(separator: ","))).")
+            print("To undo: drone setup --permissions \(previousPermissions.joined(separator: ","))")
+        }
         if let enrolledRecord {
             _ = try? DroneControlClient(paths: targetPaths, timeout: 5).reloadTrustedControllers()
             let mode = enrolledRecord.enrollmentKeyBase64 != nil ? "auto-pair enrollment" : "pre-trusted key"
@@ -588,7 +598,15 @@ struct DroneCLI {
         let reloaded = (try? DroneControlClient(paths: paths, timeout: 5).reloadTrustedControllers()) != nil
         let verb = record.enrollmentKeyBase64 != nil ? "enrolled" : "trusted"
         let liveNote = reloaded ? " (applied to running worker)" : " (will apply when worker starts)"
-        print("\(verb) \(record.controllerID.uuidString) grants=\(record.permissions.joined(separator: ","))\(liveNote)")
+        let ceiling = FileManager.default.fileExists(atPath: paths.launchAgent.path)
+            ? DroneWorkspaceResolver.installedPermissionsPolicy(launchAgentURL: paths.launchAgent)
+            : paths.permissionsPolicy ?? DronePermissionsPolicy.defaultPolicy
+        let allowed = DronePermissionsPolicy.partition(record.permissions, ceiling: ceiling).allowed
+        let active = allowed.isEmpty ? "none" : allowed.joined(separator: ",")
+        print("\(verb) \(record.controllerID.uuidString) grants=\(active)\(liveNote)")
+        if let warning = DronePermissionsPolicy.blockedGrantWarning(record.permissions, ceiling: ceiling) {
+            FileHandle.standardError.write(Data((warning + "\n").utf8))
+        }
     }
 
     private func runUntrustCommand(controllerID: UUID) throws {

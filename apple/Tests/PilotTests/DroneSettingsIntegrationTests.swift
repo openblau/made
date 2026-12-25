@@ -118,7 +118,7 @@ final class DroneSettingsIntegrationTests: XCTestCase {
         func contains(_ text: String, _ row: NSView) -> Bool {
             descendants(of: row).compactMap { $0 as? NSTextField }.contains { $0.stringValue == text && !$0.isHiddenOrHasHiddenAncestor }
         }
-        XCTAssertTrue(contains("drone pair --grant jobs", controller.view))
+        XCTAssertTrue(contains("drone pair", controller.view))
         XCTAssertTrue(contains("Needs approval", first))
         XCTAssertFalse(contains(records[0].name, first))
         try button("Pair Again", first).performClick(nil)

@@ -92,11 +92,14 @@ struct DroneRegistryPersistence {
 }
 
 extension DroneStore {
-    static let defaultAutoPairGrants = "terminal,jobs,files,git,agent"
+    /// One command for a new, outdated, or restricted Drone: `brew install` also
+    /// upgrades, and enrolling through `setup` allows terminals and pairs.
+    static func autoPairCommand(token: String) -> String {
+        "brew update && brew install joeblau/hb/drone && drone setup --yes --enroll \(token)"
+    }
 
-    func autoPairCommand(grants: String = DroneStore.defaultAutoPairGrants) throws -> String {
-        let token = try fleetEnrollmentToken()
-        return "drone enroll \(token) --grant \(grants)"
+    func autoPairCommand() throws -> String {
+        Self.autoPairCommand(token: try fleetEnrollmentToken())
     }
 
     func fleetEnrollmentToken() throws -> String {

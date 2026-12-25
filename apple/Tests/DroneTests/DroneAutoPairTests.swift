@@ -116,6 +116,18 @@ struct DroneAutoPairTests {
         #expect(setupEnroll.enrollToken == token)
         #expect(setupEnroll.resolvedTrustedControllerSpec(environment: [:]) == token)
 
+        // The arguments `DroneStore.autoPairCommand(token:)` copies from Pilot.
+        let copied = try DroneSetupOptions.parse(["--yes", "--enroll", token])
+        #expect(copied.assumeYes && copied.enrollToken == token)
+        // It must allow terminals even on a restricted Drone, and keep `agent`.
+        let root = try makeTempDir("enroll-permissions")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let paths = DronePaths(environment: ["BLAU_DRONE_ROOT": root.path])
+        try paths.prepareInstallationDirectories()
+        let restricted = paths.configured(workspace: nil, permissionsPolicy: "jobs,agent")
+        try DroneFileSystem.writeAtomically(DroneLaunchAgent.encode(paths: restricted), to: paths.launchAgent, mode: 0o644)
+        #expect(try copied.resolvedPermissions(paths: paths) == ["terminal", "jobs", "files", "git", "agent"])
+
         let setupTrust = try DroneSetupOptions.parse(["--trust-controller=\(keyOnlySpec)"])
         #expect(setupTrust.trustController == keyOnlySpec)
 
@@ -129,6 +141,20 @@ struct DroneAutoPairTests {
         let cliEnroll = try DroneTrustedControllerCLIOptions.parse([token, "--grant", "all"], requireEnrollmentToken: true)
         #expect(cliEnroll.spec == token)
         #expect(cliEnroll.grantPermissions == DronePermissionsPolicy.allNames)
+    }
+
+    @Test func enrollmentWarnsWhenTheWorkerBlocksAGrant() throws {
+        let requested = ["terminal", "jobs", "files"]
+        let split = DronePermissionsPolicy.partition(requested, ceiling: "jobs,agent")
+        #expect(split.allowed == ["jobs"] && split.blocked == ["terminal", "files"])
+        let warning = try #require(DronePermissionsPolicy.blockedGrantWarning(requested, ceiling: "jobs,agent"))
+        #expect(warning.contains("allow only jobs,agent, so these grants are blocked: terminal,files."))
+        // The fix must keep what the Drone already allows.
+        #expect(warning.contains("drone setup --yes --permissions terminal,jobs,files,agent\n"))
+        #expect(DronePermissionsPolicy.blockedGrantWarning(requested, ceiling: "all") == nil)
+        // The worker reads a missing policy as no access.
+        #expect(DronePermissionsPolicy.partition(requested, ceiling: nil).allowed.isEmpty)
+        #expect(DronePermissionsPolicy.blockedGrantWarning(requested, ceiling: "")?.contains("allow nothing") == true)
     }
 
     @Test func trustedControllerStoreEnforcesPrivateModeAndRoundTrips() throws {

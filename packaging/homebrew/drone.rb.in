@@ -18,7 +18,7 @@ class Drone < Formula
         drone setup
 
       Or configure non-interactively:
-        drone setup --workspace ~/Developer/Drone --permissions jobs --no-pair --yes
+        drone setup --workspace ~/Developer/Drone --no-pair --yes
 
       After upgrading with Homebrew, re-run `drone setup --no-pair` (or `drone setup`) to refresh the service.
       To remove the service, run `drone uninstall` before `brew uninstall drone`.

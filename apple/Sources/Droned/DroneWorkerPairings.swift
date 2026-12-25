@@ -44,14 +44,22 @@ struct DroneWorkerPairings {
 }
 
 /// Durable, fail-closed storage for owner-approved per-controller grants.
+/// A controller granted everything the Drone allowed keeps following the Drone's
+/// settings when its owner changes them; a narrower grant stays as given.
 /// Short-lived tool leases are intentionally never stored here.
 struct DroneControllerGrantStore: Sendable {
     private static let schemaVersion = 1
     private static let maximumBytes = 64 * 1_024
     private static let fileName = "controller-grants.json"
-    private struct Record: Codable { let schemaVersion: Int; let grants: [String: [String]] }
+    /// `followers` is absent in files written before 0.0.6.
+    private struct Record: Codable {
+        let schemaVersion: Int
+        let grants: [String: [String]]
+        let followers: [String]?
+    }
     struct LoadResult: Sendable {
         let grants: [UUID: DroneControllerPermissions]
+        var followers: Set<UUID> = []
         let quarantinedCount: Int
         let storageError: Bool
 
@@ -63,7 +71,7 @@ struct DroneControllerGrantStore: Sendable {
     }
 
     private enum DecodeOutcome {
-        case decoded([UUID: DroneControllerPermissions])
+        case decoded([UUID: DroneControllerPermissions], followers: Set<UUID>)
         case corrupt
         case pairingStorageError
     }
@@ -92,9 +100,11 @@ struct DroneControllerGrantStore: Sendable {
             quarantineFile()
             return LoadResult(grants: [:], quarantinedCount: max(quarantined + 1, existingQuarantineCount()))
         }
-        switch decodeGrants(record.grants, pairingStore: pairingStore, ceiling: ceiling) {
-        case .decoded(let decoded):
-            return LoadResult(grants: decoded, quarantinedCount: quarantined)
+        switch decodeGrants(record, pairingStore: pairingStore, ceiling: ceiling) {
+        case .decoded(let decoded, let followers):
+            var result = LoadResult(grants: decoded, quarantinedCount: quarantined)
+            result.followers = followers
+            return result
         case .corrupt:
             quarantineFile()
             return LoadResult(grants: [:], quarantinedCount: max(quarantined + 1, existingQuarantineCount()))
@@ -104,7 +114,7 @@ struct DroneControllerGrantStore: Sendable {
         }
     }
 
-    func save(_ grants: [UUID: DroneControllerPermissions]) throws {
+    func save(_ grants: [UUID: DroneControllerPermissions], followers: Set<UUID>) throws {
         try DroneFileSystem.ensurePrivateDirectory(directory)
         var encodedGrants: [String: [String]] = [:]
         encodedGrants.reserveCapacity(grants.count)
@@ -112,16 +122,19 @@ struct DroneControllerGrantStore: Sendable {
             encodedGrants[controllerID.uuidString] = Self.permissionNames(for: permissions)
         }
         let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        let data = try encoder.encode(Record(schemaVersion: Self.schemaVersion, grants: encodedGrants))
+        let data = try encoder.encode(Record(
+            schemaVersion: Self.schemaVersion, grants: encodedGrants, followers: followers.map(\.uuidString).sorted()
+        ))
         guard data.count <= Self.maximumBytes else { throw DroneWorkerError.operationFailed }
         try DroneFileSystem.writeAtomically(data, to: fileURL, mode: 0o600)
     }
 
     private func decodeGrants(
-        _ raw: [String: [String]], pairingStore: DronePairingStore, ceiling: DroneControllerPermissions
+        _ record: Record, pairingStore: DronePairingStore, ceiling: DroneControllerPermissions
     ) -> DecodeOutcome {
         var result: [UUID: DroneControllerPermissions] = [:]
-        for (key, names) in raw {
+        var followers: Set<UUID> = []
+        for (key, names) in record.grants {
             guard let controllerID = UUID(uuidString: key), !names.isEmpty,
                   names.count <= DronePermissionsPolicy.validNames.count, Set(names).count == names.count
             else { return .corrupt }
@@ -143,10 +156,18 @@ struct DroneControllerGrantStore: Sendable {
                 return .pairingStorageError
             }
             guard pinned else { continue }
+            // Before 0.0.6 a grant of only jobs was the default, which Pilot's own
+            // instructions repeated, so it says nothing about the owner's intent.
+            if let saved = record.followers {
+                if saved.contains(key) { followers.insert(controllerID); permissions = ceiling }
+            } else if permissions == .jobs {
+                permissions = ceiling.subtracting(.agent)
+                if permissions == ceiling { followers.insert(controllerID) }
+            }
             let clamped = permissions.intersection(ceiling)
             if !clamped.isEmpty { result[controllerID] = clamped }
         }
-        return .decoded(result)
+        return .decoded(result, followers: followers)
     }
 
     private static func permissionNames(for permissions: DroneControllerPermissions) -> [String] {
@@ -220,6 +241,7 @@ extension DroneWorkerService {
         pairingStore: DronePairingStore,
         ceiling: DroneControllerPermissions,
         controllerGrants: inout [UUID: DroneControllerPermissions],
+        followers: inout Set<UUID>,
         grantStore: DroneControllerGrantStore,
         transport: DroneLANTransport
     ) -> (trustedGrants: [UUID: DroneControllerPermissions], storageFailed: Bool) {
@@ -248,6 +270,7 @@ extension DroneWorkerService {
             }
             let clamped = trustedPermissionSet(from: record.permissions).intersection(ceiling)
             trustedGrants[record.controllerID] = clamped
+            if clamped == ceiling, !ceiling.isEmpty, followers.insert(record.controllerID).inserted { grantsModified = true }
             if !clamped.isEmpty {
                 let merged = (controllerGrants[record.controllerID] ?? []).union(clamped).intersection(ceiling)
                 if controllerGrants[record.controllerID] != merged {
@@ -258,7 +281,7 @@ extension DroneWorkerService {
         }
         if grantsModified {
             do {
-                try grantStore.save(controllerGrants)
+                try grantStore.save(controllerGrants, followers: followers)
             } catch {
                 storageFailed = true
             }

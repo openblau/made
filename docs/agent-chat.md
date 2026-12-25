@@ -590,6 +590,10 @@ says so.
 
 ## Known gaps
 
+- Agent Chat itself cannot run on a Drone. ACP needs a byte-clean stdio channel
+  and Drone terminals are PTYs, so **Run on** starts the agent's terminal
+  interface there instead. See
+  [Choosing where a terminal runs](drone-rollout.md#choosing-where-a-terminal-runs).
 - Agents are stopped when their pane is deleted. On quit, closing stdin is what
   ends them; adapters exit on EOF.
 - Slash commands are not exposed yet.

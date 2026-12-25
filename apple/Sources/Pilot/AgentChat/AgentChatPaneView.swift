@@ -30,6 +30,15 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
     /// Asks before Auto-approve turns on; tests replace the sheet.
     var confirmAutoApprove: @MainActor (ChatAgent) async -> Bool = { _ in false }
     private let attachmentButton = NSButton()
+    /// This chat always runs on this Mac; a Drone opens the agent's own
+    /// terminal interface beside it. ACP needs a byte-clean remote stdio
+    /// channel, which the Drone protocol does not have.
+    private(set) lazy var runTargetButton = DroneRunTargetButton(
+        workspace: { [weak self] in self?.pane.workspace },
+        selection: { .local },
+        onPick: { [weak self] in self?.runOnDrone($0) }
+    )
+    private var handoffTask: Task<Void, Never>?
     private let attachmentStrip = AgentChatAttachmentStrip()
     private let composerStatus = NSTextField(wrappingLabelWithString: "")
     private let modelLabel = NSTextField(labelWithString: "")
@@ -209,12 +218,14 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         stopButton.target = self
         stopButton.action = #selector(stopClicked)
         stopButton.isHidden = true
-        let controls = NSStackView(views: [attachmentButton, modelLabel, composerSpacer, spinner, conversationMenuButton,
+        let controls = NSStackView(views: [attachmentButton, runTargetButton, modelLabel, composerSpacer, spinner, conversationMenuButton,
                                            modelPicker.trigger, stopButton, sendButton])
         controls.orientation = .horizontal
         controls.alignment = .centerY
         controls.spacing = 8
         composerControls = controls
+        runTargetButton.contentTintColor = AgentChatPalette.color(.textMuted)
+        runTargetButton.setAccessibilityIdentifier("agent-chat.run-target")
         for (control, size) in [(attachmentButton, NSSize(width: 28, height: 32)), (conversationMenuButton, NSSize(width: 18, height: 28)),
                                 (stopButton, NSSize(width: 28, height: 28)), (sendButton, NSSize(width: 32, height: 32))] as [(NSView, NSSize)] {
             control.widthAnchor.constraint(equalToConstant: size.width).isActive = true
@@ -453,6 +464,9 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         // Keep the provider and send action usable in narrow split panes.
         let compact = composerCard.bounds.width < 240 * scale
         composerSpacer.isHidden = compact
+        // The model name matters more than this shortcut in a narrow pane.
+        runTargetButton.isHidden = composerCard.bounds.width < 340 * scale
+        runTargetButton.showsTitle = composerCard.bounds.width >= 440 * scale
         autoApproveControl.update(compact: compact)
         spinner.isHidden = compact || (session.phase != .starting && session.phase != .prompting)
         if compactComposer != compact {
@@ -763,6 +777,36 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
             session.send()
         }
         renderAndObserve()
+    }
+
+    /// Clears the draft only once the Drone's agent has started with it.
+    private func runOnDrone(_ target: TerminalRunTarget) {
+        guard target != .local, handoffTask == nil else { return }
+        onSelect?()
+        let draft = composer.string
+        session.draft = draft
+        session.composerError = nil
+        runTargetButton.isEnabled = false
+        handoffTask = Task { [weak self] in
+            guard let self else { return }
+            let result = await DroneRunTargets.handOff(
+                agent: session.agent, draft: draft, hasAttachments: !session.attachments.isEmpty, to: target, from: pane
+            )
+            handoffTask = nil
+            runTargetButton.isEnabled = true
+            guard !closed else { return }
+            switch result {
+            case .success(true):
+                if session.draft == draft { session.draft = "" }
+            case .success(false):
+                if !draft.isEmpty {
+                    session.composerError = "\(session.agent.displayName) opened on the Drone, but it can't take a first message. Paste your draft there."
+                }
+            case .failure(let failure):
+                session.composerError = failure.message
+            }
+            renderAndObserve()
+        }
     }
 
     /// On asks first (Cancel reverts the switch); off applies at once.
