@@ -306,12 +306,17 @@ enum DroneRunTargets {
 
 /// The Run On dropdown: Local, Smart, then every paired Drone.
 @MainActor
-final class DroneRunTargetButton: NSPopUpButton, NSMenuDelegate {
+final class DroneRunTargetButton: NSPopUpButton, NSPopoverDelegate {
     var selection: () -> TerminalRunTarget
     var onPick: (TerminalRunTarget) -> Void
     private let store: DroneStore
     private let droneName: () -> String?
     private let workspace: () -> Workspace?
+    private var face: Face?
+    /// A copy ends before it would show 100%.
+    let percentage = RollingNumberView(digits: 2, suffix: "%", font: PilotTypography.font(size: 12, weight: .medium))
+    /// Room for the longest usual title and the percentage.
+    static let maximumWidth: CGFloat = 240
     var showsTitle = true { didSet { if oldValue != showsTitle { refresh() } } }
 
     init(
@@ -332,9 +337,10 @@ final class DroneRunTargetButton: NSPopUpButton, NSMenuDelegate {
         lineBreakMode = .byTruncatingTail
         (cell as? NSPopUpButtonCell)?.arrowPosition = .arrowAtBottom
         setAccessibilityIdentifier("terminal.run-target")
-        let menu = NSMenu()
-        menu.delegate = self
-        self.menu = menu
+        // Only holds the button's title; the list is a popover.
+        menu = NSMenu()
+        percentage.isHidden = true
+        addSubview(percentage)
         refresh()
         for name in [Notification.Name.terminalDestinationDidChange, .cockpitUIZoomDidChange, .droneCopyProgressDidChange] {
             NotificationCenter.default.addObserver(self, selector: #selector(refresh), name: name, object: nil)
@@ -344,27 +350,63 @@ final class DroneRunTargetButton: NSPopUpButton, NSMenuDelegate {
     required init?(coder: NSCoder) { nil }
     isolated deinit { NotificationCenter.default.removeObserver(self) }
 
-    /// A pull-down draws its first item as the button's title.
+    /// What the button shows besides the percentage.
+    private struct Face: Equatable { var title: String, symbol: String, isCopying: Bool, font: NSFont }
+
     @objc func refresh() {
-        var (title, symbol) = presentation
-        var help = "Run on: \(title)"
-        if selection() != .local, let progress = DroneCopyStatus.shared.progress(drone: droneName(), folder: workspace()?.effectiveRootPath) {
-            help = "Copying this project to \(droneName() ?? "the Drone"): \(progress.summary())"
-            title += " · \(progress.percent)%"
+        let (title, symbol) = presentation
+        let progress = selection() == .local ? nil
+            : DroneCopyStatus.shared.progress(drone: droneName(), folder: workspace()?.effectiveRootPath)
+        let font = PilotTypography.font(size: 12, weight: .medium)
+        // Only the digits change during a copy; the title stays where it is.
+        let next = Face(title: showsTitle ? title : "", symbol: symbol, isCopying: showsTitle && progress != nil, font: font)
+        if next != face {
+            face = next
+            show(next)
         }
-        font = PilotTypography.font(size: 12, weight: .medium)
-        let item = NSMenuItem(title: showsTitle ? title : "", action: nil, keyEquivalent: "")
-        item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        if let progress { percentage.show(progress.percent, animated: !percentage.isHidden && AgentChatMotion.animatesTransitions(in: self)) }
+        toolTip = progress.map { "Copying this project to \(droneName() ?? "the Drone"): \($0.summary())" } ?? "Run on: \(title)"
+        setAccessibilityLabel("Run on")
+        setAccessibilityValue(progress.map { "\(title) · \($0.percent)%" } ?? title)
+    }
+
+    /// A pull-down draws its first item as the button's title.
+    private func show(_ face: Face) {
+        font = face.font
+        percentage.font = face.font
+        let item = NSMenuItem(title: face.title, action: nil, keyEquivalent: "")
+        item.image = NSImage(systemSymbolName: face.symbol, accessibilityDescription: nil)
+        if face.isCopying { item.attributedTitle = copyingTitle(face) }
         if let menu {
             if menu.items.isEmpty { menu.addItem(item) } else {
                 menu.removeItem(at: 0)
                 menu.insertItem(item, at: 0)
             }
         }
-        toolTip = help
-        setAccessibilityLabel("Run on")
-        setAccessibilityValue(title)
         invalidateIntrinsicContentSize()
+        needsLayout = true
+    }
+
+    /// The title with an empty space at its end, where `percentage` goes.
+    private func copyingTitle(_ face: Face) -> NSAttributedString {
+        let title = NSMutableAttributedString(string: face.title + " · ")
+        let space = NSTextAttachment()
+        space.image = NSImage(size: NSSize(width: percentage.size.width, height: 1))
+        space.bounds = NSRect(x: 0, y: 0, width: percentage.size.width, height: 1)
+        title.append(NSAttributedString(attachment: space))
+        title.addAttributes([.font: face.font, .foregroundColor: NSColor.labelColor], range: NSRange(location: 0, length: title.length))
+        return title
+    }
+
+    override func layout() {
+        super.layout()
+        guard let face, face.isCopying, let area = cell?.titleRect(forBounds: bounds) else { return percentage.isHidden = true }
+        let end = copyingTitle(face).size().width
+        // A title that does not fit ends in "…" instead.
+        percentage.isHidden = end > area.width + 1
+        let size = percentage.size
+        percentage.frame = NSRect(x: area.minX + end - size.width, y: firstBaselineOffsetFromTop - percentage.firstBaselineOffsetFromTop,
+                                  width: size.width, height: size.height)
     }
 
     private var presentation: (title: String, symbol: String) {
@@ -375,34 +417,50 @@ final class DroneRunTargetButton: NSPopUpButton, NSMenuDelegate {
         }
     }
 
-    func menuNeedsUpdate(_ menu: NSMenu) {
-        while menu.items.count > 1 { menu.removeItem(at: 1) }
-        targetItems().forEach(menu.addItem)
+    // MARK: Dropdown
+
+    var list: DroneRunTargetList {
+        DroneRunTargetList(store: store, workspace: workspace(), current: selection()) { [store] in store.runningJobs(on: $0) }
     }
 
-    func targetItems() -> [NSMenuItem] {
-        let current = selection()
-        func item(_ title: String, _ symbol: String, _ target: TerminalRunTarget, enabled: Bool) -> NSMenuItem {
-            let item = ShellMenuItem(title, enabledWhen: { enabled }) { [weak self] in self?.onPick(target) }
-            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
-            item.state = current == target ? .on : .off
-            return item
-        }
-        let smart = store.smartCandidate(for: workspace())
-        var items = [
-            item("Local", "laptopcomputer", .local, enabled: true),
-            item("Smart" + (smart.map { " — \($0.name)" } ?? " — No Drone Available"), "sparkles", .smart, enabled: smart != nil),
-            .separator(),
-        ]
-        if store.records.isEmpty {
-            let empty = NSMenuItem(title: "No Paired Drones", action: nil, keyEquivalent: "")
-            empty.isEnabled = false
-            items.append(empty)
-        }
-        for record in store.records {
-            let note = store.runTargetNote(for: record.id).map { " — \($0)" } ?? ""
-            items.append(item(record.name + note, "macmini", .drone(record.id), enabled: store.canRun(on: record.id)))
-        }
-        return items
+    private(set) var popover: NSPopover?
+    /// The click that closed the list must not open it again.
+    private var closingClick: TimeInterval?
+
+    override func mouseDown(with event: NSEvent) {
+        guard isEnabled, closingClick != event.timestamp else { return }
+        toggleList()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        // Space, Return, and the arrows open it, as they do a menu.
+        if [36, 49, 125, 126].contains(event.keyCode) { toggleList() } else { super.keyDown(with: event) }
+    }
+
+    override func performClick(_ sender: Any?) { if isEnabled { toggleList() } }
+    override func accessibilityPerformPress() -> Bool { performClick(nil); return isEnabled }
+    override func accessibilityPerformShowMenu() -> Bool { accessibilityPerformPress() }
+
+    private func toggleList() {
+        if let popover { return popover.close() }
+        let picker = DroneRunTargetPicker(
+            content: { [weak self] in self?.list ?? DroneRunTargetList(sections: []) },
+            onPick: { [weak self] in self?.onPick($0) },
+            onAdd: { NSApp.sendAction(#selector(PilotAppDelegate.showDroneSettings(_:)), to: nil, from: nil) }
+        )
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.hasFullSizeContent = true
+        popover.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        popover.contentViewController = picker
+        popover.delegate = self
+        picker.onDismiss = { [weak popover] in popover?.close() }
+        self.popover = popover
+        popover.show(relativeTo: bounds, of: self, preferredEdge: isFlipped ? .maxY : .minY)
+    }
+
+    func popoverWillClose(_ notification: Notification) {
+        closingClick = NSApp.currentEvent.flatMap { $0.type == .leftMouseDown ? $0.timestamp : nil }
+        popover = nil
     }
 }

@@ -296,7 +296,7 @@ final class TerminalFastCommandToolbarView: NSStackView, PilotSelfBezeledToolbar
         spacing = 8
         addArrangedSubview(Self.capsule([field, actions]))
         addArrangedSubview(Self.capsule([target]))
-        target.widthAnchor.constraint(lessThanOrEqualToConstant: 180).isActive = true
+        target.widthAnchor.constraint(lessThanOrEqualToConstant: DroneRunTargetButton.maximumWidth).isActive = true
         actions.setContentCompressionResistancePriority(.required, for: .horizontal)
         actions.setContentHuggingPriority(.required, for: .horizontal)
         target.setContentHuggingPriority(.defaultHigh, for: .horizontal)

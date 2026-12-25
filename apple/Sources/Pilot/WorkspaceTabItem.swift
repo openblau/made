@@ -32,6 +32,7 @@ final class PilotPaneTab: NSView, NSDraggingSource, PilotAccessibilityRefreshabl
     var onDrop: ((WorkspacePaneDragPayload) -> Bool)?
     var contextMenuProvider: (() -> NSMenu)?
     private let title = NSTextField(labelWithString: "")
+    private let droneBadge = PaneDroneBadge()
     private let status = NSTextField(labelWithString: "")
     private let closeButton: ShellActionButton
     private let hideButton: ShellActionButton
@@ -46,13 +47,14 @@ final class PilotPaneTab: NSView, NSDraggingSource, PilotAccessibilityRefreshabl
         let kind: PaneKind
         let isChoosingMode: Bool
         let title: String
+        let drone: String?
         let isCollapsed: Bool
         let zoom: Double
     }
     private var contentSignature: ContentSignature?
     private var downPoint: NSPoint?
     private var statusTask: Task<Void, Never>?
-    private var pathObserver: NSObjectProtocol?
+    private var observers: [NSObjectProtocol] = []
 
     init(pane: Pane, payload: WorkspacePaneDragPayload) {
         self.pane = pane
@@ -60,15 +62,16 @@ final class PilotPaneTab: NSView, NSDraggingSource, PilotAccessibilityRefreshabl
         closeButton = ShellActionButton("", symbol: "xmark", perform: {})
         hideButton = ShellActionButton("", symbol: "eye.slash", perform: {})
         super.init(frame: .zero)
-        // The new-tab path isn't observable, so the launcher posts each step.
+        // The new-tab path and where a terminal runs aren't observable, so
+        // each change is posted.
         // `object` matching is by identity and a bridged UUID is a new object
         // each time, so filter on the ID instead.
         let paneID = pane.id
-        pathObserver = NotificationCenter.default.addObserver(
-            forName: .paneOpeningPathDidChange, object: nil, queue: .main
-        ) { [weak self] note in
-            guard (note.object as? UUID) == paneID else { return }
-            MainActor.assumeIsolated { self?.refresh() }
+        observers = [Notification.Name.paneOpeningPathDidChange, .terminalDestinationDidChange].map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                guard (note.object as? UUID) == paneID else { return }
+                MainActor.assumeIsolated { self?.refresh() }
+            }
         }
         wantsLayer = true
         layer?.cornerRadius = Self.preferredHeight / 2
@@ -107,9 +110,13 @@ final class PilotPaneTab: NSView, NSDraggingSource, PilotAccessibilityRefreshabl
         accessorySpacerWidth = accessorySpacer.widthAnchor.constraint(equalToConstant: 0)
         accessorySpacerWidth.isActive = true
         accessorySpacer.isHidden = true
-        row = shellStack([closeButton, icon, title, status, accessorySpacer, hideButton], orientation: .horizontal, spacing: 4)
+        let space = NSView()
+        space.setContentHuggingPriority(.init(1), for: .horizontal)
+        space.setContentCompressionResistancePriority(.init(1), for: .horizontal)
+        row = shellStack([closeButton, icon, title, droneBadge, space, status, accessorySpacer, hideButton], orientation: .horizontal, spacing: 4)
         row.distribution = .fill
         row.detachesHiddenViews = true
+        row.setCustomSpacing(8, after: title)
         // During collapse the glass can become narrower than its hidden
         // controls. Let the row keep its intrinsic width until expanded.
         addSubview(row)
@@ -124,7 +131,7 @@ final class PilotPaneTab: NSView, NSDraggingSource, PilotAccessibilityRefreshabl
             row.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -inset)
         ])
         title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        title.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        title.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         status.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
         registerForDraggedTypes([NSPasteboard.PasteboardType(UTType.pilotPane.identifier)])
         setAccessibilityElement(true)
@@ -135,14 +142,14 @@ final class PilotPaneTab: NSView, NSDraggingSource, PilotAccessibilityRefreshabl
     required init?(coder: NSCoder) { nil }
     isolated deinit {
         statusTask?.cancel()
-        if let pathObserver { NotificationCenter.default.removeObserver(pathObserver) }
+        observers.forEach(NotificationCenter.default.removeObserver)
     }
     override var isFlipped: Bool { true }
 
     func refresh() {
-        var displayTitle = pane.tabTitle
-        if pane.terminalDestination.kind == .drone { displayTitle += " · " + (pane.terminalDroneNameRaw ?? "Drone") }
-        let signature = ContentSignature(kind: pane.kind, isChoosingMode: pane.isChoosingMode, title: displayTitle,
+        let drone = pane.kind == .terminal && !pane.isChoosingMode && pane.runTarget != .local ? pane.runTargetName ?? "Drone" : nil
+        let displayTitle = [pane.tabTitle, drone].compactMap { $0 }.joined(separator: " · ")
+        let signature = ContentSignature(kind: pane.kind, isChoosingMode: pane.isChoosingMode, title: pane.tabTitle, drone: drone,
                                          isCollapsed: pane.isCollapsed, zoom: PilotUIZoomController.shared.factor)
         setAccessibilityValue(pane.isCollapsed ? "Collapsed" : (isSelected ? "Selected" : ""))
         guard contentSignature != signature else { return }
@@ -169,11 +176,14 @@ final class PilotPaneTab: NSView, NSDraggingSource, PilotAccessibilityRefreshabl
         agentBadge?.isHidden = pane.kind != .agentChat
         title.font = PilotTypography.font(size: 12)
         status.font = PilotTypography.font(size: 10)
-        title.stringValue = displayTitle
+        title.stringValue = pane.tabTitle
+        droneBadge.name = drone
+        droneBadge.update()
         title.toolTip = displayTitle
         hideButton.image = PilotSymbolCache.image(named: pane.isCollapsed ? "eye" : "eye.slash")
         hideButton.toolTip = pane.isCollapsed ? "Show \(displayTitle)" : "Hide \(displayTitle)"
         setAccessibilityLabel(displayTitle)
+        needsLayout = true
         updateAppearance()
     }
 
@@ -215,7 +225,7 @@ final class PilotPaneTab: NSView, NSDraggingSource, PilotAccessibilityRefreshabl
 
     func updateStatus(agentName: String?, isDirty: Bool?) {
         let nextStatus = [agentName, isDirty.map { $0 ? "Dirty" : "Clean" }].compactMap { $0 }.joined(separator: " · ")
-        let nextToolTip = [title.stringValue, nextStatus].filter { !$0.isEmpty }.joined(separator: " — ")
+        let nextToolTip = [title.stringValue, droneBadge.name ?? "", nextStatus].filter { !$0.isEmpty }.joined(separator: " — ")
         guard status.stringValue != nextStatus || toolTip != nextToolTip else { return }
         status.stringValue = nextStatus
         status.toolTip = nextStatus
@@ -227,7 +237,8 @@ final class PilotPaneTab: NSView, NSDraggingSource, PilotAccessibilityRefreshabl
     override func layout() {
         // Keep the title and actions readable in a narrow split. Metadata stays
         // available through the pane tooltip and accessibility help.
-        let hideStatus = status.stringValue.isEmpty || bounds.width < 240 * CGFloat(PilotUIZoomController.shared.factor)
+        let badge = droneBadge.isHidden ? 0 : droneBadge.fittingSize.width + 8
+        let hideStatus = status.stringValue.isEmpty || bounds.width < 240 * CGFloat(PilotUIZoomController.shared.factor) + badge
         if status.isHidden != hideStatus { status.isHidden = hideStatus }
         super.layout()
         let radius = min(bounds.width, bounds.height) / 2

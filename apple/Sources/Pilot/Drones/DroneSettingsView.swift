@@ -39,21 +39,27 @@ final class DroneSettingsViewController: NSViewController {
             + "with this Pilot. It restarts an existing Drone. It contains a secret token."
         let rotateAutoPair = NativeSettingsButton("Rotate Token…") { [weak self] in self?.confirmRotateAutoPairToken() }
         rotateAutoPair.toolTip = "Invalidate previously copied enrollment tokens for new Drones."
-        autoPair.setRows([NativeSettingsUI.formRow(
-            "One-Command Setup",
-            subtitle: autoPairStatus,
-            icon: "key.radiowaves.forward",
-            accessories: [copyAutoPair, rotateAutoPair]
-        )])
-        let autoPairSection = NativeSettingsUI.group("Add a Drone", box: autoPair)
+        let update = AgentChatDroneRun.updateCommand
+        let updateLabel = NativeSettingsUI.label(update, size: 11, color: .secondaryLabelColor, selectable: true)
+        updateLabel.font = .monospacedSystemFont(ofSize: updateLabel.font?.pointSize ?? 11, weight: .regular)
+        let copyUpdate = NativeSettingsButton("Copy Update Command") { Self.copy(update) }
+        copyUpdate.toolTip = "Copy a command that installs the newest Drone on a Mac that is already paired. It keeps its pairings and settings. "
+            + "Let active jobs finish first, because it restarts the Drone."
+        autoPair.setRows([
+            NativeSettingsUI.formRow(
+                "One-Command Setup",
+                subtitle: autoPairStatus,
+                icon: "key.radiowaves.forward",
+                accessories: [copyAutoPair, rotateAutoPair]
+            ),
+            NativeSettingsUI.formRow("Update a Drone", subtitle: updateLabel, icon: "arrow.down.circle", accessories: [copyUpdate]),
+        ])
+        let autoPairSection = NativeSettingsUI.group("Add or Update a Drone", box: autoPair)
         NativeSettingsUI.fillWidth(autoPairSection, in: body)
         let command = "drone pair"
         let commandLabel = NativeSettingsUI.label(command, selectable: true)
         commandLabel.usesMonospacedFont = true
-        let copy = NativeSettingsButton("Copy Command") {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(command, forType: .string)
-        }
+        let copy = NativeSettingsButton("Copy Command") { Self.copy(command) }
         let hint = NativeSettingsUI.label(
             "To pair by comparing codes instead, approve in the Drone menu bar app or run this command on the Drone Mac.",
             size: 11, color: .secondaryLabelColor
@@ -245,11 +251,14 @@ final class DroneSettingsViewController: NSViewController {
         presentAsSheet(DroneDiagnosticsViewController(store: store, id: id))
     }
 
+    private static func copy(_ command: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(command, forType: .string)
+    }
+
     private func copyAutoPairCommand() {
         do {
-            let command = try store.autoPairCommand()
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(command, forType: .string)
+            Self.copy(try store.autoPairCommand())
             actionError = nil
             refresh()
         } catch {

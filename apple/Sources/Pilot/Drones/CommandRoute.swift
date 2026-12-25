@@ -108,6 +108,8 @@ final class CommandRouter {
     private var connections: [ObjectIdentifier: Task<Void, Never>] = [:]
     private var copies: [String: DroneProjectCopy] = [:]
     private var introduced: Set<String> = []
+    /// How many commands each Drone is running for this Mac.
+    private(set) var running: [UUID: Int] = [:]
 
     init(
         folder: URL = CommandRouteTools.defaultFolder, environment: [String: String] = ProcessInfo.processInfo.environment,
@@ -282,6 +284,8 @@ final class CommandRouter {
         _ request: Request, in copy: DroneProjectCopy, at place: DroneProjectCopy.Place, on target: CommandRouteTarget,
         client: DroneTerminalBridge, typed: Data
     ) async throws {
+        running[target.id, default: 0] += 1
+        defer { running[target.id] = running[target.id].flatMap { $0 > 1 ? $0 - 1 : nil } }
         // Running on this Mac again later is worth saying again.
         introduced = introduced.filter { !$0.hasPrefix(request.paneID.uuidString.lowercased() + "!") }
         var notes = introduction(request, copy: copy, target: target) + Self.describe(place.changes, target: target)

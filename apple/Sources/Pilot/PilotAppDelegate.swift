@@ -65,6 +65,8 @@ final class PilotAppDelegate: NSObject, NSApplicationDelegate {
     private var shutdownPending = false
     private var shutdownFinished = false
 
+    @objc func showDroneSettings(_ sender: Any?) { application?.showSettings(section: SettingsTab.drones) }
+
     private static var didInstallChromiumIntegration = false
 
     /// Installs ChromiumKit's `-sendEvent:` hook and wallet extension page routing

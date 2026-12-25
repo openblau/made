@@ -358,6 +358,11 @@ final class AgentChatRegistry {
         sessions[paneID]
     }
 
+    /// Chats whose agent runs on this Drone and is busy with a turn.
+    func workingCount(on droneID: UUID) -> Int {
+        sessions.values.count { $0.remote?.target.id == droneID && $0.isWorking }
+    }
+
     /// Called when the pane is deleted: stops the agent and forgets the
     /// pane's preferences. The agent's own session history is left alone.
     func remove(paneID: UUID) {

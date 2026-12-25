@@ -59,7 +59,9 @@ import Testing
 
     @Test func stoppingACommandStopsItThereAndKeepsItsFiles() async throws {
         let world = try RouteWorld(); defer { world.shutDown() }
+        #expect(world.router.running.isEmpty)
         let process = try world.start(world.bash("echo $$ >pid.txt; exec sleep 300"))
+        try await world.wait("the command to count as running") { world.router.running.values.map { $0 } == [1] }
         try await world.wait("the command") { world.copyFile("pid.txt") != nil }
         let id = try #require(pid_t(world.copyFile("pid.txt")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""))
         process.terminate()
@@ -250,7 +252,9 @@ import Testing
     }
 
     func wait(_ what: String, _ condition: () -> Bool) async throws {
-        for _ in 0 ..< 400 where !condition() { try await Task.sleep(for: .milliseconds(25)) }
+        // A busy Mac can take many times as long as usual.
+        let deadline = ContinuousClock.now + .seconds(60)
+        while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(25)) }
         try #require(condition(), "Timed out waiting for \(what)")
     }
 }
