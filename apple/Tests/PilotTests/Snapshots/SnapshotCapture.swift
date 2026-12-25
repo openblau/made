@@ -50,6 +50,9 @@ enum SnapshotCapture {
         guard config.width > 0, config.height > 0 else {
             throw SnapshotError.renderFailed("Empty fixture frame \(window.frame)")
         }
+        // Without this, a window on a display that is not Retina fills only a
+        // quarter of the image.
+        config.scalesToFit = true
         config.showsCursor = false
         config.ignoreShadowsSingleWindow = true
         config.includeChildWindows = window.attachedSheet != nil

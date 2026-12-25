@@ -6,6 +6,23 @@ import XCTest
 /// Render the native setup hierarchy with live checks disabled. The fixture
 /// uses isolated preferences and cannot probe tools or request permissions.
 final class SetupPresentationTests: XCTestCase {
+    /// A Mac without a Retina display draws windows at half the size captures
+    /// ask for. Asking for more than this display has shows the same problem.
+    @MainActor
+    func testCaptureFillsTheImageOnAnyDisplay() async throws {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 240, height: 160),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let label = NSTextField(labelWithString: "■■■■■■■■■■■■■■■■■■■■■■■■")
+        label.frame = NSRect(x: 0, y: 40, width: 240, height: 60)
+        label.font = .systemFont(ofSize: 50)
+        window.contentView?.addSubview(label)
+        let png = try await SnapshotCapture.png(window, scale: 4)
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(data: png))
+        XCTAssertEqual([bitmap.pixelsWide, bitmap.pixelsHigh], [960, 640])
+    }
+
     @MainActor
     func testSetupPagesRenderInBothAppearances() async throws {
         let suite = "SetupPresentationTests.\(UUID().uuidString)"
