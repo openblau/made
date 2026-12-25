@@ -222,6 +222,7 @@ enum DroneRunTargets {
             TerminalRunTargetStore.setSmart(target == .smart, paneID: pane.id)
             apply(route, paneID: pane.id, router: router)
             guard let route else { return }
+            if let folder = pane.workspace?.effectiveRootPath { copyProject(folder, to: route, store: store, router: router) }
             DroneUsageHistory.record(droneID: route.droneID, project: pane.workspace?.effectiveRootPath)
             Task { await prepareShell(of: pane, name: route.name) }
         }
@@ -232,7 +233,11 @@ enum DroneRunTargets {
     /// Where one command from a pane goes, decided when it starts.
     static func decide(paneID: UUID, store: DroneStore = .shared, router: CommandRouter = .shared) -> CommandRouteDecision {
         guard var route = TerminalRunTargetStore.route(paneID: paneID) else { return .local }
-        if TerminalRunTargetStore.isSmart(paneID: paneID), !store.canRun(on: route.droneID), let choice = store.smartCandidate(for: nil) {
+        let isSmart = TerminalRunTargetStore.isSmart(paneID: paneID)
+        if isSmart, !store.canRun(on: route.droneID) {
+            guard let choice = store.smartCandidate(for: nil) else {
+                return .here("No Drone is available, so commands run on this Mac for now.")
+            }
             route = (choice.id, choice.name)
             apply(route, paneID: paneID, router: router)
         }
@@ -242,8 +247,20 @@ enum DroneRunTargets {
         guard store.supportsPipes(route.droneID) else {
             return .refused("\(route.name) needs Drone 0.0.7 or later. Run this there: \(AgentChatDroneRun.updateCommand)")
         }
+        return .drone(target(route, isSmart: isSmart, store: store))
+    }
+
+    /// Sends the project ahead, so the first command does not wait for all of it.
+    static func copyProject(
+        _ folder: String, to route: (droneID: UUID, name: String), store: DroneStore = .shared, router: CommandRouter = .shared
+    ) {
+        guard store.canRun(on: route.droneID), store.supportsPipes(route.droneID) else { return }
+        router.prepareCopy(of: folder, on: target(route, isSmart: false, store: store))
+    }
+
+    private static func target(_ route: (droneID: UUID, name: String), isSmart: Bool, store: DroneStore) -> CommandRouteTarget {
         let id = route.droneID
-        return .drone(CommandRouteTarget(id: id, name: route.name) { [weak store] in await store?.pipeClient(for: id) })
+        return CommandRouteTarget(id: id, name: route.name, isSmart: isSmart) { [weak store] in await store?.pipeClient(for: id) }
     }
 
     static func apply(_ route: (droneID: UUID, name: String)?, paneID: UUID, router: CommandRouter = .shared) {
@@ -319,7 +336,7 @@ final class DroneRunTargetButton: NSPopUpButton, NSMenuDelegate {
         menu.delegate = self
         self.menu = menu
         refresh()
-        for name in [Notification.Name.terminalDestinationDidChange, .cockpitUIZoomDidChange] {
+        for name in [Notification.Name.terminalDestinationDidChange, .cockpitUIZoomDidChange, .droneCopyProgressDidChange] {
             NotificationCenter.default.addObserver(self, selector: #selector(refresh), name: name, object: nil)
         }
     }
@@ -329,7 +346,12 @@ final class DroneRunTargetButton: NSPopUpButton, NSMenuDelegate {
 
     /// A pull-down draws its first item as the button's title.
     @objc func refresh() {
-        let (title, symbol) = presentation
+        var (title, symbol) = presentation
+        var help = "Run on: \(title)"
+        if selection() != .local, let progress = DroneCopyStatus.shared.progress(drone: droneName(), folder: workspace()?.effectiveRootPath) {
+            help = "Copying this project to \(droneName() ?? "the Drone"): \(progress.summary())"
+            title += " · \(progress.percent)%"
+        }
         font = PilotTypography.font(size: 12, weight: .medium)
         let item = NSMenuItem(title: showsTitle ? title : "", action: nil, keyEquivalent: "")
         item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
@@ -339,7 +361,7 @@ final class DroneRunTargetButton: NSPopUpButton, NSMenuDelegate {
                 menu.insertItem(item, at: 0)
             }
         }
-        toolTip = "Run on: \(title)"
+        toolTip = help
         setAccessibilityLabel("Run on")
         setAccessibilityValue(title)
         invalidateIntrinsicContentSize()

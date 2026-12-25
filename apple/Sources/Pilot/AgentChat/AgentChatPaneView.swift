@@ -828,6 +828,7 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
             if session.remote != nil { session.move(to: nil) }
             TerminalRunTargetStore.setSmart(choice == .smart, paneID: pane.id)
             DroneRunTargets.apply((id, record.name), paneID: pane.id)
+            if let folder = pane.workspace?.effectiveRootPath { DroneRunTargets.copyProject(folder, to: (id, record.name)) }
             DroneUsageHistory.record(droneID: id, project: pane.workspace?.effectiveRootPath)
         } else if let run = session.remote as? AgentChatDroneRun, run.target.id == id {
             run.setSmart(choice == .smart)

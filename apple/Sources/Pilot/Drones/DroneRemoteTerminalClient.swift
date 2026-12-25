@@ -31,9 +31,15 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
         let task: Task<Void, any Error>
     }
     private var resizeOperations: [UUID: ResizeOperation] = [:]
+    nonisolated let takesPipeInputAhead: Bool
+    private var flow = DronePipeFlow()
+    private var flowWaiters: [CheckedContinuation<Void, Never>] = []
+    /// Where each pipe's unanswered pieces start.
+    private var unanswered: [UUID: Set<UInt64>] = [:]
 
     init(droneID: UUID, controllerID: UUID, connection: any DroneConnection) {
         self.droneID = droneID
+        takesPipeInputAhead = connection.peer.hello.capabilities.contains(DroneProtocol.pipeWindowCapability)
         authenticatedControllerID = controllerID
         self.connection = connection
     }
@@ -324,9 +330,32 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
 
     /// Returns once the program has taken `data`.
     func sendPipeInput(_ data: Data, at offset: UInt64, to id: UUID) async throws {
-        _ = try await request(
-            kind: .input, sessionID: DroneSessionID(rawValue: id), body: .input(DroneInputBody(data: data, offset: offset))
-        )
+        unanswered[id, default: []].insert(offset)
+        defer {
+            unanswered[id]?.remove(offset)
+            if unanswered[id]?.isEmpty == true { unanswered[id] = nil }
+            wakeSenders()
+        }
+        // The Drone answers a pipe's pieces in order. Its first one always goes,
+        // or later pieces could use up the limit while the Drone waits for it.
+        while !flow.allows(data.count), unanswered[id]?.min() != offset, !isClosed { await withCheckedContinuation { flowWaiters.append($0) } }
+        let sent = ProcessInfo.processInfo.systemUptime
+        flow.send(data.count, now: sent)
+        do {
+            _ = try await request(
+                kind: .input, sessionID: DroneSessionID(rawValue: id), body: .input(DroneInputBody(data: data, offset: offset))
+            )
+            flow.answered(data.count, sent: sent, now: ProcessInfo.processInfo.systemUptime)
+        } catch {
+            flow.lost(data.count)
+            throw error
+        }
+    }
+
+    private func wakeSenders() {
+        let waiting = flowWaiters
+        flowWaiters.removeAll()
+        waiting.forEach { $0.resume() }
     }
 
     func acknowledgePipe(_ id: UUID, through cursor: DroneTerminalCursor) async {
@@ -341,6 +370,7 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
 
     func closeRequests() {
         isClosed = true
+        wakeSenders()
         for subscription in subscriptions.values {
             subscription.ackFlushTask?.cancel()
         }

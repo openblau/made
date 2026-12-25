@@ -2,6 +2,9 @@ import Foundation
 
 /// The connection a pipe uses. A Drone that reconnects provides a new one.
 protocol DronePipeClient: AnyObject, Sendable {
+    /// The Drone takes large pieces of input, many at once. Drones before
+    /// 0.0.8 take one small piece at a time.
+    var takesPipeInputAhead: Bool { get }
     func createPipe(_ command: String, key: String) async throws -> UUID
     func attachPipe(
         _ id: UUID, after cursor: DroneTerminalCursor, handler: @escaping @Sendable (DroneOutputBody) -> Void
@@ -42,7 +45,12 @@ actor DronePipe {
     private var consumed = DroneTerminalCursor.zero
     private var acknowledged = DroneTerminalCursor.zero
     private var isFinished = false
+    /// Where the next input starts, and how much of it is still unanswered.
     private var inputOffset: UInt64 = 0
+    private var inputInFlight = 0
+    private(set) var acceptedInput: UInt64 = 0
+    /// When the program last took input or printed something.
+    private var lastActivity = ContinuousClock.now
 
     static func open(_ command: String, endpoint: @escaping Endpoint) async throws -> DronePipe {
         guard let client = await endpoint() else { throw Failure.unavailable }
@@ -84,41 +92,78 @@ actor DronePipe {
         }
     }
 
-    /// Returns once the program has taken all of `data`.
+    /// The size of input the Drone takes at once.
+    var pieceBytes: Int { client?.takesPipeInputAhead == true ? DroneLimits.maxPipeInputBytes : DroneLimits.maxInputBytes }
+
+    /// Returns once all of `data` is on its way. A Drone that takes input
+    /// ahead holds some of it for the program; `flush` waits for the program.
     func write(_ data: Data) async throws {
         var rest = data[...]
         while !rest.isEmpty {
-            let chunk = Data(rest.prefix(DroneLimits.maxInputBytes))
-            try await send(chunk)
+            let chunk = Data(rest.prefix(pieceBytes))
+            while inputInFlight > 0, inputInFlight + chunk.count > windowBytes {
+                try checkUsable()
+                await waitForChange()
+            }
+            try checkUsable()
+            let offset = inputOffset
+            inputOffset += UInt64(chunk.count)
+            inputInFlight += chunk.count
+            // The offset puts each piece in its place, whichever arrives first.
+            Task { await self.deliver(chunk, at: offset) }
             rest = rest.dropFirst(chunk.count)
         }
+        if client?.takesPipeInputAhead != true { try await flush() }
+    }
+
+    /// Returns once the program has taken everything written so far.
+    func flush() async throws {
+        while inputInFlight > 0 {
+            try checkUsable()
+            await waitForChange()
+        }
+        try checkUsable()
+    }
+
+    private var windowBytes: Int { client?.takesPipeInputAhead == true ? DroneLimits.maxPipeWindowBytes : 0 }
+
+    private func checkUsable() throws {
+        try Task.checkCancellation()
+        if let failure { throw failure }
+    }
+
+    private func deliver(_ chunk: Data, at offset: UInt64) async {
+        do { try await send(chunk, at: offset) } catch { _ = fail(error) }
+        inputInFlight -= chunk.count
+        acceptedInput += UInt64(chunk.count)
+        lastActivity = .now
+        wake()
     }
 
     /// Ends the program. A Drone that cannot be reached ends it by itself later.
-    func close() async {
+    /// There is nothing to wait for when the program has already ended.
+    func close(waiting: Bool = true) async {
         guard !(failure is Failure) else { return }
         _ = fail(Failure.closed)
         observer.map(NotificationCenter.default.removeObserver)
         observer = nil
         let client = client
         self.client = nil
-        try? await client?.closePipe(id)
+        let closing = Task { [id] in try? await client?.closePipe(id) }
+        if waiting { _ = await closing.value }
     }
 
-    private func send(_ chunk: Data) async throws {
+    private func send(_ chunk: Data, at offset: UInt64) async throws {
         while true {
-            try Task.checkCancellation()
             if let failure { throw failure }
             guard let current = client else {
                 await waitForChange()
                 continue
             }
             do {
-                try await current.sendPipeInput(chunk, at: inputOffset, to: id)
-                inputOffset += UInt64(chunk.count)
-                return
+                return try await current.sendPipeInput(chunk, at: offset, to: id)
             } catch let error as DroneRemoteTerminalError {
-                throw fail(error)
+                throw error
             } catch {
                 // Sent again to the next connection; the Drone skips a repeat.
                 if client === current { client = nil }
@@ -169,6 +214,7 @@ actor DronePipe {
             return
         }
         pending[output.sequence] = output
+        lastActivity = .now
         wake()
     }
 
@@ -220,6 +266,7 @@ extension DronePipe {
             }
             // A command may stop before it has read everything.
             _ = try? await written
+            await pipe.close(waiting: false)
             return output
         }
     }
@@ -269,6 +316,32 @@ extension DronePipe {
             throw error
         }
     }
+
+    /// Runs `body` for as long as the program keeps taking input or printing,
+    /// however long that is, and ends the program once it stops moving.
+    func finish<Value: Sendable>(
+        stallingAfter limit: Duration, _ body: @escaping @Sendable () async throws -> Value
+    ) async throws -> Value {
+        lastActivity = .now
+        let watch = Task {
+            while true {
+                let idle = self.idleTime
+                guard idle < limit else { return await self.expire() }
+                try await Task.sleep(for: limit - idle)
+            }
+        }
+        defer { watch.cancel() }
+        do {
+            let value = try await withTaskCancellationHandler { try await body() } onCancel: { Task { await self.close() } }
+            await close()
+            return value
+        } catch {
+            await close()
+            throw error
+        }
+    }
+
+    private var idleTime: Duration { ContinuousClock.now - lastActivity }
 
     private func expire() async {
         let client = client

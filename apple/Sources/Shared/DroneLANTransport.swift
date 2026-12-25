@@ -142,7 +142,9 @@ final class DroneLANTransport: @unchecked Sendable {
 
     private final class ConnectionState: @unchecked Sendable {
         let id: DroneConnectionID
-        let connection: NWConnection
+        var connection: NWConnection
+        /// Set while a connection over the regular network is still being tried.
+        var peerToPeerFallback: DispatchWorkItem?
         var phase: Phase
         /// Stored directly on `ConnectionState` (not inside `Phase`) so `seal`/`open`
         /// mutate `ReplayWindow.bits` in place with refcount == 1 (zero CoW copy).
@@ -554,7 +556,7 @@ final class DroneLANTransport: @unchecked Sendable {
                 let localKey = try self.identityStore.loadOrCreate()
                 let existingPin = try self.pairingStore.pinnedKey(for: peerID)
                 guard mode.allowsUnpinnedPeer || existingPin != nil else { throw DroneTransportFailure.peerNotPaired }
-                let connection = NWConnection(to: endpoint, using: Self.tcpParameters())
+                let connection = NWConnection(to: endpoint, using: Self.tcpParameters(peerToPeer: false))
                 let state = ConnectionState(
                     id: id,
                     connection: connection,
@@ -564,7 +566,7 @@ final class DroneLANTransport: @unchecked Sendable {
                 )
                 self.connections[state.id] = state
                 self.emit(.connecting(id: state.id, peerID: peerID))
-                self.configure(state) {
+                self.configure(state, fallback: endpoint) {
                     switch mode {
                     case .pair:
                         let announcement = try DronePairingAnnouncement.make(
@@ -632,11 +634,30 @@ final class DroneLANTransport: @unchecked Sendable {
         configure(state) { }
     }
 
-    private func configure(_ state: ConnectionState, ready: @escaping @Sendable () throws -> Void) {
+    /// Peer-to-peer Wi-Fi makes the radio leave the regular network's channel
+    /// again and again, which slows everything on this Mac down. It is used
+    /// only for a Mac that `fallback` cannot reach over the regular network.
+    private func configure(
+        _ state: ConnectionState, fallback: NWEndpoint? = nil, ready: @escaping @Sendable () throws -> Void
+    ) {
+        if let fallback {
+            let work = DispatchWorkItem { [weak self, weak state] in
+                guard let self, let state, !state.closed, state.peerToPeerFallback != nil else { return }
+                state.peerToPeerFallback = nil
+                state.connection.stateUpdateHandler = nil
+                state.connection.cancel()
+                state.connection = NWConnection(to: fallback, using: Self.tcpParameters(peerToPeer: true))
+                self.configure(state, ready: ready)
+            }
+            state.peerToPeerFallback = work
+            queue.asyncAfter(deadline: .now() + Self.regularNetworkTimeout, execute: work)
+        }
         state.connection.stateUpdateHandler = { [weak self, weak state] update in
             guard let self, let state, !state.closed else { return }
             switch update {
             case .ready:
+                state.peerToPeerFallback?.cancel()
+                state.peerToPeerFallback = nil
                 do {
                     try ready()
                     self.scheduleHandshakeDeadline(state)
@@ -647,6 +668,7 @@ final class DroneLANTransport: @unchecked Sendable {
                     self.close(state, failure: .authentication)
                 }
             case .failed:
+                if let next = state.peerToPeerFallback { return next.perform() }
                 self.close(state, failure: .disconnected)
             case .cancelled:
                 self.close(state, failure: nil)
@@ -1053,6 +1075,8 @@ final class DroneLANTransport: @unchecked Sendable {
         guard !state.closed else { return }
         state.closed = true
         state.channel = nil
+        state.peerToPeerFallback?.cancel()
+        state.peerToPeerFallback = nil
         state.handshakeDeadline?.cancel()
         state.heartbeat?.cancel()
         connections.removeValue(forKey: state.id)
@@ -1079,11 +1103,13 @@ final class DroneLANTransport: @unchecked Sendable {
         onEvent?(event)
     }
 
-    private static func tcpParameters() -> NWParameters {
+    private static let regularNetworkTimeout: TimeInterval = 2
+
+    private static func tcpParameters(peerToPeer: Bool = true) -> NWParameters {
         let options = NWProtocolTCP.Options()
         options.noDelay = true
         let parameters = NWParameters(tls: nil, tcp: options)
-        parameters.includePeerToPeer = true
+        parameters.includePeerToPeer = peerToPeer
         return parameters
     }
 

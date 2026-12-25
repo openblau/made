@@ -5,11 +5,22 @@ import Foundation
 struct CommandRouteTarget: Sendable {
     var id: UUID
     var name: String
+    /// Smart keeps commands here while the Drone is not ready for them.
+    var isSmart = false
     var endpoint: DronePipe.Endpoint
+
+    init(id: UUID, name: String, isSmart: Bool = false, endpoint: @escaping DronePipe.Endpoint) {
+        self.id = id
+        self.name = name
+        self.isSmart = isSmart
+        self.endpoint = endpoint
+    }
 }
 
 enum CommandRouteDecision: Sendable {
     case local
+    /// Smart found no Drone for it; the reason is shown once.
+    case here(String)
     case drone(CommandRouteTarget)
     /// The chosen Drone cannot run it. Never falls back to this Mac silently.
     case refused(String)
@@ -65,73 +76,6 @@ struct PathRewriter {
         }
         if isName(bytes[index]) { return true }
         return bytes[index] == 46 && index + 1 < bytes.count && isName(bytes[index + 1])
-    }
-}
-
-/// One project on one Drone, shared by every pane that works on it there.
-actor DroneProjectCopy {
-    private let sync: DroneProjectSync
-    private let shell: DroneShell
-    nonisolated let root: String
-    private var folder: String?
-    private var environment: (values: [Data], date: ContinuousClock.Instant)?
-    private var running = 0
-    /// True until a pull has seen the copy with nothing running in it.
-    private var mayHaveChanges = true
-    private var isSyncing = false
-    private var waiting: [CheckedContinuation<Void, Never>] = []
-
-    init(sync: DroneProjectSync, shell: DroneShell, root: String) {
-        self.sync = sync
-        self.shell = shell
-        self.root = root
-    }
-
-    /// Updates the copy for one more command and returns its folder there.
-    func begin() async throws -> (folder: String, changes: DroneProjectSync.Changes) {
-        try await exclusively {
-            let changes = mayHaveChanges ? try await sync.pull() : .init()
-            try await sync.push()
-            if folder == nil {
-                let answer = try await shell.text("cd \(DroneShellCommand.quoted(sync.folder)) && pwd -P")
-                guard answer.hasPrefix("/"), !answer.contains("\n") else { throw DroneProjectSync.Failure.copyFailed(String(answer.prefix(300))) }
-                folder = answer
-            }
-            running += 1
-            mayHaveChanges = true
-            return (folder ?? "", changes)
-        }
-    }
-
-    /// Brings back what the command changed. Always follows `begin`.
-    func end() async throws -> DroneProjectSync.Changes {
-        running -= 1
-        return try await exclusively {
-            let changes = try await sync.pull()
-            if running == 0 { mayHaveChanges = false }
-            return changes
-        }
-    }
-
-    /// The Drone user's own login environment. It is kept in memory only.
-    func loginEnvironment() async -> [Data] {
-        if let environment, ContinuousClock.now - environment.date < .seconds(600) { return environment.values }
-        let output = try? await shell.output(CommandRouteTools.loginEnvironment, limit: 262_144, timeout: .seconds(15))
-        let values = (output ?? Data()).split(separator: 0).prefix(4_096).map { Data($0) }
-        if !values.isEmpty { environment = (values, .now) }
-        return values
-    }
-
-    private func exclusively<Value: Sendable>(_ body: () async throws -> Value) async rethrows -> Value {
-        while isSyncing { await withCheckedContinuation { waiting.append($0) } }
-        isSyncing = true
-        defer {
-            isSyncing = false
-            let next = waiting
-            waiting = []
-            next.forEach { $0.resume() }
-        }
-        return try await body()
     }
 }
 
@@ -248,6 +192,8 @@ final class CommandRouter {
         switch await decide(request.paneID) {
         case .local:
             return await Self.send("L", Data(), to: client)
+        case .here(let reason):
+            return await runHere(reason, request, client)
         case .refused(let message):
             return await fail(message, client)
         case .drone(let chosen):
@@ -257,16 +203,87 @@ final class CommandRouter {
             guard let copy = try await copy(of: request.folder, on: target) else {
                 return await Self.send("L", Data("This folder isn't in a Git project, so this ran on this Mac.".utf8), to: client)
             }
-            try await run(request, in: copy, on: target, client: client, typed: rest)
+            let place: DroneProjectCopy.Place
+            do {
+                switch try await prepare(copy, for: request, on: target, client: client) {
+                case .gone: return
+                case .notReady:
+                    Task { await copy.fill() }
+                    let project = (copy.root as NSString).lastPathComponent
+                    return await runHere("Copying \(project) to \(target.name). Commands run on this Mac until it's there.", request, client)
+                case .ready(let ready): place = ready
+                }
+            } catch where target.isSmart {
+                // Nothing has run yet, so running it here is safe.
+                return await runHere(Self.explain(error, target: target) + " Commands run on this Mac for now.", request, client)
+            }
+            try await run(request, in: copy, at: place, on: target, client: client, typed: rest)
         } catch {
             await fail(Self.explain(error, target: target), client)
         }
     }
 
+    /// Runs a command on this Mac and says why, once for each reason.
+    private func runHere(_ reason: String, _ request: Request, _ client: DroneTerminalBridge) async {
+        let isNew = introduced.insert(request.paneID.uuidString.lowercased() + "!" + reason).inserted
+        await Self.send("L", Data((isNew ? reason : "").utf8), to: client)
+    }
+
+    private enum Preparation: Sendable { case ready(DroneProjectCopy.Place), notReady, gone }
+
+    /// Brings the copy up to date and shows how a large one is getting on. A
+    /// command stopped meanwhile leaves the copy running for the next one.
+    private func prepare(
+        _ copy: DroneProjectCopy, for request: Request, on target: CommandRouteTarget, client: DroneTerminalBridge
+    ) async throws -> Preparation {
+        let limit = target.isSmart ? DroneProjectCopy.largeBytes : nil
+        let updating = Task { try await copy.begin(limit: limit) }
+        let (events, continuation) = AsyncThrowingStream<Preparation, any Error>.makeStream()
+        Task {
+            do { continuation.yield(try await updating.value.map { .ready($0) } ?? .notReady) } catch { continuation.finish(throwing: error) }
+        }
+        let ticker = Task {
+            var shown = -1
+            let project = (copy.root as NSString).lastPathComponent
+            while !Task.isCancelled {
+                try await Task.sleep(for: .milliseconds(500))
+                if client.isPeerGone { continuation.yield(.gone) }
+                guard let progress = copy.progress else { continue }
+                let text = "[Pilot] Copying \(project) to \(target.name): \(progress.summary())"
+                if request.isTerminal {
+                    await Self.send("R", Data("\r\u{1B}[2K\(text)".utf8), to: client)
+                } else if progress.percent / 10 != shown {
+                    // An agent keeps every line it is shown.
+                    await Self.send("R", Data((text + "\n").utf8), to: client)
+                }
+                shown = progress.percent / 10
+            }
+        }
+        defer { ticker.cancel() }
+        for try await event in events {
+            ticker.cancel()
+            _ = await ticker.result
+            if request.isTerminal { await Self.send("R", Data("\r\u{1B}[2K".utf8), to: client) }
+            if case .gone = event { Task { if (try? await updating.value) != nil { _ = try? await copy.end() } } }
+            return event
+        }
+        throw CancellationError()
+    }
+
+    /// Starts copying a project to a Drone that was just chosen for it.
+    func prepareCopy(of folder: String, on target: CommandRouteTarget) {
+        Task {
+            guard let copy = try? await copy(of: folder, on: target) else { return }
+            await copy.fill()
+        }
+    }
+
     private func run(
-        _ request: Request, in copy: DroneProjectCopy, on target: CommandRouteTarget, client: DroneTerminalBridge, typed: Data
+        _ request: Request, in copy: DroneProjectCopy, at place: DroneProjectCopy.Place, on target: CommandRouteTarget,
+        client: DroneTerminalBridge, typed: Data
     ) async throws {
-        let place = try await copy.begin()
+        // Running on this Mac again later is worth saying again.
+        introduced = introduced.filter { !$0.hasPrefix(request.paneID.uuidString.lowercased() + "!") }
         var notes = introduction(request, copy: copy, target: target) + Self.describe(place.changes, target: target)
         if !notes.isEmpty { await note(notes, request, client) }
 
@@ -284,7 +301,7 @@ final class CommandRouter {
                 try await Self.relay(pipe, header: Self.encode(fields), typed: typed, isTerminal: request.isTerminal,
                                      back: [(place.folder, copy.root)], client: client)
             } onCancel: { Task { await pipe.close() } }
-            await pipe.close()
+            await pipe.close(waiting: result == nil)
         } catch { failure = error }
 
         // A stopped command may have changed files too.
@@ -357,9 +374,13 @@ final class CommandRouter {
         // so installed packages and build products there are used again.
         let digest = Array(SHA256.hash(data: Data(key.utf8)))
         let id = digest.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
-        let sync = try await DroneProjectSync.open(directory: root, id: id, shell: shell, environment: environment)
+        // Git commands run here, so the copy needs no history beyond HEAD.
+        let sync = try await DroneProjectSync.open(directory: root, id: id, shell: shell, environment: environment, historyDepth: 1)
         if let existing = copies[key] { return existing }
-        let copy = DroneProjectCopy(sync: sync, shell: shell, root: root)
+        let name = target.name
+        let copy = DroneProjectCopy(sync: sync, shell: shell, root: root) { progress in
+            Task { @MainActor in DroneCopyStatus.shared.set(progress, drone: name, root: root) }
+        }
         copies[key] = copy
         return copy
     }

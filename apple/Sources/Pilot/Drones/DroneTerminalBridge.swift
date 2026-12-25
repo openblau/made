@@ -81,6 +81,15 @@ final class DroneTerminalBridge: @unchecked Sendable {
 
     var isClosed: Bool { lock.withLock { closed } }
 
+    /// Whether the local program has ended, without reading what it sent.
+    var isPeerGone: Bool {
+        lock.withLock {
+            guard !closed else { return true }
+            var state = pollfd(fd: connection, events: Int16(POLLIN), revents: 0)
+            return connection >= 0 && poll(&state, 1, 0) > 0 && state.revents & Int16(POLLHUP | POLLERR | POLLNVAL) != 0
+        }
+    }
+
     /// Queues output in call order. A surface that stops reading closes the
     /// bridge instead of letting output accumulate without bound.
     func write(_ data: Data) {

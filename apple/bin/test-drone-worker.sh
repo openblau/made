@@ -21,6 +21,7 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Shared/DroneTerminalEngine.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneModels.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneTransport.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DronePipeFlow.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneRemoteTerminalClient.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DronePipe.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneTerminalBridge.swift" \

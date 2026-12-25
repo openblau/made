@@ -298,17 +298,31 @@ its `terminal` permission.
 
 `CommandRouter` handles one command in this order: send the project's current
 files, run the command, bring back what it changed, then report its output, exit
-code, and folder. This adds about half a second to a command, and more the first
-time. `DroneProjectSync` makes the copy, with the rules described for Agent Chat:
+code, and folder. When nothing changed, checking takes one request before the
+command and one after it. `DroneProjectSync` makes the copy, with the rules described for Agent Chat:
 ignored files such as `.env` and `node_modules` are not sent, and this Mac's
 version wins a conflict. Panes on the same project share one copy per Drone. It
 stays there for the next command and is not removed automatically.
 
+Choosing a Drone starts the first copy right away. `DroneObjectTransfer` lists
+what the Drone is missing, splits it into batches of about 8 MB, and sends several
+at once, each as a Git pack. Files that do not get smaller are sent as they are
+instead of being compressed again. A finished batch stays on the Drone, so a copy
+that is interrupted, or a Pilot that is closed, continues with the batches that
+are missing. A batch is sent again after 90 seconds without any movement; there
+is no limit on the whole copy. Copies of more than 8 MB show their progress in the
+terminal, in the chat, and next to the Drone's name in the **Run on** menu. A
+command that is stopped while it waits does not stop the copy.
+
 The project's path in a command, and in its output, is rewritten between the two
 Macs. Other files of this Mac do not exist on the Drone. Commands outside a Git
-project, and those that use Claude's temporary files, run here with a notice. If
-the Drone is unavailable the command fails; it never runs here instead. If Pilot
-is not open, commands run here with a notice.
+project, and those that use Claude's temporary files, run here with a notice. If a
+Drone chosen by name is unavailable the command fails; it never runs here instead.
+If Pilot is not open, commands run here with a notice.
+
+Smart may use either Mac. While more than 64 MB still has to be copied, or when no
+Drone can be reached, commands run here with a notice, and move to the Drone once
+the copy is complete. A command that has started never moves or runs twice.
 
 Pilot writes its helper to `~/.pilot` when it starts. `pilot-route` connects to a
 socket there that only this user can open. Any program running as this user can
@@ -457,6 +471,9 @@ restart.
   incompatibility blocks execution and requires a compatible upgrade rather
   than an unsafe downgrade. `status` and `doctor` distinguish stopped, paired,
   listening, unhealthy, and incompatible states without printing secrets.
+- Pilot connects over the regular network and uses peer-to-peer Wi-Fi (AWDL) only
+  when that fails or takes longer than two seconds. Peer-to-peer Wi-Fi shares the
+  radio with the regular network, and answers can take hundreds of milliseconds.
 - Sleep/wake and Wi-Fi/Ethernet changes cause supervised reconnects with fresh
   session keys. Job and terminal identities do not change. Disk-full or corrupt
   state produces a failed health check; do not delete identity or job records

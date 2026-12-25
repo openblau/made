@@ -76,6 +76,37 @@ import Testing
         for index in 0 ..< 4 { #expect(world.mac.read("out\(index).txt") == "\(index)\n") }
     }
 
+    @Test func smartKeepsWorkingHereUntilTheCopyIsReady() async throws {
+        let world = try RouteWorld(isSmart: true, delay: .milliseconds(150)); defer { world.shutDown() }
+        world.mac.shell("head -c 80000000 /dev/urandom >asset.bin")
+        var result = try await world.claude("echo $WHERE")
+        #expect(result.output == "this mac\n" && result.errors.contains("Copying made to mini. Commands run on this Mac until it's there."))
+        result = try await world.claude("echo $WHERE; echo made >made.txt")
+        #expect(result.output == "this mac\n" && !result.errors.contains("Copying"))
+        try await world.wait("the copy") { world.copyFile("asset.bin", exists: true) }
+        for _ in 0 ..< 100 where !result.output.contains("the drone") {
+            result = try await world.claude("echo $WHERE; cat made.txt")
+        }
+        #expect(result.output == "the drone\nmade\n" && result.errors.contains("Commands now run on mini"))
+        world.drone.isOffline = true
+        result = try await world.claude("echo $WHERE")
+        #expect(result.output == "this mac\n" && result.code == 0 && result.errors.contains("mini isn't connected"))
+    }
+
+    @Test func aLargeCopyShowsProgressAndOutlivesTheCommand() async throws {
+        let world = try RouteWorld(delay: .milliseconds(200)); defer { world.shutDown() }
+        world.mac.shell("for i in 1 2 3; do head -c 30000000 /dev/urandom >$i.bin; done")
+        let errors = Pipe()
+        let process = try world.start(world.bash("echo ran >ran.txt"), errors: errors)
+        let first = await Task.detached { String(decoding: errors.fileHandleForReading.availableData, as: UTF8.self) }.value
+        #expect(first.hasPrefix("[Pilot] Copying made to mini: ") && first.contains("% of 90 MB"))
+        process.terminate()
+        try await world.wait("the copy") { world.copyFile("3.bin", exists: true) }
+        #expect(world.copyFile("ran.txt") == nil && world.mac.read("ran.txt") == nil)
+        #expect(try await world.claude("ls").output == "1.bin\n2.bin\n3.bin\n")
+        #expect(world.drone.received < 95_000_000)
+    }
+
     /// A real zsh prompt with the user's own startup file.
     @Test func typedCommandsFollowTheMenu() async throws {
         let world = try RouteWorld(); defer { world.shutDown() }
@@ -139,14 +170,14 @@ import Testing
     let pane = UUID()
     let router: CommandRouter
 
-    init() throws {
-        let mac = try LocalProject(name: "made"), drone = try LocalDrone()
+    init(isSmart: Bool = false, delay: Duration = .zero) throws {
+        let mac = try LocalProject(name: "made"), drone = try LocalDrone(delay: delay)
         self.mac = mac
         self.drone = drone
         // Short, because a socket's path has to fit in 104 bytes.
         folder = URL(fileURLWithPath: "/private/tmp/pilot-route-\(UUID().uuidString.prefix(8))/p")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let target = CommandRouteTarget(id: UUID(), name: "mini", endpoint: drone.endpoint)
+        let target = CommandRouteTarget(id: UUID(), name: "mini", isSmart: isSmart, endpoint: drone.endpoint)
         router = CommandRouter(folder: folder, environment: ["PATH": "/usr/bin:/bin", "HOME": mac.root.deletingLastPathComponent().path]) { _ in
             .drone(target)
         }
@@ -208,10 +239,14 @@ import Testing
         return process
     }
 
-    func copyFile(_ name: String) -> String? {
+    func copyFile(_ name: String) -> String? { copy.flatMap { LocalProject.read($0, name) } }
+    func copyFile(_ name: String, exists: Bool) -> Bool {
+        copy.map { FileManager.default.fileExists(atPath: $0.appendingPathComponent(name).path) } == exists
+    }
+
+    private var copy: URL? {
         let chats = drone.workspace.appendingPathComponent("pilot-chats")
-        guard let copy = try? FileManager.default.contentsOfDirectory(at: chats, includingPropertiesForKeys: nil).first else { return nil }
-        return try? String(contentsOf: copy.appendingPathComponent(name), encoding: .utf8)
+        return try? FileManager.default.contentsOfDirectory(at: chats, includingPropertiesForKeys: nil).first
     }
 
     func wait(_ what: String, _ condition: () -> Bool) async throws {

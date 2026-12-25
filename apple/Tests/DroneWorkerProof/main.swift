@@ -1409,14 +1409,15 @@ final class ProofTerminalConnection: DroneConnection, @unchecked Sendable {
         controller: DroneLANTransport,
         connectionID: DroneConnectionID,
         controllerID: UUID,
-        droneID: UUID
+        droneID: UUID,
+        capabilities: [String] = ["terminal.v1"]
     ) {
         self.controller = controller
         self.connectionID = connectionID
         peer = DroneAuthenticatedPeer(
             identityFingerprint: droneID.uuidString,
             hardware: .unknown,
-            hello: DroneHello(selectedVersion: DroneLimits.protocolVersion)
+            hello: DroneHello(capabilities: capabilities, selectedVersion: DroneLimits.protocolVersion)
         )
         (stream, continuation) = AsyncThrowingStream.makeStream()
     }

@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Runs a chat's agent on a Drone, on a copy of the project that is kept the
 /// same as this Mac's before and after every turn. The agent speaks the same
@@ -30,6 +31,7 @@ final class AgentChatDroneRun: AgentChatRemote {
     private let connectionTimeout: Duration
     private var sync: DroneProjectSync?
     private var syncDirectory: String?
+    private var isCopying = false
     private var running: (bridge: DroneTerminalBridge, task: Task<Void, Never>)?
     private var lastOperation: Task<Void, Never>?
 
@@ -68,11 +70,21 @@ final class AgentChatDroneRun: AgentChatRemote {
                 throw ChatAgentSetupIssue.drone(message: "\(target.name) needs a newer Drone version to run chats. Run this there:",
                                                 command: Self.updateCommand)
             }
-            onActivity?("Copying \((workingDirectory as NSString).lastPathComponent) to \(target.name)…")
+            let copying = "Copying \((workingDirectory as NSString).lastPathComponent) to \(target.name)…"
+            onActivity?(copying)
+            isCopying = true
+            defer { isCopying = false }
             async let missing = shell.text(Script.missingPrograms(agent.launchPlan))
             let sync = try await openSync(workingDirectory)
-            let changes = try await sync.pull()
-            try await sync.push()
+            let shown = OSAllocatedUnfairLock(initialState: -1)
+            let changes = try await sync.update { [weak self] progress in
+                guard progress.total >= 8 * 1_048_576, shown.withLock({ defer { $0 = progress.percent }; return $0 != progress.percent }) else { return }
+                Task { @MainActor in
+                    // The next step may have replaced the message already.
+                    if self?.isCopying == true { self?.onActivity?("\(copying) \(progress.summary())") }
+                }
+            }
+            isCopying = false
             if let name = try await missing.split(separator: "\n").last(where: { $0.hasPrefix("missing ") })?.dropFirst(8) {
                 let plan = agent.launchPlan
                 let install = plan.wrappedCLI?.name == String(name) ? plan.wrappedCLI?.installCommand : plan.installCommand
@@ -101,8 +113,7 @@ final class AgentChatDroneRun: AgentChatRemote {
             guard let sync else { return }
             onActivity?("Sending your changes to \(target.name)…")
             // An agent can keep working in the background after its turn.
-            _ = try await sync.pull()
-            try await sync.push()
+            _ = try await sync.update()
         }
     }
 

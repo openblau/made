@@ -51,7 +51,58 @@ final class DronePipeEngineTests: XCTestCase {
         try await second.input(Data("one\n".utf8), at: 0, id)
         try await second.input(Data("two\n".utf8), at: 4, id)
         try await wait { second.output == Data("got two\n".utf8) }
-        await assertThrows { try await second.input(Data("x".utf8), at: 99, id) }
+        await assertThrows { try await second.input(Data("xy".utf8), at: 7, id) }
+    }
+
+    func testTakesPiecesInAnyOrderAndHoldsOnlySoMany() async throws {
+        var configuration = DronePipeEngine.Configuration()
+        configuration.maximumWaitingInputBytes = 3 * DroneLimits.maxPipeInputBytes
+        let engine = DronePipeEngine(directory: directory, configuration: configuration)
+        let peer = Peer(engine, controller)
+        let size = DroneLimits.maxPipeInputBytes
+        let id = try await peer.create("head -c \(3 * size)")
+        try await peer.attach(id)
+        let bytes = Data((0 ..< 3 * size).map { UInt8(truncatingIfNeeded: ($0 &* 2_654_435_761) >> 9) })
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            // The last piece arrives twice, as after a reconnection.
+            for index in [2, 1, 2] {
+                group.addTask { try await peer.input(Data(bytes[index * size ..< (index + 1) * size]), at: UInt64(index * size), id) }
+            }
+            try await Task.sleep(for: .milliseconds(200))
+            XCTAssertTrue(peer.output.isEmpty)
+            await assertThrows { try await peer.input(Data([1]), at: UInt64(3 * size), id) }
+            try await peer.input(Data(bytes[0 ..< size]), at: 0, id)
+            try await group.waitForAll()
+        }
+        try await wait { peer.isFinished }
+        XCTAssertEqual(peer.output, bytes)
+    }
+
+    func testHoldsOnlySoManySmallPieces() async throws {
+        var configuration = DronePipeEngine.Configuration()
+        configuration.maximumWaitingInputPieces = 2
+        let engine = DronePipeEngine(directory: directory, configuration: configuration)
+        let peer = Peer(engine, controller)
+        let id = try await peer.create("head -c 3")
+        try await peer.attach(id)
+        let early = [1, 2].map { offset in Task { try await peer.input(Data("\(offset)".utf8), at: UInt64(offset), id) } }
+        try await Task.sleep(for: .milliseconds(200))
+        await assertThrows { try await peer.input(Data("3".utf8), at: 3, id) }
+        try await peer.input(Data("0".utf8), at: 0, id)
+        for task in early { try await task.value }
+        try await wait { peer.isFinished }
+        XCTAssertEqual(peer.output, Data("012".utf8))
+    }
+
+    func testAMissingPieceDoesNotHoldRequestsOpenAfterADisconnection() async throws {
+        let engine = DronePipeEngine(directory: directory)
+        let peer = Peer(engine, controller)
+        let id = try await peer.create("cat")
+        try await peer.attach(id)
+        let early = Task { try await peer.input(Data("later".utf8), at: 5, id) }
+        try await Task.sleep(for: .milliseconds(100))
+        await engine.disconnect(peer.connection)
+        await assertThrows { try await early.value }
     }
 
     func testStopsReadingAProgramWhoseOutputIsNotUsed() async throws {

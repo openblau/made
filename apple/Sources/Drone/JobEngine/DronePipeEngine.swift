@@ -11,10 +11,13 @@ import Foundation
 /// its offset, so a controller that reconnects neither loses nor repeats bytes.
 actor DronePipeEngine {
     struct Configuration: Sendable {
-        var maximumSessionsPerController = 16
+        var maximumSessionsPerController = 32
         /// The program blocks once this much of its output is unacknowledged.
-        /// Small enough that terminals on the same connection stay responsive.
-        var maximumUnacknowledgedBytes: UInt64 = 2 * 1_048_576
+        /// Large enough to keep a fast network busy during a slow round trip.
+        var maximumUnacknowledgedBytes: UInt64 = 8 * 1_048_576
+        /// Input held for a program that has not read it yet.
+        var maximumWaitingInputBytes = DroneLimits.maxPipeWindowBytes
+        var maximumWaitingInputPieces = 1_024
         var maximumUnacknowledgedRecords: UInt64 = 16_000
         /// How long a program keeps running with no controller attached.
         var orphanLifetime: Duration = .seconds(30 * 60)
@@ -30,8 +33,13 @@ actor DronePipeEngine {
         let process: DronePipeProcess
         var buffer: DroneTerminalOutputBuffer
         var acknowledged = DroneTerminalCursor.zero
+        /// Everything before this has been taken by the program.
         var inputOffset: UInt64 = 0
+        /// Input that arrived but is not written yet, by its offset.
+        var waitingInput: [UInt64: Data] = [:]
+        var waitingInputBytes = 0
         var isWriting = false
+        var refusesInput = false
         var connectionID: UUID?
         var delivery: Task<Void, Never>?
         var expiry: Task<Void, Never>?
@@ -166,18 +174,44 @@ actor DronePipeEngine {
         }
     }
 
+    /// Returns once the program has taken `data`. Pieces can arrive in any
+    /// order, and again after a reconnection; each is written once, in place.
     private func write(_ data: Data, at offset: UInt64, to session: Session) async throws {
-        // A repeat can arrive while the first copy still waits for the program.
-        while session.isWriting { try await Task.sleep(for: .milliseconds(20)) }
-        let end = offset.addingReportingOverflow(UInt64(data.count))
-        guard !end.overflow else { throw DroneProtocolError.malformedMessage }
-        if end.partialValue <= session.inputOffset { return }
-        guard offset == session.inputOffset else { throw DroneTerminalError.invalidCursor }
+        let sum = offset.addingReportingOverflow(UInt64(data.count))
+        guard !sum.overflow else { throw DroneProtocolError.malformedMessage }
+        let end = sum.partialValue
+        if end <= session.inputOffset { return }
+        guard offset >= session.inputOffset else { throw DroneTerminalError.invalidCursor }
+        if let waiting = session.waitingInput[offset] {
+            guard waiting.count == data.count else { throw DroneTerminalError.invalidCursor }
+        } else {
+            guard end - session.inputOffset <= UInt64(configuration.maximumWaitingInputBytes),
+                  session.waitingInputBytes + data.count <= configuration.maximumWaitingInputBytes,
+                  offset == session.inputOffset || session.waitingInput.count < configuration.maximumWaitingInputPieces
+            else { throw DroneTerminalError.resourceLimit }
+            session.waitingInput[offset] = data
+            session.waitingInputBytes += data.count
+        }
+        if !session.isWriting { await writeWaitingInput(session) }
+        while session.inputOffset < end {
+            guard !session.refusesInput, sessions[session.id] === session else { throw DroneTerminalError.invalidState }
+            // Do not hold a request open for a piece that may never come.
+            guard session.connectionID != nil else { throw DroneTerminalError.invalidSession }
+            await wait(session)
+        }
+    }
+
+    private func writeWaitingInput(_ session: Session) async {
         session.isWriting = true
-        let written = await session.process.write(data)
-        session.isWriting = false
-        guard written else { throw DroneTerminalError.invalidState }
-        session.inputOffset = end.partialValue
+        defer { session.isWriting = false }
+        while !session.refusesInput, let next = session.waitingInput[session.inputOffset] {
+            let written = await session.process.write(next)
+            // The piece stays listed while it is written so a repeat waits too.
+            session.waitingInput[session.inputOffset] = nil
+            session.waitingInputBytes -= next.count
+            if written { session.inputOffset += UInt64(next.count) } else { session.refusesInput = true }
+            session.wake()
+        }
     }
 
     private func acknowledge(_ cursor: DroneTerminalCursor, _ session: Session) {

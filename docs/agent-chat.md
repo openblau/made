@@ -612,7 +612,8 @@ move whenever no turn is running.
   `pilot-chats/<project>-<pane>` in the Drone's workspace folder. Ignored files
   such as `.env` never leave this Mac, so a project that needs them has to get
   them on the Drone separately. Submodules arrive empty and Git LFS files as
-  pointers.
+  pointers. A large first copy shows its progress and
+  [continues after an interruption](drone-rollout.md).
 - **Turns.** Files changed here are sent before each message, and files changed
   there come back before the turn ends. They arrive as uncommitted changes; the
   branch, index, and stash are not touched. When both sides changed the same

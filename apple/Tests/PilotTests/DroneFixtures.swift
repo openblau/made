@@ -15,10 +15,13 @@ struct LocalProject {
         if isRepository { git("init -q -b main && git config user.name T && git config user.email t@example.com") }
     }
 
-    func sync(_ drone: LocalDrone, subfolder: String = "") async throws -> DroneProjectSync {
-        try await DroneProjectSync.open(directory: root.appendingPathComponent(subfolder).path, id: UUID(),
-                                        shell: DroneShell(endpoint: drone.endpoint), environment: ["PATH": "/usr/bin:/bin", "HOME": holder.path])
+    func sync(_ drone: LocalDrone, subfolder: String = "", id: UUID = UUID(), historyDepth: Int = 50) async throws -> DroneProjectSync {
+        try await DroneProjectSync.open(directory: root.appendingPathComponent(subfolder).path, id: id, shell: DroneShell(endpoint: drone.endpoint),
+                                        environment: ["PATH": "/usr/bin:/bin", "HOME": holder.path], historyDepth: historyDepth)
     }
+
+    @discardableResult
+    func shell(_ command: String) -> String { Self.shell(command, in: root) }
 
     func write(_ name: String, _ text: String) {
         let file = root.appendingPathComponent(name)
@@ -64,8 +67,18 @@ final class LocalDrone: @unchecked Sendable {
     private var current: LocalDroneClient?
     private var offline = false
     private var programs: [UUID: LocalProgram] = [:]
+    /// Like Drone 0.0.8 and later; false is one piece at a time.
+    let takesInputAhead: Bool
+    /// How long every request takes on top of its own time.
+    let delay: Duration
+    private var receivedBytes = 0
+    /// Input for every program so far.
+    var received: Int { lock.withLock { receivedBytes } }
+    func count(_ bytes: Int) { lock.withLock { receivedBytes += bytes } }
 
-    init() throws {
+    init(takesInputAhead: Bool = true, delay: Duration = .zero) throws {
+        self.takesInputAhead = takesInputAhead
+        self.delay = delay
         let base = try #require(realpath(NSTemporaryDirectory(), nil).map { String(cString: $0) })
         root = URL(fileURLWithPath: base).appendingPathComponent("pilot-drone-\(UUID().uuidString)")
         home = root.appendingPathComponent("home")
@@ -176,6 +189,8 @@ final class LocalDroneClient: DronePipeClient, @unchecked Sendable {
 
     func drop() { lock.withLock { dropped = true } }
 
+    var takesPipeInputAhead: Bool { drone.takesInputAhead }
+
     private func check() throws {
         if lock.withLock({ dropped }) || drone.isOffline { throw DroneTransportError.disconnected }
     }
@@ -195,6 +210,9 @@ final class LocalDroneClient: DronePipeClient, @unchecked Sendable {
 
     func sendPipeInput(_ data: Data, at offset: UInt64, to id: UUID) async throws {
         try check()
+        if drone.delay > .zero { try await Task.sleep(for: drone.delay) }
+        #expect(data.count <= (takesPipeInputAhead ? DroneLimits.maxPipeInputBytes : DroneLimits.maxInputBytes))
+        drone.count(data.count)
         guard try await drone.program(id).write(data, at: offset) else { throw DroneRemoteTerminalError.remote(code: "invalidState") }
         try check()
     }
@@ -212,6 +230,7 @@ final class LocalProgram: @unchecked Sendable {
     private var records: [DroneOutputBody] = []
     private var end = DroneTerminalCursor.zero
     private var received: UInt64 = 0
+    private var early: [UInt64: (data: Data, done: CheckedContinuation<Bool, Never>)] = [:]
     private var handler: (@Sendable (DroneOutputBody) -> Void)?
 
     init(_ command: String, home: URL, directory: URL) throws {
@@ -256,16 +275,21 @@ final class LocalProgram: @unchecked Sendable {
         await withCheckedContinuation { continuation in
             writes.async { [self] in
                 if offset + UInt64(data.count) <= received { return continuation.resume(returning: true) }
-                guard offset == received, (try? input.fileHandleForWriting.write(contentsOf: data)) != nil else {
-                    return continuation.resume(returning: false)
+                early[offset] = (data, continuation)
+                while let next = early.removeValue(forKey: received) {
+                    let isWritten = (try? input.fileHandleForWriting.write(contentsOf: next.data)) != nil
+                    if isWritten { received += UInt64(next.data.count) }
+                    next.done.resume(returning: isWritten)
                 }
-                received += UInt64(data.count)
-                continuation.resume(returning: true)
             }
         }
     }
 
     func stop() {
+        writes.async { [self] in
+            early.values.forEach { $0.done.resume(returning: false) }
+            early = [:]
+        }
         try? input.fileHandleForWriting.close()
         for child in children(of: process.processIdentifier) { kill(child, SIGTERM) }
         process.terminate()

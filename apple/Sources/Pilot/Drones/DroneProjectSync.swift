@@ -27,6 +27,8 @@ actor DroneProjectSync {
         case notARepository
         case git(String)
         case copyFailed(String)
+        /// More has to be sent than the caller wants to wait for.
+        case tooLarge(Int)
     }
 
     struct Changes: Equatable, Sendable {
@@ -36,13 +38,19 @@ actor DroneProjectSync {
         /// Commits made on the Drone since the last pull, and the ref holding them.
         var commits = 0
         var commitsRef: String?
+
+        /// These changes and the ones after them.
+        func followed(by next: Changes) -> Changes {
+            Changes(conflicts: Array(Set(conflicts + next.conflicts)).sorted(), conflictCommit: next.conflictCommit ?? conflictCommit,
+                    commits: commits + next.commits, commitsRef: next.commitsRef ?? commitsRef)
+        }
     }
 
     private struct Snapshot: Equatable { var commit: String, tree: String, parent: String? }
 
-    /// Enough history for `git log` and `git blame` without the whole past.
-    private static let historyDepth = 50
     private static let transferTimeout: Duration = .seconds(30 * 60)
+    /// Room for the object names of a project with a million files.
+    private static let maximumListBytes = 128 * 1_048_576
     private static let maximumPullBytes = 4 * 1_024 * 1_024 * 1_024
     /// Beyond this many conflicts the whole pull is set aside instead.
     private static let maximumConflicts = 500
@@ -56,10 +64,17 @@ actor DroneProjectSync {
     private let id: String
     private let environment: [String: String]
     private let shell: DroneShell
+    /// How many of the project's commits go along.
+    private let historyDepth: Int
+    /// Merged by an `update` that then could not finish.
+    private var unreported = Changes()
 
     private var refs: String { "refs/blau/drone/\(id)" }
 
-    static func open(directory: String, id: UUID, shell: DroneShell, environment: [String: String]) async throws -> DroneProjectSync {
+    /// The default is enough for `git log` and `git blame` without the whole past.
+    static func open(
+        directory: String, id: UUID, shell: DroneShell, environment: [String: String], historyDepth: Int = 50
+    ) async throws -> DroneProjectSync {
         let directory = URL(fileURLWithPath: directory, isDirectory: true)
         guard let text = try? await git(["rev-parse", "--show-toplevel", "--absolute-git-dir", "--show-prefix"], in: directory, environment)
         else { throw Failure.notARepository }
@@ -67,7 +82,7 @@ actor DroneProjectSync {
         guard lines.count >= 2, lines[0].hasPrefix("/"), lines[1].hasPrefix("/") else { throw Failure.notARepository }
         return DroneProjectSync(
             root: URL(fileURLWithPath: lines[0], isDirectory: true), gitDirectory: URL(fileURLWithPath: lines[1], isDirectory: true),
-            subfolder: lines.count > 2 ? lines[2] : "", id: id.uuidString.lowercased(), shell: shell, environment: environment
+            subfolder: lines.count > 2 ? lines[2] : "", id: id.uuidString.lowercased(), shell: shell, environment: environment, historyDepth: historyDepth
         )
     }
 
@@ -79,13 +94,16 @@ actor DroneProjectSync {
         return root
     }
 
-    private init(root: URL, gitDirectory: URL, subfolder: String, id: String, shell: DroneShell, environment: [String: String]) {
+    private init(
+        root: URL, gitDirectory: URL, subfolder: String, id: String, shell: DroneShell, environment: [String: String], historyDepth: Int
+    ) {
         self.root = root
         self.gitDirectory = gitDirectory
         self.subfolder = subfolder
         self.id = id
         self.shell = shell
         self.environment = environment
+        self.historyDepth = historyDepth
         folder = Self.folder(for: root, id: id)
     }
 
@@ -98,44 +116,139 @@ actor DroneProjectSync {
         return "pilot-chats/\(trimmed.isEmpty ? "project" : trimmed)-\(id.prefix(8))"
     }
 
+    // MARK: Both ways
+
+    /// `pull` and then `push`. The Drone is asked only once when there is
+    /// nothing to copy, because every command run there waits for this.
+    func update(limit: Int? = nil, report: @escaping DroneObjectTransfer.Report = { _ in }) async throws -> Changes {
+        async let early = takeFiles()
+        let pulled = try await pullChanges()
+        unreported = unreported.followed(by: pulled.changes)
+        var files = try? await early
+        // The merge changed files here after they were listed.
+        if files == nil || pulled.hasNewFiles { files = try await takeFiles() }
+        if let files { try await push(files, base: pulled.synced, limit: limit, report: report) }
+        defer { unreported = Changes() }
+        return unreported
+    }
+
     // MARK: This Mac → Drone
 
     /// Makes the copy match this Mac. Call `pull` first when the Drone may
     /// have changes that are not here yet.
-    func push() async throws {
-        let snapshot = try await takeSnapshot()
-        if let base = try await syncedState(), base.tree == snapshot.tree, base.parent == snapshot.parent { return }
+    ///
+    /// With a `limit`, sends nothing and fails when there is more to send. What
+    /// an interrupted push has sent stays on the Drone and is not sent again.
+    func push(limit: Int? = nil, report: @escaping DroneObjectTransfer.Report = { _ in }) async throws {
+        try await push(try await takeFiles(), base: try await syncedState(), limit: limit, report: report)
+    }
+
+    private func push(_ files: Files, base: Snapshot?, limit: Int?, report: @escaping DroneObjectTransfer.Report) async throws {
+        if let base, base.tree == files.tree, base.parent == files.parent { return }
+        let snapshot = try await takeSnapshot(of: files)
+        let (objects, commits) = try await missingObjects(for: snapshot, base: base)
+        let batches = DroneObjectTransfer.batches(objects)
+        let bytes = batches.reduce(0) { $0 + $1.bytes }
+        if let limit, bytes > limit { throw Failure.tooLarge(bytes) }
         // `sent` moves before the copy does and `base` goes with it, so an
         // interrupted push is recognized and simply repeated.
         try await git(["update-ref", "-d", "\(refs)/base"])
         try await git(["update-ref", "\(refs)/sent", snapshot.commit])
-        try await serve(Script.fetch(folder: folder, from: "\(refs)/sent", depth: Self.historyDepth))
+        try await DroneObjectTransfer(root: root, folder: folder, environment: environment, shell: shell).send(batches, report: report)
         let branch = try? await git(["symbolic-ref", "--short", "-q", "HEAD"])
         let answer = try await shell.text(
-            Script.checkOut(folder: folder, commit: snapshot.commit, parent: snapshot.parent, branch: branch ?? ""),
+            Script.checkOut(folder: folder, commit: snapshot.commit, parent: snapshot.parent, branch: branch ?? "", newCommits: commits),
             timeout: Self.transferTimeout
         )
         guard answer.hasSuffix("ok \(snapshot.commit)") else { throw Failure.copyFailed(String(answer.suffix(300))) }
     }
 
+    /// What the copy needs for `snapshot` and does not have, and the commits
+    /// whose history may end there.
+    private func missingObjects(
+        for snapshot: Snapshot, base: Snapshot?
+    ) async throws -> (objects: [DroneObjectTransfer.Object], commits: [String]) {
+        var ids: [String]
+        var commits: [String] = []
+        if let base, base.parent == snapshot.parent {
+            // Only files changed since the last push, which the copy still has.
+            ids = Self.newObjects(inDiff: try await run(
+                ["diff-tree", "-r", "-t", "-z", "--raw", "--no-abbrev", "--no-renames", base.tree, snapshot.tree], accepting: [0]
+            )) + [snapshot.tree, snapshot.commit]
+        } else {
+            let count = "--max-count=\(historyDepth + 1)"
+            async let all = run(["rev-list", "--objects", "--no-object-names", count, snapshot.commit], accepting: [0])
+            async let there = shell.output(Script.objects(folder: folder), limit: Self.maximumListBytes, timeout: .seconds(300))
+            commits = Self.lines(try await run(["rev-list", count, snapshot.commit], accepting: [0]))
+            let known = Set(Self.lines(try await there))
+            ids = Self.lines(try await all).filter { !known.contains($0) }
+        }
+        ids = Array(Set(ids))
+        guard !ids.isEmpty else { return ([], commits) }
+        let details = Self.lines(try await run(
+            ["cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize) %(objectsize:disk)", "--buffer"],
+            accepting: [0], input: Data((ids.joined(separator: "\n") + "\n").utf8)
+        ))
+        let objects = try details.map { line in
+            let words = line.split(separator: " ")
+            guard words.count == 4, let bytes = Int(words[2]), let stored = Int(words[3]) else {
+                throw Failure.git("Some of this project's files are missing from its Git repository.")
+            }
+            return DroneObjectTransfer.Object(id: String(words[0]), isBlob: words[1] == "blob", bytes: bytes, storedBytes: stored)
+        }
+        return (objects, commits)
+    }
+
+    /// The new side's objects in `git diff-tree -z --raw` output.
+    static func newObjects(inDiff output: Data) -> [String] {
+        output.split(separator: 0).compactMap { field in
+            // ":<old mode> <new mode> <old object> <new object> <status>"
+            guard field.first == 58 else { return nil }
+            let words = String(decoding: field, as: UTF8.self).split(separator: " ")
+            // A submodule's commit is not in this repository.
+            guard words.count == 5, words[1] != "160000", words[3].contains(where: { $0 != "0" }), isObjectID(String(words[3])) else { return nil }
+            return String(words[3])
+        }
+    }
+
+    private static func lines(_ data: Data) -> [String] {
+        data.split(separator: 10).map { String(decoding: $0, as: UTF8.self) }
+    }
+
     /// The last state both sides agreed on, if the copy is still there with it.
     private func syncedState() async throws -> Snapshot? {
-        guard let sent = try await snapshot(at: "\(refs)/sent"),
-              try await shell.text(Script.synced(folder: folder)) == sent.commit else { return nil }
-        return try await snapshot(at: "\(refs)/base") ?? sent
+        guard let state = await localState(), try await shell.text(Script.synced(folder: folder)) == state.sent else { return nil }
+        return state.base
+    }
+
+    /// The commit last sent, and the state both sides had when they last met.
+    private func localState() async -> (sent: String, base: Snapshot)? {
+        guard let text = try? await git(["for-each-ref", "--format=%(refname) %(objectname) %(tree) %(parent)", "\(refs)/sent", "\(refs)/base"])
+        else { return nil }
+        var states: [String: Snapshot] = [:]
+        for line in text.split(separator: "\n") {
+            let words = line.split(separator: " ").map(String.init)
+            if words.count >= 3 { states[words[0]] = Snapshot(commit: words[1], tree: words[2], parent: words.count > 3 ? words[3] : nil) }
+        }
+        return states["\(refs)/sent"].map { ($0.commit, states["\(refs)/base"] ?? $0) }
     }
 
     // MARK: Drone → this Mac
 
     /// Merges the copy's changes into this Mac's files.
-    func pull() async throws -> Changes {
-        guard let base = try await syncedState() else { return Changes() }
-        var drone = try await readCopy(withHistory: true)
-        if drone.tree == base.tree, drone.parent == base.parent { return Changes() }
+    func pull() async throws -> Changes { try await pullChanges().changes }
+
+    private func pullChanges() async throws -> (changes: Changes, synced: Snapshot?, hasNewFiles: Bool) {
+        guard let state = await localState(), let copy = try await readCopy(withHistory: true), copy.synced == state.sent
+        else { return (Changes(), nil, false) }
+        let base = state.base
+        var drone = copy.snapshot
+        if drone.tree == base.tree, drone.parent == base.parent { return (Changes(), base, false) }
         do { try await fetch(drone.commit) } catch is Failure {
             // History that does not reach back to this Mac's cannot be fetched
             // here; the files still can.
-            drone = try await readCopy(withHistory: false)
+            guard let files = try await readCopy(withHistory: false)?.snapshot else { throw Failure.copyFailed("The copy is gone.") }
+            drone = files
             try await fetch(drone.commit)
         }
         var changes = Changes()
@@ -151,22 +264,25 @@ actor DroneProjectSync {
             }
         }
         try await git(["update-ref", "\(refs)/base", drone.commit])
-        return changes
+        return (changes, drone, drone.tree != base.tree)
     }
 
-    private func readCopy(withHistory: Bool) async throws -> Snapshot {
+    /// The copy as it is now and the commit it was made from, or nil when
+    /// there is no complete copy.
+    private func readCopy(withHistory: Bool) async throws -> (snapshot: Snapshot, synced: String)? {
         let answer = try await shell.text(Script.snapshot(folder: folder, withHistory: withHistory), timeout: .seconds(300))
         let words = (answer.split(separator: "\n").last ?? "").split(separator: " ").map(String.init)
-        guard words.count == 4, words[0] == "ok", words[1...2].allSatisfy(Self.isObjectID), words[3] == "-" || Self.isObjectID(words[3])
+        if words == ["none"] { return nil }
+        guard words.count == 5, words[0] == "ok", words[1...2].allSatisfy(Self.isObjectID), words[3] == "-" || Self.isObjectID(words[3])
         else { throw Failure.copyFailed(String(answer.suffix(300))) }
-        return Snapshot(commit: words[1], tree: words[2], parent: words[3] == "-" ? nil : words[3])
+        return (Snapshot(commit: words[1], tree: words[2], parent: words[3] == "-" ? nil : words[3]), words[4])
     }
 
     private func merge(_ drone: String, base: String) async throws -> Changes {
         // Files saved here between the snapshot and the patch make the patch
         // refuse as a whole, so take a new snapshot and try again.
         for attempt in 1... {
-            let mine = try await takeSnapshot().commit
+            let mine = try await takeSnapshot(of: try await takeFiles()).commit
             var changes = Changes()
             // The merged tree, then every conflicting path.
             let merged = try await run(["merge-tree", "--write-tree", "--no-messages", "--name-only", "-z",
@@ -207,51 +323,24 @@ actor DroneProjectSync {
 
     // MARK: Git on this Mac
 
-    private func takeSnapshot() async throws -> Snapshot {
+    private struct Files { var tree: String, parent: String? }
+
+    /// Everything Git does not ignore, committed or not, and the HEAD commit.
+    private func takeFiles() async throws -> Files {
         let index = FileManager.default.temporaryDirectory.appendingPathComponent("pilot-drone-\(UUID().uuidString).index")
         defer { try? FileManager.default.removeItem(at: index) }
         // Starting from the user's index keeps files Git tracks although they
         // are ignored, and avoids reading every unchanged file again.
         try? FileManager.default.copyItem(at: gitDirectory.appendingPathComponent("index"), to: index)
         let own = ["GIT_INDEX_FILE": index.path]
-        try await git(["add", "-A", "--", "."], environment: own, timeout: .seconds(300))
-        let tree = try await git(["write-tree"], environment: own)
-        let parent = try? await git(["rev-parse", "-q", "--verify", "HEAD^{commit}"])
-        let commit = try await git(["commit-tree", tree, "-m", "Pilot snapshot"] + (parent.map { ["-p", $0] } ?? []))
-        return Snapshot(commit: commit, tree: tree, parent: parent)
+        try await git(["-c", "core.looseCompression=1", "add", "-A", "--", "."], environment: own, timeout: Self.transferTimeout)
+        async let parent = try? git(["rev-parse", "-q", "--verify", "HEAD^{commit}"])
+        return Files(tree: try await git(["write-tree"], environment: own), parent: await parent)
     }
 
-    private func snapshot(at ref: String) async throws -> Snapshot? {
-        guard let text = try? await git(["show", "-s", "--format=%H %T %P", "\(ref)^{commit}", "--"]) else { return nil }
-        let words = text.split(separator: " ").map(String.init)
-        return words.count >= 2 ? Snapshot(commit: words[0], tree: words[1], parent: words.count > 2 ? words[2] : nil) : nil
-    }
-
-    /// Lets the Drone fetch from this repository, showing it only this chat's refs.
-    private func serve(_ script: String) async throws {
-        var ends: [Int32] = [-1, -1]
-        guard socketpair(AF_UNIX, SOCK_STREAM, 0, &ends) == 0 else { throw Failure.git("No socket is available.") }
-        let bridge = DroneTerminalBridge(connected: ends[0])
-        let theirs = FileHandle(fileDescriptor: ends[1], closeOnDealloc: true)
-        let pipe: DronePipe
-        do { pipe = try await DronePipe.open(script, endpoint: shell.endpoint) } catch {
-            bridge.close()
-            throw error
-        }
-        let process = Process()
-        process.executableURL = Self.gitURL
-        process.arguments = Self.options + ["-c", "transfer.hideRefs=refs", "-c", "transfer.hideRefs=!\(refs)", "upload-pack", root.path]
-        process.environment = Self.gitEnvironment(environment)
-        process.standardInput = theirs
-        process.standardOutput = theirs
-        process.standardError = FileHandle.nullDevice
-        do { try process.run() } catch {
-            bridge.close()
-            await pipe.close()
-            throw error
-        }
-        try? theirs.close()
-        try await pipe.finish(within: Self.transferTimeout) { try await pipe.join(bridge, waitsForRemote: true) }
+    private func takeSnapshot(of files: Files) async throws -> Snapshot {
+        let commit = try await git(["commit-tree", files.tree, "-m", "Pilot snapshot"] + (files.parent.map { ["-p", $0] } ?? []))
+        return Snapshot(commit: commit, tree: files.tree, parent: files.parent)
     }
 
     private func fetch(_ commit: String) async throws {
@@ -284,15 +373,15 @@ actor DroneProjectSync {
         try await Self.git(arguments, in: root, environment.merging(extra) { $1 }, timeout: timeout)
     }
 
-    private func run(_ arguments: [String], accepting: Set<Int32>) async throws -> Data {
-        try await Self.run(arguments, in: root, environment, timeout: .seconds(300), accepting: accepting)
+    private func run(_ arguments: [String], accepting: Set<Int32>, input: Data? = nil) async throws -> Data {
+        try await Self.run(arguments, in: root, environment, timeout: .seconds(300), accepting: accepting, input: input)
     }
 
-    private static let gitURL = URL(fileURLWithPath: "/usr/bin/git")
+    static let gitURL = URL(fileURLWithPath: "/usr/bin/git")
     /// The user's hooks and background maintenance have no part in this.
-    private static let options = ["-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0", "-c", "advice.addEmbeddedRepo=false"]
+    static let options = ["-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0", "-c", "advice.addEmbeddedRepo=false"]
 
-    private static func gitEnvironment(_ base: [String: String]) -> [String: String] {
+    static func gitEnvironment(_ base: [String: String]) -> [String: String] {
         var environment = base.filter { !$0.key.hasPrefix("GIT_") || $0.key.hasPrefix("GIT_SSH") || $0.key == "GIT_INDEX_FILE" }
         environment["GIT_TERMINAL_PROMPT"] = "0"
         environment["LC_ALL"] = "C"
@@ -311,13 +400,23 @@ actor DroneProjectSync {
     }
 
     private static func run(
-        _ arguments: [String], in directory: URL, _ environment: [String: String], timeout: Duration, accepting: Set<Int32> = [0]
+        _ arguments: [String], in directory: URL, _ environment: [String: String], timeout: Duration, accepting: Set<Int32> = [0],
+        input: Data? = nil
     ) async throws -> Data {
+        var executable = gitURL, arguments = options + arguments, environment = gitEnvironment(environment)
+        if let input {
+            let file = FileManager.default.temporaryDirectory.appendingPathComponent("pilot-drone-\(UUID().uuidString).input")
+            try input.write(to: file)
+            environment["PILOT_INPUT"] = file.path
+            arguments = ["-c", "exec \"$0\" \"$@\" <\"$PILOT_INPUT\"", gitURL.path] + arguments
+            executable = URL(fileURLWithPath: "/bin/sh")
+        }
+        defer { if let file = environment["PILOT_INPUT"] { try? FileManager.default.removeItem(atPath: file) } }
         let result: ProcessRunResult
         do {
             result = try await ProcessRunner.run(ProcessInvocation(
-                executableURL: gitURL, arguments: options + arguments, currentDirectoryURL: directory,
-                environment: gitEnvironment(environment), timeout: timeout, standardOutputLimit: 8 * 1_048_576,
+                executableURL: executable, arguments: arguments, currentDirectoryURL: directory,
+                environment: environment, timeout: timeout, standardOutputLimit: maximumListBytes,
                 qualityOfService: .userInitiated
             ))
         } catch ProcessRunnerError.nonZeroExit(let failed) {
@@ -332,98 +431,5 @@ actor DroneProjectSync {
 
     private static func isObjectID(_ text: String) -> Bool {
         (text.utf8.count == 40 || text.utf8.count == 64) && text.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
-    }
-}
-
-// MARK: - Commands on the Drone
-
-extension DroneProjectSync {
-    /// Shell text for the Drone. `.git/blau-synced` names the commit the copy
-    /// was last made from and exists only while the copy is complete, so a
-    /// half-written copy can never be read as deleted files.
-    enum Script {
-        private static func prelude(_ folder: String) -> String {
-            """
-            F=\(DroneShellCommand.quoted(folder))
-            export GIT_LFS_SKIP_SMUDGE=1 GIT_TERMINAL_PROMPT=0 LC_ALL=C
-            export GIT_AUTHOR_NAME=Pilot GIT_AUTHOR_EMAIL=pilot@localhost GIT_COMMITTER_NAME=Pilot GIT_COMMITTER_EMAIL=pilot@localhost
-            G='git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 -c advice.addEmbeddedRepo=false'
-
-            """
-        }
-
-        /// Prints the tree of everything in the copy that Git does not ignore.
-        /// Its own index still lists every file that was sent.
-        private static let tree = """
-            tree() {
-              rm -f .git/blau-index.lock
-              GIT_INDEX_FILE="$PWD/.git/blau-index" $G add -A -- . && GIT_INDEX_FILE="$PWD/.git/blau-index" $G write-tree
-            }
-
-            """
-
-        static func fetch(folder: String, from ref: String, depth: Int) -> String {
-            prelude(folder) + """
-            exec 3<&0 4>&1 </dev/null >/dev/null
-            mkdir -p "$F" && cd "$F" && { [ -d .git ] || git init -q; } || exit 1
-            export GIT_SSH_VARIANT=simple GIT_SSH_COMMAND='/bin/sh -c "cat <&3 & cat >&4; kill \\$! 2>/dev/null; :" relay'
-            $G fetch -q --no-tags --no-write-fetch-head --no-recurse-submodules --depth=\(depth) ssh://pilot/project '+\(ref):refs/blau/sent'
-            """
-        }
-
-        static func synced(folder: String) -> String {
-            prelude(folder) + "cat \"$F/.git/blau-synced\" 2>/dev/null"
-        }
-
-        static func checkOut(folder: String, commit: String, parent: String?, branch: String) -> String {
-            prelude(folder) + tree + """
-            cd "$F" || exit 1
-            exec 2>&1
-            [ "$($G rev-parse -q --verify refs/blau/sent)" = \(commit) ] || { echo 'The project did not arrive.'; exit 1; }
-            before=$(tree) && $G update-ref refs/blau/before "$($G commit-tree "$before" -m 'Before a Pilot copy')" || exit 1
-            rm -f .git/blau-synced
-            GIT_INDEX_FILE="$PWD/.git/blau-index" $G read-tree --reset -u \(commit) || exit 1
-            P=\(parent ?? "")
-            B=\(DroneShellCommand.quoted(branch))
-            if [ -n "$P" ] && [ "$(cat .git/blau-head 2>/dev/null)" != "$P" ]; then
-              ! $G rev-parse -q --verify HEAD >/dev/null || $G update-ref refs/blau/previous-head HEAD
-              if [ -n "$B" ]; then
-                $G symbolic-ref HEAD "refs/heads/$B" && $G update-ref "refs/heads/$B" "$P" || exit 1
-              else
-                $G update-ref --no-deref HEAD "$P" || exit 1
-              fi
-              rm -f .git/index.lock
-              $G read-tree "$P" && printf %s "$P" >.git/blau-head || exit 1
-              $G update-index -q --refresh >/dev/null
-            fi
-            printf %s \(commit) >.git/blau-synced
-            echo ok \(commit)
-            """
-        }
-
-        static func snapshot(folder: String, withHistory: Bool) -> String {
-            prelude(folder) + tree + """
-            exec 2>&1
-            cd "$F" && [ -s .git/blau-synced ] || exit 1
-            t=$(tree) || { echo "$t"; exit 1; }
-            h=\(withHistory ? "$($G rev-parse -q --verify HEAD)" : "")
-            c=$($G commit-tree "$t" ${h:+-p "$h"} -m 'Drone snapshot') && $G update-ref refs/blau/result "$c" || exit 1
-            echo ok "$c" "$t" "${h:--}"
-            """
-        }
-
-        static func serve(folder: String) -> String {
-            prelude(folder) + "exec $G -c transfer.hideRefs=refs -c 'transfer.hideRefs=!refs/blau/result' upload-pack \"$F\""
-        }
-
-        static func remove(folder: String, tree expected: String, head: String?) -> String {
-            prelude(folder) + tree + """
-            [ ! -L "$F" ] && [ -s "$F/.git/blau-synced" ] || exit 1
-            ( cd "$F" && [ "$(tree)" = \(expected) ] && [ "$($G rev-parse -q --verify HEAD)" = "\(head ?? "")" ] ) || {
-              echo 'The copy has changes that are not on this Mac.'; exit 1
-            }
-            rm -rf -- "$F" && echo ok
-            """
-        }
     }
 }
