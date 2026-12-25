@@ -24,12 +24,21 @@ enum DroneProtocol {
     static let heartbeatIntervalSeconds: TimeInterval = 10
     static let heartbeatTimeoutSeconds: TimeInterval = 30
     static let fleetCapability = "fleet.v1"
+    static let agentCapability = "agent.v1"
+    static let harnessCapabilityPrefix = "harness:"
     static let supportedCapabilities: [String] = [
         "terminal.v1",
         "tools.v1",
         "binary.v1",
         "fleet.v1",
     ]
+
+    static func isWorkerAdvertisedCapability(_ capability: String) -> Bool {
+        if capability == agentCapability { return true }
+        guard capability.hasPrefix(harnessCapabilityPrefix) else { return false }
+        let name = String(capability.dropFirst(harnessCapabilityPrefix.count))
+        return (try? DroneToolValidation.validate(harness: name)) != nil
+    }
 }
 
 enum DroneLimits {
@@ -53,6 +62,7 @@ enum DroneLimits {
     static let machineHeartbeatInterval: TimeInterval = DroneProtocol.heartbeatIntervalSeconds
     static let machineHeartbeatTimeout: TimeInterval = DroneProtocol.heartbeatTimeoutSeconds
     static let handshakeTimeout: TimeInterval = 8
+    static let pairingApprovalTimeout: TimeInterval = 120
     static let requestTimeout: TimeInterval = 30
     static let maxEnvironmentEntries = 32
     static let maxEnvironmentNameBytes = 64
@@ -100,47 +110,48 @@ enum DroneLimits {
 }
 
 struct DroneHello: Codable, Equatable, Sendable {
-    let supportedVersions: [UInt16]
-    let capabilities: [String]
-    let selectedVersion: UInt16?
+    static let maxDisplayNameBytes = 80; static let maxMetadataFieldBytes = 128
+    let supportedVersions: [UInt16]; let capabilities: [String]; let selectedVersion: UInt16?
+    let displayName: String?; let hostName: String?; let hardwareModel: String?; let processor: String?
 
     init(
-        supportedVersions: [UInt16] = [DroneLimits.protocolVersion],
-        capabilities: [String] = ["terminal.v1"],
-        selectedVersion: UInt16? = nil
+        supportedVersions: [UInt16] = [DroneLimits.protocolVersion], capabilities: [String] = ["terminal.v1"],
+        selectedVersion: UInt16? = nil, displayName: String? = nil, hostName: String? = nil,
+        hardwareModel: String? = nil, processor: String? = nil
     ) {
-        self.supportedVersions = supportedVersions
-        self.capabilities = capabilities
-        self.selectedVersion = selectedVersion
+        self.supportedVersions = supportedVersions; self.capabilities = capabilities
+        self.selectedVersion = selectedVersion; self.displayName = displayName
+        self.hostName = hostName; self.hardwareModel = hardwareModel; self.processor = processor
     }
 
     func validate() throws {
-        guard !supportedVersions.isEmpty,
-              supportedVersions.count <= DroneLimits.maxProtocolVersions,
+        guard !supportedVersions.isEmpty, supportedVersions.count <= DroneLimits.maxProtocolVersions,
               Set(supportedVersions).count == supportedVersions.count,
-              capabilities.count <= DroneLimits.maxCapabilities,
-              Set(capabilities).count == capabilities.count,
-              capabilities.allSatisfy({
-                  !$0.isEmpty && $0.utf8.count <= DroneLimits.maxCapabilityBytes
+              capabilities.count <= DroneLimits.maxCapabilities, Set(capabilities).count == capabilities.count,
+              capabilities.allSatisfy({ !$0.isEmpty && $0.utf8.count <= DroneLimits.maxCapabilityBytes }),
+              displayName.map({ Self.isValidMetadataField($0, maxBytes: Self.maxDisplayNameBytes) }) ?? true,
+              [hostName, hardwareModel, processor].compactMap({ $0 }).allSatisfy({
+                  Self.isValidMetadataField($0, maxBytes: Self.maxMetadataFieldBytes)
               })
         else { throw DroneProtocolError.malformedMessage }
-        if let selectedVersion {
-            guard supportedVersions.contains(selectedVersion) else {
-                throw DroneProtocolError.negotiationFailed
-            }
+        if let selectedVersion, !supportedVersions.contains(selectedVersion) {
+            throw DroneProtocolError.negotiationFailed
         }
+    }
+
+    private static func isValidMetadataField(_ value: String, maxBytes: Int) -> Bool {
+        !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && value.utf8.count <= maxBytes
+            && value.unicodeScalars.allSatisfy { $0.value >= 0x20 && $0.value != 0x7F }
     }
 
     func response() throws -> DroneHello {
         try validate()
-        guard selectedVersion == nil,
-              supportedVersions.contains(DroneLimits.protocolVersion)
-        else { throw DroneProtocolError.negotiationFailed }
+        guard selectedVersion == nil, supportedVersions.contains(DroneLimits.protocolVersion) else {
+            throw DroneProtocolError.negotiationFailed
+        }
         return DroneHello(
             supportedVersions: [DroneLimits.protocolVersion],
-            capabilities: capabilities.filter {
-                DroneProtocol.supportedCapabilities.contains($0)
-            },
+            capabilities: capabilities.filter { DroneProtocol.supportedCapabilities.contains($0) },
             selectedVersion: DroneLimits.protocolVersion
         )
     }
@@ -155,6 +166,7 @@ struct DroneCreateBody: Codable, Equatable, Sendable {
     let envReferences: [String: String]?
     let harness: String?
     let commandTemplate: [String]?
+    let templateVariables: [String: String]?
     let harvest: DroneHarvestSpec?
 
     init(
@@ -166,6 +178,7 @@ struct DroneCreateBody: Codable, Equatable, Sendable {
         envReferences: [String: String]? = nil,
         harness: String? = nil,
         commandTemplate: [String]? = nil,
+        templateVariables: [String: String]? = nil,
         harvest: DroneHarvestSpec? = nil
     ) {
         self.workspaceID = workspaceID
@@ -176,6 +189,7 @@ struct DroneCreateBody: Codable, Equatable, Sendable {
         self.envReferences = envReferences
         self.harness = harness
         self.commandTemplate = commandTemplate
+        self.templateVariables = templateVariables
         self.harvest = harvest
     }
 
@@ -1187,10 +1201,13 @@ enum DroneAuthorization {
 
     static let forbiddenSecretEnvironmentNames: Set<String> = [
         "PATH", "HOME", "SHELL", "USER", "LOGNAME", "TMPDIR", "IFS", "ENV",
-        "BASH_ENV", "ZDOTDIR", "CDPATH", "GIT_SSH", "GIT_SSH_COMMAND",
+        "BASH_ENV", "ZDOTDIR", "CDPATH", "SHELLOPTS", "PS4",
+        "GIT_SSH", "GIT_SSH_COMMAND", "GIT_EXTERNAL_DIFF",
         "GIT_ASKPASS", "SSH_ASKPASS", "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR",
         "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
-        "NODE_OPTIONS", "PYTHONSTARTUP", "PYTHONPATH", "RUBYOPT", "PERL5OPT",
+        "NODE_OPTIONS", "PYTHONSTARTUP", "PYTHONPATH", "PYTHONHOME",
+        "RUBYOPT", "RUBYLIB", "PERL5OPT", "PERL5LIB",
+        "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "OPENSSL_CONF", "GCONV_PATH",
     ]
 
     static func validateEnvironment(_ environment: [String: String]) throws {
@@ -1231,6 +1248,7 @@ enum DroneAuthorization {
               !forbiddenSecretEnvironmentNames.contains(name),
               !name.hasPrefix("DYLD_"),
               !name.hasPrefix("LD_"),
+              !name.hasPrefix("MALLOC_"),
               !name.hasPrefix("BASH_FUNC_")
         else { return false }
         return true
@@ -1260,8 +1278,30 @@ enum DroneAuthorization {
             guard create.harness != nil else { throw DroneProtocolError.malformedMessage }
             try DroneToolValidation.validate(commandTemplate: commandTemplate)
         }
+        if let templateVariables = create.templateVariables {
+            guard create.harness != nil else { throw DroneProtocolError.malformedMessage }
+            try validateTemplateVariables(templateVariables)
+        }
         if let harvest = create.harvest {
             try DroneToolValidation.validate(harvest: harvest)
+        }
+    }
+
+    static func validateTemplateVariables(_ variables: [String: String]) throws {
+        guard variables.count <= 32 else { throw DroneProtocolError.resourceLimit }
+        var totalBytes = 0
+        for (name, value) in variables {
+            let nameBytes = Array(name.utf8)
+            guard (1 ... 64).contains(nameBytes.count),
+                  nameBytes.allSatisfy({ isASCIIAlphaNum($0) || $0 == 95 })
+            else { throw DroneProtocolError.invalidIdentifier }
+            guard !value.utf8.contains(0), value.utf8.count <= DroneLimits.maxCommandTemplateTotalBytes else {
+                throw DroneProtocolError.resourceLimit
+            }
+            totalBytes += value.utf8.count
+            guard totalBytes <= DroneLimits.maxCommandTemplateTotalBytes * 2 else {
+                throw DroneProtocolError.resourceLimit
+            }
         }
     }
 

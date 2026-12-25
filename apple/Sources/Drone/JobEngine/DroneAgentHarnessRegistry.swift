@@ -464,8 +464,10 @@ struct DroneAgentHarnessRegistry: Equatable, Sendable {
                 : DroneAgentHarnessError.invalidCommandTemplate("Create envelope failed protocol validation.")
         }
         guard let harnessName = create.harness else { throw DroneAgentHarnessError.invalidHarnessName("") }
+        var mergedVariables = create.templateVariables ?? [:]
+        for (key, value) in variables { mergedVariables[key] = value }
         return try resolveCommand(
-            harnessName: harnessName, commandTemplate: create.commandTemplate, variables: variables,
+            harnessName: harnessName, commandTemplate: create.commandTemplate, variables: mergedVariables,
             workingDirectory: workingDirectory, environmentReferences: create.envReferences ?? [:], grant: grant, now: now
         )
     }
@@ -1002,7 +1004,7 @@ struct DroneAgentTmuxRunner: DroneAgentTmuxControlling, Sendable {
     }
 
     static func statusArguments(target: DroneAgentTmuxTarget) -> [String] {
-        target.baseArguments + ["display-message", "-p", "-t", target.sessionName, "#{pane_dead}\t#{pane_dead_status}\t#{pane_pid}\t#{pane_current_command}"]
+        target.baseArguments + ["display-message", "-p", "-t", target.sessionName, "#{pane_dead}|#{pane_dead_status}|#{pane_pid}|#{pane_current_command}"]
     }
 
     func launchDetached(
@@ -1022,7 +1024,7 @@ struct DroneAgentTmuxRunner: DroneAgentTmuxControlling, Sendable {
         let res = try run(arguments: Self.statusArguments(target: target), environment: environment, outputLimit: 8 * 1_024)
         guard res.status == 0 else { return .init(isRunning: false, exitCode: nil, panePID: nil, currentCommand: nil) }
         let fields = String(decoding: res.standardOutput, as: UTF8.self)
-            .trimmingCharacters(in: .whitespacesAndNewlines).split(separator: "\t", omittingEmptySubsequences: false)
+            .trimmingCharacters(in: .newlines).split(separator: "|", maxSplits: 3, omittingEmptySubsequences: false)
         guard fields.count == 4 else { throw DroneAgentHarnessError.tmuxCaptureFailed(status: res.status) }
         let isDead = fields[0] == "1"
         return .init(
@@ -1143,7 +1145,7 @@ struct DroneAgentTmuxRunner: DroneAgentTmuxControlling, Sendable {
         else { throw DroneAgentHarnessError.tmuxLaunchFailed(status: -1) }
         let argvC = ([executable] + arguments).map { strdup($0) }
         let envC = environment.map { strdup("\($0.key)=\($0.value)") }
-        defer { for p in argvC { free(p) }; for p in envC { free(p) } }
+        defer { for p in argvC { free(p) }; for case let p? in envC { _ = memset_s(p, strlen(p), 0, strlen(p)); free(p) } }
         var (argv, envp, pid): ([UnsafeMutablePointer<CChar>?], [UnsafeMutablePointer<CChar>?], pid_t) = (argvC + [nil], envC + [nil], 0)
         let rc = executable.withCString { posix_spawn(&pid, $0, &actions, &attrs, &argv, &envp) }
         guard rc == 0 else { throw DroneAgentHarnessError.tmuxLaunchFailed(status: rc) }
@@ -1182,10 +1184,12 @@ extension DroneAgentLaunchRequest {
         preserveEscapeSequences: Bool = false
     ) throws {
         guard let harness = create.harness else { throw DroneAgentHarnessError.invalidHarnessName("") }
+        var mergedVariables = create.templateVariables ?? [:]
+        for (key, value) in templateVariables { mergedVariables[key] = value }
         self.init(
             jobId: jobId, workspaceId: create.effectiveWorkspaceId, workingDirectory: workingDirectory,
             harnessName: harness, commandTemplate: create.commandTemplate,
-            templateVariables: templateVariables, environment: create.environment,
+            templateVariables: mergedVariables, environment: create.environment,
             environmentReferences: create.envReferences ?? [:], columns: create.columns, rows: create.rows,
             requestedDurationSeconds: requestedDurationSeconds, requestedMemoryBytes: requestedMemoryBytes,
             requestedOutputBytes: requestedOutputBytes, preserveEscapeSequences: preserveEscapeSequences

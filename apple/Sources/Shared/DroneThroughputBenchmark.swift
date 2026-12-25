@@ -237,17 +237,18 @@ struct DroneThroughputBenchmarker: Sendable {
     func runWithAck(
         probeBytes: Int? = nil,
         chunkBytes: Int? = nil,
+        requireChecksum: Bool = true,
         ping: PingTransport? = nil,
         transport: ProbeTransport
     ) async throws -> DroneThroughputBenchmarkResult {
         try await run(
             probeBytes: probeBytes,
             chunkBytes: chunkBytes,
-            requireChecksum: false,
+            requireChecksum: requireChecksum,
             ping: ping
         ) { request in
             let ack = try await transport(request)
-            return DroneBenchmarkChunkReceipt(ack: ack, payloadSHA256: nil)
+            return DroneBenchmarkChunkReceipt(ack: ack, payloadSHA256: ack.payloadSHA256)
         }
     }
 
@@ -631,7 +632,8 @@ actor DroneBenchmarkResponder {
                 receivedBytes: probe.payload.count,
                 totalReceivedBytes: state.totalReceivedBytes,
                 complete: true,
-                serverProcessingMs: processingMs
+                serverProcessingMs: processingMs,
+                payloadSHA256: digestHex
             )
             return DroneBenchmarkChunkReceipt(ack: ack, payloadSHA256: digestHex)
         }

@@ -5,7 +5,10 @@ enum DronePermissionsPolicy {
     static let allNames = ["terminal", "jobs", "files", "git"]
     static let validNames = ["terminal", "jobs", "files", "git", "agent"]
     static let toolNames = ["files", "jobs", "git", "agent"]
-    static let defaultPolicy = allNames.joined(separator: ",")
+    /// Pairing is the gate; a paired Pilot can then use everything here. `agent`
+    /// stays opt-in because it lets jobs use the Drone's stored secrets.
+    static let defaultNames = allNames
+    static let defaultPolicy = defaultNames.joined(separator: ",")
 
     /// Parses a comma-separated permission set or `"all"` into canonical
     /// validated names. Rejects empty, duplicate, or unknown entries.
@@ -19,6 +22,26 @@ enum DronePermissionsPolicy {
               parts.allSatisfy({ validNames.contains($0) })
         else { throw DroneWorkerError.invalidArguments }
         return parts
+    }
+
+    /// Splits requested grants by the worker's own ceiling, which silently wins.
+    /// A missing or unreadable policy allows nothing, as in the worker.
+    static func partition(_ requested: [String], ceiling: String?) -> (allowed: [String], blocked: [String]) {
+        let ceiling = ceiling.flatMap { try? parse($0) } ?? []
+        return (requested.filter(ceiling.contains), requested.filter { !ceiling.contains($0) })
+    }
+
+    static func blockedGrantWarning(_ requested: [String], ceiling: String?) -> String? {
+        let blocked = partition(requested, ceiling: ceiling).blocked
+        guard !blocked.isEmpty else { return nil }
+        let current = ceiling.flatMap { try? parse($0) } ?? []
+        let needed = validNames.filter { current.contains($0) || requested.contains($0) }.joined(separator: ",")
+        return """
+        Warning: this Drone's settings allow \(current.isEmpty ? "nothing" : "only " + current.joined(separator: ",")), \
+        so these grants are blocked: \(blocked.joined(separator: ",")).
+        To allow them, run: drone setup --yes --permissions \(needed)
+        This restarts the worker and interrupts running jobs.
+        """
     }
 }
 
@@ -75,6 +98,7 @@ struct DroneControlBenchmarkSummary: Codable, Equatable, Sendable {
     let linkClass: String
     let measuredAt: Date
     let expiresAt: Date
+    let probeBytes: Int?
 
     private enum CodingKeys: String, CodingKey {
         case latencyMs = "latency_ms"
@@ -82,6 +106,23 @@ struct DroneControlBenchmarkSummary: Codable, Equatable, Sendable {
         case linkClass = "link_class"
         case measuredAt = "measured_at"
         case expiresAt = "expires_at"
+        case probeBytes = "probe_bytes"
+    }
+
+    init(
+        latencyMs: Double,
+        throughputMbps: Double,
+        linkClass: String,
+        measuredAt: Date,
+        expiresAt: Date,
+        probeBytes: Int? = nil
+    ) {
+        self.latencyMs = latencyMs
+        self.throughputMbps = throughputMbps
+        self.linkClass = linkClass
+        self.measuredAt = measuredAt
+        self.expiresAt = expiresAt
+        self.probeBytes = probeBytes
     }
 
     func isExpired(now: Date = Date()) -> Bool {
@@ -171,7 +212,7 @@ struct DroneControlRequest: Codable, Equatable, Sendable {
     func validate() throws {
         guard version == DroneVersion.control else { throw DroneWorkerError.unsupportedControlVersion }
         switch command {
-        case "status", "controllers", "drain", "resume", "secrets-list":
+        case "status", "controllers", "drain", "resume", "secrets-list", "reload-trusted":
             guard hasNoOptionalArguments else { throw DroneWorkerError.invalidArguments }
         case "bench":
             guard requestID == nil, controllerID == nil, workspaceID == nil,
@@ -319,6 +360,10 @@ enum DroneOwnerCommand {
     }
 }
 
+enum DronePairingProgress: String, Codable, Sendable {
+    case waitingForPilot, connected, grantFailed
+}
+
 struct DroneApprovalSummary: Codable, Equatable, Sendable {
     let requestID: UUID
     let verificationCode: String
@@ -349,6 +394,7 @@ struct DroneControlResponse: Codable, Equatable, Sendable {
     let workerHealth: DroneWorkerHealthSnapshot?
     var approvals: [DroneApprovalSummary]
     var controllers: [UUID]?
+    var pairingProgress: [UUID: DronePairingProgress]?
     var activity: DroneActivitySummary?
     var toolLease: DroneControlToolLease?
     var machineStatus: DroneControlMachineStatus?
@@ -359,6 +405,7 @@ struct DroneControlResponse: Codable, Equatable, Sendable {
     var benchmarkSummary: DroneControlBenchmarkSummary?
     var secretReferenceCount: Int?
     var secretReferences: [DroneSecretReferenceMetadata]?
+    var listeningPort: UInt16?
 
     init(paths: DronePaths, workerHealth: DroneWorkerHealthSnapshot? = nil) {
         version = DroneVersion.control
@@ -447,6 +494,10 @@ struct DroneControlClient {
 
     func revokeSecretReferences(name: String? = nil) throws -> DroneControlResponse {
         try send(DroneControlRequest(command: "secrets-revoke", secretName: name))
+    }
+
+    func reloadTrustedControllers() throws -> DroneControlResponse {
+        try send(DroneControlRequest(command: "reload-trusted"))
     }
 
     func send(_ controlRequest: DroneControlRequest) throws -> DroneControlResponse {

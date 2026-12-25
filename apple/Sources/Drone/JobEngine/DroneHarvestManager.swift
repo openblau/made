@@ -54,10 +54,12 @@ actor DroneHarvestManager {
     private struct StagedHarvestRecord: Codable, Equatable, Sendable {
         let artifact: DroneHarvestArtifact
         let discardUnharvested: Bool
+        let ownerControllerId: UUID?
 
         private enum CodingKeys: String, CodingKey {
             case artifact
             case discardUnharvested = "discard_unharvested"
+            case ownerControllerId = "owner_controller_id"
         }
     }
 
@@ -188,7 +190,8 @@ actor DroneHarvestManager {
         workspaceRoot: URL,
         workspaceId: String,
         jobId: String,
-        spec: DroneHarvestSpec
+        spec: DroneHarvestSpec,
+        ownerControllerId: UUID? = nil
     ) throws -> DroneHarvestArtifact {
         try Self.validateWorkspaceId(workspaceId)
         try Self.validateJobId(jobId)
@@ -257,13 +260,31 @@ actor DroneHarvestManager {
 
         let record = StagedHarvestRecord(
             artifact: artifact,
-            discardUnharvested: spec.discardUnharvested
+            discardUnharvested: spec.discardUnharvested,
+            ownerControllerId: ownerControllerId
         )
         try persistRecord(record, in: jobDir)
         var workspaceRecords = stagedRecords[workspaceId] ?? [:]
         workspaceRecords[jobId] = record
         stagedRecords[workspaceId] = workspaceRecords
         return artifact
+    }
+
+    /// Fail-closed ownership check that survives daemon restarts via persisted `metadata.json`.
+    func authorizesController(_ controllerID: UUID, workspaceId: String, jobId: String) -> Bool {
+        guard (try? Self.validateWorkspaceId(workspaceId)) != nil,
+              (try? Self.validateJobId(jobId)) != nil
+        else { return false }
+        if let cached = stagedRecords[workspaceId]?[jobId] {
+            return cached.ownerControllerId == controllerID
+        }
+        guard let onDisk = try? loadStagedRecordFromDisk(workspaceId: workspaceId, jobId: jobId) else {
+            return false
+        }
+        var workspaceRecords = stagedRecords[workspaceId] ?? [:]
+        workspaceRecords[jobId] = onDisk
+        stagedRecords[workspaceId] = workspaceRecords
+        return onDisk.ownerControllerId == controllerID
     }
 
     // MARK: - Archive Lookup & Chunked toolRead Support
