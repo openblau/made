@@ -129,7 +129,7 @@ version fail validation and close the connection after an authenticated
 protocol error when one can be sent.
 
 Version 1 is the only version defined here. `DroneProtocol.supportedCapabilities`
-advertises `terminal.v1`, `tools.v1`, `binary.v1`, `fleet.v1`, and `pipe.v1`. When both
+advertises `terminal.v1`, `tools.v1`, `binary.v1`, `fleet.v1`, `pipe.v1`, and `pipe.v2`. When both
 peers negotiate `binary.v1`, binary-heavy envelopes (`output`, `input`,
 `toolOutput`, `toolReadResult`, `toolEdit`, `toolSync`, and `benchmarkProbe`)
 use compact binary framing prefixed with magic byte `0x01`, while smaller
@@ -206,14 +206,22 @@ sessions and uses the existing messages:
   key, or a harness, and is at most 64 KiB. Output is not scrubbed, since that
   would change its bytes; a pipe is given no secrets.
 - `input` carries the byte offset of its data. The worker answers with `ack`
-  once the program has taken it, ignores a repeat, and rejects a gap. The
-  controller sends the next input after that answer, which also limits its rate.
+  once the program has taken it and ignores a repeat. With `pipe.v2`, input for a
+  pipe can be 512 KiB, and the controller sends more before the first answer
+  arrives. The worker puts pieces that arrive early in order, and holds at most
+  8 MiB or 1,024 pieces for each pipe; anything beyond that is refused. Without
+  `pipe.v2`, a gap is refused and one piece of 64 KiB is sent at a time.
+- `DronePipeFlow` limits what one connection has on its way, for all its pipes
+  together. It measures the network and keeps the smallest amount, from 2 to
+  32 MiB, that still uses all of its speed, so terminals stay responsive during a
+  copy. Each pipe's first unanswered piece is exempt: the worker answers in order,
+  and later pieces could otherwise use up the limit while it waits for that one.
 - `output` uses the terminal's sequence and offset. The program is paused at
-  2 MiB of output without an `acknowledge`, so nothing is ever dropped. The final
+  8 MiB of output without an `acknowledge`, so nothing is ever dropped. The final
   flag marks the end of stdout.
 - After a disconnect the program keeps running for 30 minutes. `attach` with the
   last received cursor continues it on a new connection.
-- A controller can have 16 pipes. `close`, revoking the permission or the
+- A controller can have 32 pipes. `close`, revoking the permission or the
   controller, and stopping the worker end the program's whole process group.
 
 ## Lifecycle and state transitions

@@ -11,6 +11,8 @@ struct DroneInputBody: Codable, Equatable, Sendable {
     let data: Data
     /// Where `data` starts in everything sent to a pipe; terminals omit it.
     var offset: UInt64?
+
+    var maximumBytes: Int { offset == nil ? DroneLimits.maxInputBytes : DroneLimits.maxPipeInputBytes }
 }
 
 struct DroneFastCommandBody: Codable, Equatable, Sendable {

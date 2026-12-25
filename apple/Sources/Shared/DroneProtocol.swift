@@ -27,6 +27,8 @@ enum DroneProtocol {
     static let agentCapability = "agent.v1"
     /// Programs with plain stdin and stdout; see `DroneCreateBody.pipe`.
     static let pipeCapability = "pipe.v1"
+    /// Takes a pipe's input in larger pieces, many at once and in any order.
+    static let pipeWindowCapability = "pipe.v2"
     static let harnessCapabilityPrefix = "harness:"
     static let supportedCapabilities: [String] = [
         "terminal.v1",
@@ -34,6 +36,7 @@ enum DroneProtocol {
         "binary.v1",
         "fleet.v1",
         "pipe.v1",
+        "pipe.v2",
     ]
 
     static func isWorkerAdvertisedCapability(_ capability: String) -> Bool {
@@ -51,6 +54,9 @@ enum DroneLimits {
     static let maxHandshakeBytes = 16 * 1_024
     static let maxOutputChunkBytes = 64 * 1_024
     static let maxInputBytes = 64 * 1_024
+    static let maxPipeInputBytes = 512 * 1_024
+    /// Input a pipe holds for a program that has not read it yet.
+    static let maxPipeWindowBytes = 8 * 1_024 * 1_024
     static let maxTerminalScrollbackBytes = 8 * 1_024 * 1_024
     static let maxReconnectQueueBytes = 1_048_576
     static let maxReconnectQueueRecords = 256
@@ -536,7 +542,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
             try validateRequest(sessionRequired: true)
             guard case .input(let value) = body,
                   !value.data.isEmpty,
-                  value.data.count <= DroneLimits.maxInputBytes
+                  value.data.count <= value.maximumBytes
             else { throw DroneProtocolError.malformedMessage }
         case .fastCommand:
             try validateRequest(sessionRequired: true)
@@ -962,7 +968,7 @@ enum DroneProtocolCodec {
             let headerBytes = b2 == 1 ? 44 : 36
             guard data.count >= headerBytes, b2 <= 1, b3 == 0 else { throw DroneProtocolError.malformedMessage }
             let payloadCount = data.count - headerBytes
-            guard payloadCount > 0, payloadCount <= DroneLimits.maxInputBytes else {
+            guard payloadCount > 0, payloadCount <= (b2 == 1 ? DroneLimits.maxPipeInputBytes : DroneLimits.maxInputBytes) else {
                 throw DroneProtocolError.malformedMessage
             }
             let requestID = readUUID(data, at: base + 4)
