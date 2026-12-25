@@ -4,6 +4,13 @@ import AppKit
 /// Fictional native previews, never live terminal/browser/capture connections.
 @MainActor
 enum SnapshotUI {
+    static func accent(_ color: NSColor) -> NSColor {
+        NSColor(name: nil) { appearance in
+            if PilotAppearance.isDark(appearance) { return color }
+            return color.blended(withFraction: 0.44, of: .black) ?? color
+        }
+    }
+
     static func label(_ text: String, size: CGFloat = 13, weight: NSFont.Weight = .regular,
                       color: NSColor = .labelColor, mono: Bool = false) -> NSTextField {
         let field = NSTextField(wrappingLabelWithString: text)
@@ -167,7 +174,7 @@ final class SnapshotDevice: NSView {
         super.init(frame: .zero)
         let header = SnapshotUI.stack(.horizontal, [
             SnapshotUI.label("iPhone · Orbit", size: 12), SnapshotUI.spacer(),
-            SnapshotUI.label("● Connected", size: 12, color: .systemGreen),
+            SnapshotUI.label("● Connected", size: 12, color: SnapshotUI.accent(.systemGreen)),
         ], padding: 18)
         let status = SnapshotUI.stack(.horizontal, [
             SnapshotUI.label("9:41", size: 10, weight: .semibold), SnapshotUI.spacer(),
@@ -204,7 +211,7 @@ final class SnapshotRemoteDesktop: NSView {
                     SnapshotUI.stack(.horizontal, [
                         SnapshotUI.symbol(index.isMultiple(of: 2) ? "desktopcomputer" : "server.rack", color: .controlAccentColor),
                         SnapshotUI.label(names[index], size: 13, weight: .semibold), SnapshotUI.spacer(),
-                        SnapshotUI.label("● Connected", size: 10, color: .systemGreen),
+                        SnapshotUI.label("● Connected", size: 10, color: SnapshotUI.accent(.systemGreen)),
                     ]),
                     SnapshotUI.divider(),
                     SnapshotUI.label(index.isMultiple(of: 2) ? "$ swift test" : "$ bun run build", size: 17, weight: .semibold, mono: true),
@@ -214,7 +221,9 @@ final class SnapshotRemoteDesktop: NSView {
                     SnapshotUI.label(index.isMultiple(of: 2) ? "macOS · Apple silicon" : "Linux · x86_64", size: 10, color: .tertiaryLabelColor),
                 ], spacing: 8)
                 SnapshotUI.expand(preview.arrangedSubviews, in: preview)
-                return SnapshotUI.card(preview, tint: .textBackgroundColor)
+                let panel = PilotPanelView()
+                SnapshotUI.pin(preview, in: panel, inset: 14)
+                return PilotMaterialView(content: panel)
             }
             let row = SnapshotUI.stack(.horizontal, cells, spacing: 14)
             row.distribution = .fillEqually
@@ -237,7 +246,7 @@ final class SnapshotTerminal: NSView {
         super.init(frame: .zero)
         let title = variant == .review ? "› Codex" : variant == .tests ? "$ swift test" : "✳ Claude Code"
         var rows: [NSView] = [
-            SnapshotUI.label(title, size: 19, weight: .semibold, color: variant == .agent ? .systemOrange : .controlAccentColor, mono: true),
+            SnapshotUI.label(title, size: 19, weight: .semibold, color: SnapshotUI.accent(variant == .agent ? .systemOrange : .controlAccentColor), mono: true),
             SnapshotUI.label(variant == .tests ? "~/Projects/atlas-api" : "~/Projects/orbit-web · feat/activity-timeline",
                              size: 12, color: .secondaryLabelColor, mono: true),
             SnapshotUI.divider(),
@@ -245,24 +254,32 @@ final class SnapshotTerminal: NSView {
         if variant == .tests {
             rows.append(SnapshotUI.label("Building for debugging…\nBuild complete! (1.42s)", size: 12, color: .secondaryLabelColor, mono: true))
             for name in ["ProjectRoutes", "ActivityEvents", "TeamInvitations", "CursorPagination"] {
-                rows.append(SnapshotUI.label("✓ \(name)Tests\n  12 tests passed in 0.08 seconds", size: 12, color: .systemGreen, mono: true))
+                rows.append(SnapshotUI.label("✓ \(name)Tests\n  12 tests passed in 0.08 seconds", size: 12, color: SnapshotUI.accent(.systemGreen), mono: true))
             }
             rows.append(SnapshotUI.label("Test Suite 'All tests' passed\nExecuted 60 tests, with 0 failures.", size: 12, mono: true))
         } else {
             rows += [
                 SnapshotUI.label(variant == .agent ? "❯ Build a project activity timeline.\n  Keep filters in sync with the URL." : "❯ Review the activity timeline and\n  add coverage for the new filters.", size: 12, weight: .medium, mono: true),
-                SnapshotUI.label("● Read \(variant == .agent ? "3" : "5") files", size: 12, color: .systemCyan, mono: true),
+                SnapshotUI.label("● Read \(variant == .agent ? "3" : "5") files", size: 12, color: SnapshotUI.accent(.systemCyan), mono: true),
                 SnapshotUI.label("  src/components/ActivityTimeline.tsx\n  src/hooks/useProjectEvents.ts\n  tests/activity.test.ts", size: 12, color: .secondaryLabelColor, mono: true),
-                SnapshotUI.label(variant == .agent ? "● Updated ActivityTimeline.tsx" : "● Added tests/activity.test.ts", size: 12, color: .systemGreen, mono: true),
-                SnapshotUI.card(SnapshotUI.label("+ const events = useProjectEvents(id)\n+ const visible = filterEvents(events)\n+ return <Timeline events={visible} />", size: 12, color: .systemGreen, mono: true),
+                SnapshotUI.label(variant == .agent ? "● Updated ActivityTimeline.tsx" : "● Added tests/activity.test.ts", size: 12, color: SnapshotUI.accent(.systemGreen), mono: true),
+                SnapshotUI.card(SnapshotUI.label("+ const events = useProjectEvents(id)\n+ const visible = filterEvents(events)\n+ return <Timeline events={visible} />", size: 12, color: SnapshotUI.accent(.systemGreen), mono: true),
                                 tint: .systemGreen.withAlphaComponent(0.06)),
                 SnapshotUI.label("● bun test\n  ✓ project filters          12 passed\n  ✓ activity timeline        24 passed\n  ✓ keyboard navigation       8 passed", size: 12, color: .secondaryLabelColor, mono: true),
-                SnapshotUI.label("✓ All checks passed", size: 12, color: .systemGreen, mono: true),
+                SnapshotUI.label("✓ All checks passed", size: 12, color: SnapshotUI.accent(.systemGreen), mono: true),
             ]
         }
         rows.append(SnapshotUI.spacer())
-        rows.append(SnapshotUI.card(SnapshotUI.label("❯ \(variant == .tests ? "_" : "Ask a follow-up…")",
-                                                   size: 12, color: .secondaryLabelColor, mono: true)))
+        let prompt = SnapshotUI.stack(.horizontal, [
+            SnapshotUI.label("❯", weight: .semibold, color: .controlAccentColor, mono: true),
+            SnapshotUI.label(variant == .tests ? "_" : "Ask a follow-up…", size: 12, color: .secondaryLabelColor, mono: true),
+            SnapshotUI.spacer(),
+        ], spacing: 8, padding: 14)
+        let panel = PilotPanelView()
+        SnapshotUI.pin(prompt, in: panel)
+        let input = PilotGlassView(content: panel, cornerRadius: 22)
+        input.heightAnchor.constraint(equalToConstant: 44).isActive = true
+        rows.append(input)
         let content = SnapshotUI.stack(.vertical, rows, spacing: 18, padding: 20)
         SnapshotUI.expand(rows, in: content)
         SnapshotUI.pin(content, in: self)

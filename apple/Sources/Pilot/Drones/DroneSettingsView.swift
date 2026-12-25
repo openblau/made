@@ -7,10 +7,12 @@ final class DroneSettingsViewController: NSViewController {
     private let observation = NativeSettingsObservation()
     private let body = NativeSettingsUI.column()
     private let saved = NativeSettingsGroupView()
+    private let autoPair = NativeSettingsGroupView()
     private let discovered = NativeSettingsGroupView()
-    private let approvals = NativeSettingsUI.column(spacing: NativeSettingsUI.pageGroupSpacing)
+    private let pairingHelp = NativeSettingsGroupView()
     private let errors = NativeSettingsUI.label("", color: .systemOrange)
     private let savedHeading = NativeSettingsUI.label("", weight: .bold)
+    private let autoPairStatus = NativeSettingsUI.label("", size: 11, color: .secondaryLabelColor)
     private let discoveryStatus = NativeSettingsUI.label("", size: 11, color: .secondaryLabelColor)
     private var discoveryRow: NSView?
     private var savedRowsInstalled = false
@@ -18,7 +20,6 @@ final class DroneSettingsViewController: NSViewController {
     private var rows: [UUID: NativeDroneRow] = [:]
     private var recordOrder: [UUID] = []
     private var candidates: [DroneDiscoveryCandidate] = []
-    private var requests: [DronePairingRequest] = []
     private var actionError: String?
 
     init(store: DroneStore, runsDiscovery: Bool = true) {
@@ -30,12 +31,37 @@ final class DroneSettingsViewController: NSViewController {
 
     override func loadView() {
         NativeSettingsUI.fillWidth(errors, in: body)
-        NativeSettingsUI.fillWidth(approvals, in: body)
         let savedSection = NativeSettingsUI.group(savedHeading, box: saved)
         savedSection.toolTip = "Offline and unauthorized Drones stay listed. Pilot never substitutes Local when a Drone is unavailable."
         NativeSettingsUI.fillWidth(savedSection, in: body)
-        let retry = NativeSettingsButton("Retry") { [weak self] in self?.store.discovery.retry() }
-        retry.toolTip = "Retry Discovery"
+        let copyAutoPair = NativeSettingsButton("Copy Setup Command") { [weak self] in self?.copyAutoPairCommand() }
+        copyAutoPair.toolTip = "Copy a command that installs or updates Drone on another Mac, allows terminals, jobs, files, and Git, and pairs it "
+            + "with this Pilot. It restarts an existing Drone. It contains a secret token."
+        let rotateAutoPair = NativeSettingsButton("Rotate Token…") { [weak self] in self?.confirmRotateAutoPairToken() }
+        rotateAutoPair.toolTip = "Invalidate previously copied enrollment tokens for new Drones."
+        autoPair.setRows([NativeSettingsUI.formRow(
+            "One-Command Setup",
+            subtitle: autoPairStatus,
+            icon: "key.radiowaves.forward",
+            accessories: [copyAutoPair, rotateAutoPair]
+        )])
+        let autoPairSection = NativeSettingsUI.group("Add a Drone", box: autoPair)
+        NativeSettingsUI.fillWidth(autoPairSection, in: body)
+        let command = "drone pair"
+        let commandLabel = NativeSettingsUI.label(command, selectable: true)
+        commandLabel.usesMonospacedFont = true
+        let copy = NativeSettingsButton("Copy Command") {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(command, forType: .string)
+        }
+        let hint = NativeSettingsUI.label(
+            "To pair by comparing codes instead, approve in the Drone menu bar app or run this command on the Drone Mac.",
+            size: 11, color: .secondaryLabelColor
+        )
+        pairingHelp.setRows([NativeSettingsUI.formRow(commandLabel, subtitle: hint, icon: "terminal", accessories: [copy])])
+        NativeSettingsUI.fillWidth(pairingHelp, in: body)
+        let retry = NativeSettingsButton("Rescan") { [weak self] in self?.store.discovery.retry() }
+        retry.toolTip = "Look for nearby Drones"
         let add = NativeSettingsButton("Add by Address…") { [weak self] in self?.addManual() }
         add.toolTip = "Add a Drone by LAN IP, Tailscale IP (100.x.y.z / fd7a:…), or MagicDNS hostname over Noise-encrypted TCP."
         discoveryRow = NativeSettingsUI.formRow("Local Network & Tailscale", subtitle: discoveryStatus, icon: "network", accessories: [retry, add])
@@ -73,7 +99,7 @@ final class DroneSettingsViewController: NSViewController {
             }
             for record in records {
                 let row = rows[record.id] ?? NativeDroneRow(
-                    retry: { [weak self] in self?.store.retry(id: record.id) },
+                    id: record.id, store: store,
                     rename: { [weak self] in self?.rename(id: record.id) },
                     diagnostics: { [weak self] in self?.showDiagnostics(id: record.id) },
                     forget: { [weak self] in self?.forget(id: record.id) }
@@ -94,52 +120,73 @@ final class DroneSettingsViewController: NSViewController {
                 forgetting: store.forgettingIDs.contains(record.id)
             )
         }
-        let pairing = store.pairingRequests.values.sorted { $0.peerID.rawValue.uuidString < $1.peerID.rawValue.uuidString }
-        if pairing != requests {
-            requests = pairing
-            NativeSettingsUI.clear(approvals)
-            for request in pairing {
-                let message = request.isKeyChange
-                    ? "This Drone’s identity changed. Verify before approving."
-                    : "Verify this code on both Macs before approving."
-                let code = NativeSettingsUI.label(request.verificationCode, size: 18, selectable: true)
-                code.usesMonospacedFont = true
-                let approve = NativeSettingsButton("Approve") { [weak self] in
-                    guard self?.store.pairingRequests[request.id] == request else { return }
-                    self?.store.resolvePairing(requestID: request.id, approved: true)
-                }
-                let reject = NativeSettingsButton("Reject") { [weak self] in
-                    self?.store.resolvePairing(requestID: request.id, approved: false)
-                }
-                NativeSettingsUI.fillWidth(NativeSettingsUI.group("Pairing Approval", [
-                    NativeSettingsUI.formRow(message, icon: request.isKeyChange ? "exclamationmark.shield" : "checkmark.shield"),
-                    NativeSettingsUI.formRow(code, icon: "number", accessories: [reject, approve]),
-                ]), in: approvals)
-            }
-        }
-        approvals.isHidden = pairing.isEmpty
         switch store.discovery.browseState {
         case .idle: discoveryStatus.stringValue = "Waiting for discovery…"
         case .browsing: discoveryStatus.stringValue = "Browsing the local network"
         case .needsPermission(let message), .failed(let message): discoveryStatus.stringValue = message
         }
+        if let tag = store.activeFleetTag {
+            autoPairStatus.stringValue = "Active (fleet \(tag)). Drones enrolled with your token auto-pair and reconnect on restart."
+        } else {
+            autoPairStatus.stringValue = "Run one command on another Mac to install Drone, pair it, and use its terminal here. No codes to compare."
+        }
         let available = store.availableCandidates
+        pairingHelp.isHidden = !records.isEmpty && available.isEmpty && !rows.values.contains { $0.showsPairingHelp }
         if available != candidates || !discoveredRowsInstalled {
             discoveredRowsInstalled = true
             candidates = available
             var discoveredRows: [NSView] = discoveryRow.map { [$0] } ?? []
             for candidate in available {
-                let version = candidate.advertisedProtocolVersions.isEmpty ? "Unverified"
-                    : "Unverified · protocol \(candidate.advertisedProtocolVersions.map(String.init).joined(separator: ", "))"
+                let subtitle = Self.discoverySubtitle(for: candidate, in: available)
                 discoveredRows.append(NativeSettingsUI.formRow(
-                    candidate.displayName,
-                    subtitle: NativeSettingsUI.label(version, size: 11, color: .secondaryLabelColor),
+                    Self.displayName(candidate.displayName),
+                    subtitle: NativeSettingsUI.label(subtitle, size: 11, color: .secondaryLabelColor),
                     icon: "desktopcomputer",
                     accessories: [NativeSettingsButton("Pair") { [weak self] in self?.pair(candidate) }]
                 ))
             }
             discovered.setRows(discoveredRows)
         }
+    }
+
+    static func displayName(_ value: String) -> String {
+        guard DroneRecord.isLegacyGeneratedName(value) else { return value }
+        return "Drone \(value.dropFirst("drone-".count).prefix(8))"
+    }
+
+    static func discoverySubtitle(
+        for candidate: DroneDiscoveryCandidate,
+        in available: [DroneDiscoveryCandidate]
+    ) -> String {
+        var parts: [String] = []
+        if let host = candidate.hostName, !host.isEmpty,
+           host.caseInsensitiveCompare(candidate.displayName) != .orderedSame {
+            parts.append(host)
+        }
+        if !candidate.hardware.displayText.isEmpty {
+            parts.append(candidate.hardware.displayText)
+        }
+        let sameNamePeers = available.filter {
+            $0.displayName.caseInsensitiveCompare(candidate.displayName) == .orderedSame
+        }
+        if sameNamePeers.count > 1 {
+            let needsTag = candidate.hostName == nil || sameNamePeers.filter {
+                ($0.hostName ?? "").caseInsensitiveCompare(candidate.hostName ?? "") == .orderedSame
+            }.count > 1
+            if needsTag, case .bonjour(let serviceName, _, _) = candidate.endpoint {
+                let tag = String(serviceName.suffix(6))
+                if !tag.isEmpty {
+                    parts.append("ID \(tag)")
+                }
+            }
+        }
+        if candidate.advertisedProtocolVersions.isEmpty {
+            parts.append("Unverified")
+        } else {
+            let versions = candidate.advertisedProtocolVersions.map(String.init).joined(separator: ", ")
+            parts.append("Unverified · protocol \(versions)")
+        }
+        return parts.joined(separator: " · ")
     }
 
     private func pair(_ candidate: DroneDiscoveryCandidate) {
@@ -198,6 +245,42 @@ final class DroneSettingsViewController: NSViewController {
         presentAsSheet(DroneDiagnosticsViewController(store: store, id: id))
     }
 
+    private func copyAutoPairCommand() {
+        do {
+            let command = try store.autoPairCommand()
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(command, forType: .string)
+            actionError = nil
+            refresh()
+        } catch {
+            actionError = "Could not create an auto-pair enrollment token."
+            refresh()
+        }
+    }
+
+    private func confirmRotateAutoPairToken() {
+        guard let window = view.window else { return }
+        let alert = NSAlert()
+        alert.messageText = "Rotate Fleet Auto-Pair Token?"
+        alert.informativeText = "Already-paired Drones keep reconnecting normally. Previously copied enrollment commands will no longer auto-pair new or reset Drones."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Rotate and Copy")
+        alert.addButton(withTitle: "Cancel")
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn, let self else { return }
+            do {
+                _ = try self.store.rotateFleetEnrollmentToken()
+                let command = try self.store.autoPairCommand()
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(command, forType: .string)
+                self.actionError = nil
+            } catch {
+                self.actionError = "Could not rotate the auto-pair enrollment token."
+            }
+            self.refresh()
+        }
+    }
+
     private static func describe(_ error: any Error) -> String {
         if let tailscaleError = error as? DroneTailscaleResolverError {
             switch tailscaleError {
@@ -233,12 +316,31 @@ private final class NativeDroneRow: NSView {
     private let summary = NativeSettingsUI.label("", size: 11, color: .secondaryLabelColor, selectable: true)
     private let status = NativeSettingsUI.label("", weight: .medium)
     private let detail = NativeSettingsUI.label("", size: 11, color: .secondaryLabelColor)
+    private enum Action: Equatable {
+        case none, reconnect, pairAgain
+        case compare(DronePairingRequest), waiting(DronePairingRequest)
+    }
+
+    private let id: UUID
+    private let store: DroneStore
+    private let code = NativeSettingsUI.label("", size: 18, weight: .medium, selectable: true)
+    private let controls = NativeSettingsUI.row([])
+    private var action: Action = .none
+    var showsPairingHelp: Bool {
+        switch action {
+        case .pairAgain, .compare, .waiting: true
+        case .none, .reconnect: false
+        }
+    }
+
     private let actionsButton = NSButton()
     private let actions: [() -> Void]
     private let menuItems: [NSMenuItem]
 
-    init(retry: @escaping () -> Void, rename: @escaping () -> Void, diagnostics: @escaping () -> Void, forget: @escaping () -> Void) {
-        actions = [retry, diagnostics, rename, forget]
+    init(id: UUID, store: DroneStore, rename: @escaping () -> Void, diagnostics: @escaping () -> Void, forget: @escaping () -> Void) {
+        self.id = id
+        self.store = store
+        actions = [{ store.retry(id: id) }, diagnostics, rename, forget]
         menuItems = ["Retry", "Diagnostics", "Rename…", "Forget and Revoke…"].map {
             NSMenuItem(title: $0, action: #selector(NativeDroneRow.performMenuAction(_:)), keyEquivalent: "")
         }
@@ -260,10 +362,14 @@ private final class NativeDroneRow: NSView {
         status.maximumNumberOfLines = 1
         summary.maximumNumberOfLines = 1
         summary.lineBreakMode = .byTruncatingMiddle
-        let subtitle = NativeSettingsUI.column([summary, detail], spacing: 2)
+        code.usesMonospacedFont = true
+        code.isHidden = true
+        controls.setHuggingPriority(.required, for: .horizontal)
+        controls.isHidden = true
+        let subtitle = NativeSettingsUI.column([summary, code, detail], spacing: 2)
         for label in [summary, detail] { label.widthAnchor.constraint(equalTo: subtitle.widthAnchor).isActive = true }
         NativeSettingsUI.pin(NativeSettingsUI.formRow(name, subtitle: subtitle, icon: "desktopcomputer", status: status,
-                                                      accessories: [actionsButton]), to: self)
+                                                      accessories: [controls, actionsButton]), to: self)
     }
     required init?(coder: NSCoder) { nil }
 
@@ -272,7 +378,18 @@ private final class NativeDroneRow: NSView {
         menu.autoenablesItems = false
         menuItems.forEach { $0.menu?.removeItem($0); menu.addItem($0) }
         menu.insertItem(.separator(), at: 3)
+        if action == .reconnect {
+            // A previously verified Mac may have lost its approval. Keep
+            // ordinary reconnect as the primary action while it is offline.
+            let pair = NSMenuItem(title: "Pair Again", action: #selector(pairAgain), keyEquivalent: "")
+            pair.target = self
+            menu.insertItem(pair, at: 1)
+        }
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: actionsButton.bounds.maxY + 4), in: actionsButton)
+    }
+
+    @objc private func pairAgain() {
+        store.retry(id: id, requestPairing: true)
     }
 
     @objc private func performMenuAction(_ sender: NSMenuItem) {
@@ -288,8 +405,16 @@ private final class NativeDroneRow: NSView {
         benchmark: DroneThroughputBenchmarkResult?,
         forgetting: Bool
     ) {
-        name.stringValue = record.name
-        summary.stringValue = ([record.hardware.displayText] + record.endpoints.map(\.displayText))
+        let shortName = DroneSettingsViewController.displayName(record.name)
+        name.stringValue = shortName
+        name.toolTip = record.name
+        if shortName != record.name, let discoveryID = record.discoveryID,
+           let candidate = store.discovery.candidates.first(where: { $0.id == discoveryID }),
+           !DroneRecord.isLegacyGeneratedName(candidate.displayName) {
+            name.stringValue = "\(candidate.displayName) · \(shortName)"
+        }
+        let endpoints = record.endpoints.map(\.displayText).filter { $0 != record.name }
+        summary.stringValue = ([record.hardware.displayText] + endpoints.map(DroneSettingsViewController.displayName))
             .filter { !$0.isEmpty }.joined(separator: " · ")
         summary.isHidden = summary.stringValue.isEmpty
         let presentation = Self.presentation(
@@ -308,8 +433,72 @@ private final class NativeDroneRow: NSView {
             detail.stringValue = presentation.1
             status.toolTip = nil
         }
+        let next = forgetting ? .none : rowAction(state, record: record)
+        updateControls(next)
+        switch next {
+        case .compare(let request):
+            code.stringValue = request.verificationCode
+            detail.stringValue = "Approve on both Macs only if the codes match."
+            status.stringValue = ""
+        case .waiting(let request):
+            code.stringValue = request.verificationCode
+            detail.stringValue = "Approved in Pilot. Confirm the code on the Drone Mac."
+            status.stringValue = "Waiting for Drone"
+        default:
+            code.stringValue = ""
+        }
+        code.isHidden = code.stringValue.isEmpty
+        status.isHidden = status.stringValue.isEmpty
         detail.isHidden = detail.stringValue.isEmpty
         for index in [0, 2, 3] { menuItems[index].isEnabled = !forgetting }
+    }
+
+    private func rowAction(_ state: DroneConnectionState, record: DroneRecord) -> Action {
+        switch state {
+        case .connecting:
+            if let pending = store.pairingRequests.values.first(where: { $0.peerID.rawValue == id }) {
+                return .compare(pending)
+            }
+            if let approved = store.awaitingWorkerApproval[id] { return .waiting(approved) }
+            return .none
+        case .pairing, .unauthorized(.unauthorized), .unauthorized(.revoked):
+            return .pairAgain
+        case .offline(let issue, _):
+            return record.verifiedIdentityFingerprint == nil && !issue.isTerminal ? .pairAgain : .reconnect
+        default:
+            return .none
+        }
+    }
+
+    private func updateControls(_ next: Action) {
+        guard next != action else { return }
+        action = next
+        NativeSettingsUI.clear(controls)
+        // Bind each button to its original request, even if a new code arrives mid-click.
+        switch next {
+        case .none:
+            break
+        case .pairAgain:
+            controls.addArrangedSubview(NativeSettingsButton("Pair Again") { [weak self] in self?.pairAgain() })
+        case .reconnect:
+            controls.addArrangedSubview(NativeSettingsButton("Reconnect") { [store, id] in store.retry(id: id) })
+        case .compare(let request):
+            controls.addArrangedSubview(NativeSettingsButton("Reject") { [store] in
+                store.resolvePairing(requestID: request.id, approved: false)
+            })
+            controls.addArrangedSubview(NativeSettingsButton("Approve") { [store] in
+                store.resolvePairing(requestID: request.id, approved: true)
+            })
+        case .waiting(let request):
+            controls.addArrangedSubview(NativeSettingsButton("Cancel") { [store, id] in
+                store.cancelPairing(id: id, requestID: request.id)
+            })
+        }
+        for button in controls.arrangedSubviews {
+            button.setContentHuggingPriority(.required, for: .horizontal)
+            button.setContentCompressionResistancePriority(.required, for: .horizontal)
+        }
+        controls.isHidden = controls.arrangedSubviews.isEmpty
     }
 
     private static func presentation(
@@ -321,8 +510,8 @@ private final class NativeDroneRow: NSView {
         switch state {
         case .pairing:
             return ("Pairing required", DroneConnectionIssue.pairingRequired.recoveryInstruction, .systemOrange)
-        case .connecting(let attempt):
-            return ("Connecting", "Identity and protocol probe, attempt \(attempt). Nothing is sent before authentication.", .systemBlue)
+        case .connecting:
+            return ("Connecting", "Checking this Mac’s identity…", .systemBlue)
         case .connected(let peer):
             var parts = [
                 "Protocol \(peer.hello.selectedVersion.map(String.init) ?? "unknown")",
@@ -349,6 +538,8 @@ private final class NativeDroneRow: NSView {
             }
         case .offline(let issue, let attempt):
             return (issue.title, issue.recoveryInstruction + (attempt.map { " Automatic retry \($0) is scheduled." } ?? ""), .systemOrange)
+        case .unauthorized(.unauthorized):
+            return ("Needs approval", "Choose Pair Again to compare codes on both Macs.", .systemOrange)
         case .unauthorized(let issue):
             return (issue.title, issue.recoveryInstruction, .systemRed)
         case .incompatible:

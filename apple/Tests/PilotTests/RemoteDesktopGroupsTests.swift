@@ -260,7 +260,6 @@ struct RemoteDesktopGroupLayoutTests {
         let window = NSWindow(contentRect: CGRect(origin: .zero, size: size),
                               styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        window.appearance = NSAppearance(named: .darkAqua)
         window.contentView = view
         window.orderBack(nil)
         defer { window.close() }
@@ -349,14 +348,15 @@ struct RemoteDesktopGroupLayoutTests {
         let options = views.compactMap { $0 as? NSButton }.filter { $0.accessibilityLabel()?.hasPrefix("Options for") == true }
         #expect(options.count == machines.count)
         #expect(options.allSatisfy { $0.bezelStyle == .glass && $0.borderShape == .circle && $0.frame.width == $0.frame.height }, "Card options use a circular Liquid Glass button")
-        let bitmap = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
-        view.cacheDisplay(in: view.bounds, to: bitmap)
-        let left = try #require(bitmap.colorAt(x: bitmap.pixelsWide / 4, y: bitmap.pixelsHigh * 3 / 4)?.usingColorSpace(.deviceRGB))
-        let right = try #require(bitmap.colorAt(x: bitmap.pixelsWide * 3 / 4, y: bitmap.pixelsHigh * 3 / 4)?.usingColorSpace(.deviceRGB))
-        #expect(left.redComponent > 0.02 && left.greenComponent > 0.02 && left.blueComponent > 0.02)
-        #expect(right.redComponent > 0.02 && right.greenComponent > 0.02 && right.blueComponent > 0.02)
-        if let png = bitmap.representation(using: .png, properties: [:]) {
-            try png.write(to: FileManager.default.temporaryDirectory.appendingPathComponent("remote-desktop-grid-\(Int(size.width)).png"))
+        for (appearance, label) in [(NSAppearance.Name.aqua, "light"), (.darkAqua, "dark")] {
+            window.appearance = NSAppearance(named: appearance)
+            let png = try await SnapshotCapture.png(window)
+            let bitmap = try #require(NSBitmapImageRep(data: png))
+            let left = try #require(bitmap.colorAt(x: bitmap.pixelsWide / 4, y: bitmap.pixelsHigh * 3 / 4)?.usingColorSpace(.deviceRGB))
+            let right = try #require(bitmap.colorAt(x: bitmap.pixelsWide * 3 / 4, y: bitmap.pixelsHigh * 3 / 4)?.usingColorSpace(.deviceRGB))
+            #expect(left.redComponent > 0.02 && left.greenComponent > 0.02 && left.blueComponent > 0.02)
+            #expect(right.redComponent > 0.02 && right.greenComponent > 0.02 && right.blueComponent > 0.02)
+            try png.write(to: FileManager.default.temporaryDirectory.appendingPathComponent("remote-desktop-grid-\(Int(size.width))-\(label).png"))
         }
         controller.updatePresentation(isActive: false, isSelected: false)
         window.contentView = nil

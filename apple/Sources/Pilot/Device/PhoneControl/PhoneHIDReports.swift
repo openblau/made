@@ -150,6 +150,89 @@ indirect enum PhoneSDPElement {
     }
 }
 
+/// A whole line is validated before the first keystroke is sent. Return is
+/// deliberately absent so pasting can never submit the phone's active field.
+struct PhoneText: Equatable {
+    struct Key: Equatable {
+        let usage: UInt8
+        let modifiers: UInt8
+    }
+    static let maximumLength = 500
+    let keys: [Key]
+
+    private static let keyboard: [UInt8: Key] = {
+        var map: [UInt8: Key] = [:]
+        func add(_ symbols: String, from start: UInt8, shift: Bool = false) {
+            for (offset, byte) in symbols.utf8.enumerated() {
+                map[byte] = Key(usage: start + UInt8(offset), modifiers: shift ? 0x02 : 0)
+            }
+        }
+        add("abcdefghijklmnopqrstuvwxyz1234567890", from: 0x04)
+        add("ABCDEFGHIJKLMNOPQRSTUVWXYZ!@#$%^&*()", from: 0x04, shift: true)
+        add(" -=[]\\", from: 0x2C)
+        add("_+{}|", from: 0x2D, shift: true)
+        add(";'`,./", from: 0x33)
+        add(":\"~<>?", from: 0x33, shift: true)
+        return map
+    }()
+
+    init?(_ line: String) {
+        guard !line.isEmpty, line.utf8.count <= Self.maximumLength else { return nil }
+        let keys = line.utf8.compactMap { Self.keyboard[$0] }
+        guard keys.count == line.utf8.count else { return nil }
+        self.keys = keys
+    }
+}
+
+enum PhoneSwipeDirection: String, CaseIterable {
+    case up, down, left, right
+
+    var path: [PhoneGesturePath.Step] {
+        let vertical = self == .up || self == .down
+        let start = self == .up || self == .left ? 0.75 : 0.25
+        func point(_ axis: Double) -> PhonePoint {
+            PhonePoint(x: vertical ? 0.5 : axis, y: vertical ? axis : 0.5)
+        }
+        return PhoneGesturePath.drag(from: point(start), to: point(1 - start))
+    }
+}
+
+/// ShortReel emits one swipe per trackpad gesture or burst of wheel ticks.
+/// Momentum events must not advance the phone again after the fingers lift.
+struct PhonePreviewScroll {
+    private var travel: CGPoint?
+    private var lastTick: TimeInterval?
+
+    mutating func consume(delta: CGPoint, phase: NSEvent.Phase, momentum: NSEvent.Phase,
+                          precise: Bool, timestamp: TimeInterval) -> PhoneSwipeDirection? {
+        guard momentum.isEmpty else { return nil }
+        if phase.isEmpty {
+            if lastTick.map({ timestamp - $0 > 0.2 }) ?? true { travel = .zero }
+            lastTick = timestamp
+        } else {
+            lastTick = nil
+            if phase.contains(.cancelled) || phase.contains(.ended) {
+                travel = nil
+                return nil
+            }
+            if phase.contains(.began) { travel = .zero }
+        }
+        guard var offset = travel else { return nil }
+        offset.x += delta.x
+        offset.y += delta.y
+        travel = offset
+        guard let direction = Self.direction(offset, threshold: precise ? 12 : 1) else { return nil }
+        travel = nil
+        return direction
+    }
+
+    static func direction(_ delta: CGPoint, threshold: CGFloat = 1) -> PhoneSwipeDirection? {
+        guard max(abs(delta.x), abs(delta.y)) >= threshold else { return nil }
+        if abs(delta.y) >= abs(delta.x) { return delta.y < 0 ? .up : .down }
+        return delta.x < 0 ? .left : .right
+    }
+}
+
 /// Scripted pointer paths for system gestures, timed like ShortReel's
 /// tuned Home and App Switcher swipes.
 enum PhoneGesturePath {
@@ -173,6 +256,26 @@ enum PhoneGesturePath {
     static func appSwitcher() -> [Step] {
         var steps = edgeSwipe(to: 0.55, start: 1.0, steps: 18, hold: 0)
         steps[steps.count - 1].delay = 0.9
+        return steps
+    }
+
+    static func tap(at point: PhonePoint, held: TimeInterval) -> [Step] {
+        [Step(pressed: false, point: point, delay: 0),
+         Step(pressed: true, point: point, delay: 0.025),
+         Step(pressed: false, point: point, delay: held >= 0.5 ? min(held, 3) : 0.045)]
+    }
+
+    /// Reproduce the complete drag even when AppKit delivers just down and up.
+    static func drag(from start: PhonePoint, to end: PhonePoint) -> [Step] {
+        let duration = 0.22
+        let count = Int(ceil(duration / 0.016))
+        var steps = [Step(pressed: false, point: start, delay: 0), Step(pressed: true, point: start, delay: 0.03)]
+        for index in 1...count {
+            let t = Double(index) / Double(count)
+            let point = PhonePoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
+            steps.append(Step(pressed: true, point: point, delay: duration / Double(count)))
+        }
+        steps.append(Step(pressed: false, point: end, delay: 0))
         return steps
     }
 

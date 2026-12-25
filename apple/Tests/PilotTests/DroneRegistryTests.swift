@@ -99,6 +99,29 @@ final class DroneRegistryTests: XCTestCase {
         XCTAssertEqual(try otherPersistence.load().count, 0)
     }
 
+    func testInterruptedPairingClearsOnlyTheExpiredPrompt() throws {
+        let transport = RegistryFakeTransport()
+        let persistence = DroneRegistryPersistence(url: temporaryDirectory.appendingPathComponent("drones.json"))
+        let store = DroneStore(persistence: persistence, transport: transport)
+        let first = try store.addManual(name: "First", host: "192.168.1.20", port: "7400")
+        let second = try store.addManual(name: "Second", host: "192.168.1.21", port: "7400")
+        store.start()
+        defer { store.stop() }
+        for peer in [first, second] {
+            transport.onPairingRequest?(DronePairingRequest(
+                peerID: DronePeerID(rawValue: peer), peerPublicKey: Data(), verificationCode: "123456", isKeyChange: false
+            ))
+        }
+        XCTAssertEqual(store.pairingRequests.count, 2)
+        let expired = try XCTUnwrap(store.pairingRequests.values.first { $0.peerID.rawValue == first })
+        store.retry(id: first)
+        store.resolvePairing(requestID: expired.id, approved: true)
+        XCTAssertTrue(transport.approvedIDs.isEmpty)
+        XCTAssertEqual(store.pairingRequests.values.map { $0.peerID.rawValue }, [second])
+        store.stop()
+        XCTAssertTrue(store.pairingRequests.isEmpty)
+    }
+
     func testFifteenSupervisorsStopAfterBoundedReconnectSleep() async throws {
         let persistence = DroneRegistryPersistence(url: temporaryDirectory.appendingPathComponent("drones.json"))
         let timing = DroneSupervisorTiming(sleep: { _ in throw CancellationError() })
@@ -132,17 +155,259 @@ final class DroneRegistryTests: XCTestCase {
         XCTAssertThrowsError(try store.addManual(name: "Bad", host: "bad host", port: "0"))
         XCTAssertTrue(store.records.isEmpty)
     }
+
+    func testDiscoveryParsesTXTMetadataAndDisambiguatesDuplicateNames() {
+        let named = DroneDiscovery.candidate(
+            serviceName: "drone-38F7E45E-4348-48ED-9A9B-22AB6051ED5C",
+            type: "_blau-drone._tcp",
+            domain: "local.",
+            txtRecord: [
+                "version": "1",
+                "name": "  Mini\n 1 \u{0000} ",
+                "host": "mini-1.local",
+                "model": "Mac mini (2024)",
+                "chip": "Apple M4 Pro",
+            ]
+        )
+        XCTAssertEqual(named.displayName, "Mini 1")
+        XCTAssertEqual(named.hostName, "mini-1.local")
+        XCTAssertEqual(named.hardware, DroneHardwarePresentation(model: "Mac mini (2024)", processor: "Apple M4 Pro"))
+        XCTAssertEqual(named.advertisedProtocolVersions, [1])
+
+        let hostOnly = DroneDiscovery.candidate(
+            serviceName: "drone-FAC4C22E-22C1-4BF4-8139-362A6D893132",
+            type: "_blau-drone._tcp",
+            domain: "local.",
+            txtRecord: [
+                "version": "1",
+                "host": "studio-build.local",
+            ]
+        )
+        XCTAssertEqual(hostOnly.displayName, "studio-build")
+        XCTAssertEqual(hostOnly.hostName, "studio-build.local")
+
+        let legacy = DroneDiscovery.candidate(
+            serviceName: "drone-FAC4C22E-22C1-4BF4-8139-362A6D893132",
+            type: "_blau-drone._tcp",
+            domain: "local.",
+            txtRecord: [:]
+        )
+        XCTAssertEqual(legacy.displayName, "drone-FAC4C22E-22C1-4BF4-8139-362A6D893132")
+
+        XCTAssertEqual(
+            DroneSettingsViewController.discoverySubtitle(for: named, in: [named, hostOnly]),
+            "mini-1.local · Mac mini (2024) · Apple M4 Pro · Unverified · protocol 1"
+        )
+
+        let duplicateA = DroneDiscovery.candidate(
+            serviceName: "mac-mini-111111111111",
+            type: "_blau-drone._tcp",
+            domain: "local.",
+            txtRecord: ["version": "1", "name": "Mac mini", "model": "Mac mini (2024)"]
+        )
+        let duplicateB = DroneDiscovery.candidate(
+            serviceName: "mac-mini-222222222222",
+            type: "_blau-drone._tcp",
+            domain: "local.",
+            txtRecord: ["version": "1", "name": "Mac mini", "model": "Mac mini (2024)"]
+        )
+        XCTAssertEqual(
+            DroneSettingsViewController.discoverySubtitle(for: duplicateA, in: [duplicateA, duplicateB]),
+            "Mac mini (2024) · ID 111111 · Unverified · protocol 1"
+        )
+        XCTAssertEqual(
+            DroneSettingsViewController.discoverySubtitle(for: duplicateB, in: [duplicateA, duplicateB]),
+            "Mac mini (2024) · ID 222222 · Unverified · protocol 1"
+        )
+    }
+
+    func testApplyAuthenticatedPeerUpgradesLegacyUUIDNameAndPreservesCustomName() {
+        let now = Date(timeIntervalSinceReferenceDate: 780_000_000)
+        var legacyRecord = DroneRecord(
+            id: UUID(),
+            name: "drone-38F7E45E-4348-48ED-9A9B-22AB6051ED5C",
+            endpoints: [.bonjour(name: "drone-38F7E45E-4348-48ED-9A9B-22AB6051ED5C", type: "_blau-drone._tcp", domain: "local.")]
+        )
+        let peer = DroneAuthenticatedPeer(
+            identityFingerprint: "fingerprint",
+            hardware: DroneHardwarePresentation(model: "Mac mini (2024)", processor: "Apple M4 Pro"),
+            hello: DroneHello(
+                capabilities: DroneProtocol.supportedCapabilities,
+                selectedVersion: 1,
+                displayName: "Mini 1",
+                hostName: "mini-1.local",
+                hardwareModel: "Mac mini (2024)",
+                processor: "Apple M4 Pro"
+            )
+        )
+        legacyRecord.applyAuthenticatedPeer(peer, at: now)
+        XCTAssertEqual(legacyRecord.name, "Mini 1")
+        XCTAssertEqual(legacyRecord.hardware.displayText, "Mac mini (2024) · Apple M4 Pro")
+
+        var customRecord = DroneRecord(
+            id: UUID(),
+            name: "My Custom Name",
+            endpoints: [.hostPort(host: "100.64.0.10", port: 7400)]
+        )
+        customRecord.applyAuthenticatedPeer(peer, at: now)
+        XCTAssertEqual(customRecord.name, "My Custom Name")
+        XCTAssertEqual(customRecord.hardware.displayText, "Mac mini (2024) · Apple M4 Pro")
+    }
+
+    func testDiscoveryParsesFleetTagAndAutoPairsMatchingCandidatesOnly() async throws {
+        let transport = RegistryFakeTransport()
+        transport.fleetTag = "0123456789abcdef"
+        let persistence = DroneRegistryPersistence(url: temporaryDirectory.appendingPathComponent("drones.json"))
+        let store = DroneStore(
+            persistence: persistence,
+            transport: transport,
+            discovery: DroneDiscovery(allowsNetwork: false),
+            timing: DroneSupervisorTiming(sleep: { _ in throw CancellationError() })
+        )
+        store.start()
+        defer { store.stop() }
+
+        let matching = DroneDiscovery.candidate(
+            serviceName: "mini-m4-01-111111111111",
+            type: "_blau-drone._tcp",
+            domain: "local.",
+            txtRecord: ["version": "1", "name": "mini-m4-01", "fleet": "0123456789ABCDEF"]
+        )
+        let stranger = DroneDiscovery.candidate(
+            serviceName: "stranger-222222222222",
+            type: "_blau-drone._tcp",
+            domain: "local.",
+            txtRecord: ["version": "1", "name": "stranger", "fleet": "fedcba9876543210"]
+        )
+        let malformed = DroneDiscovery.candidate(
+            serviceName: "malformed-333333333333",
+            type: "_blau-drone._tcp",
+            domain: "local.",
+            txtRecord: ["version": "1", "name": "malformed", "fleet": "not-hex"]
+        )
+        XCTAssertEqual(matching.fleetTag, "0123456789abcdef")
+        XCTAssertEqual(stranger.fleetTag, "fedcba9876543210")
+        XCTAssertNil(malformed.fleetTag)
+
+        store.discovery.apply([matching, stranger, malformed])
+        XCTAssertEqual(store.records.map(\.name), ["mini-m4-01"])
+        for _ in 0..<20 {
+            if !transport.connectRequests.isEmpty { break }
+            await Task.yield()
+        }
+        XCTAssertEqual(transport.connectRequests.first?.autoEnroll, true)
+
+        // Forgetting an auto-paired Drone suppresses immediate re-addition on subsequent discovery.
+        let addedID = try XCTUnwrap(store.records.first?.id)
+        await store.forget(id: addedID)
+        XCTAssertTrue(store.records.isEmpty)
+        store.applyDiscoveredCandidates(store.discovery.candidates)
+        XCTAssertTrue(store.records.isEmpty)
+
+        // Rotating the fleet token clears suppression and yields a fresh enroll command.
+        let command = try store.autoPairCommand()
+        XCTAssertEqual(
+            command,
+            "brew update && brew install joeblau/hb/drone && drone setup --yes --enroll \(transport.enrollmentTokenValue)"
+        )
+        _ = try store.rotateFleetEnrollmentToken()
+        XCTAssertEqual(store.records.map(\.name), ["mini-m4-01"])
+    }
+
+    func testFleetReEnrollmentUpdatesFingerprintWhileUnverifiedChangeStillFailsClosed() async throws {
+        let transport = RegistryFakeTransport()
+        let persistence = DroneRegistryPersistence(url: temporaryDirectory.appendingPathComponent("drones.json"))
+        var saved = DroneRecord(name: "mini-m4-01", endpoints: [.hostPort(host: "100.64.0.10", port: 7400)])
+        saved.verifiedIdentityFingerprint = "old-fingerprint"
+        try persistence.save([saved])
+
+        // 1. Unverified identity change must still fail closed with .identityMismatch.
+        transport.nextPeer = DroneAuthenticatedPeer(
+            identityFingerprint: "unverified-new-fingerprint",
+            hardware: .unknown,
+            hello: DroneHello(selectedVersion: 1),
+            authenticatedViaFleetEnrollment: false
+        )
+        let store = DroneStore(
+            persistence: persistence,
+            transport: transport,
+            discovery: DroneDiscovery(allowsNetwork: false),
+            timing: DroneSupervisorTiming(sleep: { _ in throw CancellationError() })
+        )
+        store.start()
+        for _ in 0..<2_000 {
+            if store.states[saved.id] == .unauthorized(.identityMismatch) { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(store.states[saved.id], .unauthorized(.identityMismatch))
+        XCTAssertEqual(store.records.first?.verifiedIdentityFingerprint, "old-fingerprint")
+
+        // 2. HMAC-verified fleet re-enrollment updates verifiedIdentityFingerprint cleanly.
+        transport.nextPeer = DroneAuthenticatedPeer(
+            identityFingerprint: "verified-fleet-new-fingerprint",
+            hardware: .unknown,
+            hello: DroneHello(selectedVersion: 1),
+            authenticatedViaFleetEnrollment: true
+        )
+        store.retry(id: saved.id)
+        for _ in 0..<2_000 {
+            if store.states[saved.id]?.isConnected == true { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(store.states[saved.id]?.isConnected, true)
+        XCTAssertEqual(store.records.first?.verifiedIdentityFingerprint, "verified-fleet-new-fingerprint")
+        store.stop()
+    }
 }
 
 @MainActor
 private final class RegistryFakeTransport: DroneTransportFactory {
     private(set) var revokedIDs: [UUID] = []
+    private(set) var approvedIDs: [UUID] = []
+    private(set) var connectRequests: [DroneTransportRequest] = []
+    var fleetTag: String?
+    var enrollmentTokenValue = "blau-drone-enroll-v1:testtoken"
+    var nextPeer: DroneAuthenticatedPeer?
+    var onPairingRequest: ((DronePairingRequest) -> Void)?
+
+    func resolvePairing(requestID: UUID, approved: Bool) {
+        if approved { approvedIDs.append(requestID) }
+    }
 
     func connect(_ request: DroneTransportRequest) async throws -> any DroneConnection {
+        connectRequests.append(request)
+        if let nextPeer {
+            return RegistryFakeConnection(peer: nextPeer)
+        }
         throw DroneTransportError.connectionFailed
     }
 
     func revoke(droneID: UUID) async throws {
         revokedIDs.append(droneID)
+    }
+
+    func fleetEnrollmentToken() throws -> String { enrollmentTokenValue }
+    func rotateFleetEnrollmentToken() throws -> String { enrollmentTokenValue }
+    func activeFleetTag() -> String? { fleetTag }
+}
+
+private final class RegistryFakeConnection: DroneConnection, @unchecked Sendable {
+    let peer: DroneAuthenticatedPeer
+    private let lock = NSLock()
+    private var waiter: CheckedContinuation<DroneEnvelope, any Error>?
+
+    init(peer: DroneAuthenticatedPeer) { self.peer = peer }
+    func send(_ envelope: DroneEnvelope) async throws {}
+    func receive() async throws -> DroneEnvelope {
+        try await withCheckedThrowingContinuation { continuation in
+            lock.withLock { waiter = continuation }
+        }
+    }
+    func close() {
+        let pending = lock.withLock { () -> CheckedContinuation<DroneEnvelope, any Error>? in
+            defer { waiter = nil }
+            return waiter
+        }
+        pending?.resume(throwing: DroneTransportError.disconnected)
     }
 }

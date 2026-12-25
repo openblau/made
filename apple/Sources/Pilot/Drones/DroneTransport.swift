@@ -5,6 +5,8 @@ struct DroneTransportRequest: Sendable {
     var endpoint: DroneEndpoint
     var expectedIdentityFingerprint: String?
     var hello: DroneHello
+    var requestPairing = false
+    var autoEnroll = false
 }
 
 /// #320 returns a connection only after pinned mutual authentication and
@@ -24,6 +26,9 @@ protocol DroneTransportFactory: AnyObject {
     func revoke(droneID: UUID) async throws
     func resolvePairing(requestID: UUID, approved: Bool)
     func authenticatedControllerID() throws -> UUID
+    func fleetEnrollmentToken() throws -> String
+    func rotateFleetEnrollmentToken() throws -> String
+    func activeFleetTag() -> String?
 }
 
 extension DroneTransportFactory {
@@ -34,6 +39,9 @@ extension DroneTransportFactory {
 
     func resolvePairing(requestID: UUID, approved: Bool) {}
     func authenticatedControllerID() throws -> UUID { UUID() }
+    func fleetEnrollmentToken() throws -> String { throw DroneTransportError.transportUnavailable }
+    func rotateFleetEnrollmentToken() throws -> String { throw DroneTransportError.transportUnavailable }
+    func activeFleetTag() -> String? { nil }
 }
 
 final class UnavailableDroneTransport: DroneTransportFactory {
@@ -111,9 +119,9 @@ extension DroneConnectionIssue {
         case .connectionFailed, .timedOut, .disconnected, .heartbeatTimedOut:
             "Check that droned is running and the Mac is on this network, then retry."
         case .pairingRequired:
-            "Approve this Drone in the pairing ceremony, then retry."
+            "Pairing ended. Choose Pair Again to compare codes."
         case .unauthorized:
-            "Approve Pilot on the Drone again. No work was sent."
+            "Pair again to restore access. No work was sent."
         case .revoked:
             "Pair again to create a new approval. The old pin remains revoked."
         case .identityMismatch:

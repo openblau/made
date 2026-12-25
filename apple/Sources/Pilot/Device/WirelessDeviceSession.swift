@@ -67,8 +67,6 @@ final class WirelessDeviceView: NSView {
     init(session: WirelessDeviceSession, useUSB: @escaping () -> Void) {
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.backgroundColor = NSColor.black.cgColor
-        appearance = NSAppearance(named: .darkAqua)
         let header = NSStackView()
         header.spacing = 8
         let title = PilotUI.label("Wireless Device", size: 13, weight: .semibold)

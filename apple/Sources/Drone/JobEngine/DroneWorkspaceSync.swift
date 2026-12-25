@@ -272,6 +272,7 @@ actor DroneWorkspaceSyncEngine {
     let configuration: DroneWorkspaceSyncConfiguration
 
     private let now: @Sendable () -> Date
+    private let onBeforeLockRelease: (@Sendable (DroneSyncedWorkspaceRecord) async -> Void)?
     private var synced: [String: DroneSyncedWorkspaceRecord] = [:]
     private var syncingWorkspaceId: String?
     private var pendingTransfers: [UUID: PendingTransfer] = [:]
@@ -280,7 +281,8 @@ actor DroneWorkspaceSyncEngine {
         workspacesRoot: URL,
         lockGate: any DroneWorkspaceLockGate = DroneMachineLockGate(),
         configuration: DroneWorkspaceSyncConfiguration = .default,
-        now: @escaping @Sendable () -> Date = { Date() }
+        now: @escaping @Sendable () -> Date = { Date() },
+        onBeforeLockRelease: (@Sendable (DroneSyncedWorkspaceRecord) async -> Void)? = nil
     ) throws {
         try DroneSyncFileSystem.ensurePrivateDirectory(workspacesRoot)
         let canonical = workspacesRoot.standardizedFileURL.resolvingSymlinksInPath()
@@ -291,6 +293,7 @@ actor DroneWorkspaceSyncEngine {
         self.lockGate = lockGate
         self.configuration = configuration
         self.now = now
+        self.onBeforeLockRelease = onBeforeLockRelease
     }
 
     init(
@@ -492,6 +495,9 @@ actor DroneWorkspaceSyncEngine {
                 expectedSHA256: expectedSHA256, source: source
             )
             recordSyncSuccess(outcome)
+            if let onBeforeLockRelease, let record = synced[workspaceId] {
+                await onBeforeLockRelease(record)
+            }
             await releaseExclusiveSyncLock(for: workspaceId)
             return outcome.result
         } catch {
@@ -1022,9 +1028,16 @@ private struct DroneWorkspaceSyncApplier: Sendable {
         if let override, !override.isEmpty {
             return FileManager.default.isExecutableFile(atPath: override) ? override : nil
         }
-        return ["/opt/homebrew/bin/zstd", "/usr/local/bin/zstd", "/usr/bin/zstd"].first {
+        if let fixed = ["/opt/homebrew/bin/zstd", "/usr/local/bin/zstd", "/usr/bin/zstd"].first(where: {
             FileManager.default.isExecutableFile(atPath: $0)
+        }) { return fixed }
+        if let path = ProcessInfo.processInfo.environment["PATH"] {
+            for dir in path.split(separator: ":") {
+                let candidate = "\(dir)/zstd"
+                if FileManager.default.isExecutableFile(atPath: candidate) { return candidate }
+            }
         }
+        return nil
     }
 }
 

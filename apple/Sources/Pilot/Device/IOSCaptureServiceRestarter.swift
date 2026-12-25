@@ -141,10 +141,10 @@ final class IOSCaptureServiceRestarter {
 
 extension DeviceCaptureSession {
     /// The capture daemon was just restarted: re-allow screen-capture devices
-    /// for the fresh daemon and look for the phone again. Discovery keeps
-    /// polling until the daemon republishes it.
+    /// for the fresh daemon, notify the supervisor to reset open circuit breakers,
+    /// and reconcile active streams immediately.
     func captureServiceDidRestart() {
-        Self.enableScreenCaptureDevices()
+        AppleDeviceSupervisor.shared.notifyCaptureServiceRestarted()
         retry()
     }
 }

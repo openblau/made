@@ -434,6 +434,67 @@ struct WalkieTalkieTests {
         )
         #expect(expired == first.id)
     }
+
+    @Test("optimistic tab selection holds across stale snapshots and yields once confirmed")
+    func optimisticTabSelection() {
+        let now = Date(timeIntervalSince1970: 2_000)
+        let workspaceID = UUID()
+        let tab1 = TabSummary(id: UUID(), title: "Terminal", systemImageName: "terminal")
+        let tab2 = TabSummary(id: UUID(), title: "Browser", systemImageName: "safari")
+        let staleWorkspace = WorkspaceSummary(
+            id: workspaceID,
+            name: "made",
+            tabs: [tab1, tab2],
+            selectedTabID: tab1.id
+        )
+        var state = WalkieTabSelectionState()
+        state.select(workspaceID: workspaceID, tabID: tab2.id, now: now)
+
+        let mergedStale = state.apply(to: [staleWorkspace], now: now.addingTimeInterval(0.3))
+        #expect(mergedStale.first?.selectedTabID == tab2.id)
+
+        let confirmedWorkspace = WorkspaceSummary(
+            id: workspaceID,
+            name: "made",
+            tabs: [tab1, tab2],
+            selectedTabID: tab2.id
+        )
+        let mergedConfirmed = state.apply(to: [confirmedWorkspace], now: now.addingTimeInterval(0.6))
+        #expect(mergedConfirmed.first?.selectedTabID == tab2.id)
+
+        // After confirmation, Pilot-side changes take effect immediately.
+        let remoteBack = state.apply(to: [staleWorkspace], now: now.addingTimeInterval(0.8))
+        #expect(remoteBack.first?.selectedTabID == tab1.id)
+    }
+
+    @Test("panel swipe resolver tracks 1:1 inside bounds, rubber-bands edges, and projects flicks")
+    func panelSwipeResolution() {
+        let width: CGFloat = 320
+        // Inside bounds: 1:1 tracking
+        #expect(PanelSwipeResolver.visualOffset(translation: -40, currentIndex: 1, count: 3, containerWidth: width) == -40)
+        // Leading edge rubber-band resists past 0
+        let leading = PanelSwipeResolver.visualOffset(translation: 80, currentIndex: 0, count: 3, containerWidth: width)
+        #expect(leading > 0 && leading < 80)
+        // Trailing edge rubber-band resists past last
+        let trailing = PanelSwipeResolver.visualOffset(translation: -80, currentIndex: 2, count: 3, containerWidth: width)
+        #expect(trailing < 0 && trailing > -80)
+
+        // Small drag with high projected momentum advances to next pane
+        #expect(PanelSwipeResolver.targetIndex(
+            currentIndex: 0, count: 3, translation: -24, predictedEndTranslation: -110, containerWidth: width
+        ) == 1)
+        // Short drag without momentum snaps back
+        #expect(PanelSwipeResolver.targetIndex(
+            currentIndex: 1, count: 3, translation: -20, predictedEndTranslation: -25, containerWidth: width
+        ) == 1)
+        // Clamps at ends
+        #expect(PanelSwipeResolver.targetIndex(
+            currentIndex: 0, count: 3, translation: 150, predictedEndTranslation: 220, containerWidth: width
+        ) == 0)
+        #expect(PanelSwipeResolver.targetIndex(
+            currentIndex: 2, count: 3, translation: -150, predictedEndTranslation: -220, containerWidth: width
+        ) == 2)
+    }
 }
 
 @MainActor

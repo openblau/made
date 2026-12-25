@@ -11,6 +11,7 @@ struct TranscriptionLifecycleTests {
         #expect(throws: TranscriptionModelPreparationError.offline) {
             try TranscriptionDownloadPolicy.preparation(
                 cachedEntry: nil,
+                targetLocaleIdentifier: "en_US",
                 network: .offline,
                 allowRestrictedNetwork: false
             )
@@ -18,6 +19,7 @@ struct TranscriptionLifecycleTests {
         #expect(throws: TranscriptionModelPreparationError.expensiveNetwork) {
             try TranscriptionDownloadPolicy.preparation(
                 cachedEntry: nil,
+                targetLocaleIdentifier: "en_US",
                 network: .expensive,
                 allowRestrictedNetwork: false
             )
@@ -25,43 +27,77 @@ struct TranscriptionLifecycleTests {
         #expect(throws: TranscriptionModelPreparationError.constrainedNetwork) {
             try TranscriptionDownloadPolicy.preparation(
                 cachedEntry: nil,
+                targetLocaleIdentifier: "en_US",
                 network: .constrained,
+                allowRestrictedNetwork: false
+            )
+        }
+        #expect(throws: TranscriptionModelPreparationError.speechUnavailable) {
+            try TranscriptionDownloadPolicy.preparation(
+                cachedEntry: nil,
+                targetLocaleIdentifier: nil,
+                network: .unmetered,
                 allowRestrictedNetwork: false
             )
         }
         #expect(try TranscriptionDownloadPolicy.preparation(
             cachedEntry: nil,
+            targetLocaleIdentifier: "en_US",
             network: .expensive,
             allowRestrictedNetwork: true
-        ) == .download)
+        ) == .download(localeIdentifier: "en_US"))
     }
 
-    @Test("a complete cached model and vocabulary load while offline")
-    func cachedStartupDoesNotRequireNetwork() throws {
-        let fixture = try ModelCacheFixture()
-        defer { fixture.remove() }
-        let entry = try #require(fixture.cache.validEntry)
+    @Test("an installed on-device speech asset loads while offline")
+    func installedAssetDoesNotRequireNetwork() throws {
+        let entry = SpeechModelCache.Entry(localeIdentifier: "en_US")
         #expect(try TranscriptionDownloadPolicy.preparation(
             cachedEntry: entry,
+            targetLocaleIdentifier: "en_US",
             network: .offline,
             allowRestrictedNetwork: false
         ) == .loadCached(entry))
     }
 
-    @Test("Parakeet cache is isolated from an existing Whisper download")
-    func legacyWhisperCacheIsNotReused() throws {
-        let fixture = try ModelCacheFixture()
+    @Test("speech transcript assembler merges final segments and replaces volatile text")
+    func transcriptAssemblerMergesFinalAndVolatile() {
+        var assembler = SpeechTranscriptAssembler()
+        assembler.apply(text: "git stash", isFinal: false)
+        #expect(assembler.confirmedText.isEmpty)
+        #expect(assembler.volatileText == "git stash")
+        #expect(assembler.combinedText == "git stash")
+
+        assembler.apply(text: "git status", isFinal: true)
+        #expect(assembler.confirmedText == "git status")
+        #expect(assembler.volatileText.isEmpty)
+        #expect(assembler.combinedText == "git status")
+
+        assembler.apply(text: "  --short  ", isFinal: false)
+        #expect(assembler.combinedText == "git status --short")
+
+        assembler.apply(text: "   ", isFinal: true)
+        #expect(assembler.confirmedText == "git status")
+        #expect(assembler.volatileText.isEmpty)
+
+        assembler.apply(text: "--short", isFinal: true)
+        #expect(assembler.combinedText == "git status --short")
+
+        assembler.reset()
+        #expect(assembler.combinedText.isEmpty)
+    }
+
+    @Test("legacy Parakeet cache is detected and removable without touching unrelated files")
+    func legacyParakeetCacheCleanup() throws {
+        let fixture = try LegacyCacheFixture(includeParakeetFiles: true)
         defer { fixture.remove() }
-        let legacy = fixture.documents.appendingPathComponent(
-            "huggingface/models/argmaxinc/whisperkit-coreml/openai_whisper-base")
-        try FileManager.default.createDirectory(at: legacy, withIntermediateDirectories: true)
-        for name in ["MelSpectrogram", "AudioEncoder", "TextDecoder"] {
-            try Data([1]).write(to: legacy.appendingPathComponent("\(name).mlmodelc"))
-        }
-        try fixture.cache.remove()
-        #expect(fixture.cache.validEntry == nil)
-        #expect(!fixture.cache.isComplete(.init(modelFolder: legacy)))
-        #expect(FileManager.default.fileExists(atPath: legacy.path))
+        let sibling = fixture.documents.appendingPathComponent("notes.txt")
+        try Data("keep".utf8).write(to: sibling)
+
+        #expect(fixture.cache.legacyStoredBytes > 0)
+        try fixture.cache.removeLegacyParakeetCache()
+        #expect(fixture.cache.legacyStoredBytes == 0)
+        #expect(!FileManager.default.fileExists(atPath: fixture.cache.legacyParakeetFolder.path))
+        #expect(FileManager.default.fileExists(atPath: sibling.path))
     }
 
     @Test("cancelled downloads release the single-flight gate for an explicit retry")
@@ -76,83 +112,35 @@ struct TranscriptionLifecycleTests {
         #expect(retry)
     }
 
-    @Test("a complete Ultra cache includes all four models and the v3 vocabulary")
-    func completeParakeetCache() throws {
-        let fixture = try ModelCacheFixture()
-        defer { fixture.remove() }
-
-        #expect(fixture.cache.validEntry == SpeechModelCache.Entry(
-            modelFolder: fixture.model
-        ))
-        #expect(fixture.cache.storedBytes > 3)
-    }
-
-    @Test("missing or corrupt vocabulary JSON invalidates an otherwise complete model")
-    func vocabularyValidity() throws {
-        let missing = try ModelCacheFixture(includeVocabulary: false)
-        defer { missing.remove() }
-        #expect(missing.cache.validEntry == nil)
-
-        let corrupt = try ModelCacheFixture(corruptVocabulary: true)
-        defer { corrupt.remove() }
-        #expect(corrupt.cache.validEntry == nil)
-    }
-
-    @Test("removing a cached model removes Core ML components and vocabulary")
-    func removeCompleteCache() throws {
-        let fixture = try ModelCacheFixture()
-        defer { fixture.remove() }
-        _ = fixture.cache.validEntry
-        try fixture.cache.remove()
-        #expect(!FileManager.default.fileExists(atPath: fixture.model.path))
-        #expect(fixture.cache.validEntry == nil)
-    }
-
-    @Test("incomplete CoreML caches never masquerade as ready")
-    func incompleteModelCache() throws {
-        let fixture = try ModelCacheFixture(includeDecoder: false)
-        defer { fixture.remove() }
-        #expect(fixture.cache.validEntry == nil)
-
-        try fixture.writeComponent("Decoder")
-        #expect(fixture.cache.validEntry != nil)
-    }
-
-    @Test("empty Core ML bundles and missing weights are rejected and removable")
-    func incompleteBundlesAreNotReady() throws {
-        let fixture = try ModelCacheFixture()
-        defer { fixture.remove() }
-        let weights = fixture.model.appendingPathComponent("Encoder.mlmodelc/weights/weight.bin")
-        try Data().write(to: weights)
-        #expect(fixture.cache.validEntry == nil)
-        #expect(fixture.cache.storedBytes > 0)
-        try FileManager.default.removeItem(at: weights)
-        #expect(fixture.cache.validEntry == nil)
-        try fixture.cache.remove()
-        #expect(fixture.cache.storedBytes == 0)
-    }
-
-    @Test("partial downloads remain visible and removable after a failed load")
-    func partialDownloadStorageState() async throws {
-        let fixture = try ModelCacheFixture(includeDecoder: false)
+    @Test("legacy Parakeet files surface in storage state and clear cleanly on removal")
+    func legacyParakeetStorageState() async throws {
+        let fixture = try LegacyCacheFixture(includeParakeetFiles: true)
         defer { fixture.remove() }
         let service = TranscriptionService(
             testingCache: fixture.cache,
+            assetInspector: {
+                SpeechModelCache.AssetSnapshot(
+                    installedEntry: nil,
+                    targetLocaleIdentifier: "en_US",
+                    isAvailable: true,
+                    legacyBytes: fixture.cache.legacyStoredBytes
+                )
+            },
             modelLoader: { _, _ in throw TestFailure.unexpectedDownload },
             permissionRequest: { false },
             streamFactory: { _, _ in throw TestFailure.unexpectedDownload }
         )
-        await waitUntil { service.hasStoredModel }
+        await waitUntil { service.legacyCacheBytes > 0 }
         #expect(!service.hasCachedModel)
-        #expect(!(await service.loadModel()))
         #expect(service.hasStoredModel)
-        #expect(service.cachedModelSize != "Not downloaded")
-        await service.removeCachedModel()
-        #expect(!service.hasStoredModel)
-        #expect(service.cachedModelSize == "Not downloaded")
+        #expect(service.legacyCacheSizeText != nil)
+
+        await service.removeLegacyParakeetCache()
+        await waitUntil { service.legacyCacheBytes == 0 && !service.hasStoredModel }
+        #expect(service.legacyCacheSizeText == nil)
     }
 
-    @Test("audio handed to the decoder owns its samples after the tap is reused")
+    @Test("audio handed to the recognizer owns its samples after the tap is reused")
     func microphoneBufferOwnership() throws {
         let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48000, channels: 2))
         let original = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4))
@@ -171,11 +159,9 @@ struct TranscriptionLifecycleTests {
 
     @Test("service model loading is single-flight for concurrent callers")
     func serviceModelLoadIsSingleFlight() async throws {
-        let fixture = try ModelCacheFixture()
-        defer { fixture.remove() }
-        let entry = try #require(fixture.cache.validEntry)
+        let entry = SpeechModelCache.Entry(localeIdentifier: "en_US")
         let loader = ControlledModelLoader(entry: entry)
-        let service = makeService(fixture: fixture, loader: loader)
+        let service = makeService(loader: loader)
 
         let first = Task { await service.loadModel() }
         let second = Task { await service.loadModel() }
@@ -191,11 +177,9 @@ struct TranscriptionLifecycleTests {
 
     @Test("caller cancellation owns cleanup and blocks retry overlap")
     func serviceModelLoadCancellation() async throws {
-        let fixture = try ModelCacheFixture()
-        defer { fixture.remove() }
-        let entry = try #require(fixture.cache.validEntry)
+        let entry = SpeechModelCache.Entry(localeIdentifier: "en_US")
         let loader = ControlledModelLoader(entry: entry)
-        let service = makeService(fixture: fixture, loader: loader)
+        let service = makeService(loader: loader)
 
         let first = Task { await service.loadModel() }
         await loader.waitForLoadCount(1)
@@ -223,10 +207,8 @@ struct TranscriptionLifecycleTests {
 
     @Test("start returns only after the owned stream reports recording ready")
     func recordingReadinessAndStop() async throws {
-        let fixture = try ModelCacheFixture()
-        defer { fixture.remove() }
         let stream = ControlledStream(behavior: .readyUntilStopped)
-        let service = makeService(fixture: fixture, stream: stream)
+        let service = makeService(stream: stream)
 
         #expect(await service.start())
         #expect(service.isTranscribing)
@@ -239,10 +221,8 @@ struct TranscriptionLifecycleTests {
 
     @Test("live hypotheses replace displayed text before release and cannot overwrite final text")
     func liveHypothesesUpdateDuringRecording() async throws {
-        let fixture = try ModelCacheFixture()
-        defer { fixture.remove() }
         let updates = UpdateBox()
-        let service = makeService(fixture: fixture, updates: updates, finalize: { "git status --short" })
+        let service = makeService(updates: updates, finalize: { "git status --short" })
         #expect(await service.start())
         let publish = try #require(updates.update)
         publish(TranscriptionStreamUpdate(isRecording: false, confirmedText: "", partialText: "git stash"))
@@ -262,10 +242,8 @@ struct TranscriptionLifecycleTests {
 
     @Test("release retains transcript callbacks still waiting to update the UI")
     func releaseRetainsQueuedTranscript() async throws {
-        let fixture = try ModelCacheFixture()
-        defer { fixture.remove() }
         let updates = UpdateBox()
-        let service = makeService(fixture: fixture, updates: updates)
+        let service = makeService(updates: updates)
 
         #expect(await service.start())
         updates.update?(TranscriptionStreamUpdate(
@@ -280,10 +258,8 @@ struct TranscriptionLifecycleTests {
 
     @Test("release decodes short recordings even before a streaming transcript exists")
     func releaseFinalizesShortRecording() async throws {
-        let fixture = try ModelCacheFixture()
-        defer { fixture.remove() }
         let stream = ControlledStream(behavior: .readyUntilStopped)
-        let service = makeService(fixture: fixture, stream: stream, finalize: {
+        let service = makeService(stream: stream, finalize: {
             #expect(stream.stopCount == 1)
             #expect(stream.hasFinishedRunning)
             return "ship it"
@@ -299,12 +275,9 @@ struct TranscriptionLifecycleTests {
 
     @Test("release waits for final words and prevents overlapping recording or stop")
     func releaseWaitsForFinalDecode() async throws {
-        let fixture = try ModelCacheFixture()
-        defer { fixture.remove() }
         let updates = UpdateBox()
         let finalizer = ControlledFinalizer()
         let service = makeService(
-            fixture: fixture,
             updates: updates,
             finalize: { await finalizer.finish() }
         )
@@ -336,7 +309,6 @@ struct TranscriptionLifecycleTests {
         #expect(!secondStopProbe.didReturn)
         #expect(await finalizer.callCount == 1)
 
-        // A late preview must not overwrite the final decoder's result.
         updates.update?(TranscriptionStreamUpdate(
             isRecording: false,
             confirmedText: "run the",
@@ -353,10 +325,8 @@ struct TranscriptionLifecycleTests {
 
     @Test("failed final decoding cannot send an incomplete command")
     func finalDecodeFailureClearsIncompleteCommand() async throws {
-        let fixture = try ModelCacheFixture()
-        defer { fixture.remove() }
         let updates = UpdateBox()
-        let service = makeService(fixture: fixture, updates: updates, finalize: {
+        let service = makeService(updates: updates, finalize: {
             throw TestFailure.finalDecodeFailed
         })
 
@@ -373,11 +343,9 @@ struct TranscriptionLifecycleTests {
 
     @Test("unexpected stream exits discard incomplete commands", arguments: [false, true])
     func unexpectedStreamExitClearsIncompleteCommand(throwsError: Bool) async throws {
-        let fixture = try ModelCacheFixture()
-        defer { fixture.remove() }
         let stream = ControlledStream(behavior: .readyUntilStopped)
         let updates = UpdateBox()
-        let service = makeService(fixture: fixture, stream: stream, updates: updates, finalize: {
+        let service = makeService(stream: stream, updates: updates, finalize: {
             Issue.record("A failed stream must not finalize an incomplete recording")
             return "incomplete command"
         })
@@ -394,8 +362,6 @@ struct TranscriptionLifecycleTests {
         #expect(!service.isTranscribing)
         #expect(service.combinedText.isEmpty)
 
-        // A callback that was still in flight cannot restore the failed
-        // recording's preview when its button is subsequently released.
         updates.update?(TranscriptionStreamUpdate(
             isRecording: false,
             confirmedText: "remove the",
@@ -408,10 +374,8 @@ struct TranscriptionLifecycleTests {
 
     @Test("releasing before microphone readiness never finalizes old audio")
     func releaseBeforeReadinessSkipsFinalDecode() async throws {
-        let fixture = try ModelCacheFixture()
-        defer { fixture.remove() }
         let stream = ControlledStream(behavior: .waitWithoutReadiness)
-        let service = makeService(fixture: fixture, stream: stream, finalize: {
+        let service = makeService(stream: stream, finalize: {
             Issue.record("An unstarted recording must not finalize a previous audio buffer")
             return "stale audio"
         })
@@ -425,10 +389,8 @@ struct TranscriptionLifecycleTests {
 
     @Test("denied microphone permission never starts a stream")
     func deniedMicrophonePermission() async throws {
-        let fixture = try ModelCacheFixture()
-        defer { fixture.remove() }
         let stream = ControlledStream(behavior: .readyUntilStopped)
-        let service = makeService(fixture: fixture, permission: { false }, stream: stream)
+        let service = makeService(permission: { false }, stream: stream)
 
         #expect(!(await service.start()))
         #expect(!service.isTranscribing)
@@ -438,10 +400,8 @@ struct TranscriptionLifecycleTests {
 
     @Test("a normally returning stream is not mistaken for readiness")
     func streamReturnBeforeReadiness() async throws {
-        let fixture = try ModelCacheFixture()
-        defer { fixture.remove() }
         let stream = ControlledStream(behavior: .returnBeforeReady)
-        let service = makeService(fixture: fixture, stream: stream)
+        let service = makeService(stream: stream)
 
         #expect(!(await service.start()))
         #expect(!service.isTranscribing)
@@ -450,12 +410,9 @@ struct TranscriptionLifecycleTests {
 
     @Test("stopping while permission is pending prevents a late stream start")
     func earlyStopDuringPermission() async throws {
-        let fixture = try ModelCacheFixture()
-        defer { fixture.remove() }
         let permission = ControlledPermission()
         let stream = ControlledStream(behavior: .readyUntilStopped)
         let service = makeService(
-            fixture: fixture,
             permission: { await permission.request() },
             stream: stream
         )
@@ -472,10 +429,8 @@ struct TranscriptionLifecycleTests {
 
     @Test("stopping before the stream readiness callback cancels the owned stream")
     func earlyStopDuringStreamStart() async throws {
-        let fixture = try ModelCacheFixture()
-        defer { fixture.remove() }
         let stream = ControlledStream(behavior: .waitWithoutReadiness)
-        let service = makeService(fixture: fixture, stream: stream)
+        let service = makeService(stream: stream)
 
         let start = Task { await service.start() }
         await stream.waitUntilRunning()
@@ -488,11 +443,9 @@ struct TranscriptionLifecycleTests {
 
     @Test("start fails and concurrent stop waits while teardown is owned")
     func startDuringStopDoesNotOverlapReplacement() async throws {
-        let fixture = try ModelCacheFixture()
-        defer { fixture.remove() }
         let audioSession = ControlledAudioSession()
         let stream = ControlledStream(behavior: .readyUntilStopped, blocksStop: true)
-        let service = makeService(fixture: fixture, stream: stream, audioSession: audioSession)
+        let service = makeService(stream: stream, audioSession: audioSession)
 
         #expect(await service.start())
         #expect(service.isTranscribing)
@@ -530,10 +483,25 @@ struct TranscriptionLifecycleTests {
 
     @Test("cached-model removal waits for active stream teardown")
     func removalWaitsForStopCompletion() async throws {
-        let fixture = try ModelCacheFixture()
-        defer { fixture.remove() }
         let stream = ControlledStream(behavior: .readyUntilStopped, blocksStop: true)
-        let service = makeService(fixture: fixture, stream: stream)
+        let assetState = ControlledAssetState(installed: true)
+        let service = TranscriptionService(
+            assetInspector: { await assetState.snapshot() },
+            assetRemover: { _ in await assetState.setInstalled(false) },
+            modelLoader: { preparation, _ in
+                guard case .loadCached(let cached) = preparation else {
+                    throw TestFailure.unexpectedDownload
+                }
+                return TranscriptionLoadedModel(cacheEntry: cached)
+            },
+            permissionRequest: { true },
+            streamFactory: { _, update in
+                TranscriptionStreamHandle(
+                    run: { try await stream.run(update: update) },
+                    stop: { await stream.stop() }
+                )
+            }
+        )
 
         #expect(await service.start())
         let stop = Task { await service.stop() }
@@ -559,30 +527,15 @@ struct TranscriptionLifecycleTests {
 
     @Test("a failed start clears the previous transcript instead of leaking it")
     func failedStartClearsStaleTranscript() async throws {
-        let fixture = try ModelCacheFixture()
-        defer { fixture.remove() }
         let permission = PermissionGate()
         let updates = UpdateBox()
         let stream = ControlledStream(behavior: .readyUntilStopped)
-        let service = TranscriptionService(
-            testingCache: fixture.cache,
-            modelLoader: { preparation, _ in
-                guard case .loadCached(let cached) = preparation else {
-                    throw TestFailure.unexpectedDownload
-                }
-                return TranscriptionLoadedModel(models: nil, cacheEntry: cached)
-            },
-            permissionRequest: { await permission.value },
-            streamFactory: { _, update in
-                updates.update = update
-                return TranscriptionStreamHandle(
-                    run: { try await stream.run(update: update) },
-                    stop: { await stream.stop() }
-                )
-            }
+        let service = makeService(
+            permission: { await permission.value },
+            stream: stream,
+            updates: updates
         )
 
-        // First cycle: a successful recording leaves a transcript behind.
         #expect(await service.start())
         updates.update?(TranscriptionStreamUpdate(
             isRecording: true,
@@ -593,69 +546,13 @@ struct TranscriptionLifecycleTests {
         await service.stop()
         #expect(service.combinedText == "ship it")
 
-        // Second cycle dies at the permission gate. The stale transcript must
-        // not survive — a walkie-talkie release would otherwise re-send it.
         await permission.deny()
         #expect(await service.start() == false)
         #expect(service.combinedText.isEmpty)
         #expect(service.modelErrorMessage != nil)
     }
 
-    @Test("memoized cache state answers gesture checks without re-walking disk")
-    func memoizedCacheStateAvoidsRepeatDiskWalks() async throws {
-        let fixture = try ModelCacheFixture()
-        defer { fixture.remove() }
-        let service = makeService(fixture: fixture)
-
-        await waitUntil { service.hasCachedModel }
-        let memoizedSize = service.cachedModelSize
-        #expect(memoizedSize != "Not downloaded")
-
-        // Deleting the backing files must go unnoticed by gesture-path
-        // checks: a re-walk would see the empty directory and flip both
-        // answers, so stable answers prove they come from the memo.
-        fixture.remove()
-        for _ in 0..<25 {
-            #expect(service.hasCachedModel)
-            #expect(service.cachedModelSize == memoizedSize)
-        }
-    }
-
-    @Test("cached-model removal clears memoized state synchronously")
-    func removalClearsMemoizedCacheState() async throws {
-        let fixture = try ModelCacheFixture()
-        defer { fixture.remove() }
-        let service = makeService(fixture: fixture)
-        await waitUntil { service.hasCachedModel }
-        #expect(service.cachedModelSize != "Not downloaded")
-
-        await service.removeCachedModel()
-        #expect(!service.hasCachedModel)
-        #expect(service.cachedModelSize == "Not downloaded")
-    }
-
-    @Test("a memoized entry that fails load-time validation is dropped, not downloaded")
-    func staleMemoizedEntryFailsLoadWithoutDownload() async throws {
-        let fixture = try ModelCacheFixture()
-        defer { fixture.remove() }
-        let service = makeService(fixture: fixture)
-        await waitUntil { service.hasCachedModel }
-
-        // Corrupt the cache behind the memoized entry. The load must surface
-        // the incomplete-cache error (never a silent download) and drop the
-        // memoized readiness synchronously — before the background re-walk
-        // lands — so a gesture arriving right after the failure re-confirms
-        // with the user instead of starting a silent download.
-        try FileManager.default.removeItem(
-            at: fixture.model.appendingPathComponent(SpeechModelCache.vocabularyName)
-        )
-        #expect(!(await service.loadModel()))
-        #expect(service.modelErrorMessage?.contains("incomplete") == true)
-        #expect(!service.hasCachedModel)
-    }
-
     private func makeService(
-        fixture: ModelCacheFixture,
         loader: ControlledModelLoader? = nil,
         permission: @escaping @Sendable () async -> Bool = { true },
         stream: ControlledStream = ControlledStream(behavior: .readyUntilStopped),
@@ -663,15 +560,22 @@ struct TranscriptionLifecycleTests {
         updates: UpdateBox? = nil,
         finalize: @escaping @Sendable () async throws -> String? = { nil }
     ) -> TranscriptionService {
-        let entry = fixture.cache.validEntry!
+        let entry = SpeechModelCache.Entry(localeIdentifier: "en_US")
         return TranscriptionService(
-            testingCache: fixture.cache,
+            assetInspector: {
+                SpeechModelCache.AssetSnapshot(
+                    installedEntry: entry,
+                    targetLocaleIdentifier: entry.localeIdentifier,
+                    isAvailable: true,
+                    legacyBytes: 0
+                )
+            },
             modelLoader: { preparation, _ in
                 if let loader { return try await loader.load() }
                 guard case .loadCached(let cached) = preparation else {
                     throw TestFailure.unexpectedDownload
                 }
-                return TranscriptionLoadedModel(models: nil, cacheEntry: cached)
+                return TranscriptionLoadedModel(cacheEntry: cached)
             },
             permissionRequest: permission,
             streamFactory: { loaded, update in
@@ -699,6 +603,28 @@ private enum TestFailure: Error {
     case streamStopped
 }
 
+private actor ControlledAssetState {
+    private var installed: Bool
+
+    init(installed: Bool) {
+        self.installed = installed
+    }
+
+    func setInstalled(_ value: Bool) {
+        installed = value
+    }
+
+    func snapshot() -> SpeechModelCache.AssetSnapshot {
+        let entry = installed ? SpeechModelCache.Entry(localeIdentifier: "en_US") : nil
+        return SpeechModelCache.AssetSnapshot(
+            installedEntry: entry,
+            targetLocaleIdentifier: "en_US",
+            isAvailable: true,
+            legacyBytes: 0
+        )
+    }
+}
+
 private actor PermissionGate {
     private var allowed = true
     var value: Bool { allowed }
@@ -721,7 +647,7 @@ private actor ControlledModelLoader {
     func load() async throws -> TranscriptionLoadedModel {
         loadCount += 1
         await withCheckedContinuation { releases.append($0) }
-        return TranscriptionLoadedModel(models: nil, cacheEntry: entry)
+        return TranscriptionLoadedModel(cacheEntry: entry)
     }
 
     func waitForLoadCount(_ expected: Int) async {
@@ -905,42 +831,25 @@ private actor ControlledPermission {
     }
 }
 
-private struct ModelCacheFixture {
+private struct LegacyCacheFixture {
     let root: URL
     let documents: URL
-    let model: URL
 
     var cache: SpeechModelCache {
         SpeechModelCache(documentsURL: documents)
     }
 
-    init(
-        includeDecoder: Bool = true,
-        includeVocabulary: Bool = true,
-        corruptVocabulary: Bool = false
-    ) throws {
+    init(includeParakeetFiles: Bool) throws {
         root = FileManager.default.temporaryDirectory
             .appendingPathComponent("blau-transcription-tests-\(UUID().uuidString)", isDirectory: true)
         documents = root.appendingPathComponent("Documents", isDirectory: true)
-        model = documents.appendingPathComponent("speech-models", isDirectory: true)
-            .appendingPathComponent(SpeechModelCache.modelName, isDirectory: true)
-        try FileManager.default.createDirectory(at: model, withIntermediateDirectories: true)
-        for name in SpeechModelCache.requiredModelNames where includeDecoder || name != "Decoder" {
-            try writeComponent(name)
-        }
-        if includeVocabulary {
-            let vocabulary = corruptVocabulary ? [:] : Dictionary(
-                uniqueKeysWithValues: (0..<8192).map { (String($0), "token\($0)") })
-            try JSONEncoder().encode(vocabulary).write(to: model.appendingPathComponent(SpeechModelCache.vocabularyName))
-        }
-    }
-
-    func writeComponent(_ name: String) throws {
-        let component = model.appendingPathComponent("\(name).mlmodelc", isDirectory: true)
-        try FileManager.default.createDirectory(
-            at: component.appendingPathComponent("weights"), withIntermediateDirectories: true)
-        for file in ["coremldata.bin", "model.mil", "weights/weight.bin"] {
-            try Data([1]).write(to: component.appendingPathComponent(file))
+        try FileManager.default.createDirectory(at: documents, withIntermediateDirectories: true)
+        if includeParakeetFiles {
+            let folder = documents
+                .appendingPathComponent("speech-models", isDirectory: true)
+                .appendingPathComponent(SpeechModelCache.legacyParakeetModelName, isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data(repeating: 7, count: 1024).write(to: folder.appendingPathComponent("weights.bin"))
         }
     }
 

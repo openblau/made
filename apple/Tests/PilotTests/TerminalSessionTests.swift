@@ -194,6 +194,26 @@ final class TerminalSessionTests: XCTestCase {
         XCTAssertEqual(client.attachCount, 2)
     }
 
+    func testCollapsedDroneFastCommandRestoresItsOwnSessionBeforeRunning() async throws {
+        let droneID = UUID()
+        let remoteID = UUID()
+        let client = TerminalFakeDroneClient(droneID: droneID, remoteID: remoteID)
+        let provider = TerminalSessionProvider { _ in client }
+        let pane = Pane(kind: .terminal, terminalDestination: .drone(droneID: droneID, remoteSessionID: remoteID))
+        pane.isCollapsed = true
+        TerminalFastCommandStore.setCommand("  bun dev  ", for: pane.id)
+        defer { TerminalFastCommandStore.removeCommand(for: pane.id) }
+        let command = try XCTUnwrap(TerminalFastCommand(pane: pane))
+        let ran = await command.run(using: provider)
+        XCTAssertTrue(ran)
+        XCTAssertEqual(client.createCount, 0)
+        XCTAssertEqual(client.attachCount, 1)
+        XCTAssertEqual(client.fastCommand?.0, "bun dev")
+        XCTAssertEqual(client.fastCommand?.1.sessionID, remoteID)
+        XCTAssertTrue(client.receivedInput.isEmpty)
+        XCTAssertTrue(pane.isCollapsed)
+    }
+
     func testResizeCoordinatorSkipsSupersededDimensions() async {
         let coordinator = DroneTerminalResizeCoordinator()
         let started = TerminalResizeGate()
@@ -238,6 +258,61 @@ final class TerminalSessionTests: XCTestCase {
         XCTAssertEqual(inputs, [.literal("companion-ok"), .enter])
     }
 
+    func testCollapsedFastCommandStartsAndRestartsWithoutOpeningTerminal() async throws {
+        guard let tmux = Self.tmuxExecutablePath() else { throw XCTSkip("tmux is not installed") }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("Fast Command \(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let id = UUID()
+        defer { TerminalFastCommandStore.removeCommand(for: id) }
+        let command = "printf 'run\\n' >> runs && sleep 60"
+        do {
+            let original = Pane(kind: .terminal)
+            original.id = id
+            let editor = TerminalFastCommandToolbarField(pane: original)
+            editor.field.stringValue = command
+            editor.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
+        }
+
+        // A restored hidden pane has no field, Ghostty view or running shell yet.
+        let pane = Pane(kind: .terminal, currentDirectory: root.path)
+        pane.id = id
+        pane.isCollapsed = true
+        let name = pane.persistentSessionName
+        defer {
+            _ = try? Self.runTmux(tmux, ["kill-session", "-t", "=\(name)"])
+            TerminalSessionProvider.shared.invalidate(paneID: id, session: pane.terminalSession)
+        }
+        let actions = TerminalFastCommandToolbarActions(pane: pane)
+        actions.orientation = .vertical
+        actions.usesGlassCircles = true
+        let play = try XCTUnwrap(actions.subviews.first { $0.accessibilityIdentifier() == "terminal.fast-command.play" } as? NSButton)
+        XCTAssertTrue(play.isEnabled)
+        XCTAssertEqual(play.toolTip, "Run \(command)")
+        XCTAssertNotEqual(try Self.runTmux(tmux, ["has-session", "-t", "=\(name)"]), 0)
+        let output = root.appendingPathComponent("runs")
+        func runs() -> String? { try? String(contentsOf: output, encoding: .utf8) }
+        play.performClick(nil)
+        try await waitForNativeTerminal(timeout: .seconds(30), message: "Play didn't start the saved command") {
+            runs() == "run\n" && play.isEnabled
+        }
+        guard runs() == "run\n" else { return }
+        // The shell writes the marker before handing the foreground to sleep.
+        // Wait for that handoff, as the UI does before showing Restart.
+        let deadline = ContinuousClock.now + .seconds(5)
+        while await PersistentTerminalSession.liveForegroundActivity(sessionName: name) != .running {
+            guard ContinuousClock.now < deadline else { return XCTFail("The first command never became active") }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        play.performClick(nil)
+        try await waitForNativeTerminal(timeout: .seconds(10), message: "Restart didn't rerun the command") {
+            runs() == "run\nrun\n" && play.isEnabled
+        }
+        XCTAssertTrue(pane.isCollapsed)
+        XCTAssertNil(GhosttyMetalView.view(for: id))
+        XCTAssertEqual(TerminalFastCommandToolbarField(pane: pane).field.stringValue, command)
+    }
+
     func testLocalSessionRetainsTmuxBootstrapInputActivityDirectoryAndClose() async throws {
         guard let tmux = Self.tmuxExecutablePath() else { throw XCTSkip("tmux is not installed") }
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -255,14 +330,23 @@ final class TerminalSessionTests: XCTestCase {
         }
         XCTAssertTrue(bootstrap?.contains(sessionName) == true)
         XCTAssertTrue(bootstrap?.contains(root.path) == true)
-        XCTAssertEqual(try Self.runTmux(tmux, ["new-session", "-d", "-s", sessionName, "-c", root.path]), 0)
+        // The fixture needs a real input prompt. A runner's login shell can
+        // still be initializing its line editor when new-session returns.
+        XCTAssertEqual(try Self.runTmux(tmux, [
+            "new-session", "-d", "-s", sessionName, "-c", root.path,
+            "-e", "PROMPT_COMMAND=: > .ready; unset PROMPT_COMMAND",
+            "/bin/bash", "--noprofile", "--norc", "-i"
+        ]), 0)
         var closed = false
         defer {
             if !closed { _ = try? Self.runTmux(tmux, ["kill-session", "-t", sessionName]) }
         }
         let output = root.appendingPathComponent("tmux.txt")
 
-        let inserted = await session.send(.literal("printf tmux-ok > \(output.path)"))
+        try await waitForNativeTerminal(timeout: .seconds(10), message: "tmux input prompt did not become ready") {
+            FileManager.default.fileExists(atPath: root.appendingPathComponent(".ready").path)
+        }
+        let inserted = await session.send(.literal("printf tmux-ok > tmux.txt"))
         let entered = await session.send(.enter)
         XCTAssertTrue(inserted)
         XCTAssertTrue(entered)
@@ -344,11 +428,16 @@ final class TerminalSessionTests: XCTestCase {
         // show-environment exits 1 when the variable is absent altogether.
         let noColor = (try? await tmuxOutput(["show-environment", "-t", sessionName, "NO_COLOR"])) ?? ""
         let path = try await tmuxOutput(["display-message", "-p", "-t", sessionName, "#{pane_current_path}"])
+        let clientFeatures = try await tmuxOutput(["list-clients", "-t", sessionName, "-F", "#{client_termfeatures}"])
         XCTAssertEqual(status, "off")
         XCTAssertEqual(mouse, "on")
         XCTAssertEqual(colorTerm, "COLORTERM=truecolor")
         XCTAssertTrue(noColor.isEmpty || noColor == "-NO_COLOR", "NO_COLOR leaked into the session: \(noColor)")
         XCTAssertEqual(URL(fileURLWithPath: path).resolvingSymlinksInPath().path, root.resolvingSymlinksInPath().path)
+        XCTAssertTrue(
+            clientFeatures.contains("hyperlinks"),
+            "Expected tmux client to enable OSC 8 hyperlinks, got: \(clientFeatures)"
+        )
 
         let second = try launchClient()
         defer { if second.isRunning { second.terminate() } }
@@ -440,6 +529,7 @@ private final class TerminalFakeDroneClient: DroneTerminalClient, @unchecked Sen
     private let outputLock = NSLock()
     private var outputHandler: (@Sendable (DroneOutputBody) -> Bool)?
     private var inputBytes = Data()
+    private(set) var fastCommand: (String, DroneTerminalSessionReference)?
     var receivedInput: Data { outputLock.withLock { inputBytes } }
 
     func setOutputHandler(_ handler: @escaping @Sendable (DroneOutputBody) -> Bool,
@@ -477,6 +567,10 @@ private final class TerminalFakeDroneClient: DroneTerminalClient, @unchecked Sen
         .idle
     }
     func currentDirectory(for reference: DroneTerminalSessionReference) async throws -> String? { nil }
+    func runFastCommand(_ command: String, for reference: DroneTerminalSessionReference) async throws {
+        guard attachCount > 0 else { throw TerminalSessionFailure.remoteSessionMissing }
+        fastCommand = (command, reference)
+    }
     func interrupt(_ reference: DroneTerminalSessionReference) async throws {}
     func detach(_ reference: DroneTerminalSessionReference) async throws {}
     func close(_ reference: DroneTerminalSessionReference) async throws {}

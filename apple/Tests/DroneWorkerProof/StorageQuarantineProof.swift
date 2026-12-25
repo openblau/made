@@ -173,7 +173,32 @@ extension DroneWorkerProof {
             controller: controller3, connection: thirdConnection, observed: third.observed, key: "persisted-grant-3"
         )
         expect(!created3, "persisted terminal grant exceeded narrowed permission ceiling")
+
+        // 3b. Granted everything the Drone allowed, this controller follows its settings.
+        let grantsURL = state.appendingPathComponent("grants/controller-grants.json")
+        let store = DroneControllerGrantStore(directory: grantsURL.deletingLastPathComponent())
+        let pins = DronePairingStore(role: .worker, storage: workerPairingStorage)
+        func loaded(_ ceiling: DroneControllerPermissions) -> DroneControllerPermissions? {
+            store.load(pairingStore: pins, ceiling: ceiling).grants[controllerID]
+        }
+        expect(loaded(.all) == .all, "a full grant did not follow the widened ceiling")
+        expect(loaded(.jobs) == .jobs, "a full grant exceeded the narrowed ceiling")
+        // A narrower grant stays as the owner gave it, even if it is only jobs.
+        try store.save([controllerID: .jobs], followers: [])
+        expect(loaded(.all) == .jobs, "a deliberate jobs-only grant was widened")
+        // Files from before 0.0.6 cannot tell the old jobs-only default from a choice.
+        func writeLegacy(_ names: String) throws {
+            let json = #"{"grants":{"\#(controllerID.uuidString)":[\#(names)]},"schemaVersion":1}"#
+            try Data(json.utf8).write(to: grantsURL)
+            try DroneFileSystem.setMode(0o600, for: grantsURL)
+        }
+        try writeLegacy(#""jobs""#)
+        expect(loaded(.all) == .all, "the former default grant still blocks terminals")
+        expect(loaded(.allWithAgent) == .all, "upgrading a grant handed out agent")
+        try writeLegacy(#""files","jobs""#)
+        expect(loaded(.all) == [.files, .jobs], "a chosen pre-0.0.6 grant was widened")
         try await third.service.revokeController(controllerID)
+        expect(loaded(.all) == nil, "a revoked controller kept a grant")
         controller3.stop()
         await third.service.stop()
 

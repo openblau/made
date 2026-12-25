@@ -2,13 +2,6 @@ import Foundation
 
 /// Shared spacing, radius, and motion tokens for glass surfaces.
 enum LiquidGlassMetrics {
-    static let glowOpacity = 0.12
-    #if os(watchOS)
-    static let glowRadius: CGFloat = 160
-    #else
-    static let glowRadius: CGFloat = 320
-    #endif
-
     /// 4pt spacing grid (LAY-3). Use these instead of one-off literals.
     enum Spacing {
         static let xxSmall: CGFloat = 4
@@ -38,6 +31,15 @@ enum LiquidGlassMetrics {
         static func inner(outer: CGFloat, padding: CGFloat) -> CGFloat {
             max(outer - padding, 0)
         }
+    }
+
+    /// Surface border stroke tokens shared across grouped cards, panes, and panels.
+    enum Stroke {
+        static let width: CGFloat = 1
+        static let increasedContrastWidth: CGFloat = 1.5
+        static let darkOpacity: Double = 0.14
+        static let lightOpacity: Double = 0.12
+        static let increasedContrastOpacity: Double = 0.55
     }
 
     #if os(macOS)

@@ -1,0 +1,256 @@
+import Foundation
+@testable import Pilot
+import Testing
+
+@MainActor @Suite("Commands routed to a Drone") struct CommandRouteTests {
+    @Test func claudeCommandsRunOnTheDroneAndComeBack() async throws {
+        let world = try RouteWorld(); defer { world.shutDown() }
+        world.mac.write("sub/here.txt", "from this mac")
+
+        var result = try await world.claude("cat sub/here.txt; echo $WHERE; echo made >made.txt; cd sub; exit 3")
+        #expect(result.output == "from this macthe drone\n" && result.code == 3)
+        #expect(result.errors.contains("Commands now run on mini"))
+        #expect(world.mac.read("made.txt") == "made\n")
+
+        // Full paths, the folder Claude continues in, and separate errors.
+        let root = world.mac.root.path
+        result = try await world.claude("ls \(root)/made.txt; cat \(root)-other/x; cd \(root)/sub; echo oops >&2")
+        #expect(result.output == "\(root)/made.txt\n" && result.code == 0 && result.folder == "\(root)/sub")
+        #expect(result.errors.contains("\(root)-other/x") && result.errors.contains("oops") && !result.errors.contains("Commands now run"))
+
+        // Deleted here means deleted there, before the next command runs.
+        try FileManager.default.removeItem(at: world.mac.root.appendingPathComponent("made.txt"))
+        result = try await world.claude("ls made.txt sub", in: "sub/..")
+        #expect(result.code != 0 && result.output.contains("here.txt"))
+    }
+
+    @Test func largeOutputArrivesUnchanged() async throws {
+        let world = try RouteWorld(); defer { world.shutDown() }
+        let result = try await world.claude("i=0; while [ $i -lt 40000 ]; do echo \"$PWD/$i\"; i=$((i+1)); done")
+        #expect(result.output == (0 ..< 40_000).map { "\(world.mac.root.path)/\($0)\n" }.joined())
+    }
+
+    @Test(arguments: ["git status --short; echo $WHERE", "cd sub && FOO=1 git log -1; echo $WHERE", "echo /tmp/claude-501/x; echo $WHERE"])
+    func repositoryCommandsStayHere(_ command: String) async throws {
+        let world = try RouteWorld(); defer { world.shutDown() }
+        world.mac.write("sub/x", "x")
+        #expect(try await world.claude(command).output.hasSuffix("this mac\n"))
+    }
+
+    @Test func hooksAndLocalPanesNeverLeaveThisMac() async throws {
+        let world = try RouteWorld(); defer { world.shutDown() }
+        #expect(try await world.route(["echo $WHERE"]).output == "this mac\n")
+        world.choose(nil)
+        #expect(try await world.claude("echo $WHERE").output == "this mac\n")
+        // Pilot has quit: it says so, and the terminal still works.
+        world.choose("mini")
+        world.router.stop()
+        let result = try await world.claude("echo $WHERE; exit 4")
+        #expect(result.output == "this mac\n" && result.code == 4 && result.errors.contains("Pilot isn't open"))
+    }
+
+    @Test func anUnreachableDroneIsAnErrorNotALocalRun() async throws {
+        let world = try RouteWorld(); defer { world.shutDown() }
+        world.drone.isOffline = true
+        let result = try await world.claude("echo ran >ran.txt; echo $WHERE")
+        #expect(result.output.isEmpty && result.code == 1 && result.errors.contains("mini isn't connected"))
+        #expect(world.mac.read("ran.txt") == nil)
+    }
+
+    @Test func stoppingACommandStopsItThereAndKeepsItsFiles() async throws {
+        let world = try RouteWorld(); defer { world.shutDown() }
+        let process = try world.start(world.bash("echo $$ >pid.txt; exec sleep 300"))
+        try await world.wait("the command") { world.copyFile("pid.txt") != nil }
+        let id = try #require(pid_t(world.copyFile("pid.txt")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""))
+        process.terminate()
+        try await world.wait("its end") { kill(id, 0) != 0 }
+        try await world.wait("its files") { world.mac.read("pid.txt") != nil }
+    }
+
+    @Test func commandsAtTheSameTimeShareOneCopy() async throws {
+        let world = try RouteWorld(); defer { world.shutDown() }
+        let commands = (0 ..< 4).map { index in
+            Task { @MainActor in try await world.claude("sleep 0.\(index); echo \(index) >out\(index).txt; echo \(index)").output }
+        }
+        for (index, command) in commands.enumerated() { #expect(try await command.value == "\(index)\n") }
+        for index in 0 ..< 4 { #expect(world.mac.read("out\(index).txt") == "\(index)\n") }
+    }
+
+    @Test func smartKeepsWorkingHereUntilTheCopyIsReady() async throws {
+        let world = try RouteWorld(isSmart: true, delay: .milliseconds(150)); defer { world.shutDown() }
+        world.mac.shell("head -c 80000000 /dev/urandom >asset.bin")
+        var result = try await world.claude("echo $WHERE")
+        #expect(result.output == "this mac\n" && result.errors.contains("Copying made to mini. Commands run on this Mac until it's there."))
+        result = try await world.claude("echo $WHERE; echo made >made.txt")
+        #expect(result.output == "this mac\n" && !result.errors.contains("Copying"))
+        try await world.wait("the copy") { world.copyFile("asset.bin", exists: true) }
+        for _ in 0 ..< 100 where !result.output.contains("the drone") {
+            result = try await world.claude("echo $WHERE; cat made.txt")
+        }
+        #expect(result.output == "the drone\nmade\n" && result.errors.contains("Commands now run on mini"))
+        world.drone.isOffline = true
+        result = try await world.claude("echo $WHERE")
+        #expect(result.output == "this mac\n" && result.code == 0 && result.errors.contains("mini isn't connected"))
+    }
+
+    @Test func aLargeCopyShowsProgressAndOutlivesTheCommand() async throws {
+        let world = try RouteWorld(delay: .milliseconds(200)); defer { world.shutDown() }
+        world.mac.shell("for i in 1 2 3; do head -c 30000000 /dev/urandom >$i.bin; done")
+        let errors = Pipe()
+        let process = try world.start(world.bash("echo ran >ran.txt"), errors: errors)
+        let first = await Task.detached { String(decoding: errors.fileHandleForReading.availableData, as: UTF8.self) }.value
+        #expect(first.hasPrefix("[Pilot] Copying made to mini: ") && first.contains("% of 90 MB"))
+        process.terminate()
+        try await world.wait("the copy") { world.copyFile("3.bin", exists: true) }
+        #expect(world.copyFile("ran.txt") == nil && world.mac.read("ran.txt") == nil)
+        #expect(try await world.claude("ls").output == "1.bin\n2.bin\n3.bin\n")
+        #expect(world.drone.received < 95_000_000)
+    }
+
+    /// A real zsh prompt with the user's own startup file.
+    @Test func typedCommandsFollowTheMenu() async throws {
+        let world = try RouteWorld(); defer { world.shutDown() }
+        world.mac.write("sub/x", "x")
+        let home = world.folder.deletingLastPathComponent().appendingPathComponent("home")
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        let setup = "MINE=yes; WHERE='this mac'; export WHERE; HISTFILE=$HOME/history; SAVEHIST=100; HISTSIZE=100; setopt INC_APPEND_HISTORY\n"
+        try Data(setup.utf8).write(to: home.appendingPathComponent(".zshrc"))
+        let shell = Process(), keys = Pipe(), screen = Pipe()
+        shell.executableURL = URL(fileURLWithPath: "/usr/bin/script")
+        shell.arguments = ["-q", "/dev/null", "/bin/zsh", "-i"]
+        shell.currentDirectoryURL = world.mac.root
+        shell.environment = ["HOME": home.path, "PATH": "/usr/bin:/bin", "TERM": "xterm", "SHELL": "/bin/zsh", "TMPDIR": NSTemporaryDirectory()]
+            .merging(CommandRouteTools.environment(paneID: world.pane, folder: world.folder, base: ["SHELL": "/bin/zsh"])) { $1 }
+        shell.standardInput = keys
+        shell.standardOutput = screen
+        screen.fileHandleForReading.readabilityHandler = { if $0.availableData.isEmpty { $0.readabilityHandler = nil } }
+        try shell.run()
+        defer { shell.terminate() }
+        func type(_ line: String, makes file: String, _ text: String) async throws {
+            // Keys typed during a routed command belong to that command.
+            try await world.wait("the prompt") { world.router.isIdle }
+            try await Task.sleep(for: .milliseconds(300))
+            try keys.fileHandleForWriting.write(contentsOf: Data((line + "\r").utf8))
+            try await world.wait("\(line)") { world.mac.read(file) == text }
+        }
+        try await type("cd sub; print $MINE $ZDOTDIR >../a.txt", makes: "a.txt", "yes\n")
+        try await type("sh -c 'echo \"$WHERE\" >b.txt; test -t 0 && echo tty >>b.txt'", makes: "sub/b.txt", "the drone\ntty\n")
+        // A folder change on the Drone carries over, as does the exit code.
+        try await type("cd .. && sh -c 'echo x >g.txt; exit 6'", makes: "g.txt", "x\n")
+        try await type("print $? $PWD >c.txt", makes: "c.txt", "6 \(world.mac.root.path)\n")
+        try await type("X=1; FOO=2 sh -c 'echo $FOO$WHERE >>e.txt'; print $X >>e.txt", makes: "e.txt", "2this mac\n1\n")
+        try await type("FOO=3 sh -c 'echo $FOO$WHERE >f.txt'", makes: "f.txt", "3the drone\n")
+        world.choose(nil)
+        try await type("sh -c 'echo $WHERE >d.txt'", makes: "d.txt", "this mac\n")
+        let history = try String(contentsOf: home.appendingPathComponent("history"), encoding: .utf8)
+        #expect(history.contains("cd .. && sh -c 'echo x >g.txt; exit 6'") && !history.contains("@mini"))
+    }
+
+    @Test func pathsAreRewrittenAcrossChunksAndOnlyAsWholeNames() {
+        let text = "/a/made /a/made/x /a/made-2 /a/made.bak /a/made. /a/mad"
+        #expect(PathRewriter.rewrite(text, [("/a/made", "/b")]) == "/b /b/x /a/made-2 /a/made.bak /b. /a/mad")
+        for size in 1 ... 9 {
+            var rewriter = PathRewriter([("/w/copy-1", "/a/made")]), result = Data(), rest = Data("x/w/copy-1/y /w/copy /w/copy-1".utf8)
+            while !rest.isEmpty {
+                result += rewriter.rewrite(Data(rest.prefix(size)))
+                rest = Data(rest.dropFirst(size))
+            }
+            result += rewriter.rewrite(Data(), isLast: true)
+            #expect(String(decoding: result, as: UTF8.self) == "x/a/made/y /w/copy /a/made")
+        }
+    }
+}
+
+@MainActor private final class RouteWorld {
+    struct Result { var output = "", errors = "", code: Int32 = 0, folder: String? }
+
+    let mac: LocalProject
+    let drone: LocalDrone
+    let folder: URL
+    let pane = UUID()
+    let router: CommandRouter
+
+    init(isSmart: Bool = false, delay: Duration = .zero) throws {
+        let mac = try LocalProject(name: "made"), drone = try LocalDrone(delay: delay)
+        self.mac = mac
+        self.drone = drone
+        // Short, because a socket's path has to fit in 104 bytes.
+        folder = URL(fileURLWithPath: "/private/tmp/pilot-route-\(UUID().uuidString.prefix(8))/p")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let target = CommandRouteTarget(id: UUID(), name: "mini", isSmart: isSmart, endpoint: drone.endpoint)
+        router = CommandRouter(folder: folder, environment: ["PATH": "/usr/bin:/bin", "HOME": mac.root.deletingLastPathComponent().path]) { _ in
+            .drone(target)
+        }
+        try router.start()
+        choose("mini")
+    }
+
+    func choose(_ name: String?) { router.setDestination(name, paneID: pane) }
+
+    func shutDown() {
+        router.stop()
+        drone.shutDown()
+        mac.remove()
+        try? FileManager.default.removeItem(at: folder.deletingLastPathComponent())
+    }
+
+    /// What Claude Code passes its wrapper for a Bash tool call.
+    func bash(_ command: String, record: String = "/dev/null") -> [String] {
+        ["source /Users/x/.claude/shell-snapshots/snapshot-zsh-abc.sh 2>/dev/null || true && { setopt NO_EXTENDED_GLOB; } >/dev/null 2>&1 "
+            + "|| true && eval \(DroneShellCommand.quoted(command)) < /dev/null && pwd -P >| \(record)"]
+    }
+
+    func claude(_ command: String, in subfolder: String = "") async throws -> Result {
+        let record = folder.appendingPathComponent("cwd-\(UUID().uuidString)")
+        var result = try await route(bash(command, record: record.path), in: subfolder)
+        result.folder = (try? String(contentsOf: record, encoding: .utf8))?.trimmingCharacters(in: .newlines)
+        return result
+    }
+
+    func route(_ arguments: [String], in subfolder: String = "") async throws -> Result {
+        let output = Pipe(), errors = Pipe()
+        let process = try start(arguments, in: subfolder, output: output, errors: errors)
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global().async {
+                let group = DispatchGroup()
+                nonisolated(unsafe) var problems = Data()
+                DispatchQueue.global().async(group: group) { problems = errors.fileHandleForReading.readDataToEndOfFile() }
+                let text = output.fileHandleForReading.readDataToEndOfFile()
+                group.wait()
+                process.waitUntilExit()
+                continuation.resume(returning: Result(
+                    output: String(decoding: text, as: UTF8.self), errors: String(decoding: problems, as: UTF8.self), code: process.terminationStatus
+                ))
+            }
+        }
+    }
+
+    func start(_ arguments: [String], in subfolder: String = "", output: Pipe = Pipe(), errors: Pipe = Pipe()) throws -> Process {
+        let process = Process()
+        process.executableURL = folder.appendingPathComponent("bin/pilot-route")
+        process.arguments = arguments
+        process.currentDirectoryURL = mac.root.appendingPathComponent(subfolder)
+        process.environment = ["PATH": "/usr/bin:/bin", "SHELL": "/bin/zsh", "WHERE": "this mac", "PILOT_PANE": pane.uuidString.lowercased(),
+                               "HOME": mac.root.deletingLastPathComponent().path]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = output
+        process.standardError = errors
+        try process.run()
+        return process
+    }
+
+    func copyFile(_ name: String) -> String? { copy.flatMap { LocalProject.read($0, name) } }
+    func copyFile(_ name: String, exists: Bool) -> Bool {
+        copy.map { FileManager.default.fileExists(atPath: $0.appendingPathComponent(name).path) } == exists
+    }
+
+    private var copy: URL? {
+        let chats = drone.workspace.appendingPathComponent("pilot-chats")
+        return try? FileManager.default.contentsOfDirectory(at: chats, includingPropertiesForKeys: nil).first
+    }
+
+    func wait(_ what: String, _ condition: () -> Bool) async throws {
+        for _ in 0 ..< 400 where !condition() { try await Task.sleep(for: .milliseconds(25)) }
+        try #require(condition(), "Timed out waiting for \(what)")
+    }
+}

@@ -14,30 +14,42 @@ struct VolumeScrollListView<Item: Identifiable, RowContent: View>: View {
     let sections: [VolumeScrollSection<Item>]
     @Binding var selectedID: Item.ID?
     var onHighlightChanged: ((Item) -> Void)?
+    var onRowTap: ((Item) -> Void)?
     var onVolumeHoldStart: ((VolumeDirection) -> Void)?
     var onVolumeHoldEnd: ((VolumeDirection) -> Void)?
+    /// Optional parent-owned observer so hardware volume gestures remain armed
+    /// across pushed NavigationStack screens without tearing down on push.
+    var externalVolumeObserver: VolumeObserver?
     /// Incrementing this from the parent re-arms volume observation. Used
     /// after a recording cycle, whose `transcription.stop()` deactivates the
     /// shared audio session and would otherwise kill button detection.
     var rearmToken: Int = 0
     @ViewBuilder let rowContent: (Item, Bool) -> RowContent
 
-    @State private var volumeObserver = VolumeObserver()
+    @State private var localVolumeObserver = VolumeObserver()
+
+    private var activeObserver: VolumeObserver {
+        externalVolumeObserver ?? localVolumeObserver
+    }
 
     init(
         sections: [VolumeScrollSection<Item>],
         selectedID: Binding<Item.ID?>,
         onHighlightChanged: ((Item) -> Void)? = nil,
+        onRowTap: ((Item) -> Void)? = nil,
         onVolumeHoldStart: ((VolumeDirection) -> Void)? = nil,
         onVolumeHoldEnd: ((VolumeDirection) -> Void)? = nil,
+        externalVolumeObserver: VolumeObserver? = nil,
         rearmToken: Int = 0,
         @ViewBuilder rowContent: @escaping (Item, Bool) -> RowContent
     ) {
         self.sections = sections
         self._selectedID = selectedID
         self.onHighlightChanged = onHighlightChanged
+        self.onRowTap = onRowTap
         self.onVolumeHoldStart = onVolumeHoldStart
         self.onVolumeHoldEnd = onVolumeHoldEnd
+        self.externalVolumeObserver = externalVolumeObserver
         self.rearmToken = rearmToken
         self.rowContent = rowContent
     }
@@ -56,33 +68,15 @@ struct VolumeScrollListView<Item: Identifiable, RowContent: View>: View {
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
             .overlay {
-                VolumeHiderView { volumeView in
-                    volumeObserver.attach(volumeView: volumeView)
+                if externalVolumeObserver == nil {
+                    VolumeHiderView { volumeView in
+                        localVolumeObserver.attach(volumeView: volumeView)
+                    }
                 }
             }
-            .onChange(of: volumeObserver.tapEventID) {
-                let directions = volumeObserver.consumeTapDirections()
-                let items = items
-                guard !items.isEmpty, !directions.isEmpty else { return }
-                var currentIndex = selectedID.flatMap { id in
-                    items.firstIndex(where: { $0.id == id })
-                }
-                var finalIndex: Int?
-                for direction in directions {
-                    guard let newIndex = VolumeListNavigation.nextIndex(
-                        from: currentIndex,
-                        direction: direction,
-                        itemCount: items.count
-                    ) else { continue }
-                    currentIndex = newIndex
-                    finalIndex = newIndex
-                }
-                guard let targetIndex = finalIndex else { return }
-                let target = items[targetIndex]
-                if selectedID != target.id {
-                    selectedID = target.id
-                    onHighlightChanged?(target)
-                }
+            .onChange(of: activeObserver.tapEventID) {
+                guard externalVolumeObserver == nil else { return }
+                handleVolumeTaps(localVolumeObserver.consumeTapDirections())
             }
             .onChange(of: selectedID) {
                 guard let selectedID else { return }
@@ -92,20 +86,50 @@ struct VolumeScrollListView<Item: Identifiable, RowContent: View>: View {
             }
         }
         .onAppear {
-            volumeObserver.onHoldStart = onVolumeHoldStart
-            volumeObserver.onHoldEnd = onVolumeHoldEnd
-            if scenePhase == .active { volumeObserver.start() }
+            guard externalVolumeObserver == nil else { return }
+            localVolumeObserver.onHoldStart = onVolumeHoldStart
+            localVolumeObserver.onHoldEnd = onVolumeHoldEnd
+            if scenePhase == .active { localVolumeObserver.start() }
         }
-        .onDisappear { volumeObserver.stop() }
+        .onDisappear {
+            guard externalVolumeObserver == nil else { return }
+            localVolumeObserver.stop()
+        }
         .onChange(of: scenePhase) {
+            guard externalVolumeObserver == nil else { return }
             if scenePhase == .active {
-                volumeObserver.start()
+                localVolumeObserver.start()
             } else {
-                volumeObserver.stop()
+                localVolumeObserver.stop()
             }
         }
         .onChange(of: rearmToken) {
-            if scenePhase == .active { volumeObserver.rearm() }
+            guard externalVolumeObserver == nil else { return }
+            if scenePhase == .active { localVolumeObserver.rearm() }
+        }
+    }
+
+    private func handleVolumeTaps(_ directions: [VolumeDirection]) {
+        let items = items
+        guard !items.isEmpty, !directions.isEmpty else { return }
+        var currentIndex = selectedID.flatMap { id in
+            items.firstIndex(where: { $0.id == id })
+        }
+        var finalIndex: Int?
+        for direction in directions {
+            guard let newIndex = VolumeListNavigation.nextIndex(
+                from: currentIndex,
+                direction: direction,
+                itemCount: items.count
+            ) else { continue }
+            currentIndex = newIndex
+            finalIndex = newIndex
+        }
+        guard let targetIndex = finalIndex else { return }
+        let target = items[targetIndex]
+        if selectedID != target.id {
+            selectedID = target.id
+            onHighlightChanged?(target)
         }
     }
 
@@ -128,15 +152,27 @@ struct VolumeScrollListView<Item: Identifiable, RowContent: View>: View {
     private func rows(for sectionItems: [Item]) -> some View {
         ForEach(sectionItems) { item in
             let isHighlighted = item.id == selectedID
-            rowContent(item, isHighlighted)
-                // Accent wash marks the volume-button cursor; a state signal,
-                // not decoration (COL-4), and announced as the selection.
-                .listRowBackground(
-                    Color(uiColor: .secondarySystemGroupedBackground)
-                        .overlay(Color.accentColor.opacity(isHighlighted ? 0.13 : 0))
-                )
-                .accessibilityAddTraits(isHighlighted ? .isSelected : [])
-                .id(item.id)
+            Group {
+                if let onRowTap {
+                    Button {
+                        onRowTap(item)
+                    } label: {
+                        rowContent(item, isHighlighted)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    rowContent(item, isHighlighted)
+                }
+            }
+            // Accent wash marks the active cursor; a state signal,
+            // not decoration (COL-4), and announced as the selection.
+            .listRowBackground(
+                Color(uiColor: .secondarySystemGroupedBackground)
+                    .overlay(Color.accentColor.opacity(isHighlighted ? 0.13 : 0))
+            )
+            .accessibilityAddTraits(isHighlighted ? .isSelected : [])
+            .id(item.id)
         }
     }
 }

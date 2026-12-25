@@ -55,7 +55,6 @@ struct DroneMenuView: View {
         }
         .padding(16)
         .frame(width: 364, alignment: .leading)
-        .background { PanelGlow() }
         .fixedSize(horizontal: false, vertical: true)
         .disabled(model.busy)
         .onAppear { model.monitor(expanded: true) }
@@ -75,7 +74,7 @@ struct DroneMenuView: View {
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: 2) {
                 Text("Drone").font(.title3.weight(.semibold))
-                Text(model.computerName).foregroundStyle(.secondary).font(.callout).lineLimit(1)
+                Text(status.displayName ?? model.computerName).foregroundStyle(.secondary).font(.callout).lineLimit(1)
             }
             Spacer(minLength: 0)
             if model.busy {
@@ -230,7 +229,13 @@ private struct DroneResourceMeters: View {
 private struct DronePairingCard: View {
     let model: DroneMenuModel
     let request: DroneApprovalSummary
-    @State private var selected = Set<String>()
+    @State private var selected: Set<String>
+
+    init(model: DroneMenuModel, request: DroneApprovalSummary) {
+        self.model = model
+        self.request = request
+        _selected = State(initialValue: Set(model.status.permissions))
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
@@ -250,7 +255,7 @@ private struct DronePairingCard: View {
                 Spacer()
                 Button("Reject") { respond(approve: false) }
                     .buttonStyle(.glass)
-                Button(selected.isEmpty ? "Pair Only" : "Pair & Grant") { respond(approve: true) }
+                Button(selected.isEmpty ? "Pair Without Access" : "Pair") { respond(approve: true) }
                     .buttonStyle(.glassProminent)
             }
         }

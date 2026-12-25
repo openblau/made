@@ -1262,7 +1262,6 @@ final class ChromiumBrowserContainerView: NSView {
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        updateBackgroundColor()
 
         messageLabel.translatesAutoresizingMaskIntoConstraints = false
         messageLabel.alignment = .center
@@ -1315,19 +1314,6 @@ final class ChromiumBrowserContainerView: NSView {
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is unavailable")
-    }
-
-    /// A layer's `CGColor` is resolved once, so re-resolve the semantic
-    /// pane color whenever the appearance flips (COL-2: dark-mode parity).
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        updateBackgroundColor()
-    }
-
-    private func updateBackgroundColor() {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = PilotPageCard.fillColor.cgColor
-        }
     }
 
     func install(_ host: ChromiumBrowserHostView) {

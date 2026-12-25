@@ -72,6 +72,29 @@ enum PilotRemoteInputRoutingPolicy {
         }
         return workspace.frontmostTerminalPane
     }
+
+    /// Resolves the preferred dictation input pane: an active Agent Chat or
+    /// Terminal pane if focused, otherwise falling back to the frontmost
+    /// terminal or first visible Agent Chat pane.
+    static func dictationPane(
+        on surface: WorkspacePaneSurface,
+        mainWorkspace: Workspace?,
+        extensionWorkspace: Workspace?
+    ) -> Pane? {
+        let workspace = surface == .main ? mainWorkspace : extensionWorkspace
+        guard let workspace else { return nil }
+
+        if let selectedPane = workspace.selectedPane,
+           selectedPane.kind == .terminal || selectedPane.kind == .agentChat,
+           !selectedPane.isCollapsed,
+           !selectedPane.isChoosingMode {
+            return selectedPane
+        }
+        if let terminal = workspace.frontmostTerminalPane {
+            return terminal
+        }
+        return workspace.sortedPanes.first { $0.kind == .agentChat && !$0.isCollapsed && !$0.isChoosingMode }
+    }
 }
 
 @MainActor
@@ -79,29 +102,6 @@ enum PilotRemoteInputRoutingPolicy {
 final class ExtensionWindowVisibility {
     static let shared = ExtensionWindowVisibility()
     var isVisible = false
-}
-
-enum ExtensionWindowShortcut: Equatable {
-    case toggleDrawing
-
-    static func match(modifierFlags: NSEvent.ModifierFlags, characters: String?) -> Self? {
-        let routingFlags = modifierFlags.intersection([.command, .control, .option, .shift])
-        let key = characters?.lowercased()
-
-        switch (routingFlags, key) {
-        case ([.command, .shift], "d"): return .toggleDrawing
-        default: return nil
-        }
-    }
-}
-
-enum PilotWindowCloseMenuInstaller {
-    @MainActor static func stockCloseMenuItems(in menu: NSMenu) -> [NSMenuItem] {
-        menu.items.flatMap { item -> [NSMenuItem] in
-            if let submenu = item.submenu { return stockCloseMenuItems(in: submenu) }
-            return item.action == #selector(NSWindow.performClose(_:)) && item.keyEquivalent == "w" ? [item] : []
-        }
-    }
 }
 
 @MainActor

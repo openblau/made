@@ -15,6 +15,7 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Shared/DronePairing.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneLANTransport.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneTerminal.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneSessionMessages.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneToolProtocol.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneGitBundleSync.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneThroughputBenchmark.swift" \
@@ -35,7 +36,12 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneStore.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneWorktreeRegistry.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneTailscaleResolver.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DronePipeFlow.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneRemoteTerminalClient.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DronePipe.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DroneTerminalBridge.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DroneShellCommand.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/TerminalRunTargetStore.swift" \
   "$APPLE_ROOT/Sources/Pilot/TerminalSession.swift" \
   "$APPLE_ROOT/Sources/Pilot/TerminalRuntimeCache.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneToolClient.swift" \

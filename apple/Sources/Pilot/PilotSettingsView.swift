@@ -423,11 +423,16 @@ private final class PilotSettingsSidebarRowView: NSTableRowView {
 
 @MainActor
 private final class GeneralSettingsViewController: NSViewController {
+    private let updater: SPUUpdater
     private let identity: SecureIdentity
     private let updateAction: SoftwareUpdateAction
     private let onOpenSetup: () -> Void
     private let onOpenMessaging: () -> Void
     private let allowsIdentityChanges: Bool
+    private let automaticUpdatesToggle = NativeSettingsUI.toggle(
+        "Check for updates automatically",
+        help: "Automatically check for signed Pilot updates in the background."
+    )
     private let localKey = NativeSettingsUI.label("", size: 11, selectable: true)
     private let peerKey = NativeSettingsUI.label("", size: 11, selectable: true)
     private let syncStatus = NativeSettingsUI.label("")
@@ -435,6 +440,7 @@ private final class GeneralSettingsViewController: NSViewController {
 
     init(updater: SPUUpdater, identity: SecureIdentity, onOpenSetup: @escaping () -> Void,
          onOpenMessaging: @escaping () -> Void, allowsIdentityChanges: Bool) {
+        self.updater = updater
         self.identity = identity
         updateAction = SoftwareUpdateAction(updater: updater)
         self.onOpenSetup = onOpenSetup
@@ -446,10 +452,14 @@ private final class GeneralSettingsViewController: NSViewController {
 
     override func loadView() {
         let stack = NativeSettingsUI.column()
+        automaticUpdatesToggle.identifier = .init("settings.updates.automatic")
+        automaticUpdatesToggle.target = self
+        automaticUpdatesToggle.action = #selector(automaticUpdatesChanged(_:))
         NativeSettingsUI.fillWidth(NativeSettingsUI.group("About", [
             NativeSettingsUI.valueRow("Application", value: AppInfo.name, icon: "macwindow"),
             NativeSettingsUI.valueRow("Version", value: "\(AppInfo.version) (\(AppInfo.build))", icon: "tag"),
             NativeSettingsUI.formRow("Software Update", icon: "arrow.triangle.2.circlepath", accessories: [updateAction.makeButton()]),
+            NativeSettingsUI.formRow("Automatic Updates", icon: "arrow.down.circle", accessories: [automaticUpdatesToggle]),
         ]), in: stack)
         let setup = NativeSettingsButton("Open…", action: onOpenSetup)
         setup.toolTip = "Review permissions, companion connections, and developer tools."
@@ -481,15 +491,23 @@ private final class GeneralSettingsViewController: NSViewController {
         addChild(diagnostics)
         NativeSettingsUI.fillWidth(diagnostics.view, in: stack)
         view = NativeSettingsUI.page(stack)
+        refreshAutomaticUpdates()
         refreshIdentity()
     }
     override func viewWillAppear() {
         super.viewWillAppear()
+        refreshAutomaticUpdates()
         observation.start { [weak self] in self?.refreshIdentity() }
     }
     override func viewWillDisappear() {
         super.viewWillDisappear()
         observation.stop()
+    }
+    @objc private func automaticUpdatesChanged(_ sender: NSSwitch) {
+        updater.automaticallyChecksForUpdates = sender.state == .on
+    }
+    private func refreshAutomaticUpdates() {
+        automaticUpdatesToggle.state = updater.automaticallyChecksForUpdates ? .on : .off
     }
     private func refreshIdentity() {
         localKey.stringValue = identity.localPublicKey ?? "Generating…"

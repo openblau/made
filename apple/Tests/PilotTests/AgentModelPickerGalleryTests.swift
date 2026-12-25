@@ -25,7 +25,7 @@ struct AgentModelPickerGalleryTests {
     }
 
     @Test("Codex matches the reference: 6.1 Sol current, Low reasoning, Standard | Fast, Full access")
-    func codexMatchesReference() throws {
+    func codexMatchesReference() async throws {
         for dark in [false, true] {
             let (picker, recorder) = Picker.make(PickerFixtures.codex(), dark: dark)
             #expect(picker.visibleRows.map(\.name) == ["6.1 Sol", "6 Astra", "6.1 Terra", "6 Sol"])
@@ -43,58 +43,58 @@ struct AgentModelPickerGalleryTests {
             #expect(picker.railButtons.filter(\.isSelectedTab).map(\.kind) == [.agent(.codex)])
             #expect(picker.preferredContentSize == NSSize(width: 600, height: 396))
             #expect(recorder.actions.isEmpty)
-            try Picker.capture(Picker.scene(picker, trigger: ("6.1 Sol", "Low"), agent: .codex, dark: dark),
+            try await Picker.capture(Picker.scene(picker, trigger: ("6.1 Sol", "Low"), agent: .codex, dark: dark),
                                name: "codex-\(dark ? "dark" : "light")")
         }
     }
 
     @Test("Claude shows its effort levels with a checkmarked shield mode")
-    func claude() throws {
+    func claude() async throws {
         for dark in [false, true] {
             let (picker, _) = Picker.make(PickerFixtures.claude(), dark: dark)
             #expect(picker.visibleRows.map(\.name) == ["Default (recommended)", "Opus 5.5", "Fable 5.1", "Sonnet 5.5"])
             #expect(picker.rowViews.map { !$0.check.isHidden } == [false, true, false, false])
             #expect(picker.reasoningButtons.first { $0.choice.isCurrent }?.choice.name == "High")
             #expect(picker.modeButton.modeName == "Auto" && picker.modeButton.shieldSymbol == "checkmark.shield")
-            try Picker.capture(Picker.scene(picker, trigger: ("Opus 5.5", "High"), agent: .claude, dark: dark),
+            try await Picker.capture(Picker.scene(picker, trigger: ("Opus 5.5", "High"), agent: .claude, dark: dark),
                                name: "claude-\(dark ? "dark" : "light")")
         }
     }
 
     @Test("Grok has no mode or fast option, so the footer is hidden")
-    func grokWithoutFooter() throws {
+    func grokWithoutFooter() async throws {
         for dark in [false, true] {
             let (picker, _) = Picker.make(PickerFixtures.grok(), dark: dark)
             #expect(picker.visibleRows.count == 4 && picker.showMoreButton.isHidden)
             #expect(!picker.isFooterVisible && picker.fastToggle.isHidden && picker.modeButton.isHidden)
             #expect(picker.preferredContentSize.height == 350)
             #expect(picker.isReasoningVisible)
-            try Picker.capture(Picker.scene(picker, trigger: ("Grok 4.7 Fast", "Medium"), agent: .grok, dark: dark),
+            try await Picker.capture(Picker.scene(picker, trigger: ("Grok 4.7 Fast", "Medium"), agent: .grok, dark: dark),
                                name: "grok-\(dark ? "dark" : "light")")
         }
     }
 
     @Test("Cursor has no reasoning option, so the model column widens")
-    func cursorWithoutReasoning() throws {
+    func cursorWithoutReasoning() async throws {
         for dark in [false, true] {
             let (picker, _) = Picker.make(PickerFixtures.cursor(), dark: dark)
             #expect(!picker.isReasoningVisible && picker.reasoningLabel.isHidden && picker.reasoningButtons.isEmpty)
             #expect(picker.fastToggle.isHidden && !picker.modeButton.isHidden)
             let row = try #require(picker.rowViews.first)
             #expect(row.frame.width > 600 - 46 - 192, "The middle column takes the reasoning column's width")
-            try Picker.capture(Picker.scene(picker, trigger: ("grok-4.7", nil), agent: .cursor, dark: dark),
+            try await Picker.capture(Picker.scene(picker, trigger: ("grok-4.7", nil), agent: .cursor, dark: dark),
                                name: "cursor-\(dark ? "dark" : "light")")
         }
     }
 
     @Test("Favorites lists models across providers with each provider's mark")
-    func favoritesTab() throws {
+    func favoritesTab() async throws {
         for dark in [false, true] {
             let (picker, _) = Picker.make(PickerFixtures.favorites(), dark: dark)
             #expect(picker.railButtons.filter(\.isSelectedTab).map(\.kind) == [.favorites])
             #expect(picker.visibleRows.map(\.agent) == [.codex, .claude, .grok, .kimi])
             #expect(!picker.isReasoningVisible)
-            try Picker.capture(Picker.scene(picker, trigger: ("6.1 Sol", "Low"), agent: .codex, dark: dark),
+            try await Picker.capture(Picker.scene(picker, trigger: ("6.1 Sol", "Low"), agent: .codex, dark: dark),
                                name: "favorites-\(dark ? "dark" : "light")")
             let (empty, _) = Picker.make(PickerFixtures.favorites(rows: []), dark: dark)
             #expect(empty.visibleRows.isEmpty && !empty.emptyLabel.isHidden)
@@ -103,7 +103,7 @@ struct AgentModelPickerGalleryTests {
     }
 
     @Test("A provider without a cached catalog shows one placeholder row")
-    func placeholderTab() throws {
+    func placeholderTab() async throws {
         let (picker, recorder) = Picker.make(PickerFixtures.placeholder(), dark: true)
         #expect(picker.visibleRows.count == 1 && picker.visibleRows[0].isPlaceholder)
         picker.rowViews[0].setHovering(true)
@@ -111,18 +111,18 @@ struct AgentModelPickerGalleryTests {
         #expect(picker.rowViews[0].contextMenu() == nil)
         picker.rowViews[0].press()
         #expect(recorder.actions == [.selectModel(agent: .kimi, modelID: "")])
-        try Picker.capture(Picker.scene(picker, trigger: ("6.1 Sol", "Low"), agent: .codex, dark: true), name: "placeholder-dark")
+        try await Picker.capture(Picker.scene(picker, trigger: ("6.1 Sol", "Low"), agent: .codex, dark: true), name: "placeholder-dark")
     }
 
     @Test("Search filters case- and diacritic-insensitively on name and id and shows every match")
-    func searchFilter() throws {
+    func searchFilter() async throws {
         for dark in [false, true] {
             let (picker, recorder) = Picker.make(PickerFixtures.codex(), dark: dark)
             Picker.type("SÓL", into: picker)
             #expect(picker.visibleRows.map(\.name) == ["6.1 Sol", "6 Sol", "5.6 Sol"])
             #expect(picker.showMoreButton.isHidden)
             #expect(picker.highlightedIndex == 0)
-            try Picker.capture(Picker.scene(picker, trigger: ("6.1 Sol", "Low"), agent: .codex, dark: dark),
+            try await Picker.capture(Picker.scene(picker, trigger: ("6.1 Sol", "Low"), agent: .codex, dark: dark),
                                name: "search-\(dark ? "dark" : "light")")
             Picker.type("gpt-6-luna", into: picker)
             #expect(picker.visibleRows.map(\.modelID) == ["gpt-6-luna"])
@@ -136,30 +136,30 @@ struct AgentModelPickerGalleryTests {
     }
 
     @Test("Show more expands to every model")
-    func showMoreExpanded() throws {
+    func showMoreExpanded() async throws {
         for dark in [false, true] {
             let (picker, _) = Picker.make(PickerFixtures.codex(), dark: dark)
             picker.showMoreButton.performClick(nil)
             #expect(picker.isExpanded)
             #expect(picker.visibleRows.count == 8)
             #expect(picker.showMoreButton.isHidden)
-            try Picker.capture(Picker.scene(picker, trigger: ("6.1 Sol", "Low"), agent: .codex, dark: dark),
+            try await Picker.capture(Picker.scene(picker, trigger: ("6.1 Sol", "Low"), agent: .codex, dark: dark),
                                name: "show-more-\(dark ? "dark" : "light")")
         }
     }
 
     @Test("Grouped options render section headers between rows")
-    func groupedRows() throws {
+    func groupedRows() async throws {
         var state = PickerFixtures.cursor()
         for index in state.rows.indices { state.rows[index].group = index < 2 ? "Recommended" : "All models" }
         let (picker, _) = Picker.make(state, dark: true)
         #expect(picker.groupLabels.map(\.stringValue) == ["Recommended", "All models"])
         #expect(picker.entries.prefix(3) == [.group("Recommended"), .row(0), .row(1)])
-        try Picker.capture(Picker.scene(picker, trigger: ("grok-4.7", nil), agent: .cursor, dark: true), name: "grouped-dark")
+        try await Picker.capture(Picker.scene(picker, trigger: ("grok-4.7", nil), agent: .cursor, dark: true), name: "grouped-dark")
     }
 
     @Test("A non-editable picker disables rows, reasoning and footer but keeps tabs browsable")
-    func disabled() throws {
+    func disabled() async throws {
         var state = PickerFixtures.codex()
         state.isEditable = false
         for dark in [false, true] {
@@ -174,7 +174,7 @@ struct AgentModelPickerGalleryTests {
             #expect(picker.rowViews.allSatisfy { $0.alphaValue < 1 })
             picker.railButtons[1].performClick(nil)
             #expect(recorder.actions == [.selectTab(.agent(.claude))])
-            try Picker.capture(Picker.scene(picker, trigger: ("6.1 Sol", "Low"), agent: .codex, dark: dark),
+            try await Picker.capture(Picker.scene(picker, trigger: ("6.1 Sol", "Low"), agent: .codex, dark: dark),
                                name: "disabled-\(dark ? "dark" : "light")")
         }
     }
@@ -263,6 +263,30 @@ struct AgentModelPickerGalleryTests {
 
     // MARK: - Updates
 
+    @Test("The blue glass selection follows the current model and effort when cells are reused")
+    func glassSelection() throws {
+        var state = PickerFixtures.codex()
+        let (picker, _) = Picker.make(state, dark: true)
+        func visibleLenses() -> [NSGlassEffectView] {
+            picker.effortCells.flatMap { $0 }.flatMap(\.subviews)
+                .compactMap { $0 as? NSGlassEffectView }.filter { !$0.isHidden }
+        }
+        let initial = try #require(visibleLenses().first)
+        #expect(initial.superview === picker.effortCells[0][0])
+        #expect(initial.frame.width > 0 && initial.frame.width == initial.frame.height)
+        #expect(initial.cornerRadius == initial.frame.width / 2)
+        #expect(initial.style == .clear && initial.tintColor != nil)
+
+        state.rows[0].isCurrent = false
+        state.rows[1].isCurrent = true
+        state.reasoning[0].isCurrent = false
+        state.reasoning[2].isCurrent = true
+        picker.update(state)
+        #expect(initial.isHidden)
+        #expect(visibleLenses().count == 1)
+        #expect(visibleLenses().first?.superview === picker.effortCells[1][2])
+    }
+
     @Test("update keeps search, highlight and Show more while rows are unchanged and resets them otherwise")
     func updatePreservesTransientState() throws {
         let (picker, _) = Picker.make(PickerFixtures.codex(), dark: true)
@@ -335,14 +359,17 @@ struct AgentModelPickerGalleryTests {
         #expect(recorder.actions == [.selectModel(agent: .codex, modelID: "gpt-6.1-sol")])
     }
 
-    @Test("The surface fills the whole popover; content sits inside the chrome's safe area at its measured size")
+    @Test("The glass card and controls fit the popover's safe area at the measured size")
     func surfaceInsetsContent() throws {
         let (picker, _) = Picker.make(PickerFixtures.codex(), dark: true)
         let base = picker.preferredContentSize
         picker.view.additionalSafeAreaInsets = NSEdgeInsets(top: 13, left: 13, bottom: 13, right: 13)
         picker.view.frame = NSRect(origin: .zero, size: NSSize(width: base.width + 26, height: base.height + 26))
         picker.view.layoutSubtreeIfNeeded()
-        #expect(picker.root.frame == NSRect(x: 13, y: 13, width: base.width, height: base.height))
+        let card = try #require(picker.view.subviews.compactMap { $0 as? PilotGlassView }.first)
+        #expect(card.content === picker.root)
+        #expect(card.frame == NSRect(x: 13, y: 13, width: base.width, height: base.height))
+        #expect(picker.root.convert(picker.root.bounds, to: picker.view) == card.frame)
         #expect(picker.preferredContentSize == NSSize(width: base.width + 26, height: base.height + 26))
         #expect(picker.view.accessibilityIdentifier() == "agent-model-picker")
     }
@@ -433,18 +460,12 @@ private enum Picker {
     static func scene(_ picker: AgentModelPickerViewController, trigger title: (String, String?), agent: ChatAgent,
                       dark: Bool) -> NSView {
         let size = picker.preferredContentSize
-        let host = AgentChatSurfaceView(fill: .thread, cornerRadius: 0)
+        let host = AgentChatSurfaceView(fill: nil, cornerRadius: 0)
         host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         host.frame = NSRect(x: 0, y: 0, width: size.width + 24, height: size.height + 64)
-        let card = AgentChatSurfaceView(fill: nil, border: .cardBorder, cornerRadius: 12)
         picker.view.removeFromSuperview()
         picker.view.frame = NSRect(x: 12, y: 12, width: size.width, height: size.height)
-        picker.view.wantsLayer = true
-        picker.view.layer?.cornerRadius = 12
-        picker.view.layer?.masksToBounds = true
         host.addSubview(picker.view)
-        card.frame = picker.view.frame
-        host.addSubview(card)
         let trigger = AgentModelTriggerButton()
         trigger.configure(agent: agent, modelName: title.0, reasoning: title.1, compact: false)
         let triggerSize = trigger.intrinsicContentSize
@@ -456,15 +477,11 @@ private enum Picker {
         return host
     }
 
-    static func capture(_ view: NSView, name: String) throws {
+    static func capture(_ view: NSView, name: String) async throws {
         guard let destination = ProcessInfo.processInfo.environment["MADE_TOOL_REVIEW_OUTPUT"] else { return }
         let output = URL(fileURLWithPath: destination).appendingPathComponent("agent-model-picker")
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
-        view.layoutSubtreeIfNeeded()
-        view.displayIfNeeded()
-        let bitmap = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
-        view.effectiveAppearance.performAsCurrentDrawingAppearance { view.cacheDisplay(in: view.bounds, to: bitmap) }
-        try #require(bitmap.representation(using: .png, properties: [:])).write(to: output.appendingPathComponent(name + ".png"))
+        try await SnapshotCapture.png(view).write(to: output.appendingPathComponent(name + ".png"))
     }
 }
 

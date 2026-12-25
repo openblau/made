@@ -48,6 +48,8 @@
 	<string>Walkie uses the local network to sync with Pilot.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Walkie uses the microphone for push-to-talk audio to Pilot.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Walkie transcribes your voice on-device to send commands to Pilot.</string>
 	<key>UILaunchScreen</key>
 	<dict>
 		<key>UILaunchScreen</key>

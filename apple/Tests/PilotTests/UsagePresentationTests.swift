@@ -41,12 +41,8 @@ struct UsagePresentationTests {
             try await Task.sleep(for: .milliseconds(250))
             frame.displayIfNeeded()
             #expect(controller.view.bounds.height > 1_000)
-            let bitmap = try #require(frame.bitmapImageRepForCachingDisplay(in: frame.bounds))
-            frame.effectiveAppearance.performAsCurrentDrawingAppearance {
-                frame.cacheDisplay(in: frame.bounds, to: bitmap)
-            }
             let suffix = appearance == .darkAqua ? "dark" : "light"
-            try #require(bitmap.representation(using: .png, properties: [:]))
+            try await SnapshotCapture.png(window)
                 .write(to: output.appendingPathComponent("usage-\(suffix).png"))
         }
     }
@@ -78,18 +74,30 @@ struct UsagePresentationTests {
         window.contentViewController = controller
         window.orderFront(nil)
         defer { window.close() }
-        let material = try #require(descendants(kimi).compactMap { $0 as? PilotMaterialView }.first)
-        let effect = try #require(descendants(material).compactMap { $0 as? NSVisualEffectView }.first)
-        #expect(effect.material == .popover)
+        let background = try #require(kimi.subviews.first as? InspectorCardBackground)
+        #expect(!kimi.subviews.contains { $0 is PilotMaterialView })
+        let increasedContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        let opaque = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency || increasedContrast
         for name in [NSAppearance.Name.aqua, .darkAqua, .aqua] {
             window.appearance = NSAppearance(named: name)
             window.contentView?.layoutSubtreeIfNeeded()
             window.displayIfNeeded()
-            kimi.displayIfNeeded()
-            #expect(kimi.layer?.backgroundColor == nil)
-            let opaque = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
-                || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
-            #expect(effect.state == (opaque ? .inactive : .followsWindowActiveState))
+            background.displayIfNeeded()
+            #expect(background.frame == kimi.bounds)
+            let layer = try #require(background.layer)
+            let fill = try #require(layer.backgroundColor)
+            let stroke = try #require(layer.borderColor)
+            background.effectiveAppearance.performAsCurrentDrawingAppearance {
+                let primaryAlpha = NSColor.labelColor.alphaComponent
+                let borderAlpha = increasedContrast ? LiquidGlassMetrics.Stroke.increasedContrastOpacity : primaryAlpha * 0.08
+                #expect(abs(fill.alpha - (opaque ? 1 : primaryAlpha * 0.045)) < 0.001)
+                #expect(abs(stroke.alpha - borderAlpha) < 0.001)
+            }
+            #expect(layer.borderWidth == PilotSurfaceStroke.width)
+            if !opaque {
+                let color = try #require(NSColor(cgColor: fill)?.usingColorSpace(.sRGB))
+                #expect((color.redComponent > 0.5) == (name == .darkAqua))
+            }
         }
         let bars = descendants(kimi).compactMap { $0 as? UsageProgressBar }
         #expect(bars.count == 2, "Subscription and extra spending have independent bars")

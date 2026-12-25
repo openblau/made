@@ -438,6 +438,7 @@ final class ChromiumOpenSSLFixtureServer: @unchecked Sendable {
     private let privateKeyURL: URL
     private let lock = NSLock()
     private var process: Process?
+    private var processExited: DispatchSemaphore?
     private var listeningPort: NWEndpoint.Port?
     private var standardOutput: Pipe?
     private var standardError: Pipe?
@@ -481,6 +482,8 @@ final class ChromiumOpenSSLFixtureServer: @unchecked Sendable {
         let output = Pipe()
         let error = Pipe()
         let process = Process()
+        let processExited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in processExited.signal() }
         process.executableURL = URL(fileURLWithPath: "/usr/bin/openssl")
         process.arguments = [
             "s_server",
@@ -501,6 +504,7 @@ final class ChromiumOpenSSLFixtureServer: @unchecked Sendable {
             }
             try process.run()
             self.process = process
+            self.processExited = processExited
             listeningPort = port
             standardOutput = output
             standardError = error
@@ -521,18 +525,20 @@ final class ChromiumOpenSSLFixtureServer: @unchecked Sendable {
     }
 
     func stop() {
-        let runningProcess = lock.withLock { () -> Process? in
+        let running = lock.withLock { () -> (process: Process, exited: DispatchSemaphore)? in
+            guard let process, let processExited else { return nil }
             defer {
-                process = nil
+                self.process = nil
+                self.processExited = nil
                 listeningPort = nil
                 standardOutput = nil
                 standardError = nil
             }
-            return process
+            return (process, processExited)
         }
-        guard let runningProcess, runningProcess.isRunning else { return }
-        runningProcess.terminate()
-        runningProcess.waitUntilExit()
+        guard let running, running.process.isRunning else { return }
+        running.process.terminate()
+        running.exited.wait()
     }
 
     deinit {

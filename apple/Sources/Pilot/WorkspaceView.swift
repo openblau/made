@@ -235,16 +235,34 @@ final class PilotWorkspaceViewController: NSViewController {
         ) { [weak self] note in
             guard let id = note.object as? UUID else { return }
             MainActor.assumeIsolated {
-                guard let self, self.workspace.panes.contains(where: { $0.id == id }) else { return }
+                // A split animation can retain a retired controller past its
+                // store's lifetime. Route by mounted slots without fetching
+                // every workspace's SwiftData relationships on notification.
+                guard let self, self.layoutView.workspace != nil, self.panes[id] != nil else { return }
                 self.refresh(isActive: self.active)
                 self.onSelectionChange?()
                 self.focusSelectedPane()
             }
         }
+        // Renames the header, and lays out a pane a chat opened on a Drone.
+        destinationObserver = NotificationCenter.default.addObserver(
+            forName: .terminalDestinationDidChange, object: nil, queue: .main
+        ) { [weak self] note in
+            guard let id = note.object as? UUID else { return }
+            MainActor.assumeIsolated {
+                guard let self, self.layoutView.workspace != nil, self.panes[id] != nil else { return }
+                self.refresh(isActive: self.active)
+                self.onSelectionChange?()
+            }
+        }
     }
     required init?(coder: NSCoder) { nil }
-    isolated deinit { returnObserver.map(NotificationCenter.default.removeObserver) }
+    isolated deinit {
+        returnObserver.map(NotificationCenter.default.removeObserver)
+        destinationObserver.map(NotificationCenter.default.removeObserver)
+    }
     private var returnObserver: NSObjectProtocol?
+    private var destinationObserver: NSObjectProtocol?
     override func loadView() {
         let canvas = RRBackgroundView(frame: layoutView.frame)
         view = canvas
@@ -325,7 +343,7 @@ final class PilotWorkspaceViewController: NSViewController {
             slot.tab.setActive(isActive && !pane.isCollapsed && !pane.isChoosingMode)
             // Collapsing must detach the constrained content before its host
             // shrinks to the narrow reveal strip.
-            if pane.isCollapsed { slot.detach() }
+            if pane.isCollapsed { slot.detachContent() }
             slots.append(slot)
         }
         // Resolve the new pane geometry before attaching a controller. Adding
@@ -418,7 +436,8 @@ private final class PilotPaneSlot: NSView {
     var onFocus: (() -> Void)?
     var onModeChange: (() -> Void)?
     private let content = NSView()
-    private let material = PilotMaterialView(content: NSView(), cornerRadius: PaneLayoutMetrics.panelCornerRadius)
+    private let material = PilotMaterialView(content: PilotPanelView(), cornerRadius: PaneLayoutMetrics.panelCornerRadius)
+    private let borderOverlay = PilotSurfaceBorderView(cornerRadius: PaneLayoutMetrics.panelCornerRadius)
     private var modePicker: PilotNewTabView?
     private weak var controller: NSViewController?
     private let reveal = ShellActionButton("Show Pane", symbol: "eye", perform: {})
@@ -437,6 +456,7 @@ private final class PilotPaneSlot: NSView {
         layer?.masksToBounds = true
         layer?.cornerRadius = PaneLayoutMetrics.panelCornerRadius
         layer?.cornerCurve = .continuous
+        material.showsBorder = false
         material.frame = bounds
         material.autoresizingMask = [.width, .height]
         addSubview(material)
@@ -448,6 +468,9 @@ private final class PilotPaneSlot: NSView {
         // The header sits above the content so underlaying content shows
         // through its glass.
         addSubview(content); addSubview(tab)
+        borderOverlay.frame = bounds
+        borderOverlay.autoresizingMask = [.width, .height]
+        addSubview(borderOverlay)
         tab.onSelect = { [weak self] in self?.onSelect?(); self?.onFocus?() }
         reveal.perform = { [weak self] in self?.onReveal?() }
         reveal.title = ""
@@ -467,7 +490,9 @@ private final class PilotPaneSlot: NSView {
     }
 
     private func refreshAppearance() {
-        material.cornerRadius = layer?.cornerRadius ?? PaneLayoutMetrics.panelCornerRadius
+        let radius = layer?.cornerRadius ?? PaneLayoutMetrics.panelCornerRadius
+        material.cornerRadius = radius
+        borderOverlay.cornerRadius = radius
     }
 
     func refreshOpeningChoice() {
@@ -520,8 +545,14 @@ private final class PilotPaneSlot: NSView {
         if switchingMode { PilotMotion.reveal(content) }
     }
     func detach() {
-        tab.setActive(false)
         collapsedActions?.removeFromSuperview()
+        detachContent()
+    }
+
+    // Keep the strip's buttons attached when a click selects a collapsed pane
+    // and refreshes the workspace during AppKit's mouse tracking.
+    func detachContent() {
+        tab.setActive(false)
         guard let controller else { return }
         // The destination window may already have reparented this retained
         // controller. A late source refresh must not deactivate its new host.
@@ -557,8 +588,10 @@ private final class PilotPaneSlot: NSView {
             // with the eye at the top and Fast Commands below it.
             let padding = min(inset, min(bounds.width, bounds.height) / 2)
             let bubble = bounds.insetBy(dx: padding, dy: padding)
-            layer?.cornerRadius = min(bubble.width, bubble.height) / 2 + padding
-            material.cornerRadius = layer?.cornerRadius ?? PaneLayoutMetrics.panelCornerRadius
+            let radius = min(bubble.width, bubble.height) / 2 + padding
+            layer?.cornerRadius = radius
+            material.cornerRadius = radius
+            borderOverlay.cornerRadius = radius
             let vertical = bounds.height >= bounds.width
             let actions = collapsedActions.flatMap { $0.superview === self ? $0 : nil }
             let gap = TerminalFastCommandToolbarActions.glassSpacing
@@ -598,8 +631,10 @@ private final class PilotPaneSlot: NSView {
         if height > 0 {
             tab.frame = NSRect(x: inset, y: top, width: max(0, bounds.width - 2 * inset), height: height)
         }
-        layer?.cornerRadius = min(bounds.width / 2, height / 2 + top)
-        material.cornerRadius = layer?.cornerRadius ?? PaneLayoutMetrics.panelCornerRadius
+        let radius = min(bounds.width / 2, height / 2 + top)
+        layer?.cornerRadius = radius
+        material.cornerRadius = radius
+        borderOverlay.cornerRadius = radius
         let contentTop = top + height
         // Layout must not read the SwiftData model: a deleted pane traps.
         if modePicker == nil, let underlay = controller as? PilotPaneHeaderUnderlaying {
@@ -746,6 +781,38 @@ private final class PilotPaneDivider: NSView {
 private let persistentTerminalLastActivityBySession = Mutex<[String: TerminalProcessActivity]>([:])
 
 extension PersistentTerminalSession {
+    /// A pane restored while collapsed has never mounted Ghostty. Create its
+    /// shell only on an explicit run, leaving any surviving session untouched.
+    static func prepareForFastCommand(
+        sessionName: String, workingDirectory: String, routing: [String: String] = [:]
+    ) async -> Bool {
+        guard let tmuxPath = tmuxExecutablePath() else { return false }
+        let executable = URL(fileURLWithPath: tmuxPath)
+        let probe = ProcessInvocation(
+            executableURL: executable, arguments: ["has-session", "-t", "=\(sessionName)"],
+            timeout: .seconds(1), standardOutputLimit: 1024, standardErrorLimit: 4096
+        )
+        if (try? await ProcessRunner.run(probe)) != nil { return true }
+        guard !Task.isCancelled else { return false }
+        let directory = workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
+        let path = directory.isEmpty ? NSHomeDirectory() : (directory as NSString).expandingTildeInPath
+        var environment = ProcessInfo.processInfo.environment
+        environment.removeValue(forKey: "TMUX")
+        environment.removeValue(forKey: "NO_COLOR")
+        let create = ProcessInvocation(
+            executableURL: executable,
+            arguments: serverOptions
+                + ["new-session", "-d", "-s", sessionName, "-c", path, "-e", "COLORTERM=truecolor"]
+                + routing.sorted { $0.key < $1.key }.flatMap { ["-e", "\($0.key)=\($0.value)"] }
+                + sessionOptions,
+            currentDirectoryURL: URL(fileURLWithPath: path, isDirectory: true),
+            environment: environment, timeout: .seconds(2), standardOutputLimit: 1024, standardErrorLimit: 4096
+        )
+        if (try? await ProcessRunner.run(create)) != nil { return true }
+        // A simultaneous reveal may have won the race to create this session.
+        return (try? await ProcessRunner.run(probe)) != nil
+    }
+
     /// Foreground activity served from the single batched `list-panes -a` cache
     /// instead of spawning a per-pane `tmux display-message` subprocess.
     static func cachedForegroundActivity(sessionName: String) -> TerminalProcessActivity? {
@@ -797,7 +864,7 @@ extension PersistentTerminalSession {
         guard let tmuxPath = tmuxExecutablePath() else { return unavailableActivity }
         guard let result = try? await ProcessRunner.run(ProcessInvocation(
             executableURL: URL(fileURLWithPath: tmuxPath),
-            arguments: ["display-message", "-p", "-t", sessionName, "#{pane_current_command}"],
+            arguments: ["display-message", "-p", "-t", "=\(sessionName):", "#{pane_current_command}"],
             timeout: .seconds(1), standardOutputLimit: 4096, standardErrorLimit: 4096
         )) else { return .running }
         guard result.termination == .exit(0),

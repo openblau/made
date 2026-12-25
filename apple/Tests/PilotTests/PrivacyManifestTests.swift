@@ -17,7 +17,7 @@ struct PrivacyManifestTests {
     func sparkleUpdatePolicyIsPresent() {
         #expect(
             Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") as? String
-                == "https://github.com/joeblau/made/releases/latest/download/appcast.xml"
+                == "https://github.com/openblau/made/releases/latest/download/appcast.xml"
         )
         #expect(
             Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String

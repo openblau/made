@@ -1,7 +1,7 @@
 # Apple CI build-product reuse
 
 Issue #282 removes duplicate application-host compilation between
-`apple/bin/build-ci.sh` and `apple/bin/test.sh all`.
+`apple/bin/build-ci.sh` and `apple/bin/test.sh all --serial`.
 
 ## Supported Xcode 27 runner evidence
 
@@ -14,7 +14,7 @@ apple/bin/benchmark-ci.sh "$RUNNER_TEMP/apple-ci-evidence"
 
 The evidence directory must not already exist. The tool creates fresh
 DerivedData below that directory, preserves `BLAU_SOURCE_PACKAGES` as the
-external SwiftPM clone cache, and runs `build-ci.sh` followed by `test.sh all`.
+external SwiftPM clone cache, and runs `build-ci.sh` followed by `test.sh all --serial`.
 It removes `-quiet` only from benchmarked `xcodebuild` invocations and tees
 their complete output to `logs/`. It requires Xcode 27, the toolchain enforced
 by current CI, and propagates build/test failures.
@@ -22,7 +22,7 @@ by current CI, and propagates build/test failures.
 Each run produces:
 
 - `environment.txt`: revision, architecture, runner image, macOS, and Xcode.
-- `steps.tsv`: complete `build-ci.sh` and `test.sh all` wall seconds and status.
+- `steps.tsv`: complete `build-ci.sh` and `test.sh all --serial` wall seconds and status.
 - `commands.tsv`: one row per `xcodebuild` invocation, including action, scheme,
   `SwiftCompile` count, `CompileC` count, their sum, wall seconds, status, and
   log path.
@@ -131,7 +131,7 @@ The following complete Apple build/test jobs ran on GitHub's `macos-26-arm64`
 image with Xcode 26.6 (17F113), clean DerivedData, and cached SwiftPM packages.
 GitHub's timestamps have one-second resolution.
 
-| Step | [Before](https://github.com/joeblau/made/actions/runs/36928564836/job/110591922182) | [After](https://github.com/joeblau/made/actions/runs/36931491398/job/110601649267) |
+| Step | [Before](https://github.com/openblau/made/actions/runs/36928564836/job/110591922182) | [After](https://github.com/openblau/made/actions/runs/36931491398/job/110601649267) |
 | --- | ---: | ---: |
 | Compile every application | 12 m 9 s | 11 m 20 s |
 | Run unit tests | 11 m 6 s | 6 m 49 s |

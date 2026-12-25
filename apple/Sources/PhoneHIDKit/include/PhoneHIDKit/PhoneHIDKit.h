@@ -62,6 +62,31 @@ NS_ASSUME_NONNULL_BEGIN
 
 #pragma mark - USB setup
 
+/// Lightweight USB control-plane snapshot merged from IOKit (`IOUSBHostDevice`)
+/// and MobileDevice (`AMDeviceConnect` without `AMDeviceStartSession`), so every
+/// physically connected iPhone or iPad is visible even if locked, untrusted, or
+/// missing from CoreMediaIO.
+@interface USBHardwareDevice : NSObject
+/// Authoritative hardware UDID (MobileDevice formatted UDID when available, else raw USB serial).
+@property (nonatomic, copy, readonly) NSString *udid;
+/// Raw IOKit USB Serial Number (no hyphens), used for targeted per-device USB re-enumeration.
+@property (nonatomic, copy, readonly) NSString *usbSerial;
+/// Best available display name (MobileDevice DeviceName -> IOKit product string -> "iOS Device").
+@property (nonatomic, copy, readonly) NSString *name;
+/// ProductType (e.g. "iPhone18,1", "iPad16,5") or IOKit product string ("iPhone", "iPad").
+@property (nonatomic, copy, readonly, nullable) NSString *productType;
+/// Whether MobileDevice reports the device is paired/trusted with this Mac.
+@property (nonatomic, readonly) BOOL paired;
+/// Whether MobileDevice currently sees this device over USB (vs IOKit-only).
+@property (nonatomic, readonly) BOOL seenByMobileDevice;
+/// Active USB configuration value (e.g. 5 = default, 6 = QuickTime screen capture active).
+@property (nonatomic, readonly) NSInteger activeUSBConfiguration;
+/// Total USB configuration count exposed by the device.
+@property (nonatomic, readonly) NSInteger totalUSBConfigurations;
+/// Physical USB topology locationID from IOKit (0 if unavailable).
+@property (nonatomic, readonly) uint32_t usbLocationID;
+@end
+
 @interface USBPhoneSnapshot : NSObject
 /// The phone's UDID.
 @property (nonatomic, copy, readonly) NSString *identifier;
@@ -76,6 +101,21 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Completions run on the main queue.
 @interface USBPhoneBridge : NSObject
+/// Fast, non-intrusive inventory from IOKit + MobileDevice (never opens a lockdownd TLS session).
+- (void)fetchUSBDevicesWithCompletion:(void (^)(NSArray<USBHardwareDevice *> *devices))completion;
+
+/// Starts persistent IOKit + AMDeviceNotificationSubscribe hot-plug monitoring on a background RunLoop.
+/// The handler fires on an arbitrary background queue whenever Apple USB devices attach or detach.
+- (void)startUSBMonitoringWithHandler:(void (^)(void))onChange;
+
+/// Stops persistent USB monitoring and releases its RunLoop resources.
+- (void)stopUSBMonitoring;
+
+/// Performs an unprivileged per-device IOKit `USBDeviceReEnumerate` on a single wedged Apple USB
+/// device (equivalent to unplugging and replugging only that cable) without affecting sibling devices.
+- (void)reEnumerateUSBDeviceWithSerial:(NSString *)usbSerial
+                            completion:(void (^)(BOOL succeeded, NSError * _Nullable error))completion;
+
 - (void)fetchConnectedPhonesWithCompletion:(void (^)(NSArray<USBPhoneSnapshot *> *phones, NSError * _Nullable error))completion;
 
 - (void)requestTrustForIdentifier:(NSString *)identifier

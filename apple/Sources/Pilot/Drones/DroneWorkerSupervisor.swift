@@ -26,6 +26,7 @@ final class DroneWorkerSupervisor {
     private var lastActivity = ContinuousClock.now
     private var lastActivityDiagnosticsUpdate = ContinuousClock.now
     private var isRunning = false
+    private var autoEnrollPending: Bool
     private let pendingRequests = PendingEnvelopeRequests()
     private let activityClock = SupervisorActivityClock()
 
@@ -35,6 +36,7 @@ final class DroneWorkerSupervisor {
         record: DroneRecord,
         transport: any DroneTransportFactory,
         timing: DroneSupervisorTiming = DroneSupervisorTiming(),
+        autoEnroll: Bool = false,
         jitter: @escaping () -> Double = { .random(in: 0..<1) },
         date: @escaping () -> Date = Date.init,
         onUpdate: @escaping (UUID) -> Void,
@@ -46,6 +48,7 @@ final class DroneWorkerSupervisor {
         self.record = record
         self.transport = transport
         self.timing = timing
+        self.autoEnrollPending = autoEnroll
         self.jitter = jitter
         self.date = date
         self.onUpdate = onUpdate
@@ -67,9 +70,17 @@ final class DroneWorkerSupervisor {
         transition(.offline(issue: .disconnected, retryAttempt: nil))
     }
 
-    func retry() {
+    func retry(requestPairing: Bool = false, autoEnroll: Bool = false) {
         isRunning = true
-        beginGeneration()
+        if autoEnroll { autoEnrollPending = true }
+        beginGeneration(requestPairing: requestPairing)
+    }
+
+    func cancelPairing() {
+        guard case .connecting = state else { return }
+        isRunning = false
+        retireGeneration()
+        transition(.pairing)
     }
 
     func updateRecord(_ record: DroneRecord) {
@@ -159,7 +170,7 @@ final class DroneWorkerSupervisor {
         }
     }
 
-    private func beginGeneration() {
+    private func beginGeneration(requestPairing: Bool = false) {
         retireGeneration()
         generation &+= 1
         diagnostics.generation = generation
@@ -169,7 +180,7 @@ final class DroneWorkerSupervisor {
         let candidate = generation
         runTask = Task { [weak self] in
             guard let self else { return }
-            await self.run(generation: candidate)
+            await self.run(generation: candidate, requestPairing: requestPairing)
         }
     }
 
@@ -188,7 +199,8 @@ final class DroneWorkerSupervisor {
         isRunning && generation == candidate && !Task.isCancelled
     }
 
-    private func run(generation candidate: UInt64) async {
+    private func run(generation candidate: UInt64, requestPairing: Bool) async {
+        var pairing = requestPairing
         var reconnectAttempt = 0
         while isCurrent(candidate) {
             var lastIssue = DroneConnectionIssue.connectionFailed
@@ -204,7 +216,9 @@ final class DroneWorkerSupervisor {
                         droneID: droneID,
                         endpoint: endpoint,
                         expectedIdentityFingerprint: record.verifiedIdentityFingerprint,
-                        hello: DroneHello(capabilities: DroneProtocol.supportedCapabilities)
+                        hello: DroneHello(capabilities: DroneProtocol.supportedCapabilities),
+                        requestPairing: pairing,
+                        autoEnroll: autoEnrollPending && !pairing
                     ))
                     guard isCurrent(candidate) else {
                         connection.close()
@@ -218,9 +232,13 @@ final class DroneWorkerSupervisor {
                     }
                     try connection.peer.validate()
                     if let expected = record.verifiedIdentityFingerprint,
-                       connection.peer.identityFingerprint != expected {
+                       connection.peer.identityFingerprint != expected,
+                       !connection.peer.authenticatedViaFleetEnrollment {
                         throw DroneTransportError.identityMismatch
                     }
+                    record.verifiedIdentityFingerprint = connection.peer.identityFingerprint
+                    pairing = false
+                    autoEnrollPending = false
                     self.connection = connection
                     let connectedAt = timing.now()
                     lastActivity = connectedAt
@@ -255,6 +273,7 @@ final class DroneWorkerSupervisor {
             }
 
             guard isCurrent(candidate) else { return }
+            pairing = false
             let delay = Self.reconnectDelay(
                 attempt: reconnectAttempt,
                 unitJitter: jitter()
@@ -337,21 +356,18 @@ final class DroneWorkerSupervisor {
             lastActivityDiagnosticsUpdate = instant
             let timestamp = date()
             diagnostics.lastHeartbeatAt = timestamp
-            diagnostics.lastMachineHeartbeatAt = timestamp
-            lastMachineHeartbeatAt = timestamp
-            let reportedHeartbeat: DroneHeartbeatBody
             if case .heartbeat(let heartbeat) = envelope.body {
+                diagnostics.lastMachineHeartbeatAt = timestamp
+                lastMachineHeartbeatAt = timestamp
                 machineStatus = heartbeat.status
                 activeJobId = heartbeat.activeJobId
                 diagnostics.machineStatus = heartbeat.status
                 diagnostics.activeJobId = heartbeat.activeJobId
                 diagnostics.record("heartbeat: \(heartbeat.status.rawValue)", at: timestamp)
-                reportedHeartbeat = heartbeat
+                onMachineHeartbeat(droneID, heartbeat, timestamp)
             } else {
                 diagnostics.record("valid record received", at: timestamp)
-                reportedHeartbeat = DroneHeartbeatBody(status: machineStatus, activeJobId: activeJobId)
             }
-            onMachineHeartbeat(droneID, reportedHeartbeat, timestamp)
             onUpdate(droneID)
         } else if envelope.kind == .harvestReady, case .harvestReady(let artifact) = envelope.body {
             let timestamp = date()

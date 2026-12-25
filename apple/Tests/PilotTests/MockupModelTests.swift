@@ -262,7 +262,7 @@ struct MockupModelTests {
     }
 
     @Test("Layout review renders every composition and device family")
-    func layoutReview() throws {
+    func layoutReview() async throws {
         guard let path = ProcessInfo.processInfo.environment["MADE_TOOL_REVIEW_OUTPUT"] else { return }
         let directory = URL(fileURLWithPath: path)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -300,18 +300,13 @@ struct MockupModelTests {
         window.contentViewController = controller
         window.setContentSize(CGSize(width: 1280, height: 900))
         controller.view.frame = CGRect(x: 0, y: 0, width: 1280, height: 900)
-        window.appearance = NSAppearance(named: .darkAqua)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
         for device in [MockupDevice.iPhone17, .iPadPro13, .macBookPro14] {
             controller.document.device = device
             controller.document.layout = .pair
             controller.updatePresentation(isActive: true, isSelected: true)
-            window.contentView?.layoutSubtreeIfNeeded()
-            let view = controller.view
-            let bitmap = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
-            view.effectiveAppearance.performAsCurrentDrawingAppearance { view.cacheDisplay(in: view.bounds, to: bitmap) }
-            let image = NSImage(size: view.bounds.size)
-            image.addRepresentation(bitmap)
-            try save(image, name: "studio-" + device.id)
+            try await SnapshotCapture.writeBoth(window, to: directory, name: "studio-" + device.id)
         }
         controller.document.kind = .video
         controller.document.device = .iPhone17
@@ -319,13 +314,7 @@ struct MockupModelTests {
         controller.document.isPlaying = false
         if let first = controller.document.timeline.keyframes.first { controller.document.selectKeyframe(first.id) }
         controller.updatePresentation(isActive: true, isSelected: true)
-        window.contentView?.layoutSubtreeIfNeeded()
-        let view = controller.view
-        let bitmap = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
-        view.effectiveAppearance.performAsCurrentDrawingAppearance { view.cacheDisplay(in: view.bounds, to: bitmap) }
-        let image = NSImage(size: view.bounds.size)
-        image.addRepresentation(bitmap)
-        try save(image, name: "studio-video-timeline")
+        try await SnapshotCapture.writeBoth(window, to: directory, name: "studio-video-timeline")
         controller.updatePresentation(isActive: false, isSelected: false)
     }
 

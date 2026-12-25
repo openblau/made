@@ -8,6 +8,7 @@
     "check": {},
     "lint": {},
     "test": {
+      "cache": false,
       "dependsOn": ["build"]
     },
     "dev": {

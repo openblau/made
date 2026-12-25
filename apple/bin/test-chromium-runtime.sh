@@ -60,6 +60,7 @@ xcodebuild \
   -configuration Chromium \
   -destination "platform=macOS,arch=$TEST_ARCHITECTURE" \
   -only-testing:PilotTests/ChromiumRealEngineSmokeTests \
+  -onlyUsePackageVersionsFromResolvedFile \
   -skipPackagePluginValidation \
   -resultBundlePath "$RESULT_BUNDLE" \
   ENABLE_TESTABILITY=YES \

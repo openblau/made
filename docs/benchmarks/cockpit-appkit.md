@@ -1,7 +1,7 @@
 # Pilot presentation benchmark
 
 This report accompanies the AppKit migration in
-[#339](https://github.com/joeblau/made/issues/339).
+[#339](https://github.com/openblau/made/issues/339).
 The results below are **isolated panel construction/layout measurements**,
 not application launch time, frame rate, input latency, power consumption, or
 live terminal/browser/video performance.
@@ -133,7 +133,7 @@ statistical significance; they identify workloads for focused profiling.
 
 The Notes mount regression and other mount/p95 changes remain follow-up work
 in the [release checklist](../appkit-migration.md), with their history retained
-in [the performance task #379](https://github.com/joeblau/made/issues/379).
+in [the performance task #379](https://github.com/openblau/made/issues/379).
 No fixture was simplified to improve the reported numbers, and these results
 do not establish a whole-application performance win or satisfy that task's
 full profiling gate.

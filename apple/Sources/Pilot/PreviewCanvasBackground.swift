@@ -5,10 +5,6 @@ import AppKit
 @MainActor
 final class PreviewCanvasBackground: NSView {
     private static let tileSize: CGFloat = 12
-    private static let base = NSColor(srgbRed: 0.045, green: 0.045, blue: 0.050, alpha: 1)
-    private static let alternate = NSColor(srgbRed: 0.064, green: 0.064, blue: 0.072, alpha: 1)
-
-    override var isOpaque: Bool { true }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -19,14 +15,17 @@ final class PreviewCanvasBackground: NSView {
     required init?(coder: NSCoder) { nil }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         NSGraphicsContext.saveGraphicsState()
         defer { NSGraphicsContext.restoreGraphicsState() }
         NSBezierPath(rect: bounds).addClip()
-        Self.base.setFill()
         let renderRect = bounds.intersection(dirtyRect)
         guard !renderRect.isEmpty else { return }
-        renderRect.fill()
         let firstColumn = Int(floor(renderRect.minX / Self.tileSize))
         let lastColumn = Int(ceil(renderRect.maxX / Self.tileSize))
         let firstRow = Int(floor(renderRect.minY / Self.tileSize))
@@ -42,7 +41,7 @@ final class PreviewCanvasBackground: NSView {
                 ))
             }
         }
-        Self.alternate.setFill()
+        NSColor.labelColor.withAlphaComponent(0.025).setFill()
         tiles.fill()
     }
 }

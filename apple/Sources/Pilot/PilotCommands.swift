@@ -261,13 +261,15 @@ final class PilotMenuController: NSObject, NSMenuDelegate {
             })
         }
     }
-    private var fastCommand: (Pane, String)? {
-        guard let pane = TerminalToolbarSelection.pane(for: windowProvider()?.selectedPane),
-              let command = TerminalFastCommandStore.executableCommand(from: TerminalFastCommandStore.command(for: pane.id)) else { return nil }
-        return (pane, command)
+    private var fastCommand: TerminalFastCommand? {
+        TerminalFastCommand(pane: windowProvider()?.selectedPane)
     }
     private func reloadOrRun() {
-        if let state = BrowserCommandSelection.selectedState(in: windowProvider()?.selectedWorkspace, supporting: .navigation) { state.perform(.reload) } else if let (pane, command) = fastCommand { Task { _ = await pane.terminalSession.runFastCommand(command) } }
+        if let state = BrowserCommandSelection.selectedState(in: windowProvider()?.selectedWorkspace, supporting: .navigation) {
+            state.perform(.reload)
+        } else if let fastCommand {
+            Task { await fastCommand.run() }
+        }
     }
     private func find() {
         guard let window = windowProvider() else { _ = NSApp.sendAction(Selector(("showFindPanel:")), to: nil, from: nil); return }

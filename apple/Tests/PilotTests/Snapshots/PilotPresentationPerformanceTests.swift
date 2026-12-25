@@ -207,22 +207,15 @@ final class PilotPresentationPerformanceTests: XCTestCase {
         defer { fixtures.close() }
         try await fixtures.prepare()
         let scenes: [SnapshotScene] = [.notes, .docker, .runners, .agenticUse, .tasks, .actions, .pullRequests, .usage]
-        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1440, height: 960),
-                              styleMask: [.borderless], backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        window.appearance = NSAppearance(named: .aqua)
-        defer { window.close() }
         var samples: [PresentationSample] = []
         for scene in scenes {
             // One unrecorded warm-up and seven recorded mounts. Package loading,
             // fixture setup, and the intentional settling delay are excluded.
             for iteration in 0..<8 {
                 let begin = ProcessInfo.processInfo.systemUptime
-                let controller = SnapshotWorkbench(scene: scene, fixtures: fixtures)
+                let controller = try SnapshotWorkbench(scene: scene, fixtures: fixtures)
+                let window = controller.window
                 let view = controller.view
-                window.contentView = view
-                view.frame = NSRect(x: 0, y: 0, width: 1440, height: 960)
-                view.layoutSubtreeIfNeeded()
                 let mount = (ProcessInfo.processInfo.systemUptime - begin) * 1000
                 try await Task.sleep(for: .milliseconds(180))
                 view.layoutSubtreeIfNeeded()
@@ -231,7 +224,6 @@ final class PilotPresentationPerformanceTests: XCTestCase {
                     let width = step.isMultiple(of: 2) ? 1280 : 1600
                     let start = ProcessInfo.processInfo.systemUptime
                     window.setContentSize(NSSize(width: width, height: 960))
-                    view.frame = NSRect(x: 0, y: 0, width: width, height: 960)
                     view.layoutSubtreeIfNeeded()
                     resize.append((ProcessInfo.processInfo.systemUptime - start) * 1000)
                 }
@@ -241,7 +233,7 @@ final class PilotPresentationPerformanceTests: XCTestCase {
                                                       resizeLayoutMilliseconds: resize,
                                                       residentBytes: residentBytes()))
                 }
-                window.contentView = nil
+                controller.close()
                 try await Task.sleep(for: .milliseconds(20))
             }
         }
@@ -249,7 +241,7 @@ final class PilotPresentationPerformanceTests: XCTestCase {
             version: 1, implementation: ProcessInfo.processInfo.environment["MADE_PERFORMANCE_IMPLEMENTATION"] ?? "appkit",
             sourceRevision: ProcessInfo.processInfo.environment["MADE_PERFORMANCE_REVISION"] ?? "unknown",
             configuration: "Debug with -O wholemodule; hosted XCTest, services disabled",
-            workload: "offscreen native production panels inside fictional snapshot shell; one warmup, seven mounts, twenty width changes per mount",
+            workload: "offscreen native Pilot window with fixture engines; one warmup, seven mounts, twenty width changes per mount",
             exclusions: ["application launch", "interactive input", "frame rendering/GPU", "live terminal/browser/video", "large-history scaling", "energy", "cross-process Chromium memory"],
             samples: samples
         )

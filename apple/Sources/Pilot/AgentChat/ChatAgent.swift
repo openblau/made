@@ -3,7 +3,7 @@ import Observation
 
 /// A coding agent the chat pane can drive over the Agent Client Protocol.
 ///
-/// Cursor, Grok, and Kimi speak ACP natively. Claude Code and Codex speak it through the
+/// Cursor, Grok, Kimi, and Antigravity speak ACP natively. Claude Code and Codex use the
 /// ACP project's adapters, which wrap the Claude Agent SDK and `codex
 /// app-server` and are pointed at the user's installed CLI so a chat session
 /// behaves — and caches — like that CLI's TUI.
@@ -13,6 +13,7 @@ enum ChatAgent: String, CaseIterable, Identifiable, Sendable {
     case codex
     case kimi
     case grok
+    case gemini
 
     var id: String { rawValue }
 
@@ -23,6 +24,7 @@ enum ChatAgent: String, CaseIterable, Identifiable, Sendable {
         case .codex: .codex
         case .kimi: .kimi
         case .grok: .grok
+        case .gemini: .gemini
         }
     }
 
@@ -75,6 +77,9 @@ enum ChatAgent: String, CaseIterable, Identifiable, Sendable {
         case .grok:
             LaunchPlan(executableName: "grok", arguments: ["agent", "stdio"], wrappedCLI: nil,
                        installCommand: "See https://docs.x.ai/build/overview to install Grok Build")
+        case .gemini:
+            LaunchPlan(executableName: "agy", arguments: ["acp"], wrappedCLI: nil,
+                       installCommand: "See https://antigravity.google/docs/cli to install Antigravity CLI")
         }
     }
 
@@ -87,12 +92,20 @@ enum ChatAgent: String, CaseIterable, Identifiable, Sendable {
         case .codex: "codex login"
         case .kimi: "kimi login"
         case .grok: "grok login"
+        case .gemini: "agy login"
         }
     }
 
     /// Grok's `inputTokens` already includes cache reads. Other providers use
     /// the ACP uncached-input convention.
     var inputTokensIncludeCacheReads: Bool { self == .grok }
+}
+
+extension ChatAgent {
+    /// Only Claude Code lets another program run its commands. It stays on
+    /// this Mac, signed in, while they run on a Drone. Other agents have to
+    /// run on the Drone themselves.
+    var routesCommands: Bool { self == .claude }
 }
 
 // MARK: - Launch environment
@@ -102,12 +115,15 @@ enum ChatAgentSetupIssue: Equatable, Sendable {
     case missingExecutable(name: String, installCommand: String)
     case loginRequired(command: String)
     case noWorkingDirectory
+    /// Something the user has to do for a Drone, and what to run for it.
+    case drone(message: String, command: String?)
 
     var message: String {
         switch self {
         case .missingExecutable(let name, _): "Pilot couldn't find `\(name)` on your shell's PATH."
         case .loginRequired: "This agent needs you to sign in from a terminal first."
         case .noWorkingDirectory: "Set a workspace root folder so the agent knows where to work."
+        case .drone(let message, _): message
         }
     }
 
@@ -116,6 +132,7 @@ enum ChatAgentSetupIssue: Equatable, Sendable {
         case .missingExecutable(_, let install): install
         case .loginRequired(let command): command
         case .noWorkingDirectory: nil
+        case .drone(_, let command): command
         }
     }
 }
@@ -248,6 +265,8 @@ actor LoginShellEnvironment {
 enum AgentChatPaneStore {
     private static let agentPrefix = "agentChat.agent."
     private static let sessionPrefix = "agentChat.session."
+    private static let homePrefix = "agentChat.sessionHome."
+    private static let dronePrefix = "agentChat.drone."
     static let lastAgentKey = "agentChat.lastAgent"
 
     static func agent(for paneID: UUID, defaults: UserDefaults = .standard) -> ChatAgent {
@@ -276,10 +295,30 @@ enum AgentChatPaneStore {
         }
     }
 
+    /// The Drone whose agent holds the saved session; nil is this Mac.
+    static func sessionHome(for paneID: UUID, agent: ChatAgent, defaults: UserDefaults = .standard) -> UUID? {
+        defaults.string(forKey: homePrefix + agent.rawValue + "." + key(paneID)).flatMap(UUID.init(uuidString:))
+    }
+
+    static func setSessionHome(_ droneID: UUID?, for paneID: UUID, agent: ChatAgent, defaults: UserDefaults = .standard) {
+        defaults.set(droneID?.uuidString, forKey: homePrefix + agent.rawValue + "." + key(paneID))
+    }
+
+    /// The Drone the pane runs on; nil is this Mac.
+    static func drone(for paneID: UUID, defaults: UserDefaults = .standard) -> AgentChatDroneTarget? {
+        defaults.data(forKey: dronePrefix + key(paneID)).flatMap { try? JSONDecoder().decode(AgentChatDroneTarget.self, from: $0) }
+    }
+
+    static func setDrone(_ target: AgentChatDroneTarget?, for paneID: UUID, defaults: UserDefaults = .standard) {
+        defaults.set(target.flatMap { try? JSONEncoder().encode($0) }, forKey: dronePrefix + key(paneID))
+    }
+
     static func remove(paneID: UUID, defaults: UserDefaults = .standard) {
         defaults.removeObject(forKey: agentPrefix + key(paneID))
+        defaults.removeObject(forKey: dronePrefix + key(paneID))
         for agent in ChatAgent.allCases {
             defaults.removeObject(forKey: sessionKey(paneID, agent))
+            defaults.removeObject(forKey: homePrefix + agent.rawValue + "." + key(paneID))
         }
     }
 
@@ -308,7 +347,8 @@ final class AgentChatRegistry {
         let session = AgentChatSession(
             paneID: paneID,
             agent: AgentChatPaneStore.agent(for: paneID),
-            workingDirectory: workingDirectory
+            workingDirectory: workingDirectory,
+            remote: AgentChatPaneStore.drone(for: paneID).map { AgentChatDroneRun(paneID: paneID, target: $0) }
         )
         sessions[paneID] = session
         return session
@@ -322,7 +362,10 @@ final class AgentChatRegistry {
     /// pane's preferences. The agent's own session history is left alone.
     func remove(paneID: UUID) {
         let session = sessions.removeValue(forKey: paneID)
+        let remote = session?.remote ?? AgentChatPaneStore.drone(for: paneID).map { AgentChatDroneRun(paneID: paneID, target: $0) }
+        let project = session?.workingDirectory ?? remote?.target.projectPath
         session?.shutDown()
+        if let remote, let project { Task { await remote.discard(workingDirectory: project) } }
         if let session {
             session.removeAttachmentStorage()
         } else {

@@ -1,6 +1,5 @@
 import AppKit
 import QuartzCore
-import Synchronization
 
 /// Resolved Agent Chat colorway derived from the user's Ghostty shell palette.
 /// Every text token is contrast-checked against every surface it is drawn on
@@ -258,48 +257,47 @@ enum AgentChatPalette {
         var dark: UInt32
     }
 
-    private struct State: Sendable {
+    // Use an NSLock-guarded reference box instead of a static `Mutex<State>`
+    // holding `Optional<AgentChatColorway>`: under Swift 6 `-O`, Xcode 27's
+    // static zero-initialization drops the extra enum tag byte for trivial
+    // optionals, causing `colorway` to read back as `.some(all zeros)` (`#000000`).
+    private final class Storage: @unchecked Sendable {
+        let lock = NSLock()
         var colorway: AgentChatColorway?
         var generation = 0
+        var colorCache: [Token: NSColor] = [:]
     }
 
-    private static let state = Mutex(State())
-    private static let colorLock = NSLock()
-    private nonisolated(unsafe) static var colorCache: [Token: NSColor] = [:]
+    private static let storage = Storage()
 
     /// Current resolved colorway (lazily derived from the user's Ghostty shell palette).
     static var colorway: AgentChatColorway {
-        if let cached = state.withLock({ $0.colorway }) { return cached }
+        if let cached = storage.lock.withLock({ storage.colorway }) { return cached }
         let derived = AgentChatColorway.derive(from: GhosttyRuntime.shellPalette ?? .fallback)
-        return state.withLock { current in
-            if let existing = current.colorway { return existing }
-            current.colorway = derived
+        return storage.lock.withLock {
+            if let existing = storage.colorway { return existing }
+            storage.colorway = derived
             return derived
         }
     }
 
     /// Monotonic counter incremented when the active shell palette changes (used for prose render caching).
-    static var generation: Int { state.withLock { $0.generation } }
+    static var generation: Int { storage.lock.withLock { storage.generation } }
 
     /// Overrides the active shell palette (used by tests or config reloads) and invalidates cached colors.
     static func setShellPalette(_ shell: GhosttyShellPalette?) {
         let next = shell.map(AgentChatColorway.derive(from:))
-        state.withLock { current in
-            current.colorway = next
-            current.generation += 1
+        storage.lock.withLock {
+            storage.colorway = next
+            storage.generation += 1
+            storage.colorCache.removeAll(keepingCapacity: true)
         }
-        colorLock.lock()
-        colorCache.removeAll(keepingCapacity: true)
-        colorLock.unlock()
     }
 
     static func color(_ token: Token) -> NSColor {
-        colorLock.lock()
-        if let cached = colorCache[token] {
-            colorLock.unlock()
+        if let cached = storage.lock.withLock({ storage.colorCache[token] }) {
             return cached
         }
-        colorLock.unlock()
         let light = NSColor(
             srgbRed: CGFloat((token.light >> 16) & 0xFF) / 255,
             green: CGFloat((token.light >> 8) & 0xFF) / 255,
@@ -315,10 +313,11 @@ enum AgentChatPalette {
         let dynamic = NSColor(name: nil) { appearance in
             isDark(appearance) ? dark : light
         }
-        colorLock.lock()
-        colorCache[token] = dynamic
-        colorLock.unlock()
-        return dynamic
+        return storage.lock.withLock {
+            if let existing = storage.colorCache[token] { return existing }
+            storage.colorCache[token] = dynamic
+            return dynamic
+        }
     }
 
     static func isDark(_ appearance: NSAppearance) -> Bool {

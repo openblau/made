@@ -15,6 +15,6 @@ export async function getStaticPaths() {
 }
 
 export async function GET({ props }) {
-  const bytes = await sharp(props.source).webp({ lossless: true, effort: 2 }).toBuffer();
+  const bytes = await sharp(props.source).webp({ lossless: true, exact: true, effort: 2 }).toBuffer();
   return new Response(bytes, { headers: { 'Content-Type': 'image/webp' } });
 }

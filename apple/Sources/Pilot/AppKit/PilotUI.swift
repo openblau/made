@@ -64,26 +64,75 @@ enum PilotCardStyle {
     static var fillColor: NSColor { PilotPageCard.fillColor }
 }
 
+/// The split view already provides the inspector material. A light wash of
+/// the primary color separates its cards while leaving glass for controls.
+@MainActor
+final class InspectorCardBackground: NSView, PilotAccessibilityRefreshable {
+    var selectionTint: NSColor? { didSet { needsDisplay = true } }
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        setAccessibilityElement(false)
+        PilotSharedDisplayObservers.registerAccessibility(self)
+    }
+
+    required init?(coder: NSCoder) { nil }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    override var wantsUpdateLayer: Bool { true }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
+    func applyAccessibilityDisplayOptions() { needsDisplay = true }
+
+    override func updateLayer() {
+        let primary = NSColor.labelColor
+        let opaque = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+            || NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+        let base = NSColor.windowBackgroundColor
+        let fill: NSColor
+        if opaque {
+            fill = selectionTint.flatMap { base.blended(withFraction: $0.alphaComponent, of: $0.withAlphaComponent(1)) } ?? base
+        } else {
+            fill = selectionTint ?? primary.withAlphaComponent(primary.alphaComponent * 0.045)
+        }
+        layer?.backgroundColor = fill.cgColor
+        PilotSurfaceStroke.apply(
+            to: layer, cornerRadius: PilotCardStyle.cornerRadius,
+            borderColor: primary.withAlphaComponent(primary.alphaComponent * 0.08),
+            appearance: effectiveAppearance
+        )
+    }
+}
+
 /// A lightweight card surface for native lists. AppKit still owns selection,
 /// keyboard navigation, row reuse and accessibility.
 @MainActor
 final class PilotCardRowView: NSTableRowView {
     /// `.card` is the standard rounded card. `.well` draws nothing at rest and
     /// tints a capsule when selected, for flat lists of launch targets.
-    enum Shape { case card, pageCard, well }
+    enum Shape { case card, pageCard, inspector, well }
 
     let shape: Shape
 
     private let horizontalInset: CGFloat
     private let maximumWidth: CGFloat?
     private var material: PilotMaterialView?
+    private var inspectorCard: InspectorCardBackground?
 
     init(shape: Shape = .card, horizontalInset: CGFloat? = nil, maximumWidth: CGFloat? = nil) {
         self.maximumWidth = maximumWidth
         self.shape = shape
         self.horizontalInset = horizontalInset ?? (shape == .pageCard ? PilotPageLayout.listInsets.left : 4)
         super.init(frame: .zero)
-        if shape != .well {
+        if shape == .inspector {
+            let background = InspectorCardBackground()
+            inspectorCard = background
+            addSubview(background)
+        } else if shape != .well {
             let material = PilotMaterialView(content: NSView(), cornerRadius: shape == .pageCard ? PilotPageCard.cornerRadius : PilotCardStyle.cornerRadius)
             self.material = material
             addSubview(material)
@@ -95,17 +144,23 @@ final class PilotCardRowView: NSTableRowView {
     override func layout() {
         super.layout()
         let card = cardGeometry
+        inspectorCard?.frame = card.rect
         material?.frame = card.rect
         material?.cornerRadius = card.radius
     }
 
     override func drawBackground(in dirtyRect: NSRect) {
+        inspectorCard?.selectionTint = nil
         material?.tintColor = nil
     }
 
     override func drawSelection(in dirtyRect: NSRect) {
         guard selectionHighlightStyle != .none else { return }
         let tint = NSColor.controlAccentColor.withAlphaComponent(isEmphasized ? 0.22 : 0.12)
+        if let inspectorCard {
+            inspectorCard.selectionTint = tint
+            return
+        }
         if let material {
             material.tintColor = tint
             return
@@ -120,7 +175,7 @@ final class PilotCardRowView: NSTableRowView {
         let rect = bounds.insetBy(dx: inset, dy: 3)
         let radius: CGFloat = switch shape {
         case .well: rect.height / 2
-        case .card: PilotCardStyle.cornerRadius
+        case .card, .inspector: PilotCardStyle.cornerRadius
         case .pageCard: PilotPageCard.cornerRadius
         }
         return (rect, radius)
@@ -562,33 +617,90 @@ private final class PilotTabDocument: NSView {
     override var isFlipped: Bool { true }
 }
 
-/// Let the split item supply the glass. A fixed wash stays behind scrolling
-/// content and out of the terminal, editor, and video rendering paths.
+/// A transparent container for native split columns and panes.
 @MainActor
-final class PilotPanelView: NSView, PilotAccessibilityRefreshable {
-    override init(frame: NSRect) {
-        super.init(frame: frame)
+final class PilotPanelView: NSView {}
+
+/// Shared surface stroke styling for grouped cards, panes, and floating panels.
+@MainActor
+enum PilotSurfaceStroke {
+    static var width: CGFloat {
+        NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+            ? LiquidGlassMetrics.Stroke.increasedContrastWidth
+            : LiquidGlassMetrics.Stroke.width
+    }
+
+    static func color(_ borderColor: NSColor = .separatorColor, appearance: NSAppearance) -> NSColor {
+        if NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast {
+            return NSColor.labelColor.withAlphaComponent(LiquidGlassMetrics.Stroke.increasedContrastOpacity)
+        }
+        guard borderColor == .separatorColor else { return borderColor }
+        let isDark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let opacity = isDark ? LiquidGlassMetrics.Stroke.darkOpacity : LiquidGlassMetrics.Stroke.lightOpacity
+        return NSColor.labelColor.withAlphaComponent(opacity)
+    }
+
+    static func apply(
+        to layer: CALayer?,
+        cornerRadius: CGFloat,
+        borderColor: NSColor = .separatorColor,
+        lineWidth: CGFloat? = nil,
+        appearance: NSAppearance
+    ) {
+        guard let layer else { return }
+        layer.cornerCurve = .continuous
+        layer.cornerRadius = cornerRadius
+        layer.borderWidth = lineWidth ?? width
+        appearance.performAsCurrentDrawingAppearance {
+            layer.borderColor = color(borderColor, appearance: appearance).cgColor
+        }
+    }
+}
+
+/// Non-interactive border overlay that keeps a surface's stroke above opaque content.
+@MainActor
+final class PilotSurfaceBorderView: NSView, PilotAccessibilityRefreshable {
+    var borderColor: NSColor = .separatorColor { didSet { refreshAppearance() } }
+    var lineWidth: CGFloat? { didSet { refreshAppearance() } }
+    var cornerRadius: CGFloat { didSet { refreshAppearance() } }
+
+    init(
+        cornerRadius: CGFloat = LiquidGlassMetrics.Radius.card,
+        borderColor: NSColor = .separatorColor,
+        lineWidth: CGFloat? = nil
+    ) {
+        self.cornerRadius = cornerRadius
+        self.borderColor = borderColor
+        self.lineWidth = lineWidth
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.backgroundColor = nil
+        layer?.zPosition = 1
+        setAccessibilityElement(false)
+        refreshAppearance()
         PilotSharedDisplayObservers.registerAccessibility(self)
     }
 
     required init?(coder: NSCoder) { nil }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        needsDisplay = true
+        refreshAppearance()
     }
 
-    func applyAccessibilityDisplayOptions() { needsDisplay = true }
+    func applyAccessibilityDisplayOptions() {
+        refreshAppearance()
+    }
 
-    override func draw(_ dirtyRect: NSRect) {
-        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency,
-              !NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast else { return }
-        let tint = NSColor.controlAccentColor
-        let origin = NSPoint(x: userInterfaceLayoutDirection == .rightToLeft ? bounds.maxX : bounds.minX,
-                             y: bounds.maxY)
-        NSGradient(starting: tint.withAlphaComponent(LiquidGlassMetrics.glowOpacity),
-                   ending: tint.withAlphaComponent(0))?
-            .draw(fromCenter: origin, radius: 0, toCenter: origin, radius: LiquidGlassMetrics.glowRadius, options: [])
+    private func refreshAppearance() {
+        PilotSurfaceStroke.apply(
+            to: layer,
+            cornerRadius: cornerRadius,
+            borderColor: borderColor,
+            lineWidth: lineWidth,
+            appearance: effectiveAppearance
+        )
     }
 }
 
@@ -598,8 +710,10 @@ final class PilotMaterialView: NSView, PilotAccessibilityRefreshable {
     let content: NSView
     var tintColor: NSColor? { didSet { configureSurface() } }
     var borderColor: NSColor = .separatorColor { didSet { configureSurface() } }
+    var showsBorder = true { didSet { configureSurface() } }
     var cornerRadius: CGFloat { didSet { configureSurface() } }
     private let effect = NSVisualEffectView()
+    private let borderOverlay: PilotSurfaceBorderView
 
     init(
         content: NSView,
@@ -609,6 +723,7 @@ final class PilotMaterialView: NSView, PilotAccessibilityRefreshable {
         self.content = content
         self.cornerRadius = cornerRadius
         self.tintColor = tintColor
+        borderOverlay = PilotSurfaceBorderView(cornerRadius: cornerRadius)
         super.init(frame: .zero)
         setAccessibilityElement(false)
         effect.setAccessibilityElement(false)
@@ -621,6 +736,8 @@ final class PilotMaterialView: NSView, PilotAccessibilityRefreshable {
         effect.cockpitPinToEdges(of: self)
         effect.addSubview(content)
         content.cockpitPinToEdges(of: effect)
+        addSubview(borderOverlay)
+        borderOverlay.cockpitPinToEdges(of: self)
         configureSurface()
         PilotSharedDisplayObservers.registerAccessibility(self)
     }
@@ -641,10 +758,11 @@ final class PilotMaterialView: NSView, PilotAccessibilityRefreshable {
         let opaque = reduceTransparency || increaseContrast
         effect.state = opaque ? .inactive : .followsWindowActiveState
         effect.layer?.cornerRadius = cornerRadius
-        effect.layer?.borderWidth = increaseContrast ? 1 : 0.5
+        effect.layer?.borderWidth = 0
+        borderOverlay.isHidden = !showsBorder
+        borderOverlay.cornerRadius = cornerRadius
+        borderOverlay.borderColor = borderColor
         effectiveAppearance.performAsCurrentDrawingAppearance {
-            let edge = borderColor == .separatorColor ? NSColor.labelColor.withAlphaComponent(0.1) : borderColor
-            effect.layer?.borderColor = (increaseContrast ? NSColor.labelColor.withAlphaComponent(0.55) : edge).cgColor
             let base = NSColor.controlBackgroundColor
             let fill = tintColor.map { base.blended(withFraction: $0.alphaComponent, of: $0.withAlphaComponent(1)) ?? base }
             effect.layer?.backgroundColor = opaque ? (fill ?? base).cgColor : tintColor?.cgColor
@@ -659,15 +777,21 @@ final class PilotCardView: NSView {
     var borderColor: NSColor = .separatorColor { didSet { refreshAppearance() } }
     var cornerRadius: CGFloat = LiquidGlassMetrics.Radius.card { didSet { refreshAppearance() } }
     private let material: PilotMaterialView
+    private let borderOverlay: PilotSurfaceBorderView
 
     init(content: NSView, padding: CGFloat = LiquidGlassMetrics.Spacing.small) {
         self.content = content
         material = PilotMaterialView(content: NSView(), cornerRadius: LiquidGlassMetrics.Radius.card)
+        material.showsBorder = false
+        borderOverlay = PilotSurfaceBorderView(cornerRadius: LiquidGlassMetrics.Radius.card)
         super.init(frame: .zero)
+        PilotPageCard.round(self, radius: cornerRadius)
         addSubview(material)
         material.cockpitPinToEdges(of: self)
         addSubview(content)
         content.cockpitPinToEdges(of: self, insets: NSEdgeInsets(top: padding, left: padding, bottom: padding, right: padding))
+        addSubview(borderOverlay)
+        borderOverlay.cockpitPinToEdges(of: self)
         refreshAppearance()
     }
 
@@ -678,8 +802,10 @@ final class PilotCardView: NSView {
     }
 
     private func refreshAppearance() {
-        material.borderColor = borderColor
+        PilotPageCard.round(self, radius: cornerRadius)
         material.cornerRadius = cornerRadius
+        borderOverlay.borderColor = borderColor
+        borderOverlay.cornerRadius = cornerRadius
     }
 }
 
@@ -759,8 +885,8 @@ final class PilotGlassView: NSView, PilotAccessibilityRefreshable {
             material.layer?.masksToBounds = true
             effectiveAppearance.performAsCurrentDrawingAppearance {
                 material.layer?.cornerCurve = .continuous
-                material.layer?.borderWidth = opaque ? 1 : 0
-                material.layer?.borderColor = NSColor.separatorColor.cgColor
+                material.layer?.borderWidth = opaque ? PilotSurfaceStroke.width : 0
+                material.layer?.borderColor = PilotSurfaceStroke.color(appearance: effectiveAppearance).cgColor
                 material.layer?.backgroundColor = opaque
                     ? NSColor.windowBackgroundColor.cgColor
                     : tintColor?.cgColor
@@ -769,11 +895,16 @@ final class PilotGlassView: NSView, PilotAccessibilityRefreshable {
     }
 }
 
+/// Toolbar content that draws its own capsules, so the window's feature item
+/// must not add a bezel around all of it.
+@MainActor
+protocol PilotSelfBezeledToolbar: NSView {}
+
 /// Page toolbar content split into control groups. Segmented controls supply
 /// their own capsule; other groups receive a glass surface. The window's
 /// feature toolbar item drops its shared bezel when it hosts this view.
 @MainActor
-final class PilotToolbarGroups: NSStackView {
+final class PilotToolbarGroups: NSStackView, PilotSelfBezeledToolbar {
     static let capsuleHeight: CGFloat = 32
 
     init(trailingActions: Bool = false) {

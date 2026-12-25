@@ -120,10 +120,10 @@ final class RemoteInkModel {
 /// PaperKit owns the drawing tools, selection, and markup editing. Each overlay
 /// has its own canvas and undo manager, so Main and Extendo remain independent.
 @MainActor
-final class InkOverlayViewController: NSViewController, @MainActor PaperMarkupViewController.Delegate {
+final class InkOverlayViewController: NSViewController, @MainActor PaperMarkupViewController.Delegate, NSMenuItemValidation {
     let markupController = PaperMarkupViewController(supportedFeatureSet: .latest)
     let toolPicker = MarkupToolbarViewController(supportedFeatureSet: .latest)
-    private let annotationUndoManager = UndoManager()
+    private let annotationUndoManager = AnnotationUndoManager()
     private let onDismiss: () -> Void
     private var undoButton: NSButton?
     private var clearButton: NSButton?
@@ -131,6 +131,7 @@ final class InkOverlayViewController: NSViewController, @MainActor PaperMarkupVi
     private var undoObservers: [NSObjectProtocol] = []
     private var canvasBounds = CGRect.zero
     private var lastMarkup: PaperMarkup?
+    private var isApplyingMarkup = false
     private var dismissed = false
 
     override var undoManager: UndoManager? { annotationUndoManager }
@@ -147,6 +148,8 @@ final class InkOverlayViewController: NSViewController, @MainActor PaperMarkupVi
         root.annotationUndoManager = annotationUndoManager
         root.onLayout = { [weak self] bounds in self?.updateCanvasBounds(bounds) }
         root.onWindowChange = { [weak self] window in self?.updateKeyMonitor(for: window) }
+        root.onUndo = { [weak self] in self?.performUndo() }
+        root.onRedo = { [weak self] in self?.performRedo() }
         view = root
         markupController.delegate = self
         markupController.isEditable = true
@@ -171,8 +174,7 @@ final class InkOverlayViewController: NSViewController, @MainActor PaperMarkupVi
         toolPicker.view.setAccessibilityIdentifier("annotation.native-tool-picker")
 
         let undo = CaptureActionButton(CapturePaneAction(title: "Undo annotation", symbol: "arrow.uturn.backward", perform: { [weak self] in
-            self?.annotationUndoManager.undo()
-            self?.updateControls()
+            self?.performUndo()
         }), iconOnly: true)
         undoButton = undo
         let clear = CaptureActionButton(CapturePaneAction(title: "Clear annotations", symbol: "trash", perform: { [weak self] in
@@ -223,13 +225,30 @@ final class InkOverlayViewController: NSViewController, @MainActor PaperMarkupVi
     private func updateKeyMonitor(for window: NSWindow?) {
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor); self.keyMonitor = nil }
         guard let window else { return }
+        if !dismissed { window.makeFirstResponder(markupController) }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self, weak window] event in
             guard let self, let window,
-                  InkEscapePolicy.overlayOwnsKeyEvent(in: event.window ?? NSApp.keyWindow, overlayWindow: window),
-                  event.keyCode == 53,
-                  event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty else { return event }
-            self.dismissInk()
-            return nil
+                  InkEscapePolicy.overlayOwnsKeyEvent(in: event.window ?? NSApp.keyWindow, overlayWindow: window) else { return event }
+            let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift])
+            if event.keyCode == 53, modifiers.isEmpty {
+                self.dismissInk()
+                return nil
+            }
+            // Tool-picker popovers/panels are separate windows, so Cmd+Z /
+            // Shift+Cmd+Z while a popover is key would otherwise miss the
+            // overlay's responder chain.
+            if event.window !== window,
+               event.charactersIgnoringModifiers?.lowercased() == "z" {
+                if modifiers == .command {
+                    self.performUndo()
+                    return nil
+                }
+                if modifiers == [.command, .shift] {
+                    self.performRedo()
+                    return nil
+                }
+            }
+            return event
         }
     }
 
@@ -240,8 +259,33 @@ final class InkOverlayViewController: NSViewController, @MainActor PaperMarkupVi
 
     override func cancelOperation(_ sender: Any?) { dismissInk() }
 
+    @objc func undo(_ sender: Any?) { performUndo() }
+    @objc func redo(_ sender: Any?) { performRedo() }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        switch menuItem.action {
+        case #selector(undo(_:)): annotationUndoManager.canUndo
+        case #selector(redo(_:)): annotationUndoManager.canRedo
+        default: true
+        }
+    }
+
+    func performUndo() {
+        guard annotationUndoManager.canUndo else { return }
+        annotationUndoManager.undo()
+        updateControls()
+    }
+
+    func performRedo() {
+        guard annotationUndoManager.canRedo else { return }
+        annotationUndoManager.redo()
+        updateControls()
+    }
+
     func clearAnnotations() {
-        applyMarkup(PaperMarkup(bounds: canvasBounds))
+        var empty = PaperMarkup(bounds: canvasBounds)
+        if #available(macOS 27.0, *) { empty.backgroundColor = NSColor.clear.cgColor }
+        applyMarkup(empty)
         annotationUndoManager.removeAllActions()
         updateControls()
     }
@@ -256,28 +300,47 @@ final class InkOverlayViewController: NSViewController, @MainActor PaperMarkupVi
     func paperMarkupViewControllerDidChangeMarkup(_ paperMarkupViewController: PaperMarkupViewController) {
         // PaperKit reports edits asynchronously. A report still in flight when
         // the overlay is dismissed must not register undo on the cleared canvas.
-        guard !dismissed else { return }
-        guard let markup = paperMarkupViewController.markup, markup != lastMarkup else { return }
+        guard !dismissed, let markup = paperMarkupViewController.markup else { return }
+        // Setting `markupController.markup` during undo, redo, resize, or clear
+        // fires this delegate synchronously with a re-stamped PaperMarkup that
+        // is not `==` to the assigned snapshot. Sync `lastMarkup` without
+        // registering a spurious undo/redo entry.
+        if isApplyingMarkup || annotationUndoManager.isUndoing || annotationUndoManager.isRedoing {
+            lastMarkup = markup
+            return
+        }
+        guard markup != lastMarkup else { return }
         if let previous = lastMarkup {
+            // PaperKit delivers edits over XPC rather than AppKit's local event
+            // loop, so wrap each discrete edit in its own closed undo group.
+            annotationUndoManager.beginUndoGrouping()
             annotationUndoManager.registerUndo(withTarget: self) { $0.restoreMarkup(previous) }
             annotationUndoManager.setActionName("Annotation")
+            annotationUndoManager.endUndoGrouping()
         }
         lastMarkup = markup
         updateControls()
     }
 
     private func restoreMarkup(_ markup: PaperMarkup) {
-        if let current = markupController.markup {
+        if let current = lastMarkup ?? markupController.markup {
             annotationUndoManager.registerUndo(withTarget: self) { $0.restoreMarkup(current) }
+            annotationUndoManager.setActionName("Annotation")
         }
         var restored = markup
-        restored.bounds = canvasBounds
+        if restored.bounds != canvasBounds { restored.bounds = canvasBounds }
+        if #available(macOS 27.0, *), restored.backgroundColor != NSColor.clear.cgColor {
+            restored.backgroundColor = NSColor.clear.cgColor
+        }
         applyMarkup(restored)
     }
 
     private func applyMarkup(_ markup: PaperMarkup) {
+        isApplyingMarkup = true
         lastMarkup = markup
         markupController.markup = markup
+        lastMarkup = markupController.markup ?? markup
+        isApplyingMarkup = false
         updateControls()
     }
 
@@ -289,6 +352,26 @@ final class InkOverlayViewController: NSViewController, @MainActor PaperMarkupVi
     isolated deinit {
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor) }
         for observer in undoObservers { NotificationCenter.default.removeObserver(observer) }
+    }
+}
+
+/// PaperKit delivers canvas edits from its out-of-process view extension over
+/// XPC rather than AppKit's local event cycle, so `UndoManager`'s default
+/// `groupsByEvent` leaves undo groups open across strokes and collapses
+/// multiple edits into one undo step. Explicit grouping isolates every edit
+/// while still auto-wrapping any unexpected direct `registerUndo` calls so
+/// they cannot throw when `groupingLevel == 0`.
+private final class AnnotationUndoManager: UndoManager {
+    override init() {
+        super.init()
+        groupsByEvent = false
+    }
+
+    override func registerUndo(withTarget target: Any, selector: Selector, object anObject: Any?) {
+        let needsGroup = groupingLevel == 0
+        if needsGroup { beginUndoGrouping() }
+        super.registerUndo(withTarget: target, selector: selector, object: anObject)
+        if needsGroup { endUndoGrouping() }
     }
 }
 
@@ -315,16 +398,30 @@ enum InkEscapePolicy {
 }
 
 @MainActor
-private final class InkAnnotationView: NSView {
+private final class InkAnnotationView: NSView, NSMenuItemValidation {
     var annotationUndoManager: UndoManager?
     var onLayout: ((CGRect) -> Void)?
     var onWindowChange: ((NSWindow?) -> Void)?
+    var onUndo: (() -> Void)?
+    var onRedo: (() -> Void)?
+    override var acceptsFirstResponder: Bool { true }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         onWindowChange?(window)
     }
 
     override var undoManager: UndoManager? { annotationUndoManager }
+    @objc func undo(_ sender: Any?) { onUndo?() }
+    @objc func redo(_ sender: Any?) { onRedo?() }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        switch menuItem.action {
+        case #selector(undo(_:)): annotationUndoManager?.canUndo == true
+        case #selector(redo(_:)): annotationUndoManager?.canRedo == true
+        default: true
+        }
+    }
+
     override func layout() {
         onLayout?(bounds)
         super.layout()

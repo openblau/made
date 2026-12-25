@@ -72,7 +72,6 @@ enum DroneWorkerProof {
         }
         guard let port else { throw ProofError.failed("worker did not listen") }
         controller.pair(peerID: peerID, host: "127.0.0.1", port: port)
-
         var connectionID: DroneConnectionID?
         for _ in 0..<400 {
             for approval in await service.approvalSummaries() {
@@ -97,8 +96,9 @@ enum DroneWorkerProof {
                         controller: controller, connectionID: connectionID, controllerID: controllerID,
                         service: service, observed: observed, port: port
                     )
-                case "stale-approval":
-                    try await verifyStaleApproval(service: service, port: port)
+                case "stale-approval": try await verifyStaleApproval(service: service, port: port)
+                case "pair-cli":
+                    try await verifyPairCLI(service: service, port: port, workspace: workspace, pins: workerPairingStorage)
                 case "durable-replay":
                     try await verifyDurableWorkerRestart(
                         controller: controller,
@@ -208,6 +208,8 @@ extension DroneWorkerProof {
         let terminalSession = terminal.session
         let terminalConnection = terminal.connection
         let terminalHandler = terminal.handler
+
+        try await verifyPipes(service: service, port: port, workerID: workerID)
 
         let toolTransport = ProofToolTransport(
             controller: controller,
@@ -1062,7 +1064,7 @@ extension DroneWorkerProof {
         throw ProofError.failed("owned process survived cancellation/shutdown")
     }
 
-    private static func connectController(service: DroneWorkerService, port: UInt16) async throws -> ProofController {
+    static func connectController(service: DroneWorkerService, port: UInt16) async throws -> ProofController {
         let identity = DroneIdentityStore(role: .controller, storage: ProofPairingStorage())
         let controllerID = try identity.loadOrCreatePeerID().rawValue
         let transport = DroneLANTransport(
@@ -1343,14 +1345,6 @@ private struct ProofCLIResult: Sendable {
     let output: Data
 }
 
-private struct ProofController {
-    let transport: DroneLANTransport
-    let connectionID: DroneConnectionID
-    let controllerID: UUID
-    let peerID: DronePeerID
-    let observed: ProofObserved
-}
-
 final class ProofObserved: @unchecked Sendable {
     private let lock = NSLock()
     private var storedPort: UInt16?
@@ -1401,7 +1395,7 @@ enum ProofError: Error {
     case failed(String)
 }
 
-private final class ProofTerminalConnection: DroneConnection, @unchecked Sendable {
+final class ProofTerminalConnection: DroneConnection, @unchecked Sendable {
     let peer: DroneAuthenticatedPeer
     private let controller: DroneLANTransport
     private let connectionID: DroneConnectionID
@@ -1415,14 +1409,15 @@ private final class ProofTerminalConnection: DroneConnection, @unchecked Sendabl
         controller: DroneLANTransport,
         connectionID: DroneConnectionID,
         controllerID: UUID,
-        droneID: UUID
+        droneID: UUID,
+        capabilities: [String] = ["terminal.v1"]
     ) {
         self.controller = controller
         self.connectionID = connectionID
         peer = DroneAuthenticatedPeer(
             identityFingerprint: droneID.uuidString,
             hardware: .unknown,
-            hello: DroneHello(selectedVersion: DroneLimits.protocolVersion)
+            hello: DroneHello(capabilities: capabilities, selectedVersion: DroneLimits.protocolVersion)
         )
         (stream, continuation) = AsyncThrowingStream.makeStream()
     }

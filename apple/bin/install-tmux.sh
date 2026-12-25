@@ -89,8 +89,10 @@ build() {
   require_version "$staging/bin/tmux"
 
   mkdir -p "$CACHE_ROOT/bin"
-  install -m 0755 "$staging/bin/tmux" "$TMUX.tmp"
-  mv -f "$TMUX.tmp" "$TMUX"
+  local candidate
+  candidate="$(mktemp "$CACHE_ROOT/bin/.tmux.XXXXXX")"
+  install -m 0755 "$staging/bin/tmux" "$candidate"
+  mv -f "$candidate" "$TMUX"
 }
 
 ensure_built() {

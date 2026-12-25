@@ -9,13 +9,21 @@ final class NativePresentationBoundaryTests: XCTestCase {
         defer { fixtures.close() }
         try await fixtures.prepare()
         for scene in SnapshotScene.allCases {
-            let controller = SnapshotWorkbench(scene: scene, fixtures: fixtures)
-            let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1440, height: 960),
-                                  styleMask: [.borderless], backing: .buffered, defer: false)
-            window.isReleasedWhenClosed = false
-            window.contentView = controller.view
-            controller.view.frame = NSRect(x: 0, y: 0, width: 1440, height: 960)
-            controller.view.layoutSubtreeIfNeeded()
+            let controller = try SnapshotWorkbench(scene: scene, fixtures: fixtures)
+            defer { controller.close() }
+            let split = try XCTUnwrap(controller.window.contentViewController as? NSSplitViewController)
+            let children = split.splitViewItems.flatMap { $0.viewController.children }
+            XCTAssertEqual(split.splitViewItems.count, 3)
+            XCTAssertNotNil(controller.window.toolbar)
+            XCTAssertEqual(split.splitViewItems[2].isCollapsed, scene.inspector == nil)
+            let tabs = Self.views(in: controller.view).compactMap { $0 as? PilotPaneTab }
+            XCTAssertEqual(tabs.count, scene.selection == nil ? 2 : 0)
+            if !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency,
+               !NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast {
+                for tab in tabs {
+                    XCTAssertTrue(tab.subviews.contains { $0 is NSGlassEffectView })
+                }
+            }
             try await Task.sleep(for: .milliseconds(30))
             controller.view.layoutSubtreeIfNeeded()
             let tables = Self.views(in: controller.view).compactMap { $0 as? NSTableView }
@@ -36,9 +44,9 @@ final class NativePresentationBoundaryTests: XCTestCase {
                           "\(scene.rawValue) contains a SwiftUI host: \(names.filter(Self.isForbiddenHost))")
             switch scene {
             case .docker:
-                XCTAssertTrue(controller.children.contains { $0 is DockerViewController })
+                XCTAssertTrue(children.contains { $0 is DockerViewController })
             case .runners:
-                XCTAssertTrue(controller.children.contains { $0 is RunnersViewController })
+                XCTAssertTrue(children.contains { $0 is RunnersViewController })
             case .notes:
                 XCTAssertTrue(names.contains { $0.hasSuffix(".NoteTextView") })
             case .agenticUse:
@@ -47,16 +55,21 @@ final class NativePresentationBoundaryTests: XCTestCase {
                 break
             }
             if scene.inspector != nil {
-                XCTAssertTrue(controller.children.contains { $0 is InspectorViewController },
+                XCTAssertTrue(children.contains { $0 is InspectorViewController },
                               "Inspector scenes must use the production native inspector")
             }
-            for child in controller.children {
-                let frame = controller.view.convert(child.view.bounds, from: child.view)
-                XCTAssertEqual(frame.maxX, controller.view.bounds.maxX, accuracy: 1,
-                               "\(scene.rawValue) must fill the capture width instead of using an intrinsic column width")
+            for item in split.splitViewItems.dropFirst() where !item.isCollapsed {
+                let column = item.viewController.view
+                // Pilot retains hidden pages at their last size. The mounted
+                // page must follow the current column's safe area.
+                let visibleChildren = item.viewController.children.filter { !$0.view.isHiddenOrHasHiddenAncestor }
+                XCTAssertFalse(visibleChildren.isEmpty, "\(scene.rawValue) has an empty visible column")
+                for child in visibleChildren {
+                    let frame = column.convert(child.view.bounds, from: child.view)
+                    XCTAssertEqual(frame.width, column.safeAreaRect.width, accuracy: 1,
+                                   "\(scene.rawValue) must fill its native column")
+                }
             }
-            window.contentView = nil
-            window.close()
         }
     }
 

@@ -234,19 +234,11 @@ final class AgentChatActionButton: NSButton {
     @objc private func performAction() { invoke() }
 }
 
-/// The pane's root: thread background, and Cmd-. for the focused pane.
+/// Route Cmd-. within the focused pane and let the workspace supply its material.
 @MainActor
 final class AgentChatBackgroundView: NSView {
     /// Returns true when Cmd-. stopped something.
     var onStopShortcut: () -> Bool = { false }
-
-    override init(frame frameRect: NSRect) {
-        super.init(frame: frameRect)
-        wantsLayer = true
-        updateBackground()
-    }
-
-    required init?(coder: NSCoder) { nil }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         // Only the pane holding focus answers, so split chats never stop each other.
@@ -255,17 +247,6 @@ final class AgentChatBackgroundView: NSView {
             return true
         }
         return super.performKeyEquivalent(with: event)
-    }
-
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        updateBackground()
-    }
-
-    private func updateBackground() {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = PilotPageCard.fillColor.cgColor
-        }
     }
 }
 
@@ -330,7 +311,7 @@ final class AgentChatTabBadge: NSView {
             label.stringValue = agent.displayName
             tint = AgenticUseModelPalette.providerColor(for: agent.provider).withAlphaComponent(0.15)
             updateBackground()
-            if session?.phase == .prompting { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
+            if session?.isWorking == true { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
         } onChange: { [weak self] in
             Task { @MainActor in
                 guard let self, self.generation == current, self.window != nil else { return }

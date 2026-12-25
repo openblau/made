@@ -1,0 +1,63 @@
+import Darwin
+import Foundation
+
+extension DroneWorkerProof {
+    /// A pipe over the encrypted connection: refused without the terminal
+    /// permission, unchanged bytes both ways, and ended by a revocation.
+    static func verifyPipes(service: DroneWorkerService, port: UInt16, workerID: UUID) async throws {
+        let peer = try await connectController(service: service, port: port)
+        defer { peer.transport.stop() }
+        let connection = ProofTerminalConnection(
+            controller: peer.transport, connectionID: peer.connectionID, controllerID: peer.controllerID, droneID: workerID,
+            capabilities: DroneProtocol.supportedCapabilities
+        )
+        let client = DroneRemoteTerminalClient(droneID: workerID, controllerID: peer.controllerID, connection: connection)
+        peer.observed.onEnvelope = { connection.yield($0) }
+        let handler = Task { while let envelope = try? await connection.receive() { await client.handle(envelope) } }
+        defer { handler.cancel() }
+
+        try await service.grantController(peer.controllerID, permissions: .jobs)
+        do {
+            _ = try await DronePipe.output(of: "echo denied", endpoint: { client })
+            throw ProofError.failed("a pipe ran without the terminal permission")
+        } catch DroneRemoteTerminalError.remote("unauthorized") {}
+
+        try await service.grantController(peer.controllerID, permissions: .terminal)
+        let bytes = Data((0 ..< 5_000_000).map { UInt8(truncatingIfNeeded: ($0 &* 2_654_435_761) >> 7) })
+        let started = ContinuousClock.now
+        let echoed = try await DronePipe.output(of: "head -c \(bytes.count)", input: bytes, limit: bytes.count, endpoint: { client })
+        expect(echoed == bytes, "a pipe changed bytes")
+        print("pipe: 5 MB each way in \(ContinuousClock.now - started)")
+
+        // Streams share what may be on its way at once; none may hold up another.
+        let copying = ContinuousClock.now
+        try await withThrowingTaskGroup(of: Data.self) { group in
+            for _ in 0 ..< 5 {
+                group.addTask {
+                    let copies = Data((0 ..< 3).flatMap { _ in bytes })
+                    return try await DronePipe.output(of: "head -c \(copies.count) | wc -c", input: copies, limit: 100, endpoint: { client })
+                }
+            }
+            for try await count in group {
+                expect(String(decoding: count, as: UTF8.self).contains("15000000"), "a parallel pipe lost bytes")
+            }
+        }
+        print("pipe: 75 MB through 5 pipes in \(ContinuousClock.now - copying)")
+
+        let pipe = try await DronePipe.open("echo $$; exec sleep 300", endpoint: { client })
+        let line = try await pipe.read().map { String(decoding: $0, as: UTF8.self) } ?? ""
+        guard let program = pid_t(line.trimmingCharacters(in: .whitespacesAndNewlines)) else { throw ProofError.failed("no pipe output") }
+        expect(kill(program, 0) == 0, "the pipe's program is not running")
+        await service.revokeControllerGrants(peer.controllerID, permissions: .terminal)
+        for _ in 0 ..< 200 where kill(program, 0) == 0 { try await Task.sleep(for: .milliseconds(25)) }
+        expect(kill(program, 0) != 0, "a revoked controller's program kept running")
+    }
+}
+
+struct ProofController {
+    let transport: DroneLANTransport
+    let connectionID: DroneConnectionID
+    let controllerID: UUID
+    let peerID: DronePeerID
+    let observed: ProofObserved
+}

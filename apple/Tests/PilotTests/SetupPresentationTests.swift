@@ -6,6 +6,23 @@ import XCTest
 /// Render the native setup hierarchy with live checks disabled. The fixture
 /// uses isolated preferences and cannot probe tools or request permissions.
 final class SetupPresentationTests: XCTestCase {
+    /// A Mac without a Retina display draws windows at half the size captures
+    /// ask for. Asking for more than this display has shows the same problem.
+    @MainActor
+    func testCaptureFillsTheImageOnAnyDisplay() async throws {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 240, height: 160),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let label = NSTextField(labelWithString: "■■■■■■■■■■■■■■■■■■■■■■■■")
+        label.frame = NSRect(x: 0, y: 40, width: 240, height: 60)
+        label.font = .systemFont(ofSize: 50)
+        window.contentView?.addSubview(label)
+        let png = try await SnapshotCapture.png(window, scale: 4)
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(data: png))
+        XCTAssertEqual([bitmap.pixelsWide, bitmap.pixelsHigh], [960, 640])
+    }
+
     @MainActor
     func testSetupPagesRenderInBothAppearances() async throws {
         let suite = "SetupPresentationTests.\(UUID().uuidString)"
@@ -34,15 +51,11 @@ final class SetupPresentationTests: XCTestCase {
                 content.frame = window.contentLayoutRect
                 content.layoutSubtreeIfNeeded()
                 try await Task.sleep(for: .milliseconds(100))
-                content.displayIfNeeded()
-                let bitmap = try XCTUnwrap(content.bitmapImageRepForCachingDisplay(in: content.bounds))
-                content.cacheDisplay(in: content.bounds, to: bitmap)
-                let image = NSImage(size: content.bounds.size)
-                image.addRepresentation(bitmap)
+                let png = try await SnapshotCapture.png(window)
                 XCTAssertEqual(content.bounds.size, size)
                 XCTAssertFalse(containsHostingView(content), "Setup must not embed a SwiftUI hosting hierarchy")
                 XCTAssertFalse(containsHostingController(controller), "Setup must not embed a SwiftUI hosting controller")
-                let attachment = XCTAttachment(image: image)
+                let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
                 attachment.name = "Setup-\(step)-\(appearanceName.rawValue)"
                 attachment.lifetime = .keepAlways
                 add(attachment)

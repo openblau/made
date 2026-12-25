@@ -21,6 +21,14 @@ struct DroneRegistryPersistence {
         directoryURL.appendingPathComponent("tailscale-hosts.json")
     }
 
+    var droneIdentityDirectoryURL: URL {
+        directoryURL.appendingPathComponent("drone-identity", isDirectory: true)
+    }
+
+    var dronePairingsDirectoryURL: URL {
+        directoryURL.appendingPathComponent("drone-pairings", isDirectory: true)
+    }
+
     static func production() -> DroneRegistryPersistence {
         let fileManager = FileManager.default
         let appSupport = (try? fileManager.url(
@@ -80,5 +88,136 @@ struct DroneRegistryPersistence {
         return order == .orderedSame
             ? lhs.id.uuidString < rhs.id.uuidString
             : order == .orderedAscending
+    }
+}
+
+extension DroneStore {
+    /// One command for a new, outdated, or restricted Drone: `brew install` also
+    /// upgrades, and enrolling through `setup` allows terminals and pairs.
+    static func autoPairCommand(token: String) -> String {
+        "brew update && brew install joeblau/hb/drone && drone setup --yes --enroll \(token)"
+    }
+
+    func autoPairCommand() throws -> String {
+        Self.autoPairCommand(token: try fleetEnrollmentToken())
+    }
+
+    func fleetEnrollmentToken() throws -> String {
+        let token = try transport.fleetEnrollmentToken()
+        applyDiscoveredCandidates(discovery.candidates)
+        return token
+    }
+
+    func rotateFleetEnrollmentToken() throws -> String {
+        let token = try transport.rotateFleetEnrollmentToken()
+        clearForgottenDiscoverySuppression()
+        applyDiscoveredCandidates(discovery.candidates)
+        return token
+    }
+
+    var activeFleetTag: String? {
+        transport.activeFleetTag()
+    }
+
+    func resolveManualAddress(
+        host rawHost: String,
+        portText rawPort: String
+    ) throws -> DroneResolvedEndpoint {
+        let trimmedHost = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedPort = rawPort.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedHost.isEmpty else {
+            throw DroneRegistryError.invalidEndpoint
+        }
+
+        if trimmedPort.isEmpty {
+            do {
+                return try DroneTailscaleResolver.resolve(
+                    trimmedHost,
+                    defaultPort: DroneTailscaleResolver.defaultPort,
+                    tailnetDomain: tailnetDomain
+                )
+            } catch {
+                throw DroneRegistryError.invalidEndpoint
+            }
+        }
+
+        guard trimmedPort.utf8.count <= 5,
+              trimmedPort.utf8.allSatisfy({ (48 ... 57).contains($0) }),
+              !(trimmedPort.count > 1 && trimmedPort.hasPrefix("0")),
+              let explicitPort = UInt16(trimmedPort),
+              explicitPort > 0
+        else {
+            throw DroneRegistryError.invalidEndpoint
+        }
+
+        do {
+            let resolved = try DroneTailscaleResolver.resolve(
+                trimmedHost,
+                defaultPort: explicitPort,
+                tailnetDomain: tailnetDomain
+            )
+            guard resolved.port == explicitPort else {
+                throw DroneRegistryError.invalidEndpoint
+            }
+            return resolved
+        } catch let error as DroneRegistryError {
+            throw error
+        } catch {
+            throw DroneRegistryError.invalidEndpoint
+        }
+    }
+}
+
+/// Non-isolated `DroneToolTransport` wrapper over `DroneRemoteTerminalClient` so
+/// synchronous metadata reads in `DroneToolClient.init` never violate actor isolation.
+struct DroneStoreToolTransport: DroneToolTransport {
+    let authenticatedControllerID: UUID
+    let authenticatedDroneID: UUID
+    let capabilities: Set<String>
+    private let client: DroneRemoteTerminalClient
+
+    init(
+        droneID: UUID,
+        controllerID: UUID,
+        capabilities: Set<String>,
+        client: DroneRemoteTerminalClient
+    ) {
+        self.authenticatedControllerID = controllerID
+        self.authenticatedDroneID = droneID
+        self.capabilities = capabilities
+        self.client = client
+    }
+
+    func perform(
+        _ request: DroneEnvelope
+    ) async throws -> AsyncThrowingStream<DroneEnvelope, any Error> {
+        try await client.perform(request)
+    }
+}
+
+/// Serializes git bundle creation and `refs/sync/<workspace_id>` updates off `@MainActor`.
+actor DroneGitBundleSyncExecutor {
+    private let planner: DroneGitBundleSyncPlanner
+
+    init(planner: DroneGitBundleSyncPlanner) {
+        self.planner = planner
+    }
+
+    func planSync(
+        repoURL: URL,
+        workspaceId: String,
+        compression: DroneBundleCompression,
+        forceFullBundle: Bool
+    ) throws -> DroneGitBundleSyncPlan {
+        try planner.planSync(
+            repoURL: repoURL,
+            workspaceId: workspaceId,
+            compression: compression,
+            forceFullBundle: forceFullBundle
+        )
+    }
+
+    func recordAckedSync(repoURL: URL, workspaceId: String, tip: String) throws {
+        try planner.recordAckedSync(repoURL: repoURL, workspaceId: workspaceId, tip: tip)
     }
 }

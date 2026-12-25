@@ -84,18 +84,62 @@ struct NativeAgentChatPresentationTests {
         }
     }
 
-    @Test("The bottom composer grows, stays usable in split panes, and sends into the conversation", arguments: [160, 280, 560, 1_000])
+    @Test("Run on sits in the window toolbar, not the composer, and survives reselecting the pane")
+    func runTargetToolbar() throws {
+        let name = "NativeAgentChatPresentationTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let pane = Pane(kind: .agentChat)
+        let session = AgentChatSession(paneID: pane.id, agent: .kimi, workingDirectory: nil, defaults: defaults)
+        let controller = AgentChatPaneViewController(pane: pane, session: session)
+        defer { controller.closePane() }
+        #expect(!descendants(of: controller.view).contains { $0 is DroneRunTargetButton })
+        for _ in 0..<2 {
+            let toolbar = controller.makeToolbarView()
+            #expect(descendants(of: toolbar).contains { $0 === controller.runTargetButton })
+            #expect(toolbar.fittingSize.width > 60 && toolbar.fittingSize.width <= 200)
+            #expect(controller.runTargetButton.title == "Local")
+        }
+        for (smart, title) in [(false, "mini"), (true, "Smart · mini")] {
+            let run = AgentChatDroneRun(paneID: pane.id, target: .init(id: UUID(), name: "mini", isSmart: smart), endpoint: { nil })
+            session.move(to: run)
+            controller.runTargetButton.refresh()
+            #expect(controller.runTargetButton.title == title)
+            #expect(AgentChatPaneStore.drone(for: pane.id, defaults: defaults) == run.target)
+        }
+    }
+
+    @Test("Claude stays on this Mac while the menu shows where its commands run")
+    func claudeRoute() throws {
+        let pane = Pane(kind: .agentChat)
+        let session = AgentChatSession(paneID: pane.id, agent: .claude, workingDirectory: nil)
+        let controller = AgentChatPaneViewController(pane: pane, session: session)
+        defer {
+            controller.closePane()
+            TerminalRunTargetStore.remove(paneID: pane.id)
+        }
+        TerminalRunTargetStore.setRoute((UUID(), "mini"), paneID: pane.id)
+        controller.runTargetButton.refresh()
+        #expect(controller.runTargetButton.title == "mini" && session.remote == nil)
+        TerminalRunTargetStore.setRoute(nil, paneID: pane.id)
+        controller.runTargetButton.refresh()
+        #expect(controller.runTargetButton.title == "Local")
+    }
+
+    @Test("The bottom composer grows, stays usable in split panes, and sends into the conversation", arguments: [160, 280, 560, 710, 1_000])
     func composerLayoutAndConversation(width: Int) async throws {
         let name = "NativeAgentChatPresentationTests.\(UUID().uuidString)"
         let defaults = try #require(UserDefaults(suiteName: name))
         defer { defaults.removePersistentDomain(forName: name) }
+        let agent: ChatAgent = width == 710 ? .codex : .claude
+        let model = agent == .codex ? "Codex" : "Opus 5.5"
         let launch = ACPConnection.LaunchConfiguration(
             executable: URL(fileURLWithPath: "/bin/sh"),
             arguments: ["-c", #"""
             read -r _
             printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":false}}}'
             read -r _
-            printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"composer","models":{"currentModelId":"m","availableModels":[{"modelId":"m","name":"Opus 5.5"}]}}}'
+            printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"composer","models":{"currentModelId":"m","availableModels":[{"modelId":"m","name":"\#(model)"}]}}}'
             read -r _
             printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"composer","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"The composer keeps your conversation above the draft.\n\n- Choose an agent from the lower right.\n- Press **Return** to send, or **Option-Return** for a new line."}}}}'
             printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
@@ -103,15 +147,16 @@ struct NativeAgentChatPresentationTests {
             """#], environment: [:], currentDirectory: FileManager.default.temporaryDirectory
         )
         let pane = Pane(kind: .agentChat)
-        let session = AgentChatSession(paneID: pane.id, agent: .claude, workingDirectory: NSTemporaryDirectory(),
+        let session = AgentChatSession(paneID: pane.id, agent: agent, workingDirectory: "/Projects/Orbit",
                                        defaults: defaults, resolveLaunch: { _, _ in .success(launch) })
         let controller = AgentChatPaneViewController(pane: pane, session: session)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: width, height: 720),
                               styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        window.appearance = NSAppearance(named: .darkAqua)
-        window.contentViewController = controller
+        SnapshotCapture.mountPane(controller, in: window)
         window.setContentSize(NSSize(width: width, height: 720))
+        window.animationBehavior = .none
+        window.orderBack(nil)
         defer { controller.closePane(); session.shutDown(); window.close() }
         controller.updatePresentation(isActive: true, isSelected: true)
         let views = descendants(of: controller.view)
@@ -124,6 +169,14 @@ struct NativeAgentChatPresentationTests {
         controller.view.layoutSubtreeIfNeeded()
         #expect(table.numberOfRows == 0, "Empty-state guidance must not become a copyable conversation row")
         #expect(!send.isEnabled)
+        let glass = try #require(card.subviews.compactMap { $0 as? PilotGlassView }.first)
+        #expect(glass.frame == card.bounds)
+        #expect(!composer.drawsBackground && !scroll.drawsBackground)
+        if #available(macOS 26, *), !NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency,
+           !NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast {
+            #expect(glass.subviews.contains { $0 is NSGlassEffectView })
+        }
+        try await capture(controller.view, name: "agent-composer-\(width)-empty")
         let originalHeight = card.bounds.height
         func draft(_ text: String) {
             composer.string = text
@@ -132,6 +185,7 @@ struct NativeAgentChatPresentationTests {
         }
         draft((0..<80).map { "Draft line \($0)" }.joined(separator: "\n"))
         #expect(card.bounds.height > originalHeight)
+        #expect(glass.frame == card.bounds)
         #expect(card.bounds.height < 340, "Long drafts must leave room for the conversation")
         #expect(composer.bounds.height > scroll.contentSize.height)
         draft("Hello")
@@ -143,7 +197,7 @@ struct NativeAgentChatPresentationTests {
                 "Stop exists but stays hidden while nothing runs")
         let trigger = try #require(views.compactMap { $0 as? AgentModelTriggerButton }.first)
         if width <= 160 { #expect(trigger.compact && trigger.label.isHidden, "Narrow composers show the provider mark alone") }
-        if width >= 560 { #expect(!trigger.compact && trigger.label.stringValue == "Opus 5.5") }
+        if width >= 560 { #expect(!trigger.compact && trigger.label.stringValue == model) }
         for identifier in ["agent-chat.agent", "agent-chat.conversation-menu", "agent-chat.attach", "agent-chat.send",
                            "agent-chat.stop"] {
             let control = try #require(views.first { $0.accessibilityIdentifier() == identifier })
@@ -157,7 +211,7 @@ struct NativeAgentChatPresentationTests {
         let transcript = try #require(table.enclosingScrollView)
         #expect(controller.view.convert(transcript.bounds, from: transcript).minY >= cardFrame.maxY)
         #expect(cardFrame.minX >= 12 && cardFrame.minY >= 12)
-        try capture(controller.view, name: "agent-composer-\(width)-draft")
+        try await capture(controller.view, name: "agent-composer-\(width)-draft")
         send.performClick(nil)
         try await waitUntil { session.phase == .ready && table.numberOfRows == 2 && composer.string.isEmpty }
         #expect(!send.isEnabled)
@@ -170,7 +224,7 @@ struct NativeAgentChatPresentationTests {
             #expect(answerText.enclosingScrollView?.contentView.bounds.minY == 0,
                     "A short wrapped response must show its first line without inner scrolling")
         }
-        try capture(controller.view, name: "agent-composer-\(width)-conversation")
+        try await capture(controller.view, name: "agent-composer-\(width)-conversation")
     }
 
     @Test("Return submits and Option-Return keeps a multiline draft")
@@ -263,15 +317,10 @@ struct NativeAgentChatPresentationTests {
         try #require(predicate())
     }
 
-    private func capture(_ view: NSView, name: String) throws {
-        guard let destination = ProcessInfo.processInfo.environment["MADE_TOOL_REVIEW_OUTPUT"] else { return }
-        let output = URL(fileURLWithPath: destination)
-        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
-        view.layoutSubtreeIfNeeded()
-        view.displayIfNeeded()
-        let bitmap = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
-        view.effectiveAppearance.performAsCurrentDrawingAppearance { view.cacheDisplay(in: view.bounds, to: bitmap) }
-        try #require(bitmap.representation(using: .png, properties: [:])).write(to: output.appendingPathComponent(name + ".png"))
+    private func capture(_ view: NSView, name: String) async throws {
+        let directory = ProcessInfo.processInfo.environment["MADE_TOOL_REVIEW_OUTPUT"].map { URL(fileURLWithPath: $0) }
+        if let directory { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true) }
+        try await SnapshotCapture.writeBoth(try #require(view.window), to: directory, name: name, attach: true)
     }
 
     private func key(code: UInt16, characters: String, flags: NSEvent.ModifierFlags = []) throws -> NSEvent {

@@ -39,6 +39,10 @@ struct AgentSessionConfigTests {
         Expected(agent: .cursor, optionIDs: ["mode", "model"],
                  model: ("grok-4.7[context=256k,reasoning_effort=high,fast=true]", "grok-4.7", 47),
                  thoughtLevel: nil, mode: ("mode", "agent", 3), fastID: nil, legacyModels: 47, legacyModes: 3),
+        Expected(agent: .gemini, optionIDs: ["model", "thought_level", "mode"],
+                 model: ("gemini-4-neon", "Gemini 4 Neon", 8),
+                 thoughtLevel: ("thought_level", "high", ["low", "medium", "high", "xhigh"]),
+                 mode: ("mode", "default", 4), fastID: nil, legacyModels: 20, legacyModes: 4),
     ]
 
     @Test("Every agent's real session/new result parses", arguments: expectations)
@@ -60,9 +64,6 @@ struct AgentSessionConfigTests {
         #expect(config.fast?.id == expected.fastID)
         #expect(config.legacyModels?.choices.count == expected.legacyModels)
         #expect(config.legacyModes?.choices.count == expected.legacyModes)
-        // The compatibility accessors still read the model option.
-        #expect(ACPSessionResult.modelName(try ACPProbeFixtures.result(expected.agent)) == expected.model.name)
-        #expect(try ACPModelState(ACPProbeFixtures.result(expected.agent))?.currentID == expected.model.current)
     }
 
     @Test

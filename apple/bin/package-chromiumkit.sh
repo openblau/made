@@ -280,12 +280,19 @@ merge_resource_tree() {
   local arm_paths x64_paths arm_file relative
   local arm_snapshot="$arm_tree/v8_context_snapshot.arm64.bin"
   local x64_snapshot="$x64_tree/v8_context_snapshot.x86_64.bin"
+  local arm_webui_cache="$arm_tree/webui_code_cache.arm64.pak"
+  local x64_webui_cache="$x64_tree/webui_code_cache.x86_64.pak"
+  local arm_webui_count x64_webui_count
   arm_paths="$(mktemp "${TMPDIR:-/tmp}/chromium-arm-resources.XXXXXX")"
   x64_paths="$(mktemp "${TMPDIR:-/tmp}/chromium-x64-resources.XXXXXX")"
 
-  find "$arm_tree" -type f ! -name 'v8_context_snapshot.*.bin' -print |
+  find "$arm_tree" -type f \
+    ! -name 'v8_context_snapshot.*.bin' \
+    ! -name 'webui_code_cache.*.pak' -print |
     sed "s#^$arm_tree/##" | LC_ALL=C sort > "$arm_paths"
-  find "$x64_tree" -type f ! -name 'v8_context_snapshot.*.bin' -print |
+  find "$x64_tree" -type f \
+    ! -name 'v8_context_snapshot.*.bin' \
+    ! -name 'webui_code_cache.*.pak' -print |
     sed "s#^$x64_tree/##" | LC_ALL=C sort > "$x64_paths"
   cmp "$arm_paths" "$x64_paths" >/dev/null ||
     fail "CEF common Resources file sets differ between architectures"
@@ -294,7 +301,8 @@ merge_resource_tree() {
     cmp "$arm_file" "$x64_tree/$relative" >/dev/null ||
       fail "CEF common Resource differs: $relative"
   done < <(find "$arm_tree" -type f \
-    ! -name 'v8_context_snapshot.*.bin' -print | LC_ALL=C sort)
+    ! -name 'v8_context_snapshot.*.bin' \
+    ! -name 'webui_code_cache.*.pak' -print | LC_ALL=C sort)
   rm -f "$arm_paths" "$x64_paths"
 
   [[ -f "$arm_snapshot" && -f "$x64_snapshot" ]] ||
@@ -306,6 +314,20 @@ merge_resource_tree() {
       -name 'v8_context_snapshot.*.bin' | wc -l | tr -d ' ')" == 1 ]] ||
     fail "x86_64 CEF Resources contain unexpected V8 snapshots"
   cp "$x64_snapshot" "$arm_tree/"
+
+  arm_webui_count="$(find "$arm_tree" -type f \
+    -name 'webui_code_cache.*.pak' | wc -l | tr -d ' ')"
+  x64_webui_count="$(find "$x64_tree" -type f \
+    -name 'webui_code_cache.*.pak' | wc -l | tr -d ' ')"
+  if [[ "$arm_webui_count" != 0 || "$x64_webui_count" != 0 ]]; then
+    [[ -f "$arm_webui_cache" && -f "$x64_webui_cache" ]] ||
+      fail "CEF architecture-specific WebUI code caches are missing"
+    [[ "$arm_webui_count" == 1 ]] ||
+      fail "arm64 CEF Resources contain unexpected WebUI code caches"
+    [[ "$x64_webui_count" == 1 ]] ||
+      fail "x86_64 CEF Resources contain unexpected WebUI code caches"
+    cp "$x64_webui_cache" "$arm_tree/"
+  fi
 }
 
 validate_versioned_framework() {
@@ -478,9 +500,9 @@ build_release() {
   maximum_installed_bytes="$(jq -r \
     '.artifact.maximumInstalledBytes' "$PERFORMANCE_BUDGETS")"
   (( archive_bytes <= maximum_archive_bytes )) ||
-    fail "runtime archive exceeds its compressed-size budget"
+    fail "runtime archive ($archive_bytes bytes) exceeds its compressed-size budget ($maximum_archive_bytes bytes); installed bytes: $installed_bytes"
   (( installed_bytes <= maximum_installed_bytes )) ||
-    fail "runtime exceeds its installed-size budget"
+    fail "runtime ($installed_bytes bytes) exceeds its installed-size budget ($maximum_installed_bytes bytes); compressed bytes: $archive_bytes"
   release_id="$(jq -r '.releaseID' "$MANIFEST")"
   release_path="$output/$RELEASE_METADATA"
   jq -nS \

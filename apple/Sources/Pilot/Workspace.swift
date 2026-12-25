@@ -160,6 +160,10 @@ enum TerminalFastCommandStore {
         return trimmed.isEmpty ? nil : trimmed
     }
 
+    static func executableCommand(for paneID: UUID) -> String? {
+        executableCommand(from: command(for: paneID))
+    }
+
     static func preferenceKey(for paneID: UUID) -> String {
         keyPrefix + paneID.uuidString.lowercased()
     }
@@ -190,14 +194,26 @@ enum PersistentTerminalSession {
         "/usr/bin/tmux",
     ]
 
+    /// Server-scoped options run before `new-session` so the first attaching client
+    /// inherits `hyperlinks` (tmux strips OSC 8 hyperlinks without it). Slot `[99]`
+    /// stays idempotent without overwriting the user's lower-indexed rules.
+    static let serverOptions = [
+        "start-server", ";", "set-option", "-sq", "terminal-features[99]", "*:hyperlinks", ";",
+    ]
+    static let sessionOptions = [
+        ";", "set-option", "status", "off", ";", "set-option", "mouse", "on",
+        ";", "set-environment", "-gu", "NO_COLOR", ";", "set-environment", "-u", "NO_COLOR",
+        ";", "set-environment", "COLORTERM", "truecolor",
+    ]
+
     /// The command Ghostty launches for a local pane: one tmux client that
     /// attaches to the pane's session, creating it first if needed.
     ///
     /// Ghostty runs it in place of an interactive shell, so the user's shell
     /// startup files run once (in the tmux pane) rather than twice. The
-    /// session options ride the same client invocation as a `\;` chain, so a
-    /// new terminal costs one tmux process instead of seven.
-    static func bootstrapCommand(sessionName: String, workingDirectory: String?) -> String? {
+    /// server and session options ride the same client invocation as a `\;`
+    /// chain, so a new terminal costs one tmux process instead of several.
+    static func bootstrapCommand(sessionName: String, workingDirectory: String?, paneID: UUID? = nil) -> String? {
         guard let tmuxPath = tmuxExecutablePath() else { return nil }
         let name = shellEscape(sessionName)
         // `-c` only applies when the session is created; `-A` attaches an
@@ -211,13 +227,11 @@ enum PersistentTerminalSession {
         // would make tmux refuse to attach as a nested client.
         // No leading `exec`: Ghostty on macOS already runs the command as
         // `bash -c "exec -l <command>"`.
-        return "env -u NO_COLOR -u TMUX \(shellEscape(tmuxPath)) new-session -A -s \(name)\(directory)"
-            + " -e COLORTERM=truecolor"
-            + " \\; set-option status off"
-            + " \\; set-option mouse on"
-            + " \\; set-environment -gu NO_COLOR"
-            + " \\; set-environment -u NO_COLOR"
-            + " \\; set-environment COLORTERM truecolor"
+        let serverPrefix = serverOptions.map(shellEscape).joined(separator: " ")
+        let sessionSuffix = sessionOptions.map(shellEscape).joined(separator: " ")
+        return "env -u NO_COLOR -u TMUX \(shellEscape(tmuxPath)) \(serverPrefix)"
+            + " new-session -A -s \(name)\(directory) -e COLORTERM=truecolor"
+            + (paneID.map { CommandRouteTools.environment(paneID: $0) } ?? [:]).sorted { $0.key < $1.key }.map { " -e " + shellEscape("\($0.key)=\($0.value)") }.joined() + " \(sessionSuffix)"
     }
 
     static func closeSession(sessionName: String) async -> Bool {
@@ -398,7 +412,7 @@ enum PersistentTerminalSession {
             _ = try await ProcessRunner.run(
                 ProcessInvocation(
                     executableURL: URL(fileURLWithPath: tmuxPath),
-                    arguments: ["send-keys", "-t", sessionName] + keys,
+                    arguments: ["send-keys", "-t", "=\(sessionName):"] + keys,
                     timeout: .seconds(2),
                     standardOutputLimit: 1_024,
                     standardErrorLimit: 4_096
@@ -419,7 +433,7 @@ enum PersistentTerminalSession {
             _ = try await ProcessRunner.run(
                 ProcessInvocation(
                     executableURL: URL(fileURLWithPath: tmuxPath),
-                    arguments: ["send-keys", "-l", "-t", sessionName, "--", text],
+                    arguments: ["send-keys", "-l", "-t", "=\(sessionName):", "--", text],
                     timeout: .seconds(2),
                     standardOutputLimit: 1_024,
                     standardErrorLimit: 4_096
@@ -834,7 +848,10 @@ final class Pane {
     /// Deletions perform it only after their save succeeds: a rollback cannot
     /// revive tmux, a fast command, an agent chat, or a capture session (#438).
     func prepareRuntimeTeardown() -> PaneRuntimeTeardown {
-        PaneRuntimeTeardown(paneID: id, kind: kind, terminalSession: kind.isTerminalTool ? terminalSession : nil)
+        PaneRuntimeTeardown(
+            paneID: id, kind: kind, terminalSession: kind.isTerminalTool ? terminalSession : nil,
+            parkedLocalSessionName: TerminalRunTargetStore.hasParkedLocalSession(paneID: id) ? persistentSessionName : nil
+        )
     }
 
     /// Suspends window-bound resources without destroying terminal execution.
@@ -848,7 +865,7 @@ final class Pane {
         Self.stopRuntimeResources(paneID: id, kind: kind, isDestructive: false)
     }
 
-    fileprivate static func stopRuntimeResources(paneID: UUID, kind paneKind: PaneKind, isDestructive: Bool) {
+    static func stopRuntimeResources(paneID: UUID, kind paneKind: PaneKind, isDestructive: Bool) {
         MainActor.assumeIsolated {
             switch paneKind {
             case .device, .simulator:
@@ -863,31 +880,14 @@ final class Pane {
             case .terminal, .agentChat:
                 if isDestructive {
                     TerminalFastCommandStore.removeCommand(for: paneID)
+                    TerminalRunTargetStore.remove(paneID: paneID)
+                    CommandRouter.shared.setDestination(nil, paneID: paneID)
                     AgentChatRegistry.shared.remove(paneID: paneID)
                 }
             case .browser, .editor:
                 break
             }
         }
-    }
-}
-
-/// A deleted pane's runtime, held by identifier rather than model so it stays
-/// valid after the save. Dropped unperformed when the save fails (#438).
-struct PaneRuntimeTeardown {
-    let paneID: UUID
-    let kind: PaneKind
-    fileprivate let terminalSession: (any PilotTerminalSession)?
-
-    @MainActor
-    func perform() {
-        // A placeholder may have started discovery while browsing device lists.
-        NewTabProbes.release(paneID: paneID, keeping: nil)
-        if let terminalSession {
-            TerminalSessionProvider.shared.invalidate(paneID: paneID, session: terminalSession)
-            Task { _ = await terminalSession.close() }
-        }
-        Pane.stopRuntimeResources(paneID: paneID, kind: kind, isDestructive: true)
     }
 }
 

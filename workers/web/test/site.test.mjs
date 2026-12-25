@@ -37,16 +37,16 @@ test('the built landing page renders every product section and download', async 
   assert.match(html, />Download for macOS<\/span>/);
   assert.match(html, />Download for iOS<\/span>/);
   assert.match(html, />Download for iPad<\/span>/);
-  assert.match(html, /href="https:\/\/github\.com\/joeblau\/made\/blob\/main\/docs\/drone-rollout\.md#quick-bootstrap-one-step"/);
+  assert.match(html, /href="https:\/\/github\.com\/openblau\/made\/blob\/main\/docs\/drone-rollout\.md#quick-bootstrap-one-step"/);
   assert.match(html, /class="site-footer__wordmark" aria-hidden="true">made<span>\.<\/span>/);
   assert.match(html, /href="https:\/\/testflight\.apple\.com\/join\/Q2G2q5ts"/);
   assert.match(html, /href="https:\/\/testflight\.apple\.com\/join\/NsVkk4Rq"/);
   assert.match(html, /<dialog class="qr-dialog" data-qr-dialog/);
   assert.equal((html.match(/data-qr-code="/g) ?? []).length, 2);
   assert.equal((html.match(/<title>QR Code<\/title>/g) ?? []).length, 2);
-  assert.match(html, /href="https:\/\/github\.com\/joeblau\/made"/);
+  assert.match(html, /href="https:\/\/github\.com\/openblau\/made"/);
   assert.match(html, /href="https:\/\/x\.com\/joeblau"/);
-  assert.match(html, /href="https:\/\/github\.com\/joeblau\/made\/releases\/latest"/);
+  assert.match(html, /href="https:\/\/github\.com\/openblau\/made\/releases\/latest"/);
   assert.match(html, /macOS 26\+/);
   assert.match(html, /data-theme-toggle/);
   assert.match(html, /src="\/made\/theme-init\.js"/);
@@ -209,7 +209,7 @@ test('the landing page marks glass surfaces and ships the renderer license', asy
     assert.equal(cards?.length, count, name);
   }
   assert.match(html, /class="site-header__inner" data-glass="bar"/);
-  assert.match(html, /data-glass="button"[^>]*href="https:\/\/github\.com\/joeblau\/made"/);
+  assert.match(html, /data-glass="button"[^>]*href="https:\/\/github\.com\/openblau\/made"/);
   assert.match(html, /class="downloads__panel" data-glass="sky"/);
   assert.match(await readFile(`${dist}licenses/liquid-glass.txt`, 'utf8'), /MIT License/);
 });
@@ -237,12 +237,9 @@ test('Three.js, glass and optional interactions stay out of the critical script 
   }
 });
 
-test('unreachable React client output stays out of both JavaScript transfer budgets', async () => {
+test('build-time-only QR rendering emits no React client', async () => {
   const { analyzeScripts } = await import('../scripts/script-graph.mjs');
   const graph = await analyzeScripts(dist, '/made', { compress: false });
   const clients = graph.unreferenced.files.filter(({ url }) => /\/client\.[\w-]+\.js$/.test(url));
-  assert.equal(clients.length, 1, 'the build-time-only React integration emits one unreachable client');
-  for (const group of [graph.initial, graph.deferred]) {
-    assert.ok(!group.files.some(({ url }) => url === clients[0].url));
-  }
+  assert.equal(clients.length, 0);
 });

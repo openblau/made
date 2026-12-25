@@ -302,6 +302,7 @@ final class WorkspaceStore {
 
     func togglePin(_ workspace: Workspace) {
         let remaining = workspaces.filter { $0.id != workspace.id }
+        let unpinnedIDsBeforeToggle = unpinnedWorkspaceIDs
 
         workspace.isPinned.toggle()
 
@@ -314,16 +315,14 @@ final class WorkspaceStore {
             // a list they arranged deliberately.
             pinned.append(workspace)
         } else {
-            // Unpinning surfaces it at the top of the unpinned section, where
-            // it stays in easy reach right after leaving the pinned group.
             unpinned.insert(workspace, at: 0)
         }
 
         normalizeWorkspaceSortOrder(pinned + unpinned)
         if workspace.isPinned {
-            workspaceGroups.forget(workspace.id)
+            workspaceGroups.pin(workspace.id, workspaceIDs: unpinnedIDsBeforeToggle)
         } else {
-            workspaceGroups.place(workspace.id, in: nil, workspaceIDs: unpinned.map(\.id), atTop: true)
+            workspaceGroups.unpin(workspace.id, workspaceIDs: unpinned.map(\.id))
         }
         _ = modelContext.saveReporting()
         changeCount += 1
@@ -600,19 +599,10 @@ final class WorkspaceStore {
     }
 
     /// Map a workspace's panes to Walkie tab summaries, numbering panes of
-    /// the same kind ("Terminal 1", "Terminal 2") so duplicates are tellable
-    /// apart on the phone.
+    /// the same kind ("Terminal 1", "Terminal 2") and attaching lightweight
+    /// status metadata so Walkie can reflect each screen at a glance.
     private static func tabSummaries(for workspace: Workspace) -> [TabSummary] {
-        let panes = workspace.sortedPanes
-        let totals = Dictionary(grouping: panes, by: \.kind).mapValues(\.count)
-        var seen: [PaneKind: Int] = [:]
-        return panes.map { pane in
-            seen[pane.kind, default: 0] += 1
-            let title = (totals[pane.kind] ?? 1) > 1
-                ? "\(pane.kind.displayName) \(seen[pane.kind]!)"
-                : pane.kind.displayName
-            return TabSummary(id: pane.id, title: title, systemImageName: pane.kind.systemImageName)
-        }
+        WalkiePaneSnapshotBuilder.tabSummaries(for: workspace)
     }
 
     init(

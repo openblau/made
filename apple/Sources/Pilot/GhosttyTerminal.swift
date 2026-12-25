@@ -3,43 +3,6 @@ import GhosttyKit
 
 // MARK: - Metal Surface NSView
 
-enum GhosttyScrollModifiers {
-    /// `ghostty_input_scroll_mods_t` is a packed byte, not a keyboard-modifier
-    /// bitset. Bit 0 marks pixel-precise input and bits 1...3 contain momentum.
-    static func packedValue(precision: Bool, momentumPhase: NSEvent.Phase) -> Int32 {
-        let momentum: Int32 = switch momentumPhase {
-        case .began: Int32(GHOSTTY_MOUSE_MOMENTUM_BEGAN.rawValue)
-        case .stationary: Int32(GHOSTTY_MOUSE_MOMENTUM_STATIONARY.rawValue)
-        case .changed: Int32(GHOSTTY_MOUSE_MOMENTUM_CHANGED.rawValue)
-        case .ended: Int32(GHOSTTY_MOUSE_MOMENTUM_ENDED.rawValue)
-        case .cancelled: Int32(GHOSTTY_MOUSE_MOMENTUM_CANCELLED.rawValue)
-        case .mayBegin: Int32(GHOSTTY_MOUSE_MOMENTUM_MAY_BEGIN.rawValue)
-        default: Int32(GHOSTTY_MOUSE_MOMENTUM_NONE.rawValue)
-        }
-
-        return (precision ? 1 : 0) | (momentum << 1)
-    }
-}
-
-enum GhosttyCapturedMouseSelectionPolicy {
-    static let dragThreshold: Double = 3.0
-
-    static func shouldDeferPress(
-        isMouseCaptured: Bool,
-        modifierFlags: NSEvent.ModifierFlags
-    ) -> Bool {
-        isMouseCaptured && !modifierFlags.contains(.shift)
-    }
-
-    static func shouldBeginSelection(clickCount: Int, dragDistance: Double) -> Bool {
-        clickCount > 1 || dragDistance >= dragThreshold
-    }
-
-    static func selectionModifiers(from modifiers: ghostty_input_mods_e) -> ghostty_input_mods_e {
-        ghostty_input_mods_e(rawValue: modifiers.rawValue | GHOSTTY_MODS_SHIFT.rawValue)
-    }
-}
-
 /// An NSView that hosts a Ghostty terminal surface with Metal rendering.
 /// The surface creates its own Metal renderer using the NSView's layer.
 @MainActor
@@ -53,6 +16,7 @@ class GhosttyMetalView: NSView, CALayerDelegate {
         let x: Double
         let y: Double
         let modifiers: ghostty_input_mods_e
+        let modifierFlags: NSEvent.ModifierFlags
         let clickCount: Int
         var isSelecting = false
     }
@@ -85,6 +49,7 @@ class GhosttyMetalView: NSView, CALayerDelegate {
     private var trackingArea: NSTrackingArea?
     private let pane: Pane
     private var lastAppliedFontSizePoints: CGFloat = 0
+    private var lastAppliedDark: Bool?
     private var lastAppliedSurfacePixelSize: CGSize = .zero
     private var lastAppliedContentScale: CGSize = .zero
     private var pendingSurfaceResize: DispatchWorkItem?
@@ -92,14 +57,24 @@ class GhosttyMetalView: NSView, CALayerDelegate {
     private var isPresentationActive = true
     private var lastReportedSurfaceVisibility: Bool?
     private var deferredLeftMouseDown: DeferredLeftMouseDown?
+    var linkState = GhosttyTerminalLinkState()
+    /// Relative links on a Drone never resolve against a folder on this Mac.
+    var currentWorkingDirectory: String { rendersRemote ? "" : pane.currentDirectory }
+    private let rendersRemote: Bool
+    /// The grid Ghostty chose for the current size and font.
+    var onGridSizeChange: ((_ columns: UInt16, _ rows: UInt16) -> Void)?
+    private var reportedGrid: (columns: UInt16, rows: UInt16)?
     private var markedTextStorage = NSMutableAttributedString()
     private var hasActivePreedit = false
 
-    init(app: ghostty_app_t, pane: Pane) {
+    /// `remoteCommand` renders a Drone terminal: it replaces the pane's local
+    /// session, and nothing the remote shell reports changes local pane state.
+    init(app: ghostty_app_t, pane: Pane, remoteCommand: String? = nil) {
         self.pane = pane
+        rendersRemote = remoteCommand != nil
         super.init(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
         wantsLayer = true
-        layer?.backgroundColor = GhosttyRuntime.terminalBackgroundColor.cgColor
+        layer?.isOpaque = false
 
         // Create the surface - Ghostty will set up Metal on the layer itself
         let rawDirectory = pane.currentDirectory
@@ -115,8 +90,14 @@ class GhosttyMetalView: NSView, CALayerDelegate {
         // Persistent tmux sessions can outlive Pilot, which makes app-scoped
         // pid files stale after relaunch. Workspace asks tmux for each pane's
         // root shell pid instead.
-        let bootstrap = pane.terminalSession.bootstrap(workingDirectory: persistedDirectory)
-        guard case .local(let persistentSessionCommand) = bootstrap else { return }
+        let persistentSessionCommand: String?
+        if let remoteCommand {
+            persistentSessionCommand = remoteCommand
+        } else {
+            let bootstrap = pane.terminalSession.bootstrap(workingDirectory: persistedDirectory)
+            guard case .local(let command) = bootstrap else { return }
+            persistentSessionCommand = command
+        }
         // With tmux, Ghostty launches the attach command directly, so the
         // user's shell starts once, inside tmux. The OSC 7 ZDOTDIR hook is
         // only for the plain-shell fallback: handing its per-launch temp
@@ -142,6 +123,8 @@ class GhosttyMetalView: NSView, CALayerDelegate {
         // Record the font size already baked into `surfaceCfg` so the first layout
         // does not write a redundant temp `.conf` file and rebuild the font atlas.
         self.lastAppliedFontSizePoints = created.fontSize
+        lastAppliedDark = GhosttyRuntime.shared.initialDark
+        applySurfaceStyleIfNeeded(surface: surface, initial: true)
         Self.registry[pane.id] = WeakView(self)
 
         // Direct O(1) surface callbacks avoid global NotificationCenter broadcasts on
@@ -149,27 +132,17 @@ class GhosttyMetalView: NSView, CALayerDelegate {
         GhosttyRuntime.shared.registerSurface(
             UInt(bitPattern: surface),
             handlers: GhosttyRuntime.SurfaceHandlers(
-                onNeedsDisplay: { [weak self] in
-                    if Thread.isMainThread {
-                        MainActor.assumeIsolated { self?.needsDisplay = true }
-                    } else {
-                        DispatchQueue.main.async { [weak self] in self?.needsDisplay = true }
-                    }
-                },
+                onNeedsDisplay: { [weak self] in Self.dispatchToMain { self?.needsDisplay = true } },
                 onWorkingDirectoryDidChange: { [weak self] pwd in
-                    if Thread.isMainThread {
-                        MainActor.assumeIsolated { self?.pane.setCurrentDirectory(pwd) }
-                    } else {
-                        DispatchQueue.main.async { [weak self] in self?.pane.setCurrentDirectory(pwd) }
+                    Self.dispatchToMain {
+                        guard let self, !self.rendersRemote else { return }
+                        self.pane.setCurrentDirectory(pwd)
                     }
                 },
-                onBellDidRing: { [weak self] in
-                    if Thread.isMainThread {
-                        MainActor.assumeIsolated { self?.pane.incrementBellCount() }
-                    } else {
-                        DispatchQueue.main.async { [weak self] in self?.pane.incrementBellCount() }
-                    }
-                }
+                onBellDidRing: { [weak self] in Self.dispatchToMain { self?.pane.incrementBellCount() } },
+                onMouseShapeDidChange: { [weak self] shape in Self.dispatchToMain { self?.handleMouseShapeDidChange(shape) } },
+                onMouseOverLinkDidChange: { [weak self] url in Self.dispatchToMain { self?.handleMouseOverLinkDidChange(url) } },
+                onOpenURL: { [weak self] url, kind in Self.dispatchToMain { self?.handleOpenURL(url, kind: kind) } }
             )
         )
 
@@ -186,7 +159,8 @@ class GhosttyMetalView: NSView, CALayerDelegate {
 
     @objc private func handleUserZoomDidChange() {
         guard let surface else { return }
-        applyFontSizeIfNeeded(surface: surface)
+        applySurfaceStyleIfNeeded(surface: surface)
+        reportGridSize(surface)
         needsDisplay = true
     }
 
@@ -225,11 +199,14 @@ class GhosttyMetalView: NSView, CALayerDelegate {
         if let trackingArea { removeTrackingArea(trackingArea) }
         trackingArea = NSTrackingArea(
             rect: bounds,
-            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            options: [.mouseMoved, .mouseEnteredAndExited, .cursorUpdate, .activeInActiveApp, .inVisibleRect],
             owner: self
         )
         addTrackingArea(trackingArea!)
     }
+
+    override func resetCursorRects() { addCursorRect(bounds, cursor: resolvedCursor) }
+    override func cursorUpdate(with event: NSEvent) { resolvedCursor.set() }
 
     override func layout() {
         super.layout()
@@ -312,7 +289,7 @@ class GhosttyMetalView: NSView, CALayerDelegate {
 
     private func refreshSurfaceGeometry() {
         guard let surface else { return }
-        applyFontSizeIfNeeded(surface: surface)
+        applySurfaceStyleIfNeeded(surface: surface)
         guard isPresentationActive, !isHidden, window != nil else { return }
         guard bounds.width >= 1, bounds.height >= 1 else { return }
 
@@ -325,14 +302,25 @@ class GhosttyMetalView: NSView, CALayerDelegate {
         )
     }
 
-    private func applyFontSizeIfNeeded(surface: ghostty_surface_t) {
-        let fontSize = GhosttyRuntime.shared.terminalFontSize(for: window?.screen ?? NSScreen.main)
-        guard abs(fontSize - lastAppliedFontSizePoints) > 0.05 else { return }
-        guard let updatedConfig = GhosttyRuntime.shared.updatedConfig(overridingFontSize: fontSize) else { return }
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        if let surface { applySurfaceStyleIfNeeded(surface: surface) }
+    }
 
+    private func applySurfaceStyleIfNeeded(surface: ghostty_surface_t, initial: Bool = false) {
+        let fontSize = GhosttyRuntime.shared.terminalFontSize(for: window?.screen ?? NSScreen.main)
+        let dark = PilotAppearance.isDark(effectiveAppearance)
+        let changed = lastAppliedDark != dark
+        if initial || changed {
+            ghostty_surface_set_color_scheme(surface, dark ? GHOSTTY_COLOR_SCHEME_DARK : GHOSTTY_COLOR_SCHEME_LIGHT)
+        }
+        guard changed || (!initial && abs(fontSize - lastAppliedFontSizePoints) > 0.05) else { return }
+        guard let updatedConfig = GhosttyRuntime.shared.updatedConfig(fontSize: fontSize, dark: dark) else { return }
         ghostty_surface_update_config(surface, updatedConfig)
         ghostty_config_free(updatedConfig)
         lastAppliedFontSizePoints = fontSize
+        lastAppliedDark = dark
+        needsDisplay = true
     }
 
     private func currentSurfaceGeometry() -> (
@@ -530,6 +518,16 @@ class GhosttyMetalView: NSView, CALayerDelegate {
             contentScaleX: contentScaleX,
             contentScaleY: contentScaleY
         )
+        reportGridSize(surface)
+    }
+
+    private func reportGridSize(_ surface: ghostty_surface_t) {
+        guard let onGridSizeChange else { return }
+        let size = ghostty_surface_size(surface)
+        guard size.columns > 0, size.rows > 0,
+              reportedGrid?.columns != size.columns || reportedGrid?.rows != size.rows else { return }
+        reportedGrid = (size.columns, size.rows)
+        onGridSizeChange(size.columns, size.rows)
     }
 
     // Text accumulated during keyDown via insertText
@@ -794,6 +792,7 @@ class GhosttyMetalView: NSView, CALayerDelegate {
         }
 
         _ = keyAction(action, event: event)
+        refreshHoverLinkAtCurrentPointer(modifierFlags: event.modifierFlags)
     }
 
     // MARK: - Mouse
@@ -803,29 +802,24 @@ class GhosttyMetalView: NSView, CALayerDelegate {
         guard let surface else { return }
         let pt = mousePoint(event)
         let eventMods = mods(event)
-        ghostty_surface_mouse_pos(surface, pt.x, pt.y, eventMods)
+        let isCaptured = ghostty_surface_mouse_captured(surface)
+        let clickCount = min(max(event.clickCount, 1), 3)
 
         // Pilot keeps shells alive inside an invisible tmux session with mouse
-        // reporting enabled for scrollback. If we forward the press immediately,
-        // tmux also owns every drag and its default MouseDragEnd binding clears the
-        // highlight on release. Defer an unmodified captured press until we know
-        // whether it is a click (forward to tmux/TUI) or a drag (native Ghostty
-        // selection). Explicit Shift keeps Ghostty's standard override behavior.
+        // reporting enabled for scrollback. Defer an unmodified captured press
+        // until we know whether it is a link click, a TUI click, or a drag
+        // selection. Explicit Shift keeps Ghostty's standard override behavior.
         if GhosttyCapturedMouseSelectionPolicy.shouldDeferPress(
-            isMouseCaptured: ghostty_surface_mouse_captured(surface),
+            isMouseCaptured: isCaptured,
             modifierFlags: event.modifierFlags
         ) {
+            linkState.activeLeftMouseDown = nil
             deferredLeftMouseDown = DeferredLeftMouseDown(
-                x: pt.x,
-                y: pt.y,
-                modifiers: eventMods,
-                clickCount: min(max(event.clickCount, 1), 3)
+                x: pt.x, y: pt.y, modifiers: eventMods, modifierFlags: event.modifierFlags, clickCount: clickCount
             )
-
             // Double/triple clicks are selections even before a drag begins.
             if GhosttyCapturedMouseSelectionPolicy.shouldBeginSelection(
-                clickCount: event.clickCount,
-                dragDistance: 0
+                clickCount: event.clickCount, dragDistance: 0
             ), var deferred = deferredLeftMouseDown {
                 beginCapturedSelection(surface: surface, deferred: &deferred)
                 deferredLeftMouseDown = deferred
@@ -834,51 +828,57 @@ class GhosttyMetalView: NSView, CALayerDelegate {
         }
 
         deferredLeftMouseDown = nil
+        let canClickLink = GhosttyTerminalLinkPolicy.shouldAttemptLinkClick(
+            clickCount: clickCount, dragDistance: 0, modifierFlags: event.modifierFlags
+        )
+        let probedLinkURL = canClickLink ? probeLiveLinkBeforePress(surface: surface, x: pt.x, y: pt.y, isMouseCaptured: isCaptured) : nil
+        linkState.activeLeftMouseDown = GhosttyTerminalLinkState.ActiveLeftMouseDown(
+            x: pt.x, y: pt.y, clickCount: clickCount, modifierFlags: event.modifierFlags, linkURL: probedLinkURL
+        )
+        let pressPosMods = probedLinkURL != nil ? GhosttyTerminalLinkPolicy.linkProbeModifiers(isMouseCaptured: isCaptured) : eventMods
+        ghostty_surface_mouse_pos(surface, pt.x, pt.y, pressPosMods)
         _ = ghostty_surface_mouse_button(surface, GHOSTTY_MOUSE_PRESS, GHOSTTY_MOUSE_LEFT, eventMods)
     }
 
     override func mouseUp(with event: NSEvent) {
-        guard let surface else {
-            deferredLeftMouseDown = nil
-            return
-        }
-
+        guard let surface else { deferredLeftMouseDown = nil; linkState.activeLeftMouseDown = nil; return }
         let pt = mousePoint(event)
+        let eventMods = mods(event)
+        let isCaptured = ghostty_surface_mouse_captured(surface)
         if let deferred = deferredLeftMouseDown {
             deferredLeftMouseDown = nil
-
             if deferred.isSelecting {
-                let selectionMods = GhosttyCapturedMouseSelectionPolicy.selectionModifiers(from: mods(event))
+                let selectionMods = GhosttyCapturedMouseSelectionPolicy.selectionModifiers(from: eventMods)
                 ghostty_surface_mouse_pos(surface, pt.x, pt.y, selectionMods)
-                _ = ghostty_surface_mouse_button(
-                    surface,
-                    GHOSTTY_MOUSE_RELEASE,
-                    GHOSTTY_MOUSE_LEFT,
-                    selectionMods
-                )
-            } else {
-                // It was a click, not a selection drag. Replay the deferred
-                // press/release so mouse-aware terminal applications still work.
-                ghostty_surface_mouse_pos(surface, deferred.x, deferred.y, deferred.modifiers)
-                _ = ghostty_surface_mouse_button(
-                    surface,
-                    GHOSTTY_MOUSE_PRESS,
-                    GHOSTTY_MOUSE_LEFT,
-                    deferred.modifiers
-                )
-                let eventMods = mods(event)
-                ghostty_surface_mouse_pos(surface, pt.x, pt.y, eventMods)
-                _ = ghostty_surface_mouse_button(
-                    surface,
-                    GHOSTTY_MOUSE_RELEASE,
-                    GHOSTTY_MOUSE_LEFT,
-                    eventMods
-                )
+                _ = ghostty_surface_mouse_button(surface, GHOSTTY_MOUSE_RELEASE, GHOSTTY_MOUSE_LEFT, selectionMods)
+                return
             }
+            if GhosttyTerminalLinkPolicy.shouldAttemptLinkClick(
+                clickCount: deferred.clickCount,
+                dragDistance: hypot(pt.x - deferred.x, pt.y - deferred.y),
+                modifierFlags: deferred.modifierFlags.union(event.modifierFlags)
+            ), attemptOpenDeferredLinkClick(surface: surface, x: deferred.x, y: deferred.y, isMouseCaptured: isCaptured) {
+                return
+            }
+            // Non-link click: replay the deferred press/release for tmux/TUIs.
+            ghostty_surface_mouse_pos(surface, deferred.x, deferred.y, deferred.modifiers)
+            _ = ghostty_surface_mouse_button(surface, GHOSTTY_MOUSE_PRESS, GHOSTTY_MOUSE_LEFT, deferred.modifiers)
+            ghostty_surface_mouse_pos(surface, pt.x, pt.y, eventMods)
+            _ = ghostty_surface_mouse_button(surface, GHOSTTY_MOUSE_RELEASE, GHOSTTY_MOUSE_LEFT, eventMods)
             return
         }
 
-        let eventMods = mods(event)
+        let active = linkState.activeLeftMouseDown
+        linkState.activeLeftMouseDown = nil
+        if let active, !active.didDrag,
+           GhosttyTerminalLinkPolicy.shouldAttemptLinkClick(
+               clickCount: active.clickCount,
+               dragDistance: hypot(pt.x - active.x, pt.y - active.y),
+               modifierFlags: active.modifierFlags.union(event.modifierFlags)
+           ), completeActiveLinkClick(surface: surface, active: active, isMouseCaptured: isCaptured) {
+            return
+        }
+
         ghostty_surface_mouse_pos(surface, pt.x, pt.y, eventMods)
         _ = ghostty_surface_mouse_button(surface, GHOSTTY_MOUSE_RELEASE, GHOSTTY_MOUSE_LEFT, eventMods)
     }
@@ -886,7 +886,7 @@ class GhosttyMetalView: NSView, CALayerDelegate {
     override func mouseMoved(with event: NSEvent) {
         guard let surface else { return }
         let pt = mousePoint(event)
-        ghostty_surface_mouse_pos(surface, pt.x, pt.y, mods(event))
+        updateHoverLink(surface: surface, x: pt.x, y: pt.y, modifierFlags: event.modifierFlags)
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -897,22 +897,24 @@ class GhosttyMetalView: NSView, CALayerDelegate {
             if !deferred.isSelecting {
                 let distance = hypot(pt.x - deferred.x, pt.y - deferred.y)
                 guard GhosttyCapturedMouseSelectionPolicy.shouldBeginSelection(
-                    clickCount: deferred.clickCount,
-                    dragDistance: distance
+                    clickCount: deferred.clickCount, dragDistance: distance
                 ) else { return }
                 beginCapturedSelection(surface: surface, deferred: &deferred)
                 deferredLeftMouseDown = deferred
             }
-
             ghostty_surface_mouse_pos(
-                surface,
-                pt.x,
-                pt.y,
-                GhosttyCapturedMouseSelectionPolicy.selectionModifiers(from: mods(event))
+                surface, pt.x, pt.y, GhosttyCapturedMouseSelectionPolicy.selectionModifiers(from: mods(event))
             )
             return
         }
 
+        if var active = linkState.activeLeftMouseDown, !active.didDrag,
+           GhosttyCapturedMouseSelectionPolicy.shouldBeginSelection(
+               clickCount: active.clickCount, dragDistance: hypot(pt.x - active.x, pt.y - active.y)
+           ) {
+            active.didDrag = true
+            linkState.activeLeftMouseDown = active
+        }
         ghostty_surface_mouse_pos(surface, pt.x, pt.y, mods(event))
     }
 
@@ -949,20 +951,26 @@ class GhosttyMetalView: NSView, CALayerDelegate {
         // AppKit keeps delivering drag events outside the view. Preserve the
         // real position so Ghostty can extend/autoscroll the active selection.
         guard NSEvent.pressedMouseButtons == 0 else { return }
+        linkState.hoveredLinkURL = nil
         ghostty_surface_mouse_pos(surface, -1, -1, mods(event))
     }
 
     override func scrollWheel(with event: NSEvent) {
         guard let surface else { return }
-        ghostty_surface_mouse_scroll(
-            surface,
-            event.scrollingDeltaX,
-            event.scrollingDeltaY,
-            scrollMods(event)
-        )
+        ghostty_surface_mouse_scroll(surface, event.scrollingDeltaX, event.scrollingDeltaY, scrollMods(event))
+        if event.phase == .ended || event.momentumPhase == .ended
+            || (event.phase.isEmpty && event.momentumPhase.isEmpty) {
+            refreshHoverLinkAtCurrentPointer(modifierFlags: event.modifierFlags)
+        }
     }
 
     // MARK: - Helpers
+
+    private nonisolated static func dispatchToMain(_ work: @escaping @MainActor @Sendable () -> Void) {
+        if Thread.isMainThread { MainActor.assumeIsolated(work) } else { DispatchQueue.main.async { MainActor.assumeIsolated(work) } }
+    }
+
+    func ghosttyModsForLink(_ flags: NSEvent.ModifierFlags) -> ghostty_input_mods_e { ghosttyMods(flags) }
 
     private func setSurfaceFocus(_ isFocused: Bool) {
         guard let surface else { return }

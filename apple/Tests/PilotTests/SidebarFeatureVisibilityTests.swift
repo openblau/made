@@ -279,10 +279,8 @@ struct SidebarFeatureVisibilityTests {
             frame.layoutSubtreeIfNeeded()
             try await Task.sleep(for: .milliseconds(150))
             frame.displayIfNeeded()
-            let bitmap = try #require(frame.bitmapImageRepForCachingDisplay(in: frame.bounds))
-            frame.effectiveAppearance.performAsCurrentDrawingAppearance { frame.cacheDisplay(in: frame.bounds, to: bitmap) }
             let name = appearance == .darkAqua ? "sidebar-settings-dark.png" : "sidebar-settings-light.png"
-            try #require(bitmap.representation(using: .png, properties: [:])).write(to: output.appendingPathComponent(name))
+            try await SnapshotCapture.png(window).write(to: output.appendingPathComponent(name))
         }
     }
 

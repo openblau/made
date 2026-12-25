@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-version="${1:?usage: render.sh VERSION RELEASE_DIRECTORY TAP_DIRECTORY}"
+pilot_only=0
+if [[ "${1:-}" == "--pilot-only" ]]; then
+  pilot_only=1
+  shift
+fi
+
+version="${1:?usage: render.sh [--pilot-only] VERSION RELEASE_DIRECTORY TAP_DIRECTORY}"
 assets="${2:?missing release directory}"
 tap="${3:?missing tap directory}"
 [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
@@ -15,4 +21,6 @@ render() {
 }
 
 render Pilot.dmg pilot.rb.in "$tap/Casks/pilot.rb"
-render Drone.zip drone.rb.in "$tap/Formula/drone.rb"
+if [[ "$pilot_only" -eq 0 ]]; then
+  render Drone.zip drone.rb.in "$tap/Formula/drone.rb"
+fi

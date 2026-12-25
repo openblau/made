@@ -124,7 +124,7 @@ struct RemoteDesktopAddressTests {
 @MainActor
 struct RunnerMapControlsTests {
     @Test("Related map actions share one 44pt glass capsule with labelled glyph buttons")
-    func capsules() throws {
+    func capsules() async throws {
         var fired: [String] = []
         let zoom = RunnerMapControls.capsule([
             .init(symbol: "plus", name: "Zoom in") { fired.append("in") },
@@ -153,21 +153,15 @@ struct RunnerMapControlsTests {
         ]), fit])
         stack.orientation = .vertical
         stack.spacing = RunnerMapControls.groupSpacing
-        let backdrop = NSView(frame: NSRect(x: 0, y: 0, width: 120, height: 260))
-        backdrop.wantsLayer = true
-        backdrop.layer?.backgroundColor = NSColor(calibratedRed: 0.08, green: 0.1, blue: 0.22, alpha: 1).cgColor
-        backdrop.appearance = NSAppearance(named: .darkAqua)
+        let backdrop = PilotPanelView(frame: NSRect(x: 0, y: 0, width: 120, height: 260))
         stack.frame = NSRect(x: 38, y: 20, width: 44, height: 98)
         backdrop.addSubview(stack)
         let window = NSWindow(contentRect: backdrop.frame, styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.contentView = backdrop
         defer { window.close() }
-        backdrop.layoutSubtreeIfNeeded(); backdrop.displayIfNeeded()
-        let bitmap = try #require(backdrop.bitmapImageRepForCachingDisplay(in: backdrop.bounds))
-        backdrop.effectiveAppearance.performAsCurrentDrawingAppearance { backdrop.cacheDisplay(in: backdrop.bounds, to: bitmap) }
-        try FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
-        try #require(bitmap.representation(using: .png, properties: [:]))
-            .write(to: URL(fileURLWithPath: path).appendingPathComponent("runner-map-controls.png"))
+        let output = URL(fileURLWithPath: path)
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        try await SnapshotCapture.writeBoth(window, to: output, name: "runner-map-controls")
     }
 }

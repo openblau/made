@@ -189,7 +189,10 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
         splitController.addSplitViewItem(inspectorItem)
         splitController.view.frame = NSRect(origin: .zero, size: window.contentLayoutRect.size)
         window.contentViewController = splitController
-        let toolbar = NSToolbar(identifier: NSToolbar.Identifier("cockpit.toolbar.\(surface.rawValue)"))
+        // AppKit synchronizes toolbars with the same identifier. Independent
+        // fixtures can show different pages and have different item counts.
+        let toolbarID = isLive ? "cockpit.toolbar.\(surface.rawValue)" : UUID().uuidString
+        let toolbar = NSToolbar(identifier: NSToolbar.Identifier(toolbarID))
         toolbar.delegate = self
         toolbar.allowsUserCustomization = false
         toolbar.displayMode = .iconOnly
@@ -746,7 +749,7 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
             let feature = page?.pageToolbarView ?? pane.flatMap { featureToolbarFactory?($0) }
             toolbarFeature?.view = feature ?? emptyFeaturePlaceholder
             // Grouped toolbars draw their own capsules; a shared bezel would merge them.
-            toolbarFeature?.isBordered = !(feature is PilotToolbarGroups)
+            toolbarFeature?.isBordered = !(feature is PilotSelfBezeledToolbar)
             toolbarFeature?.isEnabled = feature != nil
             // A page with only trailing actions supplies an empty group.
             toolbarFeature?.isHidden = feature == nil || (feature as? PilotToolbarGroups)?.arrangedSubviews.isEmpty == true

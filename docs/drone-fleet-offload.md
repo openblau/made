@@ -161,8 +161,11 @@ a `create` envelope targeting that workspace is accepted (`requireSynced`).
 
 ## 5. Bootstrap and Brewfile (`DroneBootstrapManifest`)
 
-`drone setup` runs `brew bundle --no-upgrade` once on first launch from the
-canonical Brewfile ([packaging/drone/Brewfile](../packaging/drone/Brewfile)):
+A fresh `drone setup` and **Install & Start** in Drone use
+`~/Developer/Drone`, allow terminals, jobs, files, and Git, and start a per-user
+`app.blau.drone` LaunchAgent. Use `drone setup --install-agent-tools`
+or select the Homebrew checkbox to run `brew bundle --no-upgrade`
+once with the [Drone Brewfile](../packaging/drone/Brewfile).
 
 ```brewfile
 # Drone node agent harnesses
@@ -177,10 +180,10 @@ brew "opencode"          # homebrew-core, tracks v2, pulls ripgrep
 - `DroneBootstrapper.bootstrapOnceIfNeeded` writes the Brewfile into the
   private worker state directory (`0600`), executes `brew bundle` with
   `HOMEBREW_NO_AUTO_UPDATE=1`, records installed formula/cask versions and the
-  Brewfile SHA-256 into `bootstrap-manifest.json` (`0600`), and never runs
-  Homebrew again on subsequent launches. The OS (`launchd`) owns all later
-  updates.
-- `DroneBootstrapper.runDoctorChecks` (`drone doctor`) checks that every
+  Brewfile SHA-256 into `bootstrap-manifest.json` (`0600`), and skips
+  subsequent bundle installs.
+- `DroneBootstrapper.runDoctorChecks` (`drone doctor` after opt-in or
+  with `--brewfile`, unless disabled by `--skip-brew-check`) checks that every
   harness binary (`claude`, `codex`, `cursor-agent`, `agy`, `grok`, `opencode`)
   exists as an executable regular file on `PATH` and treats `brew bundle check`
   as the pass-fail gate.

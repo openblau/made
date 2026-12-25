@@ -128,6 +128,48 @@ void RecordCleanProfileExit() {
     context->SetPreference("profile.exit_type", value, error);
 }
 
+/// Tears down Chromium's process-wide macOS occlusion-checker singleton after
+/// CefShutdown().
+///
+/// Chromium 158's WebContentsOcclusionCheckerMac swizzles
+/// -[NSWindow orderWindow:relativeTo:], registers NSWindow/NSWorkspace
+/// notification observers, and schedules delayed -performOcclusionStateUpdates
+/// selectors that query content::GetContentClient()->browser()->IsShuttingDown().
+/// CefShutdown() destroys ContentBrowserClient without releasing this singleton,
+/// so any pending or post-shutdown window event crashes on freed C++ memory if
+/// the process stays alive after CefShutdown(). Cancelling pending delayed
+/// performs first releases Foundation's strong reference so resetting the
+/// singleton runs -dealloc synchronously before CefScopedLibraryLoader unloads.
+void TearDownChromiumOcclusionChecker() {
+    @autoreleasepool {
+        Class checkerClass = NSClassFromString(@"WebContentsOcclusionCheckerMac");
+        if (checkerClass == Nil) {
+            return;
+        }
+        SEL storageSelector = NSSelectorFromString(@"sharedOcclusionChecker");
+        if ([checkerClass respondsToSelector:storageSelector]) {
+            using StorageIMP = id __strong * (*)(id, SEL);
+            StorageIMP storageFn = reinterpret_cast<StorageIMP>(
+                [checkerClass methodForSelector:storageSelector]);
+            if (storageFn != nullptr) {
+                id __strong *slot = storageFn(checkerClass, storageSelector);
+                if (slot != nullptr && *slot != nil) {
+                    [NSObject cancelPreviousPerformRequestsWithTarget:*slot];
+                }
+            }
+        }
+        SEL resetSelector = NSSelectorFromString(@"resetSharedInstanceForTesting");
+        if ([checkerClass respondsToSelector:resetSelector]) {
+            using ResetIMP = void (*)(id, SEL);
+            ResetIMP reset = reinterpret_cast<ResetIMP>(
+                [checkerClass methodForSelector:resetSelector]);
+            if (reset != nullptr) {
+                reset(checkerClass, resetSelector);
+            }
+        }
+    }
+}
+
 class ExternalMessagePump final {
  public:
     static ExternalMessagePump& Shared() {
@@ -507,12 +549,13 @@ bool EngineCore::Start(NSURL *profile, NSError **error) {
     CefString(&settings.root_cache_path) = path;
     CefString(&settings.cache_path) = path;
 
-    // CEF's default helper lookup is "<main executable name> Helper.app"
-    // under Contents/Frameworks. The helper bundle names are fixed by
-    // cef-artifacts.json (helperLayout.helpers, role "base") and are
-    // independent of the app's PRODUCT_NAME, so name the base helper
-    // explicitly; Chromium derives the (GPU)/(Renderer)/... variants
-    // from this path.
+    // Verify the manifest-locked base helper exists before initializing CEF.
+    // Leave settings.browser_subprocess_path unset so CEF performs its native
+    // macOS role-specific lookup ("Pilot Helper (Renderer).app",
+    // "Pilot Helper (GPU).app", etc.) under Contents/Frameworks; setting
+    // browser_subprocess_path overrides all child processes to the single
+    // entitlement-free base helper, which lacks allow-jit and breaks V8
+    // CodeRange reservation in renderers.
     NSURL *helperURL = [NSBundle.mainBundle.bundleURL
         URLByAppendingPathComponent:
             @"Contents/Frameworks/Pilot Helper.app/Contents/MacOS/Pilot Helper"];
@@ -526,8 +569,6 @@ bool EngineCore::Start(NSURL *profile, NSError **error) {
         loader_.reset();
         return false;
     }
-    CefString(&settings.browser_subprocess_path) =
-        helperURL.path.fileSystemRepresentation;
 
     // Chromium calls -[NSApp isHandlingSendEvent] from its message pump; an
     // NSApp without CefAppProtocol crashes on the first nested event loop.
@@ -708,6 +749,7 @@ void EngineCore::FinishShutdown() {
     if (context_ready_) RecordCleanProfileExit();
     ExternalMessagePump::Shared().Stop();
     CefShutdown();
+    TearDownChromiumOcclusionChecker();
     initialized_ = false;
     context_ready_ = false;
     app_ = nullptr;

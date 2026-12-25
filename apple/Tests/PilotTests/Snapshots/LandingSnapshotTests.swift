@@ -20,6 +20,25 @@ final class LandingSnapshotTests: XCTestCase {
     }
 
     @MainActor
+    func testRejectsTransparentAndBlankCaptures() throws {
+        let bitmap = try XCTUnwrap(NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: 48, pixelsHigh: 48, bitsPerSample: 8,
+            samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+            bytesPerRow: 0, bitsPerPixel: 0))
+        let pixels = try XCTUnwrap(bitmap.bitmapData)
+        for rgba: [UInt8] in [[0, 0, 0, 0], [0, 0, 0, 255], [255, 255, 255, 255]] {
+            for y in 0..<48 {
+                for x in 0..<48 {
+                    pixels.advanced(by: y * bitmap.bytesPerRow + x * 4).update(from: rgba, count: 4)
+                }
+            }
+            XCTAssertThrowsError(try SnapshotCapture.validate(bitmap))
+        }
+        for index in 0..<3 { pixels[index] = 0 }
+        XCTAssertNoThrow(try SnapshotCapture.validate(bitmap))
+    }
+
+    @MainActor
     func testFixturesArePopulatedAndIsolated() async throws {
         let original = UserDefaults.standard.object(forKey: "selectedNoteID") as? String
         let fixtures = try SnapshotFixtures()
@@ -50,7 +69,7 @@ final class LandingSnapshotTests: XCTestCase {
         let fixtures = try SnapshotFixtures()
         defer { fixtures.close() }
         try await fixtures.prepare()
-        // The CPU bitmap capture cannot include SceneKit's Metal surface.
+        // Review the compact fleet here. The catalog exercises the card layout.
         fixtures.defaults.set("compact", forKey: "runners.layout")
         for index in 1...3 {
             fixtures.container.mainContext.insert(RemoteDesktopConnection(
@@ -61,11 +80,7 @@ final class LandingSnapshotTests: XCTestCase {
         let shell = PilotWindowController(
             store: fixtures.workspace, extensionController: ExtensionWorkspaceController(modelContext: fixtures.container.mainContext),
             surface: .main, defaults: fixtures.defaults, isLive: false, paneCache: cache,
-            paneFactory: { _, _ in
-                let controller = NSViewController()
-                controller.view = SnapshotTerminal(variant: .agent)
-                return controller
-            }, globalFactory: { mode in
+            paneFactory: { pane, _ in SnapshotWorkbench.paneController(pane, scene: .workspace) }, globalFactory: { mode in
                 switch mode {
                 case .notes: return NotesViewController(store: fixtures.workspace, defaults: fixtures.defaults)
                 case .remoteDesktop:
@@ -95,15 +110,13 @@ final class LandingSnapshotTests: XCTestCase {
         let window = try XCTUnwrap(shell.window)
         shell.showWindow(nil)
         defer { window.orderOut(nil); shell.windowWillClose(Notification(name: NSWindow.willCloseNotification)) }
-        func capture(_ frame: NSView, name: String) throws {
-            frame.layoutSubtreeIfNeeded()
-            frame.displayIfNeeded()
-            let bitmap = try XCTUnwrap(frame.bitmapImageRepForCachingDisplay(in: frame.bounds))
-            frame.effectiveAppearance.performAsCurrentDrawingAppearance {
-                frame.cacheDisplay(in: frame.bounds, to: bitmap)
-            }
-            let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        let appearances: [(NSAppearance.Name, String)] = [(.aqua, "light"), (.darkAqua, "dark")]
+        func capture(_ window: NSWindow, name: String) async throws {
+            let png = try await SnapshotCapture.png(window)
             try png.write(to: directory.appendingPathComponent("\(name).png"), options: .atomic)
+        }
+        func captureBoth(_ window: NSWindow, name: String) async throws {
+            try await SnapshotCapture.writeBoth(window, to: directory, name: name)
         }
         func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
         for (scene, selection) in scenes {
@@ -115,14 +128,8 @@ final class LandingSnapshotTests: XCTestCase {
                 }
             }
             for width in [1000, 1440] {
-                for (appearance, name) in [(NSAppearance.Name.aqua, "light"), (.darkAqua, "dark")] {
-                    window.appearance = NSAppearance(named: appearance)
-                    window.setContentSize(NSSize(width: width, height: 960))
-                    let frame = try XCTUnwrap(window.contentView?.superview)
-                    frame.layoutSubtreeIfNeeded()
-                    try await Task.sleep(for: .milliseconds(180))
-                    try capture(frame, name: "\(scene)-\(width)-\(name)")
-                }
+                window.setContentSize(NSSize(width: width, height: 960))
+                try await captureBoth(window, name: "\(scene)-\(width)")
             }
         }
         // Production toolbar views and collapsed panes, with inert fixture actions.
@@ -130,7 +137,7 @@ final class LandingSnapshotTests: XCTestCase {
         workspace.inspectorTab = .tasks
         shell.refresh()
         try await Task.sleep(for: .milliseconds(100))
-        try capture(try XCTUnwrap(window.contentView?.superview), name: "inspector-task-cards")
+        try await captureBoth(window, name: "inspector-task-cards")
         shell.featureToolbarFactory = { pane in
             if pane.kind == .browser, let state = pane.browserState { return BrowserToolbarView(state: state) }
             let toolbar = CaptureToolbarView()
@@ -149,20 +156,16 @@ final class LandingSnapshotTests: XCTestCase {
             let pane = workspace.addPane(kind: kind, side: .right)
             workspace.collapsePane(collapsed)
             shell.refresh()
-            window.appearance = NSAppearance(named: .darkAqua)
             window.setContentSize(NSSize(width: 1800, height: 960))
-            let frame = try XCTUnwrap(window.contentView?.superview)
-            frame.layoutSubtreeIfNeeded()
-            try await Task.sleep(for: .milliseconds(180))
-            try capture(frame, name: "toolbar-\(kind.rawValue)-collapsed-pane")
+            try await captureBoth(window, name: "toolbar-\(kind.rawValue)-collapsed-pane")
             _ = workspace.removePane(pane)
             shell.refresh()
         }
         shell.featureToolbarFactory = nil
         let opening = workspace.addPane(kind: .terminal, side: .right, chooseModeOnOpen: true)
         shell.refresh()
-        let picker = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? PilotNewTabView }.first)
-        try capture(picker, name: "new-tab-placeholder")
+        _ = try XCTUnwrap(descendants(try XCTUnwrap(window.contentView)).compactMap { $0 as? PilotNewTabView }.first)
+        try await captureBoth(window, name: "new-tab-placeholder")
         _ = workspace.removePane(opening)
         shell.refresh()
 
@@ -172,15 +175,14 @@ final class LandingSnapshotTests: XCTestCase {
         let numberWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 100),
                                     styleMask: [.borderless], backing: .buffered, defer: false)
         numberWindow.isReleasedWhenClosed = false
-        numberWindow.appearance = NSAppearance(named: .darkAqua)
         let numberRoot = try XCTUnwrap(numberWindow.contentView)
         numberRoot.addSubview(number)
         number.prepareTransition(to: "$188,919.28", countsDown: false)
-        try capture(numberRoot, name: "numeric-text-before")
+        try await captureBoth(numberWindow, name: "numeric-text-before")
         number.prepareTransition(to: "$288,919.38", countsDown: false)
         for progress in [0.0, 0.5, 1.0] {
             number.setTransitionProgress(progress)
-            try capture(numberRoot, name: "numeric-text-\(progress)")
+            try await captureBoth(numberWindow, name: "numeric-text-\(progress)")
         }
         numberWindow.close()
         // Walk the edit -> delete -> cancel/confirm flow using only fixture data.
@@ -190,8 +192,11 @@ final class LandingSnapshotTests: XCTestCase {
         let notesWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 800),
                                    styleMask: [.titled], backing: .buffered, defer: false)
         notesWindow.isReleasedWhenClosed = false
+        notesWindow.animationBehavior = .none
         notesWindow.contentViewController = notes
-        notesWindow.orderFront(nil)
+        // The editor has no intrinsic width when mounted on its own.
+        notesWindow.setContentSize(NSSize(width: 1000, height: 800))
+        notesWindow.orderBack(nil)
         notes.updatePresentation(isActive: true, isSelected: true)
         defer { notes.updatePresentation(isActive: false, isSelected: false); notesWindow.close() }
         let note = fixtures.workspace.addNote()
@@ -201,7 +206,7 @@ final class LandingSnapshotTests: XCTestCase {
         editor.textView.insertText("Design review fixture note", replacementRange: NSRange(location: 0, length: 0))
         notes.flushPendingSave()
         XCTAssertEqual(note.body, "Design review fixture note")
-        for (appearance, name) in [(NSAppearance.Name.aqua, "light"), (.darkAqua, "dark")] {
+        for (appearance, name) in appearances {
             notesWindow.appearance = NSAppearance(named: appearance)
             notes.closeSelectedNote()
             let deadline = ContinuousClock.now.advanced(by: .seconds(2))
@@ -209,7 +214,8 @@ final class LandingSnapshotTests: XCTestCase {
                 try await Task.sleep(for: .milliseconds(20))
             }
             let sheet = try XCTUnwrap(notesWindow.attachedSheet)
-            try capture(try XCTUnwrap(sheet.contentView?.superview), name: "notes-delete-\(name)")
+            try await Task.sleep(for: .milliseconds(300))
+            try await capture(notesWindow, name: "notes-delete-\(name)")
             XCTAssertTrue(descendants(try XCTUnwrap(sheet.contentView)).compactMap { $0 as? NSButton }.contains { $0.title == "Delete Note" })
             notesWindow.endSheet(sheet, returnCode: .alertSecondButtonReturn)
             let dismissalDeadline = ContinuousClock.now.advanced(by: .seconds(2))
@@ -231,12 +237,9 @@ final class LandingSnapshotTests: XCTestCase {
     @MainActor
     func testCaptureCatalog() async throws {
         let environment = ProcessInfo.processInfo.environment
-        guard let destination = environment["MADE_SNAPSHOT_OUTPUT"] else {
-            throw XCTSkip("Run apple/bin/capture-pilot-scenes.py to export landing-page scenes")
-        }
+        let directory = environment["MADE_SNAPSHOT_OUTPUT"].map { URL(fileURLWithPath: $0, isDirectory: true) }
         let options = try SnapshotOptions(environment: environment)
-        let directory = URL(fileURLWithPath: destination, isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        if let directory { try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true) }
         let fixtures = try SnapshotFixtures()
         defer { fixtures.close() }
         try await fixtures.prepare()
@@ -245,7 +248,7 @@ final class LandingSnapshotTests: XCTestCase {
             for appearance in options.appearances {
                 let name = "cockpit-\(scene.rawValue)-\(appearance).png"
                 let data = try await render(scene, appearance: appearance, fixtures: fixtures, options: options)
-                try data.write(to: directory.appendingPathComponent(name), options: .atomic)
+                if let directory { try data.write(to: directory.appendingPathComponent(name), options: .atomic) }
                 let attachment = XCTAttachment(data: data, uniformTypeIdentifier: "public.png")
                 attachment.name = name
                 attachment.lifetime = .keepAlways
@@ -255,11 +258,12 @@ final class LandingSnapshotTests: XCTestCase {
                                             scale: options.scale, alt: "Pilot — \(scene.caption.lowercased()) (\(appearance) mode)"))
             }
         }
+        XCTAssertEqual(assets.count, options.scenes.count * options.appearances.count)
+        guard let directory else { return }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         let manifest = SnapshotManifest(version: 1, fixtureDate: "2026-10-23", assets: assets)
         try encoder.encode(manifest).write(to: directory.appendingPathComponent("manifest.json"), options: .atomic)
-        XCTAssertEqual(assets.count, options.scenes.count * options.appearances.count)
     }
 
     @MainActor
@@ -267,58 +271,18 @@ final class LandingSnapshotTests: XCTestCase {
         _ scene: SnapshotScene, appearance: String, fixtures: SnapshotFixtures, options: SnapshotOptions
     ) async throws -> Data {
         let size = NSSize(width: options.width, height: options.height)
-        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size),
-                              styleMask: [.borderless], backing: .buffered, defer: false)
-        window.isReleasedWhenClosed = false
-        window.appearance = NSAppearance(named: appearance == "light" ? .aqua : .darkAqua)
+        let name: NSAppearance.Name = appearance == "light" ? .aqua : .darkAqua
         let priorAppearance = NSApp.appearance
-        NSApp.appearance = window.appearance
-        defer {
-            window.close()
-            NSApp.appearance = priorAppearance
-        }
-        let controller = SnapshotWorkbench(scene: scene, fixtures: fixtures)
-        let host = controller.view
-        window.contentView = host
-        host.frame = NSRect(origin: .zero, size: size)
-        window.setContentSize(size)
-        host.layoutSubtreeIfNeeded()
-        // Let native controllers and scroll views finish their first layout.
-        // Data readiness was checked separately; this is not a network timeout.
+        NSApp.appearance = NSAppearance(named: name)
+        defer { NSApp.appearance = priorAppearance }
+        let workbench = try SnapshotWorkbench(scene: scene, fixtures: fixtures, size: size, appearance: name)
+        defer { workbench.close() }
+        let window = workbench.window
+        window.animationBehavior = .none
+        window.orderBack(nil)
         try await Task.sleep(for: .milliseconds(180))
-        host.layoutSubtreeIfNeeded()
-        // AppKit's bitmap capture omits Metal layers. Use the studio's still
-        // export for the stage at the same size and scale as the window.
-        if scene == .mockups {
-            func stage(in view: NSView) -> MockupStageView? {
-                if let stage = view as? MockupStageView { return stage }
-                return view.subviews.lazy.compactMap(stage(in:)).first
-            }
-            let canvas = try XCTUnwrap(stage(in: host))
-            let size = canvas.bounds.size.applying(.init(scaleX: CGFloat(options.scale), y: CGFloat(options.scale)))
-            let still = NSImageView(image: try XCTUnwrap(canvas.render(size: size, time: nil)))
-            still.imageScaling = .scaleAxesIndependently
-            still.frame = canvas.bounds
-            canvas.addSubview(still)
-        }
-        XCTAssertEqual(host.bounds.width, size.width, accuracy: 1)
-        XCTAssertEqual(host.bounds.height, size.height, accuracy: 1)
-        host.displayIfNeeded()
-        guard let bitmap = NSBitmapImageRep(
-            bitmapDataPlanes: nil, pixelsWide: options.width * options.scale,
-            pixelsHigh: options.height * options.scale, bitsPerSample: 8, samplesPerPixel: 4,
-            hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
-        ) else { throw SnapshotError.renderFailed("Could not allocate \(scene.rawValue)") }
-        bitmap.size = size
-        window.appearance?.performAsCurrentDrawingAppearance {
-            host.cacheDisplay(in: host.bounds, to: bitmap)
-        }
-        guard let png = bitmap.representation(using: .png, properties: [:]), png.count > 10_000 else {
-            throw SnapshotError.renderFailed("Empty capture: \(scene.rawValue)")
-        }
-        XCTAssertEqual(bitmap.pixelsWide, options.width * options.scale)
-        XCTAssertEqual(bitmap.pixelsHigh, options.height * options.scale)
-        return png
+        XCTAssertEqual(window.frame.size, size)
+        return try await SnapshotCapture.png(window, scale: options.scale)
     }
 }
 

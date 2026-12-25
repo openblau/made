@@ -55,7 +55,6 @@ final class CopilotInspectorViewController: UIViewController, UICollectionViewDe
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = isSheet ? .systemGroupedBackground : .clear
-        CopilotPanelBackground.install(in: view)
         collectionView.backgroundColor = .clear
         view.accessibilityIdentifier = "kneeboard.inspector"
         tabs.addTarget(self, action: #selector(tabChanged), for: .valueChanged)
@@ -83,6 +82,11 @@ final class CopilotInspectorViewController: UIViewController, UICollectionViewDe
         observer = NotificationCenter.default.addObserver(forName: CopilotStore.didChange, object: store, queue: .main) { [weak self] notification in
             let changes = CopilotStore.changes(from: notification)
             MainActor.assumeIsolated { self?.storeChanged(changes) }
+        }
+        registerForTraitChanges([UITraitAccessibilityContrast.self]) { (controller: CopilotInspectorViewController, _) in
+            var snapshot = controller.dataSource.snapshot()
+            snapshot.reconfigureItems(snapshot.itemIdentifiers)
+            controller.dataSource.apply(snapshot, animatingDifferences: false)
         }
         render()
     }
@@ -219,8 +223,18 @@ final class CopilotInspectorViewController: UIViewController, UICollectionViewDe
         var card = UIBackgroundConfiguration.listCell()
         card.backgroundColor = .secondarySystemGroupedBackground
         card.cornerRadius = LiquidGlassMetrics.Radius.card
-        card.strokeColor = .separator
-        card.strokeWidth = 0.5
+        let highContrast = traitCollection.accessibilityContrast == .high
+        card.strokeColor = UIColor { traits in
+            let alpha = traits.accessibilityContrast == .high
+                ? LiquidGlassMetrics.Stroke.increasedContrastOpacity
+                : (traits.userInterfaceStyle == .dark
+                    ? LiquidGlassMetrics.Stroke.darkOpacity
+                    : LiquidGlassMetrics.Stroke.lightOpacity)
+            return UIColor.label.withAlphaComponent(alpha)
+        }
+        card.strokeWidth = highContrast
+            ? LiquidGlassMetrics.Stroke.increasedContrastWidth
+            : LiquidGlassMetrics.Stroke.width
         card.backgroundInsets = .init(top: 3, leading: 0, bottom: 3, trailing: 0)
         cell.backgroundConfiguration = card
         cell.contentConfiguration = content

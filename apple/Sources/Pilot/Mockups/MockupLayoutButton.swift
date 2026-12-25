@@ -71,6 +71,13 @@ final class MockupLayoutButton: NSButton {
             let ring = NSBezierPath(roundedRect: card, xRadius: radius, yRadius: radius)
             ring.lineWidth = 2
             ring.stroke()
+        } else {
+            PilotSurfaceStroke.color(appearance: effectiveAppearance).setStroke()
+            let inset = PilotSurfaceStroke.width / 2
+            let border = NSBezierPath(roundedRect: card.insetBy(dx: inset, dy: inset),
+                                      xRadius: max(0, radius - inset), yRadius: max(0, radius - inset))
+            border.lineWidth = PilotSurfaceStroke.width
+            border.stroke()
         }
     }
 

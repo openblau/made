@@ -7,7 +7,7 @@ the reproducibility validation round for the current release ID. The
 `release-artifacts/` directory is untracked local output, so the measured
 numbers are recorded here rather than linked.
 
-Release ID: `150.0.14-g7c1aa68-chromium-150.0.7871.129-blau.1`
+Release ID: `158.0.7-g8900448-chromium-158.0.8127.108-blau.1`
 
 ## Artifact size
 
@@ -17,13 +17,13 @@ byte-identical assets:
 
 | Metric | Budget ceiling | Measured | Headroom |
 | --- | ---: | ---: | ---: |
-| Compressed runtime archive | 265,000,000 bytes | 252,206,279 bytes | 12,793,721 bytes |
-| Installed runtime | 625,000,000 bytes | 611,266,828 bytes | 13,733,172 bytes |
+| Compressed runtime archive | 295,000,000 bytes | 280,457,791 bytes | 14,542,209 bytes |
+| Installed runtime | 670,000,000 bytes | 652,754,893 bytes | 17,245,107 bytes |
 
 The measured archive SHA-256 is
-`91cc1bfff3f0c2a688d01583e33962ec9f49475cf2ef0baac03805256385b418`. The
-receipt also records tool provenance for reproducibility: Xcode 26.6 (build
-17F113), cmake 4.4.0, and Info-ZIP zip.
+`012a5fc8a7a1e61669a5d341c33fd51372f9c8604945e81ff52f45de3fe9761e`. The
+receipt also records tool provenance for reproducibility: Xcode 27.2 (build
+27B52), cmake 4.4.0, and Info-ZIP zip.
 
 ## Runtime budgets
 
@@ -31,12 +31,12 @@ Per-architecture ceilings from `performance-budgets.json`:
 
 | Metric | arm64 | x86_64 |
 | --- | ---: | ---: |
-| Startup | 30 s | 40 s |
-| First navigation | 10 s | 10 s |
-| Helper cleanup after shutdown | 15 s | 15 s |
-| Idle process-tree CPU | 35 % | 35 % |
-| Idle Pilot-watchdog message-pump turns | 12 | 12 |
-| Resident memory | 1,250,000,000 bytes | 1,250,000,000 bytes |
+| Startup | 5 s | 240 s |
+| First navigation | 2 s | 30 s |
+| Helper cleanup after shutdown | 5 s | 10 s |
+| Idle process-tree CPU | 35 % | 80 % |
+| Idle Pilot-watchdog message-pump turns | 12 | 30 |
+| Resident memory | 1,250,000,000 bytes | 1,500,000,000 bytes |
 
 The wall-clock ceilings are sized for the shared CI runners that execute the
 release gate: a cold runtime start on a busy hosted VM is far slower than on

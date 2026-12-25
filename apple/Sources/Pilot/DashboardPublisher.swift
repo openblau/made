@@ -159,7 +159,7 @@ final class DashboardPublisher {
         agenticUsageStore: AgenticUsageStore,
         runnersStore: RunnersStore,
         defaults: UserDefaults = .standard,
-        snapshotStore: DashboardSnapshotStore = DashboardSnapshotStore(appGroup: "group.app.blau.pilot"),
+        snapshotStore: DashboardSnapshotStore = DashboardSnapshotStore(appGroup: DashboardSnapshotStore.pilotAppGroup),
         notificationCenter: NotificationCenter = .default,
         reloadTimelines: @escaping (DashboardFamily) -> Void = { family in
             let kind = switch family {

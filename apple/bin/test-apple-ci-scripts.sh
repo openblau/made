@@ -39,7 +39,10 @@ while [[ $# -gt 0 ]]; do
 done
 printf '%s %s\n' "$action" "$scheme" >> "$CI_TEST_ACTIONS"
 if [[ "$action" == "${CI_TEST_FAIL_ACTION:-}" ]]; then
-  [[ "$action" == test ]] && mkdir -p "$derived/Logs/Test/failed.xcresult"
+  if [[ "$action" == test ]]; then
+    mkdir -p "$derived/Logs/Test/failed.xcresult"
+    touch "$derived/Logs/Test/failed.xcresult/Info.plist"
+  fi
   exit 65
 fi
 if [[ "$action" == build-for-testing ]]; then
@@ -61,6 +64,8 @@ TOOL
 cat > "$work/tools/xcrun" <<'TOOL'
 #!/bin/bash
 printf 'xcrun %s\n' "$*" >> "$CI_TEST_LOG"
+if [[ "$1 $2" == "simctl list" ]]; then cat "$CI_TEST_DEVICES"; fi
+if [[ "$1 $2" == "simctl create" ]]; then echo 22222222-2222-2222-2222-222222222222; fi
 TOOL
 cat > "$work/apple/bin/app-icon-tool.swift" <<'TOOL'
 #!/bin/bash
@@ -310,33 +315,60 @@ expect_calls 1 '^test-drone-jobs.sh$'
 expect_calls 1 '^test-drone-job-tools.sh$'
 expect_calls 1 '^test-drone-terminal.sh$'
 expect_calls 1 '^test-drone-tools.sh$'
-expect_calls 1 '^test-drone-worker.sh$'
-expect_calls 1 '^test-drone-worker.sh --tool-replay-authorization$'
+expect_calls 1 '^test-drone-worker.sh --all$'
 expect_calls 1 '^test-drone-fleet-smoke.sh$'
 expect_calls 10 '^xcodebuild '
-expect_calls 10 '^xcodebuild DISABLE_SWIFTLINT=1 .* -quiet -project .*-configuration Debug .*-onlyUsePackageVersionsFromResolvedFile -skipPackagePluginValidation .* CODE_SIGNING_ALLOWED=NO$'
+expect_calls 8 '^xcodebuild DISABLE_SWIFTLINT=1 .* -quiet -project .*-configuration Debug .*-onlyUsePackageVersionsFromResolvedFile -skipPackagePluginValidation .* CODE_SIGNING_ALLOWED=NO$'
 expect_calls 0 'Chromium'
-expect_calls 1 "^xcodebuild DISABLE_SWIFTLINT=1 build .*${macos}.*-scheme Pilot -destination platform=macOS,arch=$(uname -m) "
-expect_calls 1 "^xcodebuild DISABLE_SWIFTLINT=1 build .*${macos}.*-scheme DroneTools -destination platform=macOS,arch=$(uname -m) "
-expect_calls 1 "^xcodebuild DISABLE_SWIFTLINT=1 test .*${macos}.*-scheme PilotTests -destination platform=macOS,arch=$(uname -m) "
-expect_calls 1 "^xcodebuild DISABLE_SWIFTLINT=1 test .*${macos}.*-scheme DroneTests -destination platform=macOS,arch=$(uname -m) "
-expect_calls 1 "^xcodebuild DISABLE_SWIFTLINT=1 build .*${simulator}.*-scheme Walkie ${generic} "
-expect_calls 1 "^xcodebuild DISABLE_SWIFTLINT=1 build .*${simulator}.*-scheme Copilot ${generic} "
-expect_calls 1 "^xcodebuild DISABLE_SWIFTLINT=1 build-for-testing .*${simulator}.*-scheme SharedTests ${generic} "
-expect_calls 1 "^xcodebuild DISABLE_SWIFTLINT=1 test-without-building .*${simulator}.*-scheme SharedTests -destination platform=iOS Simulator,id=$IOS_SIMULATOR_UDID "
-expect_calls 1 "^xcodebuild DISABLE_SWIFTLINT=1 build-for-testing .*${simulator}.*-scheme CopilotTests ${generic} "
-expect_calls 1 "^xcodebuild DISABLE_SWIFTLINT=1 test-without-building .*${simulator}.*-scheme CopilotTests -destination platform=iOS Simulator,id=$IPAD_SIMULATOR_UDID "
-expect_actions 'build Pilot
-build DroneTools
-build Walkie
-build Copilot
-test PilotTests
-build-for-testing SharedTests
-test-without-building SharedTests
-build-for-testing CopilotTests
-test-without-building CopilotTests
-test DroneTests'
+expect_calls 1 " build .*${macos}.*-scheme Pilot -destination platform=macOS,arch=$(uname -m) "
+expect_calls 1 " build .*${macos}.*-scheme DroneTools -destination platform=macOS,arch=$(uname -m) "
+expect_calls 1 " build .*${simulator}.*-scheme Walkie ${generic} "
+expect_calls 1 " build .*${simulator}.*-scheme Copilot ${generic} "
+expect_calls 1 " build-for-testing .* -derivedDataPath $root/unit-pilot .* -scheme PilotTests "
+expect_calls 2 ' test-without-building .* -xctestrun .*PilotTests_.*\.xctestrun .* -parallel-testing-enabled NO -resultBundlePath '
+local_included="$(grep -o -- '-only-testing:PilotTests/[^ ]*' "$CI_TEST_LOG" | sort)"
+local_excluded="$(grep -o -- '-skip-testing:PilotTests/[^ ]*' "$CI_TEST_LOG" | sed 's/skip-testing/only-testing/' | sort)"
+[[ -n "$local_included" && "$local_included" == "$local_excluded" ]] || fail "local Pilot hosts omit or duplicate suites"
+for pair in 'unit-drone DroneTests' 'unit-shared SharedTests' 'unit-plotter CopilotTests'; do
+  read -r lane scheme <<< "$pair"
+  expect_calls 1 " test .* -derivedDataPath $root/$lane -clonedSourcePackagesDirPath $root/$lane/SourcePackages .*-scheme $scheme .* ONLY_ACTIVE_ARCH=YES "
+done
+expect_calls 1 "-scheme SharedTests -destination platform=iOS Simulator,id=$IOS_SIMULATOR_UDID "
+expect_calls 1 "-scheme CopilotTests -destination platform=iOS Simulator,id=$IPAD_SIMULATOR_UDID "
 expect_calls 0 '^xcrun xcresulttool'
+
+# All four schemes must run, and a failing child must fail the parent.
+reset_log
+status=0
+CI_TEST_BOUNDARY_FAILURE=23 "$work/apple/bin/test.sh" unit >/dev/null 2>&1 || status=$?
+[[ "$status" == 23 ]] || fail "parallel unit run lost its Pilot failure"
+expect_calls 3 '^xcodebuild '
+expect_calls 0 '^test-drone-'
+
+# A failed local Pilot build must never launch the previous bundle. Shard
+# execution failures must also reach the caller after every child finishes.
+for action in build-for-testing test-without-building; do
+  reset_log
+  status=0
+  CI_TEST_FAIL_ACTION="$action" "$work/apple/bin/test.sh" unit-pilot >/dev/null 2>&1 || status=$?
+  [[ "$status" == 65 ]] || fail "unit-pilot lost its $action failure"
+  if [[ "$action" == build-for-testing ]]; then
+    expect_calls 0 ' test-without-building '
+  else
+    expect_calls 2 ' test-without-building '
+  fi
+done
+
+# All Pilot CI shards compile the full target. Their runtime filters are
+# complementary, so adding a test cannot leave it out of the suite.
+reset_log
+"$work/apple/bin/test.sh" unit-pilot-media
+"$work/apple/bin/test.sh" unit-pilot-windows
+"$work/apple/bin/test.sh" unit-pilot-workspaces
+"$work/apple/bin/test.sh" unit-pilot-rest
+selected="$(grep -o -- '-only-testing:PilotTests/[^ ]*' "$CI_TEST_LOG" | cut -d: -f2)"
+excluded="$(grep -o -- '-skip-testing:PilotTests/[^ ]*' "$CI_TEST_LOG" | cut -d: -f2)"
+[[ -n "$selected" && "$selected" == "$excluded" && -z "$(sort <<< "$selected" | uniq -d)" ]] || fail "Pilot shards overlap or omit tests"
 
 # Standalone suites still build what they need.
 reset_log
@@ -358,6 +390,40 @@ expect_actions 'build-for-testing CopilotTests
 test-without-building CopilotTests'
 [[ "$(find "$root/ios-simulator-debug/Build/Products" -name 'CopilotTests_*.xctestrun' | wc -l | tr -d ' ')" == 1 ]] ||
   fail "expected one current CopilotTests test-run description"
+
+# Each CI runner owns its simulator. Reuse the named device after the first
+# run and shut it down even when tests fail. Explicit UDIDs stay user-owned.
+export CI_TEST_DEVICES="$work/devices.json"
+printf '%s\n' '{"devices":{"runtime":[{"isAvailable":true,"name":"iPhone","udid":"phone","deviceTypeIdentifier":"type","state":"Booted"}]}}' > "$CI_TEST_DEVICES"
+reset_log
+(env -u IOS_SIMULATOR_UDID BLAU_UNIT_SIMULATOR_NAME=ci-phone "$work/apple/bin/test.sh" unit-shared)
+expect_calls 1 '^xcrun simctl create ci-phone type runtime$'
+expect_calls 1 '^xcrun simctl boot 22222222-2222-2222-2222-222222222222$'
+expect_calls 1 '^xcrun simctl shutdown 22222222-2222-2222-2222-222222222222$'
+printf '%s\n' '{"devices":{"runtime":[{"isAvailable":true,"name":"ci-phone","udid":"existing","deviceTypeIdentifier":"type","state":"Booted"}]}}' > "$CI_TEST_DEVICES"
+reset_log
+status=0
+env -u IOS_SIMULATOR_UDID BLAU_UNIT_SIMULATOR_NAME=ci-phone CI_TEST_FAIL_ACTION=test "$work/apple/bin/test.sh" unit-shared || status=$?
+[[ "$status" == 65 ]] || fail "managed simulator run hid a test failure"
+expect_calls 0 '^xcrun simctl create'
+expect_calls 0 '^xcrun simctl boot'
+expect_calls 1 '^xcrun simctl shutdown existing$'
+reset_log
+BLAU_UNIT_SIMULATOR_NAME=ci-phone "$work/apple/bin/test.sh" unit-shared
+expect_calls 0 '^xcrun simctl'
+
+# A cold auto-selected simulator boots while Xcode builds and is released at
+# the end. A developer's already-running device stays booted.
+printf '%s\n' '{"devices":{"runtime":[{"isAvailable":true,"name":"iPad","udid":"tablet","deviceTypeIdentifier":"type","state":"Shutdown"}]}}' > "$CI_TEST_DEVICES"
+reset_log
+env -u IPAD_SIMULATOR_UDID "$work/apple/bin/test.sh" unit-plotter
+expect_calls 1 '^xcrun simctl boot tablet$'
+expect_calls 1 '^xcrun simctl shutdown tablet$'
+sed -i.bak 's/Shutdown/Booted/' "$CI_TEST_DEVICES"
+reset_log
+env -u IPAD_SIMULATOR_UDID "$work/apple/bin/test.sh" unit-plotter
+expect_calls 0 '^xcrun simctl boot'
+expect_calls 0 '^xcrun simctl shutdown'
 
 # A failed build-for-testing never falls through to test-without-building,
 # and a stale description from an earlier run is not left to be executed.
@@ -856,14 +922,18 @@ fi
 # CI's tmux is the SHA-256 pinned build, never a runner-dependent bottle, and
 # the selected binary's version is asserted before the terminal tests run.
 ci_workflow="$APPLE_ROOT/../.github/workflows/ci.yml"
+matrix_lanes="$(sed -n 's/^        lane: \[\(.*\)\]$/\1/p' "$ci_workflow" | tr ',' '\n' | sed 's/^ *//' | sort)"
+expected_lanes="$(printf '%s\n' build unit-pilot-media unit-pilot-windows unit-pilot-workspaces unit-pilot-rest unit-shared \
+  unit-plotter unit-drone proof-transport proof-execution proof-worker drone-launchd | sort)"
+[[ "$matrix_lanes" == "$expected_lanes" ]] || fail "CI matrix must run every build, unit shard, and proof"
 ! grep -Eq '^[^#]*brew install' "$ci_workflow" || fail "ci.yml installs an unpinned Homebrew tool"
 path_line="$(grep -n 'apple/bin/install-tmux.sh path' "$ci_workflow" | head -1 | cut -d: -f1)"
 verify_line="$(grep -n 'apple/bin/install-tmux.sh verify' "$ci_workflow" | head -1 | cut -d: -f1)"
-tests_line="$(grep -n 'apple/bin/test.sh all' "$ci_workflow" | head -1 | cut -d: -f1)"
+tests_line="$(grep -n 'run-in-gui-session.sh apple/bin/test.sh ' "$ci_workflow" | head -1 | cut -d: -f1)"
 [[ -n "$path_line" && -n "$verify_line" && -n "$tests_line" ]] ||
-  fail "ci.yml must install and verify the pinned tmux before apple/bin/test.sh all"
+  fail "ci.yml must install and verify the pinned tmux before the test matrix"
 ((path_line < verify_line && verify_line < tests_line)) ||
-  fail "ci.yml must install, then verify, the pinned tmux before apple/bin/test.sh all"
+  fail "ci.yml must install, then verify, the pinned tmux before the test matrix"
 
 # install-tmux.sh verify checks the same lookup order the apps and tests use.
 script_candidates="$(sed -n 's/^CANDIDATES=(\(.*\))$/\1/p' "$APPLE_ROOT/bin/install-tmux.sh")"
@@ -922,5 +992,32 @@ for candidates in "$work/tmux-bin/drifted" "$work/tmux-bin/drifted:$work/tmux-bi
   BLAU_TMUX_CANDIDATES="$candidates" "$work/apple/bin/install-tmux.sh" verify >/dev/null 2>&1 || status=$?
   [[ "$status" == 1 ]] || fail "tmux verification accepted candidates $candidates"
 done
+
+# Pilot release workflow must disable SwiftLintPlugin during archive (Xcode 27),
+# allow macOS-only workflow_dispatch via skip_testflight, and render valid
+# Homebrew Cask and Formula recipes with SHA-256 digests.
+grep -Fq 'DISABLE_SWIFTLINT=1 xcodebuild archive' "$release_workflow" ||
+  fail "apple-release.yml must set DISABLE_SWIFTLINT=1 when archiving Pilot"
+grep -Fq 'skip_testflight:' "$release_workflow" ||
+  fail "apple-release.yml must expose skip_testflight for macOS-only dispatch"
+brew_work="$work/homebrew-render"
+mkdir -p "$brew_work/assets" "$brew_work/tap-all" "$brew_work/tap-pilot"
+printf 'pilot-dmg-fixture' > "$brew_work/assets/Pilot.dmg"
+printf 'drone-zip-fixture' > "$brew_work/assets/Drone.zip"
+"$APPLE_ROOT/../packaging/homebrew/render.sh" 1.2.3 "$brew_work/assets" "$brew_work/tap-all"
+"$APPLE_ROOT/../packaging/homebrew/render.sh" --pilot-only 1.2.3 "$brew_work/assets" "$brew_work/tap-pilot"
+[[ -f "$brew_work/tap-all/Casks/pilot.rb" && -f "$brew_work/tap-all/Formula/drone.rb" ]] ||
+  fail "render.sh did not emit both Casks/pilot.rb and Formula/drone.rb"
+[[ -f "$brew_work/tap-pilot/Casks/pilot.rb" && ! -e "$brew_work/tap-pilot/Formula/drone.rb" ]] ||
+  fail "render.sh --pilot-only must emit only Casks/pilot.rb"
+expected_pilot_sha="$(shasum -a 256 "$brew_work/assets/Pilot.dmg" | cut -d ' ' -f 1)"
+grep -Fq "sha256 \"$expected_pilot_sha\"" "$brew_work/tap-all/Casks/pilot.rb" ||
+  fail "rendered Casks/pilot.rb has unexpected sha256"
+grep -Fq 'https://github.com/openblau/made/releases/download/v#{version}/Pilot.dmg' "$brew_work/tap-all/Casks/pilot.rb" ||
+  fail "rendered Casks/pilot.rb must point at openblau/made"
+ruby -c "$brew_work/tap-all/Casks/pilot.rb" >/dev/null ||
+  fail "rendered Casks/pilot.rb has invalid Ruby syntax"
+ruby -c "$brew_work/tap-all/Formula/drone.rb" >/dev/null ||
+  fail "rendered Formula/drone.rb has invalid Ruby syntax"
 
 printf 'Apple CI script orchestration checks passed.\n'

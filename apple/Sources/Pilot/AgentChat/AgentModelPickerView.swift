@@ -70,6 +70,8 @@ enum AgentModelPickerAction: Equatable {
 
 /// Layout of the popover in points at 1× UI zoom, measured from the reference.
 struct AgentModelPickerMetrics {
+    /// Match the fixed corner mask of the native popover at every UI zoom.
+    static let cardRadius: CGFloat = 20
     var scale: CGFloat
     var width: CGFloat { 600 * scale }
     var rail: CGFloat { 46 * scale }
@@ -672,27 +674,18 @@ final class AgentModelPickerViewController: NSViewController, NSSearchFieldDeleg
     }
 }
 
-/// The popover's content view: paints the picker surface edge to edge,
-/// under the popover arrow too (full-size content), and keeps `content`
-/// inside the safe area the chrome reports.
+/// The popover supplies the arrow. Keep the glass edge inside its mask so
+/// the rounded card and its controls share the same visible bounds.
 @MainActor
 final class AgentModelPickerSurfaceView: NSView {
     let content = AgentModelPickerRootView()
-    private let material = NSGlassEffectView()
-    private let scrim = AgentModelPickerScrimView()
+    private let card: PilotGlassView
     var onSafeAreaChange: (NSEdgeInsets) -> Void = { _ in }
 
     override init(frame frameRect: NSRect) {
+        card = PilotGlassView(content: content, cornerRadius: AgentModelPickerMetrics.cardRadius)
         super.init(frame: frameRect)
-        material.style = .regular
-        material.setAccessibilityElement(false)
-        material.autoresizingMask = [.width, .height]
-        material.frame = bounds
-        addSubview(material)
-        scrim.autoresizingMask = [.width, .height]
-        scrim.frame = bounds
-        addSubview(scrim)
-        addSubview(content)
+        addSubview(card)
     }
 
     required init?(coder: NSCoder) { nil }
@@ -701,11 +694,11 @@ final class AgentModelPickerSurfaceView: NSView {
 
     override func setFrameSize(_ newSize: NSSize) {
         super.setFrameSize(newSize)
-        content.frame = safeAreaRect
+        card.frame = safeAreaRect
     }
 
     override func layout() {
-        content.frame = safeAreaRect
+        card.frame = safeAreaRect
         onSafeAreaChange(safeAreaInsets)
         super.layout()
     }
@@ -715,21 +708,7 @@ final class AgentModelPickerSurfaceView: NSView {
     override func cancelOperation(_ sender: Any?) { content.cancelOperation(sender) }
 }
 
-/// Dims the glass toward the picker surface so text, level marks and
-/// hairlines stay legible when the popover floats over a bright page.
-@MainActor
-final class AgentModelPickerScrimView: NSView {
-    static let opacity: CGFloat = 0.72
-
-    override func hitTest(_ point: NSPoint) -> NSView? { nil }
-
-    override func draw(_ dirtyRect: NSRect) {
-        AgentChatPalette.color(.pickerSurface).withAlphaComponent(Self.opacity).setFill()
-        bounds.fill()
-    }
-}
-
-/// Draws the surface and hairlines; routes Esc.
+/// Draws a fine rim and separators over the glass and routes Esc.
 @MainActor
 final class AgentModelPickerRootView: NSView {
     weak var controller: AgentModelPickerViewController?
@@ -751,6 +730,7 @@ final class AgentModelPickerRootView: NSView {
     override func cancelOperation(_ sender: Any?) { controller?.dismiss() }
 
     override func draw(_ dirtyRect: NSRect) {
+        drawCardEdge()
         let railX = bounds.width - metrics.rail
         let footerTop = showsFooter ? bounds.height - metrics.footer : bounds.height
         let line = 1 / (window?.backingScaleFactor ?? 2)
@@ -758,6 +738,21 @@ final class AgentModelPickerRootView: NSView {
         NSRect(x: railX, y: 0, width: line, height: footerTop).fill()
         NSRect(x: metrics.inset, y: metrics.header - line, width: railX - 2 * metrics.inset, height: line).fill()
         if showsFooter { NSRect(x: 0, y: footerTop, width: bounds.width, height: line).fill() }
+    }
+
+    private func drawCardEdge() {
+        let radius = AgentModelPickerMetrics.cardRadius
+        let rim = NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius)
+        // Offscreen gallery renders have no window compositor to supply the material.
+        if window == nil {
+            AgentChatPalette.color(.pickerSurface).setFill()
+            rim.fill()
+        }
+        rim.windingRule = .evenOdd
+        rim.append(NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: radius - 1, yRadius: radius - 1))
+        NSGradient(colors: [NSColor.white.withAlphaComponent(0.38), .white.withAlphaComponent(0.08),
+                            .white.withAlphaComponent(0.04), .white.withAlphaComponent(0.22)])?
+            .draw(in: rim, angle: 65)
     }
 }
 

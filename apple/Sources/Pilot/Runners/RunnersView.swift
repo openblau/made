@@ -715,13 +715,18 @@ private final class RunnerCardSurface: NSView {
     var onDoubleClick: () -> Void = {}
     private var tracking: NSTrackingArea?
     private let material = PilotMaterialView(content: NSView(), cornerRadius: PilotPageCard.cornerRadius)
+    private let borderOverlay = PilotSurfaceBorderView(cornerRadius: PilotPageCard.cornerRadius)
     override var acceptsFirstResponder: Bool { true }
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         PilotPageCard.round(self)
+        material.showsBorder = false
         material.frame = bounds
         material.autoresizingMask = [.width, .height]
         addSubview(material)
+        borderOverlay.frame = bounds
+        borderOverlay.autoresizingMask = [.width, .height]
+        addSubview(borderOverlay)
         updateBackground(false)
     }
     required init?(coder: NSCoder) { nil }

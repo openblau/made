@@ -2,51 +2,6 @@ import AppKit
 import CodeEditSourceEditor
 import Observation
 
-enum EditorViewportPolicy {
-    static let findPanelHeight: CGFloat = 28
-
-    static func normalizedWrappedScrollPosition(_ position: CGPoint?) -> CGPoint? {
-        guard var position else { return nil }
-        position.x = 0
-        return position
-    }
-
-    static func adjustedScrollPosition(
-        _ position: CGPoint?, findPanelWasVisible: Bool, findPanelIsVisible: Bool
-    ) -> CGPoint? {
-        guard findPanelWasVisible != findPanelIsVisible else { return position }
-        var position = position ?? .zero
-        position.y += findPanelIsVisible ? -findPanelHeight : findPanelHeight
-        return position
-    }
-}
-
-@MainActor
-enum EditorFindPanelHitTestingPolicy {
-    @discardableResult
-    static func bringFindPanelsToFront(in rootView: NSView) -> Int {
-        bringFindPanelsToFront(in: rootView) {
-            NSStringFromClass(type(of: $0)).hasSuffix(".NativeFindPanelView")
-        }
-    }
-
-    @discardableResult
-    static func bringFindPanelsToFront(
-        in rootView: NSView, matching isFindPanel: (NSView) -> Bool
-    ) -> Int {
-        var pending = [rootView]
-        var repairCount = 0
-        while let container = pending.popLast() {
-            pending.append(contentsOf: container.subviews)
-            for child in container.subviews where isFindPanel(child) && container.subviews.last !== child {
-                container.addSubview(child, positioned: .above, relativeTo: nil)
-                repairCount += 1
-            }
-        }
-        return repairCount
-    }
-}
-
 /// Owns the native editor and its document independently of attachment to a workspace window.
 @MainActor
 final class EditorPaneViewController: NSViewController, PilotPanePresenting, PilotPaneClosing, PilotPaneContextUpdating, PilotPaneInputFocusing,
@@ -310,6 +265,7 @@ final class EditorPaneViewController: NSViewController, PilotPanePresenting, Pil
         return SourceEditorConfiguration(
             appearance: .init(
                 theme: PilotEditorTheme.theme(for: view.effectiveAppearance),
+                useThemeBackground: false,
                 font: .monospacedSystemFont(ofSize: 12 * zoom, weight: .regular),
                 wrapLines: true
             ),
@@ -322,9 +278,10 @@ final class EditorPaneViewController: NSViewController, PilotPanePresenting, Pil
         guard isViewLoaded else { return }
         paletteWidth.constant = PilotChooserLayout.preferredWidth
         view.effectiveAppearance.performAsCurrentDrawingAppearance {
-            view.layer?.backgroundColor = PilotPageCard.fillColor.cgColor
             errorRow.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
         }
+        PilotSurfaceStroke.apply(to: errorRow.layer, cornerRadius: 8, appearance: view.effectiveAppearance)
+        PilotSurfaceStroke.apply(to: palette.layer, cornerRadius: 12, appearance: view.effectiveAppearance)
         searchField.font = PilotTypography.font(size: NSFont.systemFontSize)
         results.rowHeight = 42 * PilotUIZoomController.shared.factor
         refreshFinder()
@@ -474,6 +431,7 @@ final class EditorPaneViewController: NSViewController, PilotPanePresenting, Pil
         errorRow.wantsLayer = true
         errorRow.layer?.cornerRadius = 8
         errorRow.layer?.backgroundColor = NSColor.controlBackgroundColor.cgColor
+        PilotSurfaceStroke.apply(to: errorRow.layer, cornerRadius: 8, appearance: view.effectiveAppearance)
         errorLabel.maximumNumberOfLines = 3
         errorLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         let dismiss = NSButton(image: NSImage(systemSymbolName: "xmark", accessibilityDescription: "Dismiss error")!,
@@ -499,6 +457,7 @@ final class EditorPaneViewController: NSViewController, PilotPanePresenting, Pil
         palette.wantsLayer = true
         palette.layer?.cornerRadius = 12
         palette.layer?.masksToBounds = true
+        PilotSurfaceStroke.apply(to: palette.layer, cornerRadius: 12, appearance: view.effectiveAppearance)
         palette.translatesAutoresizingMaskIntoConstraints = false
         palette.isHidden = true
         view.addSubview(palette)

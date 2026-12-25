@@ -1,7 +1,7 @@
 # Notes editing benchmark
 
 This report tracks the locally actionable evidence for
-[#266](https://github.com/joeblau/made/issues/266). The standalone harness is
+[#266](https://github.com/openblau/made/issues/266). The standalone harness is
 restored from `ba9c007bcb92d77acc797f31c95e977fa48704dc` and adapted to compile
 both the current and pre-incremental editor sources. It does not change
 production code.

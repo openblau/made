@@ -75,7 +75,6 @@ final class CopilotSidebarViewController: UIViewController, UICollectionViewDele
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = isCompact ? .systemGroupedBackground : .clear
-        CopilotPanelBackground.install(in: view)
         switcher.addTarget(self, action: #selector(modeChanged), for: .valueChanged)
         switcher.accessibilityIdentifier = "kneeboard.sidebar.mode"
         navigationItem.titleView = switcher

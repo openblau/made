@@ -36,7 +36,7 @@ using Apple's app, see [iPhone Mirroring](docs/iphone-mirroring.md).
 ## Project identity
 
 The project is published as **made** — **Multimodal Agentic
-Development Environment** — from [joeblau/made](https://github.com/joeblau/made).
+Development Environment** — from [openblau/made](https://github.com/openblau/made).
 The main macOS app is **Pilot**, packaged as `Pilot.app`.
 `bun pilot` builds and installs it; `bun made` remains a compatibility alias.
 
@@ -48,12 +48,19 @@ names and checksums.
 
 ## Prerequisites
 
-To **use Pilot**, download the macOS app from the
-[latest release](https://github.com/joeblau/made/releases/latest), move
+To **use Pilot**, install via Homebrew Cask:
+
+```bash
+brew install --cask joeblau/hb/pilot
+```
+
+Or download `Pilot.dmg` from the
+[latest release](https://github.com/openblau/made/releases/latest), move
 `Pilot.app` into Applications, and open it. macOS 26 or later is required;
 Apple silicon and Intel Macs are supported. First-run setup walks through
 permissions and optional developer tools. Reopen it from **Pilot > Set Up
-Pilot…**. The terminal, editor, notes, and browser are included.
+Pilot…**. Updates are delivered automatically through Sparkle 2 (**Pilot >
+Check for Updates…**). The terminal, editor, notes, and browser are included.
 
 The prerequisites below are for **building from source**.
 
@@ -80,7 +87,7 @@ not rely on an arbitrary global installation.
 ## Clean-checkout setup
 
 ```bash
-git clone https://github.com/joeblau/made.git
+git clone https://github.com/openblau/made.git
 cd made
 git lfs install
 git lfs pull
@@ -101,10 +108,14 @@ audit that binary with [the GhosttyKit release procedure](docs/ghosttykit.md).
 Run these from the repository root:
 
 ```bash
+# All Apple, web, and rendezvous unit tests on a Mac
+bun run test:unit
+
 # Apple project, application builds, tests, lint, and generated assets
 apple/bin/install-xcodegen.sh generate --spec apple/project.yml --project apple
 apple/bin/build-ci.sh
-apple/bin/test.sh all
+apple/bin/test.sh unit     # Compile and run the four Apple unit-test schemes concurrently
+apple/bin/test.sh all      # Also run the standalone Drone integration proofs
 apple/bin/lint-swift.sh --all
 apple/bin/app-icon-tool.swift validate
 
@@ -121,27 +132,36 @@ bun run ci
 bin/check-docs.sh
 ```
 
-`apple/bin/test.sh pilot` runs only the macOS suite,
-`apple/bin/test.sh shared` runs only the Walkie iOS Simulator suite,
-`apple/bin/test.sh plotter` runs only the Copilot iPad Simulator suite, and
-`apple/bin/test.sh drone` runs the protocol, lifecycle, durable-job, PTY, tool,
-and encrypted worker proofs. See the
-[Drone installation and controlled rollout guide](docs/drone-rollout.md) for
-multi-Mac setup, pairing, recovery, and the remaining physical rollout gates. Set
-`IOS_SIMULATOR_UDID` or `IPAD_SIMULATOR_UDID` to select an installed simulator
-for the corresponding mobile suite. The scripts pin
-`Package.resolved`, disable signing, and build the Debug configuration. They
-share one derived-data directory per platform under `BLAU_DERIVED_DATA`
-(default `$TMPDIR/blau-apple-ci`), so `test.sh` after `build-ci.sh` reuses the
-application hosts instead of rebuilding them. Because the two scripts share
-those directories, run them one after the other rather than concurrently, or
-point each at its own `BLAU_DERIVED_DATA`; Xcode locks the build database.
-The mobile suites build for the generic iOS Simulator destination, as
-`build-ci.sh` does, and then run on the selected simulator without rebuilding.
-Result bundles accumulate under the shared directories; delete
-`BLAU_DERIVED_DATA` to reclaim the space. Chromium and release builds keep
-their own derived data. See the
-[clean-run build-reuse measurements](docs/benchmarks/apple-ci-build-reuse.md).
+Use `apple/bin/test.sh unit` for Pilot, Walkie, Copilot, and Drone unit tests.
+Each scheme compiles and runs on its own destination. To run one lane, pass
+`unit-pilot`, `unit-shared`, `unit-plotter`, or `unit-drone`. Set
+`IOS_SIMULATOR_UDID` or `IPAD_SIMULATOR_UDID` to choose a simulator.
+
+CI distributes the four suites across seven Mac mini jobs. Four Pilot jobs cover
+media and the snapshot catalog, window presentation, workspace features, and all
+remaining cases. To reproduce an individual Pilot job, use `unit-pilot-media`,
+`unit-pilot-windows`, `unit-pilot-workspaces`, or `unit-pilot-rest` with
+`apple/bin/test.sh`. Each job builds Debug against `Package.resolved`.
+These jobs start alongside the application build and Drone integration proofs.
+The job summary reports elapsed time from invocation through test completion,
+including compilation. The `complete` job reports the span from the first
+selected Apple or worker unit-test start to the last finish. The target
+is under 120 seconds. A cold dependency cache or a busy runner can take longer.
+
+Locally, Pilot builds once in `BLAU_DERIVED_DATA/unit-pilot`. The media and
+window groups share one host process so their UI fixtures can use the same
+display in turn. A second host runs the remaining tests. Result bundles are under
+`unit-pilot/Logs/Unit`. Each scheme keeps separate build products and
+SwiftPM checkouts in `BLAU_DERIVED_DATA/unit-*`. The default root is
+`$TMPDIR/blau-apple-ci`. Subsequent runs reuse those directories. `apple/bin/test.sh all` also runs the
+Drone protocol, lifecycle, durable-job, PTY, tool, encrypted worker, and fleet
+proofs. `apple/bin/test.sh drone` runs just the Drone tests and proofs.
+
+For the per-platform build-reuse benchmark, run `apple/bin/build-ci.sh`
+followed by `apple/bin/test.sh all --serial`. The standalone `pilot`,
+`shared`, and `plotter` selectors also reuse those platform builds. See the
+[build-reuse measurements](docs/benchmarks/apple-ci-build-reuse.md) and the
+[Drone installation and controlled rollout guide](docs/drone-rollout.md).
 
 To lint only a branch diff, run
 `apple/bin/lint-swift.sh --changed origin/main`. Suppress a SwiftLint rule only
@@ -183,11 +203,10 @@ Release archives retain their timestamped signing policy.
 
 `bun walkie` selects an available physical iPhone, and `bun copilot` selects
 an available physical iPad. Connect and unlock the device, enable Developer
-Mode, and let Xcode manage development signing. `bun walkie` (alias
-`bun copilot`) builds the optimized Release configuration with the APNs
-sandbox environment that development signing requires; `bun copilot` builds
-Debug. If multiple matching devices
-are connected, select one with `--device`, for example
+Mode, and let Xcode manage development signing. `bun walkie` builds the
+optimized Release configuration with the APNs sandbox environment that
+development signing requires; `bun copilot` builds Debug. If multiple matching
+devices are connected, select one with `--device`, for example
 `bun copilot --device "My iPad"`. Set `BLAU_IOS_DEVICE` for the equivalent
 non-interactive selection.
 
@@ -241,7 +260,7 @@ security problem.
 Generated Xcode project changes must match `apple/project.yml`; CI regenerates
 the project and rejects drift. Use [CLAUDE.md](CLAUDE.md) as portable repository
 guidance for contributors and coding agents. Work is tracked in
-[GitHub Issues](https://github.com/joeblau/made/issues), not by adding stale
+[GitHub Issues](https://github.com/openblau/made/issues), not by adding stale
 source line references to [TODOS.md](TODOS.md).
 
 ## Optional Chromium browser

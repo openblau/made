@@ -1,10 +1,10 @@
 # Drone execution architecture and wire protocol
 
-Status: protocol baseline plus #335 execution foundation; #326–#328 acceptance remains open
+Status: protocol baseline plus #335 execution foundation; #326–#328 acceptance remains incomplete
 
-Tracking: [#317](https://github.com/joeblau/made/issues/317),
-[#318](https://github.com/joeblau/made/issues/318), and
-[#320](https://github.com/joeblau/made/issues/320)
+Tracking: [#317](https://github.com/openblau/made/issues/317),
+[#318](https://github.com/openblau/made/issues/318), and
+[#320](https://github.com/openblau/made/issues/320)
 
 The baseline below specifies the trust and transport contract. #335 added
 Drone destinations, launchd service, remote PTYs, durable jobs, and typed tools.
@@ -29,7 +29,8 @@ session. Revoking that identity closes all of its connections.
 A controller registry must support at least 15 independently paired workers;
 the v1 resource budget reserves 32 worker slots. Each worker is paired and
 revoked independently. Bonjour `_blau-drone._tcp` advertisements contain only a
-random, rotatable service instance identifier and protocol TXT version. Names,
+readable, rotatable service instance identifier (`<slug>-<random-hex>`) and
+bounded TXT discovery hints (`version`, `name`, `host`, `model`, `chip`). Names,
 hostnames, TXT records, IP addresses, and reachability are discovery hints,
 never identity or authorization.
 
@@ -102,12 +103,20 @@ pin and immediately cancels every active connection for that local peer ID;
 normal reconnect remains blocked until another approval ceremony. Transport
 disconnects do not mutate `DroneSessionID`, `DroneJobID`, or terminal state.
 
-The listener enforces the eight-connection budget before authentication, an
-8-second handshake deadline, five-second heartbeats, and a 15-second valid-record
-timeout. Optional Bonjour publication accepts only a random/rotatable service
-instance identifier and publishes the protocol version TXT value. It never
-publishes names, pins, identity keys, registry IDs, or session material. No
-transport diagnostics contain keys or payloads.
+The listener limits unauthenticated connections to eight. The normal handshake
+deadline is eight seconds. A valid pairing announcement starts a single
+two-minute window for both owners to approve and finish the handshake. A
+second announcement cannot extend it. If a worker disconnects before the
+first authenticated connection, Pilot can request approval again for the
+same pinned identity. A previously verified connection never falls back to
+fresh approval on disconnect.
+
+Established connections use five-second heartbeats and a 15-second valid-record
+timeout. Optional Bonjour publication accepts only a rotatable ASCII service
+instance identifier and publishes bounded TXT discovery hints (`version`,
+`name`, `host`, `model`, `chip`). It never publishes pins, identity keys,
+registry IDs, workspace paths, or session material. No transport diagnostics
+contain keys or payloads.
 
 ## Version and capability negotiation
 
@@ -120,7 +129,7 @@ version fail validation and close the connection after an authenticated
 protocol error when one can be sent.
 
 Version 1 is the only version defined here. `DroneProtocol.supportedCapabilities`
-advertises `terminal.v1`, `tools.v1`, `binary.v1`, and `fleet.v1`. When both
+advertises `terminal.v1`, `tools.v1`, `binary.v1`, `fleet.v1`, `pipe.v1`, and `pipe.v2`. When both
 peers negotiate `binary.v1`, binary-heavy envelopes (`output`, `input`,
 `toolOutput`, `toolReadResult`, `toolEdit`, `toolSync`, and `benchmarkProbe`)
 use compact binary framing prefixed with magic byte `0x01`, while smaller
@@ -158,11 +167,11 @@ Swift schema is `DroneEnvelope`; the required shape is:
 
 | Kind | Body | Required correlation/state |
 | --- | --- | --- |
-| `create` | workspace ID, allowed environment, columns, rows; optional `workspaceKey`, `envReferences`, `harness`, `commandTemplate`, `harvest` | request + idempotency key; no session yet; workspace must be synced when fleet sync is active |
+| `create` | workspace ID, allowed environment, columns, rows; optional `workspaceKey`, `envReferences`, `harness`, `commandTemplate`, `harvest`, `pipe` | request + idempotency key; no session yet; workspace must be synced when fleet sync is active |
 | `created` | empty | original request + assigned session |
 | `attach` | last received output sequence/byte offset | request + existing session |
 | `attached` | empty | attach request + session |
-| `input` | bounded bytes | request + attached session |
+| `input` | bounded bytes; `offset` for a pipe | request + attached session |
 | `resize` | columns, rows | request + attached session |
 | `output` | sequence, byte offset, bytes, final flag | session stream; no request |
 | `detach` / `detached` | empty | request + session; execution continues |
@@ -184,6 +193,36 @@ Swift schema is `DroneEnvelope`; the required shape is:
 `DroneSecureChannel` enforce bounds before JSON decoding or state mutation.
 The later filesystem, Git, process, and job APIs must extend this envelope and
 negotiation model rather than create an unversioned side channel.
+
+### Pipes (`pipe.v1`)
+
+A `create` with `pipe` runs that command with `/bin/sh -c` in the workspace
+folder, with plain pipes for stdin and stdout. Terminals cannot carry a byte
+protocol, because a PTY and tmux rewrite the stream. `DronePipeEngine` owns these
+sessions and uses the existing messages:
+
+- A pipe needs the `terminal` permission, which already allows any command.
+  `pipe` cannot be combined with an environment, secret references, a workspace
+  key, or a harness, and is at most 64 KiB. Output is not scrubbed, since that
+  would change its bytes; a pipe is given no secrets.
+- `input` carries the byte offset of its data. The worker answers with `ack`
+  once the program has taken it and ignores a repeat. With `pipe.v2`, input for a
+  pipe can be 512 KiB, and the controller sends more before the first answer
+  arrives. The worker puts pieces that arrive early in order, and holds at most
+  8 MiB or 1,024 pieces for each pipe; anything beyond that is refused. Without
+  `pipe.v2`, a gap is refused and one piece of 64 KiB is sent at a time.
+- `DronePipeFlow` limits what one connection has on its way, for all its pipes
+  together. It measures the network and keeps the smallest amount, from 2 to
+  32 MiB, that still uses all of its speed, so terminals stay responsive during a
+  copy. Each pipe's first unanswered piece is exempt: the worker answers in order,
+  and later pieces could otherwise use up the limit while it waits for that one.
+- `output` uses the terminal's sequence and offset. The program is paused at
+  8 MiB of output without an `acknowledge`, so nothing is ever dropped. The final
+  flag marks the end of stdout.
+- After a disconnect the program keeps running for 30 minutes. `attach` with the
+  last received cursor continues it on a new connection.
+- A controller can have 32 pipes. `close`, revoking the permission or the
+  controller, and stopping the worker end the program's whole process group.
 
 ## Lifecycle and state transitions
 

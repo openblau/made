@@ -28,9 +28,42 @@ struct AppKitDesignTests {
         panel.usesMaterial = true
         #expect(!panel.isOpaque)
         #expect(panel.subviews.contains { $0 is PilotMaterialView })
+        #expect(panel.subviews.contains { $0 is PilotSurfaceBorderView })
         panel.usesMaterial = false
         #expect(panel.isOpaque)
         #expect(!panel.subviews.contains { $0 is PilotMaterialView })
+        #expect(!panel.subviews.contains { $0 is PilotSurfaceBorderView })
+    }
+
+    @Test("Grouped surfaces keep full-point contrast strokes above content")
+    func groupedSurfaceStrokeContrast() throws {
+        let dark = try #require(NSAppearance(named: .darkAqua))
+        let light = try #require(NSAppearance(named: .aqua))
+        let increaseContrast = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
+
+        #expect(PilotSurfaceStroke.width == (increaseContrast
+            ? LiquidGlassMetrics.Stroke.increasedContrastWidth
+            : LiquidGlassMetrics.Stroke.width))
+
+        let darkEdge = PilotSurfaceStroke.color(appearance: dark)
+        let lightEdge = PilotSurfaceStroke.color(appearance: light)
+        if !increaseContrast {
+            #expect(abs(darkEdge.alphaComponent - LiquidGlassMetrics.Stroke.darkOpacity) < 0.001)
+            #expect(abs(lightEdge.alphaComponent - LiquidGlassMetrics.Stroke.lightOpacity) < 0.001)
+        }
+
+        let content = NSView()
+        let card = PilotCardView(content: content)
+        let material = try #require(card.subviews.compactMap { $0 as? PilotMaterialView }.first)
+        let border = try #require(card.subviews.compactMap { $0 as? PilotSurfaceBorderView }.first)
+        #expect(!material.showsBorder)
+        #expect(card.subviews.last === border)
+        #expect(border.hitTest(.zero) == nil)
+        #expect((border.layer?.borderWidth ?? 0) == PilotSurfaceStroke.width)
+
+        card.cornerRadius = LiquidGlassMetrics.Radius.panel
+        #expect(border.cornerRadius == LiquidGlassMetrics.Radius.panel)
+        #expect(border.layer?.cornerRadius == LiquidGlassMetrics.Radius.panel)
     }
 
     @Test("Content transitions keep controls interactive and do not accumulate animations")

@@ -1,17 +1,21 @@
 import AppKit
 
-/// Routes dictation through the captured terminal or VNC connection without
-/// relying on whichever AppKit view happens to have focus at delivery time.
+/// Routes dictation through the captured terminal, Agent Chat, or VNC
+/// connection without relying on whichever AppKit view happens to have focus at
+/// delivery time.
 @MainActor
 struct PilotWalkieDelivery {
     typealias Target = PilotWalkieInputState.Target
     typealias TerminalSessionResolver = @MainActor (UUID) -> (any PilotTerminalSession)?
+    typealias AgentChatSessionResolver = @MainActor (UUID) -> AgentChatSession?
     typealias InsertText = @MainActor (Target, String) async -> Bool
     typealias SendEnter = @MainActor (Target) async -> Bool
 
     let store: WorkspaceStore
     let terminalPaneID: @MainActor (UUID?) -> UUID?
+    let agentChatPaneID: @MainActor (UUID?) -> UUID?
     let terminalSession: TerminalSessionResolver
+    let agentChatSession: AgentChatSessionResolver
     var remoteSessionID: @MainActor (UUID) -> UUID?
     var insertText: InsertText?
     var sendEnter: SendEnter?
@@ -19,7 +23,9 @@ struct PilotWalkieDelivery {
     init(
         store: WorkspaceStore,
         terminalPaneID: @escaping @MainActor (UUID?) -> UUID?,
+        agentChatPaneID: @escaping @MainActor (UUID?) -> UUID? = { _ in nil },
         terminalSession: TerminalSessionResolver? = nil,
+        agentChatSession: AgentChatSessionResolver? = nil,
         remoteSessionID: @escaping @MainActor (UUID) -> UUID? = {
             RemoteDesktopSessionManager.shared.existingSession(for: $0)?.inputSessionID
         },
@@ -28,11 +34,22 @@ struct PilotWalkieDelivery {
     ) {
         self.store = store
         self.terminalPaneID = terminalPaneID
-        self.terminalSession = terminalSession ?? { paneID in
-            guard let pane = store.workspaces.lazy.flatMap(\.panes).first(where: { $0.id == paneID }) else {
+        self.agentChatPaneID = agentChatPaneID
+        self.terminalSession = terminalSession ?? { @MainActor paneID -> (any PilotTerminalSession)? in
+            guard let pane = Self.findPane(id: paneID, in: store) else {
                 return nil
             }
             return TerminalSessionProvider.shared.existingSession(for: pane)
+        }
+        self.agentChatSession = agentChatSession ?? { @MainActor paneID -> AgentChatSession? in
+            if let existing = AgentChatRegistry.shared.existingSession(for: paneID) {
+                return existing
+            }
+            guard let pane = Self.findPane(id: paneID, in: store),
+                  pane.kind == .agentChat else { return nil }
+            let directory = pane.workspace?.effectiveRootPath
+                ?? (pane.currentDirectory.isEmpty ? nil : pane.currentDirectory)
+            return AgentChatRegistry.shared.session(for: paneID, workingDirectory: directory)
         }
         self.remoteSessionID = remoteSessionID
         self.insertText = insertText
@@ -46,6 +63,10 @@ struct PilotWalkieDelivery {
             return Target(workspaceID: workspaceID, destination: .remoteDesktop(
                 connectionID: connection.id, sessionID: sessionID
             ))
+        }
+        if let chatPaneID = agentChatPaneID(workspaceID),
+           agentChatSession(chatPaneID) != nil {
+            return Target(workspaceID: workspaceID, destination: .agentChat(paneID: chatPaneID))
         }
         guard let paneID = terminalPaneID(workspaceID), let session = terminalSession(paneID),
               session.identity.paneID == paneID, session.destination.isValid else { return nil }
@@ -131,6 +152,15 @@ struct PilotWalkieDelivery {
         case .terminal(let paneID):
             guard let session = liveSession(for: target, paneID: paneID) else { return false }
             return await session.sendCompanion(.literal(text))
+        case .agentChat(let paneID):
+            guard let session = agentChatSession(paneID) else { return false }
+            let trimmedExisting = session.draft.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedExisting.isEmpty {
+                session.draft = text
+            } else {
+                session.draft = session.draft.hasSuffix(" ") ? session.draft + text : session.draft + " " + text
+            }
+            return true
         case .remoteDesktop(let connectionID, let sessionID):
             return RemoteDesktopSessionManager.shared.existingSession(for: connectionID)?
                 .sendText(text, sessionID: sessionID) ?? false
@@ -142,6 +172,18 @@ struct PilotWalkieDelivery {
         case .terminal(let paneID):
             guard let session = liveSession(for: target, paneID: paneID) else { return false }
             return await session.sendCompanion(.enter)
+        case .agentChat(let paneID):
+            guard let session = agentChatSession(paneID) else { return false }
+            if session.canSend {
+                session.send()
+                return true
+            }
+            let draft = session.draft.trimmingCharacters(in: .whitespacesAndNewlines)
+            if session.isTurnRunning, !draft.isEmpty {
+                session.queueForNextTurn(draft)
+                return true
+            }
+            return false
         case .remoteDesktop(let connectionID, let sessionID):
             return RemoteDesktopSessionManager.shared.existingSession(for: connectionID)?
                 .sendEnter(sessionID: sessionID) ?? false
@@ -153,6 +195,15 @@ struct PilotWalkieDelivery {
               let session = terminalSession(paneID), session.identity == identity,
               session.destination.isValid else { return nil }
         return session
+    }
+
+    private static func findPane(id: UUID, in store: WorkspaceStore) -> Pane? {
+        for workspace in store.workspaces {
+            if let pane = workspace.panes.first(where: { $0.id == id }) {
+                return pane
+            }
+        }
+        return nil
     }
 }
 

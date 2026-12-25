@@ -111,7 +111,7 @@ jobs:
           shasum -a 256 -c ChromiumKitCEF.checksums.txt
           jq -e \
             '.schemaVersion == 1 and
-             .cef.version == "150.0.14+g7c1aa68+chromium-150.0.7871.129" and
+             .cef.version == "158.0.7+g8900448+chromium-158.0.8127.108" and
              .architectures == ["arm64", "x86_64"] and
              (.installedFiles | length == 6) and
              (.installedBytes > .artifactBytes)' \
@@ -142,11 +142,12 @@ jobs:
       - name: Archive signed universal Pilot
         run: |
           archive="$RUNNER_TEMP/Pilot.xcarchive"
-          xcodebuild archive \
+          DISABLE_SWIFTLINT=1 xcodebuild archive \
             -project apple/made.xcodeproj \
             -scheme Pilot \
             -configuration Chromium \
             -destination 'generic/platform=macOS' \
+            -onlyUsePackageVersionsFromResolvedFile \
             -archivePath "$archive" \
             CODE_SIGN_STYLE=Manual \
             CODE_SIGN_IDENTITY="$MACOS_SIGNING_IDENTITY" \
@@ -218,7 +219,6 @@ jobs:
             --target "$GITHUB_SHA" \
             --latest=false \
             --title "${{ steps.release.outputs.tag }}" \
-            --latest=false \
             --notes 'Pinned, reproducible, signed, notarized ChromiumKit release.' \
             "$RUNNER_TEMP/ChromiumKitCEF.runtime.zip" \
             "$RUNNER_TEMP/ChromiumKitCEF.release.json" \

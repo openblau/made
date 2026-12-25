@@ -7,12 +7,18 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing release tag to recover
+        description: Existing release tag on main (vMAJOR.MINOR.PATCH)
         required: true
         type: string
+      skip_testflight:
+        description: Release macOS Pilot and Drone without requiring TestFlight uploads
+        required: false
+        default: false
+        type: boolean
       successful_mobile_run_id:
-        description: Prior Apple Release run with both TestFlight jobs successful
-        required: true
+        description: Prior Apple Release run with both TestFlight jobs successful (required unless skip_testflight is true)
+        required: false
+        default: ""
         type: string
 
 permissions:
@@ -46,6 +52,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           REQUESTED_TAG: ${{ github.event.inputs.tag }}
+          SKIP_TESTFLIGHT: ${{ github.event.inputs.skip_testflight }}
           SUCCESSFUL_MOBILE_RUN_ID: ${{ github.event.inputs.successful_mobile_run_id }}
         run: |
           if [[ "$GITHUB_EVENT_NAME" == "push" ]]; then
@@ -86,35 +93,40 @@ jobs:
           }
 
           if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
-            [[ "$SUCCESSFUL_MOBILE_RUN_ID" =~ ^[1-9][0-9]*$ ]] || {
-              printf 'Invalid prior Apple Release run ID: %s\n' \
-                "$SUCCESSFUL_MOBILE_RUN_ID" >&2
-              exit 1
-            }
-            run="$(gh api \
-              "repos/$GITHUB_REPOSITORY/actions/runs/$SUCCESSFUL_MOBILE_RUN_ID")"
-            jq -e \
-              --arg tag "$release_tag" \
-              --arg commit "$release_commit" \
-              '.status == "completed" and
-               .event == "push" and
-               .head_branch == $tag and
-               .head_sha == $commit' <<< "$run" >/dev/null || {
-              printf '%s\n' \
-                'Prior run does not belong to this release tag and commit.' >&2
-              exit 1
-            }
-            jobs="$(gh api \
-              "repos/$GITHUB_REPOSITORY/actions/runs/$SUCCESSFUL_MOBILE_RUN_ID/jobs?filter=latest&per_page=100")"
-            for name in 'TestFlight (Walkie)' 'TestFlight (Copilot)'; do
-              jq -e --arg name "$name" \
-                '.jobs | any(.name == $name and .conclusion == "success")' \
-                <<< "$jobs" >/dev/null || {
-                printf 'Prior run did not complete successfully: %s\n' \
-                  "$name" >&2
+            if [[ "${SKIP_TESTFLIGHT:-false}" == "true" ]]; then
+              printf 'Skipping TestFlight requirement for macOS-only dispatch of %s.\n' \
+                "$release_tag"
+            else
+              [[ "$SUCCESSFUL_MOBILE_RUN_ID" =~ ^[1-9][0-9]*$ ]] || {
+                printf 'Invalid prior Apple Release run ID: %s\n' \
+                  "$SUCCESSFUL_MOBILE_RUN_ID" >&2
                 exit 1
               }
-            done
+              run="$(gh api \
+                "repos/$GITHUB_REPOSITORY/actions/runs/$SUCCESSFUL_MOBILE_RUN_ID")"
+              jq -e \
+                --arg tag "$release_tag" \
+                --arg commit "$release_commit" \
+                '.status == "completed" and
+                 .event == "push" and
+                 .head_branch == $tag and
+                 .head_sha == $commit' <<< "$run" >/dev/null || {
+                printf '%s\n' \
+                  'Prior run does not belong to this release tag and commit.' >&2
+                exit 1
+              }
+              jobs="$(gh api \
+                "repos/$GITHUB_REPOSITORY/actions/runs/$SUCCESSFUL_MOBILE_RUN_ID/jobs?filter=latest&per_page=100")"
+              for name in 'TestFlight (Walkie)' 'TestFlight (Copilot)'; do
+                jq -e --arg name "$name" \
+                  '.jobs | any(.name == $name and .conclusion == "success")' \
+                  <<< "$jobs" >/dev/null || {
+                  printf 'Prior run did not complete successfully: %s\n' \
+                    "$name" >&2
+                  exit 1
+                }
+              done
+            fi
           fi
 
           printf 'commit=%s\n' "$release_commit" >> "$GITHUB_OUTPUT"
@@ -596,7 +608,7 @@ jobs:
         shell: bash
         run: |
           archive="$RUNNER_TEMP/Pilot.xcarchive"
-          xcodebuild archive \
+          DISABLE_SWIFTLINT=1 xcodebuild archive \
             -project apple/made.xcodeproj \
             -scheme Pilot \
             -configuration Chromium \
@@ -1138,7 +1150,13 @@ jobs:
           }
           notes="$RUNNER_TEMP/install-notes.md"
           cat > "$notes" <<'EOF'
-          Download **Pilot.dmg**, open it, and drag **Pilot.app** to **Applications**.
+          Install with Homebrew Cask:
+
+          ```sh
+          brew install --cask joeblau/hb/pilot
+          ```
+
+          Or download **Pilot.dmg**, open it, and drag **Pilot.app** to **Applications**.
           Launch Pilot from Applications and follow the setup screen to approve
           permissions and configure optional developer tools.
 
@@ -1165,6 +1183,7 @@ jobs:
     needs: [release-metadata, publish]
     if: ${{ always() && needs.publish.result == 'success' }}
     runs-on: [self-hosted, macOS, ARM64, macmini]
+    environment: apple-release
     concurrency:
       group: apple-release-homebrew
       cancel-in-progress: false
@@ -1197,6 +1216,11 @@ jobs:
         run: |
           latest="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq .tagName)"
           [[ "$RELEASE_TAG" == "$latest" ]] || exit 0
+          if [[ -z "${TAP_TOKEN:-}" ]]; then
+            printf '%s\n' \
+              'HOMEBREW_TAP_TOKEN is not configured; joeblau/homebrew-hb will pick up this release via its pull-based Pilot/Drone updater workflow.'
+            exit 0
+          fi
           assets="$(mktemp -d "$RUNNER_TEMP/brew-assets.XXXXXX")"
           trap 'rm -rf "$assets"' EXIT
           for file in Pilot.dmg Drone.zip; do

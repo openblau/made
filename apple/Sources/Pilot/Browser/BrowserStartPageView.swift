@@ -272,11 +272,6 @@ final class BrowserStartPageViewController: NSViewController, NSTableViewDataSou
 /// terminals, inspectors and loaded web apps receive normal text input.
 @MainActor
 private final class BrowserStartPageStack: NSStackView {
-    override func draw(_ dirtyRect: NSRect) {
-        PilotPageCard.fillColor.setFill()
-        dirtyRect.fill()
-    }
-
     var onKey: ((NSEvent) -> Bool)?
     override var acceptsFirstResponder: Bool { true }
     override func keyDown(with event: NSEvent) {
@@ -392,8 +387,11 @@ final class BrowserEmptyPageView: NSView {
         reason.lineBreakMode = .byWordWrapping
         pageView.onActivate = { [weak self] row in self?.activate(row) }
         pageView.onHover = { [weak self] id in self?.setHighlight(id) }
+        // Cover the failed web surface completely before drawing the server picker.
+        let backdrop = PilotPanelView()
+        addSubview(backdrop)
+        backdrop.cockpitPinToEdges(of: self)
         [heading, reason, pageView, hint].forEach(addSubview)
-        updateBackground()
     }
 
     required init?(coder: NSCoder) { nil }
@@ -495,11 +493,14 @@ final class BrowserEmptyPageView: NSView {
         super.keyDown(with: event)
     }
 
-    override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); updateBackground() }
-    private func updateBackground() {
-        effectiveAppearance.performAsCurrentDrawingAppearance {
-            layer?.backgroundColor = PilotPageCard.fillColor.cgColor
-        }
+    override func draw(_ dirtyRect: NSRect) {
+        PilotPageLayout.backgroundColor.setFill()
+        dirtyRect.fill()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
     }
 
     override func layout() {

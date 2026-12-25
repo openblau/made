@@ -106,10 +106,12 @@ canonical_entitlements() {
 
 expected_entitlements() {
   local path="${1:-}"
+  local team_prefix="${2:-}"
   if [[ -z "$path" ]]; then
     printf '{}\n'
   else
-    plutil -convert json -o - "$path" | jq -cS .
+    sed "s/\$(TeamIdentifierPrefix)/${team_prefix}/g" "$path" |
+      plutil -convert json -o - - | jq -cS .
   fi
 }
 
@@ -117,9 +119,10 @@ verify_exact_entitlements() {
   local signed_path="$1"
   local expected_path="${2:-}"
   local label="$3"
+  local team_prefix="${4:-}"
   local actual expected
   actual="$(canonical_entitlements "$signed_path")"
-  expected="$(expected_entitlements "$expected_path")"
+  expected="$(expected_entitlements "$expected_path" "$team_prefix")"
   [[ "$actual" == "$expected" ]] ||
     fail "$label entitlements differ from reviewed policy"
 }
@@ -137,8 +140,12 @@ if [[ "$REQUIRE_NOTARIZATION" == 1 ]]; then
   grep -q '^Timestamp=' "$app_details" ||
     fail "Pilot lacks a trusted signing timestamp"
 fi
+# codesign prints "not set" for an ad-hoc signature, and Xcode then expands
+# $(TeamIdentifierPrefix) to nothing.
+app_team_prefix=""
+[[ -z "$app_team" || "$app_team" == "not set" ]] || app_team_prefix="$app_team."
 verify_exact_entitlements "$APP" \
-  "$APPLE_ROOT/Sources/Pilot/Pilot.entitlements" Pilot
+  "$APPLE_ROOT/Sources/Pilot/Pilot.entitlements" Pilot "$app_team_prefix"
 
 framework_name="$(basename "$(jq -r '.artifactLayout.framework' "$MANIFEST")")"
 framework="$APP/Contents/Frameworks/$framework_name"
@@ -318,7 +325,7 @@ widgets_binary="$widgets_extension/Contents/MacOS/PilotWidgets"
 verify_signature "$widgets_extension" "PilotWidgets extension" "$app_team"
 verify_exact_entitlements "$widgets_extension" \
   "$APPLE_ROOT/Sources/PilotWidgets/PilotWidgets.entitlements" \
-  "PilotWidgets extension"
+  "PilotWidgets extension" "$app_team_prefix"
 printf '%s\n' "${widgets_binary#"$APP/"}" >> "$allowed_code"
 
 actual_code="$work/actual-code.txt"

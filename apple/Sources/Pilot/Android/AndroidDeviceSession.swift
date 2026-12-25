@@ -46,8 +46,11 @@ final class AndroidDeviceSession {
     var droppedTextNoticeCount = 0
     private(set) var target: AndroidPaneTarget?
 
-    private(set) var connectedSerial: String?
-    private(set) var connectedName: String?
+    var connectedSerial: String?
+    var connectedName: String?
+
+    /// Optional command observer used by unit tests to inspect forwarded input without adb.
+    @ObservationIgnored var onSendCommand: ((AndroidInputCommand) -> Void)?
 
     /// Live video surface; hosted by `AndroidCaptureHostView`.
     @ObservationIgnored let displayLayer = AVSampleBufferDisplayLayer()
@@ -1007,13 +1010,41 @@ final class AndroidDeviceSession {
         }
     }
 
+    enum ForwardTextResult: Equatable {
+        case sent(dropped: Int)
+        case empty
+        case notReady
+        case untypeable
+    }
+
+    /// Forward text from the pane's Forward Text bar or clipboard as bounded,
+    /// allowlisted `adb shell input text` chunks.
+    @discardableResult
+    func forwardText(_ text: String) -> ForwardTextResult {
+        guard status == .streaming else { return .notReady }
+        guard !text.isEmpty else { return .empty }
+        let bounded = text.prefix(4_096)
+        var commands: [AndroidInputCommand] = []
+        var totalDropped = max(0, text.count - 4_096)
+        for chunk in bounded.chunked(into: 256) {
+            let (command, dropped) = AndroidInputCommand.text(String(chunk))
+            totalDropped += dropped
+            if let command { commands.append(command) }
+        }
+        guard !commands.isEmpty else { return .untypeable }
+        flushTextNow()
+        if totalDropped > 0, !hasWarnedAboutDroppedText {
+            hasWarnedAboutDroppedText = true
+            droppedTextNoticeCount &+= 1
+        }
+        for command in commands { send(command) }
+        return .sent(dropped: totalDropped)
+    }
+
     /// Paste the macOS clipboard as device text (bounded).
     func pasteFromClipboard() {
         guard let text = NSPasteboard.general.string(forType: .string) else { return }
-        flushTextNow()
-        for chunk in text.prefix(4_096).chunked(into: 256) {
-            sendText(String(chunk))
-        }
+        _ = forwardText(text)
     }
 
     private func flushTextNow() {
@@ -1036,6 +1067,7 @@ final class AndroidDeviceSession {
         // Yielding synchronously into a single consumer AsyncStream guarantees
         // strict FIFO ordering (e.g. flushed text before Enter, multi-chunk paste).
         inputContinuation?.yield(command)
+        onSendCommand?(command)
     }
 }
 

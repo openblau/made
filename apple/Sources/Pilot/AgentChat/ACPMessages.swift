@@ -50,8 +50,9 @@ enum ACP {
         ["sessionId": .string(sessionID), "cwd": .string(cwd), "mcpServers": []]
     }
 
-    static func promptParams(sessionID: String, text: String, attachments: [JSONValue] = []) -> JSONValue {
-        let textBlocks: [JSONValue] = text.isEmpty ? [] : [["type": "text", "text": .string(text)]]
+    /// `context` is background for the agent, ahead of what the user wrote.
+    static func promptParams(sessionID: String, text: String, attachments: [JSONValue] = [], context: String? = nil) -> JSONValue {
+        let textBlocks: [JSONValue] = [context ?? "", text].filter { !$0.isEmpty }.map { ["type": "text", "text": .string($0)] }
         return ["sessionId": .string(sessionID), "prompt": .array(textBlocks + attachments)]
     }
 
@@ -135,29 +136,6 @@ struct ACPAgentInfo: Equatable, Sendable {
                 || method.id == "cursor_login")
         }?.id
         supportsSteering = result["_meta"]?["steering"]?["supported"]?.boolValue == true
-    }
-}
-
-enum ACPSessionResult {
-    /// Best-effort current model name; agents report it in different places.
-    static func modelName(_ result: JSONValue) -> String? {
-        ACPSessionConfig(result)?.model?.currentName
-    }
-}
-
-/// The model option, under its name from before `ACPSessionConfig`.
-typealias ACPModelState = ACPConfigOption
-
-extension ACPConfigOption {
-    /// The model option of a session result (config options first, then the
-    /// legacy models API). Never invents model IDs.
-    init?(_ sessionResult: JSONValue) {
-        guard let model = ACPSessionConfig(sessionResult)?.model else { return nil }
-        self = model
-    }
-
-    func request(sessionID: String, modelID: String) -> (method: String, params: JSONValue)? {
-        request(sessionID: sessionID, value: modelID)
     }
 }
 

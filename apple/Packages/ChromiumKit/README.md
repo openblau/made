@@ -38,16 +38,16 @@ artifact-free unit contains no code with it. Add a new unit to the
 The authoritative machine-readable lock is
 [`cef-artifacts.json`](cef-artifacts.json). It pins:
 
-- CEF `150.0.14+g7c1aa68+chromium-150.0.7871.129`
-- CEF commit `7c1aa68455db1f1fad159c2b83070ad318212b3d`
-- Chromium commit `e69b30bba288603e514cffb4c79c359cac68e923`
-- Sandbox compatibility commit `6c5b35ad81055c14`
-- Xcode `26.x`
+- CEF `158.0.7+g8900448+chromium-158.0.8127.108`
+- CEF commit `89004482e7003e635a6178275ac8c294c1512103`
+- Chromium commit `5ff9b21a37fbc784561076fb23670ae4694bb605`
+- Sandbox compatibility commit `289b33a8be8a12a3`
+- Xcode `27.x`
 
 | Architecture | Bytes | SHA-1 | SHA-256 |
 | --- | ---: | --- | --- |
-| arm64 | 124572272 | `47baa745213c938861861f0f3f65c6dd03e7254e` | `293048b4f49e0853f2e13394ef3d57d55da7733340e51407e38d826b8ab5a200` |
-| x86_64 | 130699221 | `c0591785a04404e2301cb1e216b6508231445dde` | `a5c202571d18ee0ab2f65771c3b00baad5e954e5cf9c69bd9ad42bdb9016ec80` |
+| arm64 | 140860980 | `065a3f6ef3b792f634a000043e66904435a40b9f` | `45a375d112040bd5b1aa38df1dedb6152b5bc44fd5cf5ee5fca85a3050aa7647` |
+| x86_64 | 149281486 | `7bbdda4e68b311ad5b62aa163b64e3afbfd870c1` | `6f1e4bd48023e639dbdca3fa16beaffcefe2903fdace7cb45a1e5a0a7295acd8` |
 
 The URLs are versioned HTTPS assets. Floating branches, `latest` aliases, and
 unverified mirrors are not accepted.
@@ -199,7 +199,7 @@ before the next release attempt.
 
 ## Reproduce the artifact
 
-The package command requires Xcode 26 and writes only to an empty output
+The package command requires Xcode 27 and writes only to an empty output
 directory. Reusing one immutable download cache avoids a second network
 transfer while still rebuilding from fresh extracted sources:
 

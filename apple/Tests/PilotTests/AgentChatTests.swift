@@ -140,19 +140,6 @@ struct AgentChatTests {
     }
 
     @Test
-    func modelNameComesFromWhereEachAgentPutsIt() throws {
-        #expect(ACPSessionResult.modelName(try json(#"""
-        {"models":{"currentModelId":"m","availableModels":[{"modelId":"m","name":"Model M"}]}}
-        """#)) == "Model M")
-        #expect(ACPSessionResult.modelName(try json(#"""
-        {"configOptions":[{"id":"model","currentValue":"k3","options":[{"value":"k3","name":"kimi-k3"}]}]}
-        """#)) == "kimi-k3")
-        #expect(ACPSessionResult.modelName(try json(#"""
-        {"_meta":{"modelState":{"currentModelId":"grok-4.7-build-fast"}}}
-        """#)) == "grok-4.7-build-fast")
-    }
-
-    @Test
     func permissionRequestRequiresOptions() throws {
         let request = try #require(ACPPermissionRequest(requestID: "p", params: json(#"""
         {"sessionId":"s","toolCall":{"toolCallId":"t","title":"ls notes","kind":"execute"},
@@ -293,7 +280,7 @@ struct AgentChatTests {
 
     @Test
     func configurationPointsAdaptersAtTheInstalledCLI() throws {
-        let bin = try temporaryBin(executables: ["claude-agent-acp", "claude", "grok", "cursor-agent", "agent"])
+        let bin = try temporaryBin(executables: ["claude-agent-acp", "claude", "grok", "cursor-agent", "agent", "agy"])
         defer { try? FileManager.default.removeItem(at: bin) }
 
         let claude = try ChatAgentLauncher.configuration(
@@ -314,6 +301,13 @@ struct AgentChatTests {
         ).get()
         #expect(cursor.executable == bin.appendingPathComponent("cursor-agent"))
         #expect(cursor.arguments == ["acp"])
+
+        let gemini = try ChatAgentLauncher.configuration(
+            for: .gemini, workingDirectory: "/tmp", shellEnvironment: ["PATH": bin.path], fallbackDirectories: []
+        ).get()
+        #expect(gemini.executable == bin.appendingPathComponent("agy"))
+        #expect(gemini.arguments == ["acp"])
+        #expect(ChatAgent.gemini.loginCommand == "agy login")
     }
 
     @Test

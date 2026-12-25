@@ -34,7 +34,6 @@ struct ContentView: View {
                     connectionStatus
                 }
             }
-            .background { PanelGlow().ignoresSafeArea() }
             .navigationTitle("Trigger")
         }
         .tint(.blue)

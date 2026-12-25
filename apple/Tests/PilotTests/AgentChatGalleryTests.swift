@@ -150,7 +150,7 @@ struct AgentChatGalleryTests {
     // MARK: - Activity cards
 
     @Test("Live group with 9 steps streams newest at the bottom with a live line", arguments: widths)
-    func liveGroupWithNineSteps(width: CGFloat) throws {
+    func liveGroupWithNineSteps(width: CGFloat) async throws {
         let fixture = Gallery.steps(count: 9, failing: [4], runningLast: true)
         let group = Gallery.group(fixture.items, state: .live, liveStatus: "Running bun test transport")
         for dark in [false, true] {
@@ -164,12 +164,12 @@ struct AgentChatGalleryTests {
             #expect(!card.header.failedLabel.isHidden)
             #expect(card.header.failedLabel.stringValue.hasSuffix("1 failed"))
             #expect(card.header.durationLabel.stringValue.hasSuffix("1m 30s"))
-            try capture(host, name: "activity-live-9-\(Int(width))-\(dark ? "dark" : "light")")
+            try await capture(host, name: "activity-live-9-\(Int(width))-\(dark ? "dark" : "light")")
         }
     }
 
     @Test("Settled group with one failure keeps the failed row beneath its one-line label", arguments: widths)
-    func settledGroupWithOneFailure(width: CGFloat) throws {
+    func settledGroupWithOneFailure(width: CGFloat) async throws {
         let fixture = Gallery.steps(count: 9, failing: [4], runningLast: false)
         let group = Gallery.group(fixture.items, state: .settled)
         for dark in [false, true] {
@@ -181,7 +181,7 @@ struct AgentChatGalleryTests {
             #expect(steps.first?.errorLabel.stringValue.contains("2 tests failed") == true)
             #expect(card.liveLine.isHidden)
             #expect(card.header.failedLabel.stringValue.hasSuffix("1 failed"))
-            try capture(host, name: "activity-settled-failure-\(Int(width))-\(dark ? "dark" : "light")")
+            try await capture(host, name: "activity-settled-failure-\(Int(width))-\(dark ? "dark" : "light")")
             let (expanded, _) = try renderCard(group, expandedOverride: true, verbs: fixture.verbs, width: width, dark: dark)
             #expect(visibleSteps(in: expanded).count == 9)
         }
@@ -252,7 +252,7 @@ struct AgentChatGalleryTests {
             let group = Gallery.group(items, state: .live)
             try place(card, in: host, group: group, verbs: fixture.verbs, width: 360, actions: actions)
             #expect(visibleSteps(in: card).count == count)
-            try capture(host, name: "activity-growing-\(count)-360-dark")
+            try await capture(host, name: "activity-growing-\(count)-360-dark")
         }
         var finished = fixture.items
         if case .tool(var tool) = finished[8].content {
@@ -271,7 +271,7 @@ struct AgentChatGalleryTests {
         try place(card, in: host, group: settled, verbs: fixture.verbs, width: 360, actions: actions)
         #expect(visibleSteps(in: card).count == 1)
         #expect(acknowledged.count == 1)
-        try capture(host, name: "activity-settled-360-dark")
+        try await capture(host, name: "activity-settled-360-dark")
     }
 
     @Test("Settling animates closed in a visible window and acknowledges on completion, immediately under Reduce Motion",
@@ -315,7 +315,7 @@ struct AgentChatGalleryTests {
     }
 
     @Test("Reasoning streams as a live shimmer line that is static under Reduce Motion")
-    func reasoningStreaming() throws {
+    func reasoningStreaming() async throws {
         let previous = AgentChatMotion.reduceMotion
         defer { AgentChatMotion.reduceMotion = previous }
         let thought = AgentChatItem(id: "thought-1", content: .thought(.init(text: "Checking how the HyperEVM transport…",
@@ -332,7 +332,7 @@ struct AgentChatGalleryTests {
                 let (card, host) = try renderCard(group, verbs: verbs, width: width, dark: dark, actions: actions)
                 #expect(card.liveLine.text == status)
                 #expect(card.liveLine.isShimmering)
-                try capture(host, name: "activity-reasoning-\(Int(width))-\(dark ? "dark" : "light")")
+                try await capture(host, name: "activity-reasoning-\(Int(width))-\(dark ? "dark" : "light")")
                 AgentChatMotion.reduceMotion = { true }
                 let (still, _) = try renderCard(group, verbs: verbs, width: width, dark: dark)
                 #expect(!still.liveLine.isShimmering)
@@ -354,7 +354,7 @@ struct AgentChatGalleryTests {
     }
 
     @Test("A step whose command carries a secret shows only redacted text in label, tooltip, copy, and accessibility")
-    func secretBearingStep() throws {
+    func secretBearingStep() async throws {
         let secret = "sk-ant-api03-SECRETSECRETSECRETSECRET"
         let command = "curl -H 'Authorization: Bearer \(secret)' https://api.example.com/v1/messages"
         let item = Gallery.tool("secret", title: command, kind: .execute, status: .completed, outcome: .completed, start: 0, end: 2)
@@ -380,7 +380,7 @@ struct AgentChatGalleryTests {
                 if redactInline(secret) != secret {
                     for text in surfaces { #expect(!text.contains(secret)) }
                 }
-                try capture(host, name: "step-secret-\(Int(width))-\(dark ? "dark" : "light")")
+                try await capture(host, name: "step-secret-\(Int(width))-\(dark ? "dark" : "light")")
             }
         }
     }
@@ -415,7 +415,7 @@ struct AgentChatGalleryTests {
     // MARK: - Roster
 
     @Test("A 12-agent roster wraps chips while live and collapses to a summary when settled", arguments: widths)
-    func twelveAgentRoster(width: CGFloat) throws {
+    func twelveAgentRoster(width: CGFloat) async throws {
         var continued: [String] = []
         var actions = AgentChatRowActions()
         actions.askToContinue = { continued.append($0) }
@@ -430,7 +430,7 @@ struct AgentChatGalleryTests {
             let running = try #require(chips.first { $0.entry?.lifecycle == .running })
             card.tick(now: try #require(running.entry?.startedAt).addingTimeInterval(200))
             #expect(running.toolTip?.contains("Running · 3m 20s") == true, "Chip elapsed time follows the 1 Hz tick")
-            try capture(host, name: "roster-live-\(Int(width))-\(dark ? "dark" : "light")")
+            try await capture(host, name: "roster-live-\(Int(width))-\(dark ? "dark" : "light")")
 
             let settled = Gallery.roster(live: false)
             let settledGroup = Gallery.group([], extra: [.agents(settled)], state: .settled)
@@ -438,7 +438,7 @@ struct AgentChatGalleryTests {
             let roster = try #require(descendants(of: settledCard).compactMap { $0 as? AgentRosterView }.first)
             #expect(roster.summaryLabel.stringValue == "12 agents · 10 done · 2 failed")
             #expect(descendants(of: settledCard).compactMap { $0 as? AgentChipView }.filter { isVisible($0) }.isEmpty)
-            try capture(settledHost, name: "roster-settled-\(Int(width))-\(dark ? "dark" : "light")")
+            try await capture(settledHost, name: "roster-settled-\(Int(width))-\(dark ? "dark" : "light")")
 
             let id = AgentRosterView.rosterID(settled)
             let (expandedCard, _) = try renderCard(settledGroup, expandedOverride: true, verbs: [:], rosterOverrides: [id: true],
@@ -456,7 +456,7 @@ struct AgentChatGalleryTests {
     // MARK: - Approval
 
     @Test("The approval card shows every agent option verbatim in order, wraps when narrow, and never auto-focuses", arguments: widths)
-    func approvalCard(width: CGFloat) throws {
+    func approvalCard(width: CGFloat) async throws {
         let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789"
         let raw = "git push https://x-access-token:\(secret)@github.com/acme/app.git main\u{202E}"
         let shown = ApprovalCardView.escapedForReview(raw)
@@ -494,7 +494,7 @@ struct AgentChatGalleryTests {
             #expect(card.inputText.string == redactOutput(shown, maximumLines: nil).text)
             let responder = window.firstResponder as? NSView
             #expect(responder.map { $0 === card || $0.isDescendant(of: card) } != true, "The card must never take focus by itself")
-            try capture(host, name: "approval-\(Int(width))-\(dark ? "dark" : "light")")
+            try await capture(host, name: "approval-\(Int(width))-\(dark ? "dark" : "light")")
             #expect(window.makeFirstResponder(card))
             var next = approval
             next.requestID = .number(8)
@@ -537,7 +537,7 @@ struct AgentChatGalleryTests {
     // MARK: - Narrative
 
     @Test("Prose renders borderless code blocks with language labels, colored diffs, and shell-tinted safe links", arguments: widths)
-    func proseBlocksAndLinks(width: CGFloat) throws {
+    func proseBlocksAndLinks(width: CGFloat) async throws {
         let message = """
         I mapped the transport layer. See [the docs](https://docs.example.com/rpc), \
         [local](file:///etc/passwd) and [script](javascript:alert(1)).
@@ -576,7 +576,7 @@ struct AgentChatGalleryTests {
             #expect(cell.copyButton.isHidden, "Copy is hover-only")
             cell.setHover(true, block: 0)
             #expect(!cell.copyButton.isHidden)
-            try capture(host, name: "prose-\(Int(width))-\(dark ? "dark" : "light")")
+            try await capture(host, name: "prose-\(Int(width))-\(dark ? "dark" : "light")")
             cell.copyButton.performClick(nil)
             #expect(copied.last == redactOutput(message, maximumLines: nil).text)
             let blockCopy = try #require(descendants(of: cell.textView).compactMap { $0 as? AgentChatClosureButton }.first { !$0.isHidden })
@@ -633,7 +633,7 @@ struct AgentChatGalleryTests {
     }
 
     @Test("User bubbles are right-aligned, at most 75% wide, and carry no copy affordance", arguments: widths)
-    func userBubble(width: CGFloat) throws {
+    func userBubble(width: CGFloat) async throws {
         let item = AgentChatItem(id: "user", content: .user(
             "Fix the HyperEVM fallback ordering so the secondary RPC is tried before giving up, and add a regression test."))
         for dark in [false, true] {
@@ -644,7 +644,7 @@ struct AgentChatGalleryTests {
             #expect(cell.bubble.frame.width <= (width - 16) * 0.75 + 0.5)
             #expect(descendants(of: cell).compactMap { $0 as? NSButton }.isEmpty)
             #expect(cell.messageLabel.isSelectable)
-            try capture(host, name: "user-\(Int(width))-\(dark ? "dark" : "light")")
+            try await capture(host, name: "user-\(Int(width))-\(dark ? "dark" : "light")")
         }
     }
 
@@ -794,15 +794,11 @@ struct AgentChatGalleryTests {
     return bitmap.representation(using: .png, properties: [:])
 }
 
-@MainActor private func capture(_ view: NSView, name: String) throws {
+@MainActor private func capture(_ view: NSView, name: String) async throws {
     guard let destination = ProcessInfo.processInfo.environment["MADE_TOOL_REVIEW_OUTPUT"] else { return }
     let output = URL(fileURLWithPath: destination).appendingPathComponent("agent-chat-gallery")
     try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
-    view.layoutSubtreeIfNeeded()
-    view.displayIfNeeded()
-    let bitmap = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
-    view.effectiveAppearance.performAsCurrentDrawingAppearance { view.cacheDisplay(in: view.bounds, to: bitmap) }
-    try #require(bitmap.representation(using: .png, properties: [:])).write(to: output.appendingPathComponent(name + ".png"))
+    try await SnapshotCapture.png(view).write(to: output.appendingPathComponent(name + ".png"))
 }
 
 /// Fixed-clock fixtures modeled on the showcase scenario (HyperEVM transport fix).
@@ -820,7 +816,7 @@ private enum Gallery {
     }
 
     static func host(dark: Bool) -> NSView {
-        let host = AgentChatSurfaceView(fill: .thread, cornerRadius: 0)
+        let host = AgentChatSurfaceView(fill: nil, cornerRadius: 0)
         host.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
         return host
     }
