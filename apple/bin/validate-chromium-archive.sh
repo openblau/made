@@ -140,7 +140,10 @@ if [[ "$REQUIRE_NOTARIZATION" == 1 ]]; then
   grep -q '^Timestamp=' "$app_details" ||
     fail "Pilot lacks a trusted signing timestamp"
 fi
-app_team_prefix="${app_team:+${app_team}.}"
+# codesign prints "not set" for an ad-hoc signature, and Xcode then expands
+# $(TeamIdentifierPrefix) to nothing.
+app_team_prefix=""
+[[ -z "$app_team" || "$app_team" == "not set" ]] || app_team_prefix="$app_team."
 verify_exact_entitlements "$APP" \
   "$APPLE_ROOT/Sources/Pilot/Pilot.entitlements" Pilot "$app_team_prefix"
 
