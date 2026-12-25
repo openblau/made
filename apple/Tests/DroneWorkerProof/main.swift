@@ -35,8 +35,15 @@ enum DroneWorkerProof {
         let beforeStart = await service.healthSnapshot()
         expect(!beforeStart.listenerReady && !beforeStart.paired && beforeStart.storageHealthy,
                "initial health invented listener or pairing state")
+        if reviewCase == "lease-broker" {
+            try await verifyLeaseBrokerOfflineGrantAndPartialRevocation(root: root, workspace: workspace)
+            await service.stop(); print("Drone worker review regression passed: lease-broker."); return
+        }
         try await verifyQuarantinedStorageHealth(root: root, workspace: workspace)
         try await verifyUnverifiedProcessGroupHealth(root: root, workspace: workspace)
+        try await verifyMultiControllerSecretRevocation(root: root, workspace: workspace)
+        if reviewCase == "multi-controller-secrets" { print("Drone worker review regression passed: multi-controller-secrets."); return }
+        try await verifyStopPersistsTerminalsBeforeJobShutdown(root: root, workspace: workspace)
         try await verifyPersistedControllerGrants(root: root, workspace: workspace)
         let observed = ProofObserved()
         await service.setOnListening { observed.set(port: $0) }
@@ -1466,30 +1473,22 @@ private final class ProofToolTransport: DroneToolTransport, @unchecked Sendable 
         authenticatedDroneID = droneID
     }
 
-    func perform(
-        _ request: DroneEnvelope
-    ) async throws -> AsyncThrowingStream<DroneEnvelope, any Error> {
+    func perform(_ request: DroneEnvelope) async throws -> AsyncThrowingStream<DroneEnvelope, any Error> {
         guard let requestID = request.requestID else { throw DroneProtocolError.malformedMessage }
         let stream = AsyncThrowingStream<DroneEnvelope, any Error> { continuation in
             lock.withLock { requests[requestID] = continuation }
         }
-        controller.send(request, on: connectionID)
-        return stream
+        controller.send(request, on: connectionID); return stream
     }
 
     func handle(_ envelope: DroneEnvelope) {
-        guard let requestID = envelope.requestID,
-              let continuation = lock.withLock({ requests[requestID] })
-        else { return }
+        guard let requestID = envelope.requestID, let continuation = lock.withLock({ requests[requestID] }) else { return }
         continuation.yield(envelope)
         switch envelope.kind {
-        case .toolAccepted:
-            break
+        case .toolAccepted: break
         case .toolReadResult, .toolEditResult, .toolCompletion, .toolCancelled, .toolAttached, .error:
-            _ = lock.withLock { requests.removeValue(forKey: requestID) }
-            continuation.finish()
-        default:
-            break
+            _ = lock.withLock { requests.removeValue(forKey: requestID) }; continuation.finish()
+        default: break
         }
     }
 }

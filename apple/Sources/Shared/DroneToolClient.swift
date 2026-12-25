@@ -26,17 +26,27 @@ struct DroneToolClient: Sendable {
     init(
         transport: any DroneToolTransport,
         lease: DroneToolLease,
-        now: TimeInterval = Date().timeIntervalSince1970
+        now: TimeInterval = Date().timeIntervalSince1970,
+        ttlSeconds: TimeInterval? = nil
     ) throws {
         guard transport.capabilities.contains("tools.v1") else {
             throw DroneProtocolError.negotiationFailed
+        }
+        let effectiveNow: TimeInterval
+        if let ttlSeconds {
+            guard ttlSeconds.isFinite, ttlSeconds > 0, lease.expiresAt.isFinite else {
+                throw DroneProtocolError.unauthorized
+            }
+            effectiveNow = lease.expiresAt - ttlSeconds
+        } else {
+            effectiveNow = now
         }
         try lease.validate(
             authenticatedControllerID: transport.authenticatedControllerID,
             authenticatedDroneID: transport.authenticatedDroneID,
             expectedJobID: lease.jobID,
             expectedWorkspaceID: lease.workspaceID,
-            now: now
+            now: effectiveNow
         )
         self.transport = transport
         self.lease = lease

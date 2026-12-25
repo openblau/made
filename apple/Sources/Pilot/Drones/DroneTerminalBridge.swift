@@ -26,8 +26,12 @@ final class DroneTerminalBridge: @unchecked Sendable {
     private var connection: Int32 = -1
     private var closed = false
     private var pendingOutputBytes = 0
+    /// Accessed exclusively on `outputQueue` so terminal output sanitization
+    /// stays off `@MainActor` while non-terminal pipe bridges pass raw bytes.
+    private var outputSanitizer: DroneTerminalOutputSanitizer?
 
-    init() throws {
+    init(outputSanitizer: DroneTerminalOutputSanitizer? = nil) throws {
+        self.outputSanitizer = outputSanitizer
         var template = Array((NSTemporaryDirectory() + "pilot-drone.XXXXXX").utf8CString)
         guard let created = mkdtemp(&template) else { throw Failure.unavailable }
         directory = String(cString: created)
@@ -69,7 +73,11 @@ final class DroneTerminalBridge: @unchecked Sendable {
     }
 
     /// Takes over a socket whose other end a local program already holds.
-    init(connected descriptor: Int32) {
+    init(
+        connected descriptor: Int32,
+        outputSanitizer: DroneTerminalOutputSanitizer? = nil
+    ) {
+        self.outputSanitizer = outputSanitizer
         command = ""
         path = ""
         directory = ""
@@ -90,6 +98,13 @@ final class DroneTerminalBridge: @unchecked Sendable {
         }
     }
 
+    /// Resets the optional streaming output sanitizer between session binds.
+    func resetOutputSanitizer() {
+        outputQueue.async { [self] in
+            outputSanitizer?.reset()
+        }
+    }
+
     /// Queues output in call order. A surface that stops reading closes the
     /// bridge instead of letting output accumulate without bound.
     func write(_ data: Data) {
@@ -103,7 +118,8 @@ final class DroneTerminalBridge: @unchecked Sendable {
         guard !overflowed else { return close() }
         outputQueue.async { [self] in
             accepted.wait()
-            let written = send(data)
+            let payload = outputSanitizer?.sanitize(data) ?? data
+            let written = payload.isEmpty ? !isClosed : send(payload)
             lock.withLock { pendingOutputBytes -= data.count }
             if !written { close() }
         }
@@ -115,7 +131,8 @@ final class DroneTerminalBridge: @unchecked Sendable {
         await withCheckedContinuation { continuation in
             outputQueue.async { [self] in
                 accepted.wait()
-                let written = send(data)
+                let payload = outputSanitizer?.sanitize(data) ?? data
+                let written = payload.isEmpty ? !isClosed : send(payload)
                 if !written { close() }
                 continuation.resume(returning: written)
             }

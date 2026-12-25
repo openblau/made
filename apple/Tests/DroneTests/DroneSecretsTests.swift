@@ -1,26 +1,23 @@
 import Darwin
 import Foundation
+import Security
 import Synchronization
 import Testing
 
 @Suite("Keychain Secret Store")
 struct DroneKeychainSecretsTests {
-    @Test func addSecretInvokesSecurityWithACLVerifiesRoundTripAndStoresOnlyReferenceName() throws {
-        #expect(DefaultSecurityToolRunner.securityToolURL.path == "/usr/bin/security")
-
-        try withTemporaryDirectory { tempRoot in
+    @Test func addSecretUsesNativeBrokerWithTeamIDPolicyVerifiesRoundTripAndStoresOnlyReferenceName() async throws {
+        try await withTemporaryDirectoryAsync { tempRoot in
             let paths = makeIsolatedPaths(under: tempRoot)
             try paths.prepareWorkerDirectories()
 
-            let runner = MockKeychainCommandRunner()
-            let dronedBinaryPath = "/Users/drone/Library/Application Support/app.blau.drone/current/droned"
+            let broker = MockKeychainSecretBroker()
             let secretValue = "sk-ant-api03-Zx9/a+b=c_test-secret-0123456789"
-            let store = DroneKeychainSecretStore(paths: paths, runner: runner)
+            let store = DroneKeychainSecretStore(paths: paths, broker: broker)
 
-            let verification = try store.addSecret(
+            let verification = try await store.addSecretAsync(
                 name: "anthropic-api-key",
                 value: secretValue,
-                dronedBinaryPath: dronedBinaryPath,
                 verifyRoundTrip: true
             )
 
@@ -28,33 +25,27 @@ struct DroneKeychainSecretsTests {
                 name: "anthropic-api-key",
                 verified: true,
                 keychainService: DroneKeychainSecretStore.defaultService,
-                aclBinaryPath: dronedBinaryPath
+                accessPolicy: DroneKeychainAccessPolicy().policyLabel
             ))
 
-            let invocations = runner.recordedInvocations()
-            #expect(invocations.count == 2)
-            #expect(invocations[0].arguments == [
-                "add-generic-password",
-                "-U",
-                "-s", DroneKeychainSecretStore.defaultService,
-                "-a", "anthropic-api-key",
-                "-w", secretValue,
-                "-T", dronedBinaryPath,
-            ])
-            #expect(!invocations[0].arguments.contains("-A"))
-            #expect(invocations[1].arguments == [
-                "find-generic-password",
-                "-s", DroneKeychainSecretStore.defaultService,
-                "-a", "anthropic-api-key",
-                "-w",
-            ])
+            let ops = broker.recordedOperations()
+            #expect(ops.count == 2)
+            #expect(ops[0].kind == .set)
+            #expect(ops[1].kind == .read)
+            // Every broker operation executes off the cooperative pool on the dedicated serial queue.
+            #expect(ops.allSatisfy { $0.queueLabel == DroneKeychainSecretStore.brokerQueueLabel })
 
-            let storedItem = try #require(runner.storedItem(
+            let storedItem = try #require(broker.storedItem(
                 service: DroneKeychainSecretStore.defaultService,
                 account: "anthropic-api-key"
             ))
-            #expect(storedItem.value == secretValue)
-            #expect(storedItem.aclBinaryPaths == [dronedBinaryPath])
+            #expect(String(decoding: storedItem.data, as: UTF8.self) == secretValue)
+            #expect(storedItem.policy == DroneKeychainAccessPolicy())
+            #expect(storedItem.policy.teamID == DroneKeychainAccessPolicy.defaultTeamID)
+            #expect(!storedItem.policy.designatedRequirementString.contains("/releases/"))
+            #expect(DroneKeychainAccessPolicy.compilesDesignatedRequirement(
+                storedItem.policy.designatedRequirementString
+            ))
 
             // Verify secret-refs.json permissions, schema, and zero plaintext secret persistence on disk.
             let indexURL = paths.secretReferencesIndex
@@ -76,18 +67,32 @@ struct DroneKeychainSecretsTests {
             #expect(decodedIndex.references[0].keychainService == DroneKeychainSecretStore.defaultService)
             #expect(decodedIndex.references[0].verifiedAt != nil)
 
-            // Verify no file anywhere under the isolated root contains the secret value.
             try assertNoSecretBytesUnderDirectory(tempRoot, secrets: [secretValue])
+        }
+    }
 
-            // Verify DroneKeychainCommandOutput redacts stdout/stderr from logging & reflection.
-            let output = DroneKeychainCommandOutput(
-                exitCode: 0,
-                standardOutput: Data("\(secretValue)\n".utf8),
-                standardError: Data("stderr-\(secretValue)".utf8)
-            )
-            #expect(!output.description.contains(secretValue))
-            #expect(!output.debugDescription.contains(secretValue))
-            #expect(!String(reflecting: output).contains(secretValue))
+    @Test func secretsSurviveReleaseUpgradeSwapWithTeamIDStableAccessPolicy() async throws {
+        try await withTemporaryDirectoryAsync { tempRoot in
+            let sharedBroker = MockKeychainSecretBroker()
+            let secretValue = "sk-upgrade-surviving-secret-42424242"
+
+            // Store from release v1 paths.
+            let v1Paths = makeIsolatedPaths(under: tempRoot)
+            try v1Paths.prepareWorkerDirectories()
+            let storeV1 = DroneKeychainSecretStore(paths: v1Paths, broker: sharedBroker)
+            let v1Result = try await storeV1.addSecretAsync(name: "openai-prod", value: secretValue)
+            #expect(v1Result.verified)
+
+            // Simulate upgrade swap to a brand new release directory / droned binary path.
+            let v2ReleaseDir = v1Paths.releases.appendingPathComponent("1.2.0-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: v2ReleaseDir, withIntermediateDirectories: true)
+            let storeV2 = DroneKeychainSecretStore(paths: v1Paths, broker: sharedBroker)
+
+            #expect(storeV1.accessPolicy == storeV2.accessPolicy)
+            #expect(try await storeV2.readSecretAsync(name: "openai-prod") == secretValue)
+            let verifyV2 = try await storeV2.verifySecretAsync(name: "openai-prod")
+            #expect(verifyV2.verified)
+            #expect(verifyV2.accessPolicy == storeV1.accessPolicy.policyLabel)
         }
     }
 
@@ -96,17 +101,13 @@ struct DroneKeychainSecretsTests {
             let paths = makeIsolatedPaths(under: tempRoot)
             try paths.prepareWorkerDirectories()
 
-            let runner = MockKeychainCommandRunner()
+            let broker = MockKeychainSecretBroker()
             let secretValue = "sk-proj-expected-value-987654321"
-            runner.setTamperedReadBack(account: "openai-key", value: "sk-proj-corrupted-readback-000000")
+            broker.setTamperedReadBack(account: "openai-key", value: Data("sk-proj-corrupted-readback-000000".utf8))
 
-            let store = DroneKeychainSecretStore(paths: paths, runner: runner)
+            let store = DroneKeychainSecretStore(paths: paths, broker: broker)
             #expect(throws: DroneKeychainSecretError.roundTripVerificationFailed(name: "openai-key")) {
-                try store.addSecret(
-                    name: "openai-key",
-                    value: secretValue,
-                    dronedBinaryPath: "/usr/local/bin/droned"
-                )
+                try store.addSecret(name: "openai-key", value: secretValue)
             }
 
             #expect(try store.listSecretReferences().isEmpty)
@@ -115,77 +116,37 @@ struct DroneKeychainSecretsTests {
         }
     }
 
-    @Test func addSecretSupportsCRLFOutputAndCustomKeychainPath() throws {
-        try withTemporaryDirectory { tempRoot in
-            let paths = makeIsolatedPaths(under: tempRoot)
-            try paths.prepareWorkerDirectories()
-
-            let runner = MockKeychainCommandRunner()
-            runner.setTrailingNewline("\r\n")
-            let customKeychain = "/Users/drone/Library/Keychains/login.keychain-db"
-            let secretValue = "ghp_CustomKeychainCRLFSecretValue123456"
-            let store = DroneKeychainSecretStore(
-                paths: paths,
-                keychainPath: customKeychain,
-                runner: runner
-            )
-
-            _ = try store.addSecret(
-                name: "github-token",
-                value: secretValue,
-                dronedBinaryPath: "/usr/local/bin/droned"
-            )
-            let readBack = try store.readSecret(name: "github-token")
-            #expect(readBack == secretValue)
-
-            let invocations = runner.recordedInvocations()
-            #expect(invocations.count == 3)
-            #expect(invocations[0].arguments.last == customKeychain)
-            #expect(invocations[1].arguments.last == customKeychain)
-            #expect(invocations[2].arguments.last == customKeychain)
-        }
-    }
-
     @Test func addSecretValidatesInputsAndRejectsUnsafeIndexFile() throws {
         try withTemporaryDirectory { tempRoot in
             let paths = makeIsolatedPaths(under: tempRoot)
             try paths.prepareWorkerDirectories()
 
-            let runner = MockKeychainCommandRunner()
-            let store = DroneKeychainSecretStore(paths: paths, runner: runner)
+            let broker = MockKeychainSecretBroker()
+            let store = DroneKeychainSecretStore(paths: paths, broker: broker)
 
             for invalidName in ["", "-leading-dash", "../escape", "bad space", "name/slash", "has..dots"] {
                 #expect(throws: DroneKeychainSecretError.invalidSecretName) {
-                    try store.addSecret(
-                        name: invalidName,
-                        value: "valid-secret-value-1234",
-                        dronedBinaryPath: "/usr/local/bin/droned"
-                    )
+                    try store.addSecret(name: invalidName, value: "valid-secret-value-1234")
                 }
             }
 
             for invalidValue in ["", "   \n\t  ", "contains\0nul"] {
                 #expect(throws: DroneKeychainSecretError.invalidSecretValue) {
-                    try store.addSecret(
-                        name: "valid-key",
-                        value: invalidValue,
-                        dronedBinaryPath: "/usr/local/bin/droned"
-                    )
+                    try store.addSecret(name: "valid-key", value: invalidValue)
                 }
             }
 
-            for invalidBinary in ["", "relative/droned", "/usr/../bin/droned", "/usr/./bin/droned", "/bin/a\nb"] {
-                #expect(throws: DroneKeychainSecretError.invalidBinaryPath) {
-                    try store.addSecret(
-                        name: "valid-key",
-                        value: "valid-secret-value-1234",
-                        dronedBinaryPath: invalidBinary
-                    )
-                }
+            let badPolicyStore = DroneKeychainSecretStore(
+                paths: paths,
+                accessPolicy: DroneKeychainAccessPolicy(teamID: "bad team!", bundleIdentifiers: ["bad\"id"]),
+                broker: broker
+            )
+            #expect(throws: DroneKeychainSecretError.invalidAccessPolicy) {
+                try badPolicyStore.addSecret(name: "valid-key", value: "valid-secret-value-1234")
             }
 
-            // Input validation must reject before touching /usr/bin/security.
-            #expect(runner.recordedInvocations().isEmpty)
+            // Input validation must reject before touching the broker.
+            #expect(broker.recordedOperations().isEmpty)
 
             // Reject world-readable secret-refs.json.
             let indexURL = paths.secretReferencesIndex
@@ -208,13 +169,13 @@ struct DroneKeychainSecretsTests {
         }
     }
 
-    @Test func revokeAllSecretsDeletesEveryTrackedReferenceAndClearsIndex() throws {
-        try withTemporaryDirectory { tempRoot in
+    @Test func revokeAllSecretsDeletesEveryTrackedReferenceAndClearsIndex() async throws {
+        try await withTemporaryDirectoryAsync { tempRoot in
             let paths = makeIsolatedPaths(under: tempRoot)
             try paths.prepareWorkerDirectories()
 
-            let runner = MockKeychainCommandRunner()
-            let store = DroneKeychainSecretStore(paths: paths, runner: runner)
+            let broker = MockKeychainSecretBroker()
+            let store = DroneKeychainSecretStore(paths: paths, broker: broker)
             let secrets: [(name: String, value: String)] = [
                 ("anthropic-api-key", "sk-ant-revoke-test-value-alpha-1111"),
                 ("github-token", "ghp_RevokeTestValueBravo22223333"),
@@ -222,36 +183,26 @@ struct DroneKeychainSecretsTests {
             ]
 
             for entry in secrets {
-                _ = try store.addSecret(
-                    name: entry.name,
-                    value: entry.value,
-                    dronedBinaryPath: "/usr/local/bin/droned"
-                )
+                _ = try await store.addSecretAsync(name: entry.name, value: entry.value)
             }
             #expect(try store.listSecretReferences() == ["anthropic-api-key", "github-token", "openai-api-key"])
 
-            runner.clearRecordedInvocations()
-            let revoked = try store.revokeAllSecrets()
+            broker.clearRecordedOperations()
+            let revoked = try await store.revokeAllSecretsAsync()
 
             #expect(revoked == ["anthropic-api-key", "github-token", "openai-api-key"])
 
-            let deleteInvocations = runner.recordedInvocations()
-            #expect(deleteInvocations.count == 3)
-            #expect(deleteInvocations.map(\.arguments) == [
-                ["delete-generic-password", "-s", store.service, "-a", "anthropic-api-key"],
-                ["delete-generic-password", "-s", store.service, "-a", "github-token"],
-                ["delete-generic-password", "-s", store.service, "-a", "openai-api-key"],
-            ])
+            let deleteOps = broker.recordedOperations()
+            #expect(deleteOps.count == 3)
+            #expect(deleteOps.allSatisfy { $0.kind == .delete && $0.queueLabel == DroneKeychainSecretStore.brokerQueueLabel })
 
-            // Every item was deleted from the Keychain mock.
             for entry in secrets {
-                #expect(runner.storedItem(service: store.service, account: entry.name) == nil)
-                #expect(throws: DroneKeychainSecretError.secretNotFound(name: entry.name)) {
-                    try store.readSecret(name: entry.name)
+                #expect(broker.storedItem(service: store.service, account: entry.name) == nil)
+                await #expect(throws: DroneKeychainSecretError.secretNotFound(name: entry.name)) {
+                    _ = try await store.readSecretAsync(name: entry.name)
                 }
             }
 
-            // secret-refs.json is cleared and remains strictly 0o600 with zero secret bytes.
             #expect(try store.listSecretReferences().isEmpty)
             #expect(DroneFileSystem.hasMode(paths.secretReferencesIndex, mode: 0o600))
             let clearedIndex = try JSONDecoder().decode(
@@ -261,15 +212,28 @@ struct DroneKeychainSecretsTests {
             #expect(clearedIndex.references.isEmpty)
             try assertNoSecretBytesUnderDirectory(tempRoot, secrets: secrets.map(\.value))
 
-            // Second revoke is idempotent and invokes no further security commands.
-            runner.clearRecordedInvocations()
-            #expect(try store.revokeAllSecrets().isEmpty)
-            #expect(runner.recordedInvocations().isEmpty)
+            broker.clearRecordedOperations()
+            #expect(try await store.revokeAllSecretsAsync().isEmpty)
+            #expect(broker.recordedOperations().isEmpty)
 
-            // Owner command parser accepts secrets-revoke cleanly.
+            // Owner command parser accepts secrets-revoke and revoke with optional --revoke-secrets.
             let ownerRequest = try DroneOwnerCommand.parse(["secrets-revoke"])
             #expect(ownerRequest.command == "secrets-revoke")
             #expect(ownerRequest.secretName == nil)
+
+            let controllerID = UUID()
+            let revokeDefault = try DroneOwnerCommand.parse(["revoke", controllerID.uuidString])
+            #expect(revokeDefault.command == "revoke" && revokeDefault.controllerID == controllerID && revokeDefault.revokeSecrets == nil)
+
+            let revokeWithFlag = try DroneOwnerCommand.parse(["revoke", controllerID.uuidString, "--revoke-secrets"])
+            #expect(revokeWithFlag.command == "revoke" && revokeWithFlag.controllerID == controllerID && revokeWithFlag.revokeSecrets == true)
+
+            let revokeFlagFirst = try DroneOwnerCommand.parse(["revoke", "--revoke-secrets", controllerID.uuidString])
+            #expect(revokeFlagFirst.command == "revoke" && revokeFlagFirst.controllerID == controllerID && revokeFlagFirst.revokeSecrets == true)
+
+            #expect(throws: DroneWorkerError.invalidArguments) {
+                _ = try DroneOwnerCommand.parse(["revoke", controllerID.uuidString, "--unknown"])
+            }
         }
     }
 
@@ -278,81 +242,55 @@ struct DroneKeychainSecretsTests {
             let paths = makeIsolatedPaths(under: tempRoot)
             try paths.prepareWorkerDirectories()
 
-            let runner = MockKeychainCommandRunner()
-            let store = DroneKeychainSecretStore(paths: paths, runner: runner)
-            _ = try store.addSecret(name: "already-gone", value: "secret-already-gone-1234", dronedBinaryPath: "/usr/local/bin/droned")
-            _ = try store.addSecret(name: "still-present", value: "secret-still-present-5678", dronedBinaryPath: "/usr/local/bin/droned")
+            let broker = MockKeychainSecretBroker()
+            let store = DroneKeychainSecretStore(paths: paths, broker: broker)
+            _ = try store.addSecret(name: "already-gone", value: "secret-already-gone-1234")
+            _ = try store.addSecret(name: "still-present", value: "secret-still-present-5678")
 
-            // Simulate out-of-band Keychain deletion (security returns exit code 44 / errSecItemNotFound).
-            runner.removeItemDirectly(service: store.service, account: "already-gone")
-            runner.clearRecordedInvocations()
+            broker.removeItemDirectly(service: store.service, account: "already-gone")
+            broker.clearRecordedOperations()
 
             let revoked = try store.revokeAllSecrets()
             #expect(revoked == ["already-gone", "still-present"])
             #expect(try store.listSecretReferences().isEmpty)
-            #expect(runner.storedItem(service: store.service, account: "still-present") == nil)
-            #expect(runner.recordedInvocations().count == 2)
+            #expect(broker.storedItem(service: store.service, account: "still-present") == nil)
+            #expect(broker.recordedOperations().count == 2)
         }
     }
 
-    struct LockedKeychainSignal: CustomTestStringConvertible, Sendable {
-        let label: String
-        let exitCode: Int32
-        let stderr: String
+    @Test func lockedKeychainMapsErrSecInteractionNotAllowedAndPreservesTrackedReferences() async throws {
+        #expect(
+            SecurityFrameworkSecretBroker.mapStatus(errSecInteractionNotAllowed, operation: "SecItemCopyMatching", account: "k")
+                == .keychainLocked
+        )
+        #expect(
+            SecurityFrameworkSecretBroker.mapStatus(errSecItemNotFound, operation: "SecItemCopyMatching", account: "missing")
+                == .secretNotFound(name: "missing")
+        )
 
-        var testDescription: String { label }
-    }
-
-    @Test(arguments: [
-        LockedKeychainSignal(
-            label: "exit code 36 (errSecInteractionNotAllowed)",
-            exitCode: 36,
-            stderr: "security: SecKeychainItemCopyContent: User interaction is not allowed.\n"
-        ),
-        LockedKeychainSignal(
-            label: "stderr errSecInteractionNotAllowed code -25308",
-            exitCode: 1,
-            stderr: "security: errSecInteractionNotAllowed (-25308)\n"
-        ),
-        LockedKeychainSignal(
-            label: "stderr keychain is locked",
-            exitCode: 1,
-            stderr: "The login keychain is locked and cannot be accessed.\n"
-        ),
-    ])
-    func lockedKeychainProducesActionableHeadlessAutoLoginDiagnostic(
-        signal: LockedKeychainSignal
-    ) throws {
-        try withTemporaryDirectory { tempRoot in
+        try await withTemporaryDirectoryAsync { tempRoot in
             let paths = makeIsolatedPaths(under: tempRoot)
             try paths.prepareWorkerDirectories()
 
-            let runner = MockKeychainCommandRunner()
-            let store = DroneKeychainSecretStore(paths: paths, runner: runner)
+            let broker = MockKeychainSecretBroker()
+            let store = DroneKeychainSecretStore(paths: paths, broker: broker)
             let secretValue = "sk-locked-keychain-secret-99999"
 
-            // Seed a tracked reference so readSecret, deleteSecret, and verifyAllSecrets can be tested too.
-            _ = try store.addSecret(
-                name: "claude-key",
-                value: secretValue,
-                dronedBinaryPath: "/usr/local/bin/droned"
-            )
+            _ = try await store.addSecretAsync(name: "claude-key", value: secretValue)
+            broker.setForcedError(.keychainLocked)
 
-            runner.setLockedError(DroneKeychainCommandOutput(
-                exitCode: signal.exitCode,
-                standardError: Data(signal.stderr.utf8)
-            ))
+            let operations: [@Sendable () async throws -> Void] = [
+                { _ = try await store.addSecretAsync(name: "new-key", value: secretValue) },
+                { _ = try await store.readSecretAsync(name: "claude-key") },
+                { try await store.deleteSecretAsync(name: "claude-key") },
+                { _ = try await store.verifyAllSecretsAsync() },
+                { _ = try await store.revokeAllSecretsAsync() },
+            ]
 
-            for operation in [
-                { _ = try store.addSecret(name: "new-key", value: secretValue, dronedBinaryPath: "/usr/local/bin/droned") },
-                { _ = try store.readSecret(name: "claude-key") },
-                { try store.deleteSecret(name: "claude-key") },
-                { _ = try store.verifyAllSecrets() },
-                { _ = try store.revokeAllSecrets() },
-            ] {
+            for operation in operations {
                 do {
-                    try operation()
-                    Issue.record("Expected DroneKeychainSecretError.keychainLocked for \(signal.label)")
+                    try await operation()
+                    Issue.record("Expected DroneKeychainSecretError.keychainLocked")
                 } catch let error as DroneKeychainSecretError {
                     #expect(error == .keychainLocked)
                     let diagnostic = try #require(error.errorDescription)
@@ -363,7 +301,6 @@ struct DroneKeychainSecretsTests {
                     #expect(lowered.contains("auto-login"))
                     #expect(lowered.contains("unlock"))
                     #expect(!diagnostic.contains(secretValue))
-                    #expect(error.localizedDescription == diagnostic)
                 }
             }
 
@@ -373,25 +310,22 @@ struct DroneKeychainSecretsTests {
     }
 }
 
-@Suite("Spawn Environment Builder")
+@Suite("Spawn Environment Builder & Unified Environment Policy")
 struct DroneSpawnEnvironmentBuilderTests {
     @Test func builderResolvesEnvReferencesInMemoryWithoutWritingSecretsToDisk() throws {
         try withTemporaryDirectory { tempRoot in
             let paths = makeIsolatedPaths(under: tempRoot)
             try paths.prepareWorkerDirectories()
 
-            let runner = MockKeychainCommandRunner()
-            let store = DroneKeychainSecretStore(paths: paths, runner: runner)
+            let broker = MockKeychainSecretBroker()
+            let store = DroneKeychainSecretStore(paths: paths, broker: broker)
             let anthropicSecret = "sk-ant-spawn-mem-only-alpha-11223344"
             let githubSecret = "ghp_SpawnMemOnlyBravo5566778899"
 
-            _ = try store.addSecret(name: "anthropic-key", value: anthropicSecret, dronedBinaryPath: "/usr/local/bin/droned")
-            _ = try store.addSecret(name: "github-pat", value: githubSecret, dronedBinaryPath: "/usr/local/bin/droned")
+            _ = try store.addSecret(name: "anthropic-key", value: anthropicSecret)
+            _ = try store.addSecret(name: "github-pat", value: githubSecret)
 
-            let baseEnv = [
-                "PATH": "/usr/bin:/bin",
-                "TERM": "xterm-256color",
-            ]
+            let baseEnv = ["PATH": "/usr/bin:/bin", "TERM": "xterm-256color"]
             let builder = DroneSpawnEnvironmentBuilder()
             let spawnEnv = try builder.build(
                 baseEnvironment: baseEnv,
@@ -407,18 +341,14 @@ struct DroneSpawnEnvironmentBuilderTests {
             #expect(spawnEnv.environment["ANTHROPIC_API_KEY"] == anthropicSecret)
             #expect(spawnEnv.environment["GITHUB_TOKEN"] == githubSecret)
             #expect(spawnEnv.injectedVariableNames == ["ANTHROPIC_API_KEY", "GITHUB_TOKEN"])
-
-            // Paired scrubber catches both resolved secrets.
             #expect(spawnEnv.scrubber.containsSecret(in: "leaked \(anthropicSecret)"))
             #expect(spawnEnv.scrubber.containsSecret(in: "leaked \(githubSecret)"))
 
-            // In-memory DroneSpawnEnvironment redacts values across formatting and reflection.
             for rendered in [spawnEnv.description, spawnEnv.debugDescription, String(reflecting: spawnEnv)] {
                 #expect(!rendered.contains(anthropicSecret))
                 #expect(!rendered.contains(githubSecret))
             }
 
-            // Zero resolved secret bytes exist anywhere on disk.
             try assertNoSecretBytesUnderDirectory(tempRoot, secrets: [anthropicSecret, githubSecret])
         }
     }
@@ -451,24 +381,34 @@ struct DroneSpawnEnvironmentBuilderTests {
         "LD_LIBRARY_PATH",
         "BASH_FUNC_evil",
         "MALLOC_INSERT_LIBRARIES",
+        "MALLOC_LOG_FILE",
         "HOME",
         "USER",
         "SHELL",
+        "SHELLOPTS",
+        "PS4",
         "TMPDIR",
         "IFS",
         "BASH_ENV",
         "GIT_SSH_COMMAND",
+        "GIT_EXTERNAL_DIFF",
         "GIT_ASKPASS",
         "NODE_OPTIONS",
         "PYTHONSTARTUP",
         "PYTHONPATH",
+        "PYTHONHOME",
         "RUBYOPT",
+        "RUBYLIB",
         "PERL5OPT",
+        "PERL5LIB",
         "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
         "OPENSSL_CONF",
+        "GCONV_PATH",
+        "OSC7577_TOKEN",
+        "osc7577_token",
     ])
-    func builderRejectsDangerousLoaderAndRuntimeEnvVarNames(forbiddenName: String) {
-        // Even if explicitly placed in permittedOverrides, always-forbidden variables must be rejected.
+    func unifiedEnvironmentPolicyRejectsForbiddenNamesIdenticallyAcrossAllValidators(forbiddenName: String) {
         let builder = DroneSpawnEnvironmentBuilder(permittedOverrides: [forbiddenName])
         var lookupInvoked = false
 
@@ -483,12 +423,40 @@ struct DroneSpawnEnvironmentBuilderTests {
             )
         }
         #expect(!lookupInvoked)
+        #expect(!DroneEnvironmentPolicy.isValidSecretEnvironmentVariableName(forbiddenName))
+        #expect(!DroneKeychainSecretValidation.isValidEnvironmentVariableName(forbiddenName))
+        #expect(!DroneAuthorization.isValidSecretEnvironmentName(forbiddenName))
+    }
+
+    @Test func unifiedEnvironmentPolicySharesSingleSourceOfTruthAndSanitizesBaseEnvironment() {
+        #expect(DroneAuthorization.forbiddenSecretEnvironmentNames == DroneEnvironmentPolicy.forbiddenSecretEnvironmentNames)
+        #expect(DroneKeychainSecretValidation.forbiddenSecretEnvironmentNames == DroneEnvironmentPolicy.forbiddenSecretEnvironmentNames)
+        #expect(DroneSpawnEnvironmentBuilder.alwaysForbiddenNames == DroneEnvironmentPolicy.alwaysForbiddenNames)
+        #expect(DroneSpawnEnvironmentBuilder.alwaysForbiddenPrefixes == DroneEnvironmentPolicy.alwaysForbiddenPrefixes)
+        #expect(DroneEnvironmentPolicy.alwaysForbiddenNames.contains("OSC7577_TOKEN"))
+
+        let sanitized = DroneEnvironmentPolicy.sanitizedBaseEnvironment(
+            requested: [
+                "TERM": "xterm-ghostty",
+                "OSC7577_TOKEN": "must-not-pass",
+                "DYLD_INSERT_LIBRARIES": "/tmp/evil.dylib",
+                "MALLOC_STACK_LOGGING": "1",
+                "SHELLOPTS": "xtrace",
+            ],
+            includeTerm: true,
+            includeColorTerm: true,
+            includeTemporaryDirectory: true
+        )
+        #expect(sanitized["TERM"] == "xterm-ghostty")
+        #expect(sanitized["OSC7577_TOKEN"] == nil)
+        #expect(sanitized["DYLD_INSERT_LIBRARIES"] == nil)
+        #expect(sanitized["MALLOC_STACK_LOGGING"] == nil)
+        #expect(sanitized["SHELLOPTS"] == nil)
     }
 
     struct InvalidEnvVarCase: CustomTestStringConvertible, Sendable {
         let label: String
         let name: String
-
         var testDescription: String { label }
     }
 
@@ -531,7 +499,6 @@ struct DroneSpawnEnvironmentBuilderTests {
     @Test func builderProtectsBaseEnvironmentVariablesAndEnforcesReferenceLimits() throws {
         let builder = DroneSpawnEnvironmentBuilder()
 
-        // Protected base env var cannot be overridden without explicit opt-in.
         for protectedName in ["PATH", "LANG", "LC_ALL", "TERM", "COLORTERM"] {
             #expect(throws: DroneSpawnEnvironmentError.baseEnvironmentOverrideNotPermitted(protectedName)) {
                 _ = try builder.build(
@@ -542,7 +509,6 @@ struct DroneSpawnEnvironmentBuilderTests {
             }
         }
 
-        // Colliding with an existing base environment variable is rejected by default.
         #expect(throws: DroneSpawnEnvironmentError.baseEnvironmentOverrideNotPermitted("CUSTOM_VAR")) {
             _ = try builder.build(
                 baseEnvironment: ["CUSTOM_VAR": "base-value"],
@@ -551,7 +517,6 @@ struct DroneSpawnEnvironmentBuilderTests {
             )
         }
 
-        // Explicit permittedOverrides allows overriding non-forbidden custom base variables.
         let overrideBuilder = DroneSpawnEnvironmentBuilder(permittedOverrides: ["CUSTOM_VAR"])
         let resolved = try overrideBuilder.build(
             baseEnvironment: ["CUSTOM_VAR": "base-value"],
@@ -560,7 +525,6 @@ struct DroneSpawnEnvironmentBuilderTests {
         )
         #expect(resolved.environment["CUSTOM_VAR"] == "override-secret-1234")
 
-        // Exceeding maxEnvironmentReferences fails prior to any Keychain lookup.
         var tooMany: [String: String] = [:]
         for index in 0 ... DroneSpawnEnvironmentBuilder.defaultMaxEnvironmentReferences {
             tooMany["SECRET_VAR_\(index)"] = "secret-ref-\(index)"
@@ -613,18 +577,18 @@ struct DroneSpawnEnvironmentBuilderTests {
         }
     }
 
-    @Test func resolveEnvironmentDeduplicatesSecretValuesAndCachesRepeatedReads() throws {
-        try withTemporaryDirectory { tempRoot in
+    @Test func resolveEnvironmentDeduplicatesSecretValuesAndCachesRepeatedReads() async throws {
+        try await withTemporaryDirectoryAsync { tempRoot in
             let paths = makeIsolatedPaths(under: tempRoot)
             try paths.prepareWorkerDirectories()
 
-            let runner = MockKeychainCommandRunner()
-            let store = DroneKeychainSecretStore(paths: paths, runner: runner)
+            let broker = MockKeychainSecretBroker()
+            let store = DroneKeychainSecretStore(paths: paths, broker: broker)
             let sharedSecret = "sk-shared-api-credential-42424242"
-            _ = try store.addSecret(name: "shared-key", value: sharedSecret, dronedBinaryPath: "/usr/local/bin/droned")
-            runner.clearRecordedInvocations()
+            _ = try await store.addSecretAsync(name: "shared-key", value: sharedSecret)
+            broker.clearRecordedOperations()
 
-            let resolved = try store.resolveEnvironment(references: [
+            let resolved = try await store.resolveEnvironmentAsync(references: [
                 "PRIMARY_API_KEY": "shared-key",
                 "FALLBACK_API_KEY": "shared-key",
             ])
@@ -634,18 +598,15 @@ struct DroneSpawnEnvironmentBuilderTests {
                 "FALLBACK_API_KEY": sharedSecret,
             ])
             #expect(resolved.secretValues == [sharedSecret])
-            // Repeated lookup of the same reference hits the in-memory read cache (only 1 Keychain call).
-            #expect(runner.recordedInvocations().count == 1)
+            #expect(broker.recordedOperations().count == 1)
 
-            // DroneResolvedSecrets redacts values in description, debugDescription, and Mirror.
             #expect(resolved.description == "<redacted>")
             #expect(resolved.debugDescription == "<redacted>")
             #expect(!String(reflecting: resolved).contains(sharedSecret))
             #expect(resolved.customMirror.children.isEmpty)
 
-            // Also verify store.resolveEnvironment rejects dangerous variable names directly.
-            #expect(throws: DroneKeychainSecretError.invalidEnvironmentVariableName) {
-                try store.resolveEnvironment(references: ["DYLD_INSERT_LIBRARIES": "shared-key"])
+            await #expect(throws: DroneKeychainSecretError.invalidEnvironmentVariableName) {
+                _ = try await store.resolveEnvironmentAsync(references: ["OSC7577_TOKEN": "shared-key"])
             }
         }
     }
@@ -655,10 +616,10 @@ struct DroneSpawnEnvironmentBuilderTests {
             let paths = makeIsolatedPaths(under: tempRoot)
             try paths.prepareWorkerDirectories()
 
-            let runner = MockKeychainCommandRunner()
-            let store = DroneKeychainSecretStore(paths: paths, runner: runner)
+            let broker = MockKeychainSecretBroker()
+            let store = DroneKeychainSecretStore(paths: paths, broker: broker)
             let secretValue = "sk-e2e-process-secret-Zx9/a+b=998877"
-            _ = try store.addSecret(name: "e2e-key", value: secretValue, dronedBinaryPath: "/usr/local/bin/droned")
+            _ = try store.addSecret(name: "e2e-key", value: secretValue)
 
             let spawnEnv = try DroneSpawnEnvironmentBuilder().build(
                 baseEnvironment: ["PATH": "/usr/bin:/bin"],
@@ -765,7 +726,6 @@ struct DroneSecretScrubberTests {
         let secret = "sk-ansi/quote\"slash\\secret-987654321"
         let scrubber = DroneSecretScrubber(secretValues: [secret])
 
-        // HTTP Basic auth shifts Base64 alignment by prefixing "user:".
         let basicAuth1 = Data(("a:" + secret).utf8).base64EncodedString()
         let basicAuth2 = Data(("ab:" + secret).utf8).base64EncodedString()
         let ansiSplit = "\u{1B}[31msk-ansi/quote\"\u{1B}[0m\u{1B}[1mslash\\secret-987654321\u{1B}[0m"
@@ -863,32 +823,25 @@ struct DroneSecretScrubberTests {
         let secret = "sk-split-boundary-secret-ABCDEF123456"
         var streaming = DroneStreamingSecretScrubber(secretValues: [secret])
 
-        // Chunk 1: safe line + start of secret line (before secret even finishes).
         let out1 = streaming.scrubText("safe-1\nAuthorization: Bearer sk-split-")
-        // The incomplete line must be held back so zero bytes of the secret line leak.
         #expect(out1 == "safe-1\n")
         #expect(streaming.hasPendingData)
 
-        // Chunk 2: middle fragment of the secret without newline.
         let out2 = streaming.scrubText("boundary-secret-")
         #expect(out2.isEmpty)
 
-        // Chunk 3: end of secret + CRLF + start of next safe line.
         let out3 = streaming.scrubText("ABCDEF123456\r\nsafe-2")
         #expect(out3.isEmpty)
         #expect(streaming.strippedLineCount == 1)
 
-        // Chunk 4: newline finishing safe-2 + an unterminated trailing secret line at EOF.
         let out4 = streaming.scrubText("\nEOF-leak=sk-split-boundary-secret-ABCDEF123456")
         #expect(out4 == "safe-2\n")
 
-        // EOF finish() must drop the unterminated trailing secret line cleanly.
         let out5 = streaming.finishText()
         #expect(out5.isEmpty)
         #expect(streaming.strippedLineCount == 2)
         #expect(!streaming.hasPendingData)
 
-        // Reset clears counters and pending buffers.
         streaming.reset()
         #expect(streaming.strippedLineCount == 0)
         #expect(streaming.bufferedByteCount == 0)
@@ -897,7 +850,6 @@ struct DroneSecretScrubberTests {
     @Test func streamingScrubberHandlesLongLinesBeyondBufferLimitAndUnterminatedEOF() {
         let secret = "sk-long-line-secret-99887766"
         let scrubber = DroneSecretScrubber(secretValues: [secret], includeEncodedVariants: false)
-        // Small buffer forces safe prefix eviction while retaining enough overlap to catch split secrets.
         var streaming = scrubber.makeStreamingScrubber(maxLineBufferBytes: 48)
 
         let longPrefix = String(repeating: "x", count: 80)
@@ -924,21 +876,13 @@ struct DroneSecretSerializationTests {
             let paths = makeIsolatedPaths(under: tempRoot)
             try paths.prepareWorkerDirectories()
 
-            let runner = MockKeychainCommandRunner()
-            let store = DroneKeychainSecretStore(paths: paths, runner: runner)
+            let broker = MockKeychainSecretBroker()
+            let store = DroneKeychainSecretStore(paths: paths, broker: broker)
             let anthropicSecret = "sk-ant-wire-hygiene-secret-Alpha123456789"
             let githubSecret = "ghp_WireHygieneSecretBravo987654321"
 
-            let addAnthropic = try store.addSecret(
-                name: "anthropic-api-key",
-                value: anthropicSecret,
-                dronedBinaryPath: "/usr/local/bin/droned"
-            )
-            let addGithub = try store.addSecret(
-                name: "github-token",
-                value: githubSecret,
-                dronedBinaryPath: "/usr/local/bin/droned"
-            )
+            let addAnthropic = try store.addSecret(name: "anthropic-api-key", value: anthropicSecret)
+            let addGithub = try store.addSecret(name: "github-token", value: githubSecret)
 
             let spawnEnv = try DroneSpawnEnvironmentBuilder().build(
                 baseEnvironment: ["PATH": "/usr/bin:/bin", "TERM": "xterm-256color"],
@@ -963,7 +907,6 @@ struct DroneSecretSerializationTests {
                 expiresAt: Date().timeIntervalSince1970 + 600
             )
 
-            // 1. Session create envelope (JSON + framed wire record) with envReferences only.
             let createEnvelope = DroneEnvelope(
                 kind: .create,
                 requestID: requestID,
@@ -985,7 +928,6 @@ struct DroneSecretSerializationTests {
             let createJSON = try DroneProtocolCodec.encode(createEnvelope)
             let createFramed = try DroneWire.frame(createJSON)
 
-            // 2. Tool process run envelope with envReferences only.
             let toolRunEnvelope = DroneEnvelope(
                 kind: .toolRun,
                 requestID: UUID(),
@@ -1001,7 +943,6 @@ struct DroneSecretSerializationTests {
             let toolRunJSON = try DroneProtocolCodec.encode(toolRunEnvelope)
             let toolRunNegotiated = try DroneProtocolCodec.encodeNegotiated(toolRunEnvelope, allowBinary: true)
 
-            // 3. Durable DroneJobRequest persisted JSON.
             let jobRequest = DroneJobRequest(
                 workspaceID: workspaceID,
                 operation: .process(DroneProcessOperation(executablePath: "/usr/bin/env")),
@@ -1014,7 +955,6 @@ struct DroneSecretSerializationTests {
             )
             let jobRequestJSON = try JSONEncoder().encode(jobRequest)
 
-            // 4. Local control plane request & response (carrying reference metadata only).
             let controlRequestJSON = try DroneControlCodec.encode(
                 DroneControlRequest(command: "secrets-verify", secretName: "anthropic-api-key")
             )
@@ -1024,11 +964,9 @@ struct DroneSecretSerializationTests {
             controlResponse.secretReferences = metadata
             let controlResponseJSON = try DroneControlCodec.encode(controlResponse)
 
-            // 5. Verification results & on-disk secret-refs.json.
             let verificationJSON = try JSONEncoder().encode([addAnthropic, addGithub])
             let indexDiskBytes = try Data(contentsOf: paths.secretReferencesIndex)
 
-            // 6. Scrubbed outbound PTY output and toolOutput envelopes (JSON and binary.v1).
             let rawStream = Data("running tests\nsecret=\(anthropicSecret)\ntoken=\(githubSecret)\nall green\n".utf8)
             let scrubbedStream = scrubber.scrubData(rawStream)
             let ptyOutputEnvelope = DroneEnvelope(
@@ -1055,7 +993,6 @@ struct DroneSecretSerializationTests {
             let toolOutputJSON = try DroneProtocolCodec.encode(toolOutputEnvelope)
             let toolOutputBinary = try DroneProtocolCodec.encodeNegotiated(toolOutputEnvelope, allowBinary: true)
 
-            // Every single serialized request, control message, persisted record, and wire frame must be clean.
             let allPayloads: [(name: String, data: Data)] = [
                 ("createJSON", createJSON),
                 ("createFramed", createFramed),
@@ -1078,7 +1015,6 @@ struct DroneSecretSerializationTests {
                 )
             }
 
-            // Confirm reference names travel over the wire while plaintext values never do.
             let createString = String(decoding: createJSON, as: UTF8.self)
             #expect(createString.contains("anthropic-api-key"))
             #expect(createString.contains("github-token"))
@@ -1091,16 +1027,13 @@ struct DroneSecretSerializationTests {
         let secret = "sk-leak-detector-secret-77889900"
         let scrubber = DroneSecretScrubber(secretValues: [secret])
 
-        // 1. Plaintext JSON string value leak.
         let plaintextJSON = Data("{\"env\":{\"ANTHROPIC_API_KEY\":\"\(secret)\"}}".utf8)
         #expect(!scrubber.assertNoSecretsInSerializedPayload(plaintextJSON))
 
-        // 2. JSON unicode-escaped leak (\u0073 == 's', \u006b == 'k').
         let escapedTail = String(secret.dropFirst(2))
         let unicodeEscapedJSON = Data("{\"payload\":\"\\u0073\\u006b\(escapedTail)\"}".utf8)
         #expect(!scrubber.assertNoSecretsInSerializedPayload(unicodeEscapedJSON))
 
-        // 3. Base64-encoded leak inside a JSON Data field (e.g. an unscrubbed DroneOutputBody).
         let unscrubbedOutput = DroneEnvelope(
             kind: .output,
             sessionID: DroneSessionID(),
@@ -1114,11 +1047,9 @@ struct DroneSecretSerializationTests {
         let unscrubbedJSON = try DroneProtocolCodec.encode(unscrubbedOutput)
         #expect(!scrubber.assertNoSecretsInSerializedPayload(unscrubbedJSON))
 
-        // 4. Leak inside a JSON dictionary key.
         let keyLeakJSON = Data("{\"\(secret)\":\"ok\"}".utf8)
         #expect(!scrubber.assertNoSecretsInSerializedPayload(keyLeakJSON))
 
-        // 5. Clean JSON and clean vs leaking logs.
         let cleanJSON = Data("{\"envReferences\":{\"ANTHROPIC_API_KEY\":\"anthropic-api-key\"}}".utf8)
         #expect(scrubber.assertNoSecretsInSerializedPayload(cleanJSON))
         #expect(scrubber.assertNoSecretsInLog("resolved reference anthropic-api-key"))
@@ -1126,221 +1057,120 @@ struct DroneSecretSerializationTests {
     }
 
     @Test func protocolAuthorizationRejectsDangerousEnvReferencesOnTheWire() {
-        let dangerousCreate = DroneEnvelope(
-            kind: .create,
-            requestID: UUID(),
-            idempotencyKey: "idem-dangerous-env-ref-0001",
-            body: .create(DroneCreateBody(
-                workspaceID: DroneWorkspaceIDs.default,
-                environment: ["TERM": "xterm-256color"],
-                columns: 80,
-                rows: 24,
-                envReferences: ["DYLD_INSERT_LIBRARIES": "evil-dylib"]
-            ))
-        )
+        for forbidden in ["DYLD_INSERT_LIBRARIES", "MALLOC_LOG_FILE", "OSC7577_TOKEN", "SHELLOPTS"] {
+            let dangerousCreate = DroneEnvelope(
+                kind: .create,
+                requestID: UUID(),
+                idempotencyKey: "idem-dangerous-env-ref-0001",
+                body: .create(DroneCreateBody(
+                    workspaceID: DroneWorkspaceIDs.default,
+                    environment: ["TERM": "xterm-256color"],
+                    columns: 80,
+                    rows: 24,
+                    envReferences: [forbidden: "evil-ref"]
+                ))
+            )
 
-        #expect(throws: DroneProtocolError.unauthorized) {
-            try DroneProtocolCodec.encode(dangerousCreate)
+            #expect(throws: DroneProtocolError.unauthorized) {
+                try DroneProtocolCodec.encode(dangerousCreate)
+            }
         }
     }
 }
 
-// MARK: - Test Support & Injectable Keychain Mock
+// MARK: - Test Support & Injectable Native Keychain Broker Mock
 
-private final class MockKeychainCommandRunner: DroneKeychainCommandRunner {
-    struct Invocation: Equatable, Sendable {
-        let arguments: [String]
-        let timeout: TimeInterval
+final class MockKeychainSecretBroker: DroneKeychainSecretBrokering {
+    enum OperationKind: Equatable, Sendable { case set, read, delete }
+
+    struct RecordedOperation: Equatable, Sendable {
+        let kind: OperationKind
+        let service: String
+        let account: String
+        let policy: DroneKeychainAccessPolicy
+        let queueLabel: String
     }
 
     struct StoredItem: Equatable, Sendable {
-        var value: String
-        var aclBinaryPaths: [String]
+        var data: Data
+        var policy: DroneKeychainAccessPolicy
     }
 
     private struct ItemKey: Hashable, Sendable {
         let service: String
         let account: String
-        let keychainPath: String?
     }
 
     private struct State: Sendable {
         var items: [ItemKey: StoredItem] = [:]
-        var invocations: [Invocation] = []
-        var lockedError: DroneKeychainCommandOutput?
-        var tamperedReadBack: [String: String] = [:]
-        var trailingNewline: String = "\n"
+        var operations: [RecordedOperation] = []
+        var forcedError: DroneKeychainSecretError?
+        var tamperedReadBack: [String: Data] = [:]
     }
 
     private let state = Mutex(State())
 
-    func recordedInvocations() -> [Invocation] {
-        state.withLock { $0.invocations }
+    func recordedOperations() -> [RecordedOperation] { state.withLock { $0.operations } }
+    func clearRecordedOperations() { state.withLock { $0.operations.removeAll() } }
+
+    func storedItem(service: String, account: String) -> StoredItem? {
+        state.withLock { $0.items[ItemKey(service: service, account: account)] }
     }
 
-    func clearRecordedInvocations() {
-        state.withLock { $0.invocations.removeAll() }
+    func removeItemDirectly(service: String, account: String) {
+        state.withLock { _ = $0.items.removeValue(forKey: ItemKey(service: service, account: account)) }
     }
 
-    func storedItem(service: String, account: String, keychainPath: String? = nil) -> StoredItem? {
-        state.withLock {
-            $0.items[ItemKey(service: service, account: account, keychainPath: keychainPath)]
-        }
+    func setForcedError(_ error: DroneKeychainSecretError?) {
+        state.withLock { $0.forcedError = error }
     }
 
-    func removeItemDirectly(service: String, account: String, keychainPath: String? = nil) {
-        state.withLock {
-            _ = $0.items.removeValue(forKey: ItemKey(service: service, account: account, keychainPath: keychainPath))
-        }
-    }
-
-    func setLockedError(_ output: DroneKeychainCommandOutput?) {
-        state.withLock { $0.lockedError = output }
-    }
-
-    func setTamperedReadBack(account: String, value: String) {
+    func setTamperedReadBack(account: String, value: Data) {
         state.withLock { $0.tamperedReadBack[account] = value }
     }
 
-    func setTrailingNewline(_ newline: String) {
-        state.withLock { $0.trailingNewline = newline }
-    }
-
-    func run(arguments: [String], timeout: TimeInterval) throws -> DroneKeychainCommandOutput {
-        state.withLock { state in
-            state.invocations.append(Invocation(arguments: arguments, timeout: timeout))
-            if let lockedError = state.lockedError {
-                return lockedError
-            }
-            guard let subcommand = arguments.first else {
-                return DroneKeychainCommandOutput(exitCode: 2, standardError: Data("missing subcommand\n".utf8))
-            }
-            switch subcommand {
-            case "add-generic-password":
-                return handleAdd(Array(arguments.dropFirst()), state: &state)
-            case "find-generic-password":
-                return handleFind(Array(arguments.dropFirst()), state: &state)
-            case "delete-generic-password":
-                return handleDelete(Array(arguments.dropFirst()), state: &state)
-            default:
-                return DroneKeychainCommandOutput(
-                    exitCode: 2,
-                    standardError: Data("unsupported subcommand: \(subcommand)\n".utf8)
-                )
-            }
+    func setSecret(
+        _ secretData: Data,
+        service: String,
+        account: String,
+        accessPolicy: DroneKeychainAccessPolicy
+    ) throws {
+        let queueLabel = String(cString: __dispatch_queue_get_label(nil))
+        try state.withLock { state in
+            state.operations.append(.init(kind: .set, service: service, account: account, policy: accessPolicy, queueLabel: queueLabel))
+            if let forcedError = state.forcedError { throw forcedError }
+            state.items[ItemKey(service: service, account: account)] = StoredItem(data: secretData, policy: accessPolicy)
         }
     }
 
-    private func handleAdd(_ args: [String], state: inout State) -> DroneKeychainCommandOutput {
-        var service: String?
-        var account: String?
-        var password: String?
-        var aclPaths: [String] = []
-        var keychainPath: String?
-        var index = 0
-        while index < args.count {
-            let arg = args[index]
-            switch arg {
-            case "-U":
-                index += 1
-            case "-s" where index + 1 < args.count:
-                service = args[index + 1]
-                index += 2
-            case "-a" where index + 1 < args.count:
-                account = args[index + 1]
-                index += 2
-            case "-w" where index + 1 < args.count:
-                password = args[index + 1]
-                index += 2
-            case "-T" where index + 1 < args.count:
-                aclPaths.append(args[index + 1])
-                index += 2
-            default:
-                keychainPath = arg
-                index += 1
+    func readSecret(
+        service: String,
+        account: String,
+        accessPolicy: DroneKeychainAccessPolicy
+    ) throws -> Data {
+        let queueLabel = String(cString: __dispatch_queue_get_label(nil))
+        return try state.withLock { state in
+            state.operations.append(.init(kind: .read, service: service, account: account, policy: accessPolicy, queueLabel: queueLabel))
+            if let forcedError = state.forcedError { throw forcedError }
+            if let tampered = state.tamperedReadBack[account] { return tampered }
+            guard let item = state.items[ItemKey(service: service, account: account)] else {
+                throw DroneKeychainSecretError.secretNotFound(name: account)
             }
+            return item.data
         }
-        guard let service, let account, let password else {
-            return DroneKeychainCommandOutput(exitCode: 50, standardError: Data("missing required flags\n".utf8))
-        }
-        let key = ItemKey(service: service, account: account, keychainPath: keychainPath)
-        state.items[key] = StoredItem(value: password, aclBinaryPaths: aclPaths)
-        return DroneKeychainCommandOutput(exitCode: 0)
     }
 
-    private func handleFind(_ args: [String], state: inout State) -> DroneKeychainCommandOutput {
-        var service: String?
-        var account: String?
-        var keychainPath: String?
-        var index = 0
-        while index < args.count {
-            let arg = args[index]
-            switch arg {
-            case "-w":
-                index += 1
-            case "-s" where index + 1 < args.count:
-                service = args[index + 1]
-                index += 2
-            case "-a" where index + 1 < args.count:
-                account = args[index + 1]
-                index += 2
-            default:
-                keychainPath = arg
-                index += 1
-            }
+    func deleteSecret(
+        service: String,
+        account: String,
+        accessPolicy: DroneKeychainAccessPolicy
+    ) throws {
+        let queueLabel = String(cString: __dispatch_queue_get_label(nil))
+        try state.withLock { state in
+            state.operations.append(.init(kind: .delete, service: service, account: account, policy: accessPolicy, queueLabel: queueLabel))
+            if let forcedError = state.forcedError { throw forcedError }
+            _ = state.items.removeValue(forKey: ItemKey(service: service, account: account))
         }
-        guard let service, let account else {
-            return DroneKeychainCommandOutput(exitCode: 50, standardError: Data("missing required flags\n".utf8))
-        }
-        if let tampered = state.tamperedReadBack[account] {
-            return DroneKeychainCommandOutput(
-                exitCode: 0,
-                standardOutput: Data("\(tampered)\(state.trailingNewline)".utf8)
-            )
-        }
-        let key = ItemKey(service: service, account: account, keychainPath: keychainPath)
-        guard let item = state.items[key] else {
-            return DroneKeychainCommandOutput(
-                exitCode: 44,
-                standardError: Data("security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.\n".utf8)
-            )
-        }
-        return DroneKeychainCommandOutput(
-            exitCode: 0,
-            standardOutput: Data("\(item.value)\(state.trailingNewline)".utf8)
-        )
-    }
-
-    private func handleDelete(_ args: [String], state: inout State) -> DroneKeychainCommandOutput {
-        var service: String?
-        var account: String?
-        var keychainPath: String?
-        var index = 0
-        while index < args.count {
-            let arg = args[index]
-            switch arg {
-            case "-s" where index + 1 < args.count:
-                service = args[index + 1]
-                index += 2
-            case "-a" where index + 1 < args.count:
-                account = args[index + 1]
-                index += 2
-            default:
-                keychainPath = arg
-                index += 1
-            }
-        }
-        guard let service, let account else {
-            return DroneKeychainCommandOutput(exitCode: 50, standardError: Data("missing required flags\n".utf8))
-        }
-        let key = ItemKey(service: service, account: account, keychainPath: keychainPath)
-        guard state.items.removeValue(forKey: key) != nil else {
-            return DroneKeychainCommandOutput(
-                exitCode: 44,
-                standardError: Data("security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.\n".utf8)
-            )
-        }
-        return DroneKeychainCommandOutput(exitCode: 0)
     }
 }
 
@@ -1351,6 +1181,15 @@ private func withTemporaryDirectory<T>(_ body: (URL) throws -> T) throws -> T {
     try DroneFileSystem.setMode(0o700, for: root)
     defer { try? FileManager.default.removeItem(at: root) }
     return try body(root)
+}
+
+private func withTemporaryDirectoryAsync<T>(_ body: (URL) async throws -> T) async throws -> T {
+    let root = FileManager.default.temporaryDirectory
+        .appendingPathComponent("drone-secrets-tests-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    try DroneFileSystem.setMode(0o700, for: root)
+    defer { try? FileManager.default.removeItem(at: root) }
+    return try await body(root)
 }
 
 private func makeIsolatedPaths(under tempRoot: URL) -> DronePaths {

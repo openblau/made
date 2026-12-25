@@ -10,6 +10,7 @@ xcrun swiftc \
   -swift-version 6 \
   -module-name DroneJobToolProof \
   -o "$BUILD_DIR/DroneJobToolProof" \
+  "$APPLE_ROOT/Sources/DroneSupport/DroneEnvironmentPolicy.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneProtocol.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneSessionMessages.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneToolProtocol.swift" \
@@ -22,6 +23,7 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneProcessRunner.swift" \
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneJobEngine.swift" \
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneJobToolEngine.swift" \
+  "$APPLE_ROOT/Sources/Drone/JobEngine/DroneSecretAutomaton.swift" \
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneSecretScrubber.swift" \
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneWorkspaceSync.swift" \
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneAgentHarnessRegistry.swift" \

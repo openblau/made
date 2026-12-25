@@ -3,6 +3,9 @@ import Foundation
 import IOKit
 import SystemConfiguration
 
+@_silgen_name("flock")
+private func droneSupportFlock(_ fd: Int32, _ operation: Int32) -> Int32
+
 struct DroneMachineIdentity: Equatable, Sendable {
     static let maxDisplayNameBytes = 64
     static let maxHostNameBytes = 64
@@ -298,6 +301,11 @@ struct DronePaths: Sendable {
         configuration.appendingPathComponent("trusted-controllers.json")
     }
 
+    /// Consumed single-use v2 enrollment token ledger (`consumed-enrollment-tokens.json`, mode 0600).
+    var consumedEnrollmentTokensFile: URL {
+        configuration.appendingPathComponent("consumed-enrollment-tokens.json")
+    }
+
     /// Resolves a path-contained directory for a synced workspace under `workspacesRoot`.
     func workspaceDirectory(for workspaceId: String) throws -> URL {
         guard Self.isSafeIdentifier(workspaceId) else { throw DroneWorkerError.unsafeFile }
@@ -446,19 +454,118 @@ enum DroneFileSystem {
 
     static func ensureDirectory(_ url: URL, mode: mode_t, privateDirectory: Bool) throws {
         let path = url.path
-        var info = stat()
-        if lstat(path, &info) == 0 {
-            guard (info.st_mode & S_IFMT) == S_IFDIR,
+        let existingFD = Darwin.open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if existingFD >= 0 {
+            defer { _ = Darwin.close(existingFD) }
+            var info = stat()
+            guard Darwin.fstat(existingFD, &info) == 0,
+                  (info.st_mode & S_IFMT) == S_IFDIR,
                   info.st_uid == getuid(),
                   !privateDirectory || info.st_mode & 0o077 == 0
             else { throw DroneWorkerError.unsafeFile }
-            if privateDirectory { try setMode(mode, for: url) }
+            if privateDirectory, info.st_mode & 0o7777 != mode {
+                guard Darwin.fchmod(existingFD, mode) == 0 else { throw DroneWorkerError.unsafeFile }
+            }
             return
         }
         guard errno == ENOENT else { throw DroneWorkerError.unsafeFile }
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        try setMode(mode, for: url)
-        try ensureDirectory(url, mode: mode, privateDirectory: privateDirectory)
+        let createdFD = Darwin.open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard createdFD >= 0 else { throw DroneWorkerError.unsafeFile }
+        defer { _ = Darwin.close(createdFD) }
+        var createdInfo = stat()
+        guard Darwin.fstat(createdFD, &createdInfo) == 0,
+              (createdInfo.st_mode & S_IFMT) == S_IFDIR,
+              createdInfo.st_uid == getuid(),
+              Darwin.fchmod(createdFD, mode) == 0
+        else { throw DroneWorkerError.unsafeFile }
+        if privateDirectory {
+            guard Darwin.fstat(createdFD, &createdInfo) == 0,
+                  createdInfo.st_mode & 0o077 == 0
+            else { throw DroneWorkerError.unsafeFile }
+        }
+    }
+
+    static func verifyPrivateDirectoryIfPresent(_ url: URL) throws -> Bool {
+        let fd = Darwin.open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0 {
+            if errno == ENOENT { return false }
+            throw DroneWorkerError.unsafeFile
+        }
+        defer { _ = Darwin.close(fd) }
+        var info = stat()
+        guard Darwin.fstat(fd, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFDIR,
+              info.st_uid == getuid(),
+              info.st_mode & 0o077 == 0
+        else { throw DroneWorkerError.unsafeFile }
+        return true
+    }
+
+    static func readPrivateRegularFile(
+        at url: URL,
+        maxBytes: Int,
+        requirePrivateMode: Bool = true
+    ) throws -> Data? {
+        guard maxBytes >= 0 else { throw DroneWorkerError.unsafeFile }
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0 {
+            if errno == ENOENT { return nil }
+            throw DroneWorkerError.unsafeFile
+        }
+        defer { _ = Darwin.close(fd) }
+        var info = stat()
+        guard Darwin.fstat(fd, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_uid == getuid(),
+              !requirePrivateMode || info.st_mode & 0o077 == 0,
+              info.st_size >= 0,
+              info.st_size <= Int64(maxBytes)
+        else { throw DroneWorkerError.unsafeFile }
+        var data = Data()
+        data.reserveCapacity(min(Int(info.st_size), maxBytes))
+        var buffer = [UInt8](repeating: 0, count: 8_192)
+        while true {
+            let remaining = maxBytes - data.count + 1
+            let readSize = min(buffer.count, remaining)
+            let bytesRead = buffer.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.read(fd, base, readSize)
+            }
+            if bytesRead > 0 {
+                guard data.count + bytesRead <= maxBytes else { throw DroneWorkerError.unsafeFile }
+                data.append(contentsOf: buffer.prefix(bytesRead))
+            } else if bytesRead == 0 {
+                return data
+            } else if errno == EINTR {
+                continue
+            } else {
+                throw DroneWorkerError.unsafeFile
+            }
+        }
+    }
+
+    static func withFileLock<T>(
+        at lockURL: URL,
+        exclusive: Bool = true,
+        body: () throws -> T
+    ) throws -> T {
+        let fd = Darwin.open(lockURL.path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw DroneWorkerError.unsafeFile }
+        defer { _ = Darwin.close(fd) }
+        var info = stat()
+        guard Darwin.fstat(fd, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_uid == getuid(),
+              Darwin.fchmod(fd, 0o600) == 0
+        else { throw DroneWorkerError.unsafeFile }
+        let operation = exclusive ? LOCK_EX : LOCK_SH
+        while droneSupportFlock(fd, operation) != 0 {
+            if errno == EINTR { continue }
+            throw DroneWorkerError.operationFailed
+        }
+        defer { _ = droneSupportFlock(fd, LOCK_UN) }
+        return try body()
     }
 
     static func setMode(_ mode: mode_t, for url: URL) throws {
@@ -481,16 +588,44 @@ enum DroneFileSystem {
     }
 
     static func writeAtomically(_ data: Data, to url: URL, mode: mode_t) throws {
-        let temporary = url.deletingLastPathComponent()
+        let parentDir = url.deletingLastPathComponent()
+        let temporary = parentDir
             .appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
-        guard FileManager.default.createFile(atPath: temporary.path, contents: data) else {
-            throw DroneWorkerError.operationFailed
-        }
+        let initialMode: mode_t = (mode & 0o077) == 0 ? 0o600 : (mode & 0o777)
+        var fd = Darwin.open(
+            temporary.path,
+            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+            initialMode
+        )
+        guard fd >= 0 else { throw DroneWorkerError.operationFailed }
         do {
-            try setMode(mode, for: temporary)
-            guard rename(temporary.path, url.path) == 0 else { throw DroneWorkerError.operationFailed }
+            guard Darwin.fchmod(fd, mode) == 0 else { throw DroneWorkerError.unsafeFile }
+            if !data.isEmpty {
+                try data.withUnsafeBytes { bytes in
+                    guard let base = bytes.baseAddress else { throw DroneWorkerError.operationFailed }
+                    var written = 0
+                    while written < data.count {
+                        let count = Darwin.write(fd, base.advanced(by: written), data.count - written)
+                        if count < 0, errno == EINTR { continue }
+                        guard count > 0 else { throw DroneWorkerError.operationFailed }
+                        written += count
+                    }
+                }
+            }
+            guard Darwin.fsync(fd) == 0 else { throw DroneWorkerError.operationFailed }
+            let closed = Darwin.close(fd)
+            fd = -1
+            guard closed == 0, Darwin.rename(temporary.path, url.path) == 0 else {
+                throw DroneWorkerError.operationFailed
+            }
+            let dirFD = Darwin.open(parentDir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            if dirFD >= 0 {
+                defer { _ = Darwin.close(dirFD) }
+                _ = Darwin.fsync(dirFD)
+            }
         } catch {
-            try? FileManager.default.removeItem(at: temporary)
+            if fd >= 0 { _ = Darwin.close(fd) }
+            _ = Darwin.unlink(temporary.path)
             throw error
         }
     }

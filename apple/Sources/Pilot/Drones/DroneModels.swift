@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 struct DroneHardwarePresentation: Codable, Equatable, Sendable {
@@ -109,6 +110,66 @@ enum DroneEndpoint: Codable, Equatable, Hashable, Sendable {
             name
         }
     }
+
+    var isBonjour: Bool {
+        if case .bonjour = self { return true }
+        return false
+    }
+
+    /// True for Bonjour `.service` endpoints and LAN-local `.hostPort` targets
+    /// (RFC 1918, loopback, link-local, `.local`, non-Tailscale ULA IPv6);
+    /// false for Tailscale IPv4 (`100.64.0.0/10`), Tailscale IPv6 (`fd7a:115c:a1e0::/48`),
+    /// MagicDNS hostnames, and public WAN endpoints.
+    var isLANPreferred: Bool {
+        switch self {
+        case .bonjour:
+            return true
+        case .hostPort(let rawHost, _):
+            var host = rawHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if host.hasPrefix("["), host.hasSuffix("]") {
+                host = String(host.dropFirst().dropLast())
+            }
+            if host.hasSuffix(".") {
+                host.removeLast()
+            }
+            guard !host.isEmpty else { return false }
+
+            var v4 = in_addr()
+            if host.withCString({ Darwin.inet_pton(AF_INET, $0, &v4) }) == 1 {
+                let value = UInt32(bigEndian: v4.s_addr)
+                let isTailscaleCGNAT = (value & 0xFFC0_0000) == 0x6440_0000
+                if isTailscaleCGNAT { return false }
+                let isLoopback = (value & 0xFF00_0000) == 0x7F00_0000
+                let isRFC1918A = (value & 0xFF00_0000) == 0x0A00_0000
+                let isRFC1918B = (value & 0xFFF0_0000) == 0xAC10_0000
+                let isRFC1918C = (value & 0xFFFF_0000) == 0xC0A8_0000
+                let isLinkLocal = (value & 0xFFFF_0000) == 0xA9FE_0000
+                return isLoopback || isRFC1918A || isRFC1918B || isRFC1918C || isLinkLocal
+            }
+
+            var v6 = in6_addr()
+            if host.withCString({ Darwin.inet_pton(AF_INET6, $0, &v6) }) == 1 {
+                let bytes = withUnsafeBytes(of: v6) { Array($0) }
+                guard bytes.count == 16 else { return false }
+                let tailscalePrefix: [UInt8] = [0xFD, 0x7A, 0x11, 0x5C, 0xA1, 0xE0]
+                if Array(bytes.prefix(tailscalePrefix.count)) == tailscalePrefix {
+                    return false
+                }
+                let isLoopback = bytes.prefix(15).allSatisfy { $0 == 0 } && bytes[15] == 1
+                let isLinkLocal = bytes[0] == 0xFE && (bytes[1] & 0xC0) == 0x80
+                let isULA = (bytes[0] & 0xFE) == 0xFC
+                return isLoopback || isLinkLocal || isULA
+            }
+
+            if host == "localhost" || host.hasSuffix(".local") {
+                return true
+            }
+            if host.hasSuffix(".ts.net") || host.hasSuffix(".beta.tailscale.net") {
+                return false
+            }
+            return false
+        }
+    }
 }
 
 struct DroneAuthenticatedPeer: Equatable, Sendable {
@@ -116,17 +177,20 @@ struct DroneAuthenticatedPeer: Equatable, Sendable {
     var hardware: DroneHardwarePresentation
     var hello: DroneHello
     var authenticatedViaFleetEnrollment: Bool
+    var verifiedKeyRotation: Bool
 
     init(
         identityFingerprint: String,
         hardware: DroneHardwarePresentation,
         hello: DroneHello,
-        authenticatedViaFleetEnrollment: Bool = false
+        authenticatedViaFleetEnrollment: Bool = false,
+        verifiedKeyRotation: Bool = false
     ) {
         self.identityFingerprint = identityFingerprint
         self.hardware = hardware
         self.hello = hello
         self.authenticatedViaFleetEnrollment = authenticatedViaFleetEnrollment
+        self.verifiedKeyRotation = verifiedKeyRotation
     }
 
     func validate() throws {
@@ -221,6 +285,20 @@ struct DroneRecord: Codable, Equatable, Identifiable, Sendable {
         verifiedIdentityFingerprint = peer.identityFingerprint
         lastKnownStatus = .online
         lastConnectedAt = date
+    }
+
+    /// Merges a freshly discovered Bonjour `.service` endpoint with existing saved
+    /// Tailscale/manual `.hostPort` routes (capped at `DroneRecord.maxEndpoints = 8`)
+    /// so discovery updates never drop secondary WAN/Tailscale routes.
+    func mergingDiscoveredEndpoint(_ discovered: DroneEndpoint) -> [DroneEndpoint] {
+        var merged: [DroneEndpoint] = [discovered]
+        for existing in endpoints {
+            if existing == discovered { continue }
+            if discovered.isBonjour, existing.isBonjour { continue }
+            if merged.count >= Self.maxEndpoints { break }
+            merged.append(existing)
+        }
+        return merged
     }
 
     static func isLegacyGeneratedName(_ value: String) -> Bool {
@@ -357,7 +435,9 @@ struct DroneDiagnostics: Equatable, Sendable {
     var throughputMbps: Double?
     var latencyMs: Double?
     var lastIssue: DroneConnectionIssue?
+    var lastFailureStage: DroneConnectStage?
     var lastEndpoint: DroneEndpoint?
+    var routeSnapshot: DroneTransportRouteSnapshot?
     var entries: [DroneDiagnosticEntry] = []
 
     mutating func record(_ event: String, at date: Date) {

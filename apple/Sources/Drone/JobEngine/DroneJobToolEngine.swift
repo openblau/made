@@ -11,25 +11,42 @@ struct DroneToolReplay {
 actor DroneJobToolEngine: DroneToolEngine {
     typealias HarvestReadAuthorizer = @Sendable (String, String, DroneToolLease) async -> Bool
 
-    private let jobs: DroneJobEngine
-    private let syncEngine: DroneWorkspaceSyncEngine?
-    private let harvestManager: DroneHarvestManager?
-    private let authorizeHarvestRead: HarvestReadAuthorizer?
+    private struct OperationKey: Hashable {
+        let controllerID: UUID
+        let idempotencyKey: String
+    }
+
+    private struct RequestIndexKey: Hashable {
+        let controllerID: UUID
+        let requestID: UUID
+    }
+
     private struct EditEntry {
         let fingerprint: String
         let task: Task<DroneToolEditResult, Error>
     }
 
-    private var edits: [String: EditEntry] = [:]
-    private let maximumRetainedEntries: Int
-    private let eventPageSize: Int
-    private let now: @Sendable () -> TimeInterval
     private struct OperationEntry {
         let jobID: DroneJobID
         let controllerID: UUID
+        var requestIDs: Set<UUID>
     }
 
-    private var operations: [String: OperationEntry] = [:]
+    private struct EditFingerprintPayload: Encodable {
+        let workspaceID: UUID
+        let request: DroneToolEditRequest
+    }
+
+    private let jobs: DroneJobEngine
+    private let syncEngine: DroneWorkspaceSyncEngine?
+    private let harvestManager: DroneHarvestManager?
+    private let authorizeHarvestRead: HarvestReadAuthorizer?
+    private var edits: [OperationKey: EditEntry] = [:]
+    private let maximumRetainedEntries: Int
+    private let eventPageSize: Int
+    private let now: @Sendable () -> TimeInterval
+    private var operations: [OperationKey: OperationEntry] = [:]
+    private var requestIDIndex: [RequestIndexKey: DroneJobID] = [:]
     private var resolvedExecutables: [String: String] = [:]
     private let fingerprintEncoder: JSONEncoder
 
@@ -54,6 +71,10 @@ actor DroneJobToolEngine: DroneToolEngine {
         self.fingerprintEncoder = encoder
     }
 
+    /// Stateless unary read fast path: bypasses `DroneJobStore` completely
+    /// (zero canonical JSON writes, zero `.events.bin` opens/unlinks, zero job
+    /// retention) while enforcing lease validation, workspace containment,
+    /// `offset`/`maxBytes` bounds, and `O_NOFOLLOW` symlink safety.
     func read(
         _ request: DroneToolReadRequest,
         context: DroneToolRequestContext
@@ -63,18 +84,67 @@ actor DroneJobToolEngine: DroneToolEngine {
         if DroneHarvestManager.isHarvestArchivePath(request.path) {
             return try await readHarvestArchive(request, context: context)
         }
-        let snapshot = try await complete(
-            operation: .readFile(DroneReadFileOperation(
-                relativePath: request.path,
-                maximumBytes: request.maxBytes + 1,
-                offset: request.offset
-            )),
-            context: context
+        let workspaces = jobs.workspaces
+        let workspaceID = context.lease.workspaceID
+        let operation = DroneReadFileOperation(
+            relativePath: request.path,
+            maximumBytes: request.maxBytes + 1,
+            offset: request.offset ?? 0
         )
-        guard case .file(let data)? = snapshot.result else { throw DroneJobError.storeCorrupted }
+        let data: Data
+        do {
+            data = try await DroneProcessWorkerPool.io.runAsync {
+                try DroneWorkspaceOperations.readFile(
+                    workspace: workspaces,
+                    workspaceID: workspaceID,
+                    operation: operation
+                )
+            }
+        } catch let error as DroneJobError {
+            throw Self.mapWorkspaceError(error)
+        }
         return DroneToolReadResult(
             data: data.prefix(request.maxBytes),
             truncated: data.count > request.maxBytes
+        )
+    }
+
+    /// Stateless paginated directory listing bypassing `DroneJobStore`.
+    func listDirectory(
+        _ request: DroneToolListDirectoryRequest,
+        context: DroneToolRequestContext
+    ) async throws -> DroneToolListDirectoryResult {
+        try validate(context)
+        guard request.offset >= 0,
+              (1 ... 1_024).contains(request.limit)
+        else { throw DroneProtocolError.resourceLimit }
+        if request.path != "." {
+            try DroneToolValidation.validate(path: request.path)
+        }
+        let workspaces = jobs.workspaces
+        let workspaceID = context.lease.workspaceID
+        let operation = DroneListDirectoryOperation(relativePath: request.path, maximumEntries: 1_024)
+        let entries: [DroneDirectoryEntry]
+        do {
+            entries = try await DroneProcessWorkerPool.io.runAsync {
+                try DroneWorkspaceOperations.listDirectory(
+                    workspace: workspaces,
+                    workspaceID: workspaceID,
+                    operation: operation
+                )
+            }
+        } catch let error as DroneJobError {
+            throw Self.mapWorkspaceError(error)
+        }
+        guard request.offset < entries.count else {
+            return DroneToolListDirectoryResult(entries: [], truncated: false, nextOffset: nil)
+        }
+        let end = min(entries.count, request.offset + request.limit)
+        let truncated = end < entries.count
+        return DroneToolListDirectoryResult(
+            entries: Array(entries[request.offset ..< end]),
+            truncated: truncated,
+            nextOffset: truncated ? end : nil
         )
     }
 
@@ -142,40 +212,82 @@ actor DroneJobToolEngine: DroneToolEngine {
         return try await harvestManager.readArchive(request)
     }
 
+    /// Deduplicates by `(controllerID, context.idempotencyKey)` and persists
+    /// only a compact metadata-only receipt (SHA-256 + bytesWritten +
+    /// fingerprint) with zero Base64 body retention and zero `.events.bin`.
     func edit(
         _ request: DroneToolEditRequest,
         context: DroneToolRequestContext
     ) async throws -> DroneToolEditResult {
         try DroneToolValidation.validate(edit: request)
-        let key = try correlationKey(context)
-        let fingerprint = try Self.digest(fingerprintEncoder.encode(request))
+        let key = try operationKey(context)
+        let fingerprint = try Self.digest(fingerprintEncoder.encode(EditFingerprintPayload(
+            workspaceID: context.lease.workspaceID,
+            request: request
+        )))
         if let existing = edits[key] {
             guard existing.fingerprint == fingerprint else { throw DroneProtocolError.idempotencyConflict }
             return try await existing.task.value
         }
+        if let receipt = jobs.editReceipt(
+            controllerID: key.controllerID,
+            idempotencyKey: key.idempotencyKey,
+            now: now()
+        ) {
+            guard receipt.workspaceID == context.lease.workspaceID,
+                  receipt.requestFingerprint == fingerprint
+            else { throw DroneProtocolError.idempotencyConflict }
+            return DroneToolEditResult(bytesWritten: receipt.bytesWritten, sha256: receipt.sha256)
+        }
         guard edits.count < maximumRetainedEntries else { throw DroneProtocolError.resourceLimit }
-        let task = Task { try await self.performEdit(request, context: context) }
+        let task = Task {
+            try await self.performCompactEdit(request, context: context, fingerprint: fingerprint)
+        }
         edits[key] = EditEntry(fingerprint: fingerprint, task: task)
         defer { edits.removeValue(forKey: key) }
         return try await task.value
     }
 
-    private func performEdit(
+    private func performCompactEdit(
         _ request: DroneToolEditRequest,
-        context: DroneToolRequestContext
+        context: DroneToolRequestContext,
+        fingerprint: String
     ) async throws -> DroneToolEditResult {
-        let snapshot = try await complete(
-            operation: .conditionalEdit(DroneConditionalEditOperation(
-                relativePath: request.path,
-                expectedSHA256: request.expectedSHA256,
-                oldData: request.oldData,
-                newData: request.newData,
-                maximumBytes: DroneLimits.maxToolReadBytes
-            )),
-            context: context
+        let workspaces = jobs.workspaces
+        let workspaceID = context.lease.workspaceID
+        let operation = DroneConditionalEditOperation(
+            relativePath: request.path,
+            expectedSHA256: request.expectedSHA256,
+            oldData: request.oldData,
+            newData: request.newData,
+            maximumBytes: DroneLimits.maxToolReadBytes
         )
-        guard case .fileEdit(let result)? = snapshot.result else { throw DroneJobError.storeCorrupted }
-        return DroneToolEditResult(bytesWritten: result.bytesWritten, sha256: result.sha256)
+        let editResult: DroneFileEditResult
+        do {
+            editResult = try await DroneProcessWorkerPool.io.runAsync {
+                try DroneWorkspaceOperations.conditionalEdit(
+                    workspace: workspaces,
+                    workspaceID: workspaceID,
+                    operation: operation
+                )
+            }
+        } catch let error as DroneJobError {
+            throw Self.mapWorkspaceError(error)
+        }
+        let receipt = DroneEditReceipt(
+            controllerID: context.lease.controllerID,
+            workspaceID: workspaceID,
+            idempotencyKey: context.idempotencyKey,
+            requestFingerprint: fingerprint,
+            bytesWritten: editResult.bytesWritten,
+            sha256: editResult.sha256,
+            createdAt: now()
+        )
+        let jobsEngine = jobs
+        try await DroneProcessWorkerPool.io.runAsync {
+            try jobsEngine.storeEditReceipt(receipt)
+        }
+        return DroneToolEditResult(bytesWritten: editResult.bytesWritten, sha256: editResult.sha256)
     }
 
     func run(
@@ -192,13 +304,18 @@ actor DroneJobToolEngine: DroneToolEngine {
             standardOutputLimit: request.outputLimit,
             standardErrorLimit: request.outputLimit
         )
+        let key = try operationKey(context)
         let snapshot = try createTracked(
             operation: .process(operation),
+            key: key,
             context: context,
             environment: request.environment,
             environmentReferences: request.envReferences
         )
-        return stream(snapshot.id, context: context, outputKind: .process, outputLimit: request.outputLimit)
+        return stream(
+            snapshot.id, key: key, context: context,
+            outputKind: .process, outputLimit: request.outputLimit
+        )
     }
 
     func diff(
@@ -206,16 +323,18 @@ actor DroneJobToolEngine: DroneToolEngine {
         context: DroneToolRequestContext
     ) async throws -> AsyncThrowingStream<DroneToolEvent, Error> {
         try DroneToolValidation.validate(diff: request)
-        // The durable typed Git operation currently supports one path and the default context only.
-        guard request.paths.count <= 1, request.contextLines == 3 else {
-            throw DroneProtocolError.resourceLimit
-        }
         let operation = DroneGitDiffOperation(
-            relativePath: request.paths.first,
+            relativePath: request.paths.count == 1 ? request.paths.first : nil,
+            relativePaths: request.paths,
+            contextLines: request.contextLines,
             outputLimit: request.maxBytes
         )
-        let snapshot = try createTracked(operation: .gitDiff(operation), context: context)
-        return stream(snapshot.id, context: context, outputKind: .diff, outputLimit: request.maxBytes)
+        let key = try operationKey(context)
+        let snapshot = try createTracked(operation: .gitDiff(operation), key: key, context: context)
+        return stream(
+            snapshot.id, key: key, context: context,
+            outputKind: .diff, outputLimit: request.maxBytes
+        )
     }
 
     func attach(
@@ -248,6 +367,7 @@ actor DroneJobToolEngine: DroneToolEngine {
             permission: permission,
             events: stream(
                 snapshot.id,
+                key: nil,
                 context: context,
                 outputKind: outputKind,
                 outputLimit: outputLimit,
@@ -284,72 +404,128 @@ actor DroneJobToolEngine: DroneToolEngine {
     }
 
     private func durableOperation(lease: DroneToolLease, requestID: UUID) throws -> DroneJobSnapshot {
-        let key = operationKey(controllerID: lease.controllerID, requestID: requestID)
         let snapshot: DroneJobSnapshot
+        var matchedViaAlias = false
         do {
-            snapshot = try jobs.snapshot(controllerID: lease.controllerID, idempotencyKey: key)
+            snapshot = try jobs.snapshot(controllerID: lease.controllerID, toolRequestID: requestID)
         } catch DroneJobError.jobNotFound {
-            throw DroneProtocolError.invalidIdentifier
+            let aliasKey = RequestIndexKey(controllerID: lease.controllerID, requestID: requestID)
+            guard let aliasedJobID = requestIDIndex[aliasKey] else {
+                throw DroneProtocolError.invalidIdentifier
+            }
+            do {
+                snapshot = try jobs.snapshot(id: aliasedJobID, controllerID: lease.controllerID)
+                matchedViaAlias = true
+            } catch DroneJobError.jobNotFound {
+                requestIDIndex.removeValue(forKey: aliasKey)
+                throw DroneProtocolError.invalidIdentifier
+            }
         }
         guard now() - snapshot.createdAt < DroneLimits.idempotencyLifetime else {
             throw DroneProtocolError.invalidIdentifier
         }
         guard snapshot.request.workspaceID == lease.workspaceID,
-              snapshot.request.toolCorrelation?.requestID == requestID,
-              snapshot.request.toolCorrelation?.droneID == lease.droneID
+              snapshot.request.toolCorrelation?.droneID == lease.droneID,
+              matchedViaAlias || snapshot.request.toolCorrelation?.requestID == requestID
         else { throw DroneProtocolError.unauthorized }
         return snapshot
     }
 
-    private func operationKey(controllerID: UUID, requestID: UUID) -> String {
-        // Canonical JSON encoding of `[controllerID.uuidString, requestID.uuidString]`,
-        // byte-for-byte identical to JSONEncoder([.sortedKeys]) without encoder overhead.
-        Self.digest(Data("[\"\(controllerID.uuidString)\",\"\(requestID.uuidString)\"]".utf8))
-    }
-
-    private func correlationKey(_ context: DroneToolRequestContext) throws -> String {
+    private func operationKey(_ context: DroneToolRequestContext) throws -> OperationKey {
         try validate(context)
-        return operationKey(controllerID: context.lease.controllerID, requestID: context.requestID)
+        return OperationKey(
+            controllerID: context.lease.controllerID,
+            idempotencyKey: context.idempotencyKey
+        )
     }
 
     private func createTracked(
         operation: DroneJobOperation,
+        key: OperationKey,
         context: DroneToolRequestContext,
         environment: [String: String] = [:],
         environmentReferences: [String: String]? = nil
     ) throws -> DroneJobSnapshot {
-        let key = try correlationKey(context)
-        // The in-memory table bounds local observers; durable correlation survives eviction and restart.
-        for (key, entry) in operations {
-            do {
-                if try jobs.snapshot(id: entry.jobID, controllerID: entry.controllerID).state.isTerminal {
-                    operations.removeValue(forKey: key)
-                }
-            } catch DroneJobError.jobNotFound {
-                operations.removeValue(forKey: key)
-            }
-        }
-        guard operations[key] != nil || operations.count < maximumRetainedEntries else {
-            throw DroneProtocolError.resourceLimit
-        }
-        if let entry = operations[key] {
-            let existing = try jobs.snapshot(id: entry.jobID, controllerID: context.lease.controllerID)
-            guard existing.request == request(
-                operation: operation,
-                context: context,
-                environment: environment,
-                environmentReferences: environmentReferences
-            ) else { throw DroneProtocolError.idempotencyConflict }
-            return existing
-        }
-        let snapshot = try create(
+        let candidateRequest = request(
             operation: operation,
             context: context,
             environment: environment,
             environmentReferences: environmentReferences
         )
-        operations[key] = OperationEntry(jobID: snapshot.id, controllerID: context.lease.controllerID)
+        if var entry = operations[key] {
+            if let existing = try? jobs.snapshot(id: entry.jobID, controllerID: context.lease.controllerID) {
+                guard existing.request.isIdempotentlyEquivalent(to: candidateRequest) else {
+                    throw DroneProtocolError.idempotencyConflict
+                }
+                registerRequestAlias(context.requestID, for: key, entry: &entry)
+                if existing.state.isTerminal {
+                    pruneOperation(key: key)
+                }
+                return existing
+            }
+            pruneOperation(key: key)
+        }
+
+        // Durable idempotent retry may still resolve after in-memory pruning or restart.
+        if let durable = try? jobs.snapshot(
+            controllerID: context.lease.controllerID,
+            idempotencyKey: context.idempotencyKey
+        ), now() - durable.createdAt < DroneLimits.idempotencyLifetime {
+            guard durable.request.isIdempotentlyEquivalent(to: candidateRequest) else {
+                throw DroneProtocolError.idempotencyConflict
+            }
+            if !durable.state.isTerminal {
+                let aliasKey = RequestIndexKey(controllerID: context.lease.controllerID, requestID: context.requestID)
+                requestIDIndex[aliasKey] = durable.id
+            }
+            return durable
+        }
+
+        if operations.count >= maximumRetainedEntries {
+            pruneTerminalOperations()
+        }
+        guard operations.count < maximumRetainedEntries else {
+            throw DroneProtocolError.resourceLimit
+        }
+        let snapshot = try create(request: candidateRequest, context: context)
+        let entry = OperationEntry(
+            jobID: snapshot.id,
+            controllerID: context.lease.controllerID,
+            requestIDs: [context.requestID]
+        )
+        operations[key] = entry
+        requestIDIndex[RequestIndexKey(controllerID: context.lease.controllerID, requestID: context.requestID)] = snapshot.id
         return snapshot
+    }
+
+    private func registerRequestAlias(_ requestID: UUID, for key: OperationKey, entry: inout OperationEntry) {
+        if entry.requestIDs.count < 16 {
+            entry.requestIDs.insert(requestID)
+            operations[key] = entry
+            requestIDIndex[RequestIndexKey(controllerID: entry.controllerID, requestID: requestID)] = entry.jobID
+        }
+    }
+
+    private func pruneOperation(key: OperationKey) {
+        guard let removed = operations.removeValue(forKey: key) else { return }
+        for requestID in removed.requestIDs {
+            let aliasKey = RequestIndexKey(controllerID: removed.controllerID, requestID: requestID)
+            if requestIDIndex[aliasKey] == removed.jobID {
+                requestIDIndex.removeValue(forKey: aliasKey)
+            }
+        }
+    }
+
+    private func pruneTerminalOperations() {
+        for (key, entry) in operations {
+            do {
+                if try jobs.snapshot(id: entry.jobID, controllerID: entry.controllerID).state.isTerminal {
+                    pruneOperation(key: key)
+                }
+            } catch DroneJobError.jobNotFound {
+                pruneOperation(key: key)
+            } catch {}
+        }
     }
 
     private enum OutputKind {
@@ -377,61 +553,37 @@ actor DroneJobToolEngine: DroneToolEngine {
     }
 
     private func create(
-        operation: DroneJobOperation,
-        context: DroneToolRequestContext,
-        environment: [String: String] = [:],
-        environmentReferences: [String: String]? = nil
+        request jobRequest: DroneJobRequest,
+        context: DroneToolRequestContext
     ) throws -> DroneJobSnapshot {
         do {
             return try jobs.createJob(DroneJobCreate(
                 controllerID: context.lease.controllerID,
-                idempotencyKey: try correlationKey(context),
-                request: request(
-                    operation: operation,
-                    context: context,
-                    environment: environment,
-                    environmentReferences: environmentReferences
-                )
+                idempotencyKey: context.idempotencyKey,
+                request: jobRequest
             ))
         } catch DroneJobError.idempotencyConflict {
             throw DroneProtocolError.idempotencyConflict
         }
     }
 
-    private func complete(
-        operation: DroneJobOperation,
-        context: DroneToolRequestContext
-    ) async throws -> DroneJobSnapshot {
-        let created = try create(operation: operation, context: context)
-        let deadline = ContinuousClock.now + .seconds(60)
-        var lastSequence: UInt64 = 0
-        while ContinuousClock.now < deadline {
-            try Task.checkCancellation()
-            let snapshot = try jobs.snapshot(id: created.id, controllerID: context.lease.controllerID)
-            if snapshot.state.isTerminal {
-                guard snapshot.state == .completed else { throw DroneProtocolError.invalidState }
-                return snapshot
-            }
-            lastSequence = snapshot.latestSequence
-            await jobs.waitForChange(
-                id: created.id,
-                controllerID: context.lease.controllerID,
-                afterSequence: lastSequence
-            )
-        }
-        throw DroneProtocolError.invalidState
-    }
-
     private func stream(
         _ id: DroneJobID,
+        key: OperationKey?,
         context: DroneToolRequestContext,
         outputKind: OutputKind,
         outputLimit: Int,
         cursor: DroneToolAttachBody? = nil
     ) -> AsyncThrowingStream<DroneToolEvent, Error> {
+        let onTerminal: (@Sendable () async -> Void)? = if let opKey = key {
+            { [weak self] in await self?.pruneOperation(key: opKey) }
+        } else {
+            nil
+        }
         let reader = OutputReader(
             jobs: jobs, id: id, controllerID: context.lease.controllerID,
-            kind: outputKind, limit: outputLimit, pageSize: eventPageSize, cursor: cursor
+            kind: outputKind, limit: outputLimit, pageSize: eventPageSize,
+            cursor: cursor, onTerminal: onTerminal
         )
         // Pull-based delivery retains at most one bounded event page, not a producer task's queue.
         return AsyncThrowingStream(unfolding: { try await reader.next() })
@@ -445,6 +597,7 @@ actor DroneJobToolEngine: DroneToolEngine {
         let pageSize: Int
         let replaySequence: UInt64
         let expectedOffsets: DroneToolStreamOffsets
+        let onTerminal: (@Sendable () async -> Void)?
         var cursorValidated: Bool
         var remaining: Int
         var latestSequence: UInt64 = 0
@@ -458,13 +611,15 @@ actor DroneJobToolEngine: DroneToolEngine {
         var finished = false
 
         init(jobs: DroneJobEngine, id: DroneJobID, controllerID: UUID,
-             kind: OutputKind, limit: Int, pageSize: Int, cursor: DroneToolAttachBody?) {
+             kind: OutputKind, limit: Int, pageSize: Int, cursor: DroneToolAttachBody?,
+             onTerminal: (@Sendable () async -> Void)?) {
             self.jobs = jobs
             self.id = id
             self.controllerID = controllerID
             self.kind = kind
             self.remaining = limit
             self.pageSize = pageSize
+            self.onTerminal = onTerminal
             replaySequence = cursor?.nextSequence ?? 0
             expectedOffsets = cursor?.offsets ?? DroneToolStreamOffsets()
             cursorValidated = cursor == nil
@@ -526,6 +681,7 @@ actor DroneJobToolEngine: DroneToolEngine {
                 let snapshot = try jobs.snapshot(id: id, controllerID: controllerID)
                 // A terminal snapshot can be newer than this page. Drain through its terminal event.
                 if snapshot.state.isTerminal && latestSequence >= snapshot.latestSequence {
+                    await onTerminal?()
                     for stream in pendingOrder {
                         if let data = pending[stream] { emit(data, stream: stream, truncated: truncated) }
                     }
@@ -610,11 +766,18 @@ actor DroneJobToolEngine: DroneToolEngine {
         guard context.lease.expiresAt.isFinite, context.lease.expiresAt > now() else {
             throw DroneProtocolError.unauthorized
         }
-        let key = context.idempotencyKey
-        guard (16...128).contains(key.utf8.count), key.utf8.allSatisfy({
-            (48...57).contains($0) || (65...90).contains($0)
-                || (97...122).contains($0) || $0 == 45 || $0 == 95
-        }) else { throw DroneProtocolError.invalidIdentifier }
+        guard DroneEnvelope.isValidIdempotencyKey(context.idempotencyKey) else {
+            throw DroneProtocolError.invalidIdentifier
+        }
+    }
+
+    private static func mapWorkspaceError(_ error: DroneJobError) -> Error {
+        switch error {
+        case .unauthorized: DroneProtocolError.unauthorized
+        case .resourceLimit: DroneProtocolError.resourceLimit
+        case .invalidRequest: DroneProtocolError.invalidState
+        default: error
+        }
     }
 
     private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)

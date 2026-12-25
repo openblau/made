@@ -342,12 +342,29 @@ final class DroneRegistryTests: XCTestCase {
         XCTAssertEqual(store.states[saved.id], .unauthorized(.identityMismatch))
         XCTAssertEqual(store.records.first?.verifiedIdentityFingerprint, "old-fingerprint")
 
-        // 2. HMAC-verified fleet re-enrollment updates verifiedIdentityFingerprint cleanly.
+        // 2. Fleet auto-enroll alone MUST NOT silently replace an already-verified fingerprint.
+        transport.nextPeer = DroneAuthenticatedPeer(
+            identityFingerprint: "unverified-fleet-new-fingerprint",
+            hardware: .unknown,
+            hello: DroneHello(selectedVersion: 1),
+            authenticatedViaFleetEnrollment: true,
+            verifiedKeyRotation: false
+        )
+        store.retry(id: saved.id)
+        for _ in 0..<2_000 {
+            if store.states[saved.id] == .unauthorized(.identityMismatch) { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertEqual(store.states[saved.id], .unauthorized(.identityMismatch))
+        XCTAssertEqual(store.records.first?.verifiedIdentityFingerprint, "old-fingerprint")
+
+        // 3. Prior-key-signed rotation proof (or explicit key-change approval) updates verifiedIdentityFingerprint cleanly.
         transport.nextPeer = DroneAuthenticatedPeer(
             identityFingerprint: "verified-fleet-new-fingerprint",
             hardware: .unknown,
             hello: DroneHello(selectedVersion: 1),
-            authenticatedViaFleetEnrollment: true
+            authenticatedViaFleetEnrollment: true,
+            verifiedKeyRotation: true
         )
         store.retry(id: saved.id)
         for _ in 0..<2_000 {

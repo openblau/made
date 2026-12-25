@@ -7,6 +7,9 @@ struct DroneTransportRequest: Sendable {
     var hello: DroneHello
     var requestPairing = false
     var autoEnroll = false
+    var raceToken: UUID?
+    var isUpgradeProbe = false
+    var bonjourFleetTag: String?
 }
 
 /// #320 returns a connection only after pinned mutual authentication and
@@ -14,13 +17,22 @@ struct DroneTransportRequest: Sendable {
 /// execution requests to an unauthenticated endpoint.
 protocol DroneConnection: Sendable {
     var peer: DroneAuthenticatedPeer { get }
+    var routeSnapshot: DroneTransportRouteSnapshot? { get }
+    func setOnRouteUpdate(_ handler: (@Sendable (DroneTransportRouteSnapshot) -> Void)?)
+    func setOnBetterPathAvailable(_ handler: (@Sendable () -> Void)?)
     func send(_ envelope: DroneEnvelope) async throws
     func receive() async throws -> DroneEnvelope
     func close()
 }
 
+extension DroneConnection {
+    var routeSnapshot: DroneTransportRouteSnapshot? { nil }
+    func setOnRouteUpdate(_ handler: (@Sendable (DroneTransportRouteSnapshot) -> Void)?) {}
+    func setOnBetterPathAvailable(_ handler: (@Sendable () -> Void)?) {}
+}
+
 @MainActor
-protocol DroneTransportFactory: AnyObject {
+protocol DroneTransportFactory: AnyObject, Sendable {
     var onPairingRequest: ((DronePairingRequest) -> Void)? { get set }
     func connect(_ request: DroneTransportRequest) async throws -> any DroneConnection
     func revoke(droneID: UUID) async throws
@@ -29,6 +41,7 @@ protocol DroneTransportFactory: AnyObject {
     func fleetEnrollmentToken() throws -> String
     func rotateFleetEnrollmentToken() throws -> String
     func activeFleetTag() -> String?
+    func lastConnectStage(for droneID: UUID) -> DroneConnectStage?
 }
 
 extension DroneTransportFactory {
@@ -42,6 +55,7 @@ extension DroneTransportFactory {
     func fleetEnrollmentToken() throws -> String { throw DroneTransportError.transportUnavailable }
     func rotateFleetEnrollmentToken() throws -> String { throw DroneTransportError.transportUnavailable }
     func activeFleetTag() -> String? { nil }
+    func lastConnectStage(for droneID: UUID) -> DroneConnectStage? { nil }
 }
 
 final class UnavailableDroneTransport: DroneTransportFactory {
@@ -55,12 +69,16 @@ final class UnavailableDroneTransport: DroneTransportFactory {
 struct DroneSupervisorTiming: Sendable {
     var heartbeatInterval: Duration
     var heartbeatTimeout: Duration
+    var happyEyeballsHeadStart: Duration
+    var upgradeProbeCooldown: Duration
     var sleep: @Sendable (Duration) async throws -> Void
     var now: @Sendable () -> ContinuousClock.Instant
 
     init(
         heartbeatInterval: Duration = .seconds(DroneLimits.machineHeartbeatInterval),
         heartbeatTimeout: Duration = .seconds(DroneLimits.machineHeartbeatTimeout),
+        happyEyeballsHeadStart: Duration = .milliseconds(200),
+        upgradeProbeCooldown: Duration = .seconds(5),
         sleep: @escaping @Sendable (Duration) async throws -> Void = {
             try await Task.sleep(for: $0)
         },
@@ -68,6 +86,8 @@ struct DroneSupervisorTiming: Sendable {
     ) {
         self.heartbeatInterval = heartbeatInterval
         self.heartbeatTimeout = heartbeatTimeout
+        self.happyEyeballsHeadStart = happyEyeballsHeadStart
+        self.upgradeProbeCooldown = upgradeProbeCooldown
         self.sleep = sleep
         self.now = now
     }

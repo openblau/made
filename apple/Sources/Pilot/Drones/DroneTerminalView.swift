@@ -160,7 +160,10 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
     }
 
     private func installSurface() {
-        guard let makeSurface, let bridge = try? DroneTerminalBridge() else { return }
+        guard let makeSurface,
+              let bridge = try? DroneTerminalBridge(outputSanitizer: DroneTerminalOutputSanitizer()) else {
+            return
+        }
         guard let surface = makeSurface(bridge.command) else { return bridge.close() }
         inputTask?.cancel()
         gridTask?.cancel()
@@ -177,7 +180,10 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
         surface.cockpitPinToEdges(of: surfaceContainer)
         surface.setPresentationActive(active)
         presentation.onRawOutput = { bridge.write($0) }
-        presentation.onBind = { bridge.write(Self.surfacePrologue) }
+        presentation.onBind = {
+            bridge.resetOutputSanitizer()
+            bridge.write(Self.surfacePrologue)
+        }
         inputTask = Task { [weak self, presentation] in
             while let data = await bridge.readInput(), !Task.isCancelled {
                 await presentation.sendBytes(data)

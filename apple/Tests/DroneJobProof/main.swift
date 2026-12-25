@@ -34,6 +34,8 @@ enum DroneJobProof {
         try verifyUnverifiedGroupRecovery(in: workspace, root: root)
         try await verifyOrphanedGroupWithZombieMember(in: workspace)
         verifyGroupListingFailureIsNotEmpty()
+        try await verifySingleBarrierSidecarAndSharding(in: workspace, root: root)
+        try await verifyProcessHardeningAndParallelShutdown(in: workspace, root: root)
 
         let source = Data("print(\"drone-build-ok\")\n".utf8)
         let write = try engine.createJob(DroneJobCreate(
@@ -238,11 +240,14 @@ enum DroneJobProof {
         }
         expect(Darwin.kill(orphan, 0) == 0, "orphan did not outlive the crashed worker")
         // What recovery relies on was on disk before the worker died: the
-        // engine marked the job launching and recorded the leader's group.
-        let crashed = storedRecord(state, controllerID, "crash-recovery-job-0001")
-        expect(crashed?["launching"] as? Bool == true, "the crashed engine never persisted its launching marker")
-        expect((crashed?["processGroup"] as? [String: Any])?["groupID"] as? Int == Int(leader),
-               "the crashed engine never persisted the leader's process group")
+        // engine marked the job launching and recorded the leader's group via
+        // fsync'd sidecar barriers (not extra canonical JSON rewrites).
+        let crashedBase = storedRecord(state, controllerID, "crash-recovery-job-0001")
+        expect(crashedBase != nil, "the crashed engine never persisted its canonical create record")
+        let crashedReplayed = replayedStoredJob(state, controllerID, "crash-recovery-job-0001")
+        expect(crashedReplayed?.launching == true, "the crashed engine never persisted its launching barrier")
+        expect(crashedReplayed?.processGroup?.groupID == leader,
+               "the crashed engine never persisted the leader's process group barrier")
         if leaderExitsFirst {
             // The common crash shape: the leader dies (SIGPIPE, exit) and is
             // reaped by launchd while its descendants keep the group alive.
@@ -370,7 +375,8 @@ enum DroneJobProof {
             ))
         }
         func storedFlag(_ state: URL, _ key: String) -> Bool? {
-            let url = state.appendingPathComponent("controllers/\(controllerID.uuidString)/jobs/\(key).json")
+            let stem = DroneJobStore.storageStem(for: key)
+            let url = state.appendingPathComponent("controllers/\(controllerID.uuidString)/jobs/\(stem).json")
             guard let data = try? Data(contentsOf: url),
                   let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
             else { return nil }
@@ -583,9 +589,24 @@ enum DroneJobProof {
     }
 
     private static func storedRecord(_ state: URL, _ controller: UUID, _ key: String) -> [String: Any]? {
-        let url = state.appendingPathComponent("controllers/\(controller.uuidString)/jobs/\(key).json")
+        let stem = DroneJobStore.storageStem(for: key)
+        let url = state.appendingPathComponent("controllers/\(controller.uuidString)/jobs/\(stem).json")
         guard let data = try? Data(contentsOf: url) else { return nil }
         return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+    }
+
+    private static func replayedStoredJob(_ state: URL, _ controller: UUID, _ key: String) -> DroneStoredJob? {
+        let stem = DroneJobStore.storageStem(for: key)
+        let jobsDir = state.appendingPathComponent("controllers/\(controller.uuidString)/jobs", isDirectory: true)
+        let jsonURL = jobsDir.appendingPathComponent("\(stem).json")
+        guard let data = try? Data(contentsOf: jsonURL),
+              let baseJob = try? JSONDecoder().decode(DroneStoredJob.self, from: data)
+        else { return nil }
+        let sidecarURL = jobsDir.appendingPathComponent("\(stem).events.bin")
+        guard FileManager.default.fileExists(atPath: sidecarURL.path) else { return baseJob }
+        return DroneJobStore.replaySidecar(
+            atPath: sidecarURL.path, onto: baseJob, limits: DroneJobEngineLimits()
+        )?.job
     }
 
     private static func waitUntilGone(_ pid: pid_t) async throws {
@@ -667,8 +688,9 @@ enum DroneJobProof {
             ))
         }
         func recordExists(_ state: URL, _ controller: UUID, _ key: String) -> Bool {
-            FileManager.default.fileExists(atPath: state
-                .appendingPathComponent("controllers/\(controller.uuidString)/jobs/\(key).json").path)
+            let stem = DroneJobStore.storageStem(for: key)
+            return FileManager.default.fileExists(atPath: state
+                .appendingPathComponent("controllers/\(controller.uuidString)/jobs/\(stem).json").path)
         }
 
         // Restart: an idle controller's expired record is deleted, never reloaded.
@@ -880,6 +902,13 @@ enum DroneJobProof {
             )
         }
         func recordURL(_ controllerID: UUID, _ key: String) -> URL {
+            let stem = DroneJobStore.storageStem(for: key)
+            return state.appendingPathComponent("controllers", isDirectory: true)
+                .appendingPathComponent(controllerID.uuidString, isDirectory: true)
+                .appendingPathComponent("jobs", isDirectory: true)
+                .appendingPathComponent("\(stem).json")
+        }
+        func legacyRecordURL(_ controllerID: UUID, _ key: String) -> URL {
             state.appendingPathComponent("controllers", isDirectory: true)
                 .appendingPathComponent(controllerID.uuidString, isDirectory: true)
                 .appendingPathComponent("jobs", isDirectory: true)
@@ -898,8 +927,12 @@ enum DroneJobProof {
         expect(seeded.quarantinedEntryCount == 0, "a clean store reported quarantined records")
         let legacy = try seeded.create(create(keptController, "quarantine-legacy-0001")).snapshot
         let future = try seeded.create(create(futureController, "quarantine-future-0001")).snapshot
-        // A record written before schema versioning must still load.
+        // Move legacy record to v1 unhashed filename and drop schemaVersion to verify v1->v2 migration.
         try rewrite(recordURL(keptController, "quarantine-legacy-0001")) { _ = $0.removeValue(forKey: "schemaVersion") }
+        try FileManager.default.moveItem(
+            at: recordURL(keptController, "quarantine-legacy-0001"),
+            to: legacyRecordURL(keptController, "quarantine-legacy-0001")
+        )
         // A record from a newer build (after a documented rollback) must be set aside.
         try rewrite(recordURL(futureController, "quarantine-future-0001")) { $0["schemaVersion"] = 2 }
         let garbage = recordURL(keptController, "quarantine-garbage-01")
@@ -911,6 +944,10 @@ enum DroneJobProof {
         expect(engine.quarantinedRecordCount == 3, "recovery quarantined \(engine.quarantinedRecordCount) entries, expected 3")
         let kept = try engine.snapshot(id: legacy.id, controllerID: keptController)
         expect(kept.state == .failed && kept.failure?.code == .workerRestarted, "legacy record was not recovered")
+        expect(!FileManager.default.fileExists(atPath: legacyRecordURL(keptController, "quarantine-legacy-0001").path),
+               "legacy v1 filename was not migrated to hashed filename")
+        expect(FileManager.default.fileExists(atPath: recordURL(keptController, "quarantine-legacy-0001").path),
+               "migrated hashed filename missing")
         do {
             _ = try engine.snapshot(id: future.id, controllerID: futureController)
             throw ProofError.failed("a newer-version record was loaded by an older schema")
@@ -990,7 +1027,8 @@ extension DroneJobProof {
             ))
         }
         func recordURL(_ state: URL, _ key: String) -> URL {
-            state.appendingPathComponent("controllers/\(controllerID.uuidString)/jobs/\(key).json")
+            let stem = DroneJobStore.storageStem(for: key)
+            return state.appendingPathComponent("controllers/\(controllerID.uuidString)/jobs/\(stem).json")
         }
         // Records are written with sorted keys, so each field is followed by another.
         func replace(_ url: URL, _ old: String, _ new: String) throws {
@@ -1083,8 +1121,9 @@ extension DroneJobProof {
             at: persistState.appendingPathComponent("quarantine", isDirectory: true),
             includingPropertiesForKeys: nil
         )) ?? []
+        let unpersistableStem = DroneJobStore.storageStem(for: "unpersistable-job-01")
         expect(entries.count == 1 && entries.first.flatMap {
-            try? Data(contentsOf: $0.appendingPathComponent("unpersistable-job-01.json"))
+            try? Data(contentsOf: $0.appendingPathComponent("\(unpersistableStem).json"))
         } == pending, "the unpersistable record was not quarantined unchanged")
     }
 
@@ -1120,7 +1159,8 @@ extension DroneJobProof {
         let key = "unremovable-expired-1"
         let state = root.appendingPathComponent("unremovable-expired", isDirectory: true)
         let jobsURL = state.appendingPathComponent("controllers/\(controllerID.uuidString)/jobs", isDirectory: true)
-        let recordURL = jobsURL.appendingPathComponent("\(key).json")
+        let stem = DroneJobStore.storageStem(for: key)
+        let recordURL = jobsURL.appendingPathComponent("\(stem).json")
         let seeded = try DroneJobStore(stateURL: state, limits: DroneJobEngineLimits())
         let finished = try seeded.create(DroneJobCreate(
             controllerID: controllerID, idempotencyKey: key,
@@ -1149,6 +1189,190 @@ extension DroneJobProof {
                "an unremovable expired record was served")
         expect(FileManager.default.fileExists(atPath: recordURL.path),
                "the fixture did not block deleting the expired record")
+    }
+
+    /// DRONE-REX-05: single-barrier launch persistence, CRC32C + v1 FNV-1a
+    /// sidecar compatibility, trailing partial byte tolerance, APFS case
+    /// collision safety, and sharded non-blocking persistence.
+    private static func verifySingleBarrierSidecarAndSharding(in workspace: URL, root: URL) async throws {
+        // 1. CRC32C standard test vector ("123456789" -> 0xE3069283).
+        let vector = Array("123456789".utf8)
+        let computed = vector.withUnsafeBufferPointer { DroneJobStore.crc32c($0.baseAddress!, count: $0.count) }
+        expect(computed == 0xE306_9283, "CRC32C mismatch: got \(String(computed, radix: 16))")
+
+        // 2. Single-barrier spawn: 1 create + 1 finish canonical write, 1 sidecar open, 2 barrier fsyncs.
+        let wsID = UUID(); let ctrlID = UUID()
+        let registry = try DroneWorkspaceRegistry(workspaces: [wsID: workspace])
+        let barrierState = root.appendingPathComponent("single-barrier", isDirectory: true)
+        let engine = try DroneJobEngine(stateURL: barrierState, workspaces: registry)
+        let job = try engine.createJob(DroneJobCreate(
+            controllerID: ctrlID, idempotencyKey: "single-barrier-proc-0001",
+            request: DroneJobRequest(workspaceID: wsID, operation: .process(DroneProcessOperation(
+                executablePath: "/bin/sh", arguments: ["-c", "printf hello-barrier"]
+            )))
+        ))
+        _ = try await terminal(job.id, controllerID: ctrlID, engine: engine, expected: .completed)
+        expect(engine.storeCanonicalWriteCount == 2,
+               "expected 2 canonical writes (create + finish), got \(engine.storeCanonicalWriteCount)")
+        expect(engine.storeSidecarOpenCount == 1,
+               "expected 1 sidecar open, got \(engine.storeSidecarOpenCount)")
+        expect(engine.storeSidecarBarrierFsyncCount == 2,
+               "expected 2 fsync barriers (launching + processGroup), got \(engine.storeSidecarBarrierFsyncCount)")
+
+        // 3. Mixed-case APFS idempotency keys coexist without collision or quarantine on recover().
+        let apfsState = root.appendingPathComponent("apfs-case", isDirectory: true)
+        let apfsStore = try DroneJobStore(stateURL: apfsState, limits: DroneJobEngineLimits())
+        let upper = try apfsStore.create(DroneJobCreate(
+            controllerID: ctrlID, idempotencyKey: "Apfs-Case-Key-0001",
+            request: DroneJobRequest(workspaceID: wsID, operation: .readFile(DroneReadFileOperation(relativePath: "a")))
+        ))
+        let lower = try apfsStore.create(DroneJobCreate(
+            controllerID: ctrlID, idempotencyKey: "apfs-case-key-0001",
+            request: DroneJobRequest(workspaceID: wsID, operation: .readFile(DroneReadFileOperation(relativePath: "b")))
+        ))
+        expect(upper.isNew && lower.isNew && upper.snapshot.id != lower.snapshot.id,
+               "mixed-case keys collided in store")
+        try apfsStore.finish(id: upper.snapshot.id, state: .completed, result: nil, failure: nil)
+        try apfsStore.finish(id: lower.snapshot.id, state: .completed, result: nil, failure: nil)
+        let recoveredAPFS = try DroneJobStore(stateURL: apfsState, limits: DroneJobEngineLimits())
+        expect(recoveredAPFS.quarantinedEntryCount == 0, "mixed-case keys triggered quarantine on APFS")
+        let recoveredUpper = try recoveredAPFS.snapshot(controllerID: ctrlID, idempotencyKey: "Apfs-Case-Key-0001")
+        let recoveredLower = try recoveredAPFS.snapshot(controllerID: ctrlID, idempotencyKey: "apfs-case-key-0001")
+        expect(recoveredUpper.id == upper.snapshot.id, "uppercase key lost on recover")
+        expect(recoveredLower.id == lower.snapshot.id, "lowercase key lost on recover")
+
+        // 4. v1 FNV-1a sidecar compatibility + trailing partial byte tolerance + O(1) head replay.
+        let compatState = root.appendingPathComponent("sidecar-v1-compat", isDirectory: true)
+        let compatStore = try DroneJobStore(stateURL: compatState, limits: DroneJobEngineLimits())
+        let compatJob = try compatStore.create(DroneJobCreate(
+            controllerID: ctrlID, idempotencyKey: "sidecar-v1-compat-0001",
+            request: DroneJobRequest(workspaceID: wsID, operation: .process(DroneProcessOperation(executablePath: "/usr/bin/true")))
+        )).snapshot
+        let stem = DroneJobStore.storageStem(for: "sidecar-v1-compat-0001")
+        let sidecarURL = compatState.appendingPathComponent("controllers/\(ctrlID.uuidString)/jobs/\(stem).events.bin")
+        var v1Sidecar = Data()
+        v1Sidecar.append(DroneJobStore.encodeSidecarFrame(
+            DroneJobEvent(sequence: 2, timestamp: 100, payload: .state(.running)), version: 1
+        ))
+        for seq in UInt64(3) ... 600 {
+            v1Sidecar.append(DroneJobStore.encodeSidecarFrame(
+                DroneJobEvent(sequence: seq, timestamp: 100 + Double(seq),
+                              payload: .output(DroneJobOutput(stream: .standardOutput, data: Data("x".utf8)))),
+                version: 1
+            ))
+        }
+        v1Sidecar.append(contentsOf: [0x44, 0x4A, 2, 2, 0x00, 0x01]) // trailing partial frame
+        try v1Sidecar.write(to: sidecarURL)
+        let compatRecovered = try DroneJobStore(stateURL: compatState, limits: DroneJobEngineLimits())
+        expect(compatRecovered.quarantinedEntryCount == 0, "v1 sidecar + trailing bytes caused quarantine")
+        let compatSnap = try compatRecovered.snapshot(id: compatJob.id, controllerID: ctrlID)
+        expect(compatSnap.latestSequence == 601 && compatSnap.droppedEventCount > 0,
+               "v1 sidecar replay lost events or head trimming failed")
+
+        // 5. Sharded non-blocking persistence: blocked create does not stall snapshot()/events()/waitForChange().
+        let shardClock = ProofBlockingClock(blockAtCall: nil)
+        let shardStore = try DroneJobStore(stateURL: root.appendingPathComponent("sharded"), limits: DroneJobEngineLimits(), now: { shardClock.now() })
+        let existing = try shardStore.create(DroneJobCreate(
+            controllerID: ctrlID, idempotencyKey: "sharded-existing-0001",
+            request: DroneJobRequest(workspaceID: wsID, operation: .process(DroneProcessOperation(executablePath: "/usr/bin/true")))
+        )).snapshot
+        defer { shardClock.release.signal() }
+        shardClock.blockNextCall()
+        let blockedCreate = Task.detached {
+            try shardStore.create(DroneJobCreate(
+                controllerID: ctrlID, idempotencyKey: "sharded-blocked-0002",
+                request: DroneJobRequest(workspaceID: wsID, operation: .process(DroneProcessOperation(executablePath: "/usr/bin/true")))
+            ))
+        }
+        let enteredCreate = await Task.detached { shardClock.waitUntilEntered() }.value
+        expect(enteredCreate, "blocked create did not enter now()")
+        let snapStart = ContinuousClock.now
+        _ = try shardStore.snapshot(id: existing.id, controllerID: ctrlID)
+        _ = try shardStore.events(id: existing.id, controllerID: ctrlID, afterSequence: 0)
+        expect(snapStart.duration(to: .now) < .milliseconds(100), "snapshot/events blocked behind concurrent create")
+        shardClock.release.signal()
+        _ = try await blockedCreate.value
+        let engineShutDown = await engine.shutdown()
+        expect(engineShutDown, "single-barrier engine did not shut down")
+    }
+
+    /// DRONE-REX-05: zero-polling kqueue, 64 KiB coalescing, stdinData, signal
+    /// escalation, TCC disclaim, and parallel multi-group shutdown reaping.
+    private static func verifyProcessHardeningAndParallelShutdown(in workspace: URL, root: URL) async throws {
+        // 1. TCC disclaim helper available on macOS.
+        var attrs: posix_spawnattr_t?
+        expect(posix_spawnattr_init(&attrs) == 0, "spawnattr init failed")
+        defer { posix_spawnattr_destroy(&attrs) }
+        expect(DroneProcessSpawnSecurity.isTCCDisclaimAvailable && DroneProcessSpawnSecurity.applyTCCDisclaim(to: &attrs),
+               "macOS responsibility_spawnattrs_setdisclaim did not apply")
+
+        // 2. Zero periodic kqueue wakeups for an idle sleeping process.
+        let idleOutcome = try DroneProcessRunner.run(
+            operation: DroneProcessOperation(executablePath: "/bin/sleep", arguments: ["0.5"], timeoutMilliseconds: 5_000),
+            currentDirectory: workspace, environment: [:], control: DroneProcessGroupControl(gracePeriod: 0.1),
+            onOutput: { _, _ in }, onTruncated: { _ in }
+        )
+        expect(idleOutcome.exitCode == 0 && idleOutcome.keventWakeupCount <= 3,
+               "idle process had \(idleOutcome.keventWakeupCount) kqueue wakeups (expected <= 3)")
+
+        // 3. Coalesced pipe reads up to 64 KiB + stdinData delivery (> 64 KiB pipe buffer).
+        let payload = Data((0 ..< 131_072).map { UInt8($0 & 0xFF) })
+        var received = Data(); var maxChunk = 0; var chunkCount = 0
+        let stdinOutcome = try DroneProcessRunner.run(
+            operation: DroneProcessOperation(
+                executablePath: "/bin/cat", timeoutMilliseconds: 10_000,
+                standardOutputLimit: 256 * 1_024, stdinData: payload
+            ),
+            currentDirectory: workspace, environment: [:], control: DroneProcessGroupControl(gracePeriod: 0.1),
+            onOutput: { stream, data in
+                if stream == .standardOutput { received.append(data); maxChunk = max(maxChunk, data.count); chunkCount += 1 }
+            },
+            onTruncated: { _ in fatalError("unexpected stdin truncation") }
+        )
+        expect(stdinOutcome.exitCode == 0 && received == payload, "stdinData round-trip corrupted")
+        expect(maxChunk > 4_096 && maxChunk <= DroneLimits.maxOutputChunkBytes,
+               "pipe reads did not coalesce beyond 4 KiB (maxChunk=\(maxChunk), chunks=\(chunkCount))")
+
+        // 4. Multi-signal escalation (SIGINT -> grace -> SIGKILL).
+        let sigintControl = DroneProcessGroupControl(gracePeriod: 0.15, initialSignal: SIGINT)
+        let sigintStart = ContinuousClock.now
+        let sigintOutcome = try DroneProcessRunner.run(
+            operation: DroneProcessOperation(
+                executablePath: "/bin/sh",
+                arguments: ["-c", "trap 'echo GOT_INT; exit 42' INT; echo READY; while :; do /bin/sleep 0.1; done"],
+                timeoutMilliseconds: 5_000
+            ),
+            currentDirectory: workspace, environment: [:], control: sigintControl,
+            onOutput: { _, data in
+                if String(decoding: data, as: UTF8.self).contains("READY") { sigintControl.cancel(signal: SIGINT) }
+            },
+            onTruncated: { _ in }
+        )
+        expect(sigintOutcome.wasCancelled && sigintOutcome.exitCode == 42 && sigintStart.duration(to: .now) < .seconds(2),
+               "SIGINT escalation did not deliver SIGINT to process group")
+
+        // 5. Parallel shutdown reaping of 6 concurrent TERM-resistant process groups in ~1s flat.
+        let wsID = UUID(); let ctrlID = UUID()
+        let registry = try DroneWorkspaceRegistry(workspaces: [wsID: workspace])
+        var limits = DroneJobEngineLimits(); limits.cancellationGracePeriod = 0.2
+        let parallelEngine = try DroneJobEngine(
+            stateURL: root.appendingPathComponent("parallel-shutdown"), workspaces: registry, limits: limits
+        )
+        for index in 0 ..< 6 {
+            _ = try parallelEngine.createJob(DroneJobCreate(
+                controllerID: ctrlID, idempotencyKey: "parallel-shutdown-000\(index)",
+                request: DroneJobRequest(workspaceID: wsID, operation: .process(DroneProcessOperation(
+                    executablePath: "/bin/sh",
+                    arguments: ["-c", "trap '' TERM; while :; do /bin/sleep 1; done"],
+                    timeoutMilliseconds: 30_000
+                )))
+            ))
+        }
+        try await Task.sleep(for: .milliseconds(250))
+        let shutdownStart = ContinuousClock.now
+        let reaped = await parallelEngine.shutdown(timeout: 5)
+        let elapsed = shutdownStart.duration(to: .now)
+        expect(reaped && elapsed < .seconds(2), "parallel shutdown took \(elapsed) (reaped=\(reaped))")
     }
 }
 

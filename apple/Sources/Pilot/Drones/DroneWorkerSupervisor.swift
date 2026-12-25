@@ -22,6 +22,11 @@ final class DroneWorkerSupervisor {
     private(set) var latestHarvestArtifact: DroneHarvestArtifact?
     private var generation: UInt64 = 0
     private var runTask: Task<Void, Never>?
+    private var upgradeTask: Task<Void, Never>?
+    private var upgradingEndpoint: DroneEndpoint?
+    private var activeEndpoint: DroneEndpoint?
+    private var discoveredBonjourFleetTag: String?
+    private var lastBetterPathProbeAt: ContinuousClock.Instant?
     private(set) var connection: (any DroneConnection)?
     private var lastActivity = ContinuousClock.now
     private var lastActivityDiagnosticsUpdate = ContinuousClock.now
@@ -83,14 +88,41 @@ final class DroneWorkerSupervisor {
         transition(.pairing)
     }
 
+    func updateDiscoveredFleetTag(_ fleetTag: String?) {
+        discoveredBonjourFleetTag = fleetTag
+    }
+
+    func notifyLANEndpointDiscovered(_ endpoint: DroneEndpoint) {
+        guard state.isConnected,
+              endpoint.isLANPreferred,
+              record.verifiedIdentityFingerprint != nil,
+              activeEndpoint?.isLANPreferred != true
+        else { return }
+        probeAndPromoteLAN(endpoint, bypassCooldown: true)
+    }
+
     func updateRecord(_ record: DroneRecord) {
         let endpointsChanged = self.record.endpoints != record.endpoints
         let identityChanged = self.record.verifiedIdentityFingerprint
             != record.verifiedIdentityFingerprint
         self.record = record
-        if endpointsChanged || identityChanged {
+        if identityChanged {
             retry()
+            return
         }
+        guard endpointsChanged else { return }
+        if state.isConnected {
+            if activeEndpoint?.isLANPreferred != true,
+               let lanEndpoint = record.endpoints.first(where: \.isLANPreferred),
+               record.verifiedIdentityFingerprint != nil {
+                probeAndPromoteLAN(lanEndpoint, bypassCooldown: true)
+                return
+            }
+            if let activeEndpoint, record.endpoints.contains(activeEndpoint) {
+                return
+            }
+        }
+        retry()
     }
 
     func recordDiagnostic(_ event: String) {
@@ -189,6 +221,10 @@ final class DroneWorkerSupervisor {
         generation &+= 1
         pendingRequests.deactivate(generation: previous, error: DroneTransportError.disconnected)
         activityClock.clear(generation: previous)
+        upgradeTask?.cancel()
+        upgradeTask = nil
+        upgradingEndpoint = nil
+        activeEndpoint = nil
         runTask?.cancel()
         runTask = nil
         connection?.close()
@@ -199,75 +235,165 @@ final class DroneWorkerSupervisor {
         isRunning && generation == candidate && !Task.isCancelled
     }
 
-    private func run(generation candidate: UInt64, requestPairing: Bool) async {
+    private func makeTransportRequest(
+        endpoint: DroneEndpoint,
+        expectedIdentityFingerprint: String?,
+        requestPairing: Bool,
+        autoEnroll: Bool,
+        raceToken: UUID?,
+        isUpgradeProbe: Bool
+    ) -> DroneTransportRequest {
+        DroneTransportRequest(
+            droneID: droneID,
+            endpoint: endpoint,
+            expectedIdentityFingerprint: expectedIdentityFingerprint,
+            hello: DroneHello(capabilities: DroneProtocol.supportedCapabilities),
+            requestPairing: requestPairing,
+            autoEnroll: autoEnroll,
+            raceToken: raceToken,
+            isUpgradeProbe: isUpgradeProbe,
+            bonjourFleetTag: endpoint.isBonjour ? discoveredBonjourFleetTag : nil
+        )
+    }
+
+    private func run(
+        generation candidate: UInt64,
+        requestPairing: Bool,
+        preauthenticated: (endpoint: DroneEndpoint, connection: any DroneConnection)? = nil
+    ) async {
         var pairing = requestPairing
         var reconnectAttempt = 0
+
+        if let promoted = preauthenticated {
+            guard isCurrent(candidate) else {
+                promoted.connection.close()
+                return
+            }
+            do {
+                defer {
+                    pendingRequests.deactivate(generation: candidate, error: DroneTransportError.disconnected)
+                    activityClock.clear(generation: candidate)
+                    promoted.connection.close()
+                }
+                try await supervise(promoted.connection, generation: candidate)
+                throw DroneTransportError.disconnected
+            } catch {
+                guard isCurrent(candidate) else { return }
+                connection = nil
+                activeEndpoint = nil
+                let issue = Self.issue(for: error)
+                diagnostics.lastIssue = issue
+                diagnostics.lastFailureStage = transport.lastConnectStage(for: droneID)
+                diagnostics.record("connection ended: \(issue.rawValue)", at: date())
+                onUpdate(droneID)
+                guard !issue.isTerminal else {
+                    transition(Self.terminalState(for: issue))
+                    runTask = nil
+                    return
+                }
+                let delay = Self.reconnectDelay(attempt: reconnectAttempt, unitJitter: jitter())
+                reconnectAttempt += 1
+                if issue == .busy {
+                    transition(.busy(retryAttempt: reconnectAttempt))
+                } else {
+                    transition(.offline(issue: issue, retryAttempt: reconnectAttempt))
+                }
+                diagnostics.record("retry scheduled in \(delay)", at: date())
+                onUpdate(droneID)
+                do {
+                    try await timing.sleep(delay)
+                } catch {
+                    return
+                }
+            }
+        }
+
         while isCurrent(candidate) {
             var lastIssue = DroneConnectionIssue.connectionFailed
-            for endpoint in record.endpoints {
-                guard isCurrent(candidate) else { return }
-                diagnostics.connectAttempts += 1
-                diagnostics.lastEndpoint = endpoint
-                diagnostics.record("connecting to \(endpoint.displayText)", at: date())
-                transition(.connecting(attempt: diagnostics.connectAttempts))
-
-                do {
-                    let connection = try await transport.connect(DroneTransportRequest(
-                        droneID: droneID,
-                        endpoint: endpoint,
-                        expectedIdentityFingerprint: record.verifiedIdentityFingerprint,
-                        hello: DroneHello(capabilities: DroneProtocol.supportedCapabilities),
-                        requestPairing: pairing,
-                        autoEnroll: autoEnrollPending && !pairing
-                    ))
-                    guard isCurrent(candidate) else {
-                        connection.close()
-                        return
-                    }
-                    // This generation owns this connection even if validation or supervision fails.
-                    defer {
-                        pendingRequests.deactivate(generation: candidate, error: DroneTransportError.disconnected)
-                        activityClock.clear(generation: candidate)
-                        connection.close()
-                    }
-                    try connection.peer.validate()
-                    if let expected = record.verifiedIdentityFingerprint,
-                       connection.peer.identityFingerprint != expected,
-                       !connection.peer.authenticatedViaFleetEnrollment {
-                        throw DroneTransportError.identityMismatch
-                    }
-                    record.verifiedIdentityFingerprint = connection.peer.identityFingerprint
-                    pairing = false
-                    autoEnrollPending = false
-                    self.connection = connection
-                    let connectedAt = timing.now()
-                    lastActivity = connectedAt
-                    lastActivityDiagnosticsUpdate = connectedAt
-                    activityClock.activate(generation: candidate, at: connectedAt)
-                    pendingRequests.activate(generation: candidate)
-                    machineStatus = .idle
-                    activeJobId = nil
-                    diagnostics.machineStatus = .idle
-                    diagnostics.activeJobId = nil
-                    diagnostics.successfulConnections += 1
-                    diagnostics.lastIssue = nil
-                    diagnostics.record("authenticated and negotiated", at: date())
-                    transition(.connected(connection.peer))
-                    try await supervise(connection, generation: candidate)
-                    throw DroneTransportError.disconnected
-                } catch {
-                    // A retired task must never clear or close its replacement connection.
-                    guard isCurrent(candidate) else { return }
-                    connection = nil
+            if !pairing,
+               record.endpoints.count > 1,
+               let expectedFingerprint = record.verifiedIdentityFingerprint {
+                let result = await connectRacing(
+                    endpoints: record.endpoints,
+                    expectedFingerprint: expectedFingerprint,
+                    generation: candidate
+                )
+                guard isCurrent(candidate) else {
+                    if case .success(let winner) = result { winner.connection.close() }
+                    return
+                }
+                switch result {
+                case .success(let winner):
+                    let shouldReturn = await activateAndSupervise(
+                        winner.connection,
+                        endpoint: winner.endpoint,
+                        generation: candidate,
+                        pairing: &pairing,
+                        lastIssue: &lastIssue
+                    )
+                    if shouldReturn { return }
+                case .failure(let error):
                     let issue = Self.issue(for: error)
+                    let stage = transport.lastConnectStage(for: droneID)
                     diagnostics.lastIssue = issue
-                    diagnostics.record("connection ended: \(issue.rawValue)", at: date())
+                    diagnostics.lastFailureStage = stage
+                    let stageSuffix = stage.map { " (\($0.rawValue))" } ?? ""
+                    diagnostics.record("connection ended\(stageSuffix): \(issue.rawValue)", at: date())
                     onUpdate(droneID)
                     lastIssue = issue
                     guard !issue.isTerminal else {
                         transition(Self.terminalState(for: issue))
                         runTask = nil
                         return
+                    }
+                }
+            } else {
+                for endpoint in record.endpoints {
+                    guard isCurrent(candidate) else { return }
+                    diagnostics.connectAttempts += 1
+                    diagnostics.lastEndpoint = endpoint
+                    diagnostics.record("connecting to \(endpoint.displayText)", at: date())
+                    transition(.connecting(attempt: diagnostics.connectAttempts))
+
+                    do {
+                        let connection = try await transport.connect(makeTransportRequest(
+                            endpoint: endpoint,
+                            expectedIdentityFingerprint: record.verifiedIdentityFingerprint,
+                            requestPairing: pairing,
+                            autoEnroll: autoEnrollPending && !pairing,
+                            raceToken: nil,
+                            isUpgradeProbe: false
+                        ))
+                        guard isCurrent(candidate) else {
+                            connection.close()
+                            return
+                        }
+                        let shouldReturn = await activateAndSupervise(
+                            connection,
+                            endpoint: endpoint,
+                            generation: candidate,
+                            pairing: &pairing,
+                            lastIssue: &lastIssue
+                        )
+                        if shouldReturn { return }
+                    } catch {
+                        // A retired task must never clear or close its replacement connection.
+                        guard isCurrent(candidate) else { return }
+                        connection = nil
+                        activeEndpoint = nil
+                        let issue = Self.issue(for: error)
+                        let stage = transport.lastConnectStage(for: droneID)
+                        diagnostics.lastIssue = issue
+                        diagnostics.lastFailureStage = stage
+                        let stageSuffix = stage.map { " (\($0.rawValue))" } ?? ""
+                        diagnostics.record("connection ended\(stageSuffix): \(issue.rawValue)", at: date())
+                        onUpdate(droneID)
+                        lastIssue = issue
+                        guard !issue.isTerminal else {
+                            transition(Self.terminalState(for: issue))
+                            runTask = nil
+                            return
+                        }
                     }
                 }
             }
@@ -292,6 +418,428 @@ final class DroneWorkerSupervisor {
                 return
             }
         }
+    }
+
+    private func activateAndSupervise(
+        _ connection: any DroneConnection,
+        endpoint: DroneEndpoint,
+        generation candidate: UInt64,
+        pairing: inout Bool,
+        lastIssue: inout DroneConnectionIssue
+    ) async -> Bool {
+        do {
+            // This generation owns this connection even if validation or supervision fails.
+            defer {
+                pendingRequests.deactivate(generation: candidate, error: DroneTransportError.disconnected)
+                activityClock.clear(generation: candidate)
+                connection.close()
+            }
+            try connection.peer.validate()
+            if let expected = record.verifiedIdentityFingerprint,
+               connection.peer.identityFingerprint != expected,
+               !connection.peer.verifiedKeyRotation {
+                throw DroneTransportError.identityMismatch
+            }
+            record.verifiedIdentityFingerprint = connection.peer.identityFingerprint
+            pairing = false
+            autoEnrollPending = false
+            self.connection = connection
+            self.activeEndpoint = endpoint
+            let connectedAt = timing.now()
+            lastActivity = connectedAt
+            lastActivityDiagnosticsUpdate = connectedAt
+            activityClock.activate(generation: candidate, at: connectedAt)
+            pendingRequests.activate(generation: candidate)
+            machineStatus = .idle
+            activeJobId = nil
+            diagnostics.machineStatus = .idle
+            diagnostics.activeJobId = nil
+            diagnostics.lastEndpoint = endpoint
+            diagnostics.lastFailureStage = nil
+            diagnostics.routeSnapshot = connection.routeSnapshot
+            diagnostics.successfulConnections += 1
+            diagnostics.lastIssue = nil
+            diagnostics.record("authenticated and negotiated via \(endpoint.displayText)", at: date())
+            attachConnectionCallbacks(connection, generation: candidate)
+            transition(.connected(connection.peer))
+            try await supervise(connection, generation: candidate)
+            throw DroneTransportError.disconnected
+        } catch {
+            // A retired task must never clear or close its replacement connection.
+            guard isCurrent(candidate) else { return true }
+            self.connection = nil
+            self.activeEndpoint = nil
+            let issue = Self.issue(for: error)
+            let stage = transport.lastConnectStage(for: droneID)
+            diagnostics.lastIssue = issue
+            diagnostics.lastFailureStage = stage
+            let stageSuffix = stage.map { " (\($0.rawValue))" } ?? ""
+            diagnostics.record("connection ended\(stageSuffix): \(issue.rawValue)", at: date())
+            onUpdate(droneID)
+            lastIssue = issue
+            if issue.isTerminal {
+                transition(Self.terminalState(for: issue))
+                runTask = nil
+                return true
+            }
+            return false
+        }
+    }
+
+    private enum RaceStepResult: Sendable {
+        case connected(endpoint: DroneEndpoint, connection: any DroneConnection)
+        case failed(endpoint: DroneEndpoint, error: any Error)
+        case headStartElapsed
+    }
+
+    nonisolated static func orderedEndpointsForHappyEyeballs(_ endpoints: [DroneEndpoint]) -> [DroneEndpoint] {
+        let lan = endpoints.filter(\.isLANPreferred)
+        let wan = endpoints.filter { !$0.isLANPreferred }
+        guard !lan.isEmpty, !wan.isEmpty else { return endpoints }
+        var interleaved: [DroneEndpoint] = []
+        interleaved.reserveCapacity(endpoints.count)
+        let maxCount = max(lan.count, wan.count)
+        for index in 0 ..< maxCount {
+            if index < lan.count { interleaved.append(lan[index]) }
+            if index < wan.count { interleaved.append(wan[index]) }
+        }
+        return interleaved
+    }
+
+    private func addRaceAttempt(
+        endpoint: DroneEndpoint,
+        expectedFingerprint: String,
+        raceToken: UUID,
+        to group: inout TaskGroup<RaceStepResult>
+    ) {
+        diagnostics.connectAttempts += 1
+        diagnostics.lastEndpoint = endpoint
+        diagnostics.record("racing \(endpoint.displayText)", at: date())
+        transition(.connecting(attempt: diagnostics.connectAttempts))
+        let request = makeTransportRequest(
+            endpoint: endpoint,
+            expectedIdentityFingerprint: expectedFingerprint,
+            requestPairing: false,
+            autoEnroll: autoEnrollPending,
+            raceToken: raceToken,
+            isUpgradeProbe: false
+        )
+        let factory = transport
+        group.addTask {
+            do {
+                let conn = try await factory.connect(request)
+                return .connected(endpoint: endpoint, connection: conn)
+            } catch {
+                return .failed(endpoint: endpoint, error: error)
+            }
+        }
+    }
+
+    private func connectRacing(
+        endpoints: [DroneEndpoint],
+        expectedFingerprint: String,
+        generation candidate: UInt64
+    ) async -> Result<(endpoint: DroneEndpoint, connection: any DroneConnection), any Error> {
+        let ordered = Self.orderedEndpointsForHappyEyeballs(endpoints)
+        let raceToken = UUID()
+        let maxInFlight = DroneLANTransport.maxConcurrentRaceAttemptsPerPeer
+        let hasLANHeadStart = ordered.first?.isLANPreferred == true
+            && ordered.dropFirst().contains(where: { !$0.isLANPreferred })
+
+        return await withTaskGroup(of: RaceStepResult.self) { group in
+            var nextIndex = 0
+            var inFlightEndpoints = 0
+            var waitingForHeadStart = false
+            var terminalError: (any Error)?
+            var lastError: (any Error) = DroneTransportError.connectionFailed
+
+            if nextIndex < ordered.count, isCurrent(candidate) {
+                let endpoint = ordered[nextIndex]
+                nextIndex += 1
+                inFlightEndpoints += 1
+                addRaceAttempt(
+                    endpoint: endpoint,
+                    expectedFingerprint: expectedFingerprint,
+                    raceToken: raceToken,
+                    to: &group
+                )
+            }
+
+            if nextIndex < ordered.count {
+                if hasLANHeadStart, timing.happyEyeballsHeadStart > .zero {
+                    waitingForHeadStart = true
+                    let delay = timing.happyEyeballsHeadStart
+                    let sleepFn = timing.sleep
+                    group.addTask {
+                        try? await sleepFn(delay)
+                        return .headStartElapsed
+                    }
+                } else {
+                    while inFlightEndpoints < maxInFlight, nextIndex < ordered.count, isCurrent(candidate) {
+                        let endpoint = ordered[nextIndex]
+                        nextIndex += 1
+                        inFlightEndpoints += 1
+                        addRaceAttempt(
+                            endpoint: endpoint,
+                            expectedFingerprint: expectedFingerprint,
+                            raceToken: raceToken,
+                            to: &group
+                        )
+                    }
+                }
+            }
+
+            var winner: (endpoint: DroneEndpoint, connection: any DroneConnection)?
+
+            while let result = await group.next() {
+                switch result {
+                case .headStartElapsed:
+                    guard winner == nil, waitingForHeadStart else { continue }
+                    waitingForHeadStart = false
+                    while inFlightEndpoints < maxInFlight, nextIndex < ordered.count, isCurrent(candidate) {
+                        let endpoint = ordered[nextIndex]
+                        nextIndex += 1
+                        inFlightEndpoints += 1
+                        addRaceAttempt(
+                            endpoint: endpoint,
+                            expectedFingerprint: expectedFingerprint,
+                            raceToken: raceToken,
+                            to: &group
+                        )
+                    }
+
+                case .connected(let endpoint, let conn):
+                    inFlightEndpoints -= 1
+                    if winner != nil || !isCurrent(candidate) {
+                        conn.close()
+                        continue
+                    }
+                    do {
+                        try conn.peer.validate()
+                        if conn.peer.identityFingerprint != expectedFingerprint,
+                           !conn.peer.verifiedKeyRotation {
+                            conn.close()
+                            terminalError = DroneTransportError.identityMismatch
+                            group.cancelAll()
+                            continue
+                        }
+                        winner = (endpoint, conn)
+                        group.cancelAll()
+                    } catch {
+                        conn.close()
+                        if Self.issue(for: error).isTerminal {
+                            terminalError = error
+                            group.cancelAll()
+                        } else {
+                            lastError = error
+                            if waitingForHeadStart { waitingForHeadStart = false }
+                            while inFlightEndpoints < maxInFlight, nextIndex < ordered.count, isCurrent(candidate) {
+                                let nextEndpoint = ordered[nextIndex]
+                                nextIndex += 1
+                                inFlightEndpoints += 1
+                                addRaceAttempt(
+                                    endpoint: nextEndpoint,
+                                    expectedFingerprint: expectedFingerprint,
+                                    raceToken: raceToken,
+                                    to: &group
+                                )
+                            }
+                        }
+                    }
+
+                case .failed(let endpoint, let error):
+                    inFlightEndpoints -= 1
+                    guard winner == nil else { continue }
+                    if error is CancellationError { continue }
+                    let issue = Self.issue(for: error)
+                    diagnostics.record("race candidate \(endpoint.displayText) failed: \(issue.rawValue)", at: date())
+                    if issue.isTerminal {
+                        if terminalError == nil { terminalError = error }
+                    } else {
+                        lastError = error
+                    }
+                    if waitingForHeadStart {
+                        waitingForHeadStart = false
+                    }
+                    while inFlightEndpoints < maxInFlight, nextIndex < ordered.count, isCurrent(candidate) {
+                        let nextEndpoint = ordered[nextIndex]
+                        nextIndex += 1
+                        inFlightEndpoints += 1
+                        addRaceAttempt(
+                            endpoint: nextEndpoint,
+                            expectedFingerprint: expectedFingerprint,
+                            raceToken: raceToken,
+                            to: &group
+                        )
+                    }
+                }
+
+                if winner == nil && inFlightEndpoints == 0 && !waitingForHeadStart && nextIndex >= ordered.count {
+                    group.cancelAll()
+                    break
+                }
+            }
+
+            if let winner {
+                return .success(winner)
+            }
+            return .failure(terminalError ?? lastError)
+        }
+    }
+
+    private func attachConnectionCallbacks(
+        _ connection: any DroneConnection,
+        generation candidate: UInt64
+    ) {
+        connection.setOnRouteUpdate { [weak self] snapshot in
+            Task { @MainActor in
+                self?.applyRouteUpdate(snapshot, generation: candidate)
+            }
+        }
+        connection.setOnBetterPathAvailable { [weak self] in
+            Task { @MainActor in
+                self?.handleBetterPathAvailable(generation: candidate)
+            }
+        }
+    }
+
+    private func applyRouteUpdate(
+        _ snapshot: DroneTransportRouteSnapshot,
+        generation candidate: UInt64
+    ) {
+        guard isCurrent(candidate) else { return }
+        guard diagnostics.routeSnapshot != snapshot else { return }
+        diagnostics.routeSnapshot = snapshot
+        if snapshot.hasLowMTUWarning, let mtu = snapshot.interfaceMTU {
+            let iface = snapshot.interfaceName ?? snapshot.interfaceType.rawValue
+            diagnostics.record(
+                "low MTU warning: \(iface) MTU \(mtu) < \(DroneTransportRouteSnapshot.minimumRecommendedMTU)",
+                at: date()
+            )
+        }
+        onUpdate(droneID)
+    }
+
+    private func handleBetterPathAvailable(generation candidate: UInt64) {
+        guard isCurrent(candidate), state.isConnected, record.verifiedIdentityFingerprint != nil else { return }
+        let preferredEndpoint: DroneEndpoint?
+        if activeEndpoint?.isLANPreferred != true,
+           let lanEndpoint = record.endpoints.first(where: \.isLANPreferred) {
+            preferredEndpoint = lanEndpoint
+        } else if diagnostics.routeSnapshot?.isExpensive == true || diagnostics.routeSnapshot?.isConstrained == true {
+            preferredEndpoint = record.endpoints.first
+        } else {
+            preferredEndpoint = nil
+        }
+        guard let target = preferredEndpoint else { return }
+        probeAndPromoteLAN(target, bypassCooldown: false)
+    }
+
+    private func probeAndPromoteLAN(_ endpoint: DroneEndpoint, bypassCooldown: Bool) {
+        guard state.isConnected,
+              let expectedFingerprint = record.verifiedIdentityFingerprint
+        else { return }
+        if !bypassCooldown, let last = lastBetterPathProbeAt, timing.now() - last < timing.upgradeProbeCooldown {
+            return
+        }
+        if upgradeTask != nil, upgradingEndpoint == endpoint {
+            return
+        }
+        upgradeTask?.cancel()
+        lastBetterPathProbeAt = timing.now()
+        upgradingEndpoint = endpoint
+        let baseGeneration = generation
+        diagnostics.record("probing LAN upgrade via \(endpoint.displayText)", at: date())
+        onUpdate(droneID)
+        let request = makeTransportRequest(
+            endpoint: endpoint,
+            expectedIdentityFingerprint: expectedFingerprint,
+            requestPairing: false,
+            autoEnroll: false,
+            raceToken: nil,
+            isUpgradeProbe: true
+        )
+        upgradeTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let replacement = try await self.transport.connect(request)
+                self.upgradeTask = nil
+                self.upgradingEndpoint = nil
+                guard self.isCurrent(baseGeneration), self.state.isConnected else {
+                    replacement.close()
+                    return
+                }
+                try replacement.peer.validate()
+                guard replacement.peer.identityFingerprint == expectedFingerprint
+                    || replacement.peer.verifiedKeyRotation
+                else {
+                    replacement.close()
+                    self.diagnostics.record("LAN upgrade probe rejected: identityMismatch", at: self.date())
+                    self.onUpdate(self.droneID)
+                    return
+                }
+                self.promoteAuthenticatedConnection(
+                    replacement,
+                    endpoint: endpoint,
+                    expectedGeneration: baseGeneration
+                )
+            } catch {
+                self.upgradeTask = nil
+                self.upgradingEndpoint = nil
+                guard self.isCurrent(baseGeneration), !(error is CancellationError) else { return }
+                let issue = Self.issue(for: error)
+                self.diagnostics.record("LAN upgrade probe failed: \(issue.rawValue)", at: self.date())
+                self.onUpdate(self.droneID)
+            }
+        }
+    }
+
+    private func promoteAuthenticatedConnection(
+        _ replacement: any DroneConnection,
+        endpoint: DroneEndpoint,
+        expectedGeneration: UInt64
+    ) {
+        guard isCurrent(expectedGeneration), state.isConnected else {
+            replacement.close()
+            return
+        }
+        let previousTask = runTask
+        let previousConnection = connection
+
+        generation &+= 1
+        let promotedGeneration = generation
+        diagnostics.generation = promotedGeneration
+        diagnostics.lastEndpoint = endpoint
+        diagnostics.lastFailureStage = nil
+        diagnostics.routeSnapshot = replacement.routeSnapshot
+        diagnostics.successfulConnections += 1
+        diagnostics.lastIssue = nil
+        diagnostics.record("promoted make-before-break to \(endpoint.displayText)", at: date())
+
+        record.verifiedIdentityFingerprint = replacement.peer.identityFingerprint
+        autoEnrollPending = false
+        self.connection = replacement
+        self.activeEndpoint = endpoint
+        let connectedAt = timing.now()
+        lastActivity = connectedAt
+        lastActivityDiagnosticsUpdate = connectedAt
+        activityClock.activate(generation: promotedGeneration, at: connectedAt)
+        pendingRequests.activate(generation: promotedGeneration)
+        attachConnectionCallbacks(replacement, generation: promotedGeneration)
+
+        runTask = Task { [weak self] in
+            guard let self else { return }
+            await self.run(
+                generation: promotedGeneration,
+                requestPairing: false,
+                preauthenticated: (endpoint, replacement)
+            )
+        }
+        transition(.connected(replacement.peer))
+
+        // Retire the replaced generation strictly AFTER the replacement is live.
+        previousTask?.cancel()
+        previousConnection?.close()
     }
 
     private func supervise(

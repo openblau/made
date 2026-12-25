@@ -434,4 +434,106 @@ final class DronePairingTests: XCTestCase {
         controller.stop()
         worker.stop()
     }
+
+    func testEnrollmentV2TokenDerivationExpiryHostBindingAndRotationProof() throws {
+        let controllerKey = Curve25519.KeyAgreement.PrivateKey()
+        let priorWorkerKey = Curve25519.KeyAgreement.PrivateKey()
+        let newWorkerKey = Curve25519.KeyAgreement.PrivateKey()
+        let rogueKey = Curve25519.KeyAgreement.PrivateKey()
+        let controllerID = DronePeerID()
+        let workerID = DronePeerID()
+        let fleetMaster = DronePairingAnnouncement.randomBytes(DroneFleetEnrollment.enrollmentKeyLength)
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+
+        let issued = try DroneFleetEnrollment.encodeV2Token(
+            controllerID: controllerID,
+            controllerPublicKey: controllerKey.publicKey,
+            fleetMasterKey: fleetMaster,
+            expiresAt: now.addingTimeInterval(600),
+            hostBinding: "studio-m4.local"
+        )
+        XCTAssertTrue(issued.token.hasPrefix(DroneFleetEnrollment.tokenV2Prefix))
+        XCTAssertNotEqual(issued.derivedEnrollmentKey, fleetMaster)
+
+        let decoded = try DroneFleetEnrollment.decodeV2Token(
+            issued.token,
+            now: now,
+            expectedHostBindings: ["STUDIO-M4.LOCAL."]
+        )
+        XCTAssertEqual(decoded.version, 2)
+        XCTAssertEqual(decoded.enrollmentKey, issued.derivedEnrollmentKey)
+        XCTAssertEqual(decoded.hostBindingHash, issued.hostBindingHash)
+
+        XCTAssertThrowsError(try DroneFleetEnrollment.decodeV2Token(
+            issued.token,
+            now: now.addingTimeInterval(601)
+        ))
+        XCTAssertThrowsError(try DroneFleetEnrollment.decodeV2Token(
+            issued.token,
+            now: now,
+            expectedHostBindings: ["other-host.local"]
+        ))
+
+        let controllerNonce = DronePairingAnnouncement.randomBytes(NoiseIK.keyLength)
+        let workerNonce = DronePairingAnnouncement.randomBytes(NoiseIK.keyLength)
+        let proof = try DroneFleetEnrollment.rotationProof(
+            priorWorkerStaticKey: priorWorkerKey,
+            controllerPublicKey: controllerKey.publicKey,
+            controllerNonce: controllerNonce,
+            workerNonce: workerNonce,
+            newWorkerPublicKey: newWorkerKey.publicKey.rawRepresentation,
+            controllerID: controllerID,
+            workerID: workerID
+        )
+        XCTAssertTrue(DroneFleetEnrollment.verifyRotationProof(
+            proof,
+            controllerStaticKey: controllerKey,
+            priorWorkerPublicKey: priorWorkerKey.publicKey,
+            controllerNonce: controllerNonce,
+            workerNonce: workerNonce,
+            newWorkerPublicKey: newWorkerKey.publicKey.rawRepresentation,
+            controllerID: controllerID,
+            workerID: workerID
+        ))
+        // Forged proof signed by a different key must fail verification.
+        let forgedProof = try DroneFleetEnrollment.rotationProof(
+            priorWorkerStaticKey: rogueKey,
+            controllerPublicKey: controllerKey.publicKey,
+            controllerNonce: controllerNonce,
+            workerNonce: workerNonce,
+            newWorkerPublicKey: newWorkerKey.publicKey.rawRepresentation,
+            controllerID: controllerID,
+            workerID: workerID
+        )
+        XCTAssertFalse(DroneFleetEnrollment.verifyRotationProof(
+            forgedProof,
+            controllerStaticKey: controllerKey,
+            priorWorkerPublicKey: priorWorkerKey.publicKey,
+            controllerNonce: controllerNonce,
+            workerNonce: workerNonce,
+            newWorkerPublicKey: newWorkerKey.publicKey.rawRepresentation,
+            controllerID: controllerID,
+            workerID: workerID
+        ))
+
+        // BLAUDRONEPAIR3 round-trips cleanly.
+        let enrollProof = try DroneFleetEnrollment.responseProof(
+            enrollmentKey: issued.derivedEnrollmentKey,
+            controllerNonce: controllerNonce,
+            workerNonce: workerNonce,
+            controllerPublicKey: controllerKey.publicKey.rawRepresentation,
+            workerPublicKey: newWorkerKey.publicKey.rawRepresentation,
+            controllerID: controllerID,
+            workerID: workerID
+        )
+        let rotatedAnnouncement = DronePairingAnnouncement(
+            publicKey: newWorkerKey.publicKey,
+            nonce: workerNonce,
+            senderID: workerID,
+            enrollmentProof: enrollProof,
+            rotationProof: proof
+        )
+        let decodedAnnouncement = try DronePairingAnnouncement.decode(rotatedAnnouncement.encode())
+        XCTAssertEqual(decodedAnnouncement, rotatedAnnouncement)
+    }
 }

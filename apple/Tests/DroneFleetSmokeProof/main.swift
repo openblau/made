@@ -152,52 +152,36 @@ private func verifyNoGitRemotes(worktreeURL: URL, mirrorURL: URL, step: String) 
 
 // MARK: - Keychain Mock, Detached Process Fallback, Control Socket & Clock Fixtures
 
-private final class MockKeychainCommandRunner: DroneKeychainCommandRunner {
+private final class MockKeychainSecretBroker: DroneKeychainSecretBrokering {
     private struct Key: Hashable {
         let service: String
         let account: String
     }
 
     private struct State {
-        var entries: [Key: String] = [:]
-        var aclPaths: [Key: String] = [:]
+        var entries: [Key: Data] = [:]
+        var policies: [Key: DroneKeychainAccessPolicy] = [:]
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
 
-    func run(arguments: [String], timeout _: TimeInterval) throws -> DroneKeychainCommandOutput {
-        guard let subcommand = arguments.first else {
-            return DroneKeychainCommandOutput(exitCode: 1, standardError: Data("missing subcommand".utf8))
-        }
-        let key = Key(service: flagValue("-s", in: arguments) ?? "", account: flagValue("-a", in: arguments) ?? "")
-        switch subcommand {
-        case "add-generic-password":
-            guard let password = flagValue("-w", in: arguments), let aclPath = flagValue("-T", in: arguments) else {
-                return DroneKeychainCommandOutput(exitCode: 1, standardError: Data("missing -w or -T".utf8))
-            }
-            state.withLock {
-                $0.entries[key] = password
-                $0.aclPaths[key] = aclPath
-            }
-            return DroneKeychainCommandOutput(exitCode: 0)
-        case "find-generic-password":
-            guard let value = state.withLock({ $0.entries[key] }) else {
-                return DroneKeychainCommandOutput(exitCode: 44, standardError: Data("item not found".utf8))
-            }
-            return DroneKeychainCommandOutput(exitCode: 0, standardOutput: Data("\(value)\n".utf8))
-        case "delete-generic-password":
-            let removed = state.withLock { $0.entries.removeValue(forKey: key) != nil }
-            return removed
-                ? DroneKeychainCommandOutput(exitCode: 0)
-                : DroneKeychainCommandOutput(exitCode: 44, standardError: Data("item not found".utf8))
-        default:
-            return DroneKeychainCommandOutput(exitCode: 1, standardError: Data("unsupported subcommand".utf8))
+    func setSecret(_ secretData: Data, service: String, account: String, accessPolicy: DroneKeychainAccessPolicy) throws {
+        state.withLock {
+            let key = Key(service: service, account: account)
+            $0.entries[key] = secretData
+            $0.policies[key] = accessPolicy
         }
     }
 
-    private func flagValue(_ flag: String, in arguments: [String]) -> String? {
-        guard let index = arguments.firstIndex(of: flag), index + 1 < arguments.count else { return nil }
-        return arguments[index + 1]
+    func readSecret(service: String, account: String, accessPolicy _: DroneKeychainAccessPolicy) throws -> Data {
+        guard let value = state.withLock({ $0.entries[Key(service: service, account: account)] }) else {
+            throw DroneKeychainSecretError.secretNotFound(name: account)
+        }
+        return value
+    }
+
+    func deleteSecret(service: String, account: String, accessPolicy _: DroneKeychainAccessPolicy) throws {
+        state.withLock { _ = $0.entries.removeValue(forKey: Key(service: service, account: account)) }
     }
 }
 
@@ -735,11 +719,10 @@ private enum FleetAgentAndHarvestSteps {
         let step = "Step 6"
         let secretToken = "sk-ant-smoke-secret-998877665544332211"
         let secretRefName = "ANTHROPIC_API_KEY"
-        let secretStore = DroneKeychainSecretStore(paths: node1Paths, runner: MockKeychainCommandRunner())
+        let secretStore = DroneKeychainSecretStore(paths: node1Paths, broker: MockKeychainSecretBroker())
         let verified = try secretStore.addSecret(
             name: secretRefName,
             value: secretToken,
-            dronedBinaryPath: node1Paths.installedDaemon.path,
             verifyRoundTrip: true
         )
         try expect(verified.verified && verified.name == secretRefName, step: step, "Keychain secret verification failed")
