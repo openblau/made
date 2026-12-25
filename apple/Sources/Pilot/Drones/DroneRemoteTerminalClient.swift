@@ -299,6 +299,46 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
         continuation.resume(returning: envelope)
     }
 
+    // MARK: Pipes
+
+    func createPipe(_ command: String, key: String) async throws -> UUID {
+        let response = try await request(
+            kind: .create,
+            body: .create(DroneCreateBody(
+                workspaceID: DroneWorkspaceIDs.default, environment: [:], columns: 80, rows: 24, pipe: command
+            )),
+            idempotencyKey: key
+        )
+        guard response.kind == .created, let id = response.sessionID else { throw DroneTransportError.remoteRejected }
+        return id.rawValue
+    }
+
+    /// The pipe acknowledges output itself, once it has been used.
+    func attachPipe(
+        _ id: UUID, after cursor: DroneTerminalCursor, handler: @escaping @Sendable (DroneOutputBody) -> Void
+    ) async throws {
+        guard !isClosed else { throw DroneTransportError.disconnected }
+        subscriptions[id] = Subscription(generation: 0) { handler($0); return false }
+        _ = try await request(kind: .attach, sessionID: DroneSessionID(rawValue: id), body: .attach(cursor.attachBody))
+    }
+
+    /// Returns once the program has taken `data`.
+    func sendPipeInput(_ data: Data, at offset: UInt64, to id: UUID) async throws {
+        _ = try await request(
+            kind: .input, sessionID: DroneSessionID(rawValue: id), body: .input(DroneInputBody(data: data, offset: offset))
+        )
+    }
+
+    func acknowledgePipe(_ id: UUID, through cursor: DroneTerminalCursor) async {
+        guard let token = subscriptions[id]?.token else { return }
+        await sendAcknowledge(cursor, sessionID: DroneSessionID(rawValue: id), token: token)
+    }
+
+    func closePipe(_ id: UUID) async throws {
+        subscriptions.removeValue(forKey: id)
+        _ = try await request(kind: .close, sessionID: DroneSessionID(rawValue: id))
+    }
+
     func closeRequests() {
         isClosed = true
         for subscription in subscriptions.values {

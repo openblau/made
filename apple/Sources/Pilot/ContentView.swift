@@ -749,7 +749,7 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
             let feature = page?.pageToolbarView ?? pane.flatMap { featureToolbarFactory?($0) }
             toolbarFeature?.view = feature ?? emptyFeaturePlaceholder
             // Grouped toolbars draw their own capsules; a shared bezel would merge them.
-            toolbarFeature?.isBordered = !(feature is PilotToolbarGroups)
+            toolbarFeature?.isBordered = !(feature is PilotSelfBezeledToolbar)
             toolbarFeature?.isEnabled = feature != nil
             // A page with only trailing actions supplies an empty group.
             toolbarFeature?.isHidden = feature == nil || (feature as? PilotToolbarGroups)?.arrangedSubviews.isEmpty == true

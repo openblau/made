@@ -129,7 +129,7 @@ version fail validation and close the connection after an authenticated
 protocol error when one can be sent.
 
 Version 1 is the only version defined here. `DroneProtocol.supportedCapabilities`
-advertises `terminal.v1`, `tools.v1`, `binary.v1`, and `fleet.v1`. When both
+advertises `terminal.v1`, `tools.v1`, `binary.v1`, `fleet.v1`, and `pipe.v1`. When both
 peers negotiate `binary.v1`, binary-heavy envelopes (`output`, `input`,
 `toolOutput`, `toolReadResult`, `toolEdit`, `toolSync`, and `benchmarkProbe`)
 use compact binary framing prefixed with magic byte `0x01`, while smaller
@@ -167,11 +167,11 @@ Swift schema is `DroneEnvelope`; the required shape is:
 
 | Kind | Body | Required correlation/state |
 | --- | --- | --- |
-| `create` | workspace ID, allowed environment, columns, rows; optional `workspaceKey`, `envReferences`, `harness`, `commandTemplate`, `harvest` | request + idempotency key; no session yet; workspace must be synced when fleet sync is active |
+| `create` | workspace ID, allowed environment, columns, rows; optional `workspaceKey`, `envReferences`, `harness`, `commandTemplate`, `harvest`, `pipe` | request + idempotency key; no session yet; workspace must be synced when fleet sync is active |
 | `created` | empty | original request + assigned session |
 | `attach` | last received output sequence/byte offset | request + existing session |
 | `attached` | empty | attach request + session |
-| `input` | bounded bytes | request + attached session |
+| `input` | bounded bytes; `offset` for a pipe | request + attached session |
 | `resize` | columns, rows | request + attached session |
 | `output` | sequence, byte offset, bytes, final flag | session stream; no request |
 | `detach` / `detached` | empty | request + session; execution continues |
@@ -193,6 +193,28 @@ Swift schema is `DroneEnvelope`; the required shape is:
 `DroneSecureChannel` enforce bounds before JSON decoding or state mutation.
 The later filesystem, Git, process, and job APIs must extend this envelope and
 negotiation model rather than create an unversioned side channel.
+
+### Pipes (`pipe.v1`)
+
+A `create` with `pipe` runs that command with `/bin/sh -c` in the workspace
+folder, with plain pipes for stdin and stdout. Terminals cannot carry a byte
+protocol, because a PTY and tmux rewrite the stream. `DronePipeEngine` owns these
+sessions and uses the existing messages:
+
+- A pipe needs the `terminal` permission, which already allows any command.
+  `pipe` cannot be combined with an environment, secret references, a workspace
+  key, or a harness, and is at most 64 KiB. Output is not scrubbed, since that
+  would change its bytes; a pipe is given no secrets.
+- `input` carries the byte offset of its data. The worker answers with `ack`
+  once the program has taken it, ignores a repeat, and rejects a gap. The
+  controller sends the next input after that answer, which also limits its rate.
+- `output` uses the terminal's sequence and offset. The program is paused at
+  2 MiB of output without an `acknowledge`, so nothing is ever dropped. The final
+  flag marks the end of stdout.
+- After a disconnect the program keeps running for 30 minutes. `attach` with the
+  last received cursor continues it on a new connection.
+- A controller can have 16 pipes. `close`, revoking the permission or the
+  controller, and stopping the worker end the program's whole process group.
 
 ## Lifecycle and state transitions
 

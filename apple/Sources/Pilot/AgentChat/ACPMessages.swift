@@ -50,8 +50,9 @@ enum ACP {
         ["sessionId": .string(sessionID), "cwd": .string(cwd), "mcpServers": []]
     }
 
-    static func promptParams(sessionID: String, text: String, attachments: [JSONValue] = []) -> JSONValue {
-        let textBlocks: [JSONValue] = text.isEmpty ? [] : [["type": "text", "text": .string(text)]]
+    /// `context` is background for the agent, ahead of what the user wrote.
+    static func promptParams(sessionID: String, text: String, attachments: [JSONValue] = [], context: String? = nil) -> JSONValue {
+        let textBlocks: [JSONValue] = [context ?? "", text].filter { !$0.isEmpty }.map { ["type": "text", "text": .string($0)] }
         return ["sessionId": .string(sessionID), "prompt": .array(textBlocks + attachments)]
     }
 

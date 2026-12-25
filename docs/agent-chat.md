@@ -588,12 +588,56 @@ the pane is deleted. When the agent supports `session/load`, reopening a pane
 replays the previous conversation; otherwise a new session starts and the pane
 says so.
 
+## Running on a Drone
+
+Claude Code stays on this Mac, and **Run on** sends only its commands to a Drone.
+See [Choosing where a terminal runs](drone-rollout.md#choosing-where-a-terminal-runs).
+The rest of this section is about the other agents.
+
+**Run on** in the window toolbar moves the conversation to a Drone, to another
+Drone, or back to Local. The agent stops on the old Mac and starts on the new
+one; the pane, its transcript, and the approval cards stay the same. A chat can
+move whenever no turn is running.
+
+`AgentChatDroneRun` does this in `prepare`, `turnWillStart`, `turnDidEnd`, and
+`leave`:
+
+- **Agent.** It runs over a [pipe](drone-execution-protocol.md#pipes-pipev1) with
+  the environment of a login shell on the Drone, so it uses the Drone's own
+  sign-in, settings, and approval rules. The agent and its adapter must be
+  installed there; the pane names whatever is missing and the command for it.
+  Pilot sends no credentials.
+- **Project.** The workspace must be a Git repository. `DroneProjectSync` copies
+  everything Git does not ignore, committed or not, with the last 50 commits, to
+  `pilot-chats/<project>-<pane>` in the Drone's workspace folder. Ignored files
+  such as `.env` never leave this Mac, so a project that needs them has to get
+  them on the Drone separately. Submodules arrive empty and Git LFS files as
+  pointers.
+- **Turns.** Files changed here are sent before each message, and files changed
+  there come back before the turn ends. They arrive as uncommitted changes; the
+  branch, index, and stash are not touched. When both sides changed the same
+  lines, this Mac's file stays as it is and a notice says how to see the Drone's.
+  Commits made by the agent are kept in `refs/blau/drone-commits/`.
+- **Conversation.** Claude Code and Codex get their own saved conversation file
+  and continue it. An append-only rule applies in both directions: a longer copy
+  replaces a shorter one, and copies that went different ways are never merged.
+  Other agents, and any conversation that cannot be loaded, get the visible
+  messages as text ahead of the next prompt, at most 120,000 characters.
+- **Permissions.** The model and permission mode carry over. Modes that act
+  without approval, and Auto-approve, are switched off by a move, because they
+  were agreed to for one Mac.
+
+If the connection drops, the agent keeps working for up to 30 minutes and Pilot
+picks the stream up where it stopped. Going back to Local, or deleting the pane,
+removes the copy on the Drone, but only when everything in it is on this Mac. If
+the Drone cannot be reached, choosing Local a second time continues from the
+visible messages and leaves the rest there. The agent's conversation file stays
+on the Drone.
+
+Photos can be attached if the agent accepts images. Videos stay on this Mac.
+
 ## Known gaps
 
-- Agent Chat itself cannot run on a Drone. ACP needs a byte-clean stdio channel
-  and Drone terminals are PTYs, so **Run on** starts the agent's terminal
-  interface there instead. See
-  [Choosing where a terminal runs](drone-rollout.md#choosing-where-a-terminal-runs).
 - Agents are stopped when their pane is deleted. On quit, closing stdin is what
   ends them; adapters exit on EOF.
 - Slash commands are not exposed yet.

@@ -273,34 +273,63 @@ print secrets, and bounded output is not automatic redaction.
 
 ## Choosing where a terminal runs
 
-The terminal toolbar and the Agent Chat composer have a **Run on** menu: Local
-(the default), Smart, then every paired Drone. Offline and draining Drones are
-listed but cannot be chosen.
+The window toolbar has a **Run on** menu while a terminal or Agent Chat pane is
+selected: Local (the default), Smart, then every paired Drone. Offline and
+draining Drones are listed but cannot be chosen.
 
-- **Raw terminals** move. The Fast Command, its Run and Stop buttons, and
-  anything typed go to the chosen Mac. The local tmux session keeps running and
-  returns when Local is chosen again. Leaving a Drone closes its session, after
-  a confirmation when a command may still be running.
-- **Agent Chat** stays on this Mac. Choosing a Drone opens a terminal there
-  beside the chat and starts the same agent's own CLI with the current draft.
-  Kimi Code has no option for a first message, so its draft stays in the
-  composer. Attachments are never sent.
+The menu decides where commands run, not where the terminal is. The shell, its
+history, and any agent in it stay on this Mac. Requires Drone 0.0.7 or later and
+its `terminal` permission.
+
+- **Claude Code** started in the terminal stays signed in here and sends each
+  Bash command to the chosen Mac. Its file tools, hooks, and MCP servers keep
+  running here. The choice applies from the next command, also in the middle of a
+  conversation. No sign-in or Claude installation is needed on the Drone.
+- **Typed commands** in zsh go too, and are shown as `@drone 'command'`. A line
+  that changes the shell itself, such as `export`, or that uses a shell function
+  runs here. In bash only Claude's commands are routed.
+- **git, gh, editors, and agents** always run here, so commits and pushes use the
+  real repository. `CommandRouteTools.localPrograms` is the full list. A command
+  line that contains one of them runs here as a whole.
+- **Agent Chat** routes Claude's commands the same way. Codex, Cursor, Grok, Kimi,
+  and Gemini have no way to hand over their commands, so they move to the Drone
+  and need to be installed and signed in there. See
+  [Running on a Drone](agent-chat.md#running-on-a-drone).
+
+`CommandRouter` handles one command in this order: send the project's current
+files, run the command, bring back what it changed, then report its output, exit
+code, and folder. This adds about half a second to a command, and more the first
+time. `DroneProjectSync` makes the copy, with the rules described for Agent Chat:
+ignored files such as `.env` and `node_modules` are not sent, and this Mac's
+version wins a conflict. Panes on the same project share one copy per Drone. It
+stays there for the next command and is not removed automatically.
+
+The project's path in a command, and in its output, is rewritten between the two
+Macs. Other files of this Mac do not exist on the Drone. Commands outside a Git
+project, and those that use Claude's temporary files, run here with a notice. If
+the Drone is unavailable the command fails; it never runs here instead. If Pilot
+is not open, commands run here with a notice.
+
+Pilot writes its helper to `~/.pilot` when it starts. `pilot-route` connects to a
+socket there that only this user can open. Any program running as this user can
+use it to run commands on the Drone a pane has chosen, which is what a terminal on
+that Drone already allows. A terminal opened before Pilot could route loads the
+helper when a Drone is chosen; a running agent has to be restarted once.
 
 Smart considers connected Drones that are not draining, and prefers, in order: a
 Drone that is not busy or syncing, one with a recorded worktree for this project,
 the one used most recently for this project, the one used most recently at all,
 then the fleet's link ranking. Drones do not report free disk or memory, so those
-are not considered. Smart chooses again before a Fast Command if its Drone has
-disconnected or started draining.
+are not considered. Smart chooses again when its Drone has disconnected or
+started draining.
 
-A Drone shell starts in the worker's workspace folder. Pilot then enters a folder
-with the project's name if one exists there. It does not clone or sync the
-project: that needs a tool lease, which only the worker's owner can issue. The
-Drone also needs the `terminal` permission below, tmux, and the agent CLI
-installed and signed in. If the Drone has not allowed terminals, the pane shows
-the setup command to run there instead of a terminal.
+A pane can also be opened as a terminal on the Drone itself. That shell runs
+there, needs tmux, and starts in the worker's workspace folder. If the Drone has
+not allowed terminals, the pane shows the setup command to run there instead.
+Choosing anything under **Run on** turns it back into a local terminal, after a
+confirmation when a command may still be running.
 
-Pilot renders the remote terminal with Ghostty, so full-screen programs work.
+Pilot renders such a terminal with Ghostty, so full-screen programs work.
 Ghostty can only run a local process, so its child is `nc` on a Unix socket in a
 private `0700` directory. Pilot accepts one connection from the same user and
 removes the socket. Terminal bytes from a Drone are untrusted: they cannot change

@@ -22,11 +22,11 @@ struct TerminalFastCommand {
         let id = pane.id
         guard Self.running.insert(id).inserted else { return false }
         defer { Self.running.remove(id) }
-        await DroneRunTargets.refreshSmartTarget(for: pane)
         let session = provider.session(for: pane)
         if let local = session as? LocalTerminalSession {
             guard await PersistentTerminalSession.prepareForFastCommand(
-                sessionName: local.persistentSessionName, workingDirectory: pane.currentDirectory
+                sessionName: local.persistentSessionName, workingDirectory: pane.currentDirectory,
+                routing: CommandRouteTools.environment(paneID: id)
             ) else { return false }
         } else {
             // A restored Drone pane may have no attached view to bind its session.
@@ -271,12 +271,15 @@ final class TerminalFastCommandToolbarActions: NSView {
     }
 }
 
+/// The Fast Command and where it runs, in two capsules: the second applies to
+/// everything the terminal does, not only to the command.
 @MainActor
-final class TerminalFastCommandToolbarView: NSStackView {
-    private let field: TerminalFastCommandToolbarField
-    private let actions: TerminalFastCommandToolbarActions
-    private let target: DroneRunTargetButton
+final class TerminalFastCommandToolbarView: NSStackView, PilotSelfBezeledToolbar {
+    let field: TerminalFastCommandToolbarField
+    let target: DroneRunTargetButton
+    let actions: TerminalFastCommandToolbarActions
     private static let preferredWidth: CGFloat = 560
+    private static let padding: CGFloat = 10
 
     init(pane: Pane) {
         field = TerminalFastCommandToolbarField(pane: pane)
@@ -284,18 +287,15 @@ final class TerminalFastCommandToolbarView: NSStackView {
         target = DroneRunTargetButton(
             workspace: { [weak pane] in pane?.workspace },
             selection: { [weak pane] in pane?.runTarget ?? .local },
-            droneName: { [weak pane] in pane?.terminalDestination.droneName },
+            droneName: { [weak pane] in pane?.runTargetName },
             onPick: { [weak pane] in if let pane { DroneRunTargets.select($0, for: pane) } }
         )
         super.init(frame: .zero)
         orientation = .horizontal
         alignment = .centerY
-        spacing = 6
-        // Leave room for the field's focus ring inside the toolbar's glass.
-        edgeInsets = NSEdgeInsets(top: 4, left: 10, bottom: 4, right: 10)
-        addArrangedSubview(field)
-        addArrangedSubview(target)
-        addArrangedSubview(actions)
+        spacing = 8
+        addArrangedSubview(Self.capsule([field, actions]))
+        addArrangedSubview(Self.capsule([target]))
         target.widthAnchor.constraint(lessThanOrEqualToConstant: 180).isActive = true
         actions.setContentCompressionResistancePriority(.required, for: .horizontal)
         actions.setContentHuggingPriority(.required, for: .horizontal)
@@ -310,14 +310,25 @@ final class TerminalFastCommandToolbarView: NSStackView {
 
     required init?(coder: NSCoder) { nil }
 
+    private static func capsule(_ views: [NSView]) -> NSView {
+        let row = NSStackView(views: views)
+        row.alignment = .centerY
+        row.spacing = 6
+        // Leave room for the field's focus ring inside the glass.
+        row.edgeInsets = NSEdgeInsets(top: 0, left: padding, bottom: 0, right: padding)
+        let glass = PilotGlassView(content: row, cornerRadius: PilotToolbarGroups.capsuleHeight / 2)
+        glass.translatesAutoresizingMaskIntoConstraints = false
+        glass.heightAnchor.constraint(equalToConstant: PilotToolbarGroups.capsuleHeight).isActive = true
+        return glass
+    }
+
     override func layout() {
         // A required minimum on the text field makes AppKit break button
         // widths when the toolbar shrinks. Keep the same editor for expansion.
         guard bounds.width > 0 else { return super.layout() }
-        let available = bounds.width - edgeInsets.left - edgeInsets.right - actions.preferredLength - spacing
-        target.showsTitle = available >= 240
-        let fieldWidth = available - target.fittingSize.width - spacing
-        let hideField = fieldWidth < 120
+        let available = bounds.width - spacing - 4 * Self.padding - actions.preferredLength
+        target.showsTitle = available >= 200
+        let hideField = available - target.fittingSize.width < 120
         if field.isHidden != hideField { field.isHidden = hideField }
         super.layout()
     }

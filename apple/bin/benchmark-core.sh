@@ -49,6 +49,7 @@ SOURCES=(
   "$APPLE_ROOT/Sources/Shared/FrameLinkSecurity.swift"
   "$APPLE_ROOT/Sources/Shared/FrameLink.swift"
   "$APPLE_ROOT/Sources/Shared/DroneProtocol.swift"
+  "$APPLE_ROOT/Sources/Shared/DroneSessionMessages.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneToolProtocol.swift"
   "$APPLE_ROOT/Sources/Shared/DronePairing.swift"
   "$APPLE_ROOT/Sources/Shared/DroneSecureChannel.swift"

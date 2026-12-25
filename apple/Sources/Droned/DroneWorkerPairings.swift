@@ -304,3 +304,23 @@ extension DroneWorkerService {
         return result
     }
 }
+
+// MARK: - Saved benchmark
+
+extension DroneWorkerService {
+    static func loadBenchmarkSummary(from url: URL) -> DroneControlBenchmarkSummary? {
+        var info = stat()
+        guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == getuid(),
+              info.st_size > 0, info.st_size <= 16 * 1_024, let data = try? Data(contentsOf: url),
+              let summary = try? JSONDecoder().decode(DroneControlBenchmarkSummary.self, from: data)
+        else { return nil }
+        return summary
+    }
+
+    static func saveBenchmarkSummary(_ summary: DroneControlBenchmarkSummary, to url: URL) {
+        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        guard let data = try? encoder.encode(summary), data.count <= 16 * 1_024 else { return }
+        try? DroneFileSystem.ensurePrivateDirectory(url.deletingLastPathComponent())
+        try? DroneFileSystem.writeAtomically(data, to: url, mode: 0o600)
+    }
+}

@@ -353,7 +353,9 @@ final class PilotApp {
                 return toolbar
             case .device, .simulator, .android:
                 return (controller?.paneController(for: pane) as? CapturePaneToolbarProviding)?.makeCaptureToolbarView()
-            case .editor, .agentChat:
+            case .agentChat:
+                return (controller?.paneController(for: pane) as? AgentChatPaneViewController)?.makeToolbarView()
+            case .editor:
                 return nil
             }
         }
@@ -595,6 +597,12 @@ final class PilotApp {
         runnersStore.start()
         let activeDroneStore = droneStore
         activeDroneStore.start()
+        if !isIsolated {
+            do { try CommandRouter.shared.start() } catch {
+                Logger(subsystem: "app.blau.pilot", category: "drones")
+                    .error("Command routing could not start: \(error.localizedDescription, privacy: .public)")
+            }
+        }
         TerminalSessionProvider.shared.configure { [weak activeDroneStore] droneID in
             MainActor.assumeIsolated { activeDroneStore?.terminalClient(for: droneID) }
         }

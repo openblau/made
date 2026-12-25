@@ -84,6 +84,48 @@ struct NativeAgentChatPresentationTests {
         }
     }
 
+    @Test("Run on sits in the window toolbar, not the composer, and survives reselecting the pane")
+    func runTargetToolbar() throws {
+        let name = "NativeAgentChatPresentationTests.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let pane = Pane(kind: .agentChat)
+        let session = AgentChatSession(paneID: pane.id, agent: .kimi, workingDirectory: nil, defaults: defaults)
+        let controller = AgentChatPaneViewController(pane: pane, session: session)
+        defer { controller.closePane() }
+        #expect(!descendants(of: controller.view).contains { $0 is DroneRunTargetButton })
+        for _ in 0..<2 {
+            let toolbar = controller.makeToolbarView()
+            #expect(descendants(of: toolbar).contains { $0 === controller.runTargetButton })
+            #expect(toolbar.fittingSize.width > 60 && toolbar.fittingSize.width <= 200)
+            #expect(controller.runTargetButton.title == "Local")
+        }
+        for (smart, title) in [(false, "mini"), (true, "Smart · mini")] {
+            let run = AgentChatDroneRun(paneID: pane.id, target: .init(id: UUID(), name: "mini", isSmart: smart), endpoint: { nil })
+            session.move(to: run)
+            controller.runTargetButton.refresh()
+            #expect(controller.runTargetButton.title == title)
+            #expect(AgentChatPaneStore.drone(for: pane.id, defaults: defaults) == run.target)
+        }
+    }
+
+    @Test("Claude stays on this Mac while the menu shows where its commands run")
+    func claudeRoute() throws {
+        let pane = Pane(kind: .agentChat)
+        let session = AgentChatSession(paneID: pane.id, agent: .claude, workingDirectory: nil)
+        let controller = AgentChatPaneViewController(pane: pane, session: session)
+        defer {
+            controller.closePane()
+            TerminalRunTargetStore.remove(paneID: pane.id)
+        }
+        TerminalRunTargetStore.setRoute((UUID(), "mini"), paneID: pane.id)
+        controller.runTargetButton.refresh()
+        #expect(controller.runTargetButton.title == "mini" && session.remote == nil)
+        TerminalRunTargetStore.setRoute(nil, paneID: pane.id)
+        controller.runTargetButton.refresh()
+        #expect(controller.runTargetButton.title == "Local")
+    }
+
     @Test("The bottom composer grows, stays usable in split panes, and sends into the conversation", arguments: [160, 280, 560, 710, 1_000])
     func composerLayoutAndConversation(width: Int) async throws {
         let name = "NativeAgentChatPresentationTests.\(UUID().uuidString)"

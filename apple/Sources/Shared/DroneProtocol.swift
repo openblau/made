@@ -25,12 +25,15 @@ enum DroneProtocol {
     static let heartbeatTimeoutSeconds: TimeInterval = 30
     static let fleetCapability = "fleet.v1"
     static let agentCapability = "agent.v1"
+    /// Programs with plain stdin and stdout; see `DroneCreateBody.pipe`.
+    static let pipeCapability = "pipe.v1"
     static let harnessCapabilityPrefix = "harness:"
     static let supportedCapabilities: [String] = [
         "terminal.v1",
         "tools.v1",
         "binary.v1",
         "fleet.v1",
+        "pipe.v1",
     ]
 
     static func isWorkerAdvertisedCapability(_ capability: String) -> Bool {
@@ -168,6 +171,9 @@ struct DroneCreateBody: Codable, Equatable, Sendable {
     let commandTemplate: [String]?
     let templateVariables: [String: String]?
     let harvest: DroneHarvestSpec?
+    /// A shell command to run with plain pipes instead of a terminal. Input to
+    /// it carries offsets, and its output waits for acknowledgement.
+    let pipe: String?
 
     init(
         workspaceID: UUID,
@@ -179,7 +185,8 @@ struct DroneCreateBody: Codable, Equatable, Sendable {
         harness: String? = nil,
         commandTemplate: [String]? = nil,
         templateVariables: [String: String]? = nil,
-        harvest: DroneHarvestSpec? = nil
+        harvest: DroneHarvestSpec? = nil,
+        pipe: String? = nil
     ) {
         self.workspaceID = workspaceID
         self.environment = environment
@@ -191,6 +198,7 @@ struct DroneCreateBody: Codable, Equatable, Sendable {
         self.commandTemplate = commandTemplate
         self.templateVariables = templateVariables
         self.harvest = harvest
+        self.pipe = pipe
     }
 
     var effectiveWorkspaceId: String {
@@ -200,19 +208,6 @@ struct DroneCreateBody: Codable, Equatable, Sendable {
     var requiresAgentGrant: Bool {
         harness != nil || (envReferences?.isEmpty == false)
     }
-}
-
-struct DroneAttachBody: Codable, Equatable, Sendable {
-    let afterSequence: UInt64
-    let afterOffset: UInt64
-}
-
-struct DroneInputBody: Codable, Equatable, Sendable {
-    let data: Data
-}
-
-struct DroneFastCommandBody: Codable, Equatable, Sendable {
-    let command: String
 }
 
 struct DroneActivityBody: Codable, Equatable, Sendable {
@@ -832,10 +827,11 @@ enum DroneProtocolCodec {
             var out = Data(capacity: 36 + body.data.count)
             out.append(binaryFrameMagic)
             out.append(BinaryKind.input.rawValue)
-            out.append(0)
+            out.append(body.offset == nil ? 0 : 1)
             out.append(0)
             appendUUID(requestID, to: &out)
             appendUUID(sessionID.rawValue, to: &out)
+            if let offset = body.offset { appendBE64(offset, to: &out) }
             out.append(body.data)
             return out
 
@@ -962,19 +958,21 @@ enum DroneProtocolCodec {
             )
 
         case .input:
-            guard data.count >= 36, b2 == 0, b3 == 0 else { throw DroneProtocolError.malformedMessage }
-            let payloadCount = data.count - 36
+            // b2 marks a pipe's input, which carries its offset.
+            let headerBytes = b2 == 1 ? 44 : 36
+            guard data.count >= headerBytes, b2 <= 1, b3 == 0 else { throw DroneProtocolError.malformedMessage }
+            let payloadCount = data.count - headerBytes
             guard payloadCount > 0, payloadCount <= DroneLimits.maxInputBytes else {
                 throw DroneProtocolError.malformedMessage
             }
             let requestID = readUUID(data, at: base + 4)
             let sessionID = DroneSessionID(rawValue: readUUID(data, at: base + 20))
-            let payload = Data(data[(base + 36)...])
+            let payload = Data(data[(base + headerBytes)...])
             return DroneEnvelope(
                 kind: .input,
                 requestID: requestID,
                 sessionID: sessionID,
-                body: .input(DroneInputBody(data: payload))
+                body: .input(DroneInputBody(data: payload, offset: b2 == 1 ? readBE64(data, at: base + 36) : nil))
             )
 
         case .toolOutput:
@@ -1271,6 +1269,7 @@ enum DroneAuthorization {
         if let workspaceKey = create.workspaceKey {
             try DroneToolValidation.validate(workspaceId: workspaceKey)
         }
+        try create.validatePipe()
         if let harness = create.harness {
             try DroneToolValidation.validate(harness: harness)
         }

@@ -292,6 +292,48 @@ final class DroneProtocolTests: XCTestCase {
         ])
     }
 
+    func testPipeInputKeepsItsOffsetAndTerminalInputHasNone() throws {
+        for offset in [nil, 0, 1, UInt64.max] as [UInt64?] {
+            let input = DroneEnvelope(
+                kind: .input, requestID: UUID(), sessionID: DroneSessionID(),
+                body: .input(DroneInputBody(data: Data([0, 1, 0xFF]), offset: offset))
+            )
+            let bytes = try DroneProtocolCodec.encode(input)
+            XCTAssertEqual(try DroneProtocolCodec.decode(bytes), input)
+            for count in 0 ..< bytes.count {
+                // A frame cut anywhere is refused or shorter, never read past its end.
+                if let cut = try? DroneProtocolCodec.decode(bytes.prefix(count)) { XCTAssertNotEqual(cut, input) }
+            }
+        }
+    }
+
+    func testPipeCreateCarriesOnlyItsCommand() throws {
+        func create(
+            _ pipe: String, environment: [String: String] = [:], workspaceKey: String? = nil,
+            envReferences: [String: String]? = nil, harness: String? = nil, commandTemplate: [String]? = nil
+        ) -> DroneEnvelope {
+            DroneEnvelope(
+                kind: .create, requestID: UUID(), idempotencyKey: "create-request-pipe",
+                body: .create(DroneCreateBody(
+                    workspaceID: UUID(), environment: environment, columns: 80, rows: 24, workspaceKey: workspaceKey,
+                    envReferences: envReferences, harness: harness, commandTemplate: commandTemplate, pipe: pipe
+                ))
+            )
+        }
+        let limit = DroneLimits.maxCommandTemplateTotalBytes
+        for accepted in [create("cat"), create(String(repeating: "a", count: limit))] {
+            XCTAssertEqual(try DroneProtocolCodec.decode(DroneProtocolCodec.encode(accepted)), accepted)
+        }
+        for refused in [
+            create(""), create("cat\0"), create(String(repeating: "a", count: limit + 1)),
+            create("cat", environment: ["TERM": "dumb"]), create("cat", workspaceKey: "made"),
+            create("cat", envReferences: ["TOKEN": "token"]), create("cat", harness: "claude"),
+            create("cat", commandTemplate: ["echo"]),
+        ] {
+            XCTAssertThrowsError(try DroneProtocolCodec.encode(refused))
+        }
+    }
+
     private func makeCreate(idempotencyKey: String) -> DroneEnvelope {
         DroneEnvelope(
             kind: .create,

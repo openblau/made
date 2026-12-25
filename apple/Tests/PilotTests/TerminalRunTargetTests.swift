@@ -50,28 +50,36 @@ struct TerminalRunTargetTests {
         #expect(history.lastUsed(drone) == Date(timeIntervalSince1970: 68))
     }
 
-    @Test("Agent prompts reach the shell as one literal argument")
-    func agentCommands() throws {
-        let prompt = "fix it's $HOME `id` \"now\"\t!\nsecond\u{3} line"
-        let launch = ChatAgent.claude.terminalCommand(prompt: prompt)
-        #expect(launch.includesPrompt)
-        let shell = Process()
-        let output = Pipe()
-        shell.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        shell.arguments = ["-f", "-c", "claude() { printf '%s|%s' $# \"$1\" }; " + launch.command]
-        shell.standardOutput = output
-        try shell.run()
-        let text = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
-        shell.waitUntilExit()
-        #expect(text == "1|fix it's $HOME `id` \"now\"    !\nsecond line")
+    @Test("Choosing a Drone routes commands and leaves the terminal on this Mac")
+    func routing() throws {
+        let store = DroneStore.isolated(), pane = Pane(kind: .terminal)
+        let folder = URL(fileURLWithPath: "/private/tmp/pilot-route-\(UUID().uuidString.prefix(8))")
+        defer {
+            try? FileManager.default.removeItem(at: folder)
+            TerminalRunTargetStore.remove(paneID: pane.id)
+        }
+        let router = CommandRouter(folder: folder) { DroneRunTargets.decide(paneID: $0, store: store) }
+        try CommandRouteTools.install(in: folder)
+        let mark = folder.appendingPathComponent("on/\(pane.id.uuidString.lowercased())").path
+        #expect(pane.runTarget == .local)
 
-        #expect(ChatAgent.gemini.terminalCommand(prompt: "hi").command == "agy -i 'hi'")
-        #expect(ChatAgent.codex.terminalCommand(prompt: "--help").command == "codex ' --help'")
-        #expect(ChatAgent.kimi.terminalCommand(prompt: "hi") == ("kimi", false))
-        #expect(ChatAgent.claude.terminalCommand(prompt: " \n") == ("claude", false))
-        #expect(DroneShellCommand.enterProject(rootPath: "/a/it's") == "[ -d './it'\"'\"'s' ] && cd './it'\"'\"'s'")
-        #expect(DroneShellCommand.enterProject(rootPath: "/a/b\rrm") == nil)
-        #expect(DroneShellCommand.enterProject(rootPath: nil) == nil)
+        // Smart with nothing to choose from changes nothing.
+        DroneRunTargets.select(.smart, for: pane, store: store, router: router)
+        #expect(pane.runTarget == .local && !FileManager.default.fileExists(atPath: mark))
+
+        let id = UUID()
+        TerminalRunTargetStore.setRoute((id, "mini"), paneID: pane.id)
+        router.setDestination("mini", paneID: pane.id)
+        #expect(pane.runTarget == .drone(id) && pane.runTargetName == "mini" && pane.terminalDestination.kind == .local)
+        // An absent Drone refuses; it never runs the command here instead.
+        guard case .refused(let message) = DroneRunTargets.decide(paneID: pane.id, store: store, router: router) else {
+            Issue.record("Expected a refusal")
+            return
+        }
+        #expect(message.contains("mini isn't available"))
+
+        DroneRunTargets.select(.local, for: pane, store: store, router: router)
+        #expect(pane.runTarget == .local && !FileManager.default.fileExists(atPath: mark))
     }
 
     @Test("Moving a terminal parks the local session and starts a new Drone shell each time")
@@ -133,8 +141,10 @@ struct TerminalRunTargetTests {
         let narrow = toolbar.widthAnchor.constraint(equalToConstant: 110)
         NSLayoutConstraint.activate([narrow, toolbar.heightAnchor.constraint(equalToConstant: 36)])
         host.layoutSubtreeIfNeeded()
-        let field = try #require(toolbar.arrangedSubviews.first)
-        let target = try #require(toolbar.arrangedSubviews.compactMap { $0 as? DroneRunTargetButton }.first)
+        let (field, target) = (toolbar.field, toolbar.target)
+        // Where it runs has its own capsule beside the Fast Command's.
+        try #require(toolbar.arrangedSubviews.count == 2)
+        #expect(field.isDescendant(of: toolbar.arrangedSubviews[0]) && target.isDescendant(of: toolbar.arrangedSubviews[1]))
         #expect(field.isHidden && !target.isHidden && !target.showsTitle)
         narrow.isActive = false
         #expect(toolbar.fittingSize.width > 400)
@@ -275,32 +285,6 @@ struct TerminalRunTargetTests {
         #expect(!Self.text(view).contains("Last login"))
     }
 
-    @Test("Handing a chat to a Drone starts its agent in the project with the whole draft")
-    func agentHandoff() async throws {
-        guard let tmux = PersistentTerminalSession.tmuxExecutablePath() else { return }
-        let suite = "TerminalRunTargetTests.\(UUID().uuidString)"
-        let defaults = try #require(UserDefaults(suiteName: suite))
-        defer { defaults.removePersistentDomain(forName: suite) }
-        let client = try TmuxDroneClient(tmux: tmux)
-        defer { client.shutDown() }
-        let provider = TerminalSessionProvider { _ in client }
-        let workspace = Workspace(name: "orbit")
-        workspace.setRootPath("/Users/someone/orbit web")
-        let chat = workspace.addPane(kind: .agentChat, side: .right)
-        let draft = "fix it's $HOME;\nthen `id` & stop;"
-        let result = await DroneRunTargets.openAgent(
-            .claude, draft: draft, on: (client.droneID, "mini"), isSmart: true, in: workspace, beside: chat,
-            provider: provider, defaults: defaults
-        )
-        #expect(result == .success(true))
-        let terminal = try #require(workspace.panes.first { $0.kind == .terminal && $0.terminalDestination.kind == .drone })
-        #expect(terminal.terminalDestination.droneID == client.droneID)
-        #expect(TerminalRunTargetStore.isSmart(paneID: terminal.id, defaults: defaults))
-        #expect(DroneUsageHistory.load(defaults: defaults).lastUsed(client.droneID, project: workspace.effectiveRootPath) != nil)
-        try await wait("agent start") { client.agentLaunch != nil }
-        #expect(client.agentLaunch == "orbit web|1|" + draft)
-    }
-
     private static func text(_ view: GhosttyMetalView) -> String {
         guard let surface = view.surface else { return "" }
         let size = ghostty_surface_size(surface)
@@ -334,10 +318,8 @@ struct TerminalRunTargetTests {
 private final class TmuxDroneClient: DroneTerminalClient, @unchecked Sendable {
     let droneID = UUID()
     let fixturePath: String
-    /// The worker's workspace folder. It holds one project and a stand-in agent.
+    /// The worker's workspace folder. It holds one project.
     private let root: URL
-    /// Folder, argument count, and first argument the stand-in agent received.
-    var agentLaunch: String? { try? String(contentsOf: root.appendingPathComponent("launch"), encoding: .utf8) }
     private let sessionID = UUID()
     private let tmux: String
     private let socket = "pilot-test-\(UUID().uuidString.prefix(8))"
@@ -360,15 +342,8 @@ private final class TmuxDroneClient: DroneTerminalClient, @unchecked Sendable {
         try (1...400).map { "line \($0)" }.joined(separator: "\n").write(toFile: fixturePath, atomically: true, encoding: .utf8)
         root = URL(fileURLWithPath: NSTemporaryDirectory() + socket, isDirectory: true)
         try FileManager.default.createDirectory(at: root.appendingPathComponent("orbit web"), withIntermediateDirectories: true)
-        let agent = root.appendingPathComponent("claude")
-        try """
-        #!/bin/sh
-        printf '%s|%s|%s' "$(basename "$PWD")" $# "$1" > '\(root.path)/launch.tmp'
-        mv '\(root.path)/launch.tmp' '\(root.path)/launch'
-        """.write(to: agent, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: agent.path)
         try run(["-f", "/dev/null", "new-session", "-d", "-s", "t", "-x", "80", "-y", "24", "-c", root.path,
-                 "env PS1='ready$ ' PATH='\(root.path)':\"$PATH\" /bin/sh",
+                 "env PS1='ready$ ' /bin/sh",
                  ";", "set-option", "status", "off", ";", "set-option", "mouse", "on"])
         var size = winsize(ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0)
         var arguments = [tmux, "-L", socket, "attach-session", "-t", "t"].map { (text: String) in strdup(text) } + [nil]

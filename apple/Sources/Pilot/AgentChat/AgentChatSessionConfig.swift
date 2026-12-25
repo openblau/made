@@ -136,6 +136,29 @@ extension AgentChatSession {
         }
     }
 
+    /// Selects the same model and permission mode where the chat moves to.
+    /// Acting without approval was agreed to for one Mac only, so it is left
+    /// behind; returns what it was called.
+    func keepConfiguration() -> String? {
+        if pendingModel == nil, let model = config?.model?.currentID {
+            pendingModel = PendingModel(agent: agent, modelID: model, reasoning: config?.thoughtLevel?.currentID)
+        }
+        guard let mode = config?.mode, let choice = mode.choice(mode.currentID), ACPConfigOption.isUnrestrictedMode(choice) else {
+            pendingMode = config?.mode?.currentID
+            return isAutoApproveEnabled ? "Auto-approve" : nil
+        }
+        return choice.name
+    }
+
+    /// Runs once the model is settled, because only one change can be open.
+    func applyPendingMode() {
+        guard let pending = pendingMode, canChangeConfiguration else { return }
+        pendingMode = nil
+        guard let mode = config?.mode, mode.currentID != pending, let choice = mode.choice(pending),
+              !ACPConfigOption.isUnrestrictedMode(choice) else { return }
+        sendConfigChange(optionID: mode.id, value: pending)
+    }
+
     func selectModel(_ id: String, reasoning: String) {
         guard canChangeConfiguration, let model = config?.model, model.choice(id) != nil else { return }
         if model.currentID == id {
@@ -187,6 +210,7 @@ extension AgentChatSession {
                 }
                 selectConfigOption(level.id, value: followingReasoning)
             }
+            applyPendingMode()
         }
     }
 

@@ -386,6 +386,17 @@ final class DroneStore {
         return terminalClients[id]
     }
 
+    func pipeClient(for id: UUID) -> (any DronePipeClient)? {
+        guard states[id]?.isConnected == true else { return nil }
+        return terminalClients[id]
+    }
+
+    /// Drones before 0.0.7 cannot run a program with plain pipes.
+    func supportsPipes(_ id: UUID) -> Bool {
+        guard case .connected(let peer) = states[id] else { return false }
+        return peer.hello.capabilities.contains(DroneProtocol.pipeCapability)
+    }
+
     func toolTransport(for id: UUID) -> (any DroneToolTransport)? {
         guard case .connected(let peer) = states[id],
               let client = terminalClients[id]

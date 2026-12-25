@@ -783,7 +783,9 @@ private let persistentTerminalLastActivityBySession = Mutex<[String: TerminalPro
 extension PersistentTerminalSession {
     /// A pane restored while collapsed has never mounted Ghostty. Create its
     /// shell only on an explicit run, leaving any surviving session untouched.
-    static func prepareForFastCommand(sessionName: String, workingDirectory: String) async -> Bool {
+    static func prepareForFastCommand(
+        sessionName: String, workingDirectory: String, routing: [String: String] = [:]
+    ) async -> Bool {
         guard let tmuxPath = tmuxExecutablePath() else { return false }
         let executable = URL(fileURLWithPath: tmuxPath)
         let probe = ProcessInvocation(
@@ -801,6 +803,7 @@ extension PersistentTerminalSession {
             executableURL: executable,
             arguments: serverOptions
                 + ["new-session", "-d", "-s", sessionName, "-c", path, "-e", "COLORTERM=truecolor"]
+                + routing.sorted { $0.key < $1.key }.flatMap { ["-e", "\($0.key)=\($0.value)"] }
                 + sessionOptions,
             currentDirectoryURL: URL(fileURLWithPath: path, isDirectory: true),
             environment: environment, timeout: .seconds(2), standardOutputLimit: 1024, standardErrorLimit: 4096

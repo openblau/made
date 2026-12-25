@@ -16,6 +16,8 @@ final class DroneTerminalBridge: @unchecked Sendable {
     /// What Ghostty runs in place of a shell. `raw` hands every key to the
     /// Drone's own terminal instead of the local line discipline.
     let command: String
+    /// The socket, for a program other than a Ghostty surface.
+    let path: String
     private let directory: String
     private let inputQueue = DispatchQueue(label: "app.blau.pilot.drone-terminal.input")
     private let outputQueue = DispatchQueue(label: "app.blau.pilot.drone-terminal.output")
@@ -29,7 +31,7 @@ final class DroneTerminalBridge: @unchecked Sendable {
         var template = Array((NSTemporaryDirectory() + "pilot-drone.XXXXXX").utf8CString)
         guard let created = mkdtemp(&template) else { throw Failure.unavailable }
         directory = String(cString: created)
-        let path = directory + "/s"
+        path = directory + "/s"
         command = "/bin/sh -c 'stty raw -echo; exec /usr/bin/nc -U \"$0\"' " + DroneShellCommand.quoted(path)
 
         let listener = socket(AF_UNIX, SOCK_STREAM, 0)
@@ -66,6 +68,17 @@ final class DroneTerminalBridge: @unchecked Sendable {
         }
     }
 
+    /// Takes over a socket whose other end a local program already holds.
+    init(connected descriptor: Int32) {
+        command = ""
+        path = ""
+        directory = ""
+        connection = descriptor
+        var on: Int32 = 1
+        _ = setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
+        _ = fcntl(descriptor, F_SETFD, FD_CLOEXEC)
+    }
+
     var isClosed: Bool { lock.withLock { closed } }
 
     /// Queues output in call order. A surface that stops reading closes the
@@ -85,6 +98,25 @@ final class DroneTerminalBridge: @unchecked Sendable {
             lock.withLock { pendingOutputBytes -= data.count }
             if !written { close() }
         }
+    }
+
+    /// Writes all of `data`, waiting while the program is busy, and returns
+    /// whether it was there to take it.
+    func writeAll(_ data: Data) async -> Bool {
+        await withCheckedContinuation { continuation in
+            outputQueue.async { [self] in
+                accepted.wait()
+                let written = send(data)
+                if !written { close() }
+                continuation.resume(returning: written)
+            }
+        }
+    }
+
+    /// Closes once everything written so far has been sent.
+    func finishWriting() async {
+        _ = await writeAll(Data())
+        close()
     }
 
     /// The next keystrokes from the surface, or nil once it is gone. Reading

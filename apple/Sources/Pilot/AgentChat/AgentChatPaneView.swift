@@ -30,15 +30,25 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
     /// Asks before Auto-approve turns on; tests replace the sheet.
     var confirmAutoApprove: @MainActor (ChatAgent) async -> Bool = { _ in false }
     private let attachmentButton = NSButton()
-    /// This chat always runs on this Mac; a Drone opens the agent's own
-    /// terminal interface beside it. ACP needs a byte-clean remote stdio
-    /// channel, which the Drone protocol does not have.
-    private(set) lazy var runTargetButton = DroneRunTargetButton(
-        workspace: { [weak self] in self?.pane.workspace },
-        selection: { .local },
-        onPick: { [weak self] in self?.runOnDrone($0) }
-    )
-    private var handoffTask: Task<Void, Never>?
+    private let drones = DroneStore.shared
+    /// Where this conversation's work runs. Claude's commands are routed;
+    /// another agent moves there with its conversation.
+    private(set) lazy var runTargetButton = {
+        let button = DroneRunTargetButton(
+            workspace: { [weak self] in self?.pane.workspace },
+            selection: { [weak self] in
+                guard let self else { return .local }
+                guard let target = session.remote?.target else { return session.agent.routesCommands ? pane.commandRoute : .local }
+                return target.isSmart ? .smart : .drone(target.id)
+            },
+            droneName: { [weak self] in self?.session.remote?.target.name ?? self?.pane.runTargetName },
+            onPick: { [weak self] in self?.run(on: $0) }
+        )
+        button.setAccessibilityIdentifier("agent-chat.run-target")
+        button.widthAnchor.constraint(lessThanOrEqualToConstant: 180).isActive = true
+        return button
+    }()
+    private var displayedTarget: AgentChatDroneTarget?
     private let attachmentStrip = AgentChatAttachmentStrip()
     private let composerStatus = NSTextField(wrappingLabelWithString: "")
     private let modelLabel = NSTextField(labelWithString: "")
@@ -218,14 +228,12 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         stopButton.target = self
         stopButton.action = #selector(stopClicked)
         stopButton.isHidden = true
-        let controls = NSStackView(views: [attachmentButton, runTargetButton, modelLabel, composerSpacer, spinner, conversationMenuButton,
+        let controls = NSStackView(views: [attachmentButton, modelLabel, composerSpacer, spinner, conversationMenuButton,
                                            modelPicker.trigger, stopButton, sendButton])
         controls.orientation = .horizontal
         controls.alignment = .centerY
         controls.spacing = 8
         composerControls = controls
-        runTargetButton.contentTintColor = AgentChatPalette.color(.textMuted)
-        runTargetButton.setAccessibilityIdentifier("agent-chat.run-target")
         for (control, size) in [(attachmentButton, NSSize(width: 28, height: 32)), (conversationMenuButton, NSSize(width: 18, height: 28)),
                                 (stopButton, NSSize(width: 28, height: 28)), (sendButton, NSSize(width: 32, height: 32))] as [(NSView, NSSize)] {
             control.widthAnchor.constraint(equalToConstant: size.width).isActive = true
@@ -464,9 +472,6 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         // Keep the provider and send action usable in narrow split panes.
         let compact = composerCard.bounds.width < 240 * scale
         composerSpacer.isHidden = compact
-        // The model name matters more than this shortcut in a narrow pane.
-        runTargetButton.isHidden = composerCard.bounds.width < 340 * scale
-        runTargetButton.showsTitle = composerCard.bounds.width >= 440 * scale
         autoApproveControl.update(compact: compact)
         spinner.isHidden = compact || (session.phase != .starting && session.phase != .prompting)
         if compactComposer != compact {
@@ -524,7 +529,12 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         attachmentStrip.update(session.attachments)
         attachmentStrip.isHidden = session.attachments.isEmpty
         let status = session.composerError ?? (session.isImportingAttachments ? "Adding attachments…"
-            : session.isPreparingPrompt ? "Preparing attachments…" : session.isChangingModel ? "Changing model…" : "")
+            : session.isPreparingPrompt ? "Preparing attachments…" : session.isChangingModel ? "Changing model…"
+            : remoteStatus ?? "")
+        if displayedTarget != session.remote?.target {
+            displayedTarget = session.remote?.target
+            runTargetButton.refresh()
+        }
         composerStatus.stringValue = status
         composerStatus.textColor = AgentChatPalette.color(session.composerError == nil ? .textMuted : .failure)
         composerStatus.isHidden = status.isEmpty
@@ -553,6 +563,13 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         renderPhase()
         renderApproval(force: false)
         renderTimeline()
+    }
+
+    /// A Drone keeps a turn going while its connection is down.
+    private var remoteStatus: String? {
+        guard let target = session.remote?.target else { return nil }
+        if session.phase.isRunning, drones.states[target.id]?.isConnected != true { return "Reconnecting to \(target.name)…" }
+        return session.remoteActivity
     }
 
     /// Stop, Steer / Queue, the composer chip, placeholders, and attachments.
@@ -779,34 +796,49 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         renderAndObserve()
     }
 
-    /// Clears the draft only once the Drone's agent has started with it.
-    private func runOnDrone(_ target: TerminalRunTarget) {
-        guard target != .local, handoffTask == nil else { return }
+    /// Shown in the window toolbar while this pane is selected, where a
+    /// terminal shows the same menu. The button outlives each toolbar view.
+    func makeToolbarView() -> NSView {
+        let toolbar = PilotToolbarGroups()
+        toolbar.setGroups([[runTargetButton]])
+        return toolbar
+    }
+
+    /// Sends the agent's commands to `choice`, or moves the whole agent there
+    /// when it cannot leave its commands to another Mac.
+    private func run(on choice: TerminalRunTarget) {
         onSelect?()
-        let draft = composer.string
-        session.draft = draft
-        session.composerError = nil
-        runTargetButton.isEnabled = false
-        handoffTask = Task { [weak self] in
-            guard let self else { return }
-            let result = await DroneRunTargets.handOff(
-                agent: session.agent, draft: draft, hasAttachments: !session.attachments.isEmpty, to: target, from: pane
-            )
-            handoffTask = nil
-            runTargetButton.isEnabled = true
-            guard !closed else { return }
-            switch result {
-            case .success(true):
-                if session.draft == draft { session.draft = "" }
-            case .success(false):
-                if !draft.isEmpty {
-                    session.composerError = "\(session.agent.displayName) opened on the Drone, but it can't take a first message. Paste your draft there."
-                }
-            case .failure(let failure):
-                session.composerError = failure.message
-            }
-            renderAndObserve()
+        let id: UUID
+        switch choice {
+        case .local:
+            if session.remote != nil { session.move(to: nil) }
+            DroneRunTargets.apply(nil, paneID: pane.id)
+            return renderAndObserve()
+        case .smart:
+            // Smart keeps the Drone that already has the project and the chat.
+            let current = session.remote?.target.id
+            guard let pick = current.flatMap({ drones.canRun(on: $0) ? $0 : nil }) ?? drones.smartCandidate(for: pane.workspace)?.id
+            else { return }
+            id = pick
+        case .drone(let chosen):
+            id = chosen
         }
+        if session.agent.routesCommands {
+            guard let record = drones.records.first(where: { $0.id == id }) else { return }
+            if session.remote != nil { session.move(to: nil) }
+            TerminalRunTargetStore.setSmart(choice == .smart, paneID: pane.id)
+            DroneRunTargets.apply((id, record.name), paneID: pane.id)
+            DroneUsageHistory.record(droneID: id, project: pane.workspace?.effectiveRootPath)
+        } else if let run = session.remote as? AgentChatDroneRun, run.target.id == id {
+            run.setSmart(choice == .smart)
+            session.saveRemote()
+        } else if let record = drones.records.first(where: { $0.id == id }) {
+            let target = AgentChatDroneTarget(id: id, name: record.name, isSmart: choice == .smart)
+            session.move(to: AgentChatDroneRun(paneID: pane.id, target: target, store: drones))
+            DroneUsageHistory.record(droneID: id, project: pane.workspace?.effectiveRootPath)
+        }
+        runTargetButton.refresh()
+        renderAndObserve()
     }
 
     /// On asks first (Cancel reverts the switch); off applies at once.

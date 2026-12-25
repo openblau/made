@@ -152,8 +152,8 @@ final class NativePaneLifecycleTests: XCTestCase {
         let terminal = Pane(kind: .terminal)
         defer { TerminalFastCommandStore.removeCommand(for: terminal.id) }
         let toolbar = TerminalFastCommandToolbarView(pane: terminal)
-        let field = try XCTUnwrap(toolbar.arrangedSubviews.first as? TerminalFastCommandToolbarField)
-        let actions = try XCTUnwrap(toolbar.arrangedSubviews.last as? TerminalFastCommandToolbarActions)
+        let field = toolbar.field
+        let actions = toolbar.actions
         let play = try XCTUnwrap(actions.subviews.first { $0.accessibilityIdentifier() == "terminal.fast-command.play" } as? NSButton)
         let stop = try XCTUnwrap(actions.subviews.first { $0.accessibilityIdentifier() == "terminal.fast-command.stop" } as? NSButton)
         let host = NSView(frame: NSRect(x: 0, y: 0, width: 500, height: 36))
@@ -167,7 +167,7 @@ final class NativePaneLifecycleTests: XCTestCase {
         field.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
         width.constant = 100
         host.layoutSubtreeIfNeeded()
-        XCTAssertTrue(toolbar.detachedViews.contains(field))
+        XCTAssertTrue(field.isHidden)
         XCTAssertTrue(play.isEnabled)
         for button in [play, stop] {
             XCTAssertTrue(button.isDescendant(of: toolbar))

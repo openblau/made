@@ -73,6 +73,8 @@ final class AgentChatSession {
     var config: ACPSessionConfig?
     var changingConfigOptionID: String?
     var pendingModel: PendingModel?
+    /// The permission mode of a chat that is being moved.
+    var pendingMode: String?
     /// Asks the user before an unrestricted mode is selected; the default refuses.
     @ObservationIgnored var confirmUnrestrictedMode: @MainActor (ChatAgent, ACPConfigOption.Choice) async -> Bool = { _, _ in false }
     /// Session-scoped "Auto-approve": while on, permission requests that offer
@@ -108,6 +110,19 @@ final class AgentChatSession {
     /// How long `steer(_:)` waits for the agent; injectable for tests.
     @ObservationIgnored var steerTimeout: Duration = .seconds(15)
     var draft = ""
+    /// The Drone this chat runs on; nil runs it on this Mac.
+    private(set) var remote: (any AgentChatRemote)?
+    /// What `remote` is doing for the chat, such as copying files.
+    private(set) var remoteActivity: String?
+    /// The conversation being moved, kept until its agent is ready elsewhere.
+    @ObservationIgnored private var movedTranscript: AgentTranscript?
+    /// The conversation as text, for an agent that could not load it. Sent
+    /// ahead of the next prompt.
+    @ObservationIgnored private var pendingContext: String?
+    /// A Drone that could not be reached when the user asked to leave it.
+    @ObservationIgnored private var unreachableRemote: ObjectIdentifier?
+    @ObservationIgnored private var isStopRequested = false
+    @ObservationIgnored private var heldNotices: [String] = []
 
     @ObservationIgnored private(set) var connection: ACPConnection?
     @ObservationIgnored private(set) var rootSessionID: String?
@@ -138,6 +153,7 @@ final class AgentChatSession {
         defaults: UserDefaults = .standard,
         resolveLaunch: @escaping LaunchResolver = AgentChatSession.loginShellLaunchResolver,
         attachmentDirectory: URL? = nil,
+        remote: (any AgentChatRemote)? = nil,
         now: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.paneID = paneID
@@ -147,6 +163,8 @@ final class AgentChatSession {
         self.resolveLaunch = resolveLaunch
         self.attachmentDirectory = attachmentDirectory ?? AgentChatAttachmentStore.directory(paneID: paneID)
         self.now = now
+        self.remote = remote
+        observeRemote()
     }
 
     var pendingPermission: ACPPermissionRequest? { permissionQueue.first }
@@ -234,6 +252,86 @@ final class AgentChatSession {
         self.connection = nil
         if phase.isRunning { phase = .idle }
         Task { await connection?.terminate() }
+    }
+
+    /// Continues this conversation on a Drone, or on this Mac with nil. The
+    /// agent stops here first; its files and conversation go along.
+    func move(to next: (any AgentChatRemote)?) {
+        guard phase != .prompting, !isPreparingPrompt else {
+            composerError = "Wait for this turn to finish, or stop it, before moving the chat."
+            return
+        }
+        composerError = nil
+        let previous = remote
+        let stopped = connection
+        let approvals = keepConfiguration()
+        shutDown()
+        if movedTranscript == nil, !transcript.items.isEmpty { movedTranscript = transcript }
+        guard let workingDirectory else {
+            settle(on: next)
+            phase = .needsSetup(.noWorkingDirectory)
+            return
+        }
+        generation += 1
+        let generation = generation
+        phase = .starting
+        lifecycleTask = Task {
+            await stopped?.terminate()
+            guard generation == self.generation else { return }
+            var returned = false
+            if let previous, AgentChatPaneStore.sessionHome(for: paneID, agent: agent, defaults: defaults) == previous.target.id,
+               unreachableRemote != ObjectIdentifier(previous) {
+                do {
+                    let result = try await previous.leave(
+                        agent: agent, workingDirectory: workingDirectory,
+                        sessionID: AgentChatPaneStore.sessionID(for: paneID, agent: agent, defaults: defaults)
+                    )
+                    guard generation == self.generation else { return }
+                    returned = result.canResume
+                    note(result.notice)
+                } catch {
+                    guard generation == self.generation else { return }
+                    unreachableRemote = ObjectIdentifier(previous)
+                    phase = .failed("This chat's latest work is still on \(previous.target.name): "
+                        + redactInline(error.localizedDescription) + " Choose \(next?.target.name ?? "Local") again to go on without it.")
+                    return
+                }
+            }
+            if returned { AgentChatPaneStore.setSessionHome(nil, for: paneID, agent: agent, defaults: defaults) }
+            settle(on: next)
+            if let approvals {
+                note("\(approvals) is off on \(next?.target.name ?? "this Mac") until you turn it on there.")
+            }
+            // A conversation that stayed behind goes on from what is shown here.
+            let home = AgentChatPaneStore.sessionHome(for: paneID, agent: agent, defaults: defaults)
+            await launch(generation: generation, workingDirectory: workingDirectory, resume: home == nil || home == next?.target.id)
+        }
+    }
+
+    private func settle(on next: (any AgentChatRemote)?) {
+        remote?.onActivity = nil
+        remoteActivity = nil
+        unreachableRemote = nil
+        remote = next
+        saveRemote()
+        observeRemote()
+    }
+
+    /// Call after changing `remote.target`.
+    func saveRemote() {
+        var target = remote?.target
+        target?.projectPath = workingDirectory
+        AgentChatPaneStore.setDrone(target, for: paneID, defaults: defaults)
+    }
+
+    private func observeRemote() {
+        remote?.onActivity = { [weak self] in self?.remoteActivity = $0 }
+    }
+
+    /// Shown once the chat is ready: replaying the conversation replaces
+    /// whatever the transcript holds before that.
+    private func note(_ text: String?) {
+        if let text { heldNotices.append(text) }
     }
 
     func restart() {
@@ -336,6 +434,10 @@ final class AgentChatSession {
     /// Encodes attachments off the main actor, then submits. A composer send
     /// clears the draft and attachments; a resend leaves them alone.
     private func prepareAndSubmit(text: String, media: [AgentChatAttachment], fromComposer: Bool) {
+        if let remote, media.contains(where: { !$0.isImage || agentInfo?.supportsImages != true }) {
+            composerError = "\(remote.target.name) can't open this attachment, because it stays on this Mac. Remove it, or choose Local."
+            return
+        }
         guard !media.isEmpty else { submit(text: text, media: [], blocks: [], fromComposer: fromComposer); return }
         let supportsImages = agentInfo?.supportsImages == true
         let generation = generation
@@ -371,24 +473,43 @@ final class AgentChatSession {
         lastSubmission = (text, media)
         phase = .prompting
         isTurnOpen = true
+        isStopRequested = false
         let barrier = barriers.makeToken()
         let generation = generation
         let agent = agent
         Task {
             do {
+                if let remote {
+                    do { try await remote.turnWillStart() } catch {
+                        guard generation == self.generation else { return }
+                        completeTurn(stopReason: nil, notice: "Not sent, because \(remote.target.name) doesn't have your latest files. "
+                            + redactInline(error.localizedDescription), failed: true)
+                        return
+                    }
+                    guard generation == self.generation else { return }
+                    guard !isStopRequested else {
+                        completeTurn(stopReason: "cancelled", notice: Self.stopNotice("cancelled"), failed: false)
+                        return
+                    }
+                }
                 let result = try await connection.request(
                     ACP.Method.prompt,
-                    params: ACP.promptParams(sessionID: rootSessionID, text: text, attachments: blocks),
+                    params: ACP.promptParams(sessionID: rootSessionID, text: text, attachments: blocks, context: pendingContext),
                     barrier: barrier
                 )
                 guard generation == self.generation, await barriers.wait(for: barrier), generation == self.generation
                 else { return }
+                pendingContext = nil
+                await bringChangesBack()
+                guard generation == self.generation else { return }
                 recordUsage(result, agent: agent)
                 let stopReason = result["stopReason"]?.stringValue.map { String($0.prefix(64)) }
                 completeTurn(stopReason: stopReason, notice: Self.stopNotice(stopReason), failed: false)
             } catch let error as ACPRemoteError {
                 guard generation == self.generation, await barriers.wait(for: barrier), generation == self.generation
                 else { return }
+                await bringChangesBack()
+                guard generation == self.generation else { return }
                 completeTurn(stopReason: nil, notice: redactInline(error.localizedDescription), failed: true)
             } catch {
                 guard generation == self.generation else { return }
@@ -401,6 +522,19 @@ final class AgentChatSession {
                 completeTurn(stopReason: nil, notice: notice, failed: notice != nil)
             }
         }
+    }
+
+    /// The turn stays open until its files are on this Mac.
+    private func bringChangesBack() async {
+        guard let remote else { return }
+        let generation = generation
+        var notice: String?
+        do { notice = try await remote.turnDidEnd() } catch {
+            notice = "The changes from this turn are still on \(remote.target.name) and come back with the next one. "
+                + redactInline(error.localizedDescription)
+        }
+        guard generation == self.generation, let notice else { return }
+        transcript.appendNotice(notice)
     }
 
     /// Runs once the prompt's barrier was reached: every notification the
@@ -427,6 +561,7 @@ final class AgentChatSession {
     /// `.agentStopped`.
     func cancelTurn() {
         guard phase == .prompting, let connection, let rootSessionID else { return }
+        isStopRequested = true
         let open = permissionQueue
         permissionQueue.removeAll()
         for request in open { resolveApproval(request.requestID, .agentStopped) }
@@ -561,16 +696,39 @@ final class AgentChatSession {
     // MARK: - Internals
 
     private func launch(generation: Int, workingDirectory: String, resume: Bool) async {
-        let resolution = await resolveLaunch(agent, workingDirectory)
-        guard generation == self.generation else { return }
-
+        let home = AgentChatPaneStore.sessionHome(for: paneID, agent: agent, defaults: defaults)
+        var workingDirectory = workingDirectory
+        var resume = resume
         let configuration: ACPConnection.LaunchConfiguration
-        switch resolution {
-        case .failure(let issue):
-            phase = .needsSetup(issue)
-            return
-        case .success(let resolved):
-            configuration = resolved
+        if let remote {
+            do {
+                let prepared = try await remote.prepare(
+                    agent: agent, workingDirectory: workingDirectory,
+                    sessionID: resume ? AgentChatPaneStore.sessionID(for: paneID, agent: agent, defaults: defaults) : nil,
+                    isHome: home == remote.target.id
+                )
+                guard generation == self.generation else { return }
+                configuration = prepared.configuration
+                workingDirectory = prepared.workingDirectory
+                resume = resume && prepared.canResume
+                note(prepared.notice)
+            } catch {
+                guard generation == self.generation else { return }
+                phase = (error as? ChatAgentSetupIssue).map(Phase.needsSetup) ?? .failed(redactInline(error.localizedDescription))
+                return
+            }
+        } else {
+            let resolution = await resolveLaunch(agent, workingDirectory)
+            guard generation == self.generation else { return }
+            resume = resume && home == nil
+            switch resolution {
+            case .failure(let issue):
+                phase = .needsSetup(issue)
+                return
+            case .success(var resolved):
+                if agent.routesCommands { resolved.environment.merge(CommandRouteTools.wrapper(paneID: paneID, base: resolved.environment)) { $1 } }
+                configuration = resolved
+            }
         }
 
         let connection = ACPConnection()
@@ -598,6 +756,7 @@ final class AgentChatSession {
             guard generation == self.generation else { return }
             let resumed = sessionResult != nil
             if sessionResult == nil {
+                if let movedTranscript { transcript = movedTranscript }
                 let hadTranscript = !transcript.items.isEmpty
                 let result = try await newSession(connection, info: info, workingDirectory: workingDirectory)
                 guard let sessionID = result["sessionId"]?.stringValue else {
@@ -608,7 +767,11 @@ final class AgentChatSession {
                 transcript.isReplaying = false
                 queuedPrompt = nil
                 AgentChatPaneStore.setSessionID(sessionID, for: paneID, agent: agent, defaults: defaults)
-                if hadTranscript {
+                pendingContext = movedTranscript.flatMap(AgentConversationText.render)
+                if pendingContext != nil {
+                    transcript.appendNotice("Continuing on \(remote?.target.name ?? "this Mac"). "
+                        + "\(agent.displayName) gets the conversation so far as text with your next message.")
+                } else if hadTranscript {
                     transcript.appendNotice("Started a new session. Earlier messages are not in the agent's context.")
                 }
                 sessionResult = result
@@ -622,11 +785,21 @@ final class AgentChatSession {
             } else {
                 applyConfiguration(sessionResult.flatMap(ACPSessionConfig.init))
             }
+            AgentChatPaneStore.setSessionHome(remote?.target.id, for: paneID, agent: agent, defaults: defaults)
+            movedTranscript = nil
+            for notice in heldNotices { transcript.appendNotice(notice) }
+            heldNotices = []
             phase = .ready
             applyPendingModel()
+            applyPendingMode()
         } catch let issue as ChatAgentSetupIssue {
             guard generation == self.generation else { return }
-            phase = .needsSetup(issue)
+            if let remote, case .loginRequired(let command) = issue {
+                phase = .needsSetup(.drone(message: "\(agent.displayName) needs you to sign in on \(remote.target.name). Run this there:",
+                                           command: command))
+            } else {
+                phase = .needsSetup(issue)
+            }
             await connection.terminate()
         } catch {
             guard generation == self.generation else { return }
@@ -908,6 +1081,10 @@ final class AgentChatSession {
         steeredItemKeys = []
         sendAgainNoticeKey = nil
         lastSubmission = nil
+        movedTranscript = nil
+        pendingContext = nil
+        pendingMode = nil
+        heldNotices = []
     }
 
     // MARK: Auto-approve

@@ -895,11 +895,16 @@ final class PilotGlassView: NSView, PilotAccessibilityRefreshable {
     }
 }
 
+/// Toolbar content that draws its own capsules, so the window's feature item
+/// must not add a bezel around all of it.
+@MainActor
+protocol PilotSelfBezeledToolbar: NSView {}
+
 /// Page toolbar content split into control groups. Segmented controls supply
 /// their own capsule; other groups receive a glass surface. The window's
 /// feature toolbar item drops its shared bezel when it hosts this view.
 @MainActor
-final class PilotToolbarGroups: NSStackView {
+final class PilotToolbarGroups: NSStackView, PilotSelfBezeledToolbar {
     static let capsuleHeight: CGFloat = 32
 
     init(trailingActions: Bool = false) {

@@ -215,7 +215,8 @@ struct LocalTerminalSession: PilotTerminalSession {
     func bootstrap(workingDirectory: String?) -> TerminalSessionBootstrap {
         .local(command: PersistentTerminalSession.bootstrapCommand(
             sessionName: persistentSessionName,
-            workingDirectory: workingDirectory
+            workingDirectory: workingDirectory,
+            paneID: identity.paneID
         ))
     }
 

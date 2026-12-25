@@ -3,6 +3,7 @@ import Foundation
 actor DroneWorkerService {
     private let transport: DroneLANTransport
     private let terminals: DroneTerminalEngine
+    private let pipes: DronePipeEngine
     private let workspaces: DroneWorkspaceRegistry
     private let jobs: DroneJobEngine
     private let tools: DroneJobToolEngine
@@ -146,6 +147,7 @@ actor DroneWorkerService {
                 _ = try? await harvest.discardUnharvested(workspaceId: record.workspaceId)
             }
         )
+        pipes = DronePipeEngine(directory: workspace)
         terminals = try DroneTerminalEngine(
             workspaces: [workspaceID: workspace],
             stateDirectory: stateDirectory.appendingPathComponent("terminals", isDirectory: true)
@@ -522,6 +524,7 @@ actor DroneWorkerService {
         agentJobOwners.removeAll(); activeScrubbers.removeAll()
         if !(await jobs.shutdown()) { storageHealthy = false; onAudit?("shutdown.incomplete") }
         outputPumps.cancelAll()
+        await pipes.closeAll()
         transport.stop()
         await terminals.shutdown()
     }
@@ -561,12 +564,14 @@ private extension DroneWorkerService {
     ) async {
         await cancelRevokedOperations(operations)
         await revokeAgentSessions(for: controllerID)
+        await pipes.closeAll(controllerID: controllerID)
         removeRevokedJobRecords(controllerID)
         for connection in connections { await terminals.disconnect(pairingID: controllerID, connectionID: connection.rawValue) }
     }
 
     func disconnectRevokedPermissions(controllerID: UUID, removed: DroneControllerPermissions) async {
         if removed.contains(.terminal) {
+            await pipes.closeAll(controllerID: controllerID)
             for connection in pairings.filter({ $0.value == controllerID }).map(\.key) {
                 outputPumps.cancel(connectionID: connection)
                 await terminals.disconnect(pairingID: controllerID, connectionID: connection.rawValue)
@@ -620,7 +625,7 @@ private extension DroneWorkerService {
             approvals.remove(id: id.rawValue)
             if let pairingID = pairings.removeValue(forKey: id) {
                 outputPumps.cancel(connectionID: id); detachAgentSessions(for: id)
-                Task { await terminals.disconnect(pairingID: pairingID, connectionID: id.rawValue) }
+                Task { await pipes.disconnect(id.rawValue); await terminals.disconnect(pairingID: pairingID, connectionID: id.rawValue) }
             }
         case .failed(let id, let failure):
             if let id { approvals.remove(id: id.rawValue) }
@@ -628,7 +633,7 @@ private extension DroneWorkerService {
             if failure == .storage { storageHealthy = false }
             if let id, let pairingID = pairings.removeValue(forKey: id) {
                 outputPumps.cancel(connectionID: id); detachAgentSessions(for: id)
-                Task { await terminals.disconnect(pairingID: pairingID, connectionID: id.rawValue) }
+                Task { await pipes.disconnect(id.rawValue); await terminals.disconnect(pairingID: pairingID, connectionID: id.rawValue) }
             }
         }
     }
@@ -647,6 +652,10 @@ private extension DroneWorkerService {
                 guard case .create(let body) = envelope.body, let key = envelope.idempotencyKey else {
                     throw DroneProtocolError.malformedMessage
                 }
+                if body.pipe != nil {
+                    try await handlePipe(envelope, connectionID: connectionID, pairingID: pairingID)
+                    return
+                }
                 if body.harness != nil {
                     try await handleAgentCreate(body, requestID: envelope.requestID, idempotencyKey: key, connectionID: connectionID, pairingID: pairingID)
                     return
@@ -661,6 +670,10 @@ private extension DroneWorkerService {
                 try await handleAgentSessionEnvelope(envelope, sessionID: sessionID, connectionID: connectionID, pairingID: pairingID)
                 return
             }
+            if await pipes.owns(envelope) {
+                try await handlePipe(envelope, connectionID: connectionID, pairingID: pairingID)
+                return
+            }
             try require(.terminal, controllerID: pairingID)
             try await handleTerminalSessionEnvelope(envelope, connectionID: connectionID, pairingID: pairingID)
         } catch {
@@ -671,6 +684,18 @@ private extension DroneWorkerService {
                 kind: .error, requestID: envelope.requestID, sessionID: envelope.sessionID,
                 idempotencyKey: envelope.idempotencyKey, body: .error(Self.makeErrorBody(error))
             ), on: connectionID)
+        }
+    }
+
+    /// A pipe runs any command, as a terminal does, so it needs the same permission.
+    func handlePipe(_ envelope: DroneEnvelope, connectionID: DroneConnectionID, pairingID: UUID) async throws {
+        try require(.terminal, controllerID: pairingID)
+        if envelope.kind == .create {
+            if machineGate.isDrainRequested || machineGate.status == .draining { throw DroneMachineGateError.draining }
+            onAudit?("pipe.accepted")
+        }
+        try await pipes.handle(envelope, controllerID: pairingID, connectionID: connectionID.rawValue) { [weak self] in
+            try await self?.send($0, on: connectionID)
         }
     }
 
@@ -1411,22 +1436,6 @@ private extension DroneWorkerService {
             DroneErrorBody(code: "invalidIdentifier", retryable: false)
         default: DroneErrorBody(code: "invalidState", retryable: false)
         }
-    }
-
-    static func loadBenchmarkSummary(from url: URL) -> DroneControlBenchmarkSummary? {
-        var info = stat()
-        guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == getuid(),
-              info.st_size > 0, info.st_size <= 16 * 1_024, let data = try? Data(contentsOf: url),
-              let summary = try? JSONDecoder().decode(DroneControlBenchmarkSummary.self, from: data)
-        else { return nil }
-        return summary
-    }
-
-    static func saveBenchmarkSummary(_ summary: DroneControlBenchmarkSummary, to url: URL) {
-        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        guard let data = try? encoder.encode(summary), data.count <= 16 * 1_024 else { return }
-        try? DroneFileSystem.ensurePrivateDirectory(url.deletingLastPathComponent())
-        try? DroneFileSystem.writeAtomically(data, to: url, mode: 0o600)
     }
 }
 

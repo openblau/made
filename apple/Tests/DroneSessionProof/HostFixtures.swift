@@ -41,7 +41,7 @@ enum TerminalFastCommandStore {
 enum PersistentTerminalSession {
     struct Runtime { let shellPID: pid_t?; let cursorVisible: Bool }
     static func hasPaneRuntimeSnapshot() -> Bool { fatalError("Local fallback") }
-    static func bootstrapCommand(sessionName: String, workingDirectory: String?) -> String? { fatalError("Local fallback") }
+    static func bootstrapCommand(sessionName: String, workingDirectory: String?, paneID: UUID?) -> String? { fatalError("Local fallback") }
     static func sendLiteral(_ text: String, sessionName: String) async -> Bool { fatalError("Local fallback") }
     static func sendKeys(_ keys: [String], sessionName: String) async -> Bool { fatalError("Local fallback") }
     static func foregroundActivity(

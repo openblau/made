@@ -129,54 +129,21 @@ extension DroneStore {
     }
 }
 
-// MARK: - Shell text
-
-enum DroneShellCommand {
-    static func quoted(_ text: String) -> String {
-        "'" + text.replacingOccurrences(of: "'", with: "'\"'\"'") + "'"
-    }
-
-    /// Drone shells start in the worker's workspace folder. Enter the project
-    /// there when a folder of the same name exists; otherwise stay put.
-    static func enterProject(rootPath: String?) -> String? {
-        guard let name = rootPath.map({ ($0 as NSString).lastPathComponent }),
-              !name.isEmpty, name != "/", name.utf8.count <= 255,
-              !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else { return nil }
-        let folder = quoted("./" + name)
-        return "[ -d \(folder) ] && cd \(folder)"
-    }
-}
-
-extension ChatAgent {
-    /// Starts this agent's own terminal interface, with `prompt` as its first
-    /// message when the CLI accepts one.
-    func terminalCommand(prompt: String) -> (command: String, includesPrompt: Bool) {
-        let executable = launchPlan.wrappedCLI?.name ?? launchPlan.executableName
-        // The text is typed into a shell, where Tab completes and other
-        // control characters act as keys.
-        let text = String(String.UnicodeScalarView(prompt
-            .replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\t", with: "    ")
-            .unicodeScalars.filter { $0 == "\n" || !CharacterSet.controlCharacters.contains($0) }))
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty else { return (executable, false) }
-        // A leading space keeps "-text" from being read as an option.
-        let argument = DroneShellCommand.quoted(text.hasPrefix("-") ? " " + text : text)
-        switch self {
-        case .claude, .codex, .cursor, .grok: return ("\(executable) \(argument)", true)
-        case .gemini: return ("\(executable) -i \(argument)", true)
-        case .kimi: return (executable, false)
-        }
-    }
-}
-
 // MARK: - Moving a pane
 
 @MainActor
 extension Pane {
     var runTarget: TerminalRunTarget {
-        guard terminalDestination.kind == .drone, let droneID = terminalDestination.droneID else { return .local }
-        return TerminalRunTargetStore.isSmart(paneID: self.id) ? .smart : .drone(droneID)
+        guard terminalDestination.kind == .drone, let id = terminalDestination.droneID else { return commandRoute }
+        return TerminalRunTargetStore.isSmart(paneID: self.id) ? .smart : .drone(id)
     }
+
+    var commandRoute: TerminalRunTarget {
+        guard let id = TerminalRunTargetStore.route(paneID: id)?.droneID else { return .local }
+        return TerminalRunTargetStore.isSmart(paneID: self.id) ? .smart : .drone(id)
+    }
+
+    var runTargetName: String? { terminalDestination.droneName ?? TerminalRunTargetStore.route(paneID: id)?.name }
 
     /// Moves this terminal to another destination. A local tmux session keeps
     /// running and is reattached when the pane returns to this Mac; a Drone
@@ -234,50 +201,71 @@ extension Pane {
 
 @MainActor
 enum DroneRunTargets {
-    /// Applies a choice from the Run On menu.
-    static func select(_ target: TerminalRunTarget, for pane: Pane, store: DroneStore = .shared) {
+    /// Applies a choice from the Run On menu. Only where the terminal's
+    /// commands run changes; its shell and any agent in it keep going here.
+    static func select(_ target: TerminalRunTarget, for pane: Pane, store: DroneStore = .shared, router: CommandRouter = .shared) {
         guard pane.kind == .terminal else { return }
-        let destination: TerminalDestination
+        let route: (droneID: UUID, name: String)?
         switch target {
         case .local:
-            destination = .local
+            route = nil
         case .smart:
             guard let choice = store.smartCandidate(for: pane.workspace) else { return }
-            destination = .drone(droneID: choice.id, name: choice.name)
+            route = (choice.id, choice.name)
         case .drone(let id):
             guard let record = store.records.first(where: { $0.id == id }) else { return }
-            destination = .drone(droneID: id, name: record.name)
+            route = (id, record.name)
         }
         let commit = { @MainActor in
+            // A pane opened as a Drone's own terminal becomes a local one.
+            if pane.terminalDestination.kind == .drone { pane.moveTerminal(to: .local) }
             TerminalRunTargetStore.setSmart(target == .smart, paneID: pane.id)
-            if pane.moveTerminal(to: destination) {
-                if let droneID = destination.droneID { Task { await start(pane, on: droneID) } }
-            } else {
-                NotificationCenter.default.post(name: .terminalDestinationDidChange, object: pane.id)
-            }
+            apply(route, paneID: pane.id, router: router)
+            guard let route else { return }
+            DroneUsageHistory.record(droneID: route.droneID, project: pane.workspace?.effectiveRootPath)
+            Task { await prepareShell(of: pane, name: route.name) }
         }
-        // Leaving this Mac keeps the local session, so only a Drone session
-        // that is about to close needs the busy check.
-        guard pane.terminalDestination.kind == .drone, pane.terminalDestination.ownership != destination.ownership else {
-            return commit()
-        }
+        guard pane.terminalDestination.kind == .drone else { return commit() }
         Task { await TerminalCloseConfirmation.perform(panes: [pane], confirm: confirmLeaving, action: commit) }
     }
 
-    /// Smart chooses again before a run when its Drone has gone away.
-    static func refreshSmartTarget(for pane: Pane, store: DroneStore = .shared) async {
-        guard pane.runTarget == .smart, let current = pane.terminalDestination.droneID, !store.canRun(on: current),
-              let choice = store.smartCandidate(for: pane.workspace), choice.id != current else { return }
-        if pane.moveTerminal(to: .drone(droneID: choice.id, name: choice.name)) { await start(pane, on: choice.id) }
+    /// Where one command from a pane goes, decided when it starts.
+    static func decide(paneID: UUID, store: DroneStore = .shared, router: CommandRouter = .shared) -> CommandRouteDecision {
+        guard var route = TerminalRunTargetStore.route(paneID: paneID) else { return .local }
+        if TerminalRunTargetStore.isSmart(paneID: paneID), !store.canRun(on: route.droneID), let choice = store.smartCandidate(for: nil) {
+            route = (choice.id, choice.name)
+            apply(route, paneID: paneID, router: router)
+        }
+        guard store.canRun(on: route.droneID) else {
+            return .refused("\(route.name) isn't available. Choose another Mac under Run on, or Local.")
+        }
+        guard store.supportsPipes(route.droneID) else {
+            return .refused("\(route.name) needs Drone 0.0.7 or later. Run this there: \(AgentChatDroneRun.updateCommand)")
+        }
+        let id = route.droneID
+        return .drone(CommandRouteTarget(id: id, name: route.name) { [weak store] in await store?.pipeClient(for: id) })
     }
 
-    private static func start(_ pane: Pane, on droneID: UUID) async {
-        let root = pane.workspace?.effectiveRootPath
-        guard (try? await pane.restoreTerminalSession()) != nil,
-              pane.terminalDestination.droneID == droneID else { return }
-        DroneUsageHistory.record(droneID: droneID, project: root)
-        guard let enter = DroneShellCommand.enterProject(rootPath: root) else { return }
-        _ = await pane.terminalSession.send(.bytes(Data((" " + enter + "\r").utf8)))
+    static func apply(_ route: (droneID: UUID, name: String)?, paneID: UUID, router: CommandRouter = .shared) {
+        TerminalRunTargetStore.setRoute(route, paneID: paneID)
+        router.setDestination(route?.name, paneID: paneID)
+        NotificationCenter.default.post(name: .terminalDestinationDidChange, object: paneID)
+    }
+
+    /// Terminals opened before Pilot could route have to load its helper once.
+    private static func prepareShell(of pane: Pane, name: String) async {
+        guard let session = pane.terminalSession as? LocalTerminalSession,
+              await PersistentTerminalSession.isMissing("PILOT_PANE", sessionName: session.persistentSessionName) else { return }
+        guard await session.foregroundActivity(unavailableActivity: .running) == .idle else {
+            let alert = NSAlert()
+            alert.messageText = "Restart What's Running in This Terminal"
+            alert.informativeText = "It started before this terminal could send commands to \(name), so its commands still run on this Mac. "
+                + "Quit it, then choose \(name) again. To continue a Claude conversation, run claude --continue."
+            if let window = NSApp.keyWindow { await alert.beginSheetModal(for: window) } else { alert.runModal() }
+            return
+        }
+        guard await session.send(.literal(CommandRouteTools.loadCommand(paneID: pane.id))), await session.send(.enter) else { return }
+        await PersistentTerminalSession.setEnvironment("PILOT_PANE", pane.id.uuidString.lowercased(), sessionName: session.persistentSessionName)
     }
 
     private static func confirmLeaving(_ panes: [Pane]) async -> Bool {
@@ -294,71 +282,6 @@ enum DroneRunTargets {
             return await alert.beginSheetModal(for: window) == .alertSecondButtonReturn
         }
         return alert.runModal() == .alertSecondButtonReturn
-    }
-
-    // MARK: Agent handoff
-
-    enum HandoffFailure: Error, Equatable {
-        case attachments, tooLong, unavailable(String), notStarted(String)
-
-        var message: String {
-            switch self {
-            case .attachments: "Attachments stay on this Mac. Remove them to run this on a Drone."
-            case .tooLong: "This message is too long to send to a Drone. Shorten it and try again."
-            case .unavailable(let name): "\(name) isn't available right now."
-            case .notStarted(let name): "Couldn't start the agent on \(name). Check the new terminal for details."
-            }
-        }
-    }
-
-    /// Opens a terminal on the chosen Drone beside a chat pane and starts the
-    /// same agent there. Returns whether the draft went with it.
-    static func handOff(
-        agent: ChatAgent, draft: String, hasAttachments: Bool, to target: TerminalRunTarget, from pane: Pane,
-        store: DroneStore = .shared
-    ) async -> Result<Bool, HandoffFailure> {
-        guard let workspace = pane.workspace else { return .failure(.unavailable("This workspace")) }
-        let drone: (id: UUID, name: String)
-        switch target {
-        case .local: return .success(false)
-        case .smart:
-            guard let choice = store.smartCandidate(for: workspace) else { return .failure(.unavailable("A Drone")) }
-            drone = (choice.id, choice.name)
-        case .drone(let id):
-            let name = store.records.first { $0.id == id }?.name ?? "That Drone"
-            guard store.canRun(on: id) else { return .failure(.unavailable(name)) }
-            drone = (id, name)
-        }
-        guard !hasAttachments else { return .failure(.attachments) }
-        return await openAgent(agent, draft: draft, on: drone, isSmart: target == .smart, in: workspace, beside: pane)
-    }
-
-    /// The handoff once a Drone is chosen.
-    static func openAgent(
-        _ agent: ChatAgent, draft: String, on drone: (id: UUID, name: String), isSmart: Bool,
-        in workspace: Workspace, beside pane: Pane,
-        provider: TerminalSessionProvider = .shared, defaults: UserDefaults = .standard
-    ) async -> Result<Bool, HandoffFailure> {
-        let root = workspace.effectiveRootPath
-        let launch = agent.terminalCommand(prompt: draft)
-        let command = [DroneShellCommand.enterProject(rootPath: root), launch.command].compactMap { $0 }.joined(separator: "; ")
-        guard command.utf8.count <= DroneTerminalConfiguration().maximumFastCommandBytes else { return .failure(.tooLong) }
-
-        let terminal = workspace.addPane(kind: .terminal, side: .right,
-                                         terminalDestination: .drone(droneID: drone.id, name: drone.name))
-        TerminalRunTargetStore.setSmart(isSmart, paneID: terminal.id, defaults: defaults)
-        // The chat pane is mounted, so its workspace lays out the new pane.
-        NotificationCenter.default.post(name: .terminalDestinationDidChange, object: pane.id)
-        guard (try? await provider.restore(pane: terminal)) != nil else { return .failure(.notStarted(drone.name)) }
-        let session = provider.session(for: terminal)
-        // A fast command interrupts whatever is running; let the shell's own
-        // startup files finish first.
-        for _ in 0..<25 where await session.foregroundActivity(unavailableActivity: .running) == .running {
-            try? await Task.sleep(for: .milliseconds(200))
-        }
-        guard await session.runFastCommand(command) else { return .failure(.notStarted(drone.name)) }
-        DroneUsageHistory.record(droneID: drone.id, project: root, defaults: defaults)
-        return .success(launch.includesPrompt)
     }
 }
 

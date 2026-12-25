@@ -13,6 +13,20 @@ enum TerminalRunTargetStore {
         set(smart ? true : nil, forKey: key("smart", paneID), defaults: defaults)
     }
 
+    /// The Drone that runs this terminal's commands. The terminal itself, and
+    /// any agent in it, stays on this Mac.
+    static func route(paneID: UUID, defaults: UserDefaults = .standard) -> (droneID: UUID, name: String)? {
+        guard let saved = defaults.stringArray(forKey: key("route", paneID)), saved.count == 2,
+              let id = UUID(uuidString: saved[0]) else { return nil }
+        return (id, saved[1])
+    }
+
+    static func setRoute(_ route: (droneID: UUID, name: String)?, paneID: UUID, defaults: UserDefaults = .standard) {
+        if let route { defaults.set([route.droneID.uuidString, route.name], forKey: key("route", paneID)) } else {
+            defaults.removeObject(forKey: key("route", paneID))
+        }
+    }
+
     /// Workers replay a create that repeats a request ID, so a pane that comes
     /// back to a Drone needs a new ID to get a new shell. A pane that never
     /// moved keeps using its own ID.
@@ -34,7 +48,7 @@ enum TerminalRunTargetStore {
     }
 
     static func remove(paneID: UUID, defaults: UserDefaults = .standard) {
-        for name in ["smart", "request", "parked"] { defaults.removeObject(forKey: key(name, paneID)) }
+        for name in ["smart", "route", "request", "parked"] { defaults.removeObject(forKey: key(name, paneID)) }
     }
 
     private static func set(_ value: Bool?, forKey key: String, defaults: UserDefaults) {

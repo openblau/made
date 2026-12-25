@@ -1306,6 +1306,41 @@ extension NativePilotWindowTests {
     }
 
     @MainActor
+    func testAgentChatShowsRunOnInTheWindowToolbar() async throws {
+        let fixture = try Fixture()
+        defer { fixture.cleanUp() }
+        fixture.store.addWorkingWorkspace()
+        let workspace = try XCTUnwrap(fixture.store.selectedWorkspace)
+        let chat = workspace.addPane(kind: .agentChat, side: .right)
+        workspace.selectedPaneID = chat.id
+        let controller = fixture.window(paneFactory: { pane, _ in
+            guard pane.kind == .agentChat else { return FixturePaneController() }
+            return AgentChatPaneViewController(pane: pane, session: AgentChatSession(
+                paneID: pane.id, agent: .kimi, workingDirectory: nil, defaults: fixture.defaults))
+        })
+        controller.featureToolbarFactory = { [weak controller] pane in
+            guard pane.kind == .agentChat else { return TerminalFastCommandToolbarView(pane: pane) }
+            return (controller?.paneController(for: pane) as? AgentChatPaneViewController)?.makeToolbarView()
+        }
+        let window = try XCTUnwrap(controller.window)
+        controller.showWindow(nil)
+        defer { window.orderOut(nil); controller.windowWillClose(Notification(name: NSWindow.willCloseNotification)) }
+        window.setContentSize(NSSize(width: 1440, height: 920))
+        let toolbar = try XCTUnwrap(window.toolbar)
+        let terminal = try XCTUnwrap(workspace.sortedPanes.first { $0.kind == .terminal })
+        // Away and back: the pane keeps its button while the toolbar view is replaced.
+        for pane in [chat, terminal, chat] {
+            workspace.selectedPaneID = pane.id
+            controller.refresh()
+            try await Task.sleep(for: .milliseconds(250))
+            let item = try XCTUnwrap(toolbar.visibleItems?.first { $0.itemIdentifier.rawValue == "cockpit.feature" })
+            XCTAssertFalse(item.isHidden)
+            XCTAssertFalse(item.isBordered, "The capsules must not sit inside another one")
+            XCTAssertEqual(item.view is TerminalFastCommandToolbarView, pane === terminal)
+        }
+    }
+
+    @MainActor
     func testNewWorkspaceFitsInTheSidebarToolbarAtMinimumSidebarWidth() async throws {
         let fixture = try Fixture()
         defer { fixture.cleanUp() }

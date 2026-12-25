@@ -47,9 +47,10 @@ final class SnapshotWorkbench {
         // Mount the destination before installing toolbar providers. Their
         // didSet refreshes must not rebuild the previous scene's toolbar.
         shell.select(selection)
-        shell.featureToolbarFactory = { pane in
+        shell.featureToolbarFactory = { [weak shell] pane in
             if pane.kind == .browser, let state = pane.browserState { return BrowserToolbarView(state: state) }
             if pane.kind == .terminal { return TerminalFastCommandToolbarView(pane: pane) }
+            if pane.kind == .agentChat { return (shell?.paneController(for: pane) as? AgentChatPaneViewController)?.makeToolbarView() }
             return nil
         }
         frame.layoutSubtreeIfNeeded()
