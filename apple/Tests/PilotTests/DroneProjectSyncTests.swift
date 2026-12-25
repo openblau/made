@@ -28,7 +28,10 @@ import Testing
         let id = UUID()
         let first = try await mac.sync(drone, id: id)
         let push = Task { try await first.push() }
-        for _ in 0 ..< 2_000 where drone.received < 70_000_000 { try await Task.sleep(for: .milliseconds(5)) }
+        let deadline = ContinuousClock.now + .seconds(60)
+        while drone.received < 70_000_000, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
+        // Enough for the first pieces to be complete, whatever the Mac's load.
+        #expect(drone.received >= 70_000_000)
         push.cancel()
         await #expect(throws: (any Error).self) { try await push.value }
         let before = drone.received

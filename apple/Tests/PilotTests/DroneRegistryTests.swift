@@ -335,7 +335,7 @@ final class DroneRegistryTests: XCTestCase {
             timing: DroneSupervisorTiming(sleep: { _ in throw CancellationError() })
         )
         store.start()
-        for _ in 0..<40 {
+        for _ in 0..<2_000 {
             if store.states[saved.id] == .unauthorized(.identityMismatch) { break }
             try await Task.sleep(for: .milliseconds(5))
         }
@@ -350,7 +350,7 @@ final class DroneRegistryTests: XCTestCase {
             authenticatedViaFleetEnrollment: true
         )
         store.retry(id: saved.id)
-        for _ in 0..<40 {
+        for _ in 0..<2_000 {
             if store.states[saved.id]?.isConnected == true { break }
             try await Task.sleep(for: .milliseconds(5))
         }

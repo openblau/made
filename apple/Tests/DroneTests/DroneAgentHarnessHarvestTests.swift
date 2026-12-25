@@ -1338,6 +1338,9 @@ private final class DetachedProcessTmuxStub: DroneAgentTmuxControlling, @uncheck
         process.standardOutput = outputPipe
         process.standardError = outputPipe
         process.standardInput = inputPipe
+        // waitUntilExit() on a background queue can miss the exit and never return.
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
         do { try process.run() } catch { throw DroneAgentHarnessError.tmuxLaunchFailed(status: -1) }
         try? outputPipe.fileHandleForWriting.close()
 
@@ -1364,7 +1367,7 @@ private final class DetachedProcessTmuxStub: DroneAgentTmuxControlling, @uncheck
                     self?.lock.withLock { self?.sessions[sessionName]?.output.append(chunk) }
                 } else if bytesRead < 0, errno == EINTR { continue } else { break }
             }
-            process.waitUntilExit()
+            exited.wait()
             let code = process.terminationStatus
             self?.lock.withLock {
                 self?.sessions[sessionName]?.isRunning = false
