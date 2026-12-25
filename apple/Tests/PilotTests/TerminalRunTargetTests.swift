@@ -116,20 +116,186 @@ struct TerminalRunTargetTests {
         #expect(returned.persistentSessionName == local.persistentSessionName)
     }
 
-    @Test("The menu lists Local, Smart, then every Drone")
-    func menuContents() throws {
+    @Test("The dropdown lists Local, Smart, then every Drone")
+    func dropdownContents() throws {
         let store = DroneStore.isolated()
         _ = try store.addManual(name: "mini-a", host: "192.0.2.1", port: "7777")
         _ = try store.addManual(name: "mini-b", host: "192.0.2.2", port: "7777")
         var picked: TerminalRunTarget?
         let button = DroneRunTargetButton(store: store, workspace: { nil }, selection: { .local }, onPick: { picked = $0 })
-        let items = button.targetItems()
-        #expect(items.map(\.title) == ["Local", "Smart — No Drone Available", "", "mini-a — Offline", "mini-b — Offline"])
-        #expect(items[0].state == .on && items[1].state == .off)
-        #expect(items.compactMap { $0 as? ShellMenuItem }.map { $0.validateMenuItem($0) } == [true, false, false, false])
-        (items[0] as? ShellMenuItem)?.perform()
-        #expect(picked == .local)
+        let list = button.list
+        #expect(list.sections.map(\.title) == ["This Mac", "Automatic", "Offline"])
+        #expect(list.rows.map(\.title) == ["Local", "Smart", "mini-a", "mini-b"])
+        #expect(list.rows.map(\.isCurrent) == [true, false, false, false])
+        #expect(list.rows.map(\.isEnabled) == [true, false, false, false])
+        #expect(list.rows[1].note == "No Drone Available")
+        let window = NSWindow(contentRect: NSRect(x: 200, y: 200, width: 300, height: 60), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        window.contentView?.addSubview(button)
+        button.frame = NSRect(x: 10, y: 20, width: 100, height: 22)
+        window.orderFront(nil)
+        button.performClick(nil)
+        let picker = try #require(button.popover?.contentViewController as? DroneRunTargetPicker)
+        #expect(button.popover?.isShown == true && picker.rowViews.count == 4)
+        #expect(picker.rowViews[0].accessibilityPerformPress())
+        #expect(picked == .local && button.popover == nil)
         #expect(button.itemTitle(at: 0) == "Local")
+    }
+
+    private func sampleList(jobs: Int = 3) -> DroneRunTargetList {
+        func drone(_ name: String, jobs: Int = 0, note: String? = nil, current: Bool = false, enabled: Bool = true) -> DroneRunTargetList.Row {
+            .init(target: .drone(Self.sampleIDs[name]!), title: name, note: note, jobs: jobs, isCurrent: current, isEnabled: enabled)
+        }
+        return DroneRunTargetList(sections: [
+            .init(title: "This Mac", symbol: "laptopcomputer", rows: [.init(target: .local, title: "Local")]),
+            .init(title: "Automatic", symbol: "sparkles", rows: [.init(target: .smart, title: "Smart", detail: "mini-m6-02")]),
+            .init(title: "Drones", symbol: "macmini", rows: [
+                drone("mini-m6-01", jobs: jobs, current: true), drone("mini-m6-02"), drone("mini-m6-03", jobs: 12),
+                drone("mini-m6-04", note: "Draining", enabled: false),
+            ]),
+            .init(title: "Offline", symbol: "wifi.slash", rows: [drone("mini-m4-01", enabled: false)]),
+        ])
+    }
+    private static let sampleIDs = Dictionary(uniqueKeysWithValues: ["mini-m6-01", "mini-m6-02", "mini-m6-03", "mini-m6-04", "mini-m4-01"]
+        .map { ($0, UUID()) })
+
+    @Test("Typing filters the dropdown, and the arrows and Return choose")
+    func dropdownKeyboard() throws {
+        var (picked, dismissed, added, jobs): ([TerminalRunTarget], Int, Int, Int) = ([], 0, 0, 3)
+        let picker = DroneRunTargetPicker(content: { sampleList(jobs: jobs) }, onPick: { picked.append($0) }, onAdd: { added += 1 })
+        picker.onDismiss = { dismissed += 1 }
+        _ = picker.view
+        func press(_ selector: Selector) { #expect(picker.control(picker.field, textView: NSTextView(), doCommandBy: selector)) }
+        func type(_ text: String) {
+            picker.field.stringValue = text
+            picker.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
+        }
+        func highlighted() -> String? { picker.rowViews.first(where: \.isHighlighted)?.row?.title }
+        #expect(picker.rowViews.count == 7 && picker.headings.count == 4 && highlighted() == nil)
+        press(#selector(NSResponder.insertNewline(_:)))
+        #expect(picked.isEmpty)
+
+        // Drones that can't take a command are skipped.
+        for name in ["Local", "Smart", "mini-m6-01", "mini-m6-02", "mini-m6-03", nil, "Local"] {
+            press(#selector(NSResponder.moveDown(_:)))
+            #expect(highlighted() == name)
+            #expect(picker.addRow.isHighlighted == (name == nil))
+        }
+        // A changed count redraws the row it is on and keeps the highlight.
+        let row = picker.rowViews[2]
+        jobs = 1
+        picker.refresh()
+        #expect(picker.rowViews[2] === row && row.row?.jobs == 1 && highlighted() == "Local")
+        #expect(row.accessibilityLabel() == "mini-m6-01, 1 job running")
+
+        let height = picker.preferredContentSize.height
+        type("M6 03")
+        #expect(picker.rowViews.map { $0.row?.title } == ["mini-m6-03"] && highlighted() == "mini-m6-03")
+        #expect(picker.preferredContentSize.height < height)
+        press(#selector(NSResponder.insertNewline(_:)))
+        #expect(picked == [.drone(try #require(Self.sampleIDs["mini-m6-03"]))] && dismissed == 1)
+        type("nothing")
+        #expect(picker.rowViews.isEmpty)
+        press(#selector(NSResponder.insertNewline(_:)))
+        #expect(picked.count == 1)
+        press(#selector(NSResponder.cancelOperation(_:)))
+        #expect(dismissed == 2 && picker.addRow.accessibilityPerformPress() && added == 1)
+        type("mini-m4")
+        #expect(!picker.rowViews[0].accessibilityPerformPress() && picked.count == 1)
+    }
+
+    @Test("The dropdown draws in light and dark", arguments: [NSAppearance.Name.aqua, .darkAqua])
+    func dropdownRenders(name: NSAppearance.Name) async throws {
+        let picker = DroneRunTargetPicker(content: { sampleList() }, onPick: { _ in }, onAdd: {})
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: NSSize(width: 100, height: 100)),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.appearance = NSAppearance(named: name)
+        defer { window.close() }
+        window.contentView = picker.view
+        window.setContentSize(picker.preferredContentSize)
+        picker.view.frame.size = picker.preferredContentSize
+        picker.rowViews[3].isHighlighted = true
+        #expect(picker.addRow.frame.maxY < picker.view.bounds.maxY)
+        let png = try await SnapshotCapture.png(window)
+        Attachment.record(png, named: "run-target-dropdown-\(name.rawValue).png")
+    }
+
+    @Test("A copy's percentage changes in place, without moving anything", arguments: ["mini-m6-01", "Smart"])
+    func percentageKeepsItsSpace(name: String) throws {
+        let folder = NSTemporaryDirectory() + "pilot-\(UUID().uuidString)"
+        let workspace = Workspace(name: "powder"); workspace.rootPath = folder
+        let drone = "mini-\(UUID().uuidString.prefix(5))"
+        let button = DroneRunTargetButton(store: .isolated(), workspace: { workspace }, selection: { name == "Smart" ? .smart : .drone(UUID()) },
+                                          droneName: { drone }, onPick: { _ in })
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 60), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close(); DroneCopyStatus.shared.set(nil, drone: drone, root: folder) }
+        window.contentView?.addSubview(button)
+        func show(_ percent: Int?) -> NSRect {
+            DroneCopyStatus.shared.set(percent.map { DroneCopyProgress(sent: $0 * 1_000, total: 100_000) }, drone: drone, root: folder)
+            button.frame = NSRect(origin: NSPoint(x: 10, y: 20), size: button.intrinsicContentSize)
+            button.layoutSubtreeIfNeeded()
+            return button.percentage.frame
+        }
+        #expect(show(nil).width == 0 && button.percentage.isHidden)
+        let idle = button.frame.width
+        let place = show(3)
+        let (width, item) = (button.frame.width, button.menu?.items.first)
+        #expect(!button.percentage.isHidden && width > idle && width <= DroneRunTargetButton.maximumWidth)
+        #expect(button.bounds.contains(place) && button.percentage.value == 3)
+        for percent in [11, 48, 99, 27] {
+            #expect(show(percent) == place && button.frame.width == width)
+            #expect(button.menu?.items.first === item && button.percentage.value == percent)
+        }
+        #expect((button.accessibilityValue() as? String)?.hasSuffix("\(drone) · 27%") == true)
+        // Clicking the number opens the menu too.
+        #expect(button.hitTest(NSPoint(x: button.frame.minX + place.midX, y: button.frame.midY)) === button)
+        _ = show(nil)
+        #expect(button.percentage.isHidden && button.frame.width == idle)
+    }
+
+    @Test("A terminal's header names the Drone it runs on, right after the title")
+    func headerBadge() async throws {
+        let pane = Pane(kind: .terminal)
+        defer { TerminalRunTargetStore.remove(paneID: pane.id) }
+        let tab = PilotPaneTab(pane: pane, payload: WorkspacePaneDragPayload(
+            paneID: pane.id, sourceWorkspaceID: UUID(), projectID: UUID(), sourceSurface: .main
+        ))
+        func label(_ id: String) throws -> NSTextField {
+            @MainActor func all(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(all) }
+            return try #require(all(tab).first { $0.accessibilityIdentifier() == id } as? NSTextField)
+        }
+        let (title, badge, status) = (try label("pane.title"), try label("pane.drone"), try label("pane.status"))
+        func resize(_ width: CGFloat) {
+            tab.frame = NSRect(x: 0, y: 0, width: width, height: PilotPaneTab.preferredHeight)
+            tab.needsLayout = true
+            tab.layoutSubtreeIfNeeded()
+        }
+        func frame(_ view: NSView) -> NSRect { view.convert(view.bounds, to: tab) }
+        tab.updateStatus(agentName: "Claude", isDirty: true)
+        resize(460)
+        #expect(badge.isHiddenOrHasHiddenAncestor)
+
+        let route = (droneID: UUID(), name: "mini-m6-01")
+        DroneRunTargets.apply(route, paneID: pane.id, router: CommandRouter { _ in .local })
+        resize(460)
+        #expect(!badge.isHiddenOrHasHiddenAncestor && badge.stringValue == "mini-m6-01")
+        #expect(title.stringValue == pane.tabTitle && tab.accessibilityLabel()?.contains("mini-m6-01") == true)
+        let gap = frame(badge).minX - frame(title).maxX
+        #expect(gap > 0 && gap < 24, "The badge sits beside the title: \(gap)")
+        #expect(!status.isHidden && frame(status).minX > frame(badge).maxX)
+        let png = try await SnapshotCapture.png(tab)
+        Attachment.record(png, named: "terminal-drone-badge.png")
+
+        // In a narrow split the status goes first; the title stays whole.
+        let whole = title.frame.width
+        resize(260)
+        #expect(status.isHidden && !badge.isHiddenOrHasHiddenAncestor && title.frame.width == whole)
+
+        DroneRunTargets.apply(nil, paneID: pane.id, router: CommandRouter { _ in .local })
+        #expect(badge.isHiddenOrHasHiddenAncestor)
     }
 
     @Test("The terminal toolbar asks for its full width even while its field is hidden")

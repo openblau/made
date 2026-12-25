@@ -119,6 +119,14 @@ final class DroneSettingsIntegrationTests: XCTestCase {
             descendants(of: row).compactMap { $0 as? NSTextField }.contains { $0.stringValue == text && !$0.isHiddenOrHasHiddenAncestor }
         }
         XCTAssertTrue(contains("drone pair", controller.view))
+        let update = "brew update && brew install joeblau/hb/drone && drone setup --yes --no-pair"
+        XCTAssertTrue(contains(update, controller.view))
+        let board = NSPasteboard.general
+        let previous = board.string(forType: .string)
+        try button("Copy Update Command", controller.view).performClick(nil)
+        XCTAssertEqual(board.string(forType: .string), update)
+        board.clearContents()
+        if let previous { board.setString(previous, forType: .string) }
         XCTAssertTrue(contains("Needs approval", first))
         XCTAssertFalse(contains(records[0].name, first))
         try button("Pair Again", first).performClick(nil)

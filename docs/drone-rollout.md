@@ -55,6 +55,13 @@ with that Pilot. There are no codes to compare and nothing to approve. The token
 what proves the pairing, so treat it as a secret. On an existing Drone, let active
 jobs finish first, because the worker restarts. Requires Drone 0.0.6 or later.
 
+To update a Drone that is already paired, click **Copy Update Command** in the same
+place and run it there. It keeps the pairings and settings:
+
+```bash
+brew update && brew install joeblau/hb/drone && drone setup --yes --no-pair
+```
+
 A Drone pane that is waiting for access offers the same command, and opens its
 terminal once the Drone allows it.
 
@@ -275,7 +282,11 @@ print secrets, and bounded output is not automatic redaction.
 
 The window toolbar has a **Run on** menu while a terminal or Agent Chat pane is
 selected: Local (the default), Smart, then every paired Drone. Offline and
-draining Drones are listed but cannot be chosen.
+draining Drones are listed but cannot be chosen. Type to filter the list.
+
+The number beside a Drone counts the jobs this Mac knows about: commands and
+chats Pilot is running there, plus a fleet job the Drone reports. Drones do not
+report commands sent by another Mac.
 
 The menu decides where commands run, not where the terminal is. The shell, its
 history, and any agent in it stay on this Mac. Requires Drone 0.0.7 or later and

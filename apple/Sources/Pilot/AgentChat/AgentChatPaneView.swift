@@ -45,7 +45,7 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
             onPick: { [weak self] in self?.run(on: $0) }
         )
         button.setAccessibilityIdentifier("agent-chat.run-target")
-        button.widthAnchor.constraint(lessThanOrEqualToConstant: 180).isActive = true
+        button.widthAnchor.constraint(lessThanOrEqualToConstant: DroneRunTargetButton.maximumWidth).isActive = true
         return button
     }()
     private var displayedTarget: AgentChatDroneTarget?
