@@ -438,6 +438,7 @@ extension DroneWorkerService {
             if case .toolRun(let request) = envelope.body, request.envReferences?.isEmpty == false { return [.jobs, .agent] }
             return .jobs
         case .toolDiff, .toolSync: return .git
+        case .toolRead, .toolEdit: return .files
         default: return nil
         }
     }
@@ -504,6 +505,119 @@ extension DroneWorkerService {
         toolHistoryOrder.removeAll { toolOperations[$0] == nil }
     }
 
+    @discardableResult
+    func drain() -> DroneMachineStateSnapshot {
+        let snapshot = machineGate.drain(); onAudit?("machine.draining"); broadcastMachineHeartbeat(); return snapshot
+    }
+
+    func announceRestart() async throws {
+        guard machineGate.isDrainRequested else { throw DroneWorkerError.invalidArguments }
+        let hint = currentMachineHeartbeatEnvelope(restarting: true)
+        for connection in Array(pairings.keys) { try? await send(hint, on: connection) }
+    }
+
+    @discardableResult
+    func resume() -> DroneMachineStateSnapshot {
+        let snapshot = machineGate.resume(); onAudit?("machine.resumed"); broadcastMachineHeartbeat(); return snapshot
+    }
+
+    func activitySummary() async -> DroneActivitySummary {
+        let counts = await terminals.activityCounts()
+        let activeAgents = agentSessions.values.count { !$0.finalized }
+        return DroneActivitySummary(
+            runningJobs: jobs.runningJobCount + activeAgents, liveTerminals: counts.live,
+            attachedTerminals: counts.attached, recentOutput: counts.recentOutput
+        )
+    }
+
+    func connectedControllerIDs() -> [UUID] { Array(Set(pairings.values)).sorted { $0.uuidString < $1.uuidString } }
+    func pairingProgress() -> [UUID: DronePairingProgress] { approvals.approved.mapValues(\.progress) }
+    func machineStateSnapshot() -> DroneMachineStateSnapshot { machineGate.snapshot() }
+
+    func applyDevicePolicy(port: UInt16, instance: String, metadata: DroneBonjourMetadata) {
+        let policy = DevicePolicy.load(.drone)
+        if lastPolicyDigest != policy.digest {
+            let previous = effectiveDevicePolicy
+            effectiveDevicePolicy = policy
+            let removed = Self.managedPermissions(previous).subtracting(Self.managedPermissions(policy))
+            for controller in controllerGrants.keys {
+                let affected = revokeLocalPermissionsSynchronously(controllerID: controller, removed: removed)
+                if !removed.isEmpty || previous.allows("allow_pipes") && !policy.allows("allow_pipes") {
+                    Task {
+                        await applyManagedRevocation(controller: controller, removed: removed, operations: affected, closePipes: !policy.allows("allow_pipes"))
+                    }
+                }
+            }
+            lastPolicyDigest = policy.digest
+            transport.updatePolicyMetadata(managedBy: policy.managedBy, digest: policy.digest)
+            onAudit?("policy." + policy.digest)
+        }
+        let listen = policy.allows("allow_remote_access") && policy.allows("allow_lan_listener")
+            && !policy.requirements.contains("require_post_quantum")
+        let advertise = policy.allows("allow_bonjour")
+        if appliedListenerPolicy != [listen, advertise] {
+            appliedListenerPolicy = [listen, advertise]
+            if listen {
+                transport.startListening(port: port, bonjourInstanceID: advertise ? instance : nil, bonjourMetadata: metadata)
+            } else {
+                transport.stop()
+                listenerReady = false
+                listeningPort = nil
+            }
+        }
+        for (id, controller) in pairings {
+            if !permittedController(controller, policy: policy) || !permittedPath(id, policy: policy) { transport.disconnect(id) }
+        }
+    }
+
+    func permittedController(_ id: UUID, policy: DevicePolicy) -> Bool {
+        guard policy.allows("allow_remote_access"), !policy.requirements.contains("require_post_quantum") else { return false }
+        guard policy.allowlists["allowed_controller_keys"] != nil else { return true }
+        guard let key = try? pairingStore.pinnedKey(for: DronePeerID(rawValue: id)) else { return false }
+        return policy.allows(key.rawRepresentation.base64EncodedString(), in: "allowed_controller_keys")
+    }
+
+    private func permittedPath(_ connection: DroneConnectionID, policy: DevicePolicy) -> Bool {
+        !policy.requirements.contains("require_tailnet_only") || transport.routeSnapshot(for: connection)?.tailscalePathHint?.matchedPeerIP == true
+    }
+
+    func enforceControlPolicy(_ envelope: DroneEnvelope, controller: UUID, connection: DroneConnectionID) throws {
+        switch envelope.kind {
+        case .input, .output, .acknowledge, .ack, .resize, .benchmarkProbe: return
+        default: break
+        }
+        let policy = DevicePolicy.load(.drone)
+        guard permittedController(controller, policy: policy), permittedPath(connection, policy: policy) else { throw DroneProtocolError.unauthorized }
+        let permissions = Self.managedPermissions(policy)
+        if let required = Self.toolPermission(for: envelope), !required.isSubset(of: permissions) { throw DroneProtocolError.unauthorized }
+        if let workspace = envelope.lease?.workspaceID, policy.allowlists["allowed_workspace_roots"] != nil {
+            let root = try workspaces.root(for: workspace)
+            guard policy.allows(root.resolvingSymlinksInPath().path, in: "allowed_workspace_roots") else { throw DroneProtocolError.unauthorized }
+        }
+        switch envelope.body {
+        case .create(let create):
+            guard policy.allows("allow_remote_access"), create.pipe == nil || policy.allows("allow_pipes"),
+                  create.envReferences?.isEmpty != false || policy.allows("allow_secrets_injection"),
+                  create.harness.map({ policy.allows("allow_agent_capability") && policy.allows($0, in: "allowed_harnesses") }) ?? true else {
+                throw DroneProtocolError.unauthorized
+            }
+            if policy.allowlists["allowed_workspace_roots"] != nil {
+                let root = try workspaces.root(for: create.workspaceID, workspaceKey: create.workspaceKey)
+                guard policy.allows(root.resolvingSymlinksInPath().path, in: "allowed_workspace_roots") else { throw DroneProtocolError.unauthorized }
+            }
+        case .toolRun(let run) where run.envReferences?.isEmpty == false:
+            guard policy.allows("allow_secrets_injection") else { throw DroneProtocolError.unauthorized }
+        default: break
+        }
+    }
+
+    static func managedPermissions(_ policy: DevicePolicy) -> DroneControllerPermissions {
+        let permissions: [(String, DroneControllerPermissions)] = [("terminal", .terminal), ("jobs", .jobs), ("git", .git), ("files", .files), ("agent", .agent)]
+        return permissions.reduce(into: []) { result, item in
+            if policy.allows(item.0, in: "allowed_permissions") && (item.1 != .agent || policy.allows("allow_agent_capability")) { result.insert(item.1) }
+        }
+    }
+
     func handleRequestToolLease(
         _ envelope: DroneEnvelope,
         connectionID: DroneConnectionID,
@@ -524,9 +638,11 @@ extension DroneWorkerService {
             onAudit?("toolLease.broker.denied")
             throw DroneProtocolError.unauthorized
         }
+        let policy = DevicePolicy.load(.drone)
+        guard policy.allows("allow_remote_access") else { throw DroneProtocolError.unauthorized }
         let effectiveToolGrants = (controllerGrants[pairingID] ?? [])
             .intersection(permissionCeiling)
-            .intersection(DroneControllerPermissions.toolPermissions)
+            .intersection(DroneControllerPermissions.toolPermissions).intersection(Self.managedPermissions(policy))
         let granted: DroneControllerPermissions
         if request.permissions == ["all"] {
             // `.all` strictly excludes `.agent`; owner opt-in is required explicitly.
@@ -545,7 +661,8 @@ extension DroneWorkerService {
             onAudit?("toolLease.broker.denied")
             throw DroneProtocolError.unauthorized
         }
-        let lifetime = request.lifetimeSeconds ?? 300
+        let requestedLifetime = request.lifetimeSeconds ?? 300
+        let lifetime = min(requestedLifetime, policy.maxToolLeaseSeconds.map(Double.init) ?? requestedLifetime)
         let maxLifetime = granted.contains(.agent)
             ? DroneToolLeaseRegistry.maximumAgentLifetime
             : DroneToolLeaseRegistry.maximumLifetime
@@ -1143,14 +1260,15 @@ extension DroneWorkerService {
 }
 
 extension DroneWorkerService {
+    func require(_ permission: DroneControllerPermissions, controllerID: UUID) throws {
+        guard controllerGrants[controllerID]?.contains(permission) == true, Self.managedPermissions(effectiveDevicePolicy).contains(permission) else {
+            onAudit?("authorization.failed"); throw DroneProtocolError.unauthorized
+        }
+    }
+
     func syncedWorkspaceSummaries() async -> [DroneControlSyncedWorkspace] {
         await syncEngine.syncedWorkspaces.values.sorted { $0.workspaceId < $1.workspaceId }.prefix(64)
             .map { DroneControlSyncedWorkspace(workspaceId: $0.workspaceId, tip: $0.tip, syncedAt: $0.syncedAt) }
     }
 
-    func require(_ permission: DroneControllerPermissions, controllerID: UUID) throws {
-        guard controllerGrants[controllerID]?.contains(permission) == true else {
-            onAudit?("authorization.failed"); throw DroneProtocolError.unauthorized
-        }
-    }
 }
