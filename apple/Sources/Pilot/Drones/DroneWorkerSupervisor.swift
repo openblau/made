@@ -1014,7 +1014,10 @@ final class DroneWorkerSupervisor {
         onUpdate(droneID)
     }
 
-    nonisolated private static func validateIncoming(_ envelope: DroneEnvelope) throws {
+}
+
+private extension DroneWorkerSupervisor {
+    nonisolated static func validateIncoming(_ envelope: DroneEnvelope) throws {
         if envelope.kind == .heartbeat, case .heartbeat(let heartbeat) = envelope.body {
             try heartbeat.validate()
             return
@@ -1033,7 +1036,7 @@ final class DroneWorkerSupervisor {
         }
     }
 
-    nonisolated private static func issue(for error: any Error) -> DroneConnectionIssue {
+    nonisolated static func issue(for error: any Error) -> DroneConnectionIssue {
         if let error = error as? DroneTransportError { return error.issue }
         if let error = error as? DroneProtocolError {
             switch error {
@@ -1047,7 +1050,7 @@ final class DroneWorkerSupervisor {
         return .connectionFailed
     }
 
-    nonisolated private static func terminalState(for issue: DroneConnectionIssue) -> DroneConnectionState {
+    nonisolated static func terminalState(for issue: DroneConnectionIssue) -> DroneConnectionState {
         switch issue {
         case .pairingRequired:
             .pairing
@@ -1060,6 +1063,9 @@ final class DroneWorkerSupervisor {
         }
     }
 
+}
+
+extension DroneWorkerSupervisor {
     nonisolated static func reconnectDelay(attempt: Int, unitJitter: Double) -> Duration {
         let steps: [Double] = [1, 2, 4, 8, 30, 120]
         let base = steps[min(max(attempt, 0), steps.count - 1)]
