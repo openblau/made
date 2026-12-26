@@ -34,6 +34,41 @@ final class DroneLifecycleTests: XCTestCase {
         XCTAssertFalse(encoded.contains(secret))
     }
 
+    func testWorkerConfigurationGuardsSchemaAndOwnerOnlyStorage() throws {
+        let paths = makePaths()
+        try paths.prepareWorkerDirectories()
+        let configuration = DroneWorkerConfiguration(workspace: paths.root.path, permissions: [], displayName: "Build Mac", listenPort: 4920)
+        try configuration.save(to: paths)
+        XCTAssertEqual(try DroneWorkerConfiguration.load(from: paths), configuration)
+        XCTAssertTrue(DroneFileSystem.hasMode(paths.workerConfigurationFile, mode: 0o600))
+        let future = Data(#"{"schemaVersion":2,"settings":{}}"#.utf8)
+        try DroneFileSystem.writeAtomically(future, to: paths.workerConfigurationFile, mode: 0o600)
+        XCTAssertThrowsError(try configuration.save(to: paths))
+        XCTAssertEqual(try Data(contentsOf: paths.workerConfigurationFile), future)
+    }
+
+    func testDiscardPreflightsFutureCatalogsAndPreservesPairings() throws {
+        let paths = makePaths()
+        try paths.prepareWorkerDirectories()
+        let execution = paths.state.appendingPathComponent("execution")
+        let terminals = execution.appendingPathComponent("terminals")
+        try DroneFileSystem.ensurePrivateDirectory(execution)
+        try DroneFileSystem.ensurePrivateDirectory(terminals)
+        let agentFile = execution.appendingPathComponent("agent-sessions.json")
+        let terminalFile = terminals.appendingPathComponent("terminals.json")
+        let pairing = paths.pairings.appendingPathComponent("owner-fixture")
+        let current = Data(#"{"schemaVersion":1}"#.utf8)
+        for file in [pairing, agentFile] { try DroneFileSystem.writeAtomically(current, to: file, mode: 0o600) }
+        try DroneFileSystem.writeAtomically(Data(#"{"schemaVersion":2}"#.utf8), to: terminalFile, mode: 0o600)
+        XCTAssertThrowsError(try paths.discardSessionCatalogs())
+        XCTAssertEqual(try Data(contentsOf: agentFile), current)
+        try DroneFileSystem.writeAtomically(current, to: terminalFile, mode: 0o600)
+        try paths.discardSessionCatalogs()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: agentFile.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: terminalFile.path))
+        XCTAssertEqual(try Data(contentsOf: pairing), current)
+    }
+
     func testSymlinkedPrivateDirectoryIsRejected() throws {
         let paths = makePaths()
         let elsewhere = temporaryRoot.appendingPathComponent("elsewhere", isDirectory: true)
@@ -676,6 +711,18 @@ final class DroneInstallerTests: XCTestCase {
         XCTAssertTrue(launchd.isLoaded)
         XCTAssertEqual(launchd.bootstrapCalls, 0)
         XCTAssertEqual(try releaseNames(), ["old"])
+    }
+
+    func testFailedBootstrapRestoresWorkerConfigurationBeforeRestart() throws {
+        try preparePrevious()
+        let original = DroneWorkerConfiguration(permissions: ["jobs"], displayName: "Before")
+        try original.save(to: paths)
+        let previousBytes = try Data(contentsOf: paths.workerConfigurationFile)
+        let replacement = DroneWorkerConfiguration(permissions: [], displayName: "After")
+        let launchd = FakeLaunchd(loaded: true, bootstrapFailures: 1)
+        XCTAssertThrowsError(try DroneInstaller(paths: paths, launchd: launchd).install(source: source, configuration: replacement))
+        XCTAssertEqual(try Data(contentsOf: paths.workerConfigurationFile), previousBytes)
+        try assertPreviousRestored()
     }
 
     func testRollbackFailureRetainsReleasesAndReportsDistinctError() throws {
