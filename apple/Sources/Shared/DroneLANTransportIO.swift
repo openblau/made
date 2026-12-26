@@ -146,6 +146,27 @@ final class DroneSecureChannelTransferBox: @unchecked Sendable {
 }
 
 extension DroneLANTransport {
+    struct ListenerConfig {
+        let port: UInt16
+        let fallbackToEphemeralPort: Bool
+        let bonjourInstanceID: String?
+        let bonjourMetadata: DroneBonjourMetadata
+    }
+
+    struct ListenerLifecycleState {
+        var config: ListenerConfig?
+        var restartAttempt = 0
+        var restartCount = 0
+        var restartWorkItem: DispatchWorkItem?
+    }
+
+    struct PendingLivenessProbe {
+        let pingID: UInt64
+        let requireEcho: Bool
+        let timeoutWork: DispatchWorkItem
+        let continuation: CheckedContinuation<Bool, Never>
+    }
+
     final class ConnectionState: @unchecked Sendable {
         let id: DroneConnectionID
         let endpoint: NWEndpoint?
@@ -179,10 +200,12 @@ extension DroneLANTransport {
         var channel: DroneSecureChannel?
         var readyPeerID: DronePeerID?
         var isReadyIO = false
+        var peerSupportsKeepaliveEcho = false
         var awaitingPreAuthDispatch = false
         var receivedEOFOnIOQueue = false
         var heartbeat: DispatchSourceTimer?
-        var lastValidRecord = Date()
+        var keepaliveTracker = DroneKeepaliveTracker(now: .now)
+        var pendingLivenessProbes: [UUID: PendingLivenessProbe] = [:]
         var ioClosed = false
 
         private let closingLock = NSLock()
@@ -229,10 +252,165 @@ extension DroneLANTransport {
             awaitingPreAuthDispatch = false
             heartbeat?.cancel()
             heartbeat = nil
+            let probes = Array(pendingLivenessProbes.values)
+            pendingLivenessProbes.removeAll()
+            for probe in probes {
+                probe.timeoutWork.cancel()
+                probe.continuation.resume(returning: false)
+            }
             channel = nil
             readyPeerID = nil
             ioConnection = nil
             streamDecoder.reset()
+        }
+    }
+
+    func setSessionResumeAuthority(_ authority: DroneSessionResumeAuthority?) {
+        runtimeConfigLock.withLock { sessionResumeAuthorityStorage = authority }
+    }
+
+    func currentSessionResumeAuthority() -> DroneSessionResumeAuthority? {
+        runtimeConfigLock.withLock { sessionResumeAuthorityStorage }
+    }
+
+    func setMachineStatusProvider(_ provider: (@Sendable () -> DroneHeartbeatBody?)?) {
+        runtimeConfigLock.withLock { machineStatusProviderStorage = provider }
+    }
+
+    func currentMachineStatusProvider() -> (@Sendable () -> DroneHeartbeatBody?)? {
+        runtimeConfigLock.withLock { machineStatusProviderStorage }
+    }
+
+    /// Sends a graceful-close keepalive signal so `sessionResume.v1` workers purge
+    /// resumption tokens immediately instead of holding a 60s `lost` grace window.
+    func disconnectGracefully(_ id: DroneConnectionID) {
+        guard let state = ioStatesLock.withLock({ readyStatesByID[id] }) else {
+            disconnect(id)
+            return
+        }
+        state.ioQueue.async { [weak self, weak state] in
+            guard let self, let state, !state.ioClosed, !state.isClosing(),
+                  state.isReadyIO, let connection = state.ioConnection
+            else {
+                self?.disconnect(id)
+                return
+            }
+            let closeEnvelope = DroneEnvelope(kind: .heartbeat, body: .keepalive(.gracefulClose))
+            guard let framed = try? state.channel?.sealFramed(closeEnvelope) else {
+                self.disconnect(id)
+                return
+            }
+            let once = GracefulDisconnectOnce()
+            let fallback = DispatchWorkItem { [weak self] in
+                guard once.claim() else { return }
+                self?.disconnect(id)
+            }
+            once.attachFallback(fallback)
+            state.ioQueue.asyncAfter(deadline: .now() + .milliseconds(100), execute: fallback)
+            connection.send(content: framed, completion: .contentProcessed { [weak self] _ in
+                guard once.claim() else { return }
+                self?.disconnect(id)
+            })
+        }
+    }
+
+    /// Sends an active echo-timestamped keepalive ping on `id` and awaits a verified
+    /// peer echo (or verified inbound frame for legacy v1 peers) within `timeout` (capped <= 2s).
+    func probeLiveness(on id: DroneConnectionID, timeout: Duration = .seconds(2)) async -> Bool {
+        guard let state = ioStatesLock.withLock({ readyStatesByID[id] }) else { return false }
+        let boundedTimeout = min(max(timeout, .milliseconds(10)), .seconds(2))
+        let probeID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                state.ioQueue.async { [weak self, weak state] in
+                    guard let self, let state, !state.ioClosed, !state.isClosing(), state.isReadyIO else {
+                        continuation.resume(returning: false)
+                        return
+                    }
+                    let (pingID, sentAtMicros) = state.keepaliveTracker.makeProbePing(at: .now)
+                    let timeoutWork = DispatchWorkItem { [weak state] in
+                        guard let state, let expired = state.pendingLivenessProbes.removeValue(forKey: probeID) else {
+                            return
+                        }
+                        expired.continuation.resume(returning: false)
+                    }
+                    state.pendingLivenessProbes[probeID] = PendingLivenessProbe(
+                        pingID: pingID,
+                        requireEcho: state.peerSupportsKeepaliveEcho,
+                        timeoutWork: timeoutWork,
+                        continuation: continuation
+                    )
+                    let delayInterval = DroneRTTTracker.durationMilliseconds(boundedTimeout) / 1_000.0
+                    state.ioQueue.asyncAfter(deadline: .now() + delayInterval, execute: timeoutWork)
+                    let ping = DroneEnvelope(
+                        kind: .heartbeat,
+                        body: .keepalive(.ping(id: pingID, sentAtMicros: sentAtMicros))
+                    )
+                    self.sendEnvelopeOnIOQueue(ping, state: state)
+                }
+            }
+        } onCancel: {
+            state.ioQueue.async { [weak state] in
+                guard let state, let cancelled = state.pendingLivenessProbes.removeValue(forKey: probeID) else {
+                    return
+                }
+                cancelled.timeoutWork.cancel()
+                cancelled.continuation.resume(returning: false)
+            }
+        }
+    }
+
+    func handleFailedListenerLocked(_ failedListener: NWListener) {
+        failedListener.stateUpdateHandler = nil
+        failedListener.newConnectionHandler = nil
+        failedListener.cancel()
+        if listener === failedListener {
+            listener = nil
+        }
+        emit(.failed(id: nil, failure: .disconnected))
+        scheduleListenerRestartLocked()
+    }
+
+    func scheduleListenerRestartLocked() {
+        guard running, listener == nil, let config = listenerLifecycle.config else { return }
+        listenerLifecycle.restartWorkItem?.cancel()
+        let delay = listenerBackoff.delay(forAttempt: listenerLifecycle.restartAttempt)
+        listenerLifecycle.restartAttempt += 1
+        listenerLifecycle.restartCount += 1
+        let delaySeconds = DroneRTTTracker.durationMilliseconds(delay) / 1_000.0
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.running, self.listener == nil else { return }
+            self.listenerLifecycle.restartWorkItem = nil
+            self.startListenerLocked(
+                port: config.port,
+                fallbackToEphemeralPort: config.fallbackToEphemeralPort,
+                bonjourInstanceID: config.bonjourInstanceID,
+                bonjourMetadata: config.bonjourMetadata
+            )
+        }
+        listenerLifecycle.restartWorkItem = work
+        queue.asyncAfter(deadline: .now() + delaySeconds, execute: work)
+    }
+
+    func cancelListenerRestartLocked() {
+        listenerLifecycle.restartWorkItem?.cancel()
+        listenerLifecycle.restartWorkItem = nil
+        listenerLifecycle.config = nil
+        listenerLifecycle.restartAttempt = 0
+    }
+
+    func simulateListenerFailureForTesting() {
+        queue.async { [weak self] in
+            guard let self, let current = self.listener else { return }
+            self.handleFailedListenerLocked(current)
+        }
+    }
+
+    func listenerRestartCountForTesting() async -> Int {
+        await withCheckedContinuation { continuation in
+            queue.async { [self] in
+                continuation.resume(returning: listenerLifecycle.restartCount)
+            }
         }
     }
 
@@ -312,9 +490,32 @@ extension DroneLANTransport {
                             abortFromIOQueue(state, failure: .authentication)
                             return
                         }
-                        state.lastValidRecord = Date()
-                        if !state.isClosing() {
-                            emit(.envelope(id: state.id, peerID: peerID, envelope: envelope))
+                        let now = ContinuousClock.now
+                        state.keepaliveTracker.markInboundFrame(at: now)
+                        if envelope.kind == .heartbeat, case .keepalive(let keepalive) = envelope.body {
+                            if let pingID = keepalive.pingID {
+                                let pong = DroneEnvelope(
+                                    kind: .heartbeat,
+                                    body: .keepalive(.pong(echoID: pingID, echoSentAtMicros: keepalive.sentAtMicros))
+                                )
+                                sendEnvelopeOnIOQueue(pong, state: state)
+                            }
+                            if let echoID = keepalive.echoID {
+                                if let sample = state.keepaliveTracker.rttTracker.recordEchoReceived(echoID: echoID, at: now) {
+                                    onRTTUpdate?(state.id, peerID, sample)
+                                }
+                                resolveLivenessProbesOnIOQueue(state, matchedEchoID: echoID)
+                            } else {
+                                resolveLivenessProbesOnIOQueue(state, matchedEchoID: nil)
+                            }
+                            if keepalive.closing == true, !state.isClosing() {
+                                emit(.envelope(id: state.id, peerID: peerID, envelope: envelope))
+                            }
+                        } else {
+                            resolveLivenessProbesOnIOQueue(state, matchedEchoID: nil)
+                            if !state.isClosing() {
+                                emit(.envelope(id: state.id, peerID: peerID, envelope: envelope))
+                            }
                         }
                     } catch let failure as DroneTransportFailure {
                         abortFromIOQueue(state, failure: failure)
@@ -355,6 +556,20 @@ extension DroneLANTransport {
         }
     }
 
+    func resolveLivenessProbesOnIOQueue(_ state: ConnectionState, matchedEchoID: UInt64?) {
+        guard !state.pendingLivenessProbes.isEmpty else { return }
+        let satisfiedIDs = state.pendingLivenessProbes.compactMap { probeID, probe -> UUID? in
+            if let matchedEchoID, probe.pingID == matchedEchoID { return probeID }
+            return probe.requireEcho ? nil : probeID
+        }
+        for probeID in satisfiedIDs {
+            if let resolved = state.pendingLivenessProbes.removeValue(forKey: probeID) {
+                resolved.timeoutWork.cancel()
+                resolved.continuation.resume(returning: true)
+            }
+        }
+    }
+
     /// Seals and sends an encrypted `.ready` envelope on `state.ioQueue` using
     /// one pre-sized allocation (`sealFramed`), eliminating the 4-byte copy.
     func sendEnvelopeOnIOQueue(_ envelope: DroneEnvelope, state: ConnectionState) {
@@ -365,13 +580,22 @@ extension DroneLANTransport {
             guard let framed = try state.channel?.sealFramed(envelope) else {
                 throw DroneProtocolError.unauthorized
             }
+            let now = ContinuousClock.now
+            if envelope.kind == .heartbeat, case .heartbeat = envelope.body {
+                state.keepaliveTracker.markMachineStatusSent(at: now)
+            }
+            state.keepaliveTracker.markOutboundEnqueued(at: now)
             connection.send(content: framed, completion: .contentProcessed {
                 [weak self, weak state, weak connection] error in
                 guard let self, let state, let connection,
-                      error != nil, !state.ioClosed, !state.isClosing(),
+                      !state.ioClosed, !state.isClosing(),
                       state.ioConnection === connection
                 else { return }
-                self.abortFromIOQueue(state, failure: .disconnected)
+                if error != nil {
+                    self.abortFromIOQueue(state, failure: .disconnected)
+                } else {
+                    state.keepaliveTracker.markOutboundProcessed(at: .now)
+                }
             })
         } catch {
             abortFromIOQueue(state, failure: .protocolViolation)
@@ -405,18 +629,41 @@ extension DroneLANTransport {
 
     func startHeartbeatOnIOQueue(_ state: ConnectionState) {
         state.heartbeat?.cancel()
+        let tickSeconds = min(
+            max(DroneRTTTracker.durationMilliseconds(keepaliveInterval) / 2_000.0, 0.02),
+            1.0
+        )
         let timer = DispatchSource.makeTimerSource(queue: state.ioQueue)
         timer.schedule(
-            deadline: .now() + DroneLimits.heartbeatInterval,
-            repeating: DroneLimits.heartbeatInterval
+            deadline: .now() + tickSeconds,
+            repeating: tickSeconds
         )
         timer.setEventHandler { [weak self, weak state] in
             guard let self, let state, !state.ioClosed, !state.isClosing() else { return }
-            if Date().timeIntervalSince(state.lastValidRecord) >= DroneLimits.heartbeatTimeout {
+            let statusProvider = self.currentMachineStatusProvider()
+            let action = state.keepaliveTracker.evaluateTick(
+                now: .now,
+                hasMachineStatusProvider: statusProvider != nil
+            )
+            switch action {
+            case .none:
+                break
+            case .sendPing(let pingID, let sentAtMicros):
+                let ping = DroneEnvelope(
+                    kind: .heartbeat,
+                    body: .keepalive(.ping(id: pingID, sentAtMicros: sentAtMicros))
+                )
+                self.sendEnvelopeOnIOQueue(ping, state: state)
+            case .sendMachineStatus:
+                if let body = statusProvider?() {
+                    self.sendEnvelopeOnIOQueue(
+                        DroneEnvelope(kind: .heartbeat, body: .heartbeat(body)),
+                        state: state
+                    )
+                }
+            case .timedOut:
                 self.abortFromIOQueue(state, failure: .disconnected)
-                return
             }
-            self.sendEnvelopeOnIOQueue(DroneEnvelope(kind: .heartbeat), state: state)
         }
         state.heartbeat = timer
         timer.resume()
@@ -462,10 +709,189 @@ extension DroneLANTransport {
         )
     }
 
+    func startListenerLocked(
+        port: UInt16,
+        fallbackToEphemeralPort: Bool,
+        bonjourInstanceID: String?,
+        bonjourMetadata: DroneBonjourMetadata
+    ) {
+        do {
+            let params = Self.makeTCPParameters(
+                peerToPeer: true,
+                connectTimeout: connectTimeout,
+                allowLocalEndpointReuse: true
+            )
+            let listener = try NWListener(using: params, on: .init(integerLiteral: port))
+            activeBonjourMetadata = bonjourMetadata
+            if let bonjourInstanceID {
+                activeBonjourInstanceID = bonjourInstanceID
+                let initialMetadata = bonjourMetadata.withBoundPort(port > 0 ? port : bonjourMetadata.boundPort)
+                listener.service = NWListener.Service(
+                    name: bonjourInstanceID,
+                    type: Self.serviceType,
+                    txtRecord: NWTXTRecord(initialMetadata.txtDictionary())
+                )
+            } else {
+                activeBonjourInstanceID = nil
+            }
+            listener.stateUpdateHandler = { [weak self] state in
+                guard let self, self.listener === listener else { return }
+                switch state {
+                case .ready:
+                    self.listenerLifecycle.restartAttempt = 0
+                    self.listenerLifecycle.restartWorkItem?.cancel()
+                    self.listenerLifecycle.restartWorkItem = nil
+                    if let boundPort = listener.port?.rawValue {
+                        self.activeListeningPort = boundPort
+                        if let instanceID = self.activeBonjourInstanceID {
+                            let metadataWithPort = self.activeBonjourMetadata.withBoundPort(boundPort)
+                            listener.service = NWListener.Service(
+                                name: instanceID,
+                                type: Self.serviceType,
+                                txtRecord: NWTXTRecord(metadataWithPort.txtDictionary())
+                            )
+                        }
+                        self.emit(.listening(port: boundPort))
+                    }
+                case .failed(let error):
+                    if fallbackToEphemeralPort, port != 0, Self.isPortConflictError(error) {
+                        listener.stateUpdateHandler = nil
+                        listener.newConnectionHandler = nil
+                        listener.cancel()
+                        self.listener = nil
+                        self.listenerLifecycle.config = ListenerConfig(
+                            port: 0,
+                            fallbackToEphemeralPort: false,
+                            bonjourInstanceID: bonjourInstanceID,
+                            bonjourMetadata: bonjourMetadata
+                        )
+                        self.startListenerLocked(
+                            port: 0,
+                            fallbackToEphemeralPort: false,
+                            bonjourInstanceID: bonjourInstanceID,
+                            bonjourMetadata: bonjourMetadata
+                        )
+                        return
+                    }
+                    self.handleFailedListenerLocked(listener)
+                default:
+                    break
+                }
+            }
+            listener.newConnectionHandler = { [weak self] connection in self?.adopt(connection) }
+            self.listener = listener
+            listener.start(queue: queue)
+        } catch {
+            if fallbackToEphemeralPort, port != 0 {
+                listenerLifecycle.config = ListenerConfig(
+                    port: 0,
+                    fallbackToEphemeralPort: false,
+                    bonjourInstanceID: bonjourInstanceID,
+                    bonjourMetadata: bonjourMetadata
+                )
+                startListenerLocked(
+                    port: 0, fallbackToEphemeralPort: false,
+                    bonjourInstanceID: bonjourInstanceID, bonjourMetadata: bonjourMetadata
+                )
+                return
+            }
+            emit(.failed(id: nil, failure: .disconnected))
+            scheduleListenerRestartLocked()
+        }
+    }
+
+    func installPathHandlersLocked(for state: ConnectionState) {
+        let activeConnection = state.connection
+        activeConnection.pathUpdateHandler = { [weak self, weak state, weak activeConnection] path in
+            self?.queue.async { [weak self, weak state, weak activeConnection] in
+                guard let self, let state, let activeConnection,
+                      !state.closed, state.connection === activeConnection
+                else { return }
+                self.captureRouteSnapshotLocked(from: path, for: state)
+            }
+        }
+        activeConnection.viabilityUpdateHandler = { [weak self, weak state, weak activeConnection] isViable in
+            self?.queue.async { [weak self, weak state, weak activeConnection] in
+                guard let self, let state, let activeConnection,
+                      !state.closed, state.connection === activeConnection,
+                      case .ready = state.phase
+                else { return }
+                self.onViabilityChanged?(state.id, state.peerID, isViable)
+                self.emit(.viabilityChanged(id: state.id, peerID: state.peerID, isViable: isViable))
+            }
+        }
+        activeConnection.betterPathUpdateHandler = { [weak self, weak state, weak activeConnection] hasBetterPath in
+            self?.queue.async { [weak self, weak state, weak activeConnection] in
+                guard let self, let state, let activeConnection,
+                      !state.closed, state.connection === activeConnection,
+                      hasBetterPath, case .ready = state.phase
+                else { return }
+                self.onBetterPathAvailable?(state.id, state.peerID)
+                self.emit(.betterPathAvailable(id: state.id, peerID: state.peerID))
+            }
+        }
+        if let currentPath = activeConnection.currentPath {
+            captureRouteSnapshotLocked(from: currentPath, for: state)
+        }
+    }
+
+    func captureRouteSnapshotLocked(from path: NWPath, for state: ConnectionState) {
+        let (snapshot, remoteIP) = DroneTransportRouteSnapshot.from(
+            path: path, fallbackEndpoint: state.endpoint, usedPeerToPeer: state.usedPeerToPeer
+        )
+        publishRouteSnapshotLocked(snapshot, for: state)
+        guard let remoteIP, let provider = tailscaleHintProvider,
+              DroneTailscalePathProbe.isOverlayCandidateIP(remoteIP),
+              snapshot.interfaceType == .other || snapshot.interfaceName?.hasPrefix("utun") == true
+        else { return }
+        let connectionID = state.id
+        Self.tailscaleProbeQueue.async { [weak self, weak state] in
+            guard let hint = provider(remoteIP) else { return }
+            self?.queue.async { [weak self, weak state] in
+                guard let self, let state, !state.closed, state.id == connectionID else { return }
+                let latest = self.diagnosticsLock.withLock { self.routeSnapshotsByID[connectionID] } ?? snapshot
+                self.publishRouteSnapshotLocked(latest.withTailscalePathHint(hint), for: state)
+            }
+        }
+    }
+
+    func publishRouteSnapshotLocked(_ snapshot: DroneTransportRouteSnapshot, for state: ConnectionState) {
+        diagnosticsLock.withLock { routeSnapshotsByID[state.id] = snapshot }
+        onRouteUpdate?(state.id, state.peerID, snapshot)
+    }
+
     static func isValidBonjourInstance(_ value: String) -> Bool {
         (16 ... 64).contains(value.utf8.count) && value.utf8.allSatisfy {
             (48 ... 57).contains($0) || (65 ... 90).contains($0)
                 || (97 ... 122).contains($0) || $0 == 45 || $0 == 95
         }
+    }
+}
+
+private final class GracefulDisconnectOnce: @unchecked Sendable {
+    private let lock = NSLock()
+    private var claimed = false
+    private var fallback: DispatchWorkItem?
+
+    func attachFallback(_ item: DispatchWorkItem) {
+        let shouldCancel: Bool = lock.withLock {
+            if claimed { return true }
+            fallback = item
+            return false
+        }
+        if shouldCancel {
+            item.cancel()
+        }
+    }
+
+    func claim() -> Bool {
+        let (won, item): (Bool, DispatchWorkItem?) = lock.withLock {
+            guard !claimed else { return (false, nil) }
+            claimed = true
+            defer { fallback = nil }
+            return (true, fallback)
+        }
+        item?.cancel()
+        return won
     }
 }

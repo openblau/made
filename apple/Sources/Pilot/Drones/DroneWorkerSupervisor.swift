@@ -21,22 +21,38 @@ final class DroneWorkerSupervisor {
     private(set) var lastMachineHeartbeatAt: Date?
     private(set) var latestHarvestArtifact: DroneHarvestArtifact?
     private var generation: UInt64 = 0
+    private var reconnectAttempt = 0
     private var runTask: Task<Void, Never>?
     private var upgradeTask: Task<Void, Never>?
+    private var livenessProbeTask: Task<Void, Never>?
+    private var livenessProbeGeneration: UInt64?
     private var upgradingEndpoint: DroneEndpoint?
     private var activeEndpoint: DroneEndpoint?
     private var discoveredBonjourFleetTag: String?
     private var lastBetterPathProbeAt: ContinuousClock.Instant?
+    private var connectStartedAt: ContinuousClock.Instant?
+    private var lastWakeAt: ContinuousClock.Instant?
+    private var isSystemSleeping = false
+    private var authCircuitBreaker = DroneAuthCircuitBreaker()
+    private var resumptionToken: String?
+    private var resumptionTokenIssuedAt: ContinuousClock.Instant?
+    private var resumptionTokenFingerprint: String?
     private(set) var connection: (any DroneConnection)?
     private var lastActivity = ContinuousClock.now
     private var lastActivityDiagnosticsUpdate = ContinuousClock.now
     private var isRunning = false
     private var autoEnrollPending: Bool
+    private let backoffSleeper = InterruptibleBackoffSleeper()
     private let pendingRequests = PendingEnvelopeRequests()
     private let activityClock = SupervisorActivityClock()
     private let directSink = DirectEnvelopeSink()
 
     var currentGeneration: UInt64 { generation }
+    var currentReconnectAttempt: Int { reconnectAttempt }
+    var measuredRTTMs: Double? { diagnostics.smoothedRTTMs ?? diagnostics.keepaliveRTTMs }
+    var isAuthCircuitBreakerOpen: Bool { authCircuitBreaker.isOpen }
+    var suppressedAuthRetryCount: Int { authCircuitBreaker.suppressedAttempts }
+    var hasCachedResumptionToken: Bool { resumptionToken != nil }
 
     init(
         record: DroneRecord,
@@ -72,12 +88,19 @@ final class DroneWorkerSupervisor {
 
     func stop() {
         isRunning = false
-        retireGeneration()
+        clearResumptionToken()
+        retireGeneration(graceful: true)
         transition(.offline(issue: .disconnected, retryAttempt: nil))
     }
 
     func retry(requestPairing: Bool = false, autoEnroll: Bool = false) {
         isRunning = true
+        authCircuitBreaker.reset()
+        reconnectAttempt = 0
+        transport.resetAuthCircuitBreaker(for: droneID)
+        if requestPairing {
+            clearResumptionToken()
+        }
         if autoEnroll { autoEnrollPending = true }
         beginGeneration(requestPairing: requestPairing)
     }
@@ -85,8 +108,74 @@ final class DroneWorkerSupervisor {
     func cancelPairing() {
         guard case .connecting = state else { return }
         isRunning = false
-        retireGeneration()
+        clearResumptionToken()
+        retireGeneration(graceful: false)
         transition(.pairing)
+    }
+
+    func handleSystemWillSleep() {
+        guard isRunning else { return }
+        isSystemSleeping = true
+        diagnostics.record("system entering sleep", at: date())
+        onUpdate(droneID)
+    }
+
+    func handleNetworkOrWakeChange(reason: DroneRecoveryTriggerReason = .networkPathChanged) {
+        guard isRunning else { return }
+        let now = timing.now()
+        if reason == .systemWake {
+            isSystemSleeping = false
+            lastWakeAt = now
+        }
+        if authCircuitBreaker.blocksAutomaticRetry(forFingerprint: record.verifiedIdentityFingerprint) {
+            authCircuitBreaker.recordSuppressedAttempt()
+            return
+        }
+        switch state {
+        case .pairing, .unauthorized, .incompatible, .forgetting:
+            return
+        case .offline, .busy:
+            reconnectAttempt = 0
+            diagnostics.record("recovery triggered (\(reason.rawValue))", at: date())
+            if backoffSleeper.interrupt() {
+                onUpdate(droneID)
+            } else if runTask == nil {
+                beginGeneration()
+            }
+        case .connecting:
+            reconnectAttempt = 0
+            let recentlyStarted = connectStartedAt.map { now - $0 < timing.reconnectCoalesceWindow } ?? false
+            let startedAfterWake = lastWakeAt.flatMap { wake in
+                connectStartedAt.map { $0 >= wake }
+            } ?? false
+            if recentlyStarted && (reason != .systemWake || startedAfterWake) {
+                return
+            }
+            diagnostics.record("restarting connect (\(reason.rawValue))", at: date())
+            beginGeneration()
+        case .connected:
+            probeLiveness(reason: reason)
+        }
+    }
+
+    func probeLiveness(reason: DroneRecoveryTriggerReason = .systemWake) {
+        guard isRunning, state.isConnected, let activeConnection = connection else { return }
+        let expectedGeneration = generation
+        if livenessProbeTask != nil, livenessProbeGeneration == expectedGeneration {
+            return
+        }
+        livenessProbeTask?.cancel()
+        livenessProbeGeneration = expectedGeneration
+        let probeTimeout = min(timing.wakeProbeTimeout, .seconds(2))
+        livenessProbeTask = Task { [weak self] in
+            let alive = await activeConnection.probeLiveness(timeout: probeTimeout)
+            guard let self, !Task.isCancelled else { return }
+            self.finishLivenessProbe(
+                alive: alive,
+                expectedGeneration: expectedGeneration,
+                reason: reason
+            )
+        }
     }
 
     func updateDiscoveredFleetTag(_ fleetTag: String?) {
@@ -94,7 +183,8 @@ final class DroneWorkerSupervisor {
     }
 
     func notifyLANEndpointDiscovered(_ endpoint: DroneEndpoint) {
-        guard state.isConnected,
+        guard !authCircuitBreaker.blocksAutomaticRetry(forFingerprint: record.verifiedIdentityFingerprint),
+              state.isConnected,
               endpoint.isLANPreferred,
               record.verifiedIdentityFingerprint != nil,
               activeEndpoint?.isLANPreferred != true
@@ -108,10 +198,15 @@ final class DroneWorkerSupervisor {
             != record.verifiedIdentityFingerprint
         self.record = record
         if identityChanged {
+            clearResumptionToken()
             retry()
             return
         }
         guard endpointsChanged else { return }
+        if authCircuitBreaker.blocksAutomaticRetry(forFingerprint: record.verifiedIdentityFingerprint) {
+            authCircuitBreaker.recordSuppressedAttempt()
+            return
+        }
         if state.isConnected {
             if activeEndpoint?.isLANPreferred != true,
                let lanEndpoint = record.endpoints.first(where: \.isLANPreferred),
@@ -214,9 +309,89 @@ final class DroneWorkerSupervisor {
         directSink.clear(generation: generation)
     }
 
-    private func beginGeneration(requestPairing: Bool = false) {
-        retireGeneration()
+    nonisolated static func orderedEndpointsForHappyEyeballs(_ endpoints: [DroneEndpoint]) -> [DroneEndpoint] {
+        let lan = endpoints.filter(\.isLANPreferred)
+        let wan = endpoints.filter { !$0.isLANPreferred }
+        guard !lan.isEmpty, !wan.isEmpty else { return endpoints }
+        var interleaved: [DroneEndpoint] = []
+        interleaved.reserveCapacity(endpoints.count)
+        let maxCount = max(lan.count, wan.count)
+        for index in 0 ..< maxCount {
+            if index < lan.count { interleaved.append(lan[index]) }
+            if index < wan.count { interleaved.append(wan[index]) }
+        }
+        return interleaved
+    }
+
+    nonisolated static func reconnectDelay(attempt: Int, unitJitter: Double) -> Duration {
+        DroneReconnectBackoffPolicy.default.delay(forAttempt: attempt, unitJitter: unitJitter)
+    }
+}
+
+private extension DroneWorkerSupervisor {
+    func clearResumptionToken() {
+        resumptionToken = nil
+        resumptionTokenIssuedAt = nil
+        resumptionTokenFingerprint = nil
+    }
+
+    func activeResumptionToken(
+        expectedIdentityFingerprint: String?,
+        requestPairing: Bool,
+        autoEnroll: Bool,
+        isUpgradeProbe: Bool
+    ) -> String? {
+        guard !requestPairing, !autoEnroll, !isUpgradeProbe,
+              let expectedIdentityFingerprint,
+              let token = resumptionToken,
+              resumptionTokenFingerprint == expectedIdentityFingerprint,
+              let issuedAt = resumptionTokenIssuedAt,
+              timing.now() - issuedAt < timing.sessionResumeWindow
+        else { return nil }
+        return token
+    }
+
+    func updateResumptionState(from peer: DroneAuthenticatedPeer, at instant: ContinuousClock.Instant) {
+        if peer.hello.capabilities.contains(DroneProtocol.sessionResumeCapability) {
+            if let nextToken = peer.hello.resumptionToken {
+                resumptionToken = nextToken
+                resumptionTokenIssuedAt = instant
+                resumptionTokenFingerprint = peer.identityFingerprint
+            }
+            if peer.hello.sessionResumed == true {
+                diagnostics.sessionResumedCount += 1
+                diagnostics.record("session resumed in 1 RTT", at: date())
+            }
+        } else {
+            clearResumptionToken()
+        }
+    }
+
+    func finishLivenessProbe(
+        alive: Bool,
+        expectedGeneration: UInt64,
+        reason: DroneRecoveryTriggerReason
+    ) {
+        if livenessProbeGeneration == expectedGeneration {
+            livenessProbeTask = nil
+            livenessProbeGeneration = nil
+        }
+        guard isCurrent(expectedGeneration), state.isConnected else { return }
+        if alive {
+            let now = timing.now()
+            lastActivity = now
+            activityClock.markPublished(generation: expectedGeneration, at: now)
+        } else {
+            reconnectAttempt = 0
+            diagnostics.record("liveness probe failed (\(reason.rawValue)); reconnecting", at: date())
+            beginGeneration()
+        }
+    }
+
+    func beginGeneration(requestPairing: Bool = false) {
+        retireGeneration(graceful: false)
         generation &+= 1
+        connectStartedAt = timing.now()
         diagnostics.generation = generation
         diagnostics.lastIssue = nil
         diagnostics.record("generation \(generation) started", at: date())
@@ -228,27 +403,36 @@ final class DroneWorkerSupervisor {
         }
     }
 
-    private func retireGeneration() {
+    func retireGeneration(graceful: Bool) {
         let previous = generation
         generation &+= 1
         pendingRequests.deactivate(generation: previous, error: DroneTransportError.disconnected)
         directSink.clear(generation: previous)
         activityClock.clear(generation: previous)
+        backoffSleeper.cancelAll()
+        livenessProbeTask?.cancel()
+        livenessProbeTask = nil
+        livenessProbeGeneration = nil
         upgradeTask?.cancel()
         upgradeTask = nil
         upgradingEndpoint = nil
         activeEndpoint = nil
+        connectStartedAt = nil
         runTask?.cancel()
         runTask = nil
-        connection?.close()
+        if graceful {
+            connection?.closeGracefully()
+        } else {
+            connection?.close()
+        }
         connection = nil
     }
 
-    private func isCurrent(_ candidate: UInt64) -> Bool {
+    func isCurrent(_ candidate: UInt64) -> Bool {
         isRunning && generation == candidate && !Task.isCancelled
     }
 
-    private func makeTransportRequest(
+    func makeTransportRequest(
         endpoint: DroneEndpoint,
         expectedIdentityFingerprint: String?,
         requestPairing: Bool,
@@ -256,11 +440,20 @@ final class DroneWorkerSupervisor {
         raceToken: UUID?,
         isUpgradeProbe: Bool
     ) -> DroneTransportRequest {
-        DroneTransportRequest(
+        let token = activeResumptionToken(
+            expectedIdentityFingerprint: expectedIdentityFingerprint,
+            requestPairing: requestPairing,
+            autoEnroll: autoEnroll,
+            isUpgradeProbe: isUpgradeProbe
+        )
+        return DroneTransportRequest(
             droneID: droneID,
             endpoint: endpoint,
             expectedIdentityFingerprint: expectedIdentityFingerprint,
-            hello: DroneHello(capabilities: DroneProtocol.supportedCapabilities),
+            hello: DroneHello(
+                capabilities: DroneProtocol.supportedCapabilities,
+                resumptionToken: token
+            ),
             requestPairing: requestPairing,
             autoEnroll: autoEnroll,
             raceToken: raceToken,
@@ -269,13 +462,46 @@ final class DroneWorkerSupervisor {
         )
     }
 
-    private func run(
+    func handleTerminalFailure(_ issue: DroneConnectionIssue) {
+        if DroneAuthCircuitBreaker.isNonRetryable(issue) {
+            authCircuitBreaker.trip(
+                issue: issue,
+                fingerprint: record.verifiedIdentityFingerprint,
+                at: timing.now()
+            )
+            clearResumptionToken()
+        }
+        transition(Self.terminalState(for: issue))
+        runTask = nil
+    }
+
+    func sleepBackoff(issue: DroneConnectionIssue) async -> Bool {
+        let delay = timing.backoffPolicy.delay(forAttempt: reconnectAttempt, unitJitter: jitter())
+        reconnectAttempt += 1
+        if issue == .busy {
+            transition(.busy(retryAttempt: reconnectAttempt))
+        } else {
+            transition(.offline(issue: issue, retryAttempt: reconnectAttempt))
+        }
+        diagnostics.record("retry scheduled in \(delay)", at: date())
+        onUpdate(droneID)
+        switch await backoffSleeper.sleep(delay, using: timing.sleep) {
+        case .completed:
+            return true
+        case .interrupted:
+            reconnectAttempt = 0
+            return true
+        case .cancelled:
+            return false
+        }
+    }
+
+    func run(
         generation candidate: UInt64,
         requestPairing: Bool,
         preauthenticated: (endpoint: DroneEndpoint, connection: any DroneConnection)? = nil
     ) async {
         var pairing = requestPairing
-        var reconnectAttempt = 0
 
         if let promoted = preauthenticated {
             guard isCurrent(candidate) else {
@@ -301,29 +527,16 @@ final class DroneWorkerSupervisor {
                 diagnostics.record("connection ended: \(issue.rawValue)", at: date())
                 onUpdate(droneID)
                 guard !issue.isTerminal else {
-                    transition(Self.terminalState(for: issue))
-                    runTask = nil
+                    handleTerminalFailure(issue)
                     return
                 }
-                let delay = Self.reconnectDelay(attempt: reconnectAttempt, unitJitter: jitter())
-                reconnectAttempt += 1
-                if issue == .busy {
-                    transition(.busy(retryAttempt: reconnectAttempt))
-                } else {
-                    transition(.offline(issue: issue, retryAttempt: reconnectAttempt))
-                }
-                diagnostics.record("retry scheduled in \(delay)", at: date())
-                onUpdate(droneID)
-                do {
-                    try await timing.sleep(delay)
-                } catch {
-                    return
-                }
+                guard await sleepBackoff(issue: issue) else { return }
             }
         }
 
         while isCurrent(candidate) {
             var lastIssue = DroneConnectionIssue.connectionFailed
+            connectStartedAt = timing.now()
             if !pairing,
                record.endpoints.count > 1,
                let expectedFingerprint = record.verifiedIdentityFingerprint {
@@ -356,8 +569,7 @@ final class DroneWorkerSupervisor {
                     onUpdate(droneID)
                     lastIssue = issue
                     guard !issue.isTerminal else {
-                        transition(Self.terminalState(for: issue))
-                        runTask = nil
+                        handleTerminalFailure(issue)
                         return
                     }
                 }
@@ -404,8 +616,7 @@ final class DroneWorkerSupervisor {
                         onUpdate(droneID)
                         lastIssue = issue
                         guard !issue.isTerminal else {
-                            transition(Self.terminalState(for: issue))
-                            runTask = nil
+                            handleTerminalFailure(issue)
                             return
                         }
                     }
@@ -414,27 +625,11 @@ final class DroneWorkerSupervisor {
 
             guard isCurrent(candidate) else { return }
             pairing = false
-            let delay = Self.reconnectDelay(
-                attempt: reconnectAttempt,
-                unitJitter: jitter()
-            )
-            reconnectAttempt += 1
-            if lastIssue == .busy {
-                transition(.busy(retryAttempt: reconnectAttempt))
-            } else {
-                transition(.offline(issue: lastIssue, retryAttempt: reconnectAttempt))
-            }
-            diagnostics.record("retry scheduled in \(delay)", at: date())
-            onUpdate(droneID)
-            do {
-                try await timing.sleep(delay)
-            } catch {
-                return
-            }
+            guard await sleepBackoff(issue: lastIssue) else { return }
         }
     }
 
-    private func activateAndSupervise(
+    func activateAndSupervise(
         _ connection: any DroneConnection,
         endpoint: DroneEndpoint,
         generation candidate: UInt64,
@@ -456,6 +651,8 @@ final class DroneWorkerSupervisor {
                 throw DroneTransportError.identityMismatch
             }
             record.verifiedIdentityFingerprint = connection.peer.identityFingerprint
+            authCircuitBreaker.reset()
+            reconnectAttempt = 0
             pairing = false
             autoEnrollPending = false
             self.connection = connection
@@ -472,9 +669,15 @@ final class DroneWorkerSupervisor {
             diagnostics.lastEndpoint = endpoint
             diagnostics.lastFailureStage = nil
             diagnostics.routeSnapshot = connection.routeSnapshot
+            diagnostics.isPathViable = true
+            if let rtt = connection.latestRTTSample {
+                diagnostics.keepaliveRTTMs = rtt.lastRTTMs
+                diagnostics.smoothedRTTMs = rtt.smoothedRTTMs
+            }
             diagnostics.successfulConnections += 1
             diagnostics.lastIssue = nil
             diagnostics.record("authenticated and negotiated via \(endpoint.displayText)", at: date())
+            updateResumptionState(from: connection.peer, at: connectedAt)
             attachConnectionCallbacks(connection, generation: candidate)
             transition(.connected(connection.peer))
             try await supervise(connection, generation: candidate)
@@ -493,35 +696,20 @@ final class DroneWorkerSupervisor {
             onUpdate(droneID)
             lastIssue = issue
             if issue.isTerminal {
-                transition(Self.terminalState(for: issue))
-                runTask = nil
+                handleTerminalFailure(issue)
                 return true
             }
             return false
         }
     }
 
-    private enum RaceStepResult: Sendable {
+    enum RaceStepResult: Sendable {
         case connected(endpoint: DroneEndpoint, connection: any DroneConnection)
         case failed(endpoint: DroneEndpoint, error: any Error)
         case headStartElapsed
     }
 
-    nonisolated static func orderedEndpointsForHappyEyeballs(_ endpoints: [DroneEndpoint]) -> [DroneEndpoint] {
-        let lan = endpoints.filter(\.isLANPreferred)
-        let wan = endpoints.filter { !$0.isLANPreferred }
-        guard !lan.isEmpty, !wan.isEmpty else { return endpoints }
-        var interleaved: [DroneEndpoint] = []
-        interleaved.reserveCapacity(endpoints.count)
-        let maxCount = max(lan.count, wan.count)
-        for index in 0 ..< maxCount {
-            if index < lan.count { interleaved.append(lan[index]) }
-            if index < wan.count { interleaved.append(wan[index]) }
-        }
-        return interleaved
-    }
-
-    private func addRaceAttempt(
+    func addRaceAttempt(
         endpoint: DroneEndpoint,
         expectedFingerprint: String,
         raceToken: UUID,
@@ -702,7 +890,7 @@ final class DroneWorkerSupervisor {
         }
     }
 
-    private func attachConnectionCallbacks(
+    func attachConnectionCallbacks(
         _ connection: any DroneConnection,
         generation candidate: UInt64
     ) {
@@ -715,6 +903,43 @@ final class DroneWorkerSupervisor {
             Task { @MainActor in
                 self?.handleBetterPathAvailable(generation: candidate)
             }
+        }
+        connection.setOnViabilityChanged { [weak self] isViable in
+            Task { @MainActor in
+                self?.applyViabilityUpdate(isViable, generation: candidate)
+            }
+        }
+        connection.setOnRTTUpdate { [weak self] sample in
+            Task { @MainActor in
+                self?.applyRTTUpdate(sample, generation: candidate)
+            }
+        }
+    }
+
+    func applyViabilityUpdate(_ isViable: Bool, generation candidate: UInt64) {
+        guard isCurrent(candidate) else { return }
+        if diagnostics.isPathViable != isViable {
+            diagnostics.isPathViable = isViable
+            diagnostics.record(isViable ? "path became viable" : "path lost viability", at: date())
+            onUpdate(droneID)
+        }
+        if !isViable {
+            probeLiveness(reason: .pathNonViable)
+        }
+    }
+
+    func applyRTTUpdate(_ sample: DroneRTTSample, generation candidate: UInt64) {
+        guard isCurrent(candidate) else { return }
+        let roundedLast = (sample.lastRTTMs * 10).rounded() / 10
+        let roundedSmoothed = (sample.smoothedRTTMs * 10).rounded() / 10
+        let changed = diagnostics.keepaliveRTTMs == nil
+            || diagnostics.smoothedRTTMs == nil
+            || abs((diagnostics.smoothedRTTMs ?? 0) - roundedSmoothed) >= 0.5
+            || abs((diagnostics.keepaliveRTTMs ?? 0) - roundedLast) >= 0.5
+        diagnostics.keepaliveRTTMs = roundedLast
+        diagnostics.smoothedRTTMs = roundedSmoothed
+        if changed {
+            onUpdate(droneID)
         }
     }
 
@@ -827,11 +1052,18 @@ final class DroneWorkerSupervisor {
         diagnostics.lastEndpoint = endpoint
         diagnostics.lastFailureStage = nil
         diagnostics.routeSnapshot = replacement.routeSnapshot
+        diagnostics.isPathViable = true
+        if let rtt = replacement.latestRTTSample {
+            diagnostics.keepaliveRTTMs = rtt.lastRTTMs
+            diagnostics.smoothedRTTMs = rtt.smoothedRTTMs
+        }
         diagnostics.successfulConnections += 1
         diagnostics.lastIssue = nil
         diagnostics.record("promoted make-before-break to \(endpoint.displayText)", at: date())
 
         record.verifiedIdentityFingerprint = replacement.peer.identityFingerprint
+        authCircuitBreaker.reset()
+        reconnectAttempt = 0
         autoEnrollPending = false
         self.connection = replacement
         self.activeEndpoint = endpoint
@@ -840,6 +1072,7 @@ final class DroneWorkerSupervisor {
         lastActivityDiagnosticsUpdate = connectedAt
         activityClock.activate(generation: promotedGeneration, at: connectedAt)
         pendingRequests.activate(generation: promotedGeneration)
+        updateResumptionState(from: replacement.peer, at: connectedAt)
         attachConnectionCallbacks(replacement, generation: promotedGeneration)
 
         runTask = Task { [weak self] in
@@ -874,7 +1107,7 @@ final class DroneWorkerSupervisor {
         )
     }
 
-    private func receiveMainActorControl(
+    func receiveMainActorControl(
         _ envelope: DroneEnvelope,
         generation candidate: UInt64,
         at instant: ContinuousClock.Instant
@@ -892,10 +1125,7 @@ final class DroneWorkerSupervisor {
                 activeJobId = heartbeat.activeJobId
                 diagnostics.machineStatus = heartbeat.status
                 diagnostics.activeJobId = heartbeat.activeJobId
-                diagnostics.record("heartbeat: \(heartbeat.status.rawValue)", at: timestamp)
                 onMachineHeartbeat(droneID, heartbeat, timestamp)
-            } else {
-                diagnostics.record("valid record received", at: timestamp)
             }
             onUpdate(droneID)
         } else if envelope.kind == .harvestReady, case .harvestReady(let artifact) = envelope.body {
@@ -908,16 +1138,14 @@ final class DroneWorkerSupervisor {
         onEnvelope?(droneID, envelope)
     }
 
-    private func publishThrottledActivity(
+    func publishThrottledActivity(
         generation candidate: UInt64,
         at instant: ContinuousClock.Instant
     ) {
         guard isCurrent(candidate) else { return }
         lastActivity = instant
         lastActivityDiagnosticsUpdate = instant
-        let timestamp = date()
-        diagnostics.lastHeartbeatAt = timestamp
-        diagnostics.record("valid record received", at: timestamp)
+        diagnostics.lastHeartbeatAt = date()
         onUpdate(droneID)
     }
 
@@ -988,25 +1216,17 @@ final class DroneWorkerSupervisor {
         }
     }
 
-    nonisolated static func reconnectDelay(attempt: Int, unitJitter: Double) -> Duration {
-        let cappedAttempt = min(max(attempt, 0), 16)
-        let base = min(pow(2.0, Double(cappedAttempt)), 30.0)
-        let jitter = min(max(unitJitter, 0), 1)
-        return .seconds(base / 2 + base / 2 * jitter)
-    }
-
-    nonisolated private static func timeoutCheckInterval(_ timing: DroneSupervisorTiming) -> Duration {
+    nonisolated static func timeoutCheckInterval(_ timing: DroneSupervisorTiming) -> Duration {
         min(timing.heartbeatInterval, timing.heartbeatTimeout)
     }
 }
 
 private extension DroneWorkerSupervisor {
-    /// Runs the connection receive, heartbeat send, and liveness watch loops
-    /// strictly off `@MainActor`. Hot-path envelopes (`.output`, `.toolOutput`,
-    /// `.ack`, `.toolSyncChunkAck`, tool replies, and session replies) flow
-    /// directly into the off-`@MainActor` bounded FIFO consumer on
-    /// `DroneRemoteTerminalClient`; `@MainActor` is hopped only for `.heartbeat`,
-    /// `.harvestReady`, and throttled diagnostic timestamp refreshes.
+    /// Runs the connection receive loop strictly off `@MainActor`.
+    /// When `connection.managesTransportKeepalive` is `true` (real `DroneLANTransport`),
+    /// keepalive pings, echo RTT, and busy-aware liveness run in the single unified
+    /// monotonic timer on `ioQueue` with zero duplicate supervisor heartbeat tasks.
+    /// For mock/scripted connections, a single busy-aware monotonic keepalive loop runs here.
     nonisolated static func runSupervise(
         supervisor: DroneWorkerSupervisor,
         connection: any DroneConnection,
@@ -1018,19 +1238,34 @@ private extension DroneWorkerSupervisor {
         hasMainActorEnvelopeHandler: Bool
     ) async throws {
         let publishInterval = min(timing.heartbeatInterval, .seconds(5))
+        let keepaliveBox = SupervisorKeepaliveTrackerBox(
+            now: timing.now(),
+            interval: timing.heartbeatInterval,
+            timeout: timing.heartbeatTimeout
+        )
         try await withThrowingTaskGroup(of: Void.self) { group in
-            group.addTask {
-                while !Task.isCancelled {
-                    try await timing.sleep(timing.heartbeatInterval)
-                    try Task.checkCancellation()
-                    try await connection.send(DroneEnvelope(kind: .heartbeat))
-                }
-            }
             group.addTask { [weak supervisor] in
                 while !Task.isCancelled {
                     let envelope = try await connection.receive()
                     try Self.validateIncoming(envelope)
                     let now = timing.now()
+                    keepaliveBox.markInboundFrame(at: now)
+                    if envelope.kind == .heartbeat, case .keepalive(let keepalive) = envelope.body {
+                        if let pingID = keepalive.pingID {
+                            let pong = DroneEnvelope(
+                                kind: .heartbeat,
+                                body: .keepalive(.pong(echoID: pingID, echoSentAtMicros: keepalive.sentAtMicros))
+                            )
+                            try await connection.send(pong)
+                        }
+                        if let echoID = keepalive.echoID,
+                           let sample = keepaliveBox.recordEchoReceived(echoID: echoID, at: now) {
+                            Task { @MainActor [weak supervisor] in
+                                supervisor?.applyRTTUpdate(sample, generation: candidate)
+                            }
+                        }
+                        continue
+                    }
                     let shouldPublishActivity = clock.touch(
                         generation: candidate,
                         at: now,
@@ -1061,216 +1296,31 @@ private extension DroneWorkerSupervisor {
                     }
                 }
             }
-            group.addTask { [weak supervisor] in
-                while !Task.isCancelled {
-                    let checkInterval = Self.timeoutCheckInterval(timing)
-                    try await timing.sleep(checkInterval)
-                    let now = timing.now()
-                    let elapsed: Duration?
-                    if let tracked = clock.elapsed(generation: candidate, now: now) {
-                        elapsed = tracked
-                    } else {
-                        elapsed = await supervisor?.timeSinceLastActivity(generation: candidate, now: now)
-                    }
-                    guard let elapsed else { return }
-                    if elapsed >= timing.heartbeatTimeout {
-                        throw DroneTransportError.heartbeatTimedOut
+            if !connection.managesTransportKeepalive {
+                group.addTask {
+                    while !Task.isCancelled {
+                        let checkInterval = Self.timeoutCheckInterval(timing)
+                        try await timing.sleep(checkInterval)
+                        try Task.checkCancellation()
+                        let action = keepaliveBox.evaluateTick(now: timing.now())
+                        switch action {
+                        case .none, .sendMachineStatus:
+                            break
+                        case .sendPing(let pingID, let sentAtMicros):
+                            let ping = DroneEnvelope(
+                                kind: .heartbeat,
+                                body: .keepalive(.ping(id: pingID, sentAtMicros: sentAtMicros))
+                            )
+                            try await connection.send(ping)
+                        case .timedOut:
+                            throw DroneTransportError.heartbeatTimedOut
+                        }
                     }
                 }
             }
             _ = try await group.next()
             group.cancelAll()
             throw DroneTransportError.disconnected
-        }
-    }
-}
-
-/// Lock-protected table correlating request-scoped fleet control envelopes
-/// (such as `.benchmarkProbe` / `.benchmarkAck` and agent `.create` / `.created`)
-/// off `@MainActor` with strict generation isolation and bounded concurrency.
-private final class PendingEnvelopeRequests: @unchecked Sendable {
-    enum RegistrationResult {
-        case registered
-        case cancelled
-        case disconnected
-        case limitExceeded
-    }
-
-    private struct Entry {
-        let generation: UInt64
-        let continuation: CheckedContinuation<DroneEnvelope, any Error>
-        var timeoutTask: Task<Void, Never>?
-    }
-
-    private static let maxPendingRequests = 64
-    private let lock = NSLock()
-    private var activeGeneration: UInt64?
-    private var entries: [UUID: Entry] = [:]
-
-    func activate(generation: UInt64) {
-        let stale: [Entry] = lock.withLock {
-            activeGeneration = generation
-            let expired = entries.values.filter { $0.generation != generation }
-            entries = entries.filter { $0.value.generation == generation }
-            return expired
-        }
-        for entry in stale {
-            entry.timeoutTask?.cancel()
-            entry.continuation.resume(throwing: DroneTransportError.disconnected)
-        }
-    }
-
-    func deactivate(generation: UInt64, error: any Error) {
-        let dropped: [Entry] = lock.withLock {
-            if activeGeneration == generation {
-                activeGeneration = nil
-            }
-            let matching = entries.values.filter { $0.generation == generation }
-            entries = entries.filter { $0.value.generation != generation }
-            return matching
-        }
-        for entry in dropped {
-            entry.timeoutTask?.cancel()
-            entry.continuation.resume(throwing: error)
-        }
-    }
-
-    func register(
-        requestID: UUID,
-        generation: UInt64,
-        continuation: CheckedContinuation<DroneEnvelope, any Error>
-    ) -> RegistrationResult {
-        lock.withLock {
-            if Task.isCancelled { return .cancelled }
-            guard activeGeneration == generation else { return .disconnected }
-            guard entries.count < Self.maxPendingRequests, entries[requestID] == nil else {
-                return .limitExceeded
-            }
-            entries[requestID] = Entry(generation: generation, continuation: continuation)
-            return .registered
-        }
-    }
-
-    func attachTimeout(_ task: Task<Void, Never>, for requestID: UUID) {
-        let shouldCancel: Bool = lock.withLock {
-            guard var entry = entries[requestID] else { return true }
-            entry.timeoutTask = task
-            entries[requestID] = entry
-            return false
-        }
-        if shouldCancel {
-            task.cancel()
-        }
-    }
-
-    func resolve(requestID: UUID, generation: UInt64, envelope: DroneEnvelope) -> Bool {
-        let matched: Entry? = lock.withLock {
-            guard let entry = entries[requestID], entry.generation == generation else { return nil }
-            entries.removeValue(forKey: requestID)
-            return entry
-        }
-        guard let matched else { return false }
-        matched.timeoutTask?.cancel()
-        matched.continuation.resume(returning: envelope)
-        return true
-    }
-
-    func fail(requestID: UUID, error: any Error) {
-        let matched: Entry? = lock.withLock {
-            entries.removeValue(forKey: requestID)
-        }
-        guard let matched else { return }
-        matched.timeoutTask?.cancel()
-        matched.continuation.resume(throwing: error)
-    }
-}
-
-private final class DirectEnvelopeSink: @unchecked Sendable {
-    private let lock = NSLock()
-    private var activeGeneration: UInt64?
-    private var consumer: (@Sendable (DroneEnvelope) async -> Void)?
-
-    func set(_ consumer: (@Sendable (DroneEnvelope) async -> Void)?, forGeneration generation: UInt64) {
-        lock.withLock {
-            if let consumer {
-                activeGeneration = generation
-                self.consumer = consumer
-            } else if activeGeneration == generation {
-                activeGeneration = nil
-                self.consumer = nil
-            }
-        }
-    }
-
-    func clear(generation: UInt64) {
-        lock.withLock {
-            guard activeGeneration == generation else { return }
-            activeGeneration = nil
-            consumer = nil
-        }
-    }
-
-    func deliver(_ envelope: DroneEnvelope, generation: UInt64) async -> Bool {
-        let handler: (@Sendable (DroneEnvelope) async -> Void)? = lock.withLock {
-            guard activeGeneration == generation else { return nil }
-            return consumer
-        }
-        guard let handler else { return false }
-        await handler(envelope)
-        return true
-    }
-}
-
-private final class SupervisorActivityClock: @unchecked Sendable {
-    private let lock = NSLock()
-    private var activeGeneration: UInt64?
-    private var lastActivity: ContinuousClock.Instant?
-    private var lastDiagnosticPublish: ContinuousClock.Instant?
-
-    func activate(generation: UInt64, at instant: ContinuousClock.Instant) {
-        lock.withLock {
-            activeGeneration = generation
-            lastActivity = instant
-            lastDiagnosticPublish = instant
-        }
-    }
-
-    func touch(
-        generation: UInt64,
-        at instant: ContinuousClock.Instant,
-        publishInterval: Duration
-    ) -> Bool {
-        lock.withLock {
-            guard activeGeneration == generation else { return false }
-            lastActivity = instant
-            if let lastPublish = lastDiagnosticPublish, instant - lastPublish >= publishInterval {
-                lastDiagnosticPublish = instant
-                return true
-            }
-            return false
-        }
-    }
-
-    func markPublished(generation: UInt64, at instant: ContinuousClock.Instant) {
-        lock.withLock {
-            guard activeGeneration == generation else { return }
-            lastDiagnosticPublish = instant
-        }
-    }
-
-    func clear(generation: UInt64) {
-        lock.withLock {
-            guard activeGeneration == generation else { return }
-            activeGeneration = nil
-            lastActivity = nil
-            lastDiagnosticPublish = nil
-        }
-    }
-
-    func elapsed(generation: UInt64, now: ContinuousClock.Instant) -> Duration? {
-        lock.withLock {
-            guard activeGeneration == generation, let lastActivity else { return nil }
-            return now - lastActivity
         }
     }
 }

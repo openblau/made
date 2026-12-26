@@ -47,35 +47,124 @@ final class DroneDiscovery {
     var onCandidatesChange: ([DroneDiscoveryCandidate]) -> Void = { _ in }
 
     @ObservationIgnored private let allowsNetwork: Bool
+    @ObservationIgnored private let restartBackoff: DroneRestartBackoffPolicy
+    @ObservationIgnored private let sleep: @Sendable (Duration) async throws -> Void
+    @ObservationIgnored private let jitter: () -> Double
     @ObservationIgnored private var browser: NWBrowser?
+    @ObservationIgnored private var isRunning = false
+    @ObservationIgnored private var restartAttempt = 0
+    @ObservationIgnored private(set) var browserRestartCount = 0
+    @ObservationIgnored private var restartTask: Task<Void, Never>?
+    @ObservationIgnored var onStartBrowserForTesting: (() -> Void)?
 
     var isNetworkEnabled: Bool { allowsNetwork }
+    var currentRestartAttempt: Int { restartAttempt }
 
-    init(allowsNetwork: Bool = true) {
+    init(
+        allowsNetwork: Bool = true,
+        restartBackoff: DroneRestartBackoffPolicy = .default,
+        sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+        jitter: @escaping () -> Double = { .random(in: 0..<1) }
+    ) {
         self.allowsNetwork = allowsNetwork
+        self.restartBackoff = restartBackoff
+        self.sleep = sleep
+        self.jitter = jitter
     }
 
     func start() {
-        guard allowsNetwork, browser == nil else { return }
+        guard allowsNetwork else { return }
+        isRunning = true
+        guard browser == nil else { return }
+        restartTask?.cancel()
+        restartTask = nil
+        startBrowser()
+    }
+
+    func retry() {
+        restartTask?.cancel()
+        restartTask = nil
+        restartAttempt = 0
+        browser?.cancel()
+        browser = nil
+        browseState = .idle
+        start()
+    }
+
+    func handleNetworkOrWakeChange() {
+        guard isRunning, allowsNetwork else { return }
+        restartAttempt = 0
+        if browser == nil || browseState != .browsing {
+            restartTask?.cancel()
+            restartTask = nil
+            browser?.cancel()
+            browser = nil
+            startBrowser()
+        }
+    }
+
+    func stop() {
+        isRunning = false
+        restartTask?.cancel()
+        restartTask = nil
+        restartAttempt = 0
+        browser?.cancel()
+        browser = nil
+        candidates = []
+        browseState = .idle
+        onCandidatesChange([])
+    }
+
+    func handleBrowserReadyForTesting() {
+        restartAttempt = 0
+        restartTask?.cancel()
+        restartTask = nil
+        browseState = .browsing
+    }
+
+    func handleBrowserFailureForTesting(_ description: String) {
+        browser?.cancel()
+        browser = nil
+        browseState = .failed(description)
+        scheduleBrowserRestart()
+    }
+
+    private func startBrowser() {
+        guard isRunning, allowsNetwork else { return }
+        if let hook = onStartBrowserForTesting {
+            hook()
+            return
+        }
         let parameters = NWParameters()
         parameters.includePeerToPeer = false
         let browser = NWBrowser(
             for: .bonjourWithTXTRecord(type: Self.serviceType, domain: nil),
             using: parameters
         )
-        browser.browseResultsChangedHandler = { [weak self] results, _ in
-            Task { @MainActor in self?.apply(results) }
-        }
-        browser.stateUpdateHandler = { [weak self] state in
+        browser.browseResultsChangedHandler = { [weak self, weak browser] results, _ in
             Task { @MainActor in
+                guard let self, let browser, self.browser === browser else { return }
+                self.apply(results)
+            }
+        }
+        browser.stateUpdateHandler = { [weak self, weak browser] state in
+            Task { @MainActor in
+                guard let self, let browser, self.browser === browser else { return }
                 switch state {
                 case .ready:
-                    self?.browseState = .browsing
+                    self.restartAttempt = 0
+                    self.restartTask?.cancel()
+                    self.restartTask = nil
+                    self.browseState = .browsing
                 case .waiting(let error):
-                    self?.browseState = .needsPermission(error.localizedDescription)
+                    self.browseState = .needsPermission(error.localizedDescription)
                 case .failed(let error):
-                    self?.browseState = .failed(error.localizedDescription)
-                    self?.browser = nil
+                    browser.stateUpdateHandler = nil
+                    browser.browseResultsChangedHandler = nil
+                    browser.cancel()
+                    self.browser = nil
+                    self.browseState = .failed(error.localizedDescription)
+                    self.scheduleBrowserRestart()
                 case .cancelled:
                     break
                 default:
@@ -87,19 +176,28 @@ final class DroneDiscovery {
         browser.start(queue: .main)
     }
 
-    func retry() {
-        browser?.cancel()
-        browser = nil
-        browseState = .idle
-        start()
+    private func scheduleBrowserRestart() {
+        guard isRunning, allowsNetwork, browser == nil else { return }
+        restartTask?.cancel()
+        let delay = restartBackoff.delay(forAttempt: restartAttempt, unitJitter: jitter())
+        restartAttempt += 1
+        let sleepFn = sleep
+        restartTask = Task { [weak self] in
+            do {
+                try await sleepFn(delay)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            self?.performScheduledBrowserRestart()
+        }
     }
 
-    func stop() {
-        browser?.cancel()
-        browser = nil
-        candidates = []
-        browseState = .idle
-        onCandidatesChange([])
+    private func performScheduledBrowserRestart() {
+        restartTask = nil
+        guard isRunning, allowsNetwork, browser == nil else { return }
+        browserRestartCount += 1
+        startBrowser()
     }
 
     func apply(_ incoming: [DroneDiscoveryCandidate]) {

@@ -18,6 +18,7 @@ xcrun swiftc \
   -module-name DroneFleetSmokeProof \
   -o "$BUILD_DIR/DroneFleetSmokeProof" \
   "$APPLE_ROOT/Sources/Shared/DroneProtocol.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneSessionResume.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneTransportRoute.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneSessionMessages.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneTerminal.swift" \
@@ -37,6 +38,7 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Shared/SecureChannel/SecurePairingStore.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneModels.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneTransport.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DroneNetworkLifecycle.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneWorktreeRegistry.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneTailscaleResolver.swift" \
   "$APPLE_ROOT/Sources/DroneSupport/"*.swift \

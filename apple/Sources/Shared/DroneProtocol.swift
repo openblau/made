@@ -35,6 +35,7 @@ enum DroneProtocol {
     static let harnessCapabilityPrefix = "harness:"
     static let toolsV1Capability = "tools.v1"
     static let toolsV2Capability = "tools.v2"
+    static let sessionResumeCapability = DroneSessionResumeConstants.capability
     static let supportedCapabilities: [String] = [
         "terminal.v1",
         "terminal.v2",
@@ -45,6 +46,7 @@ enum DroneProtocol {
         "leases.v1",
         "pipe.v1",
         "pipe.v2",
+        DroneSessionResumeConstants.capability,
     ]
 
     static func isWorkerAdvertisedCapability(_ capability: String) -> Bool {
@@ -131,15 +133,18 @@ struct DroneHello: Codable, Equatable, Sendable {
     static let maxDisplayNameBytes = 80; static let maxMetadataFieldBytes = 128
     let supportedVersions: [UInt16]; let capabilities: [String]; let selectedVersion: UInt16?
     let displayName: String?; let hostName: String?; let hardwareModel: String?; let processor: String?
+    let resumptionToken: String?; let sessionResumed: Bool?
 
     init(
         supportedVersions: [UInt16] = [DroneLimits.protocolVersion], capabilities: [String] = ["terminal.v1"],
         selectedVersion: UInt16? = nil, displayName: String? = nil, hostName: String? = nil,
-        hardwareModel: String? = nil, processor: String? = nil
+        hardwareModel: String? = nil, processor: String? = nil,
+        resumptionToken: String? = nil, sessionResumed: Bool? = nil
     ) {
         self.supportedVersions = supportedVersions; self.capabilities = capabilities
         self.selectedVersion = selectedVersion; self.displayName = displayName
         self.hostName = hostName; self.hardwareModel = hardwareModel; self.processor = processor
+        self.resumptionToken = resumptionToken; self.sessionResumed = sessionResumed
     }
 
     func validate() throws {
@@ -150,7 +155,9 @@ struct DroneHello: Codable, Equatable, Sendable {
               displayName.map({ Self.isValidMetadataField($0, maxBytes: Self.maxDisplayNameBytes) }) ?? true,
               [hostName, hardwareModel, processor].compactMap({ $0 }).allSatisfy({
                   Self.isValidMetadataField($0, maxBytes: Self.maxMetadataFieldBytes)
-              })
+              }),
+              resumptionToken.map(DroneSessionResumeAuthority.isValidTokenFormat) ?? true,
+              selectedVersion != nil || sessionResumed == nil
         else { throw DroneProtocolError.malformedMessage }
         if let selectedVersion, !supportedVersions.contains(selectedVersion) {
             throw DroneProtocolError.negotiationFailed
@@ -370,6 +377,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case output(DroneOutputBody)
         case error(DroneErrorBody)
         case heartbeat(DroneHeartbeatBody)
+        case keepalive(DroneKeepaliveBody)
         case toolRead(DroneToolReadRequest)
         case toolReadResult(DroneToolReadResult)
         case toolEdit(DroneToolEditRequest)
@@ -471,7 +479,12 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case .revokeLease: body = .revokeLease(try container.decode(DroneToolLeaseRevokeBody.self, forKey: .body))
         case .heartbeat:
             let heartbeatContainer = try container.nestedContainer(keyedBy: DroneHeartbeatBody.CodingKeys.self, forKey: .body)
-            body = heartbeatContainer.allKeys.isEmpty ? .empty : .heartbeat(try container.decode(DroneHeartbeatBody.self, forKey: .body))
+            if !heartbeatContainer.allKeys.isEmpty {
+                body = .heartbeat(try container.decode(DroneHeartbeatBody.self, forKey: .body))
+            } else {
+                let keepaliveContainer = try container.nestedContainer(keyedBy: DroneKeepaliveBody.CodingKeys.self, forKey: .body)
+                body = keepaliveContainer.allKeys.isEmpty ? .empty : .keepalive(try container.decode(DroneKeepaliveBody.self, forKey: .body))
+            }
         case .toolAttached:
             let attachedContainer = try container.nestedContainer(keyedBy: DroneToolAttachedBody.CodingKeys.self, forKey: .body)
             body = attachedContainer.allKeys.isEmpty ? .empty : .toolAttached(try container.decode(DroneToolAttachedBody.self, forKey: .body))
@@ -503,6 +516,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case .output(let value): try container.encode(value, forKey: .body)
         case .error(let value): try container.encode(value, forKey: .body)
         case .heartbeat(let value): try container.encode(value, forKey: .body)
+        case .keepalive(let value): try container.encode(value, forKey: .body)
         case .toolRead(let value): try container.encode(value, forKey: .body)
         case .toolReadResult(let value): try container.encode(value, forKey: .body)
         case .toolEdit(let value): try container.encode(value, forKey: .body)
@@ -607,6 +621,8 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
                 break
             case .heartbeat(let heartbeat):
                 try heartbeat.validate()
+            case .keepalive(let keepalive):
+                try keepalive.validate()
             default:
                 throw DroneProtocolError.malformedMessage
             }

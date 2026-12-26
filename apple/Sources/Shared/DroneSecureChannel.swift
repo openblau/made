@@ -84,7 +84,8 @@ enum DroneHandshake {
         localKey: Curve25519.KeyAgreement.PrivateKey,
         pinnedControllerKeys: [Curve25519.KeyAgreement.PublicKey],
         message: Data,
-        hello: DroneHello = DroneHello()
+        hello: DroneHello = DroneHello(),
+        prepareResponseHello: ((DroneHello, DroneHello, Curve25519.KeyAgreement.PublicKey) -> DroneHello)? = nil
     ) throws -> (
         channel: DroneSecureChannel,
         response: Data,
@@ -114,7 +115,7 @@ enum DroneHandshake {
             }
         }
         let negotiatedCapabilities = commonCapabilities.sorted()
-        let negotiatedHello = DroneHello(
+        let baseNegotiatedHello = DroneHello(
             supportedVersions: responseHello.supportedVersions,
             capabilities: negotiatedCapabilities,
             selectedVersion: responseHello.selectedVersion,
@@ -123,6 +124,8 @@ enum DroneHandshake {
             hardwareModel: hello.hardwareModel,
             processor: hello.processor
         )
+        let negotiatedHello = prepareResponseHello?(peerHello, baseNegotiatedHello, matchedKey) ?? baseNegotiatedHello
+        try negotiatedHello.validate()
         let responded = try responder.respond(
             payload: DroneProtocolCodec.encodeHello(negotiatedHello)
         )

@@ -61,7 +61,96 @@ enum DroneSupervisorProof {
         expect(forwarded == 2, "unexpected envelope delivery")
         try await proveHappyEyeballsAndMakeBeforeBreak()
         try await proveOffMainActorDirectEnvelopeRouting()
-        print("Drone supervisor proof passed: late receive, stale cleanup, replacement liveness, repeated flapping, stop, happy-eyeballs racing, make-before-break promotion, and off-@MainActor FIFO data plane.")
+        try await proveWakeRecoveryBackoffCircuitBreakersAndLogHygiene()
+        print("Drone supervisor proof passed: late receive, stale cleanup, replacement liveness, repeated flapping, stop, happy-eyeballs racing, make-before-break promotion, off-@MainActor FIFO data plane, wake/viability <2s probe, stepped backoff, circuit breakers, RTT, and heartbeat log hygiene.")
+    }
+
+    @MainActor
+    static func proveWakeRecoveryBackoffCircuitBreakersAndLogHygiene() async throws {
+        // 1. Stepped quiet-host backoff 1s -> 2s -> 4s -> 8s -> 30s -> 120s.
+        for (attempt, expectedSeconds) in [1.0, 2.0, 4.0, 8.0, 30.0, 120.0, 120.0].enumerated() {
+            expect(
+                DroneWorkerSupervisor.reconnectDelay(attempt: attempt, unitJitter: 1.0) == .seconds(expectedSeconds),
+                "unexpected stepped backoff for attempt \(attempt)"
+            )
+        }
+
+        // 2. Wake interrupts long quiet-host backoff immediately with reconnectAttempt = 0,
+        // active probeLiveness keeps healthy socket up and forces <2s reconnect on dead/non-viable socket,
+        // and steady-state heartbeats update lastMachineHeartbeatAt in place without log spam.
+        let transport = WakeProofTransport()
+        transport.failError = .connectionFailed
+        var record = DroneRecord(name: "WakeTS", endpoints: [.hostPort(host: "100.64.0.44", port: 9_443)])
+        record.verifiedIdentityFingerprint = "fixture"
+        let supervisor = DroneWorkerSupervisor(
+            record: record,
+            transport: transport,
+            timing: DroneSupervisorTiming(
+                heartbeatInterval: .seconds(60),
+                heartbeatTimeout: .seconds(120),
+                wakeProbeTimeout: .milliseconds(100),
+                reconnectCoalesceWindow: .zero
+            ),
+            onUpdate: { _ in }
+        )
+        supervisor.start()
+        defer { supervisor.stop() }
+        await wait {
+            if case .offline(_, let attempt) = supervisor.state, (attempt ?? 0) >= 1 { return true }
+            return false
+        }
+
+        transport.failError = nil
+        let wakeStart = ContinuousClock.now
+        supervisor.handleNetworkOrWakeChange(reason: .systemWake)
+        await wait { supervisor.state.isConnected }
+        expect(ContinuousClock.now - wakeStart < .seconds(1), "wake did not interrupt backoff promptly")
+        expect(supervisor.currentReconnectAttempt == 0, "wake did not reset reconnectAttempt")
+
+        let firstConn = transport.connections.last!
+        let firstGen = supervisor.currentGeneration
+        // Surface measured RTT onto DroneDiagnostics & supervisor.
+        firstConn.fireRTT(DroneRTTSample(lastRTTMs: 14.2, smoothedRTTMs: 12.8, minRTTMs: 9.5, sampleCount: 3))
+        await wait { supervisor.measuredRTTMs != nil }
+        expect(supervisor.diagnostics.keepaliveRTTMs == 14.2, "keepaliveRTTMs not surfaced")
+        expect(supervisor.diagnostics.smoothedRTTMs == 12.8, "smoothedRTTMs not surfaced")
+
+        // Heartbeat log hygiene: 25 steady-state machine heartbeats never append "heartbeat: ...".
+        let baselineEntries = supervisor.diagnostics.entries.count
+        for _ in 0 ..< 25 {
+            await wait { firstConn.isReceiving }
+            firstConn.deliver(DroneEnvelope(kind: .heartbeat, body: .heartbeat(DroneHeartbeatBody(status: .idle))))
+        }
+        await wait { supervisor.diagnostics.lastMachineHeartbeatAt != nil }
+        await settle()
+        expect(supervisor.diagnostics.entries.count == baselineEntries, "steady-state heartbeats appended diagnostic spam")
+        expect(!supervisor.diagnostics.entries.contains(where: { $0.event.hasPrefix("heartbeat:") }), "found heartbeat: spam entry")
+
+        // Active wake probe on dead socket forces <2s reconnect.
+        firstConn.probeAlive = false
+        let probeStart = ContinuousClock.now
+        supervisor.handleNetworkOrWakeChange(reason: .systemWake)
+        await wait { supervisor.currentGeneration > firstGen && supervisor.state.isConnected }
+        expect(ContinuousClock.now - probeStart < .seconds(2), "dead wake probe exceeded 2s budget")
+
+        // Non-retryable auth failure trips circuit breaker and suppresses wake/path-change retry storms.
+        let authTransport = WakeProofTransport()
+        authTransport.failError = .revoked
+        let authSupervisor = DroneWorkerSupervisor(
+            record: record,
+            transport: authTransport,
+            timing: DroneSupervisorTiming(heartbeatInterval: .seconds(60), heartbeatTimeout: .seconds(120)),
+            onUpdate: { _ in }
+        )
+        authSupervisor.start()
+        defer { authSupervisor.stop() }
+        await wait { authSupervisor.isAuthCircuitBreakerOpen }
+        let attemptsBeforeWake = authTransport.connectCount
+        authSupervisor.handleNetworkOrWakeChange(reason: .systemWake)
+        authSupervisor.handleNetworkOrWakeChange(reason: .networkPathChanged)
+        await settle()
+        expect(authTransport.connectCount == attemptsBeforeWake, "circuit breaker allowed wake/path retry storm")
+        expect(authSupervisor.suppressedAuthRetryCount >= 2, "circuit breaker did not record suppressed triggers")
     }
 
     @MainActor
@@ -320,5 +409,90 @@ private final class DirectEnvelopeOrderRecorder: @unchecked Sendable {
                 recordedSequences.append(body.sequence)
             }
         }
+    }
+}
+
+@MainActor
+private final class WakeProofTransport: DroneTransportFactory {
+    var failError: DroneTransportError?
+    private(set) var connectCount = 0
+    private(set) var connections: [WakeProofConnection] = []
+
+    func connect(_ request: DroneTransportRequest) async throws -> any DroneConnection {
+        connectCount += 1
+        if let failError { throw failError }
+        let conn = WakeProofConnection()
+        connections.append(conn)
+        return conn
+    }
+
+    func revoke(droneID: UUID) async throws {}
+}
+
+private final class WakeProofConnection: DroneConnection, @unchecked Sendable {
+    let peer = DroneAuthenticatedPeer(
+        identityFingerprint: "fixture",
+        hardware: .unknown,
+        hello: DroneHello(capabilities: DroneProtocol.supportedCapabilities, selectedVersion: 1)
+    )
+    private let lock = NSLock()
+    private var receiver: CheckedContinuation<DroneEnvelope, any Error>?
+    private var rttHandler: (@Sendable (DroneRTTSample) -> Void)?
+    private var aliveFlag = true
+    private var closed = false
+
+    var isReceiving: Bool { lock.withLock { receiver != nil } }
+    var probeAlive: Bool {
+        get { lock.withLock { aliveFlag } }
+        set { lock.withLock { aliveFlag = newValue } }
+    }
+
+    func setOnRTTUpdate(_ handler: (@Sendable (DroneRTTSample) -> Void)?) {
+        lock.withLock { rttHandler = handler }
+    }
+
+    func fireRTT(_ sample: DroneRTTSample) {
+        let handler = lock.withLock { rttHandler }
+        handler?(sample)
+    }
+
+    func probeLiveness(timeout: Duration) async -> Bool {
+        if !probeAlive {
+            try? await Task.sleep(for: min(timeout, .milliseconds(30)))
+            return false
+        }
+        return true
+    }
+
+    func send(_ envelope: DroneEnvelope) async throws {}
+
+    func receive() async throws -> DroneEnvelope {
+        try await withCheckedThrowingContinuation { continuation in
+            let isClosed = lock.withLock { () -> Bool in
+                if closed { return true }
+                receiver = continuation
+                return false
+            }
+            if isClosed {
+                continuation.resume(throwing: DroneTransportError.disconnected)
+            }
+        }
+    }
+
+    func deliver(_ envelope: DroneEnvelope) {
+        let pending = lock.withLock { () -> CheckedContinuation<DroneEnvelope, any Error>? in
+            defer { receiver = nil }
+            return receiver
+        }
+        pending?.resume(returning: envelope)
+    }
+
+    func close() {
+        let pending = lock.withLock { () -> CheckedContinuation<DroneEnvelope, any Error>? in
+            closed = true
+            defer { receiver = nil }
+            return receiver
+        }
+        pending?.resume(throwing: DroneTransportError.disconnected)
     }
 }

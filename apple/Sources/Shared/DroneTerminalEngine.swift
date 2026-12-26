@@ -348,6 +348,33 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         return snapshot(current)
     }
 
+    /// Rebinds a live terminal attachment across a `sessionResume.v1` transport reconnect
+    /// for the same authenticated controller, resetting `sentCursor` to `acknowledgedCursor`
+    /// so every unacknowledged delta byte replays cleanly in 1 RTT without `attachmentConflict`.
+    func rebindAttachment(
+        _ sessionID: DroneSessionID,
+        pairingID: UUID,
+        to connectionID: UUID
+    ) async throws -> DroneTerminalSnapshot {
+        let session = try liveSession(sessionID, pairingID: pairingID)
+        guard !session.requiresResynchronization else { throw DroneTerminalError.outputGap }
+        let resumeCursor = session.acknowledgedCursor
+        guard session.buffer.contains(resumeCursor) else { throw DroneTerminalError.outputGap }
+        cancelIdleCompaction(for: session)
+        session.attachment = Attachment(pairingID: pairingID, connectionID: connectionID)
+        session.sentCursor = resumeCursor
+        session.isBackpressured = false
+        try await startPTYIfNeeded(for: session, isRecovery: false)
+        guard let current = sessions[sessionID],
+              current.attachment?.connectionID == connectionID,
+              current.record.closedAt == nil, !current.record.exited
+        else { throw DroneTerminalError.invalidState }
+        updateBackpressure(current)
+        if !current.isBackpressured { current.pty?.resumeReading() }
+        wakeOutputWaiters(for: sessionID)
+        return snapshot(current)
+    }
+
     func resynchronize(
         _ sessionID: DroneSessionID,
         pairingID: UUID,

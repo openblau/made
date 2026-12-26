@@ -12,6 +12,7 @@ xcrun swiftc \
   -module-name DroneWorkerProof \
   -o "$BUILD_DIR/DroneWorkerProof" \
   "$APPLE_ROOT/Sources/Shared/DroneProtocol.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneSessionResume.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneSecureChannel.swift" \
   "$APPLE_ROOT/Sources/Shared/DronePairing.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneLANTransport.swift" \
@@ -26,6 +27,7 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Shared/DroneTerminalEngine.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneModels.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneTransport.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DroneNetworkLifecycle.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DronePipeFlow.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneRemoteTerminalClient.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DronePipe.swift" \
@@ -54,11 +56,13 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Drone/JobEngine/"*.swift \
   "$APPLE_ROOT/Sources/Droned/DroneWorkerPairings.swift" \
   "$APPLE_ROOT/Sources/Droned/DroneWorkerInboundDispatcher.swift" \
+  "$APPLE_ROOT/Sources/Droned/DroneWorkerSessionResume.swift" \
   "$APPLE_ROOT/Sources/Droned/DroneWorkerService.swift" \
   "$APPLE_ROOT/Sources/Droned/DroneDaemon.swift" \
   "$APPLE_ROOT/Tests/DroneWorkerProof/InboundDispatchProof.swift" \
   "$APPLE_ROOT/Tests/DroneWorkerProof/PairingCLIProof.swift" \
   "$APPLE_ROOT/Tests/DroneWorkerProof/PipeProof.swift" \
+  "$APPLE_ROOT/Tests/DroneWorkerProof/SessionResumeProof.swift" \
   "$APPLE_ROOT/Tests/DroneWorkerProof/StorageQuarantineProof.swift" \
   "$APPLE_ROOT/Tests/DroneWorkerProof/NativePTYProof.swift" \
   "$APPLE_ROOT/Tests/DroneWorkerProof/main.swift"

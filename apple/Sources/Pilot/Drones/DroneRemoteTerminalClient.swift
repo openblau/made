@@ -32,7 +32,12 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
     private static let ackByteBatchSize = 32 * 1_024
     private static let ackFlushDelay: Duration = .milliseconds(30)
     private static let defaultMailboxCapacity = 1_024
+    private static let maxPendingResumedChunks = 256
+    private static let maxPendingResumedBytes = 1_048_576
+    private let tracksResumedEarlyOutput: Bool
     private var subscriptions: [UUID: Subscription] = [:]
+    private var pendingResumedOutputs: [UUID: [DroneOutputBody]] = [:]
+    private var pendingResumedOutputBytes = 0
     private struct ResizeOperation {
         let id: UUID
         let task: Task<Void, any Error>
@@ -55,6 +60,7 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
         let peerCapabilities = Set(connection.peer.hello.capabilities)
         self.capabilities = peerCapabilities
         self.takesPipeInputAhead = peerCapabilities.contains(DroneProtocol.pipeWindowCapability)
+        self.tracksResumedEarlyOutput = connection.peer.hello.sessionResumed == true
         self.connection = connection
         self.defaultRequestTimeout = requestTimeout
         self.inboundMailbox = DroneEnvelopeMailbox(capacity: mailboxCapacity)
@@ -284,6 +290,7 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
         else { return }
         subscriptions[reference.sessionID]?.ackFlushTask?.cancel()
         subscriptions[reference.sessionID] = Subscription(generation: reference.generation, handler: handler)
+        drainPendingResumedOutputs(for: DroneSessionID(rawValue: reference.sessionID))
     }
 
     private func validate(_ reference: DroneTerminalSessionReference) throws {
@@ -312,44 +319,11 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
             return
         }
         if envelope.kind == .output, case .output(let output) = envelope.body {
-            if let sessionID = envelope.sessionID,
-               var subscription = subscriptions[sessionID.rawValue], subscription.handler(output) {
-                let cursor = DroneTerminalCursor(output: output)
-                if let existing = subscription.pendingAckCursor {
-                    if cursor.sequence >= existing.sequence {
-                        subscription.pendingAckCursor = cursor
-                    }
-                } else {
-                    subscription.pendingAckCursor = cursor
-                }
-                subscription.unackedChunks += 1
-                subscription.unackedBytes += output.data.count
-                let shouldFlushNow = output.isFinal
-                    || subscription.unackedChunks >= Self.ackChunkBatchSize
-                    || subscription.unackedBytes >= Self.ackByteBatchSize
-                if shouldFlushNow {
-                    subscription.ackFlushTask?.cancel()
-                    subscription.ackFlushTask = nil
-                    let token = subscription.token
-                    let cursorToSend = subscription.pendingAckCursor
-                    subscription.pendingAckCursor = nil
-                    subscription.unackedChunks = 0
-                    subscription.unackedBytes = 0
-                    subscriptions[sessionID.rawValue] = subscription
-                    if let cursorToSend {
-                        Task { await self.sendAcknowledge(cursorToSend, sessionID: sessionID, token: token) }
-                    }
-                } else {
-                    if subscription.ackFlushTask == nil {
-                        let rawID = sessionID.rawValue
-                        let token = subscription.token
-                        subscription.ackFlushTask = Task { [weak self] in
-                            try? await Task.sleep(for: Self.ackFlushDelay)
-                            guard !Task.isCancelled else { return }
-                            await self?.flushPendingAck(for: rawID, expectedToken: token)
-                        }
-                    }
-                    subscriptions[sessionID.rawValue] = subscription
+            if let sessionID = envelope.sessionID {
+                if subscriptions[sessionID.rawValue] != nil {
+                    deliverSubscribedOutput(output, sessionID: sessionID)
+                } else if tracksResumedEarlyOutput {
+                    bufferResumedOutput(output, sessionID: sessionID.rawValue)
                 }
             }
             return
@@ -388,6 +362,7 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
     ) async throws {
         guard !isClosed else { throw DroneTransportError.disconnected }
         subscriptions[id] = Subscription(generation: 0) { handler($0); return false }
+        drainPendingResumedOutputs(for: DroneSessionID(rawValue: id))
         _ = try await request(kind: .attach, sessionID: DroneSessionID(rawValue: id), body: .attach(cursor.attachBody))
     }
 
@@ -441,8 +416,69 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
             subscription.ackFlushTask?.cancel()
         }
         subscriptions.removeAll()
+        pendingResumedOutputs.removeAll()
+        pendingResumedOutputBytes = 0
         pendingRequests.failAll(error: DroneTransportError.disconnected)
         toolRequests.failAll(error: DroneTransportError.disconnected)
+    }
+
+    private func bufferResumedOutput(_ output: DroneOutputBody, sessionID: UUID) {
+        let totalChunks = pendingResumedOutputs.values.reduce(0) { $0 + $1.count }
+        guard totalChunks < Self.maxPendingResumedChunks,
+              pendingResumedOutputBytes + output.data.count <= Self.maxPendingResumedBytes
+        else { return }
+        pendingResumedOutputs[sessionID, default: []].append(output)
+        pendingResumedOutputBytes += output.data.count
+    }
+
+    private func drainPendingResumedOutputs(for sessionID: DroneSessionID) {
+        guard let buffered = pendingResumedOutputs.removeValue(forKey: sessionID.rawValue) else { return }
+        let removedBytes = buffered.reduce(0) { $0 + $1.data.count }
+        pendingResumedOutputBytes = max(0, pendingResumedOutputBytes - removedBytes)
+        for output in buffered {
+            deliverSubscribedOutput(output, sessionID: sessionID)
+        }
+    }
+
+    private func deliverSubscribedOutput(_ output: DroneOutputBody, sessionID: DroneSessionID) {
+        guard var subscription = subscriptions[sessionID.rawValue], subscription.handler(output) else { return }
+        let cursor = DroneTerminalCursor(output: output)
+        if let existing = subscription.pendingAckCursor {
+            if cursor.sequence >= existing.sequence {
+                subscription.pendingAckCursor = cursor
+            }
+        } else {
+            subscription.pendingAckCursor = cursor
+        }
+        subscription.unackedChunks += 1
+        subscription.unackedBytes += output.data.count
+        let shouldFlushNow = output.isFinal
+            || subscription.unackedChunks >= Self.ackChunkBatchSize
+            || subscription.unackedBytes >= Self.ackByteBatchSize
+        if shouldFlushNow {
+            subscription.ackFlushTask?.cancel()
+            subscription.ackFlushTask = nil
+            let token = subscription.token
+            let cursorToSend = subscription.pendingAckCursor
+            subscription.pendingAckCursor = nil
+            subscription.unackedChunks = 0
+            subscription.unackedBytes = 0
+            subscriptions[sessionID.rawValue] = subscription
+            if let cursorToSend {
+                Task { await self.sendAcknowledge(cursorToSend, sessionID: sessionID, token: token) }
+            }
+        } else {
+            if subscription.ackFlushTask == nil {
+                let rawID = sessionID.rawValue
+                let token = subscription.token
+                subscription.ackFlushTask = Task { [weak self] in
+                    try? await Task.sleep(for: Self.ackFlushDelay)
+                    guard !Task.isCancelled else { return }
+                    await self?.flushPendingAck(for: rawID, expectedToken: token)
+                }
+            }
+            subscriptions[sessionID.rawValue] = subscription
+        }
     }
 
     /// Exposed for unit/proof tests to verify zero leaked continuations or tool streams.

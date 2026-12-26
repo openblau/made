@@ -120,6 +120,25 @@ actor DronePipeEngine {
         for session in sessions.values where session.connectionID == connectionID { detach(session) }
     }
 
+    /// Rebinds a live pipe session onto a `sessionResume.v1` resumed connection and
+    /// immediately replays unacknowledged delta output starting from `session.acknowledged`.
+    func rebindAttachment(
+        _ sessionID: DroneSessionID,
+        controllerID: UUID,
+        connectionID: UUID,
+        send: @escaping Send
+    ) throws {
+        guard let session = sessions[sessionID], session.controllerID == controllerID else {
+            throw DroneTerminalError.invalidSession
+        }
+        let cursor = session.acknowledged
+        guard session.buffer.contains(cursor) else { throw DroneTerminalError.outputGap }
+        detach(session)
+        session.expiry?.cancel()
+        session.connectionID = connectionID
+        session.delivery = Task { await self.deliver(session, after: cursor, connectionID: connectionID, send: send) }
+    }
+
     /// Ends every program, or only those a controller may no longer run.
     func closeAll(controllerID: UUID? = nil) {
         for session in sessions.values where controllerID == nil || session.controllerID == controllerID { close(session) }

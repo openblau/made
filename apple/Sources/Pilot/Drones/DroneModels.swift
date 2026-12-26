@@ -436,11 +436,19 @@ struct DroneDiagnostics: Equatable, Sendable {
     var linkClass: DroneLinkClass?
     var throughputMbps: Double?
     var latencyMs: Double?
+    var keepaliveRTTMs: Double?
+    var smoothedRTTMs: Double?
     var lastIssue: DroneConnectionIssue?
     var lastFailureStage: DroneConnectStage?
     var lastEndpoint: DroneEndpoint?
     var routeSnapshot: DroneTransportRouteSnapshot?
+    var isPathViable = true
+    var sessionResumedCount = 0
     var entries: [DroneDiagnosticEntry] = []
+
+    var effectiveRTTMs: Double? {
+        smoothedRTTMs ?? keepaliveRTTMs ?? latencyMs
+    }
 
     mutating func record(_ event: String, at date: Date) {
         entries.append(DroneDiagnosticEntry(timestamp: date, event: event))

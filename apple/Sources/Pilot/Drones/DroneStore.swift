@@ -62,7 +62,8 @@ final class DroneStore {
     @ObservationIgnored private let makeID: () -> UUID
     @ObservationIgnored private let controllerID: UUID
     @ObservationIgnored private let syncExecutor: DroneGitBundleSyncExecutor
-    @ObservationIgnored private var supervisors: [UUID: DroneWorkerSupervisor] = [:]
+    @ObservationIgnored var supervisors: [UUID: DroneWorkerSupervisor] = [:]
+    @ObservationIgnored var lifecycleMonitor: DroneSystemLifecycleMonitor?
     @ObservationIgnored private var terminalClients: [UUID: DroneRemoteTerminalClient] = [:]
     @ObservationIgnored private var nodeHarnesses: [UUID: Set<String>] = [:]
     @ObservationIgnored private var nodeAgentGrants: [UUID: Bool] = [:]
@@ -74,7 +75,7 @@ final class DroneStore {
     @ObservationIgnored private var harvestInsertionOrder: [String] = []
     @ObservationIgnored private var recoveryTask: Task<Void, Never>?
     @ObservationIgnored private var forgottenDiscoveryIDs: Set<String> = []
-    @ObservationIgnored private var isRunning = false
+    @ObservationIgnored var isRunning = false
     @ObservationIgnored private var isRegistryReadOnly = false
 
     private static let connectedActivityPersistInterval: TimeInterval = 60
@@ -189,6 +190,8 @@ final class DroneStore {
     func start() {
         guard !isRunning else { return }
         isRunning = true
+        installSystemLifecycleMonitor()
+        lifecycleMonitor?.start()
         supervisors.values.forEach { $0.start() }
         if discovery.isNetworkEnabled {
             discovery.start()
@@ -197,6 +200,7 @@ final class DroneStore {
 
     func stop() {
         isRunning = false
+        lifecycleMonitor?.stop()
         recoveryTask?.cancel()
         recoveryTask = nil
         discovery.stop()
@@ -274,6 +278,7 @@ final class DroneStore {
         fleetScheduler.removeNode(droneId: id)
         machineStatuses.removeValue(forKey: id)
         activeJobIDs.removeValue(forKey: id)
+        transport.resetAuthCircuitBreaker(for: id)
         supervisors[id]?.retry(requestPairing: requestPairing)
     }
 

@@ -578,6 +578,7 @@ targets:
           - "DroneProcessSupport.swift"
           - "DroneProtocol.swift"
           - "DroneSecureChannel.swift"
+          - "DroneSessionResume.swift"
           - "DroneTerminal.swift"
           - "DroneTerminalBackends.swift"
           - "DroneTerminalEngine.swift"
@@ -722,6 +723,7 @@ targets:
           - "DroneLaunchd.swift"
       - Sources/Drone/JobEngine
       - Sources/Shared/DroneProtocol.swift
+      - Sources/Shared/DroneSessionResume.swift
       - Sources/Shared/DroneSecureChannel.swift
       - Sources/Shared/DronePairing.swift
       - Sources/Shared/DroneLANTransport.swift
@@ -802,6 +804,7 @@ targets:
       - Sources/DroneSupport
       - Sources/Drone/JobEngine
       - Sources/Shared/DroneProtocol.swift
+      - Sources/Shared/DroneSessionResume.swift
       - Sources/Shared/DroneSecureChannel.swift
       - Sources/Shared/DronePairing.swift
       - Sources/Shared/DroneLANTransport.swift

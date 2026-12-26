@@ -27,6 +27,7 @@ final class DroneLANTransportFactory: DroneTransportFactory {
     private var connections: [DroneConnectionID: DroneLANConnection] = [:]
     private(set) var lastResolvedEndpoints: [UUID: DroneResolvedEndpoint] = [:]
     private var lastConnectStages: [UUID: DroneConnectStage] = [:]
+    private var authCircuitBreakers: [UUID: DroneAuthCircuitBreaker] = [:]
 
     init(
         transport: DroneLANTransport? = nil,
@@ -53,6 +54,12 @@ final class DroneLANTransportFactory: DroneTransportFactory {
         }
         self.transport.onBetterPathAvailable = { id, _ in
             router.deliverBetterPathAvailable(for: id)
+        }
+        self.transport.onViabilityChanged = { id, _, isViable in
+            router.deliverViabilityChanged(isViable, for: id)
+        }
+        self.transport.onRTTUpdate = { id, _, sample in
+            router.deliverRTTUpdate(sample, for: id)
         }
         self.transport.onFailureDiagnostic = { id, _, stage in
             if let id, let stage {
@@ -127,6 +134,31 @@ final class DroneLANTransportFactory: DroneTransportFactory {
         lastConnectStages[droneID]
     }
 
+    func resetAuthCircuitBreaker(for droneID: UUID) {
+        authCircuitBreakers.removeValue(forKey: droneID)
+    }
+
+    func isAuthCircuitBreakerOpen(for droneID: UUID) -> Bool {
+        authCircuitBreakers[droneID]?.isOpen == true
+    }
+
+    func suppressedAuthAttempts(for droneID: UUID) -> Int {
+        authCircuitBreakers[droneID]?.suppressedAttempts ?? 0
+    }
+
+    private func recordAuthFailureIfNonRetryable(
+        _ error: any Error,
+        droneID: UUID,
+        fingerprint: String?
+    ) {
+        guard let transportError = error as? DroneTransportError,
+              DroneAuthCircuitBreaker.isNonRetryable(transportError)
+        else { return }
+        var breaker = authCircuitBreakers[droneID] ?? DroneAuthCircuitBreaker()
+        breaker.trip(error: transportError, fingerprint: fingerprint, at: .now)
+        authCircuitBreakers[droneID] = breaker
+    }
+
     func resolveEndpoint(_ endpoint: DroneEndpoint) async throws -> DroneResolvedEndpoint? {
         guard case .hostPort(let host, let port) = endpoint else { return nil }
         let tailnetDomain: String? = if let tailscaleResolver {
@@ -171,6 +203,31 @@ final class DroneLANTransportFactory: DroneTransportFactory {
     }
 
     func connect(_ request: DroneTransportRequest) async throws -> any DroneConnection {
+        try Task.checkCancellation()
+        if request.requestPairing || request.autoEnroll {
+            authCircuitBreakers.removeValue(forKey: request.droneID)
+        } else if var breaker = authCircuitBreakers[request.droneID],
+                  breaker.blocksAutomaticRetry(forFingerprint: request.expectedIdentityFingerprint),
+                  let issue = breaker.trippedIssue {
+            breaker.recordSuppressedAttempt()
+            authCircuitBreakers[request.droneID] = breaker
+            throw DroneAuthCircuitBreaker.transportError(for: issue)
+        }
+        do {
+            let connection = try await performConnect(request)
+            authCircuitBreakers.removeValue(forKey: request.droneID)
+            return connection
+        } catch {
+            recordAuthFailureIfNonRetryable(
+                error,
+                droneID: request.droneID,
+                fingerprint: request.expectedIdentityFingerprint
+            )
+            throw error
+        }
+    }
+
+    private func performConnect(_ request: DroneTransportRequest) async throws -> any DroneConnection {
         try Task.checkCancellation()
         let normalizedHostPort: DroneResolvedEndpoint?
         switch request.endpoint {
@@ -400,6 +457,9 @@ final class DroneLANTransportFactory: DroneTransportFactory {
     func revoke(droneID: UUID) async throws {
         lastResolvedEndpoints.removeValue(forKey: droneID)
         lastConnectStages.removeValue(forKey: droneID)
+        var breaker = authCircuitBreakers[droneID] ?? DroneAuthCircuitBreaker()
+        breaker.trip(error: .revoked, fingerprint: nil, at: .now)
+        authCircuitBreakers[droneID] = breaker
         let peerID = DronePeerID(rawValue: droneID)
         for (id, pending) in pendingConnections where pending.peerID == peerID {
             cancel(id, error: DroneTransportError.revoked)
@@ -484,6 +544,8 @@ final class DroneLANTransportFactory: DroneTransportFactory {
             }
         case .envelope(let id, _, let envelope):
             router.deliver(envelope, for: id)
+        case .viabilityChanged, .betterPathAvailable:
+            break
         case .pairingRequired(let request):
             // Controller approval IDs identify the exact local connection. Ignore
             // late events from a canceled attempt even when the peer is the same.
@@ -542,18 +604,27 @@ private final class ConnectionRouter: @unchecked Sendable {
     private var connections: [DroneConnectionID: DroneLANConnection] = [:]
     private var pendingEnvelopes: [DroneConnectionID: [DroneEnvelope]] = [:]
     private var pendingRoutes: [DroneConnectionID: DroneTransportRouteSnapshot] = [:]
+    private var pendingRTTs: [DroneConnectionID: DroneRTTSample] = [:]
     private var failureStages: [DroneConnectionID: DroneConnectStage] = [:]
 
     func register(_ connection: DroneLANConnection, for id: DroneConnectionID) {
-        let (queued, bufferedRoute): ([DroneEnvelope]?, DroneTransportRouteSnapshot?) = lock.withLock {
+        let (queued, bufferedRoute, bufferedRTT): (
+            [DroneEnvelope]?,
+            DroneTransportRouteSnapshot?,
+            DroneRTTSample?
+        ) = lock.withLock {
             connections[id] = connection
             return (
                 pendingEnvelopes.removeValue(forKey: id),
-                pendingRoutes.removeValue(forKey: id)
+                pendingRoutes.removeValue(forKey: id),
+                pendingRTTs.removeValue(forKey: id)
             )
         }
         if let bufferedRoute {
             connection.updateRoute(bufferedRoute)
+        }
+        if let bufferedRTT {
+            connection.updateRTT(bufferedRTT)
         }
         if let queued {
             for envelope in queued {
@@ -567,6 +638,7 @@ private final class ConnectionRouter: @unchecked Sendable {
             connections.removeValue(forKey: id)
             pendingEnvelopes.removeValue(forKey: id)
             pendingRoutes.removeValue(forKey: id)
+            pendingRTTs.removeValue(forKey: id)
             failureStages.removeValue(forKey: id)
         }
     }
@@ -598,6 +670,20 @@ private final class ConnectionRouter: @unchecked Sendable {
         target?.notifyBetterPathAvailable()
     }
 
+    func deliverViabilityChanged(_ isViable: Bool, for id: DroneConnectionID) {
+        let target: DroneLANConnection? = lock.withLock { connections[id] }
+        target?.notifyViabilityChanged(isViable)
+    }
+
+    func deliverRTTUpdate(_ sample: DroneRTTSample, for id: DroneConnectionID) {
+        let target: DroneLANConnection? = lock.withLock {
+            if let connection = connections[id] { return connection }
+            pendingRTTs[id] = sample
+            return nil
+        }
+        target?.updateRTT(sample)
+    }
+
     func recordFailureStage(_ stage: DroneConnectStage, for id: DroneConnectionID) {
         lock.withLock { failureStages[id] = stage }
     }
@@ -616,8 +702,11 @@ private final class DroneLANConnection: DroneConnection, @unchecked Sendable {
     private let onClose: @Sendable () -> Void
     private let lock = NSLock()
     private var currentRouteSnapshot: DroneTransportRouteSnapshot?
+    private var currentRTTSample: DroneRTTSample?
     private var routeUpdateHandler: (@Sendable (DroneTransportRouteSnapshot) -> Void)?
     private var betterPathHandler: (@Sendable () -> Void)?
+    private var viabilityHandler: (@Sendable (Bool) -> Void)?
+    private var rttUpdateHandler: (@Sendable (DroneRTTSample) -> Void)?
     private var queue: [DroneEnvelope?] = []
     private var head = 0
     private var queuedCount = 0
@@ -626,6 +715,12 @@ private final class DroneLANConnection: DroneConnection, @unchecked Sendable {
 
     var routeSnapshot: DroneTransportRouteSnapshot? {
         lock.withLock { currentRouteSnapshot }
+    }
+
+    var managesTransportKeepalive: Bool { true }
+
+    var latestRTTSample: DroneRTTSample? {
+        lock.withLock { currentRTTSample }
     }
 
     init(
@@ -662,6 +757,29 @@ private final class DroneLANConnection: DroneConnection, @unchecked Sendable {
         }
     }
 
+    func setOnViabilityChanged(_ handler: (@Sendable (Bool) -> Void)?) {
+        lock.withLock {
+            guard !closed else { return }
+            viabilityHandler = handler
+        }
+    }
+
+    func setOnRTTUpdate(_ handler: (@Sendable (DroneRTTSample) -> Void)?) {
+        let existing: DroneRTTSample? = lock.withLock {
+            guard !closed else { return nil }
+            rttUpdateHandler = handler
+            return currentRTTSample
+        }
+        if let handler, let existing {
+            handler(existing)
+        }
+    }
+
+    func probeLiveness(timeout: Duration) async -> Bool {
+        guard !lock.withLock({ closed }) else { return false }
+        return await transport.probeLiveness(on: id, timeout: timeout)
+    }
+
     func updateRoute(_ snapshot: DroneTransportRouteSnapshot) {
         let handler: (@Sendable (DroneTransportRouteSnapshot) -> Void)? = lock.withLock {
             guard !closed else { return nil }
@@ -677,6 +795,23 @@ private final class DroneLANConnection: DroneConnection, @unchecked Sendable {
             return betterPathHandler
         }
         handler?()
+    }
+
+    func notifyViabilityChanged(_ isViable: Bool) {
+        let handler: (@Sendable (Bool) -> Void)? = lock.withLock {
+            guard !closed else { return nil }
+            return viabilityHandler
+        }
+        handler?(isViable)
+    }
+
+    func updateRTT(_ sample: DroneRTTSample) {
+        let handler: (@Sendable (DroneRTTSample) -> Void)? = lock.withLock {
+            guard !closed else { return nil }
+            currentRTTSample = sample
+            return rttUpdateHandler
+        }
+        handler?(sample)
     }
 
     func send(_ envelope: DroneEnvelope) async throws {
@@ -724,11 +859,21 @@ private final class DroneLANConnection: DroneConnection, @unchecked Sendable {
     }
 
     func close() {
+        closeInternal(graceful: false)
+    }
+
+    func closeGracefully() {
+        closeInternal(graceful: true)
+    }
+
+    private func closeInternal(graceful: Bool) {
         let (wasClosed, pending): (Bool, CheckedContinuation<DroneEnvelope, any Error>?) = lock.withLock {
             guard !closed else { return (true, nil) }
             closed = true
             routeUpdateHandler = nil
             betterPathHandler = nil
+            viabilityHandler = nil
+            rttUpdateHandler = nil
             queue.removeAll(keepingCapacity: false)
             head = 0
             queuedCount = 0
@@ -738,7 +883,11 @@ private final class DroneLANConnection: DroneConnection, @unchecked Sendable {
         }
         pending?.resume(throwing: DroneTransportError.disconnected)
         guard !wasClosed else { return }
-        transport.disconnect(id)
+        if graceful {
+            transport.disconnectGracefully(id)
+        } else {
+            transport.disconnect(id)
+        }
         onClose()
     }
 

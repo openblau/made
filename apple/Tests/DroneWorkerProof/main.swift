@@ -50,6 +50,7 @@ enum DroneWorkerProof {
         try await verifyNativePTYAndEventDrivenAgent(root: root, workspace: workspace)
         try await verifyStopPersistsTerminalsBeforeJobShutdown(root: root, workspace: workspace)
         try await verifyPersistedControllerGrants(root: root, workspace: workspace)
+        if !replayOnly { try await verifySessionResumeV1EndToEnd(root: root, workspace: workspace) }
         let observed = ProofObserved()
         await service.setOnListening { observed.set(port: $0) }
         await service.start(bonjourInstanceID: "drone-proof-\(UUID().uuidString)")

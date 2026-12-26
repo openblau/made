@@ -111,6 +111,9 @@ final class DroneWorkerInboundDispatcher: @unchecked Sendable {
 
         case .listening, .connecting, .pairingRequired:
             enqueueLifecycle(event)
+
+        case .viabilityChanged, .betterPathAvailable:
+            break
         }
     }
 
