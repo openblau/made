@@ -150,7 +150,7 @@ class GhosttyMetalView: NSView, CALayerDelegate {
                 },
                 onBellDidRing: { [weak self] in Self.dispatchToMain {
                     guard let self else { return }
-                    PaneTriageStore.shared.bell(pane.id, focused: window?.isKeyWindow == true && window?.firstResponder === self)
+                    PaneTriageStore.shared.bell(self.pane.id, focused: self.window?.isKeyWindow == true && self.window?.firstResponder === self)
                 } },
                 onMouseShapeDidChange: { [weak self] shape in Self.dispatchToMain { self?.handleMouseShapeDidChange(shape) } },
                 onMouseOverLinkDidChange: { [weak self] url in Self.dispatchToMain { self?.handleMouseOverLinkDidChange(url) } },

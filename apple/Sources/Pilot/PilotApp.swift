@@ -291,9 +291,9 @@ final class PilotApp {
         activityTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
-                let focused = NSApp.isActive && activeWindowController?.window?.isKeyWindow == true ? activeWindowController?.selectedPane?.id : nil
-                store.agentJobs.refresh(store: store, focusedPaneID: focused)
-                activityAlerts.update(store.agentJobs.jobs, focused: focused)
+                let focused = NSApp.isActive && self.activeWindowController?.window?.isKeyWindow == true ? self.activeWindowController?.selectedPane?.id : nil
+                self.store.agentJobs.refresh(store: self.store, focusedPaneID: focused)
+                self.activityAlerts.update(self.store.agentJobs.jobs, focused: focused)
             }
         }
     }
