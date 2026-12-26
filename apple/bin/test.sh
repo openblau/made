@@ -160,6 +160,10 @@ run_pilot_shard() (
     export TEST_RUNNER_TMUX=""
     trap 'tmux -S "$tmux_dir/tmux-$(id -u)/default" kill-server 2>/dev/null || true; rm -rf "$tmux_dir"' EXIT
     tmux -f /dev/null new-session -d -s made-test-host /bin/cat
+    # A test pane should reach an interactive prompt without sourcing the
+    # runner account's login profile, plugin managers, or network hooks.
+    tmux set-option -g default-shell /bin/sh
+    tmux set-option -g default-command '/usr/bin/env -u ENV /bin/sh -i'
   fi
   "$@"
 )
