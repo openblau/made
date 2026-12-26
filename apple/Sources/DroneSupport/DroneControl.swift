@@ -418,7 +418,8 @@ struct DroneControlResponse: Codable, Equatable, Sendable {
     var revokedSecretCount: Int?
     var listeningPort: UInt16?
     var controlAPIVersion: Int?
-    var hostTelemetry: DroneFleetTelemetry?
+    var cpuFraction: Double?
+    var memoryFraction: Double?
 
     init(paths: DronePaths, workerHealth: DroneWorkerHealthSnapshot? = nil) {
         controlAPIVersion = 2
