@@ -1,40 +1,6 @@
 #if os(macOS)
 import Foundation
 
-/// Per-session pre-buffer output transformer executed inside `DroneTerminalEngine`
-/// strictly before `DroneTerminalOutputBuffer.append` assigns `(sequence, offset)`.
-/// Reusable across secret scrubbing (`DRONE-REX-03`) and terminal stream hooks
-/// (`DRONE-REX-09`, `DRONE-REX-14`) without breaking monotonic cursor offsets.
-protocol DroneTerminalOutputTransforming: Sendable {
-    /// Transforms an incoming live PTY chunk in stream order. May return empty
-    /// `Data` while buffering an incomplete line, or shorter/longer `Data`.
-    func transform(_ data: Data) -> Data
-
-    /// Re-evaluates buffered partial output when an external policy changes
-    /// (such as active secret scrubbers starting or stopping).
-    func refreshPolicy() -> Data
-
-    /// Transforms a full visible-screen resynchronization capture and resets any
-    /// prior streaming partial-line state.
-    func transformResyncSnapshot(_ data: Data) -> Data
-
-    /// Flushes any remaining buffered bytes at PTY EOF before the final marker.
-    func finish() -> Data
-}
-
-extension DroneTerminalOutputTransforming {
-    func refreshPolicy() -> Data { Data() }
-
-    func transformResyncSnapshot(_ data: Data) -> Data {
-        var output = transform(data)
-        let tail = finish()
-        if !tail.isEmpty { output.append(tail) }
-        return output
-    }
-}
-
-typealias DroneTerminalOutputTransformFactory = @Sendable (DroneSessionID) -> any DroneTerminalOutputTransforming
-
 actor DroneTerminalEngine: DroneTerminalServicing {
     fileprivate struct Attachment {
         let pairingID: UUID
@@ -55,6 +21,9 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         var exited: Bool
         var lastOutputTimestamp: Double?
         var backendMode: DroneTerminalBackendMode?
+        var localLaunchFingerprint: String?
+        var keepOpen: Bool?
+        var exitCode: Int32?
     }
 
     fileprivate struct CreateRecord: Codable {
@@ -67,7 +36,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
 
     fileprivate struct Catalog: Codable {
         /// The catalog layout this build reads and writes. A catalog without a
-        /// version predates versioning and uses layout 1; any other is quarantined.
+        /// version predates versioning and uses layout 1. Future layouts prevent startup.
         static let currentSchemaVersion = 1
 
         var records: [Record] = []
@@ -78,11 +47,14 @@ actor DroneTerminalEngine: DroneTerminalServicing {
     fileprivate final class Session {
         var record: Record
         var buffer: DroneTerminalOutputBuffer
+        var statuses = DroneOSCInterceptor()
+        var pendingStatus: Task<Void, Never>?
         var vtTracker: DroneVTScreenTracker
         let outputTap: (any DronePTYOutputTap)?
         let isSimulated: Bool
         var pty: DronePTY?
         var streamTask: Task<Void, Never>?
+        var deadlineTask: Task<Void, Never>?
         var idleCompactionTask: Task<Void, Never>?
         var attachment: Attachment?
         var lostAttachment: (connection: UUID, expires: ContinuousClock.Instant)?
@@ -121,11 +93,15 @@ actor DroneTerminalEngine: DroneTerminalServicing {
     }
 
     private let configuration: DroneTerminalConfiguration
+    private let releaseDirectory: URL?
     private let workspaces: [UUID: URL]
     private let backend: any DroneTerminalBackend
     private let catalogURL: URL
     private let catalogEncoder: JSONEncoder
     private let catalogWriter: DroneTerminalCatalogWriter
+    typealias StatusSink = @Sendable (DroneSessionID, UUID, UUID, DroneProgramStatusSnapshot) async -> Void
+    private var statusSink: StatusSink?
+    private let scrubStatusText: @Sendable (String) -> String
     private let outputTapFactory: DronePTYOutputTapFactory?
     /// Catalogs recovery moved aside instead of loading; nonzero is unhealthy storage.
     nonisolated let quarantinedCatalogCount: Int
@@ -145,6 +121,8 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         tmuxSocketName: String = "blau-drone",
         shellExecutable: String? = nil,
         configuration: DroneTerminalConfiguration = DroneTerminalConfiguration(),
+        scrubStatusText: @escaping @Sendable (String) -> String = { $0 },
+        releaseDirectory: URL? = nil,
         outputTransformFactory: DroneTerminalOutputTransformFactory? = nil,
         outputTapFactory: DronePTYOutputTapFactory? = nil
     ) throws {
@@ -172,7 +150,9 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         }
         self.backendMode = backendMode
         self.configuration = configuration
+        self.releaseDirectory = releaseDirectory
         self.workspaces = workspaces.mapValues { $0.standardizedFileURL.resolvingSymlinksInPath() }
+        self.scrubStatusText = scrubStatusText
         self.outputTapFactory = Self.composeTapFactory(
             transformFactory: outputTransformFactory,
             tapFactory: outputTapFactory
@@ -195,7 +175,11 @@ actor DroneTerminalEngine: DroneTerminalServicing {
             maximumBytes: configuration.maximumCatalogBytes
         )
         quarantinedCatalogCount = DroneTerminalEngine.entryCount(in: quarantineURL)
-        for record in catalog.records {
+        for var record in catalog.records {
+            if record.localLaunchFingerprint != nil, !record.exited {
+                record.exited = true
+                record.exitCode = 1
+            }
             sessions[record.sessionID] = Session(
                 record: record,
                 configuration: configuration,
@@ -211,6 +195,10 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         pairingID: UUID,
         idempotencyKey: String
     ) async throws -> DroneTerminalSnapshot {
+        try await create(body, pairingID: pairingID, idempotencyKey: idempotencyKey, localLaunch: nil)
+    }
+
+    func create(_ body: DroneCreateBody, pairingID: UUID, idempotencyKey: String, localLaunch: DroneLocalPTYLaunch?) async throws -> DroneTerminalSnapshot {
         let request = DroneEnvelope(
             kind: .create,
             requestID: UUID(),
@@ -218,7 +206,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
             body: .create(body)
         )
         try request.validate()
-        try DroneAuthorization.authorize(create: body, registeredWorkspaces: Set(workspaces.keys))
+        if localLaunch == nil { try DroneAuthorization.authorize(create: body, registeredWorkspaces: Set(workspaces.keys)) }
         pruneExpiredState()
         if let existing = creates.first(where: {
             $0.key == idempotencyKey && $0.pairingID == pairingID
@@ -227,6 +215,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
                   existing.body.workspaceID == body.workspaceID,
                   existing.body.columns == body.columns,
                   existing.body.rows == body.rows,
+                  session.record.localLaunchFingerprint == localLaunch?.fingerprint,
                   session.record.environment == body.environment
             else { throw DroneProtocolError.idempotencyConflict }
             return snapshot(session)
@@ -235,7 +224,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
                 < configuration.maximumIdempotencyEntries,
               liveSessions.count < configuration.maximumLiveSessions
         else { throw DroneTerminalError.resourceLimit }
-        guard let directory = workspaces[body.workspaceID],
+        guard let directory = localLaunch?.directory ?? workspaces[body.workspaceID],
               FileManager.default.fileExists(atPath: directory.path)
         else { throw DroneTerminalError.unauthorized }
         let storedBody = DroneCreateBody(
@@ -251,7 +240,10 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         ) else { throw DroneTerminalError.resourceLimit }
 
         let sessionID = DroneSessionID()
-        let environment = terminalEnvironment(requested: body.environment)
+        var environment = localLaunch?.environment ?? terminalEnvironment(requested: body.environment)
+        let context = DroneEnvironmentPolicy.terminalContext(session: sessionID.rawValue, workspace: "ws:" + DroneEnvironmentPolicy.workspaceUUID(body.effectiveWorkspaceId).uuidString.lowercased(),
+                                                           host: ProcessInfo.processInfo.hostName, release: releaseDirectory, path: environment["PATH"])
+        environment.merge(context) { _, trusted in trusted }
         let name = Self.tmuxName(for: sessionID)
         let now = Date()
         let record = Record(
@@ -267,7 +259,8 @@ actor DroneTerminalEngine: DroneTerminalServicing {
             closedAt: nil,
             exited: false,
             lastOutputTimestamp: nil,
-            backendMode: backendMode
+            backendMode: localLaunch == nil ? backendMode : .rawPTY,
+            localLaunchFingerprint: localLaunch?.fingerprint, keepOpen: localLaunch?.keepOpen
         )
         let session = Session(
             record: record,
@@ -294,7 +287,11 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         )
         do {
             try await persistImmediate()
-            let pty = try await backend.startSession(spec, isRecovery: false)
+            let pty: DronePTY
+            if let localLaunch {
+                pty = try await localLaunch.start(spec)
+            } else { pty = try await backend.startSession(spec, isRecovery: false) }
+
             guard sessions[sessionID] === session, session.record.closedAt == nil, !isShutDown else {
                 await backend.terminateSession(
                     pty: pty,
@@ -305,6 +302,12 @@ actor DroneTerminalEngine: DroneTerminalServicing {
                 throw DroneTerminalError.invalidState
             }
             attachPTY(pty, to: session)
+            if let timeout = localLaunch?.timeout {
+                session.deadlineTask = Task { [weak self] in
+                    do { try await Task.sleep(for: timeout) } catch { return }
+                    await self?.expireLocalProcess(sessionID)
+                }
+            }
             scheduleIdleCompaction(for: session)
         } catch {
             stopPTYStream(for: session)
@@ -415,6 +418,11 @@ actor DroneTerminalEngine: DroneTerminalServicing {
             throw DroneTerminalError.inputRateLimit
         }
         try requirePTY(session).write(data)
+        if data.contains(3) {
+            let previous = session.statuses.revision
+            session.statuses.processEnded()
+            publishStatus(session, previous: previous)
+        }
     }
 
     func readOutput(
@@ -716,7 +724,91 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         snapshot(try liveSession(sessionID, pairingID: pairingID))
     }
 
-    /// Inspects tracked server-side VT modes for diagnostics and tests.
+    /// Same-UID control socket access leaves the active transport attachment and replay cursor intact.
+    func captureLocal(_ id: DroneSessionID, format: String, trim: Bool, unwrap: Bool, lines: Int?, offset: UInt64?) async throws -> (text: String, next: UInt64, final: Bool) {
+        guard let session = sessions[id], session.record.closedAt == nil else { throw DroneTerminalError.invalidState }
+        var tracker = session.vtTracker
+        let data: Data
+        var next = session.buffer.endCursor.offset
+        if let offset {
+            guard offset >= session.buffer.baseCursor.offset, offset <= next else { throw DroneTerminalError.outputGap }
+            var bytes = Data()
+            for chunk in session.buffer.chunks where chunk.offset + UInt64(chunk.data.count) > offset {
+                let skip = offset > chunk.offset ? Int(offset - chunk.offset) : 0
+                let remaining = 24 * 1024 - bytes.count
+                bytes.append(chunk.data.dropFirst(skip).prefix(remaining))
+                if bytes.count == 24 * 1024 { break }
+            }
+            next = offset + UInt64(bytes.count)
+            data = bytes
+            tracker = DroneVTScreenTracker(columns: session.record.columns, rows: session.record.rows)
+            tracker.feed(bytes)
+        } else if session.record.localLaunchFingerprint == nil, lines == nil, let external = try await backend.captureExternalResyncSnapshot(sessionName: session.record.tmuxName,
+                                                                                  environment: terminalEnvironment(requested: session.record.environment)) {
+            guard sessions[id] === session else { throw DroneTerminalError.invalidState }
+            data = session.outputTap?.processResyncSnapshot(external, sessionID: id) ?? external
+            tracker = DroneVTScreenTracker(columns: session.record.columns, rows: session.record.rows)
+            tracker.feed(data)
+        } else {
+            data = tracker.renderResyncSnapshot()
+        }
+        let rendered: String
+        if format == "vt", offset != nil || (lines == nil && !trim && !unwrap) {
+            rendered = String(decoding: data, as: UTF8.self)
+        } else {
+            let text = tracker.captureText(trim: trim, unwrap: unwrap, limit: lines, styled: format == "vt")
+            rendered = format == "html" ? "<pre>" + text.replacingOccurrences(of: "&", with: "&amp;")
+                .replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;") + "</pre>" : text
+        }
+        return (rendered, next, session.record.exited && next == session.buffer.endCursor.offset)
+    }
+
+    func sendLocal(_ id: DroneSessionID, parts: [(paste: String?, key: String?)]) throws {
+        guard let session = sessions[id], session.record.closedAt == nil, !session.record.exited else { throw DroneTerminalError.invalidState }
+        var bytes = Data()
+        let bracketed = session.vtTracker.modes.bracketedPaste
+        let keys = ["enter": "\r", "tab": "\t", "escape": "\u{1b}", "backspace": "\u{7f}", "ctrl-c": "\u{3}", "ctrl-d": "\u{4}",
+                    "up": "\u{1b}[A", "down": "\u{1b}[B", "right": "\u{1b}[C", "left": "\u{1b}[D"]
+        for part in parts {
+            if let paste = part.paste, part.key == nil {
+                guard !paste.contains("\u{1b}[201~"), !paste.contains("\u{9b}201~") else { throw DroneTerminalError.malformedInput }
+                if bracketed { bytes.append(contentsOf: "\u{1b}[200~".utf8) }
+                bytes.append(contentsOf: paste.utf8)
+                if bracketed { bytes.append(contentsOf: "\u{1b}[201~".utf8) }
+            } else if let key = part.key, part.paste == nil, let value = keys[key.lowercased()] {
+                bytes.append(contentsOf: value.utf8)
+            } else { throw DroneTerminalError.malformedInput }
+            guard bytes.count <= configuration.maximumInputBytes else { throw DroneTerminalError.malformedInput }
+        }
+        guard !bytes.isEmpty, session.inputBucket.consume() else { throw DroneTerminalError.inputRateLimit }
+        try requirePTY(session).write(bytes)
+    }
+
+    func localProcessExit(_ id: DroneSessionID, owner: UUID) throws -> Int32? {
+        guard let session = sessions[id], session.record.pairingID == owner, session.record.localLaunchFingerprint != nil else { throw DroneTerminalError.unauthorized }
+        return session.record.exited || session.record.closedAt != nil ? session.record.exitCode ?? 1 : nil
+    }
+
+    func waitLocalProcess(_ id: DroneSessionID, owner: UUID) async throws -> Int32 {
+        while true {
+            try Task.checkCancellation()
+            if let code = try localProcessExit(id, owner: owner) { return code }
+            guard let offset = sessions[id]?.buffer.endCursor.offset else { throw DroneTerminalError.invalidState }
+            await waitLocalOutput(id, after: offset)
+        }
+    }
+
+    func waitLocalOutput(_ id: DroneSessionID, after offset: UInt64) async {
+        let token = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled, let session = sessions[id], session.record.closedAt == nil, !session.record.exited,
+                      session.buffer.endCursor.offset == offset else { continuation.resume(); return }
+                outputWaiters[id, default: [:]][token] = continuation
+            }
+        } onCancel: { Task { await self.cancelOutputWaiter(sessionID: id, token: token) } }
+    }
+
     func vtModes(for sessionID: DroneSessionID, pairingID: UUID) throws -> DroneVTModes {
         try liveSession(sessionID, pairingID: pairingID).vtTracker.modes
     }
@@ -860,6 +952,16 @@ actor DroneTerminalEngine: DroneTerminalServicing {
 
 // MARK: - Ordered PTY Output Ingestion, Backpressure, Persistence & Catalog
 
+extension DroneTerminalEngine {
+    func setStatusSink(_ sink: @escaping StatusSink) { statusSink = sink }
+
+    func statusSnapshot(_ id: DroneSessionID, pairingID: UUID) throws -> DroneProgramStatusSnapshot {
+        guard let session = sessions[id], session.record.pairingID == pairingID else { throw DroneTerminalError.invalidSession }
+        return DroneProgramStatusSnapshot(revision: session.statuses.revision, records: session.statuses.snapshot)
+    }
+
+}
+
 private extension DroneTerminalEngine {
     func attachPTY(_ pty: DronePTY, to session: Session) {
         stopPTYStream(for: session)
@@ -877,8 +979,33 @@ private extension DroneTerminalEngine {
     }
 
     private func stopPTYStream(for session: Session) {
+        session.deadlineTask?.cancel()
+        session.deadlineTask = nil
         session.streamTask?.cancel()
         session.streamTask = nil
+    }
+
+    private func publishStatus(_ session: Session, previous: UInt64) {
+        guard session.statuses.revision != previous, let attachment = session.attachment, let sink = statusSink else { return }
+        let snapshot = DroneProgramStatusSnapshot(revision: session.statuses.revision, records: session.statuses.snapshot)
+        // A progress tick replaces the queued update. Terminal and blocked
+        // transitions flush immediately; every delivery checks the attachment again.
+        let delay = snapshot.records.last?.state == .working
+        if delay && session.pendingStatus != nil { return }
+        session.pendingStatus?.cancel()
+        let id = session.record.sessionID
+        session.pendingStatus = Task { [weak self] in
+            if delay { do { try await Task.sleep(for: .milliseconds(125)) } catch { return } }
+            await self?.deliverStatus(id, connection: attachment.connectionID, sink: sink)
+        }
+    }
+
+    private func deliverStatus(_ id: DroneSessionID, connection: UUID, sink: StatusSink) async {
+        guard let session = sessions[id] else { return }
+        session.pendingStatus = nil
+        guard session.attachment?.connectionID == connection else { return }
+        await sink(id, session.record.pairingID, connection,
+                   DroneProgramStatusSnapshot(revision: session.statuses.revision, records: session.statuses.snapshot))
     }
 
     private func receiveOutput(_ data: Data, sessionID: DroneSessionID, source: DronePTY) {
@@ -888,7 +1015,12 @@ private extension DroneTerminalEngine {
         if session.attachment == nil {
             scheduleIdleCompaction(for: session)
         }
-        let transformed = session.outputTap?.processOutput(data, sessionID: sessionID) ?? data
+        let previous = session.statuses.revision
+        let replies = session.statuses.consume(data, scrub: scrubStatusText)
+        for _ in 0..<replies { try? source.write(DroneOSCInterceptor.reply) }
+        publishStatus(session, previous: previous)
+        let display = session.statuses.displayBytes(data)
+        let transformed = session.outputTap?.processOutput(display, sessionID: sessionID) ?? display
         do {
             if !transformed.isEmpty {
                 try appendPreBuffered(transformed, to: session)
@@ -921,11 +1053,30 @@ private extension DroneTerminalEngine {
         wakeOutputWaiters(for: session.record.sessionID)
     }
 
-    private func receiveExit(sessionID: DroneSessionID, source: DronePTY) {
+    private func expireLocalProcess(_ id: DroneSessionID) {
+        guard let session = sessions[id], !session.record.exited, let pty = session.pty else { return }
+        session.record.exitCode = 124
+        pty.close()
+    }
+
+    private func receiveExit(sessionID: DroneSessionID, source: DronePTY) async {
         guard let session = sessions[sessionID], session.pty === source,
               session.record.closedAt == nil, !session.record.exited
         else { return }
+        if session.record.localLaunchFingerprint != nil {
+            if session.record.exitCode == nil {
+                let code = await source.waitForExit()
+                guard sessions[sessionID] === session, session.pty === source else { return }
+                session.record.exitCode = session.record.exitCode ?? code ?? source.terminationSignal.map { 128 + $0 } ?? 1
+            }
+            session.deadlineTask?.cancel()
+            session.deadlineTask = nil
+            if session.record.keepOpen != true { session.record.closedAt = Date() }
+        }
         cancelIdleCompaction(for: session)
+        let previous = session.statuses.revision
+        session.statuses.processEnded()
+        publishStatus(session, previous: previous)
         if let tail = session.outputTap?.finishOutput(sessionID: sessionID), !tail.isEmpty {
             try? appendPreBuffered(tail, to: session)
         }
@@ -1279,35 +1430,15 @@ private extension DroneTerminalEngine {
         )
     }
 
-    private static func composeTapFactory(
-        transformFactory: DroneTerminalOutputTransformFactory?,
-        tapFactory: DronePTYOutputTapFactory?
-    ) -> DronePTYOutputTapFactory? {
-        switch (transformFactory, tapFactory) {
-        case (nil, nil):
-            return nil
-        case (let transform?, nil):
-            return { DroneTerminalOutputTransformTap(transform: transform($0)) }
-        case (nil, let tap?):
-            return tap
-        case (let transform?, let tap?):
-            return { sessionID in
-                DronePTYOutputTapChain(taps: [
-                    DroneTerminalOutputTransformTap(transform: transform(sessionID)),
-                    tap(sessionID),
-                ])
-            }
-        }
-    }
-
     private static func loadCatalog(from url: URL, quarantine: URL, maximumBytes: Int) throws -> Catalog {
         guard FileManager.default.fileExists(atPath: url.path) else { return Catalog() }
         if let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
            let size = attributes[.size] as? Int, size <= maximumBytes,
-           let data = try? Data(contentsOf: url),
-           let catalog = try? JSONDecoder().decode(Catalog.self, from: data),
-           isTrusted(catalog) {
-            return catalog
+           let data = try? Data(contentsOf: url) {
+            struct Header: Decodable { let schemaVersion: Int? }
+            let version = try? JSONDecoder().decode(Header.self, from: data).schemaVersion
+            if let version, version > Catalog.currentSchemaVersion { throw DroneProtocolError.unsupportedVersion }
+            if let catalog = try? JSONDecoder().decode(Catalog.self, from: data), isTrusted(catalog) { return catalog }
         }
         do {
             let destination = quarantine.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -1329,20 +1460,16 @@ private extension DroneTerminalEngine {
     private static func isTrusted(_ catalog: Catalog) -> Bool {
         guard (catalog.schemaVersion ?? 1) == Catalog.currentSchemaVersion else { return false }
         var sessionIDs = Set<DroneSessionID>()
-        for record in catalog.records {
+        for var record in catalog.records {
+            if record.localLaunchFingerprint != nil, !record.exited {
+                record.exited = true
+                record.exitCode = 1
+            }
             guard record.tmuxName == tmuxName(for: record.sessionID),
                   sessionIDs.insert(record.sessionID).inserted
             else { return false }
         }
         return true
-    }
-
-    private static func entryCount(in directory: URL) -> Int {
-        (try? FileManager.default.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        ))?.count ?? 0
     }
 
     private static let recordFootprintBytes = 640
@@ -1369,11 +1496,5 @@ private extension DroneTerminalEngine {
         "drone-\(sessionID.rawValue.uuidString.lowercased())"
     }
 
-    private static func split(_ data: Data) -> [Data] {
-        guard !data.isEmpty else { return [] }
-        return stride(from: 0, to: data.count, by: DroneLimits.maxOutputChunkBytes).map {
-            data.subdata(in: $0 ..< min($0 + DroneLimits.maxOutputChunkBytes, data.count))
-        }
-    }
 }
 #endif

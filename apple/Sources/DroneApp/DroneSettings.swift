@@ -6,7 +6,8 @@ struct DroneSettings: View {
     @State private var displayName: String
     @State private var folder: URL
     @State private var permissions: Set<String>
-    @State private var hasTmux = Self.tmuxAvailable
+    @State private var hasTmux = true
+    @State private var loaded = false
     @State private var installAgentTools = false
     @State private var enrollToken = ""
     @State private var confirmRestart = false
@@ -15,13 +16,8 @@ struct DroneSettings: View {
         self.model = model
         self.finish = finish
         _displayName = State(initialValue: model.status.displayName ?? model.computerName)
-        _folder = State(initialValue: model.status.workspace ?? DroneWorkspaceResolver.defaultWorkspace())
-        let current = (try? DroneSetupOptions().resolvedPermissions(paths: DronePaths())) ?? DronePermissionsPolicy.defaultNames
-        _permissions = State(initialValue: Set(current))
-    }
-
-    private static var tmuxAvailable: Bool {
-        DroneBootstrapManifest.locateExecutable("tmux", in: DroneBootstrapManifest.defaultSearchPaths()) != nil
+        _folder = State(initialValue: model.status.workspace ?? URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true))
+        _permissions = State(initialValue: Set(model.status.permissions))
     }
 
     private let options = DronePermissionsPolicy.validNames
@@ -87,7 +83,7 @@ struct DroneSettings: View {
                     HStack {
                         Text("brew install tmux").font(.body.monospaced()).textSelection(.enabled)
                         Spacer()
-                        Button("Check Again") { hasTmux = Self.tmuxAvailable }
+                        Button("Check Again") { Task { hasTmux = await model.worker.settingsDefaults().backendAvailable } }
                     }
                 }
             }
@@ -119,7 +115,15 @@ struct DroneSettings: View {
         }
         .buttonStyle(.glass)
         .buttonBorderShape(.capsule)
-        .disabled(model.busy)
+        .task {
+            let defaults = await model.worker.settingsDefaults()
+            guard !Task.isCancelled else { return }
+            if model.status.workspace == nil { folder = defaults.folder }
+            permissions = Set(defaults.permissions)
+            hasTmux = defaults.backendAvailable
+            loaded = true
+        }
+        .disabled(model.busy || !loaded)
         .padding(24)
         .frame(width: 480, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
@@ -142,7 +146,6 @@ struct DroneSettings: View {
     }
 
     private func install() {
-        hasTmux = Self.tmuxAvailable
         guard hasTmux else { return }
         let trimmed = DroneMachineIdentity.sanitizeDisplayName(displayName)
         let customName = (trimmed == nil || (model.status.displayName == nil && trimmed == model.computerName))

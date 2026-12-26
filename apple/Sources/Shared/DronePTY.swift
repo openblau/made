@@ -71,6 +71,7 @@ final class DronePTY: @unchecked Sendable {
         environment: [String: String],
         columns: UInt16,
         rows: UInt16,
+        standardInputFD: Int32? = nil,
         maxQueuedWriteBytes: Int = DronePTY.defaultMaxQueuedWriteBytes
     ) throws {
         var capturedContinuation: AsyncStream<Data>.Continuation?
@@ -86,6 +87,7 @@ final class DronePTY: @unchecked Sendable {
             columns: columns,
             rows: rows,
             maxQueuedWriteBytes: maxQueuedWriteBytes,
+            standardInputFD: standardInputFD,
             callbackGated: false,
             outputStream: stream,
             streamContinuation: capturedContinuation,
@@ -117,6 +119,7 @@ final class DronePTY: @unchecked Sendable {
             columns: columns,
             rows: rows,
             maxQueuedWriteBytes: DronePTY.defaultMaxQueuedWriteBytes,
+            standardInputFD: nil,
             callbackGated: true,
             outputStream: emptyStream,
             streamContinuation: nil,
@@ -134,6 +137,7 @@ final class DronePTY: @unchecked Sendable {
         columns: UInt16,
         rows: UInt16,
         maxQueuedWriteBytes: Int,
+        standardInputFD: Int32?,
         callbackGated: Bool,
         outputStream: AsyncStream<Data>,
         streamContinuation: AsyncStream<Data>.Continuation?,
@@ -194,6 +198,7 @@ final class DronePTY: @unchecked Sendable {
                 arguments: arguments,
                 workingDirectory: workingDirectory,
                 argv0: argv0 ?? executable,
+                standardInputFD: standardInputFD,
                 slaveFD: slaveFD,
                 slavePath: slavePath,
                 environment: environment
@@ -791,6 +796,7 @@ final class DronePTY: @unchecked Sendable {
         arguments: [String],
         workingDirectory: String?,
         argv0: String,
+        standardInputFD: Int32?,
         slaveFD: Int32,
         slavePath: String,
         environment: [String: String]
@@ -838,7 +844,12 @@ final class DronePTY: @unchecked Sendable {
         // Open `slavePath` inside the new session (`POSIX_SPAWN_SETSID`) so Darwin
         // assigns it as the controlling terminal (`TIOCSCTTY`), then immediately
         // `exec` the target executable with exact `argv0` and verbatim arguments.
-        let helperArgv = ["/bin/sh", "-c", cttyBootstrapScript, "_", slavePath, argv0, executable] + arguments
+        var bootstrap = cttyBootstrapScript
+        if let standardInputFD {
+            guard posix_spawn_file_actions_adddup2(&fileActions, standardInputFD, 3) == 0 else { throw DroneTerminalError.processFailed }
+            bootstrap = #"exec <>"$1" >&0 2>&0; exec 0<&3 3<&-; shift; name=$1; shift; exec -a "$name" -- "$@""#
+        }
+        let helperArgv = ["/bin/sh", "-c", bootstrap, "_", slavePath, argv0, executable] + arguments
         let argvC = helperArgv.map { strdup($0) }
         let envC = environment.map { strdup("\($0.key)=\($0.value)") }
         defer {

@@ -3,6 +3,8 @@ import Foundation
 // Host-only boundaries for the standalone proof. The real session/provider/store,
 // transport, caches and protocol are compiled; no SwiftData/AppKit app is launched.
 final class Pane: @unchecked Sendable {
+    struct Workspace { let id: UUID }
+    var workspace: Workspace?
     enum Kind { case terminal }
     let id = UUID()
     let kind = Kind.terminal
@@ -41,7 +43,7 @@ enum TerminalFastCommandStore {
 enum PersistentTerminalSession {
     struct Runtime { let shellPID: pid_t?; let cursorVisible: Bool }
     static func hasPaneRuntimeSnapshot() -> Bool { fatalError("Local fallback") }
-    static func bootstrapCommand(sessionName: String, workingDirectory: String?, paneID: UUID?) -> String? { fatalError("Local fallback") }
+    static func bootstrapCommand(sessionName: String, workingDirectory: String?, paneID: UUID?, workspaceID: UUID?) -> String? { fatalError("Local fallback") }
     static func sendLiteral(_ text: String, sessionName: String) async -> Bool { fatalError("Local fallback") }
     static func sendKeys(_ keys: [String], sessionName: String) async -> Bool { fatalError("Local fallback") }
     static func foregroundActivity(

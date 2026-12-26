@@ -293,11 +293,9 @@ the Drone while it runs. Drones don’t report commands from other Macs.
 The counts refresh once a second while the menu is open. Idle machines show
 zero. Offline machines have no badge.
 
-From Drone 0.0.9, a Drone's count sits in a ring filled to its CPU use, from its
-heartbeat every 10 seconds: green, then orange from 70%, red from 90%. The Drone
-measures CPU time across all cores since its previous heartbeat
-(`DroneCPULoad`). A reading outside 0–100 is a malformed heartbeat, and Pilot
-drops the connection as for any other. Older Drones show the count alone.
+When a Drone sends fleet telemetry with its heartbeat, its count sits in a ring
+filled to its CPU use: green, then orange from 70%, red from 90%. Drones without
+telemetry show the count alone.
 
 The menu decides where commands run, not where the terminal is. The shell, its
 history, and any agent in it stay on this Mac. Requires Drone 0.0.7 or later and

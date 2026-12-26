@@ -857,7 +857,7 @@ struct DroneWorktreeRegistryTests {
         #expect(completedAlpha.activeJobId == nil)
         #expect(completedAlpha.updatedAt == t4)
 
-        let postRestart = DroneWorktreeRegistry(fileURL: fileURL)
+        let postRestart = DroneWorktreeRegistry(fileURL: fileURL, now: { clock.now() })
         let reloadedAlpha = try #require(try await postRestart.record(for: "ws-alpha"))
         #expect(reloadedAlpha.activeJobId == nil)
         #expect(reloadedAlpha.updatedAt == t4)

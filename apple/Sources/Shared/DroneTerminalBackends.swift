@@ -2,6 +2,40 @@
 import Darwin
 import Foundation
 
+/// Per-session pre-buffer output transformer executed inside `DroneTerminalEngine`
+/// strictly before `DroneTerminalOutputBuffer.append` assigns `(sequence, offset)`.
+/// Reusable across secret scrubbing (`DRONE-REX-03`) and terminal stream hooks
+/// (`DRONE-REX-09`, `DRONE-REX-14`) without breaking monotonic cursor offsets.
+protocol DroneTerminalOutputTransforming: Sendable {
+    /// Transforms an incoming live PTY chunk in stream order. May return empty
+    /// `Data` while buffering an incomplete line, or shorter/longer `Data`.
+    func transform(_ data: Data) -> Data
+
+    /// Re-evaluates buffered partial output when an external policy changes
+    /// (such as active secret scrubbers starting or stopping).
+    func refreshPolicy() -> Data
+
+    /// Transforms a full visible-screen resynchronization capture and resets any
+    /// prior streaming partial-line state.
+    func transformResyncSnapshot(_ data: Data) -> Data
+
+    /// Flushes any remaining buffered bytes at PTY EOF before the final marker.
+    func finish() -> Data
+}
+
+extension DroneTerminalOutputTransforming {
+    func refreshPolicy() -> Data { Data() }
+
+    func transformResyncSnapshot(_ data: Data) -> Data {
+        var output = transform(data)
+        let tail = finish()
+        if !tail.isEmpty { output.append(tail) }
+        return output
+    }
+}
+
+typealias DroneTerminalOutputTransformFactory = @Sendable (DroneSessionID) -> any DroneTerminalOutputTransforming
+
 // MARK: - Pre-Buffer PTY Output Tap Seam (`DRONE-REX-03`, `DRONE-REX-09`, `DRONE-REX-14`, `DRONE-REX-16`)
 
 /// Synchronous pre-buffer output tap executed in strict PTY read order
@@ -105,18 +139,21 @@ struct DronePTYOutputTapChain: DronePTYOutputTap {
 
 // MARK: - Backend Mode & Protocol
 
-enum DroneTerminalBackendMode: String, Codable, Equatable, Sendable {
-    case rawPTY = "raw_pty"
-    case legacyTmux = "legacy_tmux"
+/// This launch description lives only in memory. Catalog records contain no command or resolved secret.
+struct DroneLocalPTYLaunch: Sendable {
+    let executable: String
+    let arguments: [String]
+    let directory: URL
+    let environment: [String: String]
+    let fingerprint: String
+    let timeout: Duration
+    let keepOpen: Bool
 
-    static func fromEnvironment(_ environment: [String: String] = ProcessInfo.processInfo.environment) -> DroneTerminalBackendMode {
-        let raw = environment["BLAU_DRONE_TERMINAL_BACKEND"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        if raw == "tmux" || raw == "legacy_tmux" || raw == "v1" {
-            return .legacyTmux
+    func start(_ spec: DroneTerminalSessionLaunchSpec) async throws -> DronePTY {
+        try await DroneProcessWorkerPool.io.runAsync {
+            try DronePTY(executable: executable, arguments: arguments, workingDirectory: directory.path,
+                         environment: spec.environment, columns: spec.columns, rows: spec.rows)
         }
-        return .rawPTY
     }
 }
 
@@ -605,6 +642,44 @@ final class DroneTerminalCatalogWriter: @unchecked Sendable {
             } catch {
                 throw DroneTerminalError.persistenceFailed
             }
+        }
+    }
+}
+
+extension DroneTerminalEngine {
+    static func entryCount(in directory: URL) -> Int {
+        (try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ))?.count ?? 0
+    }
+
+    static func composeTapFactory(
+        transformFactory: DroneTerminalOutputTransformFactory?,
+        tapFactory: DronePTYOutputTapFactory?
+    ) -> DronePTYOutputTapFactory? {
+        switch (transformFactory, tapFactory) {
+        case (nil, nil):
+            return nil
+        case (let transform?, nil):
+            return { DroneTerminalOutputTransformTap(transform: transform($0)) }
+        case (nil, let tap?):
+            return tap
+        case (let transform?, let tap?):
+            return { sessionID in
+                DronePTYOutputTapChain(taps: [
+                    DroneTerminalOutputTransformTap(transform: transform(sessionID)),
+                    tap(sessionID),
+                ])
+            }
+        }
+    }
+
+    static func split(_ data: Data) -> [Data] {
+        guard !data.isEmpty else { return [] }
+        return stride(from: 0, to: data.count, by: DroneLimits.maxOutputChunkBytes).map {
+            data.subdata(in: $0 ..< min($0 + DroneLimits.maxOutputChunkBytes, data.count))
         }
     }
 }

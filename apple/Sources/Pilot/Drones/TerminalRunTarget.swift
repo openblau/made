@@ -68,8 +68,9 @@ struct DroneSmartCandidate: Equatable {
     var status: DroneMachineStatus?
     /// Project folders this Mac has in use on the Drone.
     var lanes = 0
+    var availableSlots: Int?
     var jobs = 0
-    /// The Drone's CPU use, 0–100, from Drone 0.0.9 on. Shown, not ranked.
+    /// The Drone's CPU use, 0–100, from its fleet telemetry. Shown, not ranked.
     var cpu: Int?
     /// A synced worktree for this project is recorded on the Drone.
     var hasProject = false
@@ -78,7 +79,7 @@ struct DroneSmartCandidate: Equatable {
     var fleetRank = Int.max
 
     static func choose(from candidates: [DroneSmartCandidate]) -> DroneSmartCandidate? {
-        candidates.filter { $0.isConnected && $0.status != .draining }.min { $0.precedes($1) }
+        candidates.filter { $0.isConnected && $0.status != .draining && ($0.availableSlots ?? 1) > 0 }.min { $0.precedes($1) }
     }
 
     private func precedes(_ other: DroneSmartCandidate) -> Bool {
@@ -96,7 +97,7 @@ struct DroneSmartCandidate: Equatable {
     }
 
     /// Workers without fleet heartbeats report no status; treat them as free.
-    private var isFree: Bool { status == nil || status == .idle }
+    private var isFree: Bool { availableSlots.map { $0 > 0 } ?? (status == nil || status == .idle) }
 }
 
 @MainActor
@@ -112,7 +113,9 @@ extension DroneStore {
         chats: AgentChatRegistry = .shared, now: Date = Date()
     ) -> [DroneSmartCandidate] {
         let project = workspace?.effectiveRootPath
-        let keys = Set([workspace?.id.uuidString.lowercased(), project.map { ($0 as NSString).lastPathComponent }].compactMap { $0 })
+        let keys = Set([workspace?.id.uuidString.lowercased(), project.map { ($0 as NSString).lastPathComponent },
+                        project.map { DroneEnvironmentPolicy.workspaceUUID($0).uuidString.lowercased() }]
+            .compactMap { $0 })
         return candidates(project: project, keys: keys, usage: usage, router: router, chats: chats, now: now)
     }
 
@@ -137,8 +140,9 @@ extension DroneStore {
                 isConnected: states[record.id]?.isConnected == true,
                 status: machineStatuses[record.id],
                 lanes: router.lanes.held(on: record.id, now: now),
+                availableSlots: fleetSlotCapacity(on: record.id),
                 jobs: runningJobs(on: record.id, router: router, chats: chats),
-                cpu: cpuPercents[record.id],
+                cpu: fleetCPUPercent(on: record.id),
                 hasProject: hosts.contains(record.fleetHostname),
                 lastUsedForProject: usage.lastUsed(record.id, project: project),
                 lastUsed: usage.lastUsed(record.id),
@@ -150,7 +154,7 @@ extension DroneStore {
     /// Commands and chats Pilot runs there, plus the fleet job reported by the Drone.
     func runningJobs(on id: UUID, router: CommandRouter = .shared, chats: AgentChatRegistry = .shared) -> Int {
         guard states[id]?.isConnected == true else { return 0 }
-        return router.running[id, default: 0] + chats.workingCount(on: id) + (activeJobIDs[id] == nil ? 0 : 1)
+        return max(router.running[id, default: 0] + chats.workingCount(on: id), fleetRunningJobs(on: id) ?? (activeJobIDs[id] == nil ? 0 : 1))
     }
 
     func canRun(on id: UUID) -> Bool {
@@ -267,7 +271,8 @@ enum DroneRunTargets {
         guard var route = TerminalRunTargetStore.route(paneID: paneID) else { return .local }
         let isSmart = TerminalRunTargetStore.isSmart(paneID: paneID)
         if isSmart, !store.canRun(on: route.droneID) {
-            guard let choice = store.smartCandidate(for: nil, router: router, now: now) else {
+            let workspace = router.workspaceStore?.workspaces.first { $0.panes.contains(where: { $0.id == paneID }) }
+            guard let choice = store.smartCandidate(for: workspace, router: router, now: now) else {
                 return .here("No Drone is available, so commands run on this Mac for now.")
             }
             route = (choice.id, choice.name)

@@ -15,6 +15,7 @@ enum DroneWorkerProof {
         }
         let replayOnly = CommandLine.arguments.contains("--tool-replay-authorization") || reviewCase != nil
         try prepareWorkspace(workspace, includeGit: !replayOnly)
+        if !replayOnly { try await verifyAgentRecovery(in: root, workspace: workspace) }
         let workerIdentityStorage = ProofPairingStorage()
         let workerIdentity = DroneIdentityStore(role: .worker, storage: workerIdentityStorage)
         let workerID = try workerIdentity.loadOrCreatePeerID().rawValue
@@ -32,6 +33,15 @@ enum DroneWorkerProof {
             pairingStore: DronePairingStore(role: .worker, storage: workerPairingStorage),
             permissions: .all
         )
+        if reviewCase == "fleet-control" {
+            try await verifyFleetCLI(service: service, workerID: workerID)
+            print("Fleet CLI proof passed: manual pairing, sync, run, capture, cancel, and verified harvest.")
+            return
+        }
+        if !replayOnly || reviewCase == "local-pty" {
+            try await verifyLocalPTYRun(service: service)
+            if reviewCase == "local-pty" { await service.stop(); print("Local PTY control proof passed."); return }
+        }
         let beforeStart = await service.healthSnapshot()
         expect(!beforeStart.listenerReady && !beforeStart.paired && beforeStart.storageHealthy,
                "initial health invented listener or pairing state")
@@ -68,7 +78,9 @@ enum DroneWorkerProof {
             switch event {
             case .pairingRequired(let request):
                 controller.resolvePairing(requestID: request.id, approved: true)
-            case .connected(let id, _, _):
+            case .connected(let id, _, let hello):
+                expect(hello.workerProfile?.identityID == workerID && hello.workerProfile?.physicalMemoryBytes == ProcessInfo.processInfo.physicalMemory,
+                       "authenticated hello lost the worker lease identity or hardware profile")
                 observed.set(connectionID: id)
             case .envelope(_, _, let envelope):
                 observed.record(envelope)
@@ -806,6 +818,10 @@ extension DroneWorkerProof {
         expect(otherRevoked.status == 0, "independent grant revocation failed")
         try await expectTerminalGrant(controller: controller, observed: observed)
 
+        try await verifyLiveReload(paths: paths, service: service, port: port, unaffected: controllerID) { arguments in
+            try await runCLI(cli, arguments: arguments, root: controlRoot).status
+        }
+        try await expectTerminalGrant(controller: controller, observed: observed)
         let firstRevoked = try await runCLI(
             cli,
             arguments: ["revoke-grants", controllerID.uuidString, "terminal"],
@@ -920,7 +936,7 @@ extension DroneWorkerProof {
             ["grant-tools", controller.controllerID.uuidString, DroneWorkspaceIDs.default.uuidString, "files,files", "60"],
         ] {
             let result = try await runCLI(cli, arguments: invalid, root: root)
-            expect(result.status == 64 && result.output.isEmpty, "invalid owner command did not fail before execution")
+            expect(result.status == 2 && result.output.isEmpty, "invalid owner command did not fail before execution")
         }
         let revoked = try await runCLI(cli, arguments: ["revoke", controller.controllerID.uuidString], root: root)
         expect(revoked.status == 0 && String(decoding: revoked.output, as: UTF8.self) == "revoked\n",
@@ -929,25 +945,6 @@ extension DroneWorkerProof {
             _ = try await service.issueToolLease(controllerID: controller.controllerID, permissions: .files)
             throw ProofError.failed("CLI revocation left controller authorized")
         } catch DroneProtocolError.unauthorized {}
-    }
-
-    private static func runCLI(_ executable: String, arguments: [String], root: URL) async throws -> ProofCLIResult {
-        try await Task.detached {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: executable)
-            process.arguments = arguments
-            process.environment = [
-                "PATH": "/usr/bin:/bin", "HOME": root.path,
-                "TMPDIR": FileManager.default.temporaryDirectory.path, "BLAU_DRONE_ROOT": root.path,
-            ]
-            let output = Pipe()
-            process.standardOutput = output
-            process.standardError = FileHandle.nullDevice
-            try process.run()
-            let bytes = output.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            return ProofCLIResult(status: process.terminationStatus, output: bytes)
-        }.value
     }
 
     private static func verifyRevocationAndHealth(
@@ -1066,14 +1063,6 @@ extension DroneWorkerProof {
         )
         let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
         return Set(names.filter { $0.hasSuffix(".json") && !$0.hasPrefix(".") })
-    }
-
-    private static func expectProcessStopped(_ pid: Int32) async throws {
-        for _ in 0..<120 {
-            if kill(pid, 0) == -1 && errno == ESRCH { return }
-            try await Task.sleep(for: .milliseconds(25))
-        }
-        throw ProofError.failed("owned process survived cancellation/shutdown")
     }
 
     static func connectController(service: DroneWorkerService, port: UInt16) async throws -> ProofController {
@@ -1342,7 +1331,7 @@ extension DroneWorkerProof {
     }
 }
 
-private func runProcess(_ executable: String, _ arguments: [String], directory: URL) throws {
+func runProcess(_ executable: String, _ arguments: [String], directory: URL) throws {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: executable)
     process.arguments = arguments
@@ -1352,7 +1341,7 @@ private func runProcess(_ executable: String, _ arguments: [String], directory: 
     guard process.terminationStatus == 0 else { throw ProofError.failed("git setup failed") }
 }
 
-private struct ProofCLIResult: Sendable {
+struct ProofCLIResult: Sendable {
     let status: Int32
     let output: Data
 }
