@@ -185,8 +185,13 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
             })
         }
         filters.isHidden = listMode != .inbox
-        if filters.isHidden { filteredTop.isActive = false; unfilteredTop.isActive = true }
-        else { unfilteredTop.isActive = false; filteredTop.isActive = true }
+        if filters.isHidden {
+            filteredTop.isActive = false
+            unfilteredTop.isActive = true
+        } else {
+            unfilteredTop.isActive = false
+            filteredTop.isActive = true
+        }
         var next: [Row] = activityOnly ? [] : store.sidebarVisibility.visibleFeatures.map { .mode($0.selection) } + [.switcher]
         let workspacesByID = Dictionary(uniqueKeysWithValues: workspaces.map { ($0.id, $0) })
         cachedWorkspacesByID = workspacesByID
