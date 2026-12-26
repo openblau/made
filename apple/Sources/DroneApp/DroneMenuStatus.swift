@@ -121,6 +121,10 @@ actor DroneLocalWorker {
         self.runBootstrap = runBootstrap
     }
 
+    func statusChanges() -> AsyncThrowingStream<Void, Error> {
+        DroneControlClient(paths: paths).events(topics: ["machine.*", "pairing.*", "controller.*", "job.*", "config.reloaded"])
+    }
+
     func read() -> DroneMenuStatus {
         let installed = FileManager.default.fileExists(atPath: paths.launchAgent.path)
         let workspace = DroneWorkspaceResolver.installedWorkspace(launchAgentURL: paths.launchAgent)

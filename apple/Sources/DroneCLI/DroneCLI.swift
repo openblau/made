@@ -24,6 +24,10 @@ enum DroneCLIMain {
         }
         do {
             try DroneCLI().run(arguments: arguments)
+        } catch let error as DroneControlErrorEnvelope {
+            let suggestion = error.didYouMean.map { " (did you mean " + $0 + "?)" } ?? ""
+            writeError("drone: " + error.code + " — " + error.message + suggestion + "\n")
+            exit(["target_not_found", "ambiguous_target"].contains(error.code) ? 3 : (error.retryable ? 4 : 1))
         } catch let error as DroneCLIUsageError {
             writeError("drone: \(error.rawValue)\n\(DroneCLI.usage)\n")
             exit(64)
@@ -88,7 +92,8 @@ struct DroneCLI {
            drone secrets <add <name> [value] | list | remove <name> | verify [name]>
            drone doctor [--skip-brew-check | --brewfile <path>]
            drone doctor --bench [--local | --host <host> [--port <port>]] [--bytes <n>]
-           drone <drain|resume|uninstall|start|stop|restart|status|pairings|controllers|version>
+           drone drain [--wait]
+           drone <resume|uninstall|start|stop|restart|status|pairings|controllers|version>
            drone approve <request-id> [--grant <list|all>]
            drone reject <request-id>
            drone grant <controller-uuid> <terminal,files,jobs,git,agent|all>
@@ -120,6 +125,18 @@ struct DroneCLI {
         let tail = Array(arguments.dropFirst())
         let launchd = DroneLaunchd(paths: paths)
         switch command {
+        case "run": try runJob(tail, client: DroneControlClient(paths: paths))
+        case "wait":
+            if tail == ["--help"] { print("drone wait TARGET [--json] [-q]"); return }
+            let flags = ["--json", "--quiet", "-q"]
+            let targets = tail.filter { !flags.contains($0) }
+            guard targets.count == 1 else { throw DroneWorkerError.invalidArguments }
+            try waitJob(targets[0], json: tail.contains("--json"), quiet: tail.contains("-q") || tail.contains("--quiet"), client: DroneControlClient(paths: paths))
+        case "capture", "send", "send-key": try runTerminalControl(command, arguments: tail, client: DroneControlClient(paths: paths))
+        case "sessions", "describe", "label", "resolve":
+            try runTargetCommand(command, arguments: tail, client: DroneControlClient(paths: paths))
+        case "api": try runAPI(tail, client: DroneControlClient(paths: paths))
+        case "events": try runEvents(tail, client: DroneControlClient(paths: paths))
         case "setup":
             let options = try parseUsage { try DroneSetupOptions.parse(tail) }
             try runSetup(options: options, launchd: launchd)
@@ -177,6 +194,9 @@ struct DroneCLI {
                 requestID: requestID
             ))
             print("rejected \(requestID.uuidString)")
+        case "drain":
+            guard tail.isEmpty || tail == ["--wait"] else { throw DroneCLIUsageError.unexpectedArguments }
+            try runDrainCommand(wait: !tail.isEmpty)
         default:
             guard tail.isEmpty else { throw DroneCLIUsageError.unexpectedArguments }
             try runSimpleCommand(command, launchd: launchd)
@@ -197,8 +217,6 @@ struct DroneCLI {
         case "restart":
             try launchd.restart()
             print("restart requested")
-        case "drain":
-            try runDrainCommand()
         case "resume":
             try runResumeCommand()
         case "status":
@@ -224,8 +242,15 @@ struct DroneCLI {
         do { return try parse() } catch { throw DroneCLIUsageError.unexpectedArguments }
     }
 
-    private func runDrainCommand() throws {
-        let response = try DroneControlClient(paths: paths, timeout: 10).drain()
+    private func runDrainCommand(wait: Bool) throws {
+        let client = DroneControlClient(paths: paths, timeout: 10)
+        var response = try client.drain()
+        if wait, response.activeJobId != nil {
+            try client.waitForEvent(topics: ["machine.*", "job.*"], controlAPIVersion: response.controlAPIVersion) {
+                response = try client.status()
+                return response.activeJobId == nil
+            }
+        }
         let machineStatus = response.machineStatus ?? .draining
         print("machine_status=\(machineStatus.rawValue)")
         if let activeJobId = response.activeJobId {
@@ -693,7 +718,11 @@ struct DroneCLI {
 
         var handledRequests: Set<UUID> = []
         while true {
-            let current = try client.status()
+            var current = initialStatus
+            try client.waitForEvent(topics: ["pairing.*", "controller.*"], controlAPIVersion: initialStatus.controlAPIVersion) {
+                current = try client.status()
+                return current.approvals.contains { !handledRequests.contains($0.requestID) }
+            }
             if let approval = current.approvals.first(where: { !handledRequests.contains($0.requestID) }) {
                 handledRequests.insert(approval.requestID)
                 print("")
@@ -749,42 +778,44 @@ struct DroneCLI {
                 print("Waiting for Pilot to pair…")
                 fflush(stdout)
             }
-            usleep(250_000)
         }
     }
 
     private func waitForReady(launchd: DroneLaunchd, timeout: TimeInterval) -> DroneStatusReport? {
         let deadline = Date().addingTimeInterval(timeout)
-        while Date() < deadline {
-            let report = status(launchd: launchd)
-            if report.state == .listening || report.state == .paired {
-                return report
+        let client = DroneControlClient(paths: paths)
+        let initial = status(launchd: launchd)
+        if initial.state == .listening || initial.state == .paired { return initial }
+        guard client.waitForSocket(until: deadline) else { return nil }
+        var ready: DroneStatusReport?
+        do {
+            try client.waitForEvent(topics: ["machine.*", "controller.*"], deadline: deadline, controlAPIVersion: try client.status().controlAPIVersion) {
+                let report = status(launchd: launchd)
+                if report.state == .listening || report.state == .paired { ready = report }
+                return ready != nil
             }
-            usleep(100_000)
-        }
-        return nil
+        } catch { return nil }
+        return ready
     }
 
     private enum PairingResult { case connected, ended, grantFailed, unknown }
 
     private func waitForControllerConnection(client: DroneControlClient, requestID: UUID) -> PairingResult {
-        // The daemon owns the approval deadline. Bound polling if it stops responding.
-        let deadline = Date().addingTimeInterval(130)
-        while Date() < deadline {
-            if let response = try? client.send(DroneControlRequest(command: "controllers")) {
-                // Older workers only expose a list of controllers. An unrelated
-                // connection cannot tell us whether this request succeeded.
-                guard let progress = response.pairingProgress else { return .unknown }
+        var result = PairingResult.unknown
+        do {
+            try client.waitForEvent(topics: ["pairing.*", "controller.*"], deadline: Date().addingTimeInterval(130), controlAPIVersion: try client.status().controlAPIVersion) {
+                let response = try client.send(DroneControlRequest(command: "controllers"))
+                guard let progress = response.pairingProgress else { return true }
                 switch progress[requestID] {
-                case .connected: return .connected
-                case .waitingForPilot: break
-                case .grantFailed: return .grantFailed
-                case nil: return .ended
+                case .connected: result = .connected
+                case .waitingForPilot: return false
+                case .grantFailed: result = .grantFailed
+                case nil: result = .ended
                 }
+                return true
             }
-            usleep(200_000)
-        }
-        return .unknown
+        } catch { return .unknown }
+        return result
     }
 
     private func promptLine(_ prompt: String) -> String? {

@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import IOKit
@@ -254,8 +255,16 @@ struct DronePaths: Sendable {
             ?? DroneLog.maximumLimit
     }
 
+    var legacyControlSocket: URL { runtime.appendingPathComponent("control.sock") }
+
     var controlSocket: URL {
-        runtime.appendingPathComponent("control.sock")
+        if usesTestOverrides && legacyControlSocket.path.utf8.count < 104 { return legacyControlSocket }
+        var directory = "blau-drone-" + String(getuid())
+        if usesTestOverrides {
+            let digest = SHA256.hash(data: Data(root.path.utf8))
+            directory += "-" + digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+        }
+        return URL(fileURLWithPath: "/private/tmp", isDirectory: true).appendingPathComponent(directory).appendingPathComponent("control.sock")
     }
 
     var installedCLI: URL {
@@ -411,7 +420,7 @@ struct DronePaths: Sendable {
     func prepareWorkerDirectories() throws {
         for directory in [
             root, configuration, state, identity, pairings, runtime, logs,
-            workspacesRoot, harvestStagingDirectory,
+            workspacesRoot, harvestStagingDirectory, controlSocket.deletingLastPathComponent(),
         ] {
             try DroneFileSystem.ensurePrivateDirectory(directory)
         }

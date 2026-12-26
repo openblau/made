@@ -541,3 +541,40 @@ extension DroneEnvelope {
         return sessionID?.rawValue ?? requestID
     }
 }
+
+struct DroneEventSubscriptionBody: Codable, Equatable, Sendable {
+    let topics: [String]
+    let target: String?
+    let cancel: Bool
+}
+
+struct DroneWireEvent: Codable, Equatable, Sendable {
+    enum Phase: String, Codable, Sendable { case snapshot, ready, change }
+    let phase: Phase
+    let seq: Int64
+    let revision: Int64
+    let topic: String?
+    let target: String?
+    let payload: Data?
+}
+
+extension DroneEnvelope {
+    func validateEvent() throws {
+        guard requestID != nil, sessionID == nil, idempotencyKey == nil, lease == nil else { throw DroneProtocolError.malformedMessage }
+        switch body {
+        case .eventSubscribe(let filter) where kind == .eventSubscribe:
+            guard filter.topics.count <= 16, filter.topics.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 64 }),
+                  (filter.target?.utf8.count ?? 0) <= 128,
+                  !filter.cancel || (filter.topics.isEmpty && filter.target == nil) else { throw DroneProtocolError.malformedMessage }
+        case .event(let event) where kind == .event:
+            guard event.seq >= 0, event.revision >= 0, (event.target?.utf8.count ?? 0) <= 128,
+                  (event.topic?.utf8.count ?? 0) <= 64, (event.payload?.count ?? 0) <= 65_536 else { throw DroneProtocolError.malformedMessage }
+            if event.phase == .ready {
+                guard event.payload == nil, event.topic == nil, event.target == nil else { throw DroneProtocolError.malformedMessage }
+            } else {
+                guard let topic = event.topic, !topic.isEmpty, event.payload != nil else { throw DroneProtocolError.malformedMessage }
+            }
+        default: throw DroneProtocolError.malformedMessage
+        }
+    }
+}

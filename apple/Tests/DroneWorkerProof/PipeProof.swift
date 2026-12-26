@@ -16,6 +16,7 @@ extension DroneWorkerProof {
         let handler = Task { while let envelope = try? await connection.receive() { await client.handle(envelope) } }
         defer { handler.cancel() }
 
+        try await verifyScopedEvents(service: service, client: client, owner: peer.controllerID)
         try await service.grantController(peer.controllerID, permissions: .jobs)
         do {
             _ = try await DronePipe.output(of: "echo denied", endpoint: { client })
@@ -60,4 +61,32 @@ struct ProofController {
     let controllerID: UUID
     let peerID: DronePeerID
     let observed: ProofObserved
+    private static func verifyScopedEvents(service: DroneWorkerService, client: DroneRemoteTerminalClient, owner: UUID) async throws {
+        let bus = service.eventBus
+        await bus.publish("controller.changed", target: "own", owner: owner, payload: .string("visible"))
+        await bus.publish("controller.changed", target: "foreign", owner: UUID(), payload: .string("private"))
+        let stream = try await client.events(topics: ["controller.changed"])
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                var observedOwn = false
+                for try await event in stream {
+                    guard event.target != "foreign" else { throw ProofError.failed("remote stream included another controller") }
+                    if event.phase == .snapshot, event.target == "own" { observedOwn = true }
+                    if event.phase == .ready {
+                        guard observedOwn else { throw ProofError.failed("missing authenticated event snapshot") }
+                        await bus.publish("controller.changed", target: "live", owner: owner, payload: .string("updated"))
+                    }
+                    if event.phase == .change, event.target == "live" { return }
+                }
+                throw ProofError.failed("event stream disconnected")
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(8))
+                throw ProofError.failed("authenticated event stream timed out")
+            }
+            defer { group.cancelAll() }
+            _ = try await group.next()
+        }
+    }
+
 }

@@ -53,6 +53,7 @@ struct DroneVTScreenTracker: Sendable {
     struct Cell: Equatable, Sendable {
         static let blank = Cell(scalar: 0x20, width: 1, style: .default)
 
+        var wrapsToNextRow = false
         var scalar: UInt32
         /// 1 = normal cell, 2 = wide leading cell, 0 = wide trailing continuation cell.
         var width: UInt8
@@ -218,7 +219,7 @@ struct DroneVTScreenTracker: Sendable {
     }
 
     /// Returns the current visible screen text (trimmed per line) for diagnostics/tests.
-    mutating func visiblePlainText() -> String {
+    mutating func visiblePlainText(trim: Bool = true, unwrap: Bool = false) -> String {
         ensureExpanded()
         let grid = activeGrid
         var lines: [String] = []
@@ -233,10 +234,12 @@ struct DroneVTScreenTracker: Sendable {
                     line.unicodeScalars.append(scalar)
                 }
             }
-            while line.last == " " { line.removeLast() }
-            lines.append(line)
+            if trim { while line.last == " " { line.removeLast() } }
+            if unwrap, row > 0, grid[base - 1].wrapsToNextRow, !lines.isEmpty {
+                lines[lines.count - 1] += line
+            } else { lines.append(line) }
         }
-        while lines.last?.isEmpty == true { lines.removeLast() }
+        if trim { while lines.last?.isEmpty == true { lines.removeLast() } }
         return lines.joined(separator: "\n")
     }
 
@@ -784,6 +787,8 @@ private extension DroneVTScreenTracker {
         let width = Self.displayWidth(of: scalar)
         if width == 0 { return }
         if pendingWrap {
+            let last = cursorRow * columns + columns - 1
+            withActiveGrid { $0[last].wrapsToNextRow = true }
             pendingWrap = false
             cursorColumn = 0
             lineFeed()
@@ -791,7 +796,7 @@ private extension DroneVTScreenTracker {
         if width == 2 && cursorColumn == columns - 1 && columns > 1 {
             if modes.autoWrap {
                 let pos = cursorRow * columns + cursorColumn
-                withActiveGrid { $0[pos] = .blank }
+                withActiveGrid { $0[pos] = .blank; $0[pos].wrapsToNextRow = true }
                 cursorColumn = 0
                 lineFeed()
             } else {
