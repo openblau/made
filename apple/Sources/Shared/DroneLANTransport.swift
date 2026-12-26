@@ -325,16 +325,7 @@ final class DroneLANTransport: @unchecked Sendable {
             if state.drainStarted == nil { state.drainStarted = .now }
             sendLocked(reservation.envelope, state: state, onDrained: { [weak self, weak state] in
                 guard let self, let state, !state.closed else { return }
-                state.inFlightBulkBytes -= charge.bytes
-                if let start = state.drainStarted {
-                    let interval = start.duration(to: .now).components
-                    let seconds = Double(interval.seconds) + Double(interval.attoseconds) / 1e18
-                    let rate = Double(charge.bytes) / max(0.0001, seconds)
-                    state.drainRate = state.drainRate.map { $0 * 0.8 + rate * 0.2 } ?? rate
-                    let rtt = max(1, min(1_000, state.lastRTTMilliseconds ?? 5))
-                    state.sendWindow = Int(max(524_288, min(8_388_608, (state.drainRate ?? rate) * rtt / 500)))
-                }
-                state.drainStarted = state.inFlightBulkBytes > 0 ? .now : nil
+                state.finishedSending(bytes: charge.bytes)
                 self.drainWaitingSends(state)
             })
             reservation.finish(.success(()))

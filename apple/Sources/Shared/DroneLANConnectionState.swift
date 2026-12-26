@@ -377,3 +377,18 @@ extension DroneLANTransport {
         )
     }
 }
+
+extension DroneLANTransport.ConnectionState {
+    func finishedSending(bytes: Int) {
+        inFlightBulkBytes -= bytes
+        if let start = drainStarted {
+            let interval = start.duration(to: .now).components
+            let seconds = Double(interval.seconds) + Double(interval.attoseconds) / 1e18
+            let rate = Double(bytes) / max(0.0001, seconds)
+            drainRate = drainRate.map { $0 * 0.8 + rate * 0.2 } ?? rate
+            let rtt = max(1, min(1_000, lastRTTMilliseconds ?? 5))
+            sendWindow = Int(max(524_288, min(8_388_608, (drainRate ?? rate) * rtt / 500)))
+        }
+        drainStarted = inFlightBulkBytes > 0 ? .now : nil
+    }
+}

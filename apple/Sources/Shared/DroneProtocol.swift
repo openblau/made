@@ -255,40 +255,6 @@ struct DroneErrorBody: Codable, Equatable, Sendable {
     }
 }
 
-enum DroneMachineStatus: String, Codable, Equatable, Hashable, Sendable {
-    case idle
-    case busy
-    case syncing
-    case draining
-}
-
-struct DroneHeartbeatBody: Codable, Equatable, Sendable {
-    let status: DroneMachineStatus
-    let activeJobId: String?
-
-    enum CodingKeys: String, CodingKey {
-        case status
-        case activeJobId = "active_job_id"
-    }
-
-    init(status: DroneMachineStatus, activeJobId: String? = nil) {
-        self.status = status
-        self.activeJobId = activeJobId
-    }
-
-    func validate() throws {
-        if status == .idle, activeJobId != nil {
-            throw DroneProtocolError.malformedMessage
-        }
-        if let activeJobId {
-            guard (1 ... 128).contains(activeJobId.utf8.count),
-                  !activeJobId.utf8.contains(0),
-                  activeJobId.utf8.allSatisfy({ $0 >= 0x21 && $0 <= 0x7E })
-            else { throw DroneProtocolError.invalidIdentifier }
-        }
-    }
-}
-
 enum DroneMessageKind: String, Codable, Sendable {
     case create
     case created
