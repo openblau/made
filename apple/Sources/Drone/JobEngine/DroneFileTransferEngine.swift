@@ -39,8 +39,13 @@ actor DroneFileTransferEngine {
                     guard part != ".", part != ".." else { throw DroneTerminalError.unauthorized }
                     let next = openat(current, String(part), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
                     guard next >= 0 else {
-                        if lookupOnly, errno == ENOENT || errno == ENOTDIR || errno == ELOOP { throw LookupFailure.missingDirectory }
-                        if errno == ELOOP { throw DroneTerminalError.unauthorized }
+                        let openErr = errno
+                        if lookupOnly, openErr == ENOENT || openErr == ENOTDIR || openErr == ELOOP { throw LookupFailure.missingDirectory }
+                        if openErr == ELOOP { throw DroneTerminalError.unauthorized }
+                        var probe = stat()
+                        if fstatat(current, String(part), &probe, AT_SYMLINK_NOFOLLOW) == 0, (probe.st_mode & S_IFMT) == S_IFLNK {
+                            throw DroneTerminalError.unauthorized
+                        }
                         throw DroneTerminalError.invalidState
                     }
                     close(current)
@@ -82,8 +87,13 @@ actor DroneFileTransferEngine {
                     }
                     let next = openat(current, part, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
                     guard next >= 0 else {
-                        if errno == ELOOP { throw DroneTerminalError.unauthorized }
-                        if !createMissing && errno == ENOENT { throw LookupFailure.missingDirectory }
+                        let openErr = errno
+                        if openErr == ELOOP { throw DroneTerminalError.unauthorized }
+                        var probe = stat()
+                        if fstatat(current, part, &probe, AT_SYMLINK_NOFOLLOW) == 0, (probe.st_mode & S_IFMT) == S_IFLNK {
+                            throw DroneTerminalError.unauthorized
+                        }
+                        if !createMissing && openErr == ENOENT { throw LookupFailure.missingDirectory }
                         throw DroneTerminalError.invalidState
                     }
                     var info = stat()
@@ -270,16 +280,10 @@ actor DroneFileTransferEngine {
             id: id, owner: owner, directory: destination, name: leaf,
             bytes: bytes, stash: false, replaceTarget: true
         )
-        if let journal = stagingJournal(id) {
-            var info = stat()
-            guard fstat(upload.fd, &info) == 0 else { throw DroneTerminalError.persistenceFailed }
-            let record = StagingRecord(
-                root: root, parent: URL(fileURLWithPath: destination.path, isDirectory: true), stashed: false,
-                device: info.st_dev, inode: info.st_ino,
-                birthSeconds: info.st_birthtimespec.tv_sec, birthNanoseconds: info.st_birthtimespec.tv_nsec
-            )
-            try DroneFileSystem.writeAtomically(JSONEncoder().encode(record), to: journal, mode: 0o600)
-        }
+        try writeStagingJournal(
+            id: id, upload: upload, root: root,
+            parent: URL(fileURLWithPath: destination.path, isDirectory: true), stashed: false
+        )
         uploads[id] = upload
         roots[id] = root
         startSweepIfNeeded()
@@ -400,13 +404,7 @@ actor DroneFileTransferEngine {
         try checkFreeSpace(fd: destination.fd, needed: reserved + UInt64(bytes))
         let id = UUID()
         let upload = try Upload(id: id, owner: owner, directory: destination, name: filename, bytes: bytes, stash: stash)
-        if let journal = stagingJournal(id) {
-            var info = stat()
-            guard fstat(upload.fd, &info) == 0 else { throw DroneTerminalError.persistenceFailed }
-            let record = StagingRecord(root: root, parent: stash ? root : directory, stashed: stash, device: info.st_dev,
-                                       inode: info.st_ino, birthSeconds: info.st_birthtimespec.tv_sec, birthNanoseconds: info.st_birthtimespec.tv_nsec)
-            try DroneFileSystem.writeAtomically(JSONEncoder().encode(record), to: journal, mode: 0o600)
-        }
+        try writeStagingJournal(id: id, upload: upload, root: root, parent: stash ? root : directory, stashed: stash)
         uploads[id] = upload
         roots[id] = root
         startSweepIfNeeded()
@@ -516,6 +514,19 @@ actor DroneFileTransferEngine {
         journalDirectory?.appendingPathComponent(id.uuidString.lowercased() + ".staging")
     }
 
+    private func writeStagingJournal(id: UUID, upload: Upload, root: URL, parent: URL, stashed: Bool) throws {
+        guard let journalDirectory, let journal = stagingJournal(id) else { return }
+        try DroneFileSystem.ensurePrivateDirectory(journalDirectory)
+        var info = stat()
+        guard fstat(upload.fd, &info) == 0 else { throw DroneTerminalError.persistenceFailed }
+        let record = StagingRecord(
+            root: root, parent: parent, stashed: stashed,
+            device: info.st_dev, inode: info.st_ino,
+            birthSeconds: info.st_birthtimespec.tv_sec, birthNanoseconds: info.st_birthtimespec.tv_nsec
+        )
+        try DroneFileSystem.writeAtomically(JSONEncoder().encode(record), to: journal, mode: 0o600)
+    }
+
     /// Remove interrupted writes by their recorded birth identity. Another live
     /// worker holding the staging lock, or a replacement at the same name, is preserved.
     func recoverInterruptedWrites() throws {
@@ -562,7 +573,8 @@ actor DroneFileTransferEngine {
     }
 
     private func save(_ records: [Receipt], for owner: Owner) throws {
-        if let file = journal(owner) {
+        if let journalDirectory, let file = journal(owner) {
+            try DroneFileSystem.ensurePrivateDirectory(journalDirectory)
             let raw = try JSONEncoder().encode(records)
             guard raw.count <= 4 * 1024 * 1024 else { throw DroneTerminalError.resourceLimit }
             try DroneFileSystem.writeAtomically(raw, to: file, mode: 0o600)
