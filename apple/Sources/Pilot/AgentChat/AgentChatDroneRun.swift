@@ -26,6 +26,7 @@ final class AgentChatDroneRun: AgentChatRemote {
     var onActivity: ((String?) -> Void)?
     private let paneID: UUID
     private let shell: DroneShell
+    private let recordSync: (@Sendable (URL, String) async throws -> Void)?
     private let workerProfile: @MainActor () -> DroneWorkerProfile?
     private let supportsPipes: @MainActor () -> Bool
     private let environment: @Sendable () async -> [String: String]
@@ -45,7 +46,8 @@ final class AgentChatDroneRun: AgentChatRemote {
             workerProfile: {
                 guard case .connected(let peer) = store.states[id] else { return nil }
                 return peer.hello.workerProfile
-            }
+            },
+            recordSync: { root, tip in try await store.recordProjectSync(root: root, tip: tip, droneID: id) }
         )
     }
 
@@ -53,6 +55,7 @@ final class AgentChatDroneRun: AgentChatRemote {
         paneID: UUID, target: AgentChatDroneTarget, endpoint: @escaping DronePipe.Endpoint,
         supportsPipes: @escaping @MainActor () -> Bool = { true },
         workerProfile: @escaping @MainActor () -> DroneWorkerProfile? = { nil },
+        recordSync: (@Sendable (URL, String) async throws -> Void)? = nil,
         environment: @escaping @Sendable () async -> [String: String] = { await LoginShellEnvironment.shared.environment() },
         connectionTimeout: Duration = .seconds(15)
     ) {
@@ -61,6 +64,7 @@ final class AgentChatDroneRun: AgentChatRemote {
         shell = DroneShell(endpoint: endpoint)
         self.supportsPipes = supportsPipes
         self.workerProfile = workerProfile
+        self.recordSync = recordSync
         self.environment = environment
         self.connectionTimeout = connectionTimeout
     }
@@ -200,9 +204,7 @@ final class AgentChatDroneRun: AgentChatRemote {
 
     private func openSync(_ directory: String) async throws -> DroneProjectSync {
         if let sync, syncDirectory == directory { return sync }
-        let opened = try await DroneProjectSync.open(directory: directory, id: paneID, shell: shell, environment: await environment()) { [droneID = target.id] directory, tip in
-            try await DroneStore.shared.recordProjectSync(root: directory, tip: tip, droneID: droneID)
-        }
+        let opened = try await DroneProjectSync.open(directory: directory, id: paneID, shell: shell, environment: await environment(), recordSync: recordSync)
         sync = opened
         syncDirectory = directory
         return opened
