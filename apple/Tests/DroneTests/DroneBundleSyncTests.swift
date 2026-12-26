@@ -96,6 +96,23 @@ struct DroneBundleSyncTests {
             #expect(actual == expectedContent)
         }
 
+        // Both modes remove untracked output. Only a clean-all request removes ignored build artifacts.
+        let cache = record.worktreeURL.appendingPathComponent(".build-cache")
+        let scratch = record.worktreeURL.appendingPathComponent("scratch.tmp")
+        let excludes = record.mirrorURL.appendingPathComponent("info/exclude")
+        try Data(".build-cache\n".utf8).write(to: excludes)
+        try Data("compiled".utf8).write(to: cache)
+        try Data("temporary".utf8).write(to: scratch)
+        var request = prepared.makeSyncRequest()
+        _ = try await engine.sync(request)
+        #expect(FileManager.default.fileExists(atPath: cache.path))
+        #expect(!FileManager.default.fileExists(atPath: scratch.path))
+        request.cleanPolicy = .cleanAll
+        let chunks = try request.chunked(maxChunkBytes: max(1, request.bundle.count / 2))
+        #expect(chunks.count > 1 && chunks.allSatisfy { $0.cleanPolicy == .cleanAll })
+        for chunk in chunks { _ = try await engine.receiveChunk(chunk) }
+        #expect(!FileManager.default.fileExists(atPath: cache.path))
+
         // Verify Pilot records refs/sync/<workspace_id> after ack and detects up-to-date state.
         try builder.recordAckedSync(repoURL: fixture.pilotRepo, workspaceId: workspaceId, tip: result.tip)
         let refName = try DroneGitBundleSyncValidation.syncRefName(for: workspaceId)

@@ -178,6 +178,9 @@ struct DroneToolClient: Sendable {
         guard DroneEnvelope.isValidIdempotencyKey(idempotencyKey) else {
             throw DroneProtocolError.invalidIdentifier
         }
+        guard sync.cleanPolicy != .cleanAll || transport.capabilities.contains(DroneProtocol.syncCleanCapability) else {
+            throw DroneProtocolError.negotiationFailed
+        }
         let chunks = try DroneToolSyncChunks(sync, chunkBytes: maxChunkBytes)
         let windowed = chunks.count > 1 && transport.capabilities.contains(DroneProtocol.syncWindowCapability)
         do {

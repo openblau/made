@@ -256,6 +256,7 @@ actor DroneWorkspaceSyncEngine {
         let tip: String
         let baseRef: String?
         let compression: DroneBundleCompression
+        let cleanPolicy: DroneWorkspaceCleanPolicy
         let totalChunks: Int
         let expectedTotalBytes: Int?
         let expectedSHA256: String?
@@ -377,7 +378,7 @@ actor DroneWorkspaceSyncEngine {
         return try await applyWithExclusiveLock(
             workspaceId: request.workspaceId,
             tip: request.tip,
-            compression: request.compression,
+            compression: request.compression, cleanPolicy: request.cleanPolicy,
             expectedSHA256: request.bundleSHA256,
             source: .inMemory(request.bundle)
         )
@@ -402,7 +403,7 @@ actor DroneWorkspaceSyncEngine {
             let result = try await applyWithExclusiveLock(
                 workspaceId: request.workspaceId,
                 tip: request.tip,
-                compression: request.compression,
+                compression: request.compression, cleanPolicy: request.cleanPolicy,
                 expectedSHA256: request.bundleSHA256,
                 source: .inMemory(request.bundle)
             )
@@ -501,19 +502,19 @@ actor DroneWorkspaceSyncEngine {
     private func applyWithExclusiveLock(
         workspaceId: String,
         tip: String,
-        compression: DroneBundleCompression,
+        compression: DroneBundleCompression, cleanPolicy: DroneWorkspaceCleanPolicy,
         expectedSHA256: String?,
         source: DroneWorkspaceSyncApplier.PayloadSource
     ) async throws -> DroneToolSyncResult {
         try await acquireExclusiveSyncLock(for: workspaceId)
-        return try await applyLocked(workspaceId: workspaceId, tip: tip, compression: compression, expectedSHA256: expectedSHA256, source: source)
+        return try await applyLocked(workspaceId: workspaceId, tip: tip, compression: compression, cleanPolicy: cleanPolicy, expectedSHA256: expectedSHA256, source: source)
     }
 
-    private func applyLocked(workspaceId: String, tip: String, compression: DroneBundleCompression,
+    private func applyLocked(workspaceId: String, tip: String, compression: DroneBundleCompression, cleanPolicy: DroneWorkspaceCleanPolicy,
                              expectedSHA256: String?, source: DroneWorkspaceSyncApplier.PayloadSource) async throws -> DroneToolSyncResult {
         do {
             let outcome = try await runApplier(
-                workspaceId: workspaceId, tip: tip, compression: compression,
+                workspaceId: workspaceId, tip: tip, compression: compression, cleanPolicy: cleanPolicy,
                 expectedSHA256: expectedSHA256, source: source
             )
             recordSyncSuccess(outcome)
@@ -566,7 +567,7 @@ actor DroneWorkspaceSyncEngine {
         transfer.expiry?.cancel()
         pendingTransfers.removeValue(forKey: transferId)
         defer { try? FileManager.default.removeItem(at: transfer.stagingDirectory) }
-        let result = try await applyLocked(workspaceId: transfer.workspaceId, tip: transfer.tip, compression: transfer.compression,
+        let result = try await applyLocked(workspaceId: transfer.workspaceId, tip: transfer.tip, compression: transfer.compression, cleanPolicy: transfer.cleanPolicy,
                                            expectedSHA256: nil, source: .stagedFile(transfer.payloadFileURL, byteCount: transfer.receivedBytes))
         return .completed(result)
     }
@@ -609,7 +610,7 @@ actor DroneWorkspaceSyncEngine {
         }
         pendingTransfers[transferId] = PendingTransfer(
             transferId: transferId, workspaceId: request.workspaceId, tip: request.tip.lowercased(),
-            baseRef: request.baseRef, compression: request.compression, totalChunks: request.totalChunks,
+            baseRef: request.baseRef, compression: request.compression, cleanPolicy: request.cleanPolicy, totalChunks: request.totalChunks,
             expectedTotalBytes: request.totalBytes, expectedSHA256: request.bundleSHA256?.lowercased(),
             stagingDirectory: transferDir, payloadFileURL: payloadFile, file: FileHandle(fileDescriptor: fd, closeOnDealloc: true),
             owner: owner, leaseWorkspace: leaseWorkspace, key: key, updatedAt: now()
@@ -621,7 +622,7 @@ actor DroneWorkspaceSyncEngine {
         guard request.workspaceId == transfer.workspaceId,
               request.tip.lowercased() == transfer.tip,
               request.baseRef == transfer.baseRef,
-              request.compression == transfer.compression,
+              request.compression == transfer.compression, request.cleanPolicy == transfer.cleanPolicy,
               request.totalChunks == transfer.totalChunks,
               request.totalBytes == transfer.expectedTotalBytes,
               request.bundleSHA256?.lowercased() == transfer.expectedSHA256
@@ -701,7 +702,7 @@ actor DroneWorkspaceSyncEngine {
     private func runApplier(
         workspaceId: String,
         tip: String,
-        compression: DroneBundleCompression,
+        compression: DroneBundleCompression, cleanPolicy: DroneWorkspaceCleanPolicy,
         expectedSHA256: String?,
         source: DroneWorkspaceSyncApplier.PayloadSource
     ) async throws -> DroneWorkspaceSyncApplier.ApplyOutcome {
@@ -719,7 +720,7 @@ actor DroneWorkspaceSyncEngine {
         return try await Task {
             try await applier.apply(
                 workspaceId: workspaceId, workspaceDir: workspaceDir, mirrorDir: mirrorDir,
-                worktreeDir: worktreeDir, tip: normalizedTip, compression: compression,
+                worktreeDir: worktreeDir, tip: normalizedTip, compression: compression, cleanPolicy: cleanPolicy,
                 expectedSHA256: normalizedSHA, source: source
             )
         }.value
@@ -771,7 +772,7 @@ private struct DroneWorkspaceSyncApplier: Sendable {
 
     func apply(
         workspaceId: String, workspaceDir: URL, mirrorDir: URL, worktreeDir: URL,
-        tip: String, compression: DroneBundleCompression, expectedSHA256: String?, source: PayloadSource
+        tip: String, compression: DroneBundleCompression, cleanPolicy: DroneWorkspaceCleanPolicy, expectedSHA256: String?, source: PayloadSource
     ) async throws -> ApplyOutcome {
         try Task.checkCancellation()
         let stagingDir = try mapApply("Could not initialize private staging directory.") {
@@ -785,7 +786,7 @@ private struct DroneWorkspaceSyncApplier: Sendable {
             source: source, compression: compression, expectedSHA256: expectedSHA256, context: context
         )
         let header = try DroneWorkspaceBundleHeader.parse(fileURL: bundleURL)
-        let heads = try await listAndVerifyTip(bundleURL: bundleURL, expectedTip: tip, context: context)
+        let heads = try verifyTip(header.heads, expectedTip: tip)
         let existingMirror = FileManager.default.fileExists(atPath: mirrorDir.appendingPathComponent("HEAD").path)
         try await verifyBundleIntegrity(
             bundleURL: bundleURL, header: header, existingMirror: existingMirror, mirrorDir: mirrorDir, context: context
@@ -803,7 +804,7 @@ private struct DroneWorkspaceSyncApplier: Sendable {
                 bundleURL: bundleURL, mirrorDir: mirrorDir, expectedTip: tip, context: context
             )
         }
-        try await checkoutAndCleanWorktree(mirrorDir: mirrorDir, worktreeDir: worktreeDir, tip: tip, context: context)
+        try await checkoutAndCleanWorktree(mirrorDir: mirrorDir, worktreeDir: worktreeDir, tip: tip, cleanPolicy: cleanPolicy, context: context)
         return ApplyOutcome(
             workspaceId: workspaceId, mirrorURL: mirrorDir, worktreeURL: worktreeDir,
             result: DroneToolSyncResult(status: "ok", tip: tip, objectCount: header.packObjectCount)
@@ -866,14 +867,11 @@ private struct DroneWorkspaceSyncApplier: Sendable {
         return outputURL
     }
 
-    private func listAndVerifyTip(
-        bundleURL: URL, expectedTip: String, context: Context
-    ) async throws -> [DroneGitBundleHead] {
-        let stdout = try await requireGit(
-            ["bundle", "list-heads", bundleURL.path],
-            environment: context.environment, failure: "git bundle list-heads failed."
-        )
-        let heads = try DroneGitBundleHead.parseListHeads(stdout)
+    private func verifyTip(_ heads: [DroneGitBundleHead], expectedTip: String) throws -> [DroneGitBundleHead] {
+        guard Set(heads.map(\.refName)).count == heads.count,
+              !heads.contains(where: { $0.refName.hasPrefix(Self.droneSyncRefPrefix) }) else {
+            throw DroneWorkspaceSyncError.bundleApplyFailed(reason: "Duplicate or reserved ref in bundle.")
+        }
         guard !heads.isEmpty else {
             throw DroneWorkspaceSyncError.bundleApplyFailed(reason: "Bundle advertises no refs.")
         }
@@ -964,7 +962,7 @@ private struct DroneWorkspaceSyncApplier: Sendable {
     }
 
     private func checkoutAndCleanWorktree(
-        mirrorDir: URL, worktreeDir: URL, tip: String, context: Context
+        mirrorDir: URL, worktreeDir: URL, tip: String, cleanPolicy: DroneWorkspaceCleanPolicy, context: Context
     ) async throws {
         try DroneSyncFileSystem.assertContained(candidate: worktreeDir, inside: workspacesRoot)
         if FileManager.default.fileExists(atPath: worktreeDir.appendingPathComponent(".git").path) {
@@ -974,7 +972,7 @@ private struct DroneWorkspaceSyncApplier: Sendable {
                 environment: context.environment, failure: "git checkout -f failed."
             )
             _ = try await requireGit(
-                ["-C", worktreeDir.path] + Self.safeGitConfigArgs + ["clean", "-ffdx"],
+                ["-C", worktreeDir.path] + Self.safeGitConfigArgs + ["clean", cleanPolicy == .cleanAll ? "-ffdx" : "-ffd"],
                 environment: context.environment, failure: "git clean failed."
             )
         } else {
@@ -1104,13 +1102,13 @@ private struct DroneGitBundleHead: Equatable, Sendable {
     let sha: String
     let refName: String
 
-    static func parseListHeads(_ output: String) throws -> [DroneGitBundleHead] {
+    static func parse(_ lines: [String]) throws -> [DroneGitBundleHead] {
         var heads: [DroneGitBundleHead] = []
-        for rawLine in output.split(whereSeparator: \.isNewline) {
+        for rawLine in lines {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             if line.isEmpty { continue }
             guard let splitIndex = line.firstIndex(where: { $0 == " " || $0 == "\t" }) else {
-                throw DroneWorkspaceSyncError.bundleApplyFailed(reason: "Malformed list-heads line.")
+                throw DroneWorkspaceSyncError.bundleApplyFailed(reason: "Malformed bundle ref line.")
             }
             let sha = String(line[..<splitIndex]).lowercased()
             let refName = String(line[splitIndex...]).trimmingCharacters(in: .whitespaces)
@@ -1140,6 +1138,7 @@ private struct DroneWorkspaceBundleHeader: Sendable {
     private static let maxHeaderBytes = 4 * 1_024 * 1_024
     let version: Int
     let prerequisites: [String]
+    let heads: [DroneGitBundleHead]
     let packObjectCount: Int
 
     static func parse(fileURL: URL) throws -> DroneWorkspaceBundleHeader {
@@ -1186,7 +1185,9 @@ private struct DroneWorkspaceBundleHeader: Sendable {
         guard let objectCount = Int(exactly: readBE32(prefix, at: base + 8)) else {
             throw DroneWorkspaceSyncError.bundleApplyFailed(reason: "Packfile object count overflow.")
         }
-        return DroneWorkspaceBundleHeader(version: version, prerequisites: prerequisites, packObjectCount: objectCount)
+        let refs = headerLines.dropFirst().filter { !$0.hasPrefix("-") && !(version == 3 && $0.hasPrefix("@")) }
+        let heads = try DroneGitBundleHead.parse(refs)
+        return DroneWorkspaceBundleHeader(version: version, prerequisites: prerequisites, heads: heads, packObjectCount: objectCount)
     }
 
     private static func splitHeaderLines(_ data: Data) -> ([String], Int)? {

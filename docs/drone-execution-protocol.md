@@ -619,3 +619,7 @@ production controller-grant and attach-route ownership proofs without creating
 a terminal. The full worker proof exercises a real terminal and agent cycle.
 None substitutes for the physical matrix or adverse recovery checks in the
 rollout guide.
+
+## Workspace cleanup during sync
+
+Workers supporting `toolSync.clean.v1` preserve gitignored files by default when refreshing a worktree. Git removes other untracked files and directories. A controller can request `clean_policy: "cleanAll"` on a negotiated connection to remove ignored files as well. Every chunk in a transfer must specify the same policy. Binary tool-sync frames use bit 7 for clean-all. Older workers retain their existing cleanup behavior.

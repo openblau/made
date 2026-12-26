@@ -914,6 +914,9 @@ private extension DroneWorkerService {
             if syncManagedWorkspaces.count < Self.maxSyncManagedWorkspaces || syncManagedWorkspaces.contains(request.workspaceId) {
                 syncManagedWorkspaces.insert(request.workspaceId)
             }
+            guard request.cleanPolicy != .cleanAll || negotiatedCapabilities[connectionID]?.contains(DroneProtocol.syncCleanCapability) == true else {
+                throw DroneProtocolError.negotiationFailed
+            }
             guard request.compression != .lzfse || negotiatedCapabilities[connectionID]?.contains(DroneProtocol.syncLZFSECapability) == true else {
                 throw DroneProtocolError.negotiationFailed
             }

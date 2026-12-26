@@ -37,6 +37,7 @@ enum DroneProtocol {
     /// Takes a pipe's input in larger pieces, many at once and in any order.
     static let pipeWindowCapability = "pipe.v2"
     static let pipeHalfCloseCapability = "pipe.v3"
+    static let syncCleanCapability = "toolSync.clean.v1"
     static let syncLZFSECapability = "toolSync.lzfse.v1"
     static let syncWindowCapability = "toolSync.window.v1"
     static let harnessCapabilityPrefix = "harness:"
@@ -59,7 +60,7 @@ enum DroneProtocol {
         "pipe.v1",
         "pipe.v2",
         pipeHalfCloseCapability,
-        syncWindowCapability, syncLZFSECapability,
+        syncWindowCapability, syncLZFSECapability, syncCleanCapability,
     ]
 }
 
