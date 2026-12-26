@@ -153,6 +153,7 @@ struct DroneProgramResumeVerifier: Sendable {
 struct DroneResumeLaunchContext: Sendable {
     let workspace: String
     let searchPath: String
+    var agentWorkspaceID: UUID? = nil
 }
 
 /// Owns the staged receipt until the PTY has consumed it or ended.

@@ -1180,6 +1180,7 @@ struct DroneAgentLaunchRequest: Equatable, Sendable {
     var columns: UInt16 = 120; var rows: UInt16 = 40
     var requestedDurationSeconds: TimeInterval?; var requestedMemoryBytes: Int64?
     var requestedOutputBytes: Int?; var preserveEscapeSequences = false
+    var leaseWorkspaceID: UUID? = nil
 }
 
 extension DroneAgentLaunchRequest {
@@ -1197,7 +1198,7 @@ extension DroneAgentLaunchRequest {
             environment: create.environment, environmentReferences: create.envReferences ?? [:],
             columns: create.columns, rows: create.rows, requestedDurationSeconds: requestedDurationSeconds,
             requestedMemoryBytes: requestedMemoryBytes, requestedOutputBytes: requestedOutputBytes,
-            preserveEscapeSequences: preserveEscapeSequences
+            preserveEscapeSequences: preserveEscapeSequences, leaseWorkspaceID: create.workspaceID
         )
     }
 }
@@ -1317,7 +1318,7 @@ actor DroneAgentSessionManager {
         if let resumeVerifier, let resumeHooks {
             let id = DroneSessionID(rawValue: UUID(uuidString: request.jobId) ?? UUID())
             registration = DronePTYProgramResume(session: id, token: resumeVerifier.token, hooks: resumeHooks,
-                                                context: .init(workspace: request.workingDirectory.path, searchPath: launchEnv["PATH"] ?? ""))
+                                                context: .init(workspace: request.workingDirectory.path, searchPath: launchEnv["PATH"] ?? "", agentWorkspaceID: request.leaseWorkspaceID))
             launchEnv["OSC7577_TOKEN"] = resumeVerifier.token
         }
         let launchEnvironment = launchEnv

@@ -178,7 +178,7 @@ actor DroneWorkerService {
             stateURL: sessionState.appendingPathComponent("jobs", isDirectory: true),
             workspaces: workspaceRegistry,
             secretLookup: { try effectiveSecretStore.readSecret(name: $0) },
-            harvestManager: harvest
+            harvestManager: harvest, resumeHints: resumeStore?.recoveryHints() ?? [:]
         )
         let owners = agentJobOwners
         tools = DroneJobToolEngine(

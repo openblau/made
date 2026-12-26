@@ -245,6 +245,7 @@ enum DroneToolCompletionStatus: String, Codable, Sendable {
 }
 
 struct DroneToolCompletionBody: Codable, Equatable, Sendable {
+    var resumeHint: DroneJobResumeHint?
     let status: DroneToolCompletionStatus; let exitCode: Int32?; let finalSequence: UInt64
     let harvestArtifact: DroneHarvestArtifact?; let signal: Int32?
     let standardOutputTruncated: Bool?; let standardErrorTruncated: Bool?; let diffTruncated: Bool?
@@ -256,7 +257,7 @@ struct DroneToolCompletionBody: Codable, Equatable, Sendable {
         harvestArtifact: DroneHarvestArtifact? = nil, signal: Int32? = nil,
         standardOutputTruncated: Bool? = nil, standardErrorTruncated: Bool? = nil, diffTruncated: Bool? = nil,
         failureCode: String? = nil, failureReason: String? = nil,
-        rusage: DroneProcessResourceUsage? = nil, droppedBytes: DroneToolStreamOffsets? = nil
+        rusage: DroneProcessResourceUsage? = nil, droppedBytes: DroneToolStreamOffsets? = nil, resumeHint: DroneJobResumeHint? = nil
     ) {
         self.status = status; self.exitCode = exitCode; self.finalSequence = finalSequence
         self.harvestArtifact = harvestArtifact; self.signal = signal
@@ -264,6 +265,7 @@ struct DroneToolCompletionBody: Codable, Equatable, Sendable {
         self.standardErrorTruncated = standardErrorTruncated; self.diffTruncated = diffTruncated
         self.failureCode = failureCode; self.failureReason = failureReason
         self.rusage = rusage; self.droppedBytes = droppedBytes
+        self.resumeHint = resumeHint
     }
 }
 
@@ -1044,6 +1046,7 @@ enum DroneToolValidation {
     static func validate(completion: DroneToolCompletionBody) throws {
         if completion.status == .cancelled, completion.exitCode != nil { throw DroneProtocolError.malformedMessage }
         if let artifact = completion.harvestArtifact { try validate(harvestArtifact: artifact) }
+        try completion.resumeHint?.validate()
         try validateCompletionV2Fields(completion)
     }
 

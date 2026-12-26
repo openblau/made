@@ -601,6 +601,12 @@ extension DroneEnvelope {
     }
 }
 
+struct DroneResumeJobScope: Hashable, Sendable {
+    let controller: UUID
+    let workspace: UUID
+    let job: UUID
+}
+
 struct DroneJobResumeHint: Codable, Equatable, Sendable {
     let session: UUID
     let pid: Int32

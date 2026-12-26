@@ -10,6 +10,12 @@ struct DroneSavedResumeRecord: Codable, Equatable, Sendable {
     var alreadyTried: Bool
     var skip: DroneResumeSkip? = nil
     var trust: DroneResumeAssessment?
+    var agentWorkspaceID: UUID? = nil
+
+    var hint: DroneJobResumeHint {
+        DroneJobResumeHint(session: session.rawValue, pid: owner.pid, trusted: trust?.programPath != nil,
+                           alreadyTried: alreadyTried, untrustedReason: trust?.reason?.rawValue, restartSkip: skip?.rawValue)
+    }
 }
 
 final class DroneResumeRecordStore: @unchecked Sendable {
@@ -89,7 +95,7 @@ final class DroneResumeRecordStore: @unchecked Sendable {
                     return
                 }
                 replacement = DroneSavedResumeRecord(session: session, pairing: pairing, owner: owner,
-                                                     argv: argv, cwd: cwd, receivedAt: now, alreadyTried: false, trust: assessment)
+                                                     argv: argv, cwd: cwd, receivedAt: now, alreadyTried: false, trust: assessment, agentWorkspaceID: context.agentWorkspaceID)
             }
         }
         var next = Self.fresh(records, now: now).filter { $0.session != session || $0.pairing != pairing || $0.owner != owner }
@@ -157,6 +163,19 @@ final class DroneResumeRecordStore: @unchecked Sendable {
         }
     }
 
+    /// The job engine consumes this immutable snapshot during startup, before accepting sessions.
+    func recoveryHints() -> [DroneResumeJobScope: DroneJobResumeHint] {
+        queue.sync {
+            var hints: [DroneResumeJobScope: DroneJobResumeHint] = [:]
+            for record in Self.fresh(records, now: Date()).sorted(by: { $0.receivedAt < $1.receivedAt }) {
+                guard let workspace = record.agentWorkspaceID else { continue }
+                let scope = DroneResumeJobScope(controller: record.pairing, workspace: workspace, job: record.session.rawValue)
+                hints[scope] = record.hint
+            }
+            return hints
+        }
+    }
+
     func list(pairing: UUID, now: Date = Date()) -> [DroneSavedResumeRecord] {
         queue.sync { Self.fresh(records, now: now).filter { $0.pairing == pairing } }
     }
@@ -166,9 +185,7 @@ final class DroneResumeRecordStore: @unchecked Sendable {
             queue.async { [self] in
                 let owned = Self.fresh(records, now: Date()).filter { $0.pairing == pairing }
                 let slice = owned.dropFirst(offset).prefix(48)
-                let hints = slice.map { record in DroneJobResumeHint(session: record.session.rawValue, pid: record.owner.pid,
-                    trusted: record.trust?.programPath != nil, alreadyTried: record.alreadyTried,
-                    untrustedReason: record.trust?.reason?.rawValue, restartSkip: record.skip?.rawValue) }
+                let hints = slice.map(\.hint)
                 let end = offset + hints.count
                 continuation.resume(returning: .init(records: hints, nextOffset: end < owned.count ? end : nil))
             }

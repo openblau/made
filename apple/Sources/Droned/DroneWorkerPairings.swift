@@ -395,8 +395,16 @@ extension DroneWorkerService {
             let required: DroneControllerPermissions = (isAgent || envelope.kind == .harvestReady) ? .agent : .terminal
             guard controllerGrants[controller]?.contains(required) == true else { throw DroneProtocolError.disconnected }
         }
-        try envelope.validate()
-        try await transport.sendWhenWritable(envelope, on: connectionID)
+        var outgoing = envelope
+        if case .toolCompletion(var completion) = envelope.body, let hint = completion.resumeHint,
+           negotiatedCapabilities[connectionID]?.contains("programResume.v1") != true ||
+           controllerGrants[controller]?.contains(.agent) != true || hint.session != envelope.lease?.jobID.rawValue {
+            completion.resumeHint = nil
+            outgoing = DroneEnvelope(version: envelope.version, kind: envelope.kind, requestID: envelope.requestID,
+                sessionID: envelope.sessionID, lease: envelope.lease, idempotencyKey: envelope.idempotencyKey, body: .toolCompletion(completion))
+        }
+        try outgoing.validate()
+        try await transport.sendWhenWritable(outgoing, on: connectionID)
         let topic: String
         switch envelope.kind {
         case .created, .attached, .detached, .closed, .reconnected: topic = "session.changed"
