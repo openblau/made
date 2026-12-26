@@ -6,7 +6,7 @@ import Observation
 /// rows, the View menu toggles, and the Sidebar settings page all derive from
 /// `allCases`, so a new mode is one case here plus its store flag.
 enum SidebarFeature: String, CaseIterable, Sendable {
-    case notes, remoteDesktop, docker, agenticUse, runners, mockups
+    case notes, remoteDesktop, docker, agenticUse, runners, mockups, activity
 
     var selection: SidebarSelection {
         switch self {
@@ -16,6 +16,7 @@ enum SidebarFeature: String, CaseIterable, Sendable {
         case .agenticUse: .agenticUse
         case .runners: .runners
         case .mockups: .mockups
+        case .activity: .activity
         }
     }
 
@@ -27,6 +28,7 @@ enum SidebarFeature: String, CaseIterable, Sendable {
         case .agenticUse: self = .agenticUse
         case .runners: self = .runners
         case .mockups: self = .mockups
+        case .activity: self = .activity
         case .workspace: return nil
         }
     }
@@ -39,6 +41,7 @@ enum SidebarFeature: String, CaseIterable, Sendable {
         case .agenticUse: "Agentic Use"
         case .runners: "Runners"
         case .mockups: "Mock-ups"
+        case .activity: "Activity"
         }
     }
 
@@ -50,6 +53,7 @@ enum SidebarFeature: String, CaseIterable, Sendable {
         case .agenticUse: "chart.bar.xaxis"
         case .runners: "server.rack"
         case .mockups: "ipad.and.iphone"
+        case .activity: "waveform.path.ecg"
         }
     }
 }
@@ -106,6 +110,7 @@ extension WorkspaceStore {
         case .agenticUse: isAgenticUseMode
         case .runners: isRunnersMode
         case .mockups: isMockupsMode
+        case .activity: isActivityMode
         }
     }
 
@@ -121,6 +126,7 @@ extension WorkspaceStore {
         case .agenticUse: enterAgenticUseMode()
         case .runners: enterRunnersMode()
         case .mockups: enterMockupsMode()
+        case .activity: enterActivityMode()
         }
     }
 
@@ -141,6 +147,7 @@ extension WorkspaceStore {
         case .agenticUse: isAgenticUseMode = false
         case .runners: isRunnersMode = false
         case .mockups: isMockupsMode = false
+        case .activity: isActivityMode = false
         }
     }
 

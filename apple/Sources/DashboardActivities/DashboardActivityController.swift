@@ -23,6 +23,7 @@ public final class DashboardActivityController: ObservableObject {
     private var actionsActivity: Activity<ActionsDashboardActivityAttributes>?
     private var usageActivity: Activity<UsageDashboardActivityAttributes>?
     private var runnersActivity: Activity<RunnersDashboardActivityAttributes>?
+    private var dronesActivity: Activity<DronesDashboardActivityAttributes>?
     private var observationTasks: [DashboardFamily: Task<Void, Never>] = [:]
     private var hasRestored = false
 
@@ -37,6 +38,7 @@ public final class DashboardActivityController: ObservableObject {
         restoreActions()
         restoreUsage()
         restoreRunners()
+        restoreDrones()
     }
 
     public func startActions(_ snapshot: ActionsDashboardSnapshot) async throws {
@@ -107,6 +109,28 @@ public final class DashboardActivityController: ObservableObject {
             throw error
         }
     }
+    public func startDrones(_ snapshot: DronesDashboardSnapshot) async throws {
+        if dronesActivity != nil {
+            await updateDrones(snapshot)
+            lastError = nil
+            return
+        }
+        try requireAuthorization()
+        do {
+            let projection = snapshot
+            let activity = try Activity.request(
+                attributes: DronesDashboardActivityAttributes(urlScheme: urlScheme),
+                content: ActivityContent(state: projection, staleDate: projection.staleDate)
+            )
+            dronesActivity = activity
+            activeFamilies.insert(.drones)
+            lastError = nil
+            observe(activity, family: .drones)
+        } catch {
+            lastError = error.localizedDescription
+            throw error
+        }
+    }
 
     public func toggleActions(_ snapshot: ActionsDashboardSnapshot) async throws {
         if activeFamilies.contains(.actions) {
@@ -131,6 +155,13 @@ public final class DashboardActivityController: ObservableObject {
             try await startRunners(snapshot)
         }
     }
+    public func toggleDrones(_ snapshot: DronesDashboardSnapshot) async throws {
+        if activeFamilies.contains(.drones) {
+            await stop(.drones)
+        } else {
+            try await startDrones(snapshot)
+        }
+    }
 
     public func stop(_ family: DashboardFamily) async {
         observationTasks[family]?.cancel()
@@ -149,6 +180,10 @@ public final class DashboardActivityController: ObservableObject {
         case .runners:
             let activity = runnersActivity
             runnersActivity = nil
+            await activity?.end(nil, dismissalPolicy: .immediate)
+        case .drones:
+            let activity = dronesActivity
+            dronesActivity = nil
             await activity?.end(nil, dismissalPolicy: .immediate)
         }
     }
@@ -170,6 +205,12 @@ public final class DashboardActivityController: ObservableObject {
     public func updateRunners(_ snapshot: RunnersDashboardSnapshot) async {
         guard let activity = runnersActivity, isActive(activity.activityState) else { return }
         let projection = snapshot.activityProjection
+        guard projection.updatedAt > activity.content.state.updatedAt else { return }
+        await activity.update(ActivityContent(state: projection, staleDate: projection.staleDate))
+    }
+    public func updateDrones(_ snapshot: DronesDashboardSnapshot) async {
+        guard let activity = dronesActivity, isActive(activity.activityState) else { return }
+        let projection = snapshot
         guard projection.updatedAt > activity.content.state.updatedAt else { return }
         await activity.update(ActivityContent(state: projection, staleDate: projection.staleDate))
     }
@@ -229,6 +270,17 @@ public final class DashboardActivityController: ObservableObject {
             Task { await orphan.end(nil, dismissalPolicy: .immediate) }
         }
     }
+    private func restoreDrones() {
+        guard dronesActivity == nil else { return }
+        let activities = Activity<DronesDashboardActivityAttributes>.activities.filter { isActive($0.activityState) }
+        guard let activity = activities.first else { return }
+        dronesActivity = activity
+        activeFamilies.insert(.drones)
+        observe(activity, family: .drones)
+        for orphan in activities.dropFirst() {
+            Task { await orphan.end(nil, dismissalPolicy: .immediate) }
+        }
+    }
 
     private func observe<Attributes: ActivityAttributes>(
         _ activity: Activity<Attributes>,
@@ -258,6 +310,9 @@ public final class DashboardActivityController: ObservableObject {
         case .runners:
             guard runnersActivity?.id == activityID else { return }
             runnersActivity = nil
+        case .drones:
+            guard dronesActivity?.id == activityID else { return }
+            dronesActivity = nil
         }
         activeFamilies.remove(family)
     }

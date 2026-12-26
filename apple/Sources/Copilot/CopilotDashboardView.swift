@@ -15,6 +15,10 @@ struct CopilotDashboardView: View {
         _activities = ObservedObject(wrappedValue: mirror.dashboardActivities)
     }
 
+    private func sendDroneAction(_ action: CompanionDroneAction) {
+        _ = mirror.sendCommand(.droneAction(action))
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -135,6 +139,20 @@ struct CopilotDashboardView: View {
                     } description: {
                         Text("Aggregate cost, tokens, and plan utilization will appear here.")
                             .foregroundStyle(LegibleSecondaryText.color)
+                    }
+                }
+            case .drones:
+                DronesDashboardWidgetView(snapshot: mirror.dronesSnapshot)
+                if mirror.isPilotConnected, let rows = mirror.dronesSnapshot?.rows {
+                    ForEach(rows) { row in
+                        Menu(row.name) {
+                            Button(row.status == .paused ? "Resume connection" : "Pause connection") {
+                                sendDroneAction(row.status == .paused ? .resumeDrone(row.id) : .pauseDrone(row.id))
+                            }
+                            if let job = row.readyHarvestID {
+                                Button("Mark harvest seen") { sendDroneAction(.markDroneHarvestSeen(droneID: row.id, jobID: job)) }
+                            }
+                        }
                     }
                 }
             case .runners:
@@ -265,6 +283,7 @@ struct CopilotDashboardView: View {
         case .actions: mirror.actionsSnapshot != nil
         case .usage: mirror.usageSnapshot != nil
         case .runners: mirror.runnersSnapshot != nil
+        case .drones: mirror.dronesSnapshot != nil
         }
     }
 
@@ -283,6 +302,9 @@ struct CopilotDashboardView: View {
             case .runners:
                 guard let snapshot = mirror.runnersSnapshot else { return }
                 try await activities.toggleRunners(snapshot)
+            case .drones:
+                guard let snapshot = mirror.dronesSnapshot else { return }
+                try await activities.toggleDrones(snapshot)
             }
         } catch {
             // DashboardActivityController publishes the actionable error.

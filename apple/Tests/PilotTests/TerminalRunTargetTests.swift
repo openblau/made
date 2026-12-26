@@ -265,14 +265,21 @@ struct TerminalRunTargetTests {
         let folder = NSTemporaryDirectory() + "pilot-\(UUID().uuidString)"
         let workspace = Workspace(name: "powder"); workspace.rootPath = folder
         let drone = "mini-\(UUID().uuidString.prefix(5))"
-        let button = DroneRunTargetButton(store: .isolated(), workspace: { workspace }, selection: { name == "Smart" ? .smart : .drone(UUID()) },
-                                          droneName: { drone }, onPick: { _ in })
+        let transfer = DroneTransferCenter.ID(droneID: UUID())
+        let button = DroneRunTargetButton(store: .isolated(), workspace: { workspace }, selection: { name == "Smart" ? .smart : .drone(transfer.droneID) },
+                                          droneID: { transfer.droneID }, droneName: { drone }, onPick: { _ in })
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 60), styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        defer { window.close(); DroneCopyStatus.shared.set(nil, drone: drone, root: folder) }
+        defer { window.close(); DroneTransferCenter.shared.finish(transfer) }
         window.contentView?.addSubview(button)
+        var sample = ContinuousClock.now
         func show(_ percent: Int?) -> NSRect {
-            DroneCopyStatus.shared.set(percent.map { DroneCopyProgress(sent: $0 * 1_000, total: 100_000) }, drone: drone, root: folder)
+            let center = DroneTransferCenter.shared
+            if let percent {
+                if center.active[transfer] == nil { center.begin(transfer, kind: .project, root: folder, total: 100_000) {} }
+                sample += .seconds(1)
+                center.update(transfer, sent: percent * 1_000, total: 100_000, at: sample)
+            } else { center.finish(transfer) }
             button.frame = NSRect(origin: NSPoint(x: 10, y: 20), size: button.intrinsicContentSize)
             button.layoutSubtreeIfNeeded()
             return button.percentage.frame
@@ -359,9 +366,9 @@ struct TerminalRunTargetTests {
 
     @Test("The bridge carries bytes unchanged both ways and reports the far end closing")
     func bridgeRoundTrip() async throws {
-        let bridge = try DroneTerminalBridge()
+        let bridge = try DroneSocketBridge()
         defer { bridge.close() }
-        let path = try #require(bridge.command.split(separator: "'").last.map(String.init))
+        let path = bridge.path
         let directory = (path as NSString).deletingLastPathComponent
         let mode = try FileManager.default.attributesOfItem(atPath: directory)[.posixPermissions] as? Int
         #expect(mode == 0o700)
@@ -387,14 +394,14 @@ struct TerminalRunTargetTests {
     @Test("A Drone pane renders and drives a full-screen program at its own size")
     func liveRemoteSurface() async throws {
         guard MTLCreateSystemDefaultDevice() != nil, let tmux = PersistentTerminalSession.tmuxExecutablePath(),
-              let app = GhosttyRuntime.shared.app else { return }
+              let app = GhosttyRuntime.shared.remoteApp else { return }
         let client = try TmuxDroneClient(tmux: tmux)
         defer { client.shutDown() }
         let provider = TerminalSessionProvider { _ in client }
         let pane = Pane(kind: .terminal, terminalDestination: .drone(droneID: client.droneID, name: "mini"))
         var surfaceView: GhosttyMetalView?
         let controller = DroneTerminalViewController(pane: pane, provider: provider, makeSurface: { command in
-            surfaceView = GhosttyMetalView(app: app, pane: pane, remoteCommand: command)
+            surfaceView = GhosttyMetalView(app: app, pane: pane, remoteSocket: command)
             return surfaceView
         })
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 420), styleMask: [.titled],
@@ -441,7 +448,7 @@ struct TerminalRunTargetTests {
     @Test("A Drone that denies terminals shows how to allow them, then its terminal once allowed")
     func deniedTerminal() async throws {
         guard MTLCreateSystemDefaultDevice() != nil, let tmux = PersistentTerminalSession.tmuxExecutablePath(),
-              let app = GhosttyRuntime.shared.app else { return }
+              let app = GhosttyRuntime.shared.remoteApp else { return }
         let client = try TmuxDroneClient(tmux: tmux)
         defer { client.shutDown() }
         client.deniesTerminals = true
@@ -451,7 +458,7 @@ struct TerminalRunTargetTests {
         let command = DroneStore.autoPairCommand(token: "secret-token")
         let controller = DroneTerminalViewController(pane: pane, provider: provider, setupCommand: { command },
                                                      accessRetryInterval: .milliseconds(200), makeSurface: {
-            surfaceView = GhosttyMetalView(app: app, pane: pane, remoteCommand: $0)
+            surfaceView = GhosttyMetalView(app: app, pane: pane, remoteSocket: $0)
             return surfaceView
         })
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 420), styleMask: [.titled],

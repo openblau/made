@@ -83,7 +83,7 @@ struct WorkspaceDetailView: View {
                 title: tab.title,
                 systemImageName: tab.systemImageName,
                 subtitle: tab.subtitle,
-                statusText: tab.statusText,
+                statusText: tab.statusText, droneName: tab.droneName, droneStatus: tab.droneStatus,
                 isActive: tab.isActive,
                 badgeCount: tab.badgeCount
             )
@@ -321,7 +321,10 @@ private struct WalkiePaneSurfaceView: View {
 
             Spacer(minLength: 4)
 
-            if let statusText = pane.statusText, !statusText.isEmpty {
+            if let host = pane.droneName {
+                Label(host, systemImage: "server.rack").font(.caption).lineLimit(1)
+            }
+            if let statusText = pane.droneStatus ?? pane.statusText, !statusText.isEmpty {
                 statusPill(text: statusText, isActive: pane.isActive, needsAttention: pane.pendingApprovalCount > 0)
             }
         }
