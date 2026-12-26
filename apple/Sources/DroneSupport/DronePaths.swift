@@ -473,7 +473,7 @@ enum DroneFileSystem {
               info.st_uid == getuid(),
               !privateDirectory || info.st_mode & 0o077 == 0
         else { throw DroneWorkerError.unsafeFile }
-        if (created || privateDirectory), info.st_mode & 0o7777 != mode {
+        if info.st_mode & 0o7777 != mode, created || privateDirectory {
             guard Darwin.fchmod(fd, mode) == 0 else { throw DroneWorkerError.unsafeFile }
         }
     }
