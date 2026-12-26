@@ -417,8 +417,10 @@ struct DroneControlResponse: Codable, Equatable, Sendable {
     var secretReferences: [DroneSecretReferenceMetadata]?
     var revokedSecretCount: Int?
     var listeningPort: UInt16?
+    var controlAPIVersion: Int?
 
     init(paths: DronePaths, workerHealth: DroneWorkerHealthSnapshot? = nil) {
+        controlAPIVersion = 2
         version = DroneVersion.control
         workerVersion = DroneVersion.marketing
         protocolVersion = DroneVersion.protocolVersion
@@ -464,6 +466,28 @@ enum DroneControlCodec {
     static func decodeResponse(_ data: Data) throws -> DroneControlResponse {
         guard !data.isEmpty, data.count <= maximumBytes else { throw DroneWorkerError.invalidResponse }
         return try JSONDecoder().decode(DroneControlResponse.self, from: data)
+    }
+}
+
+/// Shuts down a blocking subscription read while its owning queue retains the file descriptor.
+final class DroneControlSubscriptionLifetime: @unchecked Sendable {
+    private let lock = NSLock()
+    private var descriptor: Int32?
+    private var cancelled = false
+
+    func register(_ fd: Int32) throws {
+        try lock.withLock {
+            guard !cancelled else { throw CancellationError() }
+            descriptor = fd
+        }
+    }
+
+    func unregister() { lock.withLock { descriptor = nil } }
+    func cancel() {
+        lock.withLock {
+            cancelled = true
+            if let descriptor { _ = shutdown(descriptor, SHUT_RDWR) }
+        }
     }
 }
 
@@ -513,28 +537,8 @@ struct DroneControlClient {
 
     func send(_ controlRequest: DroneControlRequest) throws -> DroneControlResponse {
         try controlRequest.validate()
-        try paths.validateSocketPath()
-        var info = stat()
-        guard lstat(paths.controlSocket.path, &info) == 0,
-              (info.st_mode & S_IFMT) == S_IFSOCK,
-              info.st_uid == getuid(),
-              info.st_mode & 0o077 == 0
-        else { throw DroneWorkerError.notInstalled }
-
-        let descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard descriptor >= 0 else { throw DroneWorkerError.operationFailed }
+        let descriptor = try connectSocket()
         defer { _ = Darwin.close(descriptor) }
-        _ = fcntl(descriptor, F_SETFD, FD_CLOEXEC)
-        try setTimeout(descriptor)
-
-        var address = try DroneUnixSocket.address(for: paths.controlSocket)
-        let connected = withUnsafePointer(to: &address) { pointer in
-            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
-                connect(descriptor, socketAddress, socklen_t(MemoryLayout<sockaddr_un>.size))
-            }
-        }
-        guard connected == 0 else { throw DroneWorkerError.operationFailed }
-
         var request = try DroneControlCodec.encode(controlRequest)
         request.append(0x0A)
         try DroneUnixSocket.writeAll(request, to: descriptor)
@@ -542,6 +546,146 @@ struct DroneControlClient {
         let decoded = try DroneControlCodec.decodeResponse(response)
         guard decoded.version == DroneVersion.control else { throw DroneWorkerError.unsupportedControlVersion }
         return decoded
+    }
+
+    func callV2(method: String, params: [String: DroneJSON], streaming: Bool = false, deadline: Date? = nil, lifetime: DroneControlSubscriptionLifetime? = nil, receive: (DroneJSON) throws -> Void) throws {
+        let descriptor = try connectSocket()
+        defer { lifetime?.unregister(); _ = Darwin.close(descriptor) }
+        try lifetime?.register(descriptor)
+        if streaming || method == "job.wait" {
+            var noTimeout = timeval()
+            guard setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO, &noTimeout, socklen_t(MemoryLayout<timeval>.size)) == 0 else { throw DroneWorkerError.operationFailed }
+        }
+        let id = DroneJSON.string(UUID().uuidString)
+        let req = DroneJSON.object(["version": .integer(2), "id": id, "method": .string(method), "params": .object(params), "stream": .bool(streaming)])
+        var frame = try JSONEncoder().encode(req)
+        guard frame.count <= DroneControlV2.maximumBytes else { throw DroneWorkerError.invalidArguments }
+        frame.append(10)
+        try DroneUnixSocket.writeAll(frame, to: descriptor)
+        var pending = Data()
+        var buffer = [UInt8](repeating: 0, count: 8192)
+        while true {
+            while let end = pending.firstIndex(of: 10) {
+                guard pending.distance(from: pending.startIndex, to: end) <= DroneControlV2.maximumBytes else { throw DroneWorkerError.invalidResponse }
+                let reply = try JSONDecoder().decode(DroneJSON.self, from: pending[..<end])
+                pending = Data(pending.suffix(from: pending.index(after: end)))
+                guard let fields = reply.fields, fields["id"] == id, fields["version"] == .integer(2) else { throw DroneWorkerError.invalidResponse }
+                if fields["ok"] == .bool(false), let error = fields["error"] {
+                    throw try JSONDecoder().decode(DroneControlErrorEnvelope.self, from: JSONEncoder().encode(error))
+                }
+                guard fields["ok"] == .bool(true), let result = fields["result"] else { throw DroneWorkerError.invalidResponse }
+                try receive(result)
+                if !streaming { return }
+            }
+            guard pending.count <= DroneControlV2.maximumBytes else { throw DroneWorkerError.invalidResponse }
+            if let deadline {
+                let remain = deadline.timeIntervalSinceNow
+                guard remain > 0 else { throw DroneWorkerError.operationFailed }
+                var descriptorState = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+                let result = poll(&descriptorState, 1, Int32(min(ceil(remain * 1000), Double(Int32.max))))
+                if result < 0 && errno == EINTR { continue }
+                guard result > 0 else { throw DroneWorkerError.operationFailed }
+            }
+            let size = Darwin.read(descriptor, &buffer, buffer.count)
+            if size < 0 && errno == EINTR { continue }
+            guard size > 0 else { throw DroneWorkerError.invalidResponse }
+            pending.append(contentsOf: buffer.prefix(size))
+        }
+    }
+
+    func events(topics: [String]) -> AsyncThrowingStream<Void, Error> {
+        AsyncThrowingStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            let lifetime = DroneControlSubscriptionLifetime()
+            continuation.onTermination = { _ in lifetime.cancel() }
+            DispatchQueue.global(qos: .utility).async {
+                do {
+                    try self.callV2(method: "events.subscribe", params: ["topics": .array(topics.map(DroneJSON.string))],
+                                    streaming: true, lifetime: lifetime) { _ in continuation.yield(()) }
+                    continuation.finish()
+                } catch { continuation.finish(throwing: error) }
+            }
+        }
+    }
+
+    private enum SubscriptionComplete: Error { case matched }
+
+    func waitForEvent(topics: [String], deadline: Date? = nil, controlAPIVersion: Int? = 2, until condition: () throws -> Bool) throws {
+        if (controlAPIVersion ?? 1) < 2 {
+            while deadline.map({ $0.timeIntervalSinceNow > 0 }) ?? true {
+                if try condition() { return }
+                usleep(250_000)
+            }
+            throw DroneWorkerError.operationFailed
+        }
+        let filter = DroneJSON.array(topics.map(DroneJSON.string))
+        do {
+            try callV2(method: "events.subscribe", params: ["topics": filter], streaming: true, deadline: deadline) { _ in
+                // Check after registration as well as on each change, closing the read/subscribe race.
+                if try condition() { throw SubscriptionComplete.matched }
+            }
+        } catch SubscriptionComplete.matched { return }
+    }
+
+    func waitForSocket(until deadline: Date) -> Bool {
+        let path = paths.controlSocket
+        if FileManager.default.fileExists(atPath: path.path) { return true }
+        let queue = kqueue()
+        guard queue >= 0 else { return false }
+        defer { _ = Darwin.close(queue) }
+        while deadline.timeIntervalSinceNow > 0 {
+            var directory = path.deletingLastPathComponent()
+            while !FileManager.default.fileExists(atPath: directory.path), directory.path != "/" {
+                directory.deleteLastPathComponent()
+            }
+            let descriptor = open(directory.path, O_EVTONLY | O_CLOEXEC)
+            guard descriptor >= 0 else { continue }
+            defer { _ = Darwin.close(descriptor) }
+            var change = kevent(ident: UInt(descriptor), filter: Int16(EVFILT_VNODE), flags: UInt16(EV_ADD | EV_ONESHOT),
+                                fflags: UInt32(NOTE_WRITE | NOTE_RENAME | NOTE_DELETE), data: 0, udata: nil)
+            guard kevent(queue, &change, 1, nil, 0, nil) == 0 else { return false }
+            if FileManager.default.fileExists(atPath: path.path) { return true }
+            if directory != path.deletingLastPathComponent(),
+               FileManager.default.fileExists(atPath: path.deletingLastPathComponent().path) { continue }
+            let seconds = max(0, deadline.timeIntervalSinceNow)
+            var wait = timespec(tv_sec: Int(seconds), tv_nsec: Int((seconds - floor(seconds)) * 1_000_000_000))
+            var event = kevent()
+            let result = kevent(queue, nil, 0, &event, 1, &wait)
+            if result < 0 && errno == EINTR { continue }
+            if result <= 0 { return false }
+        }
+        return false
+    }
+
+    private func connectSocket() throws -> Int32 {
+        var socketURL = paths.controlSocket
+        if !FileManager.default.fileExists(atPath: socketURL.path), paths.legacyControlSocket.path.utf8.count < 104 {
+            socketURL = paths.legacyControlSocket
+        }
+        guard try DroneFileSystem.verifyPrivateDirectoryIfPresent(socketURL.deletingLastPathComponent()) else { throw DroneWorkerError.notInstalled }
+        var info = stat()
+        guard lstat(socketURL.path, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFSOCK,
+              info.st_uid == getuid(),
+              info.st_mode & 0o077 == 0
+        else { throw DroneWorkerError.notInstalled }
+
+        let descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
+        guard descriptor >= 0 else { throw DroneWorkerError.operationFailed }
+        var connectedSuccessfully = false
+        defer { if !connectedSuccessfully { _ = Darwin.close(descriptor) } }
+        _ = fcntl(descriptor, F_SETFD, FD_CLOEXEC)
+        try setTimeout(descriptor)
+
+        var address = try DroneUnixSocket.address(for: socketURL)
+        let connected = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
+                connect(descriptor, socketAddress, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        guard connected == 0 else { throw DroneWorkerError.operationFailed }
+        connectedSuccessfully = true
+        return descriptor
+
     }
 
     private func setTimeout(_ descriptor: Int32) throws {

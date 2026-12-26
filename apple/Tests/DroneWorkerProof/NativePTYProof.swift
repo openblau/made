@@ -3,6 +3,28 @@ import Foundation
 
 // Kept beside main.swift so DroneWorkerProof stays within the SwiftLint file-length limit.
 extension DroneWorkerProof {
+    static func verifyLocalPTYRun(service: DroneWorkerService) async throws {
+        let command = "test -t 0 && test -t 1 && test -t 2 || exit 90; printf '%s\\n' \"$1\"; exit 23"
+        let literal = "dollar $HOME and space"
+        let params: [String: DroneJSON] = ["argv": .array([.string("/bin/sh"), .string("-c"), .string(command), .string("proof"), .string(literal)]),
+                                           "pty": .bool(true), "keep_open": .bool(true), "label": .string("local-proof")]
+        let key = UUID().uuidString
+        let created = try await service.runLocalJob(params: params, operationID: key)
+        guard let target = created.fields?["id"]?.text, target.hasPrefix("term:"),
+              let uuid = UUID(uuidString: String(target.dropFirst(5))) else { throw ProofError.failed("Local PTY did not return a terminal target") }
+        let result = try await service.waitLocalJob(selector: "local-proof")
+        expect(result.fields?["exit_code"] == .integer(23), "PTY wait lost the child's exit code or TTY")
+        let capture = try await service.terminals.captureLocal(DroneSessionID(rawValue: uuid), format: "text", trim: true, unwrap: true, lines: nil, offset: nil)
+        expect(capture.text == literal && capture.final, "keep-open did not retain literal argv output")
+        let repeated = try await service.runLocalJob(params: params, operationID: key)
+        expect(repeated.fields?["id"] == .string(target), "PTY retry launched the command twice")
+        let timed = try await service.runLocalJob(params: ["argv": .array([.string("/bin/sleep"), .string("5")]), "pty": .bool(true), "timeout_ms": .integer(50)],
+                                                  operationID: UUID().uuidString)
+        guard let timedTarget = timed.fields?["id"]?.text else { throw ProofError.failed("Local PTY did not return a terminal target") }
+        let expired = try await service.waitLocalJob(selector: timedTarget)
+        expect(expired.fields?["exit_code"] == .integer(124), "PTY deadline failed to terminate the process")
+    }
+
     /// DRONE-REX-09: verifies `terminal.v2` negotiation, tmux-less native raw-PTY
     /// terminal & event-driven agent execution, secret scrubbing across disconnect/
     /// reconnect, and zero 100ms/150ms polling on the native raw-PTY host.

@@ -348,10 +348,19 @@ extension DroneWorkerService {
 
 extension DroneWorkerService {
     func broadcastMachineHeartbeat() {
-        guard !stopping, !pairings.isEmpty else { return }
+        guard !stopping else { return }
+        Task { await eventBus.publish("machine.changed", payload: .object([:])) }
+        guard !pairings.isEmpty else { return }
         let snapshot = machineGate.heartbeatSnapshot()
         let wireStatus: DroneMachineStatus = switch snapshot.status {
         case .idle: .idle; case .busy: .busy; case .syncing: .syncing; case .draining: .draining
+        }
+        let owners = Set(pairings.values)
+        let status = snapshot.status.rawValue
+        Task { [eventBus] in
+            for owner in owners {
+                await eventBus.publish("machine.changed", owner: owner, payload: .object(["status": .string(status)]))
+            }
         }
         let envelope = DroneEnvelope(
             kind: .heartbeat,
@@ -381,13 +390,24 @@ extension DroneWorkerService {
             throw DroneProtocolError.disconnected
         }
         if !envelope.kind.isTool && !envelope.kind.isLeaseBroker
-            && envelope.kind != .error && envelope.kind != .heartbeat && envelope.kind != .benchmarkAck {
+            && envelope.kind != .event && envelope.kind != .error && envelope.kind != .heartbeat && envelope.kind != .benchmarkAck {
             let isAgent = envelope.sessionID.map { agentSessions[$0] != nil } ?? false
             let required: DroneControllerPermissions = (isAgent || envelope.kind == .harvestReady) ? .agent : .terminal
             guard controllerGrants[controller]?.contains(required) == true else { throw DroneProtocolError.disconnected }
         }
         try envelope.validate()
         try await transport.sendWhenWritable(envelope, on: connectionID)
+        let topic: String
+        switch envelope.kind {
+        case .created, .attached, .detached, .closed, .reconnected: topic = "session.changed"
+        case .toolAccepted, .toolCompletion, .toolCancelled: topic = "job.changed"
+        case .toolLeaseGranted: topic = "tool_lease.issued"
+        case .harvestReady: topic = "harvest.ready"
+        default: return
+        }
+        let target = envelope.sessionID?.rawValue.uuidString ?? envelope.requestID?.uuidString
+        await eventBus.publish(topic, target: target, owner: controller, payload: .object(["kind": .string(envelope.kind.rawValue)]))
+
     }
 
     static func toolPermission(for envelope: DroneEnvelope) -> DroneControllerPermissions? {
@@ -701,5 +721,279 @@ extension DroneWorkerService {
                 ), on: connection)
             }
         }
+    }
+}
+
+extension DroneWorkerService {
+    // Reserved for same-UID Unix socket operations. The network admission path
+    // rejects this ID, keeping local job handles separate from controller jobs.
+    static let localJobOwner = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1))
+
+    func runLocalJob(params: [String: DroneJSON], operationID: String) async throws -> DroneJSON {
+        let bus = eventBus
+        guard case .array(let args) = params["argv"], !args.isEmpty, args.count <= 256,
+              args.allSatisfy({ $0.text != nil }), let program = args.first?.text, !program.isEmpty,
+              params["label"] == nil || (params["label"]?.text.map { !$0.isEmpty && $0.utf8.count <= 128 } ?? false)
+        else { throw DroneControlErrorEnvelope(code: "invalid_params", message: "argv must contain a program and string arguments") }
+        if machineGate.isDrainRequested { throw DroneControlErrorEnvelope(code: "draining", message: "Worker is draining", retryable: true) }
+        let executable: String
+        if program.hasPrefix("/") { executable = program } else {
+            let path = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].map { $0 + "/" + program }
+            guard !program.contains("/"), let found = path.first(where: FileManager.default.isExecutableFile(atPath:)) else {
+                throw DroneControlErrorEnvelope(code: "executable_not_found", message: "The requested executable is unavailable")
+            }
+            executable = found
+        }
+        func strings(_ key: String) throws -> [String: String] {
+            guard case .object(let values) = params[key] ?? .object([:]), values.allSatisfy({ $0.value.text != nil }) else {
+                throw DroneControlErrorEnvelope(code: "invalid_params", message: key + " requires an object of strings")
+            }
+            return values.compactMapValues(\.text)
+        }
+        let refs = try strings("env_ref"), env = try strings("env")
+        guard Set(env.keys).isDisjoint(with: refs.keys), !env.values.contains(where: { $0.hasPrefix("secret:") }) else {
+            throw DroneControlErrorEnvelope(code: "invalid_params", message: "Use env_ref for secret references")
+        }
+        guard case .integer(let timeout) = params["timeout_ms"] ?? .integer(30_000), (1...3_600_000).contains(timeout),
+              case .string(let cwd) = params["cwd"] ?? .string(".") else { throw DroneWorkerError.invalidArguments }
+        let workspace: UUID
+        if let selector = params["workspace"] {
+            guard let text = selector.text, let id = UUID(uuidString: text.hasPrefix("ws:") ? String(text.dropFirst(3)) : text) else { throw DroneWorkerError.invalidArguments }
+            workspace = id
+        } else { workspace = DroneWorkspaceIDs.default }
+        try registerTarget(DroneTarget.workspace(workspace.uuidString))
+        let operation = DroneProcessOperation(executablePath: executable, arguments: args.dropFirst().compactMap(\.text),
+                                              relativeDirectory: cwd, timeoutMilliseconds: Int(timeout))
+        let request = DroneJobRequest(workspaceID: workspace, operation: .process(operation), environment: env,
+                                      environmentReferences: refs.isEmpty ? nil : refs)
+        let create = DroneJobCreate(controllerID: Self.localJobOwner, idempotencyKey: operationID, request: request)
+        guard case .bool(let pty) = params["pty"] ?? .bool(false),
+              case .bool(let keepOpen) = params["keep_open"] ?? .bool(false) else { throw DroneWorkerError.invalidArguments }
+        if pty || keepOpen {
+            try DroneJobRequestValidator.validate(create, limits: DroneJobEngineLimits())
+            return try await runLocalPTY(create: create, operation: operation, params: params, keepOpen: keepOpen, bus: bus)
+        }
+        let snapshot = try jobs.createJob(create)
+        let target = DroneTarget(kind: .job, uuid: snapshot.id.rawValue, label: params["label"]?.text)
+        try registerTarget(target)
+        Task { [jobs] in
+            var current = snapshot
+            while true {
+                await bus.publish("job.changed", target: target.id, payload: Self.localJobResult(current, target: target))
+                if current.state.isTerminal { return }
+                await jobs.waitForChange(id: current.id, controllerID: Self.localJobOwner, afterSequence: current.latestSequence)
+                guard let next = try? jobs.snapshot(id: current.id, controllerID: Self.localJobOwner) else { return }
+                current = next
+            }
+        }
+        return Self.localJobResult(snapshot, target: target)
+    }
+
+    private func runLocalPTY(create: DroneJobCreate, operation: DroneProcessOperation, params: [String: DroneJSON], keepOpen: Bool, bus: DroneEventBus) async throws -> DroneJSON {
+        let request = create.request
+        let directory = try workspaces.resolve(operation.relativeDirectory, workspaceID: request.workspaceID)
+        var environment = try DroneJobEnvironment.make(requested: request.environment)
+        environment["TERM"] = environment["TERM"] ?? "xterm-256color"
+        let spawn: DroneSpawnEnvironment
+        if let refs = request.environmentReferences, !refs.isEmpty {
+            let store = secretStore
+            spawn = try await DroneSpawnEnvironmentBuilder().build(baseEnvironment: environment, environmentReferences: refs,
+                                                                   secretLookup: { try await store.readSecretAsync(name: $0) })
+        } else { spawn = DroneSpawnEnvironment(environment: environment, scrubber: .empty, injectedVariableNames: []) }
+        guard !machineGate.isDrainRequested, !stopping else { throw DroneControlErrorEnvelope(code: "draining", message: "Worker is draining", retryable: true) }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let fingerprint = Data(SHA256.hash(data: try encoder.encode(params))).base64EncodedString()
+        let scrubKey = UUID().uuidString
+        activeScrubbers.register(spawn.scrubber, for: scrubKey)
+        let launch = DroneLocalPTYLaunch(executable: operation.executablePath, arguments: operation.arguments, directory: directory,
+                                         environment: spawn.environment, fingerprint: fingerprint, timeout: .milliseconds(operation.timeoutMilliseconds), keepOpen: keepOpen)
+        do {
+            let body = DroneCreateBody(workspaceID: request.workspaceID, environment: [:], columns: 80, rows: 24)
+            let session = try await terminals.create(body, pairingID: Self.localJobOwner, idempotencyKey: create.idempotencyKey, localLaunch: launch)
+            let target = DroneTarget(kind: .term, uuid: session.sessionID.rawValue, label: params["label"]?.text)
+            do { try registerTarget(target) } catch {
+                try? await terminals.close(session.sessionID, pairingID: Self.localJobOwner)
+                throw error
+            }
+            let result: DroneJSON = .object(["id": .string(target.id), "state": .string("running")])
+            await bus.publish("job.changed", target: target.id, payload: result)
+            Task { [activeScrubbers, terminals] in
+                defer { activeScrubbers.remove(for: scrubKey) }
+                if let code = try? await terminals.waitLocalProcess(session.sessionID, owner: Self.localJobOwner) {
+                    await bus.publish("job.changed", target: target.id, payload: Self.localPTYResult(target, code: code))
+                }
+            }
+            return result
+        } catch { activeScrubbers.remove(for: scrubKey); throw error }
+    }
+
+    private static func localPTYResult(_ target: DroneTarget, code: Int32) -> DroneJSON {
+        .object(["id": .string(target.id), "state": .string(code == 0 ? "succeeded" : "failed"), "exit_code": .integer(Int64(code))])
+    }
+
+    func registerTarget(_ target: DroneTarget) throws {
+        guard !localTargets.contains(where: { $0.id == target.id }) else { return }
+        var updated = localTargets
+        updated.append(target)
+        if updated.count > 1_024 { updated.removeFirst() }
+        try saveTargets(updated)
+    }
+
+    func labelTarget(_ selector: String, label: String) throws -> DroneTarget {
+        guard label.utf8.count <= 128, !label.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+            throw DroneControlErrorEnvelope(code: "invalid_params", message: "Label must be at most 128 bytes and contain no control characters")
+        }
+        var target = try localTarget(selector)
+        target.label = label.isEmpty ? nil : label
+        var updated = localTargets
+        if let index = updated.firstIndex(where: { $0.id == target.id }) { updated[index] = target } else { updated.append(target) }
+        try saveTargets(Array(updated.suffix(1024)))
+        return target
+    }
+
+    private func saveTargets(_ updated: [DroneTarget]) throws {
+        try DroneFileSystem.writeAtomically(JSONEncoder().encode(updated), to: localTargetsURL, mode: 0o600)
+        localTargets = updated
+    }
+
+    func localTarget(_ selector: String) throws -> DroneTarget {
+        if selector.lowercased().hasPrefix("job:"), let uuid = UUID(uuidString: String(selector.dropFirst(4))),
+           let snapshot = try? jobs.snapshot(id: DroneJobID(rawValue: uuid), controllerID: Self.localJobOwner) {
+            return localTargets.first(where: { $0.uuid == uuid }) ?? DroneTarget(kind: .job, uuid: snapshot.id.rawValue)
+        }
+        guard let found = try DroneTargetResolution.resolve([selector], among: localTargets).first else { throw DroneWorkerError.invalidArguments }
+        return found
+    }
+
+    func waitLocalJob(selector: String) async throws -> DroneJSON {
+        let target = try localTarget(selector)
+        guard target.kind == .term || target.kind == .job else { throw DroneWorkerError.invalidArguments }
+        let subscription = try await eventBus.subscribe(topics: ["job.changed"], target: target.id)
+        do {
+            let result: DroneJSON
+            if target.kind == .term, let code = try await terminals.localProcessExit(DroneSessionID(rawValue: target.uuid), owner: Self.localJobOwner) {
+                result = Self.localPTYResult(target, code: code)
+            } else if target.kind == .job, let known = try localCompletedJob(target) {
+                result = known
+            } else {
+                while true {
+                    let event = try await eventBus.next(subscription.id)
+                    if event.payload.fields?["exit_code"] != nil { result = event.payload; break }
+                }
+            }
+            await eventBus.unsubscribe(subscription.id)
+            return result
+        } catch {
+            await eventBus.unsubscribe(subscription.id)
+            throw error
+        }
+    }
+
+    private func localCompletedJob(_ target: DroneTarget) throws -> DroneJSON? {
+        let snapshot = try jobs.snapshot(id: DroneJobID(rawValue: target.uuid), controllerID: Self.localJobOwner)
+        return snapshot.state.isTerminal ? Self.localJobResult(snapshot, target: target) : nil
+    }
+
+    private static func localJobResult(_ snapshot: DroneJobSnapshot, target: DroneTarget) -> DroneJSON {
+        var result: [String: DroneJSON] = ["id": .string(target.id), "state": .string(snapshot.state.rawValue)]
+        if let label = target.label { result["label"] = .string(label) }
+        if case .process(let process) = snapshot.result {
+            result["exit_code"] = .integer(Int64(process.exitCode ?? process.signal.map { 128 + $0 } ?? 1))
+        } else if snapshot.state.isTerminal { result["exit_code"] = .integer(1) }
+        return .object(result)
+    }
+}
+
+extension DroneWorkerService {
+    func subscribeToEvents(_ envelope: DroneEnvelope, on connection: DroneConnectionID, owner: UUID) async throws {
+        guard negotiatedCapabilities[connection]?.contains(DroneProtocol.eventsCapability) == true, let request = envelope.requestID,
+              case .eventSubscribe(let filter) = envelope.body else { throw DroneProtocolError.unauthorized }
+        if filter.cancel {
+            if eventStreams[connection]?.id == request { eventStreams.removeValue(forKey: connection)?.task.cancel() }
+            return
+        }
+        guard eventStreams[connection] == nil else { throw DroneProtocolError.malformedMessage }
+        let sub = try await eventBus.subscribe(topics: filter.topics, target: filter.target, controller: owner)
+        guard pairings[connection] == owner, !revokedControllers.contains(owner), eventStreams[connection] == nil else {
+            await eventBus.unsubscribe(sub.id)
+            throw DroneProtocolError.disconnected
+        }
+        let task = Task {
+            do {
+                for event in sub.snapshot {
+                    try await sendEvent(event, phase: .snapshot, request: request, connection: connection, owner: owner)
+                }
+                let ready = DroneWireEvent(phase: .ready, seq: sub.snapshotSeq, revision: sub.revision, topic: nil, target: nil, payload: nil)
+                try await send(DroneEnvelope(kind: .event, requestID: request, body: .event(ready)), on: connection)
+                while !Task.isCancelled {
+                    let event = try await eventBus.next(sub.id)
+                    try await sendEvent(event, phase: .change, request: request, connection: connection, owner: owner)
+                }
+            } catch {
+                if !Task.isCancelled, let reason = error as? DroneControlErrorEnvelope {
+                    try? await send(DroneEnvelope(kind: .error, requestID: request, body: .error(DroneErrorBody(code: reason.code, retryable: reason.retryable))), on: connection)
+                }
+            }
+            await eventBus.unsubscribe(sub.id)
+            if eventStreams[connection]?.id == request { eventStreams.removeValue(forKey: connection) }
+        }
+        eventStreams[connection] = (request, task)
+    }
+
+    private func sendEvent(_ event: DroneEventBus.Event, phase: DroneWireEvent.Phase, request: UUID, connection: DroneConnectionID, owner: UUID) async throws {
+        try Task.checkCancellation()
+        guard pairings[connection] == owner, !revokedControllers.contains(owner) else { throw DroneProtocolError.disconnected }
+        let grants = controllerGrants[owner] ?? []
+        if event.topic.hasPrefix("session."), grants.intersection([.terminal, .agent]).isEmpty { return }
+        if event.topic.hasPrefix("job."), !grants.contains(.jobs) { return }
+        if event.topic == "harvest.ready", !grants.contains(.agent) { return }
+        let body = DroneWireEvent(phase: phase, seq: event.seq, revision: event.revision, topic: event.topic, target: event.target,
+                                  payload: try JSONEncoder().encode(event.payload))
+        try await send(DroneEnvelope(kind: .event, requestID: request, body: .event(body)), on: connection)
+    }
+}
+
+final class DroneSyncHeartbeatBridge: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handler: (@Sendable () -> Void)?
+    func bind(_ handler: @escaping @Sendable () -> Void) { lock.withLock { self.handler = handler } }
+    func notify() { let fn = lock.withLock { handler }; fn?() }
+}
+
+struct DroneMachineStateSyncLockAdapter: DroneWorkspaceLockGate {
+    let gate: DroneMachineStateGate
+    let onSyncStarted: @Sendable () -> Void
+    func acquireSyncLock(for workspaceId: String) async -> DroneWorkspaceLockDecision {
+        switch gate.tryBeginSync(workspaceId: workspaceId) {
+        case .success: onSyncStarted(); return .acquired
+        case .failure(.draining): return .draining
+        case .failure(.workspaceLocked(let activeJobId, let retryAfterMs)):
+            return .locked(retryAfterMs: retryAfterMs, activeJobId: activeJobId)
+        case .failure(.invalidIdentifier):
+            return .locked(retryAfterMs: DroneWorkspaceLockRetryPolicy.defaultRetryAfterMs, activeJobId: gate.activeJobId)
+        }
+    }
+    func releaseSyncLock(for workspaceId: String) async { _ = gate.finishSync(workspaceId: workspaceId) }
+}
+
+extension DroneWorkerService {
+    func localTerminalID(_ params: [String: DroneJSON]) throws -> DroneSessionID {
+        guard let selector = params["target"]?.text else { throw DroneWorkerError.invalidArguments }
+        let target = try localTarget(selector)
+        guard target.kind == .term else { throw DroneControlErrorEnvelope(code: "invalid_target_kind", message: "Expected a terminal target") }
+        return DroneSessionID(rawValue: target.uuid)
+    }
+
+    func sendLocalTerminal(params: [String: DroneJSON]) async throws -> DroneJSON {
+        let id = try localTerminalID(params)
+        guard case .array(let parts) = params["parts"], (1...64).contains(parts.count) else { throw DroneWorkerError.invalidArguments }
+        let input = try parts.map { part -> (paste: String?, key: String?) in
+            guard let fields = part.fields, fields.count == 1,
+                  (fields["paste"]?.text ?? fields["key"]?.text) != nil else { throw DroneWorkerError.invalidArguments }
+            return (fields["paste"]?.text, fields["key"]?.text)
+        }
+        try await terminals.sendLocal(id, parts: input)
+        return .object(["id": .string("term:" + id.rawValue.uuidString.lowercased()), "sent": .bool(true)])
     }
 }

@@ -781,19 +781,21 @@ private final class PilotPaneDivider: NSView {
 private let persistentTerminalLastActivityBySession = Mutex<[String: TerminalProcessActivity]>([:])
 
 extension PersistentTerminalSession {
+    enum FastCommandPreparation { case created, existing }
+
     /// A pane restored while collapsed has never mounted Ghostty. Create its
     /// shell only on an explicit run, leaving any surviving session untouched.
     static func prepareForFastCommand(
         sessionName: String, workingDirectory: String, routing: [String: String] = [:]
-    ) async -> Bool {
-        guard let tmuxPath = tmuxExecutablePath() else { return false }
+    ) async -> FastCommandPreparation? {
+        guard let tmuxPath = tmuxExecutablePath() else { return nil }
         let executable = URL(fileURLWithPath: tmuxPath)
         let probe = ProcessInvocation(
             executableURL: executable, arguments: ["has-session", "-t", "=\(sessionName)"],
             timeout: .seconds(1), standardOutputLimit: 1024, standardErrorLimit: 4096
         )
-        if (try? await ProcessRunner.run(probe)) != nil { return true }
-        guard !Task.isCancelled else { return false }
+        if (try? await ProcessRunner.run(probe)) != nil { return .existing }
+        guard !Task.isCancelled else { return nil }
         let directory = workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
         let path = directory.isEmpty ? NSHomeDirectory() : (directory as NSString).expandingTildeInPath
         var environment = ProcessInfo.processInfo.environment
@@ -808,9 +810,9 @@ extension PersistentTerminalSession {
             currentDirectoryURL: URL(fileURLWithPath: path, isDirectory: true),
             environment: environment, timeout: .seconds(2), standardOutputLimit: 1024, standardErrorLimit: 4096
         )
-        if (try? await ProcessRunner.run(create)) != nil { return true }
+        if (try? await ProcessRunner.run(create)) != nil { return .created }
         // A simultaneous reveal may have won the race to create this session.
-        return (try? await ProcessRunner.run(probe)) != nil
+        return (try? await ProcessRunner.run(probe)) == nil ? nil : .existing
     }
 
     /// Foreground activity served from the single batched `list-panes -a` cache

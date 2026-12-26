@@ -62,6 +62,7 @@ final class DroneStore {
     @ObservationIgnored private let controllerID: UUID
     @ObservationIgnored private let syncExecutor: DroneGitBundleSyncExecutor
     @ObservationIgnored private var supervisors: [UUID: DroneWorkerSupervisor] = [:]
+    @ObservationIgnored private var eventTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var terminalClients: [UUID: DroneRemoteTerminalClient] = [:]
     @ObservationIgnored private var nodeHarnesses: [UUID: Set<String>] = [:]
     @ObservationIgnored private var nodeAgentGrants: [UUID: Bool] = [:]
@@ -520,9 +521,17 @@ final class DroneStore {
             if terminalClients[id] == nil || generationChanged, let connection = supervisor.connection {
                 let previous = terminalClients.removeValue(forKey: id)
                 Task { await previous?.closeRequests() }
-                terminalClients[id] = DroneRemoteTerminalClient(
-                    droneID: id, controllerID: controllerID, connection: connection
-                )
+                let client = DroneRemoteTerminalClient(droneID: id, controllerID: controllerID, connection: connection)
+                terminalClients[id] = client
+                eventTasks.removeValue(forKey: id)?.cancel()
+                if client.capabilities.contains(DroneProtocol.eventsCapability) {
+                    eventTasks[id] = Task { [weak self] in
+                        await client.observeMachineStatus { [weak self] status in
+                            guard let self, !Task.isCancelled, terminalClients[id] === client else { return }
+                            handleMachineHeartbeat(id: id, heartbeat: DroneHeartbeatBody(status: status, activeJobId: status == .idle ? nil : activeJobIDs[id]), at: date())
+                        }
+                    }
+                }
             }
             handleDroneConnected(id: id, peer: peer, supervisor: supervisor)
         case .offline, .unauthorized, .incompatible, .busy, .pairing, .connecting, .forgetting:
@@ -908,15 +917,6 @@ extension DroneStore {
         }
     }
 
-    private static func clampedLockRetryDelayMs(
-        serverRetryAfterMs: Int?,
-        fallbackMs: Int,
-        ceilingMs: Int
-    ) -> Int {
-        let hardCeiling = max(1, min(ceilingMs, DroneLimits.maxRetryAfterMs))
-        let requested = (serverRetryAfterMs ?? 0) > 0 ? (serverRetryAfterMs ?? fallbackMs) : fallbackMs
-        return max(1, min(requested, hardCeiling))
-    }
 }
 
 // MARK: - §6 Throughput Benchmark & Expiry
@@ -1220,6 +1220,7 @@ extension DroneStore {
     }
 
     private func handleDroneDisconnected(id: UUID) {
+        eventTasks.removeValue(forKey: id)?.cancel()
         markBenchmarkInvalidatedOnReconnect(for: id)
         machineStatuses.removeValue(forKey: id)
         activeJobIDs.removeValue(forKey: id)

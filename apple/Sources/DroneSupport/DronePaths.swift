@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import IOKit
@@ -254,8 +255,16 @@ struct DronePaths: Sendable {
             ?? DroneLog.maximumLimit
     }
 
+    var legacyControlSocket: URL { runtime.appendingPathComponent("control.sock") }
+
     var controlSocket: URL {
-        runtime.appendingPathComponent("control.sock")
+        if usesTestOverrides && legacyControlSocket.path.utf8.count < 104 { return legacyControlSocket }
+        var directory = "blau-drone-" + String(getuid())
+        if usesTestOverrides {
+            let digest = SHA256.hash(data: Data(root.path.utf8))
+            directory += "-" + digest.prefix(8).map { String(format: "%02x", $0) }.joined()
+        }
+        return URL(fileURLWithPath: "/private/tmp", isDirectory: true).appendingPathComponent(directory).appendingPathComponent("control.sock")
     }
 
     var installedCLI: URL {
@@ -411,7 +420,7 @@ struct DronePaths: Sendable {
     func prepareWorkerDirectories() throws {
         for directory in [
             root, configuration, state, identity, pairings, runtime, logs,
-            workspacesRoot, harvestStagingDirectory,
+            workspacesRoot, harvestStagingDirectory, controlSocket.deletingLastPathComponent(),
         ] {
             try DroneFileSystem.ensurePrivateDirectory(directory)
         }
@@ -431,20 +440,29 @@ struct DronePaths: Sendable {
         guard controlSocket.path.utf8.count < 104 else { throw DroneWorkerError.unsafeFile }
     }
 
-    func permissionsAreValid() -> Bool {
-        let privateDirectories = [root, configuration, state, identity, pairings, runtime, logs, releases]
-        let optionalPrivateDirectories = [workspacesRoot, harvestStagingDirectory]
-        guard privateDirectories.allSatisfy({ DroneFileSystem.hasMode($0, mode: 0o700) }),
-              optionalPrivateDirectories.allSatisfy({
-                  !FileManager.default.fileExists(atPath: $0.path)
-                      || DroneFileSystem.hasMode($0, mode: 0o700)
-              }),
-              DroneFileSystem.hasMode(launchAgent, mode: 0o644),
-              DroneFileSystem.hasMode(installedCLI, mode: 0o755),
-              DroneFileSystem.hasMode(installedDaemon, mode: 0o755)
-        else { return false }
-        return true
+    struct PermissionFinding: Codable, Sendable {
+        let path: String
+        let expectedMode: String
+        let actualMode: String?
+        let owner: UInt32?
     }
+
+    func permissionFindings() -> [PermissionFinding] {
+        var checks: [(URL, mode_t, Bool)] = [root, configuration, state, identity, pairings, runtime, logs, releases].map { ($0, 0o700, false) }
+        checks += [workspacesRoot, harvestStagingDirectory].map { ($0, 0o700, true) }
+        checks += [(launchAgent, 0o644, false), (installedCLI, 0o755, false), (installedDaemon, 0o755, false)]
+        return checks.compactMap { url, expected, optional in
+            var info = stat()
+            let exists = lstat(url.path, &info) == 0
+            if !exists && optional && errno == ENOENT { return nil }
+            if exists, info.st_uid == getuid(), info.st_mode & 0o7777 == expected { return nil }
+            return PermissionFinding(path: url.path, expectedMode: String(format: "%04o", expected),
+                                     actualMode: exists ? String(format: "%04o", info.st_mode & 0o7777) : nil,
+                                     owner: exists ? info.st_uid : nil)
+        }
+    }
+
+    func permissionsAreValid() -> Bool { permissionFindings().isEmpty }
 }
 
 enum DroneFileSystem {
