@@ -597,6 +597,7 @@ actor DroneWorkerService {
     func setOnListening(_ handler: @escaping @Sendable (UInt16) -> Void) { onListening = handler }
 
     func start(port: UInt16 = 0, bonjourInstanceID: String, bonjourMetadata: DroneBonjourMetadata = .empty) async {
+        do { try await uploads.recoverInterruptedWrites() } catch { onAudit?("uploads.stagingRecoveryFailed") }
         configureStatusSinks(terminals, agentSessionManager)
         await adoptDetachedAgents()
         guard !stopping else { return }

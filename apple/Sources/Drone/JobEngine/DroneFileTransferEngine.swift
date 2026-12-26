@@ -74,23 +74,39 @@ actor DroneFileTransferEngine {
         var written: Int64 = 0
         var lastUsed = ContinuousClock.now
 
-        init(owner: Owner, directory: Destination, name: String, bytes: Int64, stash: Bool) throws {
+        init(id: UUID, owner: Owner, directory: Destination, name: String, bytes: Int64, stash: Bool) throws {
             self.owner = owner
             self.directory = directory
             self.name = name
             self.byteCount = bytes
             self.stashed = stash
-            temporary = ".drone-upload-" + UUID().uuidString.lowercased()
-            fd = openat(directory.fd, temporary, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0o600)
+            temporary = ".drone-upload-" + id.uuidString.lowercased()
+            fd = openat(directory.fd, temporary, O_WRONLY | O_CREAT | O_EXCL | O_EXLOCK | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW, 0o600)
             guard fd >= 0 else { throw DroneTerminalError.persistenceFailed }
+        }
+
+        @discardableResult
+        func discardStagingFile() -> Bool {
+            var opened = stat(), named = stat()
+            guard fstat(fd, &opened) == 0 else { return false }
+            guard fstatat(directory.fd, temporary, &named, AT_SYMLINK_NOFOLLOW) == 0 else { return errno == ENOENT }
+            guard opened.st_dev == named.st_dev, opened.st_ino == named.st_ino else { return true }
+            return unlinkat(directory.fd, temporary, 0) == 0 || errno == ENOENT
         }
 
         deinit {
             if fd >= 0 {
-                unlinkat(directory.fd, temporary, 0)
+                discardStagingFile()
                 close(fd)
             }
         }
+    }
+
+    private struct StagingRecord: Codable {
+        let root: URL, parent: URL
+        let stashed: Bool
+        let device: dev_t, inode: ino_t
+        let birthSeconds: Int, birthNanoseconds: Int
     }
 
     private struct Receipt: Codable {
@@ -142,7 +158,15 @@ actor DroneFileTransferEngine {
         let reserved = uploads.values.reduce(UInt64(0)) { $0 + UInt64($1.byteCount - $1.written) }
         try checkFreeSpace(fd: destination.fd, needed: reserved + UInt64(bytes))
         let id = UUID()
-        uploads[id] = try Upload(owner: owner, directory: destination, name: filename, bytes: bytes, stash: stash)
+        let upload = try Upload(id: id, owner: owner, directory: destination, name: filename, bytes: bytes, stash: stash)
+        if let journal = stagingJournal(id) {
+            var info = stat()
+            guard fstat(upload.fd, &info) == 0 else { throw DroneTerminalError.persistenceFailed }
+            let record = StagingRecord(root: root, parent: stash ? root : directory, stashed: stash, device: info.st_dev,
+                                       inode: info.st_ino, birthSeconds: info.st_birthtimespec.tv_sec, birthNanoseconds: info.st_birthtimespec.tv_nsec)
+            try DroneFileSystem.writeAtomically(JSONEncoder().encode(record), to: journal, mode: 0o600)
+        }
+        uploads[id] = upload
         roots[id] = root
         if sweep == nil {
             sweep = Task { [weak self] in
@@ -223,8 +247,9 @@ actor DroneFileTransferEngine {
     }
 
     private func remove(_ id: UUID) {
-        uploads.removeValue(forKey: id)
+        let upload = uploads.removeValue(forKey: id)
         roots.removeValue(forKey: id)
+        if upload?.discardStagingFile() == true, let journal = stagingJournal(id) { try? FileManager.default.removeItem(at: journal) }
         if uploads.isEmpty { sweep?.cancel(); sweep = nil }
     }
 
@@ -238,6 +263,40 @@ actor DroneFileTransferEngine {
         guard fstatfs(fd, &fs) == 0 else { throw DroneTerminalError.persistenceFailed }
         let (available, overflow) = UInt64(fs.f_bavail).multipliedReportingOverflow(by: UInt64(fs.f_bsize))
         guard overflow || (available >= freeFloor && available - freeFloor >= needed) else { throw DroneTerminalError.resourceLimit }
+    }
+
+    private func stagingJournal(_ id: UUID) -> URL? {
+        journalDirectory?.appendingPathComponent(id.uuidString.lowercased() + ".staging")
+    }
+
+    /// Remove interrupted writes by their recorded birth identity. Another live
+    /// worker holding the staging lock, or a replacement at the same name, is preserved.
+    func recoverInterruptedWrites() throws {
+        guard let journalDirectory else { return }
+        try DroneFileSystem.ensurePrivateDirectory(journalDirectory)
+        let files = try FileManager.default.contentsOfDirectory(at: journalDirectory, includingPropertiesForKeys: nil)
+        for file in files where file.pathExtension == "staging" {
+            guard let id = UUID(uuidString: file.deletingPathExtension().lastPathComponent), uploads[id] == nil,
+                  let data = try DroneFileSystem.readPrivateRegularFile(at: file, maxBytes: 16_384) else { continue }
+            let record = try JSONDecoder().decode(StagingRecord.self, from: data)
+            guard record.root.isFileURL, record.parent.isFileURL else { throw DroneTerminalError.persistenceFailed }
+            do {
+                let directory = try Destination(root: record.root, directory: record.parent, stash: record.stashed, lookupOnly: true)
+                let name = ".drone-upload-" + id.uuidString.lowercased()
+                let fd = openat(directory.fd, name, O_RDONLY | O_EXLOCK | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+                if fd >= 0 {
+                    defer { close(fd) }
+                    var info = stat(), named = stat()
+                    if fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == getuid(),
+                       info.st_dev == record.device, info.st_ino == record.inode, info.st_birthtimespec.tv_sec == record.birthSeconds,
+                       info.st_birthtimespec.tv_nsec == record.birthNanoseconds,
+                       fstatat(directory.fd, name, &named, AT_SYMLINK_NOFOLLOW) == 0, named.st_dev == info.st_dev, named.st_ino == info.st_ino {
+                        guard unlinkat(directory.fd, name, 0) == 0, fsync(directory.fd) == 0 else { throw DroneTerminalError.persistenceFailed }
+                    }
+                } else if errno != ENOENT && errno != ELOOP { continue }
+            } catch LookupFailure.missingDirectory { }
+            try FileManager.default.removeItem(at: file)
+        }
     }
 
     private func journal(_ owner: Owner) -> URL? {
