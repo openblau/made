@@ -158,6 +158,20 @@ final class DroneResumeRecordStore: @unchecked Sendable {
         queue.sync { Self.fresh(records, now: now).filter { $0.pairing == pairing } }
     }
 
+    func page(pairing: UUID, offset: Int) async -> DroneResumeRecordsPage {
+        await withCheckedContinuation { continuation in
+            queue.async { [self] in
+                let owned = Self.fresh(records, now: Date()).filter { $0.pairing == pairing }
+                let slice = owned.dropFirst(offset).prefix(48)
+                let hints = slice.map { record in DroneJobResumeHint(session: record.session.rawValue, pid: record.owner.pid,
+                    trusted: record.trust?.programPath != nil, alreadyTried: record.alreadyTried,
+                    untrustedReason: record.trust?.reason?.rawValue, restartSkip: record.skip?.rawValue) }
+                let end = offset + hints.count
+                continuation.resume(returning: .init(records: hints, nextOffset: end < owned.count ? end : nil))
+            }
+        }
+    }
+
     func diagnostics(pairing: UUID? = nil) async -> DroneJSON {
         await withCheckedContinuation { continuation in
             queue.async { [self] in
@@ -185,7 +199,9 @@ final class DroneResumeRecordStore: @unchecked Sendable {
                     var names = Set(defaults ? Array(DroneResumePolicy.builtIn.keys) : [])
                     names.formUnion(policy.rules?.keys.map { $0 } ?? [])
                     names = names.filter { policy.overrides?[$0] != false }
-                    continuation.resume(returning: .object(["defaults_enabled": .bool(defaults), "rules": .array(names.sorted().map(DroneJSON.string))]))
+                    continuation.resume(returning: .object(["defaults_enabled": .bool(defaults), "rules": .array(names.sorted().map(DroneJSON.string)),
+                        "restart_skip_codes": .array(DroneResumeSkip.allCases.map { .string($0.rawValue) }),
+                        "untrusted_reason_codes": .array(DroneResumeTrustReason.allCases.map { .string($0.rawValue) })]))
                 } catch {
                     continuation.resume(throwing: DroneControlErrorEnvelope(code: "config_incomplete", message: "Invalid owner resume policy"))
                 }

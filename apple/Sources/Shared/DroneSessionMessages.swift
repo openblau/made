@@ -600,3 +600,23 @@ extension DroneEnvelope {
         }
     }
 }
+
+struct DroneJobResumeHint: Codable, Equatable, Sendable {
+    let session: UUID
+    let pid: Int32
+    let trusted: Bool
+    let alreadyTried: Bool
+    let untrustedReason: String?
+    let restartSkip: String?
+
+    func validate() throws {
+        guard pid > 0, [untrustedReason, restartSkip].compactMap({ $0 }).allSatisfy({ code in
+            (1...40).contains(code.utf8.count) && code.utf8.allSatisfy { (97...122).contains($0) || $0 == 95 }
+        }) else { throw DroneProtocolError.malformedMessage }
+    }
+}
+
+struct DroneResumeRecordsPage: Codable, Equatable, Sendable {
+    let records: [DroneJobResumeHint]
+    let nextOffset: Int?
+}
