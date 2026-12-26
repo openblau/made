@@ -118,6 +118,8 @@ final class CommandRouter {
     var isIdle: Bool { connections.isEmpty }
     private let recordSync: (@Sendable (URL, String, UUID) async throws -> Void)?
     private let decide: @MainActor (UUID, String?) async -> CommandRouteDecision
+    /// Panes whose Drone depends on the project folder, so the folder is looked up first.
+    private let usesLanes: @MainActor (UUID) -> Bool
     private let endpoint: @MainActor (UUID) -> DronePipe.Endpoint
     /// How long an agent's command may take to come back before it is ended.
     private let returnLimit: Duration
@@ -136,8 +138,10 @@ final class CommandRouter {
         folder: URL = CommandRouteTools.defaultFolder, environment: [String: String] = ProcessInfo.processInfo.environment,
         returnLimit: Duration = .seconds(60), endpoint: @escaping @MainActor (UUID) -> DronePipe.Endpoint = { _ in { nil } },
         recordSync: (@Sendable (URL, String, UUID) async throws -> Void)? = nil,
+        usesLanes: @escaping @MainActor (UUID) -> Bool = { TerminalRunTargetStore.isSmart(paneID: $0) },
         decide: @escaping @MainActor (UUID, String?) async -> CommandRouteDecision
     ) {
+        self.usesLanes = usesLanes
         self.folder = folder
         self.returnLimit = returnLimit
         self.endpoint = endpoint
@@ -323,9 +327,10 @@ final class CommandRouter {
             }
             return
         }
-        let root = try? await DroneProjectSync.root(of: request.folder, environment: environment)
+        // Local panes answer at once; Claude Code asks for each of its commands.
+        let laneRoot = usesLanes(request.paneID) ? try? await DroneProjectSync.root(of: request.folder, environment: environment) : nil
         let target: CommandRouteTarget
-        switch await decide(request.paneID, root) {
+        switch await decide(request.paneID, laneRoot) {
         case .local:
             return await Self.send("L", Data(), to: client)
         case .here(let reason):
@@ -335,6 +340,7 @@ final class CommandRouter {
         case .drone(let chosen):
             target = chosen
         }
+        let root = if let laneRoot { laneRoot } else { try? await DroneProjectSync.root(of: request.folder, environment: environment) }
         do {
             guard let root, let copy = try await copy(of: request.folder, root: root, on: target) else {
                 return await Self.send("L", Data("This folder isn't in a Git project, so this ran on this Mac.".utf8), to: client)
