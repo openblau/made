@@ -331,8 +331,7 @@ final class DroneRegistryTests: XCTestCase {
         let store = DroneStore(
             persistence: persistence,
             transport: transport,
-            discovery: DroneDiscovery(allowsNetwork: false),
-            timing: DroneSupervisorTiming(sleep: { _ in throw CancellationError() })
+            discovery: DroneDiscovery(allowsNetwork: false)
         )
         store.start()
         for _ in 0..<2_000 {
@@ -352,7 +351,7 @@ final class DroneRegistryTests: XCTestCase {
         )
         store.retry(id: saved.id)
         for _ in 0..<2_000 {
-            if store.states[saved.id] == .unauthorized(.identityMismatch) { break }
+            if transport.connectRequests.count == 2, store.states[saved.id] == .unauthorized(.identityMismatch) { break }
             try await Task.sleep(for: .milliseconds(5))
         }
         XCTAssertEqual(store.states[saved.id], .unauthorized(.identityMismatch))
