@@ -84,7 +84,8 @@ enum DroneRevocationProof {
                 expectedIdentityFingerprint: worker1Key.publicKey.rawRepresentation.base64EncodedString(),
                 hello: DroneHello(capabilities: DroneProtocol.supportedCapabilities),
                 requestPairing: false,
-                autoEnroll: true
+                autoEnroll: true,
+                bonjourFleetTag: DroneFleetEnrollment.fleetTag(for: fleetKey)
             ))
             fatalError("DroneLANTransportFactory silently overwrote verified pin via autoEnroll")
         } catch DroneTransportError.identityMismatch {}
