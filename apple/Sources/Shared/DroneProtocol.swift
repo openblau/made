@@ -24,6 +24,7 @@ enum DroneProtocol {
     static let heartbeatIntervalSeconds: TimeInterval = 10
     static let heartbeatTimeoutSeconds: TimeInterval = 30
     static let fleetCapability = "fleet.v1"
+    static let eventsCapability = "events.v1"
     static let muxCapability = "mux.v1"
     static let sessionResumeCapability = "sessionResume.v1"
     static let keepaliveCapability = "keepalive.v1"
@@ -46,6 +47,7 @@ enum DroneProtocol {
         keepaliveCapability,
         sessionResumeCapability,
         muxCapability,
+        eventsCapability,
         "flow.v1",
         "binary.v2",
         "pipe.v1",
@@ -282,6 +284,7 @@ enum DroneMessageKind: String, Codable, Sendable {
     case heartbeat
     case sessionEnd
     case windowUpdate
+    case eventSubscribe, event
     case error
     case toolRead
     case toolReadResult
@@ -334,6 +337,8 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case resize(DroneResizeBody)
         case output(DroneOutputBody)
         case error(DroneErrorBody)
+        case eventSubscribe(DroneEventSubscriptionBody)
+        case event(DroneWireEvent)
         case windowUpdate(Int)
         case heartbeat(DroneHeartbeatBody)
         case toolRead(DroneToolReadRequest)
@@ -430,6 +435,8 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case .toolSyncResult: body = .toolSyncResult(try container.decode(DroneToolSyncResult.self, forKey: .body))
         case .benchmarkProbe:
             body = .benchmarkProbe(try container.decode(DroneBenchmarkProbeRequest.self, forKey: .body))
+        case .eventSubscribe: body = .eventSubscribe(try container.decode(DroneEventSubscriptionBody.self, forKey: .body))
+        case .event: body = .event(try container.decode(DroneWireEvent.self, forKey: .body))
         case .windowUpdate: body = .windowUpdate(try container.decode(Int.self, forKey: .body))
         case .benchmarkAck: body = .benchmarkAck(try container.decode(DroneBenchmarkProbeAck.self, forKey: .body))
         case .harvestReady: body = .harvestReady(try container.decode(DroneHarvestArtifact.self, forKey: .body))
@@ -485,6 +492,8 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case .toolSyncChunkAck(let value): try container.encode(value, forKey: .body)
         case .toolSyncResult(let value): try container.encode(value, forKey: .body)
         case .benchmarkProbe(let value): try container.encode(value, forKey: .body)
+        case .eventSubscribe(let value): try container.encode(value, forKey: .body)
+        case .event(let value): try container.encode(value, forKey: .body)
         case .windowUpdate(let bytes): try container.encode(bytes, forKey: .body)
         case .benchmarkAck(let value): try container.encode(value, forKey: .body)
         case .harvestReady(let value): try container.encode(value, forKey: .body)
@@ -570,6 +579,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
             guard requestID == nil, sessionID == nil, idempotencyKey == nil, lease == nil, case .empty = body else {
                 throw DroneProtocolError.malformedMessage
             }
+        case .eventSubscribe, .event: try validateEvent()
         case .windowUpdate:
             guard sessionID == nil, requestID != nil, lease == nil, idempotencyKey == nil,
                   case .windowUpdate(let bytes) = body, (1...DroneLimits.maxEnvelopeBytes).contains(bytes)

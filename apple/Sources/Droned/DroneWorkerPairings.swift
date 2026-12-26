@@ -383,7 +383,7 @@ extension DroneWorkerService {
             throw DroneProtocolError.disconnected
         }
         if !envelope.kind.isTool && !envelope.kind.isLeaseBroker
-            && envelope.kind != .error && envelope.kind != .heartbeat && envelope.kind != .benchmarkAck {
+            && envelope.kind != .event && envelope.kind != .error && envelope.kind != .heartbeat && envelope.kind != .benchmarkAck {
             let isAgent = envelope.sessionID.map { agentSessions[$0] != nil } ?? false
             let required: DroneControllerPermissions = (isAgent || envelope.kind == .harvestReady) ? .agent : .terminal
             guard controllerGrants[controller]?.contains(required) == true else { throw DroneProtocolError.disconnected }
@@ -792,5 +792,54 @@ extension DroneWorkerService {
             result["exit_code"] = .integer(Int64(process.exitCode ?? process.signal.map { 128 + $0 } ?? 1))
         } else if snapshot.state.isTerminal { result["exit_code"] = .integer(1) }
         return .object(result)
+    }
+}
+
+extension DroneWorkerService {
+    func subscribeToEvents(_ envelope: DroneEnvelope, on connection: DroneConnectionID, owner: UUID) async throws {
+        guard negotiatedCapabilities[connection]?.contains(DroneProtocol.eventsCapability) == true, let request = envelope.requestID,
+              case .eventSubscribe(let filter) = envelope.body else { throw DroneProtocolError.unauthorized }
+        if filter.cancel {
+            if eventStreams[connection]?.id == request { eventStreams.removeValue(forKey: connection)?.task.cancel() }
+            return
+        }
+        guard eventStreams[connection] == nil else { throw DroneProtocolError.malformedMessage }
+        let sub = try await eventBus.subscribe(topics: filter.topics, target: filter.target, controller: owner)
+        guard pairings[connection] == owner, !revokedControllers.contains(owner), eventStreams[connection] == nil else {
+            await eventBus.unsubscribe(sub.id)
+            throw DroneProtocolError.disconnected
+        }
+        let task = Task {
+            do {
+                for event in sub.snapshot {
+                    try await sendEvent(event, phase: .snapshot, request: request, connection: connection, owner: owner)
+                }
+                let ready = DroneWireEvent(phase: .ready, seq: sub.snapshotSeq, revision: sub.revision, topic: nil, target: nil, payload: nil)
+                try await send(DroneEnvelope(kind: .event, requestID: request, body: .event(ready)), on: connection)
+                while !Task.isCancelled {
+                    let event = try await eventBus.next(sub.id)
+                    try await sendEvent(event, phase: .change, request: request, connection: connection, owner: owner)
+                }
+            } catch {
+                if !Task.isCancelled, let reason = error as? DroneControlErrorEnvelope {
+                    try? await send(DroneEnvelope(kind: .error, requestID: request, body: .error(DroneErrorBody(code: reason.code, retryable: reason.retryable ?? false))), on: connection)
+                }
+            }
+            await eventBus.unsubscribe(sub.id)
+            if eventStreams[connection]?.id == request { eventStreams.removeValue(forKey: connection) }
+        }
+        eventStreams[connection] = (request, task)
+    }
+
+    private func sendEvent(_ event: DroneEventBus.Event, phase: DroneWireEvent.Phase, request: UUID, connection: DroneConnectionID, owner: UUID) async throws {
+        try Task.checkCancellation()
+        guard pairings[connection] == owner, !revokedControllers.contains(owner) else { throw DroneProtocolError.disconnected }
+        let grants = controllerGrants[owner] ?? []
+        if event.topic.hasPrefix("session."), grants.intersection([.terminal, .agent]).isEmpty { return }
+        if event.topic.hasPrefix("job."), !grants.contains(.jobs) { return }
+        if event.topic == "harvest.ready", !grants.contains(.agent) { return }
+        let body = DroneWireEvent(phase: phase, seq: event.seq, revision: event.revision, topic: event.topic, target: event.target,
+                                  payload: try JSONEncoder().encode(event.payload))
+        try await send(DroneEnvelope(kind: .event, requestID: request, body: .event(body)), on: connection)
     }
 }

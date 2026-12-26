@@ -66,6 +66,7 @@ final class DroneDaemon {
                 workerService = nil
             }
         }
+        eventBus = workerService?.eventBus ?? DroneEventBus()
     }
 
     func run() throws {
@@ -128,7 +129,7 @@ final class DroneDaemon {
         DroneInterfaceMTUInspector.lowMTUWarnings(from: samples)
     }
 
-    private let eventBus = DroneEventBus()
+    private let eventBus: DroneEventBus
 
     func startControlListener() throws {
         if FileManager.default.fileExists(atPath: paths.controlSocket.path) {

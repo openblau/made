@@ -23,6 +23,8 @@ actor DroneWorkerService {
 
     private var eventQueue: DroneWorkerEventQueue?
     typealias ControlEventSink = @Sendable (String, UUID?, String?) async -> Void
+    let eventBus = DroneEventBus()
+    var eventStreams: [DroneConnectionID: (id: UUID, task: Task<Void, Never>)] = [:]
     var controlEventSink: ControlEventSink?
     func setControlEventSink(_ sink: @escaping ControlEventSink) { controlEventSink = sink }
     private var listenerReady = false
@@ -486,6 +488,7 @@ actor DroneWorkerService {
         for connection in connections {
             cancelReplayTasks(on: connection)
             pairings.removeValue(forKey: connection); negotiatedCapabilities.removeValue(forKey: connection)
+            eventStreams.removeValue(forKey: connection)?.task.cancel()
             outputPumps.cancel(connectionID: connection)
         }
         clearLocalAgentSessionsSynchronously(for: controllerID)
@@ -558,6 +561,8 @@ actor DroneWorkerService {
     }
 
     func stop() async {
+        eventStreams.values.forEach { $0.task.cancel() }
+        eventStreams.removeAll()
         stopping = true
         eventQueue?.stop()
         listenerReady = false
@@ -683,6 +688,7 @@ private extension DroneWorkerService {
             approvals.remove(id: id.rawValue)
             await controlEventSink?("pairing.changed", nil, id.rawValue.uuidString)
             negotiatedCapabilities.removeValue(forKey: id)
+            eventStreams.removeValue(forKey: id)?.task.cancel()
             if let pairingID = pairings.removeValue(forKey: id) {
                 let retain = transport.shouldRetainAttachments(for: id)
                 outputPumps.cancel(connectionID: id)
@@ -696,6 +702,7 @@ private extension DroneWorkerService {
                 approvals.remove(id: id.rawValue)
                 await controlEventSink?("pairing.changed", nil, id.rawValue.uuidString)
                 negotiatedCapabilities.removeValue(forKey: id)
+                eventStreams.removeValue(forKey: id)?.task.cancel()
             }
             if id == nil && [.disconnected, .invalidRole, .invalidBonjourInstance].contains(failure) { listenerReady = false }
             if failure == .storage { storageHealthy = false }
@@ -712,6 +719,10 @@ private extension DroneWorkerService {
     func handle(_ envelope: DroneEnvelope, connectionID: DroneConnectionID) async {
         guard !stopping, let pairingID = pairings[connectionID], !revokedControllers.contains(pairingID) else { return }
         do {
+            if envelope.kind == .eventSubscribe {
+                try await subscribeToEvents(envelope, on: connectionID, owner: pairingID)
+                return
+            }
             if envelope.kind == .heartbeat { return }
             if envelope.kind == .benchmarkProbe {
                 try await send(try await benchmarkResponder.handleEnvelope(envelope), on: connectionID); return
