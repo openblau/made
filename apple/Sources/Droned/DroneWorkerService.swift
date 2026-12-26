@@ -12,6 +12,7 @@ actor DroneWorkerService {
     let tools: DroneJobToolEngine
     let pairingStore: DronePairingStore
     private let healthProbeDirectory: URL
+    let resumeStore: DroneResumeRecordStore?
     let machineGate: DroneMachineStateGate
     let secretStore: DroneKeychainSecretStore
     private let syncEngine: DroneWorkspaceSyncEngine
@@ -159,7 +160,7 @@ actor DroneWorkerService {
         )
         pipes = DronePipeEngine(directory: workspace)
         let scrubbers = activeScrubbers
-        let resumeStore = try? DroneResumeRecordStore(directory: stateDirectory, configuration: paths?.configuration ?? stateDirectory.appendingPathComponent("config"))
+        resumeStore = try? DroneResumeRecordStore(directory: stateDirectory, configuration: paths?.configuration ?? stateDirectory.appendingPathComponent("config"))
         if resumeStore == nil { onAudit?("config_incomplete.program_resume") }
         terminals = try DroneTerminalEngine(
             workspaces: [workspaceID: workspace],

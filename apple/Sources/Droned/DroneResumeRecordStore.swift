@@ -119,6 +119,40 @@ final class DroneResumeRecordStore: @unchecked Sendable {
         queue.sync { Self.fresh(records, now: now).filter { $0.pairing == pairing } }
     }
 
+    func diagnostics(pairing: UUID? = nil) async -> DroneJSON {
+        await withCheckedContinuation { continuation in
+            queue.async { [self] in
+                let output = Self.fresh(records, now: Date()).filter { pairing == nil || $0.pairing == pairing }.map { record in
+                    DroneJSON.object([
+                        "session": .string(record.session.rawValue.uuidString.lowercased()),
+                        "pid": .integer(Int64(record.owner.pid)),
+                        "trusted": .bool(record.trust?.programPath != nil),
+                        "untrusted_reason": record.trust?.reason.map { .string($0.rawValue) } ?? .null,
+                        "already_tried": .bool(record.alreadyTried)
+                    ])
+                }
+                continuation.resume(returning: .array(output))
+            }
+        }
+    }
+
+    func configCheck() async throws -> DroneJSON {
+        try await withCheckedThrowingContinuation { continuation in
+            queue.async { [self] in
+                do {
+                    let policy = try DroneResumeAssessment.policy(at: configuration)
+                    let defaults = policy.defaultsEnabled != false
+                    var names = Set(defaults ? Array(DroneResumePolicy.builtIn.keys) : [])
+                    names.formUnion(policy.rules?.keys.map { $0 } ?? [])
+                    names = names.filter { policy.overrides?[$0] != false }
+                    continuation.resume(returning: .object(["defaults_enabled": .bool(defaults), "rules": .array(names.sorted().map(DroneJSON.string))]))
+                } catch {
+                    continuation.resume(throwing: DroneControlErrorEnvelope(code: "config_incomplete", message: "Invalid owner resume policy"))
+                }
+            }
+        }
+    }
+
     private static func fresh(_ records: [DroneSavedResumeRecord], now: Date) -> [DroneSavedResumeRecord] {
         let cutoff = now.addingTimeInterval(-30 * 24 * 60 * 60)
         return records.filter { $0.receivedAt > cutoff }
@@ -165,12 +199,7 @@ struct DroneResumeAssessment: Codable, Equatable, Sendable {
     static func inspect(owner: DroneResumeOwner, leader: Int32, argv: [String], cwd: String?,
                         context: DroneResumeLaunchContext, configuration: URL) -> Self {
         do {
-            let file = DroneAgentHarnessRegistry.defaultConfigURL(in: configuration)
-            var info = stat()
-            let policy: DroneResumePolicy
-            if lstat(file.path, &info) == 0 {
-                policy = try DroneAgentHarnessConfigFile.load(from: file).resumePolicy ?? DroneResumePolicy()
-            } else if errno == ENOENT { policy = DroneResumePolicy() } else { throw DroneResumeTrustReason.configIncomplete }
+            let policy = try policy(at: configuration)
             let directory = cwd ?? context.workspace
             let command = try policy.reconstruct(argv: argv, directory: directory, workspace: context.workspace)
             guard DroneResumeOwner.resolve(owner.pid, terminalLeader: leader) == owner,
@@ -194,6 +223,14 @@ struct DroneResumeAssessment: Codable, Equatable, Sendable {
         } catch {
             return Self(reason: error as? DroneResumeTrustReason ?? .configIncomplete, programPath: nil, arguments: nil)
         }
+    }
+
+    static func policy(at configuration: URL) throws -> DroneResumePolicy {
+        let file = DroneAgentHarnessRegistry.defaultConfigURL(in: configuration)
+        var info = stat()
+        if lstat(file.path, &info) == 0 { return try DroneAgentHarnessConfigFile.load(from: file).resumePolicy ?? DroneResumePolicy() }
+        guard errno == ENOENT else { throw DroneResumeTrustReason.configIncomplete }
+        return DroneResumePolicy()
     }
 
     private static func executable(_ pid: Int32) -> String? {

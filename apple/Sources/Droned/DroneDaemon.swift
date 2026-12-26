@@ -367,8 +367,13 @@ final class DroneDaemon {
     }
 
     private static func localJobCall(_ method: String, params: [String: DroneJSON], id: DroneJSON, worker: DroneWorkerService?, channel: DroneControlChannel) async throws -> DroneJSON? {
-        guard ["terminal.send", "job.run", "job.wait", "target.resolve", "target.list", "target.describe", "target.label"].contains(method) else { return nil }
+        guard ["resume.records", "config.check", "terminal.send", "job.run", "job.wait", "target.resolve", "target.list", "target.describe", "target.label"].contains(method) else { return nil }
         guard let worker else { throw DroneControlErrorEnvelope(code: "execution_disabled", message: "The worker has no execution workspace") }
+        if method == "resume.records" || method == "config.check" {
+            guard let resume = await worker.resumeStore else { throw DroneControlErrorEnvelope(code: "config_incomplete", message: "Resume storage is unavailable") }
+            if method == "config.check" { return try await resume.configCheck() }
+            return await resume.diagnostics()
+        }
         if method == "terminal.send" { return try await worker.sendLocalTerminal(params: params) }
         if method == "job.run" {
             let key: String

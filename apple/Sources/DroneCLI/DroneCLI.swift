@@ -191,7 +191,7 @@ struct DroneCLI {
             guard targets.count == 1 else { throw DroneWorkerError.invalidArguments }
             try waitJob(targets[0], json: tail.contains("--json"), quiet: tail.contains("-q") || tail.contains("--quiet"), client: DroneControlClient(paths: paths))
         case "capture", "send", "send-key": try runTerminalControl(command, arguments: tail, client: DroneControlClient(paths: paths))
-        case "sessions", "describe", "label", "resolve":
+        case "sessions", "describe", "label", "resolve", "resume-records", "config":
             try runTargetCommand(command, arguments: tail, client: DroneControlClient(paths: paths))
         case "api": try runAPI(tail, client: DroneControlClient(paths: paths))
         case "events": try runEvents(tail, client: DroneControlClient(paths: paths))

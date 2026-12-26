@@ -88,6 +88,8 @@ extension DroneCLI {
         let method: String
         let params: [String: DroneJSON]
         switch command {
+        case "resume-records" where args.isEmpty: method = "resume.records"; params = [:]
+        case "config" where args == ["check"]: method = "config.check"; params = [:]
         case "sessions" where args.isEmpty: method = "target.list"; params = [:]
         case "describe" where args.count == 1: method = "target.describe"; params = ["target": .string(args[0])]
         case "label" where args.count == 2: method = "target.label"; params = ["target": .string(args[0]), "label": .string(args[1])]
