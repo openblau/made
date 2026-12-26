@@ -289,3 +289,92 @@ extension DroneCreateBody {
         else { throw DroneProtocolError.malformedMessage }
     }
 }
+
+enum DroneToolProtocolVersion: Equatable, Hashable, Sendable {
+    case v1
+    case v2
+}
+
+struct DroneProcessResourceUsage: Codable, Equatable, Sendable {
+    let userCpuMicros: UInt64
+    let sysCpuMicros: UInt64
+    let peakRssBytes: UInt64
+
+    init(userCpuMicros: UInt64, sysCpuMicros: UInt64, peakRssBytes: UInt64) {
+        self.userCpuMicros = userCpuMicros
+        self.sysCpuMicros = sysCpuMicros
+        self.peakRssBytes = peakRssBytes
+    }
+}
+
+/// Optional response body on `.toolAttached` under negotiated `tools.v2`.
+/// Legacy `tools.v1` peers continue to send and receive an empty `{}` body.
+struct DroneToolAttachedBody: Codable, Equatable, Sendable {
+    let resynced: Bool
+    let nextSequence: UInt64
+    let offsets: DroneToolStreamOffsets
+    let droppedBytes: DroneToolStreamOffsets
+    let droppedEvents: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case resynced
+        case nextSequence
+        case offsets
+        case droppedBytes
+        case droppedEvents
+    }
+
+    init(
+        resynced: Bool = false,
+        nextSequence: UInt64,
+        offsets: DroneToolStreamOffsets,
+        droppedBytes: DroneToolStreamOffsets = DroneToolStreamOffsets(),
+        droppedEvents: UInt64 = 0
+    ) {
+        self.resynced = resynced
+        self.nextSequence = nextSequence
+        self.offsets = offsets
+        self.droppedBytes = droppedBytes
+        self.droppedEvents = droppedEvents
+    }
+
+    var totalDroppedBytes: UInt64 {
+        let (ab, o1) = droppedBytes.standardOutput.addingReportingOverflow(droppedBytes.standardError)
+        let (abc, o2) = ab.addingReportingOverflow(droppedBytes.diff)
+        return (o1 || o2) ? UInt64.max : abc
+    }
+}
+
+extension DroneToolValidation {
+    static let maxFailureReasonBytes = 512
+
+    static func validate(attached: DroneToolAttachedBody) throws {
+        if !attached.resynced {
+            guard attached.droppedEvents == 0,
+                  attached.droppedBytes == DroneToolStreamOffsets()
+            else { throw DroneProtocolError.malformedMessage }
+        }
+        guard attached.droppedBytes.standardOutput <= attached.offsets.standardOutput,
+              attached.droppedBytes.standardError <= attached.offsets.standardError,
+              attached.droppedBytes.diff <= attached.offsets.diff,
+              attached.droppedEvents <= attached.nextSequence
+        else { throw DroneProtocolError.malformedMessage }
+    }
+
+    static func validateCompletionV2Fields(_ completion: DroneToolCompletionBody) throws {
+        if let signal = completion.signal {
+            guard (1 ... 64).contains(signal) else { throw DroneProtocolError.malformedMessage }
+        }
+        if let failureCode = completion.failureCode {
+            guard !failureCode.isEmpty,
+                  failureCode.utf8.count <= 64,
+                  failureCode.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" })
+            else { throw DroneProtocolError.malformedMessage }
+        }
+        if let failureReason = completion.failureReason {
+            guard failureReason.utf8.count <= maxFailureReasonBytes,
+                  !failureReason.utf8.contains(0)
+            else { throw DroneProtocolError.malformedMessage }
+        }
+    }
+}

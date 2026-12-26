@@ -5,6 +5,33 @@ import XCTest
 @testable import Walkie
 
 final class DroneProtocolTests: XCTestCase {
+    func testTransportResumeTicketRequiresLostGenerationAndMatchingPins() throws {
+        let now = ContinuousClock.now
+        var tickets = DroneResumeTickets()
+        let owner = DroneResumeTickets.Owner(controller: DronePeerID(rawValue: UUID()), worker: DronePeerID(rawValue: UUID()),
+                                             controllerPin: Data(repeating: 1, count: 32), workerPin: Data(repeating: 2, count: 32))
+        let other = DroneResumeTickets.Owner(controller: owner.controller, worker: owner.worker,
+                                             controllerPin: Data(repeating: 3, count: 32), workerPin: owner.workerPin)
+        let first = DroneConnectionID()
+        let issued = try tickets.issue(for: first, owner: owner, presenting: nil, now: now)
+        XCTAssertEqual(issued.secret.count, 32)
+        XCTAssertNil(try tickets.issue(for: DroneConnectionID(), owner: owner, presenting: issued.secret, now: now).previous)
+        tickets.end(first, lost: true, now: now)
+        XCTAssertNil(try tickets.issue(for: DroneConnectionID(), owner: other, presenting: issued.secret, now: now).previous)
+        let second = DroneConnectionID()
+        let rotated = try tickets.issue(for: second, owner: owner, presenting: issued.secret, now: now)
+        XCTAssertEqual(rotated.previous, first)
+        XCTAssertNotEqual(rotated.secret, issued.secret)
+        XCTAssertNil(try tickets.issue(for: DroneConnectionID(), owner: owner, presenting: issued.secret, now: now).previous)
+        tickets.end(second, lost: true, now: now)
+        XCTAssertNil(try tickets.issue(for: DroneConnectionID(), owner: owner, presenting: rotated.secret, now: now + .seconds(60)).previous)
+        let third = DroneConnectionID()
+        let last = try tickets.issue(for: third, owner: owner, presenting: nil, now: now)
+        tickets.end(third, lost: true, now: now)
+        tickets.revoke(owner.controller)
+        XCTAssertNil(try tickets.issue(for: DroneConnectionID(), owner: owner, presenting: last.secret, now: now).previous)
+    }
+
     func testCreateAndOutputRoundtripWithTypedIdentifiers() throws {
         let request = makeCreate(idempotencyKey: "create-request-0001")
         XCTAssertEqual(try DroneProtocolCodec.decode(DroneProtocolCodec.encode(request)), request)

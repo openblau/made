@@ -17,6 +17,7 @@ struct DroneTransportRequest: Sendable {
 /// execution requests to an unauthenticated endpoint.
 protocol DroneConnection: Sendable {
     var peer: DroneAuthenticatedPeer { get }
+    var managesKeepalive: Bool { get }
     var routeSnapshot: DroneTransportRouteSnapshot? { get }
     func setOnRouteUpdate(_ handler: (@Sendable (DroneTransportRouteSnapshot) -> Void)?)
     func setOnBetterPathAvailable(_ handler: (@Sendable () -> Void)?)
@@ -26,6 +27,7 @@ protocol DroneConnection: Sendable {
 }
 
 extension DroneConnection {
+    var managesKeepalive: Bool { false }
     var routeSnapshot: DroneTransportRouteSnapshot? { nil }
     func setOnRouteUpdate(_ handler: (@Sendable (DroneTransportRouteSnapshot) -> Void)?) {}
     func setOnBetterPathAvailable(_ handler: (@Sendable () -> Void)?) {}

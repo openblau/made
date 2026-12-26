@@ -81,6 +81,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         let isSimulated: Bool
         var pty: DronePTY?
         var attachment: Attachment?
+        var lostAttachment: (connection: UUID, expires: ContinuousClock.Instant)?
         var acknowledgedCursor: DroneTerminalCursor
         var sentCursor: DroneTerminalCursor
         var requiresResynchronization: Bool
@@ -497,10 +498,32 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         try persist()
     }
 
+    func resumeAttachments(pairingID: UUID, previous: UUID, replacement: UUID) -> [DroneSessionID] {
+        var restored: [DroneSessionID] = []
+        for session in sessions.values where session.record.pairingID == pairingID {
+            let wasActive = session.attachment?.connectionID == previous
+            let wasLost = session.attachment == nil && session.lostAttachment?.connection == previous
+                && (session.lostAttachment?.expires ?? .now) > .now
+            guard wasActive || wasLost, !session.requiresResynchronization else { continue }
+            session.attachment = nil
+            session.lostAttachment = nil
+            let id = session.record.sessionID
+            if (try? attach(id, pairingID: pairingID, connectionID: replacement, after: session.acknowledgedCursor)) != nil {
+                restored.append(id)
+            }
+        }
+        return restored
+    }
+
     func disconnect(pairingID: UUID, connectionID: UUID) {
+        disconnect(pairingID: pairingID, connectionID: connectionID, retainForResume: false)
+    }
+
+    func disconnect(pairingID: UUID, connectionID: UUID, retainForResume: Bool) {
         var disconnectedAny = false
         for session in sessions.values where session.attachment?.pairingID == pairingID
             && session.attachment?.connectionID == connectionID {
+            session.lostAttachment = retainForResume ? (connectionID, .now + .seconds(60)) : nil
             session.attachment = nil
             wakeOutputWaiters(for: session.record.sessionID)
             disconnectedAny = true
@@ -803,6 +826,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
            attachment.pairingID != pairingID || attachment.connectionID != connectionID {
             throw DroneTerminalError.attachmentConflict
         }
+        session.lostAttachment = nil
         session.attachment = Attachment(pairingID: pairingID, connectionID: connectionID)
     }
 

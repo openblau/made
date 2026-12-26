@@ -38,8 +38,10 @@ actor DronePipeEngine {
         /// Input that arrived but is not written yet, by its offset.
         var waitingInput: [UInt64: Data] = [:]
         var waitingInputBytes = 0
+        var pendingInputAcks = 0
         var isWriting = false
         var refusesInput = false
+        var lostAttachment: (connection: UUID, expires: ContinuousClock.Instant)?
         var connectionID: UUID?
         var delivery: Task<Void, Never>?
         var expiry: Task<Void, Never>?
@@ -76,7 +78,7 @@ actor DronePipeEngine {
         return envelope.sessionID.map { sessions[$0] != nil } ?? false
     }
 
-    func handle(_ envelope: DroneEnvelope, controllerID: UUID, connectionID: UUID, send: @escaping Send) async throws {
+    func handle(_ envelope: DroneEnvelope, controllerID: UUID, connectionID: UUID, deferInputAck: Bool = false, send: @escaping Send) async throws {
         if case .create(let body) = envelope.body, let command = body.pipe, let key = envelope.idempotencyKey {
             let id = try create(command, key: key, controllerID: controllerID)
             return try await send(DroneEnvelope(kind: .created, requestID: envelope.requestID, sessionID: id, idempotencyKey: key))
@@ -92,6 +94,7 @@ actor DronePipeEngine {
             guard session.buffer.contains(cursor) else { throw DroneTerminalError.outputGap }
             detach(session)
             session.expiry?.cancel()
+            session.lostAttachment = nil
             session.connectionID = connectionID
             acknowledge(cursor, session)
             do { try await reply(.attached) } catch {
@@ -102,8 +105,25 @@ actor DronePipeEngine {
             session.delivery = Task { await self.deliver(session, after: cursor, connectionID: connectionID, send: send) }
         case (.input, .input(let body)):
             guard let offset = body.offset else { throw DroneProtocolError.malformedMessage }
-            try await write(body.data, at: offset, to: session)
-            try await reply(.ack)
+            guard session.pendingInputAcks < configuration.maximumWaitingInputPieces else { throw DroneTerminalError.resourceLimit }
+            let end = try enqueueInput(body.data, at: offset, to: session)
+            if deferInputAck {
+                // Let later offsets and stdout credits enter while the child is blocked on its pipes.
+                session.pendingInputAcks += 1
+                Task {
+                    defer { session.pendingInputAcks -= 1 }
+                    do {
+                        try await self.waitForInput(end, session: session, connectionID: connectionID)
+                        try await send(DroneEnvelope(kind: .ack, requestID: envelope.requestID, sessionID: id))
+                    } catch {
+                        try? await send(DroneEnvelope(kind: .error, requestID: envelope.requestID, sessionID: id,
+                                                     body: .error(DroneErrorBody(code: "invalid_state", retryable: false))))
+                    }
+                }
+            } else {
+                try await waitForInput(end, session: session, connectionID: connectionID)
+                try await reply(.ack)
+            }
         case (.acknowledge, .attach(let body)):
             let cursor = DroneTerminalCursor(sequence: body.afterSequence, offset: body.afterOffset)
             guard session.buffer.contains(cursor) else { throw DroneTerminalError.invalidCursor }
@@ -116,8 +136,27 @@ actor DronePipeEngine {
         }
     }
 
-    func disconnect(_ connectionID: UUID) {
-        for session in sessions.values where session.connectionID == connectionID { detach(session) }
+    func disconnect(_ connectionID: UUID, retainForResume: Bool = false) {
+        for session in sessions.values where session.connectionID == connectionID {
+            detach(session)
+            session.lostAttachment = retainForResume ? (connectionID, .now + .seconds(60)) : nil
+        }
+    }
+
+    func resumeAttachments(controllerID: UUID, previous: UUID, replacement: UUID, send: @escaping Send) {
+        for session in sessions.values where session.controllerID == controllerID {
+            let active = session.connectionID == previous
+            let lost = session.connectionID == nil && session.lostAttachment?.connection == previous
+                && (session.lostAttachment?.expires ?? .now) > .now
+            guard active || lost, session.buffer.contains(session.acknowledged) else { continue }
+            session.delivery?.cancel()
+            session.expiry?.cancel()
+            session.lostAttachment = nil
+            session.connectionID = replacement
+            let cursor = session.acknowledged
+            session.delivery = Task { await self.deliver(session, after: cursor, connectionID: replacement, send: send) }
+            session.wake()
+        }
     }
 
     /// Ends every program, or only those a controller may no longer run.
@@ -174,13 +213,13 @@ actor DronePipeEngine {
         }
     }
 
-    /// Returns once the program has taken `data`. Pieces can arrive in any
+    /// Stages input without waiting for gaps or a blocked child. Pieces can arrive in any
     /// order, and again after a reconnection; each is written once, in place.
-    private func write(_ data: Data, at offset: UInt64, to session: Session) async throws {
+    private func enqueueInput(_ data: Data, at offset: UInt64, to session: Session) throws -> UInt64 {
         let sum = offset.addingReportingOverflow(UInt64(data.count))
         guard !sum.overflow else { throw DroneProtocolError.malformedMessage }
         let end = sum.partialValue
-        if end <= session.inputOffset { return }
+        if end <= session.inputOffset { return end }
         guard offset >= session.inputOffset else { throw DroneTerminalError.invalidCursor }
         if let waiting = session.waitingInput[offset] {
             guard waiting.count == data.count else { throw DroneTerminalError.invalidCursor }
@@ -192,17 +231,23 @@ actor DronePipeEngine {
             session.waitingInput[offset] = data
             session.waitingInputBytes += data.count
         }
-        if !session.isWriting { await writeWaitingInput(session) }
+        if !session.isWriting, session.waitingInput[session.inputOffset] != nil {
+            session.isWriting = true
+            Task { await self.writeWaitingInput(session) }
+        }
+        return end
+    }
+
+    private func waitForInput(_ end: UInt64, session: Session, connectionID: UUID) async throws {
         while session.inputOffset < end {
             guard !session.refusesInput, sessions[session.id] === session else { throw DroneTerminalError.invalidState }
             // Do not hold a request open for a piece that may never come.
-            guard session.connectionID != nil else { throw DroneTerminalError.invalidSession }
+            guard session.connectionID == connectionID else { throw DroneTerminalError.invalidSession }
             await wait(session)
         }
     }
 
     private func writeWaitingInput(_ session: Session) async {
-        session.isWriting = true
         defer { session.isWriting = false }
         while !session.refusesInput, let next = session.waitingInput[session.inputOffset] {
             let written = await session.process.write(next)

@@ -598,6 +598,7 @@ private final class ConnectionRouter: @unchecked Sendable {
 private final class DroneLANConnection: DroneConnection, @unchecked Sendable {
     let peer: DroneAuthenticatedPeer
     let peerID: DronePeerID
+    let managesKeepalive = true
 
     private let transport: DroneLANTransport
     private let id: DroneConnectionID

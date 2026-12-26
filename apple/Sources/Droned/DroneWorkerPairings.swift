@@ -458,12 +458,8 @@ extension DroneWorkerService {
         for operation in operations {
             guard let id = operation.requestID else { continue }
             toolOperations.removeValue(forKey: id)
-            toolHistories.removeValue(forKey: id)
-            if let bytes = toolHistoryBytes.removeValue(forKey: id) {
-                totalToolHistoryBytes -= bytes
-            }
         }
-        toolHistoryOrder.removeAll { toolHistories[$0] == nil }
+        toolHistoryOrder.removeAll { toolOperations[$0] == nil }
     }
 
     func handleRequestToolLease(
@@ -604,5 +600,106 @@ extension DroneWorkerService {
         guard let data = try? encoder.encode(summary), data.count <= 16 * 1_024 else { return }
         try? DroneFileSystem.ensurePrivateDirectory(url.deletingLastPathComponent())
         try? DroneFileSystem.writeAtomically(data, to: url, mode: 0o600)
+    }
+}
+
+extension DroneWorkerService {
+    static func makeErrorBody(_ error: any Error) -> DroneErrorBody {
+        if let syncError = error as? DroneWorkspaceSyncError { return syncError.errorBody }
+        if let gateError = error as? DroneMachineGateError {
+            return DroneErrorBody(code: gateError.wireErrorCode, retryable: gateError.isRetryable, retryAfterMs: gateError.retryAfterMs)
+        }
+        if let agentError = error as? DroneAgentHarnessError {
+            return DroneErrorBody(code: agentError.wireErrorCode, retryable: agentError.isRetryable)
+        }
+        if error is DroneSpawnEnvironmentError || error is DroneKeychainSecretError {
+            return DroneErrorBody(code: DroneWireErrorCode.secretResolutionFailed, retryable: false)
+        }
+        if let jobError = error as? DroneJobError { return jobError.wireErrorBody }
+        if let harvestError = error as? DroneHarvestError { return harvestErrorBody(harvestError) }
+        if let benchError = error as? DroneThroughputBenchmarkError {
+            return DroneErrorBody(code: benchError == .tooManyActiveProbes ? DroneWireErrorCode.resourceLimit : "malformedMessage", retryable: false)
+        }
+        if let code = error as? DroneProtocolError { return DroneErrorBody(code: String(describing: code), retryable: false) }
+        if let code = error as? DroneTerminalError { return DroneErrorBody(code: String(describing: code), retryable: false) }
+        return DroneErrorBody(code: "remoteRejected", retryable: false)
+    }
+
+    static func harvestErrorBody(_ error: DroneHarvestError) -> DroneErrorBody {
+        switch error {
+        case .symlinkEscape: DroneErrorBody(code: "unauthorized", retryable: false)
+        case .tooManyPatterns, .tooManyMatchedFiles, .archiveTooLarge, .scanLimitExceeded:
+            DroneErrorBody(code: DroneWireErrorCode.resourceLimit, retryable: false)
+        case .invalidWorkspaceId, .invalidJobId, .invalidArchivePath, .archiveNotFound:
+            DroneErrorBody(code: "invalidIdentifier", retryable: false)
+        default: DroneErrorBody(code: "invalidState", retryable: false)
+        }
+    }
+
+    func toolProtocolVersion(for id: DroneConnectionID) -> DroneToolProtocolVersion {
+        negotiatedCapabilities[id]?.contains(DroneProtocol.toolsV2Capability) == true ? .v2 : .v1
+    }
+
+    func handleToolAttach(_ attach: DroneToolAttachBody, context: DroneToolRequestContext, connectionID: DroneConnectionID) async throws {
+        let lease = context.lease
+        guard (replayTasks[connectionID]?.count ?? 0) < DroneLimits.maxConcurrentJobs else {
+            throw DroneProtocolError.resourceLimit
+        }
+        guard replayTasks[connectionID]?[context.requestID] == nil else { throw DroneProtocolError.invalidIdentifier }
+        let protoVersion = toolProtocolVersion(for: connectionID)
+        let replay = try await tools.attach(attach, context: context, protocolVersion: protoVersion)
+        let storedScopeLease = DroneToolLease(
+            id: lease.id, controllerID: replay.storedControllerID, droneID: replay.storedDroneID,
+            jobID: lease.jobID, workspaceID: replay.storedWorkspaceID, expiresAt: lease.expiresAt
+        )
+        try DroneToolWorkerAuthorization.authorizeReplay(storedLease: storedScopeLease, requestingLease: lease)
+        try toolLeases.authorizeReplay(permission: replay.permission, lease: lease, now: Date().timeIntervalSince1970)
+        let attachedBody: DroneEnvelope.Body = if protoVersion == .v2, let attached = replay.attached {
+            .toolAttached(attached)
+        } else {
+            .empty
+        }
+        try await send(DroneEnvelope(
+            kind: .toolAttached, requestID: context.requestID, lease: lease,
+            idempotencyKey: context.idempotencyKey, body: attachedBody
+        ), on: connectionID)
+        trackReplay(context, operationID: attach.originalRequestID, on: connectionID) { worker in
+            for try await event in replay.events {
+                try Task.checkCancellation()
+                try worker.toolLeases.authorizeReplay(permission: replay.permission, lease: lease, now: Date().timeIntervalSince1970)
+                let response: DroneEnvelope = switch event {
+                case .output(let output):
+                    DroneEnvelope(kind: .toolOutput, requestID: replay.originalRequestID, lease: lease, idempotencyKey: replay.idempotencyKey, body: .toolOutput(output))
+                case .completed(let completion):
+                    DroneEnvelope(kind: .toolCompletion, requestID: replay.originalRequestID, lease: lease, idempotencyKey: replay.idempotencyKey, body: .toolCompletion(completion))
+                }
+                try await worker.send(response, on: connectionID)
+            }
+        }
+    }
+
+    func cancelReplayTasks(on connection: DroneConnectionID) {
+        guard let subscribers = replayTasks.removeValue(forKey: connection) else { return }
+        for task in subscribers.values { task.cancel() }
+    }
+
+    func trackReplay(
+        _ context: DroneToolRequestContext, operationID: UUID, on connection: DroneConnectionID,
+        deliver: @escaping @Sendable (isolated DroneWorkerService) async throws -> Void
+    ) {
+        replayTasks[connection, default: [:]][context.requestID] = Task {
+            defer {
+                replayTasks[connection]?.removeValue(forKey: context.requestID)
+                if replayTasks[connection]?.isEmpty == true { replayTasks.removeValue(forKey: connection) }
+            }
+            do {
+                try await deliver(self)
+            } catch {
+                guard !Task.isCancelled else { return }
+                try? await send(DroneEnvelope(
+                    kind: .error, requestID: operationID, body: .error(Self.makeErrorBody(error))
+                ), on: connection)
+            }
+        }
     }
 }
