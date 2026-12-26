@@ -729,7 +729,7 @@ extension DroneWorkerService {
     // rejects this ID, keeping local job handles separate from controller jobs.
     static let localJobOwner = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1))
 
-    func runLocalJob(params: [String: DroneJSON], operationID: String, bus: DroneEventBus) throws -> DroneJSON {
+    func runLocalJob(params: [String: DroneJSON], operationID: String, bus: DroneEventBus) async throws -> DroneJSON {
         guard case .array(let args) = params["argv"], !args.isEmpty, args.count <= 256,
               args.allSatisfy({ $0.text != nil }), let program = args.first?.text, !program.isEmpty,
               params["label"] == nil || (params["label"]?.text.map { !$0.isEmpty && $0.utf8.count <= 128 } ?? false)
@@ -765,7 +765,14 @@ extension DroneWorkerService {
                                               relativeDirectory: cwd, timeoutMilliseconds: Int(timeout))
         let request = DroneJobRequest(workspaceID: workspace, operation: .process(operation), environment: env,
                                       environmentReferences: refs.isEmpty ? nil : refs)
-        let snapshot = try jobs.createJob(DroneJobCreate(controllerID: Self.localJobOwner, idempotencyKey: operationID, request: request))
+        let create = DroneJobCreate(controllerID: Self.localJobOwner, idempotencyKey: operationID, request: request)
+        guard case .bool(let pty) = params["pty"] ?? .bool(false),
+              case .bool(let keepOpen) = params["keep_open"] ?? .bool(false) else { throw DroneWorkerError.invalidArguments }
+        if pty || keepOpen {
+            try DroneJobRequestValidator.validate(create, limits: DroneJobEngineLimits())
+            return try await runLocalPTY(create: create, operation: operation, params: params, keepOpen: keepOpen, bus: bus)
+        }
+        let snapshot = try jobs.createJob(create)
         let target = DroneTarget(kind: .job, uuid: snapshot.id.rawValue, label: params["label"]?.text)
         try registerTarget(target)
         Task { [jobs] in
@@ -779,6 +786,49 @@ extension DroneWorkerService {
             }
         }
         return Self.localJobResult(snapshot, target: target)
+    }
+
+    private func runLocalPTY(create: DroneJobCreate, operation: DroneProcessOperation, params: [String: DroneJSON], keepOpen: Bool, bus: DroneEventBus) async throws -> DroneJSON {
+        let request = create.request
+        let directory = try workspaces.resolve(operation.relativeDirectory, workspaceID: request.workspaceID)
+        var environment = try DroneJobEnvironment.make(requested: request.environment)
+        environment["TERM"] = environment["TERM"] ?? "xterm-256color"
+        let spawn: DroneSpawnEnvironment
+        if let refs = request.environmentReferences, !refs.isEmpty {
+            let store = secretStore
+            spawn = try await DroneSpawnEnvironmentBuilder().build(baseEnvironment: environment, environmentReferences: refs,
+                                                                   secretLookup: { try await store.readSecretAsync(name: $0) })
+        } else { spawn = DroneSpawnEnvironment(environment: environment, scrubber: .empty, injectedVariableNames: []) }
+        guard !machineGate.isDrainRequested, !stopping else { throw DroneControlErrorEnvelope(code: "draining", message: "Worker is draining", retryable: true) }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let fingerprint = Data(SHA256.hash(data: try encoder.encode(params))).base64EncodedString()
+        let scrubKey = UUID().uuidString
+        activeScrubbers.register(spawn.scrubber, for: scrubKey)
+        let launch = DroneLocalPTYLaunch(executable: operation.executablePath, arguments: operation.arguments, directory: directory,
+                                         environment: spawn.environment, fingerprint: fingerprint, timeout: .milliseconds(operation.timeoutMilliseconds), keepOpen: keepOpen)
+        do {
+            let body = DroneCreateBody(workspaceID: request.workspaceID, environment: [:], columns: 80, rows: 24)
+            let session = try await terminals.create(body, pairingID: Self.localJobOwner, idempotencyKey: create.idempotencyKey, localLaunch: launch)
+            let target = DroneTarget(kind: .term, uuid: session.sessionID.rawValue, label: params["label"]?.text)
+            do { try registerTarget(target) } catch {
+                try? await terminals.close(session.sessionID, pairingID: Self.localJobOwner)
+                throw error
+            }
+            let result: DroneJSON = .object(["id": .string(target.id), "state": .string("running")])
+            await bus.publish("job.changed", target: target.id, payload: result)
+            Task { [activeScrubbers, terminals] in
+                defer { activeScrubbers.remove(for: scrubKey) }
+                if let code = try? await terminals.waitLocalProcess(session.sessionID, owner: Self.localJobOwner) {
+                    await bus.publish("job.changed", target: target.id, payload: Self.localPTYResult(target, code: code))
+                }
+            }
+            return result
+        } catch { activeScrubbers.remove(for: scrubKey); throw error }
+    }
+
+    private static func localPTYResult(_ target: DroneTarget, code: Int32) -> DroneJSON {
+        .object(["id": .string(target.id), "state": .string(code == 0 ? "succeeded" : "failed"), "exit_code": .integer(Int64(code))])
     }
 
     func registerTarget(_ target: DroneTarget) throws {
@@ -817,6 +867,11 @@ extension DroneWorkerService {
 
     func waitLocalJob(selector: String) async throws -> DroneJSON {
         let target = try localTarget(selector)
+        if target.kind == .term {
+            let code = try await terminals.waitLocalProcess(DroneSessionID(rawValue: target.uuid), owner: Self.localJobOwner)
+            return Self.localPTYResult(target, code: code)
+        }
+        guard target.kind == .job else { throw DroneWorkerError.invalidArguments }
         let id = DroneJobID(rawValue: target.uuid)
         while true {
             try Task.checkCancellation()
