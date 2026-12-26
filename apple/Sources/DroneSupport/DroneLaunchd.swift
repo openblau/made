@@ -33,6 +33,7 @@ struct DroneLaunchd: DroneLaunchdManaging {
     }
 
     func bootstrap() throws {
+        DroneLaunchAgent.prepareCrashLog(paths: paths)
         guard try runLaunchd(["bootstrap", domain, paths.launchAgent.path]) == 0 else {
             throw DroneWorkerError.launchdUnavailable
         }
@@ -43,6 +44,7 @@ struct DroneLaunchd: DroneLaunchdManaging {
             throw DroneWorkerError.notInstalled
         }
         if try isLoaded {
+            DroneLaunchAgent.prepareCrashLog(paths: paths)
             guard try runLaunchd(["kickstart", service]) == 0 else {
                 throw DroneWorkerError.operationFailed
             }
@@ -225,6 +227,31 @@ private struct DroneInstallationSnapshot {
 }
 
 enum DroneLaunchAgent {
+    static func crashLogURL(paths: DronePaths) -> URL {
+        paths.logs.appendingPathComponent("droned-stderr.log")
+    }
+
+    static func prepareCrashLog(paths: DronePaths) {
+        try? DroneFileSystem.ensurePrivateDirectory(paths.logs)
+        let url = crashLogURL(paths: paths)
+        var info = stat()
+        if lstat(url.path, &info) == 0 {
+            guard (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == getuid() else { return }
+            if info.st_size > off_t(paths.logLimit) {
+                let keepBytes = max(1, min(paths.logLimit / 2, Int(info.st_size)))
+                if let handle = try? FileHandle(forReadingFrom: url) {
+                    try? handle.seek(toOffset: UInt64(max(0, Int64(info.st_size) - Int64(keepBytes))))
+                    let tail = (try? handle.read(upToCount: keepBytes)) ?? Data()
+                    try? handle.close()
+                    try? DroneFileSystem.writeAtomically(tail, to: url, mode: 0o600)
+                }
+            } else { try? DroneFileSystem.setMode(0o600, for: url) }
+        } else if errno == ENOENT {
+            let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+            if fd >= 0 { _ = Darwin.close(fd) }
+        }
+    }
+
     static func dictionary(paths: DronePaths) -> [String: Any] {
         var propertyList: [String: Any] = [
             "Label": paths.label,
@@ -233,10 +260,10 @@ enum DroneLaunchAgent {
             "KeepAlive": ["SuccessfulExit": false],
             "ThrottleInterval": 5,
             "ExitTimeOut": 10,
-            "ProcessType": "Background",
+            "ProcessType": "Standard",
             "WorkingDirectory": paths.root.path,
             "StandardOutPath": "/dev/null",
-            "StandardErrorPath": "/dev/null",
+            "StandardErrorPath": crashLogURL(paths: paths).path,
         ]
         if !paths.daemonEnvironment.isEmpty {
             propertyList["EnvironmentVariables"] = paths.daemonEnvironment
@@ -245,47 +272,41 @@ enum DroneLaunchAgent {
     }
 
     static func encode(paths: DronePaths) throws -> Data {
-        try PropertyListSerialization.data(
-            fromPropertyList: dictionary(paths: paths),
-            format: .xml,
-            options: 0
-        )
+        try PropertyListSerialization.data(fromPropertyList: dictionary(paths: paths), format: .xml, options: 0)
     }
 }
 
 enum DroneSignatureVerifier {
     static func verify(paths: DronePaths) -> Bool {
         [paths.installedCLI, paths.installedDaemon].allSatisfy { executable in
-            let status = try? DroneProcess.run(
+            (try? DroneProcess.run(
                 executable: URL(fileURLWithPath: "/usr/bin/codesign"),
-                arguments: ["--verify", "--strict", executable.path],
-                timeout: 10
-            )
-            return status == 0
+                arguments: ["--verify", "--strict", executable.path], timeout: 10
+            )) == 0
         }
     }
 }
 
 enum DroneProcess {
     static func run(executable: URL, arguments: [String], timeout: TimeInterval) throws -> Int32 {
+        guard timeout.isFinite, timeout >= 0 else { throw DroneWorkerError.processTimedOut }
         let process = Process()
-        process.executableURL = executable
-        process.arguments = arguments
+        process.executableURL = executable; process.arguments = arguments
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
+        let exited = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in exited.signal() }
         try process.run()
-
-        let deadline = Date().addingTimeInterval(timeout)
-        while process.isRunning {
-            if Date() >= deadline {
-                process.terminate()
-                usleep(100_000)
-                if process.isRunning { kill(process.processIdentifier, SIGKILL) }
-                process.waitUntilExit()
-                throw DroneWorkerError.processTimedOut
+        if exited.wait(timeout: .now() + timeout) == .timedOut {
+            process.terminate()
+            if exited.wait(timeout: .now() + 0.1) == .timedOut {
+                let pid = process.processIdentifier
+                if pid > 0 { _ = kill(pid, SIGKILL) }
+                _ = exited.wait(timeout: .now() + 2.0)
             }
-            usleep(10_000)
+            process.waitUntilExit()
+            throw DroneWorkerError.processTimedOut
         }
         process.waitUntilExit()
         return process.terminationStatus

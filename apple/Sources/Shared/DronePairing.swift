@@ -3,6 +3,9 @@ import Darwin
 import Foundation
 import Security
 
+@_silgen_name("flock")
+private func dronePairingFlock(_ fd: Int32, _ operation: Int32) -> Int32
+
 struct DronePeerID: Codable, Hashable, Sendable {
     let rawValue: UUID
 
@@ -182,39 +185,46 @@ struct DronePairingRequest: Identifiable, Equatable, Sendable {
 struct DronePairingAnnouncement: Equatable, Sendable {
     private static let marker = Data("BLAUDRONEPAIR1".utf8)
     private static let enrolledMarker = Data("BLAUDRONEPAIR2".utf8)
+    private static let rotatedMarker = Data("BLAUDRONEPAIR3".utf8)
     private static let identifierBytes = 36
     static let proofLength = 32
     static let byteCount = marker.count + 2 * NoiseIK.keyLength + identifierBytes
     static let enrolledByteCount = enrolledMarker.count + 2 * NoiseIK.keyLength + identifierBytes + proofLength
+    static let rotatedByteCount = rotatedMarker.count + 2 * NoiseIK.keyLength + identifierBytes + 2 * proofLength
 
     let publicKey: Curve25519.KeyAgreement.PublicKey
     let nonce: Data
     let senderID: DronePeerID
     let enrollmentProof: Data?
+    let rotationProof: Data?
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.publicKey.rawRepresentation == rhs.publicKey.rawRepresentation
             && lhs.nonce == rhs.nonce
             && lhs.senderID == rhs.senderID
             && lhs.enrollmentProof == rhs.enrollmentProof
+            && lhs.rotationProof == rhs.rotationProof
     }
 
     init(
         publicKey: Curve25519.KeyAgreement.PublicKey,
         nonce: Data,
         senderID: DronePeerID = DronePeerID(),
-        enrollmentProof: Data? = nil
+        enrollmentProof: Data? = nil,
+        rotationProof: Data? = nil
     ) {
         self.publicKey = publicKey
         self.nonce = nonce
         self.senderID = senderID
         self.enrollmentProof = enrollmentProof
+        self.rotationProof = rotationProof
     }
 
     static func make(
         localKey: Curve25519.KeyAgreement.PrivateKey,
         senderID: DronePeerID = DronePeerID(),
         enrollmentProof: Data? = nil,
+        rotationProof: Data? = nil,
         random: (Int) -> Data = randomBytes
     ) throws -> DronePairingAnnouncement {
         let nonce = random(NoiseIK.keyLength)
@@ -224,11 +234,18 @@ struct DronePairingAnnouncement: Equatable, Sendable {
         if let enrollmentProof, enrollmentProof.count != proofLength {
             throw DronePairingError.invalidAnnouncement
         }
+        if let rotationProof, rotationProof.count != proofLength {
+            throw DronePairingError.invalidAnnouncement
+        }
+        if rotationProof != nil, enrollmentProof == nil {
+            throw DronePairingError.invalidAnnouncement
+        }
         return DronePairingAnnouncement(
             publicKey: localKey.publicKey,
             nonce: nonce,
             senderID: senderID,
-            enrollmentProof: enrollmentProof
+            enrollmentProof: enrollmentProof,
+            rotationProof: rotationProof
         )
     }
 
@@ -237,7 +254,17 @@ struct DronePairingAnnouncement: Equatable, Sendable {
               publicKey.rawRepresentation.count == NoiseIK.keyLength
         else { throw DronePairingError.invalidAnnouncement }
         var data: Data
-        if let enrollmentProof {
+        if let enrollmentProof, let rotationProof {
+            guard enrollmentProof.count == Self.proofLength, rotationProof.count == Self.proofLength else {
+                throw DronePairingError.invalidAnnouncement
+            }
+            data = Self.rotatedMarker
+            data.append(publicKey.rawRepresentation)
+            data.append(nonce)
+            data.append(Data(senderID.rawValue.uuidString.utf8))
+            data.append(enrollmentProof)
+            data.append(rotationProof)
+        } else if let enrollmentProof {
             guard enrollmentProof.count == Self.proofLength else {
                 throw DronePairingError.invalidAnnouncement
             }
@@ -247,6 +274,7 @@ struct DronePairingAnnouncement: Equatable, Sendable {
             data.append(Data(senderID.rawValue.uuidString.utf8))
             data.append(enrollmentProof)
         } else {
+            guard rotationProof == nil else { throw DronePairingError.invalidAnnouncement }
             data = Self.marker
             data.append(publicKey.rawRepresentation)
             data.append(nonce)
@@ -257,13 +285,20 @@ struct DronePairingAnnouncement: Equatable, Sendable {
 
     static func decode(_ data: Data) throws -> DronePairingAnnouncement {
         let hasProof: Bool
+        let hasRotationProof: Bool
         let markerCount: Int
         if data.count == byteCount, data.starts(with: marker) {
             hasProof = false
+            hasRotationProof = false
             markerCount = marker.count
         } else if data.count == enrolledByteCount, data.starts(with: enrolledMarker) {
             hasProof = true
+            hasRotationProof = false
             markerCount = enrolledMarker.count
+        } else if data.count == rotatedByteCount, data.starts(with: rotatedMarker) {
+            hasProof = true
+            hasRotationProof = true
+            markerCount = rotatedMarker.count
         } else {
             throw DronePairingError.invalidAnnouncement
         }
@@ -274,7 +309,19 @@ struct DronePairingAnnouncement: Equatable, Sendable {
         let keyData = data.subdata(in: keyStart ..< nonceStart)
         let nonce = data.subdata(in: nonceStart ..< identifierStart)
         let identifier = String(decoding: data.subdata(in: identifierStart ..< identifierEnd), as: UTF8.self)
-        let proof = hasProof ? data.subdata(in: identifierEnd ..< data.count) : nil
+        let proof: Data?
+        let rotationProof: Data?
+        if hasRotationProof {
+            let proofEnd = identifierEnd + proofLength
+            proof = data.subdata(in: identifierEnd ..< proofEnd)
+            rotationProof = data.subdata(in: proofEnd ..< data.count)
+        } else if hasProof {
+            proof = data.subdata(in: identifierEnd ..< data.count)
+            rotationProof = nil
+        } else {
+            proof = nil
+            rotationProof = nil
+        }
         guard let key = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: keyData),
               let senderID = UUID(uuidString: identifier)
         else { throw DronePairingError.invalidPublicKey }
@@ -282,7 +329,8 @@ struct DronePairingAnnouncement: Equatable, Sendable {
             publicKey: key,
             nonce: nonce,
             senderID: DronePeerID(rawValue: senderID),
-            enrollmentProof: proof
+            enrollmentProof: proof,
+            rotationProof: rotationProof
         )
     }
 
@@ -324,32 +372,111 @@ struct DroneTrustedPeerPolicy: Sendable {
     let controllerID: DronePeerID
     let publicKey: Curve25519.KeyAgreement.PublicKey
     let enrollmentKey: Data?
+    let enrollmentTokenID: UUID?
+    let enrollmentExpiresAt: Date?
+    let hostBindingHash: Data?
 
     init(
         controllerID: DronePeerID,
         publicKey: Curve25519.KeyAgreement.PublicKey,
-        enrollmentKey: Data? = nil
+        enrollmentKey: Data? = nil,
+        enrollmentTokenID: UUID? = nil,
+        enrollmentExpiresAt: Date? = nil,
+        hostBindingHash: Data? = nil
     ) {
         self.controllerID = controllerID
         self.publicKey = publicKey
         self.enrollmentKey = enrollmentKey
+        self.enrollmentTokenID = enrollmentTokenID
+        self.enrollmentExpiresAt = enrollmentExpiresAt
+        self.hostBindingHash = hostBindingHash
     }
 }
 
 enum DroneFleetEnrollment {
     static let tokenPrefix = "blau-drone-enroll-v1:"
+    static let tokenV2Prefix = "blau-drone-enroll-v2:"
     static let tokenVersion: UInt8 = 1
+    static let tokenV2Version: UInt8 = 2
     static let enrollmentKeyLength = 32
     static let fleetTagHexLength = 16
+    static let defaultV2Lifetime: TimeInterval = 900
+    static let maximumV2Lifetime: TimeInterval = 24 * 60 * 60
     private static let tokenPayloadBytes = 1 + 16 + NoiseIK.keyLength + enrollmentKeyLength
+    private static let tokenV2UnboundPayloadBytes = 1 + 1 + 16 + NoiseIK.keyLength + 16 + 8 + enrollmentKeyLength
+    private static let tokenV2BoundPayloadBytes = tokenV2UnboundPayloadBytes + 32
+    private static let tokenV2FlagHostBound: UInt8 = 1 << 0
     private static let fleetTagDomain = Data("BLAUDRONEFLEET1".utf8)
+    private static let hostBindingDomain = Data("BLAUDRONEHOST1".utf8)
+    private static let enrollV2InfoDomain = Data("BLAUDRONEENROLL2".utf8)
     private static let initProofDomain = Data("BLAUDRONEPAIR2-INIT".utf8)
     private static let responseProofDomain = Data("BLAUDRONEPAIR2-RESP".utf8)
+    private static let rotationKeyDomain = Data("BLAUDRONEROTATE1-KEY".utf8)
+    private static let rotationProofDomain = Data("BLAUDRONEROTATE1-PROOF".utf8)
 
     struct TokenPayload: Equatable, Sendable {
+        let version: UInt8
         let controllerID: DronePeerID
         let controllerPublicKey: Data
         let enrollmentKey: Data
+        let tokenID: UUID?
+        let expiresAt: Date?
+        let hostBindingHash: Data?
+
+        init(
+            version: UInt8 = 1,
+            controllerID: DronePeerID,
+            controllerPublicKey: Data,
+            enrollmentKey: Data,
+            tokenID: UUID? = nil,
+            expiresAt: Date? = nil,
+            hostBindingHash: Data? = nil
+        ) {
+            self.version = version
+            self.controllerID = controllerID
+            self.controllerPublicKey = controllerPublicKey
+            self.enrollmentKey = enrollmentKey
+            self.tokenID = tokenID
+            self.expiresAt = expiresAt
+            self.hostBindingHash = hostBindingHash
+        }
+    }
+
+    static func hostBindingHash(for host: String) -> Data? {
+        var canonical = host.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        while canonical.hasSuffix(".") { canonical.removeLast() }
+        guard !canonical.isEmpty,
+              canonical.utf8.count <= 253,
+              canonical.unicodeScalars.allSatisfy({ $0.value >= 0x20 && $0.value != 0x7F })
+        else { return nil }
+        var input = hostBindingDomain
+        input.append(Data(canonical.utf8))
+        return Data(SHA256.hash(data: input))
+    }
+
+    static func deriveEnrollmentKey(
+        fleetMasterKey: Data,
+        tokenID: UUID,
+        hostBindingHash: Data? = nil
+    ) throws -> Data {
+        guard fleetMasterKey.count == enrollmentKeyLength else {
+            throw DronePairingError.invalidAnnouncement
+        }
+        if let hostBindingHash, hostBindingHash.count != 32 {
+            throw DronePairingError.invalidAnnouncement
+        }
+        var salt = Data()
+        salt.reserveCapacity(16)
+        withUnsafeBytes(of: tokenID.uuid) { salt.append(contentsOf: $0) }
+        var info = enrollV2InfoDomain
+        if let hostBindingHash { info.append(hostBindingHash) }
+        let derived = HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: SymmetricKey(data: fleetMasterKey),
+            salt: salt,
+            info: info,
+            outputByteCount: enrollmentKeyLength
+        )
+        return derived.withUnsafeBytes { Data($0) }
     }
 
     static func encodeToken(
@@ -366,47 +493,236 @@ enum DroneFleetEnrollment {
         withUnsafeBytes(of: controllerID.rawValue.uuid) { raw.append(contentsOf: $0) }
         raw.append(controllerPublicKey.rawRepresentation)
         raw.append(enrollmentKey)
-        let encoded = raw.base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "=", with: "")
-        return tokenPrefix + encoded
+        return tokenPrefix + encodeBase64URL(raw)
     }
 
-    static func decodeToken(_ rawToken: String) throws -> TokenPayload {
-        let trimmed = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix(tokenPrefix) else { throw DronePairingError.invalidAnnouncement }
-        var base64 = String(trimmed.dropFirst(tokenPrefix.count))
-            .replacingOccurrences(of: "-", with: "+")
-            .replacingOccurrences(of: "_", with: "/")
-        let remainder = base64.count % 4
-        if remainder != 0 {
-            base64.append(String(repeating: "=", count: 4 - remainder))
+    static func encodeV2Token(
+        controllerID: DronePeerID,
+        controllerPublicKey: Curve25519.KeyAgreement.PublicKey,
+        fleetMasterKey: Data,
+        tokenID: UUID = UUID(),
+        expiresAt: Date,
+        hostBinding: String? = nil
+    ) throws -> (token: String, derivedEnrollmentKey: Data, hostBindingHash: Data?) {
+        guard fleetMasterKey.count == enrollmentKeyLength,
+              controllerPublicKey.rawRepresentation.count == NoiseIK.keyLength
+        else { throw DronePairingError.invalidAnnouncement }
+        let rawExpiry = expiresAt.timeIntervalSince1970
+        guard rawExpiry.isFinite, rawExpiry > 0, rawExpiry <= Double(Int64.max) else {
+            throw DronePairingError.invalidAnnouncement
         }
-        guard let decoded = Data(base64Encoded: base64),
+        let expirySeconds = Int64(rawExpiry.rounded(.down))
+        guard expirySeconds > 0 else { throw DronePairingError.invalidAnnouncement }
+        let bindingHash: Data?
+        if let hostBinding {
+            guard let hashed = hostBindingHash(for: hostBinding) else {
+                throw DronePairingError.invalidAnnouncement
+            }
+            bindingHash = hashed
+        } else {
+            bindingHash = nil
+        }
+        let derivedKey = try deriveEnrollmentKey(
+            fleetMasterKey: fleetMasterKey,
+            tokenID: tokenID,
+            hostBindingHash: bindingHash
+        )
+        var raw = Data()
+        raw.reserveCapacity(bindingHash == nil ? tokenV2UnboundPayloadBytes : tokenV2BoundPayloadBytes)
+        raw.append(tokenV2Version)
+        raw.append(bindingHash == nil ? 0 : tokenV2FlagHostBound)
+        withUnsafeBytes(of: controllerID.rawValue.uuid) { raw.append(contentsOf: $0) }
+        raw.append(controllerPublicKey.rawRepresentation)
+        withUnsafeBytes(of: tokenID.uuid) { raw.append(contentsOf: $0) }
+        var bigExpiry = UInt64(bitPattern: expirySeconds).bigEndian
+        withUnsafeBytes(of: &bigExpiry) { raw.append(contentsOf: $0) }
+        raw.append(derivedKey)
+        if let bindingHash { raw.append(bindingHash) }
+        return (tokenV2Prefix + encodeBase64URL(raw), derivedKey, bindingHash)
+    }
+
+    static func decodeToken(
+        _ rawToken: String,
+        now: Date = Date(),
+        expectedHostBindings: [String]? = nil
+    ) throws -> TokenPayload {
+        let trimmed = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix(tokenV2Prefix) {
+            return try decodeV2Token(trimmed, now: now, expectedHostBindings: expectedHostBindings)
+        }
+        guard trimmed.hasPrefix(tokenPrefix),
+              let decoded = decodeBase64URL(String(trimmed.dropFirst(tokenPrefix.count))),
               decoded.count == tokenPayloadBytes,
               decoded[decoded.startIndex] == tokenVersion
         else { throw DronePairingError.invalidAnnouncement }
-        let uuidSlice = decoded.subdata(in: 1 ..< 17)
-        let uuidBytes: uuid_t = uuidSlice.withUnsafeBytes { bytes in
-            (
-                bytes[0], bytes[1], bytes[2], bytes[3],
-                bytes[4], bytes[5], bytes[6], bytes[7],
-                bytes[8], bytes[9], bytes[10], bytes[11],
-                bytes[12], bytes[13], bytes[14], bytes[15]
-            )
-        }
-        let controllerID = DronePeerID(rawValue: UUID(uuid: uuidBytes))
+        let controllerID = DronePeerID(rawValue: readUUID(decoded, at: 1))
         let pubKeyData = decoded.subdata(in: 17 ..< 49)
         let enrollmentKey = decoded.subdata(in: 49 ..< 81)
         guard (try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: pubKeyData)) != nil else {
             throw DronePairingError.invalidPublicKey
         }
         return TokenPayload(
+            version: tokenVersion,
             controllerID: controllerID,
             controllerPublicKey: pubKeyData,
             enrollmentKey: enrollmentKey
         )
+    }
+
+    static func decodeV2Token(
+        _ rawToken: String,
+        now: Date = Date(),
+        expectedHostBindings: [String]? = nil
+    ) throws -> TokenPayload {
+        let trimmed = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix(tokenV2Prefix),
+              let decoded = decodeBase64URL(String(trimmed.dropFirst(tokenV2Prefix.count))),
+              decoded.count == tokenV2UnboundPayloadBytes || decoded.count == tokenV2BoundPayloadBytes,
+              decoded[decoded.startIndex] == tokenV2Version
+        else { throw DronePairingError.invalidAnnouncement }
+        let flags = decoded[decoded.startIndex + 1]
+        guard (flags & ~tokenV2FlagHostBound) == 0 else {
+            throw DronePairingError.invalidAnnouncement
+        }
+        let hasHostBinding = (flags & tokenV2FlagHostBound) != 0
+        guard decoded.count == (hasHostBinding ? tokenV2BoundPayloadBytes : tokenV2UnboundPayloadBytes) else {
+            throw DronePairingError.invalidAnnouncement
+        }
+        let controllerID = DronePeerID(rawValue: readUUID(decoded, at: 2))
+        let pubKeyData = decoded.subdata(in: 18 ..< 50)
+        guard (try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: pubKeyData)) != nil else {
+            throw DronePairingError.invalidPublicKey
+        }
+        let tokenID = readUUID(decoded, at: 50)
+        let expirySeconds = readBEInt64(decoded, at: 66)
+        guard expirySeconds > 0 else { throw DronePairingError.invalidAnnouncement }
+        let expiresAt = Date(timeIntervalSince1970: TimeInterval(expirySeconds))
+        guard expiresAt > now else { throw DronePairingError.invalidAnnouncement }
+        let enrollmentKey = decoded.subdata(in: 74 ..< 106)
+        let bindingHash = hasHostBinding ? decoded.subdata(in: 106 ..< 138) : nil
+        if let bindingHash, let expectedHostBindings {
+            let matched = expectedHostBindings.contains { candidate in
+                guard let hash = hostBindingHash(for: candidate) else { return false }
+                return constantTimeEqual(bindingHash, hash)
+            }
+            guard matched else { throw DronePairingError.invalidAnnouncement }
+        }
+        return TokenPayload(
+            version: tokenV2Version,
+            controllerID: controllerID,
+            controllerPublicKey: pubKeyData,
+            enrollmentKey: enrollmentKey,
+            tokenID: tokenID,
+            expiresAt: expiresAt,
+            hostBindingHash: bindingHash
+        )
+    }
+
+    static func rotationProof(
+        priorWorkerStaticKey: Curve25519.KeyAgreement.PrivateKey,
+        controllerPublicKey: Curve25519.KeyAgreement.PublicKey,
+        controllerNonce: Data,
+        workerNonce: Data,
+        newWorkerPublicKey: Data,
+        controllerID: DronePeerID,
+        workerID: DronePeerID
+    ) throws -> Data {
+        guard controllerNonce.count == NoiseIK.keyLength,
+              workerNonce.count == NoiseIK.keyLength,
+              newWorkerPublicKey.count == NoiseIK.keyLength
+        else { throw DronePairingError.invalidAnnouncement }
+        let shared = try priorWorkerStaticKey.sharedSecretFromKeyAgreement(with: controllerPublicKey)
+        let salt = controllerNonce + workerNonce
+        let macKey = shared.hkdfDerivedSymmetricKey(
+            using: SHA256.self,
+            salt: salt,
+            sharedInfo: rotationKeyDomain,
+            outputByteCount: 32
+        )
+        var message = rotationProofDomain
+        message.append(controllerNonce)
+        message.append(workerNonce)
+        message.append(controllerPublicKey.rawRepresentation)
+        message.append(priorWorkerStaticKey.publicKey.rawRepresentation)
+        message.append(newWorkerPublicKey)
+        message.append(Data(controllerID.rawValue.uuidString.utf8))
+        message.append(Data(workerID.rawValue.uuidString.utf8))
+        return Data(HMAC<SHA256>.authenticationCode(for: message, using: macKey))
+    }
+
+    static func verifyRotationProof(
+        _ proof: Data,
+        controllerStaticKey: Curve25519.KeyAgreement.PrivateKey,
+        priorWorkerPublicKey: Curve25519.KeyAgreement.PublicKey,
+        controllerNonce: Data,
+        workerNonce: Data,
+        newWorkerPublicKey: Data,
+        controllerID: DronePeerID,
+        workerID: DronePeerID
+    ) -> Bool {
+        guard proof.count == DronePairingAnnouncement.proofLength,
+              controllerNonce.count == NoiseIK.keyLength,
+              workerNonce.count == NoiseIK.keyLength,
+              newWorkerPublicKey.count == NoiseIK.keyLength,
+              let shared = try? controllerStaticKey.sharedSecretFromKeyAgreement(with: priorWorkerPublicKey)
+        else { return false }
+        let salt = controllerNonce + workerNonce
+        let macKey = shared.hkdfDerivedSymmetricKey(
+            using: SHA256.self,
+            salt: salt,
+            sharedInfo: rotationKeyDomain,
+            outputByteCount: 32
+        )
+        var message = rotationProofDomain
+        message.append(controllerNonce)
+        message.append(workerNonce)
+        message.append(controllerStaticKey.publicKey.rawRepresentation)
+        message.append(priorWorkerPublicKey.rawRepresentation)
+        message.append(newWorkerPublicKey)
+        message.append(Data(controllerID.rawValue.uuidString.utf8))
+        message.append(Data(workerID.rawValue.uuidString.utf8))
+        let expected = Data(HMAC<SHA256>.authenticationCode(for: message, using: macKey))
+        return constantTimeEqual(proof, expected)
+    }
+
+    private static func encodeBase64URL(_ data: Data) -> String {
+        data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
+    private static func decodeBase64URL(_ raw: String) -> Data? {
+        guard !raw.isEmpty else { return nil }
+        var base64 = raw
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let remainder = base64.count % 4
+        if remainder == 1 { return nil }
+        if remainder != 0 {
+            base64.append(String(repeating: "=", count: 4 - remainder))
+        }
+        return Data(base64Encoded: base64)
+    }
+
+    private static func readUUID(_ data: Data, at offset: Int) -> UUID {
+        let base = data.startIndex + offset
+        let uuidBytes: uuid_t = (
+            data[base], data[base + 1], data[base + 2], data[base + 3],
+            data[base + 4], data[base + 5], data[base + 6], data[base + 7],
+            data[base + 8], data[base + 9], data[base + 10], data[base + 11],
+            data[base + 12], data[base + 13], data[base + 14], data[base + 15]
+        )
+        return UUID(uuid: uuidBytes)
+    }
+
+    private static func readBEInt64(_ data: Data, at offset: Int) -> Int64 {
+        let base = data.startIndex + offset
+        var value: UInt64 = 0
+        for index in 0 ..< 8 {
+            value = (value << 8) | UInt64(data[base + index])
+        }
+        return Int64(bitPattern: value)
     }
 
     static func fleetTag(for enrollmentKey: Data) -> String? {
@@ -585,13 +901,20 @@ final class DroneFilePairingStorage: PairingSecretStoring, @unchecked Sendable {
     func read(account: String) throws -> Data? {
         try lock.withLock {
             let fileURL = try resolvedURL(for: account)
-            if let data = try readPrivateFileIfPresent(at: fileURL) {
-                return data
+            let directory = fileURL.deletingLastPathComponent()
+            if try verifyPrivateDirectoryIfPresent(directory) {
+                if let data = try withFileLock(in: directory, exclusive: false, body: {
+                    try readPrivateFileIfPresentUnlocked(at: fileURL)
+                }) {
+                    return data
+                }
             }
             guard let legacyFallback, !hasMigrationMarker() else { return nil }
             guard let migrated = try legacyFallback.read(account: account) else { return nil }
-            try ensurePrivateDirectory(fileURL.deletingLastPathComponent())
-            try writePrivateFileAtomically(migrated, to: fileURL)
+            try ensurePrivateDirectory(directory)
+            try withFileLock(in: directory, exclusive: true) {
+                try writePrivateFileAtomicallyUnlocked(migrated, to: fileURL)
+            }
             return migrated
         }
     }
@@ -600,15 +923,23 @@ final class DroneFilePairingStorage: PairingSecretStoring, @unchecked Sendable {
         guard data.count <= Self.maxRecordBytes else { throw DronePairingError.invalidIdentity }
         try lock.withLock {
             let fileURL = try resolvedURL(for: account)
-            try ensurePrivateDirectory(fileURL.deletingLastPathComponent())
-            try writePrivateFileAtomically(data, to: fileURL)
+            let directory = fileURL.deletingLastPathComponent()
+            try ensurePrivateDirectory(directory)
+            try withFileLock(in: directory, exclusive: true) {
+                try writePrivateFileAtomicallyUnlocked(data, to: fileURL)
+            }
         }
     }
 
     func delete(account: String) throws {
         try lock.withLock {
             let fileURL = try resolvedURL(for: account)
-            try deletePrivateFileIfPresent(at: fileURL)
+            let directory = fileURL.deletingLastPathComponent()
+            if try verifyPrivateDirectoryIfPresent(directory) {
+                try withFileLock(in: directory, exclusive: true) {
+                    try deletePrivateFileIfPresentUnlocked(at: fileURL)
+                }
+            }
             if let legacyFallback {
                 try? legacyFallback.delete(account: account)
             }
@@ -637,13 +968,18 @@ final class DroneFilePairingStorage: PairingSecretStoring, @unchecked Sendable {
             for account in accounts {
                 do {
                     let fileURL = try resolvedURL(for: account)
-                    if let existing = try readPrivateFileIfPresent(at: fileURL) {
+                    let directory = fileURL.deletingLastPathComponent()
+                    try ensurePrivateDirectory(directory)
+                    if let existing = try withFileLock(in: directory, exclusive: false, body: {
+                        try readPrivateFileIfPresentUnlocked(at: fileURL)
+                    }) {
                         if account == pairingStore.indexAccount { indexData = existing }
                         continue
                     }
                     if let legacyData = try legacyFallback.read(account: account) {
-                        try ensurePrivateDirectory(fileURL.deletingLastPathComponent())
-                        try writePrivateFileAtomically(legacyData, to: fileURL)
+                        try withFileLock(in: directory, exclusive: true) {
+                            try writePrivateFileAtomicallyUnlocked(legacyData, to: fileURL)
+                        }
                         if account == pairingStore.indexAccount { indexData = legacyData }
                     }
                 } catch {
@@ -655,10 +991,16 @@ final class DroneFilePairingStorage: PairingSecretStoring, @unchecked Sendable {
                     let account = pairingStore.account(for: peerID)
                     do {
                         let fileURL = try resolvedURL(for: account)
-                        if try readPrivateFileIfPresent(at: fileURL) != nil { continue }
+                        let directory = fileURL.deletingLastPathComponent()
+                        try ensurePrivateDirectory(directory)
+                        let alreadyPresent = try withFileLock(in: directory, exclusive: false) {
+                            try readPrivateFileIfPresentUnlocked(at: fileURL) != nil
+                        }
+                        if alreadyPresent { continue }
                         if let legacyData = try legacyFallback.read(account: account) {
-                            try ensurePrivateDirectory(fileURL.deletingLastPathComponent())
-                            try writePrivateFileAtomically(legacyData, to: fileURL)
+                            try withFileLock(in: directory, exclusive: true) {
+                                try writePrivateFileAtomicallyUnlocked(legacyData, to: fileURL)
+                            }
                         }
                     } catch {
                         allSucceeded = false
@@ -674,14 +1016,22 @@ final class DroneFilePairingStorage: PairingSecretStoring, @unchecked Sendable {
 
     private func hasMigrationMarker() -> Bool {
         let marker = pairingsDirectory.appendingPathComponent(Self.migrationMarkerName)
+        let fd = Darwin.open(marker.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { _ = Darwin.close(fd) }
         var info = stat()
-        return lstat(marker.path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFREG && info.st_uid == getuid()
+        return Darwin.fstat(fd, &info) == 0
+            && (info.st_mode & S_IFMT) == S_IFREG
+            && info.st_uid == getuid()
+            && info.st_mode & 0o077 == 0
     }
 
     private func writeMigrationMarker() throws {
         try ensurePrivateDirectory(pairingsDirectory)
         let marker = pairingsDirectory.appendingPathComponent(Self.migrationMarkerName)
-        try writePrivateFileAtomically(Data("v1\n".utf8), to: marker)
+        try withFileLock(in: pairingsDirectory, exclusive: true) {
+            try writePrivateFileAtomicallyUnlocked(Data("v1\n".utf8), to: marker)
+        }
     }
 
     private func resolvedURL(for account: String) throws -> URL {
@@ -702,68 +1052,175 @@ final class DroneFilePairingStorage: PairingSecretStoring, @unchecked Sendable {
         return directory.appendingPathComponent("\(account).bin")
     }
 
-    private func ensurePrivateDirectory(_ directory: URL) throws {
+    private func verifyPrivateDirectoryIfPresent(_ directory: URL) throws -> Bool {
+        let fd = Darwin.open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0 {
+            if errno == ENOENT { return false }
+            throw DronePairingError.invalidIdentity
+        }
+        defer { _ = Darwin.close(fd) }
         var info = stat()
-        if lstat(directory.path, &info) == 0 {
-            guard (info.st_mode & S_IFMT) == S_IFDIR,
+        guard Darwin.fstat(fd, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFDIR,
+              info.st_uid == getuid(),
+              info.st_mode & 0o077 == 0
+        else { throw DronePairingError.invalidIdentity }
+        return true
+    }
+
+    private func ensurePrivateDirectory(_ directory: URL) throws {
+        let existingFD = Darwin.open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if existingFD >= 0 {
+            defer { _ = Darwin.close(existingFD) }
+            var info = stat()
+            guard Darwin.fstat(existingFD, &info) == 0,
+                  (info.st_mode & S_IFMT) == S_IFDIR,
                   info.st_uid == getuid(),
                   info.st_mode & 0o077 == 0
             else { throw DronePairingError.invalidIdentity }
             if info.st_mode & 0o7777 != 0o700 {
-                guard chmod(directory.path, 0o700) == 0 else { throw DronePairingError.invalidIdentity }
+                guard Darwin.fchmod(existingFD, 0o700) == 0 else { throw DronePairingError.invalidIdentity }
             }
             return
         }
         guard errno == ENOENT else { throw DronePairingError.invalidIdentity }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        guard chmod(directory.path, 0o700) == 0 else { throw DronePairingError.invalidIdentity }
-        try ensurePrivateDirectory(directory)
+        let createdFD = Darwin.open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        guard createdFD >= 0 else { throw DronePairingError.invalidIdentity }
+        defer { _ = Darwin.close(createdFD) }
+        var info = stat()
+        guard Darwin.fstat(createdFD, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFDIR,
+              info.st_uid == getuid(),
+              Darwin.fchmod(createdFD, 0o700) == 0
+        else { throw DronePairingError.invalidIdentity }
     }
 
-    private func readPrivateFileIfPresent(at url: URL) throws -> Data? {
+    private func withFileLock<T>(
+        in directory: URL,
+        exclusive: Bool,
+        body: () throws -> T
+    ) throws -> T {
+        let lockURL = directory.appendingPathComponent(".storage.lock")
+        let fd = Darwin.open(lockURL.path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else { throw DronePairingError.invalidIdentity }
+        defer { _ = Darwin.close(fd) }
         var info = stat()
-        guard lstat(url.path, &info) == 0 else {
+        guard Darwin.fstat(fd, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_uid == getuid(),
+              Darwin.fchmod(fd, 0o600) == 0
+        else { throw DronePairingError.invalidIdentity }
+        let operation = exclusive ? LOCK_EX : LOCK_SH
+        while dronePairingFlock(fd, operation) != 0 {
+            if errno == EINTR { continue }
+            throw DronePairingError.invalidIdentity
+        }
+        defer { _ = dronePairingFlock(fd, LOCK_UN) }
+        return try body()
+    }
+
+    private func readPrivateFileIfPresentUnlocked(at url: URL) throws -> Data? {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0 {
             if errno == ENOENT { return nil }
             throw DronePairingError.invalidIdentity
         }
-        guard (info.st_mode & S_IFMT) == S_IFREG,
+        defer { _ = Darwin.close(fd) }
+        var info = stat()
+        guard Darwin.fstat(fd, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFREG,
               info.st_uid == getuid(),
               info.st_mode & 0o077 == 0,
               info.st_size >= 0,
-              info.st_size <= Self.maxRecordBytes
+              info.st_size <= Int64(Self.maxRecordBytes)
         else { throw DronePairingError.invalidIdentity }
-        let data = try Data(contentsOf: url)
-        guard data.count <= Self.maxRecordBytes else { throw DronePairingError.invalidIdentity }
-        return data
+        var data = Data()
+        data.reserveCapacity(min(Int(info.st_size), Self.maxRecordBytes))
+        var buffer = [UInt8](repeating: 0, count: 8_192)
+        while true {
+            let remaining = Self.maxRecordBytes - data.count + 1
+            let readSize = min(buffer.count, remaining)
+            let bytesRead = buffer.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.read(fd, base, readSize)
+            }
+            if bytesRead > 0 {
+                guard data.count + bytesRead <= Self.maxRecordBytes else {
+                    throw DronePairingError.invalidIdentity
+                }
+                data.append(contentsOf: buffer.prefix(bytesRead))
+            } else if bytesRead == 0 {
+                return data
+            } else if errno == EINTR {
+                continue
+            } else {
+                throw DronePairingError.invalidIdentity
+            }
+        }
     }
 
-    private func writePrivateFileAtomically(_ data: Data, to url: URL) throws {
-        let temporary = url.deletingLastPathComponent()
+    private func writePrivateFileAtomicallyUnlocked(_ data: Data, to url: URL) throws {
+        let parentDir = url.deletingLastPathComponent()
+        let temporary = parentDir
             .appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
-        guard FileManager.default.createFile(atPath: temporary.path, contents: data) else {
-            throw DronePairingError.invalidIdentity
-        }
+        var fd = Darwin.open(
+            temporary.path,
+            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+            0o600
+        )
+        guard fd >= 0 else { throw DronePairingError.invalidIdentity }
         do {
-            guard chmod(temporary.path, 0o600) == 0,
-                  rename(temporary.path, url.path) == 0
-            else { throw DronePairingError.invalidIdentity }
+            guard Darwin.fchmod(fd, 0o600) == 0 else { throw DronePairingError.invalidIdentity }
+            if !data.isEmpty {
+                try data.withUnsafeBytes { bytes in
+                    guard let base = bytes.baseAddress else { throw DronePairingError.invalidIdentity }
+                    var written = 0
+                    while written < data.count {
+                        let count = Darwin.write(fd, base.advanced(by: written), data.count - written)
+                        if count < 0, errno == EINTR { continue }
+                        guard count > 0 else { throw DronePairingError.invalidIdentity }
+                        written += count
+                    }
+                }
+            }
+            guard Darwin.fsync(fd) == 0 else { throw DronePairingError.invalidIdentity }
+            let closed = Darwin.close(fd)
+            fd = -1
+            guard closed == 0, Darwin.rename(temporary.path, url.path) == 0 else {
+                throw DronePairingError.invalidIdentity
+            }
+            let dirFD = Darwin.open(parentDir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            if dirFD >= 0 {
+                defer { _ = Darwin.close(dirFD) }
+                _ = Darwin.fsync(dirFD)
+            }
         } catch {
-            try? FileManager.default.removeItem(at: temporary)
+            if fd >= 0 { _ = Darwin.close(fd) }
+            _ = Darwin.unlink(temporary.path)
             throw error
         }
     }
 
-    private func deletePrivateFileIfPresent(at url: URL) throws {
-        var info = stat()
-        guard lstat(url.path, &info) == 0 else {
+    private func deletePrivateFileIfPresentUnlocked(at url: URL) throws {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        if fd < 0 {
             if errno == ENOENT { return }
             throw DronePairingError.invalidIdentity
         }
-        guard (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == getuid() else {
+        var info = stat()
+        let valid = Darwin.fstat(fd, &info) == 0
+            && (info.st_mode & S_IFMT) == S_IFREG
+            && info.st_uid == getuid()
+        _ = Darwin.close(fd)
+        guard valid else { throw DronePairingError.invalidIdentity }
+        guard Darwin.unlink(url.path) == 0 || errno == ENOENT else {
             throw DronePairingError.invalidIdentity
         }
-        guard unlink(url.path) == 0 || errno == ENOENT else {
-            throw DronePairingError.invalidIdentity
+        let dirFD = Darwin.open(url.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        if dirFD >= 0 {
+            defer { _ = Darwin.close(dirFD) }
+            _ = Darwin.fsync(dirFD)
         }
     }
 }

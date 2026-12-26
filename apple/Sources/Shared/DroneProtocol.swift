@@ -24,6 +24,7 @@ enum DroneProtocol {
     static let heartbeatIntervalSeconds: TimeInterval = 10
     static let heartbeatTimeoutSeconds: TimeInterval = 30
     static let fleetCapability = "fleet.v1"
+    static let leasesCapability = "leases.v1"
     static let agentCapability = "agent.v1"
     /// Programs with plain stdin and stdout; see `DroneCreateBody.pipe`.
     static let pipeCapability = "pipe.v1"
@@ -35,6 +36,7 @@ enum DroneProtocol {
         "tools.v1",
         "binary.v1",
         "fleet.v1",
+        "leases.v1",
         "pipe.v1",
         "pipe.v2",
     ]
@@ -216,22 +218,6 @@ struct DroneCreateBody: Codable, Equatable, Sendable {
     }
 }
 
-struct DroneActivityBody: Codable, Equatable, Sendable {
-    let command: String
-    let shellPID: Int32
-    let isIdle: Bool
-    let lastOutputTimestamp: Double?
-}
-
-struct DroneWorkingDirectoryBody: Codable, Equatable, Sendable {
-    let path: String
-}
-
-struct DroneResizeBody: Codable, Equatable, Sendable {
-    let columns: UInt16
-    let rows: UInt16
-}
-
 struct DroneOutputBody: Codable, Equatable, Sendable {
     let sequence: UInt64
     let offset: UInt64
@@ -290,8 +276,6 @@ struct DroneHeartbeatBody: Codable, Equatable, Sendable {
     }
 }
 
-struct DroneEmptyBody: Codable, Equatable, Sendable {}
-
 enum DroneMessageKind: String, Codable, Sendable {
     case create
     case created
@@ -337,6 +321,10 @@ enum DroneMessageKind: String, Codable, Sendable {
     case benchmarkProbe
     case benchmarkAck
     case harvestReady
+    case requestToolLease
+    case toolLeaseGranted
+    case revokeLease
+    case leaseRevoked
 }
 
 enum DroneProtocolError: Error, Equatable {
@@ -382,6 +370,9 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case benchmarkProbe(DroneBenchmarkProbeRequest)
         case benchmarkAck(DroneBenchmarkProbeAck)
         case harvestReady(DroneHarvestArtifact)
+        case requestToolLease(DroneToolLeaseRequestBody)
+        case toolLeaseGranted(DroneToolLeaseGrantedBody)
+        case revokeLease(DroneToolLeaseRevokeBody)
     }
 
     let version: UInt16
@@ -458,17 +449,15 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
             body = .benchmarkProbe(try container.decode(DroneBenchmarkProbeRequest.self, forKey: .body))
         case .benchmarkAck: body = .benchmarkAck(try container.decode(DroneBenchmarkProbeAck.self, forKey: .body))
         case .harvestReady: body = .harvestReady(try container.decode(DroneHarvestArtifact.self, forKey: .body))
+        case .requestToolLease: body = .requestToolLease(try container.decode(DroneToolLeaseRequestBody.self, forKey: .body))
+        case .toolLeaseGranted: body = .toolLeaseGranted(try container.decode(DroneToolLeaseGrantedBody.self, forKey: .body))
+        case .revokeLease: body = .revokeLease(try container.decode(DroneToolLeaseRevokeBody.self, forKey: .body))
         case .heartbeat:
-            let heartbeatContainer = try container.nestedContainer(
-                keyedBy: DroneHeartbeatBody.CodingKeys.self,
-                forKey: .body
-            )
-            body = heartbeatContainer.allKeys.isEmpty
-                ? .empty
-                : .heartbeat(try container.decode(DroneHeartbeatBody.self, forKey: .body))
+            let heartbeatContainer = try container.nestedContainer(keyedBy: DroneHeartbeatBody.CodingKeys.self, forKey: .body)
+            body = heartbeatContainer.allKeys.isEmpty ? .empty : .heartbeat(try container.decode(DroneHeartbeatBody.self, forKey: .body))
         case .created, .attached, .detached, .closed, .cancelled, .reconnected,
              .detach, .close, .cancel, .resync, .activity, .workingDirectory,
-             .ack, .toolAccepted, .toolCancelled, .toolAttached:
+             .ack, .toolAccepted, .toolCancelled, .toolAttached, .leaseRevoked:
             _ = try container.decode(DroneEmptyBody.self, forKey: .body)
             body = .empty
         }
@@ -510,6 +499,9 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case .benchmarkProbe(let value): try container.encode(value, forKey: .body)
         case .benchmarkAck(let value): try container.encode(value, forKey: .body)
         case .harvestReady(let value): try container.encode(value, forKey: .body)
+        case .requestToolLease(let value): try container.encode(value, forKey: .body)
+        case .toolLeaseGranted(let value): try container.encode(value, forKey: .body)
+        case .revokeLease(let value): try container.encode(value, forKey: .body)
         }
     }
 
@@ -627,6 +619,8 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
              .toolAccepted, .toolOutput, .toolCompletion, .toolCancel, .toolCancelled,
              .toolAttach, .toolAttached, .toolSync, .toolSyncChunkAck, .toolSyncResult:
             try validateTool()
+        case .requestToolLease, .toolLeaseGranted, .revokeLease, .leaseRevoked:
+            try validateLeaseBroker()
         }
     }
 
@@ -1199,20 +1193,13 @@ struct DroneControllerPermissions: OptionSet, Sendable {
 }
 
 enum DroneAuthorization {
-    static let allowedEnvironmentNames: Set<String> = [
-        "HOME", "LANG", "LC_ALL", "PATH", "TERM", "COLORTERM", "TMPDIR",
-    ]
+    static var allowedEnvironmentNames: Set<String> {
+        DroneEnvironmentPolicy.allowedStandardEnvironmentNames
+    }
 
-    static let forbiddenSecretEnvironmentNames: Set<String> = [
-        "PATH", "HOME", "SHELL", "USER", "LOGNAME", "TMPDIR", "IFS", "ENV",
-        "BASH_ENV", "ZDOTDIR", "CDPATH", "SHELLOPTS", "PS4",
-        "GIT_SSH", "GIT_SSH_COMMAND", "GIT_EXTERNAL_DIFF",
-        "GIT_ASKPASS", "SSH_ASKPASS", "GIT_EXEC_PATH", "GIT_TEMPLATE_DIR",
-        "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
-        "NODE_OPTIONS", "PYTHONSTARTUP", "PYTHONPATH", "PYTHONHOME",
-        "RUBYOPT", "RUBYLIB", "PERL5OPT", "PERL5LIB",
-        "JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "OPENSSL_CONF", "GCONV_PATH",
-    ]
+    static var forbiddenSecretEnvironmentNames: Set<String> {
+        DroneEnvironmentPolicy.forbiddenSecretEnvironmentNames
+    }
 
     static func validateEnvironment(_ environment: [String: String]) throws {
         guard environment.count <= DroneLimits.maxEnvironmentEntries else {
@@ -1240,33 +1227,17 @@ enum DroneAuthorization {
     }
 
     static func isValidSecretEnvironmentName(_ name: String) -> Bool {
-        let bytes = Array(name.utf8)
-        guard (1 ... DroneLimits.maxEnvironmentNameBytes).contains(bytes.count),
-              let first = bytes.first,
-              (65 ... 90).contains(first) || first == 95
-        else { return false }
-        guard bytes.allSatisfy({
-            (65 ... 90).contains($0) || (48 ... 57).contains($0) || $0 == 95
-        }) else { return false }
-        guard !allowedEnvironmentNames.contains(name),
-              !forbiddenSecretEnvironmentNames.contains(name),
-              !name.hasPrefix("DYLD_"),
-              !name.hasPrefix("LD_"),
-              !name.hasPrefix("MALLOC_"),
-              !name.hasPrefix("BASH_FUNC_")
-        else { return false }
-        return true
+        DroneEnvironmentPolicy.isValidSecretEnvironmentVariableName(
+            name,
+            maxBytes: DroneLimits.maxEnvironmentNameBytes
+        )
     }
 
     static func isValidSecretReferenceName(_ reference: String) -> Bool {
-        let bytes = Array(reference.utf8)
-        guard (1 ... DroneLimits.maxSecretReferenceNameBytes).contains(bytes.count),
-              let first = bytes.first,
-              isASCIIAlphaNum(first)
-        else { return false }
-        return bytes.allSatisfy {
-            isASCIIAlphaNum($0) || $0 == 46 || $0 == 45 || $0 == 95
-        } && !reference.contains("..")
+        DroneEnvironmentPolicy.isValidSecretReferenceName(
+            reference,
+            maxBytes: DroneLimits.maxSecretReferenceNameBytes
+        )
     }
 
     static func validateCreateFields(_ create: DroneCreateBody) throws {

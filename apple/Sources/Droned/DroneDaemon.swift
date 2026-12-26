@@ -78,24 +78,51 @@ final class DroneDaemon {
             let identity = DroneMachineIdentity.current(configuredName: paths.displayName)
             let bonjourID = try bonjourInstanceID(identity: identity)
             let fleetTag = DroneTrustedControllerStore(paths: paths).primaryFleetTag()
+            let portPlan = Self.resolveListenPort(configuredPort: paths.listenPort)
+            if portPlan.fellBackFromDefault {
+                log.record("listener.default_port_\(DroneTransportDefaults.defaultListenPort)_occupied.fallback_ephemeral")
+            }
             let bonjourMetadata = DroneBonjourMetadata(
                 displayName: identity.displayName,
                 hostName: identity.hostName,
                 hardwareModel: identity.hardwareModel,
                 processor: identity.processor,
-                fleetTag: fleetTag
+                fleetTag: fleetTag,
+                boundPort: portPlan.port > 0 ? portPlan.port : nil
             )
-            let listenPort = paths.listenPort ?? 0
             Task {
                 await workerService.start(
-                    port: listenPort,
+                    port: portPlan.port,
                     bonjourInstanceID: bonjourID,
                     bonjourMetadata: bonjourMetadata
                 )
             }
         }
+        Task.detached(priority: .utility) { [log] in
+            for warning in Self.startupMTUWarnings() {
+                log.record(warning.warningLogEvent)
+            }
+        }
         log.record("daemon.started")
         CFRunLoopRun()
+    }
+
+    static func resolveListenPort(
+        configuredPort: UInt16?,
+        defaultPort: UInt16 = DroneTransportDefaults.defaultListenPort,
+        isPortAvailable: (UInt16) -> Bool = DroneTransportPolicy.canBindTCPPort
+    ) -> (port: UInt16, fellBackFromDefault: Bool) {
+        DroneTransportPolicy.resolveListenPort(
+            configuredPort: configuredPort,
+            defaultPort: defaultPort,
+            isPortAvailable: isPortAvailable
+        )
+    }
+
+    static func startupMTUWarnings(
+        samples: [DroneInterfaceMTUSample] = DroneInterfaceMTUInspector.activeLANAndTunnelInterfaces()
+    ) -> [DroneInterfaceMTUSample] {
+        DroneInterfaceMTUInspector.lowMTUWarnings(from: samples)
     }
 
     func startControlListener() throws {
@@ -168,6 +195,7 @@ final class DroneDaemon {
                 let request = try JSONDecoder().decode(DroneControlRequest.self, from: data)
                 try request.validate()
                 var lease: DroneControlToolLease?
+                var revokedSecretCount: Int?
                 var benchmarkSummary: DroneControlBenchmarkSummary?
                 var includeSecretReferences = false
                 switch request.command {
@@ -198,22 +226,22 @@ final class DroneDaemon {
                     includeSecretReferences = true
                 case "secrets-remove":
                     guard let secretName = request.secretName else { throw DroneWorkerError.invalidArguments }
-                    try secretStore.deleteSecret(name: secretName)
+                    try await secretStore.deleteSecretAsync(name: secretName)
                     log.record("secrets.removed")
                     includeSecretReferences = true
                 case "secrets-verify":
                     if let secretName = request.secretName {
-                        _ = try secretStore.verifySecret(name: secretName)
+                        _ = try await secretStore.verifySecretAsync(name: secretName)
                     } else {
-                        _ = try secretStore.verifyAllSecrets()
+                        _ = try await secretStore.verifyAllSecretsAsync()
                     }
                     log.record("secrets.verified")
                     includeSecretReferences = true
                 case "secrets-revoke":
                     if let secretName = request.secretName {
-                        try secretStore.deleteSecret(name: secretName)
+                        try await secretStore.deleteSecretAsync(name: secretName)
                     } else {
-                        _ = try secretStore.revokeAllSecrets()
+                        _ = try await secretStore.revokeAllSecretsAsync()
                     }
                     log.record("secrets.revoked")
                     includeSecretReferences = true
@@ -236,7 +264,9 @@ final class DroneDaemon {
                     await workerService.resolvePairing(requestID: requestID, approved: false)
                 case "grant", "revoke-grants", "grant-tools", "revoke":
                     guard let workerService else { throw DroneWorkerError.invalidResponse }
-                    lease = try await workerService.ownerControl(request)
+                    let result = try await workerService.ownerControl(request)
+                    lease = result.toolLease
+                    revokedSecretCount = result.revokedSecretCount
                 case "reload-trusted":
                     if let workerService {
                         let identity = DroneMachineIdentity.current(configuredName: paths.displayName)
@@ -252,6 +282,7 @@ final class DroneDaemon {
                 let health = await workerService?.healthSnapshot(allowCachedProbe: request.command == "controllers")
                 var status = DroneControlResponse(paths: paths, workerHealth: health)
                 status.toolLease = lease
+                status.revokedSecretCount = revokedSecretCount
                 let machineSnapshot = await workerService?.machineStateSnapshot() ?? machineGate.snapshot()
                 status.machineStatus = machineSnapshot.status
                 status.drainRequested = machineSnapshot.drainRequested
@@ -296,7 +327,7 @@ final class DroneDaemon {
 
     private func bonjourInstanceID(identity: DroneMachineIdentity) throws -> String {
         let url = paths.configuration.appendingPathComponent("bonjour-id")
-        if let data = try? Data(contentsOf: url),
+        if let data = try? DroneFileSystem.readPrivateRegularFile(at: url, maxBytes: 128, requirePrivateMode: false),
            let identifier = String(data: data, encoding: .utf8),
            (16 ... 64).contains(identifier.utf8.count) {
             return identifier

@@ -492,6 +492,39 @@ final class TerminalSessionTests: XCTestCase {
         )
         XCTAssertFalse(session is LocalTerminalSession)
     }
+
+    func testRemoteSessionSanitizesControlSequencesWhilePreservingWireCursorAndSplitUTF8() async throws {
+        let droneID = UUID()
+        let remoteID = UUID()
+        let client = TerminalFakeDroneClient(droneID: droneID, remoteID: remoteID)
+        let identity = TerminalSessionIdentity(
+            paneID: UUID(),
+            ownership: TerminalDestination.drone(droneID: droneID).ownership,
+            generation: 1
+        )
+        let session = DroneTerminalSession(identity: identity, remoteSessionID: remoteID, client: client)
+        _ = try await session.restore(workingDirectory: nil)
+
+        let rawCollected = TerminalRawDataCollector()
+        session.setRawOutputHandler { rawCollected.append($0) }
+
+        // Chunk 0: starts an OSC 52 read query split across chunk 0 and chunk 1, plus OSC 7 and safe SGR.
+        let chunk0 = Data("\u{1B}[32mok\u{1B}]52;c;".utf8)
+        let chunk1 = Data("?\u{1B}\\\u{1B}]7;file:///etc\u{07}\u{1B}[6n".utf8)
+        // Chunk 2 & 3: split 3-byte UTF-8 '✓' ([0xE2, 0x9C] + [0x93]) followed by reset SGR.
+        let chunk2 = Data([0xE2, 0x9C])
+        let chunk3 = Data([0x93] + Array("\u{1B}[0m".utf8))
+
+        client.emitData(chunk0, sequence: 0, offset: 0)
+        client.emitData(chunk1, sequence: 1, offset: UInt64(chunk0.count))
+        client.emitData(chunk2, sequence: 2, offset: UInt64(chunk0.count + chunk1.count))
+        client.emitData(chunk3, sequence: 3, offset: UInt64(chunk0.count + chunk1.count + chunk2.count))
+
+        let expectedWireBytes = UInt64(chunk0.count + chunk1.count + chunk2.count + chunk3.count)
+        XCTAssertEqual(session.resumeState.cursor, DroneTerminalCursor(sequence: 4, offset: expectedWireBytes))
+        XCTAssertEqual(session.visibleContents(), "\u{1B}[32mok✓\u{1B}[0m")
+        XCTAssertEqual(rawCollected.data, Data("\u{1B}[32mok✓\u{1B}[0m".utf8))
+    }
 }
 
 private final class TerminalResizeGate: @unchecked Sendable {
@@ -538,8 +571,12 @@ private final class TerminalFakeDroneClient: DroneTerminalClient, @unchecked Sen
     }
 
     func emit(_ text: String, sequence: UInt64, offset: UInt64) {
+        emitData(Data(text.utf8), sequence: sequence, offset: offset)
+    }
+
+    func emitData(_ data: Data, sequence: UInt64, offset: UInt64) {
         let handler = outputLock.withLock { outputHandler }
-        _ = handler?(DroneOutputBody(sequence: sequence, offset: offset, data: Data(text.utf8), isFinal: false))
+        _ = handler?(DroneOutputBody(sequence: sequence, offset: offset, data: data, isFinal: false))
     }
 
     init(droneID: UUID, remoteID: UUID) {
@@ -583,4 +620,11 @@ private final class NativeTerminalClientSlot: @unchecked Sendable {
         get { lock.withLock { stored } }
         set { lock.withLock { stored = newValue } }
     }
+}
+
+private final class TerminalRawDataCollector: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storage = Data()
+    var data: Data { lock.withLock { storage } }
+    func append(_ chunk: Data) { lock.withLock { storage.append(chunk) } }
 }

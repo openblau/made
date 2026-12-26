@@ -129,7 +129,7 @@ version fail validation and close the connection after an authenticated
 protocol error when one can be sent.
 
 Version 1 is the only version defined here. `DroneProtocol.supportedCapabilities`
-advertises `terminal.v1`, `tools.v1`, `binary.v1`, `fleet.v1`, `pipe.v1`, and `pipe.v2`. When both
+advertises `terminal.v1`, `tools.v1`, `binary.v1`, `fleet.v1`, `leases.v1`, `pipe.v1`, and `pipe.v2`. When both
 peers negotiate `binary.v1`, binary-heavy envelopes (`output`, `input`,
 `toolOutput`, `toolReadResult`, `toolEdit`, `toolSync`, and `benchmarkProbe`)
 use compact binary framing prefixed with magic byte `0x01`, while smaller
@@ -188,6 +188,9 @@ Swift schema is `DroneEnvelope`; the required shape is:
 | `benchmarkProbe` | `probe_id`, `chunk_index`, `total_chunks`, `total_bytes`, `payload` | request ID; authenticated link throughput probe |
 | `benchmarkAck` | `probe_id`, `chunk_index`, `received_bytes`, `total_received_bytes`, `complete`, optional `server_processing_ms` | request ID; chunk/completion acknowledgement |
 | `harvestReady` | `DroneHarvestArtifact` (`job_id`, `workspace_id`, `archive_path`, `included_paths`, `byte_count`, optional `sha256`, `created_at`) | session notification that a staged tar archive is ready for `toolRead` |
+| `requestToolLease` | `workspaceID`, `permissions` (`files`, `jobs`, `git`, `agent`, or `["all"]` excluding `agent`), optional `lifetimeSeconds`, optional `replaceLeaseID` | request ID; requires negotiated `leases.v1`; must not carry an input `lease` |
+| `toolLeaseGranted` | worker-minted `DroneToolLease` (`expiresAt`), canonical granted `permissions`, and relative `ttlSeconds` | request ID; worker-owned issuance response |
+| `revokeLease` / `leaseRevoked` | optional `leaseID` or `workspaceID` (or empty for all caller leases) / empty body | request ID; revokes caller-owned tool leases and cancels dependent active operations |
 
 `DroneProtocolCodec` is the authority for field requirements. `DroneWire` and
 `DroneSecureChannel` enforce bounds before JSON decoding or state mutation.
@@ -484,18 +487,86 @@ and statuses only. Provider authentication remains with the agent's host;
 remote terminal agents use credentials already on their Drone. This interface
 does not authorize copying credentials to Pilot or another worker.
 
-Worker-local approval issues non-tool permission grants and bounded tool leases
-to an authenticated controller. `BLAU_DRONE_PERMISSIONS` limits what the owner
-may grant; it does not implicitly authorize paired controllers. `drone grant`
-sets a controller's non-tool permissions, while `drone grant-tools` issues an
-independent lease tied to the worker identity and configured workspace. Both
-kinds of grant are held in memory and expire on worker restart. Older clients
-that construct their own leases are rejected, and there is no remote first-use
-registration. The lease job ID identifies the approved orchestration session;
-individual operations retain their own durable job records. A conditional edit
-is one durable typed job: its SHA/precondition check, unique-byte replacement,
-and atomic file replacement run under the same per-workspace typed-mutation
-lock. It is not a read job followed by an independently racing write job.
+Worker-local approval issues persistent per-controller permission grants and
+bounded tool leases to an authenticated controller. `BLAU_DRONE_PERMISSIONS`
+establishes the worker's permission ceiling; it does not implicitly authorize
+unpaired peers. `drone grant` sets a controller's permissions and works offline
+for any already-pinned controller in `DronePairingStore`, while `drone
+grant-tools` issues an independent lease tied to the worker identity and
+configured workspace. Controllers granted the full non-agent ceiling follow
+subsequent non-agent ceiling updates, but `.agent` is strictly explicit opt-in
+and can never auto-escalate via ceiling followers when a Drone later adds
+`agent` to its ceiling. Calling `drone revoke-grants` or narrowing a controller's
+grants synchronously strips or revokes all intersecting leases in
+`DroneToolLeaseRegistry` before the first actor suspension point and immediately
+cancels running tool operations, agent sessions, and pipes relying on the
+removed permissions.
+
+### Authenticated in-band tool-lease broker (`leases.v1`)
+
+When both peers negotiate `leases.v1` in `DroneHello`, an authenticated, pinned,
+unrevoked controller may request or refresh short-lived workspace-scoped
+`DroneToolLease`s over the encrypted Noise IK channel via `requestToolLease` ->
+`toolLeaseGranted`, and explicitly revoke its own leases via `revokeLease` ->
+`leaseRevoked`:
+
+- **Worker sole authority:** The worker remains the sole authority for minting
+  `DroneToolLease`s. `requestToolLease` must not carry a caller-supplied
+  `lease` and never accepts client-selected lease or job IDs.
+- **Strict clamping:** Requested permissions are strictly bounded by
+  `controllerGrants[pairingID] ∩ permissionCeiling ∩ {files, jobs, git, agent}`.
+  Requesting `["all"]` clamps to non-agent grants and still excludes `.agent`.
+  Any explicit request outside the controller's effective grant set, for an
+  unregistered workspace, for a foreign `replaceLeaseID`, or exceeding the TTL
+  cap fails with `unauthorized` and is audited.
+- **Caps and clock-skew resilience:** The worker enforces the global 128-lease
+  and per-controller 16-lease ceilings (supporting atomic replacement via
+  `replaceLeaseID`), standard TTL caps (`<= 900 s`), and `.agent` TTL caps
+  (`<= 3,600 s`). `toolLeaseGranted` pairs the worker-epoch `lease.expiresAt`
+  with a relative `ttlSeconds` so controllers validate lifetime without
+  wall-clock skew failures while echoing the worker's exact `DroneToolLease`
+  back on tool requests. Every issuance, denial, and revocation is recorded in
+  `DroneLog`.
+
+### Scoped single-use enrollment v2 and pin-overwrite protection
+
+In addition to legacy `blau-drone-enroll-v1:` tokens, `DroneFleetEnrollment` and
+`DroneTrustedControllerParser` support scoped single-use `blau-drone-enroll-v2:`
+tokens encoding `(version = 2, flags, controllerID, controllerPublicKey,
+tokenID, expiresAt, derivedEnrollmentKey, optionalHostBindingHash)` where
+`derivedEnrollmentKey = HKDF-SHA256(fleetMasterKey, salt: tokenID, info:
+"BLAUDRONEENROLL2" || optionalHostBindingHash)`.
+
+- **Fail-closed expiry, host binding, and replay protection:** Expired v2 tokens
+  or tokens whose `hostBindingHash` does not match the target Mac fail closed.
+  Consumed `tokenID`s are persisted in a bounded `0o600` ledger
+  (`config/consumed-enrollment-tokens.json`, garbage-collecting expired entries
+  under advisory `flock`) so replayed v2 tokens are rejected across restarts and
+  active wire handshakes.
+- **No silent verified-pin replacement:** `BLAUDRONEPAIR2` fleet auto-enroll
+  never silently overwrites an already-verified static pin (`existingPin != nil
+  && existingPin != candidate.publicKey`) in `DroneLANTransport`,
+  `DroneLANTransportFactory`, `DroneWorkerSupervisor`, or `DroneStore`.
+  `authenticatedViaFleetEnrollment` alone cannot bypass `identityMismatch`;
+  replacing a verified pin requires either explicit user key-change approval or
+  a `BLAUDRONEPAIR3` rotation proof derived via X25519 DH + HKDF-SHA256 from the
+  prior pinned static key.
+- **POSIX store hygiene:** Both `droned` and `drone` set `umask(0o077)` at
+  startup. Private configuration, grant, pairing, identity, and consumed-token
+  stores avoid `lstat`-then-open TOCTOU by reading via
+  `open(..., O_RDONLY | O_NOFOLLOW | O_CLOEXEC)` + `fstat`, writing via
+  `open(..., O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)` +
+  `fchmod` + `fsync` + atomic `rename` + parent-directory `fsync`, and
+  coordinating concurrent CLI/daemon read-modify-write access with advisory
+  `flock`.
+
+Older clients that construct their own leases are rejected, and there is no
+remote first-use registration. The lease job ID identifies the approved
+orchestration session; individual operations retain their own durable job
+records. A conditional edit is one durable typed job: its SHA/precondition
+check, unique-byte replacement, and atomic file replacement run under the same
+per-workspace typed-mutation lock. It is not a read job followed by an
+independently racing write job.
 
 Tool correlation is persisted with the job before execution and keyed by the
 authenticated controller and original request ID, not by lease ID, lease job ID,

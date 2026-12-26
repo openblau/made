@@ -50,7 +50,101 @@ enum FleetProof {
         await wait { observed.limited.contains(overflow) }
         precondition(observed.connected.count == DroneLimits.maxPairedWorkers, "overflow disrupted admitted workers")
         try await workerPreauthenticationBudget()
-        print("Fleet proof passed: 32 simultaneous authenticated workers with independent keys, live traffic, controller overflow, worker preauth cap 8.")
+        try await speculativeRacingAndUpgradeAdmission()
+        print("Fleet proof passed: 32 simultaneous authenticated workers with independent keys, live traffic, controller overflow, worker preauth cap 8, speculative racing, upgrade admission.")
+    }
+
+    private static func speculativeRacingAndUpgradeAdmission() async throws {
+        // Real loopback race: slot 0 stalls on a silent TCP listener, slot 1 connects to the real pinned worker
+        // using the same peerID + raceToken without tripping .connectionLimit; winner cancels loser cleanly.
+        let stalledListener = try NWListener(using: .tcp, on: .any)
+        let stalledSockets = StalledSocketBag()
+        stalledListener.newConnectionHandler = { conn in
+            stalledSockets.append(conn)
+            conn.start(queue: .global())
+        }
+        let stalledPort: UInt16 = try await withCheckedThrowingContinuation { continuation in
+            stalledListener.stateUpdateHandler = { state in
+                if case .ready = state, let port = stalledListener.port?.rawValue {
+                    stalledListener.stateUpdateHandler = nil
+                    continuation.resume(returning: port)
+                }
+            }
+            stalledListener.start(queue: .global())
+        }
+        defer {
+            stalledListener.cancel()
+            stalledSockets.cancelAll()
+        }
+
+        let workerStorage = FleetMemoryStorage()
+        let workerIdentity = DroneIdentityStore(role: .worker, storage: workerStorage)
+        let workerPins = DronePairingStore(role: .worker, storage: workerStorage)
+        let controllerStorage = FleetMemoryStorage()
+        let controllerIdentity = DroneIdentityStore(role: .controller, storage: controllerStorage)
+        let controllerPins = DronePairingStore(role: .controller, storage: controllerStorage)
+        let workerKey = try workerIdentity.loadOrCreate()
+        let controllerKey = try controllerIdentity.loadOrCreate()
+        let controllerID = try controllerIdentity.loadOrCreatePeerID()
+        let peerID = DronePeerID()
+        try controllerPins.approve(workerKey.publicKey, for: peerID, replacing: nil)
+        try workerPins.approve(controllerKey.publicKey, for: controllerID, replacing: nil)
+
+        let worker = DroneLANTransport(
+            role: .worker,
+            identityStore: workerIdentity,
+            pairingStore: workerPins,
+            tailscaleHintProvider: nil
+        )
+        let workerEvents = FleetEvents()
+        worker.onEvent = { workerEvents.record($0) }
+        worker.startListening()
+        defer { worker.stop() }
+        await wait { workerEvents.port != nil }
+
+        let controller = DroneLANTransport(
+            role: .controller,
+            identityStore: controllerIdentity,
+            pairingStore: controllerPins,
+            tailscaleHintProvider: nil
+        )
+        let events = FleetEvents()
+        controller.onEvent = { events.record($0) }
+        defer { controller.stop() }
+
+        let raceToken = UUID()
+        let losingID = DroneConnectionID()
+        let winningID = DroneConnectionID()
+        let overflowRaceID = DroneConnectionID()
+        controller.connect(
+            peerID: peerID, host: "127.0.0.1", port: stalledPort,
+            connectionID: losingID, raceToken: raceToken
+        )
+        controller.connect(
+            peerID: peerID, host: "127.0.0.1", port: workerEvents.port!,
+            connectionID: winningID, raceToken: raceToken
+        )
+        // A 3rd concurrent attempt for the same peerID must still trip .connectionLimit.
+        controller.connect(
+            peerID: peerID, host: "127.0.0.1", port: stalledPort,
+            connectionID: overflowRaceID, raceToken: raceToken
+        )
+        await wait { events.connected.contains(winningID) && events.limited.contains(overflowRaceID) }
+        await wait { events.disconnectedIDs.contains(losingID) }
+        precondition(!events.limited.contains(winningID), "raced attempt tripped connectionLimit")
+        precondition(controller.routeSnapshot(for: winningID)?.interfaceType == .loopback, "missing live routeSnapshot")
+
+        // Make-before-break upgrade probe alongside active .ready connection must be admitted without .connectionLimit.
+        let upgradeID = DroneConnectionID()
+        controller.connect(
+            peerID: peerID, host: "127.0.0.1", port: workerEvents.port!,
+            connectionID: upgradeID, allowsUpgradeOfReadyConnection: true
+        )
+        await wait { events.connected.contains(upgradeID) }
+        precondition(events.connected.contains(winningID), "upgrade probe prematurely closed active connection")
+        controller.disconnect(winningID)
+        await wait { !events.connected.contains(winningID) }
+        precondition(events.connected.contains(upgradeID), "disconnecting replaced connection affected promoted connection")
     }
 
     private static func interruptedPairing() async throws {
@@ -185,12 +279,14 @@ private final class FleetEvents: @unchecked Sendable {
     var approval: DronePairingRequest? { lock.withLock { pairing } }
     private var listeningPort: UInt16?
     private var connectedIDs: Set<DroneConnectionID> = []
+    private var disconnected: Set<DroneConnectionID> = []
     private var limitIDs: Set<DroneConnectionID> = []
     private var failures = 0
     private var globalLimits = 0
     private var envelopes = 0
     var port: UInt16? { lock.withLock { listeningPort } }
     var connected: Set<DroneConnectionID> { lock.withLock { connectedIDs } }
+    var disconnectedIDs: Set<DroneConnectionID> { lock.withLock { disconnected } }
     var limited: Set<DroneConnectionID> { lock.withLock { limitIDs } }
     var failedCount: Int { lock.withLock { failures } }
     var globalLimitFailures: Int { lock.withLock { globalLimits } }
@@ -202,7 +298,9 @@ private final class FleetEvents: @unchecked Sendable {
             case .pairingRequired(let request): pairing = request
             case .listening(let port): listeningPort = port
             case .connected(let id, _, _): connectedIDs.insert(id)
-            case .disconnected(let id, _): connectedIDs.remove(id)
+            case .disconnected(let id, _):
+                connectedIDs.remove(id)
+                disconnected.insert(id)
             case .envelope: envelopes += 1
             case .failed(let id, let failure):
                 failures += 1
@@ -221,4 +319,17 @@ private final class FleetMemoryStorage: PairingSecretStoring, @unchecked Sendabl
     func read(account: String) throws -> Data? { lock.withLock { values[account] } }
     func write(_ data: Data, account: String) throws { lock.withLock { values[account] = data } }
     func delete(account: String) throws { _ = lock.withLock { values.removeValue(forKey: account) } }
+}
+
+private final class StalledSocketBag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var sockets: [NWConnection] = []
+    func append(_ connection: NWConnection) { lock.withLock { sockets.append(connection) } }
+    func cancelAll() {
+        let items = lock.withLock { () -> [NWConnection] in
+            defer { sockets.removeAll() }
+            return sockets
+        }
+        items.forEach { $0.cancel() }
+    }
 }

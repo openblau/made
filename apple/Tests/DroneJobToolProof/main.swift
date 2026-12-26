@@ -57,11 +57,18 @@ struct DroneJobToolProof {
         precondition(contents == Data("new".utf8))
         let clock = ProofClock()
         let expiring = DroneJobToolEngine(jobs: jobs, maximumRetainedEntries: 1, now: { clock.value })
+        let expiringController = UUID()
         try Data("old".utf8).write(to: file)
-        _ = try await expiring.edit(request, context: context(controller: first.lease.controllerID))
+        _ = try await expiring.edit(
+            request,
+            context: context(controller: expiringController, idempotencyKey: "expiring-edit-key-0001")
+        )
         clock.advance(by: DroneLimits.idempotencyLifetime + 1)
         try Data("old".utf8).write(to: file)
-        _ = try await expiring.edit(request, context: context(controller: first.lease.controllerID))
+        _ = try await expiring.edit(
+            request,
+            context: context(controller: expiringController, idempotencyKey: "expiring-edit-key-0001")
+        )
         let expiredContents = try Data(contentsOf: file)
         precondition(expiredContents == Data("new".utf8))
         let bounded = DroneJobToolEngine(jobs: jobs, maximumRetainedEntries: 1)
@@ -144,14 +151,24 @@ struct DroneJobToolProof {
             if case .output(let body) = event { data.append(body.data) }
         }
         precondition(environmentBytes == Data("fixture-locale".utf8))
+        // Multi-path toolDiff with custom contextLines (0...100) is now supported; >100 or >64 paths rejected.
         do {
-            _ = try await paged.diff(DroneToolDiffRequest(contextLines: 0), context: context())
-            fatalError("unsupported diff context silently ignored")
+            _ = try await paged.diff(DroneToolDiffRequest(contextLines: 101), context: context())
+            fatalError("diff contextLines > 100 accepted")
+        } catch DroneProtocolError.resourceLimit {}
+        do {
+            let tooMany = (0 ..< 65).map { "f\($0).txt" }
+            _ = try await paged.diff(DroneToolDiffRequest(paths: tooMany), context: context())
+            fatalError("diff with 65 paths accepted")
         } catch DroneProtocolError.resourceLimit {}
         do {
             _ = try await paged.run(DroneToolProcessRequest(executable: "true", timeout: .infinity), context: context())
             fatalError("non-finite timeout accepted")
         } catch DroneProtocolError.resourceLimit {}
+
+        try await verifyUnaryReadCompactEditIdempotencyAndWorkspaceHardening(
+            root: root, workspaceID: workspaceID, droneID: droneID
+        )
         var gapLimits = DroneJobEngineLimits()
         gapLimits.maximumHistoryEvents = 3
         let gapJobs = try DroneJobEngine(
@@ -309,6 +326,184 @@ struct DroneJobToolProof {
             _ = try await collectToolEvents(invalidCursor.events)
             fatalError("invalid durable replay offsets accepted")
         } catch DroneProtocolError.invalidState {}
+    }
+
+    private static func verifyUnaryReadCompactEditIdempotencyAndWorkspaceHardening(
+        root: URL,
+        workspaceID: UUID,
+        droneID: UUID
+    ) async throws {
+        let ws = root.appendingPathComponent("unary-workspace", isDirectory: true)
+        try FileManager.default.createDirectory(at: ws, withIntermediateDirectories: true)
+        let state = root.appendingPathComponent("unary-state", isDirectory: true)
+        let registry = try DroneWorkspaceRegistry(workspaces: [workspaceID: ws])
+        let jobs = try DroneJobEngine(stateURL: state, workspaces: registry)
+        let tools = DroneJobToolEngine(jobs: jobs)
+        let controller = UUID()
+
+        // 1. Unary read & listDirectory bypass DroneJobStore completely (0 writes, 0 jobs, 0 sidecars).
+        let readPayload = Data("0123456789abcdef".utf8)
+        try readPayload.write(to: ws.appendingPathComponent("sample.txt"))
+        try Data("second".utf8).write(to: ws.appendingPathComponent("zebra.txt"))
+        let fullRead = try await tools.read(
+            DroneToolReadRequest(path: "sample.txt", maxBytes: 100),
+            context: proofContext(workspaceID: workspaceID, droneID: droneID, controller: controller, idempotencyKey: "unary-read-full-0001")
+        )
+        precondition(fullRead.data == readPayload && !fullRead.truncated)
+        let slicedRead = try await tools.read(
+            DroneToolReadRequest(path: "sample.txt", maxBytes: 4, offset: 4),
+            context: proofContext(workspaceID: workspaceID, droneID: droneID, controller: controller, idempotencyKey: "unary-read-slice-001")
+        )
+        precondition(slicedRead.data == Data("4567".utf8) && slicedRead.truncated)
+        let page1 = try await tools.listDirectory(
+            DroneToolListDirectoryRequest(path: ".", offset: 0, limit: 1),
+            context: proofContext(workspaceID: workspaceID, droneID: droneID, controller: controller, idempotencyKey: "unary-list-page-0001")
+        )
+        precondition(page1.entries.count == 1 && page1.truncated && page1.nextOffset == 1)
+        let page2 = try await tools.listDirectory(
+            DroneToolListDirectoryRequest(path: ".", offset: 1, limit: 10),
+            context: proofContext(workspaceID: workspaceID, droneID: droneID, controller: controller, idempotencyKey: "unary-list-page-0002")
+        )
+        precondition(page2.entries.count == 1 && !page2.truncated && page2.nextOffset == nil)
+        precondition(jobs.storeJobCount == 0 && jobs.storeCanonicalWriteCount == 0 && jobs.storeSidecarOpenCount == 0)
+
+        // Symlink escape rejected on unary read.
+        let outside = root.appendingPathComponent("outside-secret.txt")
+        try Data("TOPSECRET".utf8).write(to: outside)
+        precondition(Darwin.symlink(outside.path, ws.appendingPathComponent("escape.txt").path) == 0)
+        do {
+            _ = try await tools.read(
+                DroneToolReadRequest(path: "escape.txt", maxBytes: 100),
+                context: proofContext(workspaceID: workspaceID, droneID: droneID, controller: controller, idempotencyKey: "unary-read-sym-0001")
+            )
+            fatalError("symlink escape accepted by unary read")
+        } catch DroneProtocolError.unauthorized {}
+
+        // 2. Compact edit receipt: zero jobs, zero .events.bin, zero Base64 body retention,
+        // and same idempotencyKey with NEW requestID deduplicates cleanly!
+        let bigBody = Data(repeating: 0x41, count: 4_096)
+        let newBody = Data(repeating: 0x42, count: 4_096)
+        try bigBody.write(to: ws.appendingPathComponent("compact.bin"))
+        let editReq = DroneToolEditRequest(path: "compact.bin", expectedSHA256: nil, oldData: bigBody, newData: newBody)
+        let firstEdit = try await tools.edit(
+            editReq,
+            context: proofContext(workspaceID: workspaceID, droneID: droneID, controller: controller, requestID: UUID(), idempotencyKey: "compact-edit-key-0001")
+        )
+        precondition(jobs.storeJobCount == 0 && jobs.storeSidecarOpenCount == 0)
+        try Data("mutated-externally".utf8).write(to: ws.appendingPathComponent("compact.bin"))
+        let retryNewRequestID = try await tools.edit(
+            editReq,
+            context: proofContext(workspaceID: workspaceID, droneID: droneID, controller: controller, requestID: UUID(), idempotencyKey: "compact-edit-key-0001")
+        )
+        precondition(retryNewRequestID == firstEdit)
+        precondition((try? Data(contentsOf: ws.appendingPathComponent("compact.bin"))) == Data("mutated-externally".utf8))
+        let receiptPath = state.appendingPathComponent(
+            "edit-receipts/\(controller.uuidString)/\(DroneJobStore.storageStem(for: "compact-edit-key-0001")).json"
+        )
+        let receiptData = try Data(contentsOf: receiptPath)
+        precondition(receiptData.count < 512, "edit receipt was not compact: \(receiptData.count) bytes")
+        precondition(!String(decoding: receiptData, as: UTF8.self).contains(newBody.base64EncodedString()))
+
+        // 3. toolRun deduplicates on (controllerID, idempotencyKey) across NEW requestIDs!
+        let runReq = DroneToolProcessRequest(
+            executable: "sh", arguments: ["-c", "printf x >> dedup-run.txt; printf ok"], timeout: 1_800
+        )
+        let runCtx1 = proofContext(
+            workspaceID: workspaceID, droneID: droneID, controller: controller,
+            requestID: UUID(), idempotencyKey: "tool-run-dedup-0001"
+        )
+        let runCtx2 = proofContext(
+            workspaceID: workspaceID, droneID: droneID, controller: controller,
+            requestID: UUID(), idempotencyKey: "tool-run-dedup-0001"
+        )
+        let out1 = try await collectToolEvents(tools.run(runReq, context: runCtx1))
+        let out2 = try await collectToolEvents(tools.run(runReq, context: runCtx2))
+        precondition(out1 == out2)
+        precondition((try? Data(contentsOf: ws.appendingPathComponent("dedup-run.txt"))) == Data("x".utf8))
+        do {
+            _ = try await tools.run(
+                DroneToolProcessRequest(executable: "true"),
+                context: proofContext(
+                    workspaceID: workspaceID, droneID: droneID, controller: controller,
+                    requestID: UUID(), idempotencyKey: "tool-run-dedup-0001"
+                )
+            )
+            fatalError("conflicting toolRun with same idempotencyKey and new requestID accepted")
+        } catch DroneProtocolError.idempotencyConflict {}
+
+        // 4. Existing leaf symlink rejected on writeFile / conditionalEdit + mutation lock idle cleanup.
+        let targetInside = ws.appendingPathComponent("real-target.txt")
+        try Data("orig".utf8).write(to: targetInside)
+        precondition(Darwin.symlink(targetInside.path, ws.appendingPathComponent("leaf-link.txt").path) == 0)
+        do {
+            _ = try DroneWorkspaceOperations.writeFile(
+                workspace: registry, workspaceID: workspaceID,
+                operation: DroneWriteFileOperation(relativePath: "leaf-link.txt", data: Data("pwn".utf8))
+            )
+            fatalError("writeFile followed existing leaf symlink")
+        } catch DroneJobError.unauthorized {}
+        precondition((try? Data(contentsOf: targetInside)) == Data("orig".utf8))
+        precondition(DroneWorkspaceOperations.activeMutationLockCount == 0)
+
+        // 5. Multi-worktree isolation under DroneWorkspaceIDs.default + multi-path toolDiff with custom contextLines.
+        let wtA = root.appendingPathComponent("wt-a", isDirectory: true)
+        let wtB = root.appendingPathComponent("wt-b", isDirectory: true)
+        try FileManager.default.createDirectory(at: wtA, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: wtB, withIntermediateDirectories: true)
+        let multiReg = try DroneWorkspaceRegistry(workspaces: [DroneWorkspaceIDs.default: ws])
+        try multiReg.registerSyncedWorktree(wtA, forWorkspaceId: "repo-alpha", mappedWorkspaceID: DroneWorkspaceIDs.default)
+        try multiReg.registerSyncedWorktree(wtB, forWorkspaceId: "repo-beta", mappedWorkspaceID: DroneWorkspaceIDs.default)
+        let defaultRoot = try multiReg.root(for: DroneWorkspaceIDs.default)
+        let alphaRoot = try multiReg.root(for: DroneWorkspaceIDs.default, workspaceKey: "repo-alpha")
+        let betaRoot = try multiReg.root(for: DroneWorkspaceIDs.default, workspaceKey: "repo-beta")
+        precondition(defaultRoot == ws.resolvingSymlinksInPath().standardizedFileURL)
+        precondition(alphaRoot == wtA.resolvingSymlinksInPath().standardizedFileURL)
+        precondition(betaRoot == wtB.resolvingSymlinksInPath().standardizedFileURL)
+        precondition(multiReg.allowsHarvestAccess(workspaceKey: "repo-alpha", leaseWorkspaceID: DroneWorkspaceIDs.default))
+        precondition(multiReg.allowsHarvestAccess(workspaceKey: "repo-beta", leaseWorkspaceID: DroneWorkspaceIDs.default))
+        multiReg.unregisterSyncedWorktree(forWorkspaceId: "repo-alpha")
+        let betaAfterUnregister = try multiReg.root(for: DroneWorkspaceIDs.default, workspaceKey: "repo-beta")
+        precondition(betaAfterUnregister == wtB.resolvingSymlinksInPath().standardizedFileURL)
+
+        let gitEnv = ["PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"]
+        let gitProc = Process()
+        gitProc.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        gitProc.arguments = ["init", "-q"]
+        gitProc.currentDirectoryURL = ws
+        gitProc.environment = gitEnv
+        try gitProc.run(); gitProc.waitUntilExit()
+        precondition(gitProc.terminationStatus == 0, "git init failed")
+        try Data("a1\na2\na3\na4\n".utf8).write(to: ws.appendingPathComponent("one.txt"))
+        try Data("b1\nb2\nb3\nb4\n".utf8).write(to: ws.appendingPathComponent("two.txt"))
+        for args in [
+            ["config", "user.name", "T"], ["config", "user.email", "t@t"],
+            ["add", "one.txt", "two.txt"], ["commit", "-qm", "init"],
+        ] {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+            p.arguments = args
+            p.currentDirectoryURL = ws
+            p.environment = gitEnv
+            try p.run(); p.waitUntilExit()
+            precondition(p.terminationStatus == 0, "git \(args.joined(separator: " ")) failed")
+        }
+        try Data("a1\na2-mod\na3\na4\n".utf8).write(to: ws.appendingPathComponent("one.txt"))
+        try Data("b1\nb2-mod\nb3\nb4\n".utf8).write(to: ws.appendingPathComponent("two.txt"))
+        let diffEvents = try await collectToolEvents(tools.diff(
+            DroneToolDiffRequest(paths: ["one.txt", "two.txt"], contextLines: 0),
+            context: proofContext(workspaceID: workspaceID, droneID: droneID, controller: controller, idempotencyKey: "multi-path-diff-0001")
+        ))
+        let diffBytes = diffEvents.reduce(into: Data()) { acc, event in
+            if case .output(let body) = event { acc.append(body.data) }
+        }
+        let diffText = String(decoding: diffBytes, as: UTF8.self)
+        precondition(
+            diffText.contains("+a2-mod") && diffText.contains("+b2-mod")
+                && !diffText.contains("\n a1\n") && !diffText.contains("\n a3\n"),
+            "unexpected multi-path diff: \(diffText)"
+        )
+        let didShutDown = await jobs.shutdown()
+        precondition(didShutDown)
     }
 }
 

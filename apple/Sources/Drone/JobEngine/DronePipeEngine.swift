@@ -305,6 +305,7 @@ final class DronePipeProcess: @unchecked Sendable {
         posix_spawnattr_setflags(&attributes, Int16(
             POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_CLOEXEC_DEFAULT
         ))
+        DroneProcessSpawnSecurity.applyTCCDisclaim(to: &attributes)
         let arguments = ["/bin/sh", "-c", command].map { strdup($0) }
         let environment = Self.environment().map { strdup("\($0.key)=\($0.value)") }
         defer { (arguments + environment).forEach { free($0) } }
@@ -317,7 +318,7 @@ final class DronePipeProcess: @unchecked Sendable {
         pid = child
         input = stdin[1]
         output = stdout[0]
-        DispatchQueue.global(qos: .utility).async { [self] in reap() }
+        DroneProcessWorkerPool.io.submit { [self] in reap() }
     }
 
     /// The next output, or nil once the program is done with stdout.

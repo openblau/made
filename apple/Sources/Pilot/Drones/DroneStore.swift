@@ -331,8 +331,12 @@ final class DroneStore {
             guard let discoveryID = $0.discoveryID,
                   let candidate = byDiscoveryID[discoveryID]
             else { return false }
-            return $0.endpoints != [candidate.endpoint]
+            return $0.endpoints != $0.mergingDiscoveredEndpoint(candidate.endpoint)
         }.map(\.id)
+        for record in records {
+            guard let discoveryID = record.discoveryID, let candidate = byDiscoveryID[discoveryID] else { continue }
+            supervisors[record.id]?.updateDiscoveredFleetTag(candidate.fleetTag)
+        }
         if !changedIDs.isEmpty {
             do {
                 try mutateRegistry { records in
@@ -340,7 +344,7 @@ final class DroneStore {
                         guard let discoveryID = records[index].discoveryID,
                               let candidate = byDiscoveryID[discoveryID]
                         else { continue }
-                        records[index].endpoints = [candidate.endpoint]
+                        records[index].endpoints = records[index].mergingDiscoveredEndpoint(candidate.endpoint)
                     }
                 }
                 for id in changedIDs {
@@ -356,6 +360,8 @@ final class DroneStore {
         for record in records where !forgettingIDs.contains(record.id) && !changedIDs.contains(record.id) {
             guard let discoveryID = record.discoveryID, let candidate = byDiscoveryID[discoveryID] else { continue }
             switch states[record.id] {
+            case .connected:
+                supervisors[record.id]?.notifyLANEndpointDiscovered(candidate.endpoint)
             case .offline(_, let attempt) where attempt != nil:
                 supervisors[record.id]?.retry()
             case .unauthorized(.unauthorized)
@@ -493,11 +499,12 @@ final class DroneStore {
         let previousClient = terminalClients[id]
         switch supervisor.state {
         case .connected(let peer):
-            if terminalClients[id] == nil, let connection = supervisor.connection {
+            let generationChanged = connectedGenerations[id] != supervisor.currentGeneration
+            if terminalClients[id] == nil || generationChanged, let connection = supervisor.connection {
+                let previous = terminalClients.removeValue(forKey: id)
+                Task { await previous?.closeRequests() }
                 terminalClients[id] = DroneRemoteTerminalClient(
-                    droneID: id,
-                    controllerID: controllerID,
-                    connection: connection
+                    droneID: id, controllerID: controllerID, connection: connection
                 )
             }
             handleDroneConnected(id: id, peer: peer, supervisor: supervisor)
@@ -521,7 +528,7 @@ final class DroneStore {
         case .connected(let peer):
             if let expected = previous.verifiedIdentityFingerprint,
                expected != peer.identityFingerprint,
-               !peer.authenticatedViaFleetEnrollment {
+               !peer.verifiedKeyRotation {
                 states[id] = .unauthorized(.identityMismatch)
                 return
             }

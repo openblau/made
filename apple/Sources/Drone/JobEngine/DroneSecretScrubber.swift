@@ -1,8 +1,11 @@
 import Foundation
 
+// MARK: - DroneSecretScrubber
+
 /// Immutable, concurrency-safe output scrubber that detects and strips lines
-/// matching decrypted secret values (including encoded variants) before any
-/// bytes reach the wire, logs, or persisted job history.
+/// matching decrypted secret values (including encoded variants, ECMA-48/VT500
+/// split escapes, and BS/CR overwrites) in a single O(N) Aho-Corasick pass
+/// before any bytes reach the wire, logs, or persisted job history.
 struct DroneSecretScrubber: Sendable, CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     enum Mode: Equatable, Hashable, Sendable {
         /// Completely omits lines matching any tracked secret pattern (zero bytes emitted).
@@ -28,8 +31,7 @@ struct DroneSecretScrubber: Sendable, CustomStringConvertible, CustomDebugString
     let maxPatternLength: Int
 
     private let patterns: [[UInt8]]
-    private let bucketsByFirstByte: [[[UInt8]]]
-    private let firstByteMask: (UInt64, UInt64, UInt64, UInt64)
+    private let automaton: DroneAhoCorasickAutomaton
 
     var patternCount: Int { patterns.count }
     var hasPatterns: Bool { !patterns.isEmpty }
@@ -41,44 +43,65 @@ struct DroneSecretScrubber: Sendable, CustomStringConvertible, CustomDebugString
         minimumSecretLength: Int = DroneSecretScrubber.defaultMinimumSecretLength,
         includeEncodedVariants: Bool = true
     ) {
-        self.mode = mode
         let effectiveMinimum = max(1, minimumSecretLength)
-        self.minimumSecretLength = effectiveMinimum
-        self.includeEncodedVariants = includeEncodedVariants
-
         let compiled = Self.compilePatterns(
             from: secretValues,
             minimumLength: effectiveMinimum,
             includeEncodedVariants: includeEncodedVariants
         )
-        patterns = compiled
+        self.init(
+            compiledPatterns: compiled,
+            mode: mode,
+            minimumSecretLength: effectiveMinimum,
+            includeEncodedVariants: includeEncodedVariants
+        )
+    }
 
-        var buckets = Array(repeating: [[UInt8]](), count: 256)
-        var mask0: UInt64 = 0
-        var mask1: UInt64 = 0
-        var mask2: UInt64 = 0
-        var mask3: UInt64 = 0
+    private init(
+        compiledPatterns: [[UInt8]],
+        mode: Mode,
+        minimumSecretLength: Int,
+        includeEncodedVariants: Bool
+    ) {
+        self.mode = mode
+        self.minimumSecretLength = minimumSecretLength
+        self.includeEncodedVariants = includeEncodedVariants
+        patterns = compiledPatterns
+        automaton = DroneAhoCorasickAutomaton(patterns: compiledPatterns)
+
         var minimum = Int.max
         var maximum = 0
-
-        for pattern in compiled {
-            guard let first = pattern.first else { continue }
-            buckets[Int(first)].append(pattern)
-            let bit = UInt64(1) << (UInt64(first) & 63)
-            switch first >> 6 {
-            case 0: mask0 |= bit
-            case 1: mask1 |= bit
-            case 2: mask2 |= bit
-            default: mask3 |= bit
-            }
+        for pattern in compiledPatterns where !pattern.isEmpty {
             if pattern.count < minimum { minimum = pattern.count }
             if pattern.count > maximum { maximum = pattern.count }
         }
-
-        bucketsByFirstByte = buckets
-        firstByteMask = (mask0, mask1, mask2, mask3)
-        minPatternLength = compiled.isEmpty ? 0 : minimum
+        minPatternLength = compiledPatterns.isEmpty ? 0 : minimum
         maxPatternLength = maximum
+    }
+
+    /// Merges multiple scrubbers into a single immutable Aho-Corasick scrubber so
+    /// concurrent sessions scan all active secret patterns in one O(N) pass.
+    static func combining(_ scrubbers: [DroneSecretScrubber]) -> DroneSecretScrubber {
+        let active = scrubbers.filter(\.hasPatterns)
+        guard !active.isEmpty else { return .empty }
+        if active.count == 1 { return active[0] }
+        var unique = Set<[UInt8]>()
+        for item in active {
+            for pattern in item.patterns { unique.insert(pattern) }
+        }
+        let sorted = unique.sorted { lhs, rhs in
+            if lhs.count != rhs.count { return lhs.count > rhs.count }
+            return lhs.lexicographicallyPrecedes(rhs)
+        }
+        let mode: Mode = active.contains(where: { $0.mode == .stripLine }) ? .stripLine : active[0].mode
+        let minSecretLen = active.map(\.minimumSecretLength).min() ?? defaultMinimumSecretLength
+        let encoded = active.contains(where: \.includeEncodedVariants)
+        return DroneSecretScrubber(
+            compiledPatterns: sorted,
+            mode: mode,
+            minimumSecretLength: minSecretLen,
+            includeEncodedVariants: encoded
+        )
     }
 
     var description: String {
@@ -154,13 +177,13 @@ struct DroneSecretScrubber: Sendable, CustomStringConvertible, CustomDebugString
         return output
     }
 
-    /// Returns `true` if `text` contains any tracked secret pattern (raw or ANSI-split).
+    /// Returns `true` if `text` contains any tracked secret pattern (raw or escape/control-split).
     func containsSecret(in text: String) -> Bool {
         guard hasPatterns, !text.isEmpty else { return false }
         return containsSecret(in: Data(text.utf8))
     }
 
-    /// Returns `true` if `data` contains any tracked secret pattern (raw or ANSI-split).
+    /// Returns `true` if `data` contains any tracked secret pattern (raw or escape/control-split).
     func containsSecret(in data: Data) -> Bool {
         guard hasPatterns, data.count >= minPatternLength else { return false }
         return data.withUnsafeBytes { raw in
@@ -204,10 +227,22 @@ struct DroneSecretScrubber: Sendable, CustomStringConvertible, CustomDebugString
 
     // MARK: - Internal Line Matching Helpers
 
-    func matchesLine(_ data: Data) -> Bool {
-        guard hasPatterns, data.count >= minPatternLength else { return false }
+    func matchesLine(
+        _ data: Data,
+        initialEscapeState: DroneVT500EscapeState = .ground,
+        carriedVisiblePrefix: [UInt8] = []
+    ) -> Bool {
+        guard hasPatterns, data.count + carriedVisiblePrefix.count >= minPatternLength else {
+            return false
+        }
         return data.withUnsafeBytes { raw in
-            matchesLineBytes(raw, start: 0, length: raw.count)
+            matchesLineBytes(
+                raw,
+                start: 0,
+                length: raw.count,
+                initialEscapeState: initialEscapeState,
+                carriedVisiblePrefix: carriedVisiblePrefix
+            )
         }
     }
 
@@ -250,130 +285,125 @@ struct DroneSecretScrubber: Sendable, CustomStringConvertible, CustomDebugString
     private func matchesLineBytes(
         _ raw: UnsafeRawBufferPointer,
         start: Int,
-        length: Int
+        length: Int,
+        initialEscapeState: DroneVT500EscapeState = .ground,
+        carriedVisiblePrefix: [UInt8] = []
     ) -> Bool {
-        guard length >= minPatternLength else { return false }
-        if containsRawPattern(raw, start: start, length: length) {
-            return true
+        guard length + carriedVisiblePrefix.count >= minPatternLength else { return false }
+        let rawScan = automaton.scanRawAndDetectControls(raw, start: start, length: length)
+        if rawScan.matched { return true }
+        guard rawScan.needsCanonicalization || !initialEscapeState.isGround || !carriedVisiblePrefix.isEmpty else {
+            return false
         }
-        if containsEscapeByte(raw, start: start, length: length) {
-            let stripped = Self.stripANSIEscapes(raw, start: start, length: length)
-            if stripped.count >= minPatternLength {
-                return stripped.withUnsafeBytes { strippedRaw in
-                    containsRawPattern(strippedRaw, start: 0, length: strippedRaw.count)
-                }
-            }
-        }
-        return false
+        return matchesCanonicalizedVT500(
+            raw,
+            start: start,
+            length: length,
+            initialEscapeState: initialEscapeState,
+            carriedVisiblePrefix: carriedVisiblePrefix
+        )
     }
 
-    private func containsRawPattern(
+    /// Runs full ECMA-48/VT500 escape stripping AND BS (`0x08`)/CR (`0x0D`) virtual
+    /// line-buffer canonicalization in a single O(N) pass through the Aho-Corasick automaton.
+    private func matchesCanonicalizedVT500(
         _ raw: UnsafeRawBufferPointer,
         start: Int,
-        length: Int
+        length: Int,
+        initialEscapeState: DroneVT500EscapeState,
+        carriedVisiblePrefix: [UInt8]
     ) -> Bool {
-        guard length >= minPatternLength else { return false }
-        let lastPossibleStart = start + length - minPatternLength
+        var parser = DroneVT500Parser(state: initialEscapeState)
+        var directState: Int32 = 0
+        var lineBuffer: [UInt8] = carriedVisiblePrefix
+        lineBuffer.reserveCapacity(carriedVisiblePrefix.count + length)
+        for byte in carriedVisiblePrefix {
+            directState = automaton.step(from: directState, byte: byte)
+            if automaton.isMatchState(directState) { return true }
+        }
+
+        var cursor = lineBuffer.count
+        var dirtyLow = carriedVisiblePrefix.isEmpty ? Int.max : 0
+        var dirtyHigh = carriedVisiblePrefix.count
+        var sawOverwriteControl = false
+        var matched = false
         let end = start + length
+        let margin = max(0, maxPatternLength - 1)
+
         var index = start
-        while index <= lastPossibleStart {
-            let byte = raw[index]
-            if firstByteMatches(byte) {
-                for pattern in bucketsByFirstByte[Int(byte)] {
-                    let patternLength = pattern.count
-                    guard index + patternLength <= end else { continue }
-                    if raw[index + patternLength - 1] != pattern[patternLength - 1] {
-                        continue
-                    }
-                    var offset = 1
-                    var matched = true
-                    while offset < patternLength - 1 {
-                        if raw[index + offset] != pattern[offset] {
-                            matched = false
-                            break
-                        }
-                        offset += 1
-                    }
-                    if matched { return true }
+        while index < end && !matched {
+            parser.feed(raw[index]) { emitted in
+                guard !matched else { return }
+                directState = automaton.step(from: directState, byte: emitted)
+                if automaton.isMatchState(directState) {
+                    matched = true
+                    return
                 }
+                if emitted == 0x08 {
+                    sawOverwriteControl = true
+                    if cursor > 0 {
+                        cursor -= 1
+                        while cursor > 0 && (lineBuffer[cursor] & 0xC0) == 0x80 {
+                            cursor -= 1
+                        }
+                    }
+                    return
+                }
+                if emitted == 0x0D {
+                    sawOverwriteControl = true
+                    cursor = 0
+                    return
+                }
+                if emitted == 0x0A {
+                    if sawOverwriteControl && dirtyLow < dirtyHigh {
+                        let scanStart = max(0, dirtyLow - margin)
+                        let scanEnd = min(lineBuffer.count, dirtyHigh + margin)
+                        if automaton.matches(lineBuffer, range: scanStart ..< scanEnd) {
+                            matched = true
+                            return
+                        }
+                    }
+                    lineBuffer.removeAll(keepingCapacity: true)
+                    cursor = 0
+                    dirtyLow = Int.max
+                    dirtyHigh = 0
+                    return
+                }
+
+                if cursor < lineBuffer.count {
+                    if lineBuffer[cursor] != emitted && cursor >= dirtyLow && cursor < dirtyHigh {
+                        let scanStart = max(0, dirtyLow - margin)
+                        let scanEnd = min(lineBuffer.count, dirtyHigh + margin)
+                        if automaton.matches(lineBuffer, range: scanStart ..< scanEnd) {
+                            matched = true
+                            return
+                        }
+                        dirtyLow = Int.max
+                        dirtyHigh = 0
+                    }
+                    if (lineBuffer[cursor] & 0xC0) == 0xC0 {
+                        while cursor + 1 < lineBuffer.count && (lineBuffer[cursor + 1] & 0xC0) == 0x80 {
+                            lineBuffer.remove(at: cursor + 1)
+                        }
+                    }
+                    lineBuffer[cursor] = emitted
+                } else {
+                    lineBuffer.append(emitted)
+                }
+                if cursor < dirtyLow { dirtyLow = cursor }
+                cursor += 1
+                if cursor > dirtyHigh { dirtyHigh = cursor }
             }
             index += 1
         }
-        return false
-    }
 
-    private func firstByteMatches(_ byte: UInt8) -> Bool {
-        let bit = UInt64(1) << (UInt64(byte) & 63)
-        return switch byte >> 6 {
-        case 0: (firstByteMask.0 & bit) != 0
-        case 1: (firstByteMask.1 & bit) != 0
-        case 2: (firstByteMask.2 & bit) != 0
-        default: (firstByteMask.3 & bit) != 0
-        }
-    }
-
-    private func containsEscapeByte(
-        _ raw: UnsafeRawBufferPointer,
-        start: Int,
-        length: Int
-    ) -> Bool {
-        var index = start
-        let end = start + length
-        while index < end {
-            if raw[index] == 0x1B { return true }
-            index += 1
+        if matched { return true }
+        if sawOverwriteControl && dirtyLow < dirtyHigh && lineBuffer.count >= minPatternLength {
+            let scanStart = max(0, dirtyLow - margin)
+            let scanEnd = min(lineBuffer.count, dirtyHigh + margin)
+            return automaton.matches(lineBuffer, range: scanStart ..< scanEnd)
         }
         return false
-    }
-
-    /// Strips ANSI CSI (`ESC [ ...`), OSC (`ESC ] ... BEL/ST`), and 2-byte ESC
-    /// sequences from a slice into a temporary check buffer so secrets broken up
-    /// by terminal color codes are still caught without mutating safe lines.
-    private static func stripANSIEscapes(
-        _ raw: UnsafeRawBufferPointer,
-        start: Int,
-        length: Int
-    ) -> [UInt8] {
-        var result: [UInt8] = []
-        result.reserveCapacity(length)
-        var index = start
-        let end = start + length
-        while index < end {
-            let byte = raw[index]
-            if byte == 0x1B, index + 1 < end {
-                let next = raw[index + 1]
-                if next == 0x5B { // CSI: ESC [
-                    index += 2
-                    while index < end && !(0x40 ... 0x7E).contains(raw[index]) {
-                        index += 1
-                    }
-                    if index < end { index += 1 }
-                    continue
-                }
-                if next == 0x5D { // OSC: ESC ]
-                    index += 2
-                    while index < end {
-                        if raw[index] == 0x07 {
-                            index += 1
-                            break
-                        }
-                        if raw[index] == 0x1B, index + 1 < end, raw[index + 1] == 0x5C {
-                            index += 2
-                            break
-                        }
-                        index += 1
-                    }
-                    continue
-                }
-                if (0x40 ... 0x7E).contains(next) {
-                    index += 2
-                    continue
-                }
-            }
-            result.append(byte)
-            index += 1
-        }
-        return result
     }
 
     // MARK: - JSON Deep Inspection
@@ -382,9 +412,7 @@ struct DroneSecretScrubber: Sendable, CustomStringConvertible, CustomDebugString
         data.withUnsafeBytes { raw in
             for index in 0 ..< raw.count {
                 let byte = raw[index]
-                if byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D {
-                    continue
-                }
+                if byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D { continue }
                 return byte == 0x7B || byte == 0x5B || byte == 0x22
             }
             return false
@@ -400,9 +428,7 @@ struct DroneSecretScrubber: Sendable, CustomStringConvertible, CustomDebugString
                     stack.append(value)
                 }
             } else if let array = current as? [Any] {
-                for element in array {
-                    stack.append(element)
-                }
+                for element in array { stack.append(element) }
             } else if let string = current as? String {
                 if inspectJSONString(string) { return true }
             }
@@ -421,9 +447,7 @@ struct DroneSecretScrubber: Sendable, CustomStringConvertible, CustomDebugString
     private static func decodeBase64Candidate(_ string: String) -> Data? {
         let utf8 = string.utf8
         let count = utf8.count
-        guard count >= 4, count <= maxBase64CandidateBytes else {
-            return nil
-        }
+        guard count >= 4, count <= maxBase64CandidateBytes else { return nil }
         var needsNormalization = false
         var base64CharCount = 0
         for byte in utf8 {
@@ -432,22 +456,16 @@ struct DroneSecretScrubber: Sendable, CustomStringConvertible, CustomDebugString
                 || (0x61 ... 0x7A).contains(byte)
             if isAlphaNum || byte == 0x2B || byte == 0x2F || byte == 0x3D {
                 base64CharCount += 1
-                continue
-            }
-            if byte == 0x2D || byte == 0x5F {
+            } else if byte == 0x2D || byte == 0x5F {
                 needsNormalization = true
                 base64CharCount += 1
-                continue
-            }
-            if byte == 0x0A || byte == 0x0D {
+            } else if byte == 0x0A || byte == 0x0D {
                 needsNormalization = true
-                continue
+            } else {
+                return nil
             }
-            return nil
         }
-        guard base64CharCount >= 4, base64CharCount % 4 != 1 else {
-            return nil
-        }
+        guard base64CharCount >= 4, base64CharCount % 4 != 1 else { return nil }
         if !needsNormalization, base64CharCount % 4 == 0 {
             guard let decoded = Data(base64Encoded: string), !decoded.isEmpty else { return nil }
             return decoded
@@ -527,17 +545,15 @@ struct DroneSecretScrubber: Sendable, CustomStringConvertible, CustomDebugString
         into unique: inout Set<[UInt8]>
     ) {
         guard rawBytes.count >= derivedMinimum, rawBytes.count <= 2_048 else { return }
-        let lowerDigits: [UInt8] = Array("0123456789abcdef".utf8)
-        let upperDigits: [UInt8] = Array("0123456789ABCDEF".utf8)
         var lower: [UInt8] = []
         var upper: [UInt8] = []
         lower.reserveCapacity(rawBytes.count * 2)
         upper.reserveCapacity(rawBytes.count * 2)
         for byte in rawBytes {
-            lower.append(lowerDigits[Int(byte >> 4)])
-            lower.append(lowerDigits[Int(byte & 0x0F)])
-            upper.append(upperDigits[Int(byte >> 4)])
-            upper.append(upperDigits[Int(byte & 0x0F)])
+            lower.append(lowercaseHexDigits[Int(byte >> 4)])
+            lower.append(lowercaseHexDigits[Int(byte & 0x0F)])
+            upper.append(uppercaseHexDigits[Int(byte >> 4)])
+            upper.append(uppercaseHexDigits[Int(byte & 0x0F)])
         }
         unique.insert(lower)
         unique.insert(upper)
@@ -561,9 +577,6 @@ struct DroneSecretScrubber: Sendable, CustomStringConvertible, CustomDebugString
         let urlSafeUnpadded = trimTrailingPadding(urlSafe)
         insertIfValid(urlSafeUnpadded, minimumLength: derivedMinimum, into: &unique)
 
-        // Add alignment-invariant Base64 cores for offsets 0, 1, and 2 mod 3 so secrets
-        // embedded inside arbitrary Base64 blobs (e.g. HTTP Basic auth or JSON Data fields)
-        // are detected regardless of prefix length.
         for prefixLength in 0 ..< 3 {
             let core = invariantBase64Core(for: rawBytes, prefixByteCount: prefixLength)
             if core.utf8.count >= max(minimumShiftedBase64CoreBytes, derivedMinimum) {
@@ -594,23 +607,18 @@ struct DroneSecretScrubber: Sendable, CustomStringConvertible, CustomDebugString
         derivedMinimum: Int,
         into unique: inout Set<[UInt8]>
     ) {
-        let strictUpper = percentEncodeRFC3986(rawBytes, hexDigits: uppercaseHexDigits, spaceAsPlus: false)
-        let strictLower = percentEncodeRFC3986(rawBytes, hexDigits: lowercaseHexDigits, spaceAsPlus: false)
-        insertIfValid(strictUpper, minimumLength: derivedMinimum, into: &unique)
-        insertIfValid(strictLower, minimumLength: derivedMinimum, into: &unique)
+        insertIfValid(percentEncodeRFC3986(rawBytes, hexDigits: uppercaseHexDigits, spaceAsPlus: false), minimumLength: derivedMinimum, into: &unique)
+        insertIfValid(percentEncodeRFC3986(rawBytes, hexDigits: lowercaseHexDigits, spaceAsPlus: false), minimumLength: derivedMinimum, into: &unique)
 
         if rawBytes.contains(0x20) {
-            let formUpper = percentEncodeRFC3986(rawBytes, hexDigits: uppercaseHexDigits, spaceAsPlus: true)
-            let formLower = percentEncodeRFC3986(rawBytes, hexDigits: lowercaseHexDigits, spaceAsPlus: true)
-            insertIfValid(formUpper, minimumLength: derivedMinimum, into: &unique)
-            insertIfValid(formLower, minimumLength: derivedMinimum, into: &unique)
+            insertIfValid(percentEncodeRFC3986(rawBytes, hexDigits: uppercaseHexDigits, spaceAsPlus: true), minimumLength: derivedMinimum, into: &unique)
+            insertIfValid(percentEncodeRFC3986(rawBytes, hexDigits: lowercaseHexDigits, spaceAsPlus: true), minimumLength: derivedMinimum, into: &unique)
         }
 
         if let queryEncoded = source.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
            queryEncoded != source {
             insertIfValid(queryEncoded, minimumLength: derivedMinimum, into: &unique)
-            let lowerQuery = lowercasePercentEscapes(queryEncoded)
-            insertIfValid(lowerQuery, minimumLength: derivedMinimum, into: &unique)
+            insertIfValid(lowercasePercentEscapes(queryEncoded), minimumLength: derivedMinimum, into: &unique)
         }
     }
 
@@ -620,24 +628,15 @@ struct DroneSecretScrubber: Sendable, CustomStringConvertible, CustomDebugString
         into unique: inout Set<[UInt8]>
     ) {
         let escaped = jsonEscape(rawBytes, escapeForwardSlash: false, hexDigits: lowercaseHexDigits)
-        if escaped != rawBytes {
-            insertIfValid(escaped, minimumLength: derivedMinimum, into: &unique)
-        }
+        if escaped != rawBytes { insertIfValid(escaped, minimumLength: derivedMinimum, into: &unique) }
         let escapedUpper = jsonEscape(rawBytes, escapeForwardSlash: false, hexDigits: uppercaseHexDigits)
-        if escapedUpper != rawBytes {
-            insertIfValid(escapedUpper, minimumLength: derivedMinimum, into: &unique)
-        }
+        if escapedUpper != rawBytes { insertIfValid(escapedUpper, minimumLength: derivedMinimum, into: &unique) }
         if rawBytes.contains(0x2F) {
-            let slashEscaped = jsonEscape(rawBytes, escapeForwardSlash: true, hexDigits: lowercaseHexDigits)
-            insertIfValid(slashEscaped, minimumLength: derivedMinimum, into: &unique)
+            insertIfValid(jsonEscape(rawBytes, escapeForwardSlash: true, hexDigits: lowercaseHexDigits), minimumLength: derivedMinimum, into: &unique)
         }
     }
 
-    private static func percentEncodeRFC3986(
-        _ bytes: [UInt8],
-        hexDigits: [UInt8],
-        spaceAsPlus: Bool
-    ) -> [UInt8] {
+    private static func percentEncodeRFC3986(_ bytes: [UInt8], hexDigits: [UInt8], spaceAsPlus: Bool) -> [UInt8] {
         var encoded: [UInt8] = []
         encoded.reserveCapacity(bytes.count)
         for byte in bytes {
@@ -646,7 +645,7 @@ struct DroneSecretScrubber: Sendable, CustomStringConvertible, CustomDebugString
             } else if spaceAsPlus && byte == 0x20 {
                 encoded.append(0x2B)
             } else {
-                encoded.append(0x25) // %
+                encoded.append(0x25)
                 encoded.append(hexDigits[Int(byte >> 4)])
                 encoded.append(hexDigits[Int(byte & 0x0F)])
             }
@@ -666,8 +665,8 @@ struct DroneSecretScrubber: Sendable, CustomStringConvertible, CustomDebugString
         var index = 0
         while index + 2 < bytes.count {
             if bytes[index] == 0x25 {
-                bytes[index + 1] = lowercaseASCIIHex(bytes[index + 1])
-                bytes[index + 2] = lowercaseASCIIHex(bytes[index + 2])
+                bytes[index + 1] = (0x41 ... 0x46).contains(bytes[index + 1]) ? bytes[index + 1] + 32 : bytes[index + 1]
+                bytes[index + 2] = (0x41 ... 0x46).contains(bytes[index + 2]) ? bytes[index + 2] + 32 : bytes[index + 2]
                 index += 3
                 continue
             }
@@ -676,33 +675,21 @@ struct DroneSecretScrubber: Sendable, CustomStringConvertible, CustomDebugString
         return bytes
     }
 
-    private static func lowercaseASCIIHex(_ byte: UInt8) -> UInt8 {
-        (0x41 ... 0x46).contains(byte) ? byte + 32 : byte
-    }
-
-    private static func jsonEscape(
-        _ bytes: [UInt8],
-        escapeForwardSlash: Bool,
-        hexDigits: [UInt8]
-    ) -> [UInt8] {
+    private static func jsonEscape(_ bytes: [UInt8], escapeForwardSlash: Bool, hexDigits: [UInt8]) -> [UInt8] {
         var output: [UInt8] = []
         output.reserveCapacity(bytes.count)
         for byte in bytes {
             switch byte {
-            case 0x22: output.append(contentsOf: [0x5C, 0x22]) // \"
-            case 0x5C: output.append(contentsOf: [0x5C, 0x5C]) // \\
-            case 0x2F where escapeForwardSlash: output.append(contentsOf: [0x5C, 0x2F]) // \/
-            case 0x08: output.append(contentsOf: [0x5C, 0x62]) // \b
-            case 0x0C: output.append(contentsOf: [0x5C, 0x66]) // \f
-            case 0x0A: output.append(contentsOf: [0x5C, 0x6E]) // \n
-            case 0x0D: output.append(contentsOf: [0x5C, 0x72]) // \r
-            case 0x09: output.append(contentsOf: [0x5C, 0x74]) // \t
+            case 0x22: output.append(contentsOf: [0x5C, 0x22])
+            case 0x5C: output.append(contentsOf: [0x5C, 0x5C])
+            case 0x2F where escapeForwardSlash: output.append(contentsOf: [0x5C, 0x2F])
+            case 0x08: output.append(contentsOf: [0x5C, 0x62])
+            case 0x0C: output.append(contentsOf: [0x5C, 0x66])
+            case 0x0A: output.append(contentsOf: [0x5C, 0x6E])
+            case 0x0D: output.append(contentsOf: [0x5C, 0x72])
+            case 0x09: output.append(contentsOf: [0x5C, 0x74])
             case 0x00 ..< 0x20:
-                output.append(contentsOf: [
-                    0x5C, 0x75, 0x30, 0x30,
-                    hexDigits[Int(byte >> 4)],
-                    hexDigits[Int(byte & 0x0F)],
-                ])
+                output.append(contentsOf: [0x5C, 0x75, 0x30, 0x30, hexDigits[Int(byte >> 4)], hexDigits[Int(byte & 0x0F)]])
             default:
                 output.append(byte)
             }
@@ -727,11 +714,7 @@ struct DroneSecretScrubber: Sendable, CustomStringConvertible, CustomDebugString
         var end = value.endIndex
         while end > value.startIndex {
             let prev = value.index(before: end)
-            if value[prev] == "=" {
-                end = prev
-            } else {
-                break
-            }
+            if value[prev] == "=" { end = prev } else { break }
         }
         return String(value[..<end])
     }
@@ -748,35 +731,21 @@ struct DroneSecretScrubber: Sendable, CustomStringConvertible, CustomDebugString
                     lines.append(String(decoding: current, as: UTF8.self))
                     current.removeAll(keepingCapacity: true)
                 }
-                if byte == 0x0D, index + 1 < bytes.count, bytes[index + 1] == 0x0A {
-                    index += 2
-                } else {
-                    index += 1
-                }
+                index += (byte == 0x0D && index + 1 < bytes.count && bytes[index + 1] == 0x0A) ? 2 : 1
                 continue
             }
             current.append(byte)
             index += 1
         }
-        if !current.isEmpty {
-            lines.append(String(decoding: current, as: UTF8.self))
-        }
+        if !current.isEmpty { lines.append(String(decoding: current, as: UTF8.self)) }
         return lines
     }
 
-    private static func insertIfValid(
-        _ value: String,
-        minimumLength: Int,
-        into unique: inout Set<[UInt8]>
-    ) {
+    private static func insertIfValid(_ value: String, minimumLength: Int, into unique: inout Set<[UInt8]>) {
         insertIfValid(Array(value.utf8), minimumLength: minimumLength, into: &unique)
     }
 
-    private static func insertIfValid(
-        _ bytes: [UInt8],
-        minimumLength: Int,
-        into unique: inout Set<[UInt8]>
-    ) {
+    private static func insertIfValid(_ bytes: [UInt8], minimumLength: Int, into unique: inout Set<[UInt8]>) {
         guard bytes.count >= minimumLength, !isWhitespaceOnly(bytes) else { return }
         unique.insert(bytes)
     }
@@ -786,17 +755,24 @@ struct DroneSecretScrubber: Sendable, CustomStringConvertible, CustomDebugString
     }
 }
 
-/// Stateful, bounded-memory streaming line scrubber that handles secrets or lines
-/// split across arbitrary PTY/pipe chunk boundaries.
+// MARK: - Streaming Line Scrubber
+
+/// Stateful, bounded-memory streaming line scrubber that handles secrets,
+/// arbitrarily long ECMA-48/VT500 escape sequences, and pattern-set generation swaps
+/// across arbitrary PTY/pipe chunk boundaries with zero silent partial-line loss.
 struct DroneStreamingSecretScrubber: Sendable, CustomStringConvertible, CustomDebugStringConvertible,
     CustomReflectable {
     static let defaultMaxLineBufferBytes = 64 * 1_024
 
-    let scrubber: DroneSecretScrubber
-    let maxLineBufferBytes: Int
+    private(set) var scrubber: DroneSecretScrubber
+    private(set) var maxLineBufferBytes: Int
+    private let configuredMaxLineBufferBytes: Int
 
     private var buffer = Data()
+    private var carriedEscapeState: DroneVT500EscapeState = .ground
+    private var carriedVisiblePrefix: [UInt8] = []
     private var suppressingCurrentLine = false
+    private var suppressingScrubber: DroneSecretScrubber?
     private var lastSuppressedByteWasCR = false
     private(set) var strippedLineCount = 0
 
@@ -808,8 +784,9 @@ struct DroneStreamingSecretScrubber: Sendable, CustomStringConvertible, CustomDe
         maxLineBufferBytes: Int = DroneStreamingSecretScrubber.defaultMaxLineBufferBytes
     ) {
         self.scrubber = scrubber
+        configuredMaxLineBufferBytes = max(1, maxLineBufferBytes)
         let minimumSafeBuffer = scrubber.hasPatterns ? (scrubber.maxPatternLength + 6) : 1
-        self.maxLineBufferBytes = max(minimumSafeBuffer, maxLineBufferBytes)
+        self.maxLineBufferBytes = max(minimumSafeBuffer, configuredMaxLineBufferBytes)
     }
 
     init(
@@ -850,11 +827,77 @@ struct DroneStreamingSecretScrubber: Sendable, CustomStringConvertible, CustomDe
         )
     }
 
+    /// Rebinds this streaming scrubber to an updated combined `DroneSecretScrubber`,
+    /// draining any buffered partial line through the new pattern set with zero silent
+    /// partial-line loss (and flushing safe partial text immediately when the new set is empty).
+    mutating func updateScrubber(_ newScrubber: DroneSecretScrubber) -> Data {
+        let oldScrubber = scrubber
+        let minimumSafeBuffer = newScrubber.hasPatterns ? (newScrubber.maxPatternLength + 6) : 1
+        let updatedMaxBytes = max(minimumSafeBuffer, configuredMaxLineBufferBytes)
+
+        if suppressingCurrentLine {
+            if suppressingScrubber == nil { suppressingScrubber = oldScrubber }
+            scrubber = newScrubber
+            maxLineBufferBytes = updatedMaxBytes
+            buffer.removeAll(keepingCapacity: false)
+            carriedEscapeState = .ground
+            carriedVisiblePrefix.removeAll(keepingCapacity: false)
+            return Data()
+        }
+
+        guard !buffer.isEmpty else {
+            scrubber = newScrubber
+            maxLineBufferBytes = updatedMaxBytes
+            carriedEscapeState = .ground
+            carriedVisiblePrefix.removeAll(keepingCapacity: false)
+            return Data()
+        }
+
+        let pending = buffer
+        let priorEscapeState = carriedEscapeState
+        let priorVisiblePrefix = carriedVisiblePrefix
+
+        // Fail closed if buffered bytes already match the outgoing pattern set.
+        if oldScrubber.hasPatterns,
+           oldScrubber.matchesLine(
+               pending,
+               initialEscapeState: priorEscapeState,
+               carriedVisiblePrefix: priorVisiblePrefix
+           ) {
+            strippedLineCount += 1
+            suppressingCurrentLine = true
+            suppressingScrubber = oldScrubber
+            lastSuppressedByteWasCR = pending.last == 0x0D
+            scrubber = newScrubber
+            maxLineBufferBytes = updatedMaxBytes
+            buffer.removeAll(keepingCapacity: false)
+            carriedEscapeState = .ground
+            carriedVisiblePrefix.removeAll(keepingCapacity: false)
+            return Data()
+        }
+
+        scrubber = newScrubber
+        maxLineBufferBytes = updatedMaxBytes
+        buffer.removeAll(keepingCapacity: true)
+        carriedEscapeState = priorEscapeState
+        carriedVisiblePrefix = priorVisiblePrefix
+
+        guard newScrubber.hasPatterns else {
+            carriedEscapeState = .ground
+            carriedVisiblePrefix.removeAll(keepingCapacity: false)
+            return pending
+        }
+
+        var output = Data()
+        appendFragment(pending[pending.startIndex ..< pending.endIndex], to: &output)
+        return output
+    }
+
     /// Processes an incoming output chunk, immediately emitting all complete scrubbed
     /// lines while buffering any incomplete trailing line up to `maxLineBufferBytes`.
     mutating func scrub(_ chunk: Data) -> Data {
         guard !chunk.isEmpty else { return Data() }
-        guard scrubber.hasPatterns else { return chunk }
+        guard scrubber.hasPatterns || suppressingCurrentLine else { return chunk }
 
         var output = Data()
         output.reserveCapacity(chunk.count)
@@ -863,6 +906,11 @@ struct DroneStreamingSecretScrubber: Sendable, CustomStringConvertible, CustomDe
         let end = chunk.endIndex
 
         while cursor < end {
+            if !scrubber.hasPatterns && !suppressingCurrentLine {
+                output.append(chunk[cursor ..< end])
+                break
+            }
+
             let newlineIndex = findNewline(in: chunk, from: cursor)
 
             if suppressingCurrentLine {
@@ -870,13 +918,16 @@ struct DroneStreamingSecretScrubber: Sendable, CustomStringConvertible, CustomDe
                     let hasCRLF = nlIndex > cursor
                         ? (chunk[nlIndex - 1] == 0x0D)
                         : lastSuppressedByteWasCR
-                    scrubber.appendReplacementForMatchedLine(
+                    (suppressingScrubber ?? scrubber).appendReplacementForMatchedLine(
                         hasCRLF: hasCRLF,
                         hasLF: true,
                         to: &output
                     )
                     suppressingCurrentLine = false
+                    suppressingScrubber = nil
                     lastSuppressedByteWasCR = false
+                    carriedEscapeState = .ground
+                    carriedVisiblePrefix.removeAll(keepingCapacity: true)
                     cursor = nlIndex + 1
                 } else {
                     lastSuppressedByteWasCR = chunk[end - 1] == 0x0D
@@ -886,7 +937,7 @@ struct DroneStreamingSecretScrubber: Sendable, CustomStringConvertible, CustomDe
             }
 
             if let nlIndex = newlineIndex {
-                if buffer.isEmpty {
+                if buffer.isEmpty && carriedEscapeState.isGround && carriedVisiblePrefix.isEmpty {
                     let lineSlice = chunk[cursor ... nlIndex]
                     if scrubber.matchesLineSlice(lineSlice) {
                         strippedLineCount += 1
@@ -907,13 +958,16 @@ struct DroneStreamingSecretScrubber: Sendable, CustomStringConvertible, CustomDe
                         let hasCRLF = nlIndex > cursor
                             ? (chunk[nlIndex - 1] == 0x0D)
                             : lastSuppressedByteWasCR
-                        scrubber.appendReplacementForMatchedLine(
+                        (suppressingScrubber ?? scrubber).appendReplacementForMatchedLine(
                             hasCRLF: hasCRLF,
                             hasLF: true,
                             to: &output
                         )
                         suppressingCurrentLine = false
+                        suppressingScrubber = nil
                         lastSuppressedByteWasCR = false
+                        carriedEscapeState = .ground
+                        carriedVisiblePrefix.removeAll(keepingCapacity: true)
                     } else {
                         buffer.append(0x0A)
                         flushCompleteBufferLine(to: &output)
@@ -932,28 +986,41 @@ struct DroneStreamingSecretScrubber: Sendable, CustomStringConvertible, CustomDe
     /// String convenience for streaming UTF-8 text chunks.
     mutating func scrubText(_ chunk: String) -> String {
         guard !chunk.isEmpty else { return "" }
-        guard scrubber.hasPatterns else { return chunk }
+        guard scrubber.hasPatterns || suppressingCurrentLine else { return chunk }
         return String(decoding: scrub(Data(chunk.utf8)), as: UTF8.self)
     }
 
     /// Flushes and scrubs any remaining unterminated trailing line at EOF.
     mutating func finish() -> Data {
-        guard scrubber.hasPatterns else { return Data() }
         var output = Data()
         if suppressingCurrentLine {
-            scrubber.appendReplacementForMatchedLine(hasCRLF: false, hasLF: false, to: &output)
+            (suppressingScrubber ?? scrubber).appendReplacementForMatchedLine(hasCRLF: false, hasLF: false, to: &output)
             suppressingCurrentLine = false
+            suppressingScrubber = nil
             lastSuppressedByteWasCR = false
+            carriedEscapeState = .ground
+            carriedVisiblePrefix.removeAll(keepingCapacity: false)
             buffer.removeAll(keepingCapacity: false)
             return output
         }
-        guard !buffer.isEmpty else { return output }
-        if scrubber.matchesLine(buffer) {
+        guard !buffer.isEmpty else {
+            carriedEscapeState = .ground
+            carriedVisiblePrefix.removeAll(keepingCapacity: false)
+            return output
+        }
+        if scrubber.hasPatterns,
+           scrubber.matchesLine(
+               buffer,
+               initialEscapeState: carriedEscapeState,
+               carriedVisiblePrefix: carriedVisiblePrefix
+           ) {
             strippedLineCount += 1
             scrubber.appendReplacementForMatchedLine(hasCRLF: false, hasLF: false, to: &output)
         } else {
             output.append(buffer)
         }
+        carriedEscapeState = .ground
+        carriedVisiblePrefix.removeAll(keepingCapacity: false)
         buffer.removeAll(keepingCapacity: false)
         return output
     }
@@ -966,13 +1033,20 @@ struct DroneStreamingSecretScrubber: Sendable, CustomStringConvertible, CustomDe
     /// Discards any buffered partial state and resets line counters.
     mutating func reset() {
         buffer.removeAll(keepingCapacity: false)
+        carriedEscapeState = .ground
+        carriedVisiblePrefix.removeAll(keepingCapacity: false)
         suppressingCurrentLine = false
+        suppressingScrubber = nil
         lastSuppressedByteWasCR = false
         strippedLineCount = 0
     }
 
     private mutating func flushCompleteBufferLine(to output: inout Data) {
-        if scrubber.matchesLine(buffer) {
+        if scrubber.matchesLine(
+            buffer,
+            initialEscapeState: carriedEscapeState,
+            carriedVisiblePrefix: carriedVisiblePrefix
+        ) {
             strippedLineCount += 1
             let count = buffer.count
             let hasLF = count >= 1 && buffer[buffer.endIndex - 1] == 0x0A
@@ -982,6 +1056,8 @@ struct DroneStreamingSecretScrubber: Sendable, CustomStringConvertible, CustomDe
             output.append(buffer)
         }
         buffer.removeAll(keepingCapacity: true)
+        carriedEscapeState = .ground
+        carriedVisiblePrefix.removeAll(keepingCapacity: true)
     }
 
     private mutating func appendFragment(_ fragment: Data.SubSequence, to output: inout Data) {
@@ -999,14 +1075,19 @@ struct DroneStreamingSecretScrubber: Sendable, CustomStringConvertible, CustomDe
             offset = takeEnd
 
             if buffer.count >= maxLineBufferBytes {
-                if scrubber.matchesLine(buffer) {
+                if scrubber.matchesLine(
+                    buffer,
+                    initialEscapeState: carriedEscapeState,
+                    carriedVisiblePrefix: carriedVisiblePrefix
+                ) {
                     strippedLineCount += 1
                     suppressingCurrentLine = true
+                    suppressingScrubber = scrubber
                     lastSuppressedByteWasCR = buffer.last == 0x0D
                     buffer.removeAll(keepingCapacity: true)
-                    if offset < end {
-                        lastSuppressedByteWasCR = fragment[end - 1] == 0x0D
-                    }
+                    carriedEscapeState = .ground
+                    carriedVisiblePrefix.removeAll(keepingCapacity: true)
+                    if offset < end { lastSuppressedByteWasCR = fragment[end - 1] == 0x0D }
                     return
                 }
                 evictSafePrefix(to: &output)
@@ -1014,26 +1095,104 @@ struct DroneStreamingSecretScrubber: Sendable, CustomStringConvertible, CustomDe
         }
     }
 
+    /// Evicts a safe prefix of `buffer` when an unbroken line exceeds `maxLineBufferBytes`.
+    /// Tracks active ECMA-48/VT500 escape state and visible character offsets so arbitrarily
+    /// long SGR/CSI/OSC/DCS/nF/C1 sequences straddling the 64 KiB boundary can never split
+    /// a secret across the eviction cut.
     private mutating func evictSafePrefix(to output: inout Data) {
-        var overlap = max(0, scrubber.maxPatternLength - 1)
-        let ansiExtraWindow = 64
-        if buffer.count > overlap + 6 {
-            let scanStart = buffer.startIndex + max(0, buffer.count - (overlap + ansiExtraWindow))
-            if buffer[scanStart ..< buffer.endIndex].contains(0x1B) {
-                overlap = min(buffer.count - 6, overlap + ansiExtraWindow)
+        let count = buffer.count
+        guard count > 0 else { return }
+        let neededVisible = max(1, scrubber.maxPatternLength)
+        let groundBoundary = findSafeGroundEvictionIndex(neededVisible: neededVisible)
+
+        if groundBoundary > 0 {
+            let flushCount = adjustBoundaryForCRLFAndUTF8(groundBoundary)
+            if flushCount > 0 {
+                let splitIndex = buffer.startIndex + flushCount
+                output.append(buffer[buffer.startIndex ..< splitIndex])
+                buffer = Data(buffer[splitIndex ..< buffer.endIndex])
+                carriedEscapeState = .ground
+                carriedVisiblePrefix.removeAll(keepingCapacity: true)
+                return
             }
         }
-        var flushCount = buffer.count - overlap
-        guard flushCount > 0 else { return }
 
-        // Avoid splitting a trailing CR before an incoming LF.
+        // Fallback for pathological lines containing a single >maxLineBufferBytes escape
+        // sequence: evict half the buffer while carrying forward the exact VT500 parser
+        // state and the last `maxPatternLength - 1` visible bytes from before the cut.
+        let fallbackFlush = adjustBoundaryForCRLFAndUTF8(max(1, count / 2))
+        let splitIndex = buffer.startIndex + fallbackFlush
+        let evictedSlice = buffer[buffer.startIndex ..< splitIndex]
+        advanceCarriedState(over: evictedSlice, retainVisibleBytes: max(0, scrubber.maxPatternLength - 1))
+        output.append(evictedSlice)
+        buffer = Data(buffer[splitIndex ..< buffer.endIndex])
+    }
+
+    /// Scans `buffer` with the VT500 parser to find the latest raw index strictly in
+    /// `.ground` state (never inside an open escape sequence or multi-byte UTF-8 char)
+    /// that leaves at least `neededVisible` visible characters in the retained suffix,
+    /// accounting for BS (`0x08`) and CR (`0x0D`) cursor rewinds.
+    private func findSafeGroundEvictionIndex(neededVisible: Int) -> Int {
+        var parser = DroneVT500Parser(state: carriedEscapeState)
+        var visibleStarts: [Int32] = []
+        visibleStarts.reserveCapacity(min(buffer.count, 1_024))
+        var cursor = 0
+        var sawCarriageReturn = false
+
+        buffer.withUnsafeBytes { raw in
+            for idx in 0 ..< raw.count {
+                let prevState = parser.state
+                let byte = raw[idx]
+                var emittedFirst: UInt8?
+                var emittedCount = 0
+                parser.feed(byte) { emitted in
+                    if emittedFirst == nil { emittedFirst = emitted }
+                    emittedCount += 1
+                }
+                guard emittedCount > 0, let first = emittedFirst else { continue }
+                if first == 0x08 {
+                    if cursor > 0 { cursor -= 1 }
+                    continue
+                }
+                if first == 0x0D {
+                    sawCarriageReturn = true
+                    cursor = 0
+                    continue
+                }
+                if prevState.isGround && (byte & 0xC0) != 0x80 {
+                    let pos = Int32(idx)
+                    if cursor < visibleStarts.count {
+                        visibleStarts[cursor] = pos
+                    } else {
+                        visibleStarts.append(pos)
+                    }
+                    cursor += 1
+                } else if case .pendingC2 = prevState, idx > 0 {
+                    let pos = Int32(idx - 1)
+                    if cursor < visibleStarts.count {
+                        visibleStarts[cursor] = pos
+                    } else {
+                        visibleStarts.append(pos)
+                    }
+                    cursor += 1
+                }
+            }
+        }
+
+        // If CR reset cursor to column 0, keeping from index 0 preserves column-0 overwrite context
+        // (falling back to carried-state eviction only if buffer exceeds limit).
+        guard !sawCarriageReturn, cursor >= neededVisible else { return 0 }
+        return Int(visibleStarts[cursor - neededVisible])
+    }
+
+    private func adjustBoundaryForCRLFAndUTF8(_ proposedCount: Int) -> Int {
+        var flushCount = min(proposedCount, buffer.count)
+        guard flushCount > 0 else { return 0 }
         if flushCount > 1 && buffer[buffer.startIndex + flushCount - 1] == 0x0D {
             flushCount -= 1
         }
-
-        // Avoid splitting a multi-byte UTF-8 sequence across the flush boundary.
         var backtrack = 0
-        while flushCount > 1 && backtrack < 3 {
+        while flushCount > 1 && flushCount < buffer.count && backtrack < 3 {
             let boundaryByte = buffer[buffer.startIndex + flushCount]
             if (boundaryByte & 0xC0) == 0x80 {
                 flushCount -= 1
@@ -1042,10 +1201,34 @@ struct DroneStreamingSecretScrubber: Sendable, CustomStringConvertible, CustomDe
                 break
             }
         }
+        return flushCount
+    }
 
-        let splitIndex = buffer.startIndex + flushCount
-        output.append(buffer[buffer.startIndex ..< splitIndex])
-        buffer = Data(buffer[splitIndex ..< buffer.endIndex])
+    private mutating func advanceCarriedState(over slice: Data.SubSequence, retainVisibleBytes: Int) {
+        var parser = DroneVT500Parser(state: carriedEscapeState)
+        var visible = carriedVisiblePrefix
+        slice.withUnsafeBytes { raw in
+            for idx in 0 ..< raw.count {
+                parser.feed(raw[idx]) { emitted in
+                    if emitted == 0x08 {
+                        if !visible.isEmpty { visible.removeLast() }
+                    } else if emitted == 0x0D {
+                        // Preserve pre-CR tail if CR is followed by overwrite in next chunk.
+                        visible.append(emitted)
+                    } else {
+                        visible.append(emitted)
+                    }
+                }
+            }
+        }
+        carriedEscapeState = parser.state
+        if retainVisibleBytes == 0 {
+            carriedVisiblePrefix.removeAll(keepingCapacity: true)
+        } else if visible.count > retainVisibleBytes {
+            carriedVisiblePrefix = Array(visible.suffix(retainVisibleBytes))
+        } else {
+            carriedVisiblePrefix = visible
+        }
     }
 
     private func findNewline(in data: Data, from start: Data.Index) -> Data.Index? {
@@ -1058,6 +1241,8 @@ struct DroneStreamingSecretScrubber: Sendable, CustomStringConvertible, CustomDe
         return nil
     }
 }
+
+// MARK: - Spawn Environment Builder
 
 /// Errors produced when validating or resolving spawn-time secret environment bindings.
 /// Error descriptions never include decrypted secret values.
@@ -1121,65 +1306,17 @@ struct DroneSpawnEnvironment: Sendable, CustomStringConvertible, CustomDebugStri
 }
 
 /// Resolves secret references into an in-memory child process environment at spawn
-/// time and pairs it with a matching `DroneSecretScrubber`, enforcing strict
-/// variable-name hygiene and loader-injection protections.
+/// time and pairs it with a matching `DroneSecretScrubber`, delegating all variable-name
+/// hygiene and loader-injection protections to `DroneEnvironmentPolicy`.
 struct DroneSpawnEnvironmentBuilder: Sendable {
-    static let defaultMaxEnvironmentReferences = 16
-    static let defaultMaxEnvironmentNameBytes = 64
-    static let defaultMaxSecretReferenceNameBytes = 128
+    static let defaultMaxEnvironmentReferences = DroneEnvironmentPolicy.maxEnvironmentReferences
+    static let defaultMaxEnvironmentNameBytes = DroneEnvironmentPolicy.maxEnvironmentNameBytes
+    static let defaultMaxSecretReferenceNameBytes = DroneEnvironmentPolicy.maxSecretReferenceNameBytes
     static let defaultMaxSecretValueBytes = 64 * 1_024
 
-    static let alwaysForbiddenPrefixes: [String] = [
-        "DYLD_",
-        "LD_",
-        "BASH_FUNC_",
-        "MALLOC_",
-    ]
-
-    static let alwaysForbiddenNames: Set<String> = [
-        "HOME",
-        "USER",
-        "LOGNAME",
-        "TMPDIR",
-        "SHELL",
-        "SHELLOPTS",
-        "PS4",
-        "IFS",
-        "ENV",
-        "BASH_ENV",
-        "ZDOTDIR",
-        "CDPATH",
-        "GIT_SSH",
-        "GIT_SSH_COMMAND",
-        "GIT_ASKPASS",
-        "SSH_ASKPASS",
-        "GIT_EXEC_PATH",
-        "GIT_TEMPLATE_DIR",
-        "GIT_CONFIG_PARAMETERS",
-        "GIT_CONFIG_GLOBAL",
-        "GIT_CONFIG_SYSTEM",
-        "GIT_EXTERNAL_DIFF",
-        "NODE_OPTIONS",
-        "PYTHONSTARTUP",
-        "PYTHONPATH",
-        "PYTHONHOME",
-        "RUBYOPT",
-        "RUBYLIB",
-        "PERL5OPT",
-        "PERL5LIB",
-        "JAVA_TOOL_OPTIONS",
-        "_JAVA_OPTIONS",
-        "OPENSSL_CONF",
-        "GCONV_PATH",
-    ]
-
-    static let protectedBaseOverrideNames: Set<String> = [
-        "PATH",
-        "LANG",
-        "LC_ALL",
-        "TERM",
-        "COLORTERM",
-    ]
+    static var alwaysForbiddenPrefixes: [String] { DroneEnvironmentPolicy.alwaysForbiddenPrefixes }
+    static var alwaysForbiddenNames: Set<String> { DroneEnvironmentPolicy.alwaysForbiddenNames }
+    static var protectedBaseOverrideNames: Set<String> { DroneEnvironmentPolicy.protectedBaseOverrideNames }
 
     let permittedOverrides: Set<String>
     let maxEnvironmentReferences: Int
@@ -1210,51 +1347,19 @@ struct DroneSpawnEnvironmentBuilder: Sendable {
         self.includeEncodedVariants = includeEncodedVariants
     }
 
-    /// Validates `^[A-Za-z_][A-Za-z0-9_]*$` within `maxBytes`.
-    static func isValidEnvironmentVariableName(
-        _ name: String,
-        maxBytes: Int = defaultMaxEnvironmentNameBytes
-    ) -> Bool {
-        let bytes = Array(name.utf8)
-        guard !bytes.isEmpty,
-              bytes.count <= maxBytes,
-              let first = bytes.first,
-              isASCIIAlpha(first) || first == 0x5F
-        else { return false }
-        return bytes.allSatisfy { isASCIIAlphaNum($0) || $0 == 0x5F }
+    static func isValidEnvironmentVariableName(_ name: String, maxBytes: Int = defaultMaxEnvironmentNameBytes) -> Bool {
+        DroneEnvironmentPolicy.isValidEnvironmentVariableIdentifier(name, maxBytes: maxBytes, allowLowercase: true)
     }
 
-    /// Returns `true` for loader, shell, git, and runtime code-injection variables
-    /// that may never be bound from secret references even if listed in overrides.
     static func isAlwaysForbiddenEnvironmentVariableName(_ name: String) -> Bool {
-        let normalized = name.uppercased()
-        if alwaysForbiddenNames.contains(normalized) { return true }
-        return alwaysForbiddenPrefixes.contains { normalized.hasPrefix($0) }
+        DroneEnvironmentPolicy.isAlwaysForbiddenEnvironmentVariableName(name)
     }
 
-    /// Validates a Keychain secret reference identifier (`^[A-Za-z0-9][A-Za-z0-9._-]*$`, no `..`).
-    static func isValidSecretReferenceName(
-        _ reference: String,
-        maxBytes: Int = defaultMaxSecretReferenceNameBytes
-    ) -> Bool {
-        let bytes = Array(reference.utf8)
-        guard !bytes.isEmpty,
-              bytes.count <= maxBytes,
-              let first = bytes.first,
-              isASCIIAlphaNum(first),
-              !reference.contains("..")
-        else { return false }
-        return bytes.allSatisfy {
-            isASCIIAlphaNum($0) || $0 == 0x2E || $0 == 0x2D || $0 == 0x5F
-        }
+    static func isValidSecretReferenceName(_ reference: String, maxBytes: Int = defaultMaxSecretReferenceNameBytes) -> Bool {
+        DroneEnvironmentPolicy.isValidSecretReferenceName(reference, maxBytes: maxBytes)
     }
 
-    /// Validates a single target environment variable name against syntax, forbidden
-    /// loader/injection lists, and base-environment override policy.
-    func validateEnvironmentVariableName(
-        _ name: String,
-        baseEnvironment: [String: String] = [:]
-    ) throws {
+    func validateEnvironmentVariableName(_ name: String, baseEnvironment: [String: String] = [:]) throws {
         guard Self.isValidEnvironmentVariableName(name, maxBytes: maxEnvironmentNameBytes) else {
             throw DroneSpawnEnvironmentError.invalidEnvironmentVariableName(name)
         }
@@ -1262,7 +1367,7 @@ struct DroneSpawnEnvironmentBuilder: Sendable {
             throw DroneSpawnEnvironmentError.forbiddenEnvironmentVariableName(name)
         }
         let normalized = name.uppercased()
-        let collidesWithBase = Self.protectedBaseOverrideNames.contains(normalized)
+        let collidesWithBase = DroneEnvironmentPolicy.isProtectedBaseEnvironmentVariableName(name)
             || baseEnvironment[name] != nil
             || baseEnvironment.keys.contains { $0.uppercased() == normalized }
         if collidesWithBase && !permittedOverrides.contains(name) {
@@ -1270,31 +1375,20 @@ struct DroneSpawnEnvironmentBuilder: Sendable {
         }
     }
 
-    /// Validates all `[envVarName: secretRefName]` mappings prior to any Keychain lookup.
-    func validateReferences(
-        _ environmentReferences: [String: String],
-        baseEnvironment: [String: String] = [:]
-    ) throws {
+    func validateReferences(_ environmentReferences: [String: String], baseEnvironment: [String: String] = [:]) throws {
         guard environmentReferences.count <= maxEnvironmentReferences else {
-            throw DroneSpawnEnvironmentError.tooManyReferences(
-                count: environmentReferences.count,
-                maximum: maxEnvironmentReferences
-            )
+            throw DroneSpawnEnvironmentError.tooManyReferences(count: environmentReferences.count, maximum: maxEnvironmentReferences)
         }
         for envVarName in environmentReferences.keys.sorted() {
             try validateEnvironmentVariableName(envVarName, baseEnvironment: baseEnvironment)
             guard let secretReference = environmentReferences[envVarName],
                   Self.isValidSecretReferenceName(secretReference, maxBytes: maxSecretReferenceNameBytes)
             else {
-                throw DroneSpawnEnvironmentError.invalidSecretReferenceName(
-                    environmentReferences[envVarName] ?? ""
-                )
+                throw DroneSpawnEnvironmentError.invalidSecretReferenceName(environmentReferences[envVarName] ?? "")
             }
         }
     }
 
-    /// Builds an in-memory spawn environment and paired secret scrubber using a
-    /// synchronous secret resolver (e.g. `DroneKeychainSecretStore.readSecret`).
     func build(
         baseEnvironment: [String: String],
         environmentReferences: [String: String]?,
@@ -1302,116 +1396,71 @@ struct DroneSpawnEnvironmentBuilder: Sendable {
     ) throws -> DroneSpawnEnvironment {
         try validateBaseEnvironment(baseEnvironment)
         guard let references = environmentReferences, !references.isEmpty else {
-            return DroneSpawnEnvironment(
-                environment: baseEnvironment,
-                scrubber: makeScrubber(secretValues: []),
-                injectedVariableNames: []
-            )
+            return DroneSpawnEnvironment(environment: baseEnvironment, scrubber: makeScrubber(secretValues: []), injectedVariableNames: [])
         }
         try validateReferences(references, baseEnvironment: baseEnvironment)
-
         var merged = baseEnvironment
         var resolvedSecrets: [String] = []
         let sortedNames = references.keys.sorted()
         resolvedSecrets.reserveCapacity(sortedNames.count)
-
         for envVarName in sortedNames {
             guard let secretRef = references[envVarName] else { continue }
             let secretValue: String
-            do {
-                secretValue = try secretLookup(secretRef)
-            } catch {
+            do { secretValue = try secretLookup(secretRef) } catch {
                 throw DroneSpawnEnvironmentError.secretLookupFailed(reference: secretRef)
             }
             try validateSecretValue(secretValue, reference: secretRef)
             merged[envVarName] = secretValue
             resolvedSecrets.append(secretValue)
         }
-
-        return DroneSpawnEnvironment(
-            environment: merged,
-            scrubber: makeScrubber(secretValues: resolvedSecrets),
-            injectedVariableNames: sortedNames
-        )
+        return DroneSpawnEnvironment(environment: merged, scrubber: makeScrubber(secretValues: resolvedSecrets), injectedVariableNames: sortedNames)
     }
 
-    /// Builds an in-memory spawn environment and paired secret scrubber using an
-    /// asynchronous secret resolver.
     func build(
         baseEnvironment: [String: String],
         environmentReferences: [String: String]?,
-        secretLookup: (String) async throws -> String
+        secretLookup: @Sendable (String) async throws -> String
     ) async throws -> DroneSpawnEnvironment {
         try validateBaseEnvironment(baseEnvironment)
         guard let references = environmentReferences, !references.isEmpty else {
-            return DroneSpawnEnvironment(
-                environment: baseEnvironment,
-                scrubber: makeScrubber(secretValues: []),
-                injectedVariableNames: []
-            )
+            return DroneSpawnEnvironment(environment: baseEnvironment, scrubber: makeScrubber(secretValues: []), injectedVariableNames: [])
         }
         try validateReferences(references, baseEnvironment: baseEnvironment)
-
         var merged = baseEnvironment
         var resolvedSecrets: [String] = []
         let sortedNames = references.keys.sorted()
         resolvedSecrets.reserveCapacity(sortedNames.count)
-
         for envVarName in sortedNames {
             guard let secretRef = references[envVarName] else { continue }
             let secretValue: String
-            do {
-                secretValue = try await secretLookup(secretRef)
-            } catch {
+            do { secretValue = try await secretLookup(secretRef) } catch {
                 throw DroneSpawnEnvironmentError.secretLookupFailed(reference: secretRef)
             }
             try validateSecretValue(secretValue, reference: secretRef)
             merged[envVarName] = secretValue
             resolvedSecrets.append(secretValue)
         }
-
-        return DroneSpawnEnvironment(
-            environment: merged,
-            scrubber: makeScrubber(secretValues: resolvedSecrets),
-            injectedVariableNames: sortedNames
-        )
+        return DroneSpawnEnvironment(environment: merged, scrubber: makeScrubber(secretValues: resolvedSecrets), injectedVariableNames: sortedNames)
     }
 
     private func validateBaseEnvironment(_ baseEnvironment: [String: String]) throws {
         for (name, value) in baseEnvironment {
-            guard !name.isEmpty,
-                  !name.utf8.contains(0),
-                  !name.contains("="),
-                  !value.utf8.contains(0)
-            else {
+            guard !name.isEmpty, !name.utf8.contains(0), !name.contains("="), !value.utf8.contains(0) else {
                 throw DroneSpawnEnvironmentError.invalidBaseEnvironmentVariable(name)
             }
         }
     }
 
     private func validateSecretValue(_ value: String, reference: String) throws {
-        guard !value.isEmpty,
-              value.utf8.count <= maxSecretValueBytes,
-              !value.utf8.contains(0)
-        else {
+        guard !value.isEmpty, value.utf8.count <= maxSecretValueBytes, !value.utf8.contains(0) else {
             throw DroneSpawnEnvironmentError.invalidSecretValue(reference: reference)
         }
     }
 
     private func makeScrubber(secretValues: [String]) -> DroneSecretScrubber {
         DroneSecretScrubber(
-            secretValues: secretValues,
-            mode: scrubberMode,
-            minimumSecretLength: minimumSecretLength,
-            includeEncodedVariants: includeEncodedVariants
+            secretValues: secretValues, mode: scrubberMode,
+            minimumSecretLength: minimumSecretLength, includeEncodedVariants: includeEncodedVariants
         )
-    }
-
-    private static func isASCIIAlpha(_ byte: UInt8) -> Bool {
-        (0x41 ... 0x5A).contains(byte) || (0x61 ... 0x7A).contains(byte)
-    }
-
-    private static func isASCIIAlphaNum(_ byte: UInt8) -> Bool {
-        (0x30 ... 0x39).contains(byte) || isASCIIAlpha(byte)
     }
 }

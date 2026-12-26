@@ -33,13 +33,71 @@ struct GhosttyShellPalette: Equatable, Sendable {
 
 /// Manages the global Ghostty app instance. One per process.
 final class GhosttyRuntime: @unchecked Sendable {
+    /// Policy seam governing privileged host interactions (clipboard read/write)
+    /// for remote untrusted Drone terminal surfaces. Consumed by `PilotDevicePolicy`
+    /// in DRONE-REX-25 for MDM gating.
+    protocol RemoteSurfacePolicy: Sendable {
+        func allowsRemoteClipboardRead(surfaceID: UInt) -> Bool
+        func allowsRemoteClipboardWrite(surfaceID: UInt, byteCount: Int) -> Bool
+    }
+
+    struct DefaultRemoteSurfacePolicy: RemoteSurfacePolicy {
+        let allowsClipboardRead: Bool
+        let allowsClipboardWrite: Bool
+
+        init(
+            allowsClipboardRead: Bool = false,
+            allowsClipboardWrite: Bool = false
+        ) {
+            self.allowsClipboardRead = allowsClipboardRead
+            self.allowsClipboardWrite = allowsClipboardWrite
+        }
+
+        func allowsRemoteClipboardRead(surfaceID: UInt) -> Bool {
+            allowsClipboardRead
+        }
+
+        func allowsRemoteClipboardWrite(surfaceID: UInt, byteCount: Int) -> Bool {
+            allowsClipboardWrite && byteCount <= GhosttyRuntime.maxRemoteClipboardWriteBytes
+        }
+    }
+
+    struct PreparedClipboardWrite: Sendable {
+        let text: String
+        let isRemoteUntrusted: Bool
+    }
+
+    static let maxRemoteClipboardWriteBytes = 48 * 1_024
+
     struct SurfaceHandlers: Sendable {
+        let isRemoteUntrusted: Bool
+        let remoteSurfacePolicy: (any RemoteSurfacePolicy)?
         let onNeedsDisplay: @Sendable () -> Void
         let onWorkingDirectoryDidChange: @Sendable (String) -> Void
         let onBellDidRing: @Sendable () -> Void
         let onMouseShapeDidChange: @Sendable (ghostty_action_mouse_shape_e) -> Void
         let onMouseOverLinkDidChange: @Sendable (String?) -> Void
         let onOpenURL: @Sendable (String, ghostty_action_open_url_kind_e) -> Void
+
+        init(
+            isRemoteUntrusted: Bool = false,
+            remoteSurfacePolicy: (any RemoteSurfacePolicy)? = nil,
+            onNeedsDisplay: @escaping @Sendable () -> Void,
+            onWorkingDirectoryDidChange: @escaping @Sendable (String) -> Void,
+            onBellDidRing: @escaping @Sendable () -> Void,
+            onMouseShapeDidChange: @escaping @Sendable (ghostty_action_mouse_shape_e) -> Void,
+            onMouseOverLinkDidChange: @escaping @Sendable (String?) -> Void,
+            onOpenURL: @escaping @Sendable (String, ghostty_action_open_url_kind_e) -> Void
+        ) {
+            self.isRemoteUntrusted = isRemoteUntrusted
+            self.remoteSurfacePolicy = remoteSurfacePolicy
+            self.onNeedsDisplay = onNeedsDisplay
+            self.onWorkingDirectoryDidChange = onWorkingDirectoryDidChange
+            self.onBellDidRing = onBellDidRing
+            self.onMouseShapeDidChange = onMouseShapeDidChange
+            self.onMouseOverLinkDidChange = onMouseOverLinkDidChange
+            self.onOpenURL = onOpenURL
+        }
     }
 
     private static let libraryInitialized = Mutex(false)
@@ -103,6 +161,8 @@ final class GhosttyRuntime: @unchecked Sendable {
         mouse-shift-capture = never
         link-url = true
         link-previews = true
+        clipboard-read = deny
+        clipboard-write = ask
         """
     }
     let initialDark = NSAppearance.currentDrawing().bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
@@ -114,6 +174,12 @@ final class GhosttyRuntime: @unchecked Sendable {
     private var baseConfig: ghostty_config_t?
     private(set) var baseFontSizePoints: CGFloat = 13.0
     private let surfaceHandlers = Mutex<[UInt: SurfaceHandlers]>([:])
+    private let remoteSurfacePolicyStorage = Mutex<any RemoteSurfacePolicy>(DefaultRemoteSurfacePolicy())
+
+    var remoteSurfacePolicy: any RemoteSurfacePolicy {
+        get { remoteSurfacePolicyStorage.withLock { $0 } }
+        set { remoteSurfacePolicyStorage.withLock { $0 = newValue } }
+    }
 
     /// IDE-wide zoom factor (driven by ⌘+/⌘-/⌘0). Multiplied into
     /// `terminalFontSize` on top of the screen-density scale. Setting
@@ -180,13 +246,14 @@ final class GhosttyRuntime: @unchecked Sendable {
                     request: request
                 )
             },
-            write_clipboard_cb: { _, loc, content, len, _ in
-                guard let content, len > 0 else { return }
-                guard let dataPtr = content.pointee.data else { return }
-                let str = String(cString: dataPtr)
-                let pb = GhosttyRuntime.pasteboard(for: loc)
-                pb.clearContents()
-                pb.setString(str, forType: .string)
+            write_clipboard_cb: { userdata, loc, content, len, confirm in
+                GhosttyRuntime.writeClipboard(
+                    userdata,
+                    location: loc,
+                    content: content,
+                    len: len,
+                    confirm: confirm
+                )
             },
             close_surface_cb: { _, _ in }
         )
@@ -232,6 +299,74 @@ final class GhosttyRuntime: @unchecked Sendable {
         surfaceHandlers.withLock { $0[surfaceID] }
     }
 
+    private func effectiveRemotePolicy(for handler: SurfaceHandlers) -> any RemoteSurfacePolicy {
+        handler.remoteSurfacePolicy ?? remoteSurfacePolicyStorage.withLock { $0 }
+    }
+
+    func allowsClipboardRead(surfaceID: UInt) -> Bool {
+        guard let handler = surfaceHandler(for: surfaceID) else {
+            return false
+        }
+        guard handler.isRemoteUntrusted else {
+            return true
+        }
+        return effectiveRemotePolicy(for: handler).allowsRemoteClipboardRead(surfaceID: surfaceID)
+    }
+
+    func prepareClipboardWrite(
+        surfaceID: UInt,
+        dataPointer: UnsafePointer<CChar>
+    ) -> PreparedClipboardWrite? {
+        guard let handler = surfaceHandler(for: surfaceID) else {
+            return nil
+        }
+        if handler.isRemoteUntrusted {
+            let maxBytes = Self.maxRemoteClipboardWriteBytes
+            let byteCount = strnlen(dataPointer, maxBytes + 1)
+            guard byteCount <= maxBytes else {
+                return nil
+            }
+            let policy = effectiveRemotePolicy(for: handler)
+            guard policy.allowsRemoteClipboardWrite(surfaceID: surfaceID, byteCount: byteCount) else {
+                return nil
+            }
+            let text = dataPointer.withMemoryRebound(to: UInt8.self, capacity: byteCount) { bytes in
+                String(decoding: UnsafeBufferPointer(start: bytes, count: byteCount), as: UTF8.self)
+            }
+            return PreparedClipboardWrite(text: text, isRemoteUntrusted: true)
+        }
+        return PreparedClipboardWrite(text: String(cString: dataPointer), isRemoteUntrusted: false)
+    }
+
+    @MainActor
+    static func isRemoteSurfaceFocused(
+        _ view: GhosttyMetalView,
+        isAppActive: Bool? = nil
+    ) -> Bool {
+        let appActive = isAppActive ?? NSApp.isActive
+        return appActive && view.window?.firstResponder === view
+    }
+
+    @MainActor
+    @discardableResult
+    func deliverClipboardWriteOnMainActor(
+        text: String,
+        location: ghostty_clipboard_e,
+        isRemoteUntrusted: Bool,
+        view: GhosttyMetalView,
+        isAppActive: Bool? = nil,
+        pasteboardOverride: NSPasteboard? = nil
+    ) -> Bool {
+        if isRemoteUntrusted {
+            guard text.utf8.count <= Self.maxRemoteClipboardWriteBytes else { return false }
+            guard Self.isRemoteSurfaceFocused(view, isAppActive: isAppActive) else { return false }
+        }
+        let pb = pasteboardOverride ?? Self.pasteboard(for: location)
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        return true
+    }
+
     func tick() {
         guard let app else { return }
         ghostty_app_tick(app)
@@ -258,6 +393,7 @@ final class GhosttyRuntime: @unchecked Sendable {
         return updatedConfig
     }
 
+    @MainActor
     private static func pasteboard(for location: ghostty_clipboard_e) -> NSPasteboard {
         if location == GHOSTTY_CLIPBOARD_SELECTION {
             return NSPasteboard(name: NSPasteboard.Name("com.mitchellh.ghostty.selection"))
@@ -265,41 +401,122 @@ final class GhosttyRuntime: @unchecked Sendable {
         return .general
     }
 
-    private static func readClipboard(
+    static func readClipboard(
         _ userdata: UnsafeMutableRawPointer?,
         location: ghostty_clipboard_e,
         state: UnsafeMutableRawPointer?
     ) -> Bool {
-        guard let surface = surface(from: userdata) else { return false }
-        let pb = pasteboard(for: location)
-
-        let pasteString: String? = if Thread.isMainThread {
-            pb.string(forType: .string)
-        } else {
-            DispatchQueue.main.sync {
-                pb.string(forType: .string)
+        guard let view = metalView(from: userdata),
+              let surface = view.callbackSurface else {
+            return false
+        }
+        let surfaceID = UInt(bitPattern: surface)
+        guard GhosttyRuntime.shared.allowsClipboardRead(surfaceID: surfaceID) else {
+            return false
+        }
+        let stateBits = state.map { UInt(bitPattern: $0) }
+        DispatchQueue.main.async { [weak view] in
+            MainActor.assumeIsolated {
+                guard let view,
+                      let liveSurface = view.surface,
+                      UInt(bitPattern: liveSurface) == surfaceID else {
+                    return
+                }
+                let pasteString = pasteboard(for: location).string(forType: .string) ?? ""
+                let statePtr = stateBits.flatMap { UnsafeMutableRawPointer(bitPattern: $0) }
+                completeClipboardRequest(surface: liveSurface, string: pasteString, state: statePtr)
             }
         }
-
-        guard let pasteString, !pasteString.isEmpty else { return false }
-        completeClipboardRequest(surface: surface, string: pasteString, state: state)
         return true
     }
 
-    private static func confirmReadClipboard(
+    static func confirmReadClipboard(
         _ userdata: UnsafeMutableRawPointer?,
         string: UnsafePointer<CChar>?,
         state: UnsafeMutableRawPointer?,
         request: ghostty_clipboard_request_e
     ) {
         guard request == GHOSTTY_CLIPBOARD_REQUEST_PASTE else { return }
-        guard let surface = surface(from: userdata) else { return }
-        guard let string else { return }
-
+        guard let view = metalView(from: userdata),
+              let surface = view.callbackSurface,
+              let string else {
+            return
+        }
+        let surfaceID = UInt(bitPattern: surface)
+        guard GhosttyRuntime.shared.allowsClipboardRead(surfaceID: surfaceID) else {
+            return
+        }
         let pasteString = String(cString: string)
-        completeClipboardRequest(surface: surface, string: pasteString, state: state, confirmed: true)
+        let stateBits = state.map { UInt(bitPattern: $0) }
+        DispatchQueue.main.async { [weak view] in
+            MainActor.assumeIsolated {
+                guard let view,
+                      let liveSurface = view.surface,
+                      UInt(bitPattern: liveSurface) == surfaceID else {
+                    return
+                }
+                let statePtr = stateBits.flatMap { UnsafeMutableRawPointer(bitPattern: $0) }
+                completeClipboardRequest(surface: liveSurface, string: pasteString, state: statePtr, confirmed: true)
+            }
+        }
     }
 
+    static func writeClipboard(
+        _ userdata: UnsafeMutableRawPointer?,
+        location: ghostty_clipboard_e,
+        content: UnsafePointer<ghostty_clipboard_content_s>?,
+        len: Int,
+        confirm: Bool
+    ) {
+        _ = confirm
+        guard let content, len > 0 else { return }
+        guard let view = metalView(from: userdata),
+              let surface = view.callbackSurface else {
+            return
+        }
+        let surfaceID = UInt(bitPattern: surface)
+        guard let dataPtr = selectPlainTextClipboardPointer(content: content, count: len) else {
+            return
+        }
+        guard let payload = GhosttyRuntime.shared.prepareClipboardWrite(
+            surfaceID: surfaceID,
+            dataPointer: dataPtr
+        ) else {
+            return
+        }
+        DispatchQueue.main.async { [weak view] in
+            MainActor.assumeIsolated {
+                guard let view,
+                      let liveSurface = view.surface,
+                      UInt(bitPattern: liveSurface) == surfaceID else {
+                    return
+                }
+                GhosttyRuntime.shared.deliverClipboardWriteOnMainActor(
+                    text: payload.text,
+                    location: location,
+                    isRemoteUntrusted: payload.isRemoteUntrusted,
+                    view: view
+                )
+            }
+        }
+    }
+
+    private static func selectPlainTextClipboardPointer(
+        content: UnsafePointer<ghostty_clipboard_content_s>,
+        count: Int
+    ) -> UnsafePointer<CChar>? {
+        let items = UnsafeBufferPointer(start: content, count: count)
+        for item in items {
+            guard let mimePtr = item.mime, let dataPtr = item.data else { continue }
+            let mime = String(cString: mimePtr).lowercased()
+            if mime == "text/plain" || mime.hasPrefix("text/plain;") {
+                return dataPtr
+            }
+        }
+        return items.first?.data
+    }
+
+    @MainActor
     private static func completeClipboardRequest(
         surface: ghostty_surface_t,
         string: String,
@@ -311,13 +528,12 @@ final class GhosttyRuntime: @unchecked Sendable {
         }
     }
 
-    private static func surface(from userdata: UnsafeMutableRawPointer?) -> ghostty_surface_t? {
+    private static func metalView(from userdata: UnsafeMutableRawPointer?) -> GhosttyMetalView? {
         guard let userdata else { return nil }
-        let view = Unmanaged<GhosttyMetalView>.fromOpaque(userdata).takeUnretainedValue()
-        return view.callbackSurface
+        return Unmanaged<GhosttyMetalView>.fromOpaque(userdata).takeUnretainedValue()
     }
 
-    private static func handleAction(_ app: ghostty_app_t?, target: ghostty_target_s, action: ghostty_action_s) -> Bool {
+    static func handleAction(_ app: ghostty_app_t?, target: ghostty_target_s, action: ghostty_action_s) -> Bool {
         switch action.tag {
         case GHOSTTY_ACTION_RENDER:
             let surfaceID = UInt(bitPattern: target.target.surface)
@@ -330,6 +546,7 @@ final class GhosttyRuntime: @unchecked Sendable {
             guard let pwd = action.action.pwd.pwd else { return true }
             let surfaceID = UInt(bitPattern: target.target.surface)
             if let handler = GhosttyRuntime.shared.surfaceHandler(for: surfaceID) {
+                guard !handler.isRemoteUntrusted else { return true }
                 handler.onWorkingDirectoryDidChange(String(cString: pwd))
             }
             return true
@@ -370,14 +587,25 @@ final class GhosttyRuntime: @unchecked Sendable {
                     handler.onOpenURL(rawURL, kind)
                     return true
                 }
+                return false
             }
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
-                    _ = GhosttyTerminalLinkOpener.open(rawURL, kind: kind, workingDirectory: nil)
+                    _ = GhosttyTerminalLinkOpener.open(
+                        rawURL,
+                        kind: kind,
+                        workingDirectory: nil,
+                        restrictToWebSchemes: true
+                    )
                 }
             } else {
                 DispatchQueue.main.async {
-                    _ = GhosttyTerminalLinkOpener.open(rawURL, kind: kind, workingDirectory: nil)
+                    _ = GhosttyTerminalLinkOpener.open(
+                        rawURL,
+                        kind: kind,
+                        workingDirectory: nil,
+                        restrictToWebSchemes: true
+                    )
                 }
             }
             return true
@@ -578,17 +806,26 @@ enum GhosttyTerminalLinkPolicy {
 
 enum GhosttyTerminalLinkOpener {
     private static let blockedSchemes: Set<String> = ["javascript", "data", "vbscript"]
+    private static let allowedWebSchemes: Set<String> = ["http", "https"]
 
     /// Resolves a raw terminal link target (OSC 8 URI, matched plain URL, or
     /// local file path) into a safe URL suitable for `NSWorkspace.shared.open`.
+    /// When `restrictToWebSchemes` is `true` (remote untrusted surfaces), only
+    /// `https` and `http` URLs with non-empty hosts and no embedded credentials
+    /// or BiDi spoofing characters are allowed.
     static func resolveURL(
         from raw: String,
         workingDirectory: String?,
         localHostName: String = ProcessInfo.processInfo.hostName,
+        restrictToWebSchemes: Bool = false,
         fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
     ) -> URL? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
+
+        if restrictToWebSchemes {
+            return resolveStrictWebURL(trimmed)
+        }
 
         if let scheme = leadingScheme(in: trimmed) {
             if blockedSchemes.contains(scheme) { return nil }
@@ -601,21 +838,68 @@ enum GhosttyTerminalLinkOpener {
         return resolveLocalPath(trimmed, workingDirectory: workingDirectory, fileExists: fileExists)
     }
 
+    private static func resolveStrictWebURL(_ trimmed: String) -> URL? {
+        guard let scheme = leadingScheme(in: trimmed),
+              allowedWebSchemes.contains(scheme) else {
+            return nil
+        }
+        for scalar in trimmed.unicodeScalars {
+            if scalar.value < 0x20 || scalar.value == 0x7F { return nil }
+            if DroneTerminalOutputSanitizer.isBiDiFormattingScalar(scalar) { return nil }
+        }
+        let afterScheme = trimmed.dropFirst(scheme.count + 1)
+        guard afterScheme.hasPrefix("//") else { return nil }
+        let authority = afterScheme.dropFirst(2).prefix { $0 != "/" && $0 != "?" && $0 != "#" }
+        guard !authority.isEmpty, !authority.contains("@"), !authority.contains("\\") else {
+            return nil
+        }
+
+        guard let components = URLComponents(string: trimmed)
+            ?? URL(string: trimmed, encodingInvalidCharacters: true).flatMap({
+                URLComponents(url: $0, resolvingAgainstBaseURL: false)
+            }) else {
+            return nil
+        }
+        guard let resolvedScheme = components.scheme?.lowercased(),
+              allowedWebSchemes.contains(resolvedScheme),
+              components.user == nil,
+              components.password == nil,
+              let host = components.host,
+              !host.isEmpty,
+              !host.unicodeScalars.contains(where: { $0.value <= 0x20 || $0.value == 0x7F }) else {
+            return nil
+        }
+        guard let url = components.url,
+              let finalScheme = url.scheme?.lowercased(),
+              allowedWebSchemes.contains(finalScheme),
+              let finalHost = url.host,
+              !finalHost.isEmpty else {
+            return nil
+        }
+        return url
+    }
+
     @MainActor
     @discardableResult
     static func open(
         _ raw: String,
         kind: ghostty_action_open_url_kind_e,
-        workingDirectory: String?
+        workingDirectory: String?,
+        restrictToWebSchemes: Bool = false
     ) -> Bool {
-        guard let url = resolveURL(from: raw, workingDirectory: workingDirectory) else {
+        guard let url = resolveURL(
+            from: raw,
+            workingDirectory: workingDirectory,
+            restrictToWebSchemes: restrictToWebSchemes
+        ) else {
             return false
         }
         return openResolvedURL(url, kind: kind)
     }
 
     @MainActor
-    private static func openResolvedURL(_ url: URL, kind: ghostty_action_open_url_kind_e) -> Bool {
+    @discardableResult
+    static func openResolvedURL(_ url: URL, kind: ghostty_action_open_url_kind_e) -> Bool {
         let workspace = NSWorkspace.shared
         if url.isFileURL,
            kind == GHOSTTY_ACTION_OPEN_URL_KIND_TEXT,
@@ -883,6 +1167,7 @@ struct GhosttyTerminalLinkState {
     var didOpenURLDuringCurrentClick = false
     var activeLeftMouseDown: ActiveLeftMouseDown?
     var openURLHandler: (@MainActor (String, ghostty_action_open_url_kind_e, String?) -> Bool)?
+    var openResolvedURLHandler: (@MainActor (URL, ghostty_action_open_url_kind_e) -> Bool)?
 }
 
 extension GhosttyMetalView {
@@ -912,11 +1197,18 @@ extension GhosttyMetalView {
             _ = openURLHandler(rawURL, kind, currentWorkingDirectory)
             return
         }
-        _ = GhosttyTerminalLinkOpener.open(
-            rawURL,
-            kind: kind,
-            workingDirectory: currentWorkingDirectory
-        )
+        guard let url = GhosttyTerminalLinkOpener.resolveURL(
+            from: rawURL,
+            workingDirectory: rendersRemote ? nil : currentWorkingDirectory,
+            restrictToWebSchemes: rendersRemote
+        ) else {
+            return
+        }
+        if let openResolvedURLHandler = linkState.openResolvedURLHandler {
+            _ = openResolvedURLHandler(url, kind)
+            return
+        }
+        _ = GhosttyTerminalLinkOpener.openResolvedURL(url, kind: kind)
     }
 
     func syncCursorIfPointerInside() {

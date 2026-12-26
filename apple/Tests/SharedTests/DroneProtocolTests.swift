@@ -154,6 +154,55 @@ final class DroneProtocolTests: XCTestCase {
         ))
     }
 
+    func testUnifiedEnvironmentPolicyRejectsForbiddenSecretTargets() throws {
+        let workspace = UUID()
+        let forbiddenNames = [
+            "MALLOC_INSERT_LIBRARIES",
+            "DYLD_INSERT_LIBRARIES",
+            "LD_PRELOAD",
+            "BASH_FUNC_evil",
+            "SHELLOPTS",
+            "PS4",
+            "GIT_EXTERNAL_DIFF",
+            "PYTHONHOME",
+            "RUBYLIB",
+            "PERL5LIB",
+            "JAVA_TOOL_OPTIONS",
+            "_JAVA_OPTIONS",
+            "OPENSSL_CONF",
+            "GCONV_PATH",
+            "OSC7577_TOKEN",
+            "PATH",
+            "HOME",
+        ]
+        for name in forbiddenNames {
+            XCTAssertFalse(
+                DroneAuthorization.isValidSecretEnvironmentName(name),
+                "Expected DroneAuthorization to reject forbidden env name \(name)"
+            )
+            XCTAssertFalse(
+                DroneEnvironmentPolicy.isValidSecretEnvironmentVariableName(name),
+                "Expected DroneEnvironmentPolicy to reject forbidden env name \(name)"
+            )
+            let create = DroneCreateBody(
+                workspaceID: workspace,
+                environment: [:],
+                columns: 80,
+                rows: 24,
+                envReferences: [name: "secret-ref"]
+            )
+            XCTAssertThrowsError(try DroneAuthorization.authorize(
+                create: create,
+                registeredWorkspaces: [workspace]
+            )) { XCTAssertEqual($0 as? DroneProtocolError, .unauthorized) }
+        }
+        XCTAssertTrue(DroneAuthorization.isValidSecretEnvironmentName("ANTHROPIC_API_KEY"))
+        XCTAssertEqual(
+            DroneAuthorization.forbiddenSecretEnvironmentNames,
+            DroneEnvironmentPolicy.forbiddenSecretEnvironmentNames
+        )
+    }
+
     func testAuthenticatedChannelsNegotiateAndRejectReplayAndPriorSessionRecords() throws {
         let workerKey = Curve25519.KeyAgreement.PrivateKey()
         let controllerKey = Curve25519.KeyAgreement.PrivateKey()
@@ -332,6 +381,86 @@ final class DroneProtocolTests: XCTestCase {
         ] {
             XCTAssertThrowsError(try DroneProtocolCodec.encode(refused))
         }
+    }
+
+    func testLeaseBrokerEnvelopesNegotiateRoundTripAndRejectMalformedInputs() throws {
+        XCTAssertTrue(DroneProtocol.supportedCapabilities.contains(DroneProtocol.leasesCapability))
+        let requestID = UUID()
+        let workspaceID = DroneWorkspaceIDs.default
+        let leaseRequest = DroneEnvelope(
+            kind: .requestToolLease,
+            requestID: requestID,
+            body: .requestToolLease(DroneToolLeaseRequestBody(
+                workspaceID: workspaceID,
+                permissions: ["files", "jobs"],
+                lifetimeSeconds: 300
+            ))
+        )
+        XCTAssertEqual(
+            try DroneProtocolCodec.decode(DroneProtocolCodec.encode(leaseRequest)),
+            leaseRequest
+        )
+
+        let mintedLease = DroneToolLease(
+            id: UUID(),
+            controllerID: UUID(),
+            droneID: UUID(),
+            jobID: DroneJobID(),
+            workspaceID: workspaceID,
+            expiresAt: 1_750_000_300
+        )
+        let leaseGranted = DroneEnvelope(
+            kind: .toolLeaseGranted,
+            requestID: requestID,
+            body: .toolLeaseGranted(DroneToolLeaseGrantedBody(
+                lease: mintedLease,
+                permissions: ["files", "jobs"],
+                ttlSeconds: 300
+            ))
+        )
+        XCTAssertEqual(
+            try DroneProtocolCodec.decode(DroneProtocolCodec.encode(leaseGranted)),
+            leaseGranted
+        )
+
+        let revokeRequest = DroneEnvelope(
+            kind: .revokeLease,
+            requestID: UUID(),
+            body: .revokeLease(DroneToolLeaseRevokeBody(leaseID: mintedLease.id))
+        )
+        XCTAssertEqual(
+            try DroneProtocolCodec.decode(DroneProtocolCodec.encode(revokeRequest)),
+            revokeRequest
+        )
+        let leaseRevoked = DroneEnvelope(kind: .leaseRevoked, requestID: revokeRequest.requestID)
+        XCTAssertEqual(
+            try DroneProtocolCodec.decode(DroneProtocolCodec.encode(leaseRevoked)),
+            leaseRevoked
+        )
+
+        // Caller-forged input `lease` on `requestToolLease` is rejected.
+        let forgedInputLease = DroneEnvelope(
+            kind: .requestToolLease,
+            requestID: UUID(),
+            lease: mintedLease,
+            body: .requestToolLease(DroneToolLeaseRequestBody(
+                workspaceID: workspaceID,
+                permissions: ["files"]
+            ))
+        )
+        XCTAssertThrowsError(try DroneProtocolCodec.encode(forgedInputLease))
+
+        // Standard toolLeaseGranted with ttlSeconds > 900 without agent fails validation.
+        let overCapGranted = DroneEnvelope(
+            kind: .toolLeaseGranted,
+            requestID: UUID(),
+            body: .toolLeaseGranted(DroneToolLeaseGrantedBody(
+                lease: mintedLease,
+                permissions: ["files"],
+                ttlSeconds: 901
+            ))
+        )
+        XCTAssertThrowsError(try DroneProtocolCodec.encode(overCapGranted))
     }
 
     private func makeCreate(idempotencyKey: String) -> DroneEnvelope {
