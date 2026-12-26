@@ -7,6 +7,23 @@ import Testing
 struct DroneBundleSyncTests {
     // MARK: - Smoke #2: Full Bundle Sync
 
+    @Test func workspaceAccessBlocksOnlyConflictingSyncUntilRelease() throws {
+        let gate = DroneMachineStateGate(maximumOperations: 5)
+        let workspace = UUID().uuidString
+        let fileAccess = UUID()
+        _ = try gate.tryBeginJob(jobId: "compile", workspaceId: workspace).get()
+        _ = try gate.tryBeginWorkspaceAccess(id: fileAccess, workspaceId: workspace.lowercased()).get()
+        _ = try gate.tryBeginSync(workspaceId: "independent").get()
+        #expect(throws: DroneMachineGateError.self) { try gate.tryBeginWorkspaceAccess(id: UUID(), workspaceId: "independent").get() }
+        #expect(gate.finishJob(jobId: "compile"))
+        #expect(throws: DroneMachineGateError.self) { try gate.tryBeginSync(workspaceId: workspace).get() }
+        #expect(gate.finishJob(jobId: fileAccess.uuidString))
+        _ = try gate.tryBeginSync(workspaceId: workspace).get()
+        #expect(gate.finishSync(workspaceId: workspace.lowercased()))
+        #expect(gate.finishSync(workspaceId: "independent"))
+        #expect(gate.status == .idle)
+    }
+
     @Test func smoke2FullBundleSyncPopulatesWorktreeRecordsSyncRefAndStripsRemotes() async throws {
         let fixture = try BundleSyncFixture.make()
         defer { fixture.cleanup() }

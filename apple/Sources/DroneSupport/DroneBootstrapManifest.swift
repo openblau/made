@@ -59,57 +59,14 @@ enum DroneBootstrapManifest {
     ]
 
     /// Canonical Drone node Brewfile manifest — exact byte-for-byte match to `packaging/drone/Brewfile`.
-    static let canonicalBrewfile: String = [
-        "# Drone node agent harnesses",
-        "cask \"claude-code\"       # Anthropic",
-        "cask \"codex\"             # OpenAI",
-        "cask \"cursor-cli\"        # Cursor",
-        "cask \"antigravity-cli\"  # Google",
-        "cask \"grok-build\"        # xAI",
-        "brew \"opencode\"          # homebrew-core, tracks v2, pulls ripgrep",
-        "",
-    ].joined(separator: "\n")
-
-    static let canonicalBrewfileSHA256: String = sha256Hex(of: Data(canonicalBrewfile.utf8))
-
-    static let entries: [DroneBootstrapEntry] = [
-        DroneBootstrapEntry(
-            kind: .cask,
-            packageName: "claude-code",
-            binaryNames: ["claude"],
-            provider: "Anthropic"
-        ),
-        DroneBootstrapEntry(
-            kind: .cask,
-            packageName: "codex",
-            binaryNames: ["codex"],
-            provider: "OpenAI"
-        ),
-        DroneBootstrapEntry(
-            kind: .cask,
-            packageName: "cursor-cli",
-            binaryNames: ["cursor-agent"],
-            provider: "Cursor"
-        ),
-        DroneBootstrapEntry(
-            kind: .cask,
-            packageName: "antigravity-cli",
-            binaryNames: ["agy"],
-            provider: "Google"
-        ),
-        DroneBootstrapEntry(
-            kind: .cask,
-            packageName: "grok-build",
-            binaryNames: ["grok"],
-            provider: "xAI"
-        ),
-        DroneBootstrapEntry(
-            kind: .brew,
-            packageName: "opencode",
-            binaryNames: ["opencode"],
-            provider: "OpenCode"
-        ),
-    ]
+    static let entries: [DroneBootstrapEntry] = DroneKnownHarness.allCases.map {
+        let item = $0.entry
+        return DroneBootstrapEntry(kind: item.cask ? .cask : .brew, packageName: item.package, binaryNames: item.binaries, provider: item.provider)
+    }
+    static let canonicalBrewfile = (["# Drone node agent harnesses"] + entries.map {
+        $0.kind.rawValue + " \"" + $0.packageName + "\" # " + $0.provider
+    } + [""]).joined(separator: "\n")
+    static let canonicalBrewfileSHA256 = sha256Hex(of: Data(canonicalBrewfile.utf8))
 
     static var brewPackages: [String] {
         entries.filter { $0.kind == .brew }.map(\.packageName)
@@ -772,7 +729,7 @@ struct DroneBootstrapper: Sendable {
     /// `bootstrap-manifest.json`. Once bootstrapped (`bootstrappedAt != nil`), never touches
     /// Homebrew again — OS (`launchd`) owns all subsequent updates.
     func bootstrapOnceIfNeeded(now: Date = Date()) throws -> DroneBootstrapOutcome {
-        if let existing = try loadBootstrapRecord(), existing.isBootstrapped {
+        if let existing = try loadBootstrapRecord(), existing.isBootstrapped, existing.brewfileSHA256 == DroneBootstrapManifest.sha256Hex(of: Data(brewfileContent.utf8)) {
             return .alreadyBootstrapped(existing)
         }
 
@@ -1019,6 +976,39 @@ struct DroneBootstrapper: Sendable {
             return true
         } catch {
             return false
+        }
+    }
+}
+
+extension DroneBootstrapper {
+    func installACPAdapters(home: URL = FileManager.default.homeDirectoryForCurrentUser) throws {
+        let release = home.appendingPathComponent(DroneACPAdapters.releaseDirectory)
+        if DroneACPAdapters.available(in: release).count == DroneACPAdapters.pins.count { return }
+        let parent = release.deletingLastPathComponent()
+        try DroneFileSystem.ensurePrivateDirectory(home.appendingPathComponent(".pilot"))
+        try DroneFileSystem.ensurePrivateDirectory(parent)
+        let stage = parent.appendingPathComponent("stage-" + UUID().uuidString)
+        try DroneFileSystem.ensurePrivateDirectory(stage)
+        defer { try? FileManager.default.removeItem(at: stage) }
+        let env = ["npm_config_ignore_scripts": "true", "npm_config_audit": "false", "npm_config_fund": "false"]
+        let npm = DroneBootstrapManifest.locateExecutable("npm", in: searchPaths) ?? "npm"
+        var archives: [String] = []
+        for pin in DroneACPAdapters.pins {
+            let packed = try runner.run(executable: npm, arguments: ["pack", "--ignore-scripts", "--pack-destination", stage.path, pin.registryURL],
+                                        environment: env, timeout: bundleTimeout)
+            guard packed.succeeded else { throw DroneBootstrapError.brewBundleFailed(exitCode: packed.exitCode, output: "Could not download " + pin.package) }
+            let archive = stage.appendingPathComponent(pin.tarball)
+            let bytes = try Data(contentsOf: archive, options: .mappedIfSafe)
+            guard Data(SHA512.hash(data: bytes)).base64EncodedString() == pin.sha512 else { throw DroneWorkerError.invalidInstallation }
+            archives.append(archive.path)
+        }
+        let installed = try runner.run(executable: npm, arguments: ["install", "--ignore-scripts", "--prefix", stage.path] + archives,
+                                       environment: env, timeout: bundleTimeout)
+        guard installed.succeeded, DroneACPAdapters.available(in: stage).count == DroneACPAdapters.pins.count else {
+            throw DroneWorkerError.invalidInstallation
+        }
+        do { try FileManager.default.moveItem(at: stage, to: release) } catch {
+            guard DroneACPAdapters.available(in: release).count == DroneACPAdapters.pins.count else { throw error }
         }
     }
 }

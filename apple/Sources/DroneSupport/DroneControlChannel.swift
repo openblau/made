@@ -122,3 +122,17 @@ final class DroneControlChannel: @unchecked Sendable {
         }
     }
 }
+
+enum DroneUnixSocket {
+    static func address(for url: URL) throws -> sockaddr_un {
+        let path = url.path
+        guard path.utf8.count < 104 else { throw DroneWorkerError.unsafeFile }
+        var address = sockaddr_un()
+        address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        address.sun_family = sa_family_t(AF_UNIX)
+        withUnsafeMutableBytes(of: &address.sun_path) { destination in
+            destination.copyBytes(from: Array(path.utf8) + [0])
+        }
+        return address
+    }
+}

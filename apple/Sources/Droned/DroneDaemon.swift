@@ -6,6 +6,9 @@ import Foundation
 enum DroneDaemonMain {
     static func main() {
         umask(0o077)
+        if CommandLine.arguments.dropFirst().first == "--agent-prompt-stdin" {
+            DronePromptInput.execWithInput(Array(CommandLine.arguments.dropFirst(2)))
+        }
         if CommandLine.arguments.dropFirst().first == "--version" {
             print(DroneVersion.report)
             return
@@ -327,6 +330,9 @@ final class DroneDaemon {
                         status.controllers = await workerService.connectedControllerIDs()
                         status.pairingProgress = await workerService.pairingProgress()
                         status.activity = await workerService.activitySummary()
+                        let telemetry = await workerService.telemetry
+                        status.cpuFraction = telemetry?.cpuFraction
+                        status.memoryFraction = telemetry?.memoryFraction
                     }
                     if request.command == "status" {
                         let synced = await workerService.syncedWorkspaceSummaries()
