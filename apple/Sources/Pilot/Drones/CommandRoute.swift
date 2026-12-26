@@ -30,10 +30,11 @@ enum CommandRouteDecision: Sendable {
 struct PathRewriter {
     private let pairs: [(from: Data, to: Data)]
     private let isWholeName: Bool
-    private var held = Data()
+    private(set) var held = Data()
 
     /// `wholeNames` leaves `/a/made-2` alone when rewriting `/a/made`.
-    init(_ pairs: [(from: String, to: String)], wholeNames: Bool = false) {
+    init(_ pairs: [(from: String, to: String)], wholeNames: Bool = false, held: Data? = nil) {
+        self.held = held ?? Data()
         self.pairs = pairs.filter { !$0.from.isEmpty }.map { (Data($0.from.utf8), Data($0.to.utf8)) }
             .sorted { $0.from.count > $1.from.count }
         isWholeName = wholeNames
@@ -85,6 +86,9 @@ struct PathRewriter {
 /// `pilot-route` asks here over a socket in a folder only this user can open.
 /// Each command gets the project's current files first, and what it changed is
 /// on this Mac before it is reported as finished.
+///
+/// A command outlives Pilot: `RoutedCommandFile` says where it is, its
+/// `pilot-route` waits, and the next Pilot continues where this one stopped.
 @MainActor
 final class CommandRouter {
     private struct Request: Sendable {
@@ -92,18 +96,29 @@ final class CommandRouter {
         var rows: String, columns: String, shell: String, command: String
     }
 
+    /// A command from an earlier Pilot whose terminal or agent has not come back yet.
+    private struct Waiting { var file: RoutedCommandFile, pipe: DronePipe }
+
+    private enum Message: Sendable {
+        case run(Request, typed: Data)
+        case resume(paneID: UUID, token: UUID, position: RoutedCommandPosition, typed: Data)
+    }
+
     private enum Failure: Error { case malformed }
 
     private nonisolated static let maximumRequestBytes = 1_048_576
-    private nonisolated static let maximumFrameBytes = 65_536
     private static let maximumConnections = 64
 
-    static let shared = CommandRouter { DroneRunTargets.decide(paneID: $0) }
+    static let shared = CommandRouter(endpoint: { DroneRunTargets.endpoint($0) }, decide: { DroneRunTargets.decide(paneID: $0) })
 
     let folder: URL
     var isIdle: Bool { connections.isEmpty }
     private let decide: @MainActor (UUID) async -> CommandRouteDecision
+    private let endpoint: @MainActor (UUID) -> DronePipe.Endpoint
+    /// How long an agent's command may take to come back before it is ended.
+    private let returnLimit: Duration
     private let environment: [String: String]
+    private var waiting: [UUID: Waiting] = [:]
     private var listener: (any DispatchSourceRead)?
     private var connections: [ObjectIdentifier: Task<Void, Never>] = [:]
     private var copies: [String: DroneProjectCopy] = [:]
@@ -113,9 +128,12 @@ final class CommandRouter {
 
     init(
         folder: URL = CommandRouteTools.defaultFolder, environment: [String: String] = ProcessInfo.processInfo.environment,
+        returnLimit: Duration = .seconds(60), endpoint: @escaping @MainActor (UUID) -> DronePipe.Endpoint = { _ in { nil } },
         decide: @escaping @MainActor (UUID) async -> CommandRouteDecision
     ) {
         self.folder = folder
+        self.returnLimit = returnLimit
+        self.endpoint = endpoint
         self.environment = environment
         self.decide = decide
     }
@@ -146,6 +164,7 @@ final class CommandRouter {
         let source = DispatchSource.makeReadSource(fileDescriptor: descriptor, queue: .main)
         source.setEventHandler { [weak self] in MainActor.assumeIsolated { self?.accept(from: descriptor) } }
         source.setCancelHandler { close(descriptor) }
+        for file in RoutedCommandFile.load(from: commands) { wait(for: file) }
         source.resume()
         listener = source
     }
@@ -156,6 +175,94 @@ final class CommandRouter {
         self.listener = nil
         unlink(folder.appendingPathComponent("route").path)
         connections.values.forEach { $0.cancel() }
+        for command in waiting.values { Task { await command.pipe.abandon() } }
+        waiting = [:]
+        running = [:]
+    }
+
+    private var commands: URL { folder.appendingPathComponent("commands", isDirectory: true) }
+
+    private func count(_ change: Int, on id: UUID) {
+        let next = running[id, default: 0] + change
+        running[id] = next > 0 ? next : nil
+    }
+
+    // MARK: Commands from an earlier Pilot
+
+    /// Holds on to a command, so its Drone doesn't end it, until its terminal
+    /// or agent asks for it.
+    private func wait(for file: RoutedCommandFile) {
+        let command = file.value, token = file.token
+        count(1, on: command.droneID)
+        Task {
+            let pipe = await DronePipe.resume(command.pipeID, after: command.output.cursor, endpoint: endpoint(command.droneID))
+            guard listener != nil else { return await pipe.abandon() }
+            waiting[token] = Waiting(file: file, pipe: pipe)
+            if file.isStopped { return await end(token) }
+            // A shell returns when its pane is opened, however late. An agent's
+            // command is either still waiting here or its agent is gone.
+            guard !command.isTerminal else { return }
+            try? await Task.sleep(for: returnLimit)
+            await end(token)
+        }
+    }
+
+    /// Ends commands nothing will come back for, and brings back their files.
+    func forget(paneID: UUID) {
+        for (token, command) in waiting where command.file.value.paneID == paneID { Task { await end(token) } }
+    }
+
+    private func end(_ token: UUID) async {
+        guard let command = waiting.removeValue(forKey: token) else { return }
+        await end(command)
+    }
+
+    private func end(_ command: Waiting) async {
+        let value = command.file.value
+        while await !command.pipe.isSettled {
+            guard listener != nil else { return await command.pipe.abandon() }
+            try? await Task.sleep(for: .milliseconds(250))
+        }
+        await command.pipe.close()
+        _ = try? await copy(of: value.root, on: target(of: value))?.end()
+        command.file.remove()
+        count(-1, on: value.droneID)
+    }
+
+    private func target(of command: RoutedCommand) -> CommandRouteTarget {
+        CommandRouteTarget(id: command.droneID, name: command.droneName, endpoint: endpoint(command.droneID))
+    }
+
+    private func resume(
+        _ token: UUID, paneID: UUID, from position: RoutedCommandPosition, typed: Data, client: DroneSocketBridge
+    ) async throws {
+        // Reading the records and this request can cross when Pilot starts.
+        let deadline = ContinuousClock.now + .seconds(5)
+        while waiting[token] == nil, running.values.reduce(0, +) > 0, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(50)) }
+        guard let command = waiting[token], command.file.value.paneID == paneID else {
+            return await fail("This command has already ended.", client)
+        }
+        waiting[token] = nil
+        while await !command.pipe.isSettled {
+            if Task.isCancelled { return await command.pipe.abandon() }
+            if client.isPeerGone {
+                if command.file.isStopped { await end(command) } else { waiting[token] = command }
+                return
+            }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        let value = command.file.value, target = self.target(of: value)
+        guard value.isSent else {
+            await fail("Pilot closed before this command reached \(value.droneName). Run it again.", client)
+            return await end(command)
+        }
+        let next = position.confirmed == value.inputEnd ? value.inputEnd : value.inputStart
+        await Self.send("S", Data("\(token.uuidString.lowercased()) \(value.output.shown) \(next)".utf8), to: client)
+        do {
+            try await follow(command, in: try? await copy(of: value.root, on: target), on: target, from: position, typed: typed, client: client)
+        } catch DroneRemoteTerminalError.remote {
+            await fail("\(value.droneName) ended this command while Pilot was closed. Files it changed are back on this Mac.", client)
+        }
     }
 
     /// Marks where a pane's next commands go; nil runs them on this Mac.
@@ -189,7 +296,17 @@ final class CommandRouter {
     // MARK: One command
 
     private func serve(_ client: DroneSocketBridge) async {
-        guard let (request, rest) = try? await Self.readRequest(from: client) else { return }
+        guard let message = try? await Self.readMessage(from: client) else { return }
+        let request: Request, rest: Data
+        switch message {
+        case .run(let command, let typed):
+            (request, rest) = (command, typed)
+        case .resume(let paneID, let token, let position, let typed):
+            do { try await resume(token, paneID: paneID, from: position, typed: typed, client: client) } catch {
+                await fail("This command couldn't be continued. \(error.localizedDescription)", client)
+            }
+            return
+        }
         let target: CommandRouteTarget
         switch await decide(request.paneID) {
         case .local:
@@ -227,6 +344,7 @@ final class CommandRouter {
 
     /// Runs a command on this Mac and says why, once for each reason.
     private func runHere(_ reason: String, _ request: Request, _ client: DroneSocketBridge) async {
+        guard !Task.isCancelled else { return }
         let isNew = introduced.insert(request.paneID.uuidString.lowercased() + "!" + reason).inserted
         await Self.send("L", Data((isNew ? reason : "").utf8), to: client)
     }
@@ -284,12 +402,10 @@ final class CommandRouter {
         _ request: Request, in copy: DroneProjectCopy, at place: DroneProjectCopy.Place, on target: CommandRouteTarget,
         client: DroneSocketBridge, typed: Data
     ) async throws {
-        running[target.id, default: 0] += 1
-        defer { running[target.id] = running[target.id].flatMap { $0 > 1 ? $0 - 1 : nil } }
         // Running on this Mac again later is worth saying again.
         introduced = introduced.filter { !$0.hasPrefix(request.paneID.uuidString.lowercased() + "!") }
-        var notes = introduction(request, copy: copy, target: target) + Self.describe(place.changes, target: target)
-        if !notes.isEmpty { await note(notes, request, client) }
+        let notes = introduction(request, copy: copy, target: target) + Self.describe(place.changes, target: target)
+        if !notes.isEmpty { await note(notes, isTerminal: request.isTerminal, client) }
 
         let paths = Self.paths(root: copy.root, request: request, home: environment["HOME"])
         let relative = String(request.folder.dropFirst(copy.root.count))
@@ -297,72 +413,66 @@ final class CommandRouter {
                       PathRewriter.rewrite(request.command, paths.map { ($0, place.folder) })].map { Data($0.utf8) }
         fields += await copy.loginEnvironment()
 
+        let pipe = try await DronePipe.open(CommandRouteTools.runner, readerAcknowledges: true, endpoint: target.endpoint)
+        let file = RoutedCommandFile(RoutedCommand(
+            paneID: request.paneID, droneID: target.id, droneName: target.name, root: copy.root, folder: place.folder,
+            isTerminal: request.isTerminal, pipeID: pipe.id
+        ), in: commands)
+        count(1, on: target.id)
+        await Self.send("S", Data("\(file.token.uuidString.lowercased()) 0 0".utf8), to: client)
+        let header = Self.encode(fields)
+        do {
+            try await pipe.write(header)
+            try await pipe.flush()
+        } catch {
+            guard !Task.isCancelled else { return await pipe.abandon() }
+            await end(Waiting(file: file, pipe: pipe))
+            throw error
+        }
+        file.update { $0.isSent = true; $0.inputBase = UInt64(header.count) }
+        try await follow(Waiting(file: file, pipe: pipe), in: copy, on: target,
+                         from: RoutedCommandPosition(shown: 0, confirmed: 0), typed: typed, client: client)
+    }
+
+    /// Stays with a command until it ends, or until Pilot does.
+    private func follow(
+        _ command: Waiting, in copy: DroneProjectCopy?, on target: CommandRouteTarget,
+        from position: RoutedCommandPosition, typed: Data, client: DroneSocketBridge
+    ) async throws {
+        let pipe = command.pipe, file = command.file, value = file.value
         var result: Data?
         var failure: (any Error)?
         do {
-            let pipe = try await DronePipe.open(CommandRouteTools.runner, endpoint: target.endpoint)
             result = try await withTaskCancellationHandler {
-                try await Self.relay(pipe, header: Self.encode(fields), typed: typed, isTerminal: request.isTerminal,
-                                     back: [(place.folder, copy.root)], client: client)
-            } onCancel: { Task { await pipe.close() } }
-            await pipe.close(waiting: result == nil)
+                try await RoutedCommandRelay.run(pipe, file, from: position, typed: typed, client: client)
+            } onCancel: { Task { await pipe.abandon() } }
         } catch { failure = error }
+        // Pilot is closing. The command goes on, and so does its record.
+        if Task.isCancelled { return await pipe.abandon() }
+        if result == nil { await pipe.close() }
 
         // A stopped command may have changed files too.
-        do { notes = Self.describe(try await copy.end(), target: target) } catch {
+        var notes: [String] = []
+        do { if let copy { notes = Self.describe(try await copy.end(), target: target) } } catch {
             notes = ["The files this command changed are still on \(target.name) and come back with the next command. "
                 + Self.explain(error, target: target)]
         }
-        if !notes.isEmpty { await note(notes, request, client) }
-        if let failure { throw failure }
-        guard var result else { return }
-        // The folder the command ended in, if it is one of the project's.
-        let ended = String(decoding: result.dropFirst(), as: UTF8.self)
-        result = result.prefix(1)
-        if ended == place.folder || ended.hasPrefix(place.folder + "/") {
-            result += Data((copy.root + ended.dropFirst(place.folder.count)).utf8)
-        }
-        await Self.send("X", result, to: client)
-    }
-
-    /// Passes output on until the command ends and returns its `X` record, or
-    /// nil when the program here went away first.
-    private nonisolated static func relay(
-        _ pipe: DronePipe, header: Data, typed: Data, isTerminal: Bool, back: [(from: String, to: String)], client: DroneSocketBridge
-    ) async throws -> Data? {
-        // Reading is also how a stopped command here is noticed.
-        let input = Task {
-            try await pipe.write(header + (isTerminal ? typed : Data()))
-            while let data = await client.readInput() { if isTerminal { try await pipe.write(data) } }
-            await pipe.close()
-        }
-        defer { input.cancel() }
-        var rewriters = ["O": PathRewriter(back), "R": PathRewriter(back)]
-        var buffer = Data()
-        while true {
-            let data: Data?
-            do { data = try await pipe.read() } catch DronePipe.Failure.closed { return nil }
-            guard let data else { throw DronePipe.Failure.closed }
-            buffer.append(data)
-            while buffer.count >= 5 {
-                let size = buffer.dropFirst().prefix(4).reduce(0) { $0 << 8 | Int($1) }
-                guard size <= maximumFrameBytes else { throw Failure.malformed }
-                guard buffer.count >= 5 + size else { break }
-                let kind = String(decoding: buffer.prefix(1), as: UTF8.self)
-                let content = Data(buffer.dropFirst(5).prefix(size))
-                buffer = Data(buffer.dropFirst(5 + size))
-                if kind == "X" {
-                    guard !content.isEmpty else { throw Failure.malformed }
-                    for kind in ["O", "R"] {
-                        let rest = rewriters[kind]?.rewrite(Data(), isLast: true) ?? Data()
-                        if !rest.isEmpty { await send(kind, rest, to: client) }
-                    }
-                    return content
-                }
-                guard let text = rewriters[kind]?.rewrite(content) else { throw Failure.malformed }
-                if !text.isEmpty { await send(kind, text, to: client) }
+        if Task.isCancelled { return await pipe.abandon() }
+        if !notes.isEmpty { await note(notes, isTerminal: value.isTerminal, client) }
+        if var result {
+            // The folder the command ended in, if it is one of the project's.
+            let ended = String(decoding: result.dropFirst(), as: UTF8.self)
+            result = result.prefix(1)
+            if ended == value.folder || ended.hasPrefix(value.folder + "/") {
+                result += Data((value.root + ended.dropFirst(value.folder.count)).utf8)
             }
+            await Self.send("X", result, to: client)
         }
+        // Only now can nothing be asked for again.
+        file.remove()
+        count(-1, on: target.id)
+        await pipe.close(waiting: false)
+        if let failure { throw failure }
     }
 
     // MARK: Project copies
@@ -437,35 +547,30 @@ final class CommandRouter {
         }
     }
 
-    private func note(_ notes: [String], _ request: Request, _ client: DroneSocketBridge) async {
-        let end = request.isTerminal ? "\r\n" : "\n"
-        await Self.send("R", Data(notes.map { "[Pilot] \($0)\(end)" }.joined().utf8), to: client)
+    /// Pilot's own words. Not `R`, which is counted as the command's output.
+    private func note(_ notes: [String], isTerminal: Bool, _ client: DroneSocketBridge) async {
+        let end = isTerminal ? "\r\n" : "\n"
+        await Self.send("N", Data(notes.map { "[Pilot] \($0)\(end)" }.joined().utf8), to: client)
     }
 
     private func fail(_ message: String, _ client: DroneSocketBridge) async {
-        await Self.send("R", Data("[Pilot] \(message)\r\n".utf8), to: client)
+        // A command that never started is asked for again by its `pilot-route`.
+        guard !Task.isCancelled else { return }
+        await Self.send("N", Data("[Pilot] \(message)\r\n".utf8), to: client)
         await Self.send("X", Data([1]), to: client)
     }
 
     // MARK: Framing
 
-    private nonisolated static func send(_ kind: Character, _ data: Data, to client: DroneSocketBridge) async {
-        await send(String(kind), data, to: client)
-    }
-
     private nonisolated static func send(_ kind: String, _ data: Data, to client: DroneSocketBridge) async {
-        _ = await client.writeAll(Data(kind.utf8) + length(data.count) + data)
-    }
-
-    private nonisolated static func length(_ count: Int) -> Data {
-        withUnsafeBytes(of: UInt32(count).bigEndian) { Data($0) }
+        await RoutedCommandRelay.send(kind, data, to: client)
     }
 
     private nonisolated static func encode(_ fields: [Data]) -> Data {
-        fields.reduce(into: length(fields.count)) { $0 += length($1.count) + $1 }
+        fields.reduce(into: RoutedCommandRelay.length(fields.count)) { $0 += RoutedCommandRelay.length($1.count) + $1 }
     }
 
-    private nonisolated static func readRequest(from client: DroneSocketBridge) async throws -> (Request, rest: Data) {
+    private nonisolated static func readMessage(from client: DroneSocketBridge) async throws -> Message {
         let timeout = Task {
             try await Task.sleep(for: .seconds(10))
             client.close()
@@ -473,7 +578,7 @@ final class CommandRouter {
         defer { timeout.cancel() }
         var buffer = Data()
         var fields: [String] = []
-        while fields.count < 9 {
+        while fields.count < (fields.first == "2" ? 5 : 9) {
             if buffer.count >= 4 {
                 let size = buffer.prefix(4).reduce(0) { $0 << 8 | Int($1) }
                 guard size <= maximumRequestBytes else { throw Failure.malformed }
@@ -487,12 +592,16 @@ final class CommandRouter {
             guard let data = await client.readInput() else { throw Failure.malformed }
             buffer.append(data)
         }
+        if fields[0] == "2" {
+            guard let pane = UUID(uuidString: fields[1]), let token = UUID(uuidString: fields[2]) else { throw Failure.malformed }
+            return .resume(paneID: pane, token: token, position: .init(shown: UInt64(fields[3]), confirmed: UInt64(fields[4])), typed: buffer)
+        }
         guard fields[0] == "1", let pane = UUID(uuidString: fields[1]), fields[2].hasPrefix("/"),
               let rows = UInt16(fields[5]), let columns = UInt16(fields[6]), rows > 0, columns > 0
         else { throw Failure.malformed }
-        return (Request(
+        return .run(Request(
             paneID: pane, folder: fields[2], shownFolder: fields[3], isTerminal: fields[4] == "1", rows: String(rows), columns: String(columns),
             shell: fields[7].hasSuffix("/bash") ? "/bin/bash" : "/bin/zsh", command: fields[8]
-        ), buffer)
+        ), typed: buffer)
     }
 }

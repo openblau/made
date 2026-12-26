@@ -858,6 +858,7 @@ final class Pane {
                     TerminalFastCommandStore.removeCommand(for: paneID)
                     TerminalRunTargetStore.remove(paneID: paneID)
                     CommandRouter.shared.setDestination(nil, paneID: paneID)
+                    CommandRouter.shared.forget(paneID: paneID)
                     AgentChatRegistry.shared.remove(paneID: paneID)
                 }
             case .browser, .editor:
