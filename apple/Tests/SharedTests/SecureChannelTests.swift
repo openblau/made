@@ -318,8 +318,18 @@ final class SecureChannelTests: XCTestCase {
         XCTAssertFalse(window.accept(512))
     }
 
-    func testReplayWindowHandlesCounterRollover() {
+    func testMonotonicWindowRejectsUnderflowAndRollover() {
         var window = ReplayWindow(size: 16)
+        XCTAssertFalse(window.canAccept(UInt64.max - 15))
+        XCTAssertFalse(window.accept(UInt64.max))
+        XCTAssertTrue(window.accept(UInt64.max - 16))
+        XCTAssertTrue(window.accept(UInt64.max))
+        XCTAssertFalse(window.canAccept(0))
+        XCTAssertFalse(window.accept(0))
+    }
+
+    func testReplayWindowHandlesCounterRollover() {
+        var window = ReplayWindow(size: 16, mode: .wrappingSerial)
         XCTAssertTrue(window.accept(UInt64.max - 1))
         XCTAssertTrue(window.accept(UInt64.max))
         XCTAssertTrue(window.accept(0))
@@ -347,7 +357,7 @@ final class SecureChannelTests: XCTestCase {
     }
 
     func testReplayWindowRetainsOutOfOrderCountersAcrossNonPowerOfTwoRollover() {
-        var window = ReplayWindow(size: 10)
+        var window = ReplayWindow(size: 10, mode: .wrappingSerial)
         XCTAssertTrue(window.accept(UInt64.max - 5))
         XCTAssertTrue(window.accept(UInt64.max))
         XCTAssertTrue(window.accept(0))
@@ -435,6 +445,20 @@ final class SecureChannelTests: XCTestCase {
         // Once ACK'd, it goes idle.
         XCTAssertTrue(sender.acknowledge(m.id))
         XCTAssertEqual(sender.due(now: 100), .idle)
+    }
+
+    func testNewReliableMessagePreservesEarlierRetryDeadline() {
+        var sender = ReliableMessenger(baseBackoff: 1)
+        let first = sender.enqueue(Data([1]), now: 0)
+        let initial = sender.drainDue(now: 0)
+        XCTAssertEqual(initial.toSend, [first])
+        XCTAssertEqual(initial.nextDeadline, 1)
+        let second = sender.enqueue(Data([2]), now: 0.5)
+        let next = sender.drainDue(now: 0.5)
+        XCTAssertEqual(next.toSend, [second])
+        XCTAssertEqual(next.nextDeadline, 1)
+        sender.acknowledge(first.id)
+        XCTAssertEqual(sender.drainDue(now: 1).nextDeadline, 1.5)
     }
 
     func testReliableMessengerAbandonsAfterMaxAttempts() {

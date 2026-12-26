@@ -8,7 +8,7 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
     let droneID: UUID
     let authenticatedControllerID: UUID
     var authenticatedDroneID: UUID { droneID }
-    let capabilities: Set<String> = ["terminal.v1", "tools.v1"]
+    let capabilities: Set<String>
     private var isClosed = false
     private let connection: any DroneConnection
     private var requests: [UUID: CheckedContinuation<DroneEnvelope, any Error>] = [:]
@@ -38,6 +38,7 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
     private var unanswered: [UUID: Set<UInt64>] = [:]
 
     init(droneID: UUID, controllerID: UUID, connection: any DroneConnection) {
+        capabilities = Set(connection.peer.hello.capabilities)
         self.droneID = droneID
         takesPipeInputAhead = connection.peer.hello.capabilities.contains(DroneProtocol.pipeWindowCapability)
         authenticatedControllerID = controllerID
@@ -422,26 +423,45 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
         kind: DroneMessageKind,
         sessionID: DroneSessionID? = nil,
         body: DroneEnvelope.Body = .empty,
-        idempotencyKey: String? = nil
+        idempotencyKey: String? = nil,
+        timeout: Duration = .seconds(DroneLimits.requestTimeout)
     ) async throws -> DroneEnvelope {
         guard !isClosed else { throw DroneTransportError.disconnected }
         let requestID = UUID()
-        return try await withCheckedThrowingContinuation { continuation in
-            requests[requestID] = continuation
-            Task {
-                do {
-                    guard !isClosed else { throw DroneTransportError.disconnected }
-                    try await connection.send(DroneEnvelope(
-                        kind: kind,
-                        requestID: requestID,
-                        sessionID: sessionID,
-                        idempotencyKey: idempotencyKey,
-                        body: body
-                    ))
-                } catch {
-                    requests.removeValue(forKey: requestID)?.resume(throwing: error)
+        let deadline = Task {
+            do { try await Task.sleep(for: timeout) } catch { return }
+            failRequest(requestID, with: DroneTransportError.timedOut)
+        }
+        var sender: Task<Void, Never>?
+        defer {
+            deadline.cancel()
+            sender?.cancel()
+        }
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                requests[requestID] = continuation
+                sender = Task {
+                    guard requests[requestID] != nil, !Task.isCancelled else { return }
+                    do {
+                        try await connection.send(DroneEnvelope(
+                            kind: kind,
+                            requestID: requestID,
+                            sessionID: sessionID,
+                            idempotencyKey: idempotencyKey,
+                            body: body
+                        ))
+                    } catch {
+                        failRequest(requestID, with: error)
+                    }
                 }
             }
+        } onCancel: {
+            Task { await self.failRequest(requestID, with: CancellationError()) }
         }
+    }
+
+    private func failRequest(_ id: UUID, with error: any Error) {
+        requests.removeValue(forKey: id)?.resume(throwing: error)
     }
 }

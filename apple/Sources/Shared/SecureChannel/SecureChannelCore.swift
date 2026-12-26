@@ -86,6 +86,7 @@ final class SecureChannelCore {
     @ObservationIgnored private let jsonEncoder = JSONEncoder()
     @ObservationIgnored private let jsonDecoder = JSONDecoder()
 
+    private let socketQueue = DispatchQueue(label: "app.blau.secure-channel.socket", qos: .userInitiated)
     private let clockOrigin = ContinuousClock.now
     private var nowSeconds: Double {
         clockOrigin.duration(to: ContinuousClock.now).seconds
@@ -143,6 +144,12 @@ final class SecureChannelCore {
     }
 
     func disconnect() {
+        clearTransport()
+        state = .signaling
+        appendLog("Disconnected.")
+    }
+
+    private func clearTransport() {
         lifecycleTask?.cancel()
         lifecycleTask = nil
         resolveSocketReady(with: .failure(CancellationError()))
@@ -162,21 +169,21 @@ final class SecureChannelCore {
         replay.reset()
         messenger = ReliableMessenger()
         ackTracker = AckTracker()
-        state = .signaling
-        appendLog("Disconnected.")
     }
 
     func sendText(_ text: String) {
-        guard state.isConnected, let keys = transportKeys else {
+        guard state.isConnected, transportKeys != nil else {
             appendLog("Not connected; can't send.")
             return
         }
         let id = messenger.enqueue(Data(), now: nowSeconds).id
         let envelope = TextEnvelope(msgID: id, text: text)
-        guard let json = try? jsonEncoder.encode(envelope) else { return }
+        guard let json = try? jsonEncoder.encode(envelope) else {
+            messenger.acknowledge(id)
+            return
+        }
         messenger.replacePayload(id: id, payload: json)
         appendLog("→ text #\(id): \(text)")
-        transmit(type: .reliableControl, plaintext: json, keys: keys)
         scheduleRetransmit()
     }
 
@@ -238,11 +245,8 @@ final class SecureChannelCore {
             transition(to: .holePunching)
             try await openSocket(to: peer)
             appendLog("Hole punching…")
-            for _ in 0..<5 {
-                try Task.checkCancellation()
-                sendRaw(Data([0x00]))
-                try await Task.sleep(for: .milliseconds(150))
-            }
+            try Task.checkCancellation()
+            sendRaw(Data([0x00]))
 
             transition(to: .handshake)
             switch role {
@@ -267,14 +271,18 @@ final class SecureChannelCore {
 
         let parameters = NWParameters.udp
         if let localPort = NWEndpoint.Port(rawValue: localPort) {
-            parameters.requiredLocalEndpoint = .hostPort(host: "0.0.0.0", port: localPort)
+            let wildcard: NWEndpoint.Host = peer.ip.contains(":") ? "::" : "0.0.0.0"
+            parameters.requiredLocalEndpoint = .hostPort(host: wildcard, port: localPort)
         }
         parameters.allowLocalEndpointReuse = true
 
         let connection = NWConnection(host: host, port: port, using: parameters)
         self.connection = connection
-        connection.stateUpdateHandler = { [weak self] networkState in
-            Task { @MainActor in self?.handleSocketState(networkState) }
+        connection.stateUpdateHandler = { [weak self, weak connection] networkState in
+            Task { @MainActor in
+                guard let self, let connection, connection === self.connection else { return }
+                self.handleSocketState(networkState)
+            }
         }
 
         try await SecureChannelDeadline.run(
@@ -291,12 +299,13 @@ final class SecureChannelCore {
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 socketReady = continuation
-                connection.start(queue: .global(qos: .userInitiated))
+                connection.start(queue: socketQueue)
             }
         } onCancel: {
-            Task { @MainActor [weak self] in
-                self?.connection?.cancel()
-                self?.resolveSocketReady(with: .failure(CancellationError()))
+            Task { @MainActor [weak self, weak connection] in
+                guard let self, let connection, connection === self.connection else { return }
+                connection.cancel()
+                self.resolveSocketReady(with: .failure(CancellationError()))
             }
         }
     }
@@ -503,6 +512,7 @@ final class SecureChannelCore {
                 appendLog("Dropped replayed packet (counter \(header.counter)).")
                 return
             }
+            handshakeResponseCache.reset()
             dispatch(type: header.type, plaintext: plaintext, keys: keys)
         }
     }
@@ -513,8 +523,10 @@ final class SecureChannelCore {
             guard let envelope = try? jsonDecoder.decode(TextEnvelope.self, from: plaintext) else {
                 return
             }
+            let disposition = ackTracker.disposition(for: envelope.msgID)
+            guard disposition != .belowWindow else { return }
             sendAck(msgID: envelope.msgID, keys: keys)
-            if ackTracker.receive(envelope.msgID) {
+            if disposition == .accepted {
                 appendLog("← text #\(envelope.msgID): \(envelope.text)")
             } else {
                 appendLog("← duplicate text #\(envelope.msgID) (re-ACK'd).")
@@ -525,6 +537,7 @@ final class SecureChannelCore {
             for byte in plaintext { id = (id << 8) | UInt64(byte) }
             if messenger.acknowledge(id) {
                 appendLog("✓ ACK #\(id)")
+                scheduleRetransmit()
             }
         case .bestEffortBlob:
             appendLog("← best-effort blob (\(plaintext.count) bytes)")
@@ -534,8 +547,12 @@ final class SecureChannelCore {
     }
 
     private func transmit(type: PacketCodec.PacketType, plaintext: Data, keys: TransportKeys) {
+        guard sendCounter < UInt64.max else {
+            fail("Transport send counter exhausted.")
+            return
+        }
         let counter = sendCounter
-        sendCounter &+= 1
+        sendCounter += 1
         let send = role.sendKey(from: keys)
         guard let packet = try? PacketCodec.seal(
             type: type,
@@ -555,34 +572,20 @@ final class SecureChannelCore {
     }
 
     private func scheduleRetransmit() {
-        guard retransmitTask == nil else { return }
+        retransmitTask?.cancel()
+        retransmitTask = nil
+        guard let keys = transportKeys else { return }
+        let result = messenger.drainDue(now: nowSeconds)
+        for message in result.toSend {
+            transmit(type: .reliableControl, plaintext: message.payload, keys: keys)
+            guard state.isConnected else { return }
+        }
+        guard let deadline = result.nextDeadline else { return }
+        let delay = max(0, deadline - nowSeconds)
         retransmitTask = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                guard let self else { return }
-                guard let sleepFor = self.pumpRetransmit() else { return }
-                try? await Task.sleep(for: .seconds(max(0.05, sleepFor)))
-            }
-        }
-    }
-
-    private func pumpRetransmit() -> Double? {
-        guard let keys = transportKeys else {
-            retransmitTask = nil
-            return nil
-        }
-        let now = nowSeconds
-        switch messenger.due(now: now) {
-        case .send(let messages):
-            for message in messages {
-                appendLog("↻ retransmit #\(message.id)")
-                transmit(type: .reliableControl, plaintext: message.payload, keys: keys)
-            }
-            return 0.1
-        case .waitUntil(let when):
-            return max(0.05, when - now)
-        case .idle:
-            retransmitTask = nil
-            return nil
+            do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+            guard !Task.isCancelled else { return }
+            self?.scheduleRetransmit()
         }
     }
 
@@ -594,14 +597,7 @@ final class SecureChannelCore {
 
     private func fail(_ reason: String) {
         guard !state.isFailed else { return }
-        handshakeRetryTask?.cancel()
-        handshakeRetryTask = nil
-        handshakeDeadlineTask?.cancel()
-        handshakeDeadlineTask = nil
-        handshakePacket = nil
-        // Keys exist only while `.connected` (#427): a failed channel neither
-        // decrypts inbound traffic nor retransmits outbound messages.
-        transportKeys = nil
+        clearTransport()
         state = .failed(reason: reason)
         appendLog("Failed: \(reason)")
     }
