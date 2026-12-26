@@ -31,6 +31,8 @@ struct DroneSavedAgent: Codable, Sendable {
     let createTag: Data
     let harvest: DroneHarvestSpec?
     let preserveEscapes: Bool
+    var maxOutputBytes: Int?
+    var maxMemoryBytes: Int64?
     var jobID: String { sessionID.rawValue.uuidString }
 
     func validate() throws {
@@ -40,6 +42,7 @@ struct DroneSavedAgent: Codable, Sendable {
         if let harvest { try DroneToolValidation.validate(harvest: harvest) }
         guard workingDirectory.hasPrefix("/"), workingDirectory.utf8.count <= 4096, !workingDirectory.utf8.contains(0),
               server.pid > 1, started.isFinite, deadline.isFinite, deadline > started, server.microseconds < 1_000_000,
+              maxOutputBytes.map({ $0 > 0 }) ?? true, maxMemoryBytes.map({ $0 > 0 }) ?? true,
               secretTag.count == 32, createTag.count == 32, !createKey.isEmpty, createKey.utf8.count <= 128 else {
             throw DroneWorkerError.invalidResponse
         }
@@ -150,20 +153,25 @@ extension DroneAgentSessionManager {
         let status = try await DroneProcessWorkerPool.io.runAsync { try tmux.paneStatus(target: target, environment: environment) }
         guard DroneAgentServerIdentity(pid: status.serverPID) == record.server else { throw DroneWorkerError.invalidResponse }
         let state: DroneAgentSessionState = status.isRunning ? .running : .exited
-        let caps = await quotaGate.currentCaps()
+        let caps = DroneAgentHarnessRegistry.effectiveCaps(global: await quotaGate.currentCaps(), override: registry.definition(named: record.harness)?.resourceCaps)
+        let outputLimit = min(record.maxOutputBytes ?? caps.maxOutputBytes, caps.maxOutputBytes)
+        let memoryLimit = min(record.maxMemoryBytes ?? caps.maxAgentMemoryBytes, caps.maxAgentMemoryBytes)
+        var deadline = record.deadline
         if state == .running {
             guard record.deadline > now() else {
                 try await DroneProcessWorkerPool.io.runAsync { try tmux.terminate(target: target, environment: environment) }
                 throw DroneWorkerError.processTimedOut
             }
-            _ = try await quotaGate.acquire(jobId: record.jobID, controllerID: record.controllerID, harnessName: record.harness, grant: grant,
-                                            requestedDurationSeconds: min(record.deadline - now(), caps.maxAgentDurationSeconds))
+            let lease = try await quotaGate.acquire(jobId: record.jobID, controllerID: record.controllerID, harnessName: record.harness, grant: grant,
+                                            requestedDurationSeconds: min(record.deadline - now(), caps.maxAgentDurationSeconds),
+                                            requestedMemoryBytes: memoryLimit, requestedOutputBytes: outputLimit, harnessCaps: caps)
+            deadline = min(record.deadline, lease.deadlineAt)
         }
         let snapshot = DroneAgentSessionSnapshot(jobId: record.jobID, controllerID: record.controllerID, workspaceId: record.workspaceKey ?? record.workspaceID.uuidString,
                                                  harnessName: record.harness, executable: executable, tmuxTarget: target, state: state, exitCode: status.exitCode,
-                                                 startedAt: record.started, deadlineAt: record.deadline, cursor: .zero, earliestCursor: .zero, outputTruncated: false)
+                                                 startedAt: record.started, deadlineAt: deadline, cursor: .zero, earliestCursor: .zero, outputTruncated: false)
         sessions[record.jobID] = SessionRecord(snapshot: snapshot, controlEnvironment: environment, preserveEscapeSequences: record.preserveEscapes,
-                                               finishedAt: state == .running ? nil : now(), scrollback: DroneAgentScrollbackBuffer(maxOutputBytes: caps.maxOutputBytes),
+                                               finishedAt: state == .running ? nil : now(), scrollback: DroneAgentScrollbackBuffer(maxOutputBytes: outputLimit),
                                                streamingScrubber: scrubberRegistry?.makeStreamingSession(), quotaReleased: state != .running)
         return state
     }
@@ -174,12 +182,13 @@ extension DroneWorkerService {
                            workingDirectory: URL, secrets: [String: String], preserveEscapes: Bool) async throws {
         guard let recoveryCatalog, let manager = agentSessionManager, manager.usesPollingBackend else { return }
         guard let server = try await manager.recoveryIdentity(for: snapshot.jobId) else { throw DroneWorkerError.invalidResponse }
+        let lease = await manager.quotaGate.lease(for: snapshot.jobId)
         let record = try DroneSavedAgent(sessionID: session, controllerID: snapshot.controllerID, workspaceID: request.workspaceID,
                                          workspaceKey: request.workspaceKey, workingDirectory: workingDirectory.resolvingSymlinksInPath().path,
                                          harness: snapshot.harnessName, started: snapshot.startedAt, deadline: snapshot.deadlineAt, server: server,
                                          references: request.envReferences ?? [:], secretTag: recoveryCatalog.tag(secrets, domain: "secrets"),
                                          createKey: createKey, createTag: recoveryCatalog.tag(request, domain: "create"), harvest: request.harvest,
-                                         preserveEscapes: preserveEscapes)
+                                         preserveEscapes: preserveEscapes, maxOutputBytes: lease?.maxOutputBytes, maxMemoryBytes: lease?.maxMemoryBytes)
         try await recoveryCatalog.save(record)
     }
 

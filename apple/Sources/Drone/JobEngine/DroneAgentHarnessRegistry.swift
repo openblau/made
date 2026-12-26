@@ -618,6 +618,7 @@ actor DroneAgentQuotaGate {
     }
 
     func currentCaps() -> DroneAgentResourceCaps { caps }
+    func lease(for jobID: String) -> DroneAgentJobLease? { active[jobID]?.lease }
 
     func updateCaps(_ newCaps: DroneAgentResourceCaps) throws {
         do { try newCaps.validate() } catch {
