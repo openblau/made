@@ -417,8 +417,10 @@ struct DroneControlResponse: Codable, Equatable, Sendable {
     var secretReferences: [DroneSecretReferenceMetadata]?
     var revokedSecretCount: Int?
     var listeningPort: UInt16?
+    var controlAPIVersion: Int?
 
     init(paths: DronePaths, workerHealth: DroneWorkerHealthSnapshot? = nil) {
+        controlAPIVersion = 2
         version = DroneVersion.control
         workerVersion = DroneVersion.marketing
         protocolVersion = DroneVersion.protocolVersion
@@ -524,7 +526,7 @@ struct DroneControlClient {
         return decoded
     }
 
-    func callV2(method: String, params: [String: DroneJSON], streaming: Bool = false, receive: (DroneJSON) throws -> Void) throws {
+    func callV2(method: String, params: [String: DroneJSON], streaming: Bool = false, deadline: Date? = nil, receive: (DroneJSON) throws -> Void) throws {
         let descriptor = try connectSocket()
         defer { _ = Darwin.close(descriptor) }
         if streaming || method == "job.wait" {
@@ -553,11 +555,68 @@ struct DroneControlClient {
                 if !streaming { return }
             }
             guard pending.count <= DroneControlV2.maximumBytes else { throw DroneWorkerError.invalidResponse }
+            if let deadline {
+                let remain = deadline.timeIntervalSinceNow
+                guard remain > 0 else { throw DroneWorkerError.operationFailed }
+                var descriptorState = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+                let result = poll(&descriptorState, 1, Int32(min(ceil(remain * 1000), Double(Int32.max))))
+                if result < 0 && errno == EINTR { continue }
+                guard result > 0 else { throw DroneWorkerError.operationFailed }
+            }
             let size = Darwin.read(descriptor, &buffer, buffer.count)
             if size < 0 && errno == EINTR { continue }
             guard size > 0 else { throw DroneWorkerError.invalidResponse }
             pending.append(contentsOf: buffer.prefix(size))
         }
+    }
+
+    private enum SubscriptionComplete: Error { case matched }
+
+    func waitForEvent(topics: [String], deadline: Date? = nil, controlAPIVersion: Int? = 2, until condition: () throws -> Bool) throws {
+        if (controlAPIVersion ?? 1) < 2 {
+            while deadline.map({ $0.timeIntervalSinceNow > 0 }) ?? true {
+                if try condition() { return }
+                usleep(250_000)
+            }
+            throw DroneWorkerError.operationFailed
+        }
+        let filter = DroneJSON.array(topics.map(DroneJSON.string))
+        do {
+            try callV2(method: "events.subscribe", params: ["topics": filter], streaming: true, deadline: deadline) { _ in
+                // Check after registration as well as on each change, closing the read/subscribe race.
+                if try condition() { throw SubscriptionComplete.matched }
+            }
+        } catch SubscriptionComplete.matched { return }
+    }
+
+    func waitForSocket(until deadline: Date) -> Bool {
+        let path = paths.controlSocket
+        if FileManager.default.fileExists(atPath: path.path) { return true }
+        let queue = kqueue()
+        guard queue >= 0 else { return false }
+        defer { _ = Darwin.close(queue) }
+        while deadline.timeIntervalSinceNow > 0 {
+            var directory = path.deletingLastPathComponent()
+            while !FileManager.default.fileExists(atPath: directory.path), directory.path != "/" {
+                directory.deleteLastPathComponent()
+            }
+            let descriptor = open(directory.path, O_EVTONLY | O_CLOEXEC)
+            guard descriptor >= 0 else { continue }
+            defer { _ = Darwin.close(descriptor) }
+            var change = kevent(ident: UInt(descriptor), filter: Int16(EVFILT_VNODE), flags: UInt16(EV_ADD | EV_ONESHOT),
+                                fflags: UInt32(NOTE_WRITE | NOTE_RENAME | NOTE_DELETE), data: 0, udata: nil)
+            guard kevent(queue, &change, 1, nil, 0, nil) == 0 else { return false }
+            if FileManager.default.fileExists(atPath: path.path) { return true }
+            if directory != path.deletingLastPathComponent(),
+               FileManager.default.fileExists(atPath: path.deletingLastPathComponent().path) { continue }
+            let seconds = max(0, deadline.timeIntervalSinceNow)
+            var wait = timespec(tv_sec: Int(seconds), tv_nsec: Int((seconds - floor(seconds)) * 1_000_000_000))
+            var event = kevent()
+            let result = kevent(queue, nil, 0, &event, 1, &wait)
+            if result < 0 && errno == EINTR { continue }
+            if result <= 0 { return false }
+        }
+        return false
     }
 
     private func connectSocket() throws -> Int32 {

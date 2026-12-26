@@ -348,7 +348,9 @@ extension DroneWorkerService {
 
 extension DroneWorkerService {
     func broadcastMachineHeartbeat() {
-        guard !stopping, !pairings.isEmpty else { return }
+        guard !stopping else { return }
+        if let controlEventSink { Task { await controlEventSink("machine.changed", nil, nil) } }
+        guard !pairings.isEmpty else { return }
         let snapshot = machineGate.heartbeatSnapshot()
         let wireStatus: DroneMachineStatus = switch snapshot.status {
         case .idle: .idle; case .busy: .busy; case .syncing: .syncing; case .draining: .draining
