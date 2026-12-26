@@ -6,6 +6,9 @@ import Foundation
 enum DroneDaemonMain {
     static func main() {
         umask(0o077)
+        // A peer may close during any response, including a queued launchd handoff.
+        // Child process launchers reset signal dispositions before exec.
+        signal(SIGPIPE, SIG_IGN)
         if CommandLine.arguments.dropFirst().first == "--version" {
             print(DroneVersion.report)
             return
