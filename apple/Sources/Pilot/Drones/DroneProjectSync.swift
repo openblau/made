@@ -157,11 +157,13 @@ actor DroneProjectSync {
         let batches = DroneObjectTransfer.batches(objects)
         let bytes = batches.reduce(0) { $0 + $1.bytes }
         if let limit, bytes > limit { throw Failure.tooLarge(bytes) }
-        // `sent` moves before the copy does and `base` goes with it, so an
-        // interrupted push is recognized and simply repeated.
+        try Task.checkCancellation()
+        try await DroneObjectTransfer(root: root, folder: folder, environment: environment, shell: shell).send(batches, report: report)
+        try Task.checkCancellation()
+        // `sent` moves only once all objects are stored and right before `checkOut`,
+        // so cancelling mid-transfer preserves the previous committed checkpoint.
         try await git(["update-ref", "-d", "\(refs)/base"])
         try await git(["update-ref", "\(refs)/sent", snapshot.commit])
-        try await DroneObjectTransfer(root: root, folder: folder, environment: environment, shell: shell).send(batches, report: report)
         let branch = try? await git(["symbolic-ref", "--short", "-q", "HEAD"])
         let answer = try await shell.text(
             Script.checkOut(folder: folder, commit: snapshot.commit, parent: snapshot.parent, branch: branch ?? "", newCommits: commits),

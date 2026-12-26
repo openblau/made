@@ -141,8 +141,9 @@ actor DronePipeEngine {
                         try await self.waitForInput(end, session: session, connectionID: connectionID)
                         try await send(DroneEnvelope(kind: .ack, requestID: envelope.requestID, sessionID: id))
                     } catch {
-                        try? await send(DroneEnvelope(kind: .error, requestID: envelope.requestID, sessionID: id,
-                                                     body: .error(DroneErrorBody(code: "invalid_state", retryable: false))))
+                        let disconnected = (error as? DroneProtocolError) == .disconnected
+                        let body = DroneErrorBody(code: disconnected ? "disconnected" : "invalid_state", retryable: disconnected)
+                        try? await send(DroneEnvelope(kind: .error, requestID: envelope.requestID, sessionID: id, body: .error(body)))
                     }
                 }
             } else {
@@ -279,7 +280,7 @@ actor DronePipeEngine {
         while session.inputOffset < end {
             guard !session.refusesInput, sessions[session.id] === session else { throw DroneTerminalError.invalidState }
             // Do not hold a request open for a piece that may never come.
-            guard session.connectionID == connectionID else { throw DroneTerminalError.invalidSession }
+            guard session.connectionID == connectionID else { throw DroneProtocolError.disconnected }
             await wait(session)
         }
     }

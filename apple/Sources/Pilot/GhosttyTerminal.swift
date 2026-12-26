@@ -745,11 +745,13 @@ class GhosttyMetalView: NSView, CALayerDelegate {
         if rendersRemote {
             let board = NSPasteboard.general
             let urls = TerminalDropText.fileURLs(from: board)
-            if !urls.isEmpty { _ = onRemoteFileDrop?(urls); return }
-            for (type, suffix) in [(NSPasteboard.PasteboardType.png, "png"), (.tiff, "tiff")] {
-                if let data = board.data(forType: type), !data.isEmpty, data.count <= 64 * 1024 * 1024 {
-                    _ = onRemoteImagePaste?(data, suffix)
-                    return
+            if !urls.isEmpty, let handler = onRemoteFileDrop, handler(urls) { return }
+            if board.string(forType: .string)?.isEmpty != false {
+                for (type, suffix) in [(NSPasteboard.PasteboardType.png, "png"), (.tiff, "tiff")] {
+                    if let data = board.data(forType: type), !data.isEmpty, data.count <= 64 * 1024 * 1024,
+                       let handler = onRemoteImagePaste, handler(data, suffix) {
+                        return
+                    }
                 }
             }
             _ = pasteGeneralClipboardContents()

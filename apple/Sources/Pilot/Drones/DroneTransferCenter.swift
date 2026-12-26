@@ -24,7 +24,12 @@ struct DroneCopyProgress: Equatable, Sendable {
     }
 
     func summary(at now: ContinuousClock.Instant = .now) -> String {
-        func size(_ bytes: Double) -> String { bytes >= 1e9 ? String(format: "%.1f GB", bytes / 1e9) : String(format: "%.0f MB", bytes / 1e6) }
+        func size(_ bytes: Double) -> String {
+            if bytes >= 1e9 { return String(format: "%.1f GB", bytes / 1e9) }
+            if bytes >= 1e6 { return String(format: "%.0f MB", bytes / 1e6) }
+            if bytes >= 1e3 { return String(format: "%.0f KB", bytes / 1e3) }
+            return "\(Int(bytes.rounded())) B"
+        }
         var text = "\(percent)% of \(size(Double(total)))"
         guard let speed = speed(at: now), speed > 0 else { return text }
         text += ", \(size(speed))/s"
@@ -48,7 +53,7 @@ final class DroneTransferCenter {
         }
     }
 
-    enum Kind: String, Sendable { case project, sync, harvest, upload }
+    enum Kind: String, Sendable { case project, sync, harvest, upload, copy }
 
     struct Entry: Identifiable, Sendable {
         let id: ID
@@ -108,11 +113,15 @@ final class DroneTransferCenter {
         if active.removeValue(forKey: id) != nil { notify() }
     }
 
-    func progress(droneID: UUID?, folder: String?) -> DroneCopyProgress? {
+    func entry(droneID: UUID?, folder: String?) -> Entry? {
         guard let droneID, let folder else { return nil }
         return active.values.filter {
             $0.progress.total > 0 && $0.id.droneID == droneID && ($0.root == folder || folder.hasPrefix($0.root + "/"))
-        }.max { $0.progress.started < $1.progress.started }?.progress
+        }.max { $0.progress.started < $1.progress.started }
+    }
+
+    func progress(droneID: UUID?, folder: String?) -> DroneCopyProgress? {
+        entry(droneID: droneID, folder: folder)?.progress
     }
 
     private func notify() {

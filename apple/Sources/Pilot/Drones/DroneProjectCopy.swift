@@ -17,7 +17,7 @@ actor DroneProjectCopy {
     private var environment: (values: [Data], date: ContinuousClock.Instant)?
     private var isSyncing = false
     private var isFilling = false
-    private var waiting: [CheckedContinuation<Void, Never>] = []
+    private var waiting: [(id: UUID, continuation: CheckedContinuation<Void, any Error>)] = []
 
     init(sync: DroneProjectSync, shell: DroneShell, root: String, droneID: UUID) {
         self.sync = sync
@@ -80,17 +80,40 @@ actor DroneProjectCopy {
         return values
     }
 
-    /// One at a time, and always to the end: a command that is stopped while
-    /// it waits must not throw away a copy that others wait for as well.
+    /// One at a time with cooperative cancellation while waiting or running,
+    /// preserving any already-committed checkpoint on the Drone.
     private func exclusively<Value: Sendable>(_ body: @escaping @Sendable (isolated DroneProjectCopy) async throws -> Value) async throws -> Value {
-        while isSyncing { await withCheckedContinuation { waiting.append($0) } }
+        while isSyncing {
+            try Task.checkCancellation()
+            let token = UUID()
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    if Task.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                    } else if !isSyncing {
+                        continuation.resume()
+                    } else {
+                        waiting.append((token, continuation))
+                    }
+                }
+            } onCancel: {
+                Task { await self.cancelWaiter(token) }
+            }
+        }
+        try Task.checkCancellation()
         isSyncing = true
         defer {
             isSyncing = false
             let next = waiting
             waiting = []
-            next.forEach { $0.resume() }
+            next.forEach { $0.continuation.resume() }
         }
-        return try await Task { try await body(self) }.value
+        return try await body(self)
+    }
+
+    private func cancelWaiter(_ token: UUID) {
+        guard let index = waiting.firstIndex(where: { $0.id == token }) else { return }
+        let entry = waiting.remove(at: index)
+        entry.continuation.resume(throwing: CancellationError())
     }
 }
