@@ -15,6 +15,7 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Shared/DroneSecureChannel.swift" \
   "$APPLE_ROOT/Sources/Shared/DronePairing.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneLANTransport.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneLANConnectionState.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneTransportRoute.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneTerminal.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneTmux.swift" \
@@ -48,6 +49,7 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Shared/SecureChannel/SecurePairingStore.swift" \
   "$APPLE_ROOT/Sources/DroneSupport/"*.swift \
   "$APPLE_ROOT/Sources/Drone/JobEngine/"*.swift \
+  "$APPLE_ROOT/Sources/Droned/DroneWorkerEventQueue.swift" \
   "$APPLE_ROOT/Sources/Droned/DroneWorkerPairings.swift" \
   "$APPLE_ROOT/Sources/Droned/DroneWorkerService.swift" \
   "$APPLE_ROOT/Sources/Droned/DroneDaemon.swift" \

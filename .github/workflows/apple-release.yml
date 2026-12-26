@@ -751,7 +751,9 @@ jobs:
           apple/bin/build-drone.sh
           package="$BLAU_DRONE_DERIVED_DATA/package"
           for tool in drone droned; do
-            codesign --force --timestamp --options runtime --sign "$MACOS_SIGNING_IDENTITY" "$package/$tool"
+            identifier=app.blau.drone
+            if [[ "$tool" == drone ]]; then identifier=app.blau.drone.cli; fi
+            codesign --force --timestamp --options runtime --identifier "$identifier" --sign "$MACOS_SIGNING_IDENTITY" "$package/$tool"
             codesign --verify --strict "$package/$tool"
             ditto "$package/$tool" "$package/Drone.app/Contents/Helpers/$tool"
           done

@@ -8,11 +8,17 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
     let droneID: UUID
     let authenticatedControllerID: UUID
     var authenticatedDroneID: UUID { droneID }
-    let capabilities: Set<String> = ["terminal.v1", "tools.v1"]
+    let capabilities: Set<String>
     private var isClosed = false
     private let connection: any DroneConnection
     private var requests: [UUID: CheckedContinuation<DroneEnvelope, any Error>] = [:]
-    private var toolRequests: [UUID: AsyncThrowingStream<DroneEnvelope, any Error>.Continuation] = [:]
+    private struct ToolReply {
+        let token = UUID()
+        let requestID: UUID
+        let operationID: UUID
+        let continuation: AsyncThrowingStream<DroneEnvelope, any Error>.Continuation
+    }
+    private var toolRequests: [UUID: ToolReply] = [:]
     private struct Subscription {
         let token = UUID()
         let generation: UInt64
@@ -38,6 +44,7 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
     private var unanswered: [UUID: Set<UInt64>] = [:]
 
     init(droneID: UUID, controllerID: UUID, connection: any DroneConnection) {
+        capabilities = Set(connection.peer.hello.capabilities)
         self.droneID = droneID
         takesPipeInputAhead = connection.peer.hello.capabilities.contains(DroneProtocol.pipeWindowCapability)
         authenticatedControllerID = controllerID
@@ -196,13 +203,47 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
     func perform(
         _ request: DroneEnvelope
     ) async throws -> AsyncThrowingStream<DroneEnvelope, any Error> {
-        guard !isClosed else { throw DroneTransportError.disconnected }
+        guard !isClosed else { throw DroneProtocolError.disconnected }
         guard let requestID = request.requestID else { throw DroneProtocolError.malformedMessage }
-        let stream = AsyncThrowingStream<DroneEnvelope, any Error> { continuation in
-            toolRequests[requestID] = continuation
+        try Task.checkCancellation()
+        let operationID: UUID
+        if case .toolAttach(let attach) = request.body {
+            operationID = attach.originalRequestID
+        } else {
+            operationID = requestID
         }
-        try await connection.send(request)
-        return stream
+        guard toolRequests[requestID] == nil, toolRequests[operationID] == nil else {
+            throw DroneProtocolError.invalidState
+        }
+        let (stream, continuation) = AsyncThrowingStream<DroneEnvelope, any Error>.makeStream(
+            bufferingPolicy: .bufferingOldest(128)
+        )
+        let reply = ToolReply(requestID: requestID, operationID: operationID, continuation: continuation)
+        toolRequests[requestID] = reply
+        toolRequests[operationID] = reply
+        continuation.onTermination = { [weak self, token = reply.token] _ in
+            Task { await self?.removeToolReply(requestID, token: token) }
+        }
+        do {
+            try await connection.send(request)
+            try Task.checkCancellation()
+            return stream
+        } catch {
+            removeToolReply(requestID, token: reply.token)
+            continuation.finish(throwing: Self.toolError(error))
+            throw Self.toolError(error)
+        }
+    }
+
+    private static func toolError(_ error: any Error) -> any Error {
+        if error as? DroneTransportError == .disconnected { return DroneProtocolError.disconnected }
+        return error
+    }
+
+    private func removeToolReply(_ id: UUID, token: UUID) {
+        guard let reply = toolRequests[id], reply.token == token else { return }
+        toolRequests.removeValue(forKey: reply.requestID)
+        toolRequests.removeValue(forKey: reply.operationID)
     }
 
     func setOutputHandler(
@@ -227,22 +268,19 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
 
     func handle(_ envelope: DroneEnvelope) {
         guard !isClosed else { return }
-        if envelope.kind.isTool, let requestID = envelope.requestID,
-           let continuation = toolRequests[requestID] {
-            continuation.yield(envelope)
-            switch envelope.kind {
-            case .toolAccepted, .toolAttached, .toolOutput:
-                break
-            default:
-                toolRequests.removeValue(forKey: requestID)
-                continuation.finish()
+        if envelope.kind.isTool || envelope.kind == .error,
+           let requestID = envelope.requestID, let reply = toolRequests[requestID] {
+            if case .dropped = reply.continuation.yield(envelope) {
+                removeToolReply(requestID, token: reply.token)
+                reply.continuation.finish(throwing: DroneProtocolError.disconnected)
+                return
             }
-            return
-        }
-        if envelope.kind == .error, let requestID = envelope.requestID,
-           let continuation = toolRequests.removeValue(forKey: requestID) {
-            continuation.yield(envelope)
-            continuation.finish()
+            switch envelope.kind {
+            case .toolAccepted, .toolAttached, .toolOutput: break
+            default:
+                removeToolReply(requestID, token: reply.token)
+                reply.continuation.finish()
+            }
             return
         }
         if envelope.kind == .output, case .output(let output) = envelope.body {
@@ -380,7 +418,9 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
         for continuation in continuations {
             continuation.resume(throwing: DroneTransportError.disconnected)
         }
-        for continuation in toolRequests.values { continuation.finish() }
+        for (id, reply) in toolRequests where id == reply.requestID {
+            reply.continuation.finish(throwing: DroneProtocolError.disconnected)
+        }
         toolRequests.removeAll()
     }
 
@@ -422,26 +462,45 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
         kind: DroneMessageKind,
         sessionID: DroneSessionID? = nil,
         body: DroneEnvelope.Body = .empty,
-        idempotencyKey: String? = nil
+        idempotencyKey: String? = nil,
+        timeout: Duration = .seconds(DroneLimits.requestTimeout)
     ) async throws -> DroneEnvelope {
         guard !isClosed else { throw DroneTransportError.disconnected }
         let requestID = UUID()
-        return try await withCheckedThrowingContinuation { continuation in
-            requests[requestID] = continuation
-            Task {
-                do {
-                    guard !isClosed else { throw DroneTransportError.disconnected }
-                    try await connection.send(DroneEnvelope(
-                        kind: kind,
-                        requestID: requestID,
-                        sessionID: sessionID,
-                        idempotencyKey: idempotencyKey,
-                        body: body
-                    ))
-                } catch {
-                    requests.removeValue(forKey: requestID)?.resume(throwing: error)
+        let deadline = Task {
+            do { try await Task.sleep(for: timeout) } catch { return }
+            failRequest(requestID, with: DroneTransportError.timedOut)
+        }
+        var sender: Task<Void, Never>?
+        defer {
+            deadline.cancel()
+            sender?.cancel()
+        }
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                requests[requestID] = continuation
+                sender = Task {
+                    guard requests[requestID] != nil, !Task.isCancelled else { return }
+                    do {
+                        try await connection.send(DroneEnvelope(
+                            kind: kind,
+                            requestID: requestID,
+                            sessionID: sessionID,
+                            idempotencyKey: idempotencyKey,
+                            body: body
+                        ))
+                    } catch {
+                        failRequest(requestID, with: error)
+                    }
                 }
             }
+        } onCancel: {
+            Task { await self.failRequest(requestID, with: CancellationError()) }
         }
+    }
+
+    private func failRequest(_ id: UUID, with error: any Error) {
+        requests.removeValue(forKey: id)?.resume(throwing: error)
     }
 }
