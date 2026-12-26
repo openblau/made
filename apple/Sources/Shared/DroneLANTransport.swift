@@ -615,8 +615,11 @@ final class DroneLANTransport: @unchecked Sendable {
                                   probeQueue: Self.tailscaleProbeQueue, callbackQueue: self.queue) { verified, hint in
                     guard verified else { self.close(state, failure: .authentication); return }
                     if let hint, let snapshot = self.routeSnapshot(for: state.id) { self.publishRouteSnapshotLocked(snapshot.withTailscalePathHint(hint), for: state) }
-                    do { try ready(); self.scheduleHandshakeDeadline(state); self.receivePrefix(state) }
-                    catch { self.close(state, failure: error as? DroneTransportFailure ?? .authentication, stage: .noiseHandshake) }
+                    do {
+                        try ready()
+                        self.scheduleHandshakeDeadline(state)
+                        self.receivePrefix(state)
+                    } catch { self.close(state, failure: error as? DroneTransportFailure ?? .authentication, stage: .noiseHandshake) }
                 }
             case .failed(let error):
                 let stage = self.failureStageForCurrentPhase(state, error: error)
