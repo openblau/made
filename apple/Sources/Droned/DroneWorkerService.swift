@@ -3,6 +3,9 @@ import Foundation
 actor DroneWorkerService {
     let transport: DroneLANTransport
     let terminals: DroneTerminalEngine
+    private let telemetrySampler: DroneHostTelemetrySampler
+    private var telemetry: DroneFleetTelemetry?
+    private let maxAgentSlots: Int
     private let pipes: DronePipeEngine
     let workspaces: DroneWorkspaceRegistry
     let localTargetsURL: URL
@@ -116,6 +119,7 @@ actor DroneWorkerService {
         }
         self.transport = resolvedTransport
         self.pairingStore = resolvedPairingStore
+        telemetrySampler = DroneHostTelemetrySampler(workspace: workspace, state: stateDirectory)
         healthProbeDirectory = stateDirectory
         localTargetsURL = stateDirectory.appendingPathComponent("control-targets.json")
         localTargets = try DroneTargetResolution.load(from: localTargetsURL)
@@ -197,6 +201,7 @@ actor DroneWorkerService {
                 resolvedHarnessRegistry = try DroneAgentHarnessRegistry()
             }
         }
+        maxAgentSlots = resolvedHarnessRegistry.defaultCaps.maxConcurrentAgentJobs
         let agentQuotaGate = try DroneAgentQuotaGate(caps: resolvedHarnessRegistry.defaultCaps)
         let resolvedAgentTmux: (any DroneAgentTmuxControlling)? = suppliedAgentTmux
             ?? (DroneTerminalBackendMode.fromEnvironment() == .legacyTmux ? (try? DroneAgentTmuxRunner()) : nil)
@@ -219,7 +224,11 @@ actor DroneWorkerService {
             capabilities: advertised, displayName: identity.displayName,
             hostName: identity.hostName.isEmpty ? nil : identity.hostName,
             hardwareModel: identity.hardwareModel.isEmpty ? nil : identity.hardwareModel,
-            processor: identity.processor.isEmpty ? nil : identity.processor
+            processor: identity.processor.isEmpty ? nil : identity.processor,
+            workerProfile: DroneWorkerProfile(physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory,
+                                              cpuCoreCount: ProcessInfo.processInfo.processorCount,
+                                              harnesses: advertised.filter { $0.hasPrefix(DroneProtocol.harnessCapabilityPrefix) }.map { String($0.dropFirst(DroneProtocol.harnessCapabilityPrefix.count)) },
+                                              acpAdapters: [], maxAgentSlots: maxAgentSlots, maxJobSlots: DroneLimits.maxConcurrentJobs)
         ))
 
         if let cacheURL = benchmarkCacheURL { latestBenchmarkSummary = Self.loadBenchmarkSummary(from: cacheURL) }
@@ -1367,6 +1376,16 @@ private extension DroneWorkerService {
         }
     }
 
+    func refreshTelemetry() async {
+        let host = await telemetrySampler.sample()
+        let activity = await activitySummary()
+        telemetry = DroneFleetTelemetry(cpuFraction: host.cpu, memoryFraction: host.memory, availableMemoryBytes: host.availableMemory,
+                                       workspaceFreeBytes: host.workspaceFree, stateFreeBytes: host.stateFree, thermalState: host.thermal,
+                                       onACPower: host.onACPower, activeJobs: activity.runningJobs, activeAgentJobs: agentSessions.values.count { !$0.finalized },
+                                       maxAgentSlots: maxAgentSlots, liveTerminals: activity.liveTerminals, attachedTerminals: activity.attachedTerminals,
+                                       activePipes: await pipes.activeCount, recentOutput: activity.recentOutput)
+    }
+
     func startMachineHeartbeatLoop() {
         machineHeartbeatTask?.cancel()
         let interval = machineGate.heartbeatIntervalSeconds
@@ -1374,6 +1393,7 @@ private extension DroneWorkerService {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(interval))
                 guard let self, !Task.isCancelled else { return }
+                await self.refreshTelemetry()
                 await self.broadcastMachineHeartbeat()
             }
         }
@@ -1389,7 +1409,7 @@ private extension DroneWorkerService {
         let wireStatus: DroneMachineStatus = switch snapshot.status {
         case .idle: .idle; case .busy: .busy; case .syncing: .syncing; case .draining: .draining
         }
-        return DroneEnvelope(kind: .heartbeat, body: .heartbeat(DroneHeartbeatBody(status: wireStatus, activeJobId: snapshot.activeJobId)))
+        return DroneEnvelope(kind: .heartbeat, body: .heartbeat(DroneHeartbeatBody(status: wireStatus, activeJobId: snapshot.activeJobId, telemetry: telemetry)))
     }
 
     func resizeInOrder(

@@ -352,9 +352,6 @@ extension DroneWorkerService {
         if let controlEventSink { Task { await controlEventSink("machine.changed", nil, nil) } }
         guard !pairings.isEmpty else { return }
         let snapshot = machineGate.heartbeatSnapshot()
-        let wireStatus: DroneMachineStatus = switch snapshot.status {
-        case .idle: .idle; case .busy: .busy; case .syncing: .syncing; case .draining: .draining
-        }
         let owners = Set(pairings.values)
         let status = snapshot.status.rawValue
         Task { [eventBus] in
@@ -362,10 +359,7 @@ extension DroneWorkerService {
                 await eventBus.publish("machine.changed", owner: owner, payload: .object(["status": .string(status)]))
             }
         }
-        let envelope = DroneEnvelope(
-            kind: .heartbeat,
-            body: .heartbeat(DroneHeartbeatBody(status: wireStatus, activeJobId: snapshot.activeJobId))
-        )
+        let envelope = currentMachineHeartbeatEnvelope()
         for (connectionID, controllerID) in pairings where !revokedControllers.contains(controllerID) {
             transport.send(envelope, on: connectionID)
         }

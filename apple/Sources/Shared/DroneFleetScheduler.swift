@@ -19,6 +19,8 @@ struct DroneFleetNodeSnapshot: Codable, Equatable, Sendable {
     let hostname: String
     var status: DroneMachineStatus
     var activeJobId: String?
+    var telemetry: DroneFleetTelemetry?
+    var reservedWorkspaces: [String]?
     var benchmark: DroneThroughputBenchmarkResult?
     var lastHeartbeatAt: Date
     var supportedHarnesses: Set<String>
@@ -27,7 +29,7 @@ struct DroneFleetNodeSnapshot: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case droneId = "drone_id"
-        case hostname
+        case hostname, telemetry, reservedWorkspaces
         case status
         case activeJobId = "active_job_id"
         case benchmark
@@ -57,6 +59,13 @@ struct DroneFleetNodeSnapshot: Codable, Equatable, Sendable {
         self.supportedHarnesses = supportedHarnesses
         self.hasAgentGrant = hasAgentGrant
         self.estimatedRemainingSeconds = estimatedRemainingSeconds
+    }
+
+    var availableSlots: Int {
+        guard status != .draining else { return 0 }
+        guard let telemetry else { return status == .idle && activeJobId == nil ? 1 : 0 }
+        guard telemetry.thermalState < 3, (telemetry.workspaceFreeBytes ?? UInt64.max) >= 256 * 1024 * 1024 else { return 0 }
+        return max(0, telemetry.maxAgentSlots - max(telemetry.activeJobs, telemetry.activeAgentJobs) - (reservedWorkspaces?.count ?? 0))
     }
 
     /// Returns `true` when the node's heartbeat is within `timeout` seconds of `now`
@@ -408,6 +417,13 @@ final class DroneFleetScheduler: Sendable {
                 toActiveJobId: heartbeat.activeJobId,
                 at: now
             )
+            if let sample = heartbeat.telemetry {
+                let admitted = max(0, sample.activeJobs - (current.telemetry?.activeJobs ?? 0))
+                if admitted > 0, let reserved = current.reservedWorkspaces {
+                    current.reservedWorkspaces = Array(reserved.dropFirst(min(admitted, reserved.count)))
+                }
+                current.telemetry = sample
+            }
             current.status = heartbeat.status
             current.activeJobId = heartbeat.activeJobId
             current.lastHeartbeatAt = now
@@ -639,6 +655,11 @@ final class DroneFleetScheduler: Sendable {
         over rhs: DroneFleetNodeSnapshot,
         now: Date = Date()
     ) -> Bool {
+        if let left = lhs.telemetry, let right = rhs.telemetry {
+            if lhs.availableSlots != rhs.availableSlots { return lhs.availableSlots > rhs.availableSlots }
+            if left.thermalState != right.thermalState { return left.thermalState < right.thermalState }
+            if let a = left.memoryFraction, let b = right.memoryFraction, abs(a - b) >= 0.15 { return a < b }
+        }
         let lhsBench = lhs.activeBenchmark(now: now)
         let rhsBench = rhs.activeBenchmark(now: now)
         let lhsRank = linkRank(for: lhsBench?.linkClass)
@@ -684,8 +705,8 @@ final class DroneFleetScheduler: Sendable {
     ) -> [DroneFleetNodeSnapshot] {
         state.nodes.values
             .filter { node in
-                node.status == .idle
-                    && node.activeJobId == nil
+                node.availableSlots > 0
+                    && (request.map { node.reservedWorkspaces?.contains($0.workspaceId) != true } ?? true)
                     && node.isHeartbeatFresh(now: now, timeout: configuration.heartbeatTimeoutSeconds)
                     && isCompatible(node, with: request)
             }
@@ -698,8 +719,13 @@ final class DroneFleetScheduler: Sendable {
         request: DroneFleetWorkRequest
     ) {
         guard var node = state.nodes[droneId] else { return }
-        node.status = .syncing
-        node.activeJobId = nil
+        if node.telemetry != nil {
+            node.reservedWorkspaces = (node.reservedWorkspaces ?? []) + [request.workspaceId]
+            if node.status == .idle { node.status = .syncing }
+        } else {
+            node.status = .syncing
+            node.activeJobId = nil
+        }
         node.estimatedRemainingSeconds = request.estimatedDurationSeconds ?? averageJobDurationLocked(state)
         state.nodes[droneId] = node
     }

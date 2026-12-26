@@ -40,6 +40,7 @@ actor DronePipeEngine {
         var waitingInputBytes = 0
         var pendingInputAcks = 0
         var isWriting = false
+        var outputFinished = false
         var refusesInput = false
         var lostAttachment: (connection: UUID, expires: ContinuousClock.Instant)?
         var connectionID: UUID?
@@ -67,6 +68,8 @@ actor DronePipeEngine {
     private let directory: URL
     private let configuration: Configuration
     private var sessions: [DroneSessionID: Session] = [:]
+
+    var activeCount: Int { sessions.values.count { !$0.outputFinished } }
 
     init(directory: URL, configuration: Configuration = Configuration()) {
         self.directory = directory
@@ -188,6 +191,7 @@ actor DronePipeEngine {
             session.wake()
             while sessions[session.id] === session, isFull(session) { await wait(session) }
         }
+        session.outputFinished = true
         try? session.buffer.append(data: Data(), isFinal: true)
         session.wake()
     }

@@ -65,6 +65,7 @@ struct DroneSmartCandidate: Equatable {
     var name: String
     var isConnected: Bool
     var status: DroneMachineStatus?
+    var availableSlots: Int?
     var jobs = 0
     /// A synced worktree for this project is recorded on the Drone.
     var hasProject = false
@@ -73,7 +74,7 @@ struct DroneSmartCandidate: Equatable {
     var fleetRank = Int.max
 
     static func choose(from candidates: [DroneSmartCandidate]) -> DroneSmartCandidate? {
-        candidates.filter { $0.isConnected && $0.status != .draining }.min { $0.precedes($1) }
+        candidates.filter { $0.isConnected && $0.status != .draining && ($0.availableSlots ?? 1) > 0 }.min { $0.precedes($1) }
     }
 
     private func precedes(_ other: DroneSmartCandidate) -> Bool {
@@ -90,7 +91,7 @@ struct DroneSmartCandidate: Equatable {
     }
 
     /// Workers without fleet heartbeats report no status; treat them as free.
-    private var isFree: Bool { status == nil || status == .idle }
+    private var isFree: Bool { availableSlots.map { $0 > 0 } ?? (status == nil || status == .idle) }
 }
 
 @MainActor
@@ -115,6 +116,7 @@ extension DroneStore {
                 id: record.id, name: record.name,
                 isConnected: states[record.id]?.isConnected == true,
                 status: machineStatuses[record.id],
+                availableSlots: fleetSlotCapacity(on: record.id),
                 jobs: runningJobs(on: record.id, router: router, chats: chats),
                 hasProject: hosts.contains(record.fleetHostname),
                 lastUsedForProject: usage.lastUsed(record.id, project: project),
@@ -127,7 +129,7 @@ extension DroneStore {
     /// Commands and chats Pilot runs there, plus the fleet job reported by the Drone.
     func runningJobs(on id: UUID, router: CommandRouter = .shared, chats: AgentChatRegistry = .shared) -> Int {
         guard states[id]?.isConnected == true else { return 0 }
-        return router.running[id, default: 0] + chats.workingCount(on: id) + (activeJobIDs[id] == nil ? 0 : 1)
+        return max(router.running[id, default: 0] + chats.workingCount(on: id), fleetRunningJobs(on: id) ?? (activeJobIDs[id] == nil ? 0 : 1))
     }
 
     func canRun(on id: UUID) -> Bool {

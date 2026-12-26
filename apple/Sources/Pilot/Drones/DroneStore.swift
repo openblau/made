@@ -1152,6 +1152,13 @@ extension DroneStore {
         return cancelled
     }
 
+    func fleetSlotCapacity(on id: UUID) -> Int? {
+        guard let node = fleetScheduler.node(for: id), node.telemetry != nil else { return nil }
+        return node.availableSlots
+    }
+
+    func fleetRunningJobs(on id: UUID) -> Int? { fleetScheduler.node(for: id)?.telemetry?.activeJobs }
+
     func rankedFleetNodes() -> [DroneFleetNodeSnapshot] {
         fleetScheduler.rankedNodes(now: date())
     }
