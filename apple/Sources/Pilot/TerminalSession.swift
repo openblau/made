@@ -429,13 +429,13 @@ final class DroneTerminalResumeState: @unchecked Sendable {
             guard displayIdentity == identity, let bytes = ingestLocked(output) else { return false }
             guard let handler = rawOutputHandler else { return true }
             let cursor = storedCursor
-            rawDelivery.async { [weak self] in
-                handler(bytes) { written in
-                    let current = self?.lock.withLock {
-                        guard let self, displayIdentity == identity else { return false }
+            rawDelivery.async { [self] in
+                handler(bytes) { [self] written in
+                    let current = lock.withLock {
+                        guard displayIdentity == identity else { return false }
                         if written, cursor.sequence >= displayCursor.sequence { displayCursor = cursor }
                         return written
-                    } ?? false
+                    }
                     completion(current)
                 }
             }
