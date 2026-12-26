@@ -20,6 +20,7 @@ enum DroneWorkerProof {
         try prepareWorkspace(workspace, includeGit: !replayOnly)
         if reviewCase == "program-resume" || !replayOnly {
             try await verifyResumeShell(root: root, workspace: workspace)
+            try await verifyResumeRecordLifetime(root: root, workspace: workspace)
             if reviewCase == "program-resume" { return }
         }
         if !replayOnly { try await verifyAgentRecovery(in: root, workspace: workspace) }

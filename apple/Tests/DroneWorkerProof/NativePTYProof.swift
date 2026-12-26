@@ -322,6 +322,40 @@ private final class NativePTYSecretBroker: DroneKeychainSecretBrokering, @unchec
 }
 
 extension DroneWorkerProof {
+    static func verifyResumeRecordLifetime(root: URL, workspace: URL) async throws {
+        let store = try DroneResumeRecordStore(directory: root.appendingPathComponent("resume-lifetime"),
+                                               configuration: root.appendingPathComponent("config"))
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        process.arguments = ["20"]
+        try process.run()
+        defer { if process.isRunning { process.terminate() }; process.waitUntilExit() }
+        let pid = process.processIdentifier
+        guard let entry = DroneProcessTable.entry(pid) else { throw ProofError.failed("missing child identity") }
+        let owner = DroneResumeOwner(pid: pid, uid: entry.userID, startSeconds: entry.startSeconds, startMicroseconds: entry.startMicroseconds)
+        let pairing = UUID(), workspaceID = UUID()
+        let job = DroneSessionID(rawValue: UUID())
+        let shell = DroneSessionID(rawValue: UUID())
+        let command = DroneOSC7577Decision.command(owner, argv: ["sleep", "20"], cwd: nil)
+        for (session, agent) in [(job, Optional(workspaceID)), (shell, nil)] {
+            let context = DroneResumeLaunchContext(workspace: workspace.path, searchPath: "/usr/bin:/bin", agentWorkspaceID: agent)
+            store.submit(command, session: session, pairing: pairing, leader: pid, context: context, scrub: { $0 }, onFailure: {})
+        }
+        let expected = DroneResumeJobScope(controller: pairing, workspace: workspaceID, job: job.rawValue)
+        guard Set(store.recoveryHints().keys) == [expected], store.list(pairing: pairing).count == 2,
+              await store.page(pairing: UUID(), offset: 0).records.isEmpty else {
+            throw ProofError.failed("resume hints crossed a job, workspace, or pairing boundary")
+        }
+        process.terminate()
+        process.waitUntilExit()
+        try await Task.sleep(for: .milliseconds(500))
+        guard store.list(pairing: pairing).count == 2 else { throw ProofError.failed("owner exit bypassed the grace period") }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !store.list(pairing: pairing).isEmpty && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(50)) }
+        guard store.recoveryHints().isEmpty && store.list(pairing: pairing).isEmpty else { throw ProofError.failed("exited owner remained eligible") }
+        print("Resume records respected owner scope, agent-only hints, exit grace and retirement.")
+    }
+
     static func verifyResumeShell(root: URL, workspace: URL) async throws {
         let config = root.appendingPathComponent("config")
         try DroneFileSystem.ensurePrivateDirectory(config)
