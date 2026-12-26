@@ -1297,7 +1297,7 @@ private extension DroneWorkerService {
         let wireStatus: DroneMachineStatus = switch snapshot.status {
         case .idle: .idle; case .busy: .busy; case .syncing: .syncing; case .draining: .draining
         }
-        return DroneEnvelope(kind: .heartbeat, body: .heartbeat(DroneHeartbeatBody(status: wireStatus, activeJobId: snapshot.activeJobId)))
+        return DroneEnvelope(kind: .heartbeat, body: .heartbeat(DroneHeartbeatBody(status: wireStatus, activeJobId: snapshot.activeJobId, cpuPercent: DroneCPULoad.sample())))
     }
 
     func resizeInOrder(

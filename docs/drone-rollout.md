@@ -55,6 +55,13 @@ with that Pilot. There are no codes to compare and nothing to approve. The token
 what proves the pairing, so treat it as a secret. On an existing Drone, let active
 jobs finish first, because the worker restarts. Requires Drone 0.0.6 or later.
 
+To update a Drone that is already paired, click **Copy Update Command** in the same
+place and run it there. It keeps the pairings and settings:
+
+```bash
+brew update && brew install joeblau/hb/drone && drone setup --yes --no-pair
+```
+
 A Drone pane that is waiting for access offers the same command, and opens its
 terminal once the Drone allows it.
 
@@ -275,7 +282,22 @@ print secrets, and bounded output is not automatic redaction.
 
 The window toolbar has a **Run on** menu while a terminal or Agent Chat pane is
 selected: Local (the default), Smart, then every paired Drone. Offline and
-draining Drones are listed but cannot be chosen.
+draining Drones are listed but cannot be chosen. Type to filter the list.
+
+The badge beside Local counts working agents in Pilot terminals and Agent Chat
+across workspaces. Each connected Drone shows the number of active chats and
+commands Pilot runs there, plus any fleet job the Drone reports. A local agent
+that sends a command to a Drone counts on this Mac, and the command counts on
+the Drone while it runs. Drones don’t report commands from other Macs.
+
+The counts refresh once a second while the menu is open. Idle machines show
+zero. Offline machines have no badge.
+
+From Drone 0.0.9, a Drone's count sits in a ring filled to its CPU use, from its
+heartbeat every 10 seconds: green, then orange from 70%, red from 90%. The Drone
+measures CPU time across all cores since its previous heartbeat
+(`DroneCPULoad`). A reading outside 0–100 is a malformed heartbeat, and Pilot
+drops the connection as for any other. Older Drones show the count alone.
 
 The menu decides where commands run, not where the terminal is. The shell, its
 history, and any agent in it stay on this Mac. Requires Drone 0.0.7 or later and
@@ -320,6 +342,23 @@ project, and those that use Claude's temporary files, run here with a notice. If
 Drone chosen by name is unavailable the command fails; it never runs here instead.
 If Pilot is not open, commands run here with a notice.
 
+A command that has started keeps running when Pilot quits. Its terminal, or the
+agent that ran it, waits and shows a notice; when Pilot opens again it continues
+with the output and keys that had not arrived, so nothing is lost or repeated.
+Pilot holds one record per running command in `~/.pilot/commands`: the command's
+session on the Drone, its project folders, and how far its output and keys got.
+The command itself, its output, and typed keys are not written down. The record
+is removed once the command's files are back on this Mac.
+
+- A terminal that closed while Pilot was closed hands its command to the pane's
+  next shell, which continues it. Another shell in the same pane leaves it alone.
+- Control-C while waiting, or ending the waiting program, stops the command; the
+  next Pilot ends it on the Drone and brings back its files.
+- An agent's command that does not come back within a minute of Pilot opening is
+  ended the same way. So is any command of a pane that is deleted.
+- A Drone ends a program after 30 minutes without Pilot. A command that ended
+  that way reports it, and its files still come back.
+
 Smart may use either Mac. While more than 64 MB still has to be copied, or when no
 Drone can be reached, commands run here with a notice, and move to the Drone once
 the copy is complete. A command that has started never moves or runs twice.
@@ -330,12 +369,26 @@ use it to run commands on the Drone a pane has chosen, which is what a terminal 
 that Drone already allows. A terminal opened before Pilot could route loads the
 helper when a Drone is chosen; a running agent has to be restarted once.
 
-Smart considers connected Drones that are not draining, and prefers, in order: a
-Drone that is not busy or syncing, one with a recorded worktree for this project,
-the one used most recently for this project, the one used most recently at all,
-then the fleet's link ranking. Drones do not report free disk or memory, so those
-are not considered. Smart chooses again when its Drone has disconnected or
-started draining.
+Smart considers connected Drones that aren’t draining. It prefers Drones that
+aren’t busy or syncing, then picks the one with the fewest of this Mac’s lanes,
+then the fewest running jobs using the same counts shown in the menu. A tie
+favors a recorded worktree for this project, then recent use for this project,
+recent use overall, and finally
+the fleet’s link ranking. Smart chooses again when you select it or when the
+Drone handling a pane’s commands disconnects or starts draining.
+
+With Smart, each Git folder a command runs in is a lane: the project, or a
+worktree such as the ones Claude Code's parallel agents work in. `DroneLanes`
+keeps every command of a lane on one Drone, so the folder is copied once, build
+products are reused, and two Drones never send back changes to the same folder.
+The pane's Drone takes its first lane. A folder that starts while another of the
+pane's lanes is in use goes to the Drone Smart prefers, which is the least busy
+one, and is copied there first. Lanes outnumbering Drones share the least busy.
+A lane keeps its Drone while a command runs and for 10 minutes after the last
+one, so a build and the test after it land together; then its Drone is free
+again. A lane whose Drone goes away moves to another one. The **Run on** menu
+shows how many other Drones the pane is using, as in `mini-m6-03 +2`. A Drone
+chosen by name takes every lane.
 
 A pane can also be opened as a terminal on the Drone itself. That shell runs
 there, needs tmux, and starts in the worker's workspace folder. If the Drone has

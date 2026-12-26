@@ -1,6 +1,6 @@
 enum DroneVersion {
     /// Always major.minor.patch, as the release and Homebrew tooling requires.
-    static let marketing = "0.0.8"
+    static let marketing = "0.0.9"
     static let build = "1"
     static let protocolVersion: UInt16 = 1
     static let control = 1
