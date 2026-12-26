@@ -291,6 +291,7 @@ final class DroneDaemon {
                 var includeSecretReferences = false
                 switch request.command {
                 case "status", "controllers": break
+                case "restart-hint": try await workerService?.announceRestart()
                 case "drain":
                     if let workerService {
                         _ = await workerService.drain()
@@ -467,6 +468,7 @@ final class DroneDaemon {
         if request.command != "reload-config" && request.command != "status" && request.command != "controllers" && request.command != "bench" && !request.command.hasPrefix("secrets-") {
             let topic: String
             switch request.command {
+            case "restart-hint": topic = "machine.restarting"
             case "drain": topic = "machine.draining"
             case "resume": topic = "machine.resumed"
             case "approve", "reject": topic = "pairing.changed"

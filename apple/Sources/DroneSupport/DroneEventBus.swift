@@ -31,7 +31,7 @@ actor DroneEventBus {
         var terminalError: DroneControlErrorEnvelope?
     }
 
-    static let topics = ["machine.changed", "machine.draining", "machine.resumed", "pairing.changed", "controller.changed",
+    static let topics = ["machine.changed", "machine.restarting", "machine.draining", "machine.resumed", "pairing.changed", "controller.changed",
                          "session.changed", "job.changed", "harvest.ready", "tool_lease.issued", "config.reloaded"]
     static let wildcards = ["machine.*", "pairing.*", "controller.*", "session.*", "job.*"]
     private var subscribers: [UUID: Subscriber] = [:]

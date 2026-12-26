@@ -527,6 +527,9 @@ struct DroneCLI {
                     !busy(try client.status())
                 }
             }
+            if options.graceful, response.socketActivated == true {
+                _ = try client.send(DroneControlRequest(command: "restart-hint"))
+            }
             return alreadyDrained ? .allowed : .drained
         } catch {
             if !alreadyDrained { _ = try? client.resume() }

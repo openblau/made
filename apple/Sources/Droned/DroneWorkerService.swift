@@ -363,6 +363,12 @@ actor DroneWorkerService {
         let snapshot = machineGate.drain(); onAudit?("machine.draining"); broadcastMachineHeartbeat(); return snapshot
     }
 
+    func announceRestart() async throws {
+        guard machineGate.isDrainRequested else { throw DroneWorkerError.invalidArguments }
+        let hint = currentMachineHeartbeatEnvelope(restarting: true)
+        for connection in Array(pairings.keys) { try? await send(hint, on: connection) }
+    }
+
     @discardableResult
     func resume() -> DroneMachineStateSnapshot {
         let snapshot = machineGate.resume(); onAudit?("machine.resumed"); broadcastMachineHeartbeat(); return snapshot
@@ -1425,12 +1431,12 @@ private extension DroneWorkerService {
         transport.send(currentMachineHeartbeatEnvelope(), on: connectionID)
     }
 
-    func currentMachineHeartbeatEnvelope() -> DroneEnvelope {
+    func currentMachineHeartbeatEnvelope(restarting: Bool? = nil) -> DroneEnvelope {
         let snapshot = machineGate.heartbeatSnapshot()
         let wireStatus: DroneMachineStatus = switch snapshot.status {
         case .idle: .idle; case .busy: .busy; case .syncing: .syncing; case .draining: .draining
         }
-        return DroneEnvelope(kind: .heartbeat, body: .heartbeat(DroneHeartbeatBody(status: wireStatus, activeJobId: snapshot.activeJobId)))
+        return DroneEnvelope(kind: .heartbeat, body: .heartbeat(DroneHeartbeatBody(status: wireStatus, activeJobId: snapshot.activeJobId, restarting: restarting)))
     }
 
     func resizeInOrder(
@@ -1485,13 +1491,4 @@ private extension DroneWorkerService {
         }
     }
 
-}
-
-private struct DroneTerminalSecretScrubberTransform: DroneTerminalOutputTransforming {
-    private let streaming: DroneActiveStreamingScrubber
-    init(registry: DroneActiveSecretScrubberRegistry) { streaming = registry.makeStreamingSession() }
-    func transform(_ data: Data) -> Data { streaming.scrub(data) }
-    func refreshPolicy() -> Data { streaming.refreshPolicy() }
-    func transformResyncSnapshot(_ data: Data) -> Data { streaming.scrubResyncSnapshot(data) }
-    func finish() -> Data { streaming.finish() }
 }

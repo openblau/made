@@ -1025,3 +1025,12 @@ extension DroneWorkerService {
         return permissions
     }
 }
+
+struct DroneTerminalSecretScrubberTransform: DroneTerminalOutputTransforming {
+    private let streaming: DroneActiveStreamingScrubber
+    init(registry: DroneActiveSecretScrubberRegistry) { streaming = registry.makeStreamingSession() }
+    func transform(_ data: Data) -> Data { streaming.scrub(data) }
+    func refreshPolicy() -> Data { streaming.refreshPolicy() }
+    func transformResyncSnapshot(_ data: Data) -> Data { streaming.scrubResyncSnapshot(data) }
+    func finish() -> Data { streaming.finish() }
+}
