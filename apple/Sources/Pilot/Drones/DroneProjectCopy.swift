@@ -13,13 +13,16 @@ actor DroneProjectCopy {
     nonisolated let root: String
     private let droneID: UUID
     private let current = OSAllocatedUnfairLock<DroneCopyProgress?>(initialState: nil)
+    private var readers: Set<UUID>
     private var folder: String?
     private var environment: (values: [Data], date: ContinuousClock.Instant)?
     private var isSyncing = false
     private var isFilling = false
     private var waiting: [CheckedContinuation<Void, Never>] = []
 
-    init(sync: DroneProjectSync, shell: DroneShell, root: String, droneID: UUID) {
+    init(sync: DroneProjectSync, shell: DroneShell, root: String, droneID: UUID, restored: [UUID: String]) {
+        readers = Set(restored.keys)
+        folder = Set(restored.values).count == 1 ? restored.values.first : nil
         self.sync = sync
         self.shell = shell
         self.root = root
@@ -31,16 +34,31 @@ actor DroneProjectCopy {
 
     /// Updates the copy for one more command and returns its folder there, or
     /// nil when more than `limit` would have to be sent first.
-    func begin(limit: Int? = nil) async throws -> Place? {
+    func begin(token: UUID, limit: Int? = nil) async throws -> Place? {
         if limit != nil, isFilling || progress != nil { return nil }
         do {
-            return try await exclusively { try await $0.update(limit: limit) }
+            return try await exclusively { copy in
+                let place: Place
+                if copy.readers.isEmpty {
+                    place = try await copy.update(limit: limit)
+                } else {
+                    // Overlapping commands share the live checkout. Resetting its tree
+                    // here would remove files or change inputs of a running sibling.
+                    guard let folder = copy.folder else { throw DroneProjectSync.Failure.copyFailed("The active checkout could not be identified.") }
+                    place = (folder, DroneProjectSync.Changes())
+                }
+                copy.readers.insert(token)
+                return place
+            }
         } catch DroneProjectSync.Failure.tooLarge { return nil }
     }
 
     /// Brings back what the command changed. Always follows `begin`.
-    func end() async throws -> DroneProjectSync.Changes {
-        try await exclusively { try await $0.sync.pull() }
+    func end(token: UUID) async throws -> DroneProjectSync.Changes {
+        try await exclusively { copy in
+            guard copy.readers.remove(token) != nil, copy.readers.isEmpty else { return DroneProjectSync.Changes() }
+            return try await copy.sync.pull()
+        }
     }
 
     /// Sends the project ahead of the commands that will need it.
@@ -48,7 +66,9 @@ actor DroneProjectCopy {
         guard !isFilling else { return }
         isFilling = true
         defer { isFilling = false }
-        _ = try? await exclusively { try await $0.update(limit: nil) }
+        _ = try? await exclusively { copy in
+            if copy.readers.isEmpty { _ = try await copy.update(limit: nil) }
+        }
     }
 
     private func update(limit: Int?) async throws -> Place {

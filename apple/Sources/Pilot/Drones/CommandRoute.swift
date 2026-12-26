@@ -125,6 +125,7 @@ final class CommandRouter {
     private var waiting: [UUID: Waiting] = [:]
     private var listener: (any DispatchSourceRead)?
     private var connections: [ObjectIdentifier: Task<Void, Never>] = [:]
+    private var restoredReaders: [String: [UUID: String]] = [:]
     private var copies: [String: DroneProjectCopy] = [:]
     private var introduced: Set<String> = []
     /// How many commands each Drone is running for this Mac.
@@ -170,7 +171,11 @@ final class CommandRouter {
         let source = DispatchSource.makeReadSource(fileDescriptor: descriptor, queue: .main)
         source.setEventHandler { [weak self] in MainActor.assumeIsolated { self?.accept(from: descriptor) } }
         source.setCancelHandler { close(descriptor) }
-        for file in RoutedCommandFile.load(from: commands) { wait(for: file) }
+        for file in RoutedCommandFile.load(from: commands) {
+            let command = file.value
+            restoredReaders[command.droneID.uuidString + command.root, default: [:]][file.token] = command.folder
+            wait(for: file)
+        }
         source.resume()
         listener = source
     }
@@ -184,6 +189,8 @@ final class CommandRouter {
         for command in waiting.values { Task { await command.pipe.abandon() } }
         waiting = [:]
         running = [:]
+        copies.removeAll()
+        restoredReaders.removeAll()
     }
 
     private var commands: URL { folder.appendingPathComponent("commands", isDirectory: true) }
@@ -230,7 +237,7 @@ final class CommandRouter {
             try? await Task.sleep(for: .milliseconds(250))
         }
         await command.pipe.close()
-        _ = try? await copy(of: value.root, on: target(of: value))?.end()
+        _ = try? await copy(of: value.root, on: target(of: value))?.end(token: command.file.token)
         command.file.remove()
         count(-1, on: value.droneID)
     }
@@ -328,9 +335,10 @@ final class CommandRouter {
             guard let copy = try await copy(of: request.folder, on: target) else {
                 return await Self.send("L", Data("This folder isn't in a Git project, so this ran on this Mac.".utf8), to: client)
             }
+            let token = UUID()
             let place: DroneProjectCopy.Place
             do {
-                switch try await prepare(copy, for: request, on: target, client: client) {
+                switch try await prepare(copy, token: token, for: request, on: target, client: client) {
                 case .gone: return
                 case .notReady:
                     Task { await copy.fill() }
@@ -342,7 +350,12 @@ final class CommandRouter {
                 // Nothing has run yet, so running it here is safe.
                 return await runHere(Self.explain(error, target: target) + " Commands run on this Mac for now.", request, client)
             }
-            try await run(request, in: copy, at: place, on: target, client: client, typed: rest)
+            do {
+                try await run(request, token: token, in: copy, at: place, on: target, client: client, typed: rest)
+            } catch {
+                _ = try? await copy.end(token: token)
+                throw error
+            }
         } catch {
             await fail(Self.explain(error, target: target), client)
         }
@@ -360,10 +373,10 @@ final class CommandRouter {
     /// Brings the copy up to date and shows how a large one is getting on. A
     /// command stopped meanwhile leaves the copy running for the next one.
     private func prepare(
-        _ copy: DroneProjectCopy, for request: Request, on target: CommandRouteTarget, client: DroneTerminalBridge
+        _ copy: DroneProjectCopy, token: UUID, for request: Request, on target: CommandRouteTarget, client: DroneTerminalBridge
     ) async throws -> Preparation {
         let limit = target.isSmart ? DroneProjectCopy.largeBytes : nil
-        let updating = Task { try await copy.begin(limit: limit) }
+        let updating = Task { try await copy.begin(token: token, limit: limit) }
         let (events, continuation) = AsyncThrowingStream<Preparation, any Error>.makeStream()
         Task {
             do { continuation.yield(try await updating.value.map { .ready($0) } ?? .notReady) } catch { continuation.finish(throwing: error) }
@@ -390,7 +403,7 @@ final class CommandRouter {
             ticker.cancel()
             _ = await ticker.result
             if request.isTerminal { await Self.send("R", Data("\r\u{1B}[2K".utf8), to: client) }
-            if case .gone = event { Task { if (try? await updating.value) != nil { _ = try? await copy.end() } } }
+            if case .gone = event { Task { if (try? await updating.value) != nil { _ = try? await copy.end(token: token) } } }
             return event
         }
         throw CancellationError()
@@ -405,7 +418,7 @@ final class CommandRouter {
     }
 
     private func run(
-        _ request: Request, in copy: DroneProjectCopy, at place: DroneProjectCopy.Place, on target: CommandRouteTarget,
+        _ request: Request, token: UUID, in copy: DroneProjectCopy, at place: DroneProjectCopy.Place, on target: CommandRouteTarget,
         client: DroneTerminalBridge, typed: Data
     ) async throws {
         // Running on this Mac again later is worth saying again.
@@ -423,7 +436,7 @@ final class CommandRouter {
         let file = RoutedCommandFile(RoutedCommand(
             paneID: request.paneID, droneID: target.id, droneName: target.name, root: copy.root, folder: place.folder,
             isTerminal: request.isTerminal, pipeID: pipe.id
-        ), in: commands)
+        ), token: token, in: commands)
         count(1, on: target.id)
         await Self.send("S", Data("\(file.token.uuidString.lowercased()) 0 0".utf8), to: client)
         let header = Self.encode(fields)
@@ -459,7 +472,7 @@ final class CommandRouter {
 
         // A stopped command may have changed files too.
         var notes: [String] = []
-        do { if let copy { notes = Self.describe(try await copy.end(), target: target) } } catch {
+        do { if let copy { notes = Self.describe(try await copy.end(token: file.token), target: target) } } catch {
             notes = ["The files this command changed are still on \(target.name) and come back with the next command. "
                 + Self.explain(error, target: target)]
         }
@@ -499,7 +512,7 @@ final class CommandRouter {
             try await recordSync?(directory, tip, droneID)
         }
         if let existing = copies[key] { return existing }
-        let copy = DroneProjectCopy(sync: sync, shell: shell, root: root, droneID: target.id)
+        let copy = DroneProjectCopy(sync: sync, shell: shell, root: root, droneID: target.id, restored: restoredReaders.removeValue(forKey: key) ?? [:])
         copies[key] = copy
         return copy
     }
