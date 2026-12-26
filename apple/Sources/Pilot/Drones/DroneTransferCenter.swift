@@ -63,7 +63,7 @@ final class DroneTransferCenter {
 
     func track<Value: Sendable>(
         id: ID, kind: Kind, root: String, total: Int,
-        operation: @escaping @Sendable (@Sendable (Int, Int) -> Void) async throws -> Value
+        operation: @escaping @Sendable (@escaping @Sendable (Int, Int) -> Void) async throws -> Value
     ) async throws -> Value {
         let (samples, writer) = AsyncStream<(Int, Int)>.makeStream(bufferingPolicy: .bufferingNewest(1))
         let task = Task { try await operation { writer.yield(($0, $1)) } }
