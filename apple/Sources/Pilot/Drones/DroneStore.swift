@@ -440,19 +440,7 @@ final class DroneStore {
                       let scope = DroneToolLeaseRegistry.permission(for: request), !scope.isEmpty else {
                     return try DroneToolClient(transport: current, lease: lease, now: self.date().timeIntervalSince1970)
                 }
-                let generation = supervisor.currentGeneration
-                let requestID = UUID()
-                let renewal = DroneToolLeaseRequestBody(workspaceID: lease.workspaceID, permissions: scope.canonicalToolNames)
-                let reply = try await supervisor.performEnvelopeRequest(
-                    DroneEnvelope(kind: .requestToolLease, requestID: requestID, body: .requestToolLease(renewal))
-                )
-                guard supervisor.currentGeneration == generation else { throw DroneProtocolError.disconnected }
-                try reply.validate()
-                guard reply.requestID == requestID, reply.kind == .toolLeaseGranted,
-                      case .toolLeaseGranted(let grant) = reply.body,
-                      grant.lease.workspaceID == lease.workspaceID,
-                      Set(grant.permissions) == Set(scope.canonicalToolNames)
-                else { throw DroneProtocolError.unauthorized }
+                let grant = try await supervisor.refreshToolLease(lease, scope: scope)
                 return try DroneToolClient(transport: current, lease: grant.lease, ttlSeconds: grant.ttlSeconds)
             }
         )
