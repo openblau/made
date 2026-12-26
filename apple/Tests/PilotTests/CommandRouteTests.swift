@@ -148,6 +148,77 @@ import Testing
         #expect(history.contains("cd .. && sh -c 'echo x >g.txt; exit 6'") && !history.contains("@mini"))
     }
 
+    @Test func anAgentsCommandOutlivesPilotWithNothingLostOrRepeated() async throws {
+        let world = try RouteWorld(); defer { world.shutDown() }
+        let output = Pipe(), errors = Pipe()
+        let process = try world.start(world.bash("echo one; touch started; until [ -e go ]; do sleep 0.05; done; echo two >two.txt; echo two"),
+                                      output: output, errors: errors)
+        try await world.wait("the command") { world.copyFile("started") != nil }
+        world.restartPilot()
+        try await world.wait("the new Pilot to take the command") { world.router.running.values.map { $0 } == [1] }
+        world.touchCopy("go")
+        let result = await world.collect(process, output: output, errors: errors)
+        #expect(result.output == "one\ntwo\n" && result.code == 0)
+        #expect(world.mac.read("two.txt") == "two\n")
+        #expect(world.commandRecords.isEmpty && world.router.running.isEmpty)
+    }
+
+    @Test func typedKeysReachACommandAcrossARestart() async throws {
+        let world = try RouteWorld(); defer { world.shutDown() }
+        let keys = Pipe(), screen = world.folder.appendingPathComponent("screen")
+        FileManager.default.createFile(atPath: screen.path, contents: nil)
+        let process = try world.start(["--tty", "IFS= read -r a; echo A$a; IFS= read -r b; echo B$b"],
+                                      input: keys, output: try FileHandle(forWritingTo: screen))
+        try keys.fileHandleForWriting.write(contentsOf: Data("1\n".utf8))
+        func shown() -> String { (try? String(contentsOf: screen, encoding: .utf8)) ?? "" }
+        try await world.wait("the first line") { shown().contains("A1") }
+        world.restartPilot()
+        try await world.wait("the new Pilot to take the command") { world.router.running.values.map { $0 } == [1] }
+        try keys.fileHandleForWriting.write(contentsOf: Data("2\n".utf8))
+        try await world.wait("the command to finish") { !process.isRunning }
+        #expect(process.terminationStatus == 0)
+        #expect(shown().components(separatedBy: "A1").count == 2 && shown().components(separatedBy: "B2").count == 2)
+    }
+
+    @Test func aNewShellContinuesACommandItsTerminalLeft() async throws {
+        let world = try RouteWorld(); defer { world.shutDown() }
+        let process = try world.start(["--tty", "touch started; until [ -e go ]; do sleep 0.05; done; echo late >late.txt; echo late"])
+        try await world.wait("the command") { world.copyFile("started") != nil }
+        world.router.stop()
+        try await Task.sleep(for: .milliseconds(300))
+        // The terminal closes while Pilot is closed.
+        kill(process.processIdentifier, SIGHUP)
+        try await world.wait("the terminal to close") { !process.isRunning }
+        world.restartPilot()
+        let token = try #require(world.commandRecords.first?.split(separator: ".").dropLast().last.map(String.init))
+        let shell = Pipe(), errors = Pipe()
+        let resumed = try world.start(["--tty", "--resume", token], output: shell, errors: errors)
+        // A second shell in the same pane leaves it to the first.
+        let otherOutput = Pipe(), otherErrors = Pipe()
+        let other = await world.collect(try world.start(["--tty", "--resume", token], output: otherOutput, errors: otherErrors),
+                                        output: otherOutput, errors: otherErrors)
+        #expect(other.code == 0 && other.output.isEmpty)
+        world.touchCopy("go")
+        let result = await world.collect(resumed, output: shell, errors: errors)
+        #expect(result.output.contains("late") && result.code == 0 && result.errors.contains("Continuing a command"))
+        #expect(world.mac.read("late.txt") == "late\n" && world.commandRecords.isEmpty)
+    }
+
+    @Test func aCommandStoppedWhilePilotIsClosedEndsWhenItOpens() async throws {
+        let world = try RouteWorld(); defer { world.shutDown() }
+        let process = try world.start(world.bash("echo $$ >pid.txt; touch started; exec sleep 300"))
+        try await world.wait("the command") { world.copyFile("started") != nil }
+        let id = try #require(pid_t(world.copyFile("pid.txt")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""))
+        world.router.stop()
+        try await Task.sleep(for: .milliseconds(300))
+        process.terminate()
+        try await world.wait("the stop to be noted") { !process.isRunning }
+        #expect(kill(id, 0) == 0)
+        world.restartPilot()
+        try await world.wait("the command to end") { kill(id, 0) != 0 }
+        try await world.wait("its files") { world.mac.read("pid.txt") != nil && world.commandRecords.isEmpty }
+    }
+
     @Test func pathsAreRewrittenAcrossChunksAndOnlyAsWholeNames() {
         let text = "/a/made /a/made/x /a/made-2 /a/made.bak /a/made. /a/mad"
         #expect(PathRewriter.rewrite(text, [("/a/made", "/b")]) == "/b /b/x /a/made-2 /a/made.bak /b. /a/mad")
@@ -170,7 +241,8 @@ import Testing
     let drone: LocalDrone
     let folder: URL
     let pane = UUID()
-    let router: CommandRouter
+    private(set) var router: CommandRouter
+    private let target: CommandRouteTarget
 
     init(isSmart: Bool = false, delay: Duration = .zero) throws {
         let mac = try LocalProject(name: "made"), drone = try LocalDrone(delay: delay)
@@ -180,11 +252,30 @@ import Testing
         folder = URL(fileURLWithPath: "/private/tmp/pilot-route-\(UUID().uuidString.prefix(8))/p")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let target = CommandRouteTarget(id: UUID(), name: "mini", isSmart: isSmart, endpoint: drone.endpoint)
-        router = CommandRouter(folder: folder, environment: ["PATH": "/usr/bin:/bin", "HOME": mac.root.deletingLastPathComponent().path]) { _ in
-            .drone(target)
-        }
+        self.target = target
+        router = Self.router(folder: folder, mac: mac, target: target)
         try router.start()
         choose("mini")
+    }
+
+    private static func router(folder: URL, mac: LocalProject, target: CommandRouteTarget) -> CommandRouter {
+        CommandRouter(folder: folder, environment: ["PATH": "/usr/bin:/bin", "HOME": mac.root.deletingLastPathComponent().path],
+                      endpoint: { _ in target.endpoint }, decide: { _ in .drone(target) })
+    }
+
+    /// Pilot quits and opens again; commands running on the Drone carry on.
+    func restartPilot() {
+        router.stop()
+        router = Self.router(folder: folder, mac: mac, target: target)
+        try? router.start()
+    }
+
+    var commandRecords: [String] {
+        ((try? FileManager.default.contentsOfDirectory(atPath: folder.appendingPathComponent("commands").path)) ?? []).filter { $0.hasSuffix(".json") }
+    }
+
+    func touchCopy(_ name: String) {
+        if let copy { FileManager.default.createFile(atPath: copy.appendingPathComponent(name).path, contents: Data()) }
     }
 
     func choose(_ name: String?) { router.setDestination(name, paneID: pane) }
@@ -211,8 +302,11 @@ import Testing
 
     func route(_ arguments: [String], in subfolder: String = "") async throws -> Result {
         let output = Pipe(), errors = Pipe()
-        let process = try start(arguments, in: subfolder, output: output, errors: errors)
-        return await withCheckedContinuation { continuation in
+        return await collect(try start(arguments, in: subfolder, output: output, errors: errors), output: output, errors: errors)
+    }
+
+    func collect(_ process: Process, output: Pipe, errors: Pipe) async -> Result {
+        await withCheckedContinuation { continuation in
             DispatchQueue.global().async {
                 let group = DispatchGroup()
                 nonisolated(unsafe) var problems = Data()
@@ -227,14 +321,14 @@ import Testing
         }
     }
 
-    func start(_ arguments: [String], in subfolder: String = "", output: Pipe = Pipe(), errors: Pipe = Pipe()) throws -> Process {
+    func start(_ arguments: [String], in subfolder: String = "", input: Pipe? = nil, output: Any = Pipe(), errors: Pipe = Pipe()) throws -> Process {
         let process = Process()
         process.executableURL = folder.appendingPathComponent("bin/pilot-route")
         process.arguments = arguments
         process.currentDirectoryURL = mac.root.appendingPathComponent(subfolder)
         process.environment = ["PATH": "/usr/bin:/bin", "SHELL": "/bin/zsh", "WHERE": "this mac", "PILOT_PANE": pane.uuidString.lowercased(),
                                "HOME": mac.root.deletingLastPathComponent().path]
-        process.standardInput = FileHandle.nullDevice
+        process.standardInput = input ?? FileHandle.nullDevice
         process.standardOutput = output
         process.standardError = errors
         try process.run()
