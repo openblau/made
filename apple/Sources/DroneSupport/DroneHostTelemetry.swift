@@ -1,3 +1,16 @@
+#if os(macOS) || os(Linux)
+struct DroneHostSample: Sendable {
+    let cpu: Double?
+    let memory: Double?
+    let availableMemory: UInt64?
+    let workspaceFree: UInt64?
+    let stateFree: UInt64?
+    let thermal: Int
+    let onACPower: Bool?
+}
+
+#endif
+
 #if os(macOS)
 import IOKit.ps
 import Darwin
@@ -50,16 +63,6 @@ struct DroneMacUsage {
     }
 }
 
-struct DroneHostSample: Sendable {
-    let cpu: Double?
-    let memory: Double?
-    let availableMemory: UInt64?
-    let workspaceFree: UInt64?
-    let stateFree: UInt64?
-    let thermal: Int
-    let onACPower: Bool?
-}
-
 actor DroneHostTelemetrySampler {
     private let workspace: URL
     private let state: URL
@@ -94,6 +97,113 @@ actor DroneHostTelemetrySampler {
         if source == kIOPSACPowerValue { return true }
         if source == kIOPSBatteryPowerValue { return false }
         return nil
+    }
+}
+#endif
+
+#if os(Linux)
+import Foundation
+import Glibc
+
+actor DroneHostTelemetrySampler {
+    private let workspace: URL
+    private let state: URL
+    private let proc: URL
+    private let sys: URL
+    private var previous: (busy: UInt64, idle: UInt64)?
+    private var cached: (at: ContinuousClock.Instant, sample: DroneHostSample)?
+
+    init(workspace: URL, state: URL, proc: URL = URL(fileURLWithPath: "/proc"), sys: URL = URL(fileURLWithPath: "/sys/class")) {
+        self.workspace = workspace
+        self.state = state
+        self.proc = proc
+        self.sys = sys
+    }
+
+    func sample() -> DroneHostSample {
+        let now = ContinuousClock.now
+        if let cached, cached.at.duration(to: now) < .seconds(2) { return cached.sample }
+        let memory = Self.memoryUsage(read(proc.appendingPathComponent("meminfo")))
+        let result = DroneHostSample(cpu: cpuUsage(), memory: memory.fraction, availableMemory: memory.available,
+                                     workspaceFree: Self.freeBytes(workspace), stateFree: Self.freeBytes(state),
+                                     thermal: thermalState(), onACPower: acPower())
+        cached = (now, result)
+        return result
+    }
+
+    private func read(_ path: URL) -> String {
+        guard let file = try? FileHandle(forReadingFrom: path) else { return "" }
+        defer { try? file.close() }
+        return String(decoding: (try? file.read(upToCount: 64 * 1024)) ?? Data(), as: UTF8.self)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func cpuUsage() -> Double? {
+        let first = read(proc.appendingPathComponent("stat")).prefix { $0 != "\n" }
+        let fields = first.split(whereSeparator: \.isWhitespace)
+        guard fields.first == "cpu" else { return nil }
+        // guest and guest_nice are already included in user and nice.
+        let ticks = fields.dropFirst().prefix(8).compactMap { UInt64($0) }
+        guard ticks.count == 8 else { return nil }
+        let next = (busy: ticks[0] + ticks[1] + ticks[2] + ticks[5] + ticks[6] + ticks[7], idle: ticks[3] + ticks[4])
+        defer { previous = next }
+        guard let previous, next.busy >= previous.busy, next.idle >= previous.idle else { return nil }
+        let busy = Double(next.busy - previous.busy), idle = Double(next.idle - previous.idle)
+        return busy + idle > 0 ? busy / (busy + idle) : nil
+    }
+
+    static func memoryUsage(_ text: String) -> (fraction: Double?, available: UInt64?) {
+        var total: UInt64?, available: UInt64?
+        for line in text.split(separator: "\n") {
+            let parts = line.split(whereSeparator: \.isWhitespace)
+            guard parts.count == 3, parts[2] == "kB", let kb = UInt64(parts[1]), kb <= UInt64.max / 1024 else { continue }
+            if parts[0] == "MemTotal:" { total = kb * 1024 }
+            if parts[0] == "MemAvailable:" { available = kb * 1024 }
+        }
+        guard let total, let available, total > 0, available <= total else { return (nil, nil) }
+        return (Double(total - available) / Double(total), available)
+    }
+
+    private func children(_ url: URL) -> [URL] {
+        (try? FileManager.default.contentsOfDirectory(at: url, includingPropertiesForKeys: nil)) ?? []
+    }
+
+    private func thermalState() -> Int {
+        var worst = 0
+        for zone in children(sys.appendingPathComponent("thermal")) where zone.lastPathComponent.hasPrefix("thermal_zone") {
+            guard let temperature = Int(read(zone.appendingPathComponent("temp"))) else { continue }
+            for entry in children(zone) where entry.lastPathComponent.hasPrefix("trip_point_") && entry.lastPathComponent.hasSuffix("_temp") {
+                guard let limit = Int(read(entry)), limit > 0, temperature >= limit else { continue }
+                let name = String(entry.lastPathComponent.dropLast(4)) + "type"
+                switch read(zone.appendingPathComponent(name)) {
+                case "critical": return 3
+                case "hot": worst = max(worst, 2)
+                case "passive", "active": worst = max(worst, 1)
+                default: continue
+                }
+            }
+        }
+        return worst
+    }
+
+    private func acPower() -> Bool? {
+        var foundOffline = false
+        for source in children(sys.appendingPathComponent("power_supply")) {
+            guard ["Mains", "USB", "USB_C", "USB_PD", "Wireless"].contains(read(source.appendingPathComponent("type"))) else { continue }
+            switch read(source.appendingPathComponent("online")) {
+            case "1": return true
+            case "0": foundOffline = true
+            default: continue
+            }
+        }
+        return foundOffline ? false : nil
+    }
+
+    private static func freeBytes(_ path: URL) -> UInt64? {
+        var stats = statvfs()
+        guard statvfs(path.path, &stats) == 0 else { return nil }
+        let (bytes, overflow) = UInt64(stats.f_bavail).multipliedReportingOverflow(by: UInt64(stats.f_frsize))
+        return overflow ? nil : bytes
     }
 }
 #endif

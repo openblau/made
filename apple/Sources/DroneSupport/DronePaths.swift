@@ -1,8 +1,12 @@
+import Foundation
+#if os(Linux)
+import Glibc
+#else
 import CryptoKit
 import Darwin
-import Foundation
 import IOKit
 import SystemConfiguration
+#endif
 
 @_silgen_name("flock")
 private func droneSupportFlock(_ fd: Int32, _ operation: Int32) -> Int32
@@ -18,6 +22,15 @@ struct DroneMachineIdentity: Equatable, Sendable {
     let processor: String
 
     static func current(configuredName: String? = nil) -> DroneMachineIdentity {
+        #if os(Linux)
+        let hostName = sanitize(ProcessInfo.processInfo.hostName, maxBytes: maxHostNameBytes) ?? ""
+        let displayName = sanitizeDisplayName(configuredName) ?? sanitizeDisplayName(hostName) ?? "Linux"
+        let product = try? String(contentsOfFile: "/sys/devices/virtual/dmi/id/product_name", encoding: .utf8)
+        let hardwareModel = sanitize(product ?? "", maxBytes: maxHardwareFieldBytes) ?? ""
+        var uts = utsname()
+        _ = uname(&uts)
+        let processor = withUnsafeBytes(of: &uts.machine) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+        #else
         let computerName = readComputerName()
         let localHost = readLocalHostName()
         let fallbackHost = ProcessInfo.processInfo.hostName
@@ -30,6 +43,7 @@ struct DroneMachineIdentity: Equatable, Sendable {
             ?? "Mac"
         let hardwareModel = sanitize(readHardwareModel(), maxBytes: maxHardwareFieldBytes) ?? ""
         let processor = sanitize(readProcessorBrand(), maxBytes: maxHardwareFieldBytes) ?? ""
+        #endif
         return DroneMachineIdentity(
             displayName: displayName,
             hostName: hostName,
@@ -132,6 +146,7 @@ struct DroneMachineIdentity: Equatable, Sendable {
         return host
     }
 
+    #if !os(Linux)
     private static func readComputerName() -> String {
         if let name = SCDynamicStoreCopyComputerName(nil, nil) as String?, !name.isEmpty {
             return name
@@ -177,6 +192,7 @@ struct DroneMachineIdentity: Equatable, Sendable {
         let bytes = buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
         return String(decoding: bytes, as: UTF8.self)
     }
+    #endif
 }
 
 struct DronePaths: Sendable {
@@ -193,6 +209,9 @@ struct DronePaths: Sendable {
     let current: URL
     let launchAgent: URL
     let label: String
+    #if os(Linux)
+    private let hasHostPartition: Bool
+    #endif
     let usesTestOverrides: Bool
     let logLimit: Int
     var workspace: URL?
@@ -230,6 +249,20 @@ struct DronePaths: Sendable {
             displayNameOverride ?? environment["BLAU_DRONE_NAME"]
         )
         let label = environment["BLAU_DRONE_LABEL"] ?? Self.productionLabel
+        #if os(Linux)
+        let platform = DronePlatformPaths(home: home, environment: environment, override: overriddenRoot)
+        root = platform.root
+        configuration = platform.configuration
+        state = platform.state
+        runtime = platform.runtime
+        identity = state.appendingPathComponent("identity", isDirectory: true)
+        pairings = state.appendingPathComponent("pairings", isDirectory: true)
+        logs = state.appendingPathComponent("logs", isDirectory: true)
+        releases = root.appendingPathComponent("releases", isDirectory: true)
+        current = root.appendingPathComponent("current")
+        launchAgent = platform.userUnit
+        hasHostPartition = platform.hasHostPartition
+        #else
         root = overriddenRoot ?? home
             .appendingPathComponent("Library/Application Support", isDirectory: true)
             .appendingPathComponent(Self.productionLabel, isDirectory: true)
@@ -248,6 +281,7 @@ struct DronePaths: Sendable {
             .appendingPathComponent("\(label).plist") ?? home
             .appendingPathComponent("Library/LaunchAgents", isDirectory: true)
             .appendingPathComponent("\(label).plist")
+        #endif
         self.label = label
         usesTestOverrides = overriddenRoot != nil
         let requestedLogLimit = environment["BLAU_DRONE_LOG_LIMIT"].flatMap(Int.init)
@@ -258,6 +292,9 @@ struct DronePaths: Sendable {
     var legacyControlSocket: URL { runtime.appendingPathComponent("control.sock") }
 
     var controlSocket: URL {
+        #if os(Linux)
+        return legacyControlSocket
+        #else
         if usesTestOverrides && legacyControlSocket.path.utf8.count < 104 { return legacyControlSocket }
         var directory = "blau-drone-" + String(getuid())
         if usesTestOverrides {
@@ -265,6 +302,7 @@ struct DronePaths: Sendable {
             directory += "-" + digest.prefix(8).map { String(format: "%02x", $0) }.joined()
         }
         return URL(fileURLWithPath: "/private/tmp", isDirectory: true).appendingPathComponent(directory).appendingPathComponent("control.sock")
+        #endif
     }
 
     var installedCLI: URL {
@@ -418,6 +456,13 @@ struct DronePaths: Sendable {
     }
 
     func prepareWorkerDirectories() throws {
+        #if os(Linux)
+        guard getuid() != 0, hasHostPartition else { throw DroneWorkerError.unsafeFile }
+        try validateSocketPath()
+        if !usesTestOverrides {
+            guard try DroneFileSystem.verifyPrivateDirectoryIfPresent(runtime.deletingLastPathComponent()) else { throw DroneWorkerError.unsafeFile }
+        }
+        #endif
         for directory in [
             root, configuration, state, identity, pairings, runtime, logs,
             workspacesRoot, harvestStagingDirectory, controlSocket.deletingLastPathComponent(),
@@ -473,38 +518,38 @@ enum DroneFileSystem {
     static func ensureDirectory(_ url: URL, mode: mode_t, privateDirectory: Bool) throws {
         let path = url.path
         let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
-        var fd = Darwin.open(path, flags)
+        var fd = open(path, flags)
         var created = false
         if fd < 0 {
             guard errno == ENOENT else { throw DroneWorkerError.unsafeFile }
             let parent = url.deletingLastPathComponent()
             try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-            created = Darwin.mkdir(path, mode) == 0
+            created = mkdir(path, mode) == 0
             guard created || errno == EEXIST else { throw DroneWorkerError.unsafeFile }
-            fd = Darwin.open(path, flags)
+            fd = open(path, flags)
         }
         guard fd >= 0 else { throw DroneWorkerError.unsafeFile }
-        defer { _ = Darwin.close(fd) }
+        defer { _ = close(fd) }
         var info = stat()
-        guard Darwin.fstat(fd, &info) == 0,
+        guard fstat(fd, &info) == 0,
               (info.st_mode & S_IFMT) == S_IFDIR,
               info.st_uid == getuid(),
               !privateDirectory || info.st_mode & 0o077 == 0
         else { throw DroneWorkerError.unsafeFile }
         if info.st_mode & 0o7777 != mode, created || privateDirectory {
-            guard Darwin.fchmod(fd, mode) == 0 else { throw DroneWorkerError.unsafeFile }
+            guard fchmod(fd, mode) == 0 else { throw DroneWorkerError.unsafeFile }
         }
     }
 
     static func verifyPrivateDirectoryIfPresent(_ url: URL) throws -> Bool {
-        let fd = Darwin.open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+        let fd = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         if fd < 0 {
             if errno == ENOENT { return false }
             throw DroneWorkerError.unsafeFile
         }
-        defer { _ = Darwin.close(fd) }
+        defer { _ = close(fd) }
         var info = stat()
-        guard Darwin.fstat(fd, &info) == 0,
+        guard fstat(fd, &info) == 0,
               (info.st_mode & S_IFMT) == S_IFDIR,
               info.st_uid == getuid(),
               info.st_mode & 0o077 == 0
@@ -518,14 +563,14 @@ enum DroneFileSystem {
         requirePrivateMode: Bool = true
     ) throws -> Data? {
         guard maxBytes >= 0 else { throw DroneWorkerError.unsafeFile }
-        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         if fd < 0 {
             if errno == ENOENT { return nil }
             throw DroneWorkerError.unsafeFile
         }
-        defer { _ = Darwin.close(fd) }
+        defer { _ = close(fd) }
         var info = stat()
-        guard Darwin.fstat(fd, &info) == 0,
+        guard fstat(fd, &info) == 0,
               (info.st_mode & S_IFMT) == S_IFREG,
               info.st_uid == getuid(),
               !requirePrivateMode || info.st_mode & 0o077 == 0,
@@ -540,7 +585,7 @@ enum DroneFileSystem {
             let readSize = min(buffer.count, remaining)
             let bytesRead = buffer.withUnsafeMutableBytes { raw -> Int in
                 guard let base = raw.baseAddress else { return -1 }
-                return Darwin.read(fd, base, readSize)
+                return read(fd, base, readSize)
             }
             if bytesRead > 0 {
                 guard data.count + bytesRead <= maxBytes else { throw DroneWorkerError.unsafeFile }
@@ -561,14 +606,14 @@ enum DroneFileSystem {
         wait: Bool = true,
         body: () throws -> T
     ) throws -> T {
-        let fd = Darwin.open(lockURL.path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        let fd = open(lockURL.path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw DroneWorkerError.unsafeFile }
-        defer { _ = Darwin.close(fd) }
+        defer { _ = close(fd) }
         var info = stat()
-        guard Darwin.fstat(fd, &info) == 0,
+        guard fstat(fd, &info) == 0,
               (info.st_mode & S_IFMT) == S_IFREG,
               info.st_uid == getuid(),
-              Darwin.fchmod(fd, 0o600) == 0
+              fchmod(fd, 0o600) == 0
         else { throw DroneWorkerError.unsafeFile }
         let operation = (exclusive ? LOCK_EX : LOCK_SH) | (wait ? 0 : LOCK_NB)
         while droneSupportFlock(fd, operation) != 0 {
@@ -603,40 +648,40 @@ enum DroneFileSystem {
         let temporary = parentDir
             .appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
         let initialMode: mode_t = (mode & 0o077) == 0 ? 0o600 : (mode & 0o777)
-        var fd = Darwin.open(
+        var fd = open(
             temporary.path,
             O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
             initialMode
         )
         guard fd >= 0 else { throw DroneWorkerError.operationFailed }
         do {
-            guard Darwin.fchmod(fd, mode) == 0 else { throw DroneWorkerError.unsafeFile }
+            guard fchmod(fd, mode) == 0 else { throw DroneWorkerError.unsafeFile }
             if !data.isEmpty {
                 try data.withUnsafeBytes { bytes in
                     guard let base = bytes.baseAddress else { throw DroneWorkerError.operationFailed }
                     var written = 0
                     while written < data.count {
-                        let count = Darwin.write(fd, base.advanced(by: written), data.count - written)
+                        let count = write(fd, base.advanced(by: written), data.count - written)
                         if count < 0, errno == EINTR { continue }
                         guard count > 0 else { throw DroneWorkerError.operationFailed }
                         written += count
                     }
                 }
             }
-            guard Darwin.fsync(fd) == 0 else { throw DroneWorkerError.operationFailed }
-            let closed = Darwin.close(fd)
+            guard fsync(fd) == 0 else { throw DroneWorkerError.operationFailed }
+            let closed = close(fd)
             fd = -1
-            guard closed == 0, Darwin.rename(temporary.path, url.path) == 0 else {
+            guard closed == 0, rename(temporary.path, url.path) == 0 else {
                 throw DroneWorkerError.operationFailed
             }
-            let dirFD = Darwin.open(parentDir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            let dirFD = open(parentDir.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
             if dirFD >= 0 {
-                defer { _ = Darwin.close(dirFD) }
-                _ = Darwin.fsync(dirFD)
+                defer { _ = close(dirFD) }
+                _ = fsync(dirFD)
             }
         } catch {
-            if fd >= 0 { _ = Darwin.close(fd) }
-            _ = Darwin.unlink(temporary.path)
+            if fd >= 0 { _ = close(fd) }
+            _ = unlink(temporary.path)
             throw error
         }
     }
@@ -795,15 +840,21 @@ extension DronePaths {
 
 extension DronePaths {
     func defaultActivatedPort() -> UInt16 {
+        #if os(Linux)
+        let fd = socket(AF_INET, Int32(SOCK_STREAM.rawValue), 0)
+        #else
         if let installed = NSDictionary(contentsOf: launchAgent),
            let sockets = installed["Sockets"] as? [String: [String: Any]],
            let value = sockets["DroneLAN"]?["SockServiceName"] as? String, let port = UInt16(value) { return port }
         let fd = socket(AF_INET, SOCK_STREAM, 0)
+        #endif
         guard fd >= 0 else { return 0 }
-        defer { _ = Darwin.close(fd) }
+        defer { _ = close(fd) }
         let port: UInt16 = 9443
         var address = sockaddr_in()
+        #if !os(Linux)
         address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        #endif
         address.sin_family = sa_family_t(AF_INET)
         address.sin_port = port.bigEndian
         let available = withUnsafePointer(to: &address) { value in
