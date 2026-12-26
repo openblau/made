@@ -42,9 +42,10 @@ final class DroneStore {
     func acceptProjectSync(_ record: DroneWorktreeRecord) { worktreeRecords[record.workspaceId] = record }
     private(set) var worktreeRecoveryError: String?
     private(set) var queuedWork: [DroneFleetQueuedItem] = []
+    private(set) var harvestSources: [String: UUID] = [:]
     private(set) var availableHarvests: [String: DroneHarvestArtifact] = [:]
     private(set) var lastDrainRebalance: DroneFleetRebalanceResult?
-    private(set) var tailnetDomain: String?
+    internal(set) var tailnetDomain: String?
     let discovery: DroneDiscovery
 
     @ObservationIgnored let benchmarkCache: DroneBenchmarkCache
@@ -1329,9 +1330,11 @@ extension DroneStore {
             harvestInsertionOrder.append(artifact.jobId)
             while harvestInsertionOrder.count > Self.maxAvailableHarvests {
                 let evicted = harvestInsertionOrder.removeFirst()
+                harvestSources.removeValue(forKey: evicted)
                 availableHarvests.removeValue(forKey: evicted)
             }
         }
+        harvestSources[artifact.jobId] = droneID
         availableHarvests[artifact.jobId] = artifact
         onHarvestAvailable?(droneID, artifact)
     }
@@ -1408,6 +1411,7 @@ extension DroneStore {
             savedURL = nil
         }
 
+        harvestSources.removeValue(forKey: artifact.jobId)
         availableHarvests.removeValue(forKey: artifact.jobId)
         harvestInsertionOrder.removeAll { $0 == artifact.jobId }
         supervisors[droneID]?.recordDiagnostic("harvest fetched: \(artifact.jobId) (\(archiveData.count) bytes)")
@@ -1421,6 +1425,7 @@ extension DroneStore {
             .filter { $0.workspaceId == workspaceId }
             .map(\.jobId)
         for jobId in staleJobIDs {
+            harvestSources.removeValue(forKey: jobId)
             availableHarvests.removeValue(forKey: jobId)
         }
         if !staleJobIDs.isEmpty {
@@ -1484,16 +1489,4 @@ extension DroneStore {
         return removed
     }
 
-}
-
-extension DroneStore {
-    func setTailnetDomain(_ domain: String?) async throws {
-        try await tailscaleResolver.setTailnetDomain(domain)
-        tailnetDomain = await tailscaleResolver.tailnetDomain
-    }
-
-    private func loadTailscaleConfiguration() async {
-        _ = try? await tailscaleResolver.loadSavedHosts()
-        tailnetDomain = await tailscaleResolver.tailnetDomain
-    }
 }

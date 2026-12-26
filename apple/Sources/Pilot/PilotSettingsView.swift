@@ -294,7 +294,7 @@ final class PilotSettingsViewController: NSViewController, NSTableViewDataSource
             default:
                 controller = GeneralSettingsViewController(
                     updater: updater, identity: identity, onOpenSetup: onOpenSetup,
-                    onOpenMessaging: onOpenMessaging, allowsIdentityChanges: runsLiveChecks
+                    onOpenMessaging: onOpenMessaging, allowsIdentityChanges: runsLiveChecks, defaults: defaults
                 )
             }
             controllers[selected] = controller
@@ -423,6 +423,7 @@ private final class PilotSettingsSidebarRowView: NSTableRowView {
 
 @MainActor
 private final class GeneralSettingsViewController: NSViewController {
+    private let defaults: UserDefaults
     private let updater: SPUUpdater
     private let identity: SecureIdentity
     private let updateAction: SoftwareUpdateAction
@@ -439,7 +440,8 @@ private final class GeneralSettingsViewController: NSViewController {
     private let observation = NativeSettingsObservation()
 
     init(updater: SPUUpdater, identity: SecureIdentity, onOpenSetup: @escaping () -> Void,
-         onOpenMessaging: @escaping () -> Void, allowsIdentityChanges: Bool) {
+         onOpenMessaging: @escaping () -> Void, allowsIdentityChanges: Bool, defaults: UserDefaults) {
+        self.defaults = defaults
         self.updater = updater
         self.identity = identity
         updateAction = SoftwareUpdateAction(updater: updater)
@@ -449,6 +451,18 @@ private final class GeneralSettingsViewController: NSViewController {
         super.init(nibName: nil, bundle: nil)
     }
     required init?(coder: NSCoder) { nil }
+
+    @objc private func confirmationChanged(_ sender: NSPopUpButton) {
+        let values = TerminalCloseConfirmation.Policy.allCases
+        guard values.indices.contains(sender.indexOfSelectedItem) else { return }
+        defaults.set(values[sender.indexOfSelectedItem].rawValue, forKey: TerminalCloseConfirmation.preference)
+    }
+
+    @objc private func undoChanged(_ sender: NSPopUpButton) {
+        let values = [0, 30, 60, 300]
+        guard values.indices.contains(sender.indexOfSelectedItem) else { return }
+        defaults.set(values[sender.indexOfSelectedItem], forKey: ClosedPaneUndoStack.preference)
+    }
 
     override func loadView() {
         let stack = NativeSettingsUI.column()
@@ -460,6 +474,22 @@ private final class GeneralSettingsViewController: NSViewController {
             NativeSettingsUI.valueRow("Version", value: "\(AppInfo.version) (\(AppInfo.build))", icon: "tag"),
             NativeSettingsUI.formRow("Software Update", icon: "arrow.triangle.2.circlepath", accessories: [updateAction.makeButton()]),
             NativeSettingsUI.formRow("Automatic Updates", icon: "arrow.down.circle", accessories: [automaticUpdatesToggle]),
+        ]), in: stack)
+        let confirmation = NSPopUpButton(frame: .zero, pullsDown: false)
+        confirmation.addItems(withTitles: ["Never", "When work is active", "Always"])
+        let policies = TerminalCloseConfirmation.Policy.allCases
+        let saved = defaults.string(forKey: TerminalCloseConfirmation.preference).flatMap(TerminalCloseConfirmation.Policy.init(rawValue:)) ?? .automatic
+        confirmation.selectItem(at: policies.firstIndex(of: saved) ?? 1)
+        confirmation.target = self
+        confirmation.action = #selector(confirmationChanged(_:))
+        let undo = NSPopUpButton(frame: .zero, pullsDown: false)
+        undo.addItems(withTitles: ["Off", "30 seconds", "60 seconds", "5 minutes"])
+        undo.selectItem(at: [0, 30, 60, 300].firstIndex(of: Int(ClosedPaneUndoStack.seconds(in: defaults))) ?? 1)
+        undo.target = self
+        undo.action = #selector(undoChanged(_:))
+        NativeSettingsUI.fillWidth(NativeSettingsUI.group("Closing terminals", [
+            NativeSettingsUI.formRow("Confirm before closing", accessories: [confirmation]),
+            NativeSettingsUI.formRow("Reopen closed tabs for", accessories: [undo])
         ]), in: stack)
         let setup = NativeSettingsButton("Open…", action: onOpenSetup)
         setup.toolTip = "Review permissions, companion connections, and developer tools."

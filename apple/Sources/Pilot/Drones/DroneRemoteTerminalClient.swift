@@ -11,7 +11,15 @@ actor DroneRemoteTerminalClient: DroneParkedTerminalClient, @preconcurrency Dron
     let authenticatedDroneID: UUID
     let capabilities: Set<String>
     private var isClosed = false
-    private let programStatuses = Mutex<[UUID: (generation: UInt64, status: DroneProgramStatusSnapshot)]>([:])
+    private let programStatuses = Mutex<[UUID: (generation: UInt64, status: DroneProgramStatusSnapshot, changed: ContinuousClock.Instant)]>([:])
+
+    nonisolated func statusChangedAt(for reference: DroneTerminalSessionReference) -> ContinuousClock.Instant? {
+        guard reference.droneID == droneID else { return nil }
+        return programStatuses.withLock { values in
+            guard let value = values[reference.sessionID], value.generation == reference.generation else { return nil }
+            return value.changed
+        }
+    }
 
     nonisolated func programStatus(for reference: DroneTerminalSessionReference) -> DroneProgramStatusSnapshot? {
         guard reference.droneID == droneID else { return nil }
@@ -27,7 +35,9 @@ actor DroneRemoteTerminalClient: DroneParkedTerminalClient, @preconcurrency Dron
         programStatuses.withLock { values in
             if let old = values[id], old.generation > generation || (old.generation == generation && old.status.revision > status.revision) { return }
             if values.count >= 256, values[id] == nil, let victim = values.keys.first { values.removeValue(forKey: victim) }
-            values[id] = (generation, status)
+            let old = values[id]
+            let changed = old?.generation == generation && old?.status.records == status.records ? old?.changed ?? .now : .now
+            values[id] = (generation, status, changed)
         }
     }
 
@@ -184,7 +194,7 @@ actor DroneRemoteTerminalClient: DroneParkedTerminalClient, @preconcurrency Dron
         }
         let response = try await request(
             kind: .activity,
-            sessionID: DroneSessionID(rawValue: reference.sessionID)
+            sessionID: DroneSessionID(rawValue: reference.sessionID), timeout: .seconds(2)
         )
         guard case .activityReport(let activity) = response.body else {
             throw TerminalSessionFailure.remoteSessionMissing
@@ -244,6 +254,13 @@ actor DroneRemoteTerminalClient: DroneParkedTerminalClient, @preconcurrency Dron
     func park(_ reference: DroneTerminalSessionReference, seconds: UInt16) async throws {
         guard supportsSoftClose else { throw DroneTransportError.remoteRejected }
         try await finish(reference, body: .close(DroneCloseBody(undoableForSeconds: seconds)))
+    }
+
+    func reparkAfterFailedRestore(sessionID: UUID, seconds: UInt16) async throws {
+        guard supportsSoftClose, subscriptions[sessionID] == nil else { throw DroneTransportError.remoteRejected }
+        let result = try await request(kind: .close, sessionID: DroneSessionID(rawValue: sessionID),
+            body: .close(DroneCloseBody(undoableForSeconds: seconds)), timeout: .seconds(2))
+        guard result.kind == .closed else { throw DroneTransportError.remoteRejected }
     }
 
     func undoClose(sessionID: UUID) async throws {

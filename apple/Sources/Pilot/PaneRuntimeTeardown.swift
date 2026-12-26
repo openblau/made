@@ -115,14 +115,18 @@ final class ClosedPaneUndoStack {
         let snapshot = entry.snapshot
         guard await entry.ready.value, let workspace = window.store.workspaces.first(where: { $0.id == snapshot.workspace }),
               entry.expires > .now, !workspace.panes.contains(where: { $0.id == snapshot.pane }) else { expire(pane: snapshot.pane); return }
+        var remote: (any DroneParkedTerminalClient)?
         if snapshot.destination.kind == .drone {
             guard let drone = snapshot.destination.droneID, let id = snapshot.destination.remoteSessionID,
                   let client = TerminalSessionProvider.shared.parkedClient(for: drone) else { return }
-            do { try await client.undoClose(sessionID: id) } catch { return }
+            do { try await client.undoClose(sessionID: id); remote = client } catch { return }
         }
         guard let index = entries.firstIndex(where: { $0.snapshot.pane == snapshot.pane }),
               window.store.workspaces.contains(where: { $0 === workspace }), workspace.restoreClosedTerminal(snapshot) else {
-            expire(pane: snapshot.pane)
+            if let remote, let id = snapshot.destination.remoteSessionID {
+                let remaining = ContinuousClock.now.duration(to: entry.expires).components.seconds
+                try? await remote.reparkAfterFailedRestore(sessionID: id, seconds: UInt16(clamping: max(1, remaining)))
+            }
             return
         }
         entries.remove(at: index).timer?.cancel()
@@ -135,6 +139,7 @@ final class ClosedPaneUndoStack {
 
 extension Workspace {
     @MainActor func restoreClosedTerminal(_ snapshot: ClosedPaneSnapshot) -> Bool {
+        guard modelContext?.saveEarlierChangesBeforeDestructiveChange(operation: "Reopening closed terminal") ?? true else { return false }
         let id = snapshot.pane
         let existing: Pane?
         do { existing = try modelContext?.fetch(FetchDescriptor<Pane>(predicate: #Predicate { $0.id == id })).first } catch { return false }

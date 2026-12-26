@@ -6,9 +6,14 @@ extension Notification.Name {
     static let droneCopyProgressDidChange = Notification.Name("droneCopyProgressDidChange")
 }
 
+@MainActor
+protocol DroneTransferActivityReporting {
+    func activeCount(drone: String?, folder: String?) -> Int
+}
+
 /// The large copies under way now, for the Run On menu.
 @MainActor
-final class DroneCopyStatus {
+final class DroneCopyStatus: DroneTransferActivityReporting {
     static let shared = DroneCopyStatus()
 
     private struct Key: Hashable { var drone: String, root: String }
@@ -21,6 +26,12 @@ final class DroneCopyStatus {
         // Every message on a fast network would redraw the toolbar constantly.
         guard previous?.percent != progress?.percent else { return }
         NotificationCenter.default.post(name: .droneCopyProgressDidChange, object: nil)
+    }
+
+    func activeCount(drone: String?, folder: String?) -> Int {
+        active.keys.count { key in
+            (drone == nil || drone == key.drone) && (folder == nil || folder == key.root || folder?.hasPrefix(key.root + "/") == true)
+        }
     }
 
     func progress(drone: String?, folder: String?) -> DroneCopyProgress? {

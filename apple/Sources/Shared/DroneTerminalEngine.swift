@@ -18,6 +18,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         var pty: DronePTY?
         var streamTask: Task<Void, Never>?
         var undoTimer: Task<Void, Never>?
+        var recentUndoDeadline: Date?
         var deadlineTask: Task<Void, Never>?
         var idleCompactionTask: Task<Void, Never>?
         var attachment: Attachment?
@@ -656,6 +657,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
               session.record.closedAt == nil, !session.record.exited else { throw DroneTerminalError.invalidSession }
         if let attachment = session.attachment, attachment.connectionID != connection { throw DroneTerminalError.unauthorized }
         if session.record.undoUntil == nil {
+            session.recentUndoDeadline = nil
             session.record.undoUntil = Date().addingTimeInterval(Double(min(600, seconds)))
             session.attachment = nil
             session.lostAttachment = nil
@@ -668,13 +670,19 @@ actor DroneTerminalEngine: DroneTerminalServicing {
 
     func undoClose(_ id: DroneSessionID, pairing: UUID) async throws {
         guard let session = sessions[id], session.record.pairingID == pairing,
-              let deadline = session.record.undoUntil, deadline > Date(),
               session.record.closedAt == nil, !session.record.exited else { throw DroneTerminalError.invalidState }
+        guard let deadline = session.record.undoUntil else {
+            guard session.recentUndoDeadline.map({ $0 > Date() }) == true else { throw DroneTerminalError.invalidState }
+            return
+        }
+        guard deadline > Date() else { throw DroneTerminalError.invalidState }
+        session.recentUndoDeadline = deadline
         session.undoTimer?.cancel()
         session.undoTimer = nil
         session.record.undoUntil = nil
         do { try await persistImmediate() } catch {
             if session.attachment == nil, session.record.closedAt == nil, session.record.undoUntil == nil {
+                session.recentUndoDeadline = nil
                 session.record.undoUntil = deadline
                 scheduleUndoExpiry(session)
             }

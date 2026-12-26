@@ -272,8 +272,17 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
         let ids = Set(workspaces.flatMap { $0.panes.map(\.id) })
         paneCache.prepareToClose(ids: ids) { [weak self] allowed in
             guard let self else { return }
-            self.closePending = false
-            if allowed { self.closeApproved = true; DispatchQueue.main.async { sender.performClose(nil) } }
+            guard allowed else { self.closePending = false; return }
+            Task { @MainActor in
+                let panes = workspaces.flatMap(\.panes).filter { ids.contains($0.id) }
+                let details = self.surface == .main ? TerminalCloseConfirmation.fleetDetails(store: .shared) : []
+                let approved = await TerminalCloseConfirmation.approved(panes: panes, extraDetails: details, verb: "Close Window")
+                self.closePending = false
+                if approved && self.paneCache.validateCloseReadiness(ids: ids) {
+                    self.closeApproved = true
+                    sender.performClose(nil)
+                }
+            }
         }
         return false
     }
