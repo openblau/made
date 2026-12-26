@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// The files behind command routing, written to `~/.pilot` when Pilot starts.
@@ -8,6 +9,14 @@ import Foundation
 /// Pilot needs to continue a command after it was closed (`RoutedCommandFile`).
 enum CommandRouteTools {
     static let defaultFolder = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".pilot", isDirectory: true)
+
+    // Terminal startup only needs the configured host label. A kernel lookup
+    // also works offline and does not wait for hostname resolution.
+    private static var terminalHostName: String {
+        var buffer = [CChar](repeating: 0, count: Int(MAXHOSTNAMELEN) + 1)
+        guard gethostname(&buffer, buffer.count - 1) == 0 else { return "localhost" }
+        return String(decoding: buffer.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
+    }
 
     static func install(in folder: URL) throws {
         let files = FileManager.default
@@ -25,7 +34,7 @@ enum CommandRouteTools {
     /// What a new terminal's shell needs to load `pilot.zsh`.
     static func environment(paneID: UUID, workspaceID: UUID? = nil, folder: URL = defaultFolder, base: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
         var result = wrapper(paneID: paneID, folder: folder, base: base)
-        let context = DroneEnvironmentPolicy.terminalContext(session: paneID, workspace: workspaceID.map { "ws:" + $0.uuidString.lowercased() }, host: ProcessInfo.processInfo.hostName, release: nil, path: base["PATH"])
+        let context = DroneEnvironmentPolicy.terminalContext(session: paneID, workspace: workspaceID.map { "ws:" + $0.uuidString.lowercased() }, host: terminalHostName, release: nil, path: base["PATH"])
         result.merge(context) { _, trusted in trusted }
         // Without the file, zsh would skip the user's own startup files.
         let shell = folder.appendingPathComponent("shell", isDirectory: true)
