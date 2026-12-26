@@ -88,23 +88,26 @@ struct DroneToolLeaseRegistry: Sendable {
             approvedLease: grant.lease,
             now: now
         )
-        let permission: DroneControllerPermissions
+        guard let permission = Self.permission(for: envelope) else { throw DroneProtocolError.unauthorized }
+        guard grant.permissions.isSuperset(of: permission) else {
+            throw DroneProtocolError.unauthorized
+        }
+    }
+
+    static func permission(for envelope: DroneEnvelope) -> DroneControllerPermissions? {
         switch envelope.kind {
-        case .toolRead, .toolEdit: permission = .files
+        case .toolRead, .toolEdit: return .files
         case .toolRun:
             if case .toolRun(let request) = envelope.body,
                let refs = request.envReferences, !refs.isEmpty {
-                permission = [.jobs, .agent]
+                return [.jobs, .agent]
             } else {
-                permission = .jobs
+                return .jobs
             }
-        case .toolDiff, .toolSync: permission = .git
+        case .toolDiff, .toolSync: return .git
         // Replay/cancel check the original operation's permission after resolving its durable record.
-        case .toolAttach, .toolCancel: permission = []
-        default: throw DroneProtocolError.unauthorized
-        }
-        guard grant.permissions.isSuperset(of: permission) else {
-            throw DroneProtocolError.unauthorized
+        case .toolAttach, .toolCancel: return []
+        default: return nil
         }
     }
 

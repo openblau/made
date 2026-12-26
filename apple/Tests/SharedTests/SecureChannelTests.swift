@@ -18,11 +18,13 @@ final class SecureChannelTests: XCTestCase {
         let initiatorStatic = Curve25519.KeyAgreement.PrivateKey()
         let responderStatic = Curve25519.KeyAgreement.PrivateKey()
 
-        let (initiatorState, msg1) = try NoiseIK.Initiator.start(
+        let started = try NoiseIK.Initiator.start(
             staticKey: initiatorStatic,
             responderStatic: responderStatic.publicKey,
             payload: Data("hello".utf8)
         )
+        let msg1 = started.message
+        let initiatorState = started.takeState()
 
         let responder = try NoiseIK.Responder.receive(
             staticKey: responderStatic,
@@ -111,15 +113,16 @@ final class SecureChannelTests: XCTestCase {
         let wrongResponder = Curve25519.KeyAgreement.PrivateKey()
 
         // Initiator addresses the WRONG responder public key.
-        let (_, msg1) = try NoiseIK.Initiator.start(
+        let started = try NoiseIK.Initiator.start(
             staticKey: initiatorStatic,
             responderStatic: wrongResponder.publicKey
         )
+        let msg1 = started.message
 
         // The real responder (different static key) can't open msg1: DH(e,s)
         // differs, so the AEAD key differs and the open fails.
         XCTAssertThrowsError(
-            try NoiseIK.Responder.receive(
+            _ = try NoiseIK.Responder.receive(
                 staticKey: realResponder,
                 message: msg1,
                 expectedInitiator: initiatorStatic.publicKey
@@ -138,14 +141,16 @@ final class SecureChannelTests: XCTestCase {
         let responderA = Curve25519.KeyAgreement.PrivateKey()
         let responderB = Curve25519.KeyAgreement.PrivateKey()
 
-        let (initiatorState, msg1) = try NoiseIK.Initiator.start(
+        let started = try NoiseIK.Initiator.start(
             staticKey: initiatorStatic,
             responderStatic: responderA.publicKey
         )
+        let msg1 = started.message
+        let initiatorState = started.takeState()
         // responderB happens to also receive msg1 — but it was sealed to A, so
         // it cannot even open it.
         XCTAssertThrowsError(
-            try NoiseIK.Responder.receive(
+            _ = try NoiseIK.Responder.receive(
                 staticKey: responderB,
                 message: msg1,
                 expectedInitiator: initiatorStatic.publicKey
@@ -158,20 +163,21 @@ final class SecureChannelTests: XCTestCase {
             expectedInitiator: initiatorStatic.publicKey
         )
         let (_, msg2) = try respA.respond()
-        XCTAssertNoThrow(try initiatorState.receive(msg2))
+        _ = try initiatorState.receive(msg2)
     }
 
     func testResponderRejectsUnpinnedInitiatorBeforeReleasingKeys() throws {
         let pairedInitiator = Curve25519.KeyAgreement.PrivateKey()
         let attacker = Curve25519.KeyAgreement.PrivateKey()
         let responder = Curve25519.KeyAgreement.PrivateKey()
-        let (_, attackerMessage) = try NoiseIK.Initiator.start(
+        let started = try NoiseIK.Initiator.start(
             staticKey: attacker,
             responderStatic: responder.publicKey
         )
+        let attackerMessage = started.message
 
         XCTAssertThrowsError(
-            try NoiseIK.Responder.receive(
+            _ = try NoiseIK.Responder.receive(
                 staticKey: responder,
                 message: attackerMessage,
                 expectedInitiator: pairedInitiator.publicKey
@@ -571,10 +577,12 @@ final class SecureChannelTests: XCTestCase {
         try await waitUntil("responder hole-punch byte") { !peer.datagrams.isEmpty }
         XCTAssertEqual(responder.state, .handshake)
 
-        let (initiator, msg1) = try NoiseIK.Initiator.start(
+        let started = try NoiseIK.Initiator.start(
             staticKey: initiatorStatic,
             responderStatic: responderStatic.publicKey
         )
+        let msg1 = started.message
+        let initiator = started.takeState()
         var msg1Packet = PacketCodec.encodeHeader(type: .handshake, counter: 0)
         msg1Packet.append(msg1)
         peer.send(msg1Packet)
@@ -795,10 +803,12 @@ final class SecureChannelTests: XCTestCase {
     private func completeHandshake() throws -> (initiator: TransportKeys, responder: TransportKeys) {
         let initiatorStatic = Curve25519.KeyAgreement.PrivateKey()
         let responderStatic = Curve25519.KeyAgreement.PrivateKey()
-        let (initiatorState, msg1) = try NoiseIK.Initiator.start(
+        let started = try NoiseIK.Initiator.start(
             staticKey: initiatorStatic,
             responderStatic: responderStatic.publicKey
         )
+        let msg1 = started.message
+        let initiatorState = started.takeState()
         let responder = try NoiseIK.Responder.receive(
             staticKey: responderStatic,
             message: msg1,

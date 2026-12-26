@@ -22,7 +22,7 @@ enum DroneToolClientError: Error, Equatable, Sendable {
 struct DroneToolClient: Sendable {
     let transport: any DroneToolTransport
     let lease: DroneToolLease
-    private let reconnect: (@Sendable () async throws -> DroneToolClient)?
+    private let reconnect: (@Sendable (DroneEnvelope) async throws -> DroneToolClient)?
     private let maxReconnectAttempts: Int
     private let reconnectDelay: Duration
 
@@ -33,7 +33,7 @@ struct DroneToolClient: Sendable {
         ttlSeconds: TimeInterval? = nil,
         maxReconnectAttempts: Int = DroneLimits.maxToolReconnectAttempts,
         reconnectDelay: Duration = .milliseconds(200),
-        reconnect: (@Sendable () async throws -> DroneToolClient)? = nil
+        reconnect: (@Sendable (DroneEnvelope) async throws -> DroneToolClient)? = nil
     ) throws {
         guard transport.capabilities.contains("tools.v1") else {
             throw DroneProtocolError.negotiationFailed
@@ -229,11 +229,11 @@ struct DroneToolClient: Sendable {
         )
     }
 
-    private func reconnected() async throws -> DroneToolClient {
+    private func reconnected(for request: DroneEnvelope) async throws -> DroneToolClient {
         try Task.checkCancellation()
         guard let reconnect else { return self }
         try await Task.sleep(for: reconnectDelay)
-        let replacement = try await reconnect()
+        let replacement = try await reconnect(request)
         try DroneToolWorkerAuthorization.authorizeReplay(storedLease: lease, requestingLease: replacement.lease)
         return replacement
     }
@@ -245,7 +245,7 @@ struct DroneToolClient: Sendable {
         try request.validate()
         for attempt in 0 ... maxReconnectAttempts {
             do {
-                let client = attempt == 0 ? self : try await reconnected()
+                let client = attempt == 0 ? self : try await reconnected(for: request)
                 let request = client.makeRequest(
                     kind: request.kind,
                     idempotencyKey: request.idempotencyKey ?? "",
@@ -300,7 +300,7 @@ struct DroneToolClient: Sendable {
             while true {
                 do {
                     try Task.checkCancellation()
-                    let client = reconnectAttempts == 0 ? self : try await reconnected()
+                    let client = reconnectAttempts == 0 ? self : try await reconnected(for: request)
                     if reconnectAttempts > 0 {
                         currentRequest = client.makeRequest(
                             kind: .toolAttach,

@@ -431,11 +431,29 @@ final class DroneStore {
             transport: transport,
             lease: lease,
             now: date().timeIntervalSince1970,
-            reconnect: { @MainActor [weak self] in
+            reconnect: { @MainActor [weak self] request in
                 guard let self, let current = self.toolTransport(for: id) else {
                     throw DroneProtocolError.disconnected
                 }
-                return try DroneToolClient(transport: current, lease: lease, now: self.date().timeIntervalSince1970)
+                guard current.capabilities.contains(DroneProtocol.leasesCapability),
+                      let supervisor = self.supervisors[id],
+                      let scope = DroneToolLeaseRegistry.permission(for: request), !scope.isEmpty else {
+                    return try DroneToolClient(transport: current, lease: lease, now: self.date().timeIntervalSince1970)
+                }
+                let generation = supervisor.currentGeneration
+                let requestID = UUID()
+                let renewal = DroneToolLeaseRequestBody(workspaceID: lease.workspaceID, permissions: scope.canonicalToolNames)
+                let reply = try await supervisor.performEnvelopeRequest(
+                    DroneEnvelope(kind: .requestToolLease, requestID: requestID, body: .requestToolLease(renewal))
+                )
+                guard supervisor.currentGeneration == generation else { throw DroneProtocolError.disconnected }
+                try reply.validate()
+                guard reply.requestID == requestID, reply.kind == .toolLeaseGranted,
+                      case .toolLeaseGranted(let grant) = reply.body,
+                      grant.lease.workspaceID == lease.workspaceID,
+                      Set(grant.permissions) == Set(scope.canonicalToolNames)
+                else { throw DroneProtocolError.unauthorized }
+                return try DroneToolClient(transport: current, lease: grant.lease, ttlSeconds: grant.ttlSeconds)
             }
         )
     }
