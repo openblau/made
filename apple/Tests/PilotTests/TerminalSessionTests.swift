@@ -107,12 +107,12 @@ final class TerminalSessionTests: XCTestCase {
 
     private func waitForNativeTerminal(
         timeout: Duration = .seconds(3),
-        message: String = "Native terminal did not reach the expected state",
+        message: @autoclosure () -> String = "Native terminal did not reach the expected state",
         _ predicate: @MainActor () -> Bool
     ) async throws {
         let deadline = ContinuousClock.now + timeout
         while !predicate(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(5)) }
-        XCTAssertTrue(predicate(), message)
+        XCTAssertTrue(predicate(), message())
     }
 
     func testLegacyPaneDefaultsToLocalDestination() {
@@ -292,8 +292,22 @@ final class TerminalSessionTests: XCTestCase {
         XCTAssertNotEqual(try Self.runTmux(tmux, ["has-session", "-t", "=\(name)"]), 0)
         let output = root.appendingPathComponent("runs")
         func runs() -> String? { try? String(contentsOf: output, encoding: .utf8) }
+        func startFailure() -> String {
+            let process = Process()
+            let pipe = Pipe()
+            process.executableURL = URL(fileURLWithPath: tmux)
+            process.arguments = ["display-message", "-p", "-t", "=\(name):", "#{pane_current_command}|#{pane_current_path}"]
+            process.standardOutput = pipe
+            process.standardError = FileHandle.nullDevice
+            guard (try? process.run()) != nil else { return "Play failed to launch tmux" }
+            let output = String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+            process.waitUntilExit()
+            let fields = output.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "|")
+            let cwdMatches = fields.last.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath() == root.resolvingSymlinksInPath() } ?? false
+            return "Play didn't start the saved command (tmux=\(process.terminationStatus), foreground=\(fields.first ?? ""), cwdMatches=\(cwdMatches), marker=\(runs() != nil), enabled=\(play.isEnabled))"
+        }
         play.performClick(nil)
-        try await waitForNativeTerminal(timeout: .seconds(30), message: "Play didn't start the saved command") {
+        try await waitForNativeTerminal(timeout: .seconds(30), message: startFailure()) {
             runs() == "run\n" && play.isEnabled
         }
         guard runs() == "run\n" else { return }
