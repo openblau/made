@@ -121,6 +121,7 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
     private static let drawInactiveImage = NSImage(systemSymbolName: "pencil.tip.crop.circle", accessibilityDescription: "Annotate")
     private static let drawActiveImage = NSImage(systemSymbolName: "pencil.tip.crop.circle.fill", accessibilityDescription: "Annotate")
     private var launcher: WorkspacePaneLauncher?
+    private var focusHistory = PaneFocusHistory()
     private var windowVisible = false
 
     var selectedWorkspace: Workspace? {
@@ -313,7 +314,10 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
         // rather than a fetch of every Pane record, defines session ownership.
         let mountedWorkspaces = extensionController.mountedWorkspaces.map(\.workspace)
         let liveWorkspaces = sources + mountedWorkspaces
-        paneCache.retainOnly(Set(liveWorkspaces.flatMap { $0.panes.map(\.id) }))
+        let livePaneIDs = Set(liveWorkspaces.flatMap { $0.panes.map(\.id) })
+        paneCache.retainOnly(livePaneIDs)
+        focusHistory.prune(keeping: livePaneIDs)
+        if let pane = selectedPane, !pane.isCollapsed { focusHistory.visit(pane.id) }
         let presentedWorkspaces = surface == .main ? sources : mountedWorkspaces
         let presentedWorkspaceIDs = Set(presentedWorkspaces.map(\.id))
         for id in workspaceControllers.keys.filter({ !presentedWorkspaceIDs.contains($0) }) {
@@ -560,6 +564,20 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
         }
         overlay.view.frame = frame.bounds
     }
+    func movePaneFocus(forward: Bool) {
+        let workspaces = surface == .main ? store.workspaces.map { (sourceID: $0.id, workspace: $0) }
+            : extensionController.mountedWorkspaces
+        focusHistory.prune(keeping: Set(workspaces.flatMap { $0.workspace.panes.map(\.id) }))
+        guard let target = focusHistory.move(forward: forward) else { return }
+        for entry in workspaces {
+            guard let pane = entry.workspace.panes.first(where: { $0.id == target }) else { continue }
+            if pane.isCollapsed { entry.workspace.expandPane(pane) }
+            entry.workspace.selectedPaneID = pane.id
+            select(.workspace(entry.sourceID))
+            return
+        }
+    }
+
     func focusSelectedPane() { workspaceController?.focusSelectedPane() }
     func cyclePane(by delta: Int) {
         guard let workspace = selectedWorkspace else { return }

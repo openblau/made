@@ -116,6 +116,8 @@ final class PilotMenuController: NSObject, NSMenuDelegate {
         }
         observeSidebarVisibility()
         view.addItem(.separator())
+        view.addItem(command("Back to Previous Pane", key: "[", modifiers: [.option, .command]) { $0.movePaneFocus(forward: false) })
+        view.addItem(command("Forward to Next Pane", key: "]", modifiers: [.option, .command]) { $0.movePaneFocus(forward: true) })
         view.addItem(command("Mark as Unread", key: "u", modifiers: [.option, .command], requiresPane: true) { window in
             if let pane = window.selectedPane { PaneTriageStore.shared.markUnread(pane.id) }
         })

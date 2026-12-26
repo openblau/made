@@ -48,3 +48,34 @@ final class PaneTriageStore {
         defaults.set(markedUnread.map(\.uuidString).sorted(), forKey: "PilotUnreadPanes")
     }
 }
+
+struct PaneFocusHistory {
+    private var visits: [UUID] = []
+    // A nil cursor means every recorded visit has been removed.
+    private var cursor: Int?
+
+    mutating func visit(_ id: UUID) {
+        if let cursor {
+            guard visits[cursor] != id else { return }
+            visits.removeSubrange((cursor + 1)..<visits.count)
+        }
+        visits.append(id)
+        if visits.count > 128 { visits.removeFirst() }
+        cursor = visits.count - 1
+    }
+
+    mutating func prune(keeping live: Set<UUID>) {
+        guard let cursor, visits.contains(where: { !live.contains($0) }) else { return }
+        let preceding = visits.prefix(cursor + 1).count(where: live.contains)
+        visits.removeAll { !live.contains($0) }
+        self.cursor = visits.isEmpty ? nil : max(0, preceding - 1)
+    }
+
+    mutating func move(forward: Bool) -> UUID? {
+        guard let cursor else { return nil }
+        let next = cursor + (forward ? 1 : -1)
+        guard visits.indices.contains(next) else { return nil }
+        self.cursor = next
+        return visits[next]
+    }
+}

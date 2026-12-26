@@ -39,6 +39,20 @@ struct AgentJobTrackerTests {
         #expect(!PaneTriageStore(defaults: defaults).isMuted(pane.id))
     }
 
+    @Test("Pane focus history skips deleted panes and forks after a new selection")
+    func focusHistory() {
+        var history = PaneFocusHistory()
+        let first = UUID(), second = UUID(), third = UUID(), replacement = UUID()
+        for id in [first, second, third] { history.visit(id) }
+        history.prune(keeping: [first, third])
+        #expect(history.move(forward: false) == first)
+        #expect(history.move(forward: true) == third)
+        #expect(history.move(forward: false) == first)
+        history.visit(replacement)
+        #expect(history.move(forward: true) == nil)
+        #expect(history.move(forward: false) == first)
+    }
+
     @Test("An idle agent seen for the first time is waiting for input")
     func firstIdleSightingWaits() {
         var ledger = AgentJobLedger()
