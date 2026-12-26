@@ -43,11 +43,24 @@ final class DroneResumeRecordStore: @unchecked Sendable {
         if fresh.count != catalog.records.count { try save(fresh) }
     }
 
+    func hooks(scrubbers: DroneActiveSecretScrubberRegistry, audit: (@Sendable (String) -> Void)?) -> DroneProgramResumeHooks {
+        DroneProgramResumeHooks(owner: DroneResumeOwner.resolve, tokenChanged: { session, token in
+            let key = "resume-" + session.rawValue.uuidString
+            if let token {
+                scrubbers.register(DroneSecretScrubber(secretValues: [token]), for: key)
+            } else { scrubbers.remove(for: key) }
+        }, report: { [self] decision, session, pairing in
+            let scrubber = scrubbers.snapshot().scrubber
+            submit(decision, session: session, pairing: pairing, scrub: { scrubber.scrubText($0) }) {
+                audit?("program_resume.storage_failed")
+            }
+        })
+    }
+
     func submit(_ decision: DroneOSC7577Decision, session: DroneSessionID, pairing: UUID,
                 scrub: @escaping @Sendable (String) -> String, onFailure: @escaping @Sendable () -> Void) {
         queue.async { [self] in
-            do { try apply(decision, session: session, pairing: pairing, scrub: scrub) }
-            catch { onFailure() }
+            do { try apply(decision, session: session, pairing: pairing, scrub: scrub) } catch { onFailure() }
         }
     }
 

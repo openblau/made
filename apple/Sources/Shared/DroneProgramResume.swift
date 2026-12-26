@@ -65,7 +65,7 @@ struct DroneProgramResumeVerifier: Sendable {
         }
         guard !ambiguousOwner, let pid = Self.positiveInteger(fields["pid"], as: Int32.self),
               let timestamp = Self.positiveInteger(fields["time"], as: Int64.self),
-              now >= 60, now <= Int64.max - 60, (now-60...now+60).contains(timestamp),
+              now >= 60, now <= Int64.max - 60, ((now - 60)...(now + 60)).contains(timestamp),
               let owner = ownerForPID(pid), owner.pid == pid,
               timestamp >= (clocks[owner] ?? 0) else { return .ignored }
         // Bound the clocks independently of saved records, including cleared ones.
