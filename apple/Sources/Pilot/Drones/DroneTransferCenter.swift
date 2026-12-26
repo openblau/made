@@ -48,7 +48,7 @@ final class DroneTransferCenter {
         }
     }
 
-    enum Kind: String, Sendable { case project, sync, harvest }
+    enum Kind: String, Sendable { case project, sync, harvest, upload }
 
     struct Entry: Identifiable, Sendable {
         let id: ID

@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 enum DroneRemoteTerminalError: Error, Equatable {
@@ -590,5 +591,59 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
 
     private func failRequest(_ id: UUID, with error: any Error) {
         requests.removeValue(forKey: id)?.resume(throwing: error)
+    }
+}
+
+extension DroneRemoteTerminalClient {
+    func upload(_ url: URL, to reference: DroneTerminalSessionReference,
+                progress: @escaping @Sendable (Int, Int) -> Void) async throws -> String {
+        try validate(reference)
+        guard capabilities.contains(DroneProtocol.transferCapability), url.isFileURL else { throw DroneProtocolError.negotiationFailed }
+        let granted = url.startAccessingSecurityScopedResource()
+        defer { if granted { url.stopAccessingSecurityScopedResource() } }
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { throw DroneProtocolError.unauthorized }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? file.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, (0...2 * 1024 * 1024 * 1024).contains(info.st_size) else {
+            throw DroneProtocolError.resourceLimit
+        }
+        let session = DroneSessionID(rawValue: reference.sessionID)
+        let opened = try await fileRequest(.transferOpen, .open(name: url.lastPathComponent, bytes: info.st_size), session: session)
+        guard case .ack(let id, 0, nil) = opened else { throw DroneProtocolError.malformedMessage }
+        do {
+            var hash = SHA256()
+            var offset: Int64 = 0
+            while let data = try file.read(upToCount: 256 * 1024), !data.isEmpty {
+                try Task.checkCancellation()
+                guard offset + Int64(data.count) <= info.st_size else { throw DroneProtocolError.resourceLimit }
+                let reply = try await fileRequest(.transferChunk, .chunk(id: id, offset: offset, data: data), session: session)
+                offset += Int64(data.count)
+                guard case .ack(id, offset, nil) = reply else { throw DroneProtocolError.malformedMessage }
+                hash.update(data: data)
+                progress(Int(offset), Int(info.st_size))
+            }
+            guard offset == info.st_size else { throw DroneProtocolError.malformedMessage }
+            try Task.checkCancellation()
+            let digest = hash.finalize().map { String(format: "%02x", $0) }.joined()
+            let reply = try await fileRequest(.transferFinish, .finish(id: id, sha256: digest), session: session)
+            guard case .ack(id, _, let path?) = reply, !path.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains) else {
+                throw DroneProtocolError.malformedMessage
+            }
+            return path
+        } catch {
+            let cancel = Task { try? await self.fileRequest(.transferCancel, .cancel(id: id), session: session) }
+            _ = await cancel.value
+            throw error
+        }
+    }
+
+    private func fileRequest(_ kind: DroneMessageKind, _ message: DroneFileTransferMessage,
+                             session: DroneSessionID) async throws -> DroneFileTransferMessage {
+        let reply = try await request(kind: kind, sessionID: session, body: .transfer(message))
+        guard reply.sessionID == session, reply.kind == .transferAck, case .transfer(let result) = reply.body else { throw DroneProtocolError.malformedMessage }
+        try reply.validateFileTransfer()
+        return result
     }
 }
