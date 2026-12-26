@@ -554,6 +554,7 @@ actor DroneWorkerService {
                 disconnect: { [weak transport] id in transport?.disconnect(id) }
             )
             eventQueue = queue
+            transport.consumerReturnsCredit = true
             transport.onEvent = { event in queue.receive(event) }
         }
         transport.startListening(port: port, bonjourInstanceID: bonjourInstanceID, bonjourMetadata: bonjourMetadata)
@@ -673,7 +674,9 @@ private extension DroneWorkerService {
             }
             sendMachineHeartbeat(on: id)
         case .pairingRequired(let request): approvals.pending[request.id] = request
-        case .envelope(let id, _, let envelope): await handle(envelope, connectionID: id)
+        case .envelope(let id, _, let envelope):
+            await handle(envelope, connectionID: id)
+            transport.consumed(envelope, on: id)
         case .disconnected(let id, _):
             cancelReplayTasks(on: id)
             approvals.remove(id: id.rawValue)

@@ -46,6 +46,15 @@ extension DroneLANTransport {
         var usedPeerToPeer = false
         var phase: Phase
         var channel: DroneRecordProcessor?
+        var usesCredits = false
+        var outboundCredits = DroneStreamCreditWindow()
+        var inboundCredits = DroneStreamCreditWindow()
+        var waitingSends: [DroneSendReservation] = []
+        var queuedSendBytes = 0
+        var inFlightBulkBytes = 0
+        var sendWindow = 1_024 * 1_024
+        var drainRate: Double?
+        var drainStarted: ContinuousClock.Instant?
         var pendingSeals = 0
         var heldInbound: ArraySlice<DroneEnvelope> = []
         var heldEOF = false
@@ -184,5 +193,78 @@ extension DroneLANTransport {
     }
     static func isValidBonjourInstance(_ value: String) -> Bool {
         (16 ... 64).contains(value.utf8.count) && value.utf8.allSatisfy { (48 ... 57).contains($0) || (65 ... 90).contains($0) || (97 ... 122).contains($0) || $0 == 45 || $0 == 95 }
+    }
+}
+
+/// Both peers account for application bytes. Credits are returned after the consumer accepts the envelope.
+struct DroneStreamCreditWindow {
+    static let connectionLimit = 8 * 1_024 * 1_024
+    static let streamLimit = 2 * 1_024 * 1_024
+    private var total = 0
+    private var streams: [UUID: Int] = [:]
+
+    func hasSpace(stream: UUID, bytes: Int) -> Bool {
+        bytes > 0 && bytes <= Self.connectionLimit - total && bytes <= Self.streamLimit - (streams[stream] ?? 0)
+    }
+
+    mutating func reserve(stream: UUID, bytes: Int) -> Bool {
+        guard hasSpace(stream: stream, bytes: bytes) else { return false }
+        streams[stream, default: 0] += bytes
+        total += bytes
+        return true
+    }
+
+    mutating func release(stream: UUID, bytes: Int) -> Bool {
+        guard let current = streams[stream], bytes > 0, bytes <= current else { return false }
+        if bytes == current { streams.removeValue(forKey: stream) } else { streams[stream] = current - bytes }
+        total -= bytes
+        return true
+    }
+}
+
+extension DroneEnvelope {
+    var creditCharge: (stream: UUID, bytes: Int)? {
+        guard let key = sessionID?.rawValue ?? requestID else { return nil }
+        let bytes: Int
+        switch body {
+        case .input(let input) where input.offset != nil: bytes = input.data.count
+        case .output(let output): bytes = output.data.count
+        case .toolOutput(let output): bytes = output.data.count
+        case .toolReadResult(let result): bytes = result.data.count
+        case .toolSync(let sync): bytes = sync.bundle.count
+        case .benchmarkProbe(let probe): bytes = probe.payload.count
+        default: return nil
+        }
+        return bytes > 0 ? (key, bytes) : nil
+    }
+}
+
+final class DroneSendReservation: @unchecked Sendable {
+    let id = UUID()
+    let envelope: DroneEnvelope
+    private let lock = NSLock()
+    private var result: Result<Void, Error>?
+    private var waiter: CheckedContinuation<Void, Error>?
+
+    init(_ envelope: DroneEnvelope) { self.envelope = envelope }
+
+    var isComplete: Bool { lock.withLock { result != nil } }
+
+    func observe(_ continuation: CheckedContinuation<Void, Error>) {
+        let completed = lock.withLock {
+            if result == nil { waiter = continuation }
+            return result
+        }
+        if let completed { continuation.resume(with: completed) }
+    }
+
+    func finish(_ completion: Result<Void, Error>) {
+        let continuation: CheckedContinuation<Void, Error>? = lock.withLock {
+            guard result == nil else { return nil }
+            result = completion
+            defer { waiter = nil }
+            return waiter
+        }
+        continuation?.resume(with: completion)
     }
 }

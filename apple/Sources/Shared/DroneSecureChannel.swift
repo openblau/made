@@ -300,7 +300,7 @@ struct DroneMuxScheduler {
         init(_ envelope: DroneEnvelope, bytes: Data, deliver: @escaping Delivery) {
             stream = envelope.sessionID?.rawValue ?? envelope.requestID ?? id
             switch envelope.kind {
-            case .heartbeat, .sessionEnd, .cancel, .close, .toolCancel, .acknowledge, .ack, .toolSyncChunkAck: tier = 0
+            case .heartbeat, .sessionEnd, .windowUpdate, .cancel, .close, .toolCancel, .acknowledge, .ack, .toolSyncChunkAck: tier = 0
             case .resize, .fastCommand: tier = 1
             case .input: if case .input(let input) = envelope.body, input.offset != nil { tier = 3 } else { tier = 1 }
             case .toolReadResult, .toolSync, .benchmarkProbe: tier = 3

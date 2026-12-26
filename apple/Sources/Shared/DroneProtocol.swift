@@ -310,6 +310,7 @@ enum DroneMessageKind: String, Codable, Sendable {
     case ack
     case heartbeat
     case sessionEnd
+    case windowUpdate
     case error
     case toolRead
     case toolReadResult
@@ -362,6 +363,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case resize(DroneResizeBody)
         case output(DroneOutputBody)
         case error(DroneErrorBody)
+        case windowUpdate(Int)
         case heartbeat(DroneHeartbeatBody)
         case toolRead(DroneToolReadRequest)
         case toolReadResult(DroneToolReadResult)
@@ -456,6 +458,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case .toolSyncResult: body = .toolSyncResult(try container.decode(DroneToolSyncResult.self, forKey: .body))
         case .benchmarkProbe:
             body = .benchmarkProbe(try container.decode(DroneBenchmarkProbeRequest.self, forKey: .body))
+        case .windowUpdate: body = .windowUpdate(try container.decode(Int.self, forKey: .body))
         case .benchmarkAck: body = .benchmarkAck(try container.decode(DroneBenchmarkProbeAck.self, forKey: .body))
         case .harvestReady: body = .harvestReady(try container.decode(DroneHarvestArtifact.self, forKey: .body))
         case .requestToolLease: body = .requestToolLease(try container.decode(DroneToolLeaseRequestBody.self, forKey: .body))
@@ -506,6 +509,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case .toolSyncChunkAck(let value): try container.encode(value, forKey: .body)
         case .toolSyncResult(let value): try container.encode(value, forKey: .body)
         case .benchmarkProbe(let value): try container.encode(value, forKey: .body)
+        case .windowUpdate(let bytes): try container.encode(bytes, forKey: .body)
         case .benchmarkAck(let value): try container.encode(value, forKey: .body)
         case .harvestReady(let value): try container.encode(value, forKey: .body)
         case .requestToolLease(let value): try container.encode(value, forKey: .body)
@@ -590,6 +594,10 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
             guard requestID == nil, sessionID == nil, idempotencyKey == nil, lease == nil, case .empty = body else {
                 throw DroneProtocolError.malformedMessage
             }
+        case .windowUpdate:
+            guard sessionID == nil, requestID != nil, lease == nil, idempotencyKey == nil,
+                  case .windowUpdate(let bytes) = body, (1...DroneLimits.maxEnvelopeBytes).contains(bytes)
+            else { throw DroneProtocolError.malformedMessage }
         case .heartbeat:
             guard sessionID == nil, idempotencyKey == nil else {
                 throw DroneProtocolError.malformedMessage

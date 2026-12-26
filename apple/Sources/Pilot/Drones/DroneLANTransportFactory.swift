@@ -59,6 +59,7 @@ final class DroneLANTransportFactory: DroneTransportFactory {
                 router.recordFailureStage(stage, for: id)
             }
         }
+        self.transport.consumerReturnsCredit = true
         self.transport.acceptInbound = { id, envelope in router.deliver(envelope, for: id) }
         self.transport.onEvent = { [weak self] event in
             Task { @MainActor in self?.handle(event) }
@@ -649,10 +650,16 @@ private final class DroneLANConnection: DroneConnection, @unchecked Sendable {
 
     func send(_ envelope: DroneEnvelope) async throws {
         guard !lock.withLock({ closed }) else { throw DroneTransportError.disconnected }
-        transport.send(envelope, on: id)
+        try await transport.sendWhenWritable(envelope, on: id)
     }
 
     func receive() async throws -> DroneEnvelope {
+        let value = try await readNext()
+        transport.consumed(value, on: id)
+        return value
+    }
+
+    private func readNext() async throws -> DroneEnvelope {
         if let immediate = popQueuedLocked() {
             return immediate
         }

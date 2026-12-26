@@ -59,6 +59,7 @@ final class DroneLANTransport: @unchecked Sendable {
         diagnosticsLock.withLock { resumedGenerations.removeValue(forKey: connection) }
     }
 
+    var consumerReturnsCredit = false
     var acceptInbound: (@Sendable (DroneConnectionID, DroneEnvelope) -> Bool)?
     var onEvent: ((DroneTransportEvent) -> Void)?
     var onRouteUpdate: (@Sendable (DroneConnectionID, DronePeerID?, DroneTransportRouteSnapshot) -> Void)?
@@ -345,11 +346,94 @@ final class DroneLANTransport: @unchecked Sendable {
     func send(_ envelope: DroneEnvelope, on id: DroneConnectionID) {
         queue.async { [weak self] in
             guard let self, let state = self.connections[id], !state.closed else { return }
-            self.sendLocked(envelope, state: state)
+            self.submit(DroneSendReservation(envelope), state: state)
         }
     }
 
-    private func sendLocked(_ envelope: DroneEnvelope, state: ConnectionState) {
+    func sendWhenWritable(_ envelope: DroneEnvelope, on id: DroneConnectionID) async throws {
+        let pending = DroneSendReservation(envelope)
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                pending.observe(continuation)
+                queue.async { [self] in
+                    guard !pending.isComplete else { return }
+                    guard let state = connections[id], case .ready = state.phase, !state.endingSession else {
+                        pending.finish(.failure(DroneProtocolError.disconnected))
+                        return
+                    }
+                    submit(pending, state: state)
+                }
+            }
+        } onCancel: {
+            pending.finish(.failure(CancellationError()))
+            self.queue.async { [self] in if let state = connections[id] { drainWaitingSends(state) } }
+        }
+    }
+
+    func consumed(_ envelope: DroneEnvelope, on id: DroneConnectionID) {
+        guard let charge = envelope.creditCharge else { return }
+        queue.async { [self] in
+            guard let state = connections[id], state.usesCredits else { return }
+            returnCredit(charge.stream, bytes: charge.bytes, state: state)
+        }
+    }
+
+    private func returnCredit(_ stream: UUID, bytes: Int, state: ConnectionState) {
+        guard state.inboundCredits.release(stream: stream, bytes: bytes) else { return }
+        sendLocked(DroneEnvelope(kind: .windowUpdate, requestID: stream, body: .windowUpdate(bytes)), state: state)
+    }
+
+    private func submit(_ reservation: DroneSendReservation, state: ConnectionState) {
+        guard let charge = reservation.envelope.creditCharge else {
+            sendLocked(reservation.envelope, state: state)
+            reservation.finish(.success(()))
+            return
+        }
+        guard state.waitingSends.count < 256, charge.bytes <= DroneMuxScheduler.maximumBufferedBytes - state.queuedSendBytes else {
+            reservation.finish(.failure(DroneProtocolError.resourceLimit))
+            return
+        }
+        state.waitingSends.append(reservation)
+        state.queuedSendBytes += charge.bytes
+        drainWaitingSends(state)
+    }
+
+    private func drainWaitingSends(_ state: ConnectionState) {
+        var waiting: [DroneSendReservation] = []
+        var blocked: Set<UUID> = []
+        for reservation in state.waitingSends {
+            guard let charge = reservation.envelope.creditCharge else { continue }
+            if reservation.isComplete { state.queuedSendBytes -= charge.bytes; continue }
+            let limit = max(charge.bytes, state.sendWindow)
+            guard !blocked.contains(charge.stream), state.inFlightBulkBytes <= limit - charge.bytes,
+                  !state.usesCredits || state.outboundCredits.reserve(stream: charge.stream, bytes: charge.bytes) else {
+                blocked.insert(charge.stream)
+                waiting.append(reservation)
+                continue
+            }
+            state.queuedSendBytes -= charge.bytes
+            state.inFlightBulkBytes += charge.bytes
+            if state.drainStarted == nil { state.drainStarted = .now }
+            sendLocked(reservation.envelope, state: state, onDrained: { [weak self, weak state] in
+                guard let self, let state, !state.closed else { return }
+                state.inFlightBulkBytes -= charge.bytes
+                if let start = state.drainStarted {
+                    let interval = start.duration(to: .now).components
+                    let seconds = Double(interval.seconds) + Double(interval.attoseconds) / 1e18
+                    let rate = Double(charge.bytes) / max(0.0001, seconds)
+                    state.drainRate = state.drainRate.map { $0 * 0.8 + rate * 0.2 } ?? rate
+                    let rtt = max(1, min(1_000, state.lastRTTMilliseconds ?? 5))
+                    state.sendWindow = Int(max(524_288, min(8_388_608, (state.drainRate ?? rate) * rtt / 500)))
+                }
+                state.drainStarted = state.inFlightBulkBytes > 0 ? .now : nil
+                self.drainWaitingSends(state)
+            })
+            reservation.finish(.success(()))
+        }
+        state.waitingSends = waiting
+    }
+
+    private func sendLocked(_ envelope: DroneEnvelope, state: ConnectionState, onDrained: (@Sendable () -> Void)? = nil) {
         guard case .ready = state.phase, let processor = state.channel, state.pendingSeals < 256 else {
             close(state, failure: .protocolViolation)
             return
@@ -359,7 +443,7 @@ final class DroneLANTransport: @unchecked Sendable {
             guard let self, let state, !state.closed else { return }
             if final { state.pendingSeals -= 1 }
             switch result {
-            case .success(let record): self.sendRecord(record, state: state, tracksProgress: envelope.kind != .heartbeat, drained: drained)
+            case .success(let record): self.sendRecord(record, state: state, tracksProgress: envelope.kind != .heartbeat, drained: { drained(); if final { onDrained?() } })
             case .failure: self.close(state, failure: .protocolViolation)
             }
         }
@@ -745,10 +829,28 @@ final class DroneLANTransport: @unchecked Sendable {
                 state.heldInbound = state.heldInbound.dropFirst()
                 continue
             }
+            if case .windowUpdate(let bytes) = envelope.body {
+                guard state.usesCredits, let id = envelope.requestID, state.outboundCredits.release(stream: id, bytes: bytes) else {
+                    close(state, failure: .protocolViolation)
+                    return
+                }
+                drainWaitingSends(state)
+                state.heldInbound = state.heldInbound.dropFirst()
+                continue
+            }
+            let charge = state.usesCredits ? envelope.creditCharge : nil
+            if let charge, !state.inboundCredits.hasSpace(stream: charge.stream, bytes: charge.bytes) {
+                close(state, failure: .protocolViolation)
+                return
+            }
             if let acceptInbound {
                 guard acceptInbound(state.id, envelope) else { return }
             } else {
                 emit(.envelope(id: state.id, peerID: peerID, envelope: envelope))
+            }
+            if let charge {
+                _ = state.inboundCredits.reserve(stream: charge.stream, bytes: charge.bytes)
+                if !consumerReturnsCredit { returnCredit(charge.stream, bytes: charge.bytes, state: state) }
             }
             state.heldInbound = state.heldInbound.dropFirst()
         }
@@ -936,6 +1038,8 @@ final class DroneLANTransport: @unchecked Sendable {
         state.lastValidRecord = .now
         state.supportsResume = (role == .controller ? state.offeredHello : advertisedHello).capabilities.contains(DroneProtocol.sessionResumeCapability)
             && hello.capabilities.contains(DroneProtocol.sessionResumeCapability)
+        state.usesCredits = state.offeredHello.capabilities.contains("flow.v1") && hello.capabilities.contains("flow.v1")
+        if role == .worker { state.usesCredits = advertisedHello.capabilities.contains("flow.v1") && hello.capabilities.contains("flow.v1") }
         state.supportsEcho = advertisedHello.capabilities.contains(DroneProtocol.keepaliveCapability)
             && hello.capabilities.contains(DroneProtocol.keepaliveCapability)
         if let raceToken = state.raceToken, let peerID = state.peerID {
@@ -1020,6 +1124,8 @@ private extension DroneLANTransport {
         } else if let peer = state.peerID, peerTickets[peer]?.generation == state.id {
             peerTickets.removeValue(forKey: peer)
         }
+        for request in state.waitingSends { request.finish(.failure(DroneProtocolError.disconnected)) }
+        state.waitingSends.removeAll()
         state.closed = true
         state.channel = nil
         state.peerToPeerFallback?.cancel()
