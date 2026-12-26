@@ -161,8 +161,12 @@ struct DroneInstaller {
             options: [.skipsHiddenFiles]
         ) else { return }
         let currentRelease = paths.current.resolvingSymlinksInPath().standardizedFileURL
+        var executable = [CChar](repeating: 0, count: 4096)
+        let length = proc_pidpath(getpid(), &executable, UInt32(executable.count))
+        let runningRelease = length > 0 ? URL(fileURLWithPath: String(decoding: executable.prefix(Int(length)).map { UInt8(bitPattern: $0) }, as: UTF8.self))
+            .deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL : nil
         let obsolete = releases
-            .filter { $0.standardizedFileURL != currentRelease }
+            .filter { $0.standardizedFileURL != currentRelease && $0.standardizedFileURL != runningRelease }
             .sorted { lhs, rhs in
                 let left = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]))?
                     .contentModificationDate ?? .distantPast
@@ -426,6 +430,10 @@ struct DroneSetupOptions: Equatable, Sendable {
     var permissions: [String]?
     var port: UInt16?
     var name: String?
+    var ifIdle = false
+    var graceful = false
+    var wait = false
+    var force = false
     var skipPairing = false
     var assumeYes = false
     var configureSecrets = false
@@ -499,6 +507,10 @@ struct DroneSetupOptions: Equatable, Sendable {
             let argument = arguments[index]
             if try common.consumeCommonFlag(argument, arguments: arguments, index: &index) { continue }
             switch argument {
+            case "--if-idle": options.ifIdle = true; index += 1
+            case "--graceful": options.graceful = true; index += 1
+            case "--wait": options.wait = true; index += 1
+            case "--force": options.force = true; index += 1
             case "--no-pair":
                 options.skipPairing = true
                 index += 1

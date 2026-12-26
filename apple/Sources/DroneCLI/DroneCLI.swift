@@ -103,6 +103,7 @@ struct DroneCLI {
                        [--enroll <token> | --trust-controller <uuid:pubkey>]
                        [--no-pair] [--yes] [--secrets] [--secret <NAME=VALUE|NAME>]
                        [--install-agent-tools | --skip-brew-bundle]
+           drone upgrade [--if-idle | --graceful] [--wait] [--force]
            drone install [--workspace <dir>] [--permissions <list|all>] [--port <1-65535>] [--name <label>]
            drone pair [--grant <list|all> | --no-grant]
            drone enroll <token> [--grant <list|all>]
@@ -198,6 +199,19 @@ struct DroneCLI {
         case "setup":
             let options = try parseUsage { try DroneSetupOptions.parse(tail) }
             try runSetup(options: options, launchd: launchd)
+        case "upgrade":
+            guard tail.allSatisfy({ ["--if-idle", "--graceful", "--wait", "--force"].contains($0) }) else {
+                throw DroneWorkerError.invalidArguments
+            }
+            let options = try DroneSetupOptions.parse(tail)
+            let admission = try admitUpgrade(options, launchd: launchd)
+            guard admission != .deferred else { print("upgrade=deferred"); return }
+            defer { restoreAdmission(admission, launchd: launchd) }
+            let targetPaths = paths.configured(workspace: DroneWorkspaceResolver.installedWorkspace(launchAgentURL: paths.launchAgent),
+                                               permissionsPolicy: try options.resolvedPermissions(paths: paths).joined(separator: ","),
+                                               listenPort: options.resolvedPort(paths: paths), displayName: options.resolvedDisplayName(paths: paths))
+            try DroneInstaller(paths: targetPaths, launchd: launchd).install(source: sourceDirectory())
+            print("upgrade=installed")
         case "install":
             let options = try parseUsage { try DroneInstallOptions.parse(tail) }
             try runInstall(options: options, launchd: launchd)
@@ -450,6 +464,45 @@ struct DroneCLI {
         print("installed \(targetPaths.label); execution \(targetPaths.workspace == nil ? "disabled" : "enabled")")
     }
 
+    private enum UpgradeAdmission { case allowed, drained, deferred }
+
+    private func admitUpgrade(_ options: DroneSetupOptions, launchd: DroneLaunchd) throws -> UpgradeAdmission {
+        guard !(options.ifIdle && options.graceful) else { throw DroneWorkerError.invalidArguments }
+        if options.force || !(options.ifIdle || options.graceful || options.wait) { return .allowed }
+        guard try launchd.isLoaded else { return .allowed }
+        let client = DroneControlClient(paths: paths, timeout: 10)
+        var response = try client.status()
+        func busy(_ status: DroneControlResponse) -> Bool {
+            status.activeJobId != nil || status.machineStatus == .busy || status.machineStatus == .syncing
+                || (status.activity?.runningJobs ?? 0) > 0 || (status.activity?.liveTerminals ?? 0) > 0
+        }
+        if options.ifIdle, !options.wait, busy(response) { return .deferred }
+        let alreadyDrained = response.drainRequested == true
+        _ = try client.drain()
+        do {
+            response = try client.status()
+            if busy(response), options.ifIdle && !options.wait {
+                if !alreadyDrained { _ = try client.resume() }
+                return .deferred
+            }
+            if busy(response) {
+                try client.waitForEvent(topics: ["machine.*", "job.*", "session.*"], controlAPIVersion: response.controlAPIVersion) {
+                    !busy(try client.status())
+                }
+            }
+            return alreadyDrained ? .allowed : .drained
+        } catch {
+            if !alreadyDrained { _ = try? client.resume() }
+            throw error
+        }
+    }
+
+    private func restoreAdmission(_ admission: UpgradeAdmission, launchd: DroneLaunchd) {
+        guard admission == .drained else { return }
+        _ = waitForReady(launchd: launchd, timeout: 10)
+        _ = try? DroneControlClient(paths: paths, timeout: 10).resume()
+    }
+
     private func runSetup(options: DroneSetupOptions, launchd: DroneLaunchd) throws {
         if DroneTerminalBackendMode.fromEnvironment() == .legacyTmux, Self.locateTmux() == nil {
             throw DroneCLIError("The legacy terminal backend requires tmux. Install it with 'brew install tmux' and re-run 'drone setup'")
@@ -487,18 +540,19 @@ struct DroneCLI {
             }
         }
 
-        try DroneInstaller(paths: targetPaths, launchd: launchd).install(source: sourceDirectory())
+        let admission = try admitUpgrade(options, launchd: launchd)
+        guard admission != .deferred else { print("upgrade=deferred"); return }
+        defer { restoreAdmission(admission, launchd: launchd) }
 
         let bootstrapOutcome: DroneBootstrapOutcome?
         if options.shouldInstallAgentTools {
             let outcome = try DroneBootstrapper(paths: targetPaths).bootstrapOnceIfNeeded()
             bootstrapOutcome = outcome
-            if !outcome.wasAlreadyBootstrapped, permissionsList.contains("agent") {
-                try launchd.restart()
-            }
         } else {
             bootstrapOutcome = nil
         }
+
+        try DroneInstaller(paths: targetPaths, launchd: launchd).install(source: sourceDirectory())
 
         let storedSecrets = try configureSetupSecrets(
             options: options,
