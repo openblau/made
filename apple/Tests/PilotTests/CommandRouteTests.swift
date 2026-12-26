@@ -261,7 +261,7 @@ import Testing
 
     private static func router(folder: URL, mac: LocalProject, target: CommandRouteTarget) -> CommandRouter {
         CommandRouter(folder: folder, environment: ["PATH": "/usr/bin:/bin", "HOME": mac.root.deletingLastPathComponent().path],
-                      endpoint: { _ in target.endpoint }, decide: { _, _ in .drone(target) })
+                      endpoint: { _ in target.endpoint }, decide: { _ in .drone(target) })
     }
 
     /// Pilot quits and opens again; commands running on the Drone carry on.
