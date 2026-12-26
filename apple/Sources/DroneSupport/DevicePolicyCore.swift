@@ -275,3 +275,35 @@ private struct PolicyJSONC {
         }
     }
 }
+
+/// UI validation reads only a snapshot. Privileged actions use a fresh store read.
+final class PilotDevicePolicySnapshot: @unchecked Sendable {
+    static let shared = PilotDevicePolicySnapshot()
+    static let changed = Notification.Name("PilotDevicePolicySnapshot.changed")
+    private let lock = NSLock()
+    private var policy: DevicePolicy?
+    private let queue = DispatchQueue(label: "app.blau.pilot.device-policy", qos: .utility)
+    private let timer: DispatchSourceTimer
+
+    private init() {
+        timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now(), repeating: .seconds(60))
+        timer.setEventHandler { [weak self] in _ = self?.read() }
+        timer.resume()
+    }
+
+    func allows(_ feature: String) -> Bool { lock.withLock { policy?.allows(feature) ?? false } }
+
+    func current() async -> DevicePolicy {
+        await withCheckedContinuation { continuation in
+            queue.async { [self] in continuation.resume(returning: read()) }
+        }
+    }
+
+    private func read() -> DevicePolicy {
+        let fresh = DevicePolicy.load(.pilot)
+        lock.withLock { policy = fresh }
+        NotificationCenter.default.post(name: Self.changed, object: nil)
+        return fresh
+    }
+}

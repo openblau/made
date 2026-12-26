@@ -13,15 +13,20 @@ final class SoftwareUpdateAction: NSObject, NSMenuItemValidation {
     init(updater: SPUUpdater) {
         self.updater = updater
         super.init()
+        let policyChanges = NotificationCenter.default.publisher(for: PilotDevicePolicySnapshot.changed)
+            .map { _ in false }
         subscription = updater.publisher(for: \.canCheckForUpdates)
+            .merge(with: policyChanges)
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] enabled in
-                let enabled = enabled && DevicePolicy.load(.pilot).allows("allow_auto_update")
+            .sink { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.buttons.forEach { $0.isEnabled = enabled }
-                    self?.menuItems.forEach { $0.isEnabled = enabled }
+                    guard let self else { return }
+                    let enabled = canCheckForUpdates
+                    for button in buttons { button.isEnabled = enabled }
+                    for item in menuItems { item.isEnabled = enabled }
                 }
             }
+
     }
 
     func makeMenuItem() -> NSMenuItem {
@@ -41,10 +46,13 @@ final class SoftwareUpdateAction: NSObject, NSMenuItemValidation {
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool { canCheckForUpdates }
 
-    private var canCheckForUpdates: Bool { updater.canCheckForUpdates && DevicePolicy.load(.pilot).allows("allow_auto_update") }
+    private var canCheckForUpdates: Bool { updater.canCheckForUpdates && PilotDevicePolicySnapshot.shared.allows("allow_auto_update") }
 
     @objc private func checkForUpdates() {
         guard canCheckForUpdates else { return }
-        updater.checkForUpdates()
+        Task { @MainActor [weak self] in
+            guard let self, await PilotDevicePolicySnapshot.shared.current().allows("allow_auto_update"), updater.canCheckForUpdates else { return }
+            updater.checkForUpdates()
+        }
     }
 }
