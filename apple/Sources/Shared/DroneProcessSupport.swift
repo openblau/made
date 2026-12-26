@@ -168,7 +168,13 @@ enum DroneProcessGroupReaper {
 
         // 1. Direct process-group lookup.
         for pid in listPIDs(type: UInt32(PROC_PGRP_ONLY), typeinfo: UInt32(bitPattern: groupID), limit: limit) {
-            if pid > 1 && pid != selfPID, let pgid = liveMemberPGID(pid: pid, expectedSession: nil, expectedGroup: groupID),
+            if pid > 1 && pid != selfPID,
+               let pgid = liveMemberPGID(
+                   pid: pid,
+                   leaderPID: sessionID,
+                   expectedSession: nil,
+                   expectedGroup: groupID
+               ),
                pgid != selfPGRP {
                 discovered[pid] = pgid
             }
@@ -180,7 +186,12 @@ enum DroneProcessGroupReaper {
         for pid in listPIDs(type: UInt32(PROC_UID_ONLY), typeinfo: uid, limit: limit) {
             guard pid > 1, pid != selfPID, discovered[pid] == nil else { continue }
             guard getsid(pid) == sessionID else { continue }
-            if let pgid = liveMemberPGID(pid: pid, expectedSession: sessionID, expectedGroup: nil),
+            if let pgid = liveMemberPGID(
+                pid: pid,
+                leaderPID: sessionID,
+                expectedSession: sessionID,
+                expectedGroup: nil
+            ),
                pgid != selfPGRP {
                 discovered[pid] = pgid
             }
@@ -203,7 +214,12 @@ enum DroneProcessGroupReaper {
         return Array(pids.prefix(count).filter { $0 > 1 })
     }
 
-    private static func liveMemberPGID(pid: pid_t, expectedSession: pid_t?, expectedGroup: pid_t?) -> pid_t? {
+    private static func liveMemberPGID(
+        pid: pid_t,
+        leaderPID: pid_t,
+        expectedSession: pid_t?,
+        expectedGroup: pid_t?
+    ) -> pid_t? {
         var info = kinfo_proc()
         var size = MemoryLayout<kinfo_proc>.size
         var name: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
@@ -211,7 +227,11 @@ enum DroneProcessGroupReaper {
            size == MemoryLayout<kinfo_proc>.size,
            info.kp_proc.p_pid == pid {
             let status = UInt8(bitPattern: info.kp_proc.p_stat)
-            guard status != zombieStatus else { return nil }
+            // Only the session leader is intentionally held as an unreaped zombie
+            // (via WNOWAIT) until its session drains; non-leader zombies are still
+            // awaiting launchd reap (so kill(pid, 0) still returns 0) and should
+            // remain visible until completely reaped.
+            if pid == leaderPID, status == zombieStatus { return nil }
             let pgid = info.kp_eproc.e_pgid
             if let expectedGroup, pgid != expectedGroup { return nil }
             if let expectedSession, getsid(pid) != expectedSession { return nil }

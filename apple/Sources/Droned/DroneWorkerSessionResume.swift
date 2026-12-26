@@ -29,6 +29,7 @@ extension DroneWorkerService {
                 gracefulCloseConnections.remove(supersededID)
                 pairings.removeValue(forKey: supersededID)
                 negotiatedCapabilities.removeValue(forKey: supersededID)
+                closeFlowControl(for: supersededID)
                 outputPumps.cancel(connectionID: supersededID)
                 detachAgentSessions(for: supersededID)
                 transport.disconnect(supersededID)
@@ -95,7 +96,7 @@ extension DroneWorkerService {
                     controllerID: pairingID,
                     connectionID: connectionID.rawValue
                 ) { [weak self] envelope in
-                    try await self?.send(envelope, on: connectionID)
+                    try await self?.sendPipeEnvelope(envelope, on: connectionID)
                 }
             } catch {
                 sessionResumeAuthority.unregisterAttachment(sessionID: attachment.sessionID, controllerID: pairingID)
@@ -217,7 +218,10 @@ extension DroneWorkerService {
         guard !outputPumps.contains(key) else { return }
         let generation = UUID()
         let task = Task {
-            defer { outputPumps.finish(key, generation: generation) }
+            defer {
+                outputPumps.finish(key, generation: generation)
+                releaseFlowStream(on: connectionID, target: .sessionOutput(sessionID, isPipe: false))
+            }
             var sequence = startSequence
             var byteOffset = startByteOffset
             while !Task.isCancelled {
@@ -234,6 +238,13 @@ extension DroneWorkerService {
                     byteOffset = chunk.nextByteOffset
                     // Deltas are scrubbed once at ingestion inside DroneAgentSessionManager.captureIntoRecord.
                     if !chunk.data.isEmpty || chunk.isFinal {
+                        if !chunk.data.isEmpty {
+                            try await acquireFlowCredit(
+                                on: connectionID,
+                                target: .sessionOutput(sessionID, isPipe: false),
+                                bytes: chunk.data.count
+                            )
+                        }
                         try await send(DroneEnvelope(
                             kind: .output, sessionID: sessionID,
                             body: .output(DroneOutputBody(sequence: sequence, offset: chunk.startByteOffset, data: chunk.data, isFinal: chunk.isFinal))

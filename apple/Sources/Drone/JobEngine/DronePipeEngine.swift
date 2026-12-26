@@ -40,6 +40,8 @@ actor DronePipeEngine {
         var waitingInputBytes = 0
         var isWriting = false
         var refusesInput = false
+        var decoupleStdinCredits = false
+        var creditSender: Send?
         var connectionID: UUID?
         var delivery: Task<Void, Never>?
         var expiry: Task<Void, Never>?
@@ -76,7 +78,13 @@ actor DronePipeEngine {
         return envelope.sessionID.map { sessions[$0] != nil } ?? false
     }
 
-    func handle(_ envelope: DroneEnvelope, controllerID: UUID, connectionID: UUID, send: @escaping Send) async throws {
+    func handle(
+        _ envelope: DroneEnvelope,
+        controllerID: UUID,
+        connectionID: UUID,
+        decoupleStdinCredits: Bool = false,
+        send: @escaping Send
+    ) async throws {
         if case .create(let body) = envelope.body, let command = body.pipe, let key = envelope.idempotencyKey {
             let id = try create(command, key: key, controllerID: controllerID)
             return try await send(DroneEnvelope(kind: .created, requestID: envelope.requestID, sessionID: id, idempotencyKey: key))
@@ -93,6 +101,8 @@ actor DronePipeEngine {
             detach(session)
             session.expiry?.cancel()
             session.connectionID = connectionID
+            session.decoupleStdinCredits = decoupleStdinCredits
+            session.creditSender = decoupleStdinCredits ? send : nil
             acknowledge(cursor, session)
             do { try await reply(.attached) } catch {
                 if session.connectionID == connectionID { detach(session) }
@@ -102,8 +112,32 @@ actor DronePipeEngine {
             session.delivery = Task { await self.deliver(session, after: cursor, connectionID: connectionID, send: send) }
         case (.input, .input(let body)):
             guard let offset = body.offset else { throw DroneProtocolError.malformedMessage }
-            try await write(body.data, at: offset, to: session)
-            try await reply(.ack)
+            if decoupleStdinCredits {
+                let alreadyConsumed = try enqueueDecoupledInput(
+                    body.data,
+                    at: offset,
+                    to: session,
+                    creditSender: send
+                )
+                // Send immediate transport delivery ACK so Pilot's `DronePipeFlow`
+                // tracks pure network RTT/BDP independent of child stdin drain latency.
+                try await reply(.ack)
+                if alreadyConsumed {
+                    let credit = UInt32(min(max(1, body.data.count), Int(DroneWindowUpdateBody.maxCreditIncrement)))
+                    try? await send(DroneEnvelope(
+                        kind: .windowUpdate,
+                        sessionID: id,
+                        body: .windowUpdate(DroneWindowUpdateBody(
+                            scope: .pipeInput,
+                            creditBytes: credit,
+                            consumedOffset: session.inputOffset
+                        ))
+                    ))
+                }
+            } else {
+                try await write(body.data, at: offset, to: session)
+                try await reply(.ack)
+            }
         case (.acknowledge, .attach(let body)):
             let cursor = DroneTerminalCursor(sequence: body.afterSequence, offset: body.afterOffset)
             guard session.buffer.contains(cursor) else { throw DroneTerminalError.invalidCursor }
@@ -220,16 +254,86 @@ actor DronePipeEngine {
         }
     }
 
+    private func enqueueDecoupledInput(
+        _ data: Data,
+        at offset: UInt64,
+        to session: Session,
+        creditSender: @escaping Send
+    ) throws -> Bool {
+        let sum = offset.addingReportingOverflow(UInt64(data.count))
+        guard !sum.overflow else { throw DroneProtocolError.malformedMessage }
+        let end = sum.partialValue
+        if end <= session.inputOffset { return true }
+        guard !session.refusesInput, sessions[session.id] === session else {
+            throw DroneTerminalError.invalidState
+        }
+        guard offset >= session.inputOffset else { throw DroneTerminalError.invalidCursor }
+        if let waiting = session.waitingInput[offset] {
+            guard waiting.count == data.count else { throw DroneTerminalError.invalidCursor }
+        } else {
+            guard end - session.inputOffset <= UInt64(configuration.maximumWaitingInputBytes),
+                  session.waitingInputBytes + data.count <= configuration.maximumWaitingInputBytes,
+                  offset == session.inputOffset || session.waitingInput.count < configuration.maximumWaitingInputPieces
+            else { throw DroneTerminalError.resourceLimit }
+            session.waitingInput[offset] = data
+            session.waitingInputBytes += data.count
+        }
+        session.decoupleStdinCredits = true
+        session.creditSender = creditSender
+        if !session.isWriting {
+            Task { await self.writeWaitingInput(session) }
+        }
+        return false
+    }
+
     private func writeWaitingInput(_ session: Session) async {
         session.isWriting = true
         defer { session.isWriting = false }
+        let creditBatchBytes = 256 * 1_024
+        var pendingCreditBytes = 0
         while !session.refusesInput, let next = session.waitingInput[session.inputOffset] {
             let written = await session.process.write(next)
             // The piece stays listed while it is written so a repeat waits too.
             session.waitingInput[session.inputOffset] = nil
             session.waitingInputBytes -= next.count
-            if written { session.inputOffset += UInt64(next.count) } else { session.refusesInput = true }
+            if written {
+                session.inputOffset += UInt64(next.count)
+                if session.decoupleStdinCredits {
+                    pendingCreditBytes += next.count
+                    let hasContiguousNext = session.waitingInput[session.inputOffset] != nil
+                    if pendingCreditBytes >= creditBatchBytes || !hasContiguousNext {
+                        let toEmit = pendingCreditBytes
+                        pendingCreditBytes = 0
+                        if let creditSender = session.creditSender, toEmit > 0 {
+                            let clamped = UInt32(min(toEmit, Int(DroneWindowUpdateBody.maxCreditIncrement)))
+                            try? await creditSender(DroneEnvelope(
+                                kind: .windowUpdate,
+                                sessionID: session.id,
+                                body: .windowUpdate(DroneWindowUpdateBody(
+                                    scope: .pipeInput,
+                                    creditBytes: clamped,
+                                    consumedOffset: session.inputOffset
+                                ))
+                            ))
+                        }
+                    }
+                }
+            } else {
+                session.refusesInput = true
+            }
             session.wake()
+        }
+        if pendingCreditBytes > 0, session.decoupleStdinCredits, let creditSender = session.creditSender {
+            let clamped = UInt32(min(pendingCreditBytes, Int(DroneWindowUpdateBody.maxCreditIncrement)))
+            try? await creditSender(DroneEnvelope(
+                kind: .windowUpdate,
+                sessionID: session.id,
+                body: .windowUpdate(DroneWindowUpdateBody(
+                    scope: .pipeInput,
+                    creditBytes: clamped,
+                    consumedOffset: session.inputOffset
+                ))
+            ))
         }
     }
 
@@ -243,6 +347,7 @@ actor DronePipeEngine {
         session.delivery?.cancel()
         session.delivery = nil
         session.connectionID = nil
+        session.creditSender = nil
         session.wake()
         expireUnlessAttached(session)
     }

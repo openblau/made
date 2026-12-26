@@ -251,9 +251,28 @@ final class PendingEnvelopeRequests: @unchecked Sendable {
         case limitExceeded
     }
 
+    private enum Waiter {
+        case continuation(CheckedContinuation<DroneEnvelope, any Error>)
+        case box(PendingEnvelopeReplyBox)
+
+        func resume(returning envelope: DroneEnvelope) {
+            switch self {
+            case .continuation(let cont): cont.resume(returning: envelope)
+            case .box(let box): box.resolve(returning: envelope)
+            }
+        }
+
+        func resume(throwing error: any Error) {
+            switch self {
+            case .continuation(let cont): cont.resume(throwing: error)
+            case .box(let box): box.resolve(throwing: error)
+            }
+        }
+    }
+
     private struct Entry {
         let generation: UInt64
-        let continuation: CheckedContinuation<DroneEnvelope, any Error>
+        let waiter: Waiter
         var timeoutTask: Task<Void, Never>?
     }
 
@@ -271,7 +290,7 @@ final class PendingEnvelopeRequests: @unchecked Sendable {
         }
         for entry in stale {
             entry.timeoutTask?.cancel()
-            entry.continuation.resume(throwing: DroneTransportError.disconnected)
+            entry.waiter.resume(throwing: DroneTransportError.disconnected)
         }
     }
 
@@ -286,7 +305,7 @@ final class PendingEnvelopeRequests: @unchecked Sendable {
         }
         for entry in dropped {
             entry.timeoutTask?.cancel()
-            entry.continuation.resume(throwing: error)
+            entry.waiter.resume(throwing: error)
         }
     }
 
@@ -301,7 +320,23 @@ final class PendingEnvelopeRequests: @unchecked Sendable {
             guard entries.count < Self.maxPendingRequests, entries[requestID] == nil else {
                 return .limitExceeded
             }
-            entries[requestID] = Entry(generation: generation, continuation: continuation)
+            entries[requestID] = Entry(generation: generation, waiter: .continuation(continuation))
+            return .registered
+        }
+    }
+
+    func registerBox(
+        requestID: UUID,
+        generation: UInt64,
+        box: PendingEnvelopeReplyBox
+    ) -> RegistrationResult {
+        lock.withLock {
+            if Task.isCancelled { return .cancelled }
+            guard activeGeneration == generation else { return .disconnected }
+            guard entries.count < Self.maxPendingRequests, entries[requestID] == nil else {
+                return .limitExceeded
+            }
+            entries[requestID] = Entry(generation: generation, waiter: .box(box))
             return .registered
         }
     }
@@ -326,7 +361,7 @@ final class PendingEnvelopeRequests: @unchecked Sendable {
         }
         guard let matched else { return false }
         matched.timeoutTask?.cancel()
-        matched.continuation.resume(returning: envelope)
+        matched.waiter.resume(returning: envelope)
         return true
     }
 
@@ -336,7 +371,52 @@ final class PendingEnvelopeRequests: @unchecked Sendable {
         }
         guard let matched else { return }
         matched.timeoutTask?.cancel()
-        matched.continuation.resume(throwing: error)
+        matched.waiter.resume(throwing: error)
+    }
+}
+
+/// One-shot lock-protected reply cell allowing a pipelined request to resolve
+/// before or after its caller suspends in `awaitResult()`, strictly releasing
+/// the lock before resuming any `CheckedContinuation`.
+final class PendingEnvelopeReplyBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var result: Result<DroneEnvelope, any Error>?
+    private var continuation: CheckedContinuation<DroneEnvelope, any Error>?
+
+    func resolve(returning envelope: DroneEnvelope) {
+        resolve(.success(envelope))
+    }
+
+    func resolve(throwing error: any Error) {
+        resolve(.failure(error))
+    }
+
+    private func resolve(_ value: Result<DroneEnvelope, any Error>) {
+        let pending: CheckedContinuation<DroneEnvelope, any Error>? = lock.withLock {
+            guard result == nil else { return nil }
+            result = value
+            let cont = continuation
+            continuation = nil
+            return cont
+        }
+        pending?.resume(with: value)
+    }
+
+    func awaitResult() async throws -> DroneEnvelope {
+        let immediate: Result<DroneEnvelope, any Error>? = lock.withLock { result }
+        if let immediate {
+            return try immediate.get()
+        }
+        return try await withCheckedThrowingContinuation { cont in
+            let ready: Result<DroneEnvelope, any Error>? = lock.withLock {
+                if let result { return result }
+                continuation = cont
+                return nil
+            }
+            if let ready {
+                cont.resume(with: ready)
+            }
+        }
     }
 }
 

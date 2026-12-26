@@ -19,6 +19,8 @@ xcrun swiftc \
   -o "$BUILD_DIR/DroneFleetSmokeProof" \
   "$APPLE_ROOT/Sources/Shared/DroneProtocol.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneSessionResume.swift" \
+  "$APPLE_ROOT/Sources/Shared/DronePriorityMux.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneBinaryV2Codec.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneTransportRoute.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneSessionMessages.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneTerminal.swift" \
@@ -29,6 +31,7 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Shared/PeerSyncAuthentication.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneGitBundleSync.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneThroughputBenchmark.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneBenchmarkCache.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneFleetScheduler.swift" \
   "$APPLE_ROOT/Sources/Shared/SecureChannel/CryptoCore.swift" \
   "$APPLE_ROOT/Sources/Shared/SecureChannel/DeviceIdentity.swift" \

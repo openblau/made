@@ -5,6 +5,10 @@ protocol DronePipeClient: AnyObject, Sendable {
     /// The Drone takes large pieces of input, many at once. Drones before
     /// 0.0.8 take one small piece at a time.
     var takesPipeInputAhead: Bool { get }
+    /// Dynamic bulk chunk quantum advised by the transport scheduler (512 KiB on
+    /// `.local`, stepped down to 64–128 KiB on `.tailnet`/`.remote` during active
+    /// interactive PTY traffic).
+    var recommendedBulkChunkBytes: Int { get }
     func createPipe(_ command: String, key: String) async throws -> UUID
     func attachPipe(
         _ id: UUID, after cursor: DroneTerminalCursor, handler: @escaping @Sendable (DroneOutputBody) -> Void
@@ -12,6 +16,10 @@ protocol DronePipeClient: AnyObject, Sendable {
     func sendPipeInput(_ data: Data, at offset: UInt64, to id: UUID) async throws
     func acknowledgePipe(_ id: UUID, through cursor: DroneTerminalCursor) async
     func closePipe(_ id: UUID) async throws
+}
+
+extension DronePipeClient {
+    var recommendedBulkChunkBytes: Int { DroneLimits.maxPipeInputBytes }
 }
 
 extension DroneRemoteTerminalClient: DronePipeClient {}
@@ -93,7 +101,13 @@ actor DronePipe {
     }
 
     /// The size of input the Drone takes at once.
-    var pieceBytes: Int { client?.takesPipeInputAhead == true ? DroneLimits.maxPipeInputBytes : DroneLimits.maxInputBytes }
+    var pieceBytes: Int {
+        guard let client, client.takesPipeInputAhead else { return DroneLimits.maxInputBytes }
+        return max(
+            DroneLimits.maxInputBytes,
+            min(DroneLimits.maxPipeInputBytes, client.recommendedBulkChunkBytes)
+        )
+    }
 
     /// Returns once all of `data` is on its way. A Drone that takes input
     /// ahead holds some of it for the program; `flush` waits for the program.

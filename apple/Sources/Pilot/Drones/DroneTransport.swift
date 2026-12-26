@@ -20,11 +20,13 @@ protocol DroneConnection: Sendable {
     var routeSnapshot: DroneTransportRouteSnapshot? { get }
     var managesTransportKeepalive: Bool { get }
     var latestRTTSample: DroneRTTSample? { get }
+    var recommendedBulkChunkBytes: Int { get }
     func setOnRouteUpdate(_ handler: (@Sendable (DroneTransportRouteSnapshot) -> Void)?)
     func setOnBetterPathAvailable(_ handler: (@Sendable () -> Void)?)
     func setOnViabilityChanged(_ handler: (@Sendable (Bool) -> Void)?)
     func setOnRTTUpdate(_ handler: (@Sendable (DroneRTTSample) -> Void)?)
     func probeLiveness(timeout: Duration) async -> Bool
+    func recordPassiveRTT(_ rttSeconds: Double, throughputBytesPerSec: Double?)
     func send(_ envelope: DroneEnvelope) async throws
     func receive() async throws -> DroneEnvelope
     func close()
@@ -35,11 +37,13 @@ extension DroneConnection {
     var routeSnapshot: DroneTransportRouteSnapshot? { nil }
     var managesTransportKeepalive: Bool { false }
     var latestRTTSample: DroneRTTSample? { nil }
+    var recommendedBulkChunkBytes: Int { DroneLimits.maxPipeInputBytes }
     func setOnRouteUpdate(_ handler: (@Sendable (DroneTransportRouteSnapshot) -> Void)?) {}
     func setOnBetterPathAvailable(_ handler: (@Sendable () -> Void)?) {}
     func setOnViabilityChanged(_ handler: (@Sendable (Bool) -> Void)?) {}
     func setOnRTTUpdate(_ handler: (@Sendable (DroneRTTSample) -> Void)?) {}
     func probeLiveness(timeout: Duration) async -> Bool { true }
+    func recordPassiveRTT(_ rttSeconds: Double, throughputBytesPerSec: Double?) {}
     func closeGracefully() { close() }
 }
 

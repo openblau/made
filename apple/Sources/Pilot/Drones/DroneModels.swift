@@ -438,6 +438,7 @@ struct DroneDiagnostics: Equatable, Sendable {
     var latencyMs: Double?
     var keepaliveRTTMs: Double?
     var smoothedRTTMs: Double?
+    var benchmarkStatus: DroneBenchmarkStatus?
     var lastIssue: DroneConnectionIssue?
     var lastFailureStage: DroneConnectStage?
     var lastEndpoint: DroneEndpoint?

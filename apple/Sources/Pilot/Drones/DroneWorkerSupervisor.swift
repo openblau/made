@@ -13,6 +13,8 @@ final class DroneWorkerSupervisor {
     private let onEnvelope: ((UUID, DroneEnvelope) -> Void)?
     private let onMachineHeartbeat: (UUID, DroneHeartbeatBody, Date) -> Void
     private let onHarvestReady: (UUID, DroneHarvestArtifact) -> Void
+    private let onRouteUpdate: ((UUID, DroneTransportRouteSnapshot) -> Void)?
+    private let onPassiveRTT: ((UUID, Double) -> Void)?
 
     private(set) var state: DroneConnectionState = .pairing
     private(set) var diagnostics = DroneDiagnostics()
@@ -64,7 +66,9 @@ final class DroneWorkerSupervisor {
         onUpdate: @escaping (UUID) -> Void,
         onEnvelope: ((UUID, DroneEnvelope) -> Void)? = nil,
         onMachineHeartbeat: @escaping (UUID, DroneHeartbeatBody, Date) -> Void = { _, _, _ in },
-        onHarvestReady: @escaping (UUID, DroneHarvestArtifact) -> Void = { _, _ in }
+        onHarvestReady: @escaping (UUID, DroneHarvestArtifact) -> Void = { _, _ in },
+        onRouteUpdate: ((UUID, DroneTransportRouteSnapshot) -> Void)? = nil,
+        onPassiveRTT: ((UUID, Double) -> Void)? = nil
     ) {
         self.droneID = record.id
         self.record = record
@@ -77,6 +81,8 @@ final class DroneWorkerSupervisor {
         self.onEnvelope = onEnvelope
         self.onMachineHeartbeat = onMachineHeartbeat
         self.onHarvestReady = onHarvestReady
+        self.onRouteUpdate = onRouteUpdate
+        self.onPassiveRTT = onPassiveRTT
         diagnostics.lastEndpoint = record.endpoints.first
     }
 
@@ -233,6 +239,14 @@ final class DroneWorkerSupervisor {
         onUpdate(droneID)
     }
 
+    /// Passive RTT ingestion hook for keepalive echoes (`DRONE-REX-07`), updating
+    /// both transport BDP pacing and `DroneStore`'s route-keyed `DroneBenchmarkCache`.
+    func recordPassiveRTT(_ rttMs: Double) {
+        guard rttMs.isFinite, rttMs >= 0 else { return }
+        connection?.recordPassiveRTT(rttMs / 1_000.0, throughputBytesPerSec: nil)
+        onPassiveRTT?(droneID, rttMs)
+    }
+
     func applyMachineStatus(_ status: DroneMachineStatus, activeJobId: String?) {
         machineStatus = status
         self.activeJobId = activeJobId
@@ -295,6 +309,58 @@ final class DroneWorkerSupervisor {
             }
         } onCancel: {
             pending.fail(requestID: requestID, error: CancellationError())
+        }
+    }
+
+    /// Submits a validated request-scoped envelope in strict caller wire order
+    /// (preserving sequential chunk ordering for pipelined benchmarks) and returns
+    /// a cancellation-safe async closure awaiting its correlated reply.
+    func startEnvelopeRequest(
+        _ envelope: DroneEnvelope,
+        timeout: Duration = .seconds(DroneLimits.requestTimeout)
+    ) async throws -> @Sendable () async throws -> DroneEnvelope {
+        try envelope.validate()
+        guard let requestID = envelope.requestID else {
+            throw DroneProtocolError.malformedMessage
+        }
+        guard state.isConnected, let activeConnection = connection else {
+            throw DroneTransportError.disconnected
+        }
+        let activeGeneration = generation
+        let pending = pendingRequests
+        let box = PendingEnvelopeReplyBox()
+        switch pending.registerBox(requestID: requestID, generation: activeGeneration, box: box) {
+        case .registered:
+            break
+        case .cancelled:
+            throw CancellationError()
+        case .disconnected:
+            throw DroneTransportError.disconnected
+        case .limitExceeded:
+            throw DroneProtocolError.resourceLimit
+        }
+
+        do {
+            try await activeConnection.send(envelope)
+        } catch {
+            pending.fail(requestID: requestID, error: error)
+            throw error
+        }
+
+        let timeoutTask = Task {
+            do {
+                try await Task.sleep(for: timeout)
+                pending.fail(requestID: requestID, error: DroneTransportError.timedOut)
+            } catch {}
+        }
+        pending.attachTimeout(timeoutTask, for: requestID)
+
+        return {
+            try await withTaskCancellationHandler {
+                try await box.awaitResult()
+            } onCancel: {
+                pending.fail(requestID: requestID, error: CancellationError())
+            }
         }
     }
 
@@ -674,6 +740,9 @@ private extension DroneWorkerSupervisor {
                 diagnostics.keepaliveRTTMs = rtt.lastRTTMs
                 diagnostics.smoothedRTTMs = rtt.smoothedRTTMs
             }
+            if let initialRoute = connection.routeSnapshot {
+                onRouteUpdate?(droneID, initialRoute)
+            }
             diagnostics.successfulConnections += 1
             diagnostics.lastIssue = nil
             diagnostics.record("authenticated and negotiated via \(endpoint.displayText)", at: date())
@@ -938,6 +1007,7 @@ private extension DroneWorkerSupervisor {
             || abs((diagnostics.keepaliveRTTMs ?? 0) - roundedLast) >= 0.5
         diagnostics.keepaliveRTTMs = roundedLast
         diagnostics.smoothedRTTMs = roundedSmoothed
+        onPassiveRTT?(droneID, sample.lastRTTMs)
         if changed {
             onUpdate(droneID)
         }
@@ -957,6 +1027,7 @@ private extension DroneWorkerSupervisor {
                 at: date()
             )
         }
+        onRouteUpdate?(droneID, snapshot)
         onUpdate(droneID)
     }
 
@@ -1056,6 +1127,9 @@ private extension DroneWorkerSupervisor {
         if let rtt = replacement.latestRTTSample {
             diagnostics.keepaliveRTTMs = rtt.lastRTTMs
             diagnostics.smoothedRTTMs = rtt.smoothedRTTMs
+        }
+        if let promotedRoute = replacement.routeSnapshot {
+            onRouteUpdate?(droneID, promotedRoute)
         }
         diagnostics.successfulConnections += 1
         diagnostics.lastIssue = nil

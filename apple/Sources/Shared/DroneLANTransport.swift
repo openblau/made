@@ -470,14 +470,6 @@ final class DroneLANTransport: @unchecked Sendable {
         }
     }
 
-    func send(_ envelope: DroneEnvelope, on id: DroneConnectionID) {
-        guard let state = ioStatesLock.withLock({ readyStatesByID[id] }) else { return }
-        state.ioQueue.async { [weak self, weak state] in
-            guard let self, let state, !state.ioClosed, !state.isClosing() else { return }
-            self.sendEnvelopeOnIOQueue(envelope, state: state)
-        }
-    }
-
     func disconnect(_ id: DroneConnectionID) {
         queue.async { [weak self] in
             guard let self, let state = self.connections[id] else { return }
@@ -724,6 +716,7 @@ final class DroneLANTransport: @unchecked Sendable {
                     state.streamDecoder.reset()
                     state.awaitingPreAuthDispatch = false
                     state.receivedEOFOnIOQueue = false
+                    state.receiveInFlightOnIOQueue = false
                 }
                 self.configure(state, fallback: nil, ready: ready)
             }
@@ -966,6 +959,7 @@ final class DroneLANTransport: @unchecked Sendable {
 
         // Install `channel` exclusively on `state.ioQueue` (and enqueue msg2
         // ahead of any post-`.connected` application sends) before emitting `.connected`.
+        let initialRoute = routeSnapshot(for: state.id)
         let channelBox = DroneSecureChannelTransferBox(channel)
         let supportsEcho = hello.capabilities.contains(DroneProtocol.sessionResumeCapability)
         let interval = keepaliveInterval
@@ -973,7 +967,19 @@ final class DroneLANTransport: @unchecked Sendable {
         ioStatesLock.withLock { readyStatesByID[state.id] = state }
         state.ioQueue.async { [weak self, weak state] in
             guard let self, let state, !state.ioClosed, !state.isClosing() else { return }
-            state.channel = channelBox.take()
+            let installedChannel = channelBox.take()
+            state.channel = installedChannel
+            state.sendScheduler.muxEnabled = installedChannel?.usesMux ?? false
+            if let initialRoute {
+                state.sendScheduler.updateRoute(initialRoute)
+                state.setRecommendedBulkChunkBytes(
+                    state.sendScheduler.recommendedBulkChunkBytes(at: ProcessInfo.processInfo.systemUptime)
+                )
+                state.bulkBackpressure.update(
+                    outstandingBulkBytes: 0,
+                    sendWindowBytes: state.sendScheduler.sendWindowBytes
+                )
+            }
             state.readyPeerID = peerID
             state.isReadyIO = true
             state.peerSupportsKeepaliveEcho = supportsEcho

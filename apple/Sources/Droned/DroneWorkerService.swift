@@ -38,6 +38,7 @@ actor DroneWorkerService {
     var toolLeases: DroneToolLeaseRegistry
     var pairings: [DroneConnectionID: UUID] = [:]
     var negotiatedCapabilities: [DroneConnectionID: Set<String>] = [:]
+    var flowControlBooks: [DroneConnectionID: DroneFlowControlBook] = [:]
     var outputPumps = DroneWorkerTerminalPumps()
     private struct ResizeOperation { let id: UUID; let task: Task<Void, any Error> }
     private var resizeOperations: [DroneWorkerTerminalPumps.Key: ResizeOperation] = [:]
@@ -514,6 +515,7 @@ actor DroneWorkerService {
         inboundDispatcher?.close(connectionIDs: connections)
         for connection in connections {
             pairings.removeValue(forKey: connection); negotiatedCapabilities.removeValue(forKey: connection)
+            closeFlowControl(for: connection)
             outputPumps.cancel(connectionID: connection)
         }
         clearLocalAgentSessionsSynchronously(for: controllerID)
@@ -597,6 +599,7 @@ actor DroneWorkerService {
         for controller in Set(pairings.values) { toolLeases.revoke(controllerID: controller) }
         approvals = DroneWorkerPairings(); controllerGrants.removeAll(); ceilingFollowers.removeAll()
         pairings.removeAll(); negotiatedCapabilities.removeAll()
+        closeAllFlowControl()
         for sessionID in Array(agentSessions.keys) {
             agentSessions[sessionID]?.monitorTask?.cancel(); agentSessions[sessionID]?.monitorTask = nil
             agentSessions[sessionID]?.finalizationTask?.cancel(); agentSessions[sessionID]?.finalizationTask = nil
@@ -684,7 +687,9 @@ private extension DroneWorkerService {
         case .connected(let id, let peerID, let hello):
             guard !stopping, !revokedControllers.contains(peerID.rawValue) else { transport.disconnect(id); return }
             pairings[id] = peerID.rawValue; lastHealthProbe = nil
-            negotiatedCapabilities[id] = Set(hello.capabilities).intersection(DroneProtocol.supportedCapabilities)
+            let negotiated = Set(hello.capabilities).intersection(DroneProtocol.supportedCapabilities)
+            negotiatedCapabilities[id] = negotiated
+            configureFlowControl(for: id, negotiated: negotiated)
             if let pairing = approvals.approved[id.rawValue], pairing.controllerID == peerID.rawValue {
                 do {
                     if let grants = pairing.grants { try await grantController(peerID.rawValue, permissions: grants) }
@@ -707,6 +712,7 @@ private extension DroneWorkerService {
         case .disconnected(let id, _):
             approvals.remove(id: id.rawValue)
             let caps = negotiatedCapabilities.removeValue(forKey: id) ?? []
+            closeFlowControl(for: id)
             if let pairingID = pairings.removeValue(forKey: id) {
                 handleConnectionTeardown(
                     connectionID: id,
@@ -716,7 +722,10 @@ private extension DroneWorkerService {
             }
         case .failed(let id, let failure):
             let caps = id.flatMap { negotiatedCapabilities.removeValue(forKey: $0) } ?? []
-            if let id { approvals.remove(id: id.rawValue) }
+            if let id {
+                approvals.remove(id: id.rawValue)
+                closeFlowControl(for: id)
+            }
             if id == nil && [.disconnected, .invalidRole, .invalidBonjourInstance].contains(failure) { listenerReady = false }
             if failure == .storage { storageHealthy = false }
             if let id, let pairingID = pairings.removeValue(forKey: id) {
@@ -737,6 +746,9 @@ private extension DroneWorkerService {
                     gracefulCloseConnections.insert(connectionID)
                 }
                 return
+            }
+            if envelope.kind == .windowUpdate {
+                try handleWindowUpdate(envelope, connectionID: connectionID); return
             }
             if envelope.kind == .benchmarkProbe {
                 try await send(try await benchmarkResponder.handleEnvelope(envelope), on: connectionID); return
@@ -800,8 +812,14 @@ private extension DroneWorkerService {
             detachPipeInput(envelope, connectionID: connectionID, pairingID: pairingID)
             return
         }
-        try await pipes.handle(envelope, controllerID: pairingID, connectionID: connectionID.rawValue) { [weak self] in
-            try await self?.send($0, on: connectionID)
+        let decouple = hasFlowControl(on: connectionID)
+        try await pipes.handle(
+            envelope,
+            controllerID: pairingID,
+            connectionID: connectionID.rawValue,
+            decoupleStdinCredits: decouple
+        ) { [weak self] in
+            try await self?.sendPipeEnvelope($0, on: connectionID)
         }
         if envelope.kind == .attach, let sessionID = envelope.sessionID, case .attach(let body) = envelope.body {
             sessionResumeAuthority.registerAttachment(
@@ -1316,7 +1334,10 @@ extension DroneWorkerService {
         guard !outputPumps.contains(key) else { return }
         let generation = UUID()
         let task = Task {
-            defer { outputPumps.finish(key, generation: generation) }
+            defer {
+                outputPumps.finish(key, generation: generation)
+                releaseFlowStream(on: connectionID, target: .sessionOutput(sessionID, isPipe: false))
+            }
             while !Task.isCancelled {
                 do {
                     let page = try await terminals.readOutput(sessionID, pairingID: pairingID, connectionID: connectionID.rawValue, maximumChunks: 32)
@@ -1324,6 +1345,13 @@ extension DroneWorkerService {
                     // Secret scrubbing executes pre-buffer in DroneTerminalEngine before (sequence, offset) assignment.
                     for output in page.chunks {
                         guard !Task.isCancelled else { return }
+                        if !output.data.isEmpty {
+                            try await acquireFlowCredit(
+                                on: connectionID,
+                                target: .sessionOutput(sessionID, isPipe: false),
+                                bytes: output.data.count
+                            )
+                        }
                         try await send(DroneEnvelope(kind: .output, sessionID: sessionID, body: .output(output)), on: connectionID)
                     }
                     if page.isFinal { return }

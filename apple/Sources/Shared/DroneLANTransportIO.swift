@@ -203,6 +203,9 @@ extension DroneLANTransport {
         var peerSupportsKeepaliveEcho = false
         var awaitingPreAuthDispatch = false
         var receivedEOFOnIOQueue = false
+        var receiveInFlightOnIOQueue = false
+        var sendScheduler = DronePrioritySendScheduler(muxEnabled: false)
+        let bulkBackpressure = DroneBulkBackpressureGate()
         var heartbeat: DispatchSourceTimer?
         var keepaliveTracker = DroneKeepaliveTracker(now: .now)
         var pendingLivenessProbes: [UUID: PendingLivenessProbe] = [:]
@@ -210,6 +213,10 @@ extension DroneLANTransport {
 
         private let closingLock = NSLock()
         private var closingFlag = false
+        private let readPauseLock = NSLock()
+        private var readPausedFlag = false
+        private let quantumLock = NSLock()
+        private var cachedRecommendedBulkChunkBytes = DroneLimits.maxPipeInputBytes
 
         init(
             id: DroneConnectionID,
@@ -240,16 +247,39 @@ extension DroneLANTransport {
 
         func markClosing() {
             closingLock.withLock { closingFlag = true }
+            bulkBackpressure.close()
         }
 
         func isClosing() -> Bool {
             closingLock.withLock { closingFlag }
         }
 
+        @discardableResult
+        func setReadPaused(_ paused: Bool) -> Bool {
+            readPauseLock.withLock {
+                guard readPausedFlag != paused else { return false }
+                readPausedFlag = paused
+                return true
+            }
+        }
+
+        func isReadPaused() -> Bool {
+            readPauseLock.withLock { readPausedFlag }
+        }
+
+        func recommendedBulkChunkBytes() -> Int {
+            quantumLock.withLock { cachedRecommendedBulkChunkBytes }
+        }
+
+        func setRecommendedBulkChunkBytes(_ bytes: Int) {
+            quantumLock.withLock { cachedRecommendedBulkChunkBytes = bytes }
+        }
+
         func teardownOnIOQueue() {
             ioClosed = true
             isReadyIO = false
             awaitingPreAuthDispatch = false
+            receiveInFlightOnIOQueue = false
             heartbeat?.cancel()
             heartbeat = nil
             let probes = Array(pendingLivenessProbes.values)
@@ -258,6 +288,8 @@ extension DroneLANTransport {
                 probe.timeoutWork.cancel()
                 probe.continuation.resume(returning: false)
             }
+            sendScheduler.reset()
+            bulkBackpressure.close()
             channel = nil
             readyPeerID = nil
             ioConnection = nil
@@ -418,6 +450,86 @@ extension DroneLANTransport {
     /// per-frame `receivePrefix` / `receivePayload` reads.
     static let readChunkBytes = 262_144
 
+    func send(_ envelope: DroneEnvelope, on id: DroneConnectionID, priority: DroneFramePriority? = nil) {
+        guard let state = ioStatesLock.withLock({ readyStatesByID[id] }) else { return }
+        state.ioQueue.async { [weak self, weak state] in
+            guard let self, let state, !state.ioClosed, !state.isClosing() else { return }
+            self.sendEnvelopeOnIOQueue(envelope, priority: priority, state: state)
+        }
+    }
+
+    /// Cancellation-safe async send applying `.contentProcessed` backpressure to
+    /// Tier 3 bulk senders above the adaptive BDP send window while keeping Tier 0/1
+    /// control and interactive traffic immediately dispatchable.
+    func sendAsync(
+        _ envelope: DroneEnvelope,
+        on id: DroneConnectionID,
+        priority: DroneFramePriority? = nil
+    ) async throws {
+        guard let state = ioStatesLock.withLock({ readyStatesByID[id] }) else {
+            throw DroneTransportFailure.disconnected
+        }
+        let effectivePriority = priority ?? envelope.defaultPriority
+        let estimatedBytes = max(1, envelope.estimatedWireBytes)
+        try await state.bulkBackpressure.waitForCapacity(
+            priority: effectivePriority,
+            estimatedBytes: estimatedBytes
+        )
+        let admittedBulk = effectivePriority == .bulkData ? estimatedBytes : 0
+        guard !state.isClosing() else {
+            if admittedBulk > 0 { state.bulkBackpressure.releaseAdmittedWithoutEnqueue(admittedBulk) }
+            throw DroneTransportFailure.disconnected
+        }
+        state.ioQueue.async { [weak self, weak state] in
+            guard let self, let state else { return }
+            self.sendEnvelopeOnIOQueue(
+                envelope,
+                priority: effectivePriority,
+                admittedBulkBytes: admittedBulk,
+                state: state
+            )
+        }
+    }
+
+    func setReadPaused(_ paused: Bool, for id: DroneConnectionID) {
+        guard let state = ioStatesLock.withLock({ readyStatesByID[id] }) else { return }
+        let changed = state.setReadPaused(paused)
+        if !paused && changed {
+            state.ioQueue.async { [weak self, weak state] in
+                guard let self, let state else { return }
+                self.resumeReadingAfterBackpressureOnIOQueue(state)
+            }
+        }
+    }
+
+    func recommendedBulkChunkBytes(for id: DroneConnectionID) -> Int {
+        guard let state = ioStatesLock.withLock({ readyStatesByID[id] }) else {
+            return DroneLimits.maxPipeInputBytes
+        }
+        return state.recommendedBulkChunkBytes()
+    }
+
+    func recordPassiveRTT(
+        _ rttSeconds: Double,
+        throughputBytesPerSec: Double? = nil,
+        for id: DroneConnectionID
+    ) {
+        guard let state = ioStatesLock.withLock({ readyStatesByID[id] }) else { return }
+        state.ioQueue.async { [weak state] in
+            guard let state, !state.ioClosed, !state.isClosing() else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            state.sendScheduler.updateLinkMetrics(
+                rttSeconds: rttSeconds,
+                throughputBytesPerSec: throughputBytesPerSec
+            )
+            state.setRecommendedBulkChunkBytes(state.sendScheduler.recommendedBulkChunkBytes(at: now))
+            state.bulkBackpressure.update(
+                outstandingBulkBytes: state.sendScheduler.outstandingBulkBytes,
+                sendWindowBytes: state.sendScheduler.sendWindowBytes
+            )
+        }
+    }
+
     /// `StreamDecoder` buffer ceiling allowing an in-flight max-size frame plus
     /// one full 256 KiB coalesced read chunk and its 4-byte wire header.
     static let streamDecoderMaxBufferedBytes =
@@ -433,9 +545,12 @@ extension DroneLANTransport {
         guard !state.ioClosed,
               !state.isClosing(),
               state.ioConnection === connection,
-              !state.awaitingPreAuthDispatch
+              !state.awaitingPreAuthDispatch,
+              !state.isReadPaused(),
+              !state.receiveInFlightOnIOQueue
         else { return }
 
+        state.receiveInFlightOnIOQueue = true
         connection.receive(
             minimumIncompleteLength: 1,
             maximumLength: Self.readChunkBytes
@@ -443,6 +558,7 @@ extension DroneLANTransport {
             guard let self, let state, let connection,
                   !state.ioClosed, !state.isClosing(), state.ioConnection === connection
             else { return }
+            state.receiveInFlightOnIOQueue = false
 
             if let content, !content.isEmpty {
                 switch state.streamDecoder.enqueue(content) {
@@ -474,12 +590,22 @@ extension DroneLANTransport {
         drainDecoderOnIOQueue(state, connection: connection, closeOnError: false)
     }
 
+    func resumeReadingAfterBackpressureOnIOQueue(_ state: ConnectionState) {
+        guard !state.ioClosed, !state.isClosing(), !state.isReadPaused(),
+              let connection = state.ioConnection
+        else { return }
+        drainDecoderOnIOQueue(state, connection: connection, closeOnError: false)
+    }
+
     func drainDecoderOnIOQueue(
         _ state: ConnectionState,
         connection: NWConnection,
         closeOnError: Bool
     ) {
-        while !state.ioClosed, !state.isClosing(), state.ioConnection === connection {
+        while !state.ioClosed,
+              !state.isClosing(),
+              state.ioConnection === connection,
+              !state.isReadPaused() {
             if state.isReadyIO {
                 switch state.streamDecoder.nextRecord(maxFrameLength: DroneLimits.maxFrameBytes) {
                 case .success(let record?):
@@ -492,16 +618,35 @@ extension DroneLANTransport {
                         }
                         let now = ContinuousClock.now
                         state.keepaliveTracker.markInboundFrame(at: now)
+                        if envelope.defaultPriority == .interactive {
+                            let uptime = ProcessInfo.processInfo.systemUptime
+                            state.sendScheduler.noteInteractiveActivity(at: uptime)
+                            state.setRecommendedBulkChunkBytes(
+                                state.sendScheduler.recommendedBulkChunkBytes(at: uptime)
+                            )
+                        }
                         if envelope.kind == .heartbeat, case .keepalive(let keepalive) = envelope.body {
                             if let pingID = keepalive.pingID {
                                 let pong = DroneEnvelope(
                                     kind: .heartbeat,
                                     body: .keepalive(.pong(echoID: pingID, echoSentAtMicros: keepalive.sentAtMicros))
                                 )
-                                sendEnvelopeOnIOQueue(pong, state: state)
+                                sendEnvelopeOnIOQueue(pong, priority: .criticalControl, state: state)
                             }
                             if let echoID = keepalive.echoID {
                                 if let sample = state.keepaliveTracker.rttTracker.recordEchoReceived(echoID: echoID, at: now) {
+                                    let uptime = ProcessInfo.processInfo.systemUptime
+                                    state.sendScheduler.updateLinkMetrics(
+                                        rttSeconds: sample.lastRTTMs / 1_000.0,
+                                        throughputBytesPerSec: nil
+                                    )
+                                    state.setRecommendedBulkChunkBytes(
+                                        state.sendScheduler.recommendedBulkChunkBytes(at: uptime)
+                                    )
+                                    state.bulkBackpressure.update(
+                                        outstandingBulkBytes: state.sendScheduler.outstandingBulkBytes,
+                                        sendWindowBytes: state.sendScheduler.sendWindowBytes
+                                    )
                                     onRTTUpdate?(state.id, peerID, sample)
                                 }
                                 resolveLivenessProbesOnIOQueue(state, matchedEchoID: echoID)
@@ -570,36 +715,85 @@ extension DroneLANTransport {
         }
     }
 
-    /// Seals and sends an encrypted `.ready` envelope on `state.ioQueue` using
-    /// one pre-sized allocation (`sealFramed`), eliminating the 4-byte copy.
-    func sendEnvelopeOnIOQueue(_ envelope: DroneEnvelope, state: ConnectionState) {
+    /// Enqueues an envelope into the pre-seal 4-tier priority scheduler and pumps
+    /// ready frames through `DroneSecureChannel.sealFramed` (assigning monotonic
+    /// AEAD `outboundCounter` strictly at wire-dequeue time) and `NWConnection.send`
+    /// with `.contentProcessed` in-flight byte pacing.
+    func sendEnvelopeOnIOQueue(
+        _ envelope: DroneEnvelope,
+        priority: DroneFramePriority? = nil,
+        admittedBulkBytes: Int = 0,
+        state: ConnectionState
+    ) {
+        guard !state.ioClosed, !state.isClosing(), state.isReadyIO else {
+            if admittedBulkBytes > 0 {
+                state.bulkBackpressure.releaseAdmittedWithoutEnqueue(admittedBulkBytes)
+            }
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        state.sendScheduler.enqueue(envelope, priority: priority, now: now)
+        pumpSendQueueOnIOQueue(state, now: now, releaseAdmittedBulkBytes: admittedBulkBytes)
+    }
+
+    func pumpSendQueueOnIOQueue(
+        _ state: ConnectionState,
+        now: Double = ProcessInfo.processInfo.systemUptime,
+        releaseAdmittedBulkBytes: Int = 0
+    ) {
         guard !state.ioClosed, !state.isClosing(), state.isReadyIO,
               let connection = state.ioConnection
-        else { return }
-        do {
-            guard let framed = try state.channel?.sealFramed(envelope) else {
-                throw DroneProtocolError.unauthorized
+        else {
+            if releaseAdmittedBulkBytes > 0 {
+                state.bulkBackpressure.releaseAdmittedWithoutEnqueue(releaseAdmittedBulkBytes)
             }
-            let now = ContinuousClock.now
-            if envelope.kind == .heartbeat, case .heartbeat = envelope.body {
-                state.keepaliveTracker.markMachineStatusSent(at: now)
-            }
-            state.keepaliveTracker.markOutboundEnqueued(at: now)
-            connection.send(content: framed, completion: .contentProcessed {
-                [weak self, weak state, weak connection] error in
-                guard let self, let state, let connection,
-                      !state.ioClosed, !state.isClosing(),
-                      state.ioConnection === connection
-                else { return }
-                if error != nil {
-                    self.abortFromIOQueue(state, failure: .disconnected)
-                } else {
-                    state.keepaliveTracker.markOutboundProcessed(at: .now)
-                }
-            })
-        } catch {
-            abortFromIOQueue(state, failure: .protocolViolation)
+            return
         }
+        while !state.ioClosed,
+              !state.isClosing(),
+              state.isReadyIO,
+              state.ioConnection === connection,
+              let item = state.sendScheduler.dequeueNextReadyToSend(now: now) {
+            do {
+                guard let framed = try state.channel?.sealFramed(item.envelope) else {
+                    throw DroneProtocolError.unauthorized
+                }
+                let framedBytes = framed.count
+                let itemPriority = item.priority
+                let sendNow = ContinuousClock.now
+                if item.envelope.kind == .heartbeat, case .heartbeat = item.envelope.body {
+                    state.keepaliveTracker.markMachineStatusSent(at: sendNow)
+                }
+                state.keepaliveTracker.markOutboundEnqueued(at: sendNow)
+                state.sendScheduler.didSubmitToWire(framedBytes: framedBytes, priority: itemPriority)
+                connection.send(content: framed, completion: .contentProcessed {
+                    [weak self, weak state, weak connection] error in
+                    guard let self, let state, let connection,
+                          !state.ioClosed, !state.isClosing(),
+                          state.ioConnection === connection
+                    else { return }
+                    if error != nil {
+                        self.abortFromIOQueue(state, failure: .disconnected)
+                        return
+                    }
+                    state.keepaliveTracker.markOutboundProcessed(at: .now)
+                    state.sendScheduler.didCompleteWireSend(
+                        framedBytes: framedBytes,
+                        priority: itemPriority
+                    )
+                    self.pumpSendQueueOnIOQueue(state, now: ProcessInfo.processInfo.systemUptime)
+                })
+            } catch {
+                abortFromIOQueue(state, failure: .protocolViolation)
+                return
+            }
+        }
+        state.setRecommendedBulkChunkBytes(state.sendScheduler.recommendedBulkChunkBytes(at: now))
+        state.bulkBackpressure.update(
+            outstandingBulkBytes: state.sendScheduler.outstandingBulkBytes,
+            sendWindowBytes: state.sendScheduler.sendWindowBytes,
+            releaseAdmittedBulkBytes: releaseAdmittedBulkBytes
+        )
     }
 
     /// Sends a pre-auth pairing/handshake record via `NWConnection.batch`
@@ -857,6 +1051,17 @@ extension DroneLANTransport {
 
     func publishRouteSnapshotLocked(_ snapshot: DroneTransportRouteSnapshot, for state: ConnectionState) {
         diagnosticsLock.withLock { routeSnapshotsByID[state.id] = snapshot }
+        state.ioQueue.async { [weak state] in
+            guard let state, !state.ioClosed, !state.isClosing() else { return }
+            state.sendScheduler.updateRoute(snapshot)
+            state.setRecommendedBulkChunkBytes(
+                state.sendScheduler.recommendedBulkChunkBytes(at: ProcessInfo.processInfo.systemUptime)
+            )
+            state.bulkBackpressure.update(
+                outstandingBulkBytes: state.sendScheduler.outstandingBulkBytes,
+                sendWindowBytes: state.sendScheduler.sendWindowBytes
+            )
+        }
         onRouteUpdate?(state.id, state.peerID, snapshot)
     }
 

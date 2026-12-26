@@ -175,12 +175,13 @@ struct DroneThroughputBenchmarkTests {
         }
     }
 
-    @Test("Streaming probe defaults to 64 MB and verifies streaming SHA-256 and throughput round-trip")
+    @Test("Streaming probe defaults to 16 MB adaptive cap (responder allows up to 64 MB) and verifies SHA-256 round-trip")
     func streamingProbeDefaultSizeAndChecksumRoundTrip() async throws {
-        let expectedDefaultSize = 64 * 1_024 * 1_024
+        let expectedDefaultSize = 16 * 1_024 * 1_024
         #expect(DroneThroughputBenchmarker.defaultProbeByteCount == expectedDefaultSize)
+        #expect(DroneThroughputBenchmarker.defaultMaxBurstBytes == expectedDefaultSize)
         #expect(DroneThroughputBenchmarker().probeByteCount == expectedDefaultSize)
-        #expect(DroneBenchmarkConstants.defaultTotalBytes == expectedDefaultSize)
+        #expect(DroneBenchmarkConstants.maxTotalBytes == 64 * 1_024 * 1_024)
 
         let measuredAt = Date(timeIntervalSince1970: 1_740_000_000)
         // 3 ping RTTs: 1.0 ms, 4.0 ms, 2.0 ms -> median 2.0 ms.

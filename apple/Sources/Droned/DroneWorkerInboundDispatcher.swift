@@ -213,8 +213,14 @@ extension DroneWorkerService {
     ) async {
         defer { detachedToolStreamTasks.removeValue(forKey: taskID) }
         do {
-            try await pipes.handle(envelope, controllerID: pairingID, connectionID: connectionID.rawValue) { [weak self] in
-                try await self?.send($0, on: connectionID)
+            let decouple = hasFlowControl(on: connectionID)
+            try await pipes.handle(
+                envelope,
+                controllerID: pairingID,
+                connectionID: connectionID.rawValue,
+                decoupleStdinCredits: decouple
+            ) { [weak self] in
+                try await self?.sendPipeEnvelope($0, on: connectionID)
             }
         } catch {
             if (error as? DroneProtocolError) == .unauthorized || (error as? DroneJobError) == .unauthorized {
@@ -249,12 +255,23 @@ extension DroneWorkerService {
         connectionID: DroneConnectionID,
         taskID: UUID
     ) async {
-        defer { detachedToolStreamTasks.removeValue(forKey: taskID) }
+        defer {
+            detachedToolStreamTasks.removeValue(forKey: taskID)
+            releaseFlowStream(on: connectionID, target: .toolOutput(replay.originalRequestID))
+        }
         do {
             for try await event in replay.events {
-                let response: DroneEnvelope = switch event {
+                let response: DroneEnvelope
+                switch event {
                 case .output(let output):
-                    DroneEnvelope(
+                    if !output.data.isEmpty {
+                        try await acquireFlowCredit(
+                            on: connectionID,
+                            target: .toolOutput(replay.originalRequestID),
+                            bytes: output.data.count
+                        )
+                    }
+                    response = DroneEnvelope(
                         kind: .toolOutput,
                         requestID: replay.originalRequestID,
                         lease: lease,
@@ -262,7 +279,7 @@ extension DroneWorkerService {
                         body: .toolOutput(output)
                     )
                 case .completed(let completion):
-                    DroneEnvelope(
+                    response = DroneEnvelope(
                         kind: .toolCompletion,
                         requestID: replay.originalRequestID,
                         lease: lease,
@@ -323,7 +340,10 @@ extension DroneWorkerService {
     ) async throws {
         guard let requestID = envelope.requestID, let lease = envelope.lease, let key = envelope.idempotencyKey
         else { throw DroneProtocolError.malformedMessage }
-        defer { toolOperations.removeValue(forKey: requestID) }
+        defer {
+            toolOperations.removeValue(forKey: requestID)
+            releaseFlowStream(on: connectionID, target: .toolOutput(requestID))
+        }
         let requiredPermission = Self.toolPermission(for: envelope) ?? []
         for try await event in stream {
             let stillAuthorized = !revokedControllers.contains(lease.controllerID) && (
@@ -336,9 +356,22 @@ extension DroneWorkerService {
                     )
             )
             guard stillAuthorized else { continue }
-            let response: DroneEnvelope = switch event {
+            let response: DroneEnvelope
+            switch event {
             case .output(let output):
-                DroneEnvelope(
+                if !output.data.isEmpty {
+                    do {
+                        try await acquireFlowCredit(
+                            on: connectionID,
+                            target: .toolOutput(requestID),
+                            bytes: output.data.count
+                        )
+                    } catch DroneProtocolError.disconnected {
+                        // Keep draining the bounded observer to terminal state if subscriber disconnected.
+                        continue
+                    }
+                }
+                response = DroneEnvelope(
                     kind: .toolOutput,
                     requestID: requestID,
                     lease: lease,
@@ -346,7 +379,7 @@ extension DroneWorkerService {
                     body: .toolOutput(output)
                 )
             case .completed(let completion):
-                DroneEnvelope(
+                response = DroneEnvelope(
                     kind: .toolCompletion,
                     requestID: requestID,
                     lease: lease,

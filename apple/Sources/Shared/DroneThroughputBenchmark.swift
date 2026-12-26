@@ -92,23 +92,40 @@ struct DroneBenchmarkChunkReceipt: Codable, Equatable, Sendable {
     }
 }
 
-/// Pilot-side throughput benchmarker (§6).
+/// Pilot-side pipelined throughput benchmarker (§6 / DRONE-REX-08).
 ///
-/// Runs a lightweight RTT ping probe followed by a streamed bulk transfer
-/// (64 MB in 256 KB chunks by default so each chunk stays safely inside the
-/// 1 MB Noise frame limit even without binary framing), validates echoed byte
-/// counts and streaming SHA-256 checksums, and classifies the link.
+/// Runs a 3-iteration RTT ping probe and immediately short-circuits with 0 bulk
+/// bytes when median RTT >= `DroneLinkClassifier.localLatencyCeilingMs` (5.0 ms).
+/// On sub-5ms links, streams a 300–500ms time-boxed adaptive burst (2–16 MiB cap)
+/// over a bounded 8–16-in-flight sliding window (512 KiB chunks on `binary.v1`,
+/// 256 KiB fallback on JSON-only) using pre-allocated immutable chunk buffers
+/// (zero CoW churn) with optional SHA-256 verification strictly outside the
+/// timed throughput window.
 struct DroneThroughputBenchmarker: Sendable {
-    static let defaultProbeByteCount = 64 * 1_024 * 1_024
-    static let defaultChunkByteCount = 256 * 1_024
+    static let defaultMinBurstBytes = 2 * 1_024 * 1_024
+    static let defaultMaxBurstBytes = 16 * 1_024 * 1_024
+    static let defaultProbeByteCount = defaultMaxBurstBytes
+    static let defaultBinaryChunkByteCount = 512 * 1_024
+    static let defaultJSONChunkByteCount = 256 * 1_024
+    static let defaultChunkByteCount = defaultJSONChunkByteCount
+    static let defaultPipelineWindow = 12
+    static let minPipelineWindow = 1
+    static let maxPipelineWindow = 16
+    static let defaultTimeBoxSeconds: TimeInterval = 0.4
     static let resultTTLSeconds: TimeInterval = 24 * 60 * 60
     static let defaultPingByteCount = 64
     static let defaultPingIterations = 3
     static let maxPingIterations = 16
 
     typealias ReceiptTransport = @Sendable (DroneBenchmarkProbeRequest) async throws -> DroneBenchmarkChunkReceipt
+    typealias PipelinedReceiptTransport = @Sendable (DroneBenchmarkProbeRequest) async throws -> (
+        @Sendable () async throws -> DroneBenchmarkChunkReceipt
+    )
     typealias ProbeTransport = @Sendable (DroneBenchmarkProbeRequest) async throws -> DroneBenchmarkProbeAck
     typealias EnvelopeTransport = @Sendable (DroneEnvelope) async throws -> DroneEnvelope
+    typealias PipelinedEnvelopeTransport = @Sendable (DroneEnvelope) async throws -> (
+        @Sendable () async throws -> DroneEnvelope
+    )
     typealias PingTransport = @Sendable () async throws -> Void
     typealias MonotonicClock = @Sendable () -> Double
     typealias DateProvider = @Sendable () -> Date
@@ -116,7 +133,11 @@ struct DroneThroughputBenchmarker: Sendable {
     private static let monotonicAnchor = ContinuousClock.now
 
     let probeByteCount: Int
+    let minBurstByteCount: Int
     let chunkByteCount: Int
+    let pipelineWindow: Int
+    let timeBoxSeconds: TimeInterval
+    let shortCircuitOnHighLatency: Bool
     let pingByteCount: Int
     let pingIterations: Int
     let ttlSeconds: TimeInterval
@@ -125,7 +146,11 @@ struct DroneThroughputBenchmarker: Sendable {
 
     init(
         probeByteCount: Int = defaultProbeByteCount,
+        minBurstByteCount: Int = defaultMinBurstBytes,
         chunkByteCount: Int = defaultChunkByteCount,
+        pipelineWindow: Int = defaultPipelineWindow,
+        timeBoxSeconds: TimeInterval = defaultTimeBoxSeconds,
+        shortCircuitOnHighLatency: Bool = true,
         pingByteCount: Int = defaultPingByteCount,
         pingIterations: Int = defaultPingIterations,
         ttlSeconds: TimeInterval = resultTTLSeconds,
@@ -133,7 +158,11 @@ struct DroneThroughputBenchmarker: Sendable {
         dateProvider: @escaping DateProvider = Date.init
     ) {
         self.probeByteCount = probeByteCount
+        self.minBurstByteCount = minBurstByteCount
         self.chunkByteCount = chunkByteCount
+        self.pipelineWindow = pipelineWindow
+        self.timeBoxSeconds = timeBoxSeconds
+        self.shortCircuitOnHighLatency = shortCircuitOnHighLatency
         self.pingByteCount = pingByteCount
         self.pingIterations = pingIterations
         self.ttlSeconds = ttlSeconds
@@ -141,96 +170,63 @@ struct DroneThroughputBenchmarker: Sendable {
         self.dateProvider = dateProvider
     }
 
-    /// Runs the RTT ping probe and streams `probeBytes` across `transport`,
-    /// verifying echoed byte counts and (when required or present) SHA-256 checksums.
+    static func recommendedChunkBytes(supportsBinary: Bool) -> Int {
+        supportsBinary ? defaultBinaryChunkByteCount : defaultJSONChunkByteCount
+    }
+
+    /// Runs the RTT ping probe and (when RTT < 5.0ms or short-circuit disabled)
+    /// streams pipelined chunks across `transport`, verifying echoed byte counts
+    /// and (outside the timed loop) streaming SHA-256 checksums.
     func run(
         probeBytes: Int? = nil,
         chunkBytes: Int? = nil,
         requireChecksum: Bool = true,
+        pipelineWindow: Int? = nil,
+        shortCircuitOnHighLatency: Bool? = nil,
         ping: PingTransport? = nil,
-        transport: ReceiptTransport
+        transport: @escaping ReceiptTransport
     ) async throws -> DroneThroughputBenchmarkResult {
-        let totalBytes = probeBytes ?? probeByteCount
-        let effectiveChunkBytes = chunkBytes ?? chunkByteCount
-        let totalChunks = try validateConfiguration(
-            totalBytes: totalBytes,
-            chunkBytes: effectiveChunkBytes
-        )
-
-        let latencyMs = try await measureLatencyMs(
-            ping: ping,
+        try await runCore(
+            explicitProbeBytes: probeBytes,
+            chunkBytes: chunkBytes,
             requireChecksum: requireChecksum,
-            transport: transport
-        )
-
-        let probeId = UUID()
-        let template = Self.makeTemplateBlock(
-            byteCount: min(effectiveChunkBytes, totalBytes),
-            seed: probeId
-        )
-
-        var hasher = SHA256()
-        var totalSentBytes = 0
-        let bulkStart = monotonicClock()
-
-        for chunkIndex in 0 ..< totalChunks {
-            try Task.checkCancellation()
-            let length = min(effectiveChunkBytes, totalBytes - totalSentBytes)
-            let payload = Self.makeChunkPayload(
-                template: template,
-                chunkIndex: chunkIndex,
-                length: length
-            )
-            hasher.update(data: payload)
-
-            let request = DroneBenchmarkProbeRequest(
-                probeId: probeId,
-                chunkIndex: chunkIndex,
-                totalChunks: totalChunks,
-                totalBytes: totalBytes,
-                payload: payload
-            )
-            let receipt = try await transport(request)
-            totalSentBytes += length
-
-            try validateReceipt(
-                receipt,
-                expectedProbeId: probeId,
-                expectedChunkIndex: chunkIndex,
-                expectedChunkBytes: length,
-                expectedTotalReceivedBytes: totalSentBytes,
-                expectedComplete: request.isFinalChunk
-            )
-
-            if request.isFinalChunk {
-                let expectedSHA256 = Self.hexDigest(hasher.finalize())
-                try validateChecksum(
-                    actual: receipt.payloadSHA256,
-                    expected: expectedSHA256,
-                    required: requireChecksum
-                )
+            pipelineWindow: pipelineWindow,
+            shortCircuitOnHighLatency: shortCircuitOnHighLatency,
+            ping: ping,
+            sendPing: transport,
+            executeWave: { wave in
+                try await executeWaveWithClosure(wave, transport: transport)
             }
-        }
+        )
+    }
 
-        let bulkEnd = monotonicClock()
-        let durationSeconds = try Self.elapsedSeconds(from: bulkStart, to: bulkEnd)
-        let throughputMbps = durationSeconds > 0
-            ? (Double(totalBytes) * 8.0) / (durationSeconds * 1_000_000.0)
-            : 0.0
-        let linkClass = DroneLinkClassifier.classify(
-            latencyMs: latencyMs,
-            throughputMbps: throughputMbps
+    /// Runs the pipelined benchmark over an explicit two-phase transport whose
+    /// `submit` step sends chunks in strict sequential order (`0, 1, 2, ...`)
+    /// while up to `pipelineWindow` (8–16) reply waiters run concurrently.
+    func runPipelined(
+        probeBytes: Int? = nil,
+        chunkBytes: Int? = nil,
+        requireChecksum: Bool = true,
+        pipelineWindow: Int? = nil,
+        shortCircuitOnHighLatency: Bool? = nil,
+        ping: PingTransport? = nil,
+        submit: @escaping PipelinedReceiptTransport
+    ) async throws -> DroneThroughputBenchmarkResult {
+        try await runCore(
+            explicitProbeBytes: probeBytes,
+            chunkBytes: chunkBytes,
+            requireChecksum: requireChecksum,
+            pipelineWindow: pipelineWindow,
+            shortCircuitOnHighLatency: shortCircuitOnHighLatency,
+            ping: ping,
+            sendPing: { request in
+                let waiter = try await submit(request)
+                return try await waiter()
+            },
+            executeWave: { wave in
+                try await executeWavePipelined(wave, submit: submit)
+            }
         )
-        let measuredAt = dateProvider()
-        let result = DroneThroughputBenchmarkResult(
-            latencyMs: latencyMs,
-            throughputMbps: throughputMbps,
-            linkClass: linkClass,
-            measuredAt: measuredAt,
-            expiresAt: measuredAt.addingTimeInterval(ttlSeconds)
-        )
-        try result.validate()
-        return result
     }
 
     /// Runs the benchmark over a wire-level `DroneBenchmarkProbeAck` transport closure.
@@ -238,13 +234,17 @@ struct DroneThroughputBenchmarker: Sendable {
         probeBytes: Int? = nil,
         chunkBytes: Int? = nil,
         requireChecksum: Bool = true,
+        pipelineWindow: Int? = nil,
+        shortCircuitOnHighLatency: Bool? = nil,
         ping: PingTransport? = nil,
-        transport: ProbeTransport
+        transport: @escaping ProbeTransport
     ) async throws -> DroneThroughputBenchmarkResult {
         try await run(
             probeBytes: probeBytes,
             chunkBytes: chunkBytes,
             requireChecksum: requireChecksum,
+            pipelineWindow: pipelineWindow,
+            shortCircuitOnHighLatency: shortCircuitOnHighLatency,
             ping: ping
         ) { request in
             let ack = try await transport(request)
@@ -256,12 +256,20 @@ struct DroneThroughputBenchmarker: Sendable {
     func runOverEnvelope(
         probeBytes: Int? = nil,
         chunkBytes: Int? = nil,
+        supportsBinary: Bool? = nil,
+        requireChecksum: Bool = true,
+        pipelineWindow: Int? = nil,
+        shortCircuitOnHighLatency: Bool? = nil,
         ping: PingTransport? = nil,
-        transport: EnvelopeTransport
+        transport: @escaping EnvelopeTransport
     ) async throws -> DroneThroughputBenchmarkResult {
-        try await runWithAck(
+        let effectiveChunkBytes = chunkBytes ?? supportsBinary.map(Self.recommendedChunkBytes(supportsBinary:))
+        return try await runWithAck(
             probeBytes: probeBytes,
-            chunkBytes: chunkBytes,
+            chunkBytes: effectiveChunkBytes,
+            requireChecksum: requireChecksum,
+            pipelineWindow: pipelineWindow,
+            shortCircuitOnHighLatency: shortCircuitOnHighLatency,
             ping: ping
         ) { probe in
             let requestID = UUID()
@@ -272,24 +280,44 @@ struct DroneThroughputBenchmarker: Sendable {
             )
             try requestEnvelope.validate()
             let responseEnvelope = try await transport(requestEnvelope)
-            try responseEnvelope.validate()
-            if responseEnvelope.kind == .error {
-                guard responseEnvelope.requestID == requestID,
-                      case .error(let errorBody) = responseEnvelope.body
-                else { throw DroneThroughputBenchmarkError.requestIDMismatch }
-                throw DroneThroughputBenchmarkError.remoteError(
-                    code: errorBody.code,
-                    retryable: errorBody.retryable,
-                    retryAfterMs: errorBody.retryAfterMs
-                )
+            return try Self.extractBenchmarkAck(responseEnvelope, expectedRequestID: requestID)
+        }
+    }
+
+    /// Runs the pipelined benchmark over ordered-send `.benchmarkProbe` / `.benchmarkAck`
+    /// envelopes (selecting 512 KiB chunks on `binary.v1`, 256 KiB fallback on JSON-only).
+    func runOverPipelinedEnvelope(
+        supportsBinary: Bool,
+        probeBytes: Int? = nil,
+        chunkBytes: Int? = nil,
+        requireChecksum: Bool = true,
+        pipelineWindow: Int? = nil,
+        shortCircuitOnHighLatency: Bool? = nil,
+        ping: PingTransport? = nil,
+        submit: @escaping PipelinedEnvelopeTransport
+    ) async throws -> DroneThroughputBenchmarkResult {
+        let effectiveChunkBytes = chunkBytes ?? Self.recommendedChunkBytes(supportsBinary: supportsBinary)
+        return try await runPipelined(
+            probeBytes: probeBytes,
+            chunkBytes: effectiveChunkBytes,
+            requireChecksum: requireChecksum,
+            pipelineWindow: pipelineWindow,
+            shortCircuitOnHighLatency: shortCircuitOnHighLatency,
+            ping: ping
+        ) { probe in
+            let requestID = UUID()
+            let requestEnvelope = DroneEnvelope(
+                kind: .benchmarkProbe,
+                requestID: requestID,
+                body: .benchmarkProbe(probe)
+            )
+            try requestEnvelope.validate()
+            let awaitResponse = try await submit(requestEnvelope)
+            return {
+                let responseEnvelope = try await awaitResponse()
+                let ack = try Self.extractBenchmarkAck(responseEnvelope, expectedRequestID: requestID)
+                return DroneBenchmarkChunkReceipt(ack: ack, payloadSHA256: ack.payloadSHA256)
             }
-            guard responseEnvelope.kind == .benchmarkAck else {
-                throw DroneThroughputBenchmarkError.unexpectedEnvelopeKind(responseEnvelope.kind)
-            }
-            guard responseEnvelope.requestID == requestID,
-                  case .benchmarkAck(let ack) = responseEnvelope.body
-            else { throw DroneThroughputBenchmarkError.requestIDMismatch }
-            return ack
         }
     }
 
@@ -314,11 +342,415 @@ struct DroneThroughputBenchmarker: Sendable {
         value.count == 64 && value.allSatisfy { $0.isASCII && $0.isHexDigit }
     }
 
-    private func validateConfiguration(totalBytes: Int, chunkBytes: Int) throws -> Int {
+    // MARK: - Core Wave Runner
+
+    private struct WavePlan: Sendable {
+        let probeId: UUID
+        let totalBytes: Int
+        let chunkBytes: Int
+        let totalChunks: Int
+        let pipelineWindow: Int
+        let fullChunk: Data
+        let tailChunk: Data?
+
+        func payload(for chunkIndex: Int) -> Data {
+            if chunkIndex == totalChunks - 1, let tailChunk {
+                return tailChunk
+            }
+            return fullChunk
+        }
+
+        func expectedChunkLength(for chunkIndex: Int) -> Int {
+            if chunkIndex == totalChunks - 1, let tailChunk {
+                return tailChunk.count
+            }
+            return fullChunk.count
+        }
+
+        func expectedTotalReceived(through chunkIndex: Int) -> Int {
+            let fullCount = chunkIndex
+            return fullCount * fullChunk.count + expectedChunkLength(for: chunkIndex)
+        }
+
+        func computeExpectedSHA256() -> String {
+            var hasher = SHA256()
+            let fullCount = tailChunk == nil ? totalChunks : (totalChunks - 1)
+            for _ in 0 ..< fullCount {
+                hasher.update(data: fullChunk)
+            }
+            if let tailChunk {
+                hasher.update(data: tailChunk)
+            }
+            return DroneThroughputBenchmarker.hexDigest(hasher.finalize())
+        }
+    }
+
+    private func runCore(
+        explicitProbeBytes: Int?,
+        chunkBytes: Int?,
+        requireChecksum: Bool,
+        pipelineWindow explicitWindow: Int?,
+        shortCircuitOnHighLatency explicitShortCircuit: Bool?,
+        ping: PingTransport?,
+        sendPing: ReceiptTransport,
+        executeWave: (WavePlan) async throws -> DroneBenchmarkChunkReceipt
+    ) async throws -> DroneThroughputBenchmarkResult {
+        let maxTotalBytes = explicitProbeBytes ?? probeByteCount
+        let effectiveChunkBytes = chunkBytes ?? chunkByteCount
+        let effectiveWindow = explicitWindow ?? pipelineWindow
+        let effectiveShortCircuit = explicitShortCircuit ?? shortCircuitOnHighLatency
+        _ = try validateConfiguration(
+            totalBytes: maxTotalBytes,
+            chunkBytes: effectiveChunkBytes,
+            pipelineWindow: effectiveWindow
+        )
+
+        let latencyMs = try await measureLatencyMs(
+            ping: ping,
+            requireChecksum: requireChecksum,
+            transport: sendPing
+        )
+
+        // Short-circuit with 0 bulk bytes when RTT >= 5.0ms: classification is already
+        // decisively `.tailnet` or `.remote` (`.zstd`), avoiding 10–50s stalls and
+        // metered/DERP bandwidth waste.
+        if effectiveShortCircuit, latencyMs >= DroneLinkClassifier.localLatencyCeilingMs {
+            let measuredAt = dateProvider()
+            let result = DroneThroughputBenchmarkResult(
+                latencyMs: latencyMs,
+                throughputMbps: 0,
+                linkClass: DroneLinkClassifier.classify(latencyMs: latencyMs, throughputMbps: 0),
+                measuredAt: measuredAt,
+                expiresAt: measuredAt.addingTimeInterval(ttlSeconds)
+            )
+            try result.validate()
+            return result
+        }
+
+        // Fixed explicit probe size (single pipelined wave, deterministic 2 clock reads).
+        if let explicitProbeBytes {
+            let wave = try makeWavePlan(
+                totalBytes: explicitProbeBytes,
+                chunkBytes: effectiveChunkBytes,
+                pipelineWindow: effectiveWindow
+            )
+            let bulkStart = monotonicClock()
+            let finalReceipt = try await executeWave(wave)
+            let bulkEnd = monotonicClock()
+            let durationSeconds = try Self.elapsedSeconds(from: bulkStart, to: bulkEnd)
+
+            // Verify checksum strictly OUTSIDE the timed throughput loop.
+            if requireChecksum || finalReceipt.payloadSHA256 != nil {
+                try validateChecksum(
+                    actual: finalReceipt.payloadSHA256,
+                    expected: wave.computeExpectedSHA256(),
+                    required: requireChecksum
+                )
+            }
+            return try finalizeResult(
+                latencyMs: latencyMs,
+                totalBytes: explicitProbeBytes,
+                durationSeconds: durationSeconds
+            )
+        }
+
+        // Time-boxed adaptive pipelined burst (300–500ms, 2–16 MiB cap).
+        let effectiveMinBytes = min(max(effectiveChunkBytes, minBurstByteCount), maxTotalBytes)
+        let targetDuration = max(0.05, timeBoxSeconds)
+        var totalTransferred = 0
+        var totalElapsed = 0.0
+        var nextWaveBytes = Self.alignWaveBytes(
+            effectiveMinBytes,
+            chunkBytes: effectiveChunkBytes,
+            maxBytes: maxTotalBytes
+        )
+
+        while totalTransferred < maxTotalBytes {
+            try Task.checkCancellation()
+            let remaining = maxTotalBytes - totalTransferred
+            let waveBytes = min(nextWaveBytes, remaining)
+            let wave = try makeWavePlan(
+                totalBytes: waveBytes,
+                chunkBytes: effectiveChunkBytes,
+                pipelineWindow: effectiveWindow
+            )
+
+            let waveStart = monotonicClock()
+            let finalReceipt = try await executeWave(wave)
+            let waveEnd = monotonicClock()
+            let waveElapsed = try Self.elapsedSeconds(from: waveStart, to: waveEnd)
+
+            // Checksum verification runs strictly outside the timed wave interval.
+            if requireChecksum || finalReceipt.payloadSHA256 != nil {
+                try validateChecksum(
+                    actual: finalReceipt.payloadSHA256,
+                    expected: wave.computeExpectedSHA256(),
+                    required: requireChecksum
+                )
+            }
+
+            totalTransferred += waveBytes
+            totalElapsed += waveElapsed
+
+            if totalTransferred >= maxTotalBytes || totalElapsed >= targetDuration {
+                break
+            }
+            let remainingTime = targetDuration - totalElapsed
+            let bytesPerSecond = waveElapsed > 0
+                ? Double(waveBytes) / waveElapsed
+                : Double(maxTotalBytes) / targetDuration
+            let projectedBytes = Int((bytesPerSecond * remainingTime).rounded(.up))
+            let maxStepBytes = min(8 * 1_024 * 1_024, maxTotalBytes - totalTransferred)
+            let clampedNext = max(effectiveMinBytes, min(projectedBytes, maxStepBytes))
+            nextWaveBytes = Self.alignWaveBytes(
+                clampedNext,
+                chunkBytes: effectiveChunkBytes,
+                maxBytes: maxTotalBytes - totalTransferred
+            )
+        }
+
+        return try finalizeResult(
+            latencyMs: latencyMs,
+            totalBytes: totalTransferred,
+            durationSeconds: totalElapsed
+        )
+    }
+
+    private func executeWavePipelined(
+        _ wave: WavePlan,
+        submit: @escaping PipelinedReceiptTransport
+    ) async throws -> DroneBenchmarkChunkReceipt {
+        let maxInFlight = min(wave.pipelineWindow, wave.totalChunks)
+        return try await withThrowingTaskGroup(of: (Int, DroneBenchmarkChunkReceipt).self) { group in
+            var nextChunk = 0
+            var completedCount = 0
+            var finalReceipt: DroneBenchmarkChunkReceipt?
+
+            func submitNext() async throws {
+                let index = nextChunk
+                nextChunk += 1
+                let request = DroneBenchmarkProbeRequest(
+                    probeId: wave.probeId,
+                    chunkIndex: index,
+                    totalChunks: wave.totalChunks,
+                    totalBytes: wave.totalBytes,
+                    payload: wave.payload(for: index)
+                )
+                let awaitReceipt = try await submit(request)
+                group.addTask {
+                    let receipt = try await awaitReceipt()
+                    return (index, receipt)
+                }
+            }
+
+            for _ in 0 ..< maxInFlight {
+                try Task.checkCancellation()
+                try await submitNext()
+            }
+
+            while let (chunkIndex, receipt) = try await group.next() {
+                try validateReceipt(
+                    receipt,
+                    expectedProbeId: wave.probeId,
+                    expectedChunkIndex: chunkIndex,
+                    expectedChunkBytes: wave.expectedChunkLength(for: chunkIndex),
+                    expectedTotalReceivedBytes: wave.expectedTotalReceived(through: chunkIndex),
+                    expectedComplete: chunkIndex == wave.totalChunks - 1
+                )
+                completedCount += 1
+                if chunkIndex == wave.totalChunks - 1 {
+                    finalReceipt = receipt
+                }
+                if nextChunk < wave.totalChunks {
+                    try Task.checkCancellation()
+                    try await submitNext()
+                }
+            }
+
+            guard completedCount == wave.totalChunks, let finalReceipt else {
+                throw DroneThroughputBenchmarkError.completionMismatch(expected: true, actual: false)
+            }
+            return finalReceipt
+        }
+    }
+
+    private func executeWaveWithClosure(
+        _ wave: WavePlan,
+        transport: @escaping ReceiptTransport
+    ) async throws -> DroneBenchmarkChunkReceipt {
+        let maxInFlight = min(wave.pipelineWindow, wave.totalChunks)
+        if maxInFlight <= 1 {
+            var finalReceipt: DroneBenchmarkChunkReceipt?
+            for index in 0 ..< wave.totalChunks {
+                try Task.checkCancellation()
+                let request = DroneBenchmarkProbeRequest(
+                    probeId: wave.probeId,
+                    chunkIndex: index,
+                    totalChunks: wave.totalChunks,
+                    totalBytes: wave.totalBytes,
+                    payload: wave.payload(for: index)
+                )
+                let receipt = try await transport(request)
+                try validateReceipt(
+                    receipt,
+                    expectedProbeId: wave.probeId,
+                    expectedChunkIndex: index,
+                    expectedChunkBytes: wave.expectedChunkLength(for: index),
+                    expectedTotalReceivedBytes: wave.expectedTotalReceived(through: index),
+                    expectedComplete: index == wave.totalChunks - 1
+                )
+                if index == wave.totalChunks - 1 { finalReceipt = receipt }
+            }
+            guard let finalReceipt else {
+                throw DroneThroughputBenchmarkError.completionMismatch(expected: true, actual: false)
+            }
+            return finalReceipt
+        }
+
+        return try await withThrowingTaskGroup(of: (Int, DroneBenchmarkChunkReceipt).self) { group in
+            var nextChunk = 0
+            var completedCount = 0
+            var finalReceipt: DroneBenchmarkChunkReceipt?
+
+            func enqueueNext() {
+                let index = nextChunk
+                nextChunk += 1
+                let request = DroneBenchmarkProbeRequest(
+                    probeId: wave.probeId,
+                    chunkIndex: index,
+                    totalChunks: wave.totalChunks,
+                    totalBytes: wave.totalBytes,
+                    payload: wave.payload(for: index)
+                )
+                group.addImmediateTask {
+                    let receipt = try await transport(request)
+                    return (index, receipt)
+                }
+            }
+
+            for _ in 0 ..< maxInFlight {
+                try Task.checkCancellation()
+                enqueueNext()
+            }
+
+            while let (chunkIndex, receipt) = try await group.next() {
+                try validateReceipt(
+                    receipt,
+                    expectedProbeId: wave.probeId,
+                    expectedChunkIndex: chunkIndex,
+                    expectedChunkBytes: wave.expectedChunkLength(for: chunkIndex),
+                    expectedTotalReceivedBytes: wave.expectedTotalReceived(through: chunkIndex),
+                    expectedComplete: chunkIndex == wave.totalChunks - 1
+                )
+                completedCount += 1
+                if chunkIndex == wave.totalChunks - 1 {
+                    finalReceipt = receipt
+                }
+                if nextChunk < wave.totalChunks {
+                    try Task.checkCancellation()
+                    enqueueNext()
+                }
+            }
+
+            guard completedCount == wave.totalChunks, let finalReceipt else {
+                throw DroneThroughputBenchmarkError.completionMismatch(expected: true, actual: false)
+            }
+            return finalReceipt
+        }
+    }
+
+    private func makeWavePlan(
+        totalBytes: Int,
+        chunkBytes: Int,
+        pipelineWindow: Int
+    ) throws -> WavePlan {
+        let totalChunks = try DroneBenchmarkProbeRequest.chunkCount(
+            totalBytes: totalBytes,
+            chunkBytes: chunkBytes
+        )
+        let probeId = UUID()
+        let fullLength = min(chunkBytes, totalBytes)
+        let fullChunk = Self.makeTemplateBlock(byteCount: fullLength, seed: probeId)
+        let remainder = totalBytes % fullLength
+        let tailChunk: Data? = (remainder > 0 && totalChunks > 1) ? Data(fullChunk.prefix(remainder)) : nil
+        return WavePlan(
+            probeId: probeId,
+            totalBytes: totalBytes,
+            chunkBytes: fullLength,
+            totalChunks: totalChunks,
+            pipelineWindow: pipelineWindow,
+            fullChunk: fullChunk,
+            tailChunk: tailChunk
+        )
+    }
+
+    private func finalizeResult(
+        latencyMs: Double,
+        totalBytes: Int,
+        durationSeconds: Double
+    ) throws -> DroneThroughputBenchmarkResult {
+        let throughputMbps = durationSeconds > 0
+            ? (Double(totalBytes) * 8.0) / (durationSeconds * 1_000_000.0)
+            : 0.0
+        let linkClass = DroneLinkClassifier.classify(
+            latencyMs: latencyMs,
+            throughputMbps: throughputMbps
+        )
+        let measuredAt = dateProvider()
+        let result = DroneThroughputBenchmarkResult(
+            latencyMs: latencyMs,
+            throughputMbps: throughputMbps,
+            linkClass: linkClass,
+            measuredAt: measuredAt,
+            expiresAt: measuredAt.addingTimeInterval(ttlSeconds)
+        )
+        try result.validate()
+        return result
+    }
+
+    private static func extractBenchmarkAck(
+        _ responseEnvelope: DroneEnvelope,
+        expectedRequestID: UUID
+    ) throws -> DroneBenchmarkProbeAck {
+        try responseEnvelope.validate()
+        if responseEnvelope.kind == .error {
+            guard responseEnvelope.requestID == expectedRequestID,
+                  case .error(let errorBody) = responseEnvelope.body
+            else { throw DroneThroughputBenchmarkError.requestIDMismatch }
+            throw DroneThroughputBenchmarkError.remoteError(
+                code: errorBody.code,
+                retryable: errorBody.retryable,
+                retryAfterMs: errorBody.retryAfterMs
+            )
+        }
+        guard responseEnvelope.kind == .benchmarkAck else {
+            throw DroneThroughputBenchmarkError.unexpectedEnvelopeKind(responseEnvelope.kind)
+        }
+        guard responseEnvelope.requestID == expectedRequestID,
+              case .benchmarkAck(let ack) = responseEnvelope.body
+        else { throw DroneThroughputBenchmarkError.requestIDMismatch }
+        return ack
+    }
+
+    private static func alignWaveBytes(_ requested: Int, chunkBytes: Int, maxBytes: Int) -> Int {
+        guard chunkBytes > 0 else { return min(requested, maxBytes) }
+        let clamped = min(max(1, requested), maxBytes)
+        if clamped == maxBytes { return clamped }
+        let chunks = max(1, (clamped + chunkBytes - 1) / chunkBytes)
+        return min(chunks * chunkBytes, maxBytes)
+    }
+
+    private func validateConfiguration(
+        totalBytes: Int,
+        chunkBytes: Int,
+        pipelineWindow: Int
+    ) throws -> Int {
         guard (1 ... DroneBenchmarkConstants.maxTotalBytes).contains(totalBytes),
               (1 ... DroneBenchmarkConstants.maxChunkBytes).contains(chunkBytes),
+              (Self.minPipelineWindow ... Self.maxPipelineWindow).contains(pipelineWindow),
               (1 ... DroneBenchmarkConstants.maxChunkBytes).contains(pingByteCount),
               (1 ... Self.maxPingIterations).contains(pingIterations),
+              timeBoxSeconds.isFinite, timeBoxSeconds > 0,
               ttlSeconds.isFinite, ttlSeconds > 0
         else { throw DroneThroughputBenchmarkError.invalidConfiguration }
         do {
@@ -351,7 +783,6 @@ struct DroneThroughputBenchmarker: Sendable {
 
             let pingId = UUID()
             let payload = Self.makeTemplateBlock(byteCount: pingByteCount, seed: pingId)
-            let expectedSHA256 = Self.hexDigest(SHA256.hash(data: payload))
             let request = DroneBenchmarkProbeRequest(
                 probeId: pingId,
                 chunkIndex: 0,
@@ -372,11 +803,14 @@ struct DroneThroughputBenchmarker: Sendable {
                 expectedTotalReceivedBytes: pingByteCount,
                 expectedComplete: true
             )
-            try validateChecksum(
-                actual: receipt.payloadSHA256,
-                expected: expectedSHA256,
-                required: requireChecksum
-            )
+            if requireChecksum || receipt.payloadSHA256 != nil {
+                let expectedSHA256 = Self.hexDigest(SHA256.hash(data: payload))
+                try validateChecksum(
+                    actual: receipt.payloadSHA256,
+                    expected: expectedSHA256,
+                    required: requireChecksum
+                )
+            }
             samplesMs.append(elapsed * 1_000.0)
         }
         return Self.median(samplesMs)
@@ -487,22 +921,6 @@ struct DroneThroughputBenchmarker: Sendable {
             }
         }
         return Data(bytes)
-    }
-
-    private static func makeChunkPayload(
-        template: Data,
-        chunkIndex: Int,
-        length: Int
-    ) -> Data {
-        var payload = length == template.count ? template : Data(template.prefix(length))
-        let indexValue = UInt64(chunkIndex)
-        let base = payload.startIndex
-        let stampCount = min(length, 8)
-        for idx in 0 ..< stampCount {
-            let shift = idx * 8
-            payload[base + idx] ^= UInt8(truncatingIfNeeded: indexValue >> shift)
-        }
-        return payload
     }
 
     private static func seedValue(from probeId: UUID) -> UInt64 {
@@ -792,242 +1210,5 @@ actor DroneBenchmarkResponder {
     private static func clampedMilliseconds(from start: Double, to end: Double) -> Double {
         guard start.isFinite, end.isFinite, end >= start else { return 0 }
         return (end - start) * 1_000.0
-    }
-}
-
-/// Per-drone throughput benchmark cache with 24-hour TTL and immediate
-/// reconnect invalidation (§6).
-actor DroneBenchmarkCache {
-    static let resultTTLSeconds: TimeInterval = DroneThroughputBenchmarker.resultTTLSeconds
-    static let defaultMaxEntries = 128
-
-    private static let posixLocale = Locale(identifier: "en_US_POSIX")
-
-    let ttlSeconds: TimeInterval
-    let maxEntries: Int
-    private let dateProvider: DroneThroughputBenchmarker.DateProvider
-    private var entries: [String: DroneThroughputBenchmarkResult] = [:]
-
-    init(
-        ttlSeconds: TimeInterval = resultTTLSeconds,
-        maxEntries: Int = defaultMaxEntries,
-        dateProvider: @escaping DroneThroughputBenchmarker.DateProvider = Date.init
-    ) {
-        self.ttlSeconds = ttlSeconds.isFinite && ttlSeconds > 0 ? ttlSeconds : Self.resultTTLSeconds
-        self.maxEntries = max(1, min(maxEntries, 1_024))
-        self.dateProvider = dateProvider
-    }
-
-    /// Stores a validated benchmark result for `droneId`, enforcing the 24-hour TTL ceiling.
-    func store(
-        _ result: DroneThroughputBenchmarkResult,
-        for droneId: String,
-        now: Date? = nil
-    ) throws {
-        try Self.validateDroneId(droneId)
-        try result.validate()
-
-        let referenceNow = now ?? dateProvider()
-        let maxExpiry = result.measuredAt.addingTimeInterval(ttlSeconds)
-        let effectiveExpiry = min(result.expiresAt, maxExpiry)
-        let normalized = DroneThroughputBenchmarkResult(
-            latencyMs: result.latencyMs,
-            throughputMbps: result.throughputMbps,
-            linkClass: result.linkClass,
-            measuredAt: result.measuredAt,
-            expiresAt: effectiveExpiry
-        )
-
-        guard referenceNow < effectiveExpiry else {
-            entries.removeValue(forKey: droneId)
-            return
-        }
-
-        if entries[droneId] == nil && entries.count >= maxEntries {
-            pruneExpired(now: referenceNow)
-            if entries.count >= maxEntries, let oldestKey = oldestEntryKey() {
-                entries.removeValue(forKey: oldestKey)
-            }
-        }
-        entries[droneId] = normalized
-    }
-
-    func store(
-        _ result: DroneThroughputBenchmarkResult,
-        for droneId: UUID,
-        now: Date? = nil
-    ) throws {
-        try store(result, for: droneId.uuidString, now: now)
-    }
-
-    /// Returns the cached benchmark result if present and not expired (`now < expiresAt`).
-    func result(for droneId: String, now: Date? = nil) -> DroneThroughputBenchmarkResult? {
-        guard let entry = entries[droneId] else { return nil }
-        let referenceNow = now ?? dateProvider()
-        if isExpired(entry, now: referenceNow) {
-            entries.removeValue(forKey: droneId)
-            return nil
-        }
-        return entry
-    }
-
-    func result(for droneId: UUID, now: Date? = nil) -> DroneThroughputBenchmarkResult? {
-        result(for: droneId.uuidString, now: now)
-    }
-
-    /// Immediately expires cached benchmark data for `droneId` when a connection drops or reconnects.
-    func invalidateOnReconnect(droneId: String) {
-        entries.removeValue(forKey: droneId)
-    }
-
-    func invalidateOnReconnect(droneId: UUID) {
-        entries.removeValue(forKey: droneId.uuidString)
-    }
-
-    func invalidateAll() {
-        entries.removeAll()
-    }
-
-    @discardableResult
-    func pruneExpired(now: Date? = nil) -> Int {
-        let referenceNow = now ?? dateProvider()
-        let expiredKeys = entries.compactMap { key, entry -> String? in
-            isExpired(entry, now: referenceNow) ? key : nil
-        }
-        for key in expiredKeys {
-            entries.removeValue(forKey: key)
-        }
-        return expiredKeys.count
-    }
-
-    func validResults(now: Date? = nil) -> [String: DroneThroughputBenchmarkResult] {
-        pruneExpired(now: now)
-        return entries
-    }
-
-    func count(now: Date? = nil) -> Int {
-        pruneExpired(now: now)
-        return entries.count
-    }
-
-    /// Best-effort bulk hydration (for example from `state/benchmark.json`),
-    /// silently skipping invalid or already-expired entries.
-    func load(_ snapshot: [String: DroneThroughputBenchmarkResult], now: Date? = nil) {
-        let referenceNow = now ?? dateProvider()
-        for droneId in snapshot.keys.sorted() {
-            guard let result = snapshot[droneId] else { continue }
-            try? store(result, for: droneId, now: referenceNow)
-        }
-    }
-
-    /// Resolves git-bundle compression for `droneId` using the cached link classification,
-    /// defaulting to `.zstd` when unmeasured or expired.
-    func bundleCompression(
-        for droneId: String,
-        droneAdvertisedCompression: DroneBundleCompression? = nil,
-        now: Date? = nil
-    ) -> DroneBundleCompression {
-        let referenceNow = now ?? dateProvider()
-        return DroneLinkClassifier.bundleCompression(
-            for: result(for: droneId, now: referenceNow),
-            droneAdvertisedCompression: droneAdvertisedCompression,
-            now: referenceNow
-        )
-    }
-
-    func bundleCompression(
-        for droneId: UUID,
-        droneAdvertisedCompression: DroneBundleCompression? = nil,
-        now: Date? = nil
-    ) -> DroneBundleCompression {
-        bundleCompression(
-            for: droneId.uuidString,
-            droneAdvertisedCompression: droneAdvertisedCompression,
-            now: now
-        )
-    }
-
-    /// Formats cached benchmark output for `drone doctor --bench`, or returns `nil`
-    /// when `droneId` has no non-expired measurement.
-    func formatDoctorOutput(
-        for droneId: String,
-        droneAdvertisedCompression: DroneBundleCompression? = nil,
-        now: Date? = nil
-    ) -> String? {
-        guard let cached = result(for: droneId, now: now) else { return nil }
-        return Self.formatDoctorOutput(
-            for: cached,
-            droneId: droneId,
-            droneAdvertisedCompression: droneAdvertisedCompression
-        )
-    }
-
-    func formatDoctorOutput(
-        for droneId: UUID,
-        droneAdvertisedCompression: DroneBundleCompression? = nil,
-        now: Date? = nil
-    ) -> String? {
-        formatDoctorOutput(
-            for: droneId.uuidString,
-            droneAdvertisedCompression: droneAdvertisedCompression,
-            now: now
-        )
-    }
-
-    /// Formats a benchmark result for `drone doctor --bench` using the CLI's
-    /// `key=value` convention (`latency_ms`, `throughput_mbps`, `link_class`, `bundle_compression`).
-    nonisolated static func formatDoctorOutput(
-        for result: DroneThroughputBenchmarkResult,
-        droneId: String? = nil,
-        droneAdvertisedCompression: DroneBundleCompression? = nil
-    ) -> String {
-        let compression = DroneLinkClassifier.bundleCompression(
-            for: result.linkClass,
-            droneAdvertisedCompression: droneAdvertisedCompression
-        )
-        var lines: [String] = []
-        if let droneId {
-            let sanitized = sanitizeLabel(droneId)
-            if !sanitized.isEmpty {
-                lines.append("drone=\(sanitized)")
-            }
-        }
-        lines.append("latency_ms=\(formatDecimal(result.latencyMs))")
-        lines.append("throughput_mbps=\(formatDecimal(result.throughputMbps))")
-        lines.append("link_class=\(result.linkClass.rawValue)")
-        lines.append("bundle_compression=\(compression.rawValue)")
-        return lines.joined(separator: "\n")
-    }
-
-    private func isExpired(_ result: DroneThroughputBenchmarkResult, now: Date) -> Bool {
-        let maxExpiry = result.measuredAt.addingTimeInterval(ttlSeconds)
-        let effectiveExpiry = min(result.expiresAt, maxExpiry)
-        return now >= effectiveExpiry
-    }
-
-    private func oldestEntryKey() -> String? {
-        entries.min { lhs, rhs in
-            if lhs.value.measuredAt != rhs.value.measuredAt {
-                return lhs.value.measuredAt < rhs.value.measuredAt
-            }
-            return lhs.key < rhs.key
-        }?.key
-    }
-
-    private static func validateDroneId(_ droneId: String) throws {
-        guard !droneId.isEmpty,
-              droneId.utf8.count <= 253,
-              !droneId.utf8.contains(0),
-              !droneId.contains(where: { $0.isNewline })
-        else { throw DroneProtocolError.invalidIdentifier }
-    }
-
-    private nonisolated static func formatDecimal(_ value: Double) -> String {
-        let safeValue = value.isFinite && value >= 0 ? value : 0
-        return String(format: "%.2f", locale: posixLocale, safeValue)
-    }
-
-    private nonisolated static func sanitizeLabel(_ raw: String) -> String {
-        String(raw.unicodeScalars.filter { $0.value >= 0x20 && $0.value != 0x7F })
     }
 }

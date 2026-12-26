@@ -39,6 +39,7 @@ final class DroneStore {
     private(set) var machineStatuses: [UUID: DroneMachineStatus] = [:]
     private(set) var activeJobIDs: [UUID: String] = [:]
     private(set) var benchmarks: [UUID: DroneThroughputBenchmarkResult] = [:]
+    private(set) var benchmarkStatuses: [UUID: DroneBenchmarkStatus] = [:]
     private(set) var worktreeRecords: [String: DroneWorktreeRecord] = [:]
     private(set) var worktreeRecoveryError: String?
     private(set) var queuedWork: [DroneFleetQueuedItem] = []
@@ -58,7 +59,7 @@ final class DroneStore {
     @ObservationIgnored private let persistence: DroneRegistryPersistence
     @ObservationIgnored let transport: any DroneTransportFactory
     @ObservationIgnored private let timing: DroneSupervisorTiming
-    @ObservationIgnored private let date: () -> Date
+    @ObservationIgnored let date: () -> Date
     @ObservationIgnored private let makeID: () -> UUID
     @ObservationIgnored private let controllerID: UUID
     @ObservationIgnored private let syncExecutor: DroneGitBundleSyncExecutor
@@ -68,9 +69,11 @@ final class DroneStore {
     @ObservationIgnored private var nodeHarnesses: [UUID: Set<String>] = [:]
     @ObservationIgnored private var nodeAgentGrants: [UUID: Bool] = [:]
     @ObservationIgnored private var connectedGenerations: [UUID: UInt64] = [:]
-    @ObservationIgnored private var benchmarkGenerations: [UUID: UInt64] = [:]
-    @ObservationIgnored private var invalidationEpochs: [UUID: UInt64] = [:]
-    @ObservationIgnored private var appliedInvalidationEpochs: [UUID: UInt64] = [:]
+    @ObservationIgnored var benchmarkGenerations: [UUID: UInt64] = [:]
+    @ObservationIgnored var invalidationEpochs: [UUID: UInt64] = [:]
+    @ObservationIgnored var appliedInvalidationEpochs: [UUID: UInt64] = [:]
+    @ObservationIgnored var activeBenchmarkTasks: [UUID: ActiveBenchmarkRun] = [:]
+    @ObservationIgnored var lastRouteFingerprints: [UUID: DroneRouteFingerprint] = [:]
     @ObservationIgnored private var activeWorkspaceByJobID: [String: String] = [:]
     @ObservationIgnored private var harvestInsertionOrder: [String] = []
     @ObservationIgnored private var recoveryTask: Task<Void, Never>?
@@ -203,6 +206,7 @@ final class DroneStore {
         lifecycleMonitor?.stop()
         recoveryTask?.cancel()
         recoveryTask = nil
+        cancelAllBenchmarks()
         discovery.stop()
         supervisors.values.forEach { $0.stop() }
     }
@@ -274,7 +278,7 @@ final class DroneStore {
             }
         }
         clearPairingRequests(for: id)
-        markBenchmarkInvalidatedOnReconnect(for: id)
+        cancelBenchmark(for: id)
         fleetScheduler.removeNode(droneId: id)
         machineStatuses.removeValue(forKey: id)
         activeJobIDs.removeValue(forKey: id)
@@ -309,6 +313,8 @@ final class DroneStore {
             nodeHarnesses.removeValue(forKey: id)
             nodeAgentGrants.removeValue(forKey: id)
             connectedGenerations.removeValue(forKey: id)
+            benchmarkStatuses.removeValue(forKey: id)
+            lastRouteFingerprints.removeValue(forKey: id)
             await invalidateBenchmark(for: id)
             fleetScheduler.removeNode(droneId: id)
             queuedWork = fleetScheduler.queuedItems(now: date())
@@ -470,6 +476,14 @@ final class DroneStore {
             },
             onHarvestReady: { [weak self] id, artifact in
                 try? self?.registerHarvestArtifact(artifact, from: id)
+            },
+            onRouteUpdate: { [weak self] id, snapshot in
+                self?.handleRouteUpdate(snapshot, for: id)
+            },
+            onPassiveRTT: { [weak self] id, rttMs in
+                Task { @MainActor [weak self] in
+                    await self?.recordPassiveRTT(rttMs, for: id)
+                }
             }
         )
         supervisors[record.id] = supervisor
@@ -507,6 +521,17 @@ final class DroneStore {
                 let client = DroneRemoteTerminalClient(
                     droneID: id, controllerID: controllerID, connection: connection
                 )
+                Task { [weak self] in
+                    await client.setOnPassiveObservation { [weak self] latencyMs, throughputMbps in
+                        Task { @MainActor [weak self] in
+                            await self?.handlePassivePipeObservation(
+                                for: id,
+                                latencyMs: latencyMs,
+                                throughputMbps: throughputMbps
+                            )
+                        }
+                    }
+                }
                 terminalClients[id] = client
                 supervisor.setDirectEnvelopeConsumer(forGeneration: supervisor.currentGeneration) { envelope in
                     await client.enqueue(envelope)
@@ -655,11 +680,22 @@ extension DroneStore {
             )
 
         case .sync(let prepared):
+            let transferStart = ContinuousClock.now
             let (syncResult, attempts) = try await sendToolSyncWithLockRetry(
                 prepared: prepared, droneID: droneID, lease: lease, transport: resolvedTransport,
                 maxLockRetries: maxLockRetries, defaultLockRetryDelayMs: defaultLockRetryDelayMs,
                 maxLockRetryDelayMs: maxLockRetryDelayMs
             )
+            let transferElapsed = transferStart.duration(to: .now)
+            let elapsedSec = Double(transferElapsed.components.seconds)
+                + Double(transferElapsed.components.attoseconds) / 1e18
+            if attempts == 1 {
+                await recordPassiveTransfer(
+                    bytes: prepared.wireBundleData.count,
+                    elapsedSeconds: elapsedSec,
+                    for: droneID
+                )
+            }
             guard syncResult.tip == prepared.tip else {
                 throw DroneFleetOffloadError.tipMismatch(expected: prepared.tip, actual: syncResult.tip)
             }
@@ -863,28 +899,6 @@ extension DroneStore {
         )
     }
 
-    private func resolveBenchmarkForSync(
-        droneID: UUID,
-        refreshIfNeeded: Bool,
-        probeBytes: Int?
-    ) async throws -> DroneThroughputBenchmarkResult? {
-        if let cached = await cachedBenchmark(for: droneID) {
-            return cached
-        }
-        guard refreshIfNeeded,
-              supervisors[droneID]?.connection != nil,
-              states[droneID]?.isConnected == true
-        else { return nil }
-        do {
-            return try await runBenchmark(for: droneID, probeBytes: probeBytes)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            // Fall back conservatively to `.zstd` if the remote does not support benchmark probes.
-            return nil
-        }
-    }
-
     private static func clampedLockRetryDelayMs(
         serverRetryAfterMs: Int?,
         fallbackMs: Int,
@@ -894,159 +908,18 @@ extension DroneStore {
         let requested = (serverRetryAfterMs ?? 0) > 0 ? (serverRetryAfterMs ?? fallbackMs) : fallbackMs
         return max(1, min(requested, hardCeiling))
     }
-}
 
-// MARK: - §6 Throughput Benchmark & Expiry
-
-extension DroneStore {
-    /// Streams a 64 MB probe (by default) over the authenticated Noise link, classifies the link
-    /// (`.local` / `.tailnet` / `.remote`), caches it for 24 h, and updates the fleet scheduler.
-    @discardableResult
-    func runBenchmark(
-        for droneID: UUID,
-        probeBytes: Int? = nil,
-        chunkBytes: Int? = nil
-    ) async throws -> DroneThroughputBenchmarkResult {
-        guard let supervisor = supervisors[droneID], states[droneID]?.isConnected == true else {
-            throw DroneFleetOffloadError.droneNotConnected(droneID)
-        }
-        let startGeneration = supervisor.currentGeneration
-        await flushPendingBenchmarkInvalidation(for: droneID)
-
-        let result = try await benchmarker.runOverEnvelope(
-            probeBytes: probeBytes,
-            chunkBytes: chunkBytes
-        ) { envelope in
-            try await supervisor.performEnvelopeRequest(envelope)
-        }
-
-        // Discard results if the Drone disconnected or reconnected while the probe ran.
-        guard supervisors[droneID]?.currentGeneration == startGeneration,
-              states[droneID]?.isConnected == true
-        else {
-            await invalidateBenchmark(for: droneID)
-            throw DroneTransportError.disconnected
-        }
-
-        try await storeBenchmarkResult(result, for: droneID, generation: startGeneration, now: date())
-        let formattedThroughput = String(format: "%.1f", result.throughputMbps)
-        let formattedLatency = String(format: "%.1f", result.latencyMs)
-        supervisor.recordDiagnostic(
-            "benchmark: \(result.linkClass.rawValue) \(formattedThroughput) Mbps, \(formattedLatency) ms"
-        )
-        return result
-    }
-
-    /// Returns the non-expired cached benchmark for `droneID`, clearing stale entries after 24 h.
-    func cachedBenchmark(
-        for droneID: UUID,
-        now: Date? = nil
-    ) async -> DroneThroughputBenchmarkResult? {
-        await flushPendingBenchmarkInvalidation(for: droneID)
-        let referenceNow = now ?? date()
-        let cached = await benchmarkCache.result(for: droneID, now: referenceNow)
-        if cached == nil, benchmarks[droneID] != nil {
-            benchmarks.removeValue(forKey: droneID)
-            benchmarkGenerations.removeValue(forKey: droneID)
-            supervisors[droneID]?.updateBenchmarkDiagnostics(nil)
-            fleetScheduler.invalidateBenchmark(droneId: droneID)
-        }
-        return cached
-    }
-
-    /// Returns the cached benchmark when fresh, or runs a new probe when missing, expired (>24 h),
-    /// or invalidated after reconnect.
-    func validBenchmarkOrRefresh(
-        for droneID: UUID,
-        probeBytes: Int? = nil,
-        chunkBytes: Int? = nil,
-        now: Date? = nil
-    ) async throws -> DroneThroughputBenchmarkResult {
-        if let cached = await cachedBenchmark(for: droneID, now: now) {
-            return cached
-        }
-        return try await runBenchmark(for: droneID, probeBytes: probeBytes, chunkBytes: chunkBytes)
-    }
-
-    /// Records an externally measured benchmark into cache, diagnostics, and scheduler.
-    func recordBenchmark(
-        _ result: DroneThroughputBenchmarkResult,
-        for droneID: UUID,
-        now: Date? = nil
-    ) async throws {
-        await flushPendingBenchmarkInvalidation(for: droneID)
-        let generation = supervisors[droneID]?.currentGeneration ?? 0
-        try await storeBenchmarkResult(result, for: droneID, generation: generation, now: now ?? date())
-    }
-
-    /// Immediately invalidates cached throughput measurements for `droneID` (e.g., on reconnect).
-    func invalidateBenchmark(for droneID: UUID) async {
-        markBenchmarkInvalidatedOnReconnect(for: droneID)
-        await flushPendingBenchmarkInvalidation(for: droneID)
-    }
-
-    /// Resolves effective git-bundle compression for `droneID` (§6): `.none` only for non-expired
-    /// `.local` links, and `.zstd` for `.tailnet`, `.remote`, unmeasured, or expired links.
-    func bundleCompression(
-        for droneID: UUID,
-        droneAdvertisedCompression: DroneBundleCompression = .none,
-        now: Date? = nil
-    ) async -> DroneBundleCompression {
-        await flushPendingBenchmarkInvalidation(for: droneID)
-        return await benchmarkCache.bundleCompression(
-            for: droneID,
-            droneAdvertisedCompression: droneAdvertisedCompression,
-            now: now ?? date()
-        )
-    }
-
-    func formatBenchmarkDoctorOutput(
-        for droneID: UUID,
-        droneAdvertisedCompression: DroneBundleCompression? = nil,
-        now: Date? = nil
-    ) async -> String? {
-        await flushPendingBenchmarkInvalidation(for: droneID)
-        return await benchmarkCache.formatDoctorOutput(
-            for: droneID,
-            droneAdvertisedCompression: droneAdvertisedCompression,
-            now: now ?? date()
-        )
-    }
-
-    private func storeBenchmarkResult(
-        _ result: DroneThroughputBenchmarkResult,
-        for droneID: UUID,
-        generation: UInt64,
-        now: Date
-    ) async throws {
-        try await benchmarkCache.store(result, for: droneID, now: now)
-        let stored = await benchmarkCache.result(for: droneID, now: now)
-        benchmarks[droneID] = stored
-        if stored != nil {
-            benchmarkGenerations[droneID] = generation
+    func setBenchmark(_ result: DroneThroughputBenchmarkResult?, for droneID: UUID) {
+        if let result {
+            benchmarks[droneID] = result
         } else {
-            benchmarkGenerations.removeValue(forKey: droneID)
-        }
-        supervisors[droneID]?.updateBenchmarkDiagnostics(stored)
-        try? fleetScheduler.updateBenchmark(droneId: droneID, result: stored)
-    }
-
-    private func markBenchmarkInvalidatedOnReconnect(for droneID: UUID) {
-        invalidationEpochs[droneID, default: 0] &+= 1
-        benchmarks.removeValue(forKey: droneID)
-        benchmarkGenerations.removeValue(forKey: droneID)
-        supervisors[droneID]?.updateBenchmarkDiagnostics(nil)
-        fleetScheduler.invalidateBenchmark(droneId: droneID)
-        Task { [weak self] in
-            await self?.flushPendingBenchmarkInvalidation(for: droneID)
+            benchmarks.removeValue(forKey: droneID)
         }
     }
 
-    private func flushPendingBenchmarkInvalidation(for droneID: UUID) async {
-        let targetEpoch = invalidationEpochs[droneID] ?? 0
-        guard (appliedInvalidationEpochs[droneID] ?? 0) < targetEpoch else { return }
-        await benchmarkCache.invalidateOnReconnect(droneId: droneID)
-        appliedInvalidationEpochs[droneID] = max(appliedInvalidationEpochs[droneID] ?? 0, targetEpoch)
+    func setBenchmarkStatus(_ status: DroneBenchmarkStatus, for droneID: UUID) {
+        benchmarkStatuses[droneID] = status
+        diagnostics[droneID]?.benchmarkStatus = status
     }
 }
 
@@ -1142,9 +1015,7 @@ extension DroneStore {
         let isNewConnection = previousGeneration != generation
         if isNewConnection {
             connectedGenerations[id] = generation
-            if previousGeneration != nil || benchmarkGenerations[id] != generation {
-                markBenchmarkInvalidatedOnReconnect(for: id)
-            }
+            handleBenchmarkOnConnect(for: id, generation: generation)
             applyPeerCapabilityHints(peer.hello.capabilities, for: id)
             machineStatuses[id] = supervisor.machineStatus
             activeJobIDs[id] = supervisor.activeJobId
@@ -1155,7 +1026,7 @@ extension DroneStore {
     }
 
     private func handleDroneDisconnected(id: UUID) {
-        markBenchmarkInvalidatedOnReconnect(for: id)
+        handleBenchmarkOnDisconnect(for: id)
         machineStatuses.removeValue(forKey: id)
         activeJobIDs.removeValue(forKey: id)
         fleetScheduler.removeNode(droneId: id)
@@ -1294,6 +1165,7 @@ extension DroneStore {
         archiveData.reserveCapacity(min(artifact.byteCount, 1_048_576))
         var offset: UInt64 = 0
         let maxIterations = (effectiveMaxBytes / effectiveChunkBytes) + 2
+        let fetchStart = ContinuousClock.now
 
         for _ in 0 ..< maxIterations {
             try Task.checkCancellation()
@@ -1307,6 +1179,11 @@ extension DroneStore {
             offset += UInt64(page.data.count)
             if !page.truncated { break }
         }
+
+        let fetchElapsed = fetchStart.duration(to: .now)
+        let fetchSeconds = Double(fetchElapsed.components.seconds)
+            + Double(fetchElapsed.components.attoseconds) / 1e18
+        await recordPassiveTransfer(bytes: archiveData.count, elapsedSeconds: fetchSeconds, for: droneID)
 
         guard archiveData.count == artifact.byteCount else {
             throw DroneFleetOffloadError.harvestSizeMismatch(expected: artifact.byteCount, actual: archiveData.count)

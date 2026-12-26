@@ -13,6 +13,8 @@ xcrun swiftc \
   -o "$BUILD_DIR/DroneWorkerProof" \
   "$APPLE_ROOT/Sources/Shared/DroneProtocol.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneSessionResume.swift" \
+  "$APPLE_ROOT/Sources/Shared/DronePriorityMux.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneBinaryV2Codec.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneSecureChannel.swift" \
   "$APPLE_ROOT/Sources/Shared/DronePairing.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneLANTransport.swift" \
@@ -42,6 +44,7 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Shared/DroneToolProtocol.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneGitBundleSync.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneThroughputBenchmark.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneBenchmarkCache.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneFleetScheduler.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneToolClient.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneAgentDriver.swift" \
@@ -55,6 +58,7 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/DroneSupport/"*.swift \
   "$APPLE_ROOT/Sources/Drone/JobEngine/"*.swift \
   "$APPLE_ROOT/Sources/Droned/DroneWorkerPairings.swift" \
+  "$APPLE_ROOT/Sources/Droned/DroneWorkerFlowControl.swift" \
   "$APPLE_ROOT/Sources/Droned/DroneWorkerInboundDispatcher.swift" \
   "$APPLE_ROOT/Sources/Droned/DroneWorkerSessionResume.swift" \
   "$APPLE_ROOT/Sources/Droned/DroneWorkerService.swift" \

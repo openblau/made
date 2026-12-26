@@ -36,12 +36,18 @@ enum DroneProtocol {
     static let toolsV1Capability = "tools.v1"
     static let toolsV2Capability = "tools.v2"
     static let sessionResumeCapability = DroneSessionResumeConstants.capability
+    static let muxCapability = "mux.v1"
+    static let flowCapability = "flow.v1"
+    static let binaryV2Capability = "binary.v2"
     static let supportedCapabilities: [String] = [
         "terminal.v1",
         "terminal.v2",
         "tools.v1",
         "tools.v2",
         "binary.v1",
+        "binary.v2",
+        "mux.v1",
+        "flow.v1",
         "fleet.v1",
         "leases.v1",
         "pipe.v1",
@@ -315,6 +321,7 @@ enum DroneMessageKind: String, Codable, Sendable {
     case workingDirectoryReport
     case ack
     case heartbeat
+    case windowUpdate
     case error
     case toolRead
     case toolReadResult
@@ -378,6 +385,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case error(DroneErrorBody)
         case heartbeat(DroneHeartbeatBody)
         case keepalive(DroneKeepaliveBody)
+        case windowUpdate(DroneWindowUpdateBody)
         case toolRead(DroneToolReadRequest)
         case toolReadResult(DroneToolReadResult)
         case toolEdit(DroneToolEditRequest)
@@ -485,6 +493,8 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
                 let keepaliveContainer = try container.nestedContainer(keyedBy: DroneKeepaliveBody.CodingKeys.self, forKey: .body)
                 body = keepaliveContainer.allKeys.isEmpty ? .empty : .keepalive(try container.decode(DroneKeepaliveBody.self, forKey: .body))
             }
+        case .windowUpdate:
+            body = .windowUpdate(try container.decode(DroneWindowUpdateBody.self, forKey: .body))
         case .toolAttached:
             let attachedContainer = try container.nestedContainer(keyedBy: DroneToolAttachedBody.CodingKeys.self, forKey: .body)
             body = attachedContainer.allKeys.isEmpty ? .empty : .toolAttached(try container.decode(DroneToolAttachedBody.self, forKey: .body))
@@ -517,6 +527,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case .error(let value): try container.encode(value, forKey: .body)
         case .heartbeat(let value): try container.encode(value, forKey: .body)
         case .keepalive(let value): try container.encode(value, forKey: .body)
+        case .windowUpdate(let value): try container.encode(value, forKey: .body)
         case .toolRead(let value): try container.encode(value, forKey: .body)
         case .toolReadResult(let value): try container.encode(value, forKey: .body)
         case .toolEdit(let value): try container.encode(value, forKey: .body)
@@ -626,6 +637,8 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
             default:
                 throw DroneProtocolError.malformedMessage
             }
+        case .windowUpdate:
+            try validateWindowUpdate()
         case .error:
             guard case .error(let value) = body,
                   !value.code.isEmpty,
@@ -809,7 +822,7 @@ enum DroneProtocolCodec {
 
         case (.input, .input(let body)):
             guard let requestID = envelope.requestID, let sessionID = envelope.sessionID else { return nil }
-            var out = Data(capacity: 36 + body.data.count)
+            var out = Data(capacity: (body.offset == nil ? 36 : 44) + body.data.count)
             out.append(binaryFrameMagic)
             out.append(BinaryKind.input.rawValue)
             out.append(body.offset == nil ? 0 : 1)

@@ -11,6 +11,8 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
     /// Dynamically populated from the authenticated peer's negotiated `DroneHello.capabilities`.
     nonisolated let capabilities: Set<String>
     nonisolated let takesPipeInputAhead: Bool
+    nonisolated let usesFlowControl: Bool
+    nonisolated var recommendedBulkChunkBytes: Int { connection.recommendedBulkChunkBytes }
 
     private var isClosed = false
     private let connection: any DroneConnection
@@ -18,6 +20,8 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
     private let pendingRequests = PendingTerminalRequestTable()
     private let toolRequests = ToolRequestRegistry()
     private let inboundMailbox: DroneEnvelopeMailbox
+    private let creditReplenisher: FlowCreditReplenisher
+    private var onPassiveObservation: (@Sendable (Double?, Double?) -> Void)?
 
     private struct Subscription {
         let token = UUID()
@@ -44,9 +48,19 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
     }
     private var resizeOperations: [UUID: ResizeOperation] = [:]
     private var flow = DronePipeFlow()
-    private var flowWaiters: [CheckedContinuation<Void, Never>] = []
+    private var flowWaiters: [(id: UUID, continuation: CheckedContinuation<Void, any Error>)] = []
     /// Where each pipe's unanswered pieces start.
     private var unanswered: [UUID: Set<UInt64>] = [:]
+    /// Per-pipe stdin consumption state decoupled from network `flow` under `flow.v1`.
+    private struct PipeStdinState {
+        var availableCredits = DroneLimits.maxPipeWindowBytes
+        var consumedOffset: UInt64 = 0
+        var lastAckedOutputOffset: UInt64 = 0
+        var closedError: (any Error)?
+        var creditWaiters: [(id: UUID, continuation: CheckedContinuation<Void, any Error>)] = []
+        var consumeWaiters: [(id: UUID, targetOffset: UInt64, continuation: CheckedContinuation<Void, any Error>)] = []
+    }
+    private var pipeStdinStates: [UUID: PipeStdinState] = [:]
 
     init(
         droneID: UUID,
@@ -61,12 +75,24 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
         self.capabilities = peerCapabilities
         self.takesPipeInputAhead = peerCapabilities.contains(DroneProtocol.pipeWindowCapability)
         self.tracksResumedEarlyOutput = connection.peer.hello.sessionResumed == true
+        let flowEnabled = peerCapabilities.contains(DroneProtocol.flowCapability)
+        self.usesFlowControl = flowEnabled
         self.connection = connection
         self.defaultRequestTimeout = requestTimeout
+        self.creditReplenisher = FlowCreditReplenisher(enabled: flowEnabled, connection: connection)
         self.inboundMailbox = DroneEnvelopeMailbox(capacity: mailboxCapacity)
         self.inboundMailbox.start { [weak self] envelope in
             await self?.handle(envelope)
         }
+    }
+
+    func setOnPassiveObservation(_ handler: (@Sendable (Double?, Double?) -> Void)?) {
+        onPassiveObservation = handler
+    }
+
+    /// Exposed for unit/proof tests to observe decoupled network `DronePipeFlow` metrics.
+    func pipeFlowSnapshot() -> (limit: Int, inFlight: Int, ewmaRTTSeconds: Double?) {
+        (flow.limit, flow.inFlight, flow.ewmaRTTSeconds)
     }
 
     deinit {
@@ -249,7 +275,7 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
         }
         let registry = toolRequests
         let entryID = UUID()
-        let (stream, continuation) = AsyncThrowingStream<DroneEnvelope, any Error>.makeStream()
+        let (rawStream, continuation) = AsyncThrowingStream<DroneEnvelope, any Error>.makeStream()
         guard registry.register(
             entryID: entryID,
             requestID: requestID,
@@ -259,12 +285,15 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
             continuation.finish(throwing: DroneTransportError.disconnected)
             throw DroneTransportError.disconnected
         }
+        let replenisher = creditReplenisher
+        let trackedToolID = correlatedOriginalID ?? requestID
         continuation.onTermination = { _ in
             registry.unregister(
                 entryID: entryID,
                 requestID: requestID,
                 secondaryRequestID: correlatedOriginalID
             )
+            replenisher.clearTool(trackedToolID)
         }
         do {
             try await connection.send(request)
@@ -274,10 +303,33 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
                 requestID: requestID,
                 secondaryRequestID: correlatedOriginalID
             )
+            replenisher.clearTool(trackedToolID)
             continuation.finish(throwing: error)
             throw error
         }
-        return stream
+        guard usesFlowControl else { return rawStream }
+        // Pull-driven credit replenishment: `.windowUpdate(scope: .toolOutput)` is
+        // sent only as the consumer actively iterates chunks, providing strict
+        // slow-reader isolation so a stalled tool reader cannot starve siblings.
+        let pullIterator = ToolOutputPullIterator(
+            stream: rawStream,
+            primaryRequestID: requestID,
+            secondaryRequestID: correlatedOriginalID,
+            replenisher: replenisher,
+            onCancel: {
+                registry.unregister(
+                    entryID: entryID,
+                    requestID: requestID,
+                    secondaryRequestID: correlatedOriginalID
+                )
+                replenisher.clearTool(requestID)
+                if let correlatedOriginalID { replenisher.clearTool(correlatedOriginalID) }
+                continuation.finish()
+            }
+        )
+        return AsyncThrowingStream<DroneEnvelope, any Error>(unfolding: {
+            try await pullIterator.next()
+        })
     }
 
     func setOutputHandler(
@@ -303,6 +355,10 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
 
     func handle(_ envelope: DroneEnvelope) {
         guard !isClosed else { return }
+        if envelope.kind == .windowUpdate, case .windowUpdate(let update) = envelope.body {
+            handleWindowUpdate(update, sessionID: envelope.sessionID)
+            return
+        }
         if envelope.kind.isTool, let requestID = envelope.requestID {
             let terminal: Bool = switch envelope.kind {
             case .toolAccepted, .toolAttached, .toolOutput:
@@ -311,7 +367,13 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
                 true
             }
             if toolRequests.deliver(envelope, for: requestID, finishAfterDelivery: terminal) {
+                if envelope.kind == .toolOutput, case .toolOutput(let output) = envelope.body {
+                    creditReplenisher.recordToolReceived(requestID: requestID, bytes: output.data.count)
+                }
                 return
+            }
+            if envelope.kind == .toolOutput, case .toolOutput(let output) = envelope.body {
+                creditReplenisher.recordDroppedConnectionBytes(output.data.count)
             }
         }
         if envelope.kind == .error, let requestID = envelope.requestID,
@@ -324,7 +386,11 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
                     deliverSubscribedOutput(output, sessionID: sessionID)
                 } else if tracksResumedEarlyOutput {
                     bufferResumedOutput(output, sessionID: sessionID.rawValue)
+                } else {
+                    creditReplenisher.recordDroppedConnectionBytes(output.data.count)
                 }
+            } else {
+                creditReplenisher.recordDroppedConnectionBytes(output.data.count)
             }
             return
         }
@@ -362,56 +428,278 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
     ) async throws {
         guard !isClosed else { throw DroneTransportError.disconnected }
         subscriptions[id] = Subscription(generation: 0) { handler($0); return false }
+        var state = pipeStdinStates[id] ?? PipeStdinState()
+        state.lastAckedOutputOffset = cursor.offset
+        state.closedError = nil
+        pipeStdinStates[id] = state
         drainPendingResumedOutputs(for: DroneSessionID(rawValue: id))
         _ = try await request(kind: .attach, sessionID: DroneSessionID(rawValue: id), body: .attach(cursor.attachBody))
     }
 
     /// Returns once the program has taken `data`.
+    /// Under `flow.v1`, network delivery `.ack` immediately feeds `DronePipeFlow`
+    /// RTT/BDP tracking and releases connection-wide pipeline slots, while child
+    /// stdin drain is tracked independently via per-pipe `.windowUpdate(.pipeInput)`.
     func sendPipeInput(_ data: Data, at offset: UInt64, to id: UUID) async throws {
+        guard !isClosed else { throw DroneTransportError.disconnected }
+        try Task.checkCancellation()
         unanswered[id, default: []].insert(offset)
         defer {
             unanswered[id]?.remove(offset)
             if unanswered[id]?.isEmpty == true { unanswered[id] = nil }
             wakeSenders()
         }
+
+        if usesFlowControl {
+            try await waitForPipeStdinCredit(data.count, offset: offset, pipeID: id)
+        }
+
         // The Drone answers a pipe's pieces in order. Its first one always goes,
         // or later pieces could use up the limit while the Drone waits for it.
         while !flow.allows(data.count), unanswered[id]?.min() != offset, !isClosed {
-            await withCheckedContinuation { flowWaiters.append($0) }
+            try await waitForFlowSlot()
         }
+        guard !isClosed else { throw DroneTransportError.disconnected }
+
         let sent = ProcessInfo.processInfo.systemUptime
         flow.send(data.count, now: sent)
         do {
             _ = try await request(
-                kind: .input, sessionID: DroneSessionID(rawValue: id), body: .input(DroneInputBody(data: data, offset: offset))
+                kind: .input,
+                sessionID: DroneSessionID(rawValue: id),
+                body: .input(DroneInputBody(data: data, offset: offset))
             )
-            flow.answered(data.count, sent: sent, now: ProcessInfo.processInfo.systemUptime)
+            let now = ProcessInfo.processInfo.systemUptime
+            let measuredSpeed = flow.answered(data.count, sent: sent, now: now)
+            wakeSenders()
+            if data.count > DronePipeFlow.alwaysAllowed {
+                let rttSeconds = max(now - sent, 0.000_1)
+                connection.recordPassiveRTT(rttSeconds, throughputBytesPerSec: measuredSpeed)
+                let throughputMbps = measuredSpeed.map { ($0 * 8.0) / 1_000_000.0 }
+                onPassiveObservation?(rttSeconds * 1_000.0, throughputMbps)
+            }
         } catch {
             flow.lost(data.count)
+            if usesFlowControl {
+                restorePipeStdinCredit(data.count, pipeID: id)
+            }
+            wakeSenders()
             throw error
         }
+
+        if usesFlowControl {
+            let endOffset = offset &+ UInt64(data.count)
+            try await waitForPipeStdinConsumed(through: endOffset, pipeID: id)
+        }
+    }
+
+    private func waitForFlowSlot() async throws {
+        try Task.checkCancellation()
+        let waiterID = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                if isClosed {
+                    continuation.resume(throwing: DroneTransportError.disconnected)
+                    return
+                }
+                if Task.isCancelled {
+                    continuation.resume(throwing: CancellationError())
+                    return
+                }
+                flowWaiters.append((waiterID, continuation))
+            }
+        } onCancel: {
+            Task { await self.cancelFlowWaiter(waiterID) }
+        }
+    }
+
+    private func cancelFlowWaiter(_ waiterID: UUID) {
+        guard let index = flowWaiters.firstIndex(where: { $0.id == waiterID }) else { return }
+        flowWaiters.remove(at: index).continuation.resume(throwing: CancellationError())
+    }
+
+    private func waitForPipeStdinCredit(_ bytes: Int, offset: UInt64, pipeID: UUID) async throws {
+        while !isClosed {
+            try Task.checkCancellation()
+            var state = pipeStdinStates[pipeID] ?? PipeStdinState()
+            if let error = state.closedError { throw error }
+            if state.availableCredits >= bytes || unanswered[pipeID]?.min() == offset {
+                state.availableCredits = max(0, state.availableCredits - bytes)
+                pipeStdinStates[pipeID] = state
+                return
+            }
+            pipeStdinStates[pipeID] = state
+            let waiterID = UUID()
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                    if isClosed {
+                        continuation.resume(throwing: DroneTransportError.disconnected)
+                        return
+                    }
+                    if Task.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    var current = pipeStdinStates[pipeID] ?? PipeStdinState()
+                    if let error = current.closedError {
+                        continuation.resume(throwing: error)
+                        return
+                    }
+                    if current.availableCredits >= bytes || unanswered[pipeID]?.min() == offset {
+                        continuation.resume()
+                        return
+                    }
+                    current.creditWaiters.append((waiterID, continuation))
+                    pipeStdinStates[pipeID] = current
+                }
+            } onCancel: {
+                Task { await self.cancelPipeCreditWaiter(waiterID, pipeID: pipeID) }
+            }
+        }
+        throw DroneTransportError.disconnected
+    }
+
+    private func restorePipeStdinCredit(_ bytes: Int, pipeID: UUID) {
+        guard var state = pipeStdinStates[pipeID] else { return }
+        state.availableCredits = min(DroneLimits.maxPipeWindowBytes * 2, state.availableCredits + bytes)
+        let toWake = state.creditWaiters
+        state.creditWaiters.removeAll()
+        pipeStdinStates[pipeID] = state
+        for waiter in toWake { waiter.continuation.resume() }
+    }
+
+    private func cancelPipeCreditWaiter(_ waiterID: UUID, pipeID: UUID) {
+        guard var state = pipeStdinStates[pipeID],
+              let index = state.creditWaiters.firstIndex(where: { $0.id == waiterID })
+        else { return }
+        let waiter = state.creditWaiters.remove(at: index)
+        pipeStdinStates[pipeID] = state
+        waiter.continuation.resume(throwing: CancellationError())
+    }
+
+    private func waitForPipeStdinConsumed(through targetOffset: UInt64, pipeID: UUID) async throws {
+        while !isClosed {
+            try Task.checkCancellation()
+            let state = pipeStdinStates[pipeID] ?? PipeStdinState()
+            if state.consumedOffset >= targetOffset { return }
+            if let error = state.closedError { throw error }
+            let waiterID = UUID()
+            try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                    if isClosed {
+                        continuation.resume(throwing: DroneTransportError.disconnected)
+                        return
+                    }
+                    if Task.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return
+                    }
+                    var current = pipeStdinStates[pipeID] ?? PipeStdinState()
+                    if current.consumedOffset >= targetOffset {
+                        continuation.resume()
+                        return
+                    }
+                    if let error = current.closedError {
+                        continuation.resume(throwing: error)
+                        return
+                    }
+                    current.consumeWaiters.append((waiterID, targetOffset, continuation))
+                    pipeStdinStates[pipeID] = current
+                }
+            } onCancel: {
+                Task { await self.cancelPipeConsumeWaiter(waiterID, pipeID: pipeID) }
+            }
+        }
+        throw DroneTransportError.disconnected
+    }
+
+    private func cancelPipeConsumeWaiter(_ waiterID: UUID, pipeID: UUID) {
+        guard var state = pipeStdinStates[pipeID],
+              let index = state.consumeWaiters.firstIndex(where: { $0.id == waiterID })
+        else { return }
+        let waiter = state.consumeWaiters.remove(at: index)
+        pipeStdinStates[pipeID] = state
+        waiter.continuation.resume(throwing: CancellationError())
+    }
+
+    private func handleWindowUpdate(_ update: DroneWindowUpdateBody, sessionID: DroneSessionID?) {
+        guard update.scope == .pipeInput, let rawID = sessionID?.rawValue else { return }
+        var state = pipeStdinStates[rawID] ?? PipeStdinState()
+        state.availableCredits = min(
+            DroneLimits.maxPipeWindowBytes * 2,
+            state.availableCredits + Int(update.creditBytes)
+        )
+        if let consumed = update.consumedOffset {
+            state.consumedOffset = max(state.consumedOffset, consumed)
+        }
+        let creditWaiters = state.creditWaiters
+        state.creditWaiters.removeAll()
+        var wokenConsumers: [CheckedContinuation<Void, any Error>] = []
+        state.consumeWaiters.removeAll { waiter in
+            if state.consumedOffset >= waiter.targetOffset {
+                wokenConsumers.append(waiter.continuation)
+                return true
+            }
+            return false
+        }
+        pipeStdinStates[rawID] = state
+        for waiter in creditWaiters { waiter.continuation.resume() }
+        for continuation in wokenConsumers { continuation.resume() }
+    }
+
+    private func failPipeStdinWaiters(for pipeID: UUID, error: any Error) {
+        guard var state = pipeStdinStates[pipeID] else { return }
+        if state.closedError == nil { state.closedError = error }
+        let creditWaiters = state.creditWaiters
+        let consumeWaiters = state.consumeWaiters
+        state.creditWaiters.removeAll()
+        state.consumeWaiters.removeAll()
+        pipeStdinStates[pipeID] = state
+        for waiter in creditWaiters { waiter.continuation.resume(throwing: error) }
+        for waiter in consumeWaiters { waiter.continuation.resume(throwing: error) }
     }
 
     private func wakeSenders() {
         let waiting = flowWaiters
         flowWaiters.removeAll()
-        waiting.forEach { $0.resume() }
+        if isClosed {
+            waiting.forEach { $0.continuation.resume(throwing: DroneTransportError.disconnected) }
+        } else {
+            waiting.forEach { $0.continuation.resume() }
+        }
     }
 
     func acknowledgePipe(_ id: UUID, through cursor: DroneTerminalCursor) async {
         guard let token = subscriptions[id]?.token else { return }
+        if usesFlowControl {
+            var state = pipeStdinStates[id] ?? PipeStdinState()
+            if cursor.offset > state.lastAckedOutputOffset {
+                let delta = Int(min(cursor.offset - state.lastAckedOutputOffset, UInt64(Int.max)))
+                state.lastAckedOutputOffset = cursor.offset
+                pipeStdinStates[id] = state
+                creditReplenisher.recordSessionConsumed(sessionID: id, bytes: delta, flush: true)
+            }
+        }
         await sendAcknowledge(cursor, sessionID: DroneSessionID(rawValue: id), token: token)
     }
 
     func closePipe(_ id: UUID) async throws {
         subscriptions.removeValue(forKey: id)
+        creditReplenisher.clearSession(id)
+        failPipeStdinWaiters(for: id, error: DroneTransportError.disconnected)
+        pipeStdinStates.removeValue(forKey: id)
         _ = try await request(kind: .close, sessionID: DroneSessionID(rawValue: id))
     }
 
     func closeRequests() {
         isClosed = true
         inboundMailbox.close()
+        creditReplenisher.close()
         wakeSenders()
+        for pipeID in Array(pipeStdinStates.keys) {
+            failPipeStdinWaiters(for: pipeID, error: DroneTransportError.disconnected)
+        }
+        pipeStdinStates.removeAll()
         for subscription in subscriptions.values {
             subscription.ackFlushTask?.cancel()
         }
@@ -441,43 +729,61 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
     }
 
     private func deliverSubscribedOutput(_ output: DroneOutputBody, sessionID: DroneSessionID) {
-        guard var subscription = subscriptions[sessionID.rawValue], subscription.handler(output) else { return }
-        let cursor = DroneTerminalCursor(output: output)
-        if let existing = subscription.pendingAckCursor {
-            if cursor.sequence >= existing.sequence {
+        guard var subscription = subscriptions[sessionID.rawValue] else { return }
+        let consumedByTerminal = subscription.handler(output)
+        if consumedByTerminal {
+            creditReplenisher.recordSessionConsumed(
+                sessionID: sessionID.rawValue,
+                bytes: output.data.count,
+                flush: output.isFinal
+            )
+            let cursor = DroneTerminalCursor(output: output)
+            if let existing = subscription.pendingAckCursor {
+                if cursor.sequence >= existing.sequence {
+                    subscription.pendingAckCursor = cursor
+                }
+            } else {
                 subscription.pendingAckCursor = cursor
             }
-        } else {
-            subscription.pendingAckCursor = cursor
-        }
-        subscription.unackedChunks += 1
-        subscription.unackedBytes += output.data.count
-        let shouldFlushNow = output.isFinal
-            || subscription.unackedChunks >= Self.ackChunkBatchSize
-            || subscription.unackedBytes >= Self.ackByteBatchSize
-        if shouldFlushNow {
-            subscription.ackFlushTask?.cancel()
-            subscription.ackFlushTask = nil
-            let token = subscription.token
-            let cursorToSend = subscription.pendingAckCursor
-            subscription.pendingAckCursor = nil
-            subscription.unackedChunks = 0
-            subscription.unackedBytes = 0
-            subscriptions[sessionID.rawValue] = subscription
-            if let cursorToSend {
-                Task { await self.sendAcknowledge(cursorToSend, sessionID: sessionID, token: token) }
-            }
-        } else {
-            if subscription.ackFlushTask == nil {
-                let rawID = sessionID.rawValue
+            subscription.unackedChunks += 1
+            subscription.unackedBytes += output.data.count
+            let shouldFlushNow = output.isFinal
+                || subscription.unackedChunks >= Self.ackChunkBatchSize
+                || subscription.unackedBytes >= Self.ackByteBatchSize
+            if shouldFlushNow {
+                subscription.ackFlushTask?.cancel()
+                subscription.ackFlushTask = nil
                 let token = subscription.token
-                subscription.ackFlushTask = Task { [weak self] in
-                    try? await Task.sleep(for: Self.ackFlushDelay)
-                    guard !Task.isCancelled else { return }
-                    await self?.flushPendingAck(for: rawID, expectedToken: token)
+                let cursorToSend = subscription.pendingAckCursor
+                subscription.pendingAckCursor = nil
+                subscription.unackedChunks = 0
+                subscription.unackedBytes = 0
+                subscriptions[sessionID.rawValue] = subscription
+                if let cursorToSend {
+                    Task { await self.sendAcknowledge(cursorToSend, sessionID: sessionID, token: token) }
                 }
+            } else {
+                if subscription.ackFlushTask == nil {
+                    let rawID = sessionID.rawValue
+                    let token = subscription.token
+                    subscription.ackFlushTask = Task { [weak self] in
+                        try? await Task.sleep(for: Self.ackFlushDelay)
+                        guard !Task.isCancelled else { return }
+                        await self?.flushPendingAck(for: rawID, expectedToken: token)
+                    }
+                }
+                subscriptions[sessionID.rawValue] = subscription
             }
-            subscriptions[sessionID.rawValue] = subscription
+        } else {
+            creditReplenisher.recordSessionReceived(sessionID: sessionID.rawValue, bytes: output.data.count)
+            if output.isFinal {
+                // Pipe stdout reached EOF: fail any stdin consumption waiters whose
+                // child exited without draining remaining buffered stdin.
+                failPipeStdinWaiters(
+                    for: sessionID.rawValue,
+                    error: DroneRemoteTerminalError.remote(code: "invalidState")
+                )
+            }
         }
     }
 
@@ -924,5 +1230,241 @@ private final class ToolRequestRegistry: @unchecked Sendable {
         for entry in uniqueEntries {
             entry.continuation.finish(throwing: error)
         }
+    }
+}
+
+/// Lock-protected receiver-side `flow.v1` credit replenisher batching `.windowUpdate`
+/// frames across PTY, pipe, and pull-driven `toolOutput` streams without actor hops.
+private final class FlowCreditReplenisher: @unchecked Sendable {
+    private static let streamThresholdBytes = 256 * 1_024
+    private static let connectionThresholdBytes = 1 * 1_048_576
+
+    private let enabled: Bool
+    private let connection: any DroneConnection
+    private let lock = NSLock()
+    private var closed = false
+    private var connectionPendingBytes = 0
+    private var sessionPendingBytes: [UUID: Int] = [:]
+    private var unreadSessionBytes: [UUID: Int] = [:]
+    private var toolPendingBytes: [UUID: Int] = [:]
+    private var unreadToolBytes: [UUID: Int] = [:]
+
+    init(enabled: Bool, connection: any DroneConnection) {
+        self.enabled = enabled
+        self.connection = connection
+    }
+
+    func recordSessionReceived(sessionID: UUID, bytes: Int) {
+        guard enabled, bytes > 0 else { return }
+        lock.withLock {
+            guard !closed else { return }
+            unreadSessionBytes[sessionID, default: 0] += bytes
+        }
+    }
+
+    func recordToolReceived(requestID: UUID, bytes: Int) {
+        guard enabled, bytes > 0 else { return }
+        lock.withLock {
+            guard !closed else { return }
+            unreadToolBytes[requestID, default: 0] += bytes
+        }
+    }
+
+    func recordDroppedConnectionBytes(_ bytes: Int) {
+        guard enabled, bytes > 0 else { return }
+        let updates: [DroneEnvelope] = lock.withLock {
+            guard !closed else { return [] }
+            connectionPendingBytes += bytes
+            guard connectionPendingBytes >= Self.streamThresholdBytes else { return [] }
+            let connBytes = connectionPendingBytes
+            connectionPendingBytes = 0
+            return [Self.makeUpdate(scope: .connection, bytes: connBytes)]
+        }
+        emit(updates)
+    }
+
+    func recordSessionConsumed(sessionID: UUID, bytes: Int, flush: Bool = false) {
+        guard enabled, bytes > 0 else { return }
+        let updates: [DroneEnvelope] = lock.withLock {
+            guard !closed else { return [] }
+            if let unread = unreadSessionBytes[sessionID] {
+                unreadSessionBytes[sessionID] = max(0, unread - bytes)
+            }
+            sessionPendingBytes[sessionID, default: 0] += bytes
+            connectionPendingBytes += bytes
+            var out: [DroneEnvelope] = []
+            let streamBytes = sessionPendingBytes[sessionID] ?? 0
+            if streamBytes >= Self.streamThresholdBytes || (flush && streamBytes > 0) {
+                sessionPendingBytes[sessionID] = 0
+                out.append(Self.makeUpdate(scope: .sessionOutput, bytes: streamBytes, sessionID: sessionID))
+            }
+            if connectionPendingBytes >= Self.connectionThresholdBytes
+                || (flush && connectionPendingBytes >= Self.streamThresholdBytes) {
+                let connBytes = connectionPendingBytes
+                connectionPendingBytes = 0
+                out.append(Self.makeUpdate(scope: .connection, bytes: connBytes))
+            }
+            return out
+        }
+        emit(updates)
+    }
+
+    func recordToolConsumed(requestID: UUID, bytes: Int, flush: Bool = false) {
+        guard enabled, bytes > 0 else { return }
+        let updates: [DroneEnvelope] = lock.withLock {
+            guard !closed else { return [] }
+            if let unread = unreadToolBytes[requestID] {
+                unreadToolBytes[requestID] = max(0, unread - bytes)
+            }
+            toolPendingBytes[requestID, default: 0] += bytes
+            connectionPendingBytes += bytes
+            var out: [DroneEnvelope] = []
+            let streamBytes = toolPendingBytes[requestID] ?? 0
+            if streamBytes >= Self.streamThresholdBytes || (flush && streamBytes > 0) {
+                toolPendingBytes[requestID] = 0
+                out.append(Self.makeUpdate(scope: .toolOutput, bytes: streamBytes, requestID: requestID))
+            }
+            if connectionPendingBytes >= Self.connectionThresholdBytes
+                || (flush && connectionPendingBytes >= Self.streamThresholdBytes) {
+                let connBytes = connectionPendingBytes
+                connectionPendingBytes = 0
+                out.append(Self.makeUpdate(scope: .connection, bytes: connBytes))
+            }
+            return out
+        }
+        emit(updates)
+    }
+
+    func clearSession(_ sessionID: UUID) {
+        let updates: [DroneEnvelope] = lock.withLock {
+            _ = sessionPendingBytes.removeValue(forKey: sessionID)
+            let unread = unreadSessionBytes.removeValue(forKey: sessionID) ?? 0
+            connectionPendingBytes += unread
+            guard !closed, connectionPendingBytes >= Self.streamThresholdBytes else { return [] }
+            let connBytes = connectionPendingBytes
+            connectionPendingBytes = 0
+            return [Self.makeUpdate(scope: .connection, bytes: connBytes)]
+        }
+        emit(updates)
+    }
+
+    func clearTool(_ requestID: UUID) {
+        let updates: [DroneEnvelope] = lock.withLock {
+            _ = toolPendingBytes.removeValue(forKey: requestID)
+            let unread = unreadToolBytes.removeValue(forKey: requestID) ?? 0
+            connectionPendingBytes += unread
+            guard !closed, connectionPendingBytes >= Self.streamThresholdBytes else { return [] }
+            let connBytes = connectionPendingBytes
+            connectionPendingBytes = 0
+            return [Self.makeUpdate(scope: .connection, bytes: connBytes)]
+        }
+        emit(updates)
+    }
+
+    func close() {
+        lock.withLock {
+            closed = true
+            connectionPendingBytes = 0
+            sessionPendingBytes.removeAll()
+            unreadSessionBytes.removeAll()
+            toolPendingBytes.removeAll()
+            unreadToolBytes.removeAll()
+        }
+    }
+
+    private func emit(_ updates: [DroneEnvelope]) {
+        guard !updates.isEmpty else { return }
+        let conn = connection
+        Task {
+            for envelope in updates {
+                try? await conn.send(envelope)
+            }
+        }
+    }
+
+    private static func makeUpdate(
+        scope: DroneFlowStreamScope,
+        bytes: Int,
+        sessionID: UUID? = nil,
+        requestID: UUID? = nil
+    ) -> DroneEnvelope {
+        let credit = UInt32(min(max(1, bytes), Int(DroneWindowUpdateBody.maxCreditIncrement)))
+        return DroneEnvelope(
+            kind: .windowUpdate,
+            requestID: requestID,
+            sessionID: sessionID.map(DroneSessionID.init(rawValue:)),
+            body: .windowUpdate(DroneWindowUpdateBody(scope: scope, creditBytes: credit))
+        )
+    }
+}
+
+/// Pull-driven consumer wrapper for `.toolOutput` streams under `flow.v1`.
+/// Replenishes stream and connection credits only when the caller pulls the
+/// next envelope, guaranteeing strict slow-reader isolation and synchronous
+/// cleanup on cancellation or stream deallocation.
+private final class ToolOutputPullIterator: @unchecked Sendable {
+    private var iterator: AsyncThrowingStream<DroneEnvelope, any Error>.AsyncIterator
+    private let primaryRequestID: UUID
+    private let secondaryRequestID: UUID?
+    private let replenisher: FlowCreditReplenisher
+    private let cancelLock = NSLock()
+    private var cancelled = false
+    private let onCancel: @Sendable () -> Void
+
+    init(
+        stream: AsyncThrowingStream<DroneEnvelope, any Error>,
+        primaryRequestID: UUID,
+        secondaryRequestID: UUID?,
+        replenisher: FlowCreditReplenisher,
+        onCancel: @escaping @Sendable () -> Void
+    ) {
+        self.iterator = stream.makeAsyncIterator()
+        self.primaryRequestID = primaryRequestID
+        self.secondaryRequestID = secondaryRequestID
+        self.replenisher = replenisher
+        self.onCancel = onCancel
+    }
+
+    deinit {
+        cancelOnce()
+    }
+
+    func next() async throws -> DroneEnvelope? {
+        try await withTaskCancellationHandler {
+            do {
+                guard let envelope = try await iterator.next() else {
+                    clearAll()
+                    return nil
+                }
+                if envelope.kind == .toolOutput, case .toolOutput(let output) = envelope.body {
+                    replenisher.recordToolConsumed(
+                        requestID: envelope.requestID ?? primaryRequestID,
+                        bytes: output.data.count
+                    )
+                }
+                return envelope
+            } catch {
+                clearAll()
+                throw error
+            }
+        } onCancel: {
+            self.cancelOnce()
+        }
+    }
+
+    private func cancelOnce() {
+        let shouldRun = cancelLock.withLock { () -> Bool in
+            guard !cancelled else { return false }
+            cancelled = true
+            return true
+        }
+        if shouldRun {
+            onCancel()
+        }
+    }
+
+    private func clearAll() {
+        replenisher.clearTool(primaryRequestID)
+        if let secondaryRequestID { replenisher.clearTool(secondaryRequestID) }
     }
 }

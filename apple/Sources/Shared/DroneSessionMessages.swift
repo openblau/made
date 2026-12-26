@@ -321,10 +321,20 @@ final class DroneProtocolCoder {
         return envelope
     }
 
-    func encodeNegotiated(_ envelope: DroneEnvelope, allowBinary: Bool) throws -> Data {
-        guard allowBinary else { return try encode(envelope) }
+    func encodeNegotiated(
+        _ envelope: DroneEnvelope,
+        allowBinary: Bool,
+        allowBinaryV2: Bool = false
+    ) throws -> Data {
+        guard allowBinary || allowBinaryV2 else { return try encode(envelope) }
         try envelope.validate()
-        if let binary = try DroneProtocolCodec.encodeBinaryIfSupported(envelope) {
+        if allowBinaryV2, let binaryV2 = DroneProtocolCodec.encodeBinaryV2IfSupported(envelope) {
+            guard binaryV2.count <= DroneLimits.maxEnvelopeBytes else {
+                throw DroneProtocolError.messageTooLarge
+            }
+            return binaryV2
+        }
+        if allowBinary, let binary = try DroneProtocolCodec.encodeBinaryIfSupported(envelope) {
             guard binary.count <= DroneLimits.maxEnvelopeBytes else {
                 throw DroneProtocolError.messageTooLarge
             }
@@ -337,12 +347,24 @@ final class DroneProtocolCoder {
         return data
     }
 
-    func decodeNegotiated(_ data: Data, allowBinary: Bool) throws -> DroneEnvelope {
+    func decodeNegotiated(
+        _ data: Data,
+        allowBinary: Bool,
+        allowBinaryV2: Bool = false
+    ) throws -> DroneEnvelope {
         guard !data.isEmpty else { throw DroneProtocolError.malformedMessage }
         guard data.count <= DroneLimits.maxEnvelopeBytes else {
             throw DroneProtocolError.messageTooLarge
         }
-        if allowBinary, data[data.startIndex] == DroneProtocolCodec.binaryFrameMagic {
+        let firstByte = data[data.startIndex]
+        if firstByte == DroneProtocolCodec.binaryV2FrameMagic {
+            guard allowBinaryV2 else { throw DroneProtocolError.malformedMessage }
+            let envelope = try DroneProtocolCodec.decodeBinaryV2(data)
+            try envelope.validate()
+            return envelope
+        }
+        if firstByte == DroneProtocolCodec.binaryFrameMagic {
+            guard allowBinary else { throw DroneProtocolError.malformedMessage }
             let envelope = try DroneProtocolCodec.decodeBinary(data)
             try envelope.validate()
             return envelope

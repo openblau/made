@@ -469,24 +469,50 @@ enum DroneFileSystem {
             return
         }
         guard errno == ENOENT else { throw DroneWorkerError.unsafeFile }
-        try FileManager.default.createDirectory(
-            at: url,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: Int(mode)]
-        )
+        try createDirectoryHierarchy(url, leafMode: mode, privateDirectory: privateDirectory)
         let createdFD = Darwin.open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard createdFD >= 0 else { throw DroneWorkerError.unsafeFile }
         defer { _ = Darwin.close(createdFD) }
         var createdInfo = stat()
         guard Darwin.fstat(createdFD, &createdInfo) == 0,
               (createdInfo.st_mode & S_IFMT) == S_IFDIR,
-              createdInfo.st_uid == getuid(),
-              Darwin.fchmod(createdFD, mode) == 0
+              createdInfo.st_uid == getuid()
         else { throw DroneWorkerError.unsafeFile }
-        if privateDirectory {
-            guard Darwin.fstat(createdFD, &createdInfo) == 0,
-                  createdInfo.st_mode & 0o077 == 0
+        if (createdInfo.st_mode & 0o7777) != mode {
+            guard Darwin.fchmod(createdFD, mode) == 0,
+                  Darwin.fstat(createdFD, &createdInfo) == 0
             else { throw DroneWorkerError.unsafeFile }
+        }
+        if privateDirectory {
+            guard createdInfo.st_mode & 0o077 == 0 else { throw DroneWorkerError.unsafeFile }
+        }
+    }
+
+    private static func createDirectoryHierarchy(
+        _ url: URL,
+        leafMode: mode_t,
+        privateDirectory: Bool
+    ) throws {
+        let standardized = url.standardizedFileURL
+        var missing: [URL] = []
+        var cursor = standardized
+        while cursor.path != "/", !cursor.path.isEmpty {
+            var info = stat()
+            if Darwin.lstat(cursor.path, &info) == 0 {
+                break
+            }
+            guard errno == ENOENT else { throw DroneWorkerError.unsafeFile }
+            missing.append(cursor)
+            let parent = cursor.deletingLastPathComponent()
+            if parent.path == cursor.path { break }
+            cursor = parent
+        }
+        for (offset, dir) in missing.reversed().enumerated() {
+            let isLeaf = offset == missing.count - 1
+            let dirMode: mode_t = (isLeaf || privateDirectory) ? leafMode : 0o755
+            if Darwin.mkdir(dir.path, dirMode) != 0, errno != EEXIST {
+                throw DroneWorkerError.unsafeFile
+            }
         }
     }
 

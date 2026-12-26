@@ -376,18 +376,27 @@ extension DroneWorkerService {
         if machineGate.finishJob(jobId: jobId) { broadcastMachineHeartbeat() }
     }
 
-    func send(_ envelope: DroneEnvelope, on connectionID: DroneConnectionID) async throws {
+    func send(
+        _ envelope: DroneEnvelope,
+        on connectionID: DroneConnectionID,
+        priority: DroneFramePriority? = nil
+    ) async throws {
         guard !stopping, let controller = pairings[connectionID], !revokedControllers.contains(controller) else {
             throw DroneProtocolError.disconnected
         }
         if !envelope.kind.isTool && !envelope.kind.isLeaseBroker
-            && envelope.kind != .error && envelope.kind != .heartbeat && envelope.kind != .benchmarkAck {
+            && envelope.kind != .error && envelope.kind != .heartbeat
+            && envelope.kind != .benchmarkAck && envelope.kind != .windowUpdate {
             let isAgent = envelope.sessionID.map { agentSessions[$0] != nil } ?? false
             let required: DroneControllerPermissions = (isAgent || envelope.kind == .harvestReady) ? .agent : .terminal
             guard controllerGrants[controller]?.contains(required) == true else { throw DroneProtocolError.disconnected }
         }
         try envelope.validate()
-        transport.send(envelope, on: connectionID)
+        do {
+            try await transport.sendAsync(envelope, on: connectionID, priority: priority)
+        } catch DroneTransportFailure.disconnected {
+            throw DroneProtocolError.disconnected
+        }
     }
 
     static func toolPermission(for envelope: DroneEnvelope) -> DroneControllerPermissions? {
