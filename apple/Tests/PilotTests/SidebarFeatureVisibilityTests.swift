@@ -19,7 +19,7 @@ struct SidebarFeatureVisibilityTests {
         let visibility = SidebarFeatureVisibility(defaults: fixture.defaults)
         #expect(visibility.hidden.isEmpty)
         #expect(visibility.visibleFeatures == SidebarFeature.allCases)
-        #expect(SidebarFeature.allCases.map(\.title) == ["Notes", "Remote Desktop", "Docker", "Agentic Use", "Runners", "Mock-ups"])
+        #expect(SidebarFeature.allCases.map(\.title) == ["Notes", "Remote Desktop", "Docker", "Agentic Use", "Runners", "Mock-ups", "Activity"])
         for feature in SidebarFeature.allCases {
             #expect(SidebarFeature(feature.selection) == feature)
             #expect(NSImage(systemSymbolName: feature.symbolName, accessibilityDescription: nil) != nil)
@@ -37,7 +37,7 @@ struct SidebarFeatureVisibilityTests {
         #expect(fixture.defaults.stringArray(forKey: SidebarFeatureVisibility.defaultsKey) == ["notes", "runners"])
         let reloaded = SidebarFeatureVisibility(defaults: fixture.defaults)
         #expect(reloaded.hidden == [.notes, .runners])
-        #expect(reloaded.visibleFeatures == [.remoteDesktop, .docker, .agenticUse, .mockups])
+        #expect(reloaded.visibleFeatures == [.remoteDesktop, .docker, .agenticUse, .mockups, .activity])
         reloaded.setVisible(true, for: .notes)
         reloaded.setVisible(true, for: .runners)
         #expect(fixture.defaults.object(forKey: SidebarFeatureVisibility.defaultsKey) == nil)

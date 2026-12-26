@@ -3,7 +3,7 @@ import Observation
 import UniformTypeIdentifiers
 
 @MainActor
-final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate {
+final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate, NSSearchFieldDelegate {
     /// What the list under the global modes shows: the workspaces, or every
     /// agentic job across them grouped by state.
     enum ListMode: String { case workspaces, inbox }
@@ -31,6 +31,10 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
     }
 
     let store: WorkspaceStore
+    private let activityOnly: Bool
+    private let search = NSSearchField()
+    private let grouping = NSPopUpButton()
+    private let filters = NSStackView()
     private let isLive: Bool
     var onSelect: ((SidebarSelection) -> Void)?
     var onNewWorkspace: ((UUID?) -> Void)?
@@ -60,11 +64,12 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
     private(set) var listMode: ListMode
     private let switcher = NSSegmentedControl(labels: ["Workspaces", "Inbox"], trackingMode: .selectOne, target: nil, action: nil)
 
-    init(store: WorkspaceStore, defaults: UserDefaults = .standard, isLive: Bool = true) {
+    init(store: WorkspaceStore, defaults: UserDefaults = .standard, isLive: Bool = true, activityOnly: Bool = false) {
         self.store = store
+        self.activityOnly = activityOnly
         self.isLive = isLive
         self.defaults = defaults
-        listMode = defaults.string(forKey: Self.listModeKey).flatMap(ListMode.init(rawValue:)) ?? .workspaces
+        listMode = activityOnly ? .inbox : defaults.string(forKey: Self.listModeKey).flatMap(ListMode.init(rawValue:)) ?? .workspaces
         super.init(nibName: nil, bundle: nil)
     }
     required init?(coder: NSCoder) { nil }
@@ -91,7 +96,25 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
         menu.delegate = self
         table.menu = menu
         scroll.documentView = table
-        view = scroll
+        search.placeholderString = "Search activity"
+        search.setAccessibilityLabel("Search activity")
+        search.delegate = self
+        grouping.addItems(withTitles: ["By Priority", "By Workspace"])
+        grouping.selectItem(at: defaults.bool(forKey: "activityGroupByWorkspace") ? 1 : 0)
+        grouping.target = self
+        grouping.action = #selector(changeGrouping)
+        filters.orientation = .vertical
+        filters.alignment = .leading
+        filters.edgeInsets = NSEdgeInsets(top: 6, left: 8, bottom: 6, right: 8)
+        filters.addArrangedSubview(search)
+        filters.addArrangedSubview(grouping)
+        let stack = NSStackView(views: [filters, scroll])
+        stack.orientation = .vertical
+        stack.spacing = 0
+        view = stack
+        filters.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        scroll.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
+        search.widthAnchor.constraint(equalTo: filters.widthAnchor, constant: -16).isActive = true
         switcher.target = self
         switcher.action = #selector(switchListMode)
         switcher.controlSize = .large
@@ -154,22 +177,36 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
                 workspace.effectiveRootPath.map { WorkspaceBranchStore.Target(id: workspace.id, rootPath: $0) }
             })
         }
-        var next: [Row] = store.sidebarVisibility.visibleFeatures.map { .mode($0.selection) }
-        next.append(.switcher)
+        filters.isHidden = listMode != .inbox
+        var next: [Row] = activityOnly ? [] : store.sidebarVisibility.visibleFeatures.map { .mode($0.selection) } + [.switcher]
         let workspacesByID = Dictionary(uniqueKeysWithValues: workspaces.map { ($0.id, $0) })
         cachedWorkspacesByID = workspacesByID
         // A job whose workspace is gone is dropped by the tracker's next poll.
-        let inbox = jobs.jobs.filter { workspacesByID[$0.workspaceID] != nil }
+        let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let inbox = jobs.jobs.filter { job in
+            guard let workspace = workspacesByID[job.workspaceID] else { return false }
+            return query.isEmpty || [workspace.name, job.title, job.agentName, job.statusText].contains { $0.localizedCaseInsensitiveContains(query) }
+        }
         let jobsByID = Dictionary(uniqueKeysWithValues: inbox.map { ($0.paneID, $0) })
         cachedJobsByID = jobsByID
         updateSwitcher(attention: inbox.count(where: \.needsAttention))
         switch listMode {
         case .inbox:
-            for state in AgentJobState.inboxOrder {
-                let section = inbox.filter { $0.state == state }
-                guard !section.isEmpty else { continue }
-                next.append(.jobSection(state))
-                if !collapsedInboxSections.contains(state) { next += section.map { .job($0.paneID) } }
+            if grouping.indexOfSelectedItem == 1 {
+                for workspace in workspaces {
+                    let group = inbox.filter { $0.workspaceID == workspace.id }
+                    if !group.isEmpty {
+                        next.append(.heading(workspace.name))
+                        next += group.map { .job($0.paneID) }
+                    }
+                }
+            } else {
+                for state in AgentJobState.inboxOrder {
+                    let section = inbox.filter { $0.state == state }
+                    guard !section.isEmpty else { continue }
+                    next.append(.jobSection(state))
+                    if !collapsedInboxSections.contains(state) { next += section.map { .job($0.paneID) } }
+                }
             }
             if inbox.isEmpty { next.append(.emptyInbox) }
         case .workspaces:
@@ -373,10 +410,17 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
         guard let job = jobs.jobs.first(where: { $0.paneID == paneID }),
               let workspace = store.workspaces.first(where: { $0.id == job.workspaceID }),
               let pane = workspace.panes.first(where: { $0.id == paneID }) else { return }
-        onSelect?(.workspace(workspace.id))
         if pane.isCollapsed { workspace.expandPane(pane) }
         workspace.selectedPaneID = pane.id
+        onSelect?(.workspace(workspace.id))
         jobs.markSeen(paneID)
+    }
+
+    func controlTextDidChange(_ notification: Notification) { refresh() }
+
+    @objc private func changeGrouping() {
+        defaults.set(grouping.indexOfSelectedItem == 1, forKey: "activityGroupByWorkspace")
+        refresh()
     }
 
     func setListMode(_ mode: ListMode) {

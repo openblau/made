@@ -418,6 +418,13 @@ final class PilotApp {
         if let existing = globalControllers[selection] { return existing }
         let controller: NSViewController
         switch selection {
+        case .activity:
+            let activity = WorkspaceSidebarViewController(store: store, defaults: preferences, isLive: !isIsolated, activityOnly: true)
+            activity.onSelect = { [weak self] selection in
+                self?.mainWindow?.select(selection)
+                self?.mainWindow?.focusSelectedPane()
+            }
+            controller = activity
         case .notes: controller = NotesViewController(store: store, defaults: preferences)
         case .remoteDesktop: controller = RemoteDesktopViewController(store: store, isLive: !isIsolated)
         case .docker: controller = DockerViewController(store: DockerStore(defaults: preferences), isLive: !isIsolated)

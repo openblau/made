@@ -46,6 +46,7 @@ final class WorkspaceStore {
                 isAgenticUseMode = false
                 isRunnersMode = false
                 isMockupsMode = false
+                isActivityMode = false
             }
         }
     }
@@ -62,6 +63,7 @@ final class WorkspaceStore {
                 isAgenticUseMode = false
                 isRunnersMode = false
                 isMockupsMode = false
+                isActivityMode = false
             }
         }
     }
@@ -78,6 +80,7 @@ final class WorkspaceStore {
                 isAgenticUseMode = false
                 isRunnersMode = false
                 isMockupsMode = false
+                isActivityMode = false
             }
         }
     }
@@ -94,6 +97,7 @@ final class WorkspaceStore {
                 isDockerMode = false
                 isRunnersMode = false
                 isMockupsMode = false
+                isActivityMode = false
             }
         }
     }
@@ -108,6 +112,7 @@ final class WorkspaceStore {
                 isDockerMode = false
                 isAgenticUseMode = false
                 isMockupsMode = false
+                isActivityMode = false
             }
         }
     }
@@ -119,6 +124,7 @@ final class WorkspaceStore {
             guard oldValue != isMockupsMode else { return }
             defaults.set(isMockupsMode, forKey: "mockupsMode")
             if isMockupsMode {
+                isActivityMode = false
                 isNotesMode = false
                 isRemoteDesktopMode = false
                 isDockerMode = false
@@ -128,12 +134,33 @@ final class WorkspaceStore {
         }
     }
 
+    var isActivityMode = false {
+        didSet {
+            guard oldValue != isActivityMode else { return }
+            defaults.set(isActivityMode, forKey: "activityMode")
+            if isActivityMode {
+                isNotesMode = false
+                isRemoteDesktopMode = false
+                isDockerMode = false
+                isAgenticUseMode = false
+                isRunnersMode = false
+                isMockupsMode = false
+            }
+        }
+    }
+
+    func enterActivityMode() -> Bool {
+        guard isSidebarFeatureVisible(.activity) else { return false }
+        isActivityMode = true
+        return true
+    }
+
     /// True when the detail area belongs to the selected workspace rather than
     /// to one of the full-detail global modes. Every workspace-scoped surface
     /// (pane activation, the ink overlay, ⌘W) keys off this rather than
     /// re-listing the modes.
     var isWorkspaceDetailVisible: Bool {
-        !isNotesMode && !isRemoteDesktopMode && !isDockerMode && !isAgenticUseMode && !isRunnersMode && !isMockupsMode
+        !isNotesMode && !isRemoteDesktopMode && !isDockerMode && !isAgenticUseMode && !isRunnersMode && !isMockupsMode && !isActivityMode
     }
 
     var selectedRemoteConnectionID: UUID? {
@@ -352,6 +379,7 @@ final class WorkspaceStore {
         if isAgenticUseMode { isAgenticUseMode = false }
         if isRunnersMode { isRunnersMode = false }
         if isMockupsMode { isMockupsMode = false }
+        if isActivityMode { isActivityMode = false }
         if selectedWorkspaceID != workspaceID {
             selectedWorkspaceID = workspaceID
         }
@@ -631,6 +659,7 @@ final class WorkspaceStore {
         self.isAgenticUseMode = defaults.bool(forKey: "agenticUseMode")
         self.isRunnersMode = defaults.bool(forKey: "runnersMode")
         self.isMockupsMode = defaults.bool(forKey: "mockupsMode")
+        self.isActivityMode = defaults.bool(forKey: "activityMode")
         // Invalidate the in-memory ExtensionWorkspaceLink cache whenever the
         // shared ModelContext commits (including sibling controllers/tests).
         contextSaveObserver = NotificationCenter.default.addObserver(

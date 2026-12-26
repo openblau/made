@@ -185,6 +185,7 @@ final class PilotMenuController: NSObject, NSMenuDelegate {
 
     private static func shortcut(for feature: SidebarFeature) -> (String, NSEvent.ModifierFlags) {
         switch feature {
+        case .activity: (".", .command)
         case .notes: ("0", .command)
         case .remoteDesktop: ("0", [.command, .shift])
         case .docker: ("0", [.command, .control])

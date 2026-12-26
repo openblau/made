@@ -389,7 +389,7 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
         let generation = observedGeneration
         withObservationTracking {
             _ = store.changeCount; _ = store.selectedWorkspaceID
-            _ = store.isNotesMode; _ = store.isRemoteDesktopMode; _ = store.isDockerMode; _ = store.isAgenticUseMode; _ = store.isRunnersMode; _ = store.isMockupsMode
+            _ = store.isNotesMode; _ = store.isRemoteDesktopMode; _ = store.isDockerMode; _ = store.isAgenticUseMode; _ = store.isRunnersMode; _ = store.isMockupsMode; _ = store.isActivityMode
             _ = extensionController.selectedSourceID
             _ = PilotUIZoomController.shared.factor
             for workspace in store.workspaces + extensionController.mountedWorkspaces.map(\.workspace) {
