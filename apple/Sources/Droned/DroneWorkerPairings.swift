@@ -1026,6 +1026,12 @@ extension DroneWorkerService {
     func machineStateSnapshot() -> DroneMachineStateSnapshot { machineGate.snapshot() }
     func connectedControllerIDs() -> [UUID] { Array(Set(pairings.values)).sorted { $0.uuidString < $1.uuidString } }
 
+    func require(_ permission: DroneControllerPermissions, controllerID: UUID) throws {
+        guard controllerGrants[controllerID]?.contains(permission) == true else {
+            onAudit?("authorization.failed"); throw DroneProtocolError.unauthorized
+        }
+    }
+
     func sendSessionPorts(_ request: DroneEnvelope, connection: DroneConnectionID, owner: UUID) async throws {
         guard negotiatedCapabilities[connection]?.contains("ports.v1") == true, let id = request.sessionID else { throw DroneProtocolError.negotiationFailed }
         try require(.terminal, controllerID: owner)
