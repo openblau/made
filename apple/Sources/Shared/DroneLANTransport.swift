@@ -59,6 +59,7 @@ final class DroneLANTransport: @unchecked Sendable {
         diagnosticsLock.withLock { resumedGenerations.removeValue(forKey: connection) }
     }
 
+    var acceptInbound: (@Sendable (DroneConnectionID, DroneEnvelope) -> Bool)?
     var onEvent: ((DroneTransportEvent) -> Void)?
     var onRouteUpdate: (@Sendable (DroneConnectionID, DronePeerID?, DroneTransportRouteSnapshot) -> Void)?
     var onBetterPathAvailable: (@Sendable (DroneConnectionID, DronePeerID?) -> Void)?
@@ -707,31 +708,50 @@ final class DroneLANTransport: @unchecked Sendable {
                     state.lastInboundRecord = .now
                     state.lastValidRecord = state.lastInboundRecord
                 }
-                for envelope in envelopes {
-                    if envelope.kind == .sessionEnd {
-                        self.close(state, failure: state.supportsResume ? nil : .protocolViolation)
-                        return
-                    }
-                    if envelope.kind == .heartbeat, let id = envelope.requestID {
-                        guard state.supportsEcho else {
-                            self.close(state, failure: .protocolViolation)
-                            return
-                        }
-                        if self.role == .worker {
-                            self.sendLocked(DroneEnvelope(kind: .heartbeat, requestID: id), state: state)
-                        } else if let echo = state.pendingEcho, echo.id == id {
-                            let duration = echo.sent.duration(to: .now).components
-                            state.lastRTTMilliseconds = Double(duration.seconds) * 1_000 + Double(duration.attoseconds) / 1e15
-                            state.pendingEcho = nil
-                            if let snapshot = self.routeSnapshot(for: state.id) { self.publishRouteSnapshotLocked(snapshot, for: state) }
-                        }
-                        continue
-                    }
-                    self.emit(.envelope(id: state.id, peerID: peerID, envelope: envelope))
-                }
-                if atEOF { self.close(state, failure: .disconnected) } else { self.receiveBatch(state) }
+                state.heldInbound = envelopes[...]
+                state.heldEOF = atEOF
+                self.drainInbound(state, peerID: peerID)
             }
         }
+    }
+
+    func resumeReads(_ id: DroneConnectionID) {
+        queue.async { [weak self] in
+            guard let self, let state = self.connections[id], !state.heldInbound.isEmpty, let peer = state.peerID else { return }
+            self.drainInbound(state, peerID: peer)
+        }
+    }
+
+    private func drainInbound(_ state: ConnectionState, peerID: DronePeerID) {
+        while let envelope = state.heldInbound.first {
+            if envelope.kind == .sessionEnd {
+                self.close(state, failure: state.supportsResume ? nil : .protocolViolation)
+                return
+            }
+            if envelope.kind == .heartbeat, let id = envelope.requestID {
+                guard state.supportsEcho else {
+                    self.close(state, failure: .protocolViolation)
+                    return
+                }
+                if self.role == .worker {
+                    self.sendLocked(DroneEnvelope(kind: .heartbeat, requestID: id), state: state)
+                } else if let echo = state.pendingEcho, echo.id == id {
+                    let duration = echo.sent.duration(to: .now).components
+                    state.lastRTTMilliseconds = Double(duration.seconds) * 1_000 + Double(duration.attoseconds) / 1e15
+                    state.pendingEcho = nil
+                    if let snapshot = self.routeSnapshot(for: state.id) { self.publishRouteSnapshotLocked(snapshot, for: state) }
+                }
+                state.heldInbound = state.heldInbound.dropFirst()
+                continue
+            }
+            if let acceptInbound {
+                guard acceptInbound(state.id, envelope) else { return }
+            } else {
+                emit(.envelope(id: state.id, peerID: peerID, envelope: envelope))
+            }
+            state.heldInbound = state.heldInbound.dropFirst()
+        }
+        if state.heldEOF { close(state, failure: .disconnected) } else { receiveBatch(state) }
     }
 
     private func receivePrefix(_ state: ConnectionState) {
@@ -928,7 +948,10 @@ final class DroneLANTransport: @unchecked Sendable {
         if routeSnapshot(for: state.id) == nil, let currentPath = state.connection.currentPath {
             captureRouteSnapshotLocked(from: currentPath, for: state)
         }
-        startHeartbeat(state)
+        state.startHeartbeat(on: queue, controller: role == .controller) { [weak self, weak state] envelope in
+            guard let self, let state else { return }
+            if let envelope { self.sendLocked(envelope, state: state) } else { self.close(state, failure: .disconnected) }
+        }
         guard let peerID = state.peerID else { return }
         var publicHello = hello
         publicHello.resumeToken = nil
@@ -951,31 +974,6 @@ final class DroneLANTransport: @unchecked Sendable {
 }
 
 private extension DroneLANTransport {
-    func startHeartbeat(_ state: ConnectionState) {
-        state.heartbeat?.cancel()
-        let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(
-            deadline: .now() + DroneLimits.heartbeatInterval,
-            repeating: DroneLimits.heartbeatInterval
-        )
-        timer.setEventHandler { [weak self, weak state] in
-            guard let self, let state, !state.closed else { return }
-            if ContinuousClock.now - state.lastValidRecord >= .seconds(DroneLimits.heartbeatTimeout) {
-                self.close(state, failure: .disconnected)
-                return
-            }
-            if self.role == .controller, state.supportsEcho {
-                let id = UUID()
-                state.pendingEcho = (id, .now)
-                self.sendLocked(DroneEnvelope(kind: .heartbeat, requestID: id), state: state)
-            } else {
-                self.sendLocked(DroneEnvelope(kind: .heartbeat), state: state)
-            }
-        }
-        state.heartbeat = timer
-        timer.resume()
-    }
-
     private func sendRecord(_ record: Data, state: ConnectionState, tracksProgress: Bool = false, endSession: Bool = false, drained: (@Sendable () -> Void)? = nil) {
         guard !record.isEmpty, record.count <= DroneLimits.maxFrameBytes else {
             close(state, failure: .protocolViolation)

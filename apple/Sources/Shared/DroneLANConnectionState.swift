@@ -47,6 +47,8 @@ extension DroneLANTransport {
         var phase: Phase
         var channel: DroneRecordProcessor?
         var pendingSeals = 0
+        var heldInbound: ArraySlice<DroneEnvelope> = []
+        var heldEOF = false
         var decoder = DroneWire.StreamDecoder(maxBufferedBytes:
             DroneLimits.maxFrameBytes + DroneWire.headerSize + DroneLANTransport.receiveBatchBytes
         )
@@ -65,6 +67,26 @@ extension DroneLANTransport {
         var lastInboundRecord = ContinuousClock.now
         var viabilityDeadline: DispatchWorkItem?
         var closed = false
+
+        func startHeartbeat(on queue: DispatchQueue, controller: Bool, tick: @escaping @Sendable (DroneEnvelope?) -> Void) {
+            heartbeat?.cancel()
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now() + DroneLimits.heartbeatInterval, repeating: DroneLimits.heartbeatInterval)
+            timer.setEventHandler { [weak self] in
+                guard let self, !closed else { return }
+                if heldInbound.isEmpty, ContinuousClock.now - lastValidRecord >= .seconds(DroneLimits.heartbeatTimeout) {
+                    tick(nil)
+                } else if controller && supportsEcho {
+                    let id = UUID()
+                    pendingEcho = (id, .now)
+                    tick(DroneEnvelope(kind: .heartbeat, requestID: id))
+                } else {
+                    tick(DroneEnvelope(kind: .heartbeat))
+                }
+            }
+            heartbeat = timer
+            timer.resume()
+        }
 
         init(
             id: DroneConnectionID,

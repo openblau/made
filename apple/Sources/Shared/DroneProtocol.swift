@@ -824,7 +824,7 @@ enum DroneProtocolCodec {
         switch (envelope.kind, envelope.body) {
         case (.output, .output(let body)):
             guard let sessionID = envelope.sessionID else { return nil }
-            var out = Data(capacity: (body.offset == nil ? 36 : 44) + body.data.count)
+            var out = Data(capacity: 36 + body.data.count)
             out.append(binaryFrameMagic)
             out.append(BinaryKind.output.rawValue)
             out.append(body.isFinal ? 1 : 0)
@@ -837,7 +837,7 @@ enum DroneProtocolCodec {
 
         case (.input, .input(let body)):
             guard let requestID = envelope.requestID, let sessionID = envelope.sessionID else { return nil }
-            var out = Data(capacity: 36 + body.data.count)
+            var out = Data(capacity: (body.offset == nil ? 36 : 44) + body.data.count)
             out.append(binaryFrameMagic)
             out.append(BinaryKind.input.rawValue)
             out.append(body.offset == nil ? 0 : 1)
