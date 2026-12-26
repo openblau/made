@@ -132,18 +132,25 @@ struct DroneProgramResumeVerifier: Sendable {
     }
 }
 
+struct DroneResumeLaunchContext: Sendable {
+    let workspace: String
+    let searchPath: String
+}
+
 struct DroneProgramResumeHooks: Sendable {
     let owner: @Sendable (Int32, Int32) -> DroneResumeOwner?
     let tokenChanged: @Sendable (DroneSessionID, String?) -> Void
-    let report: @Sendable (DroneOSC7577Decision, DroneSessionID, UUID) -> Void
+    let report: @Sendable (DroneOSC7577Decision, DroneSessionID, UUID, Int32, DroneResumeLaunchContext) -> Void
 }
 
 final class DronePTYProgramResume: Sendable {
     let session: DroneSessionID
     let hooks: DroneProgramResumeHooks
-    init(session: DroneSessionID, token: String, hooks: DroneProgramResumeHooks) {
+    let context: DroneResumeLaunchContext
+    init(session: DroneSessionID, token: String, hooks: DroneProgramResumeHooks, context: DroneResumeLaunchContext) {
         self.session = session
         self.hooks = hooks
+        self.context = context
         hooks.tokenChanged(session, token)
     }
     deinit { hooks.tokenChanged(session, nil) }

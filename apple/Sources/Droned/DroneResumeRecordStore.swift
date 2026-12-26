@@ -8,6 +8,7 @@ struct DroneSavedResumeRecord: Codable, Equatable, Sendable {
     let cwd: String?
     let receivedAt: Date
     var alreadyTried: Bool
+    var trust: DroneResumeAssessment?
 }
 
 final class DroneResumeRecordStore: @unchecked Sendable {
@@ -19,11 +20,13 @@ final class DroneResumeRecordStore: @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "app.blau.drone.program-resume", qos: .utility)
     private let url: URL
+    private let configuration: URL
     private var records: [DroneSavedResumeRecord]
     private let maximumBytes = 2 * 1024 * 1024
     private let pairingBytes = 128 * 1024
 
-    init(directory: URL) throws {
+    init(directory: URL, configuration: URL) throws {
+        self.configuration = configuration
         try DroneFileSystem.ensurePrivateDirectory(directory)
         url = directory.appendingPathComponent("resume-records.json")
         records = []
@@ -49,22 +52,22 @@ final class DroneResumeRecordStore: @unchecked Sendable {
             if let token {
                 scrubbers.register(DroneSecretScrubber(secretValues: [token]), for: key)
             } else { scrubbers.remove(for: key) }
-        }, report: { [self] decision, session, pairing in
+        }, report: { [self] decision, session, pairing, leader, context in
             let scrubber = scrubbers.snapshot().scrubber
-            submit(decision, session: session, pairing: pairing, scrub: { scrubber.scrubText($0) }) {
+            submit(decision, session: session, pairing: pairing, leader: leader, context: context, scrub: { scrubber.scrubText($0) }) {
                 audit?("program_resume.storage_failed")
             }
         })
     }
 
-    func submit(_ decision: DroneOSC7577Decision, session: DroneSessionID, pairing: UUID,
+    func submit(_ decision: DroneOSC7577Decision, session: DroneSessionID, pairing: UUID, leader: Int32, context: DroneResumeLaunchContext,
                 scrub: @escaping @Sendable (String) -> String, onFailure: @escaping @Sendable () -> Void) {
         queue.async { [self] in
-            do { try apply(decision, session: session, pairing: pairing, scrub: scrub) } catch { onFailure() }
+            do { try apply(decision, session: session, pairing: pairing, leader: leader, context: context, scrub: scrub) } catch { onFailure() }
         }
     }
 
-    private func apply(_ decision: DroneOSC7577Decision, session: DroneSessionID, pairing: UUID,
+    private func apply(_ decision: DroneOSC7577Decision, session: DroneSessionID, pairing: UUID, leader: Int32, context: DroneResumeLaunchContext,
                now: Date = Date(), scrub: (String) -> String) throws {
         let owner: DroneResumeOwner
         var replacement: DroneSavedResumeRecord?
@@ -75,21 +78,36 @@ final class DroneResumeRecordStore: @unchecked Sendable {
             owner = value
             // A scrubbed command cannot be executed faithfully. Retire its predecessor.
             if argv.allSatisfy({ scrub($0) == $0 }), cwd.map({ scrub($0) == $0 }) ?? true {
+                let assessment = DroneResumeAssessment.inspect(owner: owner, leader: leader, argv: argv, cwd: cwd, context: context, configuration: configuration)
+                guard assessment.programPath.map({ scrub($0) == $0 }) ?? true else {
+                    try remove(session: session, pairing: pairing, owner: owner)
+                    return
+                }
                 replacement = DroneSavedResumeRecord(session: session, pairing: pairing, owner: owner,
-                                                     argv: argv, cwd: cwd, receivedAt: now, alreadyTried: false)
+                                                     argv: argv, cwd: cwd, receivedAt: now, alreadyTried: false, trust: assessment)
             }
         }
         var next = Self.fresh(records, now: now).filter { $0.session != session || $0.pairing != pairing || $0.owner != owner }
         if let replacement { next.append(replacement) }
         if next == records { return }
-        try save(next)
+        do { try save(next) } catch {
+            if replacement != nil { try remove(session: session, pairing: pairing, owner: owner) }
+            throw error
+        }
         records = next
+    }
+
+    private func remove(session: DroneSessionID, pairing: UUID, owner: DroneResumeOwner) throws {
+        let retained = records.filter { $0.session != session || $0.pairing != pairing || $0.owner != owner }
+        guard retained.count != records.count else { return }
+        records = retained
+        try save(retained)
     }
 
     func takeOnce(session: DroneSessionID, pairing: UUID, owner: DroneResumeOwner, now: Date = Date()) throws -> DroneSavedResumeRecord? {
         try queue.sync {
             var next = Self.fresh(records, now: now)
-            guard let index = next.firstIndex(where: { $0.session == session && $0.pairing == pairing && $0.owner == owner && !$0.alreadyTried }) else { return nil }
+            guard let index = next.firstIndex(where: { $0.session == session && $0.pairing == pairing && $0.owner == owner && !$0.alreadyTried && $0.trust?.programPath != nil }) else { return nil }
             next[index].alreadyTried = true
             try save(next)
             records = next
@@ -136,5 +154,52 @@ extension DroneResumeOwner {
             ancestor = entry.parentPID
         }
         return nil
+    }
+}
+
+struct DroneResumeAssessment: Codable, Equatable, Sendable {
+    let reason: DroneResumeTrustReason?
+    let programPath: String?
+    let arguments: [String]?
+
+    static func inspect(owner: DroneResumeOwner, leader: Int32, argv: [String], cwd: String?,
+                        context: DroneResumeLaunchContext, configuration: URL) -> Self {
+        do {
+            let file = DroneAgentHarnessRegistry.defaultConfigURL(in: configuration)
+            var info = stat()
+            let policy: DroneResumePolicy
+            if lstat(file.path, &info) == 0 {
+                policy = try DroneAgentHarnessConfigFile.load(from: file).resumePolicy ?? DroneResumePolicy()
+            } else if errno == ENOENT { policy = DroneResumePolicy() } else { throw DroneResumeTrustReason.configIncomplete }
+            let directory = cwd ?? context.workspace
+            let command = try policy.reconstruct(argv: argv, directory: directory, workspace: context.workspace)
+            guard DroneResumeOwner.resolve(owner.pid, terminalLeader: leader) == owner,
+                  let live = executable(owner.pid) else { throw DroneResumeTrustReason.launchUnreadable }
+            let name = (command[0] as NSString).lastPathComponent
+            let path = context.searchPath.split(separator: ":").filter { $0.hasPrefix("/") }
+                .map { String($0) + "/" + name }.first { access($0, X_OK) == 0 }
+            guard let path, let pinned = DroneResumePolicy.canonical(path) else { throw DroneResumeTrustReason.programNotFound }
+            guard !DroneResumePolicy.inside(pinned, context.workspace, allowRoot: true),
+                  !DroneResumePolicy.inside(path, directory, allowRoot: true) else { throw DroneResumeTrustReason.programInDirectory }
+            guard live == pinned, !command[0].hasPrefix("/") || DroneResumePolicy.canonical(command[0]) == pinned else {
+                throw DroneResumeTrustReason.programDiffers
+            }
+            if owner.pid != leader {
+                guard let entry = DroneProcessTable.entry(owner.pid), entry.parentPID == leader,
+                      let parent = executable(leader), ["/bin/bash", "/bin/zsh", "/bin/sh", "/opt/homebrew/bin/fish", "/usr/local/bin/fish"]
+                        .contains(where: { DroneResumePolicy.canonical($0) == parent }) else { throw DroneResumeTrustReason.wrapped }
+            }
+            guard DroneResumeOwner.resolve(owner.pid, terminalLeader: leader) == owner else { throw DroneResumeTrustReason.launchUnreadable }
+            return Self(reason: nil, programPath: pinned, arguments: Array(command.dropFirst()))
+        } catch {
+            return Self(reason: error as? DroneResumeTrustReason ?? .configIncomplete, programPath: nil, arguments: nil)
+        }
+    }
+
+    private static func executable(_ pid: Int32) -> String? {
+        var buffer = [UInt8](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
+        guard length > 0 else { return nil }
+        return DroneResumePolicy.canonical(String(decoding: buffer.prefix(Int(length)).prefix { $0 != 0 }, as: UTF8.self))
     }
 }

@@ -275,7 +275,8 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         )
         if backendMode == .rawPTY, localLaunch == nil, let resumeHooks, let verifier = DroneProgramResumeVerifier() {
             session.resumeVerifier = verifier
-            session.resumeRegistration = DronePTYProgramResume(session: sessionID, token: verifier.token, hooks: resumeHooks)
+            session.resumeRegistration = DronePTYProgramResume(session: sessionID, token: verifier.token, hooks: resumeHooks,
+                                                           context: .init(workspace: directory.path, searchPath: environment["PATH"] ?? ""))
             environment["OSC7577_TOKEN"] = verifier.token
         }
         sessions[sessionID] = session
@@ -1031,10 +1032,10 @@ private extension DroneTerminalEngine {
         }
         let previous = session.statuses.revision
         let replies = session.statuses.consume(data, resume: { body in
-            guard let hooks = resumeHooks, session.resumeRegistration != nil else { return }
+            guard let hooks = resumeHooks, let registration = session.resumeRegistration else { return }
             let now = Int64(Date().timeIntervalSince1970)
             if let decision = session.resumeVerifier?.inspect(body, now: now, ownerForPID: { hooks.owner($0, source.childPID) }), decision != .ignored {
-                hooks.report(decision, sessionID, session.record.pairingID)
+                hooks.report(decision, sessionID, session.record.pairingID, source.childPID, registration.context)
             }
         }, scrub: scrubStatusText)
         for _ in 0..<replies { try? source.write(DroneOSCInterceptor.reply) }

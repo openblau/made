@@ -28,6 +28,27 @@ final class DroneProgramResumeTests: XCTestCase {
         XCTAssertEqual(verifier.inspect(clear[...], now: now) { _ in self.owner }, .clear(owner))
     }
 
+    func testPolicyReconstructsOnlyAllowedArgumentsAndStripsDroppedValues() throws {
+        let directory = FileManager.default.temporaryDirectory.path
+        let session = UUID().uuidString
+        let policy = DroneResumePolicy(rules: ["agent": .init(command: ["resume", "<uuid>"], flags: [
+            "--model": .init(action: .keep, values: ["<name>"]), "--legacy": .init(action: .drop, values: ["<id>"]),
+            "--dangerously-skip-permissions": .init(action: .drop), "--script": .init(action: .refuse)
+        ], except: ["exec"])])
+        try policy.validate()
+        let allowed = ["agent", "resume", session]
+        XCTAssertEqual(try policy.reconstruct(argv: allowed + ["--legacy", "old", "--model", "sonnet", "--dangerously-skip-permissions"],
+                                              directory: directory, workspace: directory), allowed + ["--model", "sonnet"])
+        for (tail, reason) in [(["exec"], DroneResumeTrustReason.wordExcepted), (["--model", "../secret"], .flagValue),
+                               (["--script"], .flagNotListed), (["--unknown"], .flagNotListed), (["anything"], .extraArgument)] {
+            XCTAssertThrowsError(try policy.reconstruct(argv: allowed + tail, directory: directory, workspace: directory)) {
+                XCTAssertEqual($0 as? DroneResumeTrustReason, reason)
+            }
+        }
+        XCTAssertThrowsError(try DroneResumePolicy(defaultsEnabled: false).reconstruct(argv: ["codex", "resume", session],
+                                                                                        directory: directory, workspace: directory))
+    }
+
     func testMetadataIsRemovedAtEveryChunkBoundary() {
         let payload = report("pid=77:time=\(now):clear=1")
         let frame = Data("before\u{1b}]7577;".utf8) + Data(payload) + Data("\u{1b}\\after".utf8)

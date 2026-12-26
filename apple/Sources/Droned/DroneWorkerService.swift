@@ -159,7 +159,7 @@ actor DroneWorkerService {
         )
         pipes = DronePipeEngine(directory: workspace)
         let scrubbers = activeScrubbers
-        let resumeStore = try? DroneResumeRecordStore(directory: stateDirectory)
+        let resumeStore = try? DroneResumeRecordStore(directory: stateDirectory, configuration: paths?.configuration ?? stateDirectory.appendingPathComponent("config"))
         if resumeStore == nil { onAudit?("config_incomplete.program_resume") }
         terminals = try DroneTerminalEngine(
             workspaces: [workspaceID: workspace],

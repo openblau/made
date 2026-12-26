@@ -191,6 +191,7 @@ struct DroneAgentHarnessConfigFile: Codable, Equatable, Sendable {
     var schemaVersion = Self.currentSchemaVersion
     var resourceCaps: DroneAgentResourceCaps?
     var searchPaths: [String]?
+    var resumePolicy: DroneResumePolicy?
     var harnesses: [DroneAgentHarnessDefinition] = []
 
     enum CodingKeys: String, CodingKey {
@@ -198,6 +199,7 @@ struct DroneAgentHarnessConfigFile: Codable, Equatable, Sendable {
         case schemaVersion = "schema_version"
         case resourceCaps = "resource_caps"
         case searchPaths = "search_paths"
+        case resumePolicy = "resume_policy"
     }
 
     func validate() throws {
@@ -211,6 +213,7 @@ struct DroneAgentHarnessConfigFile: Codable, Equatable, Sendable {
             guard searchPaths.count <= Self.maximumSearchPaths else { throw DroneAgentHarnessError.invalidConfiguration("Too many search_paths entries.") }
             for path in searchPaths { try Self.validateSearchPath(path) }
         }
+        try resumePolicy?.validate()
         guard harnesses.count <= Self.maximumHarnessEntries else { throw DroneAgentHarnessError.invalidConfiguration("Too many harness definitions.") }
         var seen = Set<String>()
         for harness in harnesses {
@@ -229,13 +232,16 @@ struct DroneAgentHarnessConfigFile: Codable, Equatable, Sendable {
     /// Reads and validates a local `harnesses.json`; rejects symlinks, foreign
     /// ownership, group/world-writable modes, and oversized files.
     static func load(from url: URL) throws -> DroneAgentHarnessConfigFile {
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { throw DroneAgentHarnessError.unsafeConfigurationFile }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
         var info = stat()
-        guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == getuid(), (info.st_mode & 0o022) == 0
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == getuid(), (info.st_mode & 0o022) == 0
         else { throw DroneAgentHarnessError.unsafeConfigurationFile }
         guard info.st_size >= 0, info.st_size <= off_t(Self.maximumFileBytes) else { throw DroneAgentHarnessError.configurationTooLarge }
         let data: Data
         do {
-            let handle = try FileHandle(forReadingFrom: url); defer { try? handle.close() }
             data = try handle.read(upToCount: Self.maximumFileBytes + 1) ?? Data()
         } catch { throw DroneAgentHarnessError.unsafeConfigurationFile }
         guard data.count <= Self.maximumFileBytes else { throw DroneAgentHarnessError.configurationTooLarge }
@@ -243,6 +249,7 @@ struct DroneAgentHarnessConfigFile: Codable, Equatable, Sendable {
         do { decoded = try JSONDecoder().decode(DroneAgentHarnessConfigFile.self, from: data) } catch {
             throw DroneAgentHarnessError.invalidConfiguration("Malformed harnesses.json payload.")
         }
+        guard decoded.resumePolicy == nil || (info.st_mode & 0o777) == 0o600 else { throw DroneAgentHarnessError.unsafeConfigurationFile }
         try decoded.validate()
         return decoded
     }
@@ -254,6 +261,7 @@ extension DroneAgentHarnessConfigFile {
         schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? Self.currentSchemaVersion
         resourceCaps = try c.decodeIfPresent(DroneAgentResourceCaps.self, forKey: .resourceCaps)
         searchPaths = try c.decodeIfPresent([String].self, forKey: .searchPaths)
+        resumePolicy = try c.decodeIfPresent(DroneResumePolicy.self, forKey: .resumePolicy)
         harnesses = try c.decodeIfPresent([DroneAgentHarnessDefinition].self, forKey: .harnesses) ?? []
     }
 }
