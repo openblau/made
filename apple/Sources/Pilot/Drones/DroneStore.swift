@@ -837,7 +837,8 @@ extension DroneStore {
             lease: lease,
             now: date().timeIntervalSince1970
         )
-        let request = prepared.makeSyncRequest()
+        let transferID = prepared.wireBundleData.count > DroneLimits.maxSyncChunkBytes ? UUID() : nil
+        let request = prepared.makeSyncRequest(transferId: transferID)
         let idempotencyKey = DroneToolClient.makeIdempotencyKey()
         let cappedMaxAttempts = max(1, min(maxLockRetries, 32))
         var attempt = 0
