@@ -22,9 +22,9 @@ enum CommandRouteTools {
     }
 
     /// What a new terminal's shell needs to load `pilot.zsh`.
-    static func environment(paneID: UUID, folder: URL = defaultFolder, base: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
+    static func environment(paneID: UUID, workspaceID: UUID? = nil, folder: URL = defaultFolder, base: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
         var result = wrapper(paneID: paneID, folder: folder, base: base)
-        let context = DroneEnvironmentPolicy.terminalContext(session: paneID, workspace: nil, host: ProcessInfo.processInfo.hostName, release: nil, path: base["PATH"])
+        let context = DroneEnvironmentPolicy.terminalContext(session: paneID, workspace: workspaceID.map { "ws:" + $0.uuidString.lowercased() }, host: ProcessInfo.processInfo.hostName, release: nil, path: base["PATH"])
         result.merge(context) { _, trusted in trusted }
         // Without the file, zsh would skip the user's own startup files.
         let shell = folder.appendingPathComponent("shell", isDirectory: true)

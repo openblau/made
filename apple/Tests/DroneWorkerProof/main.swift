@@ -32,6 +32,10 @@ enum DroneWorkerProof {
             pairingStore: DronePairingStore(role: .worker, storage: workerPairingStorage),
             permissions: .all
         )
+        if !replayOnly || reviewCase == "local-pty" {
+            try await verifyLocalPTYRun(service: service)
+            if reviewCase == "local-pty" { await service.stop(); print("Local PTY control proof passed."); return }
+        }
         let beforeStart = await service.healthSnapshot()
         expect(!beforeStart.listenerReady && !beforeStart.paired && beforeStart.storageHealthy,
                "initial health invented listener or pairing state")

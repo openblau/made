@@ -167,7 +167,7 @@ extension DroneCLI {
 
     func runJob(_ arguments: [String], client: DroneControlClient) throws {
         if arguments == ["--help"] {
-            print("drone run [--wait] [--json] [--label NAME] [--workspace ID] [--cwd DIR] [--env KEY=VALUE] [--env-ref KEY=REF] -- PROGRAM [ARG...]")
+            print("drone run [--wait] [--pty] [--keep-open] [--json] [--label NAME] [--workspace ID] [--cwd DIR] [--env KEY=VALUE] [--env-ref KEY=REF] -- PROGRAM [ARG...]")
             return
         }
         guard let delimiter = arguments.firstIndex(of: "--"), delimiter + 1 < arguments.count else { throw DroneWorkerError.invalidArguments }
@@ -181,6 +181,8 @@ extension DroneCLI {
             case "--json": json = true
             case "--quiet", "-q": quiet = true
             case "--shell=none": break
+            case "--pty": params["pty"] = .bool(true)
+            case "--keep-open": params["keep_open"] = .bool(true)
             case "--label", "--workspace", "--cwd":
                 guard let value = flags.next() else { throw DroneWorkerError.invalidArguments }
                 params[String(flag.dropFirst(2))] = .string(value)

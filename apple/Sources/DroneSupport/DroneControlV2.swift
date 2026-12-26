@@ -97,7 +97,7 @@ struct DroneControlSchemaRegistry {
         Method("api.describe", "Describe one method", properties: ["method"], required: ["method"]),
         Method("api.llms", "Read the CLI and API guide for this binary"),
         Method("server.version", "Return the control API revision and schema hash"),
-        Method("job.run", "Launch an argv directly in a worker workspace", properties: ["argv", "cwd", "workspace", "label", "timeout_ms", "env", "env_ref"], required: ["argv"]),
+        Method("job.run", "Launch an argv directly in a worker workspace", properties: ["argv", "cwd", "workspace", "label", "timeout_ms", "env", "env_ref", "pty", "keep_open"], required: ["argv"]),
         Method("job.wait", "Wait for a local job to finish", properties: ["target"], required: ["target"]),
         Method("terminal.capture", "Capture a scrubbed terminal viewport or replay from a byte offset", properties: ["target", "format", "trim", "unwrap", "lines", "offset", "follow"], required: ["target"]),
         Method("terminal.send", "Write validated paste and key parts atomically", properties: ["target", "parts"], required: ["target", "parts"]),

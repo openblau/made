@@ -27,11 +27,8 @@ actor DroneWorkerService {
     private let benchmarkCacheURL: URL?
 
     private var eventQueue: DroneWorkerEventQueue?
-    typealias ControlEventSink = @Sendable (String, UUID?, String?) async -> Void
     let eventBus = DroneEventBus()
     var eventStreams: [DroneConnectionID: (id: UUID, task: Task<Void, Never>)] = [:]
-    var controlEventSink: ControlEventSink?
-    func setControlEventSink(_ sink: @escaping ControlEventSink) { controlEventSink = sink }
     private var listenerReady = false
     private(set) var listeningPort: UInt16?
     private var lastHealthProbe: (time: ContinuousClock.Instant, paired: Bool)?
@@ -675,7 +672,7 @@ private extension DroneWorkerService {
         case .listening(let port):
             guard !stopping else { return }
             listenerReady = true; listeningPort = port; onListening?(port)
-            await controlEventSink?("machine.changed", nil, nil)
+            await eventBus.publish("machine.changed", target: nil, owner: nil, payload: .object([:]))
         case .connecting: break
         case .connected(let id, let peerID, let hello):
             guard peerID.rawValue != Self.localJobOwner else { transport.disconnect(id); return }
@@ -699,17 +696,17 @@ private extension DroneWorkerService {
                 await resumeAttachments(previous: previous, replacement: id, controllerID: peerID.rawValue)
             }
             sendMachineHeartbeat(on: id)
-            await controlEventSink?("controller.changed", peerID.rawValue, id.rawValue.uuidString)
+            await eventBus.publish("controller.changed", target: id.rawValue.uuidString, owner: peerID.rawValue, payload: .object([:]))
         case .pairingRequired(let request):
             approvals.pending[request.id] = request
-            await controlEventSink?("pairing.changed", request.peerID.rawValue, request.id.uuidString)
+            await eventBus.publish("pairing.changed", target: request.id.uuidString, owner: request.peerID.rawValue, payload: .object([:]))
         case .envelope(let id, _, let envelope):
             await handle(envelope, connectionID: id)
             transport.consumed(envelope, on: id)
         case .disconnected(let id, _):
             cancelReplayTasks(on: id)
             approvals.remove(id: id.rawValue)
-            await controlEventSink?("pairing.changed", nil, id.rawValue.uuidString)
+            await eventBus.publish("pairing.changed", target: id.rawValue.uuidString, owner: nil, payload: .object([:]))
             negotiatedCapabilities.removeValue(forKey: id)
             eventStreams.removeValue(forKey: id)?.task.cancel()
             if let pairingID = pairings.removeValue(forKey: id) {
@@ -723,7 +720,7 @@ private extension DroneWorkerService {
             if let id {
                 cancelReplayTasks(on: id)
                 approvals.remove(id: id.rawValue)
-                await controlEventSink?("pairing.changed", nil, id.rawValue.uuidString)
+                await eventBus.publish("pairing.changed", target: id.rawValue.uuidString, owner: nil, payload: .object([:]))
                 negotiatedCapabilities.removeValue(forKey: id)
                 eventStreams.removeValue(forKey: id)?.task.cancel()
             }
