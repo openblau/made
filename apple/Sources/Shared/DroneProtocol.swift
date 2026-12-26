@@ -33,9 +33,12 @@ enum DroneProtocol {
     /// Takes a pipe's input in larger pieces, many at once and in any order.
     static let pipeWindowCapability = "pipe.v2"
     static let harnessCapabilityPrefix = "harness:"
+    static let toolsV1Capability = "tools.v1"
+    static let toolsV2Capability = "tools.v2"
     static let supportedCapabilities: [String] = [
         "terminal.v1",
-        "tools.v1",
+        toolsV1Capability,
+        toolsV2Capability,
         "binary.v1",
         "fleet.v1",
         "leases.v1",
@@ -370,6 +373,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case toolOutput(DroneToolOutputBody)
         case toolCompletion(DroneToolCompletionBody)
         case toolAttach(DroneToolAttachBody)
+        case toolAttached(DroneToolAttachedBody)
         case toolCancel(DroneToolCancelBody)
         case toolSync(DroneToolSyncRequest)
         case toolSyncChunkAck(DroneToolSyncChunkAck)
@@ -462,9 +466,12 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case .heartbeat:
             let heartbeatContainer = try container.nestedContainer(keyedBy: DroneHeartbeatBody.CodingKeys.self, forKey: .body)
             body = heartbeatContainer.allKeys.isEmpty ? .empty : .heartbeat(try container.decode(DroneHeartbeatBody.self, forKey: .body))
+        case .toolAttached:
+            let attached = try container.nestedContainer(keyedBy: DroneToolAttachedBody.CodingKeys.self, forKey: .body)
+            body = attached.allKeys.isEmpty ? .empty : .toolAttached(try container.decode(DroneToolAttachedBody.self, forKey: .body))
         case .created, .attached, .detached, .closed, .cancelled, .reconnected,
              .detach, .close, .cancel, .resync, .activity, .workingDirectory,
-             .ack, .toolAccepted, .toolCancelled, .toolAttached, .leaseRevoked, .sessionEnd:
+             .ack, .toolAccepted, .toolCancelled, .leaseRevoked, .sessionEnd:
             _ = try container.decode(DroneEmptyBody.self, forKey: .body)
             body = .empty
         }
@@ -499,6 +506,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case .toolOutput(let value): try container.encode(value, forKey: .body)
         case .toolCompletion(let value): try container.encode(value, forKey: .body)
         case .toolAttach(let value): try container.encode(value, forKey: .body)
+        case .toolAttached(let value): try container.encode(value, forKey: .body)
         case .toolCancel(let value): try container.encode(value, forKey: .body)
         case .toolSync(let value): try container.encode(value, forKey: .body)
         case .toolSyncChunkAck(let value): try container.encode(value, forKey: .body)
@@ -672,8 +680,14 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case .toolDiff:
             guard case .toolDiff(let value) = body else { throw DroneProtocolError.malformedMessage }
             try DroneToolValidation.validate(diff: value)
-        case .toolAccepted, .toolCancelled, .toolAttached:
+        case .toolAccepted, .toolCancelled:
             guard case .empty = body else { throw DroneProtocolError.malformedMessage }
+        case .toolAttached:
+            switch body {
+            case .empty: break
+            case .toolAttached(let value): try DroneToolValidation.validate(attached: value)
+            default: throw DroneProtocolError.malformedMessage
+            }
         case .toolOutput:
             guard case .toolOutput(let value) = body else { throw DroneProtocolError.malformedMessage }
             try DroneToolValidation.validate(output: value)
