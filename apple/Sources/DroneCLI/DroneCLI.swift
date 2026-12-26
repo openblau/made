@@ -194,7 +194,7 @@ struct DroneCLI {
         case "capture", "send", "send-key": try runTerminalControl(command, arguments: tail, client: DroneControlClient(paths: paths))
         case "sessions", "describe", "label", "resolve":
             try runTargetCommand(command, arguments: tail, client: DroneControlClient(paths: paths))
-        case "fleet": try runFleet(tail)
+        case "fleet": try runFleet(tail, paths: paths)
         case "api": try runAPI(tail, client: DroneControlClient(paths: paths))
         case "events": try runEvents(tail, client: DroneControlClient(paths: paths))
         case "setup":

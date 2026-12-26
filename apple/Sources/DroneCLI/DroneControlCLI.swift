@@ -275,7 +275,7 @@ final class DroneCLIConsole {
 }
 
 extension DroneCLI {
-    func runFleet(_ arguments: [String]) throws {
+    func runFleet(_ arguments: [String], paths: DronePaths) throws {
         if arguments.contains("--help") && !arguments.prefix(while: { $0 != "--help" }).contains("--") {
             print("drone fleet status|jobs [--drone ID|LABEL|smart] [--json]")
             print("drone fleet sync|run [--workspace DIR] [--drone ID|LABEL|smart] [--harness NAME] [--harvest-pattern GLOB] [--wait] [--json] [-- PROGRAM ARGS...]")
