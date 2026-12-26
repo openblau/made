@@ -801,6 +801,7 @@ final class Pane {
         return liveShellCurrentDirectory() ?? currentDirectory
     }
 
+    @MainActor
     func setCurrentDirectory(_ directory: String) {
         let trimmed = directory.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -832,23 +833,26 @@ final class Pane {
         _ = modelContext?.saveReporting(operation: "Binding Drone terminal session")
     }
 
+    @MainActor
     var hasTerminalRuntimeSnapshot: Bool {
         terminalSession.hasRuntimeSnapshot
     }
 
+    @MainActor
     func liveShellPID() -> pid_t? {
         guard kind == .terminal else { return nil }
         return terminalSession.runtimeSnapshot()?.shellPID
     }
 
+    @MainActor
     func liveShellAgent() -> TerminalAgent? {
-        guard let pid = liveShellPID() else { return nil }
+        guard terminalDestination.kind == .local, let pid = liveShellPID() else { return nil }
         return TerminalAgent.started(under: pid)
     }
 
     @MainActor
     func liveShellAgentStatus() -> LiveTerminalAgent? {
-        guard kind == .terminal,
+        guard kind == .terminal, terminalDestination.kind == .local,
               let runtime = terminalSession.runtimeSnapshot(),
               let shellPID = runtime.shellPID else { return nil }
         return LiveTerminalAgent.detect(under: shellPID, cursorVisible: runtime.cursorVisible,
@@ -858,6 +862,7 @@ final class Pane {
     /// Captures, without stopping, this pane's runtime while the model is live.
     /// Deletions perform it only after their save succeeds: a rollback cannot
     /// revive tmux, a fast command, an agent chat, or a capture session (#438).
+    @MainActor
     func prepareRuntimeTeardown() -> PaneRuntimeTeardown {
         PaneRuntimeTeardown(
             paneID: id, kind: kind, terminalSession: kind.isTerminalTool ? terminalSession : nil,
@@ -868,6 +873,7 @@ final class Pane {
     /// Suspends window-bound resources without destroying terminal execution.
     /// Local tmux stays attached on the next surface; a Drone detaches and keeps
     /// its remote session available for restoration.
+    @MainActor
     func suspendRuntimeResources() {
         if kind.isTerminalTool {
             let session = terminalSession
@@ -1012,6 +1018,7 @@ final class Workspace {
     }
 
     @discardableResult
+    @MainActor
     func addPane(
         kind: PaneKind,
         side: Side,
@@ -1317,16 +1324,19 @@ final class Workspace {
         _ = modelContext?.saveReporting()
     }
 
+    @MainActor
     func syncDefaultRootPathIfNeeded(using pane: Pane? = nil) {
         syncDefaultRootPathIfNeeded(using: pane, save: true)
     }
 
     /// Re-evaluates an automatic root as part of a larger pane-transfer
     /// transaction. The caller owns the single save/rollback for the move.
+    @MainActor
     func syncDefaultRootPathForPaneTransfer() {
         syncDefaultRootPathIfNeeded(using: nil, save: false)
     }
 
+    @MainActor
     private func syncDefaultRootPathIfNeeded(using pane: Pane?, save: Bool) {
         guard rootPathSource == .automatic else { return }
 
