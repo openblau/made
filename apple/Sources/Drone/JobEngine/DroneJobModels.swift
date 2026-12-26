@@ -208,6 +208,7 @@ enum DroneJobOperation: Codable, Equatable, Sendable {
 }
 
 struct DroneJobToolCorrelation: Codable, Equatable, Sendable {
+    var immediateOutput: Bool?
     var requestID: UUID
     var idempotencyKey: String
     var droneID: UUID
@@ -327,6 +328,7 @@ struct DroneDirectoryEntry: Codable, Equatable, Sendable {
 }
 
 struct DroneProcessResult: Codable, Equatable, Sendable {
+    var rusage: DroneProcessResourceUsage?
     var exitCode: Int32?
     var signal: Int32?
     var standardOutputTruncated: Bool

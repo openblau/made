@@ -43,11 +43,7 @@ actor DroneWorkerService {
     private var resizeOperations: [DroneWorkerTerminalPumps.Key: ResizeOperation] = [:]
     var replayTasks: [DroneConnectionID: [UUID: Task<Void, Never>]] = [:]
     var toolOperations: [UUID: DroneEnvelope] = [:]
-    var toolHistories: [UUID: [DroneEnvelope]] = [:]
-    var toolHistoryBytes: [UUID: Int] = [:]
-    var totalToolHistoryBytes = 0
     var toolHistoryOrder: [UUID] = []
-    private static let maxToolHistoryBytes = 16 * 1_024 * 1_024
     private static let maxSyncManagedWorkspaces = 256
 
     private var syncManagedWorkspaces = Set<String>()
@@ -490,11 +486,6 @@ actor DroneWorkerService {
         clearLocalAgentSessionsSynchronously(for: controllerID)
         let operations = toolOperations.values.filter { $0.lease?.controllerID == controllerID }
         purgeToolOperationState(operations)
-        for historyID in toolHistories.compactMap({ $0.value.first?.lease?.controllerID == controllerID ? $0.key : nil }) {
-            toolHistories.removeValue(forKey: historyID)
-            if let bytes = toolHistoryBytes.removeValue(forKey: historyID) { totalToolHistoryBytes -= bytes }
-        }
-        toolHistoryOrder.removeAll { toolHistories[$0] == nil }
         onAudit?("controller.revoked")
         var grantSaveError: (any Error)?
         do { try grantStore.save(controllerGrants, followers: ceilingFollowers) } catch { grantSaveError = error }
@@ -849,7 +840,7 @@ private extension DroneWorkerService {
         guard let lease = envelope.lease, let requestID = envelope.requestID, let idempotencyKey = envelope.idempotencyKey
         else { throw DroneProtocolError.malformedMessage }
         try toolLeases.authorize(envelope, controllerID: pairingID, now: Date().timeIntervalSince1970)
-        let context = DroneToolRequestContext(lease: lease, requestID: requestID, idempotencyKey: idempotencyKey)
+        let context = DroneToolRequestContext(immediateOutput: negotiatedCapabilities[connectionID]?.contains("tools.v2") == true, lease: lease, requestID: requestID, idempotencyKey: idempotencyKey)
         switch envelope.kind {
         case .toolRead:
             guard case .toolRead(let request) = envelope.body else { throw DroneProtocolError.malformedMessage }
@@ -945,8 +936,6 @@ private extension DroneWorkerService {
         else { throw DroneProtocolError.malformedMessage }
         onAudit?("job.accepted")
         try await deliverTool(DroneEnvelope(kind: .toolAccepted, requestID: requestID, lease: lease, idempotencyKey: key), on: connectionID)
-        var history: [DroneEnvelope] = []
-        var historyByteCount = 0
         let requiredPermission = Self.toolPermission(for: envelope) ?? []
         for try await event in stream {
             let stillAuthorized = !revokedControllers.contains(lease.controllerID) && (
@@ -957,32 +946,23 @@ private extension DroneWorkerService {
             let response: DroneEnvelope
             switch event {
             case .output(let output):
-                historyByteCount += output.data.count
                 response = DroneEnvelope(kind: .toolOutput, requestID: requestID, lease: lease, idempotencyKey: key, body: .toolOutput(output))
             case .completed(let completion):
                 response = DroneEnvelope(kind: .toolCompletion, requestID: requestID, lease: lease, idempotencyKey: key, body: .toolCompletion(completion))
             }
-            history.append(response)
             try await deliverTool(response, on: connectionID)
         }
         guard !revokedControllers.contains(lease.controllerID),
               requiredPermission.isEmpty
                 || toolLeases.hasPermissions(requiredPermission, leaseID: lease.id, controllerID: lease.controllerID, now: Date().timeIntervalSince1970)
         else { toolOperations.removeValue(forKey: requestID); return }
-        if let existingBytes = toolHistoryBytes[requestID] { totalToolHistoryBytes -= existingBytes }
-        toolHistories[requestID] = history; toolHistoryBytes[requestID] = historyByteCount
-        totalToolHistoryBytes += historyByteCount; toolHistoryOrder.append(requestID)
-        while toolHistoryOrder.count > 128 || (totalToolHistoryBytes > Self.maxToolHistoryBytes && toolHistoryOrder.count > 1) {
-            evictOldestToolHistory()
-        }
+        toolHistoryOrder.removeAll { $0 == requestID }
+        toolHistoryOrder.append(requestID)
     }
 
     func evictOldestToolHistory() {
         guard !toolHistoryOrder.isEmpty else { return }
-        let expired = toolHistoryOrder.removeFirst()
-        toolHistories.removeValue(forKey: expired)
-        if let bytes = toolHistoryBytes.removeValue(forKey: expired) { totalToolHistoryBytes -= bytes }
-        toolOperations.removeValue(forKey: expired)
+        toolOperations.removeValue(forKey: toolHistoryOrder.removeFirst())
     }
 
     func deliverTool(_ envelope: DroneEnvelope, on connectionID: DroneConnectionID) async throws {

@@ -253,9 +253,20 @@ enum DroneToolCompletionStatus: String, Codable, Sendable {
     case cancelled
 }
 
+struct DroneProcessResourceUsage: Codable, Equatable, Sendable {
+    let userCpuMicros: Int64
+    let sysCpuMicros: Int64
+    let peakRssBytes: Int64
+}
+
 struct DroneToolCompletionBody: Codable, Equatable, Sendable {
     let status: DroneToolCompletionStatus
     let exitCode: Int32?
+    var truncatedStreams: Set<DroneToolStream>?
+    var failureCode: String?
+    var signal: Int32?
+    var failureReason: String?
+    var rusage: DroneProcessResourceUsage?
     let finalSequence: UInt64
     let harvestArtifact: DroneHarvestArtifact?
 
@@ -273,6 +284,7 @@ struct DroneToolCompletionBody: Codable, Equatable, Sendable {
 }
 
 struct DroneToolRequestContext: Equatable, Sendable {
+    var immediateOutput = false
     let lease: DroneToolLease
     let requestID: UUID
     let idempotencyKey: String

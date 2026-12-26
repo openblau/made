@@ -314,7 +314,7 @@ actor DroneJobToolEngine: DroneToolEngine {
         )
         return stream(
             snapshot.id, key: key, context: context,
-            outputKind: .process, outputLimit: request.outputLimit
+            outputKind: .process, outputLimit: request.outputLimit, immediateOutput: snapshot.request.toolCorrelation?.immediateOutput == true
         )
     }
 
@@ -333,7 +333,7 @@ actor DroneJobToolEngine: DroneToolEngine {
         let snapshot = try createTracked(operation: .gitDiff(operation), key: key, context: context)
         return stream(
             snapshot.id, key: key, context: context,
-            outputKind: .diff, outputLimit: request.maxBytes
+            outputKind: .diff, outputLimit: request.maxBytes, immediateOutput: snapshot.request.toolCorrelation?.immediateOutput == true
         )
     }
 
@@ -371,7 +371,7 @@ actor DroneJobToolEngine: DroneToolEngine {
                 context: context,
                 outputKind: outputKind,
                 outputLimit: outputLimit,
-                cursor: attach
+                immediateOutput: correlation.immediateOutput == true, cursor: attach
             )
         )
     }
@@ -544,6 +544,7 @@ actor DroneJobToolEngine: DroneToolEngine {
             operation: operation,
             environment: environment,
             toolCorrelation: DroneJobToolCorrelation(
+                immediateOutput: context.immediateOutput ? true : nil,
                 requestID: context.requestID,
                 idempotencyKey: context.idempotencyKey,
                 droneID: context.lease.droneID
@@ -573,7 +574,7 @@ actor DroneJobToolEngine: DroneToolEngine {
         context: DroneToolRequestContext,
         outputKind: OutputKind,
         outputLimit: Int,
-        cursor: DroneToolAttachBody? = nil
+        immediateOutput: Bool, cursor: DroneToolAttachBody? = nil
     ) -> AsyncThrowingStream<DroneToolEvent, Error> {
         let onTerminal: (@Sendable () async -> Void)? = if let opKey = key {
             { [weak self] in await self?.pruneOperation(key: opKey) }
@@ -583,7 +584,7 @@ actor DroneJobToolEngine: DroneToolEngine {
         let reader = OutputReader(
             jobs: jobs, id: id, controllerID: context.lease.controllerID,
             kind: outputKind, limit: outputLimit, pageSize: eventPageSize,
-            cursor: cursor, onTerminal: onTerminal
+            cursor: cursor, immediateOutput: immediateOutput, onTerminal: onTerminal
         )
         // Pull-based delivery retains at most one bounded event page, not a producer task's queue.
         return AsyncThrowingStream(unfolding: { try await reader.next() })
@@ -607,12 +608,15 @@ actor DroneJobToolEngine: DroneToolEngine {
         var queuedHead = 0
         var pending: [DroneToolStream: Data] = [:]
         var pendingOrder: [DroneToolStream] = []
+        let immediateOutput: Bool
+        var truncatedStreams: Set<DroneToolStream> = []
         var truncated = false
         var finished = false
 
         init(jobs: DroneJobEngine, id: DroneJobID, controllerID: UUID,
-             kind: OutputKind, limit: Int, pageSize: Int, cursor: DroneToolAttachBody?,
+             kind: OutputKind, limit: Int, pageSize: Int, cursor: DroneToolAttachBody?, immediateOutput: Bool,
              onTerminal: (@Sendable () async -> Void)?) {
+            self.immediateOutput = immediateOutput
             self.jobs = jobs
             self.id = id
             self.controllerID = controllerID
@@ -650,7 +654,13 @@ actor DroneJobToolEngine: DroneToolEngine {
                         let take = min(remaining, output.data.count)
                         remaining -= take
                         truncated = truncated || take < output.data.count
-                        if take > 0 {
+                        if take < output.data.count { truncatedStreams.insert(stream) }
+                        if immediateOutput {
+                            if take > 0 {
+                                let bytes = take == output.data.count ? output.data : output.data.prefix(take)
+                                emit(bytes, stream: stream, truncated: false)
+                            }
+                        } else if take > 0 {
                             let start = output.data.startIndex
                             let end = start + take
                             let lastIndex = end - 1
@@ -673,7 +683,9 @@ actor DroneJobToolEngine: DroneToolEngine {
                                 pendingOrder.append(stream)
                             }
                         }
-                    case .truncated: truncated = true
+                    case .truncated(let source):
+                        truncated = true
+                        truncatedStreams.insert(kind == .diff ? .diff : (source == .standardOutput ? .standardOutput : .standardError))
                     default: break
                     }
                 }
@@ -702,12 +714,22 @@ actor DroneJobToolEngine: DroneToolEngine {
                     if status != .cancelled, case .process(let result)? = snapshot.result {
                         exitCode = result.exitCode
                     }
-                    queued.append(.completed(DroneToolCompletionBody(
+                    var completion = DroneToolCompletionBody(
                         status: status,
                         exitCode: exitCode,
                         finalSequence: sequence,
                         harvestArtifact: snapshot.harvestArtifact
-                    )))
+                    )
+                    if immediateOutput {
+                        completion.truncatedStreams = truncatedStreams
+                        completion.failureCode = snapshot.failure?.code.rawValue
+                        completion.failureReason = snapshot.failure?.message
+                        if case .process(let result)? = snapshot.result {
+                            completion.signal = result.signal
+                            completion.rusage = result.rusage
+                        }
+                    }
+                    queued.append(.completed(completion))
                     finished = true
                 } else if queuedHead >= queued.count, latestSequence >= page.latestSequence {
                     await jobs.waitForChange(

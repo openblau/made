@@ -36,6 +36,7 @@ enum DroneProtocol {
     static let supportedCapabilities: [String] = [
         "terminal.v1",
         "tools.v1",
+        "tools.v2",
         "binary.v1",
         "fleet.v1",
         "leases.v1",

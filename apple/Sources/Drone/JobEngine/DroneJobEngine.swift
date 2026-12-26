@@ -502,6 +502,7 @@ final class DroneJobEngine: @unchecked Sendable {
             }
         )
         let result = DroneJobResult.process(DroneProcessResult(
+            rusage: outcome.rusage,
             exitCode: outcome.exitCode,
             signal: outcome.signal,
             standardOutputTruncated: outcome.standardOutputTruncated,

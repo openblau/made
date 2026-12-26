@@ -8,6 +8,7 @@ struct DroneProcessRunOutcome {
     var standardErrorTruncated: Bool
     var wasCancelled: Bool
     var deadlineExceeded: Bool
+    var rusage: DroneProcessResourceUsage?
     var keventWakeupCount: Int = 0
 }
 
@@ -587,9 +588,9 @@ enum DroneProcessRunner {
         stdoutPipe.closeWriter()
         stderrPipe.closeWriter()
         control.register(groupID: pid)
+        var reaped = false
         defer {
-            control.finish()
-            reap(pid)
+            if !reaped { control.finish(); reap(pid) }
         }
         // The leader starts suspended. Persist its group identity before it
         // runs a single instruction, so a worker crash at any later point
@@ -714,6 +715,17 @@ enum DroneProcessRunner {
                 keventWakeupCount: waker.wakeupCount
             )
         }
+        control.finish()
+        var status: Int32 = 0
+        var usage = rusage()
+        var result: pid_t
+        repeat { result = Darwin.wait4(pid, &status, WNOHANG, &usage) } while result < 0 && errno == EINTR
+        reaped = result == pid
+        let resources = reaped ? DroneProcessResourceUsage(
+            userCpuMicros: Int64(usage.ru_utime.tv_sec) * 1_000_000 + Int64(usage.ru_utime.tv_usec),
+            sysCpuMicros: Int64(usage.ru_stime.tv_sec) * 1_000_000 + Int64(usage.ru_stime.tv_usec),
+            peakRssBytes: Int64(usage.ru_maxrss)
+        ) : nil
         let termination = decodeWaitStatus(waitStatus)
         return DroneProcessRunOutcome(
             exitCode: termination.exitCode,
@@ -722,6 +734,7 @@ enum DroneProcessRunner {
             standardErrorTruncated: stderr.truncated,
             wasCancelled: control.requestedStop == .cancelled,
             deadlineExceeded: control.requestedStop == .deadline,
+            rusage: resources,
             keventWakeupCount: waker.wakeupCount
         )
     }
