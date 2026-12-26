@@ -411,7 +411,7 @@ final class DroneStore {
               let client = terminalClients[id]
         else { return nil }
         return DroneStoreToolTransport(
-            droneID: id,
+            droneID: client.authenticatedDroneID,
             controllerID: controllerID,
             capabilities: Set(peer.hello.capabilities),
             client: client

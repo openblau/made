@@ -7,7 +7,7 @@ enum DroneRemoteTerminalError: Error, Equatable {
 actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolTransport {
     let droneID: UUID
     let authenticatedControllerID: UUID
-    var authenticatedDroneID: UUID { droneID }
+    let authenticatedDroneID: UUID
     let capabilities: Set<String>
     private var isClosed = false
     private var eventFeed: (id: UUID, continuation: AsyncThrowingStream<DroneWireEvent, Error>.Continuation)?
@@ -88,6 +88,9 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
     init(droneID: UUID, controllerID: UUID, connection: any DroneConnection) {
         capabilities = Set(connection.peer.hello.capabilities)
         self.droneID = droneID
+        // A manual address gets a local record ID before the first handshake.
+        // Leases use the worker identity from the pinned connection's hello.
+        authenticatedDroneID = connection.peer.hello.workerProfile?.identityID ?? droneID
         takesPipeInputAhead = connection.peer.hello.capabilities.contains(DroneProtocol.pipeWindowCapability)
         authenticatedControllerID = controllerID
         self.connection = connection
@@ -99,7 +102,7 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
         let body = DroneToolLeaseRequestBody(workspaceID: workspace, permissions: permissions, lifetimeSeconds: 900)
         let response = try await request(kind: .requestToolLease, body: .requestToolLease(body))
         guard case .toolLeaseGranted(let grant) = response.body, grant.lease.controllerID == authenticatedControllerID,
-              grant.lease.workspaceID == workspace, Set(permissions).isSubset(of: Set(grant.permissions)) else {
+              grant.lease.droneID == authenticatedDroneID, grant.lease.workspaceID == workspace, Set(permissions).isSubset(of: Set(grant.permissions)) else {
             throw DroneTransportError.remoteRejected
         }
         return grant.lease

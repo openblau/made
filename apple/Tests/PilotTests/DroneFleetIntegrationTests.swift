@@ -160,6 +160,22 @@ struct DroneFleetIntegrationTests {
         #expect(assignedDroneID == droneID)
     }
 
+    @Test("A manually added Drone uses its pinned worker identity for tool leases")
+    func manualFleetRecordAndWorkerIdentityAreIndependent() throws {
+        let recordID = UUID()
+        let workerID = UUID()
+        let controller = UUID()
+        let profile = DroneWorkerProfile(physicalMemoryBytes: 8192, cpuCoreCount: 1, harnesses: [], acpAdapters: [],
+                                         maxAgentSlots: 1, maxJobSlots: 4, identityID: workerID)
+        let peer = DroneAuthenticatedPeer(identityFingerprint: "pinned-worker", hardware: .unknown,
+                                          hello: DroneHello(capabilities: ["tools.v1"], selectedVersion: 1, workerProfile: profile))
+        let remote = DroneRemoteTerminalClient(droneID: recordID, controllerID: controller, connection: ScriptedDroneConnection(peer: peer))
+        let lease = DroneToolLease(id: UUID(), controllerID: controller, droneID: workerID, jobID: DroneJobID(),
+                                   workspaceID: DroneWorkspaceIDs.default, expiresAt: Date().timeIntervalSince1970 + 60)
+        #expect(remote.droneID == recordID)
+        _ = try DroneToolClient(transport: remote, lease: lease)
+    }
+
     @Test("DroneRemoteTerminalClient keeps toolAttach replay stream open until toolCompletion")
     func remoteTerminalClientKeepsToolAttachedStreamOpen() async throws {
         let controllerID = UUID()

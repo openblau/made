@@ -513,6 +513,7 @@ struct DroneWorkerProfile: Codable, Equatable, Sendable {
     let acpAdapters: [String]
     let maxAgentSlots: Int
     let maxJobSlots: Int
+    var identityID: UUID? = nil
 
     func validate() throws {
         guard physicalMemoryBytes > 0, (1...4096).contains(cpuCoreCount), (1...16).contains(maxAgentSlots),
