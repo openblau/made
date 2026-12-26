@@ -208,6 +208,9 @@ targets:
     productName: Pilot
     sources:
       - Sources/Pilot
+      - Sources/DroneSupport/DroneVersion.swift
+      - Sources/DroneSupport/DroneControlV2.swift
+      - Sources/DroneSupport/DroneControlChannel.swift
       - Sources/DroneSupport/DroneHarnessCatalog.swift
       - Sources/DroneSupport/DroneEnvironmentPolicy.swift
       - path: Brand/Icons/Pilot.icon
@@ -468,6 +471,9 @@ targets:
     platform: iOS
     sources:
       - Sources/Walkie
+      - Sources/DroneSupport/DroneVersion.swift
+      - Sources/DroneSupport/DroneControlV2.swift
+      - Sources/DroneSupport/DroneControlChannel.swift
       - Sources/DroneSupport/DroneHarnessCatalog.swift
       - Sources/DroneSupport/DroneEnvironmentPolicy.swift
       - Sources/Design

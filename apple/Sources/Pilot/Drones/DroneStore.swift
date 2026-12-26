@@ -712,6 +712,8 @@ extension DroneStore {
     /// enters `.draining` (§7), and atomically updates `worktrees.json` (§9).
     func offloadAgentJob(
         _ job: DroneAgentJobRequest,
+        preferredDroneID: UUID? = nil,
+        assignment: DroneFleetAssignment? = nil,
         leaseProvider: @Sendable (UUID) async throws -> DroneToolLease,
         droneAdvertisedCompression: DroneBundleCompression = .none,
         forceFullBundle: Bool = false,
@@ -722,18 +724,25 @@ extension DroneStore {
     ) async throws -> DroneAgentOffloadOutcome {
         let createBody = job.createBody
         try DroneAuthorization.validateCreateFields(createBody)
-        let workRequest = DroneFleetWorkRequest(
+        var workRequest = DroneFleetWorkRequest(
             id: job.id,
             from: createBody,
             priority: job.priority,
             estimatedDurationSeconds: job.estimatedDurationSeconds,
             enqueuedAt: date()
         )
+        workRequest.preferredDroneID = preferredDroneID
         try workRequest.validate()
 
         let maxRedirects = max(1, records.count)
+        var reservation = assignment
         for _ in 0 ..< maxRedirects {
-            let decision = try scheduleWork(workRequest)
+            let decision: DroneFleetScheduleDecision
+            if let reserved = reservation {
+                guard reserved.request.id == job.id else { throw DroneTransportError.remoteRejected }
+                decision = .assign(droneId: reserved.droneId, hostname: reserved.hostname, compression: reserved.compression)
+                reservation = nil
+            } else { decision = try scheduleWork(workRequest) }
             switch decision {
             case .queued(let position, let estimatedWaitSeconds):
                 return .queued(

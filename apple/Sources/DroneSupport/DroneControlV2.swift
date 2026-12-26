@@ -148,7 +148,7 @@ struct DroneControlSchemaRegistry {
 
 struct DroneControlV2 {
     static let maximumBytes = 256 * 1_024
-    static func request(_ value: DroneJSON) throws -> (id: DroneJSON, method: String, params: [String: DroneJSON]) {
+    static func request(_ value: DroneJSON, validate: (String, [String: DroneJSON]) throws -> Void = DroneControlSchemaRegistry.validate) throws -> (id: DroneJSON, method: String, params: [String: DroneJSON]) {
         guard let fields = value.fields, Set(fields.keys).isSubset(of: ["version", "id", "method", "params", "stream"]),
               fields["version"] == .integer(2), let id = fields["id"], let method = fields["method"]?.text,
               method.utf8.count <= 128, let params = (fields["params"] ?? .object([:])).fields else {
@@ -162,7 +162,7 @@ struct DroneControlV2 {
         if let streaming = fields["stream"], streaming != .bool(method == "events.subscribe") {
             throw DroneControlErrorEnvelope(code: "invalid_request", message: "Invalid stream flag for this method")
         }
-        try DroneControlSchemaRegistry.validate(method, params: params)
+        try validate(method, params)
         return (id, method, params)
     }
 

@@ -494,6 +494,7 @@ final class DroneControlSubscriptionLifetime: @unchecked Sendable {
 struct DroneControlClient {
     let paths: DronePaths
     var timeout: TimeInterval = 1
+    var endpoint: URL?
 
     func status() throws -> DroneControlResponse {
         try send(DroneControlRequest())
@@ -552,7 +553,7 @@ struct DroneControlClient {
         let descriptor = try connectSocket()
         defer { lifetime?.unregister(); _ = Darwin.close(descriptor) }
         try lifetime?.register(descriptor)
-        if streaming || method == "job.wait" {
+        if streaming || method == "job.wait" || method == "fleet.sync" || (method == "fleet.run" && params["wait"] == .bool(true)) {
             var noTimeout = timeval()
             guard setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO, &noTimeout, socklen_t(MemoryLayout<timeval>.size)) == 0 else { throw DroneWorkerError.operationFailed }
         }
@@ -657,8 +658,8 @@ struct DroneControlClient {
     }
 
     private func connectSocket() throws -> Int32 {
-        var socketURL = paths.controlSocket
-        if !FileManager.default.fileExists(atPath: socketURL.path), paths.legacyControlSocket.path.utf8.count < 104 {
+        var socketURL = endpoint ?? paths.controlSocket
+        if endpoint == nil, !FileManager.default.fileExists(atPath: socketURL.path), paths.legacyControlSocket.path.utf8.count < 104 {
             socketURL = paths.legacyControlSocket
         }
         guard try DroneFileSystem.verifyPrivateDirectoryIfPresent(socketURL.deletingLastPathComponent()) else { throw DroneWorkerError.notInstalled }
@@ -683,6 +684,9 @@ struct DroneControlClient {
             }
         }
         guard connected == 0 else { throw DroneWorkerError.operationFailed }
+        var user: uid_t = 0
+        var group: gid_t = 0
+        guard getpeereid(descriptor, &user, &group) == 0, user == getuid() else { throw DroneWorkerError.unsafeFile }
         connectedSuccessfully = true
         return descriptor
 
@@ -728,19 +732,7 @@ enum DroneStatusEvaluator {
     }
 }
 
-enum DroneUnixSocket {
-    static func address(for url: URL) throws -> sockaddr_un {
-        let path = url.path
-        guard path.utf8.count < 104 else { throw DroneWorkerError.unsafeFile }
-        var address = sockaddr_un()
-        address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
-        address.sun_family = sa_family_t(AF_UNIX)
-        withUnsafeMutableBytes(of: &address.sun_path) { destination in
-            destination.copyBytes(from: Array(path.utf8) + [0])
-        }
-        return address
-    }
-
+extension DroneUnixSocket {
     static func writeAll(_ data: Data, to descriptor: Int32) throws {
         try data.withUnsafeBytes { bytes in
             guard let base = bytes.baseAddress else { throw DroneWorkerError.operationFailed }

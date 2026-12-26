@@ -145,6 +145,7 @@ struct DroneFleetNodeSnapshot: Codable, Equatable, Sendable {
 /// A schedulable unit of work dispatched by Pilot to the Drone fleet.
 struct DroneFleetWorkRequest: Codable, Equatable, Sendable {
     let id: UUID
+    var preferredDroneID: UUID?
     let workspaceId: String
     let requiredHarness: String?
     let requiresAgentGrant: Bool
@@ -154,6 +155,7 @@ struct DroneFleetWorkRequest: Codable, Equatable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case id
+        case preferredDroneID = "preferred_drone_id"
         case workspaceId = "workspace_id"
         case requiredHarness = "required_harness"
         case requiresAgentGrant = "requires_agent_grant"
@@ -481,11 +483,13 @@ final class DroneFleetScheduler: Sendable {
     /// Releases an optimistic reservation when a dispatch is aborted or retried elsewhere.
     func releaseReservation(
         droneId: UUID,
+        workspaceID: String? = nil,
         status: DroneMachineStatus = .idle,
         now: Date = Date()
     ) {
         storage.withLock { state in
             guard var current = state.nodes[droneId] else { return }
+            if let workspaceID { current.reservedWorkspaces?.removeAll { $0 == workspaceID } }
             current.status = status
             if status == .idle || status == .draining {
                 current.activeJobId = nil
@@ -693,6 +697,7 @@ final class DroneFleetScheduler: Sendable {
 
     private func isCompatible(_ node: DroneFleetNodeSnapshot, with request: DroneFleetWorkRequest?) -> Bool {
         guard let request else { return true }
+        if let preferred = request.preferredDroneID, node.droneId != preferred { return false }
         if request.requiresAgentGrant, !node.hasAgentGrant {
             return false
         }

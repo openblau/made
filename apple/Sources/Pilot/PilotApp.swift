@@ -7,6 +7,7 @@ import SwiftData
 @MainActor
 final class PilotApp {
     private static let cachedHostDisplayNameKey = "pilot.cachedHostDisplayName"
+    private var fleetCoordinator: PilotFleetCoordinator?
     private static let updaterLogger = Logger(subsystem: "app.blau.pilot", category: "Updater")
 
     let modelContainer: ModelContainer
@@ -583,6 +584,13 @@ final class PilotApp {
         guard !didStartServices, !setupProgress.needsInitialSetup, !isIsolated,
               !UserDefaults.standard.bool(forKey: "demoMode") else { return }
         didStartServices = true
+        let fleet = PilotFleetCoordinator(store: droneStore)
+        do {
+            try fleet.start()
+            fleetCoordinator = fleet
+        } catch {
+            Logger(subsystem: "app.blau.pilot", category: "drones").error("Could not start the local fleet socket")
+        }
         PilotAppDelegate.ensureChromiumIntegrationInstalled()
         do {
             try updaterController.updater.start()
@@ -756,6 +764,8 @@ final class PilotApp {
     }
 
     func stop() {
+        fleetCoordinator?.stop()
+        fleetCoordinator = nil
         postLaunchTask?.cancel()
         postLaunchTask = nil
         hostNameResolutionTask?.cancel()

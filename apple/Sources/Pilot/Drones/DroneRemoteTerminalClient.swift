@@ -93,6 +93,18 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
         self.connection = connection
     }
 
+    func fleetLease(permissions: [String]) async throws -> DroneToolLease {
+        guard capabilities.contains(DroneProtocol.leasesCapability) else { throw DroneTransportError.remoteRejected }
+        let workspace = DroneWorkspaceIDs.default
+        let body = DroneToolLeaseRequestBody(workspaceID: workspace, permissions: permissions, lifetimeSeconds: 900)
+        let response = try await request(kind: .requestToolLease, body: .requestToolLease(body))
+        guard case .toolLeaseGranted(let grant) = response.body, grant.lease.controllerID == authenticatedControllerID,
+              grant.lease.workspaceID == workspace, Set(permissions).isSubset(of: Set(grant.permissions)) else {
+            throw DroneTransportError.remoteRejected
+        }
+        return grant.lease
+    }
+
     func createTerminal(
         workingDirectory: String?,
         generation: UInt64,
