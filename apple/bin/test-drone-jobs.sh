@@ -29,6 +29,7 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneJobEngine.swift" \
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneSecretAutomaton.swift" \
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneSecretScrubber.swift" \
+  "$APPLE_ROOT/Sources/Drone/JobEngine/DroneSyncFileSystem.swift" \
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneWorkspaceSync.swift" \
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneAgentHarnessRegistry.swift" \
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneAgentRawPTYHost.swift" \

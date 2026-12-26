@@ -165,11 +165,12 @@ actor DroneJobToolEngine: DroneToolEngine {
 
     func syncChunk(
         _ request: DroneToolSyncRequest,
-        context: DroneToolRequestContext
+        context: DroneToolRequestContext, windowed: Bool = false
     ) async throws -> DroneWorkspaceSyncResponse {
         try validate(context)
         guard let syncEngine else { throw DroneProtocolError.invalidState }
-        let response = try await syncEngine.receiveChunk(request)
+        let response = try await syncEngine.receiveChunk(request, owner: context.lease.controllerID, leaseWorkspace: context.lease.workspaceID,
+                                                         key: windowed ? context.idempotencyKey : nil)
         if case .completed = response {
             await finishSyncPostProcessing(workspaceId: request.workspaceId, lease: context.lease)
         }

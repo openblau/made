@@ -179,36 +179,60 @@ struct DroneToolClient: Sendable {
             throw DroneProtocolError.invalidIdentifier
         }
         let chunks = try DroneToolSyncChunks(sync, chunkBytes: maxChunkBytes)
+        let windowed = chunks.count > 1 && transport.capabilities.contains(DroneProtocol.syncWindowCapability)
+        let last = chunks.count - 1
         var accepted = 0
-        for chunk in chunks {
-            try Task.checkCancellation()
-            let chunkKey = Self.chunkIdempotencyKey(
-                base: idempotencyKey,
-                chunkIndex: chunk.chunkIndex,
-                totalChunks: chunk.totalChunks
-            )
-            let request = makeRequest(
-                kind: .toolSync,
-                idempotencyKey: chunkKey,
-                body: .toolSync(chunk)
-            )
-            if chunk.isFinalChunk {
-                let response = try await performUnary(request, expectedKind: .toolSyncResult)
-                guard case .toolSyncResult(let result) = response.body else {
-                    throw DroneToolClientError.unexpectedResponse
-                }
-                onProgress(sync.bundle.count, sync.bundle.count)
-                return result
-            }
-            let response = try await performUnary(request, expectedKind: .toolSyncChunkAck)
-            guard case .toolSyncChunkAck(let ack) = response.body,
-                  ack.transferId == chunk.transferId,
-                  ack.chunkIndex == chunk.chunkIndex
-            else { throw DroneToolClientError.responseMismatch }
-            accepted += chunk.bundle.count
+        // Open and reserve the transfer before launching any later writes.
+        if last > 0 {
+            _ = try await sendSyncChunk(chunks[0], key: idempotencyKey, windowed: windowed)
+            accepted = chunks[0].bundle.count
             onProgress(accepted, sync.bundle.count)
         }
-        throw DroneToolClientError.unexpectedResponse
+        try await withThrowingTaskGroup(of: (Int, Int).self) { group in
+            var next = 1
+            var firstUnconfirmed = 1
+            var confirmed: Set<Int> = []
+            let window = windowed ? 4 : 1
+            while firstUnconfirmed < last {
+                while next < last, next < firstUnconfirmed + window {
+                    let index = next
+                    next += 1
+                    group.addTask {
+                        let chunk = chunks[index]
+                        _ = try await sendSyncChunk(chunk, key: idempotencyKey, windowed: windowed)
+                        return (index, chunk.bundle.count)
+                    }
+                }
+                guard let (index, bytes) = try await group.next() else { throw DroneToolClientError.unexpectedResponse }
+                confirmed.insert(index)
+                while confirmed.remove(firstUnconfirmed) != nil { firstUnconfirmed += 1 }
+                accepted += bytes
+                onProgress(accepted, sync.bundle.count)
+            }
+        }
+        guard let result = try await sendSyncChunk(chunks[last], key: idempotencyKey, windowed: windowed) else {
+            throw DroneToolClientError.unexpectedResponse
+        }
+        onProgress(sync.bundle.count, sync.bundle.count)
+        return result
+    }
+
+    private func sendSyncChunk(_ chunk: DroneToolSyncRequest, key: String, windowed: Bool) async throws -> DroneToolSyncResult? {
+        try Task.checkCancellation()
+        var body = chunk
+        body.windowed = windowed ? true : nil
+        let key = windowed ? key : Self.chunkIdempotencyKey(base: key, chunkIndex: chunk.chunkIndex, totalChunks: chunk.totalChunks)
+        let request = makeRequest(kind: .toolSync, idempotencyKey: key, body: .toolSync(body))
+        if chunk.isFinalChunk {
+            let response = try await performUnary(request, expectedKind: .toolSyncResult)
+            guard case .toolSyncResult(let result) = response.body else { throw DroneToolClientError.unexpectedResponse }
+            return result
+        }
+        let response = try await performUnary(request, expectedKind: .toolSyncChunkAck)
+        guard case .toolSyncChunkAck(let ack) = response.body, ack.transferId == chunk.transferId, ack.chunkIndex == chunk.chunkIndex else {
+            throw DroneToolClientError.responseMismatch
+        }
+        return nil
     }
 
     static func makeIdempotencyKey() -> String {

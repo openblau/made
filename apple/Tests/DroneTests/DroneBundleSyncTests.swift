@@ -723,11 +723,31 @@ struct DroneBundleSyncTests {
         let zstdChunks = try planner.prepareChunks(for: zstdBundle)
         #expect(zstdChunks.count > 1)
         var zstdResult: DroneToolSyncResult?
-        for chunk in zstdChunks {
-            switch try await engine.receiveChunk(chunk) {
+        let owner = UUID()
+        let workspaceLease = UUID()
+        let transferKey = "fixture-windowed-bundle"
+        var order = Array(zstdChunks.indices)
+        if order.count >= 4 { order.swapAt(1, 2) }
+        for index in order {
+            var chunk = zstdChunks[index]
+            chunk.windowed = true
+            if index == 0 {
+                let wire = DroneEnvelope(kind: .toolSync, requestID: UUID(), lease: lease, idempotencyKey: transferKey, body: .toolSync(chunk))
+                let frame = try DroneProtocolCodec.encodeNegotiated(wire, allowBinary: true)
+                #expect(try DroneProtocolCodec.decodeNegotiated(frame, allowBinary: true) == wire)
+            }
+            switch try await engine.receiveChunk(chunk, owner: owner, leaseWorkspace: workspaceLease, key: transferKey) {
             case .chunkAck(let ack):
                 #expect(!chunk.isFinalChunk)
                 #expect(ack.chunkIndex == chunk.chunkIndex)
+                if index == 0 {
+                    #expect(throws: DroneWorkspaceSyncError.self) {
+                        try await engine.receiveChunk(zstdChunks[1], owner: UUID(), leaseWorkspace: workspaceLease, key: transferKey)
+                    }
+                    guard case .chunkAck(let duplicate) = try await engine.receiveChunk(chunk, owner: owner, leaseWorkspace: workspaceLease, key: transferKey)
+                    else { Issue.record("Duplicate open did not return its existing receipt"); return }
+                    #expect(duplicate.receivedBytes == ack.receivedBytes)
+                }
             case .completed(let result):
                 #expect(chunk.isFinalChunk)
                 zstdResult = result

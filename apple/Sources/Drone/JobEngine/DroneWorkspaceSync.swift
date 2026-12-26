@@ -261,6 +261,13 @@ actor DroneWorkspaceSyncEngine {
         let expectedSHA256: String?
         let stagingDirectory: URL
         let payloadFileURL: URL
+        let file: FileHandle
+        let owner: UUID?
+        let leaseWorkspace: UUID?
+        let key: String?
+        var expiry: Task<Void, Never>?
+        var buffered: [Int: Data] = [:]
+        var receipts: [Int: Data] = [:]
         var nextChunkIndex = 0
         var receivedBytes = 0
         var hasher = SHA256()
@@ -378,7 +385,7 @@ actor DroneWorkspaceSyncEngine {
 
     /// Handles wire-framed single-chunk and multi-chunk `DroneToolSyncRequest` envelopes
     /// (enforcing the per-chunk `DroneLimits.maxSyncChunkBytes` bound).
-    func receiveChunk(_ request: DroneToolSyncRequest) async throws -> DroneWorkspaceSyncResponse {
+    func receiveChunk(_ request: DroneToolSyncRequest, owner: UUID? = nil, leaseWorkspace: UUID? = nil, key: String? = nil) async throws -> DroneWorkspaceSyncResponse {
         do {
             try DroneToolValidation.validate(sync: request)
         } catch {
@@ -387,7 +394,7 @@ actor DroneWorkspaceSyncEngine {
         guard request.bundle.count <= configuration.maxBundleBytes else {
             throw DroneWorkspaceSyncError.invalidRequest(reason: "Sync chunk exceeds configured limit.")
         }
-        sweepExpiredTransfers()
+        await sweepExpiredTransfers()
         if !request.isChunked {
             if let declaredTotal = request.totalBytes, declaredTotal != request.bundle.count {
                 throw DroneWorkspaceSyncError.invalidRequest(reason: "Declared total_bytes does not match payload.")
@@ -401,18 +408,21 @@ actor DroneWorkspaceSyncEngine {
             )
             return .completed(result)
         }
-        return try await handleMultiChunk(request)
+        return try await handleMultiChunk(request, owner: owner, leaseWorkspace: leaseWorkspace, key: key)
     }
 
-    func cancelPendingTransfer(_ transferId: UUID) {
+    func cancelPendingTransfer(_ transferId: UUID) async {
         guard let removed = pendingTransfers.removeValue(forKey: transferId) else { return }
+        removed.expiry?.cancel()
+        try? removed.file.close()
         try? FileManager.default.removeItem(at: removed.stagingDirectory)
+        await releaseExclusiveSyncLock(for: removed.workspaceId)
     }
 
-    func sweepExpiredTransfers() {
+    func sweepExpiredTransfers() async {
         let cutoff = now().addingTimeInterval(-configuration.pendingTransferTimeout)
         for id in pendingTransfers.compactMap({ $0.value.updatedAt < cutoff ? $0.key : nil }) {
-            cancelPendingTransfer(id)
+            await cancelPendingTransfer(id)
         }
     }
 
@@ -489,6 +499,11 @@ actor DroneWorkspaceSyncEngine {
         source: DroneWorkspaceSyncApplier.PayloadSource
     ) async throws -> DroneToolSyncResult {
         try await acquireExclusiveSyncLock(for: workspaceId)
+        return try await applyLocked(workspaceId: workspaceId, tip: tip, compression: compression, expectedSHA256: expectedSHA256, source: source)
+    }
+
+    private func applyLocked(workspaceId: String, tip: String, compression: DroneBundleCompression,
+                             expectedSHA256: String?, source: DroneWorkspaceSyncApplier.PayloadSource) async throws -> DroneToolSyncResult {
         do {
             let outcome = try await runApplier(
                 workspaceId: workspaceId, tip: tip, compression: compression,
@@ -506,21 +521,25 @@ actor DroneWorkspaceSyncEngine {
         }
     }
 
-    private func handleMultiChunk(_ request: DroneToolSyncRequest) async throws -> DroneWorkspaceSyncResponse {
+    private func handleMultiChunk(_ request: DroneToolSyncRequest, owner: UUID?, leaseWorkspace: UUID?, key: String?) async throws -> DroneWorkspaceSyncResponse {
         guard let transferId = request.transferId else {
             throw DroneWorkspaceSyncError.invalidRequest(reason: "Chunked transfer is missing transfer_id.")
         }
-        if request.chunkIndex == 0 {
-            try await probeLockBeforeStaging(workspaceId: request.workspaceId)
-            try beginPendingTransfer(request, transferId: transferId)
+        if request.chunkIndex == 0, pendingTransfers[transferId] == nil {
+            try await acquireExclusiveSyncLock(for: request.workspaceId)
+            do { try beginPendingTransfer(request, transferId: transferId, owner: owner, leaseWorkspace: leaseWorkspace, key: key) } catch {
+                await releaseExclusiveSyncLock(for: request.workspaceId)
+                throw error
+            }
         }
-        guard var transfer = pendingTransfers[transferId] else {
+        guard var transfer = pendingTransfers[transferId], transfer.owner == owner, transfer.leaseWorkspace == leaseWorkspace,
+              transfer.key == key else {
             throw DroneWorkspaceSyncError.invalidRequest(reason: "Unknown chunked transfer_id.")
         }
         do {
             try appendChunk(request, to: &transfer)
         } catch {
-            cancelPendingTransfer(transferId)
+            await cancelPendingTransfer(transferId)
             throw error
         }
         if !request.isFinalChunk {
@@ -529,22 +548,31 @@ actor DroneWorkspaceSyncEngine {
                 transferId: transferId, chunkIndex: request.chunkIndex, receivedBytes: transfer.receivedBytes
             ))
         }
+        do {
+            try validateFinalChunkIntegrity(transfer)
+            try transfer.file.synchronize()
+            try transfer.file.close()
+        } catch {
+            await cancelPendingTransfer(transferId)
+            throw error
+        }
+        transfer.expiry?.cancel()
         pendingTransfers.removeValue(forKey: transferId)
         defer { try? FileManager.default.removeItem(at: transfer.stagingDirectory) }
-        try validateFinalChunkIntegrity(transfer)
-        let result = try await applyWithExclusiveLock(
-            workspaceId: transfer.workspaceId, tip: transfer.tip, compression: transfer.compression,
-            expectedSHA256: nil, source: .stagedFile(transfer.payloadFileURL, byteCount: transfer.receivedBytes)
-        )
+        let result = try await applyLocked(workspaceId: transfer.workspaceId, tip: transfer.tip, compression: transfer.compression,
+                                           expectedSHA256: nil, source: .stagedFile(transfer.payloadFileURL, byteCount: transfer.receivedBytes))
         return .completed(result)
     }
 
-    private func probeLockBeforeStaging(workspaceId: String) async throws {
-        try await acquireExclusiveSyncLock(for: workspaceId)
-        await releaseExclusiveSyncLock(for: workspaceId)
+    private func expireWhenIdle(_ id: UUID) async {
+        while let transfer = pendingTransfers[id], !Task.isCancelled {
+            let remaining = configuration.pendingTransferTimeout - now().timeIntervalSince(transfer.updatedAt)
+            if remaining <= 0 { await cancelPendingTransfer(id); return }
+            do { try await Task.sleep(for: .seconds(remaining)) } catch { return }
+        }
     }
 
-    private func beginPendingTransfer(_ request: DroneToolSyncRequest, transferId: UUID) throws {
+    private func beginPendingTransfer(_ request: DroneToolSyncRequest, transferId: UUID, owner: UUID?, leaseWorkspace: UUID?, key: String?) throws {
         guard pendingTransfers[transferId] == nil else {
             throw DroneWorkspaceSyncError.invalidRequest(reason: "Duplicate transfer_id for chunk 0.")
         }
@@ -567,9 +595,8 @@ actor DroneWorkspaceSyncEngine {
             throw DroneWorkspaceSyncError.bundleApplyFailed(reason: "Could not initialize transfer staging directory.")
         }
         let payloadFile = transferDir.appendingPathComponent("payload.part")
-        do {
-            try DroneSyncFileSystem.createEmptyPrivateFile(at: payloadFile)
-        } catch {
+        let fd = Darwin.open(payloadFile.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+        guard fd >= 0 else {
             try? FileManager.default.removeItem(at: transferDir)
             throw DroneWorkspaceSyncError.bundleApplyFailed(reason: "Could not create staging file.")
         }
@@ -577,13 +604,14 @@ actor DroneWorkspaceSyncEngine {
             transferId: transferId, workspaceId: request.workspaceId, tip: request.tip.lowercased(),
             baseRef: request.baseRef, compression: request.compression, totalChunks: request.totalChunks,
             expectedTotalBytes: request.totalBytes, expectedSHA256: request.bundleSHA256?.lowercased(),
-            stagingDirectory: transferDir, payloadFileURL: payloadFile, updatedAt: now()
+            stagingDirectory: transferDir, payloadFileURL: payloadFile, file: FileHandle(fileDescriptor: fd, closeOnDealloc: true),
+            owner: owner, leaseWorkspace: leaseWorkspace, key: key, updatedAt: now()
         )
+        pendingTransfers[transferId]?.expiry = Task { [weak self] in await self?.expireWhenIdle(transferId) }
     }
 
     private func appendChunk(_ request: DroneToolSyncRequest, to transfer: inout PendingTransfer) throws {
-        guard request.chunkIndex == transfer.nextChunkIndex,
-              request.workspaceId == transfer.workspaceId,
+        guard request.workspaceId == transfer.workspaceId,
               request.tip.lowercased() == transfer.tip,
               request.baseRef == transfer.baseRef,
               request.compression == transfer.compression,
@@ -593,6 +621,19 @@ actor DroneWorkspaceSyncEngine {
         else {
             throw DroneWorkspaceSyncError.invalidRequest(reason: "Chunk metadata mismatch or out-of-order index.")
         }
+        if transfer.key != nil {
+            let digest = Data(SHA256.hash(data: request.bundle))
+            if let prior = transfer.receipts[request.chunkIndex] {
+                guard prior == digest else { throw DroneWorkspaceSyncError.invalidRequest(reason: "Conflicting chunk replay.") }
+                return
+            }
+            guard request.chunkIndex >= transfer.nextChunkIndex, request.chunkIndex < transfer.nextChunkIndex + 4 else {
+                throw DroneWorkspaceSyncError.invalidRequest(reason: "Chunk exceeds receive window.")
+            }
+            transfer.receipts[request.chunkIndex] = digest
+        } else if request.chunkIndex != transfer.nextChunkIndex {
+            throw DroneWorkspaceSyncError.invalidRequest(reason: "Out-of-order sync chunk.")
+        }
         let (newTotal, overflow) = transfer.receivedBytes.addingReportingOverflow(request.bundle.count)
         guard !overflow, newTotal <= configuration.maxBundleBytes else {
             throw DroneWorkspaceSyncError.bundleApplyFailed(reason: "Reassembled bundle exceeds size limit.")
@@ -600,10 +641,13 @@ actor DroneWorkspaceSyncEngine {
         if let expectedTotal = transfer.expectedTotalBytes, newTotal > expectedTotal {
             throw DroneWorkspaceSyncError.bundleApplyFailed(reason: "Reassembled bundle exceeds total_bytes.")
         }
-        try DroneSyncFileSystem.appendPrivateFile(request.bundle, to: transfer.payloadFileURL)
-        transfer.hasher.update(data: request.bundle)
+        transfer.buffered[request.chunkIndex] = request.bundle
+        while let next = transfer.buffered.removeValue(forKey: transfer.nextChunkIndex) {
+            try transfer.file.write(contentsOf: next)
+            transfer.hasher.update(data: next)
+            transfer.nextChunkIndex += 1
+        }
         transfer.receivedBytes = newTotal
-        transfer.nextChunkIndex += 1
         transfer.updatedAt = now()
     }
 
@@ -1156,117 +1200,6 @@ private struct DroneWorkspaceBundleHeader: Sendable {
 }
 
 // MARK: - Private Filesystem Helpers
-
-private enum DroneSyncFileSystem {
-    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
-
-    static func hexDigest(_ digest: SHA256.Digest) -> String {
-        var utf8 = [UInt8](repeating: 0, count: 64)
-        var index = 0
-        for byte in digest {
-            utf8[index] = hexDigits[Int(byte >> 4)]
-            utf8[index + 1] = hexDigits[Int(byte & 0x0F)]
-            index += 2
-        }
-        return String(decoding: utf8, as: UTF8.self)
-    }
-
-    static func ensurePrivateDirectory(_ url: URL) throws {
-        var info = stat()
-        if lstat(url.path, &info) == 0 {
-            guard (info.st_mode & S_IFMT) == S_IFDIR, info.st_uid == getuid(), info.st_mode & 0o022 == 0 else {
-                throw DroneWorkspaceSyncError.bundleApplyFailed(reason: "Directory ownership or permissions unsafe.")
-            }
-            try setMode(0o700, for: url)
-            return
-        }
-        guard errno == ENOENT else {
-            throw DroneWorkspaceSyncError.bundleApplyFailed(reason: "Could not stat directory.")
-        }
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        try setMode(0o700, for: url)
-        try ensurePrivateDirectory(url)
-    }
-
-    static func assertPrivateDirectory(_ url: URL, inside root: URL) throws {
-        try assertContained(candidate: url, inside: root)
-        var info = stat()
-        guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR, info.st_uid == getuid() else {
-            throw DroneWorkspaceSyncError.bundleApplyFailed(reason: "Target directory is not a safe local directory.")
-        }
-    }
-
-    static func assertContained(candidate: URL, inside root: URL) throws {
-        let canonicalRoot = root.standardizedFileURL.resolvingSymlinksInPath()
-        let canonicalCandidate = candidate.standardizedFileURL.resolvingSymlinksInPath()
-        let prefix = canonicalRoot.path.hasSuffix("/") ? canonicalRoot.path : canonicalRoot.path + "/"
-        guard canonicalCandidate.path.hasPrefix(prefix) else {
-            throw DroneWorkspaceSyncError.invalidRequest(reason: "Path escapes workspaces root.")
-        }
-    }
-
-    static func makeStagingDirectory(under stagingRoot: URL) throws -> URL {
-        let directory = stagingRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-        try setMode(0o700, for: directory)
-        return directory
-    }
-
-    static func createEmptyPrivateFile(at url: URL) throws {
-        let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
-        guard fd >= 0 else {
-            throw DroneWorkspaceSyncError.bundleApplyFailed(reason: "Could not create private temp file.")
-        }
-        Darwin.close(fd)
-    }
-
-    static func writePrivateFile(_ data: Data, to url: URL) throws {
-        let fd = Darwin.open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
-        guard fd >= 0 else {
-            throw DroneWorkspaceSyncError.bundleApplyFailed(reason: "Could not create private temp file.")
-        }
-        defer { Darwin.close(fd) }
-        try writeAll(data, to: fd)
-    }
-
-    static func appendPrivateFile(_ data: Data, to url: URL) throws {
-        var info = stat()
-        guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
-              info.st_uid == getuid(), info.st_mode & 0o077 == 0
-        else { throw DroneWorkspaceSyncError.bundleApplyFailed(reason: "Staged temp file permissions unsafe.") }
-        let fd = Darwin.open(url.path, O_WRONLY | O_APPEND | O_NOFOLLOW)
-        guard fd >= 0 else {
-            throw DroneWorkspaceSyncError.bundleApplyFailed(reason: "Could not open staged temp file.")
-        }
-        defer { Darwin.close(fd) }
-        try writeAll(data, to: fd)
-    }
-
-    static func setMode(_ mode: mode_t, for url: URL) throws {
-        guard Darwin.chmod(url.path, mode) == 0 else {
-            throw DroneWorkspaceSyncError.bundleApplyFailed(reason: "Failed updating file permissions.")
-        }
-    }
-
-    static func writeAll(_ data: Data, to fd: Int32) throws {
-        try data.withUnsafeBytes { rawBuffer in
-            guard let base = rawBuffer.baseAddress else { return }
-            var remaining = rawBuffer.count
-            var offset = 0
-            while remaining > 0 {
-                let written = Darwin.write(fd, base.advanced(by: offset), remaining)
-                if written < 0 {
-                    if errno == EINTR { continue }
-                    throw DroneWorkspaceSyncError.bundleApplyFailed(reason: "Write to temp file failed.")
-                }
-                offset += written
-                remaining -= written
-            }
-        }
-    }
-}
-
-// MARK: - Subprocess Runner
 
 private enum DroneSyncSubprocess {
     private static let maxBufferedStdoutBytes = 1_024 * 1_024
