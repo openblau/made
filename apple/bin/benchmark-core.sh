@@ -41,8 +41,10 @@ SOURCES=(
   "$APPLE_ROOT/Sources/DashboardShared/ActionsDashboardSnapshot.swift"
   "$APPLE_ROOT/Sources/DashboardShared/UsageDashboardSnapshot.swift"
   "$APPLE_ROOT/Sources/DashboardShared/RunnersDashboardSnapshot.swift"
+  "$APPLE_ROOT/Sources/DashboardShared/DronesDashboardSnapshot.swift"
   "$APPLE_ROOT/Sources/DashboardShared/DashboardSnapshotEnvelope.swift"
   "$APPLE_ROOT/Sources/DashboardShared/DashboardSnapshotStore.swift"
+  "$APPLE_ROOT/Sources/Shared/CompanionInteractivePrompt.swift"
   "$APPLE_ROOT/Sources/Shared/CopilotSync.swift"
   "$APPLE_ROOT/Sources/Shared/SyncMessages.swift"
   "$APPLE_ROOT/Sources/Shared/PeerSyncAuthentication.swift"
@@ -53,6 +55,7 @@ SOURCES=(
   "$APPLE_ROOT/Sources/Shared/DroneProtocol.swift"
   "$APPLE_ROOT/Sources/Shared/DroneSessionMessages.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneOSCProtocol.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneProgramResume.swift" \
   "$APPLE_ROOT/Sources/DroneSupport/DroneHarnessCatalog.swift"
   "$APPLE_ROOT/Sources/Shared/DroneToolProtocol.swift"
   "$APPLE_ROOT/Sources/Shared/DronePairing.swift"

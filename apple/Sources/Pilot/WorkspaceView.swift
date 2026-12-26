@@ -388,6 +388,7 @@ final class PilotWorkspaceViewController: NSViewController {
             }
             return
         }
+        if view.window?.isKeyWindow == true { PaneTriageStore.shared.didFocus(pane) }
         if pane.isChoosingMode { panes[pane.id]?.focusOpeningChoice(); return }
         guard let controller = cache.existingController(for: pane.id) else { return }
         if let focusing = controller as? PilotPaneInputFocusing { focusing.focusPaneInput(); return }
@@ -406,6 +407,10 @@ final class PilotWorkspaceViewController: NSViewController {
             if pane.isCollapsed { self?.workspace.expandPane(pane) } else { self?.workspace.collapsePane(pane) }
         })
         menu.addItem(ShellMenuItem(workspace.focusedPaneID == pane.id ? "Restore Pane Layout" : "Focus Pane") { [weak self] in self?.workspace.focusPane(pane) })
+        menu.addItem(ShellMenuItem(PaneTriageStore.shared.isMuted(pane.id) ? "Unmute Tab" : "Mute Tab") {
+            PaneTriageStore.shared.toggleMute(pane.id)
+        })
+        menu.addItem(ShellMenuItem("Mark as Unread") { PaneTriageStore.shared.markUnread(pane.id) })
         menu.addItem(ShellMenuItem("Close Pane", enabledWhen: { [weak self] in (self?.workspace.panes.count ?? 0) > 1 || self?.surface == .extension }) { [weak self] in self?.onClosePane?(pane) })
         menu.addItem(.separator())
         let launcher = WorkspacePaneLauncher(workspace: workspace)
@@ -786,7 +791,8 @@ extension PersistentTerminalSession {
     /// A pane restored while collapsed has never mounted Ghostty. Create its
     /// shell only on an explicit run, leaving any surviving session untouched.
     static func prepareForFastCommand(
-        sessionName: String, workingDirectory: String, routing: [String: String] = [:]
+        sessionName: String, workingDirectory: String, routing: [String: String] = [:],
+        onStage: (@MainActor @Sendable (String) -> Void)? = nil
     ) async -> FastCommandPreparation? {
         guard let tmuxPath = tmuxExecutablePath() else { return nil }
         let executable = URL(fileURLWithPath: tmuxPath)
@@ -795,6 +801,7 @@ extension PersistentTerminalSession {
             timeout: .seconds(1), standardOutputLimit: 1024, standardErrorLimit: 4096,
             qualityOfService: .userInitiated
         )
+        await onStage?("probing tmux server")
         if (try? await ProcessRunner.run(probe)) != nil { return .existing }
         guard !Task.isCancelled else { return nil }
         let directory = workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -812,7 +819,9 @@ extension PersistentTerminalSession {
             environment: environment, timeout: .seconds(2), standardOutputLimit: 1024, standardErrorLimit: 4096,
             qualityOfService: .userInitiated
         )
+        await onStage?("creating tmux session")
         if (try? await ProcessRunner.run(create)) != nil { return .created }
+        await onStage?("checking tmux creation race")
         // A simultaneous reveal may have won the race to create this session.
         return (try? await ProcessRunner.run(probe)) == nil ? nil : .existing
     }

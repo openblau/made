@@ -620,6 +620,8 @@ a terminal. The full worker proof exercises a real terminal and agent cycle.
 None substitutes for the physical matrix or adverse recovery checks in the
 rollout guide.
 
+Use `drone resume-records --drone ID|LABEL --json` to query a paired worker through Pilot. Pilot uses its authenticated session and the negotiated `programResume.v1` capability. The worker pages records for that pairing and returns only trust, process, and retry diagnostics. The local owner can use `drone resume-records --json` on the worker.
+
 ### Upgraded connection negotiation
 
 Drone accepts the existing raw first flight for classical connections. An upgraded

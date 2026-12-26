@@ -1,46 +1,17 @@
 import Foundation
 import os
 
-extension Notification.Name {
-    /// A project's first copy, or another large one, moved on or finished.
-    static let droneCopyProgressDidChange = Notification.Name("droneCopyProgressDidChange")
-}
-
-/// The large copies under way now, for the Run On menu.
-@MainActor
-final class DroneCopyStatus {
-    static let shared = DroneCopyStatus()
-
-    private struct Key: Hashable { var drone: String, root: String }
-    private var active: [Key: DroneCopyProgress] = [:]
-
-    func set(_ progress: DroneCopyProgress?, drone: String, root: String) {
-        let key = Key(drone: drone, root: root)
-        let previous = active[key]
-        active[key] = progress
-        // Every message on a fast network would redraw the toolbar constantly.
-        guard previous?.percent != progress?.percent else { return }
-        NotificationCenter.default.post(name: .droneCopyProgressDidChange, object: nil)
-    }
-
-    func progress(drone: String?, folder: String?) -> DroneCopyProgress? {
-        guard let drone, let folder else { return nil }
-        return active.first { $0.key.drone == drone && (folder == $0.key.root || folder.hasPrefix($0.key.root + "/")) }?.value
-    }
-}
-
 /// One project on one Drone, shared by every pane that works on it there.
 actor DroneProjectCopy {
     typealias Place = (folder: String, changes: DroneProjectSync.Changes)
 
     /// Smaller amounts are not worth a progress message, nor a wait for Smart.
     static let largeBytes = 64 * 1_048_576
-    private static let reportedBytes = 8 * 1_048_576
 
     private let sync: DroneProjectSync
     private let shell: DroneShell
     nonisolated let root: String
-    private let onProgress: @Sendable (DroneCopyProgress?) -> Void
+    private let droneID: UUID
     private let current = OSAllocatedUnfairLock<DroneCopyProgress?>(initialState: nil)
     private var folder: String?
     private var environment: (values: [Data], date: ContinuousClock.Instant)?
@@ -48,11 +19,11 @@ actor DroneProjectCopy {
     private var isFilling = false
     private var waiting: [CheckedContinuation<Void, Never>] = []
 
-    init(sync: DroneProjectSync, shell: DroneShell, root: String, onProgress: @escaping @Sendable (DroneCopyProgress?) -> Void = { _ in }) {
+    init(sync: DroneProjectSync, shell: DroneShell, root: String, droneID: UUID) {
         self.sync = sync
         self.shell = shell
         self.root = root
-        self.onProgress = onProgress
+        self.droneID = droneID
     }
 
     /// The large copy under way, if there is one.
@@ -82,7 +53,12 @@ actor DroneProjectCopy {
 
     private func update(limit: Int?) async throws -> Place {
         defer { report(nil) }
-        let changes = try await sync.update(limit: limit) { [weak self] in if $0.total >= Self.reportedBytes { self?.report($0) } }
+        let changes = try await DroneTransferCenter.shared.track(id: .init(droneID: droneID), kind: .project, root: root, total: 0) { [sync, self] update in
+            try await sync.update(limit: limit) { progress in
+                self.report(progress)
+                update(progress.sent, progress.total)
+            }
+        }
         if folder == nil {
             let answer = try await shell.text("cd \(DroneShellCommand.quoted(sync.folder)) && pwd -P")
             guard answer.hasPrefix("/"), !answer.contains("\n") else { throw DroneProjectSync.Failure.copyFailed(String(answer.prefix(300))) }
@@ -92,11 +68,7 @@ actor DroneProjectCopy {
     }
 
     private nonisolated func report(_ progress: DroneCopyProgress?) {
-        let changed = current.withLock { value -> Bool in
-            defer { value = progress }
-            return value != progress
-        }
-        if changed { onProgress(progress) }
+        current.withLock { $0 = progress }
     }
 
     /// The Drone user's own login environment. It is kept in memory only.

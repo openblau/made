@@ -1,26 +1,5 @@
 import Foundation
 
-struct DroneTerminalCursor: Codable, Equatable, Sendable {
-    static let zero = DroneTerminalCursor(sequence: 0, offset: 0)
-
-    let sequence: UInt64
-    let offset: UInt64
-
-    init(sequence: UInt64, offset: UInt64) {
-        self.sequence = sequence
-        self.offset = offset
-    }
-
-    init(output: DroneOutputBody) {
-        sequence = output.sequence + 1
-        offset = output.offset + UInt64(output.data.count)
-    }
-
-    var attachBody: DroneAttachBody {
-        DroneAttachBody(afterSequence: sequence, afterOffset: offset)
-    }
-}
-
 struct DroneTerminalConfiguration: Sendable {
     var maximumLiveSessions = DroneLimits.maxLiveSessions
     var maximumInputBytes = DroneLimits.maxInputBytes

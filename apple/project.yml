@@ -242,6 +242,12 @@ targets:
     dependencies:
       - target: PilotWidgets
         embed: true
+      - target: PilotRemotePTYHelper
+        link: false
+        embed: true
+        copy:
+          destination: wrapper
+          subpath: Contents/Helpers
       - package: GhosttyKit
       - target: ChromiumKit
         embed: false
@@ -496,6 +502,7 @@ targets:
         excludes:
           - "DroneAgentDriver.swift"
           - "DroneGitBundleSync.swift"
+          - "DroneBundleLZFSE.swift"
           - "DronePTY.swift"
           - "DroneProcessSupport.swift"
           - "DroneTerminal.swift"
@@ -582,6 +589,7 @@ targets:
           - "DroneAgentDriver.swift"
           - "DroneFleetScheduler.swift"
           - "DroneGitBundleSync.swift"
+          - "DroneBundleLZFSE.swift"
           - "DroneLANTransport.swift"
           - "DroneLANConnectionState.swift"
           - "DroneTransportRoute.swift"
@@ -590,6 +598,7 @@ targets:
           - "DroneProcessSupport.swift"
           - "DroneProtocol.swift"
           - "DroneOSCProtocol.swift"
+          - "DroneProgramResume.swift"
           - "DroneSecureChannel.swift"
           - "DroneTerminal.swift"
           - "DroneTerminalBackends.swift"
@@ -723,6 +732,21 @@ targets:
           ARCHS: "arm64 x86_64"
           ONLY_ACTIVE_ARCH: false
 
+  PilotRemotePTYHelper:
+    type: tool
+    platform: macOS
+    sources:
+      - Sources/PilotRemotePTYHelper
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.blau.pilot.remote-pty-helper
+        ENABLE_HARDENED_RUNTIME: true
+        SKIP_INSTALL: true
+      configs:
+        Release:
+          ARCHS: "arm64 x86_64"
+          ONLY_ACTIVE_ARCH: false
+
   Drone:
     type: tool
     platform: macOS
@@ -749,7 +773,9 @@ targets:
       - Sources/Shared/DroneToolProtocol.swift
       - Sources/Shared/DroneSessionMessages.swift
       - Sources/Shared/DroneOSCProtocol.swift
+      - Sources/Shared/DroneProgramResume.swift
       - Sources/Shared/DroneGitBundleSync.swift
+      - Sources/Shared/DroneBundleLZFSE.swift
       - Sources/Shared/DroneThroughputBenchmark.swift
       - Sources/Shared/DroneFleetScheduler.swift
       - Sources/Shared/PeerSyncAuthentication.swift
@@ -832,8 +858,10 @@ targets:
       - Sources/Shared/DroneToolProtocol.swift
       - Sources/Shared/DroneSessionMessages.swift
       - Sources/Shared/DroneOSCProtocol.swift
+      - Sources/Shared/DroneProgramResume.swift
       - Sources/Shared/DroneToolClient.swift
       - Sources/Shared/DroneGitBundleSync.swift
+      - Sources/Shared/DroneBundleLZFSE.swift
       - Sources/Shared/DroneThroughputBenchmark.swift
       - Sources/Shared/DroneFleetScheduler.swift
       - Sources/Shared/PeerSyncAuthentication.swift
