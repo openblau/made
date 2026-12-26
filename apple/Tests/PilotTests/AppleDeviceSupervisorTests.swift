@@ -245,6 +245,8 @@ struct AppleDeviceSupervisorTests {
         let defaults = try #require(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
 
+        let (arrivals, arrival) = AsyncStream<Void>.makeStream()
+        defer { arrival.finish() }
         let supervisor = AppleDeviceSupervisor(
             usbBridge: .init(
                 fetchUSBDevices: {
@@ -263,7 +265,7 @@ struct AppleDeviceSupervisorTests {
             cmioBridge: .init(
                 fetchCMIODevices: { ([], [:]) },
                 snapshotForUniqueID: { _ in nil },
-                enableScreenCapture: {},
+                enableScreenCapture: { arrival.yield(()) },
                 cameraAuthorizationStatus: { .authorized },
                 requestCameraAccess: { true }
             ),
@@ -277,6 +279,8 @@ struct AppleDeviceSupervisorTests {
         async let second = supervisor.refreshInventory()
         async let third = supervisor.refreshInventory()
         async let fourth = supervisor.refreshInventory()
+        var admitted = arrivals.makeAsyncIterator()
+        for _ in 0..<4 { _ = await admitted.next() }
         release.yield()
         release.finish()
 
