@@ -59,7 +59,7 @@ enum NoiseIK {
         let tagStart = sealed.endIndex - PacketCodec.tagLength
         do {
             let box = try ChaChaPoly.SealedBox(
-                nonce: ChaChaPoly.Nonce(data: Data(repeating: 0, count: 12)),
+                nonce: zeroNonce,
                 ciphertext: sealed[..<tagStart],
                 tag: sealed[tagStart...]
             )

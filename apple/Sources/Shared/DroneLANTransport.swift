@@ -83,9 +83,8 @@ final class DroneLANTransport: @unchecked Sendable {
         var connectStage: DroneConnectStage
         var usedPeerToPeer = false
         var phase: Phase
-        /// Stored directly on `ConnectionState` (not inside `Phase`) so `seal`/`open`
-        /// mutate `ReplayWindow.bits` in place with refcount == 1 (zero CoW copy).
-        var channel: DroneSecureChannel?
+        var channel: DroneRecordProcessor?
+        var pendingSeals = 0
         var decoder = DroneWire.StreamDecoder(maxBufferedBytes:
             DroneLimits.maxFrameBytes + DroneWire.headerSize + DroneLANTransport.receiveBatchBytes
         )
@@ -447,13 +446,18 @@ final class DroneLANTransport: @unchecked Sendable {
     }
 
     private func sendLocked(_ envelope: DroneEnvelope, state: ConnectionState) {
-        do {
-            guard case .ready = state.phase,
-                  let record = try state.channel?.seal(envelope)
-            else { throw DroneProtocolError.unauthorized }
-            sendRecord(record, state: state)
-        } catch {
+        guard case .ready = state.phase, let processor = state.channel, state.pendingSeals < 256 else {
             close(state, failure: .protocolViolation)
+            return
+        }
+        state.pendingSeals += 1
+        processor.seal(envelope) { [weak self, weak state] result in
+            guard let self, let state, !state.closed else { return }
+            state.pendingSeals -= 1
+            switch result {
+            case .success(let record): self.sendRecord(record, state: state)
+            case .failure: self.close(state, failure: .protocolViolation)
+            }
         }
     }
 
@@ -754,21 +758,32 @@ final class DroneLANTransport: @unchecked Sendable {
             [weak self, weak state] content, _, complete, error in
             guard let self, let state, !state.closed else { return }
             do {
-                if let content {
-                    for record in try state.decoder.append(content).get() {
-                        try self.handle(record, state: state)
-                        if state.closed { return }
-                    }
-                }
-                if complete || error != nil || content == nil {
-                    self.close(state, failure: .disconnected)
-                } else {
-                    self.receiveBatch(state)
-                }
+                let records = try content.map { try state.decoder.append($0).get() } ?? []
+                self.openRecords(records, state: state, atEOF: complete || error != nil || content == nil)
             } catch let failure as DroneTransportFailure {
                 self.close(state, failure: failure)
             } catch {
                 self.close(state, failure: .protocolViolation)
+            }
+        }
+    }
+
+    private func openRecords(_ records: [Data], state: ConnectionState, atEOF: Bool) {
+        guard let processor = state.channel, let peerID = state.peerID else {
+            close(state, failure: .authentication)
+            return
+        }
+        processor.open(records) { [weak self, weak state] result in
+            guard let self, let state, !state.closed else { return }
+            switch result {
+            case .failure:
+                self.close(state, failure: .protocolViolation)
+            case .success(let envelopes):
+                if !envelopes.isEmpty { state.lastValidRecord = Date() }
+                for envelope in envelopes {
+                    self.emit(.envelope(id: state.id, peerID: peerID, envelope: envelope))
+                }
+                if atEOF { self.close(state, failure: .disconnected) } else { self.receiveBatch(state) }
             }
         }
     }
@@ -818,6 +833,10 @@ final class DroneLANTransport: @unchecked Sendable {
             }
             guard let content, content.count == length else {
                 self.close(state, failure: .disconnected)
+                return
+            }
+            if case .ready = state.phase {
+                self.openRecords([content], state: state, atEOF: false)
                 return
             }
             do {
@@ -904,7 +923,7 @@ final class DroneLANTransport: @unchecked Sendable {
 
         case .awaitingNoiseResponse(let pending):
             let received = try pending.receive(record)
-            state.channel = received.channel
+            state.channel = DroneRecordProcessor(received.channel, lifecycle: queue)
             state.phase = .ready
             didAuthenticate(state, hello: received.peerHello)
 
@@ -932,15 +951,7 @@ final class DroneLANTransport: @unchecked Sendable {
                 )
             }
 
-        case .ready:
-            guard let envelope = try state.channel?.open(record) else {
-                throw DroneTransportFailure.authentication
-            }
-            state.lastValidRecord = Date()
-            guard let peerID = state.peerID else { throw DroneTransportFailure.authentication }
-            emit(.envelope(id: state.id, peerID: peerID, envelope: envelope))
-
-        case .connecting:
+        case .ready, .connecting:
             throw DroneTransportFailure.authentication
         }
     }
@@ -1275,7 +1286,7 @@ private extension DroneLANTransport {
         }
         recentInitiators[ephemeral] = now + .seconds(120)
         state.peerID = peerID
-        state.channel = accepted.channel
+        state.channel = DroneRecordProcessor(accepted.channel, lifecycle: queue)
         state.phase = .ready
         sendRecord(accepted.response, state: state)
         didAuthenticate(state, hello: accepted.peerHello)

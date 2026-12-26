@@ -710,7 +710,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
 enum DroneProtocolCodec {
     static let binaryFrameMagic: UInt8 = 0x01
 
-    private final class LockedCoders: @unchecked Sendable {
+    final class LockedCoders: @unchecked Sendable {
         let lock = NSLock()
         let encoder: JSONEncoder
         let decoder = JSONDecoder()
@@ -746,10 +746,9 @@ enum DroneProtocolCodec {
     /// Encodes binary-heavy PTY and tool envelopes into compact framing when
     /// both peers negotiated `"binary.v1"`, falling back to JSON v1 for small
     /// control messages.
-    static func encodeNegotiated(_ envelope: DroneEnvelope, allowBinary: Bool) throws -> Data {
-        guard allowBinary else { return try encode(envelope) }
+    static func encodeNegotiated(_ envelope: DroneEnvelope, allowBinary: Bool, coders: LockedCoders = coders) throws -> Data {
         try envelope.validate()
-        if let binary = try encodeBinaryIfSupported(envelope) {
+        if allowBinary, let binary = try encodeBinaryIfSupported(envelope) {
             guard binary.count <= DroneLimits.maxEnvelopeBytes else {
                 throw DroneProtocolError.messageTooLarge
             }
@@ -762,7 +761,7 @@ enum DroneProtocolCodec {
         return data
     }
 
-    static func decodeNegotiated(_ data: Data, allowBinary: Bool) throws -> DroneEnvelope {
+    static func decodeNegotiated(_ data: Data, allowBinary: Bool, coders: LockedCoders = coders) throws -> DroneEnvelope {
         guard !data.isEmpty else { throw DroneProtocolError.malformedMessage }
         guard data.count <= DroneLimits.maxEnvelopeBytes else {
             throw DroneProtocolError.messageTooLarge

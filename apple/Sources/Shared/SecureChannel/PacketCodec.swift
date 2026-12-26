@@ -140,22 +140,6 @@ enum PacketCodec {
         return SealedPacket(type: header.type, counter: header.counter, ciphertextAndTag: body)
     }
 
-    private static func appendNonceBytes(baseNonce: Data, counter: UInt64, to output: inout Data) {
-        precondition(baseNonce.count == 12, "base nonce must be 12 bytes")
-        var be = counter.bigEndian
-        withUnsafeTemporaryAllocation(byteCount: 12, alignment: 1) { dst in
-            baseNonce.withUnsafeBytes { src in
-                dst.copyMemory(from: src)
-            }
-            withUnsafeBytes(of: &be) { ctr in
-                for index in 0..<8 {
-                    dst[4 + index] ^= ctr[index]
-                }
-            }
-            output.append(contentsOf: UnsafeRawBufferPointer(dst))
-        }
-    }
-
     /// Open a packet whose header was already parsed and validated by
     /// ``parseHeader(_:)``, avoiding a second header parse and internal
     /// `SealedBox` geometric reallocations.
@@ -170,11 +154,9 @@ enum PacketCodec {
         let headerEnd = base + headerLength
         let header = packet[base..<headerEnd]
         let tagStart = packet.endIndex - tagLength
-        var nonceBytes = Data(capacity: 12)
-        appendNonceBytes(baseNonce: baseNonce, counter: counter, to: &nonceBytes)
         do {
             let box = try ChaChaPoly.SealedBox(
-                nonce: ChaChaPoly.Nonce(data: nonceBytes),
+                nonce: makeNonce(baseNonce: baseNonce, counter: counter),
                 ciphertext: packet[headerEnd..<tagStart],
                 tag: packet[tagStart...]
             )

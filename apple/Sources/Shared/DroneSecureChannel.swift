@@ -141,6 +141,7 @@ struct DroneSecureChannel {
     private let sendNonce: Data
     private let receiveKey: SymmetricKey
     private let receiveNonce: Data
+    private let coders = DroneProtocolCodec.LockedCoders()
     private let usesBinaryFraming: Bool
     private var outboundCounter: UInt64 = 0
     private var replay = ReplayWindow(size: 4_096)
@@ -161,7 +162,7 @@ struct DroneSecureChannel {
 
     mutating func seal(_ envelope: DroneEnvelope) throws -> Data {
         guard outboundCounter != UInt64.max else { throw DroneProtocolError.rejectedRecord }
-        let plaintext = try DroneProtocolCodec.encodeNegotiated(envelope, allowBinary: usesBinaryFraming)
+        let plaintext = try DroneProtocolCodec.encodeNegotiated(envelope, allowBinary: usesBinaryFraming, coders: coders)
         let packet = try PacketCodec.seal(
             type: .reliableControl,
             counter: outboundCounter,
@@ -186,6 +187,33 @@ struct DroneSecureChannel {
         }
         let plaintext = try PacketCodec.openParsed(packet, counter: header.counter, key: receiveKey, baseNonce: receiveNonce)
         guard replay.accept(header.counter) else { throw DroneProtocolError.rejectedRecord }
-        return try DroneProtocolCodec.decodeNegotiated(plaintext, allowBinary: usesBinaryFraming)
+        return try DroneProtocolCodec.decodeNegotiated(plaintext, allowBinary: usesBinaryFraming, coders: coders)
+    }
+}
+
+/// The serial queue owns both directional counters and the channel's codecs.
+/// Completions are delivered in submission order to the transport lifecycle queue.
+final class DroneRecordProcessor: @unchecked Sendable {
+    private var channel: DroneSecureChannel
+    private let queue = DispatchQueue(label: "app.blau.drone.records", qos: .userInitiated)
+    private let lifecycle: DispatchQueue
+
+    init(_ channel: DroneSecureChannel, lifecycle: DispatchQueue) {
+        self.channel = channel
+        self.lifecycle = lifecycle
+    }
+
+    func seal(_ envelope: DroneEnvelope, completion: @escaping @Sendable (Result<Data, any Error>) -> Void) {
+        queue.async {
+            let result = Result { try self.channel.seal(envelope) }
+            self.lifecycle.async { completion(result) }
+        }
+    }
+
+    func open(_ records: [Data], completion: @escaping @Sendable (Result<[DroneEnvelope], any Error>) -> Void) {
+        queue.async {
+            let result = Result { try records.map { try self.channel.open($0) } }
+            self.lifecycle.async { completion(result) }
+        }
     }
 }
