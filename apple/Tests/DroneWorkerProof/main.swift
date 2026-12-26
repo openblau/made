@@ -1438,7 +1438,7 @@ final class ProofTerminalConnection: DroneConnection, @unchecked Sendable {
         if envelope.kind == .resize {
             lock.withLock { storedResizeCount += 1 }
         }
-        controller.send(envelope, on: connectionID)
+        try await controller.sendWhenWritable(envelope, on: connectionID)
     }
 
     func receive() async throws -> DroneEnvelope {

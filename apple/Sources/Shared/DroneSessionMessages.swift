@@ -532,3 +532,12 @@ struct DroneHeartbeatBody: Codable, Equatable, Sendable {
         }
     }
 }
+
+extension DroneEnvelope {
+    var schedulingStream: UUID? {
+        // A request reply belongs to its request even when tagged with the
+        // session. It can release the peer's producer independently of stdout.
+        if kind == .ack, let requestID { return requestID }
+        return sessionID?.rawValue ?? requestID
+    }
+}
