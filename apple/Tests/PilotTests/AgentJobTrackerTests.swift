@@ -39,6 +39,33 @@ struct AgentJobTrackerTests {
         #expect(!PaneTriageStore(defaults: defaults).isMuted(pane.id))
     }
 
+    @Test("Alerts follow state transitions and suppress focused and muted tabs")
+    func activityAlerts() throws {
+        let suite = "activity-alerts-" + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let triage = PaneTriageStore(defaults: defaults)
+        let alerts = PilotActivityAlerts(defaults: defaults, triage: triage)
+        let active = Pane(kind: .terminal), background = Pane(kind: .terminal), muted = Pane(kind: .terminal)
+        triage.toggleMute(muted.id)
+        var ledger = AgentJobLedger()
+        let inputs = [active, background, muted].map { observation($0.id, .blocked("Approval needed")) }
+        let jobs = ledger.ingest(inputs, focusedPaneID: nil, now: start)
+        alerts.update(jobs, focused: active.id)
+        #expect(!triage.isUnread(active.id) && !triage.isUnread(muted.id))
+        #expect(triage.isUnread(background.id))
+        triage.didFocus(background)
+        alerts.update(jobs, focused: nil)
+        #expect(!triage.isUnread(background.id) && !triage.isUnread(active.id))
+        alerts.policy.set(false, state: .failed, channel: .tab)
+        let failed = ledger.ingest([observation(background.id, .failed("Exited"))], focusedPaneID: nil, now: start)
+        alerts.update(failed, focused: nil)
+        #expect(!triage.isUnread(background.id))
+        #expect(!PilotActivityAlertPolicy(defaults: defaults).allows(.failed, .tab))
+        alerts.policy.volume = 2
+        #expect(PilotActivityAlertPolicy(defaults: defaults).volume == 1)
+    }
+
     @Test("Pane focus history skips deleted panes and forks after a new selection")
     func focusHistory() {
         var history = PaneFocusHistory()

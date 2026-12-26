@@ -35,11 +35,15 @@ struct PilotActivityAlertPolicy {
 @MainActor
 final class PilotActivityAlerts: NSObject, UNUserNotificationCenterDelegate {
     let policy: PilotActivityAlertPolicy
+    private let triage: PaneTriageStore
     var openPane: ((UUID, UUID) -> Void)?
     private var previous: [UUID: PilotActivityAlertPolicy.State] = [:]
     private var sound: NSSound?
 
-    init(defaults: UserDefaults) { policy = PilotActivityAlertPolicy(defaults: defaults) }
+    init(defaults: UserDefaults, triage: PaneTriageStore = .shared) {
+        policy = PilotActivityAlertPolicy(defaults: defaults)
+        self.triage = triage
+    }
 
     func update(_ jobs: [AgentJob], focused: UUID?) {
         var next: [UUID: PilotActivityAlertPolicy.State] = [:]
@@ -47,10 +51,10 @@ final class PilotActivityAlerts: NSObject, UNUserNotificationCenterDelegate {
         for job in jobs {
             guard let state = PilotActivityAlertPolicy.state(job) else { continue }
             next[job.paneID] = state
-            guard job.paneID != focused, !PaneTriageStore.shared.isMuted(job.paneID) else { continue }
+            guard job.paneID != focused, !triage.isMuted(job.paneID) else { continue }
             if policy.allows(state, .dock) { badges += 1 }
             guard previous[job.paneID] != state else { continue }
-            if policy.allows(state, .tab) { PaneTriageStore.shared.bell(job.paneID, focused: false) }
+            if job.fleetWorkspace == nil, policy.allows(state, .tab) { triage.bell(job.paneID, focused: false) }
             if policy.allows(state, .notification) {
                 let content = UNMutableNotificationContent()
                 content.title = "Pilot Activity"
