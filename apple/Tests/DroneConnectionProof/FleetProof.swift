@@ -5,6 +5,7 @@ import Network
 enum FleetProof {
     static func run() async throws {
         try await interruptedPairing()
+        try await resumeAfterLinkLoss()
         let storage = FleetMemoryStorage()
         let identity = DroneIdentityStore(role: .controller, storage: storage)
         let pins = DronePairingStore(role: .controller, storage: storage)
@@ -52,6 +53,44 @@ enum FleetProof {
         try await workerPreauthenticationBudget()
         try await speculativeRacingAndUpgradeAdmission()
         print("Fleet proof passed: 32 simultaneous authenticated workers with independent keys, live traffic, controller overflow, worker preauth cap 8, speculative racing, upgrade admission.")
+    }
+
+    private static func resumeAfterLinkLoss() async throws {
+        let pilotStorage = FleetMemoryStorage()
+        let workerStorage = FleetMemoryStorage()
+        let pilotIdentity = DroneIdentityStore(role: .controller, storage: pilotStorage)
+        let workerIdentity = DroneIdentityStore(role: .worker, storage: workerStorage)
+        let pilotPins = DronePairingStore(role: .controller, storage: pilotStorage)
+        let workerPins = DronePairingStore(role: .worker, storage: workerStorage)
+        let workerID = try workerIdentity.loadOrCreatePeerID()
+        try pilotPins.approve(workerIdentity.loadOrCreate().publicKey, for: workerID, replacing: nil)
+        try workerPins.approve(pilotIdentity.loadOrCreate().publicKey, for: pilotIdentity.loadOrCreatePeerID(), replacing: nil)
+        let pilot = DroneLANTransport(role: .controller, identityStore: pilotIdentity, pairingStore: pilotPins)
+        let worker = DroneLANTransport(role: .worker, identityStore: workerIdentity, pairingStore: workerPins)
+        defer { pilot.stop(); worker.stop() }
+        let local = FleetEvents()
+        let remote = FleetEvents()
+        pilot.onEvent = { local.record($0) }
+        worker.onEvent = { remote.record($0) }
+        worker.startListening()
+        await wait { remote.port != nil }
+        let relay = try LoopbackRelay(target: remote.port!)
+        await wait { relay.port != nil }
+        let first = pilot.connect(peerID: workerID, host: "127.0.0.1", port: relay.port!)
+        await wait { local.connected.contains(first) && remote.connected.count == 1 }
+        let prior = remote.connected.first!
+        relay.drop()
+        await wait { local.disconnectedIDs.contains(first) && remote.disconnectedIDs.contains(prior) }
+        let second = pilot.connect(peerID: workerID, host: "127.0.0.1", port: remote.port!)
+        await wait { local.connected.contains(second) && remote.connected.count == 1 }
+        let resumed = remote.connected.first!
+        precondition(worker.consumeResumedGeneration(on: resumed) == prior)
+        precondition(worker.consumeResumedGeneration(on: resumed) == nil)
+        pilot.disconnect(second)
+        await wait { local.disconnectedIDs.contains(second) && remote.disconnectedIDs.contains(resumed) }
+        let third = pilot.connect(peerID: workerID, host: "127.0.0.1", port: remote.port!)
+        await wait { local.connected.contains(third) && remote.connected.count == 1 }
+        precondition(worker.consumeResumedGeneration(on: remote.connected.first!) == nil)
     }
 
     private static func speculativeRacingAndUpgradeAdmission() async throws {
@@ -331,5 +370,44 @@ private final class StalledSocketBag: @unchecked Sendable {
             return sockets
         }
         items.forEach { $0.cancel() }
+    }
+}
+
+/// Relays one loopback connection so the proof can interrupt TCP while both endpoints remain alive.
+private final class LoopbackRelay: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "app.blau.proof.loopback-relay")
+    private let listener: NWListener
+    private var sockets: [NWConnection] = []
+    var port: UInt16? { queue.sync { listener.port?.rawValue } }
+
+    init(target: UInt16) throws {
+        listener = try NWListener(using: .tcp, on: .any)
+        listener.newConnectionHandler = { [weak self] source in
+            guard let self else { source.cancel(); return }
+            let destination = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: target)!, using: .tcp)
+            self.sockets = [source, destination]
+            source.start(queue: self.queue)
+            destination.start(queue: self.queue)
+            self.forward(source, to: destination)
+            self.forward(destination, to: source)
+        }
+        listener.start(queue: queue)
+    }
+
+    private func forward(_ source: NWConnection, to destination: NWConnection) {
+        source.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] bytes, _, ended, error in
+            guard let bytes, !bytes.isEmpty, error == nil else { destination.cancel(); return }
+            destination.send(content: bytes, completion: .contentProcessed { error in
+                if ended || error != nil { destination.cancel() } else { self?.forward(source, to: destination) }
+            })
+        }
+    }
+
+    func drop() {
+        queue.sync {
+            listener.cancel()
+            for connection in sockets { connection.cancel() }
+            sockets.removeAll()
+        }
     }
 }
