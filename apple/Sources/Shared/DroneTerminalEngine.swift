@@ -290,10 +290,6 @@ actor DroneTerminalEngine: DroneTerminalServicing {
             let pty: DronePTY
             if let localLaunch {
                 pty = try await localLaunch.start(spec)
-                session.deadlineTask = Task { [weak self] in
-                    do { try await Task.sleep(for: localLaunch.timeout) } catch { return }
-                    await self?.expireLocalProcess(sessionID)
-                }
             } else { pty = try await backend.startSession(spec, isRecovery: false) }
 
             guard sessions[sessionID] === session, session.record.closedAt == nil, !isShutDown else {
@@ -306,6 +302,12 @@ actor DroneTerminalEngine: DroneTerminalServicing {
                 throw DroneTerminalError.invalidState
             }
             attachPTY(pty, to: session)
+            if let timeout = localLaunch?.timeout {
+                session.deadlineTask = Task { [weak self] in
+                    do { try await Task.sleep(for: timeout) } catch { return }
+                    await self?.expireLocalProcess(sessionID)
+                }
+            }
             scheduleIdleCompaction(for: session)
         } catch {
             stopPTYStream(for: session)
