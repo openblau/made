@@ -43,7 +43,7 @@ actor DroneWorkerService {
     /// Controllers granted everything the Drone allows, whatever that becomes.
     private var ceilingFollowers: Set<UUID> = []
     private var trustedControllerGrants: [UUID: DroneControllerPermissions] = [:]
-    private var approvals = DroneWorkerPairings()
+    private(set) var approvals = DroneWorkerPairings()
     var toolLeases: DroneToolLeaseRegistry
     var pairings: [DroneConnectionID: UUID] = [:]
     var negotiatedCapabilities: [DroneConnectionID: Set<String>] = [:]
