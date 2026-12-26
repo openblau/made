@@ -637,12 +637,13 @@ extension DroneStore {
             refreshIfNeeded: refreshBenchmarkIfNeeded && toolTransport == nil,
             probeBytes: benchmarkProbeBytes
         )
-        let compression = DroneBundleCompressionPolicy.compression(
+        let legacyCompression = DroneBundleCompressionPolicy.compression(
             for: benchmark,
             now: date(),
             droneAdvertised: droneAdvertisedCompression
         )
 
+        let compression: DroneBundleCompression = legacyCompression == .zstd && resolvedTransport.capabilities.contains(DroneProtocol.syncLZFSECapability) ? .lzfse : legacyCompression
         let droneHostname = record.fleetHostname
         let existingWorktree = try? await worktreeRegistry.record(for: workspaceId)
         let droneChanged = existingWorktree.map { $0.droneHostname != droneHostname } ?? false

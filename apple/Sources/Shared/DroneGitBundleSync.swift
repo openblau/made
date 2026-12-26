@@ -256,6 +256,11 @@ struct DroneGitBundleHeader: Equatable, Sendable {
         switch compression {
         case .none: _ = try verifyBundleHeader(data, maxBytes: maxBytes)
         case .zstd: try verifyZstdHeader(data, maxBytes: maxBytes)
+        case .lzfse:
+            guard (8...max(8, maxBytes)).contains(data.count), data.count <= maxBytes,
+                  ["bvx-", "bvx1", "bvx2", "bvxn"].contains(String(decoding: data.prefix(4), as: UTF8.self)) else {
+                throw DroneGitBundleSyncError.invalidBundleHeader
+            }
         }
     }
 
@@ -957,6 +962,8 @@ struct DroneGitBundleBuilder: Sendable {
                 throw DroneGitBundleSyncError.bundleTooLarge(actualBytes: rawData.count, limitBytes: maxWireBundleBytes)
             }
             wireData = rawData
+        case .lzfse:
+            wireData = try lzfse(rawData, encode: true, maximumBytes: maxWireBundleBytes)
         case .zstd:
             wireData = try zstdCodec.compress(
                 rawData, maxInputBytes: maxRawBundleBytes, maxOutputBytes: maxWireBundleBytes
@@ -971,11 +978,23 @@ struct DroneGitBundleBuilder: Sendable {
     }
 
     /// Decompresses a wire bundle payload if needed and verifies its Git bundle header.
+    private func lzfse(_ input: Data, encode: Bool, maximumBytes: Int) throws -> Data {
+        try DroneSyncTempDirectory.withTemporaryDirectory { directory in
+            let output = directory.appendingPathComponent("bundle.stream")
+            try DroneBundleLZFSE.transform(input, writingTo: output, encode: encode, maximumBytes: maximumBytes)
+            return try Data(contentsOf: output, options: .alwaysMapped)
+        }
+    }
+
     func decompressBundleIfNeeded(_ wireData: Data, compression: DroneBundleCompression) throws -> Data {
         switch compression {
         case .none:
             _ = try DroneGitBundleHeader.verifyBundleHeader(wireData, maxBytes: maxRawBundleBytes)
             return wireData
+        case .lzfse:
+            let raw = try lzfse(wireData, encode: false, maximumBytes: maxRawBundleBytes)
+            _ = try DroneGitBundleHeader.verifyBundleHeader(raw, maxBytes: maxRawBundleBytes)
+            return raw
         case .zstd:
             let raw = try zstdCodec.decompress(
                 wireData, maxInputBytes: maxWireBundleBytes, maxOutputBytes: maxRawBundleBytes

@@ -335,6 +335,7 @@ enum DroneWireErrorCode {
 enum DroneBundleCompression: String, Codable, Equatable, Hashable, Sendable {
     case none
     case zstd
+    case lzfse
 }
 
 struct DroneToolSyncRequest: Codable, Equatable, Sendable {
@@ -1245,6 +1246,7 @@ extension DroneProtocolCodec {
               shaBytes == nil || shaBytes?.count == 64
         else { return nil }
         var flags: UInt8 = body.compression == .zstd ? 1 : 0
+        if body.compression == .lzfse { flags |= (1 << 6) }
         if baseRefBytes != nil { flags |= (1 << 1) }
         if body.transferId != nil { flags |= (1 << 2) }
         if body.totalBytes != nil { flags |= (1 << 3) }
@@ -1290,7 +1292,7 @@ extension DroneProtocolCodec {
     }
 
     static func decodeBinaryToolSync(_ data: Data, b2: UInt8, b3: UInt8) throws -> DroneEnvelope {
-        guard b3 == 0, (b2 & ~UInt8(0x3F)) == 0 else { throw DroneProtocolError.malformedMessage }
+        guard b3 == 0, (b2 & ~UInt8(0x7F)) == 0, (b2 & 0x41) != 0x41 else { throw DroneProtocolError.malformedMessage }
         let base = data.startIndex
         var cursor = base + 4 + 16 + leaseBinaryBytes
         guard data.endIndex >= cursor + 2 else { throw DroneProtocolError.malformedMessage }
@@ -1309,7 +1311,7 @@ extension DroneProtocolCodec {
         let totalChunks = Int(readBE32(data, at: cursor + 4))
         cursor += 8
 
-        let compression: DroneBundleCompression = (b2 & 1) == 1 ? .zstd : .none
+        let compression: DroneBundleCompression = (b2 & 0x40) != 0 ? .lzfse : (b2 & 1) != 0 ? .zstd : .none
         let baseRef: String? = (b2 & (1 << 1)) != 0
             ? try readLengthPrefixedUTF8(data, cursor: &cursor, maxLength: 256)
             : nil

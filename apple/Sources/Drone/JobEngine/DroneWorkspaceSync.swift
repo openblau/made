@@ -836,6 +836,12 @@ private struct DroneWorkspaceSyncApplier: Sendable {
         return switch compression {
         case .none: rawPayloadURL
         case .zstd: try await decompressZstd(compressedURL: rawPayloadURL, context: context)
+        case .lzfse: try await DroneProcessWorkerPool.io.runAsync { [limit = configuration.maxBundleBytes] in
+            let output = context.stagingDir.appendingPathComponent("decompressed.bundle")
+            try DroneBundleLZFSE.transform(Data(contentsOf: rawPayloadURL, options: .alwaysMapped),
+                                           writingTo: output, encode: false, maximumBytes: limit)
+            return output
+        }
         }
     }
 

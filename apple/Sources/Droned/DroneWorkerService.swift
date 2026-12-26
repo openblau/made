@@ -914,6 +914,9 @@ private extension DroneWorkerService {
             if syncManagedWorkspaces.count < Self.maxSyncManagedWorkspaces || syncManagedWorkspaces.contains(request.workspaceId) {
                 syncManagedWorkspaces.insert(request.workspaceId)
             }
+            guard request.compression != .lzfse || negotiatedCapabilities[connectionID]?.contains(DroneProtocol.syncLZFSECapability) == true else {
+                throw DroneProtocolError.negotiationFailed
+            }
             let windowed = request.windowed == true
             guard !windowed || negotiatedCapabilities[connectionID]?.contains(DroneProtocol.syncWindowCapability) == true else { throw DroneProtocolError.negotiationFailed }
             switch try await tools.syncChunk(request, context: context, windowed: windowed) {

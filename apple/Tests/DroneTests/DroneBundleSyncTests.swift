@@ -578,7 +578,7 @@ struct DroneBundleSyncTests {
         // Perform toolSync through DroneJobToolEngine.
         let builder = DroneGitBundleBuilder()
         let prepared = try #require(
-            try builder.buildSyncPlan(repoURL: fixture.pilotRepo, workspaceId: workspaceId, compression: .none).preparedBundle
+            try builder.buildSyncPlan(repoURL: fixture.pilotRepo, workspaceId: workspaceId, compression: .lzfse).preparedBundle
         )
         let lease = DroneToolLease(
             id: UUID(),
