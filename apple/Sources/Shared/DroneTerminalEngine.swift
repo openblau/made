@@ -552,7 +552,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         scheduleDebouncedPersist()
     }
 
-    func resumeAttachments(pairingID: UUID, previous: UUID, replacement: UUID) -> [DroneSessionID] {
+    func resumeAttachments(pairingID: UUID, previous: UUID, replacement: UUID) async -> [DroneSessionID] {
         var restored: [DroneSessionID] = []
         for session in sessions.values where session.record.pairingID == pairingID {
             let wasActive = session.attachment?.connectionID == previous
@@ -562,7 +562,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
             session.attachment = nil
             session.lostAttachment = nil
             let id = session.record.sessionID
-            if (try? attach(id, pairingID: pairingID, connectionID: replacement, after: session.acknowledgedCursor)) != nil {
+            if (try? await attach(id, pairingID: pairingID, connectionID: replacement, after: session.acknowledgedCursor)) != nil {
                 restored.append(id)
             }
         }
