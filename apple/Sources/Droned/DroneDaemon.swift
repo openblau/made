@@ -211,7 +211,7 @@ final class DroneDaemon {
                         try await Self.captureTerminal(channel, params: call.params, id: call.id, worker: workerService, bus: eventBus)
                         return
                     }
-                    if let jobResult = try await Self.localJobCall(call.method, params: call.params, id: call.id, worker: workerService, bus: eventBus) {
+                    if let jobResult = try await Self.localJobCall(call.method, params: call.params, id: call.id, worker: workerService, channel: channel) {
                         try await channel.writeFrame(DroneControlV2.response(id: call.id, result: jobResult, seq: eventBus.seq, revision: eventBus.revision))
                         return
                     }
@@ -366,14 +366,14 @@ final class DroneDaemon {
         }
     }
 
-    private static func localJobCall(_ method: String, params: [String: DroneJSON], id: DroneJSON, worker: DroneWorkerService?, bus: DroneEventBus) async throws -> DroneJSON? {
+    private static func localJobCall(_ method: String, params: [String: DroneJSON], id: DroneJSON, worker: DroneWorkerService?, channel: DroneControlChannel) async throws -> DroneJSON? {
         guard ["terminal.send", "job.run", "job.wait", "target.resolve", "target.list", "target.describe", "target.label"].contains(method) else { return nil }
         guard let worker else { throw DroneControlErrorEnvelope(code: "execution_disabled", message: "The worker has no execution workspace") }
         if method == "terminal.send" { return try await worker.sendLocalTerminal(params: params) }
         if method == "job.run" {
             let key: String
             if case .integer(let n) = id { key = "local-integer-" + String(n) } else { key = "local-string-" + (id.text ?? "") }
-            return try await worker.runLocalJob(params: params, operationID: key, bus: bus)
+            return try await worker.runLocalJob(params: params, operationID: key)
         }
         if method == "target.list" { return try .from(await worker.localTargets.map { ["id": $0.id, "label": $0.label ?? ""] }) }
         if method == "target.resolve", case .array(let selectors) = params["targets"] {
@@ -391,7 +391,11 @@ final class DroneDaemon {
             guard let label = params["label"]?.text else { throw DroneWorkerError.invalidArguments }
             return .string(try await worker.labelTarget(target, label: label).id)
         }
-        if method == "job.wait" { return try await worker.waitLocalJob(selector: target) }
+        if method == "job.wait" {
+            let wait = Task { try await worker.waitLocalJob(selector: target) }
+            channel.onDisconnect { wait.cancel() }
+            return try await wait.value
+        }
         return .string(try await worker.localTarget(target).id)
     }
 
