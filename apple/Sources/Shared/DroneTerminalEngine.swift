@@ -1472,9 +1472,7 @@ private extension DroneTerminalEngine {
         record.closedAt != nil || record.exited
     }
 
-    static func tmuxName(for sessionID: DroneSessionID) -> String {
-        "drone-\(sessionID.rawValue.uuidString.lowercased())"
-    }
+
 
 }
 #endif

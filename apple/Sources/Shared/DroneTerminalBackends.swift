@@ -685,6 +685,10 @@ extension DroneTerminalEngine {
 }
 
 extension DroneTerminalEngine {
+    static func tmuxName(for sessionID: DroneSessionID) -> String {
+        "drone-\(sessionID.rawValue.uuidString.lowercased())"
+    }
+
     static func loadCatalog(from url: URL, quarantine: URL, maximumBytes: Int) throws -> Catalog {
         guard FileManager.default.fileExists(atPath: url.path) else { return Catalog() }
         if let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
