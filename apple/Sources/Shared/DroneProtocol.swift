@@ -23,6 +23,8 @@ enum DroneWorkspaceIDs {
 enum DroneProtocol {
     static let heartbeatIntervalSeconds: TimeInterval = 10
     static let heartbeatTimeoutSeconds: TimeInterval = 30
+    static let terminalV1Capability = "terminal.v1"
+    static let terminalV2Capability = "terminal.v2"
     static let fleetCapability = "fleet.v1"
     static let muxCapability = "mux.v1"
     static let sessionResumeCapability = "sessionResume.v1"
@@ -38,6 +40,7 @@ enum DroneProtocol {
     static let toolsV2Capability = "tools.v2"
     static let supportedCapabilities: [String] = [
         "terminal.v1",
+        "terminal.v2",
         toolsV1Capability,
         toolsV2Capability,
         "binary.v1",

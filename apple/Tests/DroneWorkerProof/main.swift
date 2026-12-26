@@ -43,6 +43,11 @@ enum DroneWorkerProof {
         try await verifyUnverifiedProcessGroupHealth(root: root, workspace: workspace)
         try await verifyMultiControllerSecretRevocation(root: root, workspace: workspace)
         if reviewCase == "multi-controller-secrets" { print("Drone worker review regression passed: multi-controller-secrets."); return }
+        if reviewCase == "native-pty" {
+            try await verifyNativePTYAndEventDrivenAgent(root: root, workspace: workspace)
+            await service.stop(); print("Drone worker review regression passed: native-pty."); return
+        }
+        try await verifyNativePTYAndEventDrivenAgent(root: root, workspace: workspace)
         try await verifyStopPersistsTerminalsBeforeJobShutdown(root: root, workspace: workspace)
         try await verifyPersistedControllerGrants(root: root, workspace: workspace)
         let observed = ProofObserved()
@@ -196,7 +201,7 @@ extension DroneWorkerProof {
             idempotencyKey: "worker-proof-create-0001",
             body: .create(DroneCreateBody(
                 workspaceID: DroneWorkspaceIDs.default,
-                environment: [:],
+                environment: ["HOME": workspace.deletingLastPathComponent().path],
                 columns: 80,
                 rows: 24
             ))
@@ -820,7 +825,7 @@ extension DroneWorkerProof {
             idempotencyKey: revokedKey,
             body: .create(DroneCreateBody(
                 workspaceID: DroneWorkspaceIDs.default,
-                environment: [:],
+                environment: ["HOME": workspace.deletingLastPathComponent().path],
                 columns: 80,
                 rows: 24
             ))
@@ -1461,16 +1466,9 @@ private final class ProofToolTransport: DroneToolTransport, @unchecked Sendable 
     private let lock = NSLock()
     private var requests: [UUID: AsyncThrowingStream<DroneEnvelope, any Error>.Continuation] = [:]
 
-    init(
-        controller: DroneLANTransport,
-        connectionID: DroneConnectionID,
-        controllerID: UUID,
-        droneID: UUID
-    ) {
-        self.controller = controller
-        self.connectionID = connectionID
-        authenticatedControllerID = controllerID
-        authenticatedDroneID = droneID
+    init(controller: DroneLANTransport, connectionID: DroneConnectionID, controllerID: UUID, droneID: UUID) {
+        self.controller = controller; self.connectionID = connectionID
+        authenticatedControllerID = controllerID; authenticatedDroneID = droneID
     }
 
     func perform(_ request: DroneEnvelope) async throws -> AsyncThrowingStream<DroneEnvelope, any Error> {
