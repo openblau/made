@@ -128,7 +128,6 @@ final class DroneDaemon {
     private let eventBus = DroneEventBus()
 
     func startControlListener() throws {
-        try DroneFileSystem.ensurePrivateDirectory(paths.controlSocket.deletingLastPathComponent())
         if FileManager.default.fileExists(atPath: paths.controlSocket.path) {
             var info = stat()
             guard lstat(paths.controlSocket.path, &info) == 0,

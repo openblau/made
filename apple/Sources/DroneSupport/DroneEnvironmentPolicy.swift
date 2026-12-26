@@ -123,7 +123,7 @@ enum DroneEnvironmentPolicy {
     static func terminalContext(session: UUID, workspace: String?, host: String, release: URL?, path: String?) -> [String: String] {
         var context = ["DRONE_SESSION": "term:" + session.uuidString.lowercased(), "DRONE_HOST": host]
         if let workspace { context["DRONE_WORKSPACE"] = workspace }
-        let current = release ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/app.blau.drone/current")
+        let current = release ?? URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true).appendingPathComponent("Library/Application Support/app.blau.drone/current")
         let directory = current.resolvingSymlinksInPath()
         if FileManager.default.isExecutableFile(atPath: directory.appendingPathComponent("drone").path) {
             context["DRONE_BIN_DIR"] = directory.path
