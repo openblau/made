@@ -571,6 +571,23 @@ struct DroneMachineStateGateTests {
         #expect(gate.status == .idle)
     }
 
+    @Test func workspaceAccessBlocksOnlyConflictingSyncUntilRelease() throws {
+        let gate = DroneMachineStateGate(maximumOperations: 5)
+        let workspace = UUID().uuidString
+        let fileAccess = UUID()
+        _ = try gate.tryBeginJob(jobId: "compile", workspaceId: workspace).get()
+        _ = try gate.tryBeginWorkspaceAccess(id: fileAccess, workspaceId: workspace.lowercased()).get()
+        _ = try gate.tryBeginSync(workspaceId: "independent").get()
+        #expect(throws: DroneMachineGateError.self) { try gate.tryBeginWorkspaceAccess(id: UUID(), workspaceId: "independent").get() }
+        #expect(gate.finishJob(jobId: "compile"))
+        #expect(throws: DroneMachineGateError.self) { try gate.tryBeginSync(workspaceId: workspace).get() }
+        #expect(gate.finishJob(jobId: fileAccess.uuidString))
+        _ = try gate.tryBeginSync(workspaceId: workspace).get()
+        #expect(gate.finishSync(workspaceId: workspace.lowercased()))
+        #expect(gate.finishSync(workspaceId: "independent"))
+        #expect(gate.status == .idle)
+    }
+
     @Test("Single gate blocks both sync and new jobs whenever syncing, busy, or draining")
     func singleGateBlocksCompetingSyncAndJobsInNonIdleStates() throws {
         let t0 = Date(timeIntervalSince1970: 1_700_000_000)

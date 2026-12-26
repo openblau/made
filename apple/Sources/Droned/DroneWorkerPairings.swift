@@ -375,6 +375,18 @@ extension DroneWorkerService {
         }
     }
 
+    func acquireMachineJobGate(jobId: String, workspaceId: String) throws {
+        switch machineGate.tryBeginJob(jobId: jobId, workspaceId: workspaceId) {
+        case .success: broadcastMachineHeartbeat()
+        case .failure(let error): throw error
+        }
+    }
+
+    func beginWorkspaceAccess(_ id: UUID, _ workspace: String) throws {
+        _ = try machineGate.tryBeginWorkspaceAccess(id: id, workspaceId: workspace).get()
+        broadcastMachineHeartbeat()
+    }
+
     func releaseMachineJobGate(jobId: String) {
         if machineGate.finishJob(jobId: jobId) { broadcastMachineHeartbeat() }
     }

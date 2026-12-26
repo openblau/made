@@ -815,7 +815,9 @@ private extension DroneWorkerService {
         connectionID: DroneConnectionID, pairingID: UUID
     ) async throws {
         if machineGate.isDrainRequested || machineGate.status == .draining { throw DroneMachineGateError.draining }
-        try requireNotSyncing()
+        let access = UUID()
+        try beginWorkspaceAccess(access, body.effectiveWorkspaceId)
+        defer { releaseMachineJobGate(jobId: access.uuidString) }
         if requiresSync(for: body) { _ = try await syncEngine.requireSynced(for: body) }
         let created = try await terminals.create(body, pairingID: pairingID, idempotencyKey: idempotencyKey)
         onAudit?("terminal.accepted")
@@ -899,7 +901,8 @@ private extension DroneWorkerService {
             try await send(DroneEnvelope(kind: .toolReadResult, requestID: requestID, lease: lease, idempotencyKey: idempotencyKey, body: .toolReadResult(result)), on: connectionID)
         case .toolEdit:
             guard case .toolEdit(let request) = envelope.body else { throw DroneProtocolError.malformedMessage }
-            try requireNotSyncing()
+            try beginWorkspaceAccess(requestID, lease.workspaceID.uuidString)
+            defer { releaseMachineJobGate(jobId: requestID.uuidString) }
             let result = try await tools.edit(request, context: context)
             try await send(DroneEnvelope(kind: .toolEditResult, requestID: requestID, lease: lease, idempotencyKey: idempotencyKey, body: .toolEditResult(result)), on: connectionID)
         case .toolSync:
@@ -937,13 +940,18 @@ private extension DroneWorkerService {
             }
         case .toolDiff:
             guard case .toolDiff(let request) = envelope.body else { throw DroneProtocolError.malformedMessage }
-            try requireNotSyncing()
-            try registerToolOperation(envelope)
-            let stream: AsyncThrowingStream<DroneToolEvent, Error>
-            do { stream = try await tools.diff(request, context: context, protocolVersion: toolProtocolVersion(for: connectionID)) } catch {
-                toolOperations.removeValue(forKey: requestID); throw error
-            }
-            Task { await deliverToolStream(stream, envelope: envelope, connectionID: connectionID) }
+            try beginWorkspaceAccess(requestID, lease.workspaceID.uuidString)
+            do {
+                try registerToolOperation(envelope)
+                let stream: AsyncThrowingStream<DroneToolEvent, Error>
+                do { stream = try await tools.diff(request, context: context, protocolVersion: toolProtocolVersion(for: connectionID)) } catch {
+                    toolOperations.removeValue(forKey: requestID); throw error
+                }
+                Task {
+                    defer { releaseMachineJobGate(jobId: requestID.uuidString) }
+                    await deliverToolStream(stream, envelope: envelope, connectionID: connectionID)
+                }
+            } catch { releaseMachineJobGate(jobId: requestID.uuidString); throw error }
         case .toolAttach:
             guard case .toolAttach(let attach) = envelope.body else { throw DroneProtocolError.malformedMessage }
             try await handleToolAttach(attach, context: context, connectionID: connectionID)
@@ -1380,19 +1388,6 @@ private extension DroneWorkerService {
 // MARK: - Machine Heartbeat, Terminal Pumps & Helpers
 
 private extension DroneWorkerService {
-    func acquireMachineJobGate(jobId: String, workspaceId: String) throws {
-        switch machineGate.tryBeginJob(jobId: jobId, workspaceId: workspaceId) {
-        case .success: broadcastMachineHeartbeat()
-        case .failure(let error): throw error
-        }
-    }
-
-    func requireNotSyncing() throws {
-        if machineGate.status == .syncing {
-            throw DroneMachineGateError.workspaceLocked(activeJobId: nil, retryAfterMs: DroneMachineStateGate.defaultSyncRetryAfterMs)
-        }
-    }
-
     func refreshTelemetry() async {
         let host = await telemetrySampler.sample()
         let activity = await activitySummary()
