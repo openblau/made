@@ -349,7 +349,7 @@ extension DroneWorkerService {
 extension DroneWorkerService {
     func broadcastMachineHeartbeat() {
         guard !stopping else { return }
-        if let controlEventSink { Task { await controlEventSink("machine.changed", nil, nil) } }
+        Task { await eventBus.publish("machine.changed", payload: .object([:])) }
         guard !pairings.isEmpty else { return }
         let snapshot = machineGate.heartbeatSnapshot()
         let wireStatus: DroneMachineStatus = switch snapshot.status {

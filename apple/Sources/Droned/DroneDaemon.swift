@@ -91,10 +91,7 @@ final class DroneDaemon {
                 fleetTag: fleetTag,
                 boundPort: portPlan.port > 0 ? portPlan.port : nil
             )
-            Task { [eventBus] in
-                await workerService.setControlEventSink { topic, owner, target in
-                    await eventBus.publish(topic, target: target, owner: owner, payload: .object([:]))
-                }
+            Task {
                 await workerService.start(
                     port: portPlan.port,
                     bonjourInstanceID: bonjourID,
