@@ -172,8 +172,8 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
         self.surface = surface
         surfaceGrid = nil
         surfaceHasConnected = false
-        surface.onGridSizeChange = { [weak self] columns, rows in
-            self?.surfaceGridDidChange(columns: columns, rows: rows)
+        surface.onGridSizeChange = { [weak self] grid in
+            self?.surfaceGridDidChange(grid)
         }
         surfaceContainer.addSubview(surface)
         surface.cockpitPinToEdges(of: surfaceContainer)
@@ -248,13 +248,8 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
     /// Ghostty reports a new size at once but resizes its screen up to 25 ms
     /// later. A local program learns the size after that; a Drone told sooner
     /// would redraw onto the old grid and leave stale, wrongly wrapped text.
-    private func surfaceGridDidChange(columns: UInt16, rows: UInt16) {
-        guard !closed, let surface else { return }
-        let pixels = surface.convertToBacking(surface.bounds).size
-        let grid = DroneResizeBody(columns: min(columns, DroneLimits.maxTerminalColumns),
-                                   rows: min(rows, DroneLimits.maxTerminalRows),
-                                   pixelWidth: UInt16(clamping: Int(pixels.width.rounded())),
-                                   pixelHeight: UInt16(clamping: Int(pixels.height.rounded())))
+    private func surfaceGridDidChange(_ grid: DroneResizeBody) {
+        guard !closed else { return }
         surfaceGrid = grid
         presentation.initialGrid = grid
         if active { presentation.start() }

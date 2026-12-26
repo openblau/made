@@ -62,8 +62,9 @@ class GhosttyMetalView: NSView, CALayerDelegate {
     var currentWorkingDirectory: String { rendersRemote ? "" : pane.currentDirectory }
     let rendersRemote: Bool
     /// The grid Ghostty chose for the current size and font.
-    var onGridSizeChange: ((_ columns: UInt16, _ rows: UInt16) -> Void)?
-    private var reportedGrid: (columns: UInt16, rows: UInt16)?
+    var onGridSizeChange: ((DroneResizeBody) -> Void)?
+    var onRemoteFileDrop: (([URL]) -> Bool)?
+    private var reportedGrid: DroneResizeBody?
     private var markedTextStorage = NSMutableAttributedString()
     private var hasActivePreedit = false
 
@@ -532,10 +533,26 @@ class GhosttyMetalView: NSView, CALayerDelegate {
     private func reportGridSize(_ surface: ghostty_surface_t) {
         guard let onGridSizeChange else { return }
         let size = ghostty_surface_size(surface)
-        guard size.columns > 0, size.rows > 0,
-              reportedGrid?.columns != size.columns || reportedGrid?.rows != size.rows else { return }
-        reportedGrid = (size.columns, size.rows)
-        onGridSizeChange(size.columns, size.rows)
+        guard size.columns > 0, size.rows > 0 else { return }
+        let grid = DroneResizeBody(columns: min(size.columns, DroneLimits.maxTerminalColumns),
+                                   rows: min(size.rows, DroneLimits.maxTerminalRows),
+                                   pixelWidth: UInt16(clamping: size.width_px), pixelHeight: UInt16(clamping: size.height_px))
+        guard reportedGrid != grid else { return }
+        reportedGrid = grid
+        onGridSizeChange(grid)
+    }
+
+    func viewportText(maximumBytes: Int = 256 * 1024) -> String? {
+        guard maximumBytes > 0, let surface else { return nil }
+        let first = ghostty_point_s(tag: GHOSTTY_POINT_VIEWPORT, coord: GHOSTTY_POINT_COORD_TOP_LEFT, x: 0, y: 0)
+        let last = ghostty_point_s(tag: GHOSTTY_POINT_VIEWPORT, coord: GHOSTTY_POINT_COORD_BOTTOM_RIGHT, x: 0, y: 0)
+        let selection = ghostty_selection_s(top_left: first, bottom_right: last, rectangle: false)
+        var text = ghostty_text_s()
+        guard ghostty_surface_read_text(surface, selection, &text) else { return nil }
+        defer { ghostty_surface_free_text(surface, &text) }
+        guard let pointer = text.text, text.text_len > 0 else { return nil }
+        let bytes = UnsafeRawPointer(pointer).assumingMemoryBound(to: UInt8.self)
+        return String(decoding: UnsafeBufferPointer(start: bytes, count: min(Int(text.text_len), maximumBytes)), as: UTF8.self)
     }
 
     // Text accumulated during keyDown via insertText

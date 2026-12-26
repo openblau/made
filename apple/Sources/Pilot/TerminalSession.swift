@@ -163,7 +163,7 @@ protocol PilotTerminalSession: Sendable {
     func currentDirectory() async -> String?
     func currentDirectorySnapshot() -> String?
     func runtimeSnapshot() -> TerminalSessionRuntime?
-    func visibleContents() -> String?
+    @MainActor func visibleContents() -> String?
     func close() async -> Bool
     func suspend() async
     func resize(columns: UInt16, rows: UInt16) async -> Bool
@@ -282,8 +282,8 @@ struct LocalTerminalSession: PilotTerminalSession {
         return TerminalSessionRuntime(shellPID: runtime.shellPID, cursorVisible: runtime.cursorVisible)
     }
 
-    func visibleContents() -> String? {
-        PersistentTerminalSession.visibleContents(sessionName: persistentSessionName)
+    @MainActor func visibleContents() -> String? {
+        GhosttyMetalView.view(for: identity.paneID)?.viewportText() ?? PersistentTerminalSession.visibleContents(sessionName: persistentSessionName)
     }
 
     func close() async -> Bool {
@@ -822,8 +822,8 @@ final class DroneTerminalSession: PilotTerminalSession, @unchecked Sendable {
         TerminalSessionRuntime(shellPID: nil, cursorVisible: true)
     }
 
-    func visibleContents() -> String? {
-        resumeState.contents
+    @MainActor func visibleContents() -> String? {
+        GhosttyMetalView.view(for: identity.paneID)?.viewportText() ?? resumeState.contents
     }
 
     func setOutputHandler(_ handler: @escaping @Sendable (String) -> Void) async {
@@ -970,7 +970,7 @@ struct UnavailableTerminalSession: PilotTerminalSession {
     func interrupt() async -> Bool { false }
     func currentDirectorySnapshot() -> String? { nil }
     func runtimeSnapshot() -> TerminalSessionRuntime? { nil }
-    func visibleContents() -> String? { nil }
+    @MainActor func visibleContents() -> String? { nil }
     func close() async -> Bool { false }
     func suspend() async {}
 }
