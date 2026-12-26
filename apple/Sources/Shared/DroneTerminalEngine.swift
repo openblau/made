@@ -903,7 +903,6 @@ private extension DroneTerminalEngine {
         session.streamTask = nil
     }
 
-
     private func publishStatus(_ session: Session, previous: UInt64) {
         guard session.statuses.revision != previous, let attachment = session.attachment, let sink = statusSink else { return }
         let snapshot = DroneProgramStatusSnapshot(revision: session.statuses.revision, records: session.statuses.snapshot)
