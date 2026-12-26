@@ -146,7 +146,7 @@ struct DroneCLI {
 
     func run(arguments: [String]) throws {
         guard let command = arguments.first else { Swift.print(Self.usage); return }
-        let ownOutput = ["fleet", "api", "events", "run", "wait", "capture", "send", "send-key", "sessions", "describe", "label", "resolve"]
+        let ownOutput = ["fleet", "api", "events", "run", "wait", "capture", "send", "send-key", "sessions", "describe", "label", "resolve", "resume-records"]
         var args = Array(arguments.dropFirst())
         let beforeSeparator = args.prefix { $0 != "--" }
         if beforeSeparator.contains("--help") || beforeSeparator.contains("-h") {
@@ -155,7 +155,7 @@ struct DroneCLI {
             } else { Swift.print(Self.commandHelp(command)) }
             return
         }
-        if ownOutput.contains(command) { try runCommand(arguments: arguments); return }
+        if ownOutput.contains(command) || (command == "config" && args.first == "check") { try runCommand(arguments: arguments); return }
         let quiet = beforeSeparator.contains("-q") || beforeSeparator.contains("--quiet")
         let json = beforeSeparator.contains("--json")
         let split = args.firstIndex(of: "--") ?? args.endIndex
@@ -196,7 +196,7 @@ struct DroneCLI {
             guard targets.count == 1 else { throw DroneWorkerError.invalidArguments }
             try waitJob(targets[0], json: tail.contains("--json"), quiet: tail.contains("-q") || tail.contains("--quiet"), client: DroneControlClient(paths: paths))
         case "capture", "send", "send-key": try runTerminalControl(command, arguments: tail, client: DroneControlClient(paths: paths))
-        case "sessions", "describe", "label", "resolve":
+        case "sessions", "describe", "label", "resolve", "resume-records":
             try runTargetCommand(command, arguments: tail, client: DroneControlClient(paths: paths))
         case "fleet": try runFleet(tail, paths: paths)
         case "start", "restart":
@@ -229,6 +229,11 @@ struct DroneCLI {
             try DroneFileSystem.withFileLock(at: paths.daemonLock, wait: false) { try paths.discardSessionCatalogs() }
             print("stopped and discarded saved sessions")
         case "config":
+            if tail == ["--help"] { print("drone config check|reload [--json]"); return }
+            if tail.first == "check" {
+                try runTargetCommand(command, arguments: tail, client: DroneControlClient(paths: paths))
+                return
+            }
             guard tail.first == "reload" else { throw DroneWorkerError.invalidArguments }
             try runAPI(["call", "config.reload"] + Array(tail.dropFirst()), client: DroneControlClient(paths: paths))
         case "api": try runAPI(tail, client: DroneControlClient(paths: paths))
