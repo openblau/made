@@ -31,7 +31,7 @@ struct DroneToolClient: Sendable {
         lease: DroneToolLease,
         now: TimeInterval = Date().timeIntervalSince1970,
         ttlSeconds: TimeInterval? = nil,
-        maxReconnectAttempts: Int = DroneLimits.maxToolReconnectAttempts,
+        maxReconnectAttempts: Int = 1,
         reconnectDelay: Duration = .milliseconds(200),
         reconnect: (@Sendable (DroneEnvelope) async throws -> DroneToolClient)? = nil
     ) throws {
