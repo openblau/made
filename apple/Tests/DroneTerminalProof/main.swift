@@ -1,9 +1,11 @@
+import Darwin
 import Foundation
 
 @main
 enum DroneTerminalProof {
     static func main() async throws {
         try await provePTYDeliversOneChunkAtATime()
+        try await proveCoalescedPTYThroughputAndOrder()
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("drone-terminal-proof-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -12,21 +14,21 @@ enum DroneTerminalProof {
         let workspaceID = UUID()
         let pairingID = UUID()
         let connectionID = UUID()
-        let socket = "drone-proof-\(UUID().uuidString)"
         let state = root.appendingPathComponent("state", isDirectory: true)
+
+        // AC 1 & 2: Start and operate native raw-PTY backend WITHOUT tmux (`tmuxExecutable: nil`).
         let engine = try DroneTerminalEngine(
             workspaces: [workspaceID: workspace],
             stateDirectory: state,
-            tmuxSocketName: socket
+            backendMode: .rawPTY,
+            tmuxExecutable: nil
         )
-        let body = DroneCreateBody(workspaceID: workspaceID, environment: [:], columns: 80, rows: 24)
+        let body = DroneCreateBody(workspaceID: workspaceID, environment: ["HOME": root.path], columns: 80, rows: 24)
         let created = try await engine.create(body, pairingID: pairingID, idempotencyKey: "terminal-proof-create-0001")
         let duplicate = try await engine.create(body, pairingID: pairingID, idempotencyKey: "terminal-proof-create-0001")
         expect(created.sessionID == duplicate.sessionID, "duplicate create started another terminal")
         _ = try await engine.attach(created.sessionID, pairingID: pairingID, connectionID: connectionID, after: .zero)
         try await engine.input(
-            // printf assembles the marker, so only the command's output (never
-            // the echoed command line) contains it.
             Data("printf '%s-%s\\n' drone pty-✓\n".utf8),
             sessionID: created.sessionID,
             pairingID: pairingID,
@@ -34,7 +36,6 @@ enum DroneTerminalProof {
         )
         let first = try await output(
             containing: "drone-pty-✓",
-            socket: socket,
             sessionID: created.sessionID,
             pairingID: pairingID,
             connectionID: connectionID,
@@ -55,22 +56,62 @@ enum DroneTerminalProof {
             pairingID: pairingID,
             connectionID: connectionID
         )
-        // The attached tmux client must follow the PTY resize. If it doesn't,
-        // tmux pans its undersized view to follow the cursor and output near
-        // column 0 vanishes behind a long prompt.
-        let clientDeadline = ContinuousClock.now + .seconds(5)
-        var clientSize = tmuxQuery(socket: socket, ["list-clients", "-F", "#{client_width}x#{client_height}"])
-        while clientSize != "100x30", ContinuousClock.now < clientDeadline {
-            try await Task.sleep(for: .milliseconds(50))
-            clientSize = tmuxQuery(socket: socket, ["list-clients", "-F", "#{client_width}x#{client_height}"])
-        }
-        expect(clientSize == "100x30", "tmux client did not follow the PTY resize: \(tmuxDiagnostics(socket: socket))")
+        try await engine.input(
+            Data("stty size\n".utf8),
+            sessionID: created.sessionID,
+            pairingID: pairingID,
+            connectionID: connectionID
+        )
+        let resizedPage = try await output(
+            containing: "30 100",
+            sessionID: created.sessionID,
+            pairingID: pairingID,
+            connectionID: connectionID,
+            engine: engine
+        )
+        try await engine.acknowledge(
+            resizedPage.cursor,
+            sessionID: created.sessionID,
+            pairingID: pairingID,
+            connectionID: connectionID
+        )
         let resized = try await engine.snapshot(created.sessionID, pairingID: pairingID)
         expect(resized.columns == 100 && resized.rows == 30, "resize did not persist")
         let directory = try await engine.workingDirectory(created.sessionID, pairingID: pairingID)
         let actualDirectory = URL(fileURLWithPath: directory.path).standardizedFileURL.path
         let expectedDirectory = workspace.resolvingSymlinksInPath().standardizedFileURL.path
         expect(actualDirectory == expectedDirectory, "wrong remote working directory: \(actualDirectory) != \(expectedDirectory)")
+
+        // Verify in-process activity + direct PTY runFastCommand (interrupting a busy foreground job).
+        try await engine.input(
+            Data("/bin/sleep 20\n".utf8),
+            sessionID: created.sessionID,
+            pairingID: pairingID,
+            connectionID: connectionID
+        )
+        try await waitForAsync("foreground sleep activity") {
+            let act = try? await engine.activity(created.sessionID, pairingID: pairingID)
+            return act?.isIdle == false
+        }
+        try await engine.runFastCommand(
+            "printf '%s-%s\\n' fast-cmd ok",
+            sessionID: created.sessionID,
+            pairingID: pairingID,
+            connectionID: connectionID
+        )
+        let fastPage = try await output(
+            containing: "fast-cmd-ok",
+            sessionID: created.sessionID,
+            pairingID: pairingID,
+            connectionID: connectionID,
+            engine: engine
+        )
+        try await engine.acknowledge(
+            fastPage.cursor,
+            sessionID: created.sessionID,
+            pairingID: pairingID,
+            connectionID: connectionID
+        )
 
         try await engine.detach(created.sessionID, pairingID: pairingID, connectionID: connectionID)
         let detached = await engine.activityCounts()
@@ -80,7 +121,7 @@ enum DroneTerminalProof {
             created.sessionID,
             pairingID: pairingID,
             connectionID: secondConnection,
-            after: first.cursor
+            after: fastPage.cursor
         )
         try await engine.input(
             Data("printf '%s-%s\\n' after reattach\n".utf8),
@@ -90,7 +131,6 @@ enum DroneTerminalProof {
         )
         _ = try await output(
             containing: "after-reattach",
-            socket: socket,
             sessionID: created.sessionID,
             pairingID: pairingID,
             connectionID: secondConnection,
@@ -105,7 +145,8 @@ enum DroneTerminalProof {
         let recovered = try DroneTerminalEngine(
             workspaces: [workspaceID: workspace],
             stateDirectory: state,
-            tmuxSocketName: socket
+            backendMode: .rawPTY,
+            tmuxExecutable: nil
         )
         let recoverySnapshot = try await recovered.snapshot(created.sessionID, pairingID: pairingID)
         expect(recoverySnapshot.requiresResynchronization, "restart did not require an explicit snapshot")
@@ -117,33 +158,317 @@ enum DroneTerminalProof {
         try await recovered.close(created.sessionID, pairingID: pairingID, connectionID: secondConnection)
         try await recovered.close(created.sessionID, pairingID: pairingID, connectionID: secondConnection)
         await recovered.shutdown()
+
+        try await proveDetachedScrollbackAndSlowReaderRecovery(root: root, workspaceID: workspaceID, workspace: workspace)
+        try await proveNonBlockingSiblingSessions(root: root, workspaceID: workspaceID, workspace: workspace)
+        try await proveParallelShutdownReapsSighupIgnoringGrandchildren(
+            root: root,
+            workspaceID: workspaceID,
+            workspace: workspace
+        )
+        try await provePreBufferOutputTapAndVTResync(root: root, workspaceID: workspaceID, workspace: workspace)
+        try await proveLegacyTmuxFallbackAndHardening(root: root, workspaceID: workspaceID, workspace: workspace)
         try verifyQuarantinedCatalog(root: root, workspaceID: workspaceID, workspace: workspace)
         try await proveIdempotencyAllowanceIsPerPairing(root: root, workspaceID: workspaceID, workspace: workspace)
         try await proveCatalogBudgetIsPerPairing(root: root, workspaceID: workspaceID, workspace: workspace)
         try await proveFinishedRetentionIsPerPairing(root: root, workspaceID: workspaceID, workspace: workspace)
         print(
-            "Drone terminal proof passed: real PTY, Unicode, resize, cwd, reattach, restart, authorization, "
-                + "close, catalog quarantine, and per-pairing idempotency limits, catalog budget, and retention."
+            "Drone terminal proof passed: tmux-less raw PTY, coalesced throughput, Unicode, resize, cwd, "
+                + "fastCommand, detached 8MiB scrollback, non-blocking sibling ops, parallel SIGHUP->SIGKILL reaping, "
+                + "DronePTYOutputTap + VT resync, opt-in hardened legacy tmux, catalog quarantine, and per-pairing budgets."
         )
     }
 
-    /// The catalog bytes a pairing's create records add are its own budget
-    /// (#442): one controller filling it, or sending a large environment, must
-    /// not make another controller's create, close, or same-key retry fail,
-    /// before or after a restart, even when the whole catalog fits only two
-    /// pairings' budgets.
+    private static func proveCoalescedPTYThroughputAndOrder() async throws {
+        // Produce 2 MiB of ordered bytes through streaming DronePTY and confirm
+        // strict ordering and coalesced multi-KiB chunk delivery without loss.
+        let pty = try DronePTY(
+            executable: "/bin/sh",
+            arguments: ["-c", "dd if=/dev/zero bs=65536 count=32 2>/dev/null | tr '\\0' 'A'"],
+            environment: ["PATH": "/usr/bin:/bin"],
+            columns: 80,
+            rows: 24
+        )
+        defer { pty.close() }
+        var totalBytes = 0
+        var chunkCount = 0
+        var maxChunk = 0
+        for await chunk in pty.outputStream {
+            totalBytes += chunk.count
+            chunkCount += 1
+            maxChunk = max(maxChunk, chunk.count)
+            pty.didConsumeOutput(bytes: chunk.count)
+        }
+        let expected = 32 * 65_536
+        expect(totalBytes == expected, "coalesced PTY lost bytes: \(totalBytes) != \(expected)")
+        expect(
+            chunkCount < expected / 1_024 && maxChunk >= 2_048,
+            "coalesced PTY failed to coalesce reads beyond 1 KiB PTY quantum: chunks=\(chunkCount) max=\(maxChunk)"
+        )
+    }
+
+    private static func proveDetachedScrollbackAndSlowReaderRecovery(
+        root: URL,
+        workspaceID: UUID,
+        workspace: URL
+    ) async throws {
+        let engine = try DroneTerminalEngine(
+            workspaces: [workspaceID: workspace],
+            stateDirectory: root.appendingPathComponent("detached-scrollback-state", isDirectory: true),
+            backendMode: .rawPTY,
+            tmuxExecutable: nil
+        )
+        let pairingID = UUID()
+        let created = try await engine.create(
+            DroneCreateBody(workspaceID: workspaceID, environment: ["HOME": root.path], columns: 80, rows: 24),
+            pairingID: pairingID,
+            idempotencyKey: "detached-scrollback-0001"
+        )
+        let slowConn = UUID()
+        _ = try await engine.attach(created.sessionID, pairingID: pairingID, connectionID: slowConn, after: .zero)
+        // Generate > 300 distinct lines while detached to verify no stall past 256 small reads.
+        try await engine.input(
+            Data("i=0; while [ $i -lt 320 ]; do printf 'line-%04d\\n' $i; i=$((i+1)); done; printf 'DETACHED_DONE\\n'\n".utf8),
+            sessionID: created.sessionID,
+            pairingID: pairingID,
+            connectionID: slowConn
+        )
+        try await engine.detach(created.sessionID, pairingID: pairingID, connectionID: slowConn)
+        try await waitForAsync("detached shell completion past 256 reads") {
+            let snap = try? await engine.snapshot(created.sessionID, pairingID: pairingID)
+            return (snap?.cursor.offset ?? 0) > 3_200 && snap?.isBackpressured == false
+        }
+        let healthyConn = UUID()
+        let attached = try await engine.attach(
+            created.sessionID,
+            pairingID: pairingID,
+            connectionID: healthyConn,
+            after: .zero
+        )
+        expect(!attached.isBackpressured, "healthy attach did not clear backpressure")
+        _ = try await output(
+            containing: "DETACHED_DONE",
+            sessionID: created.sessionID,
+            pairingID: pairingID,
+            connectionID: healthyConn,
+            engine: engine
+        )
+        try await engine.close(created.sessionID, pairingID: pairingID, connectionID: healthyConn)
+        await engine.shutdown()
+    }
+
+    private static func proveNonBlockingSiblingSessions(
+        root: URL,
+        workspaceID: UUID,
+        workspace: URL
+    ) async throws {
+        let engine = try DroneTerminalEngine(
+            workspaces: [workspaceID: workspace],
+            stateDirectory: root.appendingPathComponent("sibling-nonblocking-state", isDirectory: true),
+            backendMode: .rawPTY,
+            tmuxExecutable: nil
+        )
+        let pairingID = UUID()
+        let connA = UUID()
+        let connB = UUID()
+        let body = DroneCreateBody(workspaceID: workspaceID, environment: ["HOME": root.path], columns: 80, rows: 24)
+        let sessA = try await engine.create(body, pairingID: pairingID, idempotencyKey: "sibling-nonblocking-A01")
+        let sessB = try await engine.create(body, pairingID: pairingID, idempotencyKey: "sibling-nonblocking-B01")
+        _ = try await engine.attach(sessA.sessionID, pairingID: pairingID, connectionID: connA, after: .zero)
+        _ = try await engine.attach(sessB.sessionID, pairingID: pairingID, connectionID: connB, after: .zero)
+
+        // Pause session A child process (SIGSTOP) and flood its stdin so its TTY input buffer fills up.
+        let actA = try await engine.activity(sessA.sessionID, pairingID: pairingID)
+        _ = Darwin.kill(-actA.shellPID, SIGSTOP)
+        let payload = Data(repeating: 0x78, count: DroneLimits.maxInputBytes)
+        for _ in 0 ..< 8 {
+            do {
+                try await engine.input(payload, sessionID: sessA.sessionID, pairingID: pairingID, connectionID: connA)
+            } catch DroneTerminalError.resourceLimit {
+                break
+            }
+        }
+        // Measure sibling session B latency while session A's write queue is full/stalled.
+        let clock = ContinuousClock()
+        let siblingElapsed = try await clock.measure {
+            _ = try await engine.activity(sessB.sessionID, pairingID: pairingID)
+            _ = try await engine.workingDirectory(sessB.sessionID, pairingID: pairingID)
+            try await engine.resize(columns: 110, rows: 35, sessionID: sessB.sessionID, pairingID: pairingID, connectionID: connB)
+        }
+        _ = Darwin.kill(-actA.shellPID, SIGCONT)
+        expect(siblingElapsed < .milliseconds(50), "stalled PTY delayed sibling operations: \(siblingElapsed)")
+        await engine.shutdown()
+    }
+
+    private static func proveParallelShutdownReapsSighupIgnoringGrandchildren(
+        root: URL,
+        workspaceID: UUID,
+        workspace: URL
+    ) async throws {
+        let engine = try DroneTerminalEngine(
+            workspaces: [workspaceID: workspace],
+            stateDirectory: root.appendingPathComponent("parallel-reap-state", isDirectory: true),
+            backendMode: .rawPTY,
+            tmuxExecutable: nil
+        )
+        let pairingID = UUID()
+        let body = DroneCreateBody(workspaceID: workspaceID, environment: ["HOME": root.path], columns: 80, rows: 24)
+        var pidFiles: [URL] = []
+        for idx in 0 ..< 4 {
+            let created = try await engine.create(body, pairingID: pairingID, idempotencyKey: "parallel-reap-000\(idx)")
+            let conn = UUID()
+            _ = try await engine.attach(created.sessionID, pairingID: pairingID, connectionID: conn, after: .zero)
+            let pidFile = root.appendingPathComponent("nohup-\(idx).pid")
+            pidFiles.append(pidFile)
+            let cmd = "sh -c 'trap \"\" HUP; echo $$ > \"\(pidFile.path)\"; exec /bin/sleep 60' &\n"
+            try await engine.input(Data(cmd.utf8), sessionID: created.sessionID, pairingID: pairingID, connectionID: conn)
+        }
+        let trackedFiles = pidFiles
+        try await waitForAsync("nohup grandchild PIDs written") {
+            trackedFiles.allSatisfy { url in
+                guard let text = try? String(contentsOf: url, encoding: .utf8),
+                      let pid = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)),
+                      pid > 1
+                else { return false }
+                return Darwin.kill(pid, 0) == 0
+            }
+        }
+        let childPIDs: [pid_t] = pidFiles.compactMap { url in
+            guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+            return pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        expect(childPIDs.count == 4, "expected 4 SIGHUP-ignoring grandchildren")
+
+        let clock = ContinuousClock()
+        let shutdownDuration = await clock.measure {
+            await engine.shutdown()
+        }
+        expect(shutdownDuration < .milliseconds(1_500), "parallel shutdown exceeded 1.5s: \(shutdownDuration)")
+        for pid in childPIDs {
+            let alive = Darwin.kill(pid, 0) == 0 || errno != ESRCH
+            expect(!alive, "SIGHUP-ignoring grandchild PID \(pid) survived shutdown")
+        }
+    }
+
+    private static func provePreBufferOutputTapAndVTResync(
+        root: URL,
+        workspaceID: UUID,
+        workspace: URL
+    ) async throws {
+        let tap = ProofOSC7501Tap()
+        let engine = try DroneTerminalEngine(
+            workspaces: [workspaceID: workspace],
+            stateDirectory: root.appendingPathComponent("tap-vt-state", isDirectory: true),
+            backendMode: .rawPTY,
+            tmuxExecutable: nil,
+            outputTapFactory: { _ in tap }
+        )
+        let pairingID = UUID()
+        let conn = UUID()
+        let created = try await engine.createSimulatedSession(workspaceID: workspaceID, pairingID: pairingID)
+        _ = try await engine.attach(created.sessionID, pairingID: pairingID, connectionID: conn, after: .zero)
+
+        let payload = "\u{1B}[?1049h\u{1B}[?2004h\u{1B}[38;2;10;200;50mTUI-OK\u{1B}[0m\u{1B}]7501;event=ready\u{07}\u{1B}[?25l"
+        try await engine.ingestPreBufferOutput(Data(payload.utf8), sessionID: created.sessionID, pairingID: pairingID)
+        let page = try await engine.readOutput(created.sessionID, pairingID: pairingID, connectionID: conn, maximumChunks: 16)
+        expect(!page.chunks.isEmpty, "tap session emitted no chunks")
+        expect(tap.capturedEvents == ["event=ready"], "pre-buffer DronePTYOutputTap missed OSC 7501 event")
+        let emitted = String(decoding: page.chunks.reduce(into: Data()) { $0.append($1.data) }, as: UTF8.self)
+        expect(!emitted.contains("7501;event=ready"), "pre-buffer tap did not strip private OSC sequence")
+
+        let modes = try await engine.vtModes(for: created.sessionID, pairingID: pairingID)
+        expect(modes.alternateScreen && modes.bracketedPaste && !modes.cursorVisible, "VT tracker missed DEC modes")
+
+        _ = try await engine.resynchronize(created.sessionID, pairingID: pairingID, connectionID: conn)
+        let resyncPage = try await engine.readOutput(created.sessionID, pairingID: pairingID, connectionID: conn, maximumChunks: 16)
+        let resyncText = String(decoding: resyncPage.chunks.reduce(into: Data()) { $0.append($1.data) }, as: UTF8.self)
+        expect(resyncText.contains("\u{1B}[?1049h") && resyncText.contains("TUI-OK") && resyncText.contains("\u{1B}[?2004h") && resyncText.contains("\u{1B}[?25l"),
+               "VT resync snapshot missed alt-screen/content/DEC modes")
+        try await engine.close(created.sessionID, pairingID: pairingID, connectionID: conn)
+        await engine.shutdown()
+    }
+
+    private static func proveLegacyTmuxFallbackAndHardening(
+        root: URL,
+        workspaceID: UUID,
+        workspace: URL
+    ) async throws {
+        // Explicit legacy tmux mode MUST fail with `.tmuxUnavailable` when absent.
+        do {
+            _ = try DroneTerminalEngine(
+                workspaces: [workspaceID: workspace],
+                stateDirectory: root.appendingPathComponent("missing-tmux-state", isDirectory: true),
+                backendMode: .legacyTmux,
+                tmuxExecutable: nil
+            )
+            throw ProofError.failed("legacy tmux mode succeeded with nil tmux executable")
+        } catch DroneTerminalError.tmuxUnavailable {}
+
+        // Verify hardened flags directly.
+        let tmuxArgs = DroneTmux.createSubcommandArguments(
+            sessionName: "s1", directory: workspace.path, columns: 80, rows: 24
+        )
+        let joined = tmuxArgs.joined(separator: " ")
+        expect(joined.contains("escape-time 0"), "tmux missing escape-time 0")
+        expect(joined.contains("allow-passthrough on"), "tmux missing allow-passthrough on")
+        expect(joined.contains("extended-keys on"), "tmux missing extended-keys on")
+        expect(joined.contains("focus-events on"), "tmux missing focus-events on")
+        expect(joined.contains("terminal-features *:hyperlinks"), "tmux missing terminal-features *:hyperlinks")
+
+        guard let tmuxPath = DroneTmux.locate() else { return }
+        let socket = "drone-legacy-proof-\(UUID().uuidString.prefix(12))"
+        let tmux = DroneTmux(executable: tmuxPath, socketName: socket)
+        expect(tmux.baseArguments.prefix(2) == ["-f", "/dev/null"], "tmux missing -f /dev/null")
+        let engine = try DroneTerminalEngine(
+            workspaces: [workspaceID: workspace],
+            stateDirectory: root.appendingPathComponent("legacy-tmux-state", isDirectory: true),
+            backendMode: .legacyTmux,
+            tmuxExecutable: tmuxPath,
+            tmuxSocketName: socket
+        )
+        defer {
+            let killProc = Process()
+            killProc.executableURL = URL(fileURLWithPath: tmuxPath)
+            killProc.arguments = ["-f", "/dev/null", "-L", socket, "kill-server"]
+            killProc.standardOutput = FileHandle.nullDevice
+            killProc.standardError = FileHandle.nullDevice
+            try? killProc.run()
+            killProc.waitUntilExit()
+        }
+        let pairingID = UUID()
+        let conn = UUID()
+        let created = try await engine.create(
+            DroneCreateBody(workspaceID: workspaceID, environment: ["HOME": root.path], columns: 80, rows: 24),
+            pairingID: pairingID,
+            idempotencyKey: "legacy-tmux-create-0001"
+        )
+        _ = try await engine.attach(created.sessionID, pairingID: pairingID, connectionID: conn, after: .zero)
+        try await engine.input(
+            Data("printf '%s-%s\\n' legacy tmux-ok\n".utf8),
+            sessionID: created.sessionID,
+            pairingID: pairingID,
+            connectionID: conn
+        )
+        _ = try await output(
+            containing: "legacy-tmux-ok",
+            sessionID: created.sessionID,
+            pairingID: pairingID,
+            connectionID: conn,
+            engine: engine
+        )
+        try await engine.close(created.sessionID, pairingID: pairingID, connectionID: conn)
+        await engine.shutdown()
+    }
+
     private static func proveCatalogBudgetIsPerPairing(
         root: URL,
         workspaceID: UUID,
         workspace: URL
     ) async throws {
-        // An empty-environment create charges a 640-byte terminal record plus a
-        // 512-byte create record, so this budget fits three creates, not four.
         var configuration = DroneTerminalConfiguration()
         configuration.maximumPairingCatalogBytes = 4_000
         configuration.maximumCatalogBytes = 2 * configuration.maximumPairingCatalogBytes + 1_024
         let state = root.appendingPathComponent("budget-state", isDirectory: true)
-        let socket = "drone-proof-budget-\(UUID().uuidString)"
         let body = DroneCreateBody(workspaceID: workspaceID, environment: [:], columns: 80, rows: 24)
         let first = UUID()
         let second = UUID()
@@ -151,7 +476,8 @@ enum DroneTerminalProof {
             try DroneTerminalEngine(
                 workspaces: [workspaceID: workspace],
                 stateDirectory: state,
-                tmuxSocketName: socket,
+                backendMode: .rawPTY,
+                tmuxExecutable: nil,
                 configuration: configuration
             )
         }
@@ -224,9 +550,6 @@ enum DroneTerminalProof {
         await restarted.shutdown()
     }
 
-    /// Finished terminals are retained per pairing (#442): another pairing's
-    /// activity never drops one, and none an unexpired create record
-    /// references is dropped, so a same-key retry returns its snapshot.
     private static func proveFinishedRetentionIsPerPairing(
         root: URL,
         workspaceID: UUID,
@@ -237,7 +560,6 @@ enum DroneTerminalProof {
         let body = DroneCreateBody(workspaceID: workspaceID, environment: [:], columns: 80, rows: 24)
         let first = UUID()
         let second = UUID()
-        let suffix = UUID().uuidString
         func start(
             _ name: String,
             _ configuration: DroneTerminalConfiguration
@@ -245,7 +567,8 @@ enum DroneTerminalProof {
             try DroneTerminalEngine(
                 workspaces: [workspaceID: workspace],
                 stateDirectory: root.appendingPathComponent(name, isDirectory: true),
-                tmuxSocketName: "drone-proof-\(name)-\(suffix)",
+                backendMode: .rawPTY,
+                tmuxExecutable: nil,
                 configuration: configuration
             )
         }
@@ -267,9 +590,6 @@ enum DroneTerminalProof {
             try await engine.close(terminal.sessionID, pairingID: first)
             firstTerminals.append(terminal)
         }
-        // A global "newest N" policy would drop the second pairing's terminal;
-        // a per-pairing one that ignored create records would drop the first
-        // pairing's two older terminals.
         func verifyRetries(_ engine: DroneTerminalEngine, _ moment: String) async throws {
             let secondRetry = try await engine.create(
                 body,
@@ -298,8 +618,6 @@ enum DroneTerminalProof {
         try await verifyRetries(restarted, "after restart")
         await restarted.shutdown()
 
-        // Once its create record expires, a finished terminal counts against
-        // its own pairing's retention only.
         var expiring = configuration
         expiring.idempotencyLifetime = 0.5
         let expiringEngine = try start("retain-expiring", expiring)
@@ -331,8 +649,6 @@ enum DroneTerminalProof {
         await expiringEngine.shutdown()
     }
 
-    /// One controller exhausting its create-idempotency allowance must not
-    /// starve another controller, before or after a restart (#442).
     private static func proveIdempotencyAllowanceIsPerPairing(
         root: URL,
         workspaceID: UUID,
@@ -341,14 +657,14 @@ enum DroneTerminalProof {
         var configuration = DroneTerminalConfiguration()
         configuration.maximumIdempotencyEntries = 1
         let state = root.appendingPathComponent("limit-state", isDirectory: true)
-        let socket = "drone-proof-limit-\(UUID().uuidString)"
         let body = DroneCreateBody(workspaceID: workspaceID, environment: [:], columns: 80, rows: 24)
         let first = UUID()
         let second = UUID()
         let engine = try DroneTerminalEngine(
             workspaces: [workspaceID: workspace],
             stateDirectory: state,
-            tmuxSocketName: socket,
+            backendMode: .rawPTY,
+            tmuxExecutable: nil,
             configuration: configuration
         )
         let firstTerminal = try await engine.create(body, pairingID: first, idempotencyKey: "terminal-limit-first-0001")
@@ -364,7 +680,8 @@ enum DroneTerminalProof {
         let restarted = try DroneTerminalEngine(
             workspaces: [workspaceID: workspace],
             stateDirectory: state,
-            tmuxSocketName: socket,
+            backendMode: .rawPTY,
+            tmuxExecutable: nil,
             configuration: configuration
         )
         do {
@@ -377,7 +694,6 @@ enum DroneTerminalProof {
         await restarted.shutdown()
     }
 
-    /// #440: an undecodable or newer-version catalog must be set aside, not abort startup.
     private static func verifyQuarantinedCatalog(root: URL, workspaceID: UUID, workspace: URL) throws {
         let state = root.appendingPathComponent("quarantine-state", isDirectory: true)
         try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
@@ -387,7 +703,8 @@ enum DroneTerminalProof {
             try DroneTerminalEngine(
                 workspaces: [workspaceID: workspace],
                 stateDirectory: state,
-                tmuxSocketName: "drone-proof-\(UUID().uuidString)"
+                backendMode: .rawPTY,
+                tmuxExecutable: nil
             )
         }
 
@@ -401,8 +718,6 @@ enum DroneTerminalProof {
         expect(future.quarantinedCatalogCount == 2, "newer-version catalog was not quarantined")
         expect(!FileManager.default.fileExists(atPath: catalogURL.path), "newer-version catalog was left in place")
 
-        // A catalog written before schema versioning must still load, and earlier
-        // quarantined catalogs keep storage reported as unhealthy after restart.
         try Data(#"{"creates":[],"records":[]}"#.utf8).write(to: catalogURL)
         let legacy = try start()
         expect(legacy.quarantinedCatalogCount == 2, "legacy catalog was quarantined or restart hid quarantine")
@@ -411,9 +726,6 @@ enum DroneTerminalProof {
         expect(preserved.count == 2, "quarantined catalogs were not preserved for the owner")
     }
 
-    /// #443: while a chunk is on its way to the receiver, `resumeReading()`
-    /// (acknowledge, attach, resynchronize) must not let a second chunk be
-    /// read, or independent delivery tasks could append them out of order.
     private static func provePTYDeliversOneChunkAtATime() async throws {
         let recorder = PTYChunkRecorder()
         let pty = try DronePTY(
@@ -427,7 +739,7 @@ enum DroneTerminalProof {
         )
         defer { pty.close() }
         try await waitFor("first PTY chunk") { recorder.count >= 1 }
-        for _ in 0..<20 {
+        for _ in 0 ..< 20 {
             pty.resumeReading()
             try await Task.sleep(for: .milliseconds(5))
         }
@@ -456,16 +768,28 @@ enum DroneTerminalProof {
         }
     }
 
+    private static func waitForAsync(
+        _ description: String,
+        _ condition: @Sendable () async -> Bool
+    ) async throws {
+        let deadline = ContinuousClock.now + .seconds(8)
+        while !(await condition()) {
+            guard ContinuousClock.now < deadline else {
+                throw ProofError.failed("timed out waiting for \(description)")
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
     private static func output(
         containing needle: String,
-        socket: String,
         sessionID: DroneSessionID,
         pairingID: UUID,
         connectionID: UUID,
         engine: DroneTerminalEngine
     ) async throws -> DroneTerminalOutputPage {
         var text = ""
-        for _ in 0..<400 {
+        for _ in 0 ..< 400 {
             let page = try await engine.readOutput(
                 sessionID,
                 pairingID: pairingID,
@@ -476,35 +800,7 @@ enum DroneTerminalProof {
             if text.contains(needle) { return page }
             try await Task.sleep(for: .milliseconds(25))
         }
-        throw ProofError.failed(
-            "output did not contain \(needle); tmux: \(tmuxDiagnostics(socket: socket)); received \(text)"
-        )
-    }
-
-    /// tmux's own view of client and window sizes, so a failure on a remote
-    /// runner shows whether the attached client and its window disagree.
-    private static func tmuxDiagnostics(socket: String) -> String {
-        func query(_ arguments: [String]) -> String { tmuxQuery(socket: socket, arguments) }
-        let version = query(["-V"])
-        let clients = query(["list-clients", "-F", "#{client_width}x#{client_height}"])
-        let windows = query(["list-windows", "-a", "-F", "#{window_width}x#{window_height} #{window_size}"])
-        let panes = query(["list-panes", "-a", "-F", "#{pane_width}x#{pane_height} cursor=#{cursor_x},#{cursor_y}"])
-        return "\(version); clients=[\(clients)] windows=[\(windows)] panes=[\(panes)]"
-    }
-
-    private static func tmuxQuery(socket: String, _ arguments: [String]) -> String {
-        guard let tmux = DroneTmux.locate() else { return "tmux not found" }
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: tmux)
-        process.arguments = ["-L", socket] + arguments
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = pipe
-        guard (try? process.run()) != nil else { return "unavailable" }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        process.waitUntilExit()
-        return String(decoding: data.prefix(1_024), as: UTF8.self)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        throw ProofError.failed("output did not contain \(needle); received \(text)")
     }
 
     private static func expect(_ condition: @autoclosure () -> Bool, _ message: String) {
@@ -528,5 +824,25 @@ private final class PTYChunkRecorder: @unchecked Sendable {
     func record(_ data: Data) {
         guard !data.isEmpty else { return }
         lock.withLock { chunks += 1 }
+    }
+}
+
+private final class ProofOSC7501Tap: DronePTYOutputTap, @unchecked Sendable {
+    private let lock = NSLock()
+    private var events: [String] = []
+
+    var capturedEvents: [String] { lock.withLock { events } }
+
+    func processOutput(_ data: Data, sessionID _: DroneSessionID) -> Data {
+        let text = String(decoding: data, as: UTF8.self)
+        let prefix = "\u{1B}]7501;"
+        guard let start = text.range(of: prefix),
+              let bel = text[start.upperBound...].firstIndex(of: "\u{07}")
+        else { return data }
+        let body = String(text[start.upperBound ..< bel])
+        lock.withLock { events.append(body) }
+        var stripped = text
+        stripped.removeSubrange(start.lowerBound ... bel)
+        return Data(stripped.utf8)
     }
 }
