@@ -777,7 +777,7 @@ final class PilotApp {
         if let fleet = _droneStore, !fleet.records.isEmpty {
             let online = fleet.records.count { fleet.states[$0.id]?.isConnected == true }
             devices.append(PilotConnectionStatus(name: "Drone fleet", symbol: "server.rack", isConnected: online > 0,
-                                                 detail: "\(online) of \(fleet.records.count) online", opensFleet: true))
+                                                 detail: "\(online) of \(fleet.records.count) online", fleet: fleet))
         }
         mainWindow?.statusItems = devices
         extensionWindow?.statusItems = devices

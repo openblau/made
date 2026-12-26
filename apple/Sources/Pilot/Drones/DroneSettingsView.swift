@@ -390,6 +390,7 @@ private final class NativeDroneRow: NSView {
         }
     }
 
+    private let drainButton = NativeSettingsButton("Drain") {}
     private let actionsButton = NSButton()
     private let actions: [() -> Void]
     private let menuItems: [NSMenuItem]
@@ -421,6 +422,9 @@ private final class NativeDroneRow: NSView {
         actionsButton.contentTintColor = .secondaryLabelColor
         actionsButton.toolTip = "Drone Actions"
         actionsButton.setAccessibilityLabel("Drone Actions")
+        drainButton.target = self
+        drainButton.action = #selector(toggleDrain)
+        drainButton.setAccessibilityIdentifier("drone.worker-drain")
         actionsButton.target = self
         actionsButton.action = #selector(showActions)
         status.alignment = .right
@@ -434,9 +438,11 @@ private final class NativeDroneRow: NSView {
         let subtitle = NativeSettingsUI.column([summary, code, detail], spacing: 2)
         for label in [summary, detail] { label.widthAnchor.constraint(equalTo: subtitle.widthAnchor).isActive = true }
         NativeSettingsUI.pin(NativeSettingsUI.formRow(name, subtitle: subtitle, icon: "desktopcomputer", status: status,
-                                                      accessories: [controls, actionsButton]), to: self)
+                                                      accessories: [controls, drainButton, actionsButton]), to: self)
     }
     required init?(coder: NSCoder) { nil }
+
+    @objc private func toggleDrain() { actions[5]() }
 
     @objc private func showActions() {
         let menu = NSMenu()
@@ -479,7 +485,9 @@ private final class NativeDroneRow: NSView {
             name.stringValue = "\(candidate.displayName) · \(shortName)"
         }
         let endpoints = record.endpoints.map(\.displayText).filter { $0 != record.name }
-        summary.stringValue = ([record.hardware.displayText] + endpoints.map(DroneSettingsViewController.displayName))
+        let link = state.isConnected ? store.diagnostics[id]?.routeSnapshot.map { $0.tailscalePathHint?.kind.rawValue ?? $0.interfaceType.rawValue } : nil
+        let load = state.isConnected ? store.fleetSlotCapacity(on: id).map { "\($0) slots free" } : nil
+        summary.stringValue = ([record.hardware.displayText] + endpoints.map(DroneSettingsViewController.displayName) + [link, load].compactMap { $0 })
             .filter { !$0.isEmpty }.joined(separator: " · ")
         summary.isHidden = summary.stringValue.isEmpty
         let presentation = Self.presentation(
@@ -520,6 +528,10 @@ private final class NativeDroneRow: NSView {
         menuItems[4].title = record.isPaused ? "Resume Connection" : "Pause Connection"
         menuItems[5].title = machineStatus == .draining ? "Resume Worker" : "Drain Worker"
         menuItems[5].isEnabled = !forgetting && state.isConnected
+        drainButton.isHidden = !state.isConnected
+        drainButton.title = machineStatus == .draining ? "Resume" : "Drain"
+        drainButton.setAccessibilityLabel(menuItems[5].title)
+        drainButton.isEnabled = menuItems[5].isEnabled
     }
 
     private func rowAction(_ state: DroneConnectionState, record: DroneRecord) -> Action {
