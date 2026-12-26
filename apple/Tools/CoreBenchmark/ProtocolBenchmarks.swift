@@ -277,13 +277,13 @@ enum ProtocolBenchmarks {
 
         // Verify steady-state cycle once before measuring.
         for _ in 0..<64 {
-            guard let msg = messenger.enqueue(payload, now: 100.0) else {
-                preconditionFailure("Expected ReliableMessenger.enqueue to admit message")
-            }
-            ids.append(msg.id)
+            ids.append(messenger.enqueue(payload, now: 100.0).id)
         }
-        let due = messenger.due(now: 100.0)
-        precondition(due.toSend.count == 64, "Expected all 64 queued messages to be due")
+        if case .send(let sent) = messenger.due(now: 100.0) {
+            precondition(sent.count == 64, "Expected all 64 queued messages to be due")
+        } else {
+            preconditionFailure("Expected ReliableMessenger.due(now:) to emit queued messages")
+        }
         for id in ids {
             precondition(messenger.acknowledge(id), "Expected ReliableMessenger.acknowledge to clear message")
         }
@@ -292,9 +292,7 @@ enum ProtocolBenchmarks {
         let stats = measureSync(warmup: 2, samples: 15, opsPerSample: 50) {
             ids.removeAll(keepingCapacity: true)
             for _ in 0..<64 {
-                if let msg = messenger.enqueue(payload, now: 100.0) {
-                    ids.append(msg.id)
-                }
+                ids.append(messenger.enqueue(payload, now: 100.0).id)
             }
             blackHole(messenger.due(now: 100.0))
             for id in ids {
