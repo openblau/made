@@ -246,8 +246,39 @@ final class PilotApp {
         return resolved
     }
 
+    private func fleetObservations() -> [AgentJobObservation] {
+        let workspaceByKey = store.workspaces.reduce(into: [String: Workspace]()) { result, workspace in
+            guard let path = workspace.effectiveRootPath else { return }
+            let canonical = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
+            result[DroneEnvironmentPolicy.workspaceUUID(canonical).uuidString.lowercased()] = workspace
+        }
+        var result: [AgentJobObservation] = []
+        var included: Set<UUID> = []
+        for job in fleetCoordinator?.activity ?? [] {
+            let workspace = workspaceByKey[job.workspaceKey.lowercased()]
+            let state: AgentJobObservation.Signal = switch job.state {
+            case "failed": .failed("Drone job failed")
+            case "cancelled": .inactive
+            case "done": .finished
+            default: .working
+            }
+            result.append(AgentJobObservation(paneID: job.id, workspaceID: workspace?.id ?? DroneEnvironmentPolicy.workspaceUUID(job.workspaceKey),
+                title: job.title, agentName: job.harvestReady ? "Harvest ready" : "Drone", signal: state, fleetWorkspace: job.directory.lastPathComponent))
+            included.insert(job.id)
+        }
+        for artifact in droneStore.availableHarvests.values {
+            let id = UUID(uuidString: artifact.jobId) ?? DroneEnvironmentPolicy.workspaceUUID("harvest:" + artifact.jobId)
+            guard included.insert(id).inserted else { continue }
+            let workspace = workspaceByKey[artifact.workspaceId.lowercased()]
+            result.append(AgentJobObservation(paneID: id, workspaceID: workspace?.id ?? DroneEnvironmentPolicy.workspaceUUID(artifact.workspaceId),
+                title: "Harvest ready", agentName: "Drone", signal: .finished, fleetWorkspace: workspace?.name ?? artifact.workspaceId))
+        }
+        return result
+    }
+
     private func startActivityMonitoring() {
         guard !isIsolated, activityTimer == nil else { return }
+        store.agentJobs.fleetObservations = { [weak self] in self?.fleetObservations() ?? [] }
         activityAlerts.openPane = { [weak self] workspaceID, paneID in
             guard let self, let workspace = store.workspaces.first(where: { $0.id == workspaceID }),
                   let pane = workspace.panes.first(where: { $0.id == paneID }) else { return }

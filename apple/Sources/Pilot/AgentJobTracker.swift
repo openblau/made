@@ -35,6 +35,7 @@ struct AgentJobObservation: Equatable, Sendable {
     let agentName: String
     let signal: Signal
     var progress: Double? = nil
+    var fleetWorkspace: String? = nil
 }
 
 struct AgentJob: Equatable, Identifiable, Sendable {
@@ -49,6 +50,7 @@ struct AgentJob: Equatable, Identifiable, Sendable {
     /// When the job entered `state`.
     var since: Date
     var progress: Double? = nil
+    var fleetWorkspace: String? = nil
 
     var id: UUID { paneID }
     /// Counted on the Inbox switcher: blocked on the user, or finished unseen.
@@ -107,7 +109,7 @@ struct AgentJobLedger {
             let nextJob = AgentJob(
                 paneID: observation.paneID, workspaceID: observation.workspaceID, title: observation.title,
                 agentName: observation.agentName, state: state, blocker: blocker,
-                since: unchanged ? previous?.since ?? now : now, progress: state == .working ? observation.progress : nil
+                since: unchanged ? previous?.since ?? now : now, progress: state == .working ? observation.progress : nil, fleetWorkspace: observation.fleetWorkspace
             )
             if previous != nextJob { isDirty = true }
             let finishedSignal = observation.signal == .finished
@@ -178,6 +180,7 @@ struct AgentJobLedger {
 @Observable
 final class AgentJobTracker {
     private(set) var jobs: [AgentJob] = []
+    @ObservationIgnored var fleetObservations: (() -> [AgentJobObservation])?
     @ObservationIgnored private var ledger = AgentJobLedger()
 
     var attentionCount: Int { jobs.count(where: \.needsAttention) }
@@ -196,6 +199,7 @@ final class AgentJobTracker {
         for workspace in store.workspaces {
             Self.appendObservations(in: workspace, into: &collected)
         }
+        if let fleetObservations { collected += fleetObservations() }
         ingest(collected, focusedPaneID: focusedPaneID, now: now)
     }
 

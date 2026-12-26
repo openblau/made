@@ -184,8 +184,8 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
         // A job whose workspace is gone is dropped by the tracker's next poll.
         let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let inbox = jobs.jobs.filter { job in
-            guard let workspace = workspacesByID[job.workspaceID] else { return false }
-            return query.isEmpty || [workspace.name, job.title, job.agentName, job.statusText].contains { $0.localizedCaseInsensitiveContains(query) }
+            guard let name = workspacesByID[job.workspaceID]?.name ?? job.fleetWorkspace else { return false }
+            return query.isEmpty || [name, job.title, job.agentName, job.statusText].contains { $0.localizedCaseInsensitiveContains(query) }
         }
         let jobsByID = Dictionary(uniqueKeysWithValues: inbox.map { ($0.paneID, $0) })
         cachedJobsByID = jobsByID
@@ -193,12 +193,16 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
         switch listMode {
         case .inbox:
             if grouping.indexOfSelectedItem == 1 {
-                for workspace in workspaces {
-                    let group = inbox.filter { $0.workspaceID == workspace.id }
-                    if !group.isEmpty {
-                        next.append(.heading(workspace.name))
-                        next += group.map { .job($0.paneID) }
-                    }
+                let groups = Dictionary(grouping: inbox, by: \.workspaceID)
+                for group in groups.values.sorted(by: { lhs, rhs in
+                    let left = lhs.first.flatMap { workspacesByID[$0.workspaceID]?.name ?? $0.fleetWorkspace } ?? ""
+                    let right = rhs.first.flatMap { workspacesByID[$0.workspaceID]?.name ?? $0.fleetWorkspace } ?? ""
+                    return left == right ? (lhs.first?.workspaceID.uuidString ?? "") < (rhs.first?.workspaceID.uuidString ?? "")
+                        : left.localizedStandardCompare(right) == .orderedAscending
+                }) {
+                    guard let first = group.first else { continue }
+                    next.append(.heading(workspacesByID[first.workspaceID]?.name ?? first.fleetWorkspace ?? "Drone"))
+                    next += group.map { .job($0.paneID) }
                 }
             } else {
                 for state in AgentJobState.inboxOrder {
@@ -234,7 +238,7 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
             switch row {
             case .job(let id):
                 guard let job = jobsByID[id] else { return .fixed }
-                return .job(job, workspacesByID[job.workspaceID]?.name ?? "")
+                return .job(job, workspacesByID[job.workspaceID]?.name ?? job.fleetWorkspace ?? "")
             case .workspace(let id, _):
                 guard let workspace = workspacesByID[id] else { return .fixed }
                 return .workspace(workspace.name, branches.branches[id], workspace.badgeCount, store.openTaskCounts[id] ?? 0)
@@ -406,8 +410,16 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
     /// Shows the job's workspace with its pane selected; looking at a
     /// finished job moves it from Completed to Waiting for Input.
     private func openJob(_ paneID: UUID) {
-        guard let job = jobs.jobs.first(where: { $0.paneID == paneID }),
-              let workspace = store.workspaces.first(where: { $0.id == job.workspaceID }),
+        guard let job = jobs.jobs.first(where: { $0.paneID == paneID }) else { return }
+        if let origin = job.fleetWorkspace {
+            let details = NSAlert()
+            details.messageText = job.title
+            details.informativeText = [origin, job.agentName, job.statusText, job.id.uuidString].joined(separator: "\n")
+            if let window = view.window { details.beginSheetModal(for: window) }
+            jobs.markSeen(paneID)
+            return
+        }
+        guard let workspace = store.workspaces.first(where: { $0.id == job.workspaceID }),
               let pane = workspace.panes.first(where: { $0.id == paneID }) else { return }
         if pane.isCollapsed { workspace.expandPane(pane) }
         workspace.selectedPaneID = pane.id
@@ -482,7 +494,7 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
             guard let job = cachedJobsByID[id] ?? jobs.jobs.first(where: { $0.paneID == id }) else { return nil }
             let cell = (table.makeView(withIdentifier: NSUserInterfaceItemIdentifier("job.cell"), owner: self) as? AgentJobSidebarCell) ?? AgentJobSidebarCell()
             cell.identifier = NSUserInterfaceItemIdentifier("job.cell")
-            cell.configure(job: job, workspaceName: cachedWorkspacesByID[job.workspaceID]?.name ?? "")
+            cell.configure(job: job, workspaceName: cachedWorkspacesByID[job.workspaceID]?.name ?? job.fleetWorkspace ?? "")
             return cell
         case .emptyInbox:
             let id = NSUserInterfaceItemIdentifier("emptyInbox.cell")
@@ -721,6 +733,11 @@ private final class WorkspaceSidebarCell: NSTableCellView {
         var started = 0
         var running = Set<UUID>()
         for pane in terminals {
+            if let state = TerminalSessionProvider.shared.existingSession(for: pane)?.runtimeSnapshot()?.programStatus?.aggregate {
+                started += 1
+                if state == .working { running.insert(pane.id) }
+                continue
+            }
             guard let status = pane.liveShellAgentStatus() else { continue }
             started += 1
             if status.agent.needsVisibleTerminalContentsForActivity && pane.visibleTerminalContents() == nil && coldTicks > 0 { coldTicks -= 1; return }
