@@ -1483,15 +1483,6 @@ private extension DroneWorkerService {
         }
     }
 
-    static func permissions(from names: [String]) -> DroneControllerPermissions {
-        var permissions: DroneControllerPermissions = []
-        if names.contains("terminal") { permissions.insert(.terminal) }
-        if names.contains("jobs") { permissions.insert(.jobs) }
-        if names.contains("files") { permissions.insert(.files) }
-        if names.contains("git") { permissions.insert(.git) }
-        if names.contains("agent") { permissions.insert(.agent) }
-        return permissions
-    }
 }
 
 private struct DroneTerminalSecretScrubberTransform: DroneTerminalOutputTransforming {
