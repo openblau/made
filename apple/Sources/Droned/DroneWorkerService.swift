@@ -2,7 +2,7 @@ import Foundation
 
 actor DroneWorkerService {
     let transport: DroneLANTransport
-    let uploads = DroneFileTransferEngine()
+    let uploads: DroneFileTransferEngine
     let terminals: DroneTerminalEngine
     private let telemetrySampler: DroneHostTelemetrySampler
     private(set) var telemetry: DroneFleetTelemetry?
@@ -98,6 +98,7 @@ actor DroneWorkerService {
         requireSyncBeforeCreate: Bool = false,
         trustedControllerStore suppliedTrustedControllerStore: DroneTrustedControllerStore? = nil
     ) throws {
+        uploads = DroneFileTransferEngine(journalDirectory: paths?.state.appendingPathComponent("upload-receipts", isDirectory: true))
         var resolvedIdentityStore: DroneIdentityStore?
         let resolvedPairingStore: DronePairingStore
         let resolvedTransport: DroneLANTransport

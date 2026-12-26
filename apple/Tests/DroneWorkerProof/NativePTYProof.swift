@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -326,6 +327,7 @@ extension DroneWorkerProof {
         let name = "upload '" + UUID().uuidString.lowercased() + ".bin"
         let source = workspace.deletingLastPathComponent().appendingPathComponent(name)
         let data = Data((0..<(640 * 1024)).map { UInt8(truncatingIfNeeded: $0) })
+        try await verifyUploadQuotaAcrossRestarts()
         try verifyCompressedFileChunk(Data(data.prefix(256 * 1024)))
         try data.write(to: source)
         defer { try? FileManager.default.removeItem(at: source) }
@@ -341,6 +343,34 @@ extension DroneWorkerProof {
         try FileManager.default.removeItem(at: uploaded)
         print("Terminal upload proof passed: authenticated grant enforcement and a three-chunk binary file round trip.")
     }
+    private static func verifyUploadQuotaAcrossRestarts() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try DroneFileSystem.ensurePrivateDirectory(root)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let journal = root.appendingPathComponent("state", isDirectory: true)
+        let owner = DroneFileTransferEngine.Owner(pairing: UUID(), session: UUID())
+        let bytes = Data(repeating: 4, count: 8)
+        func put(_ engine: DroneFileTransferEngine, name: String, stash: Bool) async throws -> URL {
+            let id = try await engine.begin(owner: owner, root: root, directory: root, stash: stash, name: name, bytes: Int64(bytes.count))
+            _ = try await engine.append(bytes, offset: 0, id: id, owner: owner)
+            return URL(fileURLWithPath: try await engine.finish(id: id, owner: owner, sha256: SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()))
+        }
+        func restart() -> DroneFileTransferEngine { DroneFileTransferEngine(journalDirectory: journal, quota: 16, freeFloor: 0) }
+        let first = try await put(restart(), name: "first.bin", stash: true)
+        let second = try await put(restart(), name: "second.bin", stash: true)
+        let durable = try await put(restart(), name: "in-project.bin", stash: false)
+        guard !FileManager.default.fileExists(atPath: first.path), FileManager.default.fileExists(atPath: second.path) else { throw ProofError.failed("wrong file evicted") }
+        try Data([9]).write(to: second, options: .atomic)
+        _ = try await put(restart(), name: "next.bin", stash: false)
+        let kept = try Data(contentsOf: second)
+        guard kept == Data([9]) else { throw ProofError.failed("user replacement was deleted") }
+        do { _ = try await put(restart(), name: "over.bin", stash: false); throw ProofError.failed("Quota reset on restart") }
+        catch DroneTerminalError.resourceLimit {}
+        try FileManager.default.removeItem(at: durable)
+        _ = try await put(restart(), name: "again.bin", stash: false)
+        print("Quota survived six worker restarts. FIFO evicted the oldest stash, preserved a user replacement, and released removed project files.")
+    }
+
     private static func verifyCompressedFileChunk(_ data: Data) throws {
         let frame = DroneEnvelope(kind: .transferChunk, requestID: UUID(), sessionID: .init(rawValue: UUID()),
                                   body: .transfer(.chunk(id: UUID(), offset: 5, data: data)))

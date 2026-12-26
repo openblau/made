@@ -85,16 +85,19 @@ actor DroneFileTransferEngine {
         }
     }
 
-    private struct Receipt {
+    private struct Receipt: Codable {
         let root: URL
         let name: String
         let bytes: Int64
         let device: dev_t
         let inode: ino_t
-        let modified: timespec
+        let directory: URL
+        let modifiedSeconds: Int
+        let modifiedNanoseconds: Int
         let stashed: Bool
     }
 
+    private let journalDirectory: URL?
     private let quota: Int64
     private let freeFloor: UInt64
     private var uploads: [UUID: Upload] = [:]
@@ -102,7 +105,8 @@ actor DroneFileTransferEngine {
     private var roots: [UUID: URL] = [:]
     private var sweep: Task<Void, Never>?
 
-    init(quota: Int64 = 2 * 1024 * 1024 * 1024, freeFloor: UInt64 = 2 * 1024 * 1024 * 1024) {
+    init(journalDirectory: URL? = nil, quota: Int64 = 2 * 1024 * 1024 * 1024, freeFloor: UInt64 = 2 * 1024 * 1024 * 1024) {
+        self.journalDirectory = journalDirectory
         self.quota = quota
         self.freeFloor = freeFloor
     }
@@ -125,7 +129,8 @@ actor DroneFileTransferEngine {
         guard (0...quota).contains(bytes), uploads.count < 64, uploads.values.filter({ $0.owner == owner }).count < 8 else { throw DroneTerminalError.resourceLimit }
         let filename = try Self.filename(name)
         let destination = try Destination(root: root, directory: stash ? root : directory, stash: stash)
-        try makeRoom(owner: owner, bytes: bytes)
+        try loadReceipts(owner: owner)
+        try makeRoom(owner: owner, root: root, bytes: bytes)
         let reserved = uploads.values.reduce(UInt64(0)) { $0 + UInt64($1.byteCount - $1.written) }
         try checkFreeSpace(fd: destination.fd, needed: reserved + UInt64(bytes))
         let id = UUID()
@@ -177,12 +182,23 @@ actor DroneFileTransferEngine {
             let suffix = original.pathExtension
             let numbered = original.deletingPathExtension + " (" + String(index) + ")" + (suffix.isEmpty ? "" : "." + suffix)
             let name = index == 0 ? upload.name : numbered
+            var existing = stat()
+            if fstatat(upload.directory.fd, name, &existing, AT_SYMLINK_NOFOLLOW) == 0 { continue }
+            guard errno == ENOENT else { throw DroneTerminalError.persistenceFailed }
+            let parent = upload.stashed ? root : URL(fileURLWithPath: upload.directory.path, isDirectory: true)
+            let receipt = Receipt(root: root, name: name, bytes: upload.byteCount, device: info.st_dev, inode: info.st_ino,
+                                  directory: parent, modifiedSeconds: info.st_mtimespec.tv_sec, modifiedNanoseconds: info.st_mtimespec.tv_nsec, stashed: upload.stashed)
+            // Commit the quota record first. On restart a missing or replaced final file
+            // invalidates this record, while a completed link stays charged to its owner.
+            let previous = receipts[owner] ?? []
+            try save(previous + [receipt], for: owner)
             if linkat(upload.directory.fd, upload.temporary, upload.directory.fd, name, 0) == 0 {
-                receipts[owner, default: []].append(.init(root: root, name: name, bytes: upload.byteCount,
-                                                           device: info.st_dev, inode: info.st_ino, modified: info.st_mtimespec, stashed: upload.stashed))
+                guard fsync(upload.directory.fd) == 0 else { throw DroneTerminalError.persistenceFailed }
                 return upload.directory.path + "/" + name
             }
-            guard errno == EEXIST else { throw DroneTerminalError.persistenceFailed }
+            let collision = errno == EEXIST
+            try save(previous, for: owner)
+            if !collision { throw DroneTerminalError.persistenceFailed }
         }
         throw DroneTerminalError.resourceLimit
     }
@@ -216,24 +232,63 @@ actor DroneFileTransferEngine {
         guard overflow || (available >= freeFloor && available - freeFloor >= needed) else { throw DroneTerminalError.resourceLimit }
     }
 
-    private func makeRoom(owner: Owner, bytes: Int64) throws {
-        let reserved = uploads.values.filter { $0.owner == owner }.reduce(Int64(0)) { $0 + $1.byteCount }
+    private func journal(_ owner: Owner) -> URL? {
+        journalDirectory?.appendingPathComponent(owner.pairing.uuidString + "-" + owner.session.uuidString + ".json")
+    }
+
+    private func loadReceipts(owner: Owner) throws {
+        guard receipts[owner] == nil, let file = journal(owner), let journalDirectory else { return }
+        try DroneFileSystem.ensurePrivateDirectory(journalDirectory)
+        guard let raw = try DroneFileSystem.readPrivateRegularFile(at: file, maxBytes: 4 * 1024 * 1024) else { receipts[owner] = []; return }
+        let records = try JSONDecoder().decode([Receipt].self, from: raw)
+        guard records.count <= 1024, records.allSatisfy({
+            (0...quota).contains($0.bytes) && (try? Self.filename($0.name)) == $0.name && $0.root.isFileURL && $0.directory.isFileURL
+        }) else { throw DroneTerminalError.persistenceFailed }
+        receipts[owner] = records
+    }
+
+    private func save(_ records: [Receipt], for owner: Owner) throws {
+        if let file = journal(owner) {
+            let raw = try JSONEncoder().encode(records)
+            guard raw.count <= 4 * 1024 * 1024 else { throw DroneTerminalError.resourceLimit }
+            try DroneFileSystem.writeAtomically(raw, to: file, mode: 0o600)
+        }
+        receipts[owner] = records
+    }
+
+    private func storedFile(_ receipt: Receipt, in root: URL) throws -> Destination? {
+        guard receipt.root.standardizedFileURL == root.standardizedFileURL else { throw DroneTerminalError.unauthorized }
+        let dir = try Destination(root: root, directory: receipt.directory, stash: receipt.stashed)
+        var info = stat()
+        if fstatat(dir.fd, receipt.name, &info, AT_SYMLINK_NOFOLLOW) != 0 {
+            if errno == ENOENT { return nil }
+            throw DroneTerminalError.persistenceFailed
+        }
+        guard (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == getuid(), info.st_dev == receipt.device,
+              info.st_ino == receipt.inode, info.st_mtimespec.tv_sec == receipt.modifiedSeconds,
+              info.st_mtimespec.tv_nsec == receipt.modifiedNanoseconds, info.st_size == receipt.bytes else { return nil }
+        return dir
+    }
+
+    private func makeRoom(owner: Owner, root: URL, bytes: Int64) throws {
+        let active = uploads.values.filter { $0.owner == owner }
+        let reserved = active.reduce(Int64(0)) { $0 + $1.byteCount }
         var previous = receipts[owner] ?? []
         var used = previous.reduce(reserved) { $0 + $1.bytes }
-        while used > quota - bytes || previous.count >= 1024 {
+        guard used > quota - bytes || previous.count + active.count >= 1024 else { return }
+        // First release charges for artifacts the user moved, replaced, or removed.
+        previous = try previous.filter { try storedFile($0, in: root) != nil }
+        used = previous.reduce(reserved) { $0 + $1.bytes }
+        try save(previous, for: owner)
+        while used > quota - bytes || previous.count + active.count >= 1024 {
             guard let index = previous.firstIndex(where: { $0.stashed }) else { throw DroneTerminalError.resourceLimit }
             let receipt = previous[index]
-            let dir = try Destination(root: receipt.root, directory: receipt.root, stash: true)
-            var info = stat()
-            if fstatat(dir.fd, receipt.name, &info, AT_SYMLINK_NOFOLLOW) == 0 {
-                if info.st_dev == receipt.device, info.st_ino == receipt.inode, info.st_mtimespec.tv_sec == receipt.modified.tv_sec,
-                   info.st_mtimespec.tv_nsec == receipt.modified.tv_nsec, info.st_size == receipt.bytes {
-                    guard unlinkat(dir.fd, receipt.name, 0) == 0 || errno == ENOENT else { throw DroneTerminalError.persistenceFailed }
-                }
-            } else if errno != ENOENT { throw DroneTerminalError.persistenceFailed }
+            if let dir = try storedFile(receipt, in: root) {
+                guard unlinkat(dir.fd, receipt.name, 0) == 0 || errno == ENOENT else { throw DroneTerminalError.persistenceFailed }
+            }
             used -= receipt.bytes
             previous.remove(at: index)
-            receipts[owner] = previous
+            try save(previous, for: owner)
         }
     }
 }
