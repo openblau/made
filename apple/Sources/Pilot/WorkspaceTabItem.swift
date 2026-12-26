@@ -48,6 +48,8 @@ final class PilotPaneTab: NSView, NSDraggingSource, PilotAccessibilityRefreshabl
         let isChoosingMode: Bool
         let title: String
         let drone: String?
+        let droneID: UUID?
+        let folder: String
         let isCollapsed: Bool
         let zoom: Double
     }
@@ -148,8 +150,9 @@ final class PilotPaneTab: NSView, NSDraggingSource, PilotAccessibilityRefreshabl
 
     func refresh() {
         let drone = pane.kind == .terminal && !pane.isChoosingMode && pane.runTarget != .local ? pane.runTargetName ?? "Drone" : nil
+        let droneID = pane.terminalDestination.droneID ?? TerminalRunTargetStore.route(paneID: pane.id)?.droneID
         let displayTitle = [pane.tabTitle, drone].compactMap { $0 }.joined(separator: " · ")
-        let signature = ContentSignature(kind: pane.kind, isChoosingMode: pane.isChoosingMode, title: pane.tabTitle, drone: drone,
+        let signature = ContentSignature(kind: pane.kind, isChoosingMode: pane.isChoosingMode, title: pane.tabTitle, drone: drone, droneID: droneID, folder: pane.currentDirectory,
                                          isCollapsed: pane.isCollapsed, zoom: PilotUIZoomController.shared.factor)
         setAccessibilityValue(pane.isCollapsed ? "Collapsed" : (isSelected ? "Selected" : ""))
         guard contentSignature != signature else { return }
@@ -177,8 +180,7 @@ final class PilotPaneTab: NSView, NSDraggingSource, PilotAccessibilityRefreshabl
         title.font = PilotTypography.font(size: 12)
         status.font = PilotTypography.font(size: 10)
         title.stringValue = pane.tabTitle
-        droneBadge.name = drone
-        droneBadge.update()
+        droneBadge.bind(id: droneID, name: drone, folder: pane.currentDirectory)
         title.toolTip = displayTitle
         hideButton.image = PilotSymbolCache.image(named: pane.isCollapsed ? "eye" : "eye.slash")
         hideButton.toolTip = pane.isCollapsed ? "Show \(displayTitle)" : "Hide \(displayTitle)"
