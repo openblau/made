@@ -25,10 +25,12 @@ struct TerminalFastCommand {
         onStage?("resolving terminal")
         let session = provider.session(for: pane)
         if let local = session as? LocalTerminalSession {
+            onStage?("building shell environment")
+            let environment = CommandRouteTools.environment(paneID: id, workspaceID: pane.workspace?.id)
             onStage?("preparing tmux session")
             guard let preparation = await PersistentTerminalSession.prepareForFastCommand(
                 sessionName: local.persistentSessionName, workingDirectory: pane.currentDirectory,
-                routing: CommandRouteTools.environment(paneID: id, workspaceID: pane.workspace?.id), onStage: onStage
+                routing: environment, onStage: onStage
             ) else { return false }
             if preparation == .created {
                 onStage?("sending literal input")
