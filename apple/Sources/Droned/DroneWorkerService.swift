@@ -17,15 +17,15 @@ actor DroneWorkerService {
     private let healthProbeDirectory: URL
     let machineGate: DroneMachineStateGate
     let secretStore: DroneKeychainSecretStore
-    private let syncEngine: DroneWorkspaceSyncEngine
+    let syncEngine: DroneWorkspaceSyncEngine
     private let harvestManager: DroneHarvestManager
-    private let benchmarkResponder = DroneBenchmarkResponder()
+    let benchmarkResponder = DroneBenchmarkResponder()
     let activeScrubbers = DroneActiveSecretScrubberRegistry()
     let agentJobOwners = DroneAgentJobOwnerRegistry()
     let recoveryCatalog: DroneAgentRecoveryCatalog?
     let agentSessionManager: DroneAgentSessionManager?
     private let requireSyncBeforeCreate: Bool
-    private let benchmarkCacheURL: URL?
+    let benchmarkCacheURL: URL?
 
     private var eventQueue: DroneWorkerEventQueue?
     let eventBus = DroneEventBus()
@@ -57,7 +57,7 @@ actor DroneWorkerService {
 
     private var syncManagedWorkspaces = Set<String>()
     var machineHeartbeatTask: Task<Void, Never>?
-    private var latestBenchmarkSummary: DroneControlBenchmarkSummary?
+    var latestBenchmarkSummary: DroneControlBenchmarkSummary?
 
     struct AgentCreateKey: Hashable { let controllerID: UUID; let idempotencyKey: String }
     struct AgentCreateEntry { let body: DroneCreateBody; let sessionID: DroneSessionID; let storedAt: TimeInterval }
@@ -389,27 +389,6 @@ actor DroneWorkerService {
     @discardableResult
     func resume() -> DroneMachineStateSnapshot {
         let snapshot = machineGate.resume(); onAudit?("machine.resumed"); broadcastMachineHeartbeat(); return snapshot
-    }
-
-    func syncedWorkspaceSummaries() async -> [DroneControlSyncedWorkspace] {
-        await syncEngine.syncedWorkspaces.values.sorted { $0.workspaceId < $1.workspaceId }.prefix(64)
-            .map { DroneControlSyncedWorkspace(workspaceId: $0.workspaceId, tip: $0.tip, syncedAt: $0.syncedAt) }
-    }
-
-    func runLocalBenchmark(bytes: Int? = nil) async throws -> DroneControlBenchmarkSummary {
-        let probeBytes = bytes ?? (4 * 1_024 * 1_024)
-        let responder = benchmarkResponder
-        let result = try await DroneThroughputBenchmarker(probeByteCount: probeBytes).run(probeBytes: probeBytes) {
-            try await responder.handle($0)
-        }
-        let summary = DroneControlBenchmarkSummary(
-            latencyMs: result.latencyMs, throughputMbps: result.throughputMbps,
-            linkClass: result.linkClass.rawValue, measuredAt: result.measuredAt,
-            expiresAt: result.expiresAt, probeBytes: probeBytes
-        )
-        latestBenchmarkSummary = summary
-        if let cacheURL = benchmarkCacheURL { Self.saveBenchmarkSummary(summary, to: cacheURL) }
-        return summary
     }
 
     func activitySummary() async -> DroneActivitySummary {

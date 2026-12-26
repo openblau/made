@@ -76,6 +76,8 @@ final class DroneSettingsViewController: NSViewController {
         let add = NativeSettingsButton("Add by Address…") { [weak self] in self?.addManual() }
         add.toolTip = "Add a Drone by LAN IP, Tailscale IP (100.x.y.z / fd7a:…), or MagicDNS hostname over Noise-encrypted TCP."
         discoveryRow = NativeSettingsUI.formRow("Local Network & Tailscale", subtitle: discoveryStatus, icon: "network", accessories: [retry, add])
+        let domain = NativeSettingsButton("Set MagicDNS Domain…") { [weak self] in self?.editTailnetDomain() }
+        NativeSettingsUI.fillWidth(NativeSettingsUI.formRow("Tailnet", icon: "network", accessories: [domain]), in: body)
         let discover = NativeSettingsUI.group("Discover", box: discovered)
         discover.toolTip = "Bonjour names, addresses, and protocol advertisements are hints only. A Drone becomes connected only after authenticated identity and capability negotiation."
         NativeSettingsUI.fillWidth(discover, in: body)
@@ -258,6 +260,23 @@ final class DroneSettingsViewController: NSViewController {
         ) { [weak self] values in
             guard let self else { return "This settings window is no longer available." }
             do { try self.store.rename(id: id, to: values[0]); self.actionError = nil; return nil } catch { return Self.describe(error) }
+        }
+        presentAsSheet(form)
+    }
+
+    private func editTailnetDomain() {
+        let form = NativeSettingsFormController(title: "Tailnet MagicDNS Domain", detail: "Clear the field to remove the saved domain.",
+            fields: [.init(title: "Domain", value: store.tailnetDomain ?? "", placeholder: "example.ts.net")], confirmTitle: "Save") { [weak self] values in
+            guard let self else { return "This settings window is no longer available." }
+            let text = values[0].trimmingCharacters(in: .whitespacesAndNewlines)
+            do {
+                let domain = text.isEmpty ? nil : try DroneTailscaleResolver.validateTailnetDomain(text)
+                Task {
+                    do { try await store.setTailnetDomain(domain); actionError = nil } catch { actionError = Self.describe(error) }
+                    refresh()
+                }
+                return nil
+            } catch { return "Enter a valid MagicDNS domain." }
         }
         presentAsSheet(form)
     }
