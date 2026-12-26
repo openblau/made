@@ -460,9 +460,9 @@ final class DroneStore {
             autoEnroll: autoEnroll,
             date: date,
             onUpdate: { [weak self] id in self?.publish(id) },
-            onEnvelope: { [weak self] id, envelope in
-                guard let client = self?.terminalClients[id] else { return }
-                Task { await client.handle(envelope) }
+            envelopeConsumer: { [weak self] id in
+                guard let client = self?.terminalClients[id] else { return nil }
+                return { envelope in await client.handle(envelope) }
             },
             onMachineHeartbeat: { [weak self] id, heartbeat, timestamp in
                 self?.handleMachineHeartbeat(id: id, heartbeat: heartbeat, at: timestamp)

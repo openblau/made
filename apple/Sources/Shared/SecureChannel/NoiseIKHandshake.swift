@@ -56,11 +56,13 @@ enum NoiseIK {
 
     fileprivate static func openRaw(_ sealed: Data, key: SymmetricKey) throws -> Data {
         guard sealed.count >= PacketCodec.tagLength else { throw HandshakeError.malformedMessage }
-        var combined = Data(capacity: 12 + sealed.count)
-        combined.append(contentsOf: repeatElement(UInt8(0), count: 12))
-        combined.append(sealed)
+        let tagStart = sealed.endIndex - PacketCodec.tagLength
         do {
-            let box = try ChaChaPoly.SealedBox(combined: combined)
+            let box = try ChaChaPoly.SealedBox(
+                nonce: ChaChaPoly.Nonce(data: Data(repeating: 0, count: 12)),
+                ciphertext: sealed[..<tagStart],
+                tag: sealed[tagStart...]
+            )
             return try ChaChaPoly.open(box, using: key)
         } catch {
             throw HandshakeError.decryptFailed

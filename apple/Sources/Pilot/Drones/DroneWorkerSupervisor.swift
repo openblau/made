@@ -10,6 +10,8 @@ final class DroneWorkerSupervisor {
     private let jitter: () -> Double
     private let date: () -> Date
     private let onUpdate: (UUID) -> Void
+    typealias EnvelopeConsumer = @Sendable (DroneEnvelope) async -> Void
+    private let envelopeConsumer: (UUID) -> EnvelopeConsumer?
     private let onEnvelope: (UUID, DroneEnvelope) -> Void
     private let onMachineHeartbeat: (UUID, DroneHeartbeatBody, Date) -> Void
     private let onHarvestReady: (UUID, DroneHarvestArtifact) -> Void
@@ -45,6 +47,7 @@ final class DroneWorkerSupervisor {
         jitter: @escaping () -> Double = { .random(in: 0..<1) },
         date: @escaping () -> Date = Date.init,
         onUpdate: @escaping (UUID) -> Void,
+        envelopeConsumer: @escaping (UUID) -> EnvelopeConsumer? = { _ in nil },
         onEnvelope: @escaping (UUID, DroneEnvelope) -> Void = { _, _ in },
         onMachineHeartbeat: @escaping (UUID, DroneHeartbeatBody, Date) -> Void = { _, _, _ in },
         onHarvestReady: @escaping (UUID, DroneHarvestArtifact) -> Void = { _, _ in }
@@ -57,6 +60,7 @@ final class DroneWorkerSupervisor {
         self.jitter = jitter
         self.date = date
         self.onUpdate = onUpdate
+        self.envelopeConsumer = envelopeConsumer
         self.onEnvelope = onEnvelope
         self.onMachineHeartbeat = onMachineHeartbeat
         self.onHarvestReady = onHarvestReady
@@ -848,6 +852,7 @@ final class DroneWorkerSupervisor {
     ) async throws {
         let pending = pendingRequests
         let clock = activityClock
+        let consume = envelopeConsumer(droneID)
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask { [timing] in
                 while !Task.isCancelled {
@@ -857,16 +862,24 @@ final class DroneWorkerSupervisor {
                 }
             }
             group.addTask { [weak self, timing, pending, clock] in
+                let publishInterval = min(timing.heartbeatInterval, .seconds(5))
+                var nextPublish = timing.now() + publishInterval
                 while !Task.isCancelled {
                     let envelope = try await connection.receive()
                     try Self.validateIncoming(envelope)
                     let now = timing.now()
-                    clock.touch(generation: candidate, at: now)
+                    guard clock.touch(generation: candidate, at: now) else { return }
                     if let requestID = envelope.requestID,
                        pending.resolve(requestID: requestID, generation: candidate, envelope: envelope) {
                         continue
                     }
-                    await self?.receiveIncoming(envelope, generation: candidate, at: now)
+                    if let consume {
+                        await consume(envelope)
+                    }
+                    if consume == nil || envelope.kind == .heartbeat || envelope.kind == .harvestReady || now >= nextPublish {
+                        await self?.receiveIncoming(envelope, generation: candidate, at: now)
+                        nextPublish = now + publishInterval
+                    }
                 }
             }
             group.addTask { [weak self, timing, clock] in
@@ -1116,10 +1129,11 @@ private final class SupervisorActivityClock: @unchecked Sendable {
         }
     }
 
-    func touch(generation: UInt64, at instant: ContinuousClock.Instant) {
+    func touch(generation: UInt64, at instant: ContinuousClock.Instant) -> Bool {
         lock.withLock {
-            guard activeGeneration == generation else { return }
+            guard activeGeneration == generation else { return false }
             lastActivity = instant
+            return true
         }
     }
 

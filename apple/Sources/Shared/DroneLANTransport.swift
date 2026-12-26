@@ -177,6 +177,9 @@ final class DroneLANTransport: @unchecked Sendable {
         /// Stored directly on `ConnectionState` (not inside `Phase`) so `seal`/`open`
         /// mutate `ReplayWindow.bits` in place with refcount == 1 (zero CoW copy).
         var channel: DroneSecureChannel?
+        var decoder = DroneWire.StreamDecoder(maxBufferedBytes:
+            DroneLimits.maxFrameBytes + DroneWire.headerSize + DroneLANTransport.receiveBatchBytes
+        )
         var peerID: DronePeerID?
         let offeredHello: DroneHello
         var handshakeDeadline: DispatchWorkItem?
@@ -832,8 +835,38 @@ final class DroneLANTransport: @unchecked Sendable {
         sendRecord(started.message, state: state)
     }
 
+    private static let receiveBatchBytes = 262_144
+
+    private func receiveBatch(_ state: ConnectionState) {
+        state.connection.receive(minimumIncompleteLength: 1, maximumLength: Self.receiveBatchBytes) {
+            [weak self, weak state] content, _, complete, error in
+            guard let self, let state, !state.closed else { return }
+            do {
+                if let content {
+                    for record in try state.decoder.append(content).get() {
+                        try self.handle(record, state: state)
+                        if state.closed { return }
+                    }
+                }
+                if complete || error != nil || content == nil {
+                    self.close(state, failure: .disconnected)
+                } else {
+                    self.receiveBatch(state)
+                }
+            } catch let failure as DroneTransportFailure {
+                self.close(state, failure: failure)
+            } catch {
+                self.close(state, failure: .protocolViolation)
+            }
+        }
+    }
+
     private func receivePrefix(_ state: ConnectionState) {
         guard !state.closed else { return }
+        if case .ready = state.phase {
+            receiveBatch(state)
+            return
+        }
         state.connection.receive(
             minimumIncompleteLength: DroneWire.headerSize,
             maximumLength: DroneWire.headerSize
@@ -1055,15 +1088,19 @@ final class DroneLANTransport: @unchecked Sendable {
     }
 
     private func sendRecord(_ record: Data, state: ConnectionState) {
-        do {
-            let framed = try DroneWire.frame(record)
-            state.connection.send(content: framed, completion: .contentProcessed {
-                [weak self, weak state] error in
-                guard let self, let state, error != nil, !state.closed else { return }
-                self.close(state, failure: .disconnected)
-            })
-        } catch {
+        guard !record.isEmpty, record.count <= DroneLimits.maxFrameBytes else {
             close(state, failure: .protocolViolation)
+            return
+        }
+        var length = UInt32(record.count).bigEndian
+        let header = withUnsafeBytes(of: &length) { Data($0) }
+        let completion = NWConnection.SendCompletion.contentProcessed { [weak self, weak state] error in
+            guard let self, let state, error != nil, !state.closed else { return }
+            self.close(state, failure: .disconnected)
+        }
+        state.connection.batch {
+            state.connection.send(content: header, completion: completion)
+            state.connection.send(content: record, completion: completion)
         }
     }
 

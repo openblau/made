@@ -169,14 +169,15 @@ enum PacketCodec {
         let base = packet.startIndex
         let headerEnd = base + headerLength
         let header = packet[base..<headerEnd]
-        let body = packet[headerEnd..<packet.endIndex]
-
-        var combined = Data(capacity: 12 + body.count)
-        appendNonceBytes(baseNonce: baseNonce, counter: counter, to: &combined)
-        combined.append(body)
-
+        let tagStart = packet.endIndex - tagLength
+        var nonceBytes = Data(capacity: 12)
+        appendNonceBytes(baseNonce: baseNonce, counter: counter, to: &nonceBytes)
         do {
-            let box = try ChaChaPoly.SealedBox(combined: combined)
+            let box = try ChaChaPoly.SealedBox(
+                nonce: ChaChaPoly.Nonce(data: nonceBytes),
+                ciphertext: packet[headerEnd..<tagStart],
+                tag: packet[tagStart...]
+            )
             return try ChaChaPoly.open(box, using: key, authenticating: header)
         } catch {
             throw CodecError.openFailed
