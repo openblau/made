@@ -691,14 +691,13 @@ struct DroneDetachedAgentSmokeTests {
         // Store and resolve token via DroneKeychainSecretStore; verify index on disk never stores plaintext.
         let secretIndexURL = sandbox.url.appendingPathComponent("state/secret-refs.json")
         let secretStore = DroneKeychainSecretStore(
-            indexFileURL: secretIndexURL, defaultDronedBinaryPath: "/usr/local/bin/droned",
-            runner: FakeKeychainCommandRunner()
+            indexFileURL: secretIndexURL,
+            broker: FakeKeychainSecretBroker()
         )
         let verification = try secretStore.addSecret(
-            name: "anthropic-smoke6", value: secretToken,
-            dronedBinaryPath: "/usr/local/bin/droned", verifyRoundTrip: true
+            name: "anthropic-smoke6", value: secretToken, verifyRoundTrip: true
         )
-        #expect(verification.verified && verification.aclBinaryPath == "/usr/local/bin/droned")
+        #expect(verification.verified && verification.accessPolicy == DroneKeychainAccessPolicy().policyLabel)
         #expect(DroneFileSystem.hasMode(secretIndexURL, mode: 0o600))
         let indexContents = try String(contentsOf: secretIndexURL, encoding: .utf8)
         #expect(indexContents.contains("anthropic-smoke6") && !indexContents.contains(secretToken))
@@ -806,7 +805,7 @@ struct DroneDetachedAgentSmokeTests {
         let secretToken = "sk-engine-smoke6-secret-908172"
         let secretStore = DroneKeychainSecretStore(
             indexFileURL: sandbox.url.appendingPathComponent("secret-refs.json"),
-            defaultDronedBinaryPath: "/usr/local/bin/droned", runner: FakeKeychainCommandRunner()
+            broker: FakeKeychainSecretBroker()
         )
         try secretStore.addSecret(name: "engine-token", value: secretToken)
 
@@ -1238,38 +1237,24 @@ private final class ControllableClock: @unchecked Sendable {
     func advance(by seconds: TimeInterval) { lock.withLock { current += seconds } }
 }
 
-private final class FakeKeychainCommandRunner: DroneKeychainCommandRunner, @unchecked Sendable {
+private final class FakeKeychainSecretBroker: DroneKeychainSecretBrokering, @unchecked Sendable {
     private struct Key: Hashable { let service: String; let account: String }
     private let lock = NSLock()
-    private var items: [Key: String] = [:]
+    private var items: [Key: Data] = [:]
 
-    func run(arguments: [String], timeout: TimeInterval) throws -> DroneKeychainCommandOutput {
-        guard let command = arguments.first,
-              let service = flagValue("-s", in: arguments),
-              let account = flagValue("-a", in: arguments)
-        else { return DroneKeychainCommandOutput(exitCode: 2) }
-        let key = Key(service: service, account: account)
-        switch command {
-        case "add-generic-password":
-            guard let secret = flagValue("-w", in: arguments) else { return DroneKeychainCommandOutput(exitCode: 2) }
-            lock.withLock { items[key] = secret }
-            return DroneKeychainCommandOutput(exitCode: 0)
-        case "find-generic-password":
-            guard let found = lock.withLock({ items[key] }) else {
-                return DroneKeychainCommandOutput(exitCode: 44, standardError: Data("could not be found in the keychain".utf8))
-            }
-            return DroneKeychainCommandOutput(exitCode: 0, standardOutput: Data("\(found)\n".utf8))
-        case "delete-generic-password":
-            let removed = lock.withLock { items.removeValue(forKey: key) }
-            return DroneKeychainCommandOutput(exitCode: removed != nil ? 0 : 44)
-        default:
-            return DroneKeychainCommandOutput(exitCode: 2)
-        }
+    func setSecret(_ secretData: Data, service: String, account: String, accessPolicy _: DroneKeychainAccessPolicy) throws {
+        lock.withLock { items[Key(service: service, account: account)] = secretData }
     }
 
-    private func flagValue(_ flag: String, in arguments: [String]) -> String? {
-        guard let idx = arguments.firstIndex(of: flag), idx + 1 < arguments.count else { return nil }
-        return arguments[idx + 1]
+    func readSecret(service: String, account: String, accessPolicy _: DroneKeychainAccessPolicy) throws -> Data {
+        guard let found = lock.withLock({ items[Key(service: service, account: account)] }) else {
+            throw DroneKeychainSecretError.secretNotFound(name: account)
+        }
+        return found
+    }
+
+    func deleteSecret(service: String, account: String, accessPolicy _: DroneKeychainAccessPolicy) throws {
+        lock.withLock { _ = items.removeValue(forKey: Key(service: service, account: account)) }
     }
 }
 

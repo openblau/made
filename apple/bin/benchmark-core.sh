@@ -48,6 +48,7 @@ SOURCES=(
   "$APPLE_ROOT/Sources/Shared/FrameProtocol.swift"
   "$APPLE_ROOT/Sources/Shared/FrameLinkSecurity.swift"
   "$APPLE_ROOT/Sources/Shared/FrameLink.swift"
+  "$APPLE_ROOT/Sources/DroneSupport/DroneEnvironmentPolicy.swift"
   "$APPLE_ROOT/Sources/Shared/DroneProtocol.swift"
   "$APPLE_ROOT/Sources/Shared/DroneHeartbeat.swift"
   "$APPLE_ROOT/Sources/Shared/DroneSessionMessages.swift" \
@@ -58,6 +59,7 @@ SOURCES=(
   "$APPLE_ROOT/Sources/Shared/WingmanDeliveryState.swift"
   "$APPLE_ROOT/Sources/CopilotShared/CopilotGeometry.swift"
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneJobModels.swift"
+  "$APPLE_ROOT/Sources/Drone/JobEngine/DroneSecretAutomaton.swift"
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneSecretScrubber.swift"
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneProcessRunner.swift"
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneJobStore.swift"

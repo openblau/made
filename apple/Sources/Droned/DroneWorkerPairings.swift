@@ -78,24 +78,49 @@ struct DroneControllerGrantStore: Sendable {
 
     let directory: URL
     private var fileURL: URL { directory.appendingPathComponent(Self.fileName) }
+    private var lockFileURL: URL { directory.appendingPathComponent(".\(Self.fileName).lock") }
     private var quarantineDirectory: URL { directory.appendingPathComponent("quarantine", isDirectory: true) }
 
     func load(pairingStore: DronePairingStore, ceiling: DroneControllerPermissions) -> LoadResult {
-        var dirInfo = stat()
-        if lstat(directory.path, &dirInfo) == 0 {
-            guard (dirInfo.st_mode & S_IFMT) == S_IFDIR, dirInfo.st_uid == getuid(),
-                  dirInfo.st_mode & 0o077 == 0 else { return LoadResult(grants: [:], quarantinedCount: 1) }
-        } else if errno != ENOENT { return LoadResult(grants: [:], quarantinedCount: 1) }
-        var quarantined = existingQuarantineCount()
-        var info = stat()
-        guard lstat(fileURL.path, &info) == 0 else {
-            if errno != ENOENT { quarantined += 1 }
-            return LoadResult(grants: [:], quarantinedCount: quarantined)
+        let directoryPresent: Bool
+        do {
+            directoryPresent = try DroneFileSystem.verifyPrivateDirectoryIfPresent(directory)
+        } catch {
+            return LoadResult(grants: [:], quarantinedCount: 1)
         }
-        guard (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == getuid(), info.st_mode & 0o077 == 0,
-              info.st_size >= 0, info.st_size <= Self.maximumBytes,
-              let data = try? Data(contentsOf: fileURL), data.count <= Self.maximumBytes,
-              let record = try? JSONDecoder().decode(Record.self, from: data), record.schemaVersion == Self.schemaVersion
+        guard directoryPresent else {
+            return LoadResult(grants: [:], quarantinedCount: 0)
+        }
+        let quarantined = existingQuarantineCount()
+        do {
+            return try DroneFileSystem.withFileLock(at: lockFileURL, exclusive: false) {
+                loadUnlocked(pairingStore: pairingStore, ceiling: ceiling, quarantined: quarantined)
+            }
+        } catch {
+            return LoadResult(grants: [:], quarantinedCount: max(quarantined + 1, existingQuarantineCount()))
+        }
+    }
+
+    private func loadUnlocked(
+        pairingStore: DronePairingStore,
+        ceiling: DroneControllerPermissions,
+        quarantined: Int
+    ) -> LoadResult {
+        let data: Data
+        do {
+            guard let read = try DroneFileSystem.readPrivateRegularFile(
+                at: fileURL,
+                maxBytes: Self.maximumBytes
+            ) else {
+                return LoadResult(grants: [:], quarantinedCount: quarantined)
+            }
+            data = read
+        } catch {
+            quarantineFile()
+            return LoadResult(grants: [:], quarantinedCount: max(quarantined + 1, existingQuarantineCount()))
+        }
+        guard let record = try? JSONDecoder().decode(Record.self, from: data),
+              record.schemaVersion == Self.schemaVersion
         else {
             quarantineFile()
             return LoadResult(grants: [:], quarantinedCount: max(quarantined + 1, existingQuarantineCount()))
@@ -116,17 +141,19 @@ struct DroneControllerGrantStore: Sendable {
 
     func save(_ grants: [UUID: DroneControllerPermissions], followers: Set<UUID>) throws {
         try DroneFileSystem.ensurePrivateDirectory(directory)
-        var encodedGrants: [String: [String]] = [:]
-        encodedGrants.reserveCapacity(grants.count)
-        for (controllerID, permissions) in grants where !permissions.isEmpty {
-            encodedGrants[controllerID.uuidString] = Self.permissionNames(for: permissions)
+        try DroneFileSystem.withFileLock(at: lockFileURL, exclusive: true) {
+            var encodedGrants: [String: [String]] = [:]
+            encodedGrants.reserveCapacity(grants.count)
+            for (controllerID, permissions) in grants where !permissions.isEmpty {
+                encodedGrants[controllerID.uuidString] = Self.permissionNames(for: permissions)
+            }
+            let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+            let data = try encoder.encode(Record(
+                schemaVersion: Self.schemaVersion, grants: encodedGrants, followers: followers.map(\.uuidString).sorted()
+            ))
+            guard data.count <= Self.maximumBytes else { throw DroneWorkerError.operationFailed }
+            try DroneFileSystem.writeAtomically(data, to: fileURL, mode: 0o600)
         }
-        let encoder = JSONEncoder(); encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        let data = try encoder.encode(Record(
-            schemaVersion: Self.schemaVersion, grants: encodedGrants, followers: followers.map(\.uuidString).sorted()
-        ))
-        guard data.count <= Self.maximumBytes else { throw DroneWorkerError.operationFailed }
-        try DroneFileSystem.writeAtomically(data, to: fileURL, mode: 0o600)
     }
 
     private func decodeGrants(
@@ -134,6 +161,7 @@ struct DroneControllerGrantStore: Sendable {
     ) -> DecodeOutcome {
         var result: [UUID: DroneControllerPermissions] = [:]
         var followers: Set<UUID> = []
+        let followableCeiling = ceiling.subtracting(.agent)
         for (key, names) in record.grants {
             guard let controllerID = UUID(uuidString: key), !names.isEmpty,
                   names.count <= DronePermissionsPolicy.validNames.count, Set(names).count == names.count
@@ -156,13 +184,17 @@ struct DroneControllerGrantStore: Sendable {
                 return .pairingStorageError
             }
             guard pinned else { continue }
-            // Before 0.0.6 a grant of only jobs was the default, which Pilot's own
-            // instructions repeated, so it says nothing about the owner's intent.
+            // `.agent` is strictly explicit opt-in and NEVER auto-escalates via ceilingFollowers.
+            // Preserve `.agent` only if the owner already explicitly granted it in `record.grants`.
             if let saved = record.followers {
-                if saved.contains(key) { followers.insert(controllerID); permissions = ceiling }
+                if saved.contains(key) {
+                    followers.insert(controllerID)
+                    let retainedExplicitAgent: DroneControllerPermissions = permissions.contains(.agent) ? .agent : []
+                    permissions = followableCeiling.union(retainedExplicitAgent)
+                }
             } else if permissions == .jobs {
-                permissions = ceiling.subtracting(.agent)
-                if permissions == ceiling { followers.insert(controllerID) }
+                permissions = followableCeiling
+                if !followableCeiling.isEmpty { followers.insert(controllerID) }
             }
             let clamped = permissions.intersection(ceiling)
             if !clamped.isEmpty { result[controllerID] = clamped }
@@ -230,7 +262,10 @@ extension DroneWorkerService {
             return DroneTrustedPeerPolicy(
                 controllerID: DronePeerID(rawValue: record.controllerID),
                 publicKey: publicKey,
-                enrollmentKey: record.enrollmentKeyData
+                enrollmentKey: record.enrollmentKeyData,
+                enrollmentTokenID: record.enrollmentTokenID,
+                enrollmentExpiresAt: record.enrollmentExpiresAt.map { Date(timeIntervalSince1970: $0) },
+                hostBindingHash: record.hostBindingHashData
             )
         }
     }
@@ -268,9 +303,13 @@ extension DroneWorkerService {
                 storageFailed = true
                 continue
             }
+            let followableCeiling = ceiling.subtracting(.agent)
             let clamped = trustedPermissionSet(from: record.permissions).intersection(ceiling)
             trustedGrants[record.controllerID] = clamped
-            if clamped == ceiling, !ceiling.isEmpty, followers.insert(record.controllerID).inserted { grantsModified = true }
+            if !followableCeiling.isEmpty, clamped.subtracting(.agent) == followableCeiling,
+               followers.insert(record.controllerID).inserted {
+                grantsModified = true
+            }
             if !clamped.isEmpty {
                 let merged = (controllerGrants[record.controllerID] ?? []).union(clamped).intersection(ceiling)
                 if controllerGrants[record.controllerID] != merged {
@@ -305,13 +344,249 @@ extension DroneWorkerService {
     }
 }
 
+// MARK: - Lease Broker (`leases.v1`), Offline Pinning & Synchronous Revocation
+
+extension DroneWorkerService {
+    func broadcastMachineHeartbeat() {
+        guard !stopping, !pairings.isEmpty else { return }
+        let envelope = currentMachineHeartbeatEnvelope()
+        for (connectionID, controllerID) in pairings where !revokedControllers.contains(controllerID) {
+            transport.send(envelope, on: connectionID)
+        }
+    }
+
+    func cancelRevokedOperations(_ operations: [DroneEnvelope]) async {
+        for operation in operations {
+            guard let lease = operation.lease, let id = operation.requestID else { continue }
+            do { try await tools.cancelOwnedOperation(lease: lease, operationRequestID: id) } catch {
+                onAudit?("revocation.cancelIncomplete")
+            }
+            releaseMachineJobGate(jobId: id.uuidString)
+        }
+    }
+
+    func releaseMachineJobGate(jobId: String) {
+        if machineGate.finishJob(jobId: jobId) { broadcastMachineHeartbeat() }
+    }
+
+    func send(_ envelope: DroneEnvelope, on connectionID: DroneConnectionID) async throws {
+        guard !stopping, let controller = pairings[connectionID], !revokedControllers.contains(controller) else {
+            throw DroneProtocolError.disconnected
+        }
+        if !envelope.kind.isTool && !envelope.kind.isLeaseBroker
+            && envelope.kind != .error && envelope.kind != .heartbeat && envelope.kind != .benchmarkAck {
+            let isAgent = envelope.sessionID.map { agentSessions[$0] != nil } ?? false
+            let required: DroneControllerPermissions = (isAgent || envelope.kind == .harvestReady) ? .agent : .terminal
+            guard controllerGrants[controller]?.contains(required) == true else { throw DroneProtocolError.disconnected }
+        }
+        try envelope.validate()
+        transport.send(envelope, on: connectionID)
+    }
+
+    static func toolPermission(for envelope: DroneEnvelope) -> DroneControllerPermissions? {
+        switch envelope.kind {
+        case .toolRun:
+            if case .toolRun(let request) = envelope.body, request.envReferences?.isEmpty == false { return [.jobs, .agent] }
+            return .jobs
+        case .toolDiff, .toolSync: return .git
+        default: return nil
+        }
+    }
+
+    func isPinnedController(_ controllerID: UUID) -> Bool {
+        if pairings.values.contains(controllerID) { return true }
+        do {
+            return try pairingStore.pinnedKey(for: DronePeerID(rawValue: controllerID)) != nil
+        } catch {
+            storageHealthy = false
+            onAudit?("grants.pairingStorageUnavailable")
+            return false
+        }
+    }
+
+    func revokeLocalPermissionsSynchronously(
+        controllerID: UUID,
+        removed: DroneControllerPermissions
+    ) -> [DroneEnvelope] {
+        guard !removed.isEmpty else { return [] }
+        let now = Date().timeIntervalSince1970
+        _ = toolLeases.stripPermissions(removed, for: controllerID, now: now)
+        let affected = toolOperations.values.filter { envelope in
+            guard envelope.lease?.controllerID == controllerID,
+                  let required = Self.toolPermission(for: envelope)
+            else { return false }
+            return !required.isDisjoint(with: removed)
+        }
+        purgeToolOperationState(affected)
+        if removed.contains(.terminal) {
+            for connection in pairings.filter({ $0.value == controllerID }).map(\.key) {
+                outputPumps.cancel(connectionID: connection)
+            }
+        }
+        if removed.contains(.agent) {
+            clearLocalAgentSessionsSynchronously(for: controllerID)
+        }
+        return affected
+    }
+
+    func clearLocalAgentSessionsSynchronously(for controllerID: UUID) {
+        for session in agentSessions.values.filter({ $0.controllerID == controllerID }) {
+            if let attached = session.attachedConnectionID {
+                outputPumps.cancel(connectionID: attached, sessionID: session.sessionID)
+            }
+            agentSessions[session.sessionID]?.monitorTask?.cancel()
+            agentSessions[session.sessionID]?.monitorTask = nil
+            agentSessions[session.sessionID]?.finalizationTask?.cancel()
+            agentSessions[session.sessionID]?.finalizationTask = nil
+            agentSessions[session.sessionID]?.attachedConnectionID = nil
+            releaseMachineJobGate(jobId: session.jobId)
+            activeScrubbers.remove(for: session.jobId)
+            agentJobOwners.remove(jobId: session.jobId)
+            agentSessions.removeValue(forKey: session.sessionID)
+        }
+        agentCreates = agentCreates.filter { $0.key.controllerID != controllerID }
+    }
+
+    func purgeToolOperationState(_ operations: [DroneEnvelope]) {
+        for operation in operations {
+            guard let id = operation.requestID else { continue }
+            toolOperations.removeValue(forKey: id)
+            toolHistories.removeValue(forKey: id)
+            if let bytes = toolHistoryBytes.removeValue(forKey: id) {
+                totalToolHistoryBytes -= bytes
+            }
+        }
+        toolHistoryOrder.removeAll { toolHistories[$0] == nil }
+    }
+
+    func handleRequestToolLease(
+        _ envelope: DroneEnvelope,
+        connectionID: DroneConnectionID,
+        pairingID: UUID
+    ) async throws {
+        guard negotiatedCapabilities[connectionID]?.contains(DroneProtocol.leasesCapability) == true else {
+            throw DroneProtocolError.negotiationFailed
+        }
+        guard let requestID = envelope.requestID,
+              envelope.lease == nil,
+              case .requestToolLease(let request) = envelope.body
+        else { throw DroneProtocolError.malformedMessage }
+        guard !stopping,
+              !revokedControllers.contains(pairingID),
+              isPinnedController(pairingID),
+              workspaces.contains(workspaceID: request.workspaceID)
+        else {
+            onAudit?("toolLease.broker.denied")
+            throw DroneProtocolError.unauthorized
+        }
+        let effectiveToolGrants = (controllerGrants[pairingID] ?? [])
+            .intersection(permissionCeiling)
+            .intersection(DroneControllerPermissions.toolPermissions)
+        let granted: DroneControllerPermissions
+        if request.permissions == ["all"] {
+            // `.all` strictly excludes `.agent`; owner opt-in is required explicitly.
+            granted = effectiveToolGrants.subtracting(.agent)
+        } else {
+            guard let requested = DroneControllerPermissions.toolPermissions(from: request.permissions),
+                  !requested.isEmpty,
+                  requested.isSubset(of: effectiveToolGrants)
+            else {
+                onAudit?("toolLease.broker.denied")
+                throw DroneProtocolError.unauthorized
+            }
+            granted = requested
+        }
+        guard !granted.isEmpty else {
+            onAudit?("toolLease.broker.denied")
+            throw DroneProtocolError.unauthorized
+        }
+        let lifetime = request.lifetimeSeconds ?? 300
+        let maxLifetime = granted.contains(.agent)
+            ? DroneToolLeaseRegistry.maximumAgentLifetime
+            : DroneToolLeaseRegistry.maximumLifetime
+        guard lifetime.isFinite, lifetime > 0, lifetime <= maxLifetime else {
+            onAudit?("toolLease.broker.denied")
+            throw DroneProtocolError.unauthorized
+        }
+        let now = Date().timeIntervalSince1970
+        let lease: DroneToolLease
+        do {
+            lease = try toolLeases.issue(
+                controllerID: pairingID,
+                workspaceID: request.workspaceID,
+                permissions: granted,
+                lifetime: lifetime,
+                now: now,
+                replacing: request.replaceLeaseID
+            )
+        } catch DroneProtocolError.unauthorized {
+            onAudit?("toolLease.broker.denied")
+            throw DroneProtocolError.unauthorized
+        }
+        let grantedNames = granted.canonicalToolNames
+        let auditSlug = grantedNames.joined(separator: "_")
+        onAudit?("toolLease.broker.issued.ttl_\(Int(lifetime)).perms_\(auditSlug)")
+        let responseBody = DroneToolLeaseGrantedBody(
+            lease: lease,
+            permissions: grantedNames,
+            ttlSeconds: lifetime
+        )
+        try await send(
+            DroneEnvelope(
+                kind: .toolLeaseGranted,
+                requestID: requestID,
+                body: .toolLeaseGranted(responseBody)
+            ),
+            on: connectionID
+        )
+    }
+
+    func handleRevokeLease(
+        _ envelope: DroneEnvelope,
+        connectionID: DroneConnectionID,
+        pairingID: UUID
+    ) async throws {
+        guard negotiatedCapabilities[connectionID]?.contains(DroneProtocol.leasesCapability) == true else {
+            throw DroneProtocolError.negotiationFailed
+        }
+        guard let requestID = envelope.requestID,
+              envelope.lease == nil,
+              case .revokeLease(let request) = envelope.body
+        else { throw DroneProtocolError.malformedMessage }
+        let revokedLeaseIDs: Set<UUID>
+        if let leaseID = request.leaseID {
+            if let owner = toolLeases.owner(of: leaseID), owner != pairingID {
+                onAudit?("toolLease.broker.denied")
+                throw DroneProtocolError.unauthorized
+            }
+            revokedLeaseIDs = toolLeases.revoke(leaseID: leaseID, controllerID: pairingID) ? [leaseID] : []
+        } else if let workspaceID = request.workspaceID {
+            revokedLeaseIDs = toolLeases.revoke(controllerID: pairingID, workspaceID: workspaceID)
+        } else {
+            revokedLeaseIDs = Set(toolLeases.grants.values.compactMap {
+                $0.lease.controllerID == pairingID ? $0.lease.id : nil
+            })
+            toolLeases.revoke(controllerID: pairingID)
+        }
+        let affected = toolOperations.values.filter { op in
+            guard let lease = op.lease, lease.controllerID == pairingID else { return false }
+            return revokedLeaseIDs.contains(lease.id)
+        }
+        purgeToolOperationState(affected)
+        onAudit?("toolLease.broker.revoked")
+        if !affected.isEmpty {
+            await cancelRevokedOperations(affected)
+        }
+        try await send(DroneEnvelope(kind: .leaseRevoked, requestID: requestID), on: connectionID)
+    }
+}
+
 // MARK: - Saved benchmark
 
 extension DroneWorkerService {
     static func loadBenchmarkSummary(from url: URL) -> DroneControlBenchmarkSummary? {
-        var info = stat()
-        guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == getuid(),
-              info.st_size > 0, info.st_size <= 16 * 1_024, let data = try? Data(contentsOf: url),
+        guard let data = try? DroneFileSystem.readPrivateRegularFile(at: url, maxBytes: 16 * 1_024),
+              !data.isEmpty,
               let summary = try? JSONDecoder().decode(DroneControlBenchmarkSummary.self, from: data)
         else { return nil }
         return summary

@@ -8,6 +8,137 @@ struct DroneProcessRunOutcome {
     var standardErrorTruncated: Bool
     var wasCancelled: Bool
     var deadlineExceeded: Bool
+    var keventWakeupCount: Int = 0
+}
+
+/// Guarded runtime lookup for macOS TCC responsibility disclaiming so spawned
+/// build jobs, pipes, and agent harnesses are attributed independently of
+/// `droned` without breaking linking if the symbol is absent.
+enum DroneProcessSpawnSecurity {
+    private typealias ResponsibilityDisclaimFn = @convention(c) (
+        UnsafeMutablePointer<posix_spawnattr_t?>, Int32
+    ) -> Int32
+
+    private static let disclaimFunction: ResponsibilityDisclaimFn? = {
+        // RTLD_DEFAULT on Darwin is `((void *) -2)`.
+        guard let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2),
+              let symbol = dlsym(rtldDefault, "responsibility_spawnattrs_setdisclaim")
+        else { return nil }
+        return unsafeBitCast(symbol, to: ResponsibilityDisclaimFn.self)
+    }()
+
+    static var isTCCDisclaimAvailable: Bool { disclaimFunction != nil }
+
+    @discardableResult
+    static func applyTCCDisclaim(to attributes: inout posix_spawnattr_t?) -> Bool {
+        guard let disclaimFunction else { return false }
+        return disclaimFunction(&attributes, 1) == 0
+    }
+}
+
+/// Dedicated bounded OS thread pool for blocking process loops, file I/O, and
+/// `tmux` control subprocesses, keeping them completely off both Swift's
+/// cooperative pool and `DispatchQueue.global(qos: .utility)`.
+final class DroneProcessWorkerPool: @unchecked Sendable {
+    static let jobs = DroneProcessWorkerPool(
+        name: "app.blau.drone.job-worker",
+        maxWorkers: DroneLimits.maxConcurrentJobs + 4
+    )
+    static let io = DroneProcessWorkerPool(
+        name: "app.blau.drone.io-worker",
+        maxWorkers: 12
+    )
+
+    private let name: String
+    private let maxWorkers: Int
+    private let idleTimeout: TimeInterval
+    private let condition = NSCondition()
+    private var queue: [@Sendable () -> Void] = []
+    private var queueHead = 0
+    private var activeWorkers = 0
+    private var idleWorkers = 0
+    private var nextWorkerID: UInt64 = 0
+
+    init(name: String, maxWorkers: Int, idleTimeout: TimeInterval = 15) {
+        self.name = name
+        self.maxWorkers = max(1, maxWorkers)
+        self.idleTimeout = max(0.5, idleTimeout)
+    }
+
+    func submit(_ work: @escaping @Sendable () -> Void) {
+        condition.lock()
+        queue.append(work)
+        let shouldSpawn = idleWorkers == 0 && activeWorkers < maxWorkers
+        if shouldSpawn {
+            activeWorkers += 1
+            nextWorkerID &+= 1
+            let workerID = nextWorkerID
+            condition.signal()
+            condition.unlock()
+            spawnWorker(id: workerID)
+        } else {
+            condition.signal()
+            condition.unlock()
+        }
+    }
+
+    func runAsync<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            submit {
+                do {
+                    continuation.resume(returning: try work())
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    func runAsync<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+        await withCheckedContinuation { continuation in
+            submit {
+                continuation.resume(returning: work())
+            }
+        }
+    }
+
+    private func spawnWorker(id: UInt64) {
+        let thread = Thread { [self] in
+            workerLoop()
+        }
+        thread.name = "\(name)-\(id)"
+        thread.qualityOfService = .userInitiated
+        thread.start()
+    }
+
+    private func workerLoop() {
+        while true {
+            condition.lock()
+            while queueHead >= queue.count {
+                idleWorkers += 1
+                let signaled = condition.wait(until: Date().addingTimeInterval(idleTimeout))
+                idleWorkers -= 1
+                if !signaled, queueHead >= queue.count {
+                    activeWorkers -= 1
+                    condition.unlock()
+                    return
+                }
+            }
+            let task = queue[queueHead]
+            queueHead += 1
+            if queueHead == queue.count {
+                queue.removeAll(keepingCapacity: true)
+                queueHead = 0
+            } else if queueHead >= 64 && queueHead * 2 >= queue.count {
+                queue.removeFirst(queueHead)
+                queueHead = 0
+            }
+            condition.unlock()
+            autoreleasepool {
+                task()
+            }
+        }
+    }
 }
 
 /// Identifies a job's process group across a worker restart. The leader's
@@ -148,7 +279,7 @@ enum DroneProcessTable {
         resignal: ((pid_t) -> Void)? = nil
     ) -> Bool {
         let bounded = timeout.isFinite ? max(0, min(timeout, 10)) : 0
-        let deadline = Date().addingTimeInterval(bounded)
+        let deadline = ContinuousClock.now + .seconds(bounded)
         var sleepMicros: useconds_t = 200
         while true {
             if let members = liveMembers(groupID),
@@ -156,9 +287,13 @@ enum DroneProcessTable {
                unreapedLeader.map(childHasExited) ?? true {
                 return true
             }
-            guard Date() < deadline else { return false }
+            let remaining = ContinuousClock.now.duration(to: deadline)
+            guard remaining > .zero else { return false }
             resignal?(groupID)
-            usleep(sleepMicros)
+            let secondsMicros = UInt64(max(0, remaining.components.seconds)) * 1_000_000
+            let fracMicros = UInt64(max(0, remaining.components.attoseconds)) / 1_000_000_000_000
+            let remainingMicros = max(UInt64(1), secondsMicros + fracMicros)
+            usleep(useconds_t(min(UInt64(sleepMicros), remainingMicros)))
             if sleepMicros < 10_000 {
                 sleepMicros = min(10_000, sleepMicros * 2)
             }
@@ -237,11 +372,18 @@ final class DroneProcessGroupControl: @unchecked Sendable {
         case aborted
     }
 
+    private static let escalationQueue = DispatchQueue(
+        label: "app.blau.drone.process-escalation",
+        qos: .userInitiated
+    )
+
     private let lock = NSLock()
-    private let gracePeriod: TimeInterval
+    private var gracePeriod: TimeInterval
+    private var initialSignal: Int32
     private var groupID: pid_t?
     private var stopReason: StopReason?
     private var wake: (() -> Void)?
+    private var escalationTimer: (any DispatchSourceTimer)?
     private var finished = false
     private var survived = false
     private let exitTimeout: TimeInterval
@@ -251,12 +393,25 @@ final class DroneProcessGroupControl: @unchecked Sendable {
     /// disappear before the job may be recorded finished.
     init(
         gracePeriod: TimeInterval,
+        initialSignal: Int32 = SIGTERM,
         exitTimeout: TimeInterval = 2,
         liveMembers: @escaping DroneProcessGroupMembers = { DroneProcessTable.liveMembers(ofGroup: $0) }
     ) {
-        self.gracePeriod = gracePeriod
+        self.gracePeriod = Self.clampGracePeriod(gracePeriod)
+        self.initialSignal = Self.sanitizeSignal(initialSignal)
         self.exitTimeout = exitTimeout
         self.liveMembers = liveMembers
+    }
+
+    var cancellationGracePeriod: TimeInterval {
+        lock.withLock { gracePeriod }
+    }
+
+    func configure(gracePeriod: TimeInterval? = nil, signal: Int32? = nil) {
+        lock.withLock {
+            if let gracePeriod { self.gracePeriod = Self.clampGracePeriod(gracePeriod) }
+            if let signal { self.initialSignal = Self.sanitizeSignal(signal) }
+        }
     }
 
     /// True once `finish()` gave up with a group member still running (for
@@ -274,8 +429,8 @@ final class DroneProcessGroupControl: @unchecked Sendable {
         return stopReason
     }
 
-    func cancel() {
-        requestStop(.cancelled)
+    func cancel(signal: Int32? = nil) {
+        requestStop(.cancelled, signal: signal)
     }
 
     func setWakeHandler(_ handler: @escaping () -> Void) {
@@ -288,16 +443,26 @@ final class DroneProcessGroupControl: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         self.groupID = groupID
-        if stopReason != nil, !finished { terminateThenKill(groupID) }
+        if stopReason != nil, !finished { terminateThenKillLocked(groupID, signal: initialSignal) }
     }
 
-    func requestStop(_ reason: StopReason) {
+    func requestStop(_ reason: StopReason, signal: Int32? = nil) {
         lock.lock()
         defer { lock.unlock() }
-        guard stopReason == nil, !finished else { return }
-        stopReason = reason
-        if let groupID { terminateThenKill(groupID) }
-        wake?()
+        guard !finished else { return }
+        if stopReason == nil {
+            stopReason = reason
+            let effectiveSignal = Self.sanitizeSignal(signal ?? initialSignal)
+            initialSignal = effectiveSignal
+            if let groupID { terminateThenKillLocked(groupID, signal: effectiveSignal) }
+            wake?()
+        } else if let signal, let groupID {
+            let effectiveSignal = Self.sanitizeSignal(signal)
+            if effectiveSignal != initialSignal {
+                initialSignal = effectiveSignal
+                _ = Darwin.kill(-groupID, effectiveSignal)
+            }
+        }
     }
 
     /// Kills the group and waits, bounded by `exitTimeout`, until none of it
@@ -313,6 +478,8 @@ final class DroneProcessGroupControl: @unchecked Sendable {
         // their output, and nothing else would ever signal them (#441).
         let groupID = self.groupID
         if let groupID { _ = Darwin.kill(-groupID, SIGKILL) }
+        escalationTimer?.cancel()
+        escalationTimer = nil
         finished = true
         self.groupID = nil
         lock.unlock()
@@ -339,16 +506,37 @@ final class DroneProcessGroupControl: @unchecked Sendable {
         return gone
     }
 
-    private func terminateThenKill(_ groupID: pid_t) {
-        _ = Darwin.kill(-groupID, SIGTERM)
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + gracePeriod) { [weak self] in
+    private func terminateThenKillLocked(_ groupID: pid_t, signal: Int32) {
+        _ = Darwin.kill(-groupID, signal)
+        guard gracePeriod > 0 else {
+            _ = Darwin.kill(-groupID, SIGKILL)
+            return
+        }
+        escalationTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: Self.escalationQueue)
+        timer.schedule(deadline: .now() + gracePeriod)
+        timer.setEventHandler { [weak self] in
             guard let self else { return }
             self.lock.lock()
             defer { self.lock.unlock() }
+            self.escalationTimer = nil
             if !self.finished, self.groupID == groupID {
                 _ = Darwin.kill(-groupID, SIGKILL)
             }
         }
+        escalationTimer = timer
+        timer.resume()
+    }
+
+    private static func sanitizeSignal(_ signal: Int32) -> Int32 {
+        switch signal {
+        case SIGINT, SIGTERM, SIGHUP: signal
+        default: SIGTERM
+        }
+    }
+
+    private static func clampGracePeriod(_ value: TimeInterval) -> TimeInterval {
+        value.isFinite ? max(0, min(value, 30)) : 0.25
     }
 }
 
@@ -378,6 +566,8 @@ enum DroneProcessRunner {
         defer { stdoutPipe.closeAll() }
         let stderrPipe = try NonblockingPipe()
         defer { stderrPipe.closeAll() }
+        let stdinPipe = try operation.stdinData != nil ? NonblockingPipe(nonblockingWriter: true) : nil
+        defer { stdinPipe?.closeAll() }
         let waker = try DroneProcessWaker()
         // Mark the job as launching before any process exists. The PID is
         // unknown until posix_spawn returns, so a worker that dies between the
@@ -389,9 +579,11 @@ enum DroneProcessRunner {
             operation: operation,
             currentDirectory: currentDirectory,
             environment: environment,
+            stdin: stdinPipe?.readDescriptor,
             stdout: stdoutPipe.writeDescriptor,
             stderr: stderrPipe.writeDescriptor
         )
+        stdinPipe?.closeReader()
         stdoutPipe.closeWriter()
         stderrPipe.closeWriter()
         control.register(groupID: pid)
@@ -412,9 +604,20 @@ enum DroneProcessRunner {
         }
         control.setWakeHandler { waker.signal() }
         defer { control.setWakeHandler {} }
+        var stdinRemaining = operation.stdinData ?? Data()
+        var stdinOffset = 0
+        var stdinWriteActive = false
+        if let stdinPipe {
+            if stdinRemaining.isEmpty {
+                stdinPipe.closeWriter()
+            } else {
+                stdinWriteActive = true
+            }
+        }
         waker.register(
             stdoutDescriptor: stdoutPipe.readDescriptor,
             stderrDescriptor: stderrPipe.readDescriptor,
+            stdinWriteDescriptor: stdinWriteActive ? stdinPipe?.writeDescriptor : nil,
             childPID: pid
         )
 
@@ -451,7 +654,20 @@ enum DroneProcessRunner {
             }
             if ContinuousClock.now >= deadline { control.requestStop(.deadline) }
             if control.requestedStop != nil, forcedStopDeadline == nil {
-                forcedStopDeadline = .now + .seconds(2)
+                forcedStopDeadline = .now + .seconds(control.cancellationGracePeriod + 1.5)
+            }
+            if stdinWriteActive, let stdinPipe {
+                if waitStatus != nil || control.requestedStop != nil {
+                    waker.removeWriteDescriptor(stdinPipe.writeDescriptor)
+                    stdinPipe.closeWriter()
+                    stdinWriteActive = false
+                    stdinRemaining = Data()
+                } else if drainStdin(stdinPipe.writeDescriptor, data: stdinRemaining, offset: &stdinOffset) {
+                    waker.removeWriteDescriptor(stdinPipe.writeDescriptor)
+                    stdinPipe.closeWriter()
+                    stdinWriteActive = false
+                    stdinRemaining = Data()
+                }
             }
             do {
                 try stdout.drain(stdoutPipe.readDescriptor)
@@ -472,12 +688,11 @@ enum DroneProcessRunner {
             if waitStatus != nil && pipesClosed { break }
             if let forcedStopDeadline, ContinuousClock.now >= forcedStopDeadline { break }
 
-            let nextDeadline = forcedStopDeadline.map { min(deadline, $0) } ?? deadline
-            let wait = min(
-                ContinuousClock.now.duration(to: nextDeadline),
-                .milliseconds(100)
-            )
-            waker.wait(timeout: wait)
+            let nextDeadline = forcedStopDeadline ?? deadline
+            let wait = ContinuousClock.now.duration(to: nextDeadline)
+            if wait > .zero {
+                waker.wait(timeout: wait)
+            }
         }
         if handlerError == nil {
             do {
@@ -495,7 +710,8 @@ enum DroneProcessRunner {
                 standardOutputTruncated: stdout.truncated,
                 standardErrorTruncated: stderr.truncated,
                 wasCancelled: control.requestedStop == .cancelled,
-                deadlineExceeded: control.requestedStop == .deadline
+                deadlineExceeded: control.requestedStop == .deadline,
+                keventWakeupCount: waker.wakeupCount
             )
         }
         let termination = decodeWaitStatus(waitStatus)
@@ -505,8 +721,28 @@ enum DroneProcessRunner {
             standardOutputTruncated: stdout.truncated,
             standardErrorTruncated: stderr.truncated,
             wasCancelled: control.requestedStop == .cancelled,
-            deadlineExceeded: control.requestedStop == .deadline
+            deadlineExceeded: control.requestedStop == .deadline,
+            keventWakeupCount: waker.wakeupCount
         )
+    }
+
+    private static func drainStdin(_ descriptor: Int32, data: Data, offset: inout Int) -> Bool {
+        data.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return true }
+            while offset < data.count {
+                let written = Darwin.write(descriptor, base.advanced(by: offset), data.count - offset)
+                if written > 0 {
+                    offset += written
+                } else if written < 0, errno == EINTR {
+                    continue
+                } else if written < 0, errno == EAGAIN || errno == EWOULDBLOCK {
+                    return false
+                } else {
+                    return true
+                }
+            }
+            return true
+        }
     }
 
     private static func reap(_ pid: pid_t) {
@@ -518,7 +754,7 @@ enum DroneProcessRunner {
         if result == 0 {
             // A forced-stop deadline must not block the caller indefinitely,
             // but the owned child still needs a waiter to prevent a zombie.
-            DispatchQueue.global(qos: .utility).async {
+            DroneProcessWorkerPool.io.submit {
                 var status: Int32 = 0
                 while Darwin.waitpid(pid, &status, 0) < 0, errno == EINTR {}
             }
@@ -535,6 +771,7 @@ enum DroneProcessRunner {
         operation: DroneProcessOperation,
         currentDirectory: URL,
         environment: [String: String],
+        stdin: Int32?,
         stdout: Int32,
         stderr: Int32
     ) throws -> pid_t {
@@ -563,16 +800,24 @@ enum DroneProcessRunner {
                       | POSIX_SPAWN_START_SUSPENDED)
               ) == 0
         else { throw POSIXError(.EIO) }
+        DroneProcessSpawnSecurity.applyTCCDisclaim(to: &attributes)
 
         var fileActions: posix_spawn_file_actions_t?
         guard posix_spawn_file_actions_init(&fileActions) == 0 else {
             throw POSIXError(.EIO)
         }
         defer { posix_spawn_file_actions_destroy(&fileActions) }
-        let nullDescriptor = Darwin.open("/dev/null", O_RDWR)
-        guard nullDescriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
-        defer { Darwin.close(nullDescriptor) }
-        guard posix_spawn_file_actions_adddup2(&fileActions, nullDescriptor, STDIN_FILENO) == 0,
+        var nullDescriptor: Int32 = -1
+        defer { if nullDescriptor >= 0 { _ = Darwin.close(nullDescriptor) } }
+        let effectiveStdin: Int32
+        if let stdin {
+            effectiveStdin = stdin
+        } else {
+            nullDescriptor = Darwin.open("/dev/null", O_RDWR | O_CLOEXEC)
+            guard nullDescriptor >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            effectiveStdin = nullDescriptor
+        }
+        guard posix_spawn_file_actions_adddup2(&fileActions, effectiveStdin, STDIN_FILENO) == 0,
               posix_spawn_file_actions_adddup2(&fileActions, stdout, STDOUT_FILENO) == 0,
               posix_spawn_file_actions_adddup2(&fileActions, stderr, STDERR_FILENO) == 0,
               posix_spawn_file_actions_addchdir(&fileActions, currentDirectory.path) == 0
@@ -621,25 +866,44 @@ private final class NonblockingPipe {
     let writeDescriptor: Int32
     private var closed = Set<Int32>()
 
-    init() throws {
+    init(nonblockingWriter: Bool = false) throws {
         var descriptors: [Int32] = [-1, -1]
         guard Darwin.pipe(&descriptors) == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
         readDescriptor = descriptors[0]
         writeDescriptor = descriptors[1]
-        // Only the worker reader is nonblocking. Child stdout/stderr must retain
-        // normal pipe backpressure instead of failing writes with EAGAIN.
-        let flags = fcntl(readDescriptor, F_GETFL)
-        guard flags >= 0, fcntl(readDescriptor, F_SETFL, flags | O_NONBLOCK) >= 0 else {
+        guard fcntl(readDescriptor, F_SETFD, FD_CLOEXEC) >= 0,
+              fcntl(writeDescriptor, F_SETFD, FD_CLOEXEC) >= 0
+        else {
             let error = errno
             Darwin.close(readDescriptor)
             Darwin.close(writeDescriptor)
             throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO)
         }
+        // Only the worker-owned end is nonblocking. Child ends keep normal
+        // pipe backpressure instead of failing with EAGAIN.
+        let targetFD = nonblockingWriter ? writeDescriptor : readDescriptor
+        let flags = fcntl(targetFD, F_GETFL)
+        guard flags >= 0, fcntl(targetFD, F_SETFL, flags | O_NONBLOCK) >= 0 else {
+            let error = errno
+            Darwin.close(readDescriptor)
+            Darwin.close(writeDescriptor)
+            throw POSIXError(POSIXErrorCode(rawValue: error) ?? .EIO)
+        }
+        if nonblockingWriter {
+            _ = fcntl(writeDescriptor, F_SETNOSIGPIPE, 1)
+        }
+    }
+
+    func closeReader() {
+        guard !closed.contains(readDescriptor) else { return }
+        Darwin.close(readDescriptor)
+        closed.insert(readDescriptor)
     }
 
     func closeWriter() {
+        guard !closed.contains(writeDescriptor) else { return }
         Darwin.close(writeDescriptor)
         closed.insert(writeDescriptor)
     }
@@ -681,55 +945,85 @@ private final class DroneProcessOutputCapture {
     func drain(_ descriptor: Int32) throws {
         guard !reachedEOF else { return }
         let maxChunk = Int(DroneLimits.maxOutputChunkBytes)
-        for _ in 0 ..< 4 {
-            let bytesRead = buffer.withUnsafeMutableBytes { raw in
-                guard let base = raw.baseAddress else { return -1 }
-                return Darwin.read(descriptor, base, raw.count)
+        var chunksDelivered = 0
+        var coalescedLength = 0
+
+        func flushCoalesced() throws {
+            guard coalescedLength > 0 else { return }
+            let count = coalescedLength
+            coalescedLength = 0
+            guard !truncated else { return }
+            if scrubber != nil {
+                let rawChunk = buffer.withUnsafeBytes { raw -> Data in
+                    guard let base = raw.baseAddress else { return Data() }
+                    return Data(bytes: base, count: count)
+                }
+                let scrubbed = scrubber?.scrub(rawChunk) ?? rawChunk
+                if !scrubbed.isEmpty { try deliver(scrubbed) }
+            } else {
+                let remaining = max(0, limit - retainedBytes)
+                let retainedCount = min(count, remaining)
+                if retainedCount > 0 {
+                    let chunk = buffer.withUnsafeBytes { raw -> Data in
+                        guard let base = raw.baseAddress else { return Data() }
+                        return Data(bytes: base, count: retainedCount)
+                    }
+                    try onOutput(stream, chunk)
+                    retainedBytes += retainedCount
+                }
+                if count > remaining {
+                    truncated = true
+                    try onTruncated(stream)
+                }
             }
-            if bytesRead == 0 {
+        }
+
+        while chunksDelivered < 4 {
+            let capacity = buffer.count - coalescedLength
+            if capacity == 0 {
+                if buffer.count < maxChunk {
+                    buffer.append(contentsOf: repeatElement(0, count: maxChunk - buffer.count))
+                    continue
+                }
+                try flushCoalesced()
+                chunksDelivered += 1
+                continue
+            }
+            let bytesRead = buffer.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return -1 }
+                return Darwin.read(descriptor, base.advanced(by: coalescedLength), capacity)
+            }
+            if bytesRead > 0 {
+                if truncated {
+                    coalescedLength = 0
+                    chunksDelivered += 1
+                } else {
+                    coalescedLength += bytesRead
+                    if coalescedLength == buffer.count && buffer.count < maxChunk {
+                        buffer.append(contentsOf: repeatElement(0, count: maxChunk - buffer.count))
+                    } else if coalescedLength >= maxChunk {
+                        try flushCoalesced()
+                        chunksDelivered += 1
+                    }
+                }
+            } else if bytesRead == 0 {
+                try flushCoalesced()
+                reachedEOF = true
+                try flush()
+                return
+            } else if errno == EINTR {
+                continue
+            } else if errno == EAGAIN || errno == EWOULDBLOCK {
+                try flushCoalesced()
+                return
+            } else {
+                try flushCoalesced()
                 reachedEOF = true
                 try flush()
                 return
             }
-            if bytesRead < 0 {
-                if errno == EINTR { continue }
-                if errno != EAGAIN && errno != EWOULDBLOCK {
-                    reachedEOF = true
-                    try flush()
-                }
-                return
-            }
-            if !truncated {
-                if scrubber != nil {
-                    let rawChunk = buffer.withUnsafeBytes { raw -> Data in
-                        guard let base = raw.baseAddress else { return Data() }
-                        return Data(bytes: base, count: bytesRead)
-                    }
-                    let scrubbed = scrubber?.scrub(rawChunk) ?? rawChunk
-                    if !scrubbed.isEmpty {
-                        try deliver(scrubbed)
-                    }
-                } else {
-                    let remaining = max(0, limit - retainedBytes)
-                    let retainedCount = min(bytesRead, remaining)
-                    if retainedCount > 0 {
-                        let chunk = buffer.withUnsafeBytes { raw -> Data in
-                            guard let base = raw.baseAddress else { return Data() }
-                            return Data(bytes: base, count: retainedCount)
-                        }
-                        try onOutput(stream, chunk)
-                        retainedBytes += retainedCount
-                    }
-                    if bytesRead > remaining {
-                        truncated = true
-                        try onTruncated(stream)
-                    }
-                }
-            }
-            if bytesRead == buffer.count && buffer.count < maxChunk {
-                buffer = [UInt8](repeating: 0, count: maxChunk)
-            }
         }
+        try flushCoalesced()
     }
 
     func flush() throws {
@@ -760,7 +1054,8 @@ private final class DroneProcessWaker {
     private let writeDescriptor: Int32
     private let kqueueDescriptor: Int32
     private var drainBuffer = [UInt8](repeating: 0, count: 64)
-    private var eventsBuffer: [Darwin.kevent] = Array(repeating: .init(), count: 4)
+    private var eventsBuffer: [Darwin.kevent] = Array(repeating: .init(), count: 6)
+    private(set) var wakeupCount = 0
 
     init() throws {
         var descriptors: [Int32] = [-1, -1]
@@ -799,7 +1094,12 @@ private final class DroneProcessWaker {
         Darwin.close(writeDescriptor)
     }
 
-    func register(stdoutDescriptor: Int32, stderrDescriptor: Int32, childPID: pid_t) {
+    func register(
+        stdoutDescriptor: Int32,
+        stderrDescriptor: Int32,
+        stdinWriteDescriptor: Int32? = nil,
+        childPID: pid_t
+    ) {
         var changes: [Darwin.kevent] = [
             .init(
                 ident: UInt(stdoutDescriptor),
@@ -826,6 +1126,16 @@ private final class DroneProcessWaker {
                 udata: nil
             ),
         ]
+        if let stdinWriteDescriptor {
+            changes.append(.init(
+                ident: UInt(stdinWriteDescriptor),
+                filter: Int16(EVFILT_WRITE),
+                flags: UInt16(EV_ADD),
+                fflags: 0,
+                data: 0,
+                udata: nil
+            ))
+        }
         _ = kevent(kqueueDescriptor, &changes, Int32(changes.count), nil, 0, nil)
     }
 
@@ -833,6 +1143,18 @@ private final class DroneProcessWaker {
         var change: Darwin.kevent = .init(
             ident: UInt(descriptor),
             filter: Int16(EVFILT_READ),
+            flags: UInt16(EV_DELETE),
+            fflags: 0,
+            data: 0,
+            udata: nil
+        )
+        _ = kevent(kqueueDescriptor, &change, 1, nil, 0, nil)
+    }
+
+    func removeWriteDescriptor(_ descriptor: Int32) {
+        var change: Darwin.kevent = .init(
+            ident: UInt(descriptor),
+            filter: Int16(EVFILT_WRITE),
             flags: UInt16(EV_DELETE),
             fflags: 0,
             data: 0,
@@ -849,14 +1171,15 @@ private final class DroneProcessWaker {
     func wait(timeout: Duration) {
         var spec = timespecValue(timeout)
         _ = kevent(kqueueDescriptor, nil, 0, &eventsBuffer, Int32(eventsBuffer.count), &spec)
-        while Darwin.read(readDescriptor, &drainBuffer, drainBuffer.count) == drainBuffer.count {}
+        wakeupCount += 1
+        while Darwin.read(readDescriptor, &drainBuffer, drainBuffer.count) > 0 {}
     }
 
     private func timespecValue(_ duration: Duration) -> timespec {
         guard duration > .zero else { return timespec(tv_sec: 0, tv_nsec: 0) }
         let components = duration.components
         return timespec(
-            tv_sec: Int(clamping: components.seconds),
+            tv_sec: min(Int(clamping: components.seconds), 86_400),
             tv_nsec: Int(components.attoseconds / 1_000_000_000)
         )
     }

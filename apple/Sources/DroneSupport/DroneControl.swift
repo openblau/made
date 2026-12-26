@@ -208,6 +208,7 @@ struct DroneControlRequest: Codable, Equatable, Sendable {
     var lifetimeSeconds: Int?
     var secretName: String?
     var benchBytes: Int?
+    var revokeSecrets: Bool?
 
     func validate() throws {
         guard version == DroneVersion.control else { throw DroneWorkerError.unsupportedControlVersion }
@@ -216,7 +217,7 @@ struct DroneControlRequest: Codable, Equatable, Sendable {
             guard hasNoOptionalArguments else { throw DroneWorkerError.invalidArguments }
         case "bench":
             guard requestID == nil, controllerID == nil, workspaceID == nil,
-                  permissions == nil, lifetimeSeconds == nil, secretName == nil
+                  permissions == nil, lifetimeSeconds == nil, secretName == nil, revokeSecrets == nil
             else { throw DroneWorkerError.invalidArguments }
             if let benchBytes {
                 guard (1 ... Self.maxBenchmarkBytes).contains(benchBytes) else {
@@ -225,12 +226,12 @@ struct DroneControlRequest: Codable, Equatable, Sendable {
             }
         case "secrets-register", "secrets-remove":
             guard requestID == nil, controllerID == nil, workspaceID == nil,
-                  permissions == nil, lifetimeSeconds == nil, benchBytes == nil,
+                  permissions == nil, lifetimeSeconds == nil, benchBytes == nil, revokeSecrets == nil,
                   let secretName, DroneSecretReferenceMetadata.isValidName(secretName)
             else { throw DroneWorkerError.invalidArguments }
         case "secrets-verify", "secrets-revoke":
             guard requestID == nil, controllerID == nil, workspaceID == nil,
-                  permissions == nil, lifetimeSeconds == nil, benchBytes == nil
+                  permissions == nil, lifetimeSeconds == nil, benchBytes == nil, revokeSecrets == nil
             else { throw DroneWorkerError.invalidArguments }
             if let secretName {
                 guard DroneSecretReferenceMetadata.isValidName(secretName) else {
@@ -239,7 +240,7 @@ struct DroneControlRequest: Codable, Equatable, Sendable {
             }
         case "approve":
             guard requestID != nil, controllerID == nil, workspaceID == nil,
-                  lifetimeSeconds == nil, secretName == nil, benchBytes == nil
+                  lifetimeSeconds == nil, secretName == nil, benchBytes == nil, revokeSecrets == nil
             else { throw DroneWorkerError.invalidArguments }
             if let permissions {
                 guard Self.isValidPermissionList(permissions, allowed: DronePermissionsPolicy.validNames) else {
@@ -248,7 +249,7 @@ struct DroneControlRequest: Codable, Equatable, Sendable {
             }
         case "reject":
             guard requestID != nil, controllerID == nil, workspaceID == nil,
-                  permissions == nil, lifetimeSeconds == nil, secretName == nil, benchBytes == nil
+                  permissions == nil, lifetimeSeconds == nil, secretName == nil, benchBytes == nil, revokeSecrets == nil
             else { throw DroneWorkerError.invalidArguments }
         case "revoke":
             guard controllerID != nil, requestID == nil, workspaceID == nil,
@@ -258,13 +259,13 @@ struct DroneControlRequest: Codable, Equatable, Sendable {
             guard requestID == nil, controllerID != nil, workspaceID == nil,
                   let permissions,
                   Self.isValidPermissionList(permissions, allowed: DronePermissionsPolicy.validNames),
-                  lifetimeSeconds == nil, secretName == nil, benchBytes == nil
+                  lifetimeSeconds == nil, secretName == nil, benchBytes == nil, revokeSecrets == nil
             else { throw DroneWorkerError.invalidArguments }
         case "grant-tools":
             guard requestID == nil, controllerID != nil, workspaceID != nil,
                   let permissions,
                   Self.isValidPermissionList(permissions, allowed: DronePermissionsPolicy.toolNames),
-                  let lifetimeSeconds, secretName == nil, benchBytes == nil
+                  let lifetimeSeconds, secretName == nil, benchBytes == nil, revokeSecrets == nil
             else { throw DroneWorkerError.invalidArguments }
             let maxLifetime = permissions.contains("agent")
                 ? Self.maxAgentToolLeaseSeconds
@@ -279,7 +280,7 @@ struct DroneControlRequest: Codable, Equatable, Sendable {
     private var hasNoOptionalArguments: Bool {
         requestID == nil && controllerID == nil && workspaceID == nil
             && permissions == nil && lifetimeSeconds == nil
-            && secretName == nil && benchBytes == nil
+            && secretName == nil && benchBytes == nil && revokeSecrets == nil
     }
 
     private static func isValidPermissionList(_ permissions: [String], allowed: [String]) -> Bool {
@@ -330,10 +331,19 @@ enum DroneOwnerCommand {
                 throw DroneWorkerError.invalidArguments
             }
         case "revoke":
-            guard arguments.count == 2, let controller = UUID(uuidString: arguments[1]) else {
+            if arguments.count == 2, let controller = UUID(uuidString: arguments[1]) {
+                request = DroneControlRequest(command: command, controllerID: controller)
+            } else if arguments.count == 3 {
+                if arguments[2] == "--revoke-secrets", let controller = UUID(uuidString: arguments[1]) {
+                    request = DroneControlRequest(command: command, controllerID: controller, revokeSecrets: true)
+                } else if arguments[1] == "--revoke-secrets", let controller = UUID(uuidString: arguments[2]) {
+                    request = DroneControlRequest(command: command, controllerID: controller, revokeSecrets: true)
+                } else {
+                    throw DroneWorkerError.invalidArguments
+                }
+            } else {
                 throw DroneWorkerError.invalidArguments
             }
-            request = DroneControlRequest(command: command, controllerID: controller)
         case "grant", "revoke-grants":
             guard arguments.count == 3, let controller = UUID(uuidString: arguments[1]) else {
                 throw DroneWorkerError.invalidArguments
@@ -405,6 +415,7 @@ struct DroneControlResponse: Codable, Equatable, Sendable {
     var benchmarkSummary: DroneControlBenchmarkSummary?
     var secretReferenceCount: Int?
     var secretReferences: [DroneSecretReferenceMetadata]?
+    var revokedSecretCount: Int?
     var listeningPort: UInt16?
 
     init(paths: DronePaths, workerHealth: DroneWorkerHealthSnapshot? = nil) {
@@ -506,7 +517,8 @@ struct DroneControlClient {
         var info = stat()
         guard lstat(paths.controlSocket.path, &info) == 0,
               (info.st_mode & S_IFMT) == S_IFSOCK,
-              info.st_uid == getuid()
+              info.st_uid == getuid(),
+              info.st_mode & 0o077 == 0
         else { throw DroneWorkerError.notInstalled }
 
         let descriptor = socket(AF_UNIX, SOCK_STREAM, 0)

@@ -1,6 +1,24 @@
 import Foundation
 
-// Message bodies for the byte streams of terminals and pipes.
+// Message bodies for byte streams, session controls, and in-band tool-lease brokering (`leases.v1`).
+
+struct DroneActivityBody: Codable, Equatable, Sendable {
+    let command: String
+    let shellPID: Int32
+    let isIdle: Bool
+    let lastOutputTimestamp: Double?
+}
+
+struct DroneWorkingDirectoryBody: Codable, Equatable, Sendable {
+    let path: String
+}
+
+struct DroneResizeBody: Codable, Equatable, Sendable {
+    let columns: UInt16
+    let rows: UInt16
+}
+
+struct DroneEmptyBody: Codable, Equatable, Sendable {}
 
 struct DroneAttachBody: Codable, Equatable, Sendable {
     let afterSequence: UInt64
@@ -17,6 +35,248 @@ struct DroneInputBody: Codable, Equatable, Sendable {
 
 struct DroneFastCommandBody: Codable, Equatable, Sendable {
     let command: String
+}
+
+/// Authenticated in-band request (`leases.v1`) to mint or refresh a worker-owned
+/// `DroneToolLease` strictly clamped to `controllerGrants[pairingID] ∩ permissionCeiling`.
+struct DroneToolLeaseRequestBody: Codable, Equatable, Sendable {
+    let workspaceID: UUID
+    let permissions: [String]
+    let lifetimeSeconds: TimeInterval?
+    let replaceLeaseID: UUID?
+
+    init(
+        workspaceID: UUID,
+        permissions: [String],
+        lifetimeSeconds: TimeInterval? = nil,
+        replaceLeaseID: UUID? = nil
+    ) {
+        self.workspaceID = workspaceID
+        self.permissions = permissions
+        self.lifetimeSeconds = lifetimeSeconds
+        self.replaceLeaseID = replaceLeaseID
+    }
+}
+
+/// Authenticated in-band response (`leases.v1`) pairing the worker-minted `DroneToolLease`
+/// (with worker-epoch `expiresAt`) with a relative `ttlSeconds` to avoid clock-skew failures.
+struct DroneToolLeaseGrantedBody: Codable, Equatable, Sendable {
+    let lease: DroneToolLease
+    let permissions: [String]
+    let ttlSeconds: TimeInterval
+
+    init(
+        lease: DroneToolLease,
+        permissions: [String],
+        ttlSeconds: TimeInterval
+    ) {
+        self.lease = lease
+        self.permissions = permissions
+        self.ttlSeconds = ttlSeconds
+    }
+
+    func localExpiration(receivedAt: TimeInterval = Date().timeIntervalSince1970) -> TimeInterval {
+        receivedAt + ttlSeconds
+    }
+}
+
+/// Authenticated in-band request (`leases.v1`) for a controller to revoke its own
+/// tool lease(s) by lease ID, workspace ID, or all leases for that controller.
+struct DroneToolLeaseRevokeBody: Codable, Equatable, Sendable {
+    let leaseID: UUID?
+    let workspaceID: UUID?
+
+    init(leaseID: UUID? = nil, workspaceID: UUID? = nil) {
+        self.leaseID = leaseID
+        self.workspaceID = workspaceID
+    }
+}
+
+extension DroneControllerPermissions {
+    static let toolPermissions: DroneControllerPermissions = [.files, .jobs, .git, .agent]
+    static let validToolPermissionNames = ["files", "jobs", "git", "agent"]
+
+    static func toolPermissions(from names: [String]) -> DroneControllerPermissions? {
+        guard !names.isEmpty, names.count <= validToolPermissionNames.count,
+              Set(names).count == names.count else { return nil }
+        var result: DroneControllerPermissions = []
+        for name in names {
+            switch name {
+            case "files": result.insert(.files)
+            case "jobs": result.insert(.jobs)
+            case "git": result.insert(.git)
+            case "agent": result.insert(.agent)
+            default: return nil
+            }
+        }
+        return result
+    }
+
+    var canonicalToolNames: [String] {
+        let pairs: [(DroneControllerPermissions, String)] = [
+            (.agent, "agent"), (.files, "files"), (.git, "git"), (.jobs, "jobs"),
+        ]
+        return pairs.compactMap { contains($0.0) ? $0.1 : nil }
+    }
+}
+
+extension DroneMessageKind {
+    var isLeaseBroker: Bool {
+        switch self {
+        case .requestToolLease, .toolLeaseGranted, .revokeLease, .leaseRevoked: true
+        default: false
+        }
+    }
+}
+
+extension DroneEnvelope {
+    func validateLeaseBroker() throws {
+        guard requestID != nil, sessionID == nil, lease == nil, idempotencyKey == nil else {
+            throw DroneProtocolError.malformedMessage
+        }
+        switch kind {
+        case .requestToolLease:
+            guard case .requestToolLease(let request) = body,
+                  !request.permissions.isEmpty,
+                  request.permissions.count <= DroneControllerPermissions.validToolPermissionNames.count,
+                  Set(request.permissions).count == request.permissions.count,
+                  request.permissions.allSatisfy({ !$0.isEmpty && $0.utf8.count <= 16 }),
+                  request.lifetimeSeconds?.isFinite != false
+            else { throw DroneProtocolError.malformedMessage }
+        case .toolLeaseGranted:
+            guard case .toolLeaseGranted(let granted) = body,
+                  granted.lease.expiresAt.isFinite,
+                  granted.ttlSeconds.isFinite,
+                  granted.ttlSeconds > 0,
+                  let resolved = DroneControllerPermissions.toolPermissions(from: granted.permissions)
+            else { throw DroneProtocolError.malformedMessage }
+            let maxTTL = resolved.contains(.agent)
+                ? DroneToolLeaseRegistry.maximumAgentLifetime
+                : DroneToolLeaseRegistry.maximumLifetime
+            guard granted.ttlSeconds <= maxTTL else { throw DroneProtocolError.malformedMessage }
+        case .revokeLease:
+            guard case .revokeLease = body else { throw DroneProtocolError.malformedMessage }
+        case .leaseRevoked:
+            guard case .empty = body else { throw DroneProtocolError.malformedMessage }
+        default:
+            throw DroneProtocolError.malformedMessage
+        }
+    }
+}
+
+extension DroneToolLeaseRegistry {
+    func owner(of leaseID: UUID) -> UUID? {
+        grants[leaseID]?.lease.controllerID
+    }
+
+    func hasPermissions(
+        _ required: DroneControllerPermissions,
+        leaseID: UUID,
+        controllerID: UUID,
+        now: TimeInterval
+    ) -> Bool {
+        guard !required.isEmpty,
+              let grant = grants[leaseID],
+              grant.lease.controllerID == controllerID,
+              grant.lease.expiresAt.isFinite,
+              grant.lease.expiresAt > now
+        else { return false }
+        return grant.permissions.isSuperset(of: required)
+    }
+
+    mutating func issue(
+        controllerID: UUID,
+        workspaceID: UUID,
+        permissions: DroneControllerPermissions,
+        lifetime: TimeInterval,
+        now: TimeInterval,
+        replacing replaceLeaseID: UUID?
+    ) throws -> DroneToolLease {
+        let toolPermissions = DroneControllerPermissions.toolPermissions
+        let maxLifetime = permissions.contains(.agent)
+            ? Self.maximumAgentLifetime
+            : Self.maximumLifetime
+        guard !permissions.isEmpty, permissions.isSubset(of: toolPermissions),
+              now.isFinite, lifetime.isFinite, lifetime > 0,
+              lifetime <= maxLifetime, (now + lifetime).isFinite
+        else { throw DroneProtocolError.unauthorized }
+        if let replaceLeaseID, let existing = grants[replaceLeaseID],
+           existing.lease.controllerID != controllerID {
+            throw DroneProtocolError.unauthorized
+        }
+        grants = grants.filter { $0.value.lease.expiresAt > now }
+        let replacingOwnedSlot = replaceLeaseID.flatMap { grants[$0] }?.lease.controllerID == controllerID
+        let effectiveTotal = grants.count - (replacingOwnedSlot ? 1 : 0)
+        let controllerCount = grants.values.filter { $0.lease.controllerID == controllerID }.count
+            - (replacingOwnedSlot ? 1 : 0)
+        guard effectiveTotal < Self.maximumLeases,
+              controllerCount < Self.maximumLeasesPerController
+        else { throw DroneProtocolError.resourceLimit }
+        if let replaceLeaseID, replacingOwnedSlot {
+            grants.removeValue(forKey: replaceLeaseID)
+        }
+        let lease = DroneToolLease(
+            id: UUID(), controllerID: controllerID, droneID: droneID,
+            jobID: DroneJobID(), workspaceID: workspaceID, expiresAt: now + lifetime
+        )
+        grants[lease.id] = Grant(lease: lease, permissions: permissions)
+        return lease
+    }
+
+    @discardableResult
+    mutating func revoke(leaseID: UUID, controllerID: UUID) -> Bool {
+        guard grants[leaseID]?.lease.controllerID == controllerID else { return false }
+        grants.removeValue(forKey: leaseID)
+        return true
+    }
+
+    @discardableResult
+    mutating func revoke(controllerID: UUID, workspaceID: UUID) -> Set<UUID> {
+        let matching = grants.compactMap { id, grant in
+            grant.lease.controllerID == controllerID && grant.lease.workspaceID == workspaceID ? id : nil
+        }
+        for id in matching { grants.removeValue(forKey: id) }
+        return Set(matching)
+    }
+
+    @discardableResult
+    mutating func revoke(controllerID: UUID, permissions: DroneControllerPermissions) -> Set<UUID> {
+        guard !permissions.isEmpty else { return [] }
+        let matching = grants.compactMap { id, grant in
+            grant.lease.controllerID == controllerID && !grant.permissions.isDisjoint(with: permissions) ? id : nil
+        }
+        for id in matching { grants.removeValue(forKey: id) }
+        return Set(matching)
+    }
+
+    @discardableResult
+    mutating func stripPermissions(
+        _ removed: DroneControllerPermissions,
+        for controllerID: UUID,
+        now: TimeInterval? = nil
+    ) -> (revokedLeaseIDs: Set<UUID>, narrowedLeaseIDs: Set<UUID>) {
+        guard !removed.isEmpty else { return ([], []) }
+        var revokedIDs = Set<UUID>()
+        var narrowedIDs = Set<UUID>()
+        for (id, grant) in grants where grant.lease.controllerID == controllerID {
+            guard !grant.permissions.isDisjoint(with: removed) else { continue }
+            let remaining = grant.permissions.subtracting(removed)
+            let exceedsStandardTTL: Bool
+            if let now, removed.contains(.agent), grant.permissions.contains(.agent) {
+                exceedsStandardTTL = grant.lease.expiresAt > now + Self.maximumLifetime
+            } else {
+                exceedsStandardTTL = false
+            }
+            if remaining.isEmpty || exceedsStandardTTL {
+                grants.removeValue(forKey: id)
+                revokedIDs.insert(id)
+            } else {
+                grants[id] = Grant(lease: grant.lease, permissions: remaining)
+                narrowedIDs.insert(id)
+            }
+        }
+        return (revokedIDs, narrowedIDs)
+    }
 }
 
 extension DroneCreateBody {

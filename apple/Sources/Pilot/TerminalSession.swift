@@ -354,6 +354,7 @@ final class DroneTerminalResumeState: @unchecked Sendable {
     private let lock = NSLock()
     private var storedSessionID: UUID?
     private var storedCursor = DroneTerminalCursor.zero
+    private var outputSanitizer: DroneTerminalOutputSanitizer
     private var storage = ContiguousArray<UInt8>()
     private var head = 0
     private var byteCount = 0
@@ -364,7 +365,13 @@ final class DroneTerminalResumeState: @unchecked Sendable {
     private var rawOutputHandler: (@Sendable (Data) -> Void)?
     private var scheduledPublishIdentity: TerminalSessionIdentity?
 
-    init(sessionID: UUID?) { storedSessionID = sessionID }
+    init(
+        sessionID: UUID?,
+        outputSanitizer: DroneTerminalOutputSanitizer = DroneTerminalOutputSanitizer()
+    ) {
+        storedSessionID = sessionID
+        self.outputSanitizer = outputSanitizer
+    }
 
     var sessionID: UUID? { lock.withLock { storedSessionID } }
     var cursor: DroneTerminalCursor { lock.withLock { storedCursor } }
@@ -436,6 +443,7 @@ final class DroneTerminalResumeState: @unchecked Sendable {
     func resetForResynchronization() {
         lock.withLock {
             storedCursor = .zero
+            outputSanitizer.reset()
             storage.removeAll(keepingCapacity: false)
             head = 0
             byteCount = 0
@@ -445,29 +453,40 @@ final class DroneTerminalResumeState: @unchecked Sendable {
     }
 
     func ingest(_ output: DroneOutputBody) -> Bool {
+        lock.withLock { ingestLocked(output) != nil }
+    }
+
+    /// Validates wire ordering, advances the wire cursor, sanitizes untrusted
+    /// remote PTY bytes off `@MainActor`, and stores the sanitized bytes.
+    /// Returns `nil` when `output` is duplicate or out of order.
+    func ingestSanitized(_ output: DroneOutputBody) -> Data? {
         lock.withLock { ingestLocked(output) }
     }
 
     func append(_ output: DroneOutputBody) -> String? {
         lock.withLock {
-            guard ingestLocked(output) else { return nil }
+            guard ingestLocked(output) != nil else { return nil }
             return decodeLocked()
         }
     }
 
-    private func ingestLocked(_ output: DroneOutputBody) -> Bool {
+    private func ingestLocked(_ output: DroneOutputBody) -> Data? {
         if awaitingSnapshot {
             storage.removeAll(keepingCapacity: true)
             head = 0
             byteCount = 0
             awaitingSnapshot = false
         } else {
-            guard output.sequence == storedCursor.sequence, output.offset == storedCursor.offset else { return false }
+            guard output.sequence == storedCursor.sequence, output.offset == storedCursor.offset else { return nil }
         }
+        // Advance the protocol cursor on raw wire bytes so reattach and ack
+        // offsets remain exact even when dangerous escapes are stripped.
         storedCursor = DroneTerminalCursor(output: output)
+
+        let incoming = outputSanitizer.sanitize(output.data)
+        guard !incoming.isEmpty else { return incoming }
         cachedDecoded = nil
 
-        let incoming = output.data
         let incomingCount = incoming.count
         if incomingCount >= Self.maxBytes {
             if storage.count != Self.maxBytes {
@@ -528,7 +547,7 @@ final class DroneTerminalResumeState: @unchecked Sendable {
                 if capacity < Self.maxBytes { storage.removeAll(keepingCapacity: true) }
             }
         }
-        return true
+        return incoming
     }
 
     private func decodeLocked() -> String {
@@ -764,14 +783,16 @@ final class DroneTerminalSession: PilotTerminalSession, @unchecked Sendable {
     }
 
     private func appendOutput(_ output: DroneOutputBody) -> Bool {
-        let accepted = lock.withLock {
-            !retired && resumeState.ingest(output)
+        let sanitized: Data? = lock.withLock {
+            guard !retired else { return nil }
+            return resumeState.ingestSanitized(output)
         }
-        if accepted {
-            resumeState.publishRaw(output.data, identity: identity)
+        guard let sanitized else { return false }
+        if !sanitized.isEmpty {
+            resumeState.publishRaw(sanitized, identity: identity)
             resumeState.publish(identity: identity)
         }
-        return accepted
+        return true
     }
 
     func resize(columns: UInt16, rows: UInt16) async -> Bool {

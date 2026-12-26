@@ -77,7 +77,7 @@ enum DroneTailscaleResolverError: Error, Equatable, Sendable {
 /// (`100.64.0.0/10`), Tailscale IPv6 (`fd7a:115c:a1e0::/48`), MagicDNS hostnames, or LAN
 /// hostnames, and manages Pilot's dynamic pairing host list with zero hardcoded IPs (§10).
 actor DroneTailscaleResolver {
-    static let defaultPort: UInt16 = 9_443
+    static let defaultPort: UInt16 = DroneTransportDefaults.defaultListenPort
     static let maxPairingHosts = DroneLimits.maxPairedWorkers
     static let maxStorageBytes = 512 * 1_024
 
@@ -128,6 +128,13 @@ actor DroneTailscaleResolver {
 
     var tailnetDomain: String? {
         configuredTailnetDomain
+    }
+
+    /// Loads persisted Tailscale configuration on first access before returning
+    /// `tailnetDomain`, eliminating startup MagicDNS resolution races.
+    func resolvedTailnetDomain() -> String? {
+        _ = try? loadIfNeeded()
+        return configuredTailnetDomain
     }
 
     var hosts: [DroneResolvedEndpoint] {
@@ -266,6 +273,7 @@ actor DroneTailscaleResolver {
     }
 
     func resolveHost(_ address: String, port: UInt16? = nil) throws -> DroneResolvedEndpoint {
+        try loadIfNeeded()
         let parsed = try Self.splitAddress(address)
         if let port, let explicit = parsed.explicitPort, port != explicit {
             throw DroneTailscaleResolverError.invalidPort

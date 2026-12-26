@@ -10,6 +10,7 @@ xcrun swiftc \
   -swift-version 6 \
   -module-name DroneProtocolProof \
   -o "$BUILD_DIR/DroneProtocolProof" \
+  "$APPLE_ROOT/Sources/DroneSupport/DroneEnvironmentPolicy.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneProtocol.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneHeartbeat.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneSessionMessages.swift" \

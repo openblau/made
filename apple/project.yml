@@ -208,6 +208,7 @@ targets:
     productName: Pilot
     sources:
       - Sources/Pilot
+      - Sources/DroneSupport/DroneEnvironmentPolicy.swift
       - path: Brand/Icons/Pilot.icon
         type: file
         buildPhase: resources
@@ -463,6 +464,7 @@ targets:
     platform: iOS
     sources:
       - Sources/Walkie
+      - Sources/DroneSupport/DroneEnvironmentPolicy.swift
       - Sources/Design
       - path: Brand/Icons/Walkie.icon
         type: file
@@ -563,6 +565,7 @@ targets:
           - "DroneFleetScheduler.swift"
           - "DroneGitBundleSync.swift"
           - "DroneLANTransport.swift"
+          - "DroneTransportRoute.swift"
           - "DronePTY.swift"
           - "DronePairing.swift"
           - "DroneProtocol.swift"
@@ -713,6 +716,7 @@ targets:
       - Sources/Shared/DroneSecureChannel.swift
       - Sources/Shared/DronePairing.swift
       - Sources/Shared/DroneLANTransport.swift
+      - Sources/Shared/DroneTransportRoute.swift
       - Sources/Shared/DroneTerminal.swift
       - Sources/Shared/DroneTmux.swift
       - Sources/Shared/DronePTY.swift
@@ -789,6 +793,7 @@ targets:
       - Sources/Shared/DroneSecureChannel.swift
       - Sources/Shared/DronePairing.swift
       - Sources/Shared/DroneLANTransport.swift
+      - Sources/Shared/DroneTransportRoute.swift
       - Sources/Shared/DroneTerminal.swift
       - Sources/Shared/DroneTmux.swift
       - Sources/Shared/DronePTY.swift
