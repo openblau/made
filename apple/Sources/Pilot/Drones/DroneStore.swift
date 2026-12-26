@@ -42,6 +42,7 @@ final class DroneStore {
     func acceptProjectSync(_ record: DroneWorktreeRecord) { worktreeRecords[record.workspaceId] = record }
     private(set) var worktreeRecoveryError: String?
     private(set) var queuedWork: [DroneFleetQueuedItem] = []
+    private(set) var harvestOrigins: [String: UUID] = [:]
     private(set) var availableHarvests: [String: DroneHarvestArtifact] = [:]
     private(set) var lastDrainRebalance: DroneFleetRebalanceResult?
     var tailnetDomain: String?
@@ -1341,11 +1342,14 @@ extension DroneStore {
 extension DroneStore {
     func registerHarvestArtifact(_ artifact: DroneHarvestArtifact, from droneID: UUID) throws {
         try DroneToolValidation.validate(harvestArtifact: artifact)
+        guard harvestOrigins[artifact.jobId] == nil || harvestOrigins[artifact.jobId] == droneID else { throw DroneFleetOffloadError.invalidHarvestArtifact }
+        harvestOrigins[artifact.jobId] = droneID
         if availableHarvests[artifact.jobId] == nil {
             harvestInsertionOrder.append(artifact.jobId)
             while harvestInsertionOrder.count > Self.maxAvailableHarvests {
                 let evicted = harvestInsertionOrder.removeFirst()
                 availableHarvests.removeValue(forKey: evicted)
+                harvestOrigins.removeValue(forKey: evicted)
             }
         }
         availableHarvests[artifact.jobId] = artifact
@@ -1389,12 +1393,18 @@ extension DroneStore {
         }
         await recordTransfer(bytes: result.data.count, since: transferStart, for: droneID, route: route,
                              generation: generation, duration: transferStart.duration(to: .now))
-        availableHarvests.removeValue(forKey: artifact.jobId)
-        harvestInsertionOrder.removeAll { $0 == artifact.jobId }
+        dismissHarvest(artifact, from: droneID)
         supervisors[droneID]?.recordDiagnostic("harvest fetched: \(artifact.jobId) (\(result.data.count) bytes)", category: .transfer)
         return DroneFetchedHarvest(
             droneID: droneID, artifact: artifact, archiveData: result.data, sha256: result.digest, savedURL: result.destination
         )
+    }
+
+    func dismissHarvest(_ artifact: DroneHarvestArtifact, from droneID: UUID) {
+        guard harvestOrigins[artifact.jobId] == droneID, availableHarvests[artifact.jobId] == artifact else { return }
+        availableHarvests.removeValue(forKey: artifact.jobId)
+        harvestOrigins.removeValue(forKey: artifact.jobId)
+        harvestInsertionOrder.removeAll { $0 == artifact.jobId }
     }
 
     private func clearUnharvestedArtifacts(forWorkspace workspaceId: String) {
@@ -1403,6 +1413,7 @@ extension DroneStore {
             .map(\.jobId)
         for jobId in staleJobIDs {
             availableHarvests.removeValue(forKey: jobId)
+            harvestOrigins.removeValue(forKey: jobId)
         }
         if !staleJobIDs.isEmpty {
             let staleSet = Set(staleJobIDs)
