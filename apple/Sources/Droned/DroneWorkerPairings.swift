@@ -766,10 +766,7 @@ extension DroneWorkerService {
                                       environmentReferences: refs.isEmpty ? nil : refs)
         let snapshot = try jobs.createJob(DroneJobCreate(controllerID: Self.localJobOwner, idempotencyKey: operationID, request: request))
         let target = DroneTarget(kind: .job, uuid: snapshot.id.rawValue, label: params["label"]?.text)
-        if !localJobTargets.contains(where: { $0.uuid == target.uuid }) {
-            localJobTargets.append(target)
-            if localJobTargets.count > 1_024 { localJobTargets.removeFirst() }
-        }
+        try registerTarget(target)
         Task { [jobs] in
             var current = snapshot
             while true {
@@ -783,12 +780,37 @@ extension DroneWorkerService {
         return Self.localJobResult(snapshot, target: target)
     }
 
+    func registerTarget(_ target: DroneTarget) throws {
+        guard !localTargets.contains(where: { $0.id == target.id }) else { return }
+        var updated = localTargets
+        updated.append(target)
+        if updated.count > 1_024 { updated.removeFirst() }
+        try saveTargets(updated)
+    }
+
+    func labelTarget(_ selector: String, label: String) throws -> DroneTarget {
+        guard label.utf8.count <= 128, !label.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+            throw DroneControlErrorEnvelope(code: "invalid_params", message: "Label must be at most 128 bytes and contain no control characters")
+        }
+        var target = try localTarget(selector)
+        target.label = label.isEmpty ? nil : label
+        var updated = localTargets
+        if let index = updated.firstIndex(where: { $0.id == target.id }) { updated[index] = target } else { updated.append(target) }
+        try saveTargets(Array(updated.suffix(1024)))
+        return target
+    }
+
+    private func saveTargets(_ updated: [DroneTarget]) throws {
+        try DroneFileSystem.writeAtomically(JSONEncoder().encode(updated), to: localTargetsURL, mode: 0o600)
+        localTargets = updated
+    }
+
     func localTarget(_ selector: String) throws -> DroneTarget {
         if selector.lowercased().hasPrefix("job:"), let uuid = UUID(uuidString: String(selector.dropFirst(4))),
            let snapshot = try? jobs.snapshot(id: DroneJobID(rawValue: uuid), controllerID: Self.localJobOwner) {
-            return localJobTargets.first(where: { $0.uuid == uuid }) ?? DroneTarget(kind: .job, uuid: snapshot.id.rawValue)
+            return localTargets.first(where: { $0.uuid == uuid }) ?? DroneTarget(kind: .job, uuid: snapshot.id.rawValue)
         }
-        guard let found = try DroneTargetResolution.resolve([selector], among: localJobTargets).first else { throw DroneWorkerError.invalidArguments }
+        guard let found = try DroneTargetResolution.resolve([selector], among: localTargets).first else { throw DroneWorkerError.invalidArguments }
         return found
     }
 

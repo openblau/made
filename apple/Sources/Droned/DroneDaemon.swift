@@ -365,14 +365,28 @@ final class DroneDaemon {
     }
 
     private static func localJobCall(_ method: String, params: [String: DroneJSON], id: DroneJSON, worker: DroneWorkerService?, bus: DroneEventBus) async throws -> DroneJSON? {
-        guard ["job.run", "job.wait", "target.resolve"].contains(method) else { return nil }
+        guard ["job.run", "job.wait", "target.resolve", "target.list", "target.describe", "target.label"].contains(method) else { return nil }
         guard let worker else { throw DroneControlErrorEnvelope(code: "execution_disabled", message: "The worker has no execution workspace") }
         if method == "job.run" {
             let key: String
             if case .integer(let n) = id { key = "local-integer-" + String(n) } else { key = "local-string-" + (id.text ?? "") }
             return try await worker.runLocalJob(params: params, operationID: key, bus: bus)
         }
+        if method == "target.list" { return try .from(await worker.localTargets.map { ["id": $0.id, "label": $0.label ?? ""] }) }
+        if method == "target.resolve", case .array(let selectors) = params["targets"] {
+            guard params["target"] == nil, !selectors.isEmpty, selectors.count <= 256,
+                  selectors.allSatisfy({ $0.text != nil }) else { throw DroneWorkerError.invalidArguments }
+            let targets = try DroneTargetResolution.resolve(selectors.compactMap(\.text), among: await worker.localTargets)
+            return .array(targets.map { .string($0.id) })
+        }
         guard let target = params["target"]?.text else { throw DroneWorkerError.invalidArguments }
+        if method == "target.describe" {
+            let match = try await worker.localTarget(target)
+            return .object(["id": .string(match.id), "kind": .string(match.kind.rawValue), "label": match.label.map(DroneJSON.string) ?? .null])
+        }
+        if method == "target.label", let label = params["label"]?.text {
+            return .string(try await worker.labelTarget(target, label: label).id)
+        }
         if method == "job.wait" { return try await worker.waitLocalJob(selector: target) }
         return .string(try await worker.localTarget(target).id)
     }

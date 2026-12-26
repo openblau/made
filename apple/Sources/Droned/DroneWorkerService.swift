@@ -5,7 +5,8 @@ actor DroneWorkerService {
     private let terminals: DroneTerminalEngine
     private let pipes: DronePipeEngine
     let workspaces: DroneWorkspaceRegistry
-    var localJobTargets: [DroneTarget] = []
+    let localTargetsURL: URL
+    var localTargets: [DroneTarget]
     let jobs: DroneJobEngine
     let tools: DroneJobToolEngine
     let pairingStore: DronePairingStore
@@ -116,6 +117,8 @@ actor DroneWorkerService {
         self.transport = resolvedTransport
         self.pairingStore = resolvedPairingStore
         healthProbeDirectory = stateDirectory
+        localTargetsURL = stateDirectory.appendingPathComponent("control-targets.json")
+        localTargets = try DroneTargetResolution.load(from: localTargetsURL)
         permissionCeiling = permissions
         self.requireSyncBeforeCreate = requireSyncBeforeCreate
         trustedControllerStore = suppliedTrustedControllerStore ?? paths.map { DroneTrustedControllerStore(paths: $0) }
@@ -782,8 +785,9 @@ private extension DroneWorkerService {
             if machineGate.isDrainRequested || machineGate.status == .draining { throw DroneMachineGateError.draining }
             onAudit?("pipe.accepted")
         }
-        try await pipes.handle(envelope, controllerID: pairingID, connectionID: connectionID.rawValue, deferInputAck: true) { [weak self] in
-            try await self?.send($0, on: connectionID)
+        try await pipes.handle(envelope, controllerID: pairingID, connectionID: connectionID.rawValue, deferInputAck: true) { [weak self] reply in
+            if reply.kind == .created, let id = reply.sessionID { try await self?.registerTarget(DroneTarget(kind: .pipe, uuid: id.rawValue)) }
+            try await self?.send(reply, on: connectionID)
         }
     }
 
@@ -796,6 +800,7 @@ private extension DroneWorkerService {
         if requiresSync(for: body) { _ = try await syncEngine.requireSynced(for: body) }
         let created = try await terminals.create(body, pairingID: pairingID, idempotencyKey: idempotencyKey)
         onAudit?("terminal.accepted")
+        try registerTarget(DroneTarget(kind: .term, uuid: created.sessionID.rawValue))
         try await send(DroneEnvelope(kind: .created, requestID: requestID, sessionID: created.sessionID, idempotencyKey: idempotencyKey), on: connectionID)
     }
 
@@ -1045,6 +1050,7 @@ private extension DroneWorkerService {
                 workingDirectory: workingDirectory, harvestSpec: body.harvest, scrubber: spawnEnv.scrubber
             )
             entry.monitorTask = startAgentMonitor(sessionID: sessionID, grant: grant)
+            try registerTarget(DroneTarget(kind: .agent, uuid: sessionID.rawValue))
             agentSessions[sessionID] = entry
             agentCreates[createKey] = AgentCreateEntry(body: body, sessionID: sessionID, storedAt: now)
             onAudit?("agent.accepted")

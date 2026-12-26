@@ -2,6 +2,29 @@ import Darwin
 import Foundation
 
 extension DroneCLI {
+    func runTargetCommand(_ command: String, arguments: [String], client: DroneControlClient) throws {
+        if arguments.contains("--help") || arguments.contains("-h") {
+            let usage = ["sessions": "", "describe": " TARGET", "label": " TARGET LABEL", "resolve": " TARGET..."]
+            print("drone " + command + (usage[command] ?? "") + " [--json] [--quiet]")
+            return
+        }
+        let quiet = arguments.contains("--quiet") || arguments.contains("-q")
+        let args = arguments.filter { !["--quiet", "-q", "--json"].contains($0) }
+        let method: String
+        let params: [String: DroneJSON]
+        switch command {
+        case "sessions" where args.isEmpty: method = "target.list"; params = [:]
+        case "describe" where args.count == 1: method = "target.describe"; params = ["target": .string(args[0])]
+        case "label" where args.count == 2: method = "target.label"; params = ["target": .string(args[0]), "label": .string(args[1])]
+        case "resolve" where !args.isEmpty: method = "target.resolve"; params = ["targets": .array(args.map(DroneJSON.string))]
+        default: throw DroneCLIUsageError.unexpectedArguments
+        }
+        try client.callV2(method: method, params: params) { result in
+            guard !quiet else { return }
+            if !arguments.contains("--json"), let text = result.text { print(text) } else { try Self.printJSON(result, pretty: isatty(STDOUT_FILENO) != 0) }
+        }
+    }
+
     func runAPI(_ arguments: [String], client: DroneControlClient) throws {
         let args = arguments.filter { $0 != "--json" && $0 != "--quiet" && $0 != "-q" }
         let quiet = arguments.contains("--quiet") || arguments.contains("-q")

@@ -9,6 +9,14 @@ struct DroneTarget: Codable, Equatable, Sendable {
 }
 
 enum DroneTargetResolution {
+    static func load(from url: URL) throws -> [DroneTarget] {
+        guard let data = try DroneFileSystem.readPrivateRegularFile(at: url, maxBytes: 1_048_576) else { return [] }
+        let targets = try JSONDecoder().decode([DroneTarget].self, from: data)
+        guard targets.count <= 1024, Set(targets.map(\.id)).count == targets.count,
+              targets.allSatisfy({ ($0.label?.utf8.count ?? 0) <= 128 }) else { throw DroneWorkerError.invalidResponse }
+        return targets
+    }
+
     static func resolve(_ selectors: [String], among targets: [DroneTarget]) throws -> [DroneTarget] {
         try selectors.map { selector in
             let lowercase = selector.lowercased()
