@@ -571,16 +571,18 @@ struct DroneFleetTelemetry: Codable, Equatable, Sendable {
 struct DroneHeartbeatBody: Codable, Equatable, Sendable {
     let status: DroneMachineStatus
     let activeJobId: String?
+    var restarting: Bool?
     var telemetry: DroneFleetTelemetry?
 
     enum CodingKeys: String, CodingKey {
-        case status, telemetry
+        case status, telemetry, restarting
         case activeJobId = "active_job_id"
     }
 
-    init(status: DroneMachineStatus, activeJobId: String? = nil, telemetry: DroneFleetTelemetry? = nil) {
+    init(status: DroneMachineStatus, activeJobId: String? = nil, telemetry: DroneFleetTelemetry? = nil, restarting: Bool? = nil) {
         self.telemetry = telemetry
         self.status = status
+        self.restarting = restarting
         self.activeJobId = activeJobId
     }
 
