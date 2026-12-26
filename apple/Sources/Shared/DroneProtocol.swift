@@ -27,6 +27,7 @@ enum DroneProtocol {
         terminalCompressionCapability,
         terminalAttachSnapshotCapability,
         "status.v1",
+        "programResume.v1",
         toolsV1Capability,
         toolsV2Capability,
         "binary.v1",
@@ -220,6 +221,7 @@ enum DroneMessageKind: String, Codable, Sendable {
     case activity
     case activityReport
     case terminalStatus
+    case resumeRecords, resumeRecordsResult
     case workingDirectory
     case workingDirectoryReport
     case ack
@@ -275,6 +277,8 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case attached(DroneAttachedBody)
         case input(DroneInputBody)
         case fastCommand(DroneFastCommandBody)
+        case resumeRecords(offset: Int)
+        case resumeRecordsResult(DroneResumeRecordsPage)
         case programStatus(DroneProgramStatusSnapshot)
         case activityReport(DroneActivityBody)
         case workingDirectoryReport(DroneWorkingDirectoryBody)
@@ -357,6 +361,8 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
             body = .attach(try container.decode(DroneAttachBody.self, forKey: .body))
         case .input: body = .input(try container.decode(DroneInputBody.self, forKey: .body))
         case .fastCommand: body = .fastCommand(try container.decode(DroneFastCommandBody.self, forKey: .body))
+        case .resumeRecords: body = .resumeRecords(offset: try container.decode(Int.self, forKey: .body))
+        case .resumeRecordsResult: body = .resumeRecordsResult(try container.decode(DroneResumeRecordsPage.self, forKey: .body))
         case .terminalStatus: body = .programStatus(try container.decode(DroneProgramStatusSnapshot.self, forKey: .body))
         case .attached, .reconnected:
             if !container.contains(.body) || (try? container.decode([String: String].self, forKey: .body))?.isEmpty == true {
@@ -425,6 +431,8 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case .attached(let value): try container.encode(value, forKey: .body)
         case .input(let value): try container.encode(value, forKey: .body)
         case .fastCommand(let value): try container.encode(value, forKey: .body)
+        case .resumeRecords(let offset): try container.encode(offset, forKey: .body)
+        case .resumeRecordsResult(let page): try container.encode(page, forKey: .body)
         case .programStatus(let value): try container.encode(value, forKey: .body)
         case .activityReport(let value): try container.encode(value, forKey: .body)
         case .workingDirectoryReport(let value): try container.encode(value, forKey: .body)
@@ -463,11 +471,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
             throw DroneProtocolError.unsupportedVersion
         }
         guard kind.isTool || lease == nil else { throw DroneProtocolError.malformedMessage }
-        if let idempotencyKey {
-            guard Self.isValidIdempotencyKey(idempotencyKey) else {
-                throw DroneProtocolError.invalidIdentifier
-            }
-        }
+        if let idempotencyKey, !Self.isValidIdempotencyKey(idempotencyKey) { throw DroneProtocolError.invalidIdentifier }
 
         switch kind {
         case .create:
@@ -524,6 +528,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
             guard case .empty = body, idempotencyKey == nil else {
                 throw DroneProtocolError.malformedMessage
             }
+        case .resumeRecords, .resumeRecordsResult: try validateResumeQuery()
         case .terminalStatus, .attached, .reconnected:
             try validateTerminalSnapshot()
         case .detached, .closed, .cancelled, .ack:
