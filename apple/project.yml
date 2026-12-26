@@ -208,6 +208,7 @@ targets:
     productName: Pilot
     sources:
       - Sources/Pilot
+      - Sources/PilotRoute/RouteShell.swift
       - Sources/DroneSupport/DroneVersion.swift
       - Sources/DroneSupport/DroneControlV2.swift
       - Sources/DroneSupport/DroneControlChannel.swift
@@ -240,6 +241,12 @@ targets:
     dependencies:
       - target: PilotWidgets
         embed: true
+      - target: PilotRoute
+        link: false
+        embed: true
+        copy:
+          destination: wrapper
+          subpath: Contents/Helpers
       - package: GhosttyKit
       - target: ChromiumKit
         embed: false
@@ -716,6 +723,24 @@ targets:
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.developer-tools
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Drone connects to Pilot on your local network to run work on this Mac."
         ENABLE_HARDENED_RUNTIME: true
+      configs:
+        Release:
+          ARCHS: "arm64 x86_64"
+          ONLY_ACTIVE_ARCH: false
+
+  PilotRoute:
+    type: tool
+    platform: macOS
+    productName: pilot-route
+    sources:
+      - Sources/PilotRoute
+    settings:
+      base:
+        PRODUCT_NAME: pilot-route
+        PRODUCT_BUNDLE_IDENTIFIER: app.blau.pilot.route
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/PilotRoute/RouteSignals.h
+        ENABLE_HARDENED_RUNTIME: true
+        SKIP_INSTALL: true
       configs:
         Release:
           ARCHS: "arm64 x86_64"
