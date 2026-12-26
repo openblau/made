@@ -469,6 +469,28 @@ enum DroneControlCodec {
     }
 }
 
+/// Shuts down a blocking subscription read while its owning queue retains the file descriptor.
+final class DroneControlSubscriptionLifetime: @unchecked Sendable {
+    private let lock = NSLock()
+    private var descriptor: Int32?
+    private var cancelled = false
+
+    func register(_ fd: Int32) throws {
+        try lock.withLock {
+            guard !cancelled else { throw CancellationError() }
+            descriptor = fd
+        }
+    }
+
+    func unregister() { lock.withLock { descriptor = nil } }
+    func cancel() {
+        lock.withLock {
+            cancelled = true
+            if let descriptor { _ = shutdown(descriptor, SHUT_RDWR) }
+        }
+    }
+}
+
 struct DroneControlClient {
     let paths: DronePaths
     var timeout: TimeInterval = 1
@@ -526,9 +548,10 @@ struct DroneControlClient {
         return decoded
     }
 
-    func callV2(method: String, params: [String: DroneJSON], streaming: Bool = false, deadline: Date? = nil, receive: (DroneJSON) throws -> Void) throws {
+    func callV2(method: String, params: [String: DroneJSON], streaming: Bool = false, deadline: Date? = nil, lifetime: DroneControlSubscriptionLifetime? = nil, receive: (DroneJSON) throws -> Void) throws {
         let descriptor = try connectSocket()
-        defer { _ = Darwin.close(descriptor) }
+        defer { lifetime?.unregister(); _ = Darwin.close(descriptor) }
+        try lifetime?.register(descriptor)
         if streaming || method == "job.wait" {
             var noTimeout = timeval()
             guard setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO, &noTimeout, socklen_t(MemoryLayout<timeval>.size)) == 0 else { throw DroneWorkerError.operationFailed }
@@ -567,6 +590,20 @@ struct DroneControlClient {
             if size < 0 && errno == EINTR { continue }
             guard size > 0 else { throw DroneWorkerError.invalidResponse }
             pending.append(contentsOf: buffer.prefix(size))
+        }
+    }
+
+    func events(topics: [String]) -> AsyncThrowingStream<Void, Error> {
+        AsyncThrowingStream(bufferingPolicy: .bufferingNewest(1)) { continuation in
+            let lifetime = DroneControlSubscriptionLifetime()
+            continuation.onTermination = { _ in lifetime.cancel() }
+            DispatchQueue.global(qos: .utility).async {
+                do {
+                    try self.callV2(method: "events.subscribe", params: ["topics": .array(topics.map(DroneJSON.string))],
+                                    streaming: true, lifetime: lifetime) { _ in continuation.yield(()) }
+                    continuation.finish()
+                } catch { continuation.finish(throwing: error) }
+            }
         }
     }
 
