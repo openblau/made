@@ -24,6 +24,7 @@ enum DroneProtocol {
     static let heartbeatIntervalSeconds: TimeInterval = 10
     static let heartbeatTimeoutSeconds: TimeInterval = 30
     static let fleetCapability = "fleet.v1"
+    static let muxCapability = "mux.v1"
     static let sessionResumeCapability = "sessionResume.v1"
     static let keepaliveCapability = "keepalive.v1"
     static let leasesCapability = "leases.v1"
@@ -41,6 +42,7 @@ enum DroneProtocol {
         "leases.v1",
         keepaliveCapability,
         sessionResumeCapability,
+        muxCapability,
         "pipe.v1",
         "pipe.v2",
     ]
@@ -822,7 +824,7 @@ enum DroneProtocolCodec {
         switch (envelope.kind, envelope.body) {
         case (.output, .output(let body)):
             guard let sessionID = envelope.sessionID else { return nil }
-            var out = Data(capacity: 36 + body.data.count)
+            var out = Data(capacity: (body.offset == nil ? 36 : 44) + body.data.count)
             out.append(binaryFrameMagic)
             out.append(BinaryKind.output.rawValue)
             out.append(body.isFinal ? 1 : 0)

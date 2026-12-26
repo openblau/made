@@ -354,11 +354,11 @@ final class DroneLANTransport: @unchecked Sendable {
             return
         }
         state.pendingSeals += 1
-        processor.seal(envelope) { [weak self, weak state] result in
+        processor.enqueue(envelope) { [weak self, weak state] result, final, drained in
             guard let self, let state, !state.closed else { return }
-            state.pendingSeals -= 1
+            if final { state.pendingSeals -= 1 }
             switch result {
-            case .success(let record): self.sendRecord(record, state: state, tracksProgress: envelope.kind != .heartbeat)
+            case .success(let record): self.sendRecord(record, state: state, tracksProgress: envelope.kind != .heartbeat, drained: drained)
             case .failure: self.close(state, failure: .protocolViolation)
             }
         }
@@ -976,7 +976,7 @@ private extension DroneLANTransport {
         timer.resume()
     }
 
-    private func sendRecord(_ record: Data, state: ConnectionState, tracksProgress: Bool = false, endSession: Bool = false) {
+    private func sendRecord(_ record: Data, state: ConnectionState, tracksProgress: Bool = false, endSession: Bool = false, drained: (@Sendable () -> Void)? = nil) {
         guard !record.isEmpty, record.count <= DroneLimits.maxFrameBytes else {
             close(state, failure: .protocolViolation)
             return
@@ -989,8 +989,9 @@ private extension DroneLANTransport {
                 self.close(state, failure: nil)
             } else if error != nil {
                 self.close(state, failure: .disconnected)
-            } else if tracksProgress {
-                state.lastValidRecord = .now
+            } else {
+                if tracksProgress { state.lastValidRecord = .now }
+                drained?()
             }
         }
         state.connection.batch {

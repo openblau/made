@@ -32,7 +32,8 @@ final class DronePendingInitiator {
                 sendNonce: opened.keys.initiatorToResponderBaseNonce,
                 receiveKey: opened.keys.responderToInitiatorKey,
                 receiveNonce: opened.keys.responderToInitiatorBaseNonce,
-                usesBinaryFraming: usesBinary
+                usesBinaryFraming: usesBinary,
+                usesMux: offeredHello.capabilities.contains(DroneProtocol.muxCapability) && hello.capabilities.contains(DroneProtocol.muxCapability)
             ),
             hello
         )
@@ -134,7 +135,8 @@ enum DroneHandshake {
                 sendNonce: responded.keys.responderToInitiatorBaseNonce,
                 receiveKey: responded.keys.initiatorToResponderKey,
                 receiveNonce: responded.keys.initiatorToResponderBaseNonce,
-                usesBinaryFraming: negotiatedCapabilities.contains("binary.v1")
+                usesBinaryFraming: negotiatedCapabilities.contains("binary.v1"),
+                usesMux: negotiatedCapabilities.contains(DroneProtocol.muxCapability)
             ),
             responded.message,
             peerHello,
@@ -149,6 +151,7 @@ struct DroneSecureChannel {
     private let receiveKey: SymmetricKey
     private let receiveNonce: Data
     private let coders = DroneProtocolCodec.LockedCoders()
+    fileprivate let usesMux: Bool
     private let usesBinaryFraming: Bool
     private var outboundCounter: UInt64 = 0
     private var replay = ReplayWindow(size: 4_096)
@@ -158,18 +161,27 @@ struct DroneSecureChannel {
         sendNonce: Data,
         receiveKey: SymmetricKey,
         receiveNonce: Data,
-        usesBinaryFraming: Bool = false
+        usesBinaryFraming: Bool = false,
+        usesMux: Bool = false
     ) {
         self.sendKey = sendKey
         self.sendNonce = sendNonce
         self.receiveKey = receiveKey
         self.receiveNonce = receiveNonce
         self.usesBinaryFraming = usesBinaryFraming
+        self.usesMux = usesMux
     }
 
     mutating func seal(_ envelope: DroneEnvelope) throws -> Data {
+        try sealPayload(encode(envelope))
+    }
+
+    fileprivate func encode(_ envelope: DroneEnvelope) throws -> Data {
+        try DroneProtocolCodec.encodeNegotiated(envelope, allowBinary: usesBinaryFraming, coders: coders)
+    }
+
+    fileprivate mutating func sealPayload(_ plaintext: Data) throws -> Data {
         guard outboundCounter != UInt64.max else { throw DroneProtocolError.rejectedRecord }
-        let plaintext = try DroneProtocolCodec.encodeNegotiated(envelope, allowBinary: usesBinaryFraming, coders: coders)
         let packet = try PacketCodec.seal(
             type: .reliableControl,
             counter: outboundCounter,
@@ -185,6 +197,14 @@ struct DroneSecureChannel {
     }
 
     mutating func open(_ packet: Data) throws -> DroneEnvelope {
+        try decode(openPayload(packet))
+    }
+
+    fileprivate func decode(_ plaintext: Data) throws -> DroneEnvelope {
+        try DroneProtocolCodec.decodeNegotiated(plaintext, allowBinary: usesBinaryFraming, coders: coders)
+    }
+
+    fileprivate mutating func openPayload(_ packet: Data) throws -> Data {
         guard packet.count <= DroneLimits.maxFrameBytes else {
             throw DroneProtocolError.messageTooLarge
         }
@@ -194,7 +214,7 @@ struct DroneSecureChannel {
         }
         let plaintext = try PacketCodec.openParsed(packet, counter: header.counter, key: receiveKey, baseNonce: receiveNonce)
         guard replay.accept(header.counter) else { throw DroneProtocolError.rejectedRecord }
-        return try DroneProtocolCodec.decodeNegotiated(plaintext, allowBinary: usesBinaryFraming, coders: coders)
+        return plaintext
     }
 }
 
@@ -204,6 +224,9 @@ final class DroneRecordProcessor: @unchecked Sendable {
     private var channel: DroneSecureChannel
     private let queue = DispatchQueue(label: "app.blau.drone.records", qos: .userInitiated)
     private let lifecycle: DispatchQueue
+    private var scheduler = DroneMuxScheduler()
+    private var assembler = DroneMuxAssembler()
+    private var sending = false
 
     init(_ channel: DroneSecureChannel, lifecycle: DispatchQueue) {
         self.channel = channel
@@ -217,10 +240,161 @@ final class DroneRecordProcessor: @unchecked Sendable {
         }
     }
 
+    func enqueue(_ envelope: DroneEnvelope, deliver: @escaping DroneMuxScheduler.Delivery) {
+        queue.async {
+            do {
+                try self.scheduler.enqueue(envelope, bytes: self.channel.encode(envelope), deliver: deliver)
+                self.sendNext()
+            } catch {
+                self.lifecycle.async { deliver(.failure(error), true, {}) }
+            }
+        }
+    }
+
+    private func sendNext() {
+        guard !sending, let next = scheduler.next(fragment: channel.usesMux) else { return }
+        sending = true
+        let record = Result { try channel.sealPayload(next.bytes) }
+        lifecycle.async {
+            next.deliver(record, next.final) { [weak self] in
+                guard let self else { return }
+                self.queue.async { self.sending = false; self.sendNext() }
+            }
+        }
+    }
+
     func open(_ records: [Data], completion: @escaping @Sendable (Result<[DroneEnvelope], any Error>) -> Void) {
         queue.async {
-            let result = Result { try records.map { try self.channel.open($0) } }
+            let result = Result { try records.compactMap { record -> DroneEnvelope? in
+                let bytes = try self.channel.openPayload(record)
+                if self.channel.usesMux, bytes.first == DroneMuxScheduler.marker {
+                    guard let assembled = try self.assembler.append(bytes) else { return nil }
+                    return try self.channel.decode(assembled)
+                }
+                return try self.channel.decode(bytes)
+            } }
             self.lifecycle.async { completion(result) }
         }
+    }
+}
+
+/// Each stream exposes only its oldest message to priority selection.
+/// A wire credit returns after Network.framework processes the current record.
+struct DroneMuxScheduler {
+    static let marker: UInt8 = 0xD3
+    static let quantum = 16 * 1_024
+    static let maximumBufferedBytes = 16 * 1_024 * 1_024
+    static let metadataBytes = 25
+
+    typealias Delivery = @Sendable (Result<Data, any Error>, Bool, @escaping @Sendable () -> Void) -> Void
+    struct Piece { let bytes: Data; let final: Bool; let deliver: Delivery }
+
+    private final class Message {
+        let id = UUID()
+        let stream: UUID
+        let tier: UInt8
+        let bytes: Data
+        let deliver: Delivery
+        var offset = 0
+
+        init(_ envelope: DroneEnvelope, bytes: Data, deliver: @escaping Delivery) {
+            stream = envelope.sessionID?.rawValue ?? envelope.requestID ?? id
+            switch envelope.kind {
+            case .heartbeat, .sessionEnd, .cancel, .close, .toolCancel, .acknowledge, .ack, .toolSyncChunkAck: tier = 0
+            case .resize, .fastCommand: tier = 1
+            case .input: if case .input(let input) = envelope.body, input.offset != nil { tier = 3 } else { tier = 1 }
+            case .toolReadResult, .toolSync, .benchmarkProbe: tier = 3
+            default: tier = 2
+            }
+            self.bytes = bytes
+            self.deliver = deliver
+        }
+    }
+
+    private var streams: [UUID: [Message]] = [:]
+    private var order: [UUID] = []
+    private var bufferedBytes = 0
+
+    mutating func enqueue(_ envelope: DroneEnvelope, bytes: Data, deliver: @escaping Delivery) throws {
+        guard bytes.count <= DroneLimits.maxEnvelopeBytes, bufferedBytes + bytes.count <= Self.maximumBufferedBytes else {
+            throw DroneProtocolError.resourceLimit
+        }
+        let message = Message(envelope, bytes: bytes, deliver: deliver)
+        if streams[message.stream] == nil { order.append(message.stream) }
+        streams[message.stream, default: []].append(message)
+        bufferedBytes += bytes.count
+    }
+
+    mutating func next(fragment: Bool) -> Piece? {
+        guard let index = order.indices.min(by: {
+            (streams[order[$0]]?.first?.tier ?? .max) < (streams[order[$1]]?.first?.tier ?? .max)
+        }) else { return nil }
+        let stream = order.remove(at: index)
+        guard let message = streams[stream]?.first else { return nil }
+        let bytes: Data
+        if fragment, message.bytes.count > Self.quantum {
+            let end = min(message.bytes.count, message.offset + Self.quantum)
+            var packet = Data(capacity: Self.metadataBytes + end - message.offset)
+            packet.append(Self.marker)
+            withUnsafeBytes(of: message.id.uuid) { packet.append(contentsOf: $0) }
+            withUnsafeBytes(of: UInt32(message.bytes.count).bigEndian) { packet.append(contentsOf: $0) }
+            withUnsafeBytes(of: UInt32(message.offset).bigEndian) { packet.append(contentsOf: $0) }
+            packet.append(message.bytes[message.offset ..< end])
+            message.offset = end
+            bytes = packet
+        } else {
+            bytes = message.bytes
+            message.offset = bytes.count
+        }
+        let final = message.offset == message.bytes.count
+        if final {
+            streams[stream]?.removeFirst()
+            bufferedBytes -= message.bytes.count
+        }
+        if streams[stream]?.isEmpty == false {
+            order.append(stream)
+        } else {
+            streams.removeValue(forKey: stream)
+        }
+        return Piece(bytes: bytes, final: final, deliver: message.deliver)
+    }
+}
+
+private struct DroneMuxAssembler {
+    private final class Partial {
+        let total: Int
+        var bytes: Data
+        init(total: Int) { self.total = total; bytes = Data(capacity: total) }
+    }
+
+    private var messages: [UUID: Partial] = [:]
+    private var reservedBytes = 0
+
+    mutating func append(_ frame: Data) throws -> Data? {
+        let header = DroneMuxScheduler.metadataBytes
+        guard frame.count > header, frame.count <= header + DroneMuxScheduler.quantum else { throw DroneProtocolError.malformedMessage }
+        let (id, total, offset) = frame.withUnsafeBytes { bytes in
+            (UUID(uuid: bytes.loadUnaligned(fromByteOffset: 1, as: uuid_t.self)),
+             Int(UInt32(bigEndian: bytes.loadUnaligned(fromByteOffset: 17, as: UInt32.self))),
+             Int(UInt32(bigEndian: bytes.loadUnaligned(fromByteOffset: 21, as: UInt32.self))))
+        }
+        guard total > DroneMuxScheduler.quantum, total <= DroneLimits.maxEnvelopeBytes,
+              offset + frame.count - header <= total else { throw DroneProtocolError.malformedMessage }
+        let partial: Partial
+        if let existing = messages[id] {
+            partial = existing
+        } else {
+            guard offset == 0, messages.count < 256,
+                  reservedBytes + total <= DroneMuxScheduler.maximumBufferedBytes else { throw DroneProtocolError.resourceLimit }
+            partial = Partial(total: total)
+            messages[id] = partial
+            reservedBytes += total
+        }
+        guard partial.total == total, partial.bytes.count == offset else { throw DroneProtocolError.malformedMessage }
+        partial.bytes.append(frame.dropFirst(header))
+        guard partial.bytes.count == total else { return nil }
+        messages.removeValue(forKey: id)
+        reservedBytes -= total
+        return partial.bytes
     }
 }
