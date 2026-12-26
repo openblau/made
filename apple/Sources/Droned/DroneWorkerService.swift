@@ -1063,6 +1063,17 @@ private extension DroneWorkerService {
 // MARK: - Detached Agent Harness Jobs & Harvest
 
 extension DroneWorkerService {
+    func refreshTelemetry() async {
+        let host = await telemetrySampler.sample()
+        let activity = await activitySummary()
+        telemetry = DroneFleetTelemetry(cpuFraction: host.cpu, memoryFraction: host.memory, availableMemoryBytes: host.availableMemory,
+                                       workspaceFreeBytes: host.workspaceFree, stateFreeBytes: host.stateFree, thermalState: host.thermal,
+                                       onACPower: host.onACPower, activeJobs: activity.runningJobs, activeAgentJobs: agentSessions.values.count { !$0.finalized },
+                                       maxAgentSlots: maxAgentSlots, liveTerminals: activity.liveTerminals, attachedTerminals: activity.attachedTerminals,
+                                       activePipes: await pipes.activeCount, recentOutput: activity.recentOutput)
+        await eventBus.publish("host.telemetry", target: nil, owner: nil, payload: .object([:]))
+    }
+
     func handleAgentCreate(
         _ body: DroneCreateBody, requestID: UUID?, idempotencyKey: String,
         connectionID: DroneConnectionID, pairingID: UUID
@@ -1434,16 +1445,6 @@ extension DroneWorkerService {
 // MARK: - Machine Heartbeat, Terminal Pumps & Helpers
 
 private extension DroneWorkerService {
-    func refreshTelemetry() async {
-        let host = await telemetrySampler.sample()
-        let activity = await activitySummary()
-        telemetry = DroneFleetTelemetry(cpuFraction: host.cpu, memoryFraction: host.memory, availableMemoryBytes: host.availableMemory,
-                                       workspaceFreeBytes: host.workspaceFree, stateFreeBytes: host.stateFree, thermalState: host.thermal,
-                                       onACPower: host.onACPower, activeJobs: activity.runningJobs, activeAgentJobs: agentSessions.values.count { !$0.finalized },
-                                       maxAgentSlots: maxAgentSlots, liveTerminals: activity.liveTerminals, attachedTerminals: activity.attachedTerminals,
-                                       activePipes: await pipes.activeCount, recentOutput: activity.recentOutput)
-        await eventBus.publish("host.telemetry", target: nil, owner: nil, payload: .object([:]))
-    }
 
     func resizeInOrder(
         _ body: DroneResizeBody, requestID: UUID?, sessionID: DroneSessionID,

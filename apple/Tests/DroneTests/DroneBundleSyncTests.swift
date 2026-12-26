@@ -8,7 +8,7 @@ struct DroneBundleSyncTests {
     // MARK: - Smoke #2: Full Bundle Sync
 
     @Test func adoptedProcessesKeepIndependentReservationsWhileDraining() throws {
-        let gate = try DroneMachineStateGate(maximumOperations: 2)
+        let gate = DroneMachineStateGate(maximumOperations: 2)
         _ = gate.drain()
         try gate.adoptExistingJob(jobId: "restored-one", workspaceId: "checkout-one")
         try gate.adoptExistingJob(jobId: "restored-two", workspaceId: "checkout-two")
