@@ -35,6 +35,8 @@ final class DroneStore {
     private(set) var persistenceError: String?
     private(set) var machineStatuses: [UUID: DroneMachineStatus] = [:]
     private(set) var activeJobIDs: [UUID: String] = [:]
+    private(set) var benchmarkingIDs: Set<UUID> = []
+    @ObservationIgnored private var benchmarkTasks: [UUID: (token: UUID, task: Task<DroneThroughputBenchmarkResult, Error>)] = [:]
     private(set) var benchmarks: [UUID: DroneThroughputBenchmarkResult] = [:]
     private(set) var worktreeRecords: [String: DroneWorktreeRecord] = [:]
     private(set) var worktreeRecoveryError: String?
@@ -443,7 +445,7 @@ final class DroneStore {
         )
     }
 
-    private func add(
+    func add(
         name: String,
         endpoints: [DroneEndpoint],
         discoveryID: String?,
@@ -880,6 +882,12 @@ extension DroneStore {
         if let cached = await cachedBenchmark(for: droneID) {
             return cached
         }
+        if let rtt = supervisors[droneID]?.connection?.routeSnapshot?.lastRTTMilliseconds,
+           rtt >= DroneLinkClassifier.localLatencyCeilingMs {
+            let passive = DroneThroughputBenchmarkResult(latencyMs: rtt, throughputMbps: 0, measuredAt: date())
+            try await recordBenchmark(passive, for: droneID)
+            return passive
+        }
         guard refreshIfNeeded,
               supervisors[droneID]?.connection != nil,
               states[droneID]?.isConnected == true
@@ -916,10 +924,28 @@ extension DroneStore {
         probeBytes: Int? = nil,
         chunkBytes: Int? = nil
     ) async throws -> DroneThroughputBenchmarkResult {
+        if let active = benchmarkTasks[droneID] { return try await active.task.value }
+        let token = UUID()
+        let task = Task { try await measureBenchmark(for: droneID, probeBytes: probeBytes, chunkBytes: chunkBytes) }
+        benchmarkTasks[droneID] = (token, task)
+        benchmarkingIDs.insert(droneID)
+        defer {
+            if benchmarkTasks[droneID]?.token == token {
+                benchmarkTasks.removeValue(forKey: droneID)
+                benchmarkingIDs.remove(droneID)
+            }
+        }
+        return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+    }
+
+    private func measureBenchmark(
+        for droneID: UUID, probeBytes: Int?, chunkBytes: Int?
+    ) async throws -> DroneThroughputBenchmarkResult {
         guard let supervisor = supervisors[droneID], states[droneID]?.isConnected == true else {
             throw DroneFleetOffloadError.droneNotConnected(droneID)
         }
         let startGeneration = supervisor.currentGeneration
+        let startRoute = benchmarkKey(for: droneID)
         await flushPendingBenchmarkInvalidation(for: droneID)
 
         let result = try await benchmarker.runOverEnvelope(
@@ -931,10 +957,9 @@ extension DroneStore {
         }
 
         // Discard results if the Drone disconnected or reconnected while the probe ran.
-        guard supervisors[droneID]?.currentGeneration == startGeneration,
+        guard supervisors[droneID]?.currentGeneration == startGeneration, benchmarkKey(for: droneID) == startRoute,
               states[droneID]?.isConnected == true
         else {
-            await invalidateBenchmark(for: droneID)
             throw DroneTransportError.disconnected
         }
 
@@ -954,7 +979,7 @@ extension DroneStore {
     ) async -> DroneThroughputBenchmarkResult? {
         await flushPendingBenchmarkInvalidation(for: droneID)
         let referenceNow = now ?? date()
-        let cached = await benchmarkCache.result(for: droneID, now: referenceNow)
+        let cached = await benchmarkCache.result(for: benchmarkKey(for: droneID), now: referenceNow)
         if cached == nil, benchmarks[droneID] != nil {
             benchmarks.removeValue(forKey: droneID)
             benchmarkGenerations.removeValue(forKey: droneID)
@@ -991,6 +1016,7 @@ extension DroneStore {
 
     /// Immediately invalidates cached throughput measurements for `droneID` (e.g., on reconnect).
     func invalidateBenchmark(for droneID: UUID) async {
+        await benchmarkCache.invalidateOnReconnect(droneId: droneID)
         markBenchmarkInvalidatedOnReconnect(for: droneID)
         await flushPendingBenchmarkInvalidation(for: droneID)
     }
@@ -1004,7 +1030,7 @@ extension DroneStore {
     ) async -> DroneBundleCompression {
         await flushPendingBenchmarkInvalidation(for: droneID)
         return await benchmarkCache.bundleCompression(
-            for: droneID,
+            for: benchmarkKey(for: droneID),
             droneAdvertisedCompression: droneAdvertisedCompression,
             now: now ?? date()
         )
@@ -1016,10 +1042,10 @@ extension DroneStore {
         now: Date? = nil
     ) async -> String? {
         await flushPendingBenchmarkInvalidation(for: droneID)
-        return await benchmarkCache.formatDoctorOutput(
-            for: droneID,
-            droneAdvertisedCompression: droneAdvertisedCompression,
-            now: now ?? date()
+        guard let cached = await cachedBenchmark(for: droneID, now: now) else { return nil }
+        return DroneBenchmarkCache.formatDoctorOutput(
+            for: cached, droneId: droneID.uuidString,
+            droneAdvertisedCompression: droneAdvertisedCompression
         )
     }
 
@@ -1029,8 +1055,8 @@ extension DroneStore {
         generation: UInt64,
         now: Date
     ) async throws {
-        try await benchmarkCache.store(result, for: droneID, now: now)
-        let stored = await benchmarkCache.result(for: droneID, now: now)
+        try await benchmarkCache.store(result, for: benchmarkKey(for: droneID), now: now)
+        let stored = await benchmarkCache.result(for: benchmarkKey(for: droneID), now: now)
         benchmarks[droneID] = stored
         if stored != nil {
             benchmarkGenerations[droneID] = generation
@@ -1041,7 +1067,14 @@ extension DroneStore {
         try? fleetScheduler.updateBenchmark(droneId: droneID, result: stored)
     }
 
+    private func benchmarkKey(for id: UUID) -> String {
+        guard let route = supervisors[id]?.connection?.routeSnapshot else { return id.uuidString }
+        return id.uuidString + ":" + route.benchmarkFingerprint
+    }
+
     private func markBenchmarkInvalidatedOnReconnect(for droneID: UUID) {
+        benchmarkTasks.removeValue(forKey: droneID)?.task.cancel()
+        benchmarkingIDs.remove(droneID)
         invalidationEpochs[droneID, default: 0] &+= 1
         benchmarks.removeValue(forKey: droneID)
         benchmarkGenerations.removeValue(forKey: droneID)
@@ -1055,7 +1088,7 @@ extension DroneStore {
     private func flushPendingBenchmarkInvalidation(for droneID: UUID) async {
         let targetEpoch = invalidationEpochs[droneID] ?? 0
         guard (appliedInvalidationEpochs[droneID] ?? 0) < targetEpoch else { return }
-        await benchmarkCache.invalidateOnReconnect(droneId: droneID)
+        await benchmarkCache.invalidateOnReconnect(droneId: droneID.uuidString)
         appliedInvalidationEpochs[droneID] = max(appliedInvalidationEpochs[droneID] ?? 0, targetEpoch)
     }
 }
@@ -1442,54 +1475,10 @@ extension DroneStore {
     }
 }
 
-// MARK: - §10 Tailscale & MagicDNS Host Management
-
 extension DroneStore {
-    /// Adds and pairs a Drone addressed by Tailscale IPv4 (`100.64.0.0/10`), Tailscale IPv6
-    /// (`fd7a:115c:a1e0::/48`), MagicDNS hostname, or LAN host over the same Noise TCP path.
-    @discardableResult
-    func addTailscaleHost(
-        _ address: String,
-        port: UInt16? = nil,
-        displayName: String? = nil
-    ) async throws -> UUID {
-        let resolved = try await tailscaleResolver.addHost(
-            address,
-            port: port,
-            displayName: displayName
-        )
-        let trimmed = displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let finalName = trimmed.isEmpty ? resolved.displayText : trimmed
-        do {
-            return try add(name: finalName, endpoints: [resolved.droneEndpoint], discoveryID: nil)
-        } catch {
-            _ = try? await tailscaleResolver.removeHost(host: resolved.host, port: resolved.port)
-            throw error
-        }
-    }
-
     func setTailnetDomain(_ domain: String?) async throws {
         try await tailscaleResolver.setTailnetDomain(domain)
         tailnetDomain = await tailscaleResolver.tailnetDomain
-    }
-
-    func tailscaleHostEntries() async -> [DroneTailscaleHostEntry] {
-        _ = try? await tailscaleResolver.loadSavedHosts()
-        return await tailscaleResolver.entries
-    }
-
-    func resolvedEndpoint(for droneID: UUID) -> DroneResolvedEndpoint? {
-        guard let record = records.first(where: { $0.id == droneID }) else { return nil }
-        for endpoint in record.endpoints {
-            if case .hostPort(let host, let port) = endpoint {
-                return try? DroneTailscaleResolver.resolve(
-                    host: host,
-                    port: port,
-                    tailnetDomain: tailnetDomain
-                )
-            }
-        }
-        return nil
     }
 
     private func loadTailscaleConfiguration() async {

@@ -737,7 +737,8 @@ final class DroneLANTransport: @unchecked Sendable {
                     self.sendLocked(DroneEnvelope(kind: .heartbeat, requestID: id), state: state)
                 } else if let echo = state.pendingEcho, echo.id == id {
                     let duration = echo.sent.duration(to: .now).components
-                    state.lastRTTMilliseconds = Double(duration.seconds) * 1_000 + Double(duration.attoseconds) / 1e15
+                    let sample = Double(duration.seconds) * 1_000 + Double(duration.attoseconds) / 1e15
+                    state.lastRTTMilliseconds = state.lastRTTMilliseconds.map { $0 * 0.8 + sample * 0.2 } ?? sample
                     state.pendingEcho = nil
                     if let snapshot = self.routeSnapshot(for: state.id) { self.publishRouteSnapshotLocked(snapshot, for: state) }
                 }

@@ -939,7 +939,8 @@ actor DroneBenchmarkCache {
     }
 
     func invalidateOnReconnect(droneId: UUID) {
-        entries.removeValue(forKey: droneId.uuidString)
+        let prefix = droneId.uuidString + ":"
+        entries = entries.filter { $0.key != droneId.uuidString && !$0.key.hasPrefix(prefix) }
     }
 
     func invalidateAll() {

@@ -362,8 +362,18 @@ struct DroneTransportRouteSnapshot: Codable, Equatable, Hashable, Sendable {
         self.capturedAt = capturedAt
     }
 
+    var benchmarkFingerprint: String {
+        let fields = [
+            interfaceType.rawValue, interfaceName ?? "", remoteIPFamily.rawValue,
+            String(interfaceMTU ?? 0), usedPeerToPeer ? "p2p" : "routed",
+            isExpensive ? "expensive" : "", isConstrained ? "constrained" : "",
+            tailscalePathHint?.kind.rawValue ?? "", tailscalePathHint?.relayCode ?? ""
+        ]
+        return fields.joined(separator: "/")
+    }
+
     func withTailscalePathHint(_ hint: DroneTailscalePathHint?) -> DroneTransportRouteSnapshot {
-        DroneTransportRouteSnapshot(
+        var updated = DroneTransportRouteSnapshot(
             interfaceType: interfaceType,
             interfaceName: interfaceName,
             isConstrained: isConstrained,
@@ -374,6 +384,8 @@ struct DroneTransportRouteSnapshot: Codable, Equatable, Hashable, Sendable {
             tailscalePathHint: hint,
             capturedAt: capturedAt
         )
+        updated.lastRTTMilliseconds = lastRTTMilliseconds
+        return updated
     }
 
     static func sanitizeInterfaceName(_ raw: String) -> String? {

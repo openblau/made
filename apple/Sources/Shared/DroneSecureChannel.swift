@@ -255,7 +255,7 @@ final class DroneRecordProcessor: @unchecked Sendable {
         guard !sending, let next = scheduler.next(fragment: channel.usesMux) else { return }
         sending = true
         let record = Result { try channel.sealPayload(next.bytes) }
-        lifecycle.async {
+        lifecycle.async { [weak self] in
             next.deliver(record, next.final) { [weak self] in
                 guard let self else { return }
                 self.queue.async { self.sending = false; self.sendNext() }
