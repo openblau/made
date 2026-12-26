@@ -741,7 +741,7 @@ struct DroneBundleSyncTests {
                 #expect(!chunk.isFinalChunk)
                 #expect(ack.chunkIndex == chunk.chunkIndex)
                 if index == 0 {
-                    #expect(throws: DroneWorkspaceSyncError.self) {
+                    await #expect(throws: DroneWorkspaceSyncError.self) {
                         try await engine.receiveChunk(zstdChunks[1], owner: UUID(), leaseWorkspace: workspaceLease, key: transferKey)
                     }
                     guard case .chunkAck(let duplicate) = try await engine.receiveChunk(chunk, owner: owner, leaseWorkspace: workspaceLease, key: transferKey)

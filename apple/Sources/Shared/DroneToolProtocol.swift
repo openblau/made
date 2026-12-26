@@ -1479,3 +1479,12 @@ extension DroneMessageKind {
         }
     }
 }
+
+extension DroneProtocol {
+    static func isWorkerAdvertisedCapability(_ capability: String) -> Bool {
+        if capability == agentCapability { return true }
+        guard capability.hasPrefix(harnessCapabilityPrefix) else { return false }
+        let name = String(capability.dropFirst(harnessCapabilityPrefix.count))
+        return (try? DroneToolValidation.validate(harness: name)) != nil
+    }
+}
