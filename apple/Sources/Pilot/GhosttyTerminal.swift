@@ -62,16 +62,17 @@ class GhosttyMetalView: NSView, CALayerDelegate {
     var currentWorkingDirectory: String { rendersRemote ? "" : pane.currentDirectory }
     let rendersRemote: Bool
     /// The grid Ghostty chose for the current size and font.
-    var onGridSizeChange: ((_ columns: UInt16, _ rows: UInt16) -> Void)?
-    private var reportedGrid: (columns: UInt16, rows: UInt16)?
+    var onGridSizeChange: ((DroneResizeBody) -> Void)?
+    var onRemoteFileDrop: (([URL]) -> Bool)?
+    private var reportedGrid: DroneResizeBody?
     private var markedTextStorage = NSMutableAttributedString()
     private var hasActivePreedit = false
 
     /// `remoteCommand` renders a Drone terminal: it replaces the pane's local
     /// session, and nothing the remote shell reports changes local pane state.
-    init(app: ghostty_app_t, pane: Pane, remoteCommand: String? = nil) {
+    init(app: ghostty_app_t, pane: Pane, remoteCommand: String? = nil, remoteSocket: String? = nil) {
         self.pane = pane
-        rendersRemote = remoteCommand != nil
+        rendersRemote = remoteCommand != nil || remoteSocket != nil
         super.init(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
         wantsLayer = true
         layer?.isOpaque = false
@@ -91,7 +92,9 @@ class GhosttyMetalView: NSView, CALayerDelegate {
         // pid files stale after relaunch. Workspace asks tmux for each pane's
         // root shell pid instead.
         let persistentSessionCommand: String?
-        if let remoteCommand {
+        if remoteSocket != nil {
+            persistentSessionCommand = nil
+        } else if let remoteCommand {
             persistentSessionCommand = remoteCommand
         } else {
             let bootstrap = pane.terminalSession.bootstrap(workingDirectory: persistedDirectory)
@@ -104,7 +107,9 @@ class GhosttyMetalView: NSView, CALayerDelegate {
         // directory to a tmux server that outlives Pilot would leave later
         // pane shells pointing at a deleted ZDOTDIR and skip the user's rc.
         var envVars: [(key: String, value: String)] = []
-        if persistentSessionCommand == nil, let zdotdir = Self.setupOSC7ZdotDir() {
+        if let remoteSocket {
+            envVars = [("PILOT_REMOTE_PTY_SOCKET", remoteSocket)]
+        } else if persistentSessionCommand == nil, let zdotdir = Self.setupOSC7ZdotDir() {
             envVars = [("ZDOTDIR", zdotdir), ("__PILOT_REAL_ZDOTDIR", NSHomeDirectory())]
         }
 
@@ -290,7 +295,10 @@ class GhosttyMetalView: NSView, CALayerDelegate {
 
     private func refreshSurfaceGeometry() {
         guard let surface else { return }
-        applySurfaceStyleIfNeeded(surface: surface)
+        if let screen = window?.screen, let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+            ghostty_surface_set_display_id(surface, number.uint32Value)
+        }
+        if lastReportedSurfaceVisibility != false { applySurfaceStyleIfNeeded(surface: surface) }
         guard isPresentationActive, !isHidden, window != nil else { return }
         guard bounds.width >= 1, bounds.height >= 1 else { return }
 
@@ -305,7 +313,7 @@ class GhosttyMetalView: NSView, CALayerDelegate {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        if let surface { applySurfaceStyleIfNeeded(surface: surface) }
+        if let surface, lastReportedSurfaceVisibility != false { applySurfaceStyleIfNeeded(surface: surface) }
     }
 
     private func applySurfaceStyleIfNeeded(surface: ghostty_surface_t, initial: Bool = false) {
@@ -318,7 +326,6 @@ class GhosttyMetalView: NSView, CALayerDelegate {
         guard changed || (!initial && abs(fontSize - lastAppliedFontSizePoints) > 0.05) else { return }
         guard let updatedConfig = GhosttyRuntime.shared.updatedConfig(fontSize: fontSize, dark: dark) else { return }
         ghostty_surface_update_config(surface, updatedConfig)
-        ghostty_config_free(updatedConfig)
         lastAppliedFontSizePoints = fontSize
         lastAppliedDark = dark
         needsDisplay = true
@@ -395,6 +402,7 @@ class GhosttyMetalView: NSView, CALayerDelegate {
         guard visible != lastReportedSurfaceVisibility else { return }
         lastReportedSurfaceVisibility = visible
         ghostty_surface_set_occlusion(surface, visible)
+        if visible { applySurfaceStyleIfNeeded(surface: surface) }
     }
 
     private func tearDownWindowObservers() {
@@ -525,10 +533,13 @@ class GhosttyMetalView: NSView, CALayerDelegate {
     private func reportGridSize(_ surface: ghostty_surface_t) {
         guard let onGridSizeChange else { return }
         let size = ghostty_surface_size(surface)
-        guard size.columns > 0, size.rows > 0,
-              reportedGrid?.columns != size.columns || reportedGrid?.rows != size.rows else { return }
-        reportedGrid = (size.columns, size.rows)
-        onGridSizeChange(size.columns, size.rows)
+        guard size.columns > 0, size.rows > 0 else { return }
+        let grid = DroneResizeBody(columns: min(size.columns, DroneLimits.maxTerminalColumns),
+                                   rows: min(size.rows, DroneLimits.maxTerminalRows),
+                                   pixelWidth: UInt16(clamping: size.width_px), pixelHeight: UInt16(clamping: size.height_px))
+        guard reportedGrid != grid else { return }
+        reportedGrid = grid
+        onGridSizeChange(grid)
     }
 
     // Text accumulated during keyDown via insertText

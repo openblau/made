@@ -30,6 +30,7 @@ final class Pane: @unchecked Sendable {
 final class GhosttyMetalView {
     var surface: Int?
     static func view(for paneID: UUID) -> GhosttyMetalView? { nil }
+    func viewportText() -> String? { nil }
     func pasteText(_ text: String) {}
     func sendEnter() {}
 }

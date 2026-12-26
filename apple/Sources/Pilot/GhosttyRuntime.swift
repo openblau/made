@@ -171,7 +171,11 @@ final class GhosttyRuntime: @unchecked Sendable {
     private static let displaySizeCache = Mutex<[CGDirectDisplayID: CGSize]>([:])
 
     private(set) var app: ghostty_app_t?
+    private(set) var remoteApp: ghostty_app_t?
+    private var helperDirectory: URL?
     private var baseConfig: ghostty_config_t?
+    private struct StyleKey: Hashable { let tenths: Int; let dark: Bool }
+    private var styleConfigs: [StyleKey: ghostty_config_t] = [:]
     private(set) var baseFontSizePoints: CGFloat = 13.0
     private let surfaceHandlers = Mutex<[UInt: SurfaceHandlers]>([:])
     private let remoteSurfacePolicyStorage = Mutex<any RemoteSurfacePolicy>(DefaultRemoteSurfacePolicy())
@@ -258,6 +262,26 @@ final class GhosttyRuntime: @unchecked Sendable {
             close_surface_cb: { _, _ in }
         )
 
+        // Stock GhosttyKit treats surface.command as a shell command. Use an app
+        // configured for direct argv execution and pass the socket per surface.
+        let helper = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/PilotRemotePTYHelper")
+        if FileManager.default.isExecutableFile(atPath: helper.path), let remoteConfig = ghostty_config_clone(base) {
+            defer { ghostty_config_free(remoteConfig) }
+            var template = Array("/tmp/pilot-ghostty.XXXXXX".utf8CString)
+            if let folder = mkdtemp(&template) {
+                let directory = URL(fileURLWithPath: String(cString: folder), isDirectory: true)
+                helperDirectory = directory
+                let executable = directory.appendingPathComponent("pty")
+                let configFile = directory.appendingPathComponent("config")
+                let overrides = Self.terminalOverrideConfig(dark: initialDark)
+                    + "\ncommand = direct:" + executable.path + "\ninitial-command = direct:" + executable.path + "\nshell-integration = none\n"
+                if symlink(helper.path, executable.path) == 0, (try? Data(overrides.utf8).write(to: configFile)) != nil {
+                    configFile.path.withCString { ghostty_config_load_file(remoteConfig, $0) }
+                    ghostty_config_finalize(remoteConfig)
+                    remoteApp = ghostty_app_new(&runtime_cfg, remoteConfig)
+                }
+            }
+        }
         guard let ghosttyApp = ghostty_app_new(&runtime_cfg, cfg) else { return }
         self.app = ghosttyApp
 
@@ -370,6 +394,7 @@ final class GhosttyRuntime: @unchecked Sendable {
     func tick() {
         guard let app else { return }
         ghostty_app_tick(app)
+        if let remoteApp { ghostty_app_tick(remoteApp) }
     }
 
     func terminalFontSize(for screen: NSScreen?) -> CGFloat {
@@ -377,6 +402,8 @@ final class GhosttyRuntime: @unchecked Sendable {
     }
 
     func updatedConfig(fontSize: CGFloat, dark: Bool) -> ghostty_config_t? {
+        let key = StyleKey(tenths: Int((fontSize * 10).rounded()), dark: dark)
+        if let cached = styleConfigs[key] { return cached }
         guard let baseConfig, let updatedConfig = ghostty_config_clone(baseConfig) else { return nil }
 
         let size = String(format: "%.2f", fontSize)
@@ -390,6 +417,8 @@ final class GhosttyRuntime: @unchecked Sendable {
         defer { try? FileManager.default.removeItem(atPath: overridePath) }
         overridePath.withCString { ghostty_config_load_file(updatedConfig, $0) }
         ghostty_config_finalize(updatedConfig)
+        if styleConfigs.count >= 64, let old = styleConfigs.keys.first, let evicted = styleConfigs.removeValue(forKey: old) { ghostty_config_free(evicted) }
+        styleConfigs[key] = updatedConfig
         return updatedConfig
     }
 
@@ -752,6 +781,9 @@ final class GhosttyRuntime: @unchecked Sendable {
     }
 
     deinit {
+        if let remoteApp { ghostty_app_free(remoteApp) }
+        if let helperDirectory { try? FileManager.default.removeItem(at: helperDirectory) }
+        for cached in styleConfigs.values { ghostty_config_free(cached) }
         if let app { ghostty_app_free(app) }
         if let baseConfig { ghostty_config_free(baseConfig) }
     }

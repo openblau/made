@@ -357,7 +357,7 @@ extension DroneWorkerProof {
         expect(sizeRequested, "encrypted stty input failed")
         var reportedSize = ""
         for _ in 0..<400 {
-            reportedSize = terminalSession.visibleContents() ?? ""
+            reportedSize = await terminalSession.visibleContents() ?? ""
             if reportedSize.contains("43 132") { break }
             try await Task.sleep(for: .milliseconds(25))
         }

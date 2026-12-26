@@ -312,7 +312,7 @@ extension DronePipe {
 
     /// Joins the program to a local one until either of them ends. With
     /// `waitsForRemote`, only the program on the Drone decides that.
-    func join(_ bridge: DroneTerminalBridge, waitsForRemote: Bool = false, maximumOutput: Int = .max) async throws {
+    func join(_ bridge: DroneSocketBridge, waitsForRemote: Bool = false, maximumOutput: Int = .max) async throws {
         defer { bridge.close() }
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask {

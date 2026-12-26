@@ -33,6 +33,7 @@ final class DronePendingInitiator {
                 receiveKey: opened.keys.responderToInitiatorKey,
                 receiveNonce: opened.keys.responderToInitiatorBaseNonce,
                 usesBinaryFraming: usesBinary,
+                compressTerminal: offeredHello.capabilities.contains(DroneProtocol.terminalCompressionCapability) && hello.capabilities.contains(DroneProtocol.terminalCompressionCapability),
                 usesBinaryControl: offeredHello.capabilities.contains("binary.v2") && hello.capabilities.contains("binary.v2"),
                 usesMux: offeredHello.capabilities.contains(DroneProtocol.muxCapability) && hello.capabilities.contains(DroneProtocol.muxCapability)
             ),
@@ -137,6 +138,7 @@ enum DroneHandshake {
                 receiveKey: responded.keys.initiatorToResponderKey,
                 receiveNonce: responded.keys.initiatorToResponderBaseNonce,
                 usesBinaryFraming: negotiatedCapabilities.contains("binary.v1"),
+                compressTerminal: negotiatedCapabilities.contains(DroneProtocol.terminalCompressionCapability),
                 usesBinaryControl: negotiatedCapabilities.contains("binary.v2"),
                 usesMux: negotiatedCapabilities.contains(DroneProtocol.muxCapability)
             ),
@@ -154,6 +156,7 @@ struct DroneSecureChannel {
     private let receiveNonce: BaseNonce
     private let coders = DroneProtocolCodec.LockedCoders()
     fileprivate let usesMux: Bool
+    private let compressTerminal: Bool
     private let usesBinaryControl: Bool
     private let usesBinaryFraming: Bool
     private var outboundCounter: UInt64 = 0
@@ -165,6 +168,7 @@ struct DroneSecureChannel {
         receiveKey: SymmetricKey,
         receiveNonce: BaseNonce,
         usesBinaryFraming: Bool = false,
+        compressTerminal: Bool = false,
         usesBinaryControl: Bool = false,
         usesMux: Bool = false
     ) {
@@ -172,6 +176,7 @@ struct DroneSecureChannel {
         self.sendNonce = sendNonce
         self.receiveKey = receiveKey
         self.receiveNonce = receiveNonce
+        self.compressTerminal = compressTerminal
         self.usesBinaryControl = usesBinaryControl
         self.usesBinaryFraming = usesBinaryFraming
         self.usesMux = usesMux
@@ -182,7 +187,7 @@ struct DroneSecureChannel {
     }
 
     fileprivate func encode(_ envelope: DroneEnvelope) throws -> Data {
-        try DroneProtocolCodec.encodeNegotiated(envelope, allowBinary: usesBinaryFraming, allowControl: usesBinaryControl, coders: coders)
+        try DroneProtocolCodec.encodeNegotiated(envelope, allowBinary: usesBinaryFraming, allowControl: usesBinaryControl, compressTerminal: compressTerminal, coders: coders)
     }
 
     fileprivate mutating func sealPayload(_ plaintext: Data) throws -> Data {
@@ -206,7 +211,7 @@ struct DroneSecureChannel {
     }
 
     fileprivate func decode(_ plaintext: Data) throws -> DroneEnvelope {
-        try DroneProtocolCodec.decodeNegotiated(plaintext, allowBinary: usesBinaryFraming, allowControl: usesBinaryControl, coders: coders)
+        try DroneProtocolCodec.decodeNegotiated(plaintext, allowBinary: usesBinaryFraming, allowControl: usesBinaryControl, compressTerminal: compressTerminal, coders: coders)
     }
 
     fileprivate mutating func openPayload(_ packet: Data) throws -> Data {

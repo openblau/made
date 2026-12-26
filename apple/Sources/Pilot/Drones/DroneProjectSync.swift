@@ -344,7 +344,7 @@ actor DroneProjectSync {
     }
 
     private func fetch(_ commit: String) async throws {
-        let bridge = try DroneTerminalBridge()
+        let bridge = try DroneSocketBridge()
         defer { bridge.close() }
         let pipe = try await DronePipe.open(Script.serve(folder: folder), endpoint: shell.endpoint)
         async let joined: Void = pipe.finish(within: Self.transferTimeout) {

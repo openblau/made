@@ -195,6 +195,7 @@ actor DroneWorkerService {
             tmux: resolvedAgentTmux, scrubberRegistry: activeScrubbers
         )
         var advertised = DroneProtocol.supportedCapabilities
+        if terminals.backendMode == .legacyTmux { advertised.removeAll { $0 == DroneProtocol.terminalV2Capability } }
         if permissions.contains(.agent), agentSessionManager != nil {
             advertised.append(DroneProtocol.agentCapability)
             for item in resolvedHarnessRegistry.inspectAllHarnesses() where item.isAvailable {
@@ -780,11 +781,22 @@ private extension DroneWorkerService {
         case .attach, .reconnect:
             guard let sessionID = envelope.sessionID, case .attach(let body) = envelope.body else { throw DroneProtocolError.malformedMessage }
             outputPumps.cancel(connectionID: connectionID, sessionID: sessionID)
-            _ = try await terminals.attach(
-                sessionID, pairingID: pairingID, connectionID: connectionID.rawValue,
-                after: DroneTerminalCursor(sequence: body.afterSequence, offset: body.afterOffset)
-            )
-            try await send(DroneEnvelope(kind: envelope.kind == .attach ? .attached : .reconnected, requestID: envelope.requestID, sessionID: sessionID), on: connectionID)
+            var response: DroneEnvelope.Body = .empty
+            do {
+                _ = try await terminals.attach(sessionID, pairingID: pairingID, connectionID: connectionID.rawValue,
+                                               after: DroneTerminalCursor(sequence: body.afterSequence, offset: body.afterOffset))
+            } catch DroneTerminalError.outputGap {
+                guard body.resyncIfGapped == true,
+                      negotiatedCapabilities[connectionID]?.contains(DroneProtocol.terminalAttachSnapshotCapability) == true
+                else { throw DroneTerminalError.outputGap }
+                _ = try await terminals.resynchronize(sessionID, pairingID: pairingID, connectionID: connectionID.rawValue)
+                let page = try await terminals.readOutput(sessionID, pairingID: pairingID, connectionID: connectionID.rawValue, maximumChunks: 1)
+                let first = page.chunks.first
+                let base = first.map { DroneTerminalCursor(sequence: $0.sequence, offset: $0.offset) } ?? page.cursor
+                response = .attached(DroneAttachedBody(snapshotCursor: base, screen: first))
+            }
+            try await send(DroneEnvelope(kind: envelope.kind == .attach ? .attached : .reconnected,
+                                         requestID: envelope.requestID, sessionID: sessionID, body: response), on: connectionID)
             startOutputPump(connectionID: connectionID, sessionID: sessionID, pairingID: pairingID)
         case .input:
             guard let sessionID = envelope.sessionID, case .input(let body) = envelope.body else { throw DroneProtocolError.malformedMessage }
@@ -1384,7 +1396,7 @@ private extension DroneWorkerService {
             try? await previous?.value
             try Task.checkCancellation()
             try await terminals.resize(
-                columns: body.columns, rows: body.rows,
+                columns: body.columns, rows: body.rows, pixelWidth: body.pixelWidth, pixelHeight: body.pixelHeight,
                 sessionID: sessionID, pairingID: pairingID, connectionID: connectionID.rawValue
             )
             try Task.checkCancellation()

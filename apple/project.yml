@@ -236,6 +236,12 @@ targets:
     dependencies:
       - target: PilotWidgets
         embed: true
+      - target: PilotRemotePTYHelper
+        link: false
+        embed: true
+        copy:
+          destination: wrapper
+          subpath: Contents/Helpers
       - package: GhosttyKit
       - target: ChromiumKit
         embed: false
@@ -705,6 +711,21 @@ targets:
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.developer-tools
         INFOPLIST_KEY_NSLocalNetworkUsageDescription: "Drone connects to Pilot on your local network to run work on this Mac."
         ENABLE_HARDENED_RUNTIME: true
+      configs:
+        Release:
+          ARCHS: "arm64 x86_64"
+          ONLY_ACTIVE_ARCH: false
+
+  PilotRemotePTYHelper:
+    type: tool
+    platform: macOS
+    sources:
+      - Sources/PilotRemotePTYHelper
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.blau.pilot.remote-pty-helper
+        ENABLE_HARDENED_RUNTIME: true
+        SKIP_INSTALL: true
       configs:
         Release:
           ARCHS: "arm64 x86_64"

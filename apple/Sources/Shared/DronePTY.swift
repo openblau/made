@@ -71,6 +71,8 @@ final class DronePTY: @unchecked Sendable {
         environment: [String: String],
         columns: UInt16,
         rows: UInt16,
+        pixelWidth: UInt16 = 0,
+        pixelHeight: UInt16 = 0,
         maxQueuedWriteBytes: Int = DronePTY.defaultMaxQueuedWriteBytes
     ) throws {
         var capturedContinuation: AsyncStream<Data>.Continuation?
@@ -85,6 +87,8 @@ final class DronePTY: @unchecked Sendable {
             environment: environment,
             columns: columns,
             rows: rows,
+            pixelWidth: pixelWidth,
+            pixelHeight: pixelHeight,
             maxQueuedWriteBytes: maxQueuedWriteBytes,
             callbackGated: false,
             outputStream: stream,
@@ -133,6 +137,8 @@ final class DronePTY: @unchecked Sendable {
         environment: [String: String],
         columns: UInt16,
         rows: UInt16,
+        pixelWidth: UInt16 = 0,
+        pixelHeight: UInt16 = 0,
         maxQueuedWriteBytes: Int,
         callbackGated: Bool,
         outputStream: AsyncStream<Data>,
@@ -155,7 +161,7 @@ final class DronePTY: @unchecked Sendable {
         var masterFD: Int32 = -1
         var slaveFD: Int32 = -1
         var slaveNameBuffer = [CChar](repeating: 0, count: 256)
-        var window = winsize(ws_row: rows, ws_col: columns, ws_xpixel: 0, ws_ypixel: 0)
+        var window = winsize(ws_row: rows, ws_col: columns, ws_xpixel: pixelWidth, ws_ypixel: pixelHeight)
         guard openpty(&masterFD, &slaveFD, &slaveNameBuffer, nil, &window) == 0,
               masterFD >= 0, slaveFD >= 0
         else {
@@ -294,8 +300,8 @@ final class DronePTY: @unchecked Sendable {
         }
     }
 
-    func resize(columns: UInt16, rows: UInt16) throws {
-        var window = winsize(ws_row: rows, ws_col: columns, ws_xpixel: 0, ws_ypixel: 0)
+    func resize(columns: UInt16, rows: UInt16, pixelWidth: UInt16 = 0, pixelHeight: UInt16 = 0) throws {
+        var window = winsize(ws_row: rows, ws_col: columns, ws_xpixel: pixelWidth, ws_ypixel: pixelHeight)
         let result: Int32? = withMasterDescriptor { fd in
             ioctl(fd, TIOCSWINSZ, &window)
         }

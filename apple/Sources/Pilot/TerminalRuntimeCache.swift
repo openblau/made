@@ -86,13 +86,15 @@ final class TerminalRuntimeCache<Value: Sendable>: Sendable {
     private let load: @Sendable (String) async -> Value?
     private let clock: @Sendable () -> TimeInterval
 
+    convenience init() { self.init(load: { _ in nil }) }
+
     init(clock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
          load: @escaping @Sendable (String) async -> Value?) {
         self.clock = clock
         self.load = load
     }
 
-    func snapshot(for session: String) -> Value? {
+    func snapshot(for session: String, load override: (@Sendable (String) async -> Value?)? = nil) -> Value? {
         let now = clock()
         let (value, requestID): (Value?, UInt64) = state.withLock { state in
             if let index = state.indexByKey[session] {
@@ -114,6 +116,7 @@ final class TerminalRuntimeCache<Value: Sendable>: Sendable {
             return (nil, request)
         }
         if requestID != 0 {
+            let load = override ?? self.load
             Task { [self] in
                 let refreshed = await load(session)
                 let finishedAt = clock()
