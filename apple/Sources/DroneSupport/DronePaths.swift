@@ -454,35 +454,27 @@ enum DroneFileSystem {
 
     static func ensureDirectory(_ url: URL, mode: mode_t, privateDirectory: Bool) throws {
         let path = url.path
-        let existingFD = Darwin.open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        if existingFD >= 0 {
-            defer { _ = Darwin.close(existingFD) }
-            var info = stat()
-            guard Darwin.fstat(existingFD, &info) == 0,
-                  (info.st_mode & S_IFMT) == S_IFDIR,
-                  info.st_uid == getuid(),
-                  !privateDirectory || info.st_mode & 0o077 == 0
-            else { throw DroneWorkerError.unsafeFile }
-            if privateDirectory, info.st_mode & 0o7777 != mode {
-                guard Darwin.fchmod(existingFD, mode) == 0 else { throw DroneWorkerError.unsafeFile }
-            }
-            return
+        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        var fd = Darwin.open(path, flags)
+        var created = false
+        if fd < 0 {
+            guard errno == ENOENT else { throw DroneWorkerError.unsafeFile }
+            let parent = url.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
+            created = Darwin.mkdir(path, mode) == 0
+            guard created || errno == EEXIST else { throw DroneWorkerError.unsafeFile }
+            fd = Darwin.open(path, flags)
         }
-        guard errno == ENOENT else { throw DroneWorkerError.unsafeFile }
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        let createdFD = Darwin.open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-        guard createdFD >= 0 else { throw DroneWorkerError.unsafeFile }
-        defer { _ = Darwin.close(createdFD) }
-        var createdInfo = stat()
-        guard Darwin.fstat(createdFD, &createdInfo) == 0,
-              (createdInfo.st_mode & S_IFMT) == S_IFDIR,
-              createdInfo.st_uid == getuid(),
-              Darwin.fchmod(createdFD, mode) == 0
+        guard fd >= 0 else { throw DroneWorkerError.unsafeFile }
+        defer { _ = Darwin.close(fd) }
+        var info = stat()
+        guard Darwin.fstat(fd, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFDIR,
+              info.st_uid == getuid(),
+              !privateDirectory || info.st_mode & 0o077 == 0
         else { throw DroneWorkerError.unsafeFile }
-        if privateDirectory {
-            guard Darwin.fstat(createdFD, &createdInfo) == 0,
-                  createdInfo.st_mode & 0o077 == 0
-            else { throw DroneWorkerError.unsafeFile }
+        if (created || privateDirectory), info.st_mode & 0o7777 != mode {
+            guard Darwin.fchmod(fd, mode) == 0 else { throw DroneWorkerError.unsafeFile }
         }
     }
 
