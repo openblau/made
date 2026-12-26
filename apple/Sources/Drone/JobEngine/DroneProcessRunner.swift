@@ -430,7 +430,11 @@ final class DroneProcessGroupControl: @unchecked Sendable {
         return stopReason
     }
 
+    private var packagingCancelled = false
+    var harvestCancelled: Bool { lock.withLock { packagingCancelled } }
+
     func cancel(signal: Int32? = nil) {
+        lock.withLock { packagingCancelled = true }
         requestStop(.cancelled, signal: signal)
     }
 

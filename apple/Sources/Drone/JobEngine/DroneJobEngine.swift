@@ -263,7 +263,8 @@ final class DroneJobEngine: @unchecked Sendable {
                                 workspaceId: workspaceId,
                                 jobId: jobId,
                                 spec: harvestSpec,
-                                ownerControllerId: snapshot.controllerID
+                                ownerControllerId: snapshot.controllerID,
+                                jobCancelled: { control.harvestCancelled }
                             )
                             try store.finish(
                                 id: id,
@@ -273,6 +274,8 @@ final class DroneJobEngine: @unchecked Sendable {
                                 processGroupSurvived: survived,
                                 harvestArtifact: artifact
                             )
+                        } catch is CancellationError {
+                            try? store.finish(id: id, state: .cancelled, result: outcome.result, failure: nil, processGroupSurvived: survived)
                         } catch {
                             try? store.finish(
                                 id: id,
