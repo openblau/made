@@ -331,6 +331,21 @@ struct DroneProcessResult: Codable, Equatable, Sendable {
     var signal: Int32?
     var standardOutputTruncated: Bool
     var standardErrorTruncated: Bool
+    var resourceUsage: DroneProcessResourceUsage?
+
+    init(
+        exitCode: Int32?,
+        signal: Int32?,
+        standardOutputTruncated: Bool,
+        standardErrorTruncated: Bool,
+        resourceUsage: DroneProcessResourceUsage? = nil
+    ) {
+        self.exitCode = exitCode
+        self.signal = signal
+        self.standardOutputTruncated = standardOutputTruncated
+        self.standardErrorTruncated = standardErrorTruncated
+        self.resourceUsage = resourceUsage
+    }
 }
 
 struct DroneFileEditResult: Codable, Equatable, Sendable {
@@ -522,6 +537,12 @@ struct DroneStoredJob: Codable, Equatable {
     /// not be confirmed gone, so the controller sees why.
     var processGroupUnverified: Bool?
     var harvestArtifact: DroneHarvestArtifact?
+    /// Cumulative output counters persisted across retention rollovers and restarts (`tools.v2`).
+    var totalOutputEventCount: UInt64?
+    var cumulativeStdoutBytes: UInt64?
+    var cumulativeStderrBytes: UInt64?
+    var droppedStdoutBytes: UInt64?
+    var droppedStderrBytes: UInt64?
 
     var snapshot: DroneJobSnapshot {
         snapshot(earliestRetainedSequence: events.first?.sequence ?? latestSequence + 1)
@@ -646,6 +667,106 @@ enum DroneJobSidecarCodec {
                 }
             }
         }
+    }
+
+    struct ScannedFrame: Equatable, Sendable {
+        let sequence: UInt64
+        let fileOffset: Int64
+        let frameLength: UInt32
+        let outputStream: DroneJobStream?
+        let outputByteCount: UInt32
+    }
+
+    static func decodeSingleFrame(_ data: Data, maxPayloadBytes: Int) -> DroneJobEvent? {
+        guard data.count >= frameHeaderBytes + frameFooterBytes else { return nil }
+        return data.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            guard let basePtr = bytes.baseAddress else { return nil }
+            let version = bytes[2]
+            guard bytes[0] == 0x44, bytes[1] == 0x4A,
+                  version == versionV1 || version == versionV2
+            else { return nil }
+            let kindByte = bytes[3]
+            guard kindByte < barrierKindLaunching else { return nil }
+            let sequence = readBE64(bytes, at: 4)
+            let timestamp = TimeInterval(bitPattern: readBE64(bytes, at: 12))
+            let payloadLength = Int(readBE32(bytes, at: 20))
+            let frameLength = frameHeaderBytes + payloadLength + frameFooterBytes
+            guard payloadLength <= maxPayloadBytes, data.count == frameLength else { return nil }
+            let bodyLength = frameHeaderBytes + payloadLength
+            let expectedChecksum = readBE32(bytes, at: bodyLength)
+            let actualChecksum = version == versionV1
+                ? fnv1a32(basePtr, count: bodyLength)
+                : crc32c(basePtr, count: bodyLength)
+            guard bytes[bodyLength + 4] == 0x0A, bytes[bodyLength + 5] == 0x45,
+                  actualChecksum == expectedChecksum,
+                  sequence <= DroneStoredJob.maximumCounter, timestamp.isFinite,
+                  let payload = decodePayload(
+                      kindByte: kindByte,
+                      bytes: bytes,
+                      start: frameHeaderBytes,
+                      length: payloadLength
+                  )
+            else { return nil }
+            return DroneJobEvent(sequence: sequence, timestamp: timestamp, payload: payload)
+        }
+    }
+
+    static func scanSidecarFrames(data: Data, maxPayloadBytes: Int) -> [ScannedFrame]? {
+        var scanned: [ScannedFrame] = []
+        var lastSequence: UInt64 = 0
+        let totalLength = data.count
+        let ok: Bool = data.withUnsafeBytes { raw in
+            let bytes = raw.bindMemory(to: UInt8.self)
+            guard let basePtr = bytes.baseAddress else { return totalLength == 0 }
+            var offset = 0
+            while offset < totalLength {
+                let remaining = totalLength - offset
+                if remaining < frameHeaderBytes + frameFooterBytes { break }
+                let version = bytes[offset + 2]
+                guard bytes[offset] == 0x44, bytes[offset + 1] == 0x4A,
+                      version == versionV1 || version == versionV2
+                else { return false }
+                let kindByte = bytes[offset + 3]
+                let sequence = readBE64(bytes, at: offset + 4)
+                let timestamp = TimeInterval(bitPattern: readBE64(bytes, at: offset + 12))
+                let payloadLength = Int(readBE32(bytes, at: offset + 20))
+                let frameLength = frameHeaderBytes + payloadLength + frameFooterBytes
+                guard payloadLength <= maxPayloadBytes else { return false }
+                if remaining < frameLength { break }
+                let bodyLength = frameHeaderBytes + payloadLength
+                let bodyEnd = offset + bodyLength
+                let expectedChecksum = readBE32(bytes, at: bodyEnd)
+                let actualChecksum = version == versionV1
+                    ? fnv1a32(basePtr.advanced(by: offset), count: bodyLength)
+                    : crc32c(basePtr.advanced(by: offset), count: bodyLength)
+                guard bytes[bodyEnd + 4] == 0x0A, bytes[bodyEnd + 5] == 0x45,
+                      actualChecksum == expectedChecksum,
+                      sequence <= DroneStoredJob.maximumCounter, timestamp.isFinite
+                else { return false }
+                let frameOffset = Int64(offset)
+                offset += frameLength
+                if kindByte >= barrierKindLaunching { continue }
+                guard sequence > lastSequence else { return false }
+                lastSequence = sequence
+                let stream: DroneJobStream? = if kindByte == 2 {
+                    .standardOutput
+                } else if kindByte == 3 {
+                    .standardError
+                } else {
+                    nil
+                }
+                scanned.append(ScannedFrame(
+                    sequence: sequence,
+                    fileOffset: frameOffset,
+                    frameLength: UInt32(frameLength),
+                    outputStream: stream,
+                    outputByteCount: stream != nil ? UInt32(payloadLength) : 0
+                ))
+            }
+            return true
+        }
+        return ok ? scanned : nil
     }
 
     static func encodeBarrier(kind: UInt8, timestamp: TimeInterval) -> Data {

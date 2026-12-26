@@ -230,8 +230,8 @@ enum CryptoCore {
         okm.withUnsafeBytes { raw in
             let kI2R = SymmetricKey(data: UnsafeRawBufferPointer(rebasing: raw[0..<32]))
             let kR2I = SymmetricKey(data: UnsafeRawBufferPointer(rebasing: raw[32..<64]))
-            let nI2R = Data(raw[64..<76])
-            let nR2I = Data(raw[76..<88])
+            let nI2R = BaseNonce(UnsafeRawBufferPointer(rebasing: raw[64..<76]))
+            let nR2I = BaseNonce(UnsafeRawBufferPointer(rebasing: raw[76..<88]))
             return TransportKeys(
                 initiatorToResponderKey: kI2R,
                 responderToInitiatorKey: kR2I,
@@ -246,6 +246,26 @@ enum CryptoCore {
 struct TransportKeys: Equatable {
     let initiatorToResponderKey: SymmetricKey
     let responderToInitiatorKey: SymmetricKey
-    let initiatorToResponderBaseNonce: Data
-    let responderToInitiatorBaseNonce: Data
+    let initiatorToResponderBaseNonce: BaseNonce
+    let responderToInitiatorBaseNonce: BaseNonce
+}
+
+/// The 96-bit per-direction base nonce, decoded once when the handshake completes.
+struct BaseNonce: Equatable, Sendable {
+    let hi: UInt32
+    let lo: UInt64
+
+    init(_ bytes: UnsafeRawBufferPointer) {
+        precondition(bytes.count == 12)
+        hi = UInt32(bigEndian: bytes.loadUnaligned(as: UInt32.self))
+        lo = UInt64(bigEndian: bytes.loadUnaligned(fromByteOffset: 4, as: UInt64.self))
+    }
+
+    func withBytes<R>(counter: UInt64, _ body: (UnsafeRawBufferPointer) throws -> R) rethrows -> R {
+        try withUnsafeTemporaryAllocation(byteCount: 12, alignment: 4) { bytes in
+            bytes.storeBytes(of: hi.bigEndian, as: UInt32.self)
+            bytes.storeBytes(of: (lo ^ counter).bigEndian, toByteOffset: 4, as: UInt64.self)
+            return try body(UnsafeRawBufferPointer(bytes))
+        }
+    }
 }

@@ -16,6 +16,7 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Shared/DroneSecureChannel.swift" \
   "$APPLE_ROOT/Sources/Shared/DronePairing.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneLANTransport.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneLANConnectionState.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneTransportRoute.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneTerminal.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneSessionMessages.swift" \
@@ -36,7 +37,9 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneLANTransportFactory.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneDiscovery.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneRegistryPersistence.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DroneStore+Tailscale.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneStore.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DroneStore+Worktrees.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneWorktreeRegistry.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneTailscaleResolver.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DronePipeFlow.swift" \

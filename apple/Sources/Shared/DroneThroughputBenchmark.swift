@@ -95,11 +95,11 @@ struct DroneBenchmarkChunkReceipt: Codable, Equatable, Sendable {
 /// Pilot-side throughput benchmarker (§6).
 ///
 /// Runs a lightweight RTT ping probe followed by a streamed bulk transfer
-/// (64 MB in 256 KB chunks by default so each chunk stays safely inside the
+/// (at most 16 MiB in 256 KiB chunks on JSON-only peers, so each chunk stays inside the
 /// 1 MB Noise frame limit even without binary framing), validates echoed byte
 /// counts and streaming SHA-256 checksums, and classifies the link.
 struct DroneThroughputBenchmarker: Sendable {
-    static let defaultProbeByteCount = 64 * 1_024 * 1_024
+    static let defaultProbeByteCount = DroneBenchmarkConstants.defaultTotalBytes
     static let defaultChunkByteCount = 256 * 1_024
     static let resultTTLSeconds: TimeInterval = 24 * 60 * 60
     static let defaultPingByteCount = 64
@@ -148,7 +148,7 @@ struct DroneThroughputBenchmarker: Sendable {
         chunkBytes: Int? = nil,
         requireChecksum: Bool = true,
         ping: PingTransport? = nil,
-        transport: ReceiptTransport
+        transport: @escaping ReceiptTransport
     ) async throws -> DroneThroughputBenchmarkResult {
         let totalBytes = probeBytes ?? probeByteCount
         let effectiveChunkBytes = chunkBytes ?? chunkByteCount
@@ -162,6 +162,16 @@ struct DroneThroughputBenchmarker: Sendable {
             requireChecksum: requireChecksum,
             transport: transport
         )
+
+        if latencyMs >= DroneLinkClassifier.localLatencyCeilingMs {
+            return try measurement(latencyMs: latencyMs, throughputMbps: 0)
+        }
+        if probeBytes == nil {
+            return try await adaptiveBurst(
+                latencyMs: latencyMs, limit: totalBytes, chunkSize: effectiveChunkBytes,
+                requireChecksum: requireChecksum, transport: transport
+            )
+        }
 
         let probeId = UUID()
         let template = Self.makeTemplateBlock(
@@ -217,6 +227,54 @@ struct DroneThroughputBenchmarker: Sendable {
         let throughputMbps = durationSeconds > 0
             ? (Double(totalBytes) * 8.0) / (durationSeconds * 1_000_000.0)
             : 0.0
+        return try measurement(latencyMs: latencyMs, throughputMbps: throughputMbps)
+    }
+
+    /// Independent one-chunk probes can complete in any order on both legacy and multiplexed peers.
+    private func adaptiveBurst(
+        latencyMs: Double, limit: Int, chunkSize: Int, requireChecksum: Bool,
+        transport: @escaping ReceiptTransport
+    ) async throws -> DroneThroughputBenchmarkResult {
+        let size = min(limit, chunkSize)
+        let block = Self.makeTemplateBlock(byteCount: size, seed: UUID())
+        let digest = Self.hexDigest(SHA256.hash(data: block))
+        let start = monotonicClock()
+        let chunks = max(1, limit / size)
+        let window = min(8, chunks)
+        let bytes = try await withThrowingTaskGroup(of: Int.self) { group in
+            func enqueue() {
+                group.addTask {
+                    try Task.checkCancellation()
+                    let id = UUID()
+                    let request = DroneBenchmarkProbeRequest(
+                        probeId: id, chunkIndex: 0, totalChunks: 1, totalBytes: size, payload: block
+                    )
+                    let receipt = try await transport(request)
+                    try validateReceipt(
+                        receipt, expectedProbeId: id, expectedChunkIndex: 0, expectedChunkBytes: size,
+                        expectedTotalReceivedBytes: size, expectedComplete: true
+                    )
+                    try validateChecksum(actual: receipt.payloadSHA256, expected: digest, required: requireChecksum)
+                    return size
+                }
+            }
+            for _ in 0..<window { enqueue() }
+            var issued = window
+            var received = 0
+            while let count = try await group.next() {
+                received += count
+                if issued < chunks && monotonicClock() - start < 0.350 {
+                    enqueue()
+                    issued += 1
+                }
+            }
+            return received
+        }
+        let elapsed = try Self.elapsedSeconds(from: start, to: monotonicClock())
+        return try measurement(latencyMs: latencyMs, throughputMbps: elapsed > 0 ? Double(bytes) * 8e-6 / elapsed : 0)
+    }
+
+    private func measurement(latencyMs: Double, throughputMbps: Double) throws -> DroneThroughputBenchmarkResult {
         let linkClass = DroneLinkClassifier.classify(
             latencyMs: latencyMs,
             throughputMbps: throughputMbps
@@ -239,7 +297,7 @@ struct DroneThroughputBenchmarker: Sendable {
         chunkBytes: Int? = nil,
         requireChecksum: Bool = true,
         ping: PingTransport? = nil,
-        transport: ProbeTransport
+        transport: @escaping ProbeTransport
     ) async throws -> DroneThroughputBenchmarkResult {
         try await run(
             probeBytes: probeBytes,
@@ -257,7 +315,7 @@ struct DroneThroughputBenchmarker: Sendable {
         probeBytes: Int? = nil,
         chunkBytes: Int? = nil,
         ping: PingTransport? = nil,
-        transport: EnvelopeTransport
+        transport: @escaping EnvelopeTransport
     ) async throws -> DroneThroughputBenchmarkResult {
         try await runWithAck(
             probeBytes: probeBytes,
@@ -881,7 +939,8 @@ actor DroneBenchmarkCache {
     }
 
     func invalidateOnReconnect(droneId: UUID) {
-        entries.removeValue(forKey: droneId.uuidString)
+        let prefix = droneId.uuidString + ":"
+        entries = entries.filter { $0.key != droneId.uuidString && !$0.key.hasPrefix(prefix) }
     }
 
     func invalidateAll() {

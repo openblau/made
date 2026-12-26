@@ -10,6 +10,8 @@ final class DroneWorkerSupervisor {
     private let jitter: () -> Double
     private let date: () -> Date
     private let onUpdate: (UUID) -> Void
+    typealias EnvelopeConsumer = @Sendable (DroneEnvelope) async -> Void
+    private let envelopeConsumer: (UUID) -> EnvelopeConsumer?
     private let onEnvelope: (UUID, DroneEnvelope) -> Void
     private let onMachineHeartbeat: (UUID, DroneHeartbeatBody, Date) -> Void
     private let onHarvestReady: (UUID, DroneHarvestArtifact) -> Void
@@ -22,6 +24,7 @@ final class DroneWorkerSupervisor {
     private(set) var latestHarvestArtifact: DroneHarvestArtifact?
     private var generation: UInt64 = 0
     private var runTask: Task<Void, Never>?
+    private var livenessTask: Task<Void, Never>?
     private var upgradeTask: Task<Void, Never>?
     private var upgradingEndpoint: DroneEndpoint?
     private var activeEndpoint: DroneEndpoint?
@@ -45,6 +48,7 @@ final class DroneWorkerSupervisor {
         jitter: @escaping () -> Double = { .random(in: 0..<1) },
         date: @escaping () -> Date = Date.init,
         onUpdate: @escaping (UUID) -> Void,
+        envelopeConsumer: @escaping (UUID) -> EnvelopeConsumer? = { _ in nil },
         onEnvelope: @escaping (UUID, DroneEnvelope) -> Void = { _, _ in },
         onMachineHeartbeat: @escaping (UUID, DroneHeartbeatBody, Date) -> Void = { _, _, _ in },
         onHarvestReady: @escaping (UUID, DroneHarvestArtifact) -> Void = { _, _ in }
@@ -57,6 +61,7 @@ final class DroneWorkerSupervisor {
         self.jitter = jitter
         self.date = date
         self.onUpdate = onUpdate
+        self.envelopeConsumer = envelopeConsumer
         self.onEnvelope = onEnvelope
         self.onMachineHeartbeat = onMachineHeartbeat
         self.onHarvestReady = onHarvestReady
@@ -79,6 +84,37 @@ final class DroneWorkerSupervisor {
         isRunning = true
         if autoEnroll { autoEnrollPending = true }
         beginGeneration(requestPairing: requestPairing)
+    }
+
+    func networkDidRecover() {
+        guard isRunning else { return }
+        switch state {
+        case .offline(_, .some), .busy:
+            beginGeneration()
+        case .connected where livenessTask == nil:
+            let candidate = generation
+            let started = timing.now()
+            livenessTask = Task { [weak self] in
+                guard let self, self.isCurrent(candidate) else { return }
+                defer { if self.generation == candidate { self.livenessTask = nil } }
+                let probe = DroneBenchmarkProbeRequest(payload: Data([0]))
+                do {
+                    // Any correlated authenticated response, including a v1 error, proves liveness.
+                    _ = try await self.performEnvelopeRequest(
+                        DroneEnvelope(kind: .benchmarkProbe, requestID: UUID(), body: .benchmarkProbe(probe)),
+                        timeout: .milliseconds(1_800)
+                    )
+                } catch {
+                    let now = self.timing.now()
+                    guard self.isCurrent(candidate), self.state.isConnected,
+                          let elapsed = self.activityClock.elapsed(generation: candidate, now: now),
+                          elapsed >= now - started else { return }
+                    self.beginGeneration()
+                }
+            }
+        default:
+            break
+        }
     }
 
     func cancelPairing() {
@@ -143,6 +179,28 @@ final class DroneWorkerSupervisor {
         diagnostics.machineStatus = status
         diagnostics.activeJobId = activeJobId
         onUpdate(droneID)
+    }
+
+    func refreshToolLease(_ lease: DroneToolLease, scope: DroneControllerPermissions) async throws -> DroneToolLeaseGrantedBody {
+        let generation = currentGeneration
+        let requestID = UUID()
+        let renewal = DroneToolLeaseRequestBody(workspaceID: lease.workspaceID, permissions: scope.canonicalToolNames)
+        let reply: DroneEnvelope
+        do {
+            reply = try await performEnvelopeRequest(
+                DroneEnvelope(kind: .requestToolLease, requestID: requestID, body: .requestToolLease(renewal))
+            )
+        } catch DroneTransportError.disconnected {
+            throw DroneProtocolError.disconnected
+        }
+        guard currentGeneration == generation else { throw DroneProtocolError.disconnected }
+        try reply.validate()
+        guard reply.requestID == requestID, reply.kind == .toolLeaseGranted,
+              case .toolLeaseGranted(let grant) = reply.body,
+              grant.lease.workspaceID == lease.workspaceID,
+              Set(grant.permissions) == Set(scope.canonicalToolNames)
+        else { throw DroneProtocolError.unauthorized }
+        return grant
     }
 
     /// Sends a validated request-scoped envelope (such as `.benchmarkProbe` or fleet `.create`)
@@ -218,6 +276,8 @@ final class DroneWorkerSupervisor {
 
     private func retireGeneration() {
         let previous = generation
+        livenessTask?.cancel()
+        livenessTask = nil
         generation &+= 1
         pendingRequests.deactivate(generation: previous, error: DroneTransportError.disconnected)
         activityClock.clear(generation: previous)
@@ -848,41 +908,52 @@ final class DroneWorkerSupervisor {
     ) async throws {
         let pending = pendingRequests
         let clock = activityClock
+        let consume = envelopeConsumer(droneID)
         try await withThrowingTaskGroup(of: Void.self) { group in
-            group.addTask { [timing] in
-                while !Task.isCancelled {
-                    try await timing.sleep(timing.heartbeatInterval)
-                    try Task.checkCancellation()
-                    try await connection.send(DroneEnvelope(kind: .heartbeat))
-                }
-            }
             group.addTask { [weak self, timing, pending, clock] in
+                let publishInterval = min(timing.heartbeatInterval, .seconds(5))
+                var nextPublish = timing.now() + publishInterval
                 while !Task.isCancelled {
                     let envelope = try await connection.receive()
                     try Self.validateIncoming(envelope)
                     let now = timing.now()
-                    clock.touch(generation: candidate, at: now)
+                    guard clock.touch(generation: candidate, at: now) else { return }
                     if let requestID = envelope.requestID,
                        pending.resolve(requestID: requestID, generation: candidate, envelope: envelope) {
                         continue
                     }
-                    await self?.receiveIncoming(envelope, generation: candidate, at: now)
+                    if let consume {
+                        await consume(envelope)
+                    }
+                    if consume == nil || envelope.kind == .heartbeat || envelope.kind == .harvestReady || now >= nextPublish {
+                        await self?.receiveIncoming(envelope, generation: candidate, at: now)
+                        nextPublish = now + publishInterval
+                    }
                 }
             }
-            group.addTask { [weak self, timing, clock] in
-                while !Task.isCancelled {
-                    let checkInterval = Self.timeoutCheckInterval(timing)
-                    try await timing.sleep(checkInterval)
-                    let now = timing.now()
-                    let elapsed: Duration?
-                    if let tracked = clock.elapsed(generation: candidate, now: now) {
-                        elapsed = tracked
-                    } else {
-                        elapsed = await self?.timeSinceLastActivity(generation: candidate, now: now)
+            if !connection.managesKeepalive {
+                group.addTask { [timing] in
+                    while !Task.isCancelled {
+                        try await timing.sleep(timing.heartbeatInterval)
+                        try Task.checkCancellation()
+                        try await connection.send(DroneEnvelope(kind: .heartbeat))
                     }
-                    guard let elapsed else { return }
-                    if elapsed >= timing.heartbeatTimeout {
-                        throw DroneTransportError.heartbeatTimedOut
+                }
+                group.addTask { [weak self, timing, clock] in
+                    while !Task.isCancelled {
+                        let checkInterval = Self.timeoutCheckInterval(timing)
+                        try await timing.sleep(checkInterval)
+                        let now = timing.now()
+                        let elapsed: Duration?
+                        if let tracked = clock.elapsed(generation: candidate, now: now) {
+                            elapsed = tracked
+                        } else {
+                            elapsed = await self?.timeSinceLastActivity(generation: candidate, now: now)
+                        }
+                        guard let elapsed else { return }
+                        if elapsed >= timing.heartbeatTimeout {
+                            throw DroneTransportError.heartbeatTimedOut
+                        }
                     }
                 }
             }
@@ -911,10 +982,7 @@ final class DroneWorkerSupervisor {
                 activeJobId = heartbeat.activeJobId
                 diagnostics.machineStatus = heartbeat.status
                 diagnostics.activeJobId = heartbeat.activeJobId
-                diagnostics.record("heartbeat: \(heartbeat.status.rawValue)", at: timestamp)
                 onMachineHeartbeat(droneID, heartbeat, timestamp)
-            } else {
-                diagnostics.record("valid record received", at: timestamp)
             }
             onUpdate(droneID)
         } else if envelope.kind == .harvestReady, case .harvestReady(let artifact) = envelope.body {
@@ -946,7 +1014,10 @@ final class DroneWorkerSupervisor {
         onUpdate(droneID)
     }
 
-    nonisolated private static func validateIncoming(_ envelope: DroneEnvelope) throws {
+}
+
+private extension DroneWorkerSupervisor {
+    nonisolated static func validateIncoming(_ envelope: DroneEnvelope) throws {
         if envelope.kind == .heartbeat, case .heartbeat(let heartbeat) = envelope.body {
             try heartbeat.validate()
             return
@@ -965,7 +1036,7 @@ final class DroneWorkerSupervisor {
         }
     }
 
-    nonisolated private static func issue(for error: any Error) -> DroneConnectionIssue {
+    nonisolated static func issue(for error: any Error) -> DroneConnectionIssue {
         if let error = error as? DroneTransportError { return error.issue }
         if let error = error as? DroneProtocolError {
             switch error {
@@ -979,7 +1050,7 @@ final class DroneWorkerSupervisor {
         return .connectionFailed
     }
 
-    nonisolated private static func terminalState(for issue: DroneConnectionIssue) -> DroneConnectionState {
+    nonisolated static func terminalState(for issue: DroneConnectionIssue) -> DroneConnectionState {
         switch issue {
         case .pairingRequired:
             .pairing
@@ -992,9 +1063,12 @@ final class DroneWorkerSupervisor {
         }
     }
 
+}
+
+extension DroneWorkerSupervisor {
     nonisolated static func reconnectDelay(attempt: Int, unitJitter: Double) -> Duration {
-        let cappedAttempt = min(max(attempt, 0), 16)
-        let base = min(pow(2.0, Double(cappedAttempt)), 30.0)
+        let steps: [Double] = [1, 2, 4, 8, 30, 120]
+        let base = steps[min(max(attempt, 0), steps.count - 1)]
         let jitter = min(max(unitJitter, 0), 1)
         return .seconds(base / 2 + base / 2 * jitter)
     }
@@ -1116,10 +1190,11 @@ private final class SupervisorActivityClock: @unchecked Sendable {
         }
     }
 
-    func touch(generation: UInt64, at instant: ContinuousClock.Instant) {
+    func touch(generation: UInt64, at instant: ContinuousClock.Instant) -> Bool {
         lock.withLock {
-            guard activeGeneration == generation else { return }
+            guard activeGeneration == generation else { return false }
             lastActivity = instant
+            return true
         }
     }
 

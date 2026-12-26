@@ -38,6 +38,11 @@ struct ReliableMessenger {
         case idle
     }
 
+    struct DueResult {
+        let toSend: [Message]
+        let nextDeadline: TimeInterval?
+    }
+
     private struct InFlight {
         var message: Message
         var attempts: Int
@@ -108,7 +113,13 @@ struct ReliableMessenger {
     /// exhaust `maxAttempts` are abandoned. Capped backoff prevents unbounded
     /// growth.
     mutating func due(now: TimeInterval) -> SendDecision {
-        guard !inFlight.isEmpty else { return .idle }
+        let result = drainDue(now: now)
+        if !result.toSend.isEmpty { return .send(result.toSend) }
+        if let deadline = result.nextDeadline { return .waitUntil(deadline) }
+        return .idle
+    }
+
+    mutating func drainDue(now: TimeInterval) -> DueResult {
         var toSend: [Message] = []
         var expired: [UInt64] = []
         var soonest: TimeInterval?
@@ -148,15 +159,8 @@ struct ReliableMessenger {
             }
         }
 
-        if !toSend.isEmpty {
-            // Deterministic ordering for tests / predictable wire traffic.
-            if toSend.count > 1 {
-                toSend.sort { $0.id < $1.id }
-            }
-            return .send(toSend)
-        }
-        if let soonest { return .waitUntil(soonest) }
-        return .idle
+        if toSend.count > 1 { toSend.sort { $0.id < $1.id } }
+        return DueResult(toSend: toSend, nextDeadline: soonest)
     }
 }
 
@@ -169,7 +173,7 @@ struct AckTracker {
     private var delivered: ReplayWindow
 
     init(windowSize: UInt64 = AckTracker.defaultWindowSize) {
-        delivered = ReplayWindow(size: windowSize)
+        delivered = ReplayWindow(size: windowSize, mode: .wrappingSerial)
     }
 
     var retainedCount: Int { delivered.retainedCount }
@@ -179,7 +183,16 @@ struct AckTracker {
     /// it so the sender stops retransmitting, but don't re-deliver).
     @discardableResult
     mutating func receive(_ id: UInt64) -> Bool {
-        delivered.accept(id)
+        disposition(for: id) == .accepted
+    }
+
+    enum Disposition {
+        case accepted, duplicate, belowWindow
+    }
+
+    mutating func disposition(for id: UInt64) -> Disposition {
+        if delivered.accept(id) { return .accepted }
+        return delivered.contains(id) ? .duplicate : .belowWindow
     }
 
     func hasDelivered(_ id: UInt64) -> Bool { delivered.contains(id) }

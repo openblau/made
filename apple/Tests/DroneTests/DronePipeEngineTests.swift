@@ -54,6 +54,24 @@ final class DronePipeEngineTests: XCTestCase {
         await assertThrows { try await second.input(Data("xy".utf8), at: 7, id) }
     }
 
+    func testOrderedIngressCanFillAnInputGapBeforeAcknowledgement() async throws {
+        let engine = DronePipeEngine(directory: directory)
+        let peer = Peer(engine, controller)
+        let id = try await peer.create("head -c 2")
+        try await peer.attach(id)
+        let queued = expectation(description: "later offset accepted without blocking ingress")
+        let first = Task {
+            try await peer.input(Data([2]), at: 1, id, deferInputAck: true)
+            queued.fulfill()
+        }
+        await fulfillment(of: [queued], timeout: 2)
+        XCTAssertEqual(peer.inputAcks, 0)
+        try await peer.input(Data([1]), at: 0, id, deferInputAck: true)
+        try await first.value
+        try await wait { peer.inputAcks == 2 && peer.isFinished }
+        XCTAssertEqual(peer.output, Data([1, 2]))
+    }
+
     func testTakesPiecesInAnyOrderAndHoldsOnlySoMany() async throws {
         var configuration = DronePipeEngine.Configuration()
         configuration.maximumWaitingInputBytes = 3 * DroneLimits.maxPipeInputBytes
@@ -199,6 +217,8 @@ private final class Peer: @unchecked Sendable {
     private let controller: UUID
     private let lock = NSLock()
     private var received = Data()
+    private var ackCount = 0
+    var inputAcks: Int { lock.withLock { ackCount } }
     private var last = DroneTerminalCursor.zero
     private var finished = false
     private var createdID: DroneSessionID?
@@ -230,8 +250,8 @@ private final class Peer: @unchecked Sendable {
         try await handle(DroneEnvelope(kind: .attach, requestID: UUID(), sessionID: id, body: .attach(cursor.attachBody)))
     }
 
-    func input(_ data: Data, at offset: UInt64, _ id: DroneSessionID) async throws {
-        try await handle(DroneEnvelope(kind: .input, requestID: UUID(), sessionID: id, body: .input(DroneInputBody(data: data, offset: offset))))
+    func input(_ data: Data, at offset: UInt64, _ id: DroneSessionID, deferInputAck: Bool = false) async throws {
+        try await handle(DroneEnvelope(kind: .input, requestID: UUID(), sessionID: id, body: .input(DroneInputBody(data: data, offset: offset))), deferInputAck: deferInputAck)
     }
 
     func acknowledge(_ id: DroneSessionID) async throws {
@@ -242,11 +262,12 @@ private final class Peer: @unchecked Sendable {
         try await handle(DroneEnvelope(kind: .close, requestID: UUID(), sessionID: id))
     }
 
-    private func handle(_ envelope: DroneEnvelope) async throws {
+    private func handle(_ envelope: DroneEnvelope, deferInputAck: Bool = false) async throws {
         // Over the wire, as a real Drone receives it.
         let decoded = try DroneProtocolCodec.decode(DroneProtocolCodec.encode(envelope))
-        try await engine.handle(decoded, controllerID: controller, connectionID: connection) { [self] reply in
+        try await engine.handle(decoded, controllerID: controller, connectionID: connection, deferInputAck: deferInputAck) { [self] reply in
             try reply.validate()
+            if reply.kind == .ack { lock.withLock { ackCount += 1 } }
             if reply.kind == .created { lock.withLock { createdID = reply.sessionID } }
             guard case .output(let chunk) = reply.body, let id = reply.sessionID else { return }
             lock.withLock {

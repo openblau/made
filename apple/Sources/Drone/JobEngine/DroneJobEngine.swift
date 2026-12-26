@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 final class DroneJobEngine: @unchecked Sendable {
@@ -15,6 +16,7 @@ final class DroneJobEngine: @unchecked Sendable {
     private var pendingAcceptances = 0
     private var stopping = false
     private var controls: [DroneJobID: DroneProcessGroupControl] = [:]
+    private var harvestTasks: [DroneJobID: Task<Void, Never>] = [:]
     private let purgeTimer: any DispatchSourceTimer
     private let processGroupMembers: DroneProcessGroupMembers
     private let secretLookup: (@Sendable (String) throws -> String)?
@@ -160,6 +162,26 @@ final class DroneJobEngine: @unchecked Sendable {
         try store.snapshot(controllerID: controllerID, toolRequestID: toolRequestID)
     }
 
+    func seekOutputCursor(
+        id: DroneJobID,
+        controllerID: UUID,
+        outputSequence: UInt64,
+        offsets: DroneToolStreamOffsets,
+        outputLimit: Int,
+        isDiff: Bool,
+        allowTailResync: Bool
+    ) throws -> DroneJobCursorSeekResult {
+        try store.seekOutputCursor(
+            id: id,
+            controllerID: controllerID,
+            outputSequence: outputSequence,
+            offsets: offsets,
+            outputLimit: outputLimit,
+            isDiff: isDiff,
+            allowTailResync: allowTailResync
+        )
+    }
+
     func events(
         id: DroneJobID,
         controllerID: UUID,
@@ -182,33 +204,36 @@ final class DroneJobEngine: @unchecked Sendable {
         let snapshot = try store.requestCancellation(id: id, controllerID: controllerID)
         controlsLock.lock()
         let control = controls[id]
+        let harvestTask = harvestTasks[id]
         controlsLock.unlock()
         control?.cancel()
+        harvestTask?.cancel()
         return snapshot
     }
 
     /// Stops accepting work immediately, then cancels and reaps all owned
-    /// process groups in parallel off `DispatchQueue.global(qos: .utility)`.
+    /// process groups and in-flight harvests in parallel off `DispatchQueue.global(qos: .utility)`.
     /// False means the bounded wait expired; durable state is never deleted.
     func shutdown(timeout: TimeInterval = 5) async -> Bool {
         let boundedTimeout = timeout.isFinite ? min(10, max(0, timeout)) : 5
         let deadline = ContinuousClock.now + .seconds(boundedTimeout)
-        let active = beginShutdown()
+        let (activeControls, activeHarvests) = beginShutdown()
         return await DroneProcessWorkerPool.io.runAsync { [self] in
             // Do not wait on persistence here: a task may already be blocked
-            // in the store. Cancel every active group in parallel now; each
-            // job worker reaps its process group and persists cancellation
+            // in the store. Cancel every active group and harvest in parallel now;
+            // each job worker reaps its process group and persists cancellation
             // concurrently on its own sharded lock.
-            for control in active.values { control.cancel() }
+            for control in activeControls { control.cancel() }
+            for harvestTask in activeHarvests { harvestTask.cancel() }
             return waitForShutdown(deadline: deadline)
         }
     }
 
-    private func beginShutdown() -> [DroneJobID: DroneProcessGroupControl] {
+    private func beginShutdown() -> ([DroneProcessGroupControl], [Task<Void, Never>]) {
         controlsLock.lock()
         defer { controlsLock.unlock() }
         stopping = true
-        return controls
+        return (Array(controls.values), Array(harvestTasks.values))
     }
 
     private func waitForShutdown(deadline: ContinuousClock.Instant) -> Bool {
@@ -235,6 +260,7 @@ final class DroneJobEngine: @unchecked Sendable {
         controls[id] = control
         DroneProcessWorkerPool.jobs.submit { [self] in
             var deferredRelease = false
+            var activeScrubber: DroneSecretScrubber?
             defer {
                 if !deferredRelease {
                     releaseControl(id: id)
@@ -243,7 +269,7 @@ final class DroneJobEngine: @unchecked Sendable {
             do {
                 let snapshot = try store.beginExecution(id: id)
                 if snapshot.cancellationRequested { control.cancel() }
-                let outcome = try execute(job: snapshot, control: control)
+                let outcome = try execute(job: snapshot, control: control, scrubber: &activeScrubber)
                 if outcome.state == .completed,
                    let harvestSpec = snapshot.request.harvest,
                    let harvestManager {
@@ -254,37 +280,68 @@ final class DroneJobEngine: @unchecked Sendable {
                     let workspaceId = snapshot.request.effectiveWorkspaceId
                     let jobId = id.rawValue.uuidString
                     let survived = control.processGroupSurvived
-                    deferredRelease = true
-                    Task { [self] in
-                        defer { releaseControl(id: id) }
-                        do {
-                            let artifact = try await harvestManager.harvest(
-                                workspaceRoot: workspaceRoot,
-                                workspaceId: workspaceId,
-                                jobId: jobId,
-                                spec: harvestSpec,
-                                ownerControllerId: snapshot.controllerID
-                            )
-                            try store.finish(
-                                id: id,
-                                state: outcome.state,
-                                result: outcome.result,
-                                failure: outcome.failure,
-                                processGroupSurvived: survived,
-                                harvestArtifact: artifact
-                            )
-                        } catch {
-                            try? store.finish(
-                                id: id,
-                                state: .failed,
-                                result: outcome.result,
-                                failure: DroneJobFailure(
-                                    code: .harvestFailed,
-                                    message: "Harvest packaging failed."
-                                ),
-                                processGroupSurvived: survived
-                            )
+                    let harvestScrubber = activeScrubber
+                    let shouldAbortBeforeHarvest: Bool = controlsLock.withLock {
+                        if stopping || control.requestedStop != nil || store.isCancellationRequested(id: id) {
+                            return true
                         }
+                        deferredRelease = true
+                        let harvestTask = Task { [self] in
+                            defer { releaseControl(id: id) }
+                            do {
+                                try Task.checkCancellation()
+                                let artifact = try await harvestManager.harvest(
+                                    workspaceRoot: workspaceRoot,
+                                    workspaceId: workspaceId,
+                                    jobId: jobId,
+                                    spec: harvestSpec,
+                                    ownerControllerId: snapshot.controllerID
+                                )
+                                try Task.checkCancellation()
+                                try store.finish(
+                                    id: id,
+                                    state: outcome.state,
+                                    result: outcome.result,
+                                    failure: outcome.failure,
+                                    processGroupSurvived: survived,
+                                    harvestArtifact: artifact
+                                )
+                            } catch is CancellationError {
+                                try? store.finish(
+                                    id: id,
+                                    state: .cancelled,
+                                    result: outcome.result,
+                                    failure: nil,
+                                    processGroupSurvived: survived
+                                )
+                            } catch {
+                                let sanitized = DroneJobFailureSanitizer.sanitize(
+                                    error,
+                                    scrubber: harvestScrubber
+                                )
+                                try? store.finish(
+                                    id: id,
+                                    state: .failed,
+                                    result: outcome.result,
+                                    failure: DroneJobFailure(
+                                        code: .harvestFailed,
+                                        message: sanitized
+                                    ),
+                                    processGroupSurvived: survived
+                                )
+                            }
+                        }
+                        harvestTasks[id] = harvestTask
+                        return false
+                    }
+                    if shouldAbortBeforeHarvest {
+                        try store.finish(
+                            id: id,
+                            state: .cancelled,
+                            result: outcome.result,
+                            failure: nil,
+                            processGroupSurvived: survived
+                        )
                     }
                     return
                 }
@@ -309,11 +366,10 @@ final class DroneJobEngine: @unchecked Sendable {
                     case .process, .gitStatus, .gitDiff: .launchFailed
                     default: .operationFailed
                     }
-                    let safeMessage: String = if error is DroneJobError || error is DroneProtocolError {
-                        String(describing: error)
-                    } else {
-                        "Operation failed."
-                    }
+                    let safeMessage = DroneJobFailureSanitizer.sanitize(
+                        error,
+                        scrubber: activeScrubber
+                    )
                     failure = DroneJobFailure(code: code, message: safeMessage)
                 }
                 try? store.finish(
@@ -330,11 +386,16 @@ final class DroneJobEngine: @unchecked Sendable {
     private func releaseControl(id: DroneJobID) {
         controlsLock.lock()
         controls.removeValue(forKey: id)
+        harvestTasks.removeValue(forKey: id)
         controlsLock.broadcast()
         controlsLock.unlock()
     }
 
-    private func execute(job: DroneJobSnapshot, control: DroneProcessGroupControl) throws -> ExecutionOutcome {
+    private func execute(
+        job: DroneJobSnapshot,
+        control: DroneProcessGroupControl,
+        scrubber: inout DroneSecretScrubber?
+    ) throws -> ExecutionOutcome {
         if control.requestedStop != nil {
             return ExecutionOutcome(state: .cancelled, result: nil, failure: nil)
         }
@@ -363,6 +424,7 @@ final class DroneJobEngine: @unchecked Sendable {
                 }
                 spawnEnvironment = resolved.environment
                 outputScrubber = resolved.scrubber
+                scrubber = resolved.scrubber
             } else {
                 spawnEnvironment = baseEnvironment
                 outputScrubber = nil
@@ -505,7 +567,8 @@ final class DroneJobEngine: @unchecked Sendable {
             exitCode: outcome.exitCode,
             signal: outcome.signal,
             standardOutputTruncated: outcome.standardOutputTruncated,
-            standardErrorTruncated: outcome.standardErrorTruncated
+            standardErrorTruncated: outcome.standardErrorTruncated,
+            resourceUsage: outcome.resourceUsage
         ))
         if outcome.wasCancelled {
             return ExecutionOutcome(state: .cancelled, result: result, failure: nil)
@@ -523,12 +586,19 @@ final class DroneJobEngine: @unchecked Sendable {
         if outcome.exitCode == 0 {
             return ExecutionOutcome(state: .completed, result: result, failure: nil)
         }
+        let failureMessage: String = if let signal = outcome.signal {
+            "Process terminated by signal \(signal)."
+        } else if let exitCode = outcome.exitCode {
+            "Process exited with status \(exitCode)."
+        } else {
+            "Process exited unsuccessfully."
+        }
         return ExecutionOutcome(
             state: .failed,
             result: result,
             failure: DroneJobFailure(
                 code: .nonZeroExit,
-                message: "The process exited unsuccessfully."
+                message: failureMessage
             )
         )
     }
@@ -591,5 +661,83 @@ final class DroneJobEngine: @unchecked Sendable {
 
     private func operationKind(for id: DroneJobID) -> DroneJobOperation? {
         try? store.operation(for: id)
+    }
+}
+
+/// Converts OS, POSIX, and harvest errors into bounded, single-line, path-safe
+/// diagnostics and scrubs them through `DroneSecretScrubber` whenever secret
+/// references are active for the job.
+enum DroneJobFailureSanitizer {
+    static func sanitize(_ error: any Error, scrubber: DroneSecretScrubber?) -> String {
+        let raw: String
+        if let posix = error as? POSIXError {
+            raw = formatPOSIX(posix.code.rawValue)
+        } else if let harvestError = error as? DroneHarvestError {
+            raw = formatHarvestError(harvestError)
+        } else if error is DroneJobError || error is DroneProtocolError {
+            raw = String(describing: error)
+        } else {
+            let nsError = error as NSError
+            if nsError.domain == NSPOSIXErrorDomain {
+                raw = formatPOSIX(Int32(clamping: nsError.code))
+            } else {
+                let safeDomain = nsError.domain.filter {
+                    $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "." || $0 == "_" || $0 == "-")
+                }
+                raw = safeDomain.isEmpty
+                    ? "OS error (\(nsError.code))."
+                    : "OS error (\(safeDomain) \(nsError.code))."
+            }
+        }
+        return clampAndScrub(raw, scrubber: scrubber)
+    }
+
+    static func clampAndScrub(_ message: String, scrubber: DroneSecretScrubber?) -> String {
+        let scalars = message.unicodeScalars.map { scalar -> UnicodeScalar in
+            if scalar.value < 0x20 || scalar.value == 0x7F {
+                return UnicodeScalar(0x20)
+            }
+            return scalar
+        }
+        var cleaned = String(String.UnicodeScalarView(scalars)).trimmingCharacters(in: .whitespaces)
+        if let scrubber, scrubber.hasPatterns {
+            let scrubbed = scrubber.scrubText(cleaned)
+            if scrubbed.isEmpty || !scrubber.assertNoSecretsInLog(scrubbed) {
+                cleaned = "Operation failed (diagnostic redacted)."
+            } else {
+                cleaned = scrubbed.trimmingCharacters(in: .whitespaces)
+            }
+        }
+        if cleaned.utf8.count > DroneToolValidation.maxFailureReasonBytes {
+            var bytes = Array(cleaned.utf8.prefix(DroneToolValidation.maxFailureReasonBytes))
+            while !bytes.isEmpty, (bytes[bytes.count - 1] & 0xC0) == 0x80 {
+                bytes.removeLast()
+            }
+            cleaned = String(decoding: bytes, as: UTF8.self)
+        }
+        return cleaned.isEmpty ? "Operation failed." : cleaned
+    }
+
+    private static func formatPOSIX(_ code: Int32) -> String {
+        let detail = Darwin.strerror(code).map { String(cString: $0) } ?? "errno \(code)"
+        return "POSIX \(code): \(detail)."
+    }
+
+    private static func formatHarvestError(_ error: DroneHarvestError) -> String {
+        switch error {
+        case .invalidWorkspaceId: "Harvest rejected invalid workspace identifier."
+        case .invalidJobId: "Harvest rejected invalid job identifier."
+        case .invalidWorkspaceRoot: "Harvest workspace root is invalid."
+        case .invalidPattern: "Harvest pattern is invalid."
+        case .tooManyPatterns(_, let limit): "Harvest exceeded maximum \(limit) patterns."
+        case .symlinkEscape: "Harvest rejected symbolic link escaping workspace."
+        case .tooManyMatchedFiles(_, let limit): "Harvest matched more than \(limit) files."
+        case .archiveTooLarge(_, let limit): "Harvest archive exceeded \(limit) byte limit."
+        case .archiveCreationFailed(let code): "Harvest archive creation failed (code \(code))."
+        case .archiveNotFound: "Harvest archive not found."
+        case .invalidArchivePath: "Harvest archive path is invalid."
+        case .unsafeStagingDirectory: "Harvest staging directory failed safety checks."
+        case .scanLimitExceeded: "Harvest workspace scan limit exceeded."
+        }
     }
 }

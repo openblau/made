@@ -5,6 +5,91 @@ import XCTest
 @testable import Walkie
 
 final class DroneProtocolTests: XCTestCase {
+    func testCompactControlRoundTripsNegotiatedFields() throws {
+        let request = UUID(), session = DroneSessionID()
+        let controls = [
+            DroneEnvelope(kind: .heartbeat, requestID: request),
+            DroneEnvelope(kind: .ack, requestID: request, sessionID: session),
+            DroneEnvelope(kind: .acknowledge, requestID: request, sessionID: session, body: .attach(DroneAttachBody(afterSequence: 99, afterOffset: 8192))),
+            DroneEnvelope(kind: .resize, requestID: request, sessionID: session, body: .resize(DroneResizeBody(columns: 132, rows: 43))),
+            DroneEnvelope(kind: .windowUpdate, requestID: request, body: .windowUpdate(65_536)),
+        ]
+        for control in controls {
+            let bytes = try DroneProtocolCodec.encodeNegotiated(control, allowBinary: true, allowControl: true)
+            XCTAssertEqual(bytes.first, DroneBinaryControl.marker)
+            XCTAssertEqual(try DroneProtocolCodec.decodeNegotiated(bytes, allowBinary: true, allowControl: true), control)
+            XCTAssertThrowsError(try DroneProtocolCodec.decodeNegotiated(bytes, allowBinary: true))
+            for end in 0..<bytes.count {
+                XCTAssertThrowsError(try DroneProtocolCodec.decodeNegotiated(bytes.prefix(end), allowBinary: true, allowControl: true))
+            }
+        }
+    }
+
+    func testStreamCreditIsBoundedAndDoesNotBlockSiblings() {
+        var window = DroneStreamCreditWindow()
+        let blocked = UUID(), sibling = UUID()
+        XCTAssertTrue(window.reserve(stream: blocked, bytes: DroneStreamCreditWindow.streamLimit))
+        XCTAssertFalse(window.reserve(stream: blocked, bytes: 1))
+        XCTAssertTrue(window.reserve(stream: sibling, bytes: 65_536))
+        XCTAssertFalse(window.release(stream: sibling, bytes: 65_537))
+        XCTAssertTrue(window.release(stream: sibling, bytes: 65_536))
+        XCTAssertTrue(window.release(stream: blocked, bytes: 1))
+        XCTAssertTrue(window.reserve(stream: blocked, bytes: 1))
+    }
+
+    func testInteractiveQueueLatencyOnShapedFiveLaneTransfer() throws {
+        let callback: DroneMuxScheduler.Delivery = { _, _, _ in }
+        var scheduler = DroneMuxScheduler()
+        let bulk = Data(repeating: 7, count: 524_288)
+        for _ in 0..<5 {
+            let transfer = UUID()
+            for _ in 0..<4 {
+                try scheduler.enqueue(DroneEnvelope(kind: .toolSync, requestID: transfer), bytes: bulk, deliver: callback)
+            }
+        }
+        let interactive = Data([65])
+        var delays: [Double] = []
+        for _ in 0..<100 {
+            let active = try XCTUnwrap(scheduler.next(fragment: true))
+            // The control arrives immediately after a bulk fragment starts on a 20 Mbps, 40 ms RTT link.
+            var queued = 40.0 + Double(active.bytes.count + 30) * 8 / 20_000
+            try scheduler.enqueue(DroneEnvelope(kind: .resize, sessionID: DroneSessionID()), bytes: interactive, deliver: callback)
+            while let sent = scheduler.next(fragment: true) {
+                if sent.bytes == interactive { delays.append(queued); break }
+                queued += Double(sent.bytes.count + 30) * 8 / 20_000
+            }
+        }
+        XCTAssertEqual(delays.count, 100)
+        XCTAssertLessThan(delays.sorted()[98], 50)
+    }
+
+    func testTransportResumeTicketRequiresLostGenerationAndMatchingPins() throws {
+        let now = ContinuousClock.now
+        var tickets = DroneResumeTickets()
+        let owner = DroneResumeTickets.Owner(controller: DronePeerID(rawValue: UUID()), worker: DronePeerID(rawValue: UUID()),
+                                             controllerPin: Data(repeating: 1, count: 32), workerPin: Data(repeating: 2, count: 32))
+        let other = DroneResumeTickets.Owner(controller: owner.controller, worker: owner.worker,
+                                             controllerPin: Data(repeating: 3, count: 32), workerPin: owner.workerPin)
+        let first = DroneConnectionID()
+        let issued = try tickets.issue(for: first, owner: owner, presenting: nil, now: now)
+        XCTAssertEqual(issued.secret.count, 32)
+        XCTAssertNil(try tickets.issue(for: DroneConnectionID(), owner: owner, presenting: issued.secret, now: now).previous)
+        tickets.end(first, lost: true, now: now)
+        XCTAssertNil(try tickets.issue(for: DroneConnectionID(), owner: other, presenting: issued.secret, now: now).previous)
+        let second = DroneConnectionID()
+        let rotated = try tickets.issue(for: second, owner: owner, presenting: issued.secret, now: now)
+        XCTAssertEqual(rotated.previous, first)
+        XCTAssertNotEqual(rotated.secret, issued.secret)
+        XCTAssertNil(try tickets.issue(for: DroneConnectionID(), owner: owner, presenting: issued.secret, now: now).previous)
+        tickets.end(second, lost: true, now: now)
+        XCTAssertNil(try tickets.issue(for: DroneConnectionID(), owner: owner, presenting: rotated.secret, now: now + .seconds(60)).previous)
+        let third = DroneConnectionID()
+        let last = try tickets.issue(for: third, owner: owner, presenting: nil, now: now)
+        tickets.end(third, lost: true, now: now)
+        tickets.revoke(owner.controller)
+        XCTAssertNil(try tickets.issue(for: DroneConnectionID(), owner: owner, presenting: last.secret, now: now).previous)
+    }
+
     func testCreateAndOutputRoundtripWithTypedIdentifiers() throws {
         let request = makeCreate(idempotencyKey: "create-request-0001")
         XCTAssertEqual(try DroneProtocolCodec.decode(DroneProtocolCodec.encode(request)), request)

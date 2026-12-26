@@ -815,11 +815,8 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
             DroneRunTargets.apply(nil, paneID: pane.id)
             return renderAndObserve()
         case .smart:
-            // Smart keeps the Drone that already has the project and the chat.
-            let current = session.remote?.target.id
-            guard let pick = current.flatMap({ drones.canRun(on: $0) ? $0 : nil }) ?? drones.smartCandidate(for: pane.workspace)?.id
-            else { return }
-            id = pick
+            guard let pick = drones.smartCandidate(for: pane.workspace) else { return }
+            id = pick.id
         case .drone(let chosen):
             id = chosen
         }

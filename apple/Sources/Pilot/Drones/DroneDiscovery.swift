@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import Network
 import Observation
@@ -49,6 +50,9 @@ final class DroneDiscovery {
     @ObservationIgnored private let allowsNetwork: Bool
     @ObservationIgnored private var browser: NWBrowser?
 
+    @ObservationIgnored private var restartTask: Task<Void, Never>?
+    @ObservationIgnored private var restartDelay = 1
+
     var isNetworkEnabled: Bool { allowsNetwork }
 
     init(allowsNetwork: Bool = true) {
@@ -56,26 +60,40 @@ final class DroneDiscovery {
     }
 
     func start() {
-        guard allowsNetwork, DevicePolicy.load(.pilot).allows("allow_bonjour"), browser == nil else { return }
+        guard allowsNetwork, DevicePolicy.load(.pilot).allows("allow_bonjour"), browser == nil, restartTask == nil else { return }
         let parameters = NWParameters()
         parameters.includePeerToPeer = false
         let browser = NWBrowser(
             for: .bonjourWithTXTRecord(type: Self.serviceType, domain: nil),
             using: parameters
         )
-        browser.browseResultsChangedHandler = { [weak self] results, _ in
-            Task { @MainActor in self?.apply(results) }
-        }
-        browser.stateUpdateHandler = { [weak self] state in
+        browser.browseResultsChangedHandler = { [weak self, weak browser] results, _ in
             Task { @MainActor in
+                guard let self, let browser, self.browser === browser else { return }
+                self.apply(results)
+            }
+        }
+        browser.stateUpdateHandler = { [weak self, weak browser] state in
+            Task { @MainActor in
+                guard let self, let browser, self.browser === browser else { return }
                 switch state {
                 case .ready:
-                    self?.browseState = .browsing
+                    self.restartDelay = 1
+                    self.browseState = .browsing
                 case .waiting(let error):
-                    self?.browseState = .needsPermission(error.localizedDescription)
+                    self.browseState = .needsPermission(error.localizedDescription)
                 case .failed(let error):
-                    self?.browseState = .failed(error.localizedDescription)
-                    self?.browser = nil
+                    self.browseState = .failed(error.localizedDescription)
+                    browser.cancel()
+                    self.browser = nil
+                    self.apply([DroneDiscoveryCandidate]())
+                    let delay = self.restartDelay
+                    self.restartDelay = min(delay * 2, 30)
+                    self.restartTask = Task { [weak self] in
+                        do { try await Task.sleep(for: .seconds(delay)) } catch { return }
+                        self?.restartTask = nil
+                        self?.start()
+                    }
                 case .cancelled:
                     break
                 default:
@@ -88,6 +106,9 @@ final class DroneDiscovery {
     }
 
     func retry() {
+        restartTask?.cancel()
+        restartTask = nil
+        restartDelay = 1
         browser?.cancel()
         browser = nil
         browseState = .idle
@@ -95,6 +116,9 @@ final class DroneDiscovery {
     }
 
     func stop() {
+        restartTask?.cancel()
+        restartTask = nil
+        restartDelay = 1
         browser?.cancel()
         browser = nil
         candidates = []
@@ -220,5 +244,68 @@ final class DroneDiscovery {
             return String(host.dropLast(".local".count))
         }
         return host
+    }
+}
+
+@MainActor
+final class DroneNetworkMonitor {
+    private var pathMonitor: NWPathMonitor?
+    private var previousPath: NWPath?
+    private var wakeObservers: [NSObjectProtocol] = []
+    private var hostSleeping = false
+    private var networkRecovery: Task<Void, Never>?
+    private var onRecovery: (() -> Void)?
+
+    func start(onRecovery: @escaping () -> Void) {
+        stop()
+        self.onRecovery = onRecovery
+        let monitor = NWPathMonitor()
+        pathMonitor = monitor
+        monitor.pathUpdateHandler = { [weak self, weak monitor] path in
+            Task { @MainActor in
+                guard let self, let monitor, self.pathMonitor === monitor else { return }
+                let changed = self.previousPath.map { $0 != path } ?? false
+                self.previousPath = path
+                if changed, path.status == .satisfied { self.scheduleNetworkRecovery() }
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "app.blau.drone.path-monitor"))
+        let center = NSWorkspace.shared.notificationCenter
+        for name in [NSWorkspace.willSleepNotification, NSWorkspace.didWakeNotification] {
+            wakeObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, self.pathMonitor != nil else { return }
+                    self.hostSleeping = name == NSWorkspace.willSleepNotification
+                    if self.hostSleeping {
+                        self.networkRecovery?.cancel()
+                        self.networkRecovery = nil
+                    } else {
+                        self.scheduleNetworkRecovery()
+                    }
+                }
+            })
+        }
+    }
+
+    private func scheduleNetworkRecovery() {
+        guard pathMonitor != nil, !hostSleeping, networkRecovery == nil else { return }
+        networkRecovery = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(75)) } catch { return }
+            guard let self else { return }
+            self.networkRecovery = nil
+            self.onRecovery?()
+        }
+    }
+
+    func stop() {
+        pathMonitor?.cancel()
+        pathMonitor = nil
+        previousPath = nil
+        for observer in wakeObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+        wakeObservers.removeAll()
+        hostSleeping = false
+        networkRecovery?.cancel()
+        networkRecovery = nil
+        onRecovery = nil
     }
 }

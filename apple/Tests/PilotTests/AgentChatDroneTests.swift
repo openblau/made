@@ -335,9 +335,15 @@ private final class World {
     var reply: String { texts.last ?? "" }
 
     func send(_ text: String) async throws {
+        let previousReply = session.transcript.items.last { if case .assistant = $0.content { true } else { false } }?.id
         session.draft = text
         session.send()
-        try await wait(text) { session.phase == .ready }
+        try await wait(text) {
+            guard session.phase == .ready,
+                  let latest = session.transcript.items.last(where: { if case .assistant = $0.content { true } else { false } })
+            else { return false }
+            return latest.id != previousReply
+        }
     }
 
     func wait(_ what: String, _ condition: () -> Bool) async throws {

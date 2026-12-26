@@ -289,3 +289,246 @@ extension DroneCreateBody {
         else { throw DroneProtocolError.malformedMessage }
     }
 }
+
+/// Negotiated compact control records. Every optional envelope field survives the round trip.
+enum DroneBinaryControl {
+    static let marker: UInt8 = 2
+    private enum Tag: UInt8 { case ack = 1, acknowledge, windowUpdate, heartbeat, resize, syncAck, benchmarkAck }
+
+    static func encode(_ envelope: DroneEnvelope) throws -> Data? {
+        var payload = Data()
+        let tag: Tag
+        switch (envelope.kind, envelope.body) {
+        case (.ack, .empty): tag = .ack
+        case (.heartbeat, .empty): tag = .heartbeat
+        case (.acknowledge, .attach(let body)):
+            tag = .acknowledge
+            DroneProtocolCodec.appendBE64(body.afterSequence, to: &payload)
+            DroneProtocolCodec.appendBE64(body.afterOffset, to: &payload)
+        case (.windowUpdate, .windowUpdate(let bytes)):
+            tag = .windowUpdate
+            try appendCount(bytes, to: &payload)
+        case (.resize, .resize(let body)):
+            tag = .resize
+            DroneProtocolCodec.appendBE16(body.columns, to: &payload)
+            DroneProtocolCodec.appendBE16(body.rows, to: &payload)
+        case (.toolSyncChunkAck, .toolSyncChunkAck(let body)):
+            tag = .syncAck
+            DroneProtocolCodec.appendUUID(body.transferId, to: &payload)
+            try appendCount(body.chunkIndex, to: &payload)
+            try appendCount(body.receivedBytes, to: &payload)
+        case (.benchmarkAck, .benchmarkAck(let body)):
+            tag = .benchmarkAck
+            DroneProtocolCodec.appendUUID(body.probeId, to: &payload)
+            try appendCount(body.chunkIndex, to: &payload)
+            try appendCount(body.receivedBytes, to: &payload)
+            try appendCount(body.totalReceivedBytes, to: &payload)
+            payload.append(body.complete ? 1 : 0)
+            payload.append(body.serverProcessingMs == nil ? 0 : 1)
+            if let time = body.serverProcessingMs { DroneProtocolCodec.appendBE64(time.bitPattern, to: &payload) }
+            if let digest = body.payloadSHA256 { payload.append(contentsOf: digest.utf8) }
+        default: return nil
+        }
+        var flags: UInt8 = 0
+        if envelope.requestID != nil { flags |= 1 }
+        if envelope.sessionID != nil { flags |= 2 }
+        if envelope.lease != nil { flags |= 4 }
+        if envelope.idempotencyKey != nil { flags |= 8 }
+        var frame = Data([marker, tag.rawValue, flags])
+        if let request = envelope.requestID { DroneProtocolCodec.appendUUID(request, to: &frame) }
+        if let session = envelope.sessionID { DroneProtocolCodec.appendUUID(session.rawValue, to: &frame) }
+        if let lease = envelope.lease { DroneProtocolCodec.appendLease(lease, to: &frame) }
+        if let key = envelope.idempotencyKey {
+            guard let length = UInt16(exactly: key.utf8.count) else { throw DroneProtocolError.resourceLimit }
+            DroneProtocolCodec.appendBE16(length, to: &frame)
+            frame.append(contentsOf: key.utf8)
+        }
+        frame.append(payload)
+        return frame
+    }
+
+    private static func appendCount(_ count: Int, to data: inout Data) throws {
+        guard let value = UInt32(exactly: count) else { throw DroneProtocolError.resourceLimit }
+        DroneProtocolCodec.appendBE32(value, to: &data)
+    }
+
+    static func decode(_ data: Data) throws -> DroneEnvelope {
+        var cursor = data.startIndex
+        func take(_ count: Int) throws -> Int {
+            guard count >= 0, count <= data.endIndex - cursor else { throw DroneProtocolError.malformedMessage }
+            defer { cursor += count }
+            return cursor
+        }
+        func uuid() throws -> UUID { DroneProtocolCodec.readUUID(data, at: try take(16)) }
+        func count() throws -> Int { Int(DroneProtocolCodec.readBE32(data, at: try take(4))) }
+        func number() throws -> UInt64 { DroneProtocolCodec.readBE64(data, at: try take(8)) }
+        func flag() throws -> Bool {
+            switch try data[take(1)] {
+            case 0: return false
+            case 1: return true
+            default: throw DroneProtocolError.malformedMessage
+            }
+        }
+        func string(_ length: Int) throws -> String {
+            let start = try take(length)
+            guard let value = String(data: data[start..<cursor], encoding: .utf8) else { throw DroneProtocolError.malformedMessage }
+            return value
+        }
+        guard try data[take(1)] == marker, let tag = Tag(rawValue: try data[take(1)]) else { throw DroneProtocolError.malformedMessage }
+        let flags = try data[take(1)]
+        guard flags < 16 else { throw DroneProtocolError.malformedMessage }
+        let request = flags & 1 == 0 ? nil : try uuid()
+        let session = flags & 2 == 0 ? nil : DroneSessionID(rawValue: try uuid())
+        let lease = flags & 4 == 0 ? nil : DroneProtocolCodec.readLease(data, at: try take(DroneProtocolCodec.leaseBinaryBytes))
+        let key = flags & 8 == 0 ? nil : try string(Int(DroneProtocolCodec.readBE16(data, at: take(2))))
+        let kind: DroneMessageKind
+        let body: DroneEnvelope.Body
+        switch tag {
+        case .ack: kind = .ack; body = .empty
+        case .heartbeat: kind = .heartbeat; body = .empty
+        case .acknowledge:
+            kind = .acknowledge
+            body = .attach(DroneAttachBody(afterSequence: try number(), afterOffset: try number()))
+        case .windowUpdate: kind = .windowUpdate; body = .windowUpdate(try count())
+        case .resize:
+            kind = .resize
+            body = .resize(DroneResizeBody(columns: DroneProtocolCodec.readBE16(data, at: try take(2)), rows: DroneProtocolCodec.readBE16(data, at: try take(2))))
+        case .syncAck:
+            kind = .toolSyncChunkAck
+            body = .toolSyncChunkAck(DroneToolSyncChunkAck(transferId: try uuid(), chunkIndex: try count(), receivedBytes: try count()))
+        case .benchmarkAck:
+            kind = .benchmarkAck
+            let id = try uuid(), index = try count(), bytes = try count(), total = try count()
+            let complete = try flag()
+            let time = try flag() ? Double(bitPattern: try number()) : nil
+            let digest = cursor == data.endIndex ? nil : try string(64)
+            body = .benchmarkAck(DroneBenchmarkProbeAck(probeId: id, chunkIndex: index, receivedBytes: bytes,
+                totalReceivedBytes: total, complete: complete, serverProcessingMs: time, payloadSHA256: digest))
+        }
+        guard cursor == data.endIndex else { throw DroneProtocolError.malformedMessage }
+        return DroneEnvelope(kind: kind, requestID: request, sessionID: session, lease: lease, idempotencyKey: key, body: body)
+    }
+}
+
+enum DroneToolProtocolVersion: Equatable, Hashable, Sendable {
+    case v1
+    case v2
+}
+
+struct DroneProcessResourceUsage: Codable, Equatable, Sendable {
+    let userCpuMicros: UInt64
+    let sysCpuMicros: UInt64
+    let peakRssBytes: UInt64
+
+    init(userCpuMicros: UInt64, sysCpuMicros: UInt64, peakRssBytes: UInt64) {
+        self.userCpuMicros = userCpuMicros
+        self.sysCpuMicros = sysCpuMicros
+        self.peakRssBytes = peakRssBytes
+    }
+}
+
+/// Optional response body on `.toolAttached` under negotiated `tools.v2`.
+/// Legacy `tools.v1` peers continue to send and receive an empty `{}` body.
+struct DroneToolAttachedBody: Codable, Equatable, Sendable {
+    let resynced: Bool
+    let nextSequence: UInt64
+    let offsets: DroneToolStreamOffsets
+    let droppedBytes: DroneToolStreamOffsets
+    let droppedEvents: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case resynced
+        case nextSequence
+        case offsets
+        case droppedBytes
+        case droppedEvents
+    }
+
+    init(
+        resynced: Bool = false,
+        nextSequence: UInt64,
+        offsets: DroneToolStreamOffsets,
+        droppedBytes: DroneToolStreamOffsets = DroneToolStreamOffsets(),
+        droppedEvents: UInt64 = 0
+    ) {
+        self.resynced = resynced
+        self.nextSequence = nextSequence
+        self.offsets = offsets
+        self.droppedBytes = droppedBytes
+        self.droppedEvents = droppedEvents
+    }
+
+    var totalDroppedBytes: UInt64 {
+        let (ab, o1) = droppedBytes.standardOutput.addingReportingOverflow(droppedBytes.standardError)
+        let (abc, o2) = ab.addingReportingOverflow(droppedBytes.diff)
+        return (o1 || o2) ? UInt64.max : abc
+    }
+}
+
+extension DroneToolValidation {
+    static let maxFailureReasonBytes = 512
+
+    static func validate(attached: DroneToolAttachedBody) throws {
+        if !attached.resynced {
+            guard attached.droppedEvents == 0,
+                  attached.droppedBytes == DroneToolStreamOffsets()
+            else { throw DroneProtocolError.malformedMessage }
+        }
+        guard attached.droppedBytes.standardOutput <= attached.offsets.standardOutput,
+              attached.droppedBytes.standardError <= attached.offsets.standardError,
+              attached.droppedBytes.diff <= attached.offsets.diff,
+              attached.droppedEvents <= attached.nextSequence
+        else { throw DroneProtocolError.malformedMessage }
+    }
+
+    static func validateCompletionV2Fields(_ completion: DroneToolCompletionBody) throws {
+        if let signal = completion.signal {
+            guard (1 ... 64).contains(signal) else { throw DroneProtocolError.malformedMessage }
+        }
+        if let failureCode = completion.failureCode {
+            guard !failureCode.isEmpty,
+                  failureCode.utf8.count <= 64,
+                  failureCode.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" })
+            else { throw DroneProtocolError.malformedMessage }
+        }
+        if let failureReason = completion.failureReason {
+            guard failureReason.utf8.count <= maxFailureReasonBytes,
+                  !failureReason.utf8.contains(0)
+            else { throw DroneProtocolError.malformedMessage }
+        }
+    }
+}
+
+enum DroneMachineStatus: String, Codable, Equatable, Hashable, Sendable {
+    case idle
+    case busy
+    case syncing
+    case draining
+}
+
+struct DroneHeartbeatBody: Codable, Equatable, Sendable {
+    let status: DroneMachineStatus
+    let activeJobId: String?
+
+    enum CodingKeys: String, CodingKey {
+        case status
+        case activeJobId = "active_job_id"
+    }
+
+    init(status: DroneMachineStatus, activeJobId: String? = nil) {
+        self.status = status
+        self.activeJobId = activeJobId
+    }
+
+    func validate() throws {
+        if status == .idle, activeJobId != nil {
+            throw DroneProtocolError.malformedMessage
+        }
+        if let activeJobId {
+            guard (1 ... 128).contains(activeJobId.utf8.count),
+                  !activeJobId.utf8.contains(0),
+                  activeJobId.utf8.allSatisfy({ $0 >= 0x21 && $0 <= 0x7E })
+            else { throw DroneProtocolError.invalidIdentifier }
+        }
+    }
+}

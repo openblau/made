@@ -2,11 +2,94 @@ import Darwin
 import Foundation
 import Network
 
-struct DroneConnectionID: Hashable, Sendable {
-    let rawValue: UUID
+struct DroneBonjourMetadata: Equatable, Sendable {
+    static let maxFieldBytes = 64
 
-    init(rawValue: UUID = UUID()) {
-        self.rawValue = rawValue
+    let displayName: String?
+    let hostName: String?
+    let hardwareModel: String?
+    let processor: String?
+    let fleetTag: String?
+    let boundPort: UInt16?
+
+    init(
+        displayName: String? = nil,
+        hostName: String? = nil,
+        hardwareModel: String? = nil,
+        processor: String? = nil,
+        fleetTag: String? = nil,
+        boundPort: UInt16? = nil
+    ) {
+        self.displayName = Self.sanitize(displayName)
+        self.hostName = Self.sanitize(hostName)
+        self.hardwareModel = Self.sanitize(hardwareModel)
+        self.processor = Self.sanitize(processor)
+        if let rawTag = fleetTag?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           DroneFleetEnrollment.isValidFleetTag(rawTag) {
+            self.fleetTag = rawTag
+        } else {
+            self.fleetTag = nil
+        }
+        if let boundPort, boundPort > 0 {
+            self.boundPort = boundPort
+        } else {
+            self.boundPort = nil
+        }
+    }
+
+    static let empty = DroneBonjourMetadata()
+
+    func withBoundPort(_ port: UInt16?) -> DroneBonjourMetadata {
+        DroneBonjourMetadata(
+            displayName: displayName,
+            hostName: hostName,
+            hardwareModel: hardwareModel,
+            processor: processor,
+            fleetTag: fleetTag,
+            boundPort: port
+        )
+    }
+
+    func txtDictionary(protocolVersion: UInt16 = DroneLimits.protocolVersion) -> [String: String] {
+        var record: [String: String] = ["version": String(protocolVersion)]
+        if let displayName { record["name"] = displayName }
+        if let hostName { record["host"] = hostName }
+        if let hardwareModel { record["model"] = hardwareModel }
+        if let processor { record["chip"] = processor }
+        if let fleetTag { record["fleet"] = fleetTag }
+        if let boundPort { record["port"] = String(boundPort) }
+        return record
+    }
+
+    static func sanitize(_ raw: String?, maxBytes: Int = maxFieldBytes) -> String? {
+        guard let raw else { return nil }
+        var scalars: [UnicodeScalar] = []
+        var previousSpace = false
+        for scalar in raw.unicodeScalars {
+            if CharacterSet.whitespacesAndNewlines.contains(scalar) {
+                if !previousSpace && !scalars.isEmpty {
+                    scalars.append(" ")
+                    previousSpace = true
+                }
+            } else if scalar.value < 0x20 || scalar.value == 0x7F {
+                continue
+            } else {
+                scalars.append(scalar)
+                previousSpace = false
+            }
+        }
+        while scalars.last == " " { scalars.removeLast() }
+        guard !scalars.isEmpty else { return nil }
+        var result = ""
+        var byteCount = 0
+        for scalar in scalars {
+            let scalarBytes = scalar.utf8.count
+            if byteCount + scalarBytes > maxBytes { break }
+            result.unicodeScalars.append(scalar)
+            byteCount += scalarBytes
+        }
+        let trimmed = result.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
     }
 }
 
@@ -246,6 +329,7 @@ struct DroneTransportRouteSnapshot: Codable, Equatable, Hashable, Sendable {
     let usedPeerToPeer: Bool
     let remoteIPFamily: DroneIPFamily
     let interfaceMTU: Int?
+    var lastRTTMilliseconds: Double?
     let hasLowMTUWarning: Bool
     let tailscalePathHint: DroneTailscalePathHint?
     let capturedAt: Date
@@ -278,8 +362,18 @@ struct DroneTransportRouteSnapshot: Codable, Equatable, Hashable, Sendable {
         self.capturedAt = capturedAt
     }
 
+    var benchmarkFingerprint: String {
+        let fields = [
+            interfaceType.rawValue, interfaceName ?? "", remoteIPFamily.rawValue,
+            String(interfaceMTU ?? 0), usedPeerToPeer ? "p2p" : "routed",
+            isExpensive ? "expensive" : "", isConstrained ? "constrained" : "",
+            tailscalePathHint?.kind.rawValue ?? "", tailscalePathHint?.relayCode ?? ""
+        ]
+        return fields.joined(separator: "/")
+    }
+
     func withTailscalePathHint(_ hint: DroneTailscalePathHint?) -> DroneTransportRouteSnapshot {
-        DroneTransportRouteSnapshot(
+        var updated = DroneTransportRouteSnapshot(
             interfaceType: interfaceType,
             interfaceName: interfaceName,
             isConstrained: isConstrained,
@@ -290,6 +384,8 @@ struct DroneTransportRouteSnapshot: Codable, Equatable, Hashable, Sendable {
             tailscalePathHint: hint,
             capturedAt: capturedAt
         )
+        updated.lastRTTMilliseconds = lastRTTMilliseconds
+        return updated
     }
 
     static func sanitizeInterfaceName(_ raw: String) -> String? {
@@ -721,4 +817,37 @@ enum DroneTailscalePathProbe {
         return data
     }
     #endif
+}
+
+struct DroneConnectionID: Hashable, Sendable {
+    let rawValue: UUID
+
+    init(rawValue: UUID = UUID()) {
+        self.rawValue = rawValue
+    }
+}
+
+enum DroneTransportFailure: Error, Equatable {
+    case invalidRole
+    case invalidBonjourInstance
+    case pairingNotFound
+    case peerNotPaired
+    case peerRevoked
+    case connectionLimit
+    case storage
+    case authentication
+    case identityMismatch
+    case timedOut
+    case protocolViolation
+    case disconnected
+}
+
+enum DroneTransportEvent {
+    case listening(port: UInt16)
+    case connecting(id: DroneConnectionID, peerID: DronePeerID)
+    case connected(id: DroneConnectionID, peerID: DronePeerID, hello: DroneHello)
+    case envelope(id: DroneConnectionID, peerID: DronePeerID, envelope: DroneEnvelope)
+    case pairingRequired(DronePairingRequest)
+    case disconnected(id: DroneConnectionID, peerID: DronePeerID?)
+    case failed(id: DroneConnectionID?, failure: DroneTransportFailure)
 }
