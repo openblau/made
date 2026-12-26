@@ -1022,6 +1022,19 @@ extension DroneWorkerService {
         return DroneSessionID(rawValue: target.uuid)
     }
 
+    func sendSessionPorts(_ request: DroneEnvelope, connection: DroneConnectionID, owner: UUID) async throws {
+        guard negotiatedCapabilities[connection]?.contains("ports.v1") == true, let id = request.sessionID else { throw DroneProtocolError.negotiationFailed }
+        try require(.terminal, controllerID: owner)
+        let matches = try await discoveredPorts(session: id, owner: owner)
+        guard pairings[connection] == owner, !revokedControllers.contains(owner) else { throw DroneProtocolError.unauthorized }
+        try require(.terminal, controllerID: owner)
+        let list = DronePortList(matches.map { DroneSessionPort(sessionID: $0.sessionID, port: $0.port, bindFamily: $0.bindFamily,
+                                                              pid: $0.pid, processName: $0.processName) })
+        try await send(.init(kind: .portsResult, requestID: request.requestID, sessionID: id, body: .ports(list)), on: connection)
+    }
+
+    func setOnListening(_ handler: @escaping @Sendable (UInt16) -> Void) { onListening = handler }
+
     func discoveredPorts(session: DroneSessionID, owner: UUID) async throws -> [DronePortDiscovery.Listener] {
         guard !machineGate.isDrainRequested, machineGate.status != .draining else { throw DroneMachineGateError.draining }
         guard let root = try await terminals.portDiscoveryRoot(session, owner: owner) else { return [] }

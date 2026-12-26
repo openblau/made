@@ -192,6 +192,14 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
         return activity.isIdle ? .idle : .running
     }
 
+    func listeningPorts(for reference: DroneTerminalSessionReference) async throws -> [DroneSessionPort] {
+        try validate(reference)
+        guard capabilities.contains("ports.v1") else { return [] }
+        let response = try await request(kind: .ports, sessionID: DroneSessionID(rawValue: reference.sessionID))
+        guard response.sessionID?.rawValue == reference.sessionID, case .ports(let list) = response.body else { throw DroneProtocolError.malformedMessage }
+        return list.listeners
+    }
+
     func currentDirectory(for reference: DroneTerminalSessionReference) async throws -> String? {
         try validate(reference)
         let response = try await request(

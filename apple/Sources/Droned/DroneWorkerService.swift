@@ -592,8 +592,6 @@ actor DroneWorkerService {
         return false
     }
 
-    func setOnListening(_ handler: @escaping @Sendable (UInt16) -> Void) { onListening = handler }
-
     func start(port: UInt16 = 0, bonjourInstanceID: String, bonjourMetadata: DroneBonjourMetadata = .empty) async {
         configureStatusSinks(terminals, agentSessionManager)
         await adoptDetachedAgents()
@@ -771,6 +769,7 @@ private extension DroneWorkerService {
     func handle(_ envelope: DroneEnvelope, connectionID: DroneConnectionID) async {
         guard !stopping, let pairingID = pairings[connectionID], !revokedControllers.contains(pairingID) else { return }
         do {
+            if envelope.kind == .ports { return try await sendSessionPorts(envelope, connection: connectionID, owner: pairingID) }
             if envelope.kind == .eventSubscribe {
                 try await subscribeToEvents(envelope, on: connectionID, owner: pairingID)
                 return

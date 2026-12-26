@@ -31,7 +31,7 @@ enum DroneProtocol {
         keepaliveCapability,
         sessionResumeCapability,
         muxCapability,
-        eventsCapability,
+        eventsCapability, "ports.v1",
         "flow.v1",
         "binary.v2",
         "pipe.v1",
@@ -266,6 +266,7 @@ enum DroneMessageKind: String, Codable, Sendable {
     case activity
     case activityReport
     case terminalStatus
+    case ports, portsResult
     case workingDirectory
     case workingDirectoryReport
     case ack
@@ -320,6 +321,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case attach(DroneAttachBody)
         case input(DroneInputBody)
         case fastCommand(DroneFastCommandBody)
+        case ports(DronePortList)
         case programStatus(DroneProgramStatusSnapshot)
         case activityReport(DroneActivityBody)
         case workingDirectoryReport(DroneWorkingDirectoryBody)
@@ -402,6 +404,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
             body = .attach(try container.decode(DroneAttachBody.self, forKey: .body))
         case .input: body = .input(try container.decode(DroneInputBody.self, forKey: .body))
         case .fastCommand: body = .fastCommand(try container.decode(DroneFastCommandBody.self, forKey: .body))
+        case .portsResult: body = .ports(try container.decode(DronePortList.self, forKey: .body))
         case .terminalStatus: body = .programStatus(try container.decode(DroneProgramStatusSnapshot.self, forKey: .body))
         case .attached, .reconnected:
             if !container.contains(.body) || (try? container.decode([String: String].self, forKey: .body))?.isEmpty == true {
@@ -444,7 +447,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
             let attached = try container.nestedContainer(keyedBy: DroneToolAttachedBody.CodingKeys.self, forKey: .body)
             body = attached.allKeys.isEmpty ? .empty : .toolAttached(try container.decode(DroneToolAttachedBody.self, forKey: .body))
         case .created, .attached, .detached, .closed, .cancelled, .reconnected,
-             .detach, .close, .cancel, .resync, .activity, .workingDirectory,
+             .detach, .close, .cancel, .resync, .activity, .ports, .workingDirectory,
              .ack, .toolAccepted, .toolCancelled, .leaseRevoked, .sessionEnd:
             _ = try container.decode(DroneEmptyBody.self, forKey: .body)
             body = .empty
@@ -465,6 +468,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case .attach(let value): try container.encode(value, forKey: .body)
         case .input(let value): try container.encode(value, forKey: .body)
         case .fastCommand(let value): try container.encode(value, forKey: .body)
+        case .ports(let list): try container.encode(list, forKey: .body)
         case .programStatus(let value): try container.encode(value, forKey: .body)
         case .activityReport(let value): try container.encode(value, forKey: .body)
         case .workingDirectoryReport(let value): try container.encode(value, forKey: .body)
@@ -547,20 +551,10 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
                   value.data.count <= DroneLimits.maxOutputChunkBytes,
                   !value.data.isEmpty || value.isFinal
             else { throw DroneProtocolError.malformedMessage }
-        case .activityReport:
+        case .portsResult, .activityReport, .workingDirectoryReport:
             try validateResponse(sessionRequired: true, idempotencyRequired: false)
-            guard case .activityReport(let value) = body, value.shellPID > 0,
-                  !value.command.isEmpty, value.command.utf8.count <= 256,
-                  !value.command.utf8.contains(0),
-                  value.lastOutputTimestamp?.isFinite != false
-            else { throw DroneProtocolError.malformedMessage }
-        case .workingDirectoryReport:
-            try validateResponse(sessionRequired: true, idempotencyRequired: false)
-            guard case .workingDirectoryReport(let value) = body,
-                  !value.path.isEmpty, value.path.utf8.count <= 4 * 1_024,
-                  !value.path.utf8.contains(0)
-            else { throw DroneProtocolError.malformedMessage }
-        case .detach, .close, .cancel, .resync, .activity, .workingDirectory:
+            try validateSessionQueryResult()
+        case .detach, .close, .cancel, .resync, .activity, .ports, .workingDirectory:
             try validateRequest(sessionRequired: true)
             guard case .empty = body, idempotencyKey == nil else {
                 throw DroneProtocolError.malformedMessage

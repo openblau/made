@@ -90,6 +90,16 @@ enum DronePortDiscovery {
         return Array(buffer.prefix(max(0, min(limit, Int(count)))).filter { $0 > 0 })
     }
 
+    private static func reachableOnLoopback(_ local: in_sockinfo, family: Int32) -> Bool {
+        if family == AF_INET {
+            let address = UInt32(bigEndian: local.insi_laddr.ina_46.i46a_addr4.s_addr)
+            return address == 0 || address == 0x7f00_0001
+        }
+        return withUnsafeBytes(of: local.insi_laddr.ina_6) { octets in
+            octets.count == 16 && octets.dropLast().allSatisfy { $0 == 0 } && (octets.last == 0 || octets.last == 1)
+        }
+    }
+
     private static func socketListeners(_ pid: pid_t, session: UUID, budget: inout Int) -> [Listener] {
         let capacity = min(512, budget)
         var descriptors = [proc_fdinfo](repeating: proc_fdinfo(), count: capacity)
@@ -111,7 +121,7 @@ enum DronePortDiscovery {
                   info.soi_family == AF_INET || info.soi_family == AF_INET6 else { return nil }
             let tcp = info.soi_proto.pri_tcp
             let port = UInt16(bigEndian: UInt16(truncatingIfNeeded: tcp.tcpsi_ini.insi_lport))
-            guard tcp.tcpsi_state == TSI_S_LISTEN, port > 0 else { return nil }
+            guard tcp.tcpsi_state == TSI_S_LISTEN, port > 0, reachableOnLoopback(tcp.tcpsi_ini, family: info.soi_family) else { return nil }
             return Listener(sessionID: session, port: port, bindFamily: info.soi_family == AF_INET ? "ipv4" : "ipv6", pid: pid, processName: String(label))
         }
     }
