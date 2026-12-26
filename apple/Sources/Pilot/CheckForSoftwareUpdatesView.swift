@@ -21,12 +21,11 @@ final class SoftwareUpdateAction: NSObject, NSMenuItemValidation {
             .sink { [weak self] _ in
                 MainActor.assumeIsolated {
                     guard let self else { return }
-                    let enabled = canCheckForUpdates
-                    for button in buttons { button.isEnabled = enabled }
-                    for item in menuItems { item.isEnabled = enabled }
+                    let enabled = self.canCheckForUpdates
+                    for button in self.buttons { button.isEnabled = enabled }
+                    for item in self.menuItems { item.isEnabled = enabled }
                 }
             }
-
     }
 
     func makeMenuItem() -> NSMenuItem {
