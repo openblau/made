@@ -286,7 +286,12 @@ draining Drones are listed but cannot be chosen. Type to filter the list.
 
 The number beside a Drone counts the jobs this Mac knows about: commands and
 chats Pilot is running there, plus a fleet job the Drone reports. Drones do not
-report commands sent by another Mac.
+report commands sent by another Mac. From Drone 0.0.9, the number sits in a ring
+filled to the Drone's CPU use, from its heartbeat every 10 seconds: green, then
+orange from 70%, red from 90%. The Drone measures CPU time across all cores
+since its previous heartbeat (`DroneCPULoad`). A reading outside 0–100 is a
+malformed heartbeat, and Pilot drops the connection as for any other. Older
+Drones show the number alone.
 
 The menu decides where commands run, not where the terminal is. The shell, its
 history, and any agent in it stay on this Mac. Requires Drone 0.0.7 or later and
@@ -359,11 +364,25 @@ that Drone already allows. A terminal opened before Pilot could route loads the
 helper when a Drone is chosen; a running agent has to be restarted once.
 
 Smart considers connected Drones that are not draining, and prefers, in order: a
-Drone that is not busy or syncing, one with a recorded worktree for this project,
-the one used most recently for this project, the one used most recently at all,
-then the fleet's link ranking. Drones do not report free disk or memory, so those
-are not considered. Smart chooses again when its Drone has disconnected or
-started draining.
+Drone that is not busy or syncing, the one with the fewest lanes and then the
+fewest jobs from this Mac, one with a recorded worktree for this project, the one
+used most recently for this project, the one used most recently at all, then the
+fleet's link ranking. Drones do not report free disk or memory, so those are not
+considered. Smart chooses again when its Drone has disconnected or started
+draining.
+
+With Smart, each Git folder a command runs in is a lane: the project, or a
+worktree such as the ones Claude Code's parallel agents work in. `DroneLanes`
+keeps every command of a lane on one Drone, so the folder is copied once, build
+products are reused, and two Drones never send back changes to the same folder.
+The pane's Drone takes its first lane. A folder that starts while another of the
+pane's lanes is in use goes to the Drone Smart prefers, which is the least busy
+one, and is copied there first. Lanes outnumbering Drones share the least busy.
+A lane keeps its Drone while a command runs and for 10 minutes after the last
+one, so a build and the test after it land together; then its Drone is free
+again. A lane whose Drone goes away moves to another one. The **Run on** menu
+shows how many other Drones the pane is using, as in `mini-m6-03 +2`. A Drone
+chosen by name takes every lane.
 
 A pane can also be opened as a terminal on the Drone itself. That shell runs
 there, needs tmux, and starts in the worker's workspace folder. If the Drone has

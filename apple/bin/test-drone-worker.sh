@@ -12,6 +12,7 @@ xcrun swiftc \
   -module-name DroneWorkerProof \
   -o "$BUILD_DIR/DroneWorkerProof" \
   "$APPLE_ROOT/Sources/Shared/DroneProtocol.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneHeartbeat.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneSecureChannel.swift" \
   "$APPLE_ROOT/Sources/Shared/DronePairing.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneLANTransport.swift" \
@@ -48,6 +49,7 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Drone/JobEngine/"*.swift \
   "$APPLE_ROOT/Sources/Droned/DroneWorkerPairings.swift" \
   "$APPLE_ROOT/Sources/Droned/DroneWorkerService.swift" \
+  "$APPLE_ROOT/Sources/Droned/DroneCPULoad.swift" \
   "$APPLE_ROOT/Sources/Droned/DroneDaemon.swift" \
   "$APPLE_ROOT/Tests/DroneWorkerProof/PairingCLIProof.swift" \
   "$APPLE_ROOT/Tests/DroneWorkerProof/PipeProof.swift" \

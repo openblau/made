@@ -38,6 +38,8 @@ final class DroneStore {
     private(set) var persistenceError: String?
     private(set) var machineStatuses: [UUID: DroneMachineStatus] = [:]
     private(set) var activeJobIDs: [UUID: String] = [:]
+    /// Each Drone's CPU use from its last heartbeat, 0–100, for the Run On gauge.
+    private(set) var cpuPercents: [UUID: Int] = [:]
     private(set) var benchmarks: [UUID: DroneThroughputBenchmarkResult] = [:]
     private(set) var worktreeRecords: [String: DroneWorktreeRecord] = [:]
     private(set) var worktreeRecoveryError: String?
@@ -274,6 +276,7 @@ final class DroneStore {
         fleetScheduler.removeNode(droneId: id)
         machineStatuses.removeValue(forKey: id)
         activeJobIDs.removeValue(forKey: id)
+        cpuPercents.removeValue(forKey: id)
         supervisors[id]?.retry(requestPairing: requestPairing)
     }
 
@@ -301,6 +304,7 @@ final class DroneStore {
             diagnostics.removeValue(forKey: id)
             machineStatuses.removeValue(forKey: id)
             activeJobIDs.removeValue(forKey: id)
+            cpuPercents.removeValue(forKey: id)
             nodeHarnesses.removeValue(forKey: id)
             nodeAgentGrants.removeValue(forKey: id)
             connectedGenerations.removeValue(forKey: id)
@@ -1145,6 +1149,7 @@ extension DroneStore {
         markBenchmarkInvalidatedOnReconnect(for: id)
         machineStatuses.removeValue(forKey: id)
         activeJobIDs.removeValue(forKey: id)
+        cpuPercents.removeValue(forKey: id)
         fleetScheduler.removeNode(droneId: id)
         queuedWork = fleetScheduler.queuedItems(now: date())
     }
@@ -1158,6 +1163,7 @@ extension DroneStore {
         let previousJobId = activeJobIDs[id]
         machineStatuses[id] = heartbeat.status
         activeJobIDs[id] = heartbeat.activeJobId
+        cpuPercents[id] = heartbeat.cpuPercent
 
         if fleetScheduler.node(for: id) == nil {
             upsertSchedulerNode(for: id, at: timestamp)

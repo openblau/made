@@ -11,6 +11,10 @@ import Testing
         #expect(result.output == "from this macthe drone\n" && result.code == 3)
         #expect(result.errors.contains("Commands now run on mini"))
         #expect(world.mac.read("made.txt") == "made\n")
+        // The project is one lane, held on its Drone after the command ends.
+        let lanes = world.router.lanes.lanes
+        #expect(lanes.count == 1 && lanes.values.first?.name == "mini" && lanes.values.first?.running == 0)
+        #expect(lanes.keys.first?.hasSuffix("/" + world.mac.root.lastPathComponent) == true)
 
         // Full paths, the folder Claude continues in, and separate errors.
         let root = world.mac.root.path
@@ -193,6 +197,7 @@ import Testing
         let token = try #require(world.commandRecords.first?.split(separator: ".").dropLast().last.map(String.init))
         let shell = Pipe(), errors = Pipe()
         let resumed = try world.start(["--tty", "--resume", token], output: shell, errors: errors)
+        try await world.wait("the first shell to take the command") { world.isHeld(token) }
         // A second shell in the same pane leaves it to the first.
         let otherOutput = Pipe(), otherErrors = Pipe()
         let other = await world.collect(try world.start(["--tty", "--resume", token], output: otherOutput, errors: otherErrors),
@@ -260,7 +265,7 @@ import Testing
 
     private static func router(folder: URL, mac: LocalProject, target: CommandRouteTarget) -> CommandRouter {
         CommandRouter(folder: folder, environment: ["PATH": "/usr/bin:/bin", "HOME": mac.root.deletingLastPathComponent().path],
-                      endpoint: { _ in target.endpoint }, decide: { _ in .drone(target) })
+                      endpoint: { _ in target.endpoint }, decide: { _, _ in .drone(target) })
     }
 
     /// Pilot quits and opens again; commands running on the Drone carry on.
@@ -272,6 +277,14 @@ import Testing
 
     var commandRecords: [String] {
         ((try? FileManager.default.contentsOfDirectory(atPath: folder.appendingPathComponent("commands").path)) ?? []).filter { $0.hasSuffix(".json") }
+    }
+
+    /// A shell has taken the command, as `pilot-route` marks it.
+    func isHeld(_ token: String) -> Bool {
+        let descriptor = open(folder.appendingPathComponent("commands/\(token).lock").path, O_RDONLY)
+        guard descriptor >= 0 else { return false }
+        defer { close(descriptor) }
+        return flock(descriptor, LOCK_EX | LOCK_NB) != 0
     }
 
     func touchCopy(_ name: String) {
