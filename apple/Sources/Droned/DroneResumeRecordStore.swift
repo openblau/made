@@ -52,6 +52,8 @@ final class DroneResumeRecordStore: @unchecked Sendable {
             if let token {
                 scrubbers.register(DroneSecretScrubber(secretValues: [token]), for: key)
             } else { scrubbers.remove(for: key) }
+        }, retire: { [self] session, pairing in
+            try await retire(session: session, pairing: pairing)
         }, report: { [self] decision, session, pairing, leader, context in
             let scrubber = scrubbers.snapshot().scrubber
             submit(decision, session: session, pairing: pairing, leader: leader, context: context, scrub: { scrubber.scrubText($0) }) {
@@ -102,6 +104,21 @@ final class DroneResumeRecordStore: @unchecked Sendable {
         guard retained.count != records.count else { return }
         records = retained
         try save(retained)
+    }
+
+    func retire(session: DroneSessionID, pairing: UUID) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            queue.async { [self] in
+                do {
+                    let retained = records.filter { $0.session != session || $0.pairing != pairing }
+                    if retained.count != records.count {
+                        try save(retained)
+                        records = retained
+                    }
+                    continuation.resume()
+                } catch { continuation.resume(throwing: error) }
+            }
+        }
     }
 
     func takeOnce(session: DroneSessionID, pairing: UUID, owner: DroneResumeOwner, now: Date = Date()) throws -> DroneSavedResumeRecord? {

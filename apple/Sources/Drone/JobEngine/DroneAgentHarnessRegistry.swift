@@ -1222,6 +1222,7 @@ actor DroneAgentSessionManager {
         var scrollback: DroneAgentScrollbackBuffer; let streamingScrubber: DroneActiveStreamingScrubber?
         var programStatus = DroneOSCInterceptor()
         var resumeVerifier: DroneProgramResumeVerifier?
+        let resumeSessionID: DroneSessionID?
         var resumeRegistration: DronePTYProgramResume?
         var scheduledStatus: Task<Void, Never>?
         var quotaReleased: Bool
@@ -1339,7 +1340,7 @@ actor DroneAgentSessionManager {
         sessions[request.jobId] = SessionRecord(
             snapshot: snap, controlEnvironment: controlEnv, preserveEscapeSequences: request.preserveEscapeSequences,
             finishedAt: nil, scrollback: DroneAgentScrollbackBuffer(maxOutputBytes: lease.maxOutputBytes),
-            streamingScrubber: scrubberRegistry?.makeStreamingSession(), resumeVerifier: resumeVerifier, resumeRegistration: registration, quotaReleased: false
+            streamingScrubber: scrubberRegistry?.makeStreamingSession(), resumeVerifier: resumeVerifier, resumeSessionID: registration?.session, resumeRegistration: registration, quotaReleased: false
         )
         if let nativePTY { attachNativePTY(nativePTY, to: request.jobId, deadlineSeconds: lease.maxDurationSeconds) }
         evictOldestFinishedIfNeeded(); return snap
@@ -1391,6 +1392,7 @@ actor DroneAgentSessionManager {
             await DroneProcessWorkerPool.io.runAsync { try? tmuxBackend.terminate(target: target, environment: env) }
         } else { await closeNativeSession(jobId: jobId) }
         if !record.quotaReleased { _ = await quotaGate.release(jobId: jobId) }
+        if let resumeID = record.resumeSessionID { try await resumeHooks?.retire(resumeID, controllerID) }
     }
 
     func enforceDeadlines() async -> [String] {

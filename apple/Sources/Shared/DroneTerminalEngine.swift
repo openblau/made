@@ -706,7 +706,10 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         guard let session = sessions[sessionID], session.record.pairingID == pairingID else {
             throw DroneTerminalError.invalidSession
         }
-        if session.record.closedAt != nil { return }
+        if session.record.closedAt != nil {
+            try await resumeHooks?.retire(sessionID, pairingID)
+            return
+        }
         if let connectionID, let attachment = session.attachment {
             guard attachment.pairingID == pairingID,
                   attachment.connectionID == connectionID
@@ -731,6 +734,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
             )
         }
         try await persistImmediate()
+        try await resumeHooks?.retire(sessionID, pairingID)
     }
 
     func snapshot(_ sessionID: DroneSessionID, pairingID: UUID) throws -> DroneTerminalSnapshot {
