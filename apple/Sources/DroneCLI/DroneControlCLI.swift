@@ -79,7 +79,7 @@ extension DroneCLI {
 
     func runTargetCommand(_ command: String, arguments: [String], client: DroneControlClient) throws {
         if arguments.contains("--help") || arguments.contains("-h") {
-            let usage = ["sessions": "", "describe": " TARGET", "label": " TARGET LABEL", "resolve": " TARGET..."]
+            let usage = ["resume-records": " [--drone ID|LABEL]", "sessions": "", "describe": " TARGET", "label": " TARGET LABEL", "resolve": " TARGET..."]
             print("drone " + command + (usage[command] ?? "") + " [--json] [--quiet]")
             return
         }
@@ -88,6 +88,8 @@ extension DroneCLI {
         let method: String
         let params: [String: DroneJSON]
         switch command {
+        case "resume-records" where args.count == 2 && args[0] == "--drone":
+            return try remoteResumeRecords(drone: args[1], paths: client.paths, quiet: quiet)
         case "resume-records" where args.isEmpty: method = "resume.records"; params = [:]
         case "config" where args == ["check"]: method = "config.check"; params = [:]
         case "sessions" where args.isEmpty: method = "target.list"; params = [:]
@@ -100,6 +102,26 @@ extension DroneCLI {
             guard !quiet else { return }
             if !arguments.contains("--json"), let text = result.text { print(text) } else { try Self.printJSON(result, pretty: isatty(STDOUT_FILENO) != 0) }
         }
+    }
+
+    private func remoteResumeRecords(drone: String, paths: DronePaths, quiet: Bool) throws {
+        let url = DroneControlV2.pilotFleetDirectory.appendingPathComponent("fleet.sock")
+        let fleet = DroneControlClient(paths: paths, timeout: 10, endpoint: url)
+        var offset: Int64? = 0
+        var records: [DroneJSON] = []
+        while let current = offset {
+            offset = nil
+            try fleet.callV2(method: "fleet.resume-records", params: ["drone": .string(drone), "offset": .integer(current)]) { result in
+                guard case .array(let page) = result.fields?["records"], page.count <= 48 else { throw DroneWorkerError.invalidResponse }
+                records.append(contentsOf: page)
+                switch result.fields?["next_offset"] {
+                case .null: break
+                case .integer(let next) where !page.isEmpty && next == current + Int64(page.count) && next <= 8192: offset = next
+                default: throw DroneWorkerError.invalidResponse
+                }
+            }
+        }
+        if !quiet { try Self.printJSON(.array(records), pretty: isatty(STDOUT_FILENO) != 0) }
     }
 
     func runAPI(_ arguments: [String], client: DroneControlClient) throws {
