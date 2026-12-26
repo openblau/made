@@ -1493,6 +1493,4 @@ private extension DroneWorkerService {
         outputPumps.insert(task, key: key, generation: generation)
     }
 
-
-
 }

@@ -1271,5 +1271,4 @@ extension DroneWorkerService {
             .map { DroneControlSyncedWorkspace(workspaceId: $0.workspaceId, tip: $0.tip, syncedAt: $0.syncedAt) }
     }
 
-
 }
