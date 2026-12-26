@@ -125,6 +125,8 @@ enum DroneHandshake {
             processor: hello.processor,
             workerProfile: commonCapabilities.contains(DroneProtocol.fleetCapability) ? hello.workerProfile : nil
         )
+        negotiatedHello.managedBy = hello.managedBy
+        negotiatedHello.policyDigest = hello.policyDigest
         try prepareReply(matchedKey, peerHello, &negotiatedHello)
         let responded = try responder.respond(
             payload: DroneProtocolCodec.encodeHello(negotiatedHello)

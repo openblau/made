@@ -558,7 +558,12 @@ final class PilotApp {
         let menus = PilotMenuController(windowProvider: { [weak self] in self?.keyWindowController },
             showMain: { [weak self] in self?.showMain() }, toggleExtendo: { [weak self] in self?.toggleExtendo() },
             showSettings: { [weak self] in self?.showSettings() }, showSetup: { [weak self] in self?.showSetup() },
-            checkForUpdates: { [weak self] in self?.updaterController.updater.checkForUpdates() },
+            checkForUpdates: { [weak self] in
+                Task { @MainActor in
+                    guard await PilotDevicePolicySnapshot.shared.current().allows("allow_auto_update") else { return }
+                    self?.updaterController.updater.checkForUpdates()
+                }
+            },
             sidebarVisibility: store.sidebarVisibility)
         menus.copyAction = { [weak self] in self?.copyOrCaptureScreenshot() }
         menus.pasteAction = { [weak self] in self?.pasteIntoSelectedPane() }
@@ -566,7 +571,7 @@ final class PilotApp {
         menus.isMobileDeviceConnected = { [weak self] in self?._syncService?.isConnected ?? false }
         menus.canCheckForUpdates = { [weak self] in
             guard let self else { return false }
-            return !self.isIsolated && self.didStartServices && self.updaterController.updater.canCheckForUpdates
+            return !self.isIsolated && self.didStartServices && self.updaterController.updater.canCheckForUpdates && PilotDevicePolicySnapshot.shared.allows("allow_auto_update")
         }
         menus.install()
         menuController = menus
@@ -657,10 +662,11 @@ final class PilotApp {
             Logger(subsystem: "app.blau.pilot", category: "drones").error("Could not start the local fleet socket")
         }
         PilotAppDelegate.ensureChromiumIntegrationInstalled()
-        do {
-            try updaterController.updater.start()
-        } catch {
-            Self.updaterLogger.error("Failed to start Sparkle updater: \(error.localizedDescription, privacy: .public)")
+        Task { @MainActor [weak self] in
+            guard let self, await PilotDevicePolicySnapshot.shared.current().allows("allow_auto_update") else { return }
+            do { try updaterController.updater.start() } catch {
+                Self.updaterLogger.error("Failed to start Sparkle updater: \(error.localizedDescription, privacy: .public)")
+            }
         }
         RepositoryPollingEnvironmentMonitor.shared.start()
         headphoneDetector.start()
