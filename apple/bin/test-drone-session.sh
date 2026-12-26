@@ -37,7 +37,9 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneLANTransportFactory.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneDiscovery.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneRegistryPersistence.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DroneStore+Tailscale.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneStore.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DroneStore+Worktrees.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneWorktreeRegistry.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneTailscaleResolver.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DronePipeFlow.swift" \
