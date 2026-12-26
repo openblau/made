@@ -624,7 +624,7 @@ private final class NativeDroneRow: NSView {
 }
 
 @MainActor
-private final class DroneDiagnosticsViewController: NSViewController {
+final class DroneDiagnosticsViewController: NSViewController {
     private let store: DroneStore
     private let id: UUID
     private let text = NativeSettingsTextView()

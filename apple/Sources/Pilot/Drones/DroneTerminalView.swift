@@ -38,6 +38,11 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
     private let surfaceContainer = NSView()
     /// Until a Drone connects, the surface shows only its local helper's login line.
     private var surfaceHasConnected = false
+    private let waitingCover = DroneWaitingCoverView()
+    private let waitingObservation = NativeSettingsObservation()
+    #if DEBUG
+    private var simulatedWaitingState: DroneWaitingCoverView.State?
+    #endif
     private let setupCommand: () throws -> String
     private var accessHelp: DroneTerminalAccessView?
     /// The worker's tmux client announced its modes when it started, before
@@ -154,6 +159,35 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
             scroll.isHidden = true
             commands.isHidden = true
         }
+        waitingCover.isHidden = true
+        waitingCover.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(waitingCover)
+        NSLayoutConstraint.activate([
+            waitingCover.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            waitingCover.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 12),
+            waitingCover.leadingAnchor.constraint(greaterThanOrEqualTo: container.leadingAnchor, constant: 6)
+        ])
+        waitingCover.retry = { [weak self] in self?.reconnect() }
+        waitingCover.resume = { [weak self] in
+            guard let self, let id = pane.terminalDestination.droneID else { return }
+            do {
+                try DroneStore.shared.resume(id: id)
+                reconnect()
+            } catch { waitingCover.show(.failed(error.localizedDescription)) }
+        }
+        waitingCover.diagnostics = { [weak self] in
+            guard let self, let id = pane.terminalDestination.droneID else { return }
+            presentAsSheet(DroneDiagnosticsViewController(store: .shared, id: id))
+        }
+        #if DEBUG
+        let simulation = NSMenu()
+        for title in ["Use live connection", "Simulate connecting", "Simulate reconnecting", "Simulate paused", "Simulate failure"] {
+            let item = simulation.addItem(withTitle: title, action: #selector(simulateWaiting(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = simulation.items.count - 1
+        }
+        nameLabel.menu = simulation
+        #endif
         NotificationCenter.default.addObserver(self, selector: #selector(updateFonts), name: .cockpitUIZoomDidChange, object: nil)
         updateFonts()
         updateControls()
@@ -211,7 +245,11 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
 
     func updatePresentation(isActive: Bool, isSelected: Bool) {
         guard !closed else { return }
-        if active != isActive { generation += 1 }
+        if active != isActive {
+            generation += 1
+            waitingObservation.stop()
+            if isActive { waitingObservation.start { [weak self] in self?.refreshWaitingCover() } }
+        }
         active = isActive
         surface?.setPresentationActive(isActive)
         if active {
@@ -281,14 +319,44 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
         if presentation.isConnected { surfaceHasConnected = true }
         updateAccessHelp()
         // Not `isHidden`: the surface must keep its size to report its grid.
-        surfaceContainer.alphaValue = surfaceHasConnected && accessHelp == nil ? 1 : 0
+        surfaceContainer.alphaValue = surfaceHasConnected ? 1 : 0
+        refreshWaitingCover()
         if active, surface == nil { scheduleRenderOutput(immediate: immediateRender) }
         updateControls()
         resizeRemoteTerminal()
     }
 
+    #if DEBUG
+    @objc private func simulateWaiting(_ sender: NSMenuItem) {
+        let states: [DroneWaitingCoverView.State?] = [nil, .connecting, .reconnecting(2), .paused, .failed("Connection timed out")]
+        guard states.indices.contains(sender.tag) else { return }
+        simulatedWaitingState = states[sender.tag]
+        refreshWaitingCover()
+    }
+    #endif
+
+    private func refreshWaitingCover() {
+        guard isViewLoaded, !closed, let host = pane.terminalDestination.droneID else { return }
+        #if DEBUG
+        if let simulatedWaitingState { waitingCover.show(simulatedWaitingState); return }
+        #endif
+        let connection = DroneStore.shared.states[host]
+        let state: DroneWaitingCoverView.State?
+        switch connection {
+        case .paused: state = .paused
+        case _ where presentation.hasEnded || (presentation.needsTerminalAccess && !surfaceHasConnected): state = nil
+        case .connecting(let attempt): state = surfaceHasConnected || attempt > 1 ? .reconnecting(attempt) : .connecting
+        case .offline(_, let attempt?): state = .reconnecting(attempt)
+        case _ where bridge?.isClosed == true: state = .failed("Display disconnected")
+        case _ where presentation.isConnected: state = nil
+        case _ where presentation.status == "Connecting…": state = surfaceHasConnected ? .reconnecting(1) : .connecting
+        default: state = .failed(presentation.status)
+        }
+        waitingCover.show(state)
+    }
+
     private func updateAccessHelp() {
-        guard presentation.needsTerminalAccess else {
+        guard presentation.needsTerminalAccess, !surfaceHasConnected else {
             accessHelp?.removeFromSuperview()
             accessHelp = nil
             return
@@ -497,6 +565,7 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
     }
 
     func closePane() {
+        waitingObservation.stop()
         closed = true
         generation += 1
         coalescedRenderTask?.cancel()
