@@ -18,7 +18,7 @@ struct TerminalFastCommand {
     }
 
     @discardableResult
-    func run(using provider: TerminalSessionProvider = .shared, onStage: ((String) -> Void)? = nil) async -> Bool {
+    func run(using provider: TerminalSessionProvider = .shared, onStage: (@MainActor @Sendable (String) -> Void)? = nil) async -> Bool {
         let id = pane.id
         guard Self.running.insert(id).inserted else { return false }
         defer { Self.running.remove(id) }
@@ -28,7 +28,7 @@ struct TerminalFastCommand {
             onStage?("preparing tmux session")
             guard let preparation = await PersistentTerminalSession.prepareForFastCommand(
                 sessionName: local.persistentSessionName, workingDirectory: pane.currentDirectory,
-                routing: CommandRouteTools.environment(paneID: id, workspaceID: pane.workspace?.id)
+                routing: CommandRouteTools.environment(paneID: id, workspaceID: pane.workspace?.id), onStage: onStage
             ) else { return false }
             if preparation == .created {
                 onStage?("sending literal input")
@@ -115,7 +115,7 @@ final class TerminalFastCommandToolbarActions: NSView {
     private var activity: TerminalProcessActivity = .idle
     private var pollingTask: Task<Void, Never>?
     private var actionTask: Task<Void, Never>?
-    var onRunStage: ((String) -> Void)?
+    var onRunStage: (@MainActor @Sendable (String) -> Void)?
     private var isRunningAction = false
     private var generation = 0
     private var shownRunSymbol = ""
