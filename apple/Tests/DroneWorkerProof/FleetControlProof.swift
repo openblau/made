@@ -1,0 +1,77 @@
+import Foundation
+
+extension DroneWorkerProof {
+    @MainActor static func verifyFleetCLI(service: DroneWorkerService, workerID: UUID) async throws {
+        // Both Unix sockets must fit Darwin's sockaddr_un. This directory is
+        // also the child CLI's Foundation home, keeping live Pilot state separate.
+        let home = URL(fileURLWithPath: "/tmp/made-fleet-" + UUID().uuidString.prefix(12), isDirectory: true)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: home) }
+        let repo = home.appendingPathComponent("checkout", isDirectory: true)
+        try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: false)
+        try Data("fleet proof\n".utf8).write(to: repo.appendingPathComponent("sample.txt"))
+        try runProcess("/usr/bin/git", ["init", "-q"], directory: repo)
+        try runProcess("/usr/bin/git", ["add", "sample.txt"], directory: repo)
+        try runProcess("/usr/bin/git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@localhost", "commit", "-qm", "fixture"], directory: repo)
+        let observed = ProofObserved()
+        await service.setOnListening { observed.set(port: $0) }
+        await service.start(bonjourInstanceID: "fleet-proof-" + UUID().uuidString)
+        do {
+            let deadline = ContinuousClock.now + .seconds(15)
+            while observed.port == nil, ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+            guard let port = observed.port else { throw ProofError.failed("fleet worker did not listen") }
+            let factory = DroneLANTransportFactory(
+                identityStore: DroneIdentityStore(role: .controller, storage: ProofPairingStorage()),
+                pairingStore: DronePairingStore(role: .controller, storage: ProofPairingStorage()))
+            let store = DroneStore(persistence: DroneRegistryPersistence(url: home.appendingPathComponent("pilot.json")),
+                                   transport: factory, discovery: DroneDiscovery(allowsNetwork: false))
+            let id = try store.addManual(name: "Fixture", host: "127.0.0.1", port: String(port))
+            store.start()
+            defer { store.stop() }
+            while store.states[id]?.isConnected != true, ContinuousClock.now < deadline {
+                for request in store.pairingRequests.values { store.resolvePairing(requestID: request.id, approved: true) }
+                for request in await service.approvalSummaries() { await service.resolvePairing(requestID: request.requestID, approved: true) }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            guard id != workerID, store.toolTransport(for: id)?.authenticatedDroneID == workerID else {
+                throw ProofError.failed("manual record did not receive the authenticated worker identity")
+            }
+            let coordinator = PilotFleetCoordinator(store: store)
+            try coordinator.start(directory: home.appendingPathComponent(".pilot"))
+            defer { coordinator.stop() }
+            try await exerciseFleetCLI(home: home, repo: repo)
+        } catch {
+            await service.stop()
+            throw error
+        }
+        await service.stop()
+    }
+
+    private static func exerciseFleetCLI(home: URL, repo: URL) async throws {
+        guard let index = CommandLine.arguments.firstIndex(of: "--proof-cli"), CommandLine.arguments.indices.contains(index + 1) else {
+            throw ProofError.failed("fleet proof needs the CLI executable")
+        }
+        let cli = CommandLine.arguments[index + 1]
+        func invoke(_ args: [String]) async throws -> DroneJSON {
+            let result = try await runCLI(cli, arguments: ["fleet"] + args, root: home)
+            guard result.status == 0 else { throw ProofError.failed("fleet \(args[0]) exited \(result.status): \(String(decoding: result.output, as: UTF8.self).prefix(300))") }
+            return try JSONDecoder().decode(DroneJSON.self, from: result.output)
+        }
+        let selection = ["--drone", "Fixture", "--workspace", repo.path, "--json"]
+        let status = try await invoke(["status", "--drone", "Fixture", "--json"])
+        guard case .array(let machines) = status, machines.count == 1 else { throw ProofError.failed("fleet status omitted paired worker") }
+        _ = try await invoke(["sync"] + selection)
+        let run = try await invoke(["run", "--wait", "--harvest-pattern", "result.txt"] + selection
+                                   + ["--", "/bin/sh", "-c", "cat sample.txt > result.txt && cat result.txt"])
+        guard let id = run.fields?["id"]?.text else { throw ProofError.failed("fleet run omitted job ID") }
+        let captured = try await invoke(["capture", id, "--json"])
+        guard captured.text?.contains("fleet proof") == true else { throw ProofError.failed("fleet capture lost process output") }
+        let archive = home.appendingPathComponent("result.tar")
+        _ = try await invoke(["harvest", id, archive.path, "--json"])
+        guard let data = try? Data(contentsOf: archive), !data.isEmpty else { throw ProofError.failed("fleet harvest was not published") }
+        let running = try await invoke(["run"] + selection + ["--", "/bin/sleep", "60"])
+        guard let liveID = running.fields?["id"]?.text else { throw ProofError.failed("fleet async run omitted ID") }
+        let canceled = try await invoke(["cancel", liveID, "--json"])
+        guard canceled.fields?["status"]?.text == "cancelled" else { throw ProofError.failed("fleet cancel did not finalize job") }
+    }
+}

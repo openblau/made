@@ -3,6 +3,9 @@ import Foundation
 actor DroneWorkerService {
     let transport: DroneLANTransport
     let terminals: DroneTerminalEngine
+    private let telemetrySampler: DroneHostTelemetrySampler
+    private(set) var telemetry: DroneFleetTelemetry?
+    private let maxAgentSlots: Int
     private let pipes: DronePipeEngine
     let workspaces: DroneWorkspaceRegistry
     let localReleaseDirectory: URL?
@@ -114,6 +117,7 @@ actor DroneWorkerService {
         }
         self.transport = resolvedTransport
         self.pairingStore = resolvedPairingStore
+        telemetrySampler = DroneHostTelemetrySampler(workspace: workspace, state: stateDirectory)
         healthProbeDirectory = stateDirectory
         localReleaseDirectory = paths?.current
         localTargetsURL = stateDirectory.appendingPathComponent("control-targets.json")
@@ -121,9 +125,8 @@ actor DroneWorkerService {
         permissionCeiling = permissions
         self.requireSyncBeforeCreate = requireSyncBeforeCreate
         trustedControllerStore = suppliedTrustedControllerStore ?? paths.map { DroneTrustedControllerStore(paths: $0) }
-        toolLeases = DroneToolLeaseRegistry(
-            droneID: try workerID ?? (resolvedIdentityStore ?? DroneIdentityStore(role: .worker)).loadOrCreatePeerID().rawValue
-        )
+        let leaseIssuer = try workerID ?? (resolvedIdentityStore ?? DroneIdentityStore(role: .worker)).loadOrCreatePeerID().rawValue
+        toolLeases = DroneToolLeaseRegistry(droneID: leaseIssuer)
         self.onAudit = onAudit
 
         let machineStateURL = paths?.machineStateFile ?? stateDirectory.appendingPathComponent("machine-state.json")
@@ -157,7 +160,13 @@ actor DroneWorkerService {
                 _ = try? await harvest.discardUnharvested(workspaceId: record.workspaceId)
             }
         )
-        pipes = DronePipeEngine(directory: workspace)
+        let gate = machineGate
+        pipes = DronePipeEngine(directory: workspace, admit: { id, workspace in
+            let key = "pipe-" + id.rawValue.uuidString.lowercased()
+            _ = try gate.tryBeginJob(jobId: key, workspaceId: workspace ?? key).get()
+        }, release: { id in
+            _ = gate.finishJob(jobId: "pipe-" + id.rawValue.uuidString.lowercased())
+        })
         let scrubbers = activeScrubbers
         terminals = try DroneTerminalEngine(
             workspaces: [workspaceID: workspace],
@@ -196,6 +205,7 @@ actor DroneWorkerService {
                 resolvedHarnessRegistry = try DroneAgentHarnessRegistry()
             }
         }
+        maxAgentSlots = resolvedHarnessRegistry.defaultCaps.maxConcurrentAgentJobs
         let agentQuotaGate = try DroneAgentQuotaGate(caps: resolvedHarnessRegistry.defaultCaps)
         let resolvedAgentTmux: (any DroneAgentTmuxControlling)? = suppliedAgentTmux
             ?? (DroneTerminalBackendMode.fromEnvironment() == .legacyTmux ? (try? DroneAgentTmuxRunner()) : nil)
@@ -218,7 +228,11 @@ actor DroneWorkerService {
             capabilities: advertised, displayName: identity.displayName,
             hostName: identity.hostName.isEmpty ? nil : identity.hostName,
             hardwareModel: identity.hardwareModel.isEmpty ? nil : identity.hardwareModel,
-            processor: identity.processor.isEmpty ? nil : identity.processor
+            processor: identity.processor.isEmpty ? nil : identity.processor,
+            workerProfile: DroneWorkerProfile(physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory,
+                                              cpuCoreCount: ProcessInfo.processInfo.processorCount,
+                                              harnesses: advertised.filter { $0.hasPrefix(DroneProtocol.harnessCapabilityPrefix) }.map { String($0.dropFirst(DroneProtocol.harnessCapabilityPrefix.count)) },
+                                              acpAdapters: DroneACPAdapters.available(), maxAgentSlots: maxAgentSlots, maxJobSlots: DroneLimits.maxConcurrentJobs, identityID: leaseIssuer)
         ))
 
         if let cacheURL = benchmarkCacheURL { latestBenchmarkSummary = Self.loadBenchmarkSummary(from: cacheURL) }
@@ -615,6 +629,16 @@ actor DroneWorkerService {
 
 // MARK: - Transport, Terminal & Benchmark Dispatch
 
+extension DroneWorkerService {
+    func currentMachineHeartbeatEnvelope() -> DroneEnvelope {
+        let snapshot = machineGate.heartbeatSnapshot()
+        let wireStatus: DroneMachineStatus = switch snapshot.status {
+        case .idle: .idle; case .busy: .busy; case .syncing: .syncing; case .draining: .draining
+        }
+        return DroneEnvelope(kind: .heartbeat, body: .heartbeat(DroneHeartbeatBody(status: wireStatus, activeJobId: snapshot.activeJobId, telemetry: telemetry)))
+    }
+}
+
 private extension DroneWorkerService {
     func cleanupRevokedController(
         _ controllerID: UUID, operations: [DroneEnvelope], connections: [DroneConnectionID]
@@ -779,10 +803,6 @@ private extension DroneWorkerService {
     /// A pipe runs any command, as a terminal does, so it needs the same permission.
     func handlePipe(_ envelope: DroneEnvelope, connectionID: DroneConnectionID, pairingID: UUID) async throws {
         try require(.terminal, controllerID: pairingID)
-        if envelope.kind == .create {
-            if machineGate.isDrainRequested || machineGate.status == .draining { throw DroneMachineGateError.draining }
-            onAudit?("pipe.accepted")
-        }
         try await pipes.handle(envelope, controllerID: pairingID, connectionID: connectionID.rawValue, deferInputAck: true) { [weak self] reply in
             if reply.kind == .created, let id = reply.sessionID { try await self?.registerTarget(DroneTarget(kind: .pipe, uuid: id.rawValue)) }
             try await self?.send(reply, on: connectionID)
@@ -794,7 +814,9 @@ private extension DroneWorkerService {
         connectionID: DroneConnectionID, pairingID: UUID
     ) async throws {
         if machineGate.isDrainRequested || machineGate.status == .draining { throw DroneMachineGateError.draining }
-        try requireNotSyncing()
+        let access = UUID()
+        try beginWorkspaceAccess(access, body.effectiveWorkspaceId)
+        defer { releaseMachineJobGate(jobId: access.uuidString) }
         if requiresSync(for: body) { _ = try await syncEngine.requireSynced(for: body) }
         let created = try await terminals.create(body, pairingID: pairingID, idempotencyKey: idempotencyKey)
         onAudit?("terminal.accepted")
@@ -878,7 +900,8 @@ private extension DroneWorkerService {
             try await send(DroneEnvelope(kind: .toolReadResult, requestID: requestID, lease: lease, idempotencyKey: idempotencyKey, body: .toolReadResult(result)), on: connectionID)
         case .toolEdit:
             guard case .toolEdit(let request) = envelope.body else { throw DroneProtocolError.malformedMessage }
-            try requireNotSyncing()
+            try beginWorkspaceAccess(requestID, lease.workspaceID.uuidString)
+            defer { releaseMachineJobGate(jobId: requestID.uuidString) }
             let result = try await tools.edit(request, context: context)
             try await send(DroneEnvelope(kind: .toolEditResult, requestID: requestID, lease: lease, idempotencyKey: idempotencyKey, body: .toolEditResult(result)), on: connectionID)
         case .toolSync:
@@ -916,13 +939,18 @@ private extension DroneWorkerService {
             }
         case .toolDiff:
             guard case .toolDiff(let request) = envelope.body else { throw DroneProtocolError.malformedMessage }
-            try requireNotSyncing()
-            try registerToolOperation(envelope)
-            let stream: AsyncThrowingStream<DroneToolEvent, Error>
-            do { stream = try await tools.diff(request, context: context, protocolVersion: toolProtocolVersion(for: connectionID)) } catch {
-                toolOperations.removeValue(forKey: requestID); throw error
-            }
-            Task { await deliverToolStream(stream, envelope: envelope, connectionID: connectionID) }
+            try beginWorkspaceAccess(requestID, lease.workspaceID.uuidString)
+            do {
+                try registerToolOperation(envelope)
+                let stream: AsyncThrowingStream<DroneToolEvent, Error>
+                do { stream = try await tools.diff(request, context: context, protocolVersion: toolProtocolVersion(for: connectionID)) } catch {
+                    toolOperations.removeValue(forKey: requestID); throw error
+                }
+                Task {
+                    defer { releaseMachineJobGate(jobId: requestID.uuidString) }
+                    await deliverToolStream(stream, envelope: envelope, connectionID: connectionID)
+                }
+            } catch { releaseMachineJobGate(jobId: requestID.uuidString); throw error }
         case .toolAttach:
             guard case .toolAttach(let attach) = envelope.body else { throw DroneProtocolError.malformedMessage }
             try await handleToolAttach(attach, context: context, connectionID: connectionID)
@@ -1021,7 +1049,6 @@ private extension DroneWorkerService {
             return
         }
         guard agentCreates.count < DroneLimits.maxIdempotencyEntries else { throw DroneProtocolError.resourceLimit }
-        try requireIdleForAgentCreate()
         let workingDirectory = try await resolveAgentWorkingDirectory(for: body)
         let sessionID = DroneSessionID()
         let jobId = sessionID.rawValue.uuidString
@@ -1272,6 +1299,7 @@ private extension DroneWorkerService {
         agentSessions[sessionID] = session
         let artifact = await task.value
         agentSessions[sessionID]?.harvestArtifact = artifact
+        agentJobOwners.finalize(jobId: jobId)
         releaseMachineJobGate(jobId: jobId)
         if agentSessions[sessionID]?.attachedConnectionID == nil {
             activeScrubbers.remove(for: jobId)
@@ -1359,27 +1387,15 @@ private extension DroneWorkerService {
 // MARK: - Machine Heartbeat, Terminal Pumps & Helpers
 
 private extension DroneWorkerService {
-    func acquireMachineJobGate(jobId: String, workspaceId: String) throws {
-        switch machineGate.tryBeginJob(jobId: jobId, workspaceId: workspaceId) {
-        case .success: broadcastMachineHeartbeat()
-        case .failure(let error): throw error
-        }
-    }
-
-    func requireNotSyncing() throws {
-        if machineGate.status == .syncing {
-            throw DroneMachineGateError.workspaceLocked(activeJobId: nil, retryAfterMs: DroneMachineStateGate.defaultSyncRetryAfterMs)
-        }
-    }
-
-    func requireIdleForAgentCreate() throws {
-        if machineGate.isDrainRequested || machineGate.status == .draining { throw DroneMachineGateError.draining }
-        if machineGate.status != .idle {
-            let retryMs = machineGate.status == .syncing
-                ? DroneMachineStateGate.defaultSyncRetryAfterMs
-                : DroneMachineStateGate.defaultJobRetryAfterMs
-            throw DroneMachineGateError.workspaceLocked(activeJobId: machineGate.activeJobId, retryAfterMs: retryMs)
-        }
+    func refreshTelemetry() async {
+        let host = await telemetrySampler.sample()
+        let activity = await activitySummary()
+        telemetry = DroneFleetTelemetry(cpuFraction: host.cpu, memoryFraction: host.memory, availableMemoryBytes: host.availableMemory,
+                                       workspaceFreeBytes: host.workspaceFree, stateFreeBytes: host.stateFree, thermalState: host.thermal,
+                                       onACPower: host.onACPower, activeJobs: activity.runningJobs, activeAgentJobs: agentSessions.values.count { !$0.finalized },
+                                       maxAgentSlots: maxAgentSlots, liveTerminals: activity.liveTerminals, attachedTerminals: activity.attachedTerminals,
+                                       activePipes: await pipes.activeCount, recentOutput: activity.recentOutput)
+        await eventBus.publish("host.telemetry", target: nil, owner: nil, payload: .object([:]))
     }
 
     func startMachineHeartbeatLoop() {
@@ -1389,6 +1405,7 @@ private extension DroneWorkerService {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(interval))
                 guard let self, !Task.isCancelled else { return }
+                await self.refreshTelemetry()
                 await self.broadcastMachineHeartbeat()
             }
         }
@@ -1397,14 +1414,6 @@ private extension DroneWorkerService {
     func sendMachineHeartbeat(on connectionID: DroneConnectionID) {
         guard !stopping, let controllerID = pairings[connectionID], !revokedControllers.contains(controllerID) else { return }
         transport.send(currentMachineHeartbeatEnvelope(), on: connectionID)
-    }
-
-    func currentMachineHeartbeatEnvelope() -> DroneEnvelope {
-        let snapshot = machineGate.heartbeatSnapshot()
-        let wireStatus: DroneMachineStatus = switch snapshot.status {
-        case .idle: .idle; case .busy: .busy; case .syncing: .syncing; case .draining: .draining
-        }
-        return DroneEnvelope(kind: .heartbeat, body: .heartbeat(DroneHeartbeatBody(status: wireStatus, activeJobId: snapshot.activeJobId)))
     }
 
     func resizeInOrder(
@@ -1477,20 +1486,4 @@ private struct DroneTerminalSecretScrubberTransform: DroneTerminalOutputTransfor
     func refreshPolicy() -> Data { streaming.refreshPolicy() }
     func transformResyncSnapshot(_ data: Data) -> Data { streaming.scrubResyncSnapshot(data) }
     func finish() -> Data { streaming.finish() }
-}
-
-final class DroneAgentJobOwnerRegistry: @unchecked Sendable {
-    private let lock = NSLock()
-    private var owners: [String: UUID] = [:]
-    private static let maxEntries = 256
-
-    func register(jobId: String, controllerID: UUID) {
-        lock.withLock {
-            if owners.count >= Self.maxEntries, owners[jobId] == nil, let first = owners.keys.first { owners.removeValue(forKey: first) }
-            owners[jobId] = controllerID
-        }
-    }
-    func remove(jobId: String) { lock.withLock { _ = owners.removeValue(forKey: jobId) } }
-    func removeAll() { lock.withLock { owners.removeAll() } }
-    func allows(jobId: String, controllerID: UUID) -> Bool { lock.withLock { owners[jobId] == controllerID } }
 }

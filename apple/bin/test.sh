@@ -126,7 +126,7 @@ unit_test() {
     "${UNIT_BUILD_SETTINGS[@]}"
 }
 
-run_pilot_shard() {
+run_pilot_shard() (
   local shard="$1"
   shift
   # Keep the expensive hosted UI tests on separate runners. The rest shard
@@ -149,8 +149,20 @@ run_pilot_shard() {
   for class in "${classes[@]}"; do
     set -- "$@" "-$filter:PilotTests/$class"
   done
+  # Workspace tests launch real Pilot panes. Give the test host its own
+  # tmux server so another runner or the developer's terminal cannot change
+  # session options, shell startup behavior, or the lifetime of that server.
+  if [[ "$shard" == unit-pilot-workspaces ]] && command -v tmux >/dev/null; then
+    local tmux_dir
+    tmux_dir="$(mktemp -d /tmp/made-pilot-tmux.XXXXXXXX)"
+    export TMUX_TMPDIR="$tmux_dir" TEST_RUNNER_TMUX_TMPDIR="$tmux_dir"
+    unset TMUX
+    export TEST_RUNNER_TMUX=""
+    trap 'tmux -S "$tmux_dir/tmux-$(id -u)/default" kill-server 2>/dev/null || true; rm -rf "$tmux_dir"' EXIT
+    tmux -f /dev/null new-session -d -s made-test-host /bin/cat
+  fi
   "$@"
-}
+)
 
 wait_for_suites() {
   local pid status=0

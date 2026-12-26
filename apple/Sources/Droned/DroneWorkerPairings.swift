@@ -352,9 +352,6 @@ extension DroneWorkerService {
         Task { await eventBus.publish("machine.changed", payload: .object([:])) }
         guard !pairings.isEmpty else { return }
         let snapshot = machineGate.heartbeatSnapshot()
-        let wireStatus: DroneMachineStatus = switch snapshot.status {
-        case .idle: .idle; case .busy: .busy; case .syncing: .syncing; case .draining: .draining
-        }
         let owners = Set(pairings.values)
         let status = snapshot.status.rawValue
         Task { [eventBus] in
@@ -362,10 +359,7 @@ extension DroneWorkerService {
                 await eventBus.publish("machine.changed", owner: owner, payload: .object(["status": .string(status)]))
             }
         }
-        let envelope = DroneEnvelope(
-            kind: .heartbeat,
-            body: .heartbeat(DroneHeartbeatBody(status: wireStatus, activeJobId: snapshot.activeJobId))
-        )
+        let envelope = currentMachineHeartbeatEnvelope()
         for (connectionID, controllerID) in pairings where !revokedControllers.contains(controllerID) {
             transport.send(envelope, on: connectionID)
         }
@@ -379,6 +373,18 @@ extension DroneWorkerService {
             }
             releaseMachineJobGate(jobId: id.uuidString)
         }
+    }
+
+    func acquireMachineJobGate(jobId: String, workspaceId: String) throws {
+        switch machineGate.tryBeginJob(jobId: jobId, workspaceId: workspaceId) {
+        case .success: broadcastMachineHeartbeat()
+        case .failure(let error): throw error
+        }
+    }
+
+    func beginWorkspaceAccess(_ id: UUID, _ workspace: String) throws {
+        _ = try machineGate.tryBeginWorkspaceAccess(id: id, workspaceId: workspace).get()
+        broadcastMachineHeartbeat()
     }
 
     func releaseMachineJobGate(jobId: String) {
@@ -995,5 +1001,47 @@ extension DroneWorkerService {
         }
         try await terminals.sendLocal(id, parts: input)
         return .object(["id": .string("term:" + id.rawValue.uuidString.lowercased()), "sent": .bool(true)])
+    }
+}
+
+final class DroneAgentJobOwnerRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var owners: [String: UUID] = [:]
+    private var finalized: [String] = []
+    private static let maxEntries = 256
+
+    func register(jobId: String, controllerID: UUID) {
+        lock.withLock {
+            finalized.removeAll { $0 == jobId }
+            owners[jobId] = controllerID
+            evictFinished()
+        }
+    }
+
+    func finalize(jobId: String) {
+        lock.withLock {
+            guard owners[jobId] != nil else { return }
+            finalized.removeAll { $0 == jobId }
+            finalized.append(jobId)
+            evictFinished()
+        }
+    }
+
+    func remove(jobId: String) {
+        lock.withLock { owners[jobId] = nil; finalized.removeAll { $0 == jobId } }
+    }
+
+    func removeAll() { lock.withLock { owners.removeAll(); finalized.removeAll() } }
+
+    func allows(jobId: String, controllerID: UUID) -> Bool {
+        lock.withLock {
+            guard owners[jobId] == controllerID else { return false }
+            if let index = finalized.firstIndex(of: jobId) { finalized.append(finalized.remove(at: index)) }
+            return true
+        }
+    }
+
+    private func evictFinished() {
+        while owners.count > Self.maxEntries, !finalized.isEmpty { owners[finalized.removeFirst()] = nil }
     }
 }

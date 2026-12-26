@@ -27,6 +27,19 @@ final class DronePipeEngineTests: XCTestCase {
         XCTAssertEqual(peer.output, bytes)
     }
 
+    func testWorkspaceReservationSurvivesAnEarlyStdoutClose() async throws {
+        let released = expectation(description: "Child exited and released its workspace")
+        let engine = DronePipeEngine(directory: directory, release: { _ in released.fulfill() })
+        let peer = Peer(engine, controller)
+        let id = try await peer.create("exec 1>&-; read -r line")
+        try await peer.attach(id)
+        try await wait { peer.isFinished }
+        let count = await engine.activeCount
+        XCTAssertEqual(count, 1)
+        try await peer.input(Data("finish\n".utf8), at: 0, id)
+        await fulfillment(of: [released], timeout: 8)
+    }
+
     func testRunsInTheWorkspaceWithoutInheritedSignalSettings() async throws {
         let engine = DronePipeEngine(directory: directory)
         let peer = Peer(engine, controller)

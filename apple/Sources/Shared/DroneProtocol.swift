@@ -138,6 +138,7 @@ enum DroneLimits {
 
 struct DroneHello: Codable, Equatable, Sendable {
     var resumeToken: Data?
+    var workerProfile: DroneWorkerProfile?
     static let maxDisplayNameBytes = 80; static let maxMetadataFieldBytes = 128
     let supportedVersions: [UInt16]; let capabilities: [String]; let selectedVersion: UInt16?
     let displayName: String?; let hostName: String?; let hardwareModel: String?; let processor: String?
@@ -145,14 +146,16 @@ struct DroneHello: Codable, Equatable, Sendable {
     init(
         supportedVersions: [UInt16] = [DroneLimits.protocolVersion], capabilities: [String] = ["terminal.v1"],
         selectedVersion: UInt16? = nil, displayName: String? = nil, hostName: String? = nil,
-        hardwareModel: String? = nil, processor: String? = nil
+        hardwareModel: String? = nil, processor: String? = nil, workerProfile: DroneWorkerProfile? = nil
     ) {
+        self.workerProfile = workerProfile
         self.supportedVersions = supportedVersions; self.capabilities = capabilities
         self.selectedVersion = selectedVersion; self.displayName = displayName
         self.hostName = hostName; self.hardwareModel = hardwareModel; self.processor = processor
     }
 
     func validate() throws {
+        try workerProfile?.validate()
         guard resumeToken.map({ $0.count == 32 && capabilities.contains(DroneProtocol.sessionResumeCapability) }) ?? true,
               !supportedVersions.isEmpty, supportedVersions.count <= DroneLimits.maxProtocolVersions,
               Set(supportedVersions).count == supportedVersions.count,
@@ -1293,7 +1296,8 @@ enum DroneAuthorization {
             guard (1 ... 64).contains(nameBytes.count),
                   nameBytes.allSatisfy({ isASCIIAlphaNum($0) || $0 == 95 })
             else { throw DroneProtocolError.invalidIdentifier }
-            guard !value.utf8.contains(0), value.utf8.count <= DroneLimits.maxCommandTemplateTotalBytes else {
+            let limit = name == "prompt" ? DroneLimits.maxCommandTemplateTotalBytes : DroneLimits.maxCommandTemplateArgBytes
+            guard !value.utf8.contains(0), value.utf8.count <= limit else {
                 throw DroneProtocolError.resourceLimit
             }
             totalBytes += value.utf8.count

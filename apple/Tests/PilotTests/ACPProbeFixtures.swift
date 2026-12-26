@@ -22,6 +22,8 @@ enum ACPProbeFixtures {
         case .grok: grok
         case .cursor: cursor
         case .gemini: gemini
+        case .opencode:
+            #"{"sessionId":"fixture","models":{"currentModelId":"fixture/default","availableModels":[{"modelId":"fixture/default","name":"Default model"}]}}"#
         }
         return try JSONValue.parse(Data(text.utf8))
     }

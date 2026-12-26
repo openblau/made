@@ -100,6 +100,22 @@ struct DroneMenuStatus: Equatable, Sendable {
 /// Serializes blocking local socket and launchctl calls away from the main actor.
 actor DroneLocalWorker {
     let paths: DronePaths
+    private struct FileStamp: Equatable {
+        let inode: ino_t
+        let seconds: Int
+        let nanoseconds: Int
+
+        init?(_ url: URL) {
+            var metadata = stat()
+            guard stat(url.path, &metadata) == 0 else { return nil }
+            inode = metadata.st_ino
+            seconds = metadata.st_mtimespec.tv_sec
+            nanoseconds = metadata.st_mtimespec.tv_nsec
+        }
+    }
+
+    private var installation: (stamp: FileStamp?, workspace: URL?, permissions: [String], name: String?)?
+    private var bootstrap: (stamp: FileStamp?, record: DroneBootstrapRecord?)?
     private let defaultWorkspace: URL
     private let helpersDirectory: URL
     private let makeLaunchd: @Sendable (DronePaths) -> any DroneLaunchdManaging
@@ -121,17 +137,33 @@ actor DroneLocalWorker {
         self.runBootstrap = runBootstrap
     }
 
-    func statusChanges() -> AsyncThrowingStream<Void, Error> {
-        DroneControlClient(paths: paths).events(topics: ["machine.*", "pairing.*", "controller.*", "job.*", "config.reloaded"])
+    func settingsDefaults() -> (folder: URL, permissions: [String], backendAvailable: Bool) {
+        let permissions = (try? DroneSetupOptions().resolvedPermissions(paths: paths)) ?? DronePermissionsPolicy.defaultNames
+        let ready = DroneTerminalBackendMode.fromEnvironment() != .legacyTmux
+            || DroneBootstrapManifest.locateExecutable("tmux", in: DroneBootstrapManifest.defaultSearchPaths()) != nil
+        return (defaultWorkspace, permissions, ready)
+    }
+
+    func statusChanges(includeTelemetry: Bool = false) -> AsyncThrowingStream<Void, Error> {
+        DroneControlClient(paths: paths).events(topics: ["machine.*", "pairing.*", "controller.*", "job.*", "config.reloaded"] + (includeTelemetry ? ["host.telemetry"] : []))
     }
 
     func read() -> DroneMenuStatus {
-        let installed = FileManager.default.fileExists(atPath: paths.launchAgent.path)
-        let workspace = DroneWorkspaceResolver.installedWorkspace(launchAgentURL: paths.launchAgent)
-        let permissions = DroneWorkspaceResolver.installedPermissionsPolicy(launchAgentURL: paths.launchAgent)
-            .flatMap { try? DronePermissionsPolicy.parse($0) } ?? []
-        let displayName = DroneWorkspaceResolver.installedDisplayName(launchAgentURL: paths.launchAgent)
-        let bootstrapRecord = try? DroneBootstrapRecord.load(from: paths.bootstrapManifest)
+        let plist = FileStamp(paths.launchAgent)
+        if installation == nil || installation?.stamp != plist {
+            installation = (plist, DroneWorkspaceResolver.installedWorkspace(launchAgentURL: paths.launchAgent),
+                            DroneWorkspaceResolver.installedPermissionsPolicy(launchAgentURL: paths.launchAgent).flatMap { try? DronePermissionsPolicy.parse($0) } ?? [],
+                            DroneWorkspaceResolver.installedDisplayName(launchAgentURL: paths.launchAgent))
+        }
+        let installed = plist != nil
+        let workspace = installation?.workspace
+        let permissions = installation?.permissions ?? []
+        let displayName = installation?.name
+        let manifest = FileStamp(paths.bootstrapManifest)
+        if bootstrap == nil || bootstrap?.stamp != manifest {
+            bootstrap = (manifest, try? DroneBootstrapRecord.load(from: paths.bootstrapManifest))
+        }
+        let bootstrapRecord = bootstrap?.record
         let response: DroneControlResponse?
         let phase: DroneMenuStatus.Phase
         do {

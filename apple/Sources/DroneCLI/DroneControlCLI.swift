@@ -273,3 +273,67 @@ final class DroneCLIConsole {
         try FileHandle.standardOutput.write(contentsOf: bytes)
     }
 }
+
+extension DroneCLI {
+    func runFleet(_ arguments: [String], paths: DronePaths) throws {
+        if arguments.contains("--help") && !arguments.prefix(while: { $0 != "--help" }).contains("--") {
+            print("drone fleet status|jobs [--drone ID|LABEL|smart] [--json]")
+            print("drone fleet sync|run [--workspace DIR] [--drone ID|LABEL|smart] [--harness NAME] [--harvest-pattern GLOB] [--wait] [--json] [-- PROGRAM ARGS...]")
+            print("drone fleet capture|cancel JOB [--json]")
+            print("drone fleet harvest JOB DESTINATION [--json]")
+            return
+        }
+        guard let verb = arguments.first, ["status", "sync", "run", "jobs", "capture", "cancel", "harvest"].contains(verb) else {
+            throw DroneWorkerError.invalidArguments
+        }
+        var fields: [String: DroneJSON] = [:]
+        var positions: [String] = []
+        var patterns: [DroneJSON] = []
+        var json = false
+        var quiet = false
+        var index = 1
+        while index < arguments.count {
+            let argument = arguments[index]
+            index += 1
+            switch argument {
+            case "--":
+                guard verb == "run" else { throw DroneWorkerError.invalidArguments }
+                fields["argv"] = .array(arguments[index...].map(DroneJSON.string))
+                index = arguments.count
+            case "--drone", "--workspace", "--harness", "--harvest-pattern":
+                guard index < arguments.count else { throw DroneWorkerError.invalidArguments }
+                let value = arguments[index]
+                index += 1
+                if argument == "--harvest-pattern" { patterns.append(.string(value)) } else if argument == "--workspace" { fields["workspace"] = .string(URL(fileURLWithPath: value).standardizedFileURL.path) } else { fields[String(argument.dropFirst(2))] = .string(value) }
+            case "--wait": fields["wait"] = .bool(true)
+            case "--json": json = true
+            case "-q", "--quiet": quiet = true
+            default:
+                guard !argument.hasPrefix("-") else { throw DroneWorkerError.invalidArguments }
+                positions.append(argument)
+            }
+        }
+        if !patterns.isEmpty { fields["patterns"] = .array(patterns) }
+        switch verb {
+        case "capture", "cancel", "harvest":
+            guard positions.count == (verb == "harvest" ? 2 : 1) else { throw DroneWorkerError.invalidArguments }
+            fields["job"] = .string(positions[0])
+            if verb == "harvest" { fields["destination"] = .string(URL(fileURLWithPath: positions[1]).standardizedFileURL.path) }
+        default:
+            guard positions.isEmpty else { throw DroneWorkerError.invalidArguments }
+            if verb == "sync" || verb == "run", fields["workspace"] == nil { fields["workspace"] = .string(FileManager.default.currentDirectoryPath) }
+        }
+        let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".pilot/fleet.sock")
+        let client = DroneControlClient(paths: paths, timeout: 10, endpoint: url)
+        try client.callV2(method: "fleet." + verb, params: fields) { result in
+            if !quiet {
+                if !json, let text = result.text { print(text) } else { try Self.printJSON(result, pretty: !json) }
+            }
+            if verb == "sync" || fields["wait"] == .bool(true), let state = result.fields?["status"]?.text, state != "done" {
+                let code: Int32
+                if case .integer(let value) = result.fields?["exit_code"] { code = Int32(truncatingIfNeeded: value) & 255 } else { code = state == "cancelled" ? 130 : 1 }
+                throw DroneCLIExit(code: code)
+            }
+        }
+    }
+}

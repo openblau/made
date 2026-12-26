@@ -109,10 +109,14 @@ final class CommandRouter {
     private nonisolated static let maximumRequestBytes = 1_048_576
     private static let maximumConnections = 64
 
-    static let shared = CommandRouter(endpoint: { DroneRunTargets.endpoint($0) }, decide: { DroneRunTargets.decide(paneID: $0) })
+    weak var workspaceStore: WorkspaceStore?
+    static let shared = CommandRouter(endpoint: { DroneRunTargets.endpoint($0) }, recordSync: { directory, tip, droneID in
+        try await DroneStore.shared.recordProjectSync(root: directory, tip: tip, droneID: droneID)
+    }) { DroneRunTargets.decide(paneID: $0) }
 
     let folder: URL
     var isIdle: Bool { connections.isEmpty }
+    private let recordSync: (@Sendable (URL, String, UUID) async throws -> Void)?
     private let decide: @MainActor (UUID) async -> CommandRouteDecision
     private let endpoint: @MainActor (UUID) -> DronePipe.Endpoint
     /// How long an agent's command may take to come back before it is ended.
@@ -129,12 +133,14 @@ final class CommandRouter {
     init(
         folder: URL = CommandRouteTools.defaultFolder, environment: [String: String] = ProcessInfo.processInfo.environment,
         returnLimit: Duration = .seconds(60), endpoint: @escaping @MainActor (UUID) -> DronePipe.Endpoint = { _ in { nil } },
+        recordSync: (@Sendable (URL, String, UUID) async throws -> Void)? = nil,
         decide: @escaping @MainActor (UUID) async -> CommandRouteDecision
     ) {
         self.folder = folder
         self.returnLimit = returnLimit
         self.endpoint = endpoint
         self.environment = environment
+        self.recordSync = recordSync
         self.decide = decide
     }
 
@@ -489,7 +495,9 @@ final class CommandRouter {
         let digest = Array(SHA256.hash(data: Data(key.utf8)))
         let id = digest.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
         // Git commands run here, so the copy needs no history beyond HEAD.
-        let sync = try await DroneProjectSync.open(directory: root, id: id, shell: shell, environment: environment, historyDepth: 1)
+        let sync = try await DroneProjectSync.open(directory: root, id: id, shell: shell, environment: environment, historyDepth: 1) { [recordSync, droneID = target.id] directory, tip in
+            try await recordSync?(directory, tip, droneID)
+        }
         if let existing = copies[key] { return existing }
         let name = target.name
         let copy = DroneProjectCopy(sync: sync, shell: shell, root: root) { progress in

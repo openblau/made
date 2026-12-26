@@ -41,7 +41,8 @@ enum AgentModelPickerBrand {
 
     static func image(for agent: ChatAgent) -> NSImage? {
         if let cached = imageCache[agent] { return cached }
-        guard let img = NSImage(named: agent.provider.brandSymbol) else { return nil }
+        guard let img = agent.provider.flatMap({ NSImage(named: $0.brandSymbol) })
+            ?? NSImage(systemSymbolName: "chevron.left.forwardslash.chevron.right", accessibilityDescription: agent.displayName) else { return nil }
         imageCache[agent] = img
         return img
     }

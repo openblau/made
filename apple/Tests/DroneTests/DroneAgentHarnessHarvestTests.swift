@@ -542,7 +542,7 @@ struct DroneMachineStateGateTests {
     @Test("State gate transitions cleanly through syncing, busy, and draining cycles")
     func stateGateTransitions() throws {
         let t0 = Date(timeIntervalSince1970: 1_700_000_000)
-        let gate = DroneMachineStateGate(now: t0)
+        let gate = DroneMachineStateGate(maximumOperations: 1, now: t0)
         #expect(gate.status == .idle && gate.activeJobId == nil && gate.lockedWorkspaceId == nil && gate.isAcceptingWork)
 
         // idle -> syncing -> idle
@@ -571,10 +571,27 @@ struct DroneMachineStateGateTests {
         #expect(gate.status == .idle)
     }
 
+    @Test func workspaceAccessBlocksOnlyConflictingSyncUntilRelease() throws {
+        let gate = DroneMachineStateGate(maximumOperations: 5)
+        let workspace = UUID().uuidString
+        let fileAccess = UUID()
+        _ = try gate.tryBeginJob(jobId: "compile", workspaceId: workspace).get()
+        _ = try gate.tryBeginWorkspaceAccess(id: fileAccess, workspaceId: workspace.lowercased()).get()
+        _ = try gate.tryBeginSync(workspaceId: "independent").get()
+        #expect(throws: DroneMachineGateError.self) { try gate.tryBeginWorkspaceAccess(id: UUID(), workspaceId: "independent").get() }
+        #expect(gate.finishJob(jobId: "compile"))
+        #expect(throws: DroneMachineGateError.self) { try gate.tryBeginSync(workspaceId: workspace).get() }
+        #expect(gate.finishJob(jobId: fileAccess.uuidString))
+        _ = try gate.tryBeginSync(workspaceId: workspace).get()
+        #expect(gate.finishSync(workspaceId: workspace.lowercased()))
+        #expect(gate.finishSync(workspaceId: "independent"))
+        #expect(gate.status == .idle)
+    }
+
     @Test("Single gate blocks both sync and new jobs whenever syncing, busy, or draining")
     func singleGateBlocksCompetingSyncAndJobsInNonIdleStates() throws {
         let t0 = Date(timeIntervalSince1970: 1_700_000_000)
-        let gate = DroneMachineStateGate(syncRetryAfterMs: 1_500, jobRetryAfterMs: 4_500, now: t0)
+        let gate = DroneMachineStateGate(maximumOperations: 1, syncRetryAfterMs: 1_500, jobRetryAfterMs: 4_500, now: t0)
 
         // While syncing: block competing sync and new job.
         _ = try gate.tryBeginSync(workspaceId: "ws-1", now: t0).get()
@@ -598,6 +615,23 @@ struct DroneMachineStateGateTests {
         #expect(gate.tryBeginJob(jobId: "job-3", workspaceId: "ws-1", now: t0) == .failure(.draining))
         #expect(DroneMachineGateError.draining.wireErrorCode == "drone_draining")
         #expect(!DroneMachineGateError.draining.isRetryable && DroneMachineGateError.draining.retryAfterMs == nil)
+    }
+
+    @Test("Independent workspaces share slots and drain after every reservation completes")
+    func workspaceReservationsAndDrain() throws {
+        let gate = DroneMachineStateGate(maximumOperations: 2)
+        _ = try gate.tryBeginJob(jobId: "local-build", workspaceId: "api").get()
+        _ = try gate.tryBeginSync(workspaceId: "web").get()
+        #expect(gate.occupiedWorkspaces == ["api", "web"])
+        #expect(!gate.isAcceptingWork)
+        #expect(gate.tryBeginSync(workspaceId: "api") == .failure(.workspaceLocked(activeJobId: "local-build", retryAfterMs: 5000)))
+        #expect(gate.tryBeginJob(jobId: "third", workspaceId: "cli") == .failure(.workspaceLocked(activeJobId: "local-build", retryAfterMs: 5000)))
+        _ = gate.drain()
+        #expect(gate.finishJob(jobId: "local-build"))
+        #expect(gate.status == .syncing && !gate.isAcceptingWork)
+        #expect(gate.tryBeginSync(workspaceId: "api") == .failure(.draining))
+        #expect(gate.finishSync(workspaceId: "web"))
+        #expect(gate.status == .draining)
     }
 
     @Test("Drain while busy or syncing finishes active work then atomically enters draining and persists")

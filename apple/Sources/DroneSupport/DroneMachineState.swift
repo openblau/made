@@ -192,15 +192,7 @@ private enum DroneMachineStateIdentifier {
 
 /// Thread-safe unified machine state machine and workspace-lock gate for a Drone worker (§7).
 ///
-/// Enforces a single atomic gate across syncing, job execution, and maintenance draining:
-/// - `tryBeginSync` and `tryBeginJob` succeed ONLY when the drone is `.idle` and not draining.
-/// - While `.busy` or `.syncing`, all competing syncs and jobs are rejected with `.workspaceLocked`
-///   (or `.draining` if a drain has been requested).
-/// - Calling `drain()` while `.idle` transitions immediately to `.draining`; calling `drain()`
-///   while `.busy` or `.syncing` lets the active operation finish and then atomically transitions
-///   directly to `.draining` without ever passing through `.idle`.
-/// - Optionally persists state atomically to `machine-state.json` (`0o600`) so `drone status`
-///   and daemon restarts observe drain state reliably.
+/// Serializes conflicting work on each workspace. Drain blocks new work across the machine.
 final class DroneMachineStateGate: @unchecked Sendable {
     static let heartbeatIntervalSeconds: TimeInterval = 10
     static let heartbeatTimeoutSeconds: TimeInterval = 30
@@ -210,6 +202,16 @@ final class DroneMachineStateGate: @unchecked Sendable {
 
     let heartbeatIntervalSeconds: TimeInterval
 
+    private struct Reservation {
+        let workspace: String
+        let job: String?
+        let began: Date
+        let isWorkspaceAccess: Bool
+    }
+    private var reservations: [Reservation] = []
+    private let maximumOperations: Int
+    private let persistenceQueue = DispatchQueue(label: "app.blau.drone.machine-state")
+    private var pendingPersistence: DronePersistedMachineState?
     private let lock = NSLock()
     private let persistenceURL: URL?
     private let syncRetryAfterMs: Int
@@ -227,11 +229,13 @@ final class DroneMachineStateGate: @unchecked Sendable {
     init(
         persistenceURL: URL? = nil,
         drainRequested: Bool = false,
+        maximumOperations: Int = 32,
         syncRetryAfterMs: Int = DroneMachineStateGate.defaultSyncRetryAfterMs,
         jobRetryAfterMs: Int = DroneMachineStateGate.defaultJobRetryAfterMs,
         heartbeatIntervalSeconds: TimeInterval = DroneMachineStateGate.heartbeatIntervalSeconds,
         now: Date = Date()
     ) {
+        self.maximumOperations = min(32, max(1, maximumOperations))
         self.persistenceURL = persistenceURL?.standardizedFileURL
         self.syncRetryAfterMs = Self.clampedRetryAfterMs(syncRetryAfterMs)
         self.jobRetryAfterMs = Self.clampedRetryAfterMs(jobRetryAfterMs)
@@ -351,90 +355,75 @@ final class DroneMachineStateGate: @unchecked Sendable {
         lock.withLock { snapshotLocked() }
     }
 
-    /// Acquires the unified gate for a `toolSync` operation.
-    /// Succeeds ONLY when the machine is `.idle` and not draining.
-    func tryBeginSync(
-        workspaceId: String,
-        now: Date = Date()
-    ) -> Result<DroneMachineStateSnapshot, DroneMachineGateError> {
-        guard DroneMachineStateIdentifier.isValidWorkspaceId(workspaceId) else {
-            return .failure(.invalidIdentifier)
-        }
-        return lock.withLock {
-            if let rejection = rejectionForNewWorkLocked() {
-                return .failure(rejection)
-            }
-            currentStatus = .syncing
-            currentActiveJobId = nil
-            currentLockedWorkspaceId = workspaceId
-            operationStartedAt = now
-            lastTransitionAt = now
-            persistBestEffortLocked(updatedAt: now)
-            return .success(snapshotLocked())
-        }
+    func tryBeginSync(workspaceId: String, now: Date = Date()) -> Result<DroneMachineStateSnapshot, DroneMachineGateError> {
+        reserve(workspace: workspaceId, job: nil, now: now)
     }
 
-    /// Releases the sync lock for `workspaceId`, transitioning `.syncing` -> `.idle`
-    /// (or directly to `.draining` if `drain()` was requested mid-sync).
     @discardableResult
     func finishSync(workspaceId: String, now: Date = Date()) -> Bool {
-        lock.withLock {
-            guard currentStatus == .syncing, currentLockedWorkspaceId == workspaceId else {
-                return false
-            }
-            currentLockedWorkspaceId = nil
-            operationStartedAt = nil
-            currentStatus = drainRequested ? .draining : .idle
-            lastTransitionAt = now
-            persistBestEffortLocked(updatedAt: now)
-            return true
-        }
+        finish(now: now) { Self.sameWorkspace($0.workspace, workspaceId) && $0.job == nil }
     }
 
-    /// Acquires the unified gate for an active job.
-    /// Succeeds ONLY when the machine is `.idle` and not draining; atomically sets
-    /// `status = .busy`, `activeJobId`, and `lockedWorkspaceId`.
-    func tryBeginJob(
-        jobId: String,
-        workspaceId: String,
-        now: Date = Date()
-    ) -> Result<DroneMachineStateSnapshot, DroneMachineGateError> {
-        guard DroneMachineStateIdentifier.isValidJobId(jobId),
-              DroneMachineStateIdentifier.isValidWorkspaceId(workspaceId)
-        else {
-            return .failure(.invalidIdentifier)
-        }
-        return lock.withLock {
-            if let rejection = rejectionForNewWorkLocked() {
-                return .failure(rejection)
+    func tryBeginJob(jobId: String, workspaceId: String, now: Date = Date()) -> Result<DroneMachineStateSnapshot, DroneMachineGateError> {
+        guard DroneMachineStateIdentifier.isValidJobId(jobId) else { return .failure(.invalidIdentifier) }
+        return reserve(workspace: workspaceId, job: jobId, now: now)
+    }
+
+    @discardableResult
+    func finishJob(jobId: String, now: Date = Date()) -> Bool {
+        finish(now: now) { $0.job == jobId }
+    }
+
+    /// A terminal open or file operation may accompany an existing job. A sync
+    /// must wait until every operation using the same checkout has released it.
+    func tryBeginWorkspaceAccess(id: UUID, workspaceId: String, now: Date = Date()) -> Result<DroneMachineStateSnapshot, DroneMachineGateError> {
+        reserve(workspace: workspaceId, job: id.uuidString, now: now, isWorkspaceAccess: true)
+    }
+
+    private func reserve(workspace: String, job: String?, now: Date, isWorkspaceAccess: Bool = false) -> Result<DroneMachineStateSnapshot, DroneMachineGateError> {
+        guard DroneMachineStateIdentifier.isValidWorkspaceId(workspace) else { return .failure(.invalidIdentifier) }
+        return transition {
+            if drainRequested { return .failure(.draining) }
+            let conflict = reservations.first { existing in
+                if job != nil && existing.job == job { return true }
+                guard Self.sameWorkspace(existing.workspace, workspace) else { return false }
+                if existing.job == nil || job == nil { return true }
+                return !isWorkspaceAccess && !existing.isWorkspaceAccess
             }
-            currentStatus = .busy
-            currentActiveJobId = jobId
-            currentLockedWorkspaceId = workspaceId
-            operationStartedAt = now
-            lastTransitionAt = now
-            persistBestEffortLocked(updatedAt: now)
+            if let blocker = conflict ?? (reservations.count >= maximumOperations ? reservations.first : nil) {
+                return .failure(.workspaceLocked(activeJobId: blocker.job, retryAfterMs: blocker.job == nil ? syncRetryAfterMs : jobRetryAfterMs))
+            }
+            reservations.append(Reservation(workspace: workspace, job: job, began: now, isWorkspaceAccess: isWorkspaceAccess))
+            recompute(now: now)
             return .success(snapshotLocked())
         }
     }
 
-    /// Releases the active job and workspace lock for `jobId`, transitioning `.busy` -> `.idle`
-    /// (or directly to `.draining` if `drain()` was requested while the job was running).
-    @discardableResult
-    func finishJob(jobId: String, now: Date = Date()) -> Bool {
-        lock.withLock {
-            guard currentStatus == .busy, currentActiveJobId == jobId else {
-                return false
-            }
-            currentActiveJobId = nil
-            currentLockedWorkspaceId = nil
-            operationStartedAt = nil
-            currentStatus = drainRequested ? .draining : .idle
-            lastTransitionAt = now
-            persistBestEffortLocked(updatedAt: now)
+    private static func sameWorkspace(_ lhs: String, _ rhs: String) -> Bool {
+        lhs == rhs || (UUID(uuidString: lhs) != nil && lhs.caseInsensitiveCompare(rhs) == .orderedSame)
+    }
+
+    private func finish(now: Date, matching predicate: (Reservation) -> Bool) -> Bool {
+        transition {
+            guard let index = reservations.firstIndex(where: predicate) else { return false }
+            reservations.remove(at: index)
+            recompute(now: now)
             return true
         }
     }
+
+    private func recompute(now: Date) {
+        let primary = reservations.first(where: { $0.job != nil }) ?? reservations.first
+        currentActiveJobId = primary?.job
+        currentLockedWorkspaceId = primary?.workspace
+        operationStartedAt = primary?.began
+        currentStatus = primary.map { $0.job == nil ? .syncing : .busy } ?? (drainRequested ? .draining : .idle)
+        lastTransitionAt = now
+        persistBestEffortLocked(updatedAt: now)
+    }
+
+    var activeJobIDs: [String] { lock.withLock { reservations.compactMap(\.job) } }
+    var occupiedWorkspaces: [String] { lock.withLock { reservations.map(\.workspace) } }
 
     /// Requests maintenance drain.
     /// - If currently `.idle`, transitions immediately to `.draining`.
@@ -442,7 +431,7 @@ final class DroneMachineStateGate: @unchecked Sendable {
     ///   and then transitions directly to `.draining`, while immediately refusing all new work.
     @discardableResult
     func drain(now: Date = Date()) -> DroneMachineStateSnapshot {
-        lock.withLock {
+        transition {
             drainRequested = true
             if currentStatus == .idle {
                 currentStatus = .draining
@@ -457,7 +446,7 @@ final class DroneMachineStateGate: @unchecked Sendable {
     /// If currently `.draining`, transitions back to `.idle`.
     @discardableResult
     func resume(now: Date = Date()) -> DroneMachineStateSnapshot {
-        lock.withLock {
+        transition {
             drainRequested = false
             if currentStatus == .draining {
                 currentStatus = .idle
@@ -506,36 +495,34 @@ final class DroneMachineStateGate: @unchecked Sendable {
 
     /// Explicitly persists the current machine state atomically to disk when configured.
     func persist(now: Date = Date()) throws {
-        try lock.withLock {
-            try persistLocked(updatedAt: now)
-        }
-    }
-
-    // MARK: - Locked helpers
-
-    private var isAcceptingWorkLocked: Bool {
-        currentStatus == .idle
-            && !drainRequested
-            && currentActiveJobId == nil
-            && currentLockedWorkspaceId == nil
-    }
-
-    private func rejectionForNewWorkLocked() -> DroneMachineGateError? {
-        if drainRequested || currentStatus == .draining {
-            return .draining
-        }
-        switch currentStatus {
-        case .idle:
-            guard currentActiveJobId == nil, currentLockedWorkspaceId == nil else {
-                return .workspaceLocked(activeJobId: currentActiveJobId, retryAfterMs: jobRetryAfterMs)
+        guard let persistenceURL else { return }
+        try persistenceQueue.sync {
+            let record = lock.withLock { persistedSnapshot(now) }
+            do {
+                try Self.write(record, to: persistenceURL)
+                lock.withLock { persistenceHealthy = true }
+            } catch {
+                lock.withLock { persistenceHealthy = false }
+                throw error
             }
-            return nil
-        case .syncing:
-            return .workspaceLocked(activeJobId: nil, retryAfterMs: syncRetryAfterMs)
-        case .busy:
-            return .workspaceLocked(activeJobId: currentActiveJobId, retryAfterMs: jobRetryAfterMs)
-        case .draining:
-            return .draining
+        }
+    }
+
+    private var isAcceptingWorkLocked: Bool { !drainRequested && reservations.count < maximumOperations }
+
+    private func transition<T>(_ mutate: () -> T) -> T {
+        guard let persistenceURL else { return lock.withLock(mutate) }
+        return persistenceQueue.sync {
+            let (result, record) = lock.withLock {
+                let result = mutate()
+                defer { pendingPersistence = nil }
+                return (result, pendingPersistence)
+            }
+            if let record {
+                let succeeded = (try? Self.write(record, to: persistenceURL)) != nil
+                lock.withLock { persistenceHealthy = succeeded }
+            }
+            return result
         }
     }
 
@@ -554,56 +541,44 @@ final class DroneMachineStateGate: @unchecked Sendable {
     }
 
     private func persistBestEffortLocked(updatedAt: Date) {
-        do {
-            try persistLocked(updatedAt: updatedAt)
-        } catch {
-            persistenceHealthy = false
-        }
+        if persistenceURL != nil { pendingPersistence = persistedSnapshot(updatedAt) }
     }
 
-    private func persistLocked(updatedAt: Date) throws {
-        guard let url = persistenceURL else { return }
+    private func persistedSnapshot(_ now: Date) -> DronePersistedMachineState {
+        DronePersistedMachineState(status: currentStatus, drainRequested: drainRequested, activeJobId: currentActiveJobId,
+                                   lockedWorkspaceId: currentLockedWorkspaceId, updatedAt: now)
+    }
+
+    private static func write(_ persisted: DronePersistedMachineState, to url: URL) throws {
         let parent = url.deletingLastPathComponent()
         var parentInfo = stat()
         if lstat(parent.path, &parentInfo) == 0 {
             guard (parentInfo.st_mode & S_IFMT) == S_IFDIR, parentInfo.st_uid == getuid() else {
-                persistenceHealthy = false
                 throw DroneWorkerError.unsafeFile
             }
         } else if errno == ENOENT {
             try DroneFileSystem.ensurePrivateDirectory(parent)
         } else {
-            persistenceHealthy = false
             throw DroneWorkerError.unsafeFile
         }
 
         var existingInfo = stat()
         if lstat(url.path, &existingInfo) == 0 {
             guard (existingInfo.st_mode & S_IFMT) == S_IFREG, existingInfo.st_uid == getuid() else {
-                persistenceHealthy = false
                 throw DroneWorkerError.unsafeFile
             }
         } else if errno != ENOENT {
-            persistenceHealthy = false
             throw DroneWorkerError.unsafeFile
         }
 
-        let record = DronePersistedMachineState(
-            status: currentStatus,
-            drainRequested: drainRequested,
-            activeJobId: currentActiveJobId,
-            lockedWorkspaceId: currentLockedWorkspaceId,
-            updatedAt: updatedAt
-        )
+        let record = persisted
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         let data = try encoder.encode(record)
         guard data.count <= DronePersistedMachineState.maximumFileBytes else {
-            persistenceHealthy = false
             throw DroneWorkerError.invalidResponse
         }
         try DroneFileSystem.writeAtomically(data, to: url, mode: 0o600)
-        persistenceHealthy = true
     }
 
     private static func clampedRetryAfterMs(_ value: Int) -> Int {
