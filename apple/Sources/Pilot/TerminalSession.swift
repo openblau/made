@@ -366,6 +366,7 @@ final class DroneTerminalResumeState: @unchecked Sendable {
     private let rawDelivery = DispatchQueue(label: "app.blau.pilot.drone-render-delivery")
     typealias DrainHandler = @Sendable (Data, @escaping @Sendable (Bool) -> Void) -> Void
     private var rawOutputHandler: DrainHandler?
+    private var rendererOwnsHistory = false
     private var scheduledPublishIdentity: TerminalSessionIdentity?
 
     init(
@@ -393,7 +394,9 @@ final class DroneTerminalResumeState: @unchecked Sendable {
                     storedCursor = displayCursor
                     outputSanitizer.reset()
                 }
-                displayIdentity = nil; rawOutputHandler = nil; outputHandler = nil
+                displayIdentity = nil
+                rawOutputHandler = nil
+                rendererOwnsHistory = false
             }
         }
     }
@@ -407,11 +410,11 @@ final class DroneTerminalResumeState: @unchecked Sendable {
 
     /// Receives each accepted record's bytes in order, for a real terminal
     /// renderer. Retained history is not replayed.
-    func setRawOutputHandler(_ handler: @escaping DrainHandler, identity: TerminalSessionIdentity) {
+    func setRawOutputHandler(_ handler: @escaping DrainHandler, identity: TerminalSessionIdentity, rendersViewport: Bool) {
         lock.withLock {
             guard displayIdentity == identity else { return }
             if rawOutputHandler == nil { displayCursor = storedCursor }
-            if rawOutputHandler == nil, byteCount > 0 {
+            if rendersViewport, !rendererOwnsHistory, byteCount > 0 {
                 let firstCount = min(byteCount, storage.count - head)
                 var initial = Data(storage[head ..< head + firstCount])
                 initial.append(contentsOf: storage.prefix(byteCount - firstCount))
@@ -419,6 +422,7 @@ final class DroneTerminalResumeState: @unchecked Sendable {
                 head = 0; byteCount = 0; cachedDecoded = nil
                 storage.removeAll()
             }
+            rendererOwnsHistory = rendersViewport
             rawOutputHandler = handler
         }
     }
@@ -521,7 +525,7 @@ final class DroneTerminalResumeState: @unchecked Sendable {
         storedCursor = DroneTerminalCursor(output: output)
 
         let incoming = outputSanitizer.sanitize(output.data)
-        if rawOutputHandler != nil { return incoming }
+        if rendererOwnsHistory { return incoming }
         guard !incoming.isEmpty else { return incoming }
         cachedDecoded = nil
 
@@ -812,12 +816,16 @@ final class DroneTerminalSession: PilotTerminalSession, @unchecked Sendable {
     }
 
     func setRawOutputHandler(_ handler: @escaping @Sendable (Data) -> Void) {
-        setDrainingOutputHandler { data, complete in handler(data); complete(true) }
+        guard !lock.withLock({ retired }) else { return }
+        resumeState.setRawOutputHandler({ data, complete in
+            handler(data)
+            complete(true)
+        }, identity: identity, rendersViewport: false)
     }
 
     func setDrainingOutputHandler(_ handler: @escaping DroneTerminalResumeState.DrainHandler) {
         guard !lock.withLock({ retired }) else { return }
-        resumeState.setRawOutputHandler(handler, identity: identity)
+        resumeState.setRawOutputHandler(handler, identity: identity, rendersViewport: true)
     }
 
     private func subscribe(_ reference: DroneTerminalSessionReference) async {

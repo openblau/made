@@ -25,6 +25,7 @@ enum DroneProtocol {
     static let heartbeatTimeoutSeconds: TimeInterval = 30
     static let terminalV1Capability = "terminal.v1"
     static let terminalV2Capability = "terminal.v2"
+    static let terminalCompressionCapability = "terminal.compress.v1"
     static let fleetCapability = "fleet.v1"
     static let muxCapability = "mux.v1"
     static let sessionResumeCapability = "sessionResume.v1"
@@ -41,6 +42,7 @@ enum DroneProtocol {
     static let supportedCapabilities: [String] = [
         "terminal.v1",
         "terminal.v2",
+        terminalCompressionCapability,
         toolsV1Capability,
         toolsV2Capability,
         "binary.v1",
@@ -753,10 +755,10 @@ enum DroneProtocolCodec {
     /// Encodes binary-heavy PTY and tool envelopes into compact framing when
     /// both peers negotiated `"binary.v1"`, falling back to JSON v1 for small
     /// control messages.
-    static func encodeNegotiated(_ envelope: DroneEnvelope, allowBinary: Bool, allowControl: Bool = false, coders: LockedCoders = coders) throws -> Data {
+    static func encodeNegotiated(_ envelope: DroneEnvelope, allowBinary: Bool, allowControl: Bool = false, compressTerminal: Bool = false, coders: LockedCoders = coders) throws -> Data {
         try envelope.validate()
         if allowControl, let binary = try DroneBinaryControl.encode(envelope) { return binary }
-        if allowBinary, let binary = try encodeBinaryIfSupported(envelope) {
+        if allowBinary, let binary = try encodeBinaryIfSupported(envelope, compressTerminal: compressTerminal) {
             guard binary.count <= DroneLimits.maxEnvelopeBytes else {
                 throw DroneProtocolError.messageTooLarge
             }
@@ -769,7 +771,7 @@ enum DroneProtocolCodec {
         return data
     }
 
-    static func decodeNegotiated(_ data: Data, allowBinary: Bool, allowControl: Bool = false, coders: LockedCoders = coders) throws -> DroneEnvelope {
+    static func decodeNegotiated(_ data: Data, allowBinary: Bool, allowControl: Bool = false, compressTerminal: Bool = false, coders: LockedCoders = coders) throws -> DroneEnvelope {
         guard !data.isEmpty else { throw DroneProtocolError.malformedMessage }
         guard data.count <= DroneLimits.maxEnvelopeBytes else {
             throw DroneProtocolError.messageTooLarge
@@ -780,7 +782,7 @@ enum DroneProtocolCodec {
             return control
         }
         if allowBinary, data[data.startIndex] == binaryFrameMagic {
-            let envelope = try decodeBinary(data)
+            let envelope = try decodeBinary(data, compressTerminal: compressTerminal)
             try envelope.validate()
             return envelope
         }
@@ -819,19 +821,21 @@ enum DroneProtocolCodec {
 
     static let leaseBinaryBytes = 88
 
-    private static func encodeBinaryIfSupported(_ envelope: DroneEnvelope) throws -> Data? {
+    private static func encodeBinaryIfSupported(_ envelope: DroneEnvelope, compressTerminal: Bool) throws -> Data? {
         switch (envelope.kind, envelope.body) {
         case (.output, .output(let body)):
             guard let sessionID = envelope.sessionID else { return nil }
-            var out = Data(capacity: 36 + body.data.count)
+            let compressed = compressTerminal ? DroneTerminalCompression.encode(body.data) : nil
+            let payload = compressed ?? body.data
+            var out = Data(capacity: 36 + payload.count)
             out.append(binaryFrameMagic)
             out.append(BinaryKind.output.rawValue)
             out.append(body.isFinal ? 1 : 0)
-            out.append(0)
+            out.append(compressed == nil ? 0 : 1)
             appendUUID(sessionID.rawValue, to: &out)
             appendBE64(body.sequence, to: &out)
             appendBE64(body.offset, to: &out)
-            out.append(body.data)
+            out.append(payload)
             return out
 
         case (.input, .input(let body)):
@@ -938,7 +942,7 @@ enum DroneProtocolCodec {
         }
     }
 
-    private static func decodeBinary(_ data: Data) throws -> DroneEnvelope {
+    private static func decodeBinary(_ data: Data, compressTerminal: Bool) throws -> DroneEnvelope {
         guard data.count >= 4 else { throw DroneProtocolError.malformedMessage }
         let base = data.startIndex
         guard data[base] == binaryFrameMagic,
@@ -949,7 +953,7 @@ enum DroneProtocolCodec {
 
         switch kind {
         case .output:
-            guard data.count >= 36, b2 <= 1, b3 == 0 else { throw DroneProtocolError.malformedMessage }
+            guard data.count >= 36, b2 <= 1, b3 == 0 || (b3 == 1 && compressTerminal) else { throw DroneProtocolError.malformedMessage }
             let payloadCount = data.count - 36
             guard payloadCount <= DroneLimits.maxOutputChunkBytes else {
                 throw DroneProtocolError.malformedMessage
@@ -957,7 +961,8 @@ enum DroneProtocolCodec {
             let sessionID = DroneSessionID(rawValue: readUUID(data, at: base + 4))
             let sequence = readBE64(data, at: base + 20)
             let offset = readBE64(data, at: base + 28)
-            let payload = Data(data[(base + 36)...])
+            let bytes = Data(data[(base + 36)...])
+            let payload = b3 == 1 ? try DroneTerminalCompression.decode(bytes) : bytes
             return DroneEnvelope(
                 kind: .output,
                 sessionID: sessionID,

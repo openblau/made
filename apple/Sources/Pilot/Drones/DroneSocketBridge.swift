@@ -110,7 +110,6 @@ final class DroneSocketBridge: @unchecked Sendable {
     /// Queues output in call order. A surface that stops reading closes the
     /// bridge instead of letting output accumulate without bound.
     func write(_ data: Data, completion: @escaping @Sendable (Bool) -> Void = { _ in }) {
-        guard !data.isEmpty else { completion(!isClosed); return }
         let overflowed: Bool? = lock.withLock {
             guard !closed else { return nil }
             pendingOutputBytes += data.count

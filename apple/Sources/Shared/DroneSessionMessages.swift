@@ -1,3 +1,4 @@
+import Compression
 import Foundation
 
 // Message bodies for byte streams, session controls, and in-band tool-lease brokering (`leases.v1`).
@@ -539,5 +540,46 @@ extension DroneEnvelope {
         // session. It can release the peer's producer independently of stdout.
         if kind == .ack, let requestID { return requestID }
         return sessionID?.rawValue ?? requestID
+    }
+}
+
+/// Binary output flag 1 carries the original length followed by an LZ4 stream.
+enum DroneTerminalCompression {
+    static func encode(_ data: Data) -> Data? {
+        guard data.count >= 256, data.count <= DroneLimits.maxOutputChunkBytes else { return nil }
+        var destination = [UInt8](repeating: 0, count: data.count - 4)
+        let length = data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            destination.withUnsafeMutableBufferPointer { output in
+                compression_encode_buffer(output.baseAddress!, output.count, raw.bindMemory(to: UInt8.self).baseAddress!, raw.count, nil, COMPRESSION_LZ4)
+            }
+        }
+        guard length > 0, length + 4 < data.count else { return nil }
+        var encoded = Data(capacity: length + 4)
+        DroneProtocolCodec.appendBE32(UInt32(data.count), to: &encoded)
+        encoded.append(contentsOf: destination.prefix(length))
+        return encoded
+    }
+
+    static func decode(_ data: Data) throws -> Data {
+        guard data.count > 4 else { throw DroneProtocolError.malformedMessage }
+        let length = Int(DroneProtocolCodec.readBE32(data, at: data.startIndex))
+        guard length >= 256, length <= DroneLimits.maxOutputChunkBytes, data.count < length else { throw DroneProtocolError.malformedMessage }
+        var result = Data(count: length + 1)
+        let valid = data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
+            result.withUnsafeMutableBytes { (destination: UnsafeMutableRawBufferPointer) in
+                let input = raw.bindMemory(to: UInt8.self).baseAddress!.advanced(by: 4)
+                let output = destination.bindMemory(to: UInt8.self).baseAddress!
+                var stream = compression_stream(dst_ptr: output, dst_size: destination.count, src_ptr: input, src_size: raw.count - 4, state: nil)
+                guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_LZ4) == COMPRESSION_STATUS_OK else { return false }
+                defer { compression_stream_destroy(&stream) }
+                stream.src_ptr = input; stream.src_size = raw.count - 4
+                stream.dst_ptr = output; stream.dst_size = destination.count
+                return compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue)) == COMPRESSION_STATUS_END
+                    && stream.src_size == 0 && stream.dst_size == 1
+            }
+        }
+        guard valid else { throw DroneProtocolError.malformedMessage }
+        result.removeLast()
+        return result
     }
 }
