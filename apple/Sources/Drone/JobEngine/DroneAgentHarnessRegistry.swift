@@ -139,14 +139,9 @@ struct DroneAgentHarnessDefinition: Codable, Equatable, Sendable {
     }
 
     static func builtIn(for known: DroneKnownHarness) -> DroneAgentHarnessDefinition {
-        switch known {
-        case .claudeCode: .init(name: known.rawValue, binary: "claude", defaultCommandTemplate: ["--print", "{{prompt}}"])
-        case .codex: .init(name: known.rawValue, binary: "codex", defaultCommandTemplate: ["exec", "{{prompt}}"])
-        case .cursorCLI: .init(name: known.rawValue, binary: "cursor-agent", fallbackBinaries: ["agent"], defaultCommandTemplate: ["--print", "{{prompt}}"])
-        case .antigravityCLI: .init(name: known.rawValue, binary: "agy", defaultCommandTemplate: ["--print", "{{prompt}}"])
-        case .grokBuild: .init(name: known.rawValue, binary: "grok", defaultCommandTemplate: ["--prompt", "{{prompt}}"])
-        case .opencode: .init(name: known.rawValue, binary: "opencode", defaultCommandTemplate: ["run", "{{prompt}}"])
-        }
+        let entry = known.entry
+        return .init(name: known.rawValue, binary: entry.binaries[0], fallbackBinaries: Array(entry.binaries.dropFirst()),
+                     defaultCommandTemplate: [entry.promptCommand, "{{prompt}}"])
     }
 
     static func validateBinaryCandidate(_ candidate: String) throws {
@@ -268,6 +263,8 @@ struct DroneResolvedAgentCommand: Equatable, Sendable {
     let environmentReferences: [String: String]
     let effectiveCaps: DroneAgentResourceCaps
 
+    var standardInput: Data?
+
     var argv: [String] { [executable] + arguments }
 }
 
@@ -285,20 +282,37 @@ struct DroneHarnessAvailability: Equatable, Sendable {
 /// zero shell evaluation, and zero recursive re-expansion of substituted values.
 enum DroneAgentTemplateResolver {
     static let maxVariableNameBytes = 64
-    static let maxVariableCount = 64
+
+    static func prepareInput(_ template: [String], variables: [String: String], harness: String) throws -> ([String], Data?) {
+        guard let prompt = variables["prompt"], prompt.utf8.count > 4 * 1024,
+              let position = template.firstIndex(of: "{{prompt}}") else { return (template, nil) }
+        try validateVariables(variables)
+        var args = template
+        args.remove(at: position)
+        guard !args.contains(where: { $0.contains("{{prompt}}") }) else {
+            throw DroneAgentHarnessError.invalidCommandTemplate("Large prompts require a single input placeholder.")
+        }
+        switch DroneKnownHarness(rawValue: harness) {
+        case .grokBuild where position > 0 && args[position - 1] == "--prompt":
+            args[position - 1] = "--prompt-file"
+            args.insert("/dev/stdin", at: position)
+        case .kimi where position > 0 && args[position - 1] == "--prompt":
+            args.insert("--stdin", at: position)
+        case .codex: args.insert("-", at: position)
+        default: break
+        }
+        return (args, Data(prompt.utf8))
+    }
 
     static func validateSyntax(_ template: [String]) throws {
         for element in template { _ = try parseSegments(of: element) }
     }
 
     static func validateVariables(_ variables: [String: String]) throws {
-        guard variables.count <= maxVariableCount else {
-            throw DroneAgentHarnessError.invalidTemplateVariable("Too many template variables.")
-        }
-        for (name, value) in variables {
-            guard isValidVariableName(name), !value.utf8.contains(0),
-                  value.utf8.count <= DroneLimits.maxCommandTemplateArgBytes
-            else { throw DroneAgentHarnessError.invalidTemplateVariable(name) }
+        do {
+            try DroneAuthorization.validateTemplateVariables(variables)
+        } catch {
+            throw DroneAgentHarnessError.invalidTemplateVariable("Invalid template variable name, value or size.")
         }
     }
 
@@ -325,11 +339,20 @@ enum DroneAgentTemplateResolver {
                 }
             }
             let argBytes = output.utf8.count
-            guard argBytes <= DroneLimits.maxCommandTemplateArgBytes, !output.utf8.contains(0) else {
+            let isPrompt = element == "{{prompt}}"
+            let limit = isPrompt ? DroneLimits.maxCommandTemplateTotalBytes : DroneLimits.maxCommandTemplateArgBytes
+            guard argBytes <= limit, !output.utf8.contains(0) else {
                 throw DroneAgentHarnessError.invalidCommandTemplate("Expanded argument exceeds byte limit.")
             }
-            totalBytes += argBytes
-            guard totalBytes <= DroneLimits.maxCommandTemplateTotalBytes else {
+            if isPrompt, output.hasPrefix("-"), resolved.last != "--" {
+                if let flag = resolved.last, ["--prompt", "-p"].contains(flag) {
+                    resolved.removeLast()
+                    output = flag + "=" + output
+                } else { resolved.append("--") }
+            }
+            totalBytes += output.utf8.count
+            let allowance = variables["prompt"] == nil ? 0 : DroneLimits.maxCommandTemplateArgBytes
+            guard totalBytes <= DroneLimits.maxCommandTemplateTotalBytes + allowance else {
                 throw DroneAgentHarnessError.invalidCommandTemplate("Expanded arguments exceed total byte limit.")
             }
             resolved.append(output)
@@ -495,13 +518,14 @@ struct DroneAgentHarnessRegistry: Equatable, Sendable {
         var mergedVars = variables
         let canonicalDir = try Self.validateWorkingDirectory(workingDirectory)
         if let canonicalDir, mergedVars["workspace"] == nil { mergedVars["workspace"] = canonicalDir }
-        let expandedArgs = try DroneAgentTemplateResolver.resolve(template: selectedTemplate, variables: mergedVars)
+        let (template, standardInput) = try DroneAgentTemplateResolver.prepareInput(selectedTemplate, variables: mergedVars, harness: harnessName)
+        let expandedArgs = try DroneAgentTemplateResolver.resolve(template: template, variables: mergedVars)
         guard let executable = locateBinary(for: def) else {
             throw DroneAgentHarnessError.binaryNotFound(harness: harnessName, candidates: def.candidateBinaries)
         }
         return DroneResolvedAgentCommand(
             harnessName: harnessName, executable: executable, arguments: expandedArgs, workingDirectory: canonicalDir,
-            environmentReferences: environmentReferences, effectiveCaps: Self.effectiveCaps(global: defaultCaps, override: def.resourceCaps)
+            environmentReferences: environmentReferences, effectiveCaps: Self.effectiveCaps(global: defaultCaps, override: def.resourceCaps), standardInput: standardInput
         )
     }
 
@@ -618,6 +642,7 @@ actor DroneAgentQuotaGate {
     }
 
     func currentCaps() -> DroneAgentResourceCaps { caps }
+    func lease(for jobID: String) -> DroneAgentJobLease? { active[jobID]?.lease }
 
     func updateCaps(_ newCaps: DroneAgentResourceCaps) throws {
         do { try newCaps.validate() } catch {
@@ -906,6 +931,7 @@ struct DroneAgentTmuxPaneStatus: Equatable, Sendable {
     let exitCode: Int32?
     let panePID: Int32?
     let currentCommand: String?
+    var serverPID: Int32?
 }
 
 protocol DroneAgentTmuxControlling: Sendable {
@@ -975,7 +1001,7 @@ struct DroneAgentTmuxRunner: DroneAgentTmuxControlling, Sendable {
         var args = ["-f", "/dev/null"] + target.baseArguments + [
             "start-server", ";", "set-option", "-g", "remain-on-exit", "on", ";",
             "set-option", "-g", "history-limit", String(boundedHistory), ";",
-            "set-option", "-g", "status", "off", ";", "set-option", "-g", "mouse", "on", ";",
+            "set-option", "-g", "allow-passthrough", "on", ";", "set-option", "-g", "status", "off", ";", "set-option", "-g", "mouse", "on", ";",
             "new-session", "-d", "-s", target.sessionName, "-c", escapeTmuxCommandArgument(workingDirectory),
             "-x", String(columns), "-y", String(rows),
             "--", "/usr/bin/env", "--", escapeTmuxCommandArgument(command.executable),
@@ -990,7 +1016,7 @@ struct DroneAgentTmuxRunner: DroneAgentTmuxControlling, Sendable {
     }
 
     static func statusArguments(target: DroneAgentTmuxTarget) -> [String] {
-        target.baseArguments + ["display-message", "-p", "-t", target.sessionName, "#{pane_dead}|#{pane_dead_status}|#{pane_pid}|#{pane_current_command}"]
+        target.baseArguments + ["display-message", "-p", "-t", target.sessionName, "#{pane_dead}|#{pane_dead_status}|#{pane_pid}|#{pid}|#{pane_current_command}"]
     }
 
     func launchDetached(
@@ -998,24 +1024,43 @@ struct DroneAgentTmuxRunner: DroneAgentTmuxControlling, Sendable {
         workingDirectory: String, columns: UInt16, rows: UInt16,
         environment: [String: String], historyLimit: Int
     ) throws {
+        let inputFile = try command.standardInput.map { try DronePromptInput($0, keepName: true) }
+        var invocation = command
+        if let inputFile {
+            guard let worker = Bundle.main.executableURL else { throw DroneAgentHarnessError.tmuxLaunchFailed(status: -1) }
+            invocation = DroneResolvedAgentCommand(harnessName: command.harnessName, executable: worker.path,
+                                                   arguments: ["--agent-prompt-stdin", inputFile.url.path] + command.argv,
+                                                   workingDirectory: command.workingDirectory, environmentReferences: command.environmentReferences,
+                                                   effectiveCaps: command.effectiveCaps)
+        }
         let args = Self.launchArguments(
-            target: target, command: command, workingDirectory: workingDirectory,
+            target: target, command: invocation, workingDirectory: workingDirectory,
             columns: columns, rows: rows, historyLimit: historyLimit
         )
         let res = try run(arguments: args, environment: environment, outputLimit: 16 * 1_024)
         guard res.status == 0 else { throw DroneAgentHarnessError.tmuxLaunchFailed(status: res.status) }
+        if let inputFile {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while FileManager.default.fileExists(atPath: inputFile.url.path) {
+                guard ContinuousClock.now < deadline else {
+                    try? terminate(target: target, environment: environment)
+                    throw DroneAgentHarnessError.tmuxLaunchFailed(status: -1)
+                }
+                usleep(5_000)
+            }
+        }
     }
 
     func paneStatus(target: DroneAgentTmuxTarget, environment: [String: String]) throws -> DroneAgentTmuxPaneStatus {
         let res = try run(arguments: Self.statusArguments(target: target), environment: environment, outputLimit: 8 * 1_024)
         guard res.status == 0 else { return .init(isRunning: false, exitCode: nil, panePID: nil, currentCommand: nil) }
         let fields = String(decoding: res.standardOutput, as: UTF8.self)
-            .trimmingCharacters(in: .newlines).split(separator: "|", maxSplits: 3, omittingEmptySubsequences: false)
-        guard fields.count == 4 else { throw DroneAgentHarnessError.tmuxCaptureFailed(status: res.status) }
+            .trimmingCharacters(in: .newlines).split(separator: "|", maxSplits: 4, omittingEmptySubsequences: false)
+        guard fields.count == 5 else { throw DroneAgentHarnessError.tmuxCaptureFailed(status: res.status) }
         let isDead = fields[0] == "1"
         return .init(
             isRunning: !isDead, exitCode: isDead ? Int32(fields[1]) : nil,
-            panePID: Int32(fields[2]), currentCommand: fields[3].isEmpty ? nil : String(fields[3])
+            panePID: Int32(fields[2]), currentCommand: fields[4].isEmpty ? nil : String(fields[4]), serverPID: Int32(fields[3])
         )
     }
 
@@ -1200,10 +1245,6 @@ struct DroneAgentSessionSnapshot: Equatable, Sendable {
     var cursor: DroneAgentScrollbackCursor; var earliestCursor: DroneAgentScrollbackCursor; var outputTruncated: Bool
 }
 
-struct DroneAgentScrollbackReadResult: Equatable, Sendable {
-    let chunk: DroneAgentScrollbackChunk; let snapshot: DroneAgentSessionSnapshot
-}
-
 /// Coordinates agent grant validation, command resolution, independent agent
 /// quota reservation, event-driven native raw-PTY (or opt-in legacy `tmux`)
 /// lifecycle, secret-scrubbed scrollback capture, and offset-based resume.
@@ -1212,6 +1253,8 @@ actor DroneAgentSessionManager {
         var snapshot: DroneAgentSessionSnapshot; let controlEnvironment: [String: String]
         let preserveEscapeSequences: Bool; var finishedAt: TimeInterval?
         var scrollback: DroneAgentScrollbackBuffer; let streamingScrubber: DroneActiveStreamingScrubber?
+        var programStatus = DroneOSCInterceptor()
+        var scheduledStatus: Task<Void, Never>?
         var quotaReleased: Bool
         mutating func syncSnapshotFromBuffer() {
             snapshot.cursor = scrollback.cursor; snapshot.earliestCursor = scrollback.earliestCursor
@@ -1219,12 +1262,13 @@ actor DroneAgentSessionManager {
         }
     }
 
-    let registry: DroneAgentHarnessRegistry; let quotaGate: DroneAgentQuotaGate
+    private(set) var registry: DroneAgentHarnessRegistry; let quotaGate: DroneAgentQuotaGate
     let tmux: (any DroneAgentTmuxControlling)?; private let socketPrefix: String
     private let socketDirectory: URL?; private let historyLimit: Int; private let maxRetainedFinishedSessions: Int
     let outputScrubber: (@Sendable (Data) -> Data)?
     let scrubberRegistry: DroneActiveSecretScrubberRegistry?; let now: @Sendable () -> TimeInterval
     var sessions: [String: SessionRecord] = [:]
+    var statusSink: (@Sendable (String, UUID, DroneProgramStatusSnapshot) async -> Void)?
     var nativeSessions: [String: DroneAgentNativePTYSession] = [:]
     var outputWaiters: [String: [UUID: CheckedContinuation<Void, Never>]] = [:]
     var exitWaiters: [String: [UUID: CheckedContinuation<DroneAgentSessionState?, Never>]] = [:]
@@ -1246,6 +1290,11 @@ actor DroneAgentSessionManager {
         self.historyLimit = max(1_000, min(DroneAgentTmuxRunner.maxHistoryLimit, historyLimit))
         self.maxRetainedFinishedSessions = max(1, maxRetainedFinishedSessions)
         self.outputScrubber = outputScrubber; self.scrubberRegistry = scrubberRegistry; self.now = now
+    }
+
+    func replaceRegistry(_ replacement: DroneAgentHarnessRegistry) async throws {
+        try await quotaGate.updateCaps(replacement.defaultCaps)
+        registry = replacement
     }
 
     /// Launches a configured harness detached inside an isolated `tmux` server.
@@ -1408,7 +1457,7 @@ actor DroneAgentSessionManager {
         guard record.snapshot.controllerID == controllerID else { throw DroneAgentHarnessError.agentGrantRequired }
         return record
     }
-    private func makeTmuxTarget(for jobId: String) throws -> DroneAgentTmuxTarget {
+    func makeTmuxTarget(for jobId: String) throws -> DroneAgentTmuxTarget {
         let digest = SHA256.hash(data: Data(jobId.utf8)).prefix(12).map { String(format: "%02x", $0) }.joined()
         let socketName = "\(socketPrefix)-\(digest)"
         let socketPath: String? = try socketDirectory.map {
@@ -1438,7 +1487,7 @@ actor DroneAgentSessionManager {
             else { throw DroneAgentHarnessError.invalidResolvedSecret(envName) }
         }
     }
-    private static func baseControlEnvironment(requested: [String: String]) -> [String: String] {
+    static func baseControlEnvironment(requested: [String: String]) -> [String: String] {
         DroneEnvironmentPolicy.sanitizedBaseEnvironment(requested: requested, includeTerm: true)
     }
     private static func isValidSocketPrefix(_ prefix: String) -> Bool {

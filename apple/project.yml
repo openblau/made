@@ -208,6 +208,10 @@ targets:
     productName: Pilot
     sources:
       - Sources/Pilot
+      - Sources/DroneSupport/DroneVersion.swift
+      - Sources/DroneSupport/DroneControlV2.swift
+      - Sources/DroneSupport/DroneControlChannel.swift
+      - Sources/DroneSupport/DroneHarnessCatalog.swift
       - Sources/DroneSupport/DroneEnvironmentPolicy.swift
       - path: Brand/Icons/Pilot.icon
         type: file
@@ -473,6 +477,10 @@ targets:
     platform: iOS
     sources:
       - Sources/Walkie
+      - Sources/DroneSupport/DroneVersion.swift
+      - Sources/DroneSupport/DroneControlV2.swift
+      - Sources/DroneSupport/DroneControlChannel.swift
+      - Sources/DroneSupport/DroneHarnessCatalog.swift
       - Sources/DroneSupport/DroneEnvironmentPolicy.swift
       - Sources/Design
       - path: Brand/Icons/Walkie.icon
@@ -583,6 +591,7 @@ targets:
           - "DronePairing.swift"
           - "DroneProcessSupport.swift"
           - "DroneProtocol.swift"
+          - "DroneOSCProtocol.swift"
           - "DroneSecureChannel.swift"
           - "DroneTerminal.swift"
           - "DroneTerminalBackends.swift"
@@ -756,6 +765,7 @@ targets:
       - Sources/Shared/DroneTerminalEngine.swift
       - Sources/Shared/DroneToolProtocol.swift
       - Sources/Shared/DroneSessionMessages.swift
+      - Sources/Shared/DroneOSCProtocol.swift
       - Sources/Shared/DroneGitBundleSync.swift
       - Sources/Shared/DroneThroughputBenchmark.swift
       - Sources/Shared/DroneFleetScheduler.swift
@@ -836,6 +846,7 @@ targets:
       - Sources/Shared/DroneTerminalEngine.swift
       - Sources/Shared/DroneToolProtocol.swift
       - Sources/Shared/DroneSessionMessages.swift
+      - Sources/Shared/DroneOSCProtocol.swift
       - Sources/Shared/DroneToolClient.swift
       - Sources/Shared/DroneGitBundleSync.swift
       - Sources/Shared/DroneThroughputBenchmark.swift

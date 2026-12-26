@@ -26,6 +26,8 @@ final class AgentChatDroneRun: AgentChatRemote {
     var onActivity: ((String?) -> Void)?
     private let paneID: UUID
     private let shell: DroneShell
+    private let recordSync: (@Sendable (URL, String) async throws -> Void)?
+    private let workerProfile: @MainActor () -> DroneWorkerProfile?
     private let supportsPipes: @MainActor () -> Bool
     private let environment: @Sendable () async -> [String: String]
     private let connectionTimeout: Duration
@@ -40,13 +42,20 @@ final class AgentChatDroneRun: AgentChatRemote {
         self.init(
             paneID: paneID, target: target,
             endpoint: { await MainActor.run { store.pipeClient(for: id) } },
-            supportsPipes: { store.supportsPipes(id) }
+            supportsPipes: { store.supportsPipes(id) },
+            workerProfile: {
+                guard case .connected(let peer) = store.states[id] else { return nil }
+                return peer.hello.workerProfile
+            },
+            recordSync: { root, tip in try await store.recordProjectSync(root: root, tip: tip, droneID: id) }
         )
     }
 
     init(
         paneID: UUID, target: AgentChatDroneTarget, endpoint: @escaping DronePipe.Endpoint,
         supportsPipes: @escaping @MainActor () -> Bool = { true },
+        workerProfile: @escaping @MainActor () -> DroneWorkerProfile? = { nil },
+        recordSync: (@Sendable (URL, String) async throws -> Void)? = nil,
         environment: @escaping @Sendable () async -> [String: String] = { await LoginShellEnvironment.shared.environment() },
         connectionTimeout: Duration = .seconds(15)
     ) {
@@ -54,8 +63,22 @@ final class AgentChatDroneRun: AgentChatRemote {
         self.target = target
         shell = DroneShell(endpoint: endpoint)
         self.supportsPipes = supportsPipes
+        self.workerProfile = workerProfile
+        self.recordSync = recordSync
         self.environment = environment
         self.connectionTimeout = connectionTimeout
+    }
+
+    private func missingPrograms(for agent: ChatAgent) async throws -> String {
+        let plan = agent.launchPlan
+        guard let profile = workerProfile() else { return try await shell.text(Script.missingPrograms(plan)) }
+        guard profile.harnesses.contains(agent.fleetHarness.rawValue) else {
+            return "missing " + (plan.wrappedCLI?.name ?? plan.executableName)
+        }
+        if plan.wrappedCLI != nil, !profile.acpAdapters.contains(plan.executableName) {
+            return "missing " + plan.executableName
+        }
+        return ""
     }
 
     func setSmart(_ isSmart: Bool) { target.isSmart = isSmart }
@@ -74,7 +97,7 @@ final class AgentChatDroneRun: AgentChatRemote {
             onActivity?(copying)
             isCopying = true
             defer { isCopying = false }
-            async let missing = shell.text(Script.missingPrograms(agent.launchPlan))
+            async let missing = missingPrograms(for: agent)
             let sync = try await openSync(workingDirectory)
             let shown = OSAllocatedUnfairLock(initialState: -1)
             let changes = try await sync.update { [weak self] progress in
@@ -181,7 +204,7 @@ final class AgentChatDroneRun: AgentChatRemote {
 
     private func openSync(_ directory: String) async throws -> DroneProjectSync {
         if let sync, syncDirectory == directory { return sync }
-        let opened = try await DroneProjectSync.open(directory: directory, id: paneID, shell: shell, environment: await environment())
+        let opened = try await DroneProjectSync.open(directory: directory, id: paneID, shell: shell, environment: await environment(), recordSync: recordSync)
         sync = opened
         syncDirectory = directory
         return opened
@@ -324,6 +347,7 @@ extension AgentChatDroneRun {
         static func agent(_ plan: ChatAgent.LaunchPlan, directory: String, paneID: UUID) -> String {
             let marker = "pilot-chat-\(paneID.uuidString.lowercased())"
             var run = "cd \(DroneShellCommand.quoted(directory)) || exit 1\n"
+            if plan.wrappedCLI != nil { run += "export PATH=\"$HOME/\(DroneACPAdapters.binDirectory):$PATH\"\n" }
             if let cli = plan.wrappedCLI { run += "export \(cli.environmentKey)=\"$(command -v \(cli.name))\"\n" }
             run += "exec " + ([plan.executableName] + plan.arguments).joined(separator: " ")
             return """

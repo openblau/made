@@ -103,6 +103,12 @@ wait_for_state disabled >/dev/null
 first_pid="$(worker_pid)"
 [[ -n "$first_pid" ]]
 kill -0 "$first_pid"
+kill -PIPE "$first_pid"
+wait_for_state disabled >/dev/null
+[[ "$(worker_pid)" == "$first_pid" ]]
+"$DRONE" upgrade --graceful >/dev/null
+wait_for_state disabled >/dev/null
+[[ "$(worker_pid)" != "$first_pid" ]]
 
 mkdir -p "$ROOT/state/pairings"
 printf '%s' "$SECRET" > "$ROOT/state/pairings/test-peer"

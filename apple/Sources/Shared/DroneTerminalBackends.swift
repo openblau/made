@@ -2,8 +2,6 @@
 import Darwin
 import Foundation
 
-// MARK: - Pre-Buffer PTY Output Tap Seam (`DRONE-REX-03`, `DRONE-REX-09`, `DRONE-REX-14`, `DRONE-REX-16`)
-
 /// Per-session pre-buffer output transformer executed inside `DroneTerminalEngine`
 /// strictly before `DroneTerminalOutputBuffer.append` assigns `(sequence, offset)`.
 /// Reusable across secret scrubbing (`DRONE-REX-03`) and terminal stream hooks
@@ -37,6 +35,8 @@ extension DroneTerminalOutputTransforming {
 }
 
 typealias DroneTerminalOutputTransformFactory = @Sendable (DroneSessionID) -> any DroneTerminalOutputTransforming
+
+// MARK: - Pre-Buffer PTY Output Tap Seam (`DRONE-REX-03`, `DRONE-REX-09`, `DRONE-REX-14`, `DRONE-REX-16`)
 
 /// Synchronous pre-buffer output tap executed in strict PTY read order
 /// immediately ahead of `DroneVTScreenTracker` and `DroneTerminalOutputBuffer.append`.
@@ -654,5 +654,80 @@ final class DroneTerminalCatalogWriter: @unchecked Sendable {
             }
         }
     }
+}
+
+extension DroneTerminalEngine {
+    static func entryCount(in directory: URL) -> Int {
+        (try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ))?.count ?? 0
+    }
+
+    static func composeTapFactory(
+        transformFactory: DroneTerminalOutputTransformFactory?,
+        tapFactory: DronePTYOutputTapFactory?
+    ) -> DronePTYOutputTapFactory? {
+        switch (transformFactory, tapFactory) {
+        case (nil, nil):
+            return nil
+        case (let transform?, nil):
+            return { DroneTerminalOutputTransformTap(transform: transform($0)) }
+        case (nil, let tap?):
+            return tap
+        case (let transform?, let tap?):
+            return { sessionID in
+                DronePTYOutputTapChain(taps: [
+                    DroneTerminalOutputTransformTap(transform: transform(sessionID)),
+                    tap(sessionID),
+                ])
+            }
+        }
+    }
+
+    static func split(_ data: Data) -> [Data] {
+        guard !data.isEmpty else { return [] }
+        return stride(from: 0, to: data.count, by: DroneLimits.maxOutputChunkBytes).map {
+            data.subdata(in: $0 ..< min($0 + DroneLimits.maxOutputChunkBytes, data.count))
+        }
+    }
+}
+
+struct DroneTerminalCatalog: Codable {
+    struct Record: Codable {
+        let sessionID: DroneSessionID
+        let pairingID: UUID
+        let workspaceID: UUID
+        let tmuxName: String
+        let environment: [String: String]
+        var columns: UInt16
+        var rows: UInt16
+        var cursor: DroneTerminalCursor
+        let createdAt: Date
+        var closedAt: Date?
+        var exited: Bool
+        var lastOutputTimestamp: Double?
+        var backendMode: DroneTerminalBackendMode?
+        var localLaunchFingerprint: String?
+        var keepOpen: Bool?
+        var exitCode: Int32?
+    }
+
+    struct CreateRecord: Codable {
+        let key: String
+        let pairingID: UUID
+        let body: DroneCreateBody
+        let sessionID: DroneSessionID
+        let storedAt: Date
+    }
+
+    /// The catalog layout this build reads and writes. A catalog without a
+    /// version predates versioning and uses layout 1. Future layouts prevent startup.
+    static let currentSchemaVersion = 1
+
+    var records: [Record] = []
+    var creates: [CreateRecord] = []
+    var schemaVersion: Int? = DroneTerminalCatalog.currentSchemaVersion
 }
 #endif

@@ -1,25 +1,5 @@
 import Foundation
 
-struct DroneSessionID: Codable, Hashable, Sendable {
-    let rawValue: UUID
-
-    init(rawValue: UUID = UUID()) {
-        self.rawValue = rawValue
-    }
-}
-
-struct DroneJobID: Codable, Hashable, Sendable {
-    let rawValue: UUID
-
-    init(rawValue: UUID = UUID()) {
-        self.rawValue = rawValue
-    }
-}
-
-enum DroneWorkspaceIDs {
-    static let `default` = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
-}
-
 enum DroneProtocol {
     static let heartbeatIntervalSeconds: TimeInterval = 10
     static let heartbeatTimeoutSeconds: TimeInterval = 30
@@ -46,6 +26,7 @@ enum DroneProtocol {
         "terminal.v2",
         terminalCompressionCapability,
         terminalAttachSnapshotCapability,
+        "status.v1",
         toolsV1Capability,
         toolsV2Capability,
         "binary.v1",
@@ -142,21 +123,24 @@ enum DroneLimits {
 
 struct DroneHello: Codable, Equatable, Sendable {
     var resumeToken: Data?
+    var workerProfile: DroneWorkerProfile?
     static let maxDisplayNameBytes = 80; static let maxMetadataFieldBytes = 128
     let supportedVersions: [UInt16]; let capabilities: [String]; let selectedVersion: UInt16?
-    let displayName: String?; let hostName: String?; let hardwareModel: String?; let processor: String?
+    var displayName: String?; let hostName: String?; let hardwareModel: String?; let processor: String?
 
     init(
         supportedVersions: [UInt16] = [DroneLimits.protocolVersion], capabilities: [String] = ["terminal.v1"],
         selectedVersion: UInt16? = nil, displayName: String? = nil, hostName: String? = nil,
-        hardwareModel: String? = nil, processor: String? = nil
+        hardwareModel: String? = nil, processor: String? = nil, workerProfile: DroneWorkerProfile? = nil
     ) {
+        self.workerProfile = workerProfile
         self.supportedVersions = supportedVersions; self.capabilities = capabilities
         self.selectedVersion = selectedVersion; self.displayName = displayName
         self.hostName = hostName; self.hardwareModel = hardwareModel; self.processor = processor
     }
 
     func validate() throws {
+        try workerProfile?.validate()
         guard resumeToken.map({ $0.count == 32 && capabilities.contains(DroneProtocol.sessionResumeCapability) }) ?? true,
               !supportedVersions.isEmpty, supportedVersions.count <= DroneLimits.maxProtocolVersions,
               Set(supportedVersions).count == supportedVersions.count,
@@ -235,6 +219,7 @@ enum DroneMessageKind: String, Codable, Sendable {
     case fastCommand
     case activity
     case activityReport
+    case terminalStatus
     case workingDirectory
     case workingDirectoryReport
     case ack
@@ -290,6 +275,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case attached(DroneAttachedBody)
         case input(DroneInputBody)
         case fastCommand(DroneFastCommandBody)
+        case programStatus(DroneProgramStatusSnapshot)
         case activityReport(DroneActivityBody)
         case workingDirectoryReport(DroneWorkingDirectoryBody)
         case resize(DroneResizeBody)
@@ -371,6 +357,15 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
             body = .attach(try container.decode(DroneAttachBody.self, forKey: .body))
         case .input: body = .input(try container.decode(DroneInputBody.self, forKey: .body))
         case .fastCommand: body = .fastCommand(try container.decode(DroneFastCommandBody.self, forKey: .body))
+        case .terminalStatus: body = .programStatus(try container.decode(DroneProgramStatusSnapshot.self, forKey: .body))
+        case .attached, .reconnected:
+            if !container.contains(.body) || (try? container.decode([String: String].self, forKey: .body))?.isEmpty == true {
+                body = .empty
+            } else {
+                let keys = try container.nestedContainer(keyedBy: DroneAttachedBody.CodingKeys.self, forKey: .body)
+                body = keys.allKeys.isEmpty ? .programStatus(try container.decode(DroneProgramStatusSnapshot.self, forKey: .body))
+                    : .attached(try container.decode(DroneAttachedBody.self, forKey: .body))
+            }
         case .activityReport: body = .activityReport(try container.decode(DroneActivityBody.self, forKey: .body))
         case .workingDirectoryReport:
             body = .workingDirectoryReport(try container.decode(DroneWorkingDirectoryBody.self, forKey: .body))
@@ -407,9 +402,6 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case .toolAttached:
             let attached = try container.nestedContainer(keyedBy: DroneToolAttachedBody.CodingKeys.self, forKey: .body)
             body = attached.allKeys.isEmpty ? .empty : .toolAttached(try container.decode(DroneToolAttachedBody.self, forKey: .body))
-        case .attached, .reconnected:
-            let attached = try container.decode(DroneAttachedBody.self, forKey: .body)
-            body = attached.snapshotCursor == nil && attached.screen == nil ? .empty : .attached(attached)
         case .created, .detached, .closed, .cancelled,
              .detach, .close, .cancel, .resync, .activity, .workingDirectory,
              .ack, .toolAccepted, .toolCancelled, .leaseRevoked, .sessionEnd:
@@ -433,6 +425,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case .attached(let value): try container.encode(value, forKey: .body)
         case .input(let value): try container.encode(value, forKey: .body)
         case .fastCommand(let value): try container.encode(value, forKey: .body)
+        case .programStatus(let value): try container.encode(value, forKey: .body)
         case .activityReport(let value): try container.encode(value, forKey: .body)
         case .workingDirectoryReport(let value): try container.encode(value, forKey: .body)
         case .resize(let value): try container.encode(value, forKey: .body)
@@ -531,9 +524,8 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
             guard case .empty = body, idempotencyKey == nil else {
                 throw DroneProtocolError.malformedMessage
             }
-        case .attached, .reconnected:
-            try validateResponse(sessionRequired: true, idempotencyRequired: false)
-            try body.validateAttachment()
+        case .terminalStatus, .attached, .reconnected:
+            try validateTerminalSnapshot()
         case .detached, .closed, .cancelled, .ack:
             try validateResponse(sessionRequired: true, idempotencyRequired: false)
             guard case .empty = body, idempotencyKey == nil else {
@@ -1257,7 +1249,8 @@ enum DroneAuthorization {
             guard (1 ... 64).contains(nameBytes.count),
                   nameBytes.allSatisfy({ isASCIIAlphaNum($0) || $0 == 95 })
             else { throw DroneProtocolError.invalidIdentifier }
-            guard !value.utf8.contains(0), value.utf8.count <= DroneLimits.maxCommandTemplateTotalBytes else {
+            let limit = name == "prompt" ? DroneLimits.maxCommandTemplateTotalBytes : DroneLimits.maxCommandTemplateArgBytes
+            guard !value.utf8.contains(0), value.utf8.count <= limit else {
                 throw DroneProtocolError.resourceLimit
             }
             totalBytes += value.utf8.count

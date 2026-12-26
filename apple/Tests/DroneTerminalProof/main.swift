@@ -713,17 +713,21 @@ enum DroneTerminalProof {
         expect(garbage.quarantinedCatalogCount == 1, "garbage catalog was not quarantined")
         expect(!FileManager.default.fileExists(atPath: catalogURL.path), "garbage catalog was left in place")
 
-        try Data(#"{"creates":[],"records":[],"schemaVersion":2}"#.utf8).write(to: catalogURL)
-        let future = try start()
-        expect(future.quarantinedCatalogCount == 2, "newer-version catalog was not quarantined")
-        expect(!FileManager.default.fileExists(atPath: catalogURL.path), "newer-version catalog was left in place")
+        let future = Data(#"{"schemaVersion":2,"records":{"newLayout":true}}"#.utf8)
+        try future.write(to: catalogURL)
+        do {
+            _ = try start()
+            expect(false, "accepted future terminal catalog")
+        } catch DroneProtocolError.unsupportedVersion {}
+        let untouched = try Data(contentsOf: catalogURL)
+        expect(untouched == future, "newer-version catalog changed during downgrade")
 
         try Data(#"{"creates":[],"records":[]}"#.utf8).write(to: catalogURL)
         let legacy = try start()
-        expect(legacy.quarantinedCatalogCount == 2, "legacy catalog was quarantined or restart hid quarantine")
+        expect(legacy.quarantinedCatalogCount == 1, "legacy catalog was quarantined or restart hid quarantine")
         expect(FileManager.default.fileExists(atPath: catalogURL.path), "legacy catalog was moved aside")
         let preserved = try FileManager.default.contentsOfDirectory(atPath: quarantineURL.path)
-        expect(preserved.count == 2, "quarantined catalogs were not preserved for the owner")
+        expect(preserved.count == 1, "quarantined catalogs were not preserved for the owner")
     }
 
     private static func provePTYDeliversOneChunkAtATime() async throws {

@@ -1,6 +1,26 @@
 import Compression
 import Foundation
 
+struct DroneSessionID: Codable, Hashable, Sendable {
+    let rawValue: UUID
+
+    init(rawValue: UUID = UUID()) {
+        self.rawValue = rawValue
+    }
+}
+
+struct DroneJobID: Codable, Hashable, Sendable {
+    let rawValue: UUID
+
+    init(rawValue: UUID = UUID()) {
+        self.rawValue = rawValue
+    }
+}
+
+enum DroneWorkspaceIDs {
+    static let `default` = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+}
+
 // Message bodies for byte streams, session controls, and in-band tool-lease brokering (`leases.v1`).
 
 struct DroneActivityBody: Codable, Equatable, Sendable {
@@ -107,6 +127,7 @@ struct DroneAttachBody: Codable, Equatable, Sendable {
 }
 
 struct DroneAttachedBody: Codable, Equatable, Sendable {
+    enum CodingKeys: String, CodingKey { case snapshotCursor, screen }
     let snapshotCursor: DroneTerminalCursor?
     let screen: DroneOutputBody?
 
@@ -608,21 +629,68 @@ enum DroneMachineStatus: String, Codable, Equatable, Hashable, Sendable {
     case draining
 }
 
+struct DroneWorkerProfile: Codable, Equatable, Sendable {
+    let physicalMemoryBytes: UInt64
+    let cpuCoreCount: Int
+    let harnesses: [String]
+    let acpAdapters: [String]
+    let maxAgentSlots: Int
+    let maxJobSlots: Int
+    var identityID: UUID? = nil
+
+    func validate() throws {
+        guard physicalMemoryBytes > 0, (1...4096).contains(cpuCoreCount), (1...16).contains(maxAgentSlots),
+              (1...32).contains(maxJobSlots), harnesses.count <= 64, acpAdapters.count <= 64,
+              (harnesses + acpAdapters).allSatisfy({ !$0.isEmpty && $0.utf8.count <= 64 && $0.utf8.allSatisfy { (33...126).contains($0) } }) else {
+            throw DroneProtocolError.malformedMessage
+        }
+    }
+}
+
+struct DroneFleetTelemetry: Codable, Equatable, Sendable {
+    let cpuFraction: Double?
+    let memoryFraction: Double?
+    let availableMemoryBytes: UInt64?
+    let workspaceFreeBytes: UInt64?
+    let stateFreeBytes: UInt64?
+    let thermalState: Int
+    let onACPower: Bool?
+    let activeJobs: Int
+    let activeAgentJobs: Int
+    let maxAgentSlots: Int
+    let liveTerminals: Int
+    let attachedTerminals: Int
+    let activePipes: Int
+    let recentOutput: Bool
+
+    func validate() throws {
+        guard [cpuFraction, memoryFraction].allSatisfy({ $0.map { $0.isFinite && (0...1).contains($0) } ?? true }),
+              (0...3).contains(thermalState), (1...16).contains(maxAgentSlots), (0...maxAgentSlots).contains(activeAgentJobs),
+              (0...64).contains(activeJobs), (0...1024).contains(liveTerminals), (0...liveTerminals).contains(attachedTerminals),
+              (0...1024).contains(activePipes) else { throw DroneProtocolError.malformedMessage }
+    }
+}
+
 struct DroneHeartbeatBody: Codable, Equatable, Sendable {
     let status: DroneMachineStatus
     let activeJobId: String?
+    var restarting: Bool?
+    var telemetry: DroneFleetTelemetry?
 
     enum CodingKeys: String, CodingKey {
-        case status
+        case status, telemetry, restarting
         case activeJobId = "active_job_id"
     }
 
-    init(status: DroneMachineStatus, activeJobId: String? = nil) {
+    init(status: DroneMachineStatus, activeJobId: String? = nil, telemetry: DroneFleetTelemetry? = nil, restarting: Bool? = nil) {
+        self.telemetry = telemetry
         self.status = status
+        self.restarting = restarting
         self.activeJobId = activeJobId
     }
 
     func validate() throws {
+        try telemetry?.validate()
         if status == .idle, activeJobId != nil {
             throw DroneProtocolError.malformedMessage
         }
@@ -682,16 +750,6 @@ enum DroneTerminalCompression {
         guard valid else { throw DroneProtocolError.malformedMessage }
         result.removeLast()
         return result
-    }
-}
-
-extension DroneEnvelope.Body {
-    func validateAttachment() throws {
-        switch self {
-        case .empty: return
-        case .attached(let snapshot): try snapshot.validate()
-        default: throw DroneProtocolError.malformedMessage
-        }
     }
 }
 

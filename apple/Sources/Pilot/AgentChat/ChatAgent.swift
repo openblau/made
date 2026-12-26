@@ -14,10 +14,11 @@ enum ChatAgent: String, CaseIterable, Identifiable, Sendable {
     case kimi
     case grok
     case gemini
+    case opencode
 
     var id: String { rawValue }
 
-    var provider: AgenticProvider {
+    var provider: AgenticProvider? {
         switch self {
         case .claude: .claude
         case .cursor: .cursor
@@ -25,10 +26,23 @@ enum ChatAgent: String, CaseIterable, Identifiable, Sendable {
         case .kimi: .kimi
         case .grok: .grok
         case .gemini: .gemini
+        case .opencode: nil
         }
     }
 
-    var displayName: String { provider.displayName }
+    var fleetHarness: DroneKnownHarness {
+        switch self {
+        case .claude: .claudeCode
+        case .codex: .codex
+        case .cursor: .cursorCLI
+        case .grok: .grokBuild
+        case .kimi: .kimi
+        case .gemini: .antigravityCLI
+        case .opencode: .opencode
+        }
+    }
+
+    var displayName: String { provider?.displayName ?? "OpenCode" }
 
     struct LaunchPlan: Equatable, Sendable {
         /// The agent CLI an adapter drives, and the variable that points the
@@ -77,6 +91,9 @@ enum ChatAgent: String, CaseIterable, Identifiable, Sendable {
         case .grok:
             LaunchPlan(executableName: "grok", arguments: ["agent", "stdio"], wrappedCLI: nil,
                        installCommand: "See https://docs.x.ai/build/overview to install Grok Build")
+        case .opencode:
+            LaunchPlan(executableName: "opencode", arguments: ["acp"], wrappedCLI: nil,
+                       installCommand: "brew install opencode")
         case .gemini:
             LaunchPlan(executableName: "agy", arguments: ["acp"], wrappedCLI: nil,
                        installCommand: "See https://antigravity.google/docs/cli to install Antigravity CLI")
@@ -93,6 +110,7 @@ enum ChatAgent: String, CaseIterable, Identifiable, Sendable {
         case .kimi: "kimi login"
         case .grok: "grok login"
         case .gemini: "agy login"
+        case .opencode: "opencode acp --login"
         }
     }
 
