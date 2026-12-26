@@ -298,14 +298,31 @@ struct DronePortForwardTests {
         process.standardOutput = pipe
         process.standardError = FileHandle.nullDevice
         try process.run()
+        try? pipe.fileHandleForWriting.close()
+        var started = false
+        defer {
+            if !started {
+                if process.isRunning { process.terminate() }
+                process.waitUntilExit()
+            }
+        }
+        // Use read(2) rather than FileHandle.read(upToCount:), which blocks until
+        // either upToCount bytes arrive or EOF (waiting for the child to exit).
+        let fd = pipe.fileHandleForReading.fileDescriptor
         var line = Data()
-        while true {
-            let chunk = try pipe.fileHandleForReading.read(upToCount: 64) ?? Data()
-            if chunk.isEmpty { break }
-            line.append(chunk)
-            if line.contains(0x0A) { break }
+        var buffer = [UInt8](repeating: 0, count: 64)
+        while !line.contains(0x0A) {
+            let count = Darwin.read(fd, &buffer, buffer.count)
+            if count > 0 {
+                line.append(contentsOf: buffer.prefix(count))
+            } else if count == 0 {
+                break
+            } else if errno != EINTR {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
         }
         let port = try #require(UInt16(String(decoding: line, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)))
+        started = true
         return ChildLoopbackServer(process: process, port: port)
     }
 
