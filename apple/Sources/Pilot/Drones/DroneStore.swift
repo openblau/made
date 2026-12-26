@@ -526,16 +526,10 @@ final class DroneStore {
                 eventTasks.removeValue(forKey: id)?.cancel()
                 if client.capabilities.contains(DroneProtocol.eventsCapability) {
                     eventTasks[id] = Task { [weak self] in
-                        guard let stream = try? await client.events(topics: ["machine.changed"]) else { return }
-                        do {
-                            for try await event in stream {
-                                guard !Task.isCancelled, let self, terminalClients[id] === client else { return }
-                                guard event.topic == "machine.changed", let data = event.payload,
-                                      let message = try? JSONDecoder().decode([String: String].self, from: data),
-                                      let name = message["status"], let status = DroneMachineStatus(rawValue: name) else { continue }
-                                handleMachineHeartbeat(id: id, heartbeat: DroneHeartbeatBody(status: status, activeJobId: status == .idle ? nil : activeJobIDs[id]), at: date())
-                            }
-                        } catch { return }
+                        await client.observeMachineStatus { [weak self] status in
+                            guard let self, !Task.isCancelled, terminalClients[id] === client else { return }
+                            handleMachineHeartbeat(id: id, heartbeat: DroneHeartbeatBody(status: status, activeJobId: status == .idle ? nil : activeJobIDs[id]), at: date())
+                        }
                     }
                 }
             }
@@ -923,15 +917,6 @@ extension DroneStore {
         }
     }
 
-    private static func clampedLockRetryDelayMs(
-        serverRetryAfterMs: Int?,
-        fallbackMs: Int,
-        ceilingMs: Int
-    ) -> Int {
-        let hardCeiling = max(1, min(ceilingMs, DroneLimits.maxRetryAfterMs))
-        let requested = (serverRetryAfterMs ?? 0) > 0 ? (serverRetryAfterMs ?? fallbackMs) : fallbackMs
-        return max(1, min(requested, hardCeiling))
-    }
 }
 
 // MARK: - §6 Throughput Benchmark & Expiry

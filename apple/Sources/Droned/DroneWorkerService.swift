@@ -1465,29 +1465,6 @@ private extension DroneWorkerService {
     }
 }
 
-private final class DroneSyncHeartbeatBridge: @unchecked Sendable {
-    private let lock = NSLock()
-    private var handler: (@Sendable () -> Void)?
-    func bind(_ handler: @escaping @Sendable () -> Void) { lock.withLock { self.handler = handler } }
-    func notify() { let fn = lock.withLock { handler }; fn?() }
-}
-
-private struct DroneMachineStateSyncLockAdapter: DroneWorkspaceLockGate {
-    let gate: DroneMachineStateGate
-    let onSyncStarted: @Sendable () -> Void
-    func acquireSyncLock(for workspaceId: String) async -> DroneWorkspaceLockDecision {
-        switch gate.tryBeginSync(workspaceId: workspaceId) {
-        case .success: onSyncStarted(); return .acquired
-        case .failure(.draining): return .draining
-        case .failure(.workspaceLocked(let activeJobId, let retryAfterMs)):
-            return .locked(retryAfterMs: retryAfterMs, activeJobId: activeJobId)
-        case .failure(.invalidIdentifier):
-            return .locked(retryAfterMs: DroneWorkspaceLockRetryPolicy.defaultRetryAfterMs, activeJobId: gate.activeJobId)
-        }
-    }
-    func releaseSyncLock(for workspaceId: String) async { _ = gate.finishSync(workspaceId: workspaceId) }
-}
-
 private struct DroneTerminalSecretScrubberTransform: DroneTerminalOutputTransforming {
     private let streaming: DroneActiveStreamingScrubber
     init(registry: DroneActiveSecretScrubberRegistry) { streaming = registry.makeStreamingSession() }
