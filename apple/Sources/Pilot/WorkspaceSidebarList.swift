@@ -41,6 +41,8 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
     var onDeleteWorkspace: ((Workspace) -> Void)?
     private let table = PilotSidebarTableView(frame: NSRect(x: 0, y: 0, width: 240, height: 1))
     private let scroll = NSScrollView()
+    private var unfilteredTop: NSLayoutConstraint!
+    private var filteredTop: NSLayoutConstraint!
     private var hasLaidOutRows = false
     private let branches = WorkspaceBranchStore()
     private var rows: [Row] = []
@@ -105,13 +107,21 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
         filters.edgeInsets = NSEdgeInsets(top: 6, left: 8, bottom: 6, right: 8)
         filters.addArrangedSubview(search)
         filters.addArrangedSubview(grouping)
-        let stack = NSStackView(views: [filters, scroll])
-        stack.orientation = .vertical
-        stack.spacing = 0
-        view = stack
-        filters.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        scroll.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        search.widthAnchor.constraint(equalTo: filters.widthAnchor, constant: -16).isActive = true
+        let container = NSView()
+        filters.translatesAutoresizingMaskIntoConstraints = false
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(filters)
+        container.addSubview(scroll)
+        view = container
+        unfilteredTop = scroll.topAnchor.constraint(equalTo: container.topAnchor)
+        filteredTop = scroll.topAnchor.constraint(equalTo: filters.bottomAnchor)
+        NSLayoutConstraint.activate([
+            filters.leadingAnchor.constraint(equalTo: container.leadingAnchor), filters.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            filters.topAnchor.constraint(equalTo: container.topAnchor),
+            scroll.leadingAnchor.constraint(equalTo: container.leadingAnchor), scroll.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            scroll.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            search.widthAnchor.constraint(equalTo: filters.widthAnchor, constant: -16)
+        ])
         switcher.target = self
         switcher.action = #selector(switchListMode)
         switcher.controlSize = .large
@@ -175,6 +185,8 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
             })
         }
         filters.isHidden = listMode != .inbox
+        if filters.isHidden { filteredTop.isActive = false; unfilteredTop.isActive = true }
+        else { unfilteredTop.isActive = false; filteredTop.isActive = true }
         var next: [Row] = activityOnly ? [] : store.sidebarVisibility.visibleFeatures.map { .mode($0.selection) } + [.switcher]
         let workspacesByID = Dictionary(uniqueKeysWithValues: workspaces.map { ($0.id, $0) })
         cachedWorkspacesByID = workspacesByID

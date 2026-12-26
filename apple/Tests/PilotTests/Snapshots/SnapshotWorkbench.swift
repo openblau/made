@@ -26,6 +26,13 @@ final class SnapshotWorkbench {
             selection = .workspace(workspace.id)
             fixtures.workspace.selectWorkspace(workspace.id)
         }
+        if scene == .activity, let workspace = fixtures.workspace.selectedWorkspace {
+            let observations = workspace.sortedPanes.enumerated().map { index, pane in
+                AgentJobObservation(paneID: pane.id, workspaceID: workspace.id, title: index == 0 ? "Run Orbit tests" : "Review changes",
+                                    agentName: index == 0 ? "Drone" : "Claude", signal: index == 0 ? .working : .blocked("Review requested"))
+            }
+            fixtures.workspace.agentJobs.ingest(observations, focusedPaneID: nil)
+        }
         shell = PilotWindowController(
             store: fixtures.workspace, extensionController: ExtensionWorkspaceController(modelContext: fixtures.container.mainContext),
             surface: .main, defaults: fixtures.defaults, isLive: false, paneCache: PilotPaneControllerCache(),
