@@ -789,6 +789,18 @@ final class Pane {
         bellCount = 0
     }
 
+    @MainActor
+    var localWorkingDirectory: String? {
+        guard terminalDestination.kind == .local else { return nil }
+        return liveShellCurrentDirectory() ?? currentDirectory
+    }
+
+    @MainActor
+    var remoteWorkingDirectory: String? {
+        guard terminalDestination.kind == .drone else { return nil }
+        return liveShellCurrentDirectory() ?? currentDirectory
+    }
+
     func setCurrentDirectory(_ directory: String) {
         let trimmed = directory.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -1332,11 +1344,8 @@ final class Workspace {
             return
         }
 
-        let liveDirectory = rootTrackingTerminalPane.liveShellCurrentDirectory()?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let cachedDirectory = rootTrackingTerminalPane.currentDirectory
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let directory = (liveDirectory?.isEmpty == false ? liveDirectory! : cachedDirectory)
+        guard let localDirectory = rootTrackingTerminalPane.localWorkingDirectory else { return }
+        let directory = localDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
         // Resolved in-process: this runs on the main actor for every pane and
         // workspace switch, so it must never block on a git subprocess — and
         // never stat a network/FUSE mount, where a dead server blocks each
@@ -1379,7 +1388,7 @@ final class Workspace {
 
         if let selectedPaneID,
            let selectedPane = sortedPanes.first(where: { $0.id == selectedPaneID }),
-           selectedPane.kind == .terminal,
+           selectedPane.kind == .terminal, selectedPane.terminalDestination.kind == .local,
            !selectedPane.isCollapsed {
             let directory = selectedPane.currentDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
             if !directory.isEmpty {
@@ -1388,7 +1397,7 @@ final class Workspace {
         }
 
         if let existingTerminal = sortedPanes.first(where: {
-            $0.kind == .terminal && !$0.currentDirectory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            $0.kind == .terminal && $0.terminalDestination.kind == .local && !$0.currentDirectory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }) {
             return existingTerminal.currentDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
         }

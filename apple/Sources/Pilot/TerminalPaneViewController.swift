@@ -28,7 +28,7 @@ final class TerminalPaneViewController: NSViewController, PilotPanePresenting, P
         installDestination()
         // The Run On menu moves a live pane between this Mac and Drones.
         destinationObserver = NotificationCenter.default.addObserver(
-            forName: .terminalDestinationDidChange, object: nil, queue: nil
+            forName: .terminalDestinationDidChange, object: nil, queue: .main
         ) { [weak self] note in
             let paneID = note.object as? UUID
             MainActor.assumeIsolated {
