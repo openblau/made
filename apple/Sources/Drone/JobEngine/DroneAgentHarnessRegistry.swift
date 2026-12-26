@@ -1221,6 +1221,8 @@ actor DroneAgentSessionManager {
         let preserveEscapeSequences: Bool; var finishedAt: TimeInterval?
         var scrollback: DroneAgentScrollbackBuffer; let streamingScrubber: DroneActiveStreamingScrubber?
         var programStatus = DroneOSCInterceptor()
+        var resumeVerifier: DroneProgramResumeVerifier?
+        var resumeRegistration: DronePTYProgramResume?
         var scheduledStatus: Task<Void, Never>?
         var quotaReleased: Bool
         mutating func syncSnapshotFromBuffer() {
@@ -1232,6 +1234,7 @@ actor DroneAgentSessionManager {
     let registry: DroneAgentHarnessRegistry; let quotaGate: DroneAgentQuotaGate
     let tmux: (any DroneAgentTmuxControlling)?; private let socketPrefix: String
     private let socketDirectory: URL?; private let historyLimit: Int; private let maxRetainedFinishedSessions: Int
+    let resumeHooks: DroneProgramResumeHooks?
     let outputScrubber: (@Sendable (Data) -> Data)?
     let scrubberRegistry: DroneActiveSecretScrubberRegistry?; let now: @Sendable () -> TimeInterval
     var sessions: [String: SessionRecord] = [:]
@@ -1248,7 +1251,7 @@ actor DroneAgentSessionManager {
         tmux: (any DroneAgentTmuxControlling)? = nil, socketPrefix: String = "blau-agent",
         socketDirectory: URL? = nil, historyLimit: Int = DroneAgentTmuxRunner.defaultHistoryLimit,
         maxRetainedFinishedSessions: Int = 64, outputScrubber: (@Sendable (Data) -> Data)? = nil,
-        scrubberRegistry: DroneActiveSecretScrubberRegistry? = nil,
+        scrubberRegistry: DroneActiveSecretScrubberRegistry? = nil, resumeHooks: DroneProgramResumeHooks? = nil,
         now: @escaping @Sendable () -> TimeInterval = { Date().timeIntervalSince1970 }
     ) throws {
         guard Self.isValidSocketPrefix(socketPrefix) else { throw DroneAgentHarnessError.invalidTmuxSocketName(socketPrefix) }
@@ -1256,6 +1259,7 @@ actor DroneAgentSessionManager {
         self.socketDirectory = socketDirectory?.standardizedFileURL.resolvingSymlinksInPath()
         self.historyLimit = max(1_000, min(DroneAgentTmuxRunner.maxHistoryLimit, historyLimit))
         self.maxRetainedFinishedSessions = max(1, maxRetainedFinishedSessions)
+        self.resumeHooks = resumeHooks
         self.outputScrubber = outputScrubber; self.scrubberRegistry = scrubberRegistry; self.now = now
     }
 
@@ -1300,6 +1304,14 @@ actor DroneAgentSessionManager {
         let controlEnv = Self.baseControlEnvironment(requested: request.environment)
         var launchEnv = controlEnv
         for (key, value) in resolvedSecrets { launchEnv[key] = value }
+        let resumeVerifier = tmux == nil && resumeHooks != nil ? DroneProgramResumeVerifier() : nil
+        var registration: DronePTYProgramResume?
+        if let resumeVerifier, let resumeHooks {
+            let id = DroneSessionID(rawValue: UUID(uuidString: request.jobId) ?? UUID())
+            registration = DronePTYProgramResume(session: id, token: resumeVerifier.token, hooks: resumeHooks,
+                                                context: .init(workspace: request.workingDirectory.path, searchPath: launchEnv["PATH"] ?? ""))
+            launchEnv["OSC7577_TOKEN"] = resumeVerifier.token
+        }
         let launchEnvironment = launchEnv
         var nativePTY: DronePTY?
         do {
@@ -1327,7 +1339,7 @@ actor DroneAgentSessionManager {
         sessions[request.jobId] = SessionRecord(
             snapshot: snap, controlEnvironment: controlEnv, preserveEscapeSequences: request.preserveEscapeSequences,
             finishedAt: nil, scrollback: DroneAgentScrollbackBuffer(maxOutputBytes: lease.maxOutputBytes),
-            streamingScrubber: scrubberRegistry?.makeStreamingSession(), quotaReleased: false
+            streamingScrubber: scrubberRegistry?.makeStreamingSession(), resumeVerifier: resumeVerifier, resumeRegistration: registration, quotaReleased: false
         )
         if let nativePTY { attachNativePTY(nativePTY, to: request.jobId, deadlineSeconds: lease.maxDurationSeconds) }
         evictOldestFinishedIfNeeded(); return snap

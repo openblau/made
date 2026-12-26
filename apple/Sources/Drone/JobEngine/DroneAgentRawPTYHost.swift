@@ -208,11 +208,22 @@ extension DroneAgentSessionManager {
               nativeSessions[jobId]?.pty === source
         else { return }
         let revision = record.programStatus.revision
-        let replies = record.programStatus.consume(data) { value in
+        var verifier = record.resumeVerifier
+        let registration = record.resumeRegistration
+        let controller = record.snapshot.controllerID
+        let replies = record.programStatus.consume(data, resume: { body in
+            guard let registration else { return }
+            let hooks = registration.hooks
+            let now = Int64(Date().timeIntervalSince1970)
+            if let decision = verifier?.inspect(body, now: now, ownerForPID: { hooks.owner($0, source.childPID) }), decision != .ignored {
+                hooks.report(decision, registration.session, controller, source.childPID, registration.context)
+            }
+        }) { value in
             if let scrubberRegistry { return scrubberRegistry.snapshot().scrubber.scrubText(value) }
             if let outputScrubber { return String(decoding: outputScrubber(Data(value.utf8)), as: UTF8.self) }
             return value
         }
+        record.resumeVerifier = verifier
         for _ in 0..<replies { try? source.write(DroneOSCInterceptor.reply) }
         scheduleStatus(&record, previous: revision)
         let display = record.programStatus.displayBytes(data)
@@ -247,6 +258,8 @@ extension DroneAgentSessionManager {
         let revision = record.programStatus.revision
         record.programStatus.processEnded()
         scheduleStatus(&record, previous: revision)
+        record.resumeRegistration = nil
+        record.resumeVerifier = nil
         record.snapshot.state = .exited
         record.snapshot.exitCode = exitCode
         record.finishedAt = now()

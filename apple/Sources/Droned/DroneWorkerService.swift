@@ -206,7 +206,7 @@ actor DroneWorkerService {
             ?? (DroneTerminalBackendMode.fromEnvironment() == .legacyTmux ? (try? DroneAgentTmuxRunner()) : nil)
         agentSessionManager = try DroneAgentSessionManager(
             registry: resolvedHarnessRegistry, quotaGate: agentQuotaGate,
-            tmux: resolvedAgentTmux, scrubberRegistry: activeScrubbers
+            tmux: resolvedAgentTmux, scrubberRegistry: activeScrubbers, resumeHooks: resumeStore?.hooks(scrubbers: scrubbers, audit: onAudit)
         )
         var advertised = DroneProtocol.supportedCapabilities
         if permissions.contains(.agent), agentSessionManager != nil {
