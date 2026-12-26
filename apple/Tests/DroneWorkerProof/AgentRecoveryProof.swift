@@ -44,3 +44,34 @@ extension DroneWorkerProof {
         expect(untouched == future, "downgrade modified a future agent catalog")
     }
 }
+
+extension DroneWorkerProof {
+    static func verifyLiveReload(paths: DronePaths, service: DroneWorkerService, port: UInt16, unaffected: UUID,
+                                 run: ([String]) async throws -> Int32) async throws {
+        let restricted = try await connectController(service: service, port: port)
+        defer { restricted.transport.stop() }
+        let grant = try await run(["grant", restricted.controllerID.uuidString, "jobs"])
+        expect(grant == 0, "could not seed reload grants")
+        var configuration = DroneWorkerConfiguration(workspace: paths.workspace?.path, permissions: ["terminal"], displayName: "Reload fixture")
+        try configuration.save(to: paths)
+        let harnesses = paths.configuration.appendingPathComponent("harnesses.json")
+        try DroneFileSystem.writeAtomically(Data("{".utf8), to: harnesses, mode: 0o600)
+        let invalid = try await run(["config", "reload", "--quiet"])
+        expect(invalid != 0, "invalid harness definitions were accepted during live reload")
+        let initial = await service.connectedControllerIDs()
+        expect(initial.contains(unaffected) && initial.contains(restricted.controllerID), "invalid configuration disconnected a Pilot")
+        try FileManager.default.removeItem(at: harnesses)
+        let valid = try await run(["config", "reload", "--quiet"])
+        expect(valid == 0, "valid configuration failed to reload")
+        for _ in 0..<100 {
+            if !(await service.connectedControllerIDs()).contains(restricted.controllerID) { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let remaining = await service.connectedControllerIDs()
+        expect(remaining.contains(unaffected) && !remaining.contains(restricted.controllerID), "configuration reload failed to isolate the revoked controller")
+        configuration.permissions = ["terminal", "jobs", "files", "git", "agent"]
+        try configuration.save(to: paths)
+        let restored = try await run(["config", "reload", "--quiet"])
+        expect(restored == 0, "reload did not restore the permission ceiling")
+    }
+}

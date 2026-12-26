@@ -811,6 +811,10 @@ extension DroneWorkerProof {
         expect(otherRevoked.status == 0, "independent grant revocation failed")
         try await expectTerminalGrant(controller: controller, observed: observed)
 
+        try await verifyLiveReload(paths: paths, service: service, port: port, unaffected: controllerID) { arguments in
+            try await runCLI(cli, arguments: arguments, root: controlRoot).status
+        }
+        try await expectTerminalGrant(controller: controller, observed: observed)
         let firstRevoked = try await runCLI(
             cli,
             arguments: ["revoke-grants", controllerID.uuidString, "terminal"],
