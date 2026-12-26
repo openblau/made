@@ -269,8 +269,12 @@ enum DroneRunTargets {
     }
 
     private static func target(_ route: (droneID: UUID, name: String), isSmart: Bool, store: DroneStore) -> CommandRouteTarget {
-        let id = route.droneID
-        return CommandRouteTarget(id: id, name: route.name, isSmart: isSmart) { [weak store] in await store?.pipeClient(for: id) }
+        CommandRouteTarget(id: route.droneID, name: route.name, isSmart: isSmart, endpoint: endpoint(route.droneID, store: store))
+    }
+
+    /// The Drone's current connection, whenever it has one.
+    static func endpoint(_ id: UUID, store: DroneStore = .shared) -> DronePipe.Endpoint {
+        { [weak store] in await store?.pipeClient(for: id) }
     }
 
     static func apply(_ route: (droneID: UUID, name: String)?, paneID: UUID, router: CommandRouter = .shared) {

@@ -477,6 +477,7 @@
 		8088D26D2615B9DC51E5F91B /* UsageProviderAdapterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2307A244B06EF550533AA6D0 /* UsageProviderAdapterTests.swift */; };
 		80AC2B1B03ADB10C7EC47A82 /* MockupTimeline.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1D191B572D1FEA7DF0D60883 /* MockupTimeline.swift */; };
 		80BE92B32FA6EEDBE84BB724 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 58DB20A29ED93A7D1EE1CE0A /* ContentView.swift */; };
+		81C84954FC0D29E9CBAE96B0 /* RoutedCommand.swift in Sources */ = {isa = PBXBuildFile; fileRef = C8E1F11F958225978BCA8969 /* RoutedCommand.swift */; };
 		8215293A3659A623F1D439BF /* ChromiumDiagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7DD0EE75429A9F0857603878 /* ChromiumDiagnostics.swift */; };
 		821D30018129130E03C04BE4 /* GhosttyMenuKeyEquivalentPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 558B70C71B4C69DBF6C22A16 /* GhosttyMenuKeyEquivalentPolicy.swift */; };
 		826A6DB89578E078C5FAC7AA /* MockupShadow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8834A0A63114A00E6FAC4877 /* MockupShadow.swift */; };
@@ -1684,6 +1685,7 @@
 		C70DF2A00B4BEBE0B12ABDDC /* SetupView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SetupView.swift; sourceTree = "<group>"; };
 		C88113B94930C4212D76BB8B /* BrowserAnnotate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BrowserAnnotate.swift; sourceTree = "<group>"; };
 		C8E0F88AD215D877791905E2 /* RunnersStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunnersStore.swift; sourceTree = "<group>"; };
+		C8E1F11F958225978BCA8969 /* RoutedCommand.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RoutedCommand.swift; sourceTree = "<group>"; };
 		C8E8449C4129D9C669871221 /* PilotPresentationPerformanceTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PilotPresentationPerformanceTests.swift; sourceTree = "<group>"; };
 		C9065A68503ECF45158B100B /* NotesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotesView.swift; sourceTree = "<group>"; };
 		C90E8C08C00C3480164671FE /* WebKitBrowserView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WebKitBrowserView.swift; sourceTree = "<group>"; };
@@ -2300,6 +2302,7 @@
 				FE095695542D08311056B87A /* PaneDroneBadge.swift */,
 				A376ABBB737AF8D180B771C4 /* PilotFleetControlServer.swift */,
 				6111A217C1C91A47F30F615C /* PilotFleetCoordinator.swift */,
+				C8E1F11F958225978BCA8969 /* RoutedCommand.swift */,
 				427770B0029F462B92CC13BF /* TerminalRunTarget.swift */,
 				EDA34F10A778C92246E772B2 /* TerminalRunTargetStore.swift */,
 			);
@@ -3567,24 +3570,24 @@
 			projectRoot = "";
 			targets = (
 				373AFDBAE9808C9D0650D8EC /* ChromiumKit */,
-				C50B63D57972D4B958D611DC /* Copilot */,
-				E475F3E81642731215D9F94D /* CopilotTests */,
-				B56FAA8F6EF63F11878AE746 /* CopilotUITests */,
-				C290EED61FB5DE6E7FF8FE57 /* CopilotWidgets */,
-				8B3DC974545878A77C5E1570 /* Drone */,
-				0F6D498A050EDE658C8A75B6 /* DroneApp */,
-				4387E8307303DC5771055964 /* DroneCLI */,
-				6622F373ECB2E20119F6EE0A /* DroneTests */,
 				F536EE65C6548AE8C66B2BD4 /* PhoneHIDKit */,
 				F6906DBE47B9A9844F2DCF39 /* Pilot */,
 				07B3F160026C8A988CB35053 /* PilotChromiumHelperTemplate */,
-				CE658DD51669137314C0B129 /* PilotTests */,
 				661A6607A7E60A1347AB3951 /* PilotWidgets */,
-				03753BC8999BD4C9A3C85A3C /* SharedTests */,
 				845E4BF611B9A2F182D15785 /* Walkie */,
-				94D537C79A5E65B1FC514B5D /* WalkieUITests */,
 				9186A93CFFAA9FD6A9013A48 /* WalkieWidgets */,
+				C50B63D57972D4B958D611DC /* Copilot */,
+				C290EED61FB5DE6E7FF8FE57 /* CopilotWidgets */,
 				676A888A0D880E6243B7F62A /* Wingman Watch App */,
+				0F6D498A050EDE658C8A75B6 /* DroneApp */,
+				8B3DC974545878A77C5E1570 /* Drone */,
+				4387E8307303DC5771055964 /* DroneCLI */,
+				6622F373ECB2E20119F6EE0A /* DroneTests */,
+				03753BC8999BD4C9A3C85A3C /* SharedTests */,
+				E475F3E81642731215D9F94D /* CopilotTests */,
+				CE658DD51669137314C0B129 /* PilotTests */,
+				94D537C79A5E65B1FC514B5D /* WalkieUITests */,
+				B56FAA8F6EF63F11878AE746 /* CopilotUITests */,
 			);
 		};
 /* End PBXProject section */
@@ -4077,6 +4080,7 @@
 				5A1FACF763C45CAD27CA21C2 /* RepositoryPollingScheduler.swift in Sources */,
 				2DE1A119C3FF796A6D6773F4 /* RepositoryStore.swift in Sources */,
 				428B0545A4A0DB11A8401B95 /* RollingNumberView.swift in Sources */,
+				81C84954FC0D29E9CBAE96B0 /* RoutedCommand.swift in Sources */,
 				0FC4FCF85B29AB89CD31FB35 /* Runner.swift in Sources */,
 				B7A4C5E20B6514A8DA40BFD0 /* RunnerFleetLayout.swift in Sources */,
 				F3E7EFC39A96A45FC00B776D /* RunnerFleetScene.swift in Sources */,
