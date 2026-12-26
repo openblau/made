@@ -46,6 +46,7 @@ actor DroneWorkerService {
     private var approvals = DroneWorkerPairings()
     var toolLeases: DroneToolLeaseRegistry
     var pairings: [DroneConnectionID: UUID] = [:]
+    var portWatches: [PortWatch: Task<Void, Never>] = [:]
     var negotiatedCapabilities: [DroneConnectionID: Set<String>] = [:]
     var outputPumps = DroneWorkerTerminalPumps()
     private struct ResizeOperation { let id: UUID; let task: Task<Void, any Error> }
@@ -391,11 +392,6 @@ actor DroneWorkerService {
         let snapshot = machineGate.resume(); onAudit?("machine.resumed"); broadcastMachineHeartbeat(); return snapshot
     }
 
-    func syncedWorkspaceSummaries() async -> [DroneControlSyncedWorkspace] {
-        await syncEngine.syncedWorkspaces.values.sorted { $0.workspaceId < $1.workspaceId }.prefix(64)
-            .map { DroneControlSyncedWorkspace(workspaceId: $0.workspaceId, tip: $0.tip, syncedAt: $0.syncedAt) }
-    }
-
     func runLocalBenchmark(bytes: Int? = nil) async throws -> DroneControlBenchmarkSummary {
         let probeBytes = bytes ?? (4 * 1_024 * 1_024)
         let responder = benchmarkResponder
@@ -621,6 +617,7 @@ actor DroneWorkerService {
         for controller in Set(pairings.values) { toolLeases.revoke(controllerID: controller) }
         approvals = DroneWorkerPairings(); controllerGrants.removeAll(); ceilingFollowers.removeAll()
         for connection in Array(replayTasks.keys) { cancelReplayTasks(on: connection) }
+        stopWatchingPorts()
         pairings.removeAll(); negotiatedCapabilities.removeAll()
         for sessionID in Array(agentSessions.keys) {
             agentSessions[sessionID]?.monitorTask?.cancel(); agentSessions[sessionID]?.monitorTask = nil
@@ -737,6 +734,7 @@ private extension DroneWorkerService {
             cancelReplayTasks(on: id)
             approvals.remove(id: id.rawValue)
             await eventBus.publish("pairing.changed", target: id.rawValue.uuidString, owner: nil, payload: .object([:]))
+            stopWatchingPorts(connection: id)
             negotiatedCapabilities.removeValue(forKey: id)
             eventStreams.removeValue(forKey: id)?.task.cancel()
             if let pairingID = pairings.removeValue(forKey: id) {
@@ -751,6 +749,7 @@ private extension DroneWorkerService {
                 cancelReplayTasks(on: id)
                 approvals.remove(id: id.rawValue)
                 await eventBus.publish("pairing.changed", target: id.rawValue.uuidString, owner: nil, payload: .object([:]))
+                stopWatchingPorts(connection: id)
                 negotiatedCapabilities.removeValue(forKey: id)
                 eventStreams.removeValue(forKey: id)?.task.cancel()
             }

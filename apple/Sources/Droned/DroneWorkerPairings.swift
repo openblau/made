@@ -982,6 +982,7 @@ extension DroneWorkerService {
         try Task.checkCancellation()
         guard pairings[connection] == owner, !revokedControllers.contains(owner) else { throw DroneProtocolError.disconnected }
         let grants = controllerGrants[owner] ?? []
+        if event.topic == "ports_changed", !grants.contains(.terminal) { return }
         if event.topic.hasPrefix("session."), grants.intersection([.terminal, .agent]).isEmpty { return }
         if event.topic.hasPrefix("job."), !grants.contains(.jobs) { return }
         if event.topic == "harvest.ready", !grants.contains(.agent) { return }
@@ -1022,18 +1023,75 @@ extension DroneWorkerService {
         return DroneSessionID(rawValue: target.uuid)
     }
 
+    func syncedWorkspaceSummaries() async -> [DroneControlSyncedWorkspace] {
+        await syncEngine.syncedWorkspaces.values.sorted { $0.workspaceId < $1.workspaceId }.prefix(64)
+            .map { DroneControlSyncedWorkspace(workspaceId: $0.workspaceId, tip: $0.tip, syncedAt: $0.syncedAt) }
+    }
+
     func sendSessionPorts(_ request: DroneEnvelope, connection: DroneConnectionID, owner: UUID) async throws {
         guard negotiatedCapabilities[connection]?.contains("ports.v1") == true, let id = request.sessionID else { throw DroneProtocolError.negotiationFailed }
         try require(.terminal, controllerID: owner)
         let matches = try await discoveredPorts(session: id, owner: owner)
         guard pairings[connection] == owner, !revokedControllers.contains(owner) else { throw DroneProtocolError.unauthorized }
         try require(.terminal, controllerID: owner)
-        let list = DronePortList(matches.map { DroneSessionPort(sessionID: $0.sessionID, port: $0.port, bindFamily: $0.bindFamily,
-                                                              pid: $0.pid, processName: $0.processName) })
+        let list = portList(matches)
+        if negotiatedCapabilities[connection]?.contains(DroneProtocol.eventsCapability) == true {
+            watchPorts(session: id, connection: connection, owner: owner, initial: list)
+        }
         try await send(.init(kind: .portsResult, requestID: request.requestID, sessionID: id, body: .ports(list)), on: connection)
     }
 
     func setOnListening(_ handler: @escaping @Sendable (UInt16) -> Void) { onListening = handler }
+
+    struct PortWatch: Hashable {
+        let session: DroneSessionID
+        let connection: DroneConnectionID
+    }
+
+    func stopWatchingPorts(connection: DroneConnectionID? = nil) {
+        for key in Array(portWatches.keys) where connection == nil || key.connection == connection {
+            portWatches.removeValue(forKey: key)?.cancel()
+        }
+    }
+
+    private func watchPorts(session: DroneSessionID, connection: DroneConnectionID, owner: UUID, initial: DronePortList) {
+        let key = PortWatch(session: session, connection: connection)
+        guard portWatches[key] == nil, portWatches.count < 64,
+              portWatches.keys.count(where: { pairings[$0.connection] == owner }) < 16 else { return }
+        portWatches[key] = Task { [weak self] in
+            var last = initial
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .milliseconds(250))
+                    guard let self, let next = try await self.samplePorts(key, owner: owner, previous: last) else { break }
+                    last = next
+                } catch { break }
+            }
+            if !Task.isCancelled { await self?.finishWatchingPorts(key) }
+        }
+    }
+
+    private func finishWatchingPorts(_ key: PortWatch) { portWatches.removeValue(forKey: key) }
+
+    private func samplePorts(_ key: PortWatch, owner: UUID, previous: DronePortList) async throws -> DronePortList? {
+        guard pairings[key.connection] == owner, !revokedControllers.contains(owner), !stopping else { return nil }
+        try require(.terminal, controllerID: owner)
+        let rows = try await discoveredPorts(session: key.session, owner: owner)
+        try Task.checkCancellation()
+        guard pairings[key.connection] == owner, !revokedControllers.contains(owner), !stopping else { return nil }
+        try require(.terminal, controllerID: owner)
+        let list = portList(rows)
+        if list != previous {
+            await eventBus.publish("ports_changed", target: "term:" + key.session.rawValue.uuidString.lowercased(),
+                                   owner: owner, payload: try .from(list))
+        }
+        return try await terminals.portDiscoveryRoot(key.session, owner: owner) == nil ? nil : list
+    }
+
+    private func portList(_ listeners: [DronePortDiscovery.Listener]) -> DronePortList {
+        DronePortList(listeners.map { DroneSessionPort(sessionID: $0.sessionID, port: $0.port, bindFamily: $0.bindFamily,
+                                                       pid: $0.pid, processName: $0.processName) })
+    }
 
     func discoveredPorts(session: DroneSessionID, owner: UUID) async throws -> [DronePortDiscovery.Listener] {
         guard !machineGate.isDrainRequested, machineGate.status != .draining else { throw DroneMachineGateError.draining }
