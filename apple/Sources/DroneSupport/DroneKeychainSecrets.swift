@@ -193,12 +193,14 @@ struct SecurityFrameworkSecretBroker: DroneKeychainSecretBrokering {
             }
         }
 
+        let access = try loginKeychainAccess(policy: accessPolicy, service: service)
         let fallbackStatus = writeItem(
             secretData: secretData,
             service: service,
             account: account,
             useDataProtectionKeychain: false,
-            accessGroup: nil
+            accessGroup: nil,
+            access: access
         )
         guard fallbackStatus == errSecSuccess else {
             throw Self.mapStatus(fallbackStatus, operation: "SecItemAdd", account: account)
@@ -287,12 +289,48 @@ struct SecurityFrameworkSecretBroker: DroneKeychainSecretBrokering {
         }
     }
 
+    /// A Developer ID command-line installation can lack a provisioning profile
+    /// for the data-protection group. Its login Keychain ACL must trust both
+    /// signed tools so the daemon can read an item the CLI created.
+    private func loginKeychainAccess(policy: DroneKeychainAccessPolicy, service: String) throws -> SecAccess? {
+        try policy.validate()
+        var requirement: SecRequirement?
+        guard SecRequirementCreateWithString(policy.designatedRequirementString as CFString, [], &requirement) == errSecSuccess,
+              let requirement else { throw DroneKeychainSecretError.invalidAccessPolicy }
+        var caller: SecCode?
+        guard SecCodeCopySelf([], &caller) == errSecSuccess, let caller else {
+            throw DroneKeychainSecretError.invalidAccessPolicy
+        }
+        // Development and unsigned builds retain the system's creator-only ACL.
+        guard SecCodeCheckValidity(caller, [], requirement) == errSecSuccess else { return nil }
+        guard let executable = Bundle.main.executableURL?.resolvingSymlinksInPath() else {
+            throw DroneKeychainSecretError.invalidAccessPolicy
+        }
+        let directory = executable.deletingLastPathComponent()
+        var trusted: [SecTrustedApplication] = []
+        for name in ["drone", "droned"] {
+            let url = directory.appendingPathComponent(name)
+            var code: SecStaticCode?
+            var application: SecTrustedApplication?
+            guard SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess,
+                  let code, SecStaticCodeCheckValidity(code, [], requirement) == errSecSuccess,
+                  SecTrustedApplicationCreateFromPath(url.path, &application) == errSecSuccess,
+                  let application else { throw DroneKeychainSecretError.invalidAccessPolicy }
+            trusted.append(application)
+        }
+        var access: SecAccess?
+        guard SecAccessCreate(service as CFString, trusted as CFArray, &access) == errSecSuccess,
+              let access else { throw DroneKeychainSecretError.invalidAccessPolicy }
+        return access
+    }
+
     private func writeItem(
         secretData: Data,
         service: String,
         account: String,
         useDataProtectionKeychain: Bool,
-        accessGroup: String?
+        accessGroup: String?,
+        access: SecAccess? = nil
     ) -> OSStatus {
         let query = baseQuery(
             service: service,
@@ -300,17 +338,18 @@ struct SecurityFrameworkSecretBroker: DroneKeychainSecretBrokering {
             useDataProtectionKeychain: useDataProtectionKeychain,
             accessGroup: accessGroup
         )
-        let updates: [String: Any] = [
-            kSecValueData as String: secretData,
-            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
-        ]
+        var updates: [String: Any] = [kSecValueData as String: secretData]
+        if useDataProtectionKeychain {
+            updates[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        } else if let access {
+            updates[kSecAttrAccess as String] = access
+        }
         let updateStatus = SecItemUpdate(query as CFDictionary, updates as CFDictionary)
         if updateStatus == errSecSuccess { return errSecSuccess }
         guard updateStatus == errSecItemNotFound else { return updateStatus }
 
         var attributes = query
-        attributes[kSecValueData as String] = secretData
-        attributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        attributes.merge(updates) { _, updated in updated }
         return SecItemAdd(attributes as CFDictionary, nil)
     }
 

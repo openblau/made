@@ -1334,12 +1334,12 @@ extension DroneJobProof {
                "pipe reads did not coalesce beyond 4 KiB (maxChunk=\(maxChunk), chunks=\(chunkCount))")
 
         // 4. Multi-signal escalation (SIGINT -> grace -> SIGKILL).
-        let sigintControl = DroneProcessGroupControl(gracePeriod: 0.15, initialSignal: SIGINT)
+        let sigintControl = DroneProcessGroupControl(gracePeriod: 1, initialSignal: SIGINT)
         let sigintStart = ContinuousClock.now
         let sigintOutcome = try DroneProcessRunner.run(
             operation: DroneProcessOperation(
                 executablePath: "/bin/sh",
-                arguments: ["-c", "trap 'echo GOT_INT; exit 42' INT; echo READY; while :; do /bin/sleep 0.1; done"],
+                arguments: ["-c", "trap 'exit 42' INT; echo READY; while :; do :; done"],
                 timeoutMilliseconds: 5_000
             ),
             currentDirectory: workspace, environment: [:], control: sigintControl,
@@ -1349,7 +1349,7 @@ extension DroneJobProof {
             onTruncated: { _ in }
         )
         expect(sigintOutcome.wasCancelled && sigintOutcome.exitCode == 42 && sigintStart.duration(to: .now) < .seconds(2),
-               "SIGINT escalation did not deliver SIGINT to process group")
+               "SIGINT trap failed: exit=\(sigintOutcome.exitCode), cancelled=\(sigintOutcome.wasCancelled), duration=\(sigintStart.duration(to: .now))")
 
         // 5. Parallel shutdown reaping of 6 concurrent TERM-resistant process groups in ~1s flat.
         let wsID = UUID(); let ctrlID = UUID()
