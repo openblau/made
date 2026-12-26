@@ -599,8 +599,6 @@ final class DroneStore {
     }
 }
 
-// MARK: - §2 Pilot-Side toolSync Offload & §4 Agent Job Offload
-
 extension DroneStore {
     /// Syncs a local Git repository worktree to a paired Drone using `DroneGitBundleSyncPlanner`
     /// and `DroneToolClient.toolSync`:
