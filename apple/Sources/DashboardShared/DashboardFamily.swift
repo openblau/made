@@ -2,12 +2,14 @@ public enum DashboardFamily: String, Codable, CaseIterable, Sendable {
     case actions
     case usage
     case runners
+    case drones
 
     public var title: String {
         switch self {
         case .actions: "Actions"
         case .usage: "AI Usage"
         case .runners: "Runners"
+        case .drones: "Drones"
         }
     }
 
@@ -18,6 +20,7 @@ public enum DashboardWidgetKind {
     public static let actions = "app.blau.dashboard.actions"
     public static let usage = "app.blau.dashboard.usage"
     public static let runners = "app.blau.dashboard.runners"
+    public static let drones = "app.blau.dashboard.drones"
 }
 
 public enum DashboardFreshness {

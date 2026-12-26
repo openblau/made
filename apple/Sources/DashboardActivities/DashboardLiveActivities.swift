@@ -177,3 +177,26 @@ private struct RunnersDashboardLockScreen: View {
         )
     }
 }
+
+public struct DronesDashboardLiveActivity: Widget {
+    public init() {}
+
+    public var body: some WidgetConfiguration {
+        ActivityConfiguration(for: DronesDashboardActivityAttributes.self) { context in
+            DronesDashboardWidgetView(snapshot: context.state).padding().widgetURL(context.attributes.deepLink)
+        } dynamicIsland: { context in
+            DynamicIsland {
+                DynamicIslandExpandedRegion(.leading) { Label("Drones", systemImage: "server.rack") }
+                DynamicIslandExpandedRegion(.trailing) { Text("\(context.state.online) online") }
+                DynamicIslandExpandedRegion(.bottom) { Text("\(context.state.activeJobs) active jobs · \(context.state.readyHarvests) ready harvests") }
+            } compactLeading: {
+                Image(systemName: "server.rack")
+            } compactTrailing: {
+                Text("\(context.state.online)").monospacedDigit()
+            } minimal: {
+                Image(systemName: "server.rack")
+            }
+            .widgetURL(context.attributes.deepLink)
+        }
+    }
+}

@@ -32,6 +32,7 @@ extension DroneWorkerProof {
         root: URL,
         workspace: URL
     ) async throws {
+        try await verifyParkedTerminal(root: root, workspace: workspace)
         let state = root.appendingPathComponent("native-pty-worker-state", isDirectory: true)
         let binDir = root.appendingPathComponent("native-agent-bin", isDirectory: true)
         try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
@@ -318,5 +319,118 @@ private final class NativePTYSecretBroker: DroneKeychainSecretBrokering, @unchec
         accessPolicy _: DroneKeychainAccessPolicy
     ) throws {
         lock.withLock { _ = items.removeValue(forKey: "\(service)::\(account)") }
+    }
+}
+
+extension DroneWorkerProof {
+    static func verifyParkedTerminal(root: URL, workspace: URL) async throws {
+        let workspaceID = UUID(), owner = UUID(), connection = UUID()
+        let engine = try DroneTerminalEngine(workspaces: [workspaceID: workspace], stateDirectory: root.appendingPathComponent("parked-terminals"),
+                                             backendMode: .rawPTY, shellExecutable: "/bin/sh")
+        let request = DroneCreateBody(workspaceID: workspaceID, environment: [:], columns: 80, rows: 24)
+        let id = try await engine.create(request, pairingID: owner, idempotencyKey: UUID().uuidString).sessionID
+        _ = try await engine.attach(id, pairingID: owner, connectionID: connection, after: .zero)
+        try await engine.input(Data("saved_pid=$$\n".utf8), sessionID: id, pairingID: owner, connectionID: connection)
+        try await engine.park(id, pairing: owner, connection: connection, seconds: 30)
+        guard await engine.activityCounts().live == 1 else { throw ProofError.failed("parked terminal stopped counting against capacity") }
+        do {
+            _ = try await engine.attach(id, pairingID: owner, connectionID: connection, after: .zero)
+            throw ProofError.failed("parked terminal accepted an ordinary attach")
+        } catch DroneTerminalError.invalidState { }
+        do {
+            try await engine.undoClose(id, pairing: UUID())
+            throw ProofError.failed("another pairing restored a parked terminal")
+        } catch DroneTerminalError.invalidState { }
+        try await engine.undoClose(id, pairing: owner)
+        _ = try await engine.attach(id, pairingID: owner, connectionID: connection, after: .zero)
+        try await engine.input(Data("test \"$saved_pid\" = \"$$\" && touch soft-close-same-shell\n".utf8),
+                               sessionID: id, pairingID: owner, connectionID: connection)
+        let marker = workspace.appendingPathComponent("soft-close-same-shell")
+        for _ in 0..<100 where !FileManager.default.fileExists(atPath: marker.path) { try await Task.sleep(for: .milliseconds(25)) }
+        guard FileManager.default.fileExists(atPath: marker.path) else { throw ProofError.failed("undo lost the original shell process") }
+        try await engine.park(id, pairing: owner, connection: connection, seconds: 1)
+        for _ in 0..<100 {
+            if await engine.activityCounts().live == 0 { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        guard await engine.activityCounts().live == 0 else { throw ProofError.failed("parked terminal survived expiry") }
+        await engine.shutdown()
+        print("Soft-close proof passed: live shell identity, pairing ownership, capacity, and expiry.")
+    }
+
+    static func verifyResumeRecordLifetime(root: URL, workspace: URL) async throws {
+        let store = try DroneResumeRecordStore(directory: root.appendingPathComponent("resume-lifetime"),
+                                               configuration: root.appendingPathComponent("config"))
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        process.arguments = ["20"]
+        try process.run()
+        defer { if process.isRunning { process.terminate() }; process.waitUntilExit() }
+        let pid = process.processIdentifier
+        guard let entry = DroneProcessTable.entry(pid) else { throw ProofError.failed("missing child identity") }
+        let owner = DroneResumeOwner(pid: pid, uid: entry.userID, startSeconds: entry.startSeconds, startMicroseconds: entry.startMicroseconds)
+        let pairing = UUID(), workspaceID = UUID()
+        let job = DroneSessionID(rawValue: UUID())
+        let shell = DroneSessionID(rawValue: UUID())
+        let command = DroneOSC7577Decision.command(owner, argv: ["sleep", "20"], cwd: nil)
+        for (session, agent) in [(job, Optional(workspaceID)), (shell, nil)] {
+            let context = DroneResumeLaunchContext(workspace: workspace.path, searchPath: "/usr/bin:/bin", agentWorkspaceID: agent)
+            store.submit(command, session: session, pairing: pairing, leader: pid, context: context, scrub: { $0 }, onFailure: {})
+        }
+        let expected = DroneResumeJobScope(controller: pairing, workspace: workspaceID, job: job.rawValue)
+        guard Set(store.recoveryHints().keys) == [expected], store.list(pairing: pairing).count == 2,
+              await store.page(pairing: UUID(), offset: 0).records.isEmpty else {
+            throw ProofError.failed("resume hints crossed a job, workspace, or pairing boundary")
+        }
+        process.terminate()
+        process.waitUntilExit()
+        try await Task.sleep(for: .milliseconds(500))
+        guard store.list(pairing: pairing).count == 2 else { throw ProofError.failed("owner exit bypassed the grace period") }
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !store.list(pairing: pairing).isEmpty && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(50)) }
+        guard store.recoveryHints().isEmpty && store.list(pairing: pairing).isEmpty else { throw ProofError.failed("exited owner remained eligible") }
+        print("Resume records respected owner scope, agent-only hints, exit grace and retirement.")
+    }
+
+    static func verifyResumeShell(root: URL, workspace: URL) async throws {
+        let config = root.appendingPathComponent("config")
+        try DroneFileSystem.ensurePrivateDirectory(config)
+        let json = #"{"schema_version":1,"harnesses":[],"resume_policy":{"defaults_enabled":false,"rules":{"resume-fixture":{"command":["<name>"]}}}}"#
+        try DroneFileSystem.writeAtomically(Data(json.utf8), to: DroneAgentHarnessRegistry.defaultConfigURL(in: config), mode: 0o600)
+        let executable = root.appendingPathComponent("resume-fixture")
+        let script = """
+        #!/bin/sh
+        [ "$DRONE_LOGIN_RC_SEEN" = 1 ] || exit 1
+        exec /usr/bin/touch "$1"
+        """
+        try DroneFileSystem.writeAtomically(Data(script.utf8), to: executable, mode: 0o700)
+        guard let program = DroneResumePolicy.canonical(executable.path) else { throw ProofError.failed("missing fixture executable") }
+        let receipt = DroneResumeBootstrap(workspace: workspace.path, directory: workspace.path, configuration: config,
+            reported: ["resume-fixture", "resumed-once"], assessment: .init(reason: nil, programPath: program, arguments: ["resumed-once"]))
+        var env = try receipt.stage(in: root, shell: "/bin/zsh")
+        guard let location = env["ZDOTDIR"] else { throw ProofError.failed("missing shell bootstrap") }
+        let command = URL(fileURLWithPath: location).appendingPathComponent("command.json")
+        env["HOME"] = root.path
+        env["PATH"] = "/usr/bin:/bin"
+        env["TERM"] = "xterm-256color"
+        try Data("export DRONE_LOGIN_RC_SEEN=1\n".utf8).write(to: root.appendingPathComponent(".zshrc"))
+        let pty = try DronePTY(executable: "/bin/zsh", arguments: [], workingDirectory: workspace.path, argv0: "-zsh",
+                               environment: env, columns: 80, rows: 24)
+        do {
+            let deadline = ContinuousClock.now + .seconds(10)
+            let marker = workspace.appendingPathComponent("resumed-once")
+            while !FileManager.default.fileExists(atPath: marker.path), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            guard FileManager.default.fileExists(atPath: marker.path), !FileManager.default.fileExists(atPath: command.path) else {
+                throw ProofError.failed("interactive shell did not consume its receipt")
+            }
+            do {
+                _ = try DroneResumeBootstrap.consume(command)
+                throw ProofError.failed("receipt could be reused")
+            } catch is DroneResumeSkip { }
+        } catch { await pty.closeAndReap(); throw error }
+        await pty.closeAndReap()
+        print("Program resume proof passed: interactive login shell, verified executable and arguments, rc environment, single-use receipt.")
     }
 }

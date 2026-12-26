@@ -9,7 +9,7 @@ final class DroneLANTransport: @unchecked Sendable {
     private let connectTimeout: TimeInterval
     private let regularNetworkTimeout: TimeInterval
     private let tailscaleHintProvider: (@Sendable (String) -> DroneTailscalePathHint?)?
-    private let queue = DispatchQueue(label: "app.blau.drone.transport")
+    let queue = DispatchQueue(label: "app.blau.drone.transport")
     private static let tailscaleProbeQueue = DispatchQueue(label: "app.blau.drone.transport.tailscale-probe", qos: .utility)
     private let diagnosticsLock = NSLock()
     private var routeSnapshotsByID: [DroneConnectionID: DroneTransportRouteSnapshot] = [:]
@@ -35,7 +35,7 @@ final class DroneLANTransport: @unchecked Sendable {
     private var activeBonjourInstanceID: String?
     private var activeBonjourMetadata: DroneBonjourMetadata = .empty
     private var activeListeningPort: UInt16?
-    private var advertisedHello: DroneHello
+    var advertisedHello: DroneHello
     private var resumeTickets = DroneResumeTickets()
     private var peerTickets: [DronePeerID: (generation: DroneConnectionID, workerPin: Data, controllerPin: Data, token: Data)] = [:]
     private var lostGenerations: [DroneConnectionID: ContinuousClock.Instant] = [:]
@@ -93,6 +93,10 @@ final class DroneLANTransport: @unchecked Sendable {
         }
     }
 
+    var requiresTailnet: @Sendable () -> Bool = { false }
+    var permitsControllerKey: @Sendable (Data) -> Bool = { _ in true }
+    var permitsEnrollment: @Sendable () -> Bool = { true }
+
     func updateTrustedControllers(_ policies: [DroneTrustedPeerPolicy]) {
         queue.async { [weak self] in
             self?.trustedControllers = policies
@@ -122,13 +126,6 @@ final class DroneLANTransport: @unchecked Sendable {
         guard let listener, let instanceID = activeBonjourInstanceID else { return }
         let effective = metadata.withBoundPort(activeListeningPort ?? metadata.boundPort)
         listener.service = NWListener.Service(name: instanceID, type: Self.serviceType, txtRecord: NWTXTRecord(effective.txtDictionary()))
-    }
-
-    func updateAdvertisedHello(_ hello: DroneHello) {
-        guard (try? hello.validate()) != nil else { return }
-        queue.async { [weak self] in
-            self?.advertisedHello = hello
-        }
     }
 
     deinit {
@@ -605,20 +602,17 @@ final class DroneLANTransport: @unchecked Sendable {
             case .waiting(let error):
                 self.handleWaiting(error, state: state)
             case .ready:
-                state.peerToPeerFallback?.cancel()
-                state.peerToPeerFallback = nil
-                state.connectDeadline?.cancel()
-                state.connectDeadline = nil
-                state.connectStage = .noiseHandshake
+                state.socketReady()
                 self.installPathHandlersLocked(for: state)
-                do {
-                    try ready()
-                    self.scheduleHandshakeDeadline(state)
-                    self.receivePrefix(state)
-                } catch let failure as DroneTransportFailure {
-                    self.close(state, failure: failure, stage: .noiseHandshake)
-                } catch {
-                    self.close(state, failure: .authentication, stage: .noiseHandshake)
+                state.verifyRoute(required: self.requiresTailnet(), provider: self.tailscaleHintProvider,
+                                  probeQueue: Self.tailscaleProbeQueue, callbackQueue: self.queue) { verified, hint in
+                    guard verified else { self.close(state, failure: .authentication); return }
+                    if let hint, let snapshot = self.routeSnapshot(for: state.id) { self.publishRouteSnapshotLocked(snapshot.withTailscalePathHint(hint), for: state) }
+                    do {
+                        try ready()
+                        self.scheduleHandshakeDeadline(state)
+                        self.receivePrefix(state)
+                    } catch { self.close(state, failure: error as? DroneTransportFailure ?? .authentication, stage: .noiseHandshake) }
                 }
             case .failed(let error):
                 let stage = self.failureStageForCurrentPhase(state, error: error)
@@ -659,8 +653,6 @@ final class DroneLANTransport: @unchecked Sendable {
         state.phase = .awaitingNoiseResponse(started.pending)
         sendRecord(started.message, state: state)
     }
-
-    static let receiveBatchBytes = 262_144
 
     private func receiveBatch(_ state: ConnectionState) {
         state.connection.receive(minimumIncompleteLength: 1, maximumLength: Self.receiveBatchBytes) {
@@ -1103,6 +1095,7 @@ private extension DroneLANTransport {
         _ candidate: DronePairingAnnouncement,
         state: ConnectionState
     ) throws {
+        guard permitsControllerKey(candidate.publicKey.rawRepresentation) else { throw DroneTransportFailure.authentication }
         let localKey = try loadLocalKeyLocked()
         let localPeerID = try loadLocalPeerIDLocked()
         guard candidate.publicKey.rawRepresentation != localKey.publicKey.rawRepresentation else {
@@ -1116,7 +1109,7 @@ private extension DroneLANTransport {
                 )
         }
         if let initProof = candidate.enrollmentProof {
-            guard let trustedPolicy,
+            guard permitsEnrollment(), let trustedPolicy,
                   !revokedPeerIDs.contains(candidate.senderID),
                   let enrollmentKey = trustedPolicy.enrollmentKey,
                   trustedPolicy.enrollmentExpiresAt.map({ Date() < $0 }) ?? true,

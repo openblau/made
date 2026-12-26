@@ -36,7 +36,7 @@ final class DroneSettingsIntegrationTests: XCTestCase {
 
         let selected = try XCTUnwrap(store.records.first)
         let actionItems = try menuItems(for: selected.name, in: controller)
-        XCTAssertEqual(actionItems.map(\.title), ["Retry", "Diagnostics", "Rename…", "Forget and Revoke…"])
+        XCTAssertEqual(actionItems.map(\.title), ["Retry", "Diagnostics", "Rename…", "Forget and Revoke…", "Pause Connection", "Drain Worker"])
 
         try perform("Retry", for: selected.name, in: controller)
         var completed = await waitUntil { transport.connectedIDs == [selected.id] }
@@ -68,6 +68,13 @@ final class DroneSettingsIntegrationTests: XCTestCase {
         try verifySavedRows(in: controller, match: store.records)
         XCTAssertEqual(try persistence.load().first { $0.id == selected.id }?.name, "Worker 00 Renamed")
 
+        try perform("Pause Connection", for: "Worker 00 Renamed", in: controller)
+        XCTAssertEqual(store.states[selected.id], .paused)
+        XCTAssertTrue(try persistence.load().contains { $0.id == selected.id && $0.isPaused })
+        controller.refresh()
+        try perform("Resume Connection", for: "Worker 00 Renamed", in: controller)
+        XCTAssertFalse(try persistence.load().contains { $0.id == selected.id && $0.isPaused })
+        controller.refresh()
         try perform("Forget and Revoke…", for: "Worker 00 Renamed", in: controller)
         sheet = try await presentedSheet(in: window)
         labels = descendants(of: try XCTUnwrap(sheet.contentView)).compactMap { $0 as? NSTextField }

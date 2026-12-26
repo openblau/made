@@ -4,6 +4,14 @@ import Network
 import Security
 
 extension DroneLANTransport {
+    static let serviceType = "_blau-drone._tcp"
+    static let maxConcurrentRaceAttemptsPerPeer = 2
+    static let defaultConnectTimeout: TimeInterval = DroneTransportDefaults.defaultConnectTimeout
+
+    static let defaultHello = DroneHello(capabilities: DroneProtocol.supportedCapabilities)
+
+    static let receiveBatchBytes = 262_144
+
     enum Phase {
         case connecting
         case awaitingControllerPairing(
@@ -393,7 +401,54 @@ extension DroneLANTransport.ConnectionState {
     }
 }
 
+extension DroneLANTransport.ConnectionState {
+    func socketReady() {
+        peerToPeerFallback?.cancel()
+        peerToPeerFallback = nil
+        connectDeadline?.cancel()
+        connectDeadline = nil
+        connectStage = .noiseHandshake
+    }
+
+    func verifyRoute(
+        required: Bool, provider: (@Sendable (String) -> DroneTailscalePathHint?)?,
+        probeQueue: DispatchQueue, callbackQueue: DispatchQueue,
+        completion: @escaping @Sendable (Bool, DroneTailscalePathHint?) -> Void
+    ) {
+        guard required else { completion(true, nil); return }
+        guard let ip = overlayPeerIP, let provider else { completion(false, nil); return }
+        probeQueue.async {
+            let hint = provider(ip)
+            callbackQueue.async {
+                guard !self.closed else { return }
+                completion(self.overlayPeerIP == ip && hint?.matchedPeerIP == true, hint)
+            }
+        }
+    }
+
+    private var overlayPeerIP: String? {
+        guard let path = connection.currentPath, path.usesInterfaceType(.other),
+              let ip = DroneTransportRouteSnapshot.extractRemoteIP(from: path.remoteEndpoint ?? endpoint).ip,
+              DroneTailscalePathProbe.isOverlayCandidateIP(ip) else { return nil }
+        return ip
+    }
+}
+
 extension DroneLANTransport {
+    func updatePolicyMetadata(managedBy: [String], digest: String) {
+        queue.async { [weak self] in
+            self?.advertisedHello.managedBy = Array(managedBy.prefix(4))
+            self?.advertisedHello.policyDigest = digest
+        }
+    }
+
+    func updateAdvertisedHello(_ hello: DroneHello) {
+        guard (try? hello.validate()) != nil else { return }
+        queue.async { [weak self] in
+            self?.advertisedHello = hello
+        }
+    }
+
     static func makeWorkerListener(parameters: NWParameters, port: UInt16) throws -> NWListener {
         #if os(macOS)
         if ProcessInfo.processInfo.environment["BLAU_DRONE_SOCKET_ACTIVATION"] == "1" {
@@ -403,10 +458,4 @@ extension DroneLANTransport {
         #endif
         return try NWListener(using: parameters, on: .init(integerLiteral: port))
     }
-
-    static let serviceType = "_blau-drone._tcp"
-    static let maxConcurrentRaceAttemptsPerPeer = 2
-    static let defaultConnectTimeout: TimeInterval = DroneTransportDefaults.defaultConnectTimeout
-
-    static let defaultHello = DroneHello(capabilities: DroneProtocol.supportedCapabilities)
 }

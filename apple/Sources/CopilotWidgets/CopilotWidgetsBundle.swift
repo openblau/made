@@ -8,9 +8,11 @@ struct CopilotWidgetsBundle: WidgetBundle {
         ActionsDashboardWidget(appGroup: CopilotSnapshotStore.appGroupID, urlScheme: CopilotDashboardRoute.urlScheme)
         UsageDashboardWidget(appGroup: CopilotSnapshotStore.appGroupID, urlScheme: CopilotDashboardRoute.urlScheme)
         RunnersDashboardWidget(appGroup: CopilotSnapshotStore.appGroupID, urlScheme: CopilotDashboardRoute.urlScheme)
+        DronesDashboardWidget(appGroup: CopilotSnapshotStore.appGroupID, urlScheme: CopilotDashboardRoute.urlScheme)
         CopilotLiveActivity()
         ActionsDashboardLiveActivity()
         UsageDashboardLiveActivity()
         RunnersDashboardLiveActivity()
+        DronesDashboardLiveActivity()
     }
 }

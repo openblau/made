@@ -92,7 +92,8 @@ enum DroneSessionProof {
         store.stop()
         try await presentationRecoveryProof(initiallyOffline: true)
         try await presentationRecoveryProof(initiallyOffline: false)
-        print("Drone session proof passed: recovery, stable identity/cursor, close/create/attach races, output-gap resync/replay, resize, stale input isolation, and presentation recovery.")
+        try await harvestProof(store: store, root: root)
+        print("Drone session proof passed: atomic verified harvest and transfer cancellation, recovery, stable identity/cursor, close/create/attach races, output-gap resync/replay, resize, stale input isolation, and presentation recovery.")
     }
 
     @MainActor

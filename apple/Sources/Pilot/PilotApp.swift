@@ -2,6 +2,7 @@ import AppKit
 import OSLog
 import Sparkle
 import SwiftData
+import UserNotifications
 
 /// Services and persistent sessions outlive their native windows.
 @MainActor
@@ -22,6 +23,8 @@ final class PilotApp {
     }
     let setupProgress: SetupProgress
     let store: WorkspaceStore
+    private lazy var activityAlerts = PilotActivityAlerts(defaults: preferences)
+    private var activityTimer: Timer?
     let extensionWorkspaceController: ExtensionWorkspaceController
     private var cachedDisplayName: String
     private var hostNameResolutionTask: Task<String, Never>?
@@ -97,7 +100,7 @@ final class PilotApp {
                 .appendingPathComponent("pilot-fixture-dashboard-\(UUID().uuidString)", isDirectory: true)
             publisher = DashboardPublisher(
                 actionWatcher: actionWatcher, usageStore: usageStore,
-                agenticUsageStore: agenticUseStore, runnersStore: runnersStore,
+                agenticUsageStore: agenticUseStore, runnersStore: runnersStore, droneStore: droneStore,
                 defaults: preferences,
                 snapshotStore: DashboardSnapshotStore(directory: fixtureDirectory),
                 reloadTimelines: { _ in }
@@ -105,7 +108,7 @@ final class PilotApp {
         } else {
             publisher = DashboardPublisher(
                 actionWatcher: actionWatcher, usageStore: usageStore,
-                agenticUsageStore: agenticUseStore, runnersStore: runnersStore,
+                agenticUsageStore: agenticUseStore, runnersStore: runnersStore, droneStore: droneStore,
                 defaults: preferences
             )
         }
@@ -116,7 +119,6 @@ final class PilotApp {
     private(set) lazy var kneeboardPublisher = CopilotReplicaPublisher(
         store: store,
         send: { [weak self] in self?.frameSender.send($0) },
-        jobTracker: { [weak self] in self?.mainWindow?.inboxJobs },
         terminalView: { [weak self] in self?.terminalView(for: $0) }
     )
     /// True once a connected Copilot requests the mirror via `.setMirroring(true)`.
@@ -243,7 +245,65 @@ final class PilotApp {
         return resolved
     }
 
+    private func fleetObservations() -> [AgentJobObservation] {
+        let workspaceByKey = store.workspaces.reduce(into: [String: Workspace]()) { result, workspace in
+            guard let path = workspace.effectiveRootPath else { return }
+            let canonical = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
+            result[DroneEnvironmentPolicy.workspaceUUID(canonical).uuidString.lowercased()] = workspace
+        }
+        var result: [AgentJobObservation] = []
+        var included: Set<UUID> = []
+        for job in fleetCoordinator?.activity ?? [] {
+            let workspace = workspaceByKey[job.workspaceKey.lowercased()]
+            let state: AgentJobObservation.Signal = switch job.state {
+            case "failed": .failed("Drone job failed")
+            case "cancelled": .inactive
+            case "done": .finished
+            default: .working
+            }
+            result.append(AgentJobObservation(paneID: job.id, workspaceID: workspace?.id ?? DroneEnvironmentPolicy.workspaceUUID(job.workspaceKey),
+                title: job.title, agentName: job.harvestReady ? "Harvest ready" : "Drone", signal: state, fleetWorkspace: job.directory.lastPathComponent,
+                droneName: droneStore.records.first { $0.id == job.droneID }?.name, harvestReady: job.harvestReady))
+            included.insert(job.id)
+        }
+        for artifact in droneStore.availableHarvests.values {
+            let id = UUID(uuidString: artifact.jobId) ?? DroneEnvironmentPolicy.workspaceUUID("harvest:" + artifact.jobId)
+            guard included.insert(id).inserted else { continue }
+            let workspace = workspaceByKey[artifact.workspaceId.lowercased()]
+            result.append(AgentJobObservation(paneID: id, workspaceID: workspace?.id ?? DroneEnvironmentPolicy.workspaceUUID(artifact.workspaceId),
+                title: "Harvest ready", agentName: "Drone", signal: .finished, fleetWorkspace: workspace?.name ?? artifact.workspaceId,
+                droneName: droneStore.records.first { $0.id == droneStore.harvestOrigins[artifact.jobId] }?.name, harvestReady: true))
+        }
+        return result
+    }
+
+    private func startActivityMonitoring() {
+        guard !isIsolated, activityTimer == nil else { return }
+        store.agentJobs.fleetObservations = { [weak self] in self?.fleetObservations() ?? [] }
+        activityAlerts.openPane = { [weak self] workspaceID, paneID in
+            guard let self else { return }
+            self.showMain()
+            if self.mainWindow?.revealPane(withID: paneID) == true || self.extensionWindow?.revealPane(withID: paneID) == true {
+                self.store.agentJobs.markSeen(paneID)
+                return
+            }
+            guard self.store.agentJobs.jobs.contains(where: { $0.paneID == paneID && $0.workspaceID == workspaceID }) else { return }
+            self.mainWindow?.select(.activity)
+            (self.globalController(for: .activity) as? WorkspaceSidebarViewController)?.openJob(paneID)
+        }
+        UNUserNotificationCenter.current().delegate = activityAlerts
+        activityTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                let focused = NSApp.isActive && self.activeWindowController?.window?.isKeyWindow == true ? self.activeWindowController?.selectedPane?.id : nil
+                self.store.agentJobs.refresh(store: self.store, focusedPaneID: focused)
+                self.activityAlerts.update(self.store.agentJobs.jobs, focused: focused)
+            }
+        }
+    }
+
     func start() {
+        startActivityMonitoring()
         PilotPaneControllerCache.shared.onCloseValidationFailure = { [weak self] id in
             guard let self else { return }
             if self.mainWindow?.revealPane(withID: id) != true {
@@ -419,6 +479,13 @@ final class PilotApp {
         if let existing = globalControllers[selection] { return existing }
         let controller: NSViewController
         switch selection {
+        case .activity:
+            let activity = WorkspaceSidebarViewController(store: store, defaults: preferences, isLive: !isIsolated, activityOnly: true)
+            activity.onSelect = { [weak self] selection in
+                self?.mainWindow?.select(selection)
+                self?.mainWindow?.focusSelectedPane()
+            }
+            controller = activity
         case .notes: controller = NotesViewController(store: store, defaults: preferences)
         case .remoteDesktop: controller = RemoteDesktopViewController(store: store, isLive: !isIsolated)
         case .docker: controller = DockerViewController(store: DockerStore(defaults: preferences), isLive: !isIsolated)
@@ -493,7 +560,12 @@ final class PilotApp {
         let menus = PilotMenuController(windowProvider: { [weak self] in self?.keyWindowController },
             showMain: { [weak self] in self?.showMain() }, toggleExtendo: { [weak self] in self?.toggleExtendo() },
             showSettings: { [weak self] in self?.showSettings() }, showSetup: { [weak self] in self?.showSetup() },
-            checkForUpdates: { [weak self] in self?.updaterController.updater.checkForUpdates() },
+            checkForUpdates: { [weak self] in
+                Task { @MainActor in
+                    guard await PilotDevicePolicySnapshot.shared.current().allows("allow_auto_update") else { return }
+                    self?.updaterController.updater.checkForUpdates()
+                }
+            },
             sidebarVisibility: store.sidebarVisibility)
         menus.copyAction = { [weak self] in self?.copyOrCaptureScreenshot() }
         menus.pasteAction = { [weak self] in self?.pasteIntoSelectedPane() }
@@ -501,7 +573,7 @@ final class PilotApp {
         menus.isMobileDeviceConnected = { [weak self] in self?._syncService?.isConnected ?? false }
         menus.canCheckForUpdates = { [weak self] in
             guard let self else { return false }
-            return !self.isIsolated && self.didStartServices && self.updaterController.updater.canCheckForUpdates
+            return !self.isIsolated && self.didStartServices && self.updaterController.updater.canCheckForUpdates && PilotDevicePolicySnapshot.shared.allows("allow_auto_update")
         }
         menus.install()
         menuController = menus
@@ -592,10 +664,11 @@ final class PilotApp {
             Logger(subsystem: "app.blau.pilot", category: "drones").error("Could not start the local fleet socket")
         }
         PilotAppDelegate.ensureChromiumIntegrationInstalled()
-        do {
-            try updaterController.updater.start()
-        } catch {
-            Self.updaterLogger.error("Failed to start Sparkle updater: \(error.localizedDescription, privacy: .public)")
+        Task { @MainActor [weak self] in
+            guard let self, await PilotDevicePolicySnapshot.shared.current().allows("allow_auto_update") else { return }
+            do { try updaterController.updater.start() } catch {
+                Self.updaterLogger.error("Failed to start Sparkle updater: \(error.localizedDescription, privacy: .public)")
+            }
         }
         RepositoryPollingEnvironmentMonitor.shared.start()
         headphoneDetector.start()
@@ -622,6 +695,18 @@ final class PilotApp {
     }
 
     private func configureAndStartCompanions() {
+        CompanionPromptCoordinator.shared.onChange = { [weak self] prompt, dismissed in
+            guard let self, companionsEnabled else { return }
+            kneeboardPublisher.promptsChanged()
+            guard _syncService?.isConnected == true else { return }
+            if let prompt { _syncService?.send(.interactivePrompt(prompt)) }
+            if let dismissed { _syncService?.send(.interactivePromptDismissed(dismissed)) }
+        }
+        droneStore.pairingPromptChanged = { [weak self] request, dismissed in
+            if let dismissed { CompanionPromptCoordinator.shared.dismiss(dismissed) }
+            if let request, let self, companionsEnabled { sharePairingPrompt(request) }
+        }
+        for request in droneStore.pairingRequests.values { sharePairingPrompt(request) }
         let sender = frameSender
         if sender.onClientCountChanged == nil {
             sender.onClientCountChanged = { [weak self] clientCount in
@@ -662,6 +747,7 @@ final class PilotApp {
                         if enabled, self.plotterClientCount > 0 { self.screenMirror.start() } else { self._screenMirror?.stop() }
                         return
                     }
+                    if case .droneAction(let action) = command { self.handleCompanionDroneAction(action); return }
                     self.kneeboardPublisher.handle(command)
                 }
             }
@@ -685,6 +771,7 @@ final class PilotApp {
         if peerConnected != lastPeerConnected {
             lastPeerConnected = peerConnected
             if lastPeerConnected {
+                for prompt in CompanionPromptCoordinator.shared.pending { _syncService?.send(.interactivePrompt(prompt)) }
                 sendLocalDeviceStatus(); secureIdentity.refreshPeer(); secureIdentity.announce()
             } else {
                 walkieDeliveryQueue.reset()
@@ -703,12 +790,17 @@ final class PilotApp {
 
     func refreshPresentations() {
         let audio = headphoneDetector.audioOutput
-        let devices = [
+        var devices = [
             PilotConnectionStatus(name: "Walkie", symbol: "iphone", isConnected: _syncService?.isConnected ?? false, detail: _syncService?.statusText ?? "Idle"),
             PilotConnectionStatus(name: "Copilot", symbol: "ipad", isConnected: plotterClientCount > 0, detail: nil),
             PilotConnectionStatus(name: "Trigger", symbol: "applewatch", isConnected: peerDeviceStatus.isWatchConnected, detail: nil),
             PilotConnectionStatus(name: audio?.name ?? "Audio", symbol: audio?.kind.systemImageName ?? "headphones", isConnected: audio != nil, detail: nil)
         ]
+        if let fleet = _droneStore, !fleet.records.isEmpty {
+            let online = fleet.records.count { fleet.states[$0.id]?.isConnected == true }
+            devices.append(PilotConnectionStatus(name: "Drone fleet", symbol: "server.rack", isConnected: online > 0,
+                                                 detail: "\(online) of \(fleet.records.count) online", fleet: fleet))
+        }
         mainWindow?.statusItems = devices
         extensionWindow?.statusItems = devices
         var isRecording = walkieInput.isRecording
@@ -764,6 +856,9 @@ final class PilotApp {
     }
 
     func stop() {
+        CommandRouter.shared.stop()
+        ClosedPaneUndoStack.shared.discardAll()
+        extensionWindow?.closedPaneUndo.discardAll()
         fleetCoordinator?.stop()
         fleetCoordinator = nil
         postLaunchTask?.cancel()

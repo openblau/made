@@ -111,6 +111,7 @@ final class DroneJobStore: @unchecked Sendable {
     /// and I/O counters. Never held across syscalls.
     private let ioMetaLock = NSLock()
     private let stateURL: URL
+    private var recoveryResumeHints: [DroneResumeJobScope: DroneJobResumeHint]
     private let controllersPath: String
     private let unverifiedGroupsPath: String
     private let editReceiptsRootPath: String
@@ -141,12 +142,14 @@ final class DroneJobStore: @unchecked Sendable {
     init(
         stateURL: URL,
         limits: DroneJobEngineLimits,
+        resumeHints: [DroneResumeJobScope: DroneJobResumeHint] = [:],
         now: @escaping @Sendable () -> TimeInterval = { Date().timeIntervalSince1970 },
         reapOrphanedGroup: @escaping @Sendable (DroneProcessGroupRecord) -> Bool = {
             DroneProcessTable.killOrphanedGroup($0)
         }
     ) throws {
         let standardized = stateURL.standardizedFileURL
+        recoveryResumeHints = resumeHints
         self.stateURL = standardized
         self.controllersPath = standardized.appendingPathComponent("controllers", isDirectory: true).path
         self.unverifiedGroupsPath = standardized.appendingPathComponent("unverified-groups", isDirectory: true).path
@@ -157,6 +160,7 @@ final class DroneJobStore: @unchecked Sendable {
         try Self.ensurePrivateDirectoryPOSIX(atPath: standardized.path)
         ensuredDirectories.insert(standardized.path)
         try recover()
+        recoveryResumeHints.removeAll()
     }
 
     deinit {
@@ -1276,6 +1280,13 @@ private extension DroneJobStore {
     ) throws -> LiveJob {
         let entry = LiveJob(job: original)
         var modified = hadReplayedEvents || needsFilenameMigration
+        let hint = original.request.toolCorrelation?.leaseJobID.flatMap { job in
+            recoveryResumeHints[DroneResumeJobScope(controller: original.controllerID, workspace: original.request.workspaceID, job: job.rawValue)]
+        }
+        if entry.job.resumeHint != hint {
+            entry.job.resumeHint = hint
+            modified = true
+        }
         if entry.job.schemaVersion != DroneStoredJob.currentSchemaVersion {
             entry.job.schemaVersion = DroneStoredJob.currentSchemaVersion; modified = true
         }

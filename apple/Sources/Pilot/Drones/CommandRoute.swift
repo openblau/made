@@ -129,6 +129,7 @@ final class CommandRouter {
     private var introduced: Set<String> = []
     /// How many commands each Drone is running for this Mac.
     private(set) var running: [UUID: Int] = [:]
+    private(set) var runningByPane: [UUID: Int] = [:]
 
     init(
         folder: URL = CommandRouteTools.defaultFolder, environment: [String: String] = ProcessInfo.processInfo.environment,
@@ -184,11 +185,14 @@ final class CommandRouter {
         for command in waiting.values { Task { await command.pipe.abandon() } }
         waiting = [:]
         running = [:]
+        runningByPane = [:]
     }
 
     private var commands: URL { folder.appendingPathComponent("commands", isDirectory: true) }
 
-    private func count(_ change: Int, on id: UUID) {
+    private func count(_ change: Int, on id: UUID, paneID: UUID) {
+        let paneCount = runningByPane[paneID, default: 0] + change
+        runningByPane[paneID] = paneCount > 0 ? paneCount : nil
         let next = running[id, default: 0] + change
         running[id] = next > 0 ? next : nil
     }
@@ -199,7 +203,7 @@ final class CommandRouter {
     /// or agent asks for it.
     private func wait(for file: RoutedCommandFile) {
         let command = file.value, token = file.token
-        count(1, on: command.droneID)
+        count(1, on: command.droneID, paneID: command.paneID)
         Task {
             let pipe = await DronePipe.resume(command.pipeID, after: command.output.cursor, endpoint: endpoint(command.droneID))
             guard listener != nil else { return await pipe.abandon() }
@@ -232,7 +236,7 @@ final class CommandRouter {
         await command.pipe.close()
         _ = try? await copy(of: value.root, on: target(of: value))?.end()
         command.file.remove()
-        count(-1, on: value.droneID)
+        count(-1, on: value.droneID, paneID: value.paneID)
     }
 
     private func target(of command: RoutedCommand) -> CommandRouteTarget {
@@ -240,7 +244,7 @@ final class CommandRouter {
     }
 
     private func resume(
-        _ token: UUID, paneID: UUID, from position: RoutedCommandPosition, typed: Data, client: DroneTerminalBridge
+        _ token: UUID, paneID: UUID, from position: RoutedCommandPosition, typed: Data, client: DroneSocketBridge
     ) async throws {
         // Reading the records and this request can cross when Pilot starts.
         let deadline = ContinuousClock.now + .seconds(5)
@@ -289,7 +293,7 @@ final class CommandRouter {
                 continue
             }
             _ = fcntl(descriptor, F_SETFL, 0)
-            let bridge = DroneTerminalBridge(connected: descriptor)
+            let bridge = DroneSocketBridge(connected: descriptor)
             let key = ObjectIdentifier(bridge)
             connections[key] = Task {
                 await self.serve(bridge)
@@ -301,7 +305,7 @@ final class CommandRouter {
 
     // MARK: One command
 
-    private func serve(_ client: DroneTerminalBridge) async {
+    private func serve(_ client: DroneSocketBridge) async {
         guard let message = try? await Self.readMessage(from: client) else { return }
         let request: Request, rest: Data
         switch message {
@@ -349,7 +353,7 @@ final class CommandRouter {
     }
 
     /// Runs a command on this Mac and says why, once for each reason.
-    private func runHere(_ reason: String, _ request: Request, _ client: DroneTerminalBridge) async {
+    private func runHere(_ reason: String, _ request: Request, _ client: DroneSocketBridge) async {
         guard !Task.isCancelled else { return }
         let isNew = introduced.insert(request.paneID.uuidString.lowercased() + "!" + reason).inserted
         await Self.send("L", Data((isNew ? reason : "").utf8), to: client)
@@ -360,7 +364,7 @@ final class CommandRouter {
     /// Brings the copy up to date and shows how a large one is getting on. A
     /// command stopped meanwhile leaves the copy running for the next one.
     private func prepare(
-        _ copy: DroneProjectCopy, for request: Request, on target: CommandRouteTarget, client: DroneTerminalBridge
+        _ copy: DroneProjectCopy, for request: Request, on target: CommandRouteTarget, client: DroneSocketBridge
     ) async throws -> Preparation {
         let limit = target.isSmart ? DroneProjectCopy.largeBytes : nil
         let updating = Task { try await copy.begin(limit: limit) }
@@ -406,7 +410,7 @@ final class CommandRouter {
 
     private func run(
         _ request: Request, in copy: DroneProjectCopy, at place: DroneProjectCopy.Place, on target: CommandRouteTarget,
-        client: DroneTerminalBridge, typed: Data
+        client: DroneSocketBridge, typed: Data
     ) async throws {
         // Running on this Mac again later is worth saying again.
         introduced = introduced.filter { !$0.hasPrefix(request.paneID.uuidString.lowercased() + "!") }
@@ -424,7 +428,7 @@ final class CommandRouter {
             paneID: request.paneID, droneID: target.id, droneName: target.name, root: copy.root, folder: place.folder,
             isTerminal: request.isTerminal, pipeID: pipe.id
         ), in: commands)
-        count(1, on: target.id)
+        count(1, on: target.id, paneID: file.value.paneID)
         await Self.send("S", Data("\(file.token.uuidString.lowercased()) 0 0".utf8), to: client)
         let header = Self.encode(fields)
         do {
@@ -443,7 +447,7 @@ final class CommandRouter {
     /// Stays with a command until it ends, or until Pilot does.
     private func follow(
         _ command: Waiting, in copy: DroneProjectCopy?, on target: CommandRouteTarget,
-        from position: RoutedCommandPosition, typed: Data, client: DroneTerminalBridge
+        from position: RoutedCommandPosition, typed: Data, client: DroneSocketBridge
     ) async throws {
         let pipe = command.pipe, file = command.file, value = file.value
         var result: Data?
@@ -476,7 +480,7 @@ final class CommandRouter {
         }
         // Only now can nothing be asked for again.
         file.remove()
-        count(-1, on: target.id)
+        count(-1, on: target.id, paneID: file.value.paneID)
         await pipe.close(waiting: false)
         if let failure { throw failure }
     }
@@ -499,10 +503,7 @@ final class CommandRouter {
             try await recordSync?(directory, tip, droneID)
         }
         if let existing = copies[key] { return existing }
-        let name = target.name
-        let copy = DroneProjectCopy(sync: sync, shell: shell, root: root) { progress in
-            Task { @MainActor in DroneCopyStatus.shared.set(progress, drone: name, root: root) }
-        }
+        let copy = DroneProjectCopy(sync: sync, shell: shell, root: root, droneID: target.id)
         copies[key] = copy
         return copy
     }
@@ -556,12 +557,12 @@ final class CommandRouter {
     }
 
     /// Pilot's own words. Not `R`, which is counted as the command's output.
-    private func note(_ notes: [String], isTerminal: Bool, _ client: DroneTerminalBridge) async {
+    private func note(_ notes: [String], isTerminal: Bool, _ client: DroneSocketBridge) async {
         let end = isTerminal ? "\r\n" : "\n"
         await Self.send("N", Data(notes.map { "[Pilot] \($0)\(end)" }.joined().utf8), to: client)
     }
 
-    private func fail(_ message: String, _ client: DroneTerminalBridge) async {
+    private func fail(_ message: String, _ client: DroneSocketBridge) async {
         // A command that never started is asked for again by its `pilot-route`.
         guard !Task.isCancelled else { return }
         await Self.send("N", Data("[Pilot] \(message)\r\n".utf8), to: client)
@@ -570,7 +571,7 @@ final class CommandRouter {
 
     // MARK: Framing
 
-    private nonisolated static func send(_ kind: String, _ data: Data, to client: DroneTerminalBridge) async {
+    private nonisolated static func send(_ kind: String, _ data: Data, to client: DroneSocketBridge) async {
         await RoutedCommandRelay.send(kind, data, to: client)
     }
 
@@ -578,7 +579,7 @@ final class CommandRouter {
         fields.reduce(into: RoutedCommandRelay.length(fields.count)) { $0 += RoutedCommandRelay.length($1.count) + $1 }
     }
 
-    private nonisolated static func readMessage(from client: DroneTerminalBridge) async throws -> Message {
+    private nonisolated static func readMessage(from client: DroneSocketBridge) async throws -> Message {
         let timeout = Task {
             try await Task.sleep(for: .seconds(10))
             client.close()
