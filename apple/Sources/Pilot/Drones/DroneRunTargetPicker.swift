@@ -9,7 +9,8 @@ struct DroneRunTargetList: Equatable {
         var detail: String?
         /// Why it can't be chosen, or what else it is doing.
         var note: String?
-        var jobs = 0
+        /// Only this Mac and connected Drones have a known count.
+        var jobs: Int?
         var isCurrent = false
         var isEnabled = true
     }
@@ -33,47 +34,44 @@ struct DroneRunTargetList: Equatable {
     }
 }
 
-@MainActor
 extension DroneRunTargetList {
-    init(store: DroneStore, workspace: Workspace?, current: TerminalRunTarget, jobs: (UUID) -> Int) {
-        let smart = store.smartCandidate(for: workspace)
-        let drones = store.records.map { record in
-            let count = jobs(record.id), isEnabled = store.canRun(on: record.id)
-            return Row(target: .drone(record.id), title: record.name,
-                       note: count > 0 && isEnabled ? nil : store.runTargetNote(for: record.id),
-                       jobs: count, isCurrent: current == .drone(record.id), isEnabled: isEnabled)
+    @MainActor
+    init(
+        store: DroneStore, workspace: Workspace?, current: TerminalRunTarget,
+        chats: AgentChatRegistry = .shared, terminalJobs: Int = PersistentTerminalSession.workingAgentCount()
+    ) {
+        self.init(candidates: store.smartCandidates(for: workspace, chats: chats),
+                  localJobs: terminalJobs + chats.workingCount(on: nil), current: current)
+    }
+
+    init(candidates: [DroneSmartCandidate], localJobs: Int, current: TerminalRunTarget) {
+        let smart = DroneSmartCandidate.choose(from: candidates)
+        let drones = candidates.map { drone in
+            let note: String? = switch drone.status {
+            case .busy where drone.jobs == 0: "Busy"
+            case .syncing: "Syncing"
+            case .draining: "Draining"
+            default: nil
+            }
+            return Row(target: .drone(drone.id), title: drone.name,
+                       note: drone.isConnected ? note : nil, jobs: drone.isConnected ? drone.jobs : nil,
+                       isCurrent: current == .drone(drone.id), isEnabled: drone.isConnected && drone.status != .draining)
         }
-        let isOnline = { (row: Row) in row.note != "Offline" }
         sections = [
-            Section(title: "This Mac", symbol: "laptopcomputer", rows: [Row(target: .local, title: "Local", isCurrent: current == .local)]),
+            Section(title: "This Mac", symbol: "laptopcomputer", rows: [
+                Row(target: .local, title: "Local", jobs: localJobs, isCurrent: current == .local),
+            ]),
             Section(title: "Automatic", symbol: "sparkles", rows: [
                 Row(target: .smart, title: "Smart", detail: smart?.name, note: smart == nil ? "No Drone Available" : nil,
                     isCurrent: current == .smart, isEnabled: smart != nil),
             ]),
-            Section(title: "Drones", symbol: "macmini", rows: drones.filter(isOnline)),
-            // The heading already says why these can't be chosen.
-            Section(title: "Offline", symbol: "wifi.slash", rows: drones.filter { !isOnline($0) }.map { row in
-                var row = row
-                row.note = nil
-                row.jobs = 0
-                return row
-            }),
+            Section(title: "Drones", symbol: "macmini", rows: drones.filter { $0.jobs != nil }),
+            Section(title: "Offline", symbol: "wifi.slash", rows: drones.filter { $0.jobs == nil }),
         ].filter { !$0.rows.isEmpty }
     }
 }
 
-@MainActor
-extension DroneStore {
-    /// Jobs on a Drone that this Mac knows about: commands and chats Pilot has
-    /// running there, and a fleet job the Drone reports itself.
-    func runningJobs(on id: UUID, router: CommandRouter = .shared, chats: AgentChatRegistry = .shared) -> Int {
-        guard states[id]?.isConnected == true else { return 0 }
-        return router.running[id, default: 0] + chats.workingCount(on: id) + (activeJobIDs[id] == nil ? 0 : 1)
-    }
-}
-
-/// The Run On dropdown: a filter, then Local, Smart and the Drones, with how
-/// many jobs each Drone is running.
+/// The Run On dropdown shows the active job count for each machine.
 @MainActor
 final class DroneRunTargetPicker: NSViewController, NSSearchFieldDelegate {
     private let content: () -> DroneRunTargetList
@@ -325,7 +323,7 @@ final class DroneRunTargetRowView: NSView {
         self.row = row
         isEnabled = row.isEnabled
         if !isEnabled { isHighlighted = false }
-        let jobs = row.jobs == 0 ? nil : row.jobs == 1 ? "1 job running" : "\(row.jobs) jobs running"
+        let jobs = row.jobs.map { $0 == 1 ? "1 job running" : "\($0) jobs running" }
         toolTip = jobs
         setAccessibilityRole(.radioButton)
         setAccessibilityLabel([row.title, row.detail, row.note, jobs].compactMap { $0 }.joined(separator: ", "))
@@ -371,8 +369,8 @@ final class DroneRunTargetRowView: NSView {
             draw(symbol: name, size: (isHeading ? 12 : 13) * scale, color: text, centeredAt: 17 * scale)
         }
         var end = bounds.maxX - 10 * scale
-        if let row, row.jobs > 0 {
-            end = drawBadge(row.jobs > 99 ? "99+" : "\(row.jobs)", endingAt: end, scale: scale) - 8 * scale
+        if let jobs = row?.jobs {
+            end = drawBadge(jobs > 99 ? "99+" : "\(jobs)", endingAt: end, scale: scale) - 8 * scale
         }
         if let note = row?.note {
             let note = string(note, size: 11, color: quiet)
