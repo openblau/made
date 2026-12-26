@@ -94,7 +94,7 @@ struct DroneOSCInterceptor: Sendable {
             case .discardEscape: mode = byte == 92 ? .text : (byte == 27 ? .discardEscape : .discard)
             case .osc:
                 if byte == 7 {
-                    if !oversized && bytes.count + 3 <= 4096 && finish(resume: resume, scrub: scrub) { replies = min(8, replies + 1) }
+                    if !oversized && bytes.count + 3 <= 4096 && finish(overhead: 3, resume: resume, scrub: scrub) { replies = min(8, replies + 1) }
                     mode = .text
                 } else if byte == 27 {
                     mode = .oscEscape
@@ -107,7 +107,7 @@ struct DroneOSCInterceptor: Sendable {
                 }
             case .oscEscape:
                 if byte == 92 {
-                    if !oversized && bytes.count + 4 <= 4096 && finish(resume: resume, scrub: scrub) { replies = min(8, replies + 1) }
+                    if !oversized && bytes.count + 4 <= 4096 && finish(overhead: 4, resume: resume, scrub: scrub) { replies = min(8, replies + 1) }
                     mode = .text
                 } else { oversized = true; mode = byte == 27 ? .oscEscape : .osc }
             }
@@ -145,9 +145,9 @@ struct DroneOSCInterceptor: Sendable {
         revision &+= 1
     }
 
-    private mutating func finish(resume: (ArraySlice<UInt8>) -> Void, scrub: (String) -> String) -> Bool {
+    private mutating func finish(overhead: Int, resume: (ArraySlice<UInt8>) -> Void, scrub: (String) -> String) -> Bool {
         if bytes.starts(with: "7577;".utf8) {
-            resume(bytes.dropFirst(5))
+            if bytes.count + overhead <= 2048 { resume(bytes.dropFirst(5)) }
             return false
         }
         guard let raw = String(bytes: bytes, encoding: .ascii) else { return false }

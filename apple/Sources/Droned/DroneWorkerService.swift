@@ -167,9 +167,10 @@ actor DroneWorkerService {
                 if let token { scrubbers.register(DroneSecretScrubber(secretValues: [token]), for: key) }
                 else { scrubbers.remove(for: key) }
             }, report: { decision, session, pairing in
-                do {
-                    try store.apply(decision, session: session, pairing: pairing, scrub: scrubbers.snapshot().scrubber.scrubText)
-                } catch { onAudit?("program_resume.storage_failed") }
+                let scrubber = scrubbers.snapshot().scrubber
+                store.submit(decision, session: session, pairing: pairing, scrub: { scrubber.scrubText($0) }) {
+                    onAudit?("program_resume.storage_failed")
+                }
             })
         }
         terminals = try DroneTerminalEngine(

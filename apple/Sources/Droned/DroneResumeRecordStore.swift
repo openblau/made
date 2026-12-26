@@ -17,7 +17,7 @@ final class DroneResumeRecordStore: @unchecked Sendable {
         var records: [DroneSavedResumeRecord]
     }
 
-    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "app.blau.drone.program-resume", qos: .utility)
     private let url: URL
     private var records: [DroneSavedResumeRecord]
     private let maximumBytes = 2 * 1024 * 1024
@@ -43,32 +43,38 @@ final class DroneResumeRecordStore: @unchecked Sendable {
         if fresh.count != catalog.records.count { try save(fresh) }
     }
 
-    func apply(_ decision: DroneOSC7577Decision, session: DroneSessionID, pairing: UUID,
-               now: Date = Date(), scrub: (String) -> String) throws {
-        try lock.withLock {
-            let owner: DroneResumeOwner
-            var replacement: DroneSavedResumeRecord?
-            switch decision {
-            case .ignored: return
-            case .clear(let value), .rejected(let value): owner = value
-            case let .command(value, argv, cwd):
-                owner = value
-                // A scrubbed command cannot be executed faithfully. Retire its predecessor.
-                if argv.allSatisfy({ scrub($0) == $0 }), cwd.map({ scrub($0) == $0 }) ?? true {
-                    replacement = DroneSavedResumeRecord(session: session, pairing: pairing, owner: owner,
-                                                         argv: argv, cwd: cwd, receivedAt: now, alreadyTried: false)
-                }
-            }
-            var next = Self.fresh(records, now: now).filter { $0.session != session || $0.pairing != pairing || $0.owner != owner }
-            if let replacement { next.append(replacement) }
-            if next == records { return }
-            try save(next)
-            records = next
+    func submit(_ decision: DroneOSC7577Decision, session: DroneSessionID, pairing: UUID,
+                scrub: @escaping @Sendable (String) -> String, onFailure: @escaping @Sendable () -> Void) {
+        queue.async { [self] in
+            do { try apply(decision, session: session, pairing: pairing, scrub: scrub) }
+            catch { onFailure() }
         }
     }
 
+    private func apply(_ decision: DroneOSC7577Decision, session: DroneSessionID, pairing: UUID,
+               now: Date = Date(), scrub: (String) -> String) throws {
+        let owner: DroneResumeOwner
+        var replacement: DroneSavedResumeRecord?
+        switch decision {
+        case .ignored: return
+        case .clear(let value), .rejected(let value): owner = value
+        case let .command(value, argv, cwd):
+            owner = value
+            // A scrubbed command cannot be executed faithfully. Retire its predecessor.
+            if argv.allSatisfy({ scrub($0) == $0 }), cwd.map({ scrub($0) == $0 }) ?? true {
+                replacement = DroneSavedResumeRecord(session: session, pairing: pairing, owner: owner,
+                                                     argv: argv, cwd: cwd, receivedAt: now, alreadyTried: false)
+            }
+        }
+        var next = Self.fresh(records, now: now).filter { $0.session != session || $0.pairing != pairing || $0.owner != owner }
+        if let replacement { next.append(replacement) }
+        if next == records { return }
+        try save(next)
+        records = next
+    }
+
     func takeOnce(session: DroneSessionID, pairing: UUID, owner: DroneResumeOwner, now: Date = Date()) throws -> DroneSavedResumeRecord? {
-        try lock.withLock {
+        try queue.sync {
             var next = Self.fresh(records, now: now)
             guard let index = next.firstIndex(where: { $0.session == session && $0.pairing == pairing && $0.owner == owner && !$0.alreadyTried }) else { return nil }
             next[index].alreadyTried = true
@@ -79,7 +85,7 @@ final class DroneResumeRecordStore: @unchecked Sendable {
     }
 
     func list(pairing: UUID, now: Date = Date()) -> [DroneSavedResumeRecord] {
-        lock.withLock { Self.fresh(records, now: now).filter { $0.pairing == pairing } }
+        queue.sync { Self.fresh(records, now: now).filter { $0.pairing == pairing } }
     }
 
     private static func fresh(_ records: [DroneSavedResumeRecord], now: Date) -> [DroneSavedResumeRecord] {

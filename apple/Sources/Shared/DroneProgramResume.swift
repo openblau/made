@@ -29,12 +29,13 @@ struct DroneProgramResumeVerifier: Sendable {
         } else {
             var bytes = [UInt8](repeating: 0, count: 32)
             guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else { return nil }
-            self.token = Data(bytes).base64EncodedString()
+            self.token = Data(bytes).base64EncodedString().replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
         }
     }
 
     mutating func inspect(_ body: ArraySlice<UInt8>, now: Int64, ownerForPID: (Int32) -> DroneResumeOwner?) -> DroneOSC7577Decision {
-        guard body.count <= 4096, body.count > 69 else { return .ignored }
+        guard body.count <= 2040, body.count > 69 else { return .ignored }
         let signed = body.dropLast(69)
         let trailer = body.suffix(69)
         guard trailer.starts(with: ":mac=".utf8), let tag = Self.hexDigest(trailer.dropFirst(5)) else { return .ignored }
