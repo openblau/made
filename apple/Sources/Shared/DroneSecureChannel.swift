@@ -39,6 +39,30 @@ enum DroneNoiseSuite: UInt8, Sendable {
         return Flight(suite: suite, header: record[..<end], kem: record[payload..<end], message: record[end...])
     }
 
+    /// A pinned PSK handshake carries its suite in the unused high bit of the
+    /// four-byte handshake length. Both peers authenticate the expanded
+    /// canonical BLAUDRONEPQ1 header. Application record lengths stay unchanged.
+    static func compactPSKFrame(_ record: Data) throws -> Data {
+        let canonical = header(.ik25519Psk2, kem: Data())
+        guard record.starts(with: canonical), record.count <= DroneLimits.maxHandshakeBytes else {
+            throw DroneProtocolError.malformedMessage
+        }
+        var framed = try DroneWire.frame(Data(record.dropFirst(canonical.count)))
+        framed[framed.startIndex] |= 0x80
+        return framed
+    }
+
+    static func handshakeLength(_ prefix: Data) throws -> (bytes: Int, compactPSK: Bool) {
+        guard prefix.count == DroneWire.headerSize else { throw DroneProtocolError.malformedMessage }
+        var length = prefix
+        let compact = length[length.startIndex] & 0x80 != 0
+        length[length.startIndex] &= 0x7f
+        let bytes = try DroneWire.payloadLength(length)
+        let extra = compact ? header(.ik25519Psk2, kem: Data()).count : 0
+        guard bytes <= DroneLimits.maxHandshakeBytes - extra else { throw DroneProtocolError.messageTooLarge }
+        return (bytes, compact)
+    }
+
     static func preferred(knownModern: Bool, knownHybrid: Bool, hasPairKey: Bool, required: Bool) throws -> Self {
         if #available(macOS 26, iOS 26, tvOS 26, watchOS 26, visionOS 26, *), knownHybrid || (required && !hasPairKey) {
             return .ik25519MLKEM768
@@ -86,7 +110,8 @@ final class DronePendingInitiator {
         let extra = try derive.map { try NoiseIK.SupplementalKeys(responseHeader: flight.header, material: $0(flight.kem)) }
         let opened = try pending.receive(flight.message, extra: extra)
         var hello = try DroneProtocolCodec.decodeHello(opened.payload)
-        guard suite == .ik25519 || (hello.keyExchange == suite.label && hello.pqc == true) else { throw DroneProtocolError.negotiationFailed }
+        if let reported = hello.keyExchange, reported != suite.label { throw DroneProtocolError.negotiationFailed }
+        if let pqc = hello.pqc, pqc != (suite != .ik25519) { throw DroneProtocolError.negotiationFailed }
         hello.keyExchange = suite == .ik25519 ? nil : suite.label
         hello.pqc = suite == .ik25519 ? nil : true
         guard hello.selectedVersion == DroneLimits.protocolVersion,
@@ -236,6 +261,12 @@ enum DroneHandshake {
         negotiatedHello.managedBy = hello.managedBy
         negotiatedHello.policyDigest = hello.policyDigest
         try prepareReply(matchedKey, peerHello, &negotiatedHello)
+        // Peers derive these audit fields from the authenticated suite. Sending
+        // them again would make the PSK reply larger than the classical reply.
+        if flight.suite == .ik25519Psk2 {
+            negotiatedHello.keyExchange = nil
+            negotiatedHello.pqc = nil
+        }
         let responded = try responder.respond(
             payload: DroneProtocolCodec.encodeHello(negotiatedHello), extra: extra
         )

@@ -653,7 +653,7 @@ final class DroneLANTransport: @unchecked Sendable {
                                                  hasPairKey: pairKey != nil, required: offer.pqc == true)
         let started = try DroneHandshake.start(localKey: localKey, pinnedWorkerKey: workerKey, hello: offer, suite: suite, pairedKey: pairKey)
         state.phase = .awaitingNoiseResponse(started.pending)
-        sendRecord(started.message, state: state)
+        try sendHandshake(started.message, compactPSK: suite == .ik25519Psk2, state: state)
     }
 
     private func receiveBatch(_ state: ConnectionState) {
@@ -771,22 +771,15 @@ final class DroneLANTransport: @unchecked Sendable {
                 return
             }
             do {
-                let length = try DroneWire.payloadLength(content)
-                let maximumLength: Int
-                if case .ready = state.phase {
-                    maximumLength = DroneLimits.maxFrameBytes
-                } else {
-                    maximumLength = DroneLimits.maxHandshakeBytes
-                }
-                guard length <= maximumLength else { throw DroneProtocolError.messageTooLarge }
-                self.receivePayload(state, length: length)
+                let length = try DroneNoiseSuite.handshakeLength(content)
+                self.receivePayload(state, length: length.bytes, compactPSK: length.compactPSK)
             } catch {
                 self.close(state, failure: .protocolViolation)
             }
         }
     }
 
-    private func receivePayload(_ state: ConnectionState, length: Int) {
+    private func receivePayload(_ state: ConnectionState, length: Int, compactPSK: Bool) {
         state.connection.receive(minimumIncompleteLength: length, maximumLength: length) {
             [weak self, weak state] content, _, _, error in
             guard let self, let state, !state.closed else { return }
@@ -803,7 +796,9 @@ final class DroneLANTransport: @unchecked Sendable {
                 return
             }
             do {
-                try self.handle(content, state: state)
+                let canonical = compactPSK ? DroneNoiseSuite.header(.ik25519Psk2, kem: Data()) + content : content
+                state.receivedCompactPSK = compactPSK
+                try self.handle(canonical, state: state)
                 self.receivePrefix(state)
             } catch let failure as DroneTransportFailure {
                 self.close(state, failure: failure)
@@ -979,6 +974,14 @@ final class DroneLANTransport: @unchecked Sendable {
 }
 
 private extension DroneLANTransport {
+    private func sendHandshake(_ record: Data, compactPSK: Bool, state: ConnectionState) throws {
+        guard compactPSK else { return sendRecord(record, state: state) }
+        let framed = try DroneNoiseSuite.compactPSKFrame(record)
+        state.connection.send(content: framed, completion: .contentProcessed { [weak self, weak state] error in
+            if error != nil, let self, let state, !state.closed { self.close(state, failure: .disconnected) }
+        })
+    }
+
     private func sendRecord(_ record: Data, state: ConnectionState, tracksProgress: Bool = false, drained: (@Sendable () -> Void)? = nil) {
         guard !record.isEmpty, record.count <= DroneLimits.maxFrameBytes else {
             close(state, failure: .protocolViolation)
@@ -1096,9 +1099,6 @@ private extension DroneLANTransport {
     private func emit(_ event: DroneTransportEvent) {
         onEvent?(event)
     }
-}
-
-private extension DroneLANTransport {
     func beginWorkerPairing(
         _ candidate: DronePairingAnnouncement,
         state: ConnectionState
@@ -1301,7 +1301,7 @@ private extension DroneLANTransport {
         state.peerID = peerID
         state.channel = DroneRecordProcessor(accepted.channel, lifecycle: queue)
         state.phase = .ready
-        sendRecord(accepted.response, state: state)
+        try sendHandshake(accepted.response, compactPSK: state.receivedCompactPSK, state: state)
         didAuthenticate(state, hello: accepted.peerHello)
     }
 

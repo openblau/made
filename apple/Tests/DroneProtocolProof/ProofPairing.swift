@@ -50,6 +50,18 @@ enum ProofPairing {
         let second = try DroneNoiseSuite.parse(response.response, initiator: false)
         guard first.suite == suite, second.suite == suite, first.kem.count == (suite == .ik25519MLKEM768 ? 1184 : 0),
               second.kem.count == (suite == .ik25519MLKEM768 ? 1088 : 0) else { throw ProofError.pairingProofFailed }
+        if suite == .ik25519Psk2 {
+            let legacy = try DroneHandshake.start(localKey: controller, pinnedWorkerKey: worker.publicKey)
+            let legacyReply = try DroneHandshake.accept(localKey: worker, pinnedControllerKey: controller.publicKey, message: legacy.message)
+            for (upgraded, classical) in [(start.message, legacy.message), (response.response, legacyReply.response)] {
+                let framed = try DroneNoiseSuite.compactPSKFrame(upgraded)
+                let size = try DroneNoiseSuite.handshakeLength(Data(framed.prefix(DroneWire.headerSize)))
+                let restored = DroneNoiseSuite.header(.ik25519Psk2, kem: Data()) + framed.dropFirst(DroneWire.headerSize)
+                guard size.compactPSK, size.bytes == classical.count,
+                      framed.count == (try DroneWire.frame(classical)).count, restored == upgraded else { throw ProofError.pairingProofFailed }
+            }
+            print("Both PSK handshake flights match the framed classical wire byte counts.")
+        }
         let mismatch = try DroneHandshake.start(localKey: controller, pinnedWorkerKey: worker.publicKey, suite: suite, enrollmentSecret: secret)
         let otherSecret = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
         let mismatchReply = try DroneHandshake.accept(localKey: worker, pinnedControllerKeys: [controller.publicKey],

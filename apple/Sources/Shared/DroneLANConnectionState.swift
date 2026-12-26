@@ -81,6 +81,7 @@ extension DroneLANTransport {
         let offeredHello: DroneHello
         var handshakeDeadline: DispatchWorkItem?
         var requestedApproval = false
+        var receivedCompactPSK = false
         var handledPairingAnnouncement = false
         var heartbeat: DispatchSourceTimer?
         var supportsResume = false
