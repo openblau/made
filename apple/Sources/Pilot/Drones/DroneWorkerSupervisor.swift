@@ -185,9 +185,14 @@ final class DroneWorkerSupervisor {
         let generation = currentGeneration
         let requestID = UUID()
         let renewal = DroneToolLeaseRequestBody(workspaceID: lease.workspaceID, permissions: scope.canonicalToolNames)
-        let reply = try await performEnvelopeRequest(
-            DroneEnvelope(kind: .requestToolLease, requestID: requestID, body: .requestToolLease(renewal))
-        )
+        let reply: DroneEnvelope
+        do {
+            reply = try await performEnvelopeRequest(
+                DroneEnvelope(kind: .requestToolLease, requestID: requestID, body: .requestToolLease(renewal))
+            )
+        } catch DroneTransportError.disconnected {
+            throw DroneProtocolError.disconnected
+        }
         guard currentGeneration == generation else { throw DroneProtocolError.disconnected }
         try reply.validate()
         guard reply.requestID == requestID, reply.kind == .toolLeaseGranted,

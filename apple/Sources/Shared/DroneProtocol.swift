@@ -101,7 +101,7 @@ enum DroneLimits {
     static let maxToolTimeout: TimeInterval = 60 * 60
     static let maxToolDiffPaths = 64
     static let maxToolDiffContextLines = 100
-    static let maxToolReconnectAttempts = 1
+    static let maxToolReconnectAttempts = 8
     static let maxWorkspaceIdBytes = 128
     static let maxSyncChunkBytes = 512 * 1_024
     static let maxToolSyncTotalBytes = 256 * 1_024 * 1_024
