@@ -426,6 +426,14 @@ extension DroneWorkerService {
         try await send(DroneEnvelope(kind: .closed, requestID: envelope.requestID, sessionID: id), on: connection)
     }
 
+    func sendResumeRecords(_ envelope: DroneEnvelope, pairing: UUID, connection: DroneConnectionID) async throws {
+        guard negotiatedCapabilities[connection]?.contains("programResume.v1") == true, let resumeStore,
+              case .resumeRecords(let offset) = envelope.body else { throw DroneProtocolError.negotiationFailed }
+        try require(.terminal, controllerID: pairing)
+        let page = await resumeStore.page(pairing: pairing, offset: offset)
+        try await send(DroneEnvelope(kind: .resumeRecordsResult, requestID: envelope.requestID, body: .resumeRecordsResult(page)), on: connection)
+    }
+
     func send(_ envelope: DroneEnvelope, on connectionID: DroneConnectionID) async throws {
         guard !stopping, let controller = pairings[connectionID], !revokedControllers.contains(controller) else {
             throw DroneProtocolError.disconnected
@@ -436,8 +444,16 @@ extension DroneWorkerService {
             let required: DroneControllerPermissions = (isAgent || envelope.kind == .harvestReady) ? .agent : .terminal
             guard controllerGrants[controller]?.contains(required) == true else { throw DroneProtocolError.disconnected }
         }
-        try envelope.validate()
-        try await transport.sendWhenWritable(envelope, on: connectionID)
+        var outgoing = envelope
+        if case .toolCompletion(var completion) = envelope.body, let hint = completion.resumeHint,
+           negotiatedCapabilities[connectionID]?.contains("programResume.v1") != true ||
+           controllerGrants[controller]?.contains(.agent) != true || hint.session != envelope.lease?.jobID.rawValue {
+            completion.resumeHint = nil
+            outgoing = DroneEnvelope(version: envelope.version, kind: envelope.kind, requestID: envelope.requestID,
+                sessionID: envelope.sessionID, lease: envelope.lease, idempotencyKey: envelope.idempotencyKey, body: .toolCompletion(completion))
+        }
+        try outgoing.validate()
+        try await transport.sendWhenWritable(outgoing, on: connectionID)
         let topic: String
         switch envelope.kind {
         case .created, .attached, .detached, .closed, .reconnected: topic = "session.changed"
@@ -1158,5 +1174,18 @@ extension DroneWorkerService {
         case .idle: .idle; case .busy: .busy; case .syncing: .syncing; case .draining: .draining
         }
         return DroneEnvelope(kind: .heartbeat, body: .heartbeat(DroneHeartbeatBody(status: wireStatus, activeJobId: snapshot.activeJobId, telemetry: telemetry, restarting: restarting)))
+    }
+}
+
+extension DroneWorkerService {
+    func syncedWorkspaceSummaries() async -> [DroneControlSyncedWorkspace] {
+        await syncEngine.syncedWorkspaces.values.sorted { $0.workspaceId < $1.workspaceId }.prefix(64)
+            .map { DroneControlSyncedWorkspace(workspaceId: $0.workspaceId, tip: $0.tip, syncedAt: $0.syncedAt) }
+    }
+
+    func require(_ permission: DroneControllerPermissions, controllerID: UUID) throws {
+        guard controllerGrants[controllerID]?.contains(permission) == true else {
+            onAudit?("authorization.failed"); throw DroneProtocolError.unauthorized
+        }
     }
 }

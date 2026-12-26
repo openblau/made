@@ -647,6 +647,15 @@ final class DroneTerminalCatalogWriter: @unchecked Sendable {
 }
 
 extension DroneTerminalEngine {
+    func terminalEnvironment(requested: [String: String]) -> [String: String] {
+        DroneEnvironmentPolicy.sanitizedBaseEnvironment(
+            requested: requested,
+            includeTerm: true,
+            includeColorTerm: true,
+            includeTemporaryDirectory: true
+        )
+    }
+
     static func entryCount(in directory: URL) -> Int {
         (try? FileManager.default.contentsOfDirectory(
             at: directory,
@@ -685,6 +694,65 @@ extension DroneTerminalEngine {
 }
 
 extension DroneTerminalEngine {
+    struct Attachment {
+        let pairingID: UUID
+        let connectionID: UUID
+    }
+
+    final class Session {
+        var record: Record
+        var buffer: DroneTerminalOutputBuffer
+        var statuses = DroneOSCInterceptor()
+        var resumeVerifier: DroneProgramResumeVerifier?
+        var resumeRegistration: DronePTYProgramResume?
+        var resumeHandoff: DroneResumeHandoff?
+        var pendingStatus: Task<Void, Never>?
+        var vtTracker: DroneVTScreenTracker
+        let outputTap: (any DronePTYOutputTap)?
+        let isSimulated: Bool
+        var pty: DronePTY?
+        var startingPTY: Task<Void, Error>?
+        var streamTask: Task<Void, Never>?
+        var undoTimer: Task<Void, Never>?
+        var recentUndoDeadline: Date?
+        var deadlineTask: Task<Void, Never>?
+        var idleCompactionTask: Task<Void, Never>?
+        var attachment: Attachment?
+        var lostAttachment: (connection: UUID, expires: ContinuousClock.Instant)?
+        var acknowledgedCursor: DroneTerminalCursor
+        var attachBaselineCursor: DroneTerminalCursor
+        var sentCursor: DroneTerminalCursor
+        var requiresResynchronization: Bool
+        var isBackpressured = false
+        var inputBucket: DroneInputTokenBucket
+
+        init(
+            record: Record,
+            configuration: DroneTerminalConfiguration,
+            recovered: Bool,
+            outputTap: (any DronePTYOutputTap)? = nil,
+            isSimulated: Bool = false
+        ) {
+            self.record = record
+            self.outputTap = outputTap
+            self.isSimulated = isSimulated
+            buffer = DroneTerminalOutputBuffer(
+                baseCursor: record.cursor,
+                maximumBytes: configuration.maximumScrollbackBytes,
+                maximumRecords: configuration.maximumScrollbackRecords
+            )
+            vtTracker = DroneVTScreenTracker(columns: record.columns, rows: record.rows)
+            acknowledgedCursor = record.cursor
+            attachBaselineCursor = record.cursor
+            sentCursor = record.cursor
+            requiresResynchronization = recovered
+            inputBucket = DroneInputTokenBucket(
+                ratePerSecond: configuration.maximumInputsPerSecond,
+                burstCapacity: configuration.maximumInputBurst
+            )
+        }
+    }
+
     struct Record: Codable {
         let sessionID: DroneSessionID
         let pairingID: UUID
@@ -721,6 +789,10 @@ extension DroneTerminalEngine {
         var records: [Record] = []
         var creates: [CreateRecord] = []
         var schemaVersion: Int? = Catalog.currentSchemaVersion
+    }
+
+    static func tmuxName(for sessionID: DroneSessionID) -> String {
+        "drone-\(sessionID.rawValue.uuidString.lowercased())"
     }
 
     static func loadCatalog(from url: URL, quarantine: URL, maximumBytes: Int) throws -> Catalog {

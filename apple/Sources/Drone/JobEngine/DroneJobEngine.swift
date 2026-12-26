@@ -36,7 +36,8 @@ final class DroneJobEngine: @unchecked Sendable {
         now: @escaping @Sendable () -> TimeInterval = { Date().timeIntervalSince1970 },
         processGroupMembers: @escaping DroneProcessGroupMembers = { DroneProcessTable.liveMembers(ofGroup: $0) },
         secretLookup: (@Sendable (String) throws -> String)? = nil,
-        harvestManager: DroneHarvestManager? = nil
+        harvestManager: DroneHarvestManager? = nil,
+        resumeHints: [DroneResumeJobScope: DroneJobResumeHint] = [:]
     ) throws {
         guard limits.maximumJobsPerController > 0,
               limits.maximumConcurrentJobs > 0,
@@ -54,7 +55,7 @@ final class DroneJobEngine: @unchecked Sendable {
         self.gitExecutablePath = gitExecutablePath
         self.secretLookup = secretLookup
         self.harvestManager = harvestManager
-        let store = try DroneJobStore(stateURL: stateURL, limits: limits, now: now)
+        let store = try DroneJobStore(stateURL: stateURL, limits: limits, resumeHints: resumeHints, now: now)
         self.store = store
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
         timer.schedule(deadline: .now() + purgeInterval, repeating: purgeInterval)

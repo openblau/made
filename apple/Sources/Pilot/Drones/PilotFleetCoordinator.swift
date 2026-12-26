@@ -83,6 +83,18 @@ final class PilotFleetCoordinator {
         case "fleet.status":
             let nodes = store.rankedFleetNodes().filter { target == nil || $0.droneId == target }
             return try JSONDecoder().decode(DroneJSON.self, from: JSONEncoder().encode(nodes))
+        case "fleet.resume-records":
+            guard let target, case .integer(let offset) = fields["offset"], (0...8192).contains(offset) else {
+                throw Self.failure("invalid_params", "Specify a paired Drone and a valid record offset")
+            }
+            let page = try await remote(target).resumeRecords(offset: Int(offset))
+            let records = page.records.map { hint in
+                DroneJSON.object(["session": .string(hint.session.uuidString.lowercased()), "pid": .integer(Int64(hint.pid)),
+                                  "trusted": .bool(hint.trusted), "already_tried": .bool(hint.alreadyTried),
+                                  "untrusted_reason": hint.untrustedReason.map(DroneJSON.string) ?? .null,
+                                  "restart_skip": hint.restartSkip.map(DroneJSON.string) ?? .null])
+            }
+            return .object(["records": .array(records), "next_offset": page.nextOffset.map { .integer(Int64($0)) } ?? .null])
         case "fleet.jobs":
             return .array(jobs.values.filter { target == nil || $0.droneID == target }.sorted { $0.id.uuidString < $1.id.uuidString }.map { $0.describe() })
         case "fleet.run", "fleet.sync":

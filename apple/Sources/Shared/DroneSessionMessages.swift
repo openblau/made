@@ -661,3 +661,45 @@ extension DroneEnvelope {
         }
     }
 }
+
+struct DroneResumeJobScope: Hashable, Sendable {
+    let controller: UUID
+    let workspace: UUID
+    let job: UUID
+}
+
+struct DroneJobResumeHint: Codable, Equatable, Sendable {
+    let session: UUID
+    let pid: Int32
+    let trusted: Bool
+    let alreadyTried: Bool
+    let untrustedReason: String?
+    let restartSkip: String?
+
+    func validate() throws {
+        guard pid > 0, [untrustedReason, restartSkip].compactMap({ $0 }).allSatisfy({ code in
+            (1...40).contains(code.utf8.count) && code.utf8.allSatisfy { (97...122).contains($0) || $0 == 95 }
+        }) else { throw DroneProtocolError.malformedMessage }
+    }
+}
+
+struct DroneResumeRecordsPage: Codable, Equatable, Sendable {
+    let records: [DroneJobResumeHint]
+    let nextOffset: Int?
+}
+
+extension DroneEnvelope {
+    func validateResumeQuery() throws {
+        switch kind {
+        case .resumeRecords:
+            guard requestID != nil, sessionID == nil, lease == nil, idempotencyKey == nil,
+                  case .resumeRecords(let offset) = body, (0...8192).contains(offset) else { throw DroneProtocolError.malformedMessage }
+        case .resumeRecordsResult:
+            guard requestID != nil, sessionID == nil, lease == nil, idempotencyKey == nil,
+                  case .resumeRecordsResult(let page) = body, page.records.count <= 48,
+                  page.nextOffset.map({ (1...8192).contains($0) }) ?? true else { throw DroneProtocolError.malformedMessage }
+            for record in page.records { try record.validate() }
+        default: throw DroneProtocolError.malformedMessage
+        }
+    }
+}

@@ -15,9 +15,10 @@ actor DroneWorkerService {
     let tools: DroneJobToolEngine
     let pairingStore: DronePairingStore
     private let healthProbeDirectory: URL
+    let resumeStore: DroneResumeRecordStore?
     let machineGate: DroneMachineStateGate
     let secretStore: DroneKeychainSecretStore
-    private let syncEngine: DroneWorkspaceSyncEngine
+    let syncEngine: DroneWorkspaceSyncEngine
     private let harvestManager: DroneHarvestManager
     private let benchmarkResponder = DroneBenchmarkResponder()
     let activeScrubbers = DroneActiveSecretScrubberRegistry()
@@ -172,10 +173,13 @@ actor DroneWorkerService {
             _ = gate.finishJob(jobId: "pipe-" + id.rawValue.uuidString.lowercased())
         })
         let scrubbers = activeScrubbers
+        resumeStore = try? DroneResumeRecordStore(directory: sessionState, configuration: paths?.configuration ?? stateDirectory.appendingPathComponent("config"))
+        if resumeStore == nil { onAudit?("config_incomplete.program_resume") }
         terminals = try DroneTerminalEngine(
             workspaces: [workspaceID: workspace],
             stateDirectory: sessionState.appendingPathComponent("terminals", isDirectory: true),
             backendMode: DroneTerminalBackendMode.fromEnvironment(),
+            resumeHooks: resumeStore?.hooks(scrubbers: scrubbers, audit: onAudit),
             scrubStatusText: { scrubbers.snapshot().scrubber.scrubText($0) },
             releaseDirectory: paths?.current,
             outputTransformFactory: { _ in DroneTerminalSecretScrubberTransform(registry: scrubbers) }
@@ -184,7 +188,7 @@ actor DroneWorkerService {
             stateURL: sessionState.appendingPathComponent("jobs", isDirectory: true),
             workspaces: workspaceRegistry,
             secretLookup: { try effectiveSecretStore.readSecret(name: $0) },
-            harvestManager: harvest
+            harvestManager: harvest, resumeHints: resumeStore?.recoveryHints() ?? [:]
         )
         let owners = agentJobOwners
         tools = DroneJobToolEngine(
@@ -216,9 +220,10 @@ actor DroneWorkerService {
             ?? (DroneTerminalBackendMode.fromEnvironment() == .legacyTmux ? (try? DroneAgentTmuxRunner()) : nil)
         agentSessionManager = try DroneAgentSessionManager(
             registry: resolvedHarnessRegistry, quotaGate: agentQuotaGate,
-            tmux: resolvedAgentTmux, scrubberRegistry: activeScrubbers
+            tmux: resolvedAgentTmux, scrubberRegistry: activeScrubbers, resumeHooks: resumeStore?.hooks(scrubbers: scrubbers, audit: onAudit)
         )
         var advertised = DroneProtocol.supportedCapabilities
+        if resumeStore == nil { advertised.removeAll { $0 == "programResume.v1" } }
         if permissions.contains(.agent), agentSessionManager != nil {
             advertised.append(DroneProtocol.agentCapability)
             for item in resolvedHarnessRegistry.inspectAllHarnesses() where item.isAvailable {
@@ -393,11 +398,6 @@ actor DroneWorkerService {
     func resume() -> DroneMachineStateSnapshot {
         drainingForStop = false
         let snapshot = machineGate.resume(); onAudit?("machine.resumed"); broadcastMachineHeartbeat(); return snapshot
-    }
-
-    func syncedWorkspaceSummaries() async -> [DroneControlSyncedWorkspace] {
-        await syncEngine.syncedWorkspaces.values.sorted { $0.workspaceId < $1.workspaceId }.prefix(64)
-            .map { DroneControlSyncedWorkspace(workspaceId: $0.workspaceId, tip: $0.tip, syncedAt: $0.syncedAt) }
     }
 
     func runLocalBenchmark(bytes: Int? = nil) async throws -> DroneControlBenchmarkSummary {
@@ -613,6 +613,7 @@ actor DroneWorkerService {
         eventStreams.values.forEach { $0.task.cancel() }
         eventStreams.removeAll()
         stopping = true
+        await resumeStore?.beginShutdown()
         eventQueue?.stop()
         listenerReady = false
         machineHeartbeatTask?.cancel()
@@ -768,6 +769,7 @@ private extension DroneWorkerService {
     func handle(_ envelope: DroneEnvelope, connectionID: DroneConnectionID) async {
         guard !stopping, let pairingID = pairings[connectionID], !revokedControllers.contains(pairingID) else { return }
         do {
+            if envelope.kind == .resumeRecords { return try await sendResumeRecords(envelope, pairing: pairingID, connection: connectionID) }
             if envelope.kind == .eventSubscribe {
                 try await subscribeToEvents(envelope, on: connectionID, owner: pairingID)
                 return
@@ -1485,11 +1487,5 @@ private extension DroneWorkerService {
             }
         }
         outputPumps.insert(task, key: key, generation: generation)
-    }
-
-    func require(_ permission: DroneControllerPermissions, controllerID: UUID) throws {
-        guard controllerGrants[controllerID]?.contains(permission) == true else {
-            onAudit?("authorization.failed"); throw DroneProtocolError.unauthorized
-        }
     }
 }

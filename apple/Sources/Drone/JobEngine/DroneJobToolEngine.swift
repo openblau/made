@@ -636,7 +636,7 @@ actor DroneJobToolEngine: DroneToolEngine {
             toolCorrelation: DroneJobToolCorrelation(
                 requestID: context.requestID,
                 idempotencyKey: context.idempotencyKey,
-                droneID: context.lease.droneID
+                droneID: context.lease.droneID, leaseJobID: context.lease.jobID
             ),
             workspaceKey: workspaceKey,
             environmentReferences: environmentReferences,
@@ -897,7 +897,7 @@ actor DroneJobToolEngine: DroneToolEngine {
                     status: status,
                     exitCode: exitCode,
                     finalSequence: sequence,
-                    harvestArtifact: snapshot.harvestArtifact
+                    harvestArtifact: snapshot.harvestArtifact, resumeHint: snapshot.resumeHint
                 )
             }
             let outTrunc: Bool? = kind == .process
@@ -925,7 +925,7 @@ actor DroneJobToolEngine: DroneToolEngine {
                 failureCode: snapshot.failure?.code.rawValue,
                 failureReason: reason,
                 rusage: processResult?.resourceUsage,
-                droppedBytes: droppedBytes
+                droppedBytes: droppedBytes, resumeHint: snapshot.resumeHint
             )
         }
 
