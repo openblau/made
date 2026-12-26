@@ -407,12 +407,13 @@ struct DroneCLI {
             return
         }
         let report = doctor(launchd: launchd, options: options)
-        console.value = .object(["status": try report.status.json(), "healthy": .bool(report.healthy), "socket_healthy": .bool(report.socketHealthy),
+        let policy = DevicePolicy.load(.drone)
+        console.value = .object(["policy_digest": .string(policy.digest), "managed_by": .array(policy.managedBy.map(DroneJSON.string)),
+                                 "status": try report.status.json(), "healthy": .bool(report.healthy), "socket_healthy": .bool(report.socketHealthy),
                                  "permissions_valid": .bool(report.permissionsValid), "path_findings": try .from(paths.permissionFindings()),
                                  "signatures_valid": .bool(report.signaturesValid), "logs_bounded": .bool(report.logsBounded),
                                  "bootstrap": try .from(report.bootstrapReport)])
         print(report.rendered)
-        let policy = DevicePolicy.load(.drone)
         print("Device policy " + policy.digest + (policy.managedBy.isEmpty ? "" : " · " + policy.managedBy.joined(separator: ", ")))
         if !report.healthy { throw DroneCLIExit(code: 2) }
     }
