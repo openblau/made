@@ -101,13 +101,17 @@ struct CopilotStoreTests {
         let link = MirrorModel(receiver: FrameReceiver())
         let store = CopilotStore(link: link, defaults: defaults, cacheURL: url)
         let workspace = CopilotSync.Workspace(id: UUID(), name: "one")
-        link.onCopilotState?(state([workspace]))
+        let prompt = try #require(CompanionInteractivePrompt(kind: .agentApproval, title: "Permission", detail: "", options: ["Allow", "Reject"],
+                                                             expiresAt: Date().addingTimeInterval(60).timeIntervalSince1970))
+        link.onCopilotState?(CopilotSync.State(workspaces: [workspace], prompts: [prompt]))
         #expect(store.state.workspaces == [workspace])
+        #expect(store.state.prompts == [prompt])
 
         let offline = CopilotStore(link: MirrorModel(receiver: FrameReceiver()), defaults: defaults, cacheURL: url)
         #expect(offline.state.workspaces == [workspace])
         #expect(offline.selectedWorkspaceID == workspace.id)
         #expect(!offline.isConnected)
+        #expect(offline.state.prompts == nil)
     }
 }
 

@@ -45,6 +45,10 @@ struct PilotConnectionStatus: Equatable {
     let symbol: String
     let isConnected: Bool
     var detail: String? = nil
+    var fleet: DroneStore?
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.name == rhs.name && lhs.symbol == rhs.symbol && lhs.isConnected == rhs.isConnected && lhs.detail == rhs.detail && lhs.fleet === rhs.fleet
+    }
 }
 
 @MainActor
@@ -52,6 +56,8 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
     let store: WorkspaceStore
     let extensionController: ExtensionWorkspaceController
     let surface: WorkspacePaneSurface
+    private lazy var extensionUndo = ClosedPaneUndoStack()
+    var closedPaneUndo: ClosedPaneUndoStack { surface == .main ? .shared : extensionUndo }
     let paneCache: PilotPaneControllerCache
 
     /// Title for a window showing `workspaceName`. The main surface shows only the
@@ -85,13 +91,11 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
     private var drawingOverlay: NSViewController?
     private let inspectorContainer = NSViewController()
     private let sidebarContainer: PilotSidebarContainer?
-    /// The Inbox's job tracker and whether the sidebar is polling it now.
-    var inboxJobs: (tracker: AgentJobTracker, isPolled: Bool)? {
-        sidebarContainer.map { ($0.sidebar.jobs, $0.sidebar.isPollingJobs) }
-    }
     private var sidebarItem: NSSplitViewItem?
     private var inspectorItem: NSSplitViewItem!
     private var workspaceController: PilotWorkspaceViewController?
+    private let streamDemandID = UUID()
+    private var requestedTerminalPanes: Set<UUID> = []
     private var workspaceControllers: [UUID: PilotWorkspaceViewController] = [:]
     private var globalControllers: [SidebarSelection: NSViewController] = [:]
     private var inspectorController: NSViewController?
@@ -121,6 +125,7 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
     private static let drawInactiveImage = NSImage(systemSymbolName: "pencil.tip.crop.circle", accessibilityDescription: "Annotate")
     private static let drawActiveImage = NSImage(systemSymbolName: "pencil.tip.crop.circle.fill", accessibilityDescription: "Annotate")
     private var launcher: WorkspacePaneLauncher?
+    private var focusHistory = PaneFocusHistory()
     private var windowVisible = false
 
     var selectedWorkspace: Workspace? {
@@ -272,14 +277,24 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
         let ids = Set(workspaces.flatMap { $0.panes.map(\.id) })
         paneCache.prepareToClose(ids: ids) { [weak self] allowed in
             guard let self else { return }
-            self.closePending = false
-            if allowed { self.closeApproved = true; DispatchQueue.main.async { sender.performClose(nil) } }
+            guard allowed else { self.closePending = false; return }
+            Task { @MainActor in
+                let panes = workspaces.flatMap(\.panes).filter { ids.contains($0.id) }
+                let details = self.surface == .main ? TerminalCloseConfirmation.fleetDetails(store: .shared) : []
+                let approved = await TerminalCloseConfirmation.approved(panes: panes, extraDetails: details, verb: "Close Window")
+                self.closePending = false
+                if approved && self.paneCache.validateCloseReadiness(ids: ids) {
+                    self.closeApproved = true
+                    sender.performClose(nil)
+                }
+            }
         }
         return false
     }
 
     func windowWillClose(_ notification: Notification) {
         windowVisible = false
+        updateTerminalDemand([])
         setDrawingActive(false)
         observedGeneration += 1
         workspaceController?.deactivate()
@@ -299,6 +314,16 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
         focusSelectedPane()
     }
 
+    private func updateTerminalDemand(_ panes: Set<UUID>) {
+        let provider = TerminalSessionProvider.shared
+        provider.updateWindowDemand(panes, for: streamDemandID)
+        for id in panes.symmetricDifference(requestedTerminalPanes) {
+            let controller = paneCache.existingController(for: id) as? DroneTerminalViewController
+            controller?.updateStreamDemand(provider.wantsRemoteStream(for: id))
+        }
+        requestedTerminalPanes = panes
+    }
+
     func refresh() {
         guard !isRefreshing else { return }
         isRefreshing = true
@@ -313,8 +338,18 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
         // rather than a fetch of every Pane record, defines session ownership.
         let mountedWorkspaces = extensionController.mountedWorkspaces.map(\.workspace)
         let liveWorkspaces = sources + mountedWorkspaces
-        paneCache.retainOnly(Set(liveWorkspaces.flatMap { $0.panes.map(\.id) }))
+        let livePaneIDs = Set(liveWorkspaces.flatMap { $0.panes.map(\.id) })
+        paneCache.retainOnly(livePaneIDs)
+        focusHistory.prune(keeping: livePaneIDs)
+        if let pane = selectedPane, !pane.isCollapsed { focusHistory.visit(pane.id) }
         let presentedWorkspaces = surface == .main ? sources : mountedWorkspaces
+        let streamPanes: Set<UUID>
+        if windowVisible, let selected = selectedWorkspace,
+           let index = presentedWorkspaces.firstIndex(where: { $0.id == selected.id }) {
+            let neighbors = presentedWorkspaces[max(0, index - 1)...min(presentedWorkspaces.count - 1, index + 1)]
+            streamPanes = Set(neighbors.flatMap { $0.panes.filter { !$0.isCollapsed && $0.terminalDestination.kind == .drone }.map(\.id) })
+        } else { streamPanes = [] }
+        updateTerminalDemand(streamPanes)
         let presentedWorkspaceIDs = Set(presentedWorkspaces.map(\.id))
         for id in workspaceControllers.keys.filter({ !presentedWorkspaceIDs.contains($0) }) {
             guard let stale = workspaceControllers.removeValue(forKey: id) else { continue }
@@ -389,7 +424,7 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
         let generation = observedGeneration
         withObservationTracking {
             _ = store.changeCount; _ = store.selectedWorkspaceID
-            _ = store.isNotesMode; _ = store.isRemoteDesktopMode; _ = store.isDockerMode; _ = store.isAgenticUseMode; _ = store.isRunnersMode; _ = store.isMockupsMode
+            _ = store.isNotesMode; _ = store.isRemoteDesktopMode; _ = store.isDockerMode; _ = store.isAgenticUseMode; _ = store.isRunnersMode; _ = store.isMockupsMode; _ = store.isActivityMode
             _ = extensionController.selectedSourceID
             _ = PilotUIZoomController.shared.factor
             for workspace in store.workspaces + extensionController.mountedWorkspaces.map(\.workspace) {
@@ -466,7 +501,7 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
         guard let workspace = pane.workspace, workspace.canClosePane(pane) else { return }
         paneCache.prepareToClose(ids: [pane.id]) { [weak self, weak pane, weak workspace] allowed in
             guard allowed, let self, let pane, let workspace, workspace.panes.contains(where: { $0 === pane }) else { return }
-            workspace.requestClosePane(pane) { [weak self] in
+            workspace.requestClosePane(pane, undoStack: closedPaneUndo) { [weak self] in
                 self?.paneCache.validateCloseReadiness(ids: [pane.id]) ?? false
             }
             self.scheduleRefresh()
@@ -560,6 +595,20 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
         }
         overlay.view.frame = frame.bounds
     }
+    func movePaneFocus(forward: Bool) {
+        let workspaces = surface == .main ? store.workspaces.map { (sourceID: $0.id, workspace: $0) }
+            : extensionController.mountedWorkspaces
+        focusHistory.prune(keeping: Set(workspaces.flatMap { $0.workspace.panes.map(\.id) }))
+        guard let target = focusHistory.move(forward: forward) else { return }
+        for entry in workspaces {
+            guard let pane = entry.workspace.panes.first(where: { $0.id == target }) else { continue }
+            if pane.isCollapsed { entry.workspace.expandPane(pane) }
+            entry.workspace.selectedPaneID = pane.id
+            select(.workspace(entry.sourceID))
+            return
+        }
+    }
+
     func focusSelectedPane() { workspaceController?.focusSelectedPane() }
     func cyclePane(by delta: Int) {
         guard let workspace = selectedWorkspace else { return }
@@ -978,6 +1027,7 @@ private final class PilotStatusBar: NSView {
         shellPin(stack, to: surface.content)
     }
     private func statusController(_ item: PilotConnectionStatus) -> NSViewController {
+        if let fleet = item.fleet { return DroneFleetStatusPopover(store: fleet) }
         let controller = NSViewController()
         let stack = shellStack([shellLabel(item.name), shellLabel(item.isConnected ? "Connected" : "Not connected", secondary: true), shellLabel(item.detail ?? "", secondary: true)])
         stack.edgeInsets = NSEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)

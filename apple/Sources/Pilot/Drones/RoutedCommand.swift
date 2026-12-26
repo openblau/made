@@ -111,7 +111,7 @@ enum RoutedCommandRelay {
     /// Returns the command's `X` record, or nil when the program here went
     /// away first, which stops the command.
     static func run(
-        _ pipe: DronePipe, _ file: RoutedCommandFile, from position: RoutedCommandPosition, typed: Data, client: DroneTerminalBridge
+        _ pipe: DronePipe, _ file: RoutedCommandFile, from position: RoutedCommandPosition, typed: Data, client: DroneSocketBridge
     ) async throws -> Data? {
         let start = file.value
         let keys = Task {
@@ -179,7 +179,7 @@ enum RoutedCommandRelay {
     /// Sends one piece at a time and confirms it, so a command that returns
     /// knows which keys to send again. Reading is also how its end is noticed.
     private static func passKeys(
-        _ pipe: DronePipe, _ file: RoutedCommandFile, from position: RoutedCommandPosition, typed: Data, client: DroneTerminalBridge
+        _ pipe: DronePipe, _ file: RoutedCommandFile, from position: RoutedCommandPosition, typed: Data, client: DroneSocketBridge
     ) async throws {
         let command = file.value
         var next = position.confirmed == command.inputEnd ? command.inputEnd : command.inputStart
@@ -208,7 +208,7 @@ enum RoutedCommandRelay {
         }
     }
 
-    static func send(_ kind: String, _ data: Data, to client: DroneTerminalBridge) async {
+    static func send(_ kind: String, _ data: Data, to client: DroneSocketBridge) async {
         _ = await client.writeAll(Data(kind.utf8) + length(data.count) + data)
     }
 

@@ -21,13 +21,13 @@ actor DroneWorkerService {
     let secretStore: DroneKeychainSecretStore
     let syncEngine: DroneWorkspaceSyncEngine
     private let harvestManager: DroneHarvestManager
-    private let benchmarkResponder = DroneBenchmarkResponder()
+    let benchmarkResponder = DroneBenchmarkResponder()
     let activeScrubbers = DroneActiveSecretScrubberRegistry()
     let agentJobOwners = DroneAgentJobOwnerRegistry()
     let recoveryCatalog: DroneAgentRecoveryCatalog?
     let agentSessionManager: DroneAgentSessionManager?
     private let requireSyncBeforeCreate: Bool
-    private let benchmarkCacheURL: URL?
+    let benchmarkCacheURL: URL?
 
     private var eventQueue: DroneWorkerEventQueue?
     let eventBus = DroneEventBus()
@@ -37,6 +37,7 @@ actor DroneWorkerService {
     private var lastHealthProbe: (time: ContinuousClock.Instant, paired: Bool)?
     var storageHealthy: Bool
     var stopping = false
+    private var drainingForStop = false
     var revokedControllers = Set<UUID>()
     private(set) var permissionCeiling: DroneControllerPermissions
     private let grantStore: DroneControllerGrantStore
@@ -59,7 +60,7 @@ actor DroneWorkerService {
 
     private var syncManagedWorkspaces = Set<String>()
     var machineHeartbeatTask: Task<Void, Never>?
-    private var latestBenchmarkSummary: DroneControlBenchmarkSummary?
+    var latestBenchmarkSummary: DroneControlBenchmarkSummary?
 
     struct AgentCreateKey: Hashable { let controllerID: UUID; let idempotencyKey: String }
     struct AgentCreateEntry { let body: DroneCreateBody; let sessionID: DroneSessionID; let storedAt: TimeInterval }
@@ -227,6 +228,7 @@ actor DroneWorkerService {
             tmux: resolvedAgentTmux, scrubberRegistry: activeScrubbers, resumeHooks: resumeStore?.hooks(scrubbers: scrubbers, audit: onAudit)
         )
         var advertised = DroneProtocol.supportedCapabilities
+        if terminals.backendMode == .legacyTmux { advertised.removeAll { $0 == DroneProtocol.terminalV2Capability } }
         if resumeStore == nil { advertised.removeAll { $0 == "programResume.v1" } }
         if permissions.contains(.agent), agentSessionManager != nil {
             advertised.append(DroneProtocol.agentCapability)
@@ -324,6 +326,7 @@ actor DroneWorkerService {
             try grantStore.save(controllerGrants, followers: ceilingFollowers)
         } catch { storageHealthy = false; onAudit?("grants.storageFailed") }
         onAudit?("controller.grants.revoked")
+        if revoked.contains(.terminal) { await reapParkedTerminals(controllerID) }
         await disconnectRevokedPermissions(controllerID: controllerID, removed: revoked, operations: affected)
     }
 
@@ -377,7 +380,7 @@ actor DroneWorkerService {
             guard let controller = request.controllerID else { throw DroneWorkerError.invalidArguments }
             let revokedCount = try await revokeController(controller, revokeSecrets: request.revokeSecrets ?? false)
             return OwnerControlResult(revokedSecretCount: revokedCount)
-        case "drain": _ = drain(); return OwnerControlResult()
+        case "drain", "drain-stop": _ = drain(forStop: request.command == "drain-stop"); return OwnerControlResult()
         case "resume": _ = resume(); return OwnerControlResult()
         default: throw DroneWorkerError.invalidArguments
         }
@@ -385,20 +388,22 @@ actor DroneWorkerService {
 
     func benchmarkSummary() -> DroneControlBenchmarkSummary? { latestBenchmarkSummary }
 
-    func runLocalBenchmark(bytes: Int? = nil) async throws -> DroneControlBenchmarkSummary {
-        let probeBytes = bytes ?? (4 * 1_024 * 1_024)
-        let responder = benchmarkResponder
-        let result = try await DroneThroughputBenchmarker(probeByteCount: probeBytes).run(probeBytes: probeBytes) {
-            try await responder.handle($0)
-        }
-        let summary = DroneControlBenchmarkSummary(
-            latencyMs: result.latencyMs, throughputMbps: result.throughputMbps,
-            linkClass: result.linkClass.rawValue, measuredAt: result.measuredAt,
-            expiresAt: result.expiresAt, probeBytes: probeBytes
-        )
-        latestBenchmarkSummary = summary
-        if let cacheURL = benchmarkCacheURL { Self.saveBenchmarkSummary(summary, to: cacheURL) }
-        return summary
+    @discardableResult
+    func drain(forStop: Bool = false) -> DroneMachineStateSnapshot {
+        drainingForStop = forStop
+        let snapshot = machineGate.drain(); onAudit?("machine.draining"); broadcastMachineHeartbeat(); return snapshot
+    }
+
+    func announceRestart() async throws {
+        guard machineGate.isDrainRequested else { throw DroneWorkerError.invalidArguments }
+        let hint = currentMachineHeartbeatEnvelope(restarting: true)
+        for connection in Array(pairings.keys) { try? await send(hint, on: connection) }
+    }
+
+    @discardableResult
+    func resume() -> DroneMachineStateSnapshot {
+        drainingForStop = false
+        let snapshot = machineGate.resume(); onAudit?("machine.resumed"); broadcastMachineHeartbeat(); return snapshot
     }
 
     func healthSnapshot(allowCachedProbe: Bool = false) async -> DroneWorkerHealthSnapshot {
@@ -499,6 +504,7 @@ actor DroneWorkerService {
     func revokeController(_ controllerID: UUID, revokeSecrets: Bool = false) async throws -> Int {
         defer { lastHealthProbe = nil }
         revokedControllers.insert(controllerID)
+        await reapParkedTerminals(controllerID)
         trustedControllerGrants.removeValue(forKey: controllerID)
         if let trustedControllerStore {
             do {
@@ -582,6 +588,7 @@ actor DroneWorkerService {
     func start(port: UInt16 = 0, bonjourInstanceID: String, bonjourMetadata: DroneBonjourMetadata = .empty) async {
         do { try await uploads.recoverInterruptedWrites() } catch { onAudit?("uploads.stagingRecoveryFailed") }
         configureStatusSinks(terminals, agentSessionManager)
+        await terminals.recoverParkedSessions()
         await adoptDetachedAgents()
         guard !stopping else { return }
         listenerReady = false; listeningPort = nil
@@ -796,6 +803,7 @@ private extension DroneWorkerService {
                 try await handleTool(envelope, connectionID: connectionID, pairingID: pairingID); return
             }
             if envelope.kind == .create {
+                guard !drainingForStop else { throw DroneJobError.droneDraining }
                 guard case .create(let body) = envelope.body, let key = envelope.idempotencyKey else {
                     throw DroneProtocolError.malformedMessage
                 }
@@ -867,16 +875,7 @@ private extension DroneWorkerService {
     func handleTerminalSessionEnvelope(_ envelope: DroneEnvelope, connectionID: DroneConnectionID, pairingID: UUID) async throws {
         switch envelope.kind {
         case .attach, .reconnect:
-            guard let sessionID = envelope.sessionID, case .attach(let body) = envelope.body else { throw DroneProtocolError.malformedMessage }
-            outputPumps.cancel(connectionID: connectionID, sessionID: sessionID)
-            _ = try await terminals.attach(
-                sessionID, pairingID: pairingID, connectionID: connectionID.rawValue,
-                after: DroneTerminalCursor(sequence: body.afterSequence, offset: body.afterOffset)
-            )
-            let status: DroneEnvelope.Body = negotiatedCapabilities[connectionID]?.contains("status.v1") == true
-                ? .programStatus(try await terminals.statusSnapshot(sessionID, pairingID: pairingID)) : .empty
-            try await send(DroneEnvelope(kind: envelope.kind == .attach ? .attached : .reconnected, requestID: envelope.requestID, sessionID: sessionID, body: status), on: connectionID)
-            startOutputPump(connectionID: connectionID, sessionID: sessionID, pairingID: pairingID)
+            try await attachTerminal(envelope, connectionID: connectionID, pairingID: pairingID)
         case .input:
             guard let sessionID = envelope.sessionID, case .input(let body) = envelope.body, body.isFinal != true else { throw DroneProtocolError.malformedMessage }
             try await terminals.input(body.data, sessionID: sessionID, pairingID: pairingID, connectionID: connectionID.rawValue)
@@ -894,12 +893,8 @@ private extension DroneWorkerService {
             try await terminals.detach(sessionID, pairingID: pairingID, connectionID: connectionID.rawValue)
             outputPumps.cancel(connectionID: connectionID, sessionID: sessionID)
             try await send(DroneEnvelope(kind: .detached, requestID: envelope.requestID, sessionID: sessionID), on: connectionID)
-        case .close:
-            guard let sessionID = envelope.sessionID else { throw DroneProtocolError.malformedMessage }
-            try await terminals.close(sessionID, pairingID: pairingID, connectionID: connectionID.rawValue)
-            await uploads.retire(pairing: pairingID, session: sessionID.rawValue)
-            outputPumps.cancel(connectionID: connectionID, sessionID: sessionID)
-            try await send(DroneEnvelope(kind: .closed, requestID: envelope.requestID, sessionID: sessionID), on: connectionID)
+        case .close, .undoClose:
+            try await closeOrRestoreTerminal(envelope, pairing: pairingID, connection: connectionID)
         case .cancel:
             guard let sessionID = envelope.sessionID else { throw DroneProtocolError.malformedMessage }
             try await terminals.interrupt(sessionID, pairingID: pairingID, connectionID: connectionID.rawValue)
@@ -1217,6 +1212,7 @@ extension DroneWorkerService {
             _ = await finalizeAgentSessionIfNeeded(sessionID: sessionID, terminalState: snapshot.state)
             try await send(DroneEnvelope(kind: .cancelled, requestID: envelope.requestID, sessionID: sessionID), on: connectionID)
         case .close:
+            if case .close(let body) = envelope.body, body.grace > 0 { throw DroneProtocolError.invalidState }
             outputPumps.cancel(connectionID: connectionID, sessionID: sessionID)
             agentSessions[sessionID]?.monitorTask?.cancel()
             try await agentManager.close(jobId: session.jobId, controllerID: pairingID)
@@ -1483,7 +1479,7 @@ private extension DroneWorkerService {
             try? await previous?.value
             try Task.checkCancellation()
             try await terminals.resize(
-                columns: body.columns, rows: body.rows,
+                columns: body.columns, rows: body.rows, pixelWidth: body.pixelWidth, pixelHeight: body.pixelHeight,
                 sessionID: sessionID, pairingID: pairingID, connectionID: connectionID.rawValue
             )
             try Task.checkCancellation()

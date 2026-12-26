@@ -284,6 +284,10 @@ final class TerminalSessionTests: XCTestCase {
             TerminalSessionProvider.shared.invalidate(paneID: id, session: pane.terminalSession)
         }
         let actions = TerminalFastCommandToolbarActions(pane: pane)
+        // In Pilot the pane strip owns the action target for the life of its button.
+        defer { withExtendedLifetime(actions) {} }
+        var stage = "waiting for button action"
+        actions.onRunStage = { stage = $0 }
         actions.orientation = .vertical
         actions.usesGlassCircles = true
         let play = try XCTUnwrap(actions.subviews.first { $0.accessibilityIdentifier() == "terminal.fast-command.play" } as? NSButton)
@@ -304,7 +308,9 @@ final class TerminalSessionTests: XCTestCase {
             process.waitUntilExit()
             let fields = output.trimmingCharacters(in: .whitespacesAndNewlines).components(separatedBy: "|")
             let cwdMatches = fields.last.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath() == root.resolvingSymlinksInPath() } ?? false
-            return "Play didn't start the saved command (tmux=\(process.terminationStatus), foreground=\(fields.first ?? ""), cwdMatches=\(cwdMatches), marker=\(runs() != nil), enabled=\(play.isEnabled))"
+            let exists = (try? Self.runTmux(tmux, ["has-session", "-t", "=\(name)"])) == 0
+            let saved = TerminalFastCommandStore.executableCommand(for: id) == command
+            return "Play didn't start the saved command (stage=\(stage), exists=\(exists), saved=\(saved), tmux=\(process.terminationStatus), foreground=\(fields.first ?? ""), cwdMatches=\(cwdMatches), marker=\(runs() != nil), enabled=\(play.isEnabled))"
         }
         play.performClick(nil)
         try await waitForNativeTerminal(timeout: .seconds(30), message: startFailure()) {
@@ -537,7 +543,8 @@ final class TerminalSessionTests: XCTestCase {
         let expectedWireBytes = UInt64(chunk0.count + chunk1.count + chunk2.count + chunk3.count)
         XCTAssertEqual(session.resumeState.cursor, DroneTerminalCursor(sequence: 4, offset: expectedWireBytes))
         XCTAssertEqual(session.visibleContents(), "\u{1B}[32mok✓\u{1B}[0m")
-        XCTAssertEqual(rawCollected.data, Data("\u{1B}[32mok✓\u{1B}[0m".utf8))
+        let expectedDisplay = Data("\u{1B}[32mok✓\u{1B}[0m".utf8)
+        try await waitForNativeTerminal { rawCollected.data == expectedDisplay }
     }
 }
 

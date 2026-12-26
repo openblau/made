@@ -1,5 +1,20 @@
 import AppKit
 
+extension DroneConnectionState {
+    var pickerNote: String? {
+        switch self {
+        case .paused: "Paused"
+        case .connecting: "Connecting…"
+        case .unauthorized, .pairing: "Needs approval"
+        case .incompatible: "Incompatible"
+        case .offline(_, .some): "Reconnecting…"
+        case .busy: "Busy"
+        case .forgetting: "Forgetting…"
+        case .offline, .connected: nil
+        }
+    }
+}
+
 /// What the Run On list shows, apart from how it is drawn.
 struct DroneRunTargetList: Equatable {
     struct Row: Equatable {
@@ -54,7 +69,7 @@ extension DroneRunTargetList {
             default: nil
             }
             return Row(target: .drone(drone.id), title: drone.name,
-                       note: drone.isConnected ? note : nil, jobs: drone.isConnected ? drone.jobs : nil,
+                       note: drone.isConnected ? note : drone.unavailableReason, jobs: drone.isConnected ? drone.jobs : nil,
                        isCurrent: current == .drone(drone.id), isEnabled: drone.isConnected && drone.status != .draining)
         }
         sections = [
@@ -101,8 +116,7 @@ final class DroneRunTargetPicker: NSViewController, NSSearchFieldDelegate {
     }
     private var shown: DroneRunTargetList?
     private var showingCancelTransfer = false
-    private var updates: Task<Void, Never>?
-    private var transferObserver: (any NSObjectProtocol)?
+    private let observation = NativeSettingsObservation()
 
     private let scale = CGFloat(PilotUIZoomController.shared.factor)
     private var width: CGFloat { 280 * scale }
@@ -183,27 +197,12 @@ final class DroneRunTargetPicker: NSViewController, NSSearchFieldDelegate {
     override func viewDidAppear() {
         super.viewDidAppear()
         view.window?.makeFirstResponder(field)
-        transferObserver = NotificationCenter.default.addObserver(
-            forName: .droneCopyProgressDidChange, object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refresh() }
-        }
-        // Job counts change while the list is open.
-        updates = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
-                guard !Task.isCancelled else { return }
-                self?.refresh()
-            }
-        }
+        observation.start { [weak self] in self?.refresh() }
     }
 
     override func viewWillDisappear() {
         super.viewWillDisappear()
-        updates?.cancel()
-        updates = nil
-        transferObserver.map(NotificationCenter.default.removeObserver)
-        transferObserver = nil
+        observation.stop()
     }
 
     // MARK: Content

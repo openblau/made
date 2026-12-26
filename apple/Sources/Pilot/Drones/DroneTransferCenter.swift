@@ -113,6 +113,13 @@ final class DroneTransferCenter {
         if active.removeValue(forKey: id) != nil { notify() }
     }
 
+    func activeCount(droneID: UUID?, folder: String?) -> Int {
+        active.values.count { entry in
+            (droneID == nil || droneID == entry.id.droneID) &&
+                (folder.map { $0 == entry.root || $0.hasPrefix(entry.root + "/") } ?? true)
+        }
+    }
+
     func entry(droneID: UUID?, folder: String?) -> Entry? {
         guard let droneID, let folder else { return nil }
         return active.values.filter {

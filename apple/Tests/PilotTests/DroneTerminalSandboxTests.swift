@@ -331,9 +331,9 @@ struct DroneTerminalSandboxTests {
         }
     }
 
-    @Test("Sanitized DroneTerminalBridge strips hostile escapes over Unix socket across split writes")
+    @Test("Sanitized DroneSocketBridge strips hostile escapes over Unix socket across split writes")
     func sanitizedBridgeFiltersHostileEscapesOverSocket() async throws {
-        let bridge = try DroneTerminalBridge(outputSanitizer: DroneTerminalOutputSanitizer())
+        let bridge = try DroneSocketBridge(outputSanitizer: DroneTerminalOutputSanitizer())
         defer { bridge.close() }
 
         let client = Process()
@@ -513,11 +513,11 @@ struct DroneTerminalSandboxTests {
     @MainActor
     @Test("Live remote Ghostty surface suppresses OSC 52 read, OSC 7 CWD, and terminal query replies")
     func liveRemoteSurfaceBlocksOSC52ReadOSC7AndQueries() async throws {
-        guard MTLCreateSystemDefaultDevice() != nil, let app = GhosttyRuntime.shared.app else { return }
+        guard MTLCreateSystemDefaultDevice() != nil, let app = GhosttyRuntime.shared.remoteApp else { return }
 
-        let bridge = try DroneTerminalBridge(outputSanitizer: DroneTerminalOutputSanitizer())
+        let bridge = try DroneSocketBridge(outputSanitizer: DroneTerminalOutputSanitizer())
         let pane = Pane(kind: .terminal, terminalDestination: .drone(droneID: UUID(), name: "mini"))
-        let view = GhosttyMetalView(app: app, pane: pane, remoteCommand: bridge.command)
+        let view = GhosttyMetalView(app: app, pane: pane, remoteSocket: bridge.path)
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 640, height: 320),
             styleMask: [.titled],

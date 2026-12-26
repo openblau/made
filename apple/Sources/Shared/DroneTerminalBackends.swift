@@ -164,6 +164,8 @@ struct DroneTerminalSessionLaunchSpec: Sendable {
     let environment: [String: String]
     let columns: UInt16
     let rows: UInt16
+    var pixelWidth: UInt16?
+    var pixelHeight: UInt16?
 }
 
 struct DroneTerminalActivitySample: Equatable, Sendable {
@@ -185,6 +187,8 @@ protocol DroneTerminalBackend: Sendable {
         sessionName: String,
         columns: UInt16,
         rows: UInt16,
+        pixelWidth: UInt16,
+        pixelHeight: UInt16,
         environment: [String: String]
     ) async throws
 
@@ -360,7 +364,9 @@ struct DroneRawPTYBackend: DroneTerminalBackend {
                 argv0: "-\(shellName)",
                 environment: launchEnv,
                 columns: spec.columns,
-                rows: spec.rows
+                rows: spec.rows,
+                pixelWidth: spec.pixelWidth ?? 0,
+                pixelHeight: spec.pixelHeight ?? 0
             )
         }
     }
@@ -370,9 +376,11 @@ struct DroneRawPTYBackend: DroneTerminalBackend {
         sessionName _: String,
         columns: UInt16,
         rows: UInt16,
+        pixelWidth: UInt16,
+        pixelHeight: UInt16,
         environment _: [String: String]
     ) async throws {
-        try pty.resize(columns: columns, rows: rows)
+        try pty.resize(columns: columns, rows: rows, pixelWidth: pixelWidth, pixelHeight: pixelHeight)
     }
 
     func activity(
@@ -487,9 +495,11 @@ struct DroneTmuxBackend: DroneTerminalBackend {
         sessionName: String,
         columns: UInt16,
         rows: UInt16,
+        pixelWidth: UInt16,
+        pixelHeight: UInt16,
         environment: [String: String]
     ) async throws {
-        try pty.resize(columns: columns, rows: rows)
+        try pty.resize(columns: columns, rows: rows, pixelWidth: pixelWidth, pixelHeight: pixelHeight)
         let tmux = self.tmux
         try await DroneProcessWorkerPool.io.runAsync {
             try tmux.resize(
@@ -693,7 +703,66 @@ extension DroneTerminalEngine {
     }
 }
 
-struct DroneTerminalCatalog: Codable {
+extension DroneTerminalEngine {
+    struct Attachment {
+        let pairingID: UUID
+        let connectionID: UUID
+    }
+
+    final class Session {
+        var record: Record
+        var buffer: DroneTerminalOutputBuffer
+        var statuses = DroneOSCInterceptor()
+        var resumeVerifier: DroneProgramResumeVerifier?
+        var resumeRegistration: DronePTYProgramResume?
+        var resumeHandoff: DroneResumeHandoff?
+        var pendingStatus: Task<Void, Never>?
+        var vtTracker: DroneVTScreenTracker
+        let outputTap: (any DronePTYOutputTap)?
+        let isSimulated: Bool
+        var pty: DronePTY?
+        var startingPTY: Task<Void, Error>?
+        var streamTask: Task<Void, Never>?
+        var undoTimer: Task<Void, Never>?
+        var recentUndoDeadline: Date?
+        var deadlineTask: Task<Void, Never>?
+        var idleCompactionTask: Task<Void, Never>?
+        var attachment: Attachment?
+        var lostAttachment: (connection: UUID, expires: ContinuousClock.Instant)?
+        var acknowledgedCursor: DroneTerminalCursor
+        var attachBaselineCursor: DroneTerminalCursor
+        var sentCursor: DroneTerminalCursor
+        var requiresResynchronization: Bool
+        var isBackpressured = false
+        var inputBucket: DroneInputTokenBucket
+
+        init(
+            record: Record,
+            configuration: DroneTerminalConfiguration,
+            recovered: Bool,
+            outputTap: (any DronePTYOutputTap)? = nil,
+            isSimulated: Bool = false
+        ) {
+            self.record = record
+            self.outputTap = outputTap
+            self.isSimulated = isSimulated
+            buffer = DroneTerminalOutputBuffer(
+                baseCursor: record.cursor,
+                maximumBytes: configuration.maximumScrollbackBytes,
+                maximumRecords: configuration.maximumScrollbackRecords
+            )
+            vtTracker = DroneVTScreenTracker(columns: record.columns, rows: record.rows)
+            acknowledgedCursor = record.cursor
+            attachBaselineCursor = record.cursor
+            sentCursor = record.cursor
+            requiresResynchronization = recovered
+            inputBucket = DroneInputTokenBucket(
+                ratePerSecond: configuration.maximumInputsPerSecond,
+                burstCapacity: configuration.maximumInputBurst
+            )
+        }
+    }
+
     struct Record: Codable {
         let sessionID: DroneSessionID
         let pairingID: UUID
@@ -705,6 +774,7 @@ struct DroneTerminalCatalog: Codable {
         var cursor: DroneTerminalCursor
         let createdAt: Date
         var closedAt: Date?
+        var undoUntil: Date?
         var exited: Bool
         var lastOutputTimestamp: Double?
         var backendMode: DroneTerminalBackendMode?
@@ -721,16 +791,16 @@ struct DroneTerminalCatalog: Codable {
         let storedAt: Date
     }
 
-    /// The catalog layout this build reads and writes. A catalog without a
-    /// version predates versioning and uses layout 1. Future layouts prevent startup.
-    static let currentSchemaVersion = 1
+    struct Catalog: Codable {
+        /// The catalog layout this build reads and writes. A catalog without a
+        /// version predates versioning and uses layout 1. Future layouts prevent startup.
+        static let currentSchemaVersion = 1
 
-    var records: [Record] = []
-    var creates: [CreateRecord] = []
-    var schemaVersion: Int? = DroneTerminalCatalog.currentSchemaVersion
-}
+        var records: [Record] = []
+        var creates: [CreateRecord] = []
+        var schemaVersion: Int? = Catalog.currentSchemaVersion
+    }
 
-extension DroneTerminalEngine {
     static func tmuxName(for sessionID: DroneSessionID) -> String {
         "drone-\(sessionID.rawValue.uuidString.lowercased())"
     }

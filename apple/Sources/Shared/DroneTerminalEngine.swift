@@ -2,67 +2,6 @@
 import Foundation
 
 actor DroneTerminalEngine: DroneTerminalServicing {
-    fileprivate struct Attachment {
-        let pairingID: UUID
-        let connectionID: UUID
-    }
-
-    typealias Catalog = DroneTerminalCatalog
-    typealias Record = DroneTerminalCatalog.Record
-    typealias CreateRecord = DroneTerminalCatalog.CreateRecord
-
-    fileprivate final class Session {
-        var record: Record
-        var buffer: DroneTerminalOutputBuffer
-        var statuses = DroneOSCInterceptor()
-        var resumeVerifier: DroneProgramResumeVerifier?
-        var resumeRegistration: DronePTYProgramResume?
-        var resumeHandoff: DroneResumeHandoff?
-        var pendingStatus: Task<Void, Never>?
-        var vtTracker: DroneVTScreenTracker
-        let outputTap: (any DronePTYOutputTap)?
-        let isSimulated: Bool
-        var pty: DronePTY?
-        var startingPTY: Task<Void, Error>?
-        var streamTask: Task<Void, Never>?
-        var deadlineTask: Task<Void, Never>?
-        var idleCompactionTask: Task<Void, Never>?
-        var attachment: Attachment?
-        var lostAttachment: (connection: UUID, expires: ContinuousClock.Instant)?
-        var acknowledgedCursor: DroneTerminalCursor
-        var attachBaselineCursor: DroneTerminalCursor
-        var sentCursor: DroneTerminalCursor
-        var requiresResynchronization: Bool
-        var isBackpressured = false
-        var inputBucket: DroneInputTokenBucket
-
-        init(
-            record: Record,
-            configuration: DroneTerminalConfiguration,
-            recovered: Bool,
-            outputTap: (any DronePTYOutputTap)? = nil,
-            isSimulated: Bool = false
-        ) {
-            self.record = record
-            self.outputTap = outputTap
-            self.isSimulated = isSimulated
-            buffer = DroneTerminalOutputBuffer(
-                baseCursor: record.cursor,
-                maximumBytes: configuration.maximumScrollbackBytes,
-                maximumRecords: configuration.maximumScrollbackRecords
-            )
-            vtTracker = DroneVTScreenTracker(columns: record.columns, rows: record.rows)
-            acknowledgedCursor = record.cursor
-            attachBaselineCursor = record.cursor
-            sentCursor = record.cursor
-            requiresResynchronization = recovered
-            inputBucket = DroneInputTokenBucket(
-                ratePerSecond: configuration.maximumInputsPerSecond,
-                burstCapacity: configuration.maximumInputBurst
-            )
-        }
-    }
-
     private let configuration: DroneTerminalConfiguration
     private let releaseDirectory: URL?
     private let workspaces: [UUID: URL]
@@ -205,7 +144,9 @@ actor DroneTerminalEngine: DroneTerminalServicing {
             workspaceID: body.workspaceID,
             environment: [:],
             columns: body.columns,
-            rows: body.rows
+            rows: body.rows,
+            pixelWidth: body.pixelWidth,
+            pixelHeight: body.pixelHeight
         )
         guard reserveCatalogSpace(
             Self.recordFootprintBytes + Self.environmentFootprint(body.environment)
@@ -260,7 +201,9 @@ actor DroneTerminalEngine: DroneTerminalServicing {
             workingDirectory: directory.path,
             environment: environment,
             columns: body.columns,
-            rows: body.rows
+            rows: body.rows,
+            pixelWidth: body.pixelWidth,
+            pixelHeight: body.pixelHeight
         )
         do {
             try await persistImmediate()
@@ -483,9 +426,16 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         if !session.isBackpressured { session.pty?.resumeReading() }
     }
 
+    func resize(columns: UInt16, rows: UInt16, sessionID: DroneSessionID, pairingID: UUID, connectionID: UUID) async throws {
+        try await resize(columns: columns, rows: rows, pixelWidth: nil, pixelHeight: nil,
+                         sessionID: sessionID, pairingID: pairingID, connectionID: connectionID)
+    }
+
     func resize(
         columns: UInt16,
         rows: UInt16,
+        pixelWidth: UInt16?,
+        pixelHeight: UInt16?,
         sessionID: DroneSessionID,
         pairingID: UUID,
         connectionID: UUID
@@ -507,6 +457,8 @@ actor DroneTerminalEngine: DroneTerminalServicing {
             sessionName: sessionName,
             columns: columns,
             rows: rows,
+            pixelWidth: pixelWidth ?? 0,
+            pixelHeight: pixelHeight ?? 0,
             environment: environment
         )
         guard let current = sessions[sessionID], current.record.closedAt == nil else { return }
@@ -670,6 +622,75 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         return DroneWorkingDirectoryBody(path: path)
     }
 
+    func park(_ id: DroneSessionID, pairing: UUID, connection: UUID, seconds: UInt16) async throws {
+        guard seconds > 0, let session = sessions[id], session.record.pairingID == pairing,
+              session.record.closedAt == nil, !session.record.exited else { throw DroneTerminalError.invalidSession }
+        if let attachment = session.attachment, attachment.connectionID != connection { throw DroneTerminalError.unauthorized }
+        if session.record.undoUntil == nil {
+            session.recentUndoDeadline = nil
+            session.record.undoUntil = Date().addingTimeInterval(Double(min(600, seconds)))
+            session.attachment = nil
+            session.lostAttachment = nil
+            cancelIdleCompaction(for: session)
+            wakeOutputWaiters(for: id)
+            scheduleUndoExpiry(session)
+        }
+        try await persistImmediate()
+    }
+
+    func undoClose(_ id: DroneSessionID, pairing: UUID) async throws {
+        guard let session = sessions[id], session.record.pairingID == pairing,
+              session.record.closedAt == nil, !session.record.exited else { throw DroneTerminalError.invalidState }
+        guard let deadline = session.record.undoUntil else {
+            guard session.recentUndoDeadline.map({ $0 > Date() }) == true else { throw DroneTerminalError.invalidState }
+            return
+        }
+        guard deadline > Date() else { throw DroneTerminalError.invalidState }
+        session.recentUndoDeadline = deadline
+        session.undoTimer?.cancel()
+        session.undoTimer = nil
+        session.record.undoUntil = nil
+        do { try await persistImmediate() } catch {
+            if session.attachment == nil, session.record.closedAt == nil, session.record.undoUntil == nil {
+                session.recentUndoDeadline = nil
+                session.record.undoUntil = deadline
+                scheduleUndoExpiry(session)
+            }
+            throw error
+        }
+    }
+
+    func recoverParkedSessions() async {
+        for session in Array(sessions.values) where session.record.undoUntil != nil {
+            // A raw PTY belonged to the previous daemon process. Only tmux survives a restart.
+            guard let deadline = session.record.undoUntil else { continue }
+            if session.record.backendMode != .legacyTmux || deadline <= Date() {
+                try? await close(session.record.sessionID, pairingID: session.record.pairingID)
+            } else { scheduleUndoExpiry(session) }
+        }
+    }
+
+    func reapParkedSessions(pairing: UUID) async throws {
+        for session in Array(sessions.values) where session.record.pairingID == pairing && session.record.undoUntil != nil {
+            try await close(session.record.sessionID, pairingID: pairing)
+        }
+    }
+
+    private func scheduleUndoExpiry(_ session: Session) {
+        guard let deadline = session.record.undoUntil else { return }
+        let id = session.record.sessionID, pairing = session.record.pairingID
+        session.undoTimer?.cancel()
+        session.undoTimer = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(min(600, max(0, deadline.timeIntervalSinceNow)))) } catch { return }
+            await self?.expireParkedSession(id, pairing: pairing, deadline: deadline)
+        }
+    }
+
+    private func expireParkedSession(_ id: DroneSessionID, pairing: UUID, deadline: Date) async {
+        guard sessions[id]?.record.undoUntil == deadline else { return }
+        try? await close(id, pairingID: pairing)
+    }
+
     func close(
         _ sessionID: DroneSessionID,
         pairingID: UUID,
@@ -679,6 +700,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
             throw DroneTerminalError.invalidSession
         }
         if session.record.closedAt != nil {
+            try await persistImmediate()
             try await resumeHooks?.retire(sessionID, pairingID)
             return
         }
@@ -687,6 +709,9 @@ actor DroneTerminalEngine: DroneTerminalServicing {
                   attachment.connectionID == connectionID
             else { throw DroneTerminalError.unauthorized }
         }
+        session.undoTimer?.cancel()
+        session.undoTimer = nil
+        session.record.undoUntil = nil
         cancelIdleCompaction(for: session)
         stopPTYStream(for: session)
         let pty = session.pty
@@ -830,6 +855,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         debouncedPersistTask = nil
         var activePTYs: [DronePTY] = []
         for session in sessions.values {
+            session.undoTimer?.cancel(); session.undoTimer = nil
             cancelIdleCompaction(for: session)
             stopPTYStream(for: session)
             if let pty = session.pty {
@@ -1193,7 +1219,7 @@ private extension DroneTerminalEngine {
 
     private func scheduleIdleCompaction(for session: Session) {
         cancelIdleCompaction(for: session)
-        guard session.attachment == nil, !session.record.exited, session.record.closedAt == nil else {
+        guard session.attachment == nil, session.record.undoUntil == nil, !session.record.exited, session.record.closedAt == nil else {
             return
         }
         let delay = configuration.idleCompactionDelay
@@ -1312,7 +1338,7 @@ private extension DroneTerminalEngine {
     ) throws -> Session {
         guard let session = sessions[sessionID] else { throw DroneTerminalError.invalidSession }
         guard session.record.pairingID == pairingID else { throw DroneTerminalError.unauthorized }
-        guard session.record.closedAt == nil, !session.record.exited else {
+        guard session.record.closedAt == nil, session.record.undoUntil == nil, !session.record.exited else {
             throw DroneTerminalError.invalidState
         }
         return session

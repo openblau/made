@@ -3,7 +3,7 @@ import Observation
 import UniformTypeIdentifiers
 
 @MainActor
-final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate {
+final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate, NSMenuDelegate, NSSearchFieldDelegate {
     /// What the list under the global modes shows: the workspaces, or every
     /// agentic job across them grouped by state.
     enum ListMode: String { case workspaces, inbox }
@@ -31,12 +31,18 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
     }
 
     let store: WorkspaceStore
+    private let activityOnly: Bool
+    private let search = NSSearchField()
+    private let grouping = NSPopUpButton()
+    private let filters = NSStackView()
     private let isLive: Bool
     var onSelect: ((SidebarSelection) -> Void)?
     var onNewWorkspace: ((UUID?) -> Void)?
     var onDeleteWorkspace: ((Workspace) -> Void)?
     private let table = PilotSidebarTableView(frame: NSRect(x: 0, y: 0, width: 240, height: 1))
     private let scroll = NSScrollView()
+    private var unfilteredTop: NSLayoutConstraint!
+    private var filteredTop: NSLayoutConstraint!
     private var hasLaidOutRows = false
     private let branches = WorkspaceBranchStore()
     private var rows: [Row] = []
@@ -53,18 +59,16 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
     private var lastSwitcherMode: ListMode?
     private var lastSwitcherZoom = 0.0
     private let defaults: UserDefaults
-    let jobs = AgentJobTracker()
-    /// Whether the 2s status tick is refreshing `jobs` right now. It only
-    /// does while Pilot is frontmost with this sidebar on screen.
-    var isPollingJobs: Bool { isLive && monitoring && view.window?.isVisible == true && NSApp.isActive }
+    var jobs: AgentJobTracker { store.agentJobs }
     private(set) var listMode: ListMode
     private let switcher = NSSegmentedControl(labels: ["Workspaces", "Inbox"], trackingMode: .selectOne, target: nil, action: nil)
 
-    init(store: WorkspaceStore, defaults: UserDefaults = .standard, isLive: Bool = true) {
+    init(store: WorkspaceStore, defaults: UserDefaults = .standard, isLive: Bool = true, activityOnly: Bool = false) {
         self.store = store
+        self.activityOnly = activityOnly
         self.isLive = isLive
         self.defaults = defaults
-        listMode = defaults.string(forKey: Self.listModeKey).flatMap(ListMode.init(rawValue:)) ?? .workspaces
+        listMode = activityOnly ? .inbox : defaults.string(forKey: Self.listModeKey).flatMap(ListMode.init(rawValue:)) ?? .workspaces
         super.init(nibName: nil, bundle: nil)
     }
     required init?(coder: NSCoder) { nil }
@@ -91,7 +95,33 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
         menu.delegate = self
         table.menu = menu
         scroll.documentView = table
-        view = scroll
+        search.placeholderString = "Search activity"
+        search.setAccessibilityLabel("Search activity")
+        search.delegate = self
+        grouping.addItems(withTitles: ["By Priority", "By Workspace"])
+        grouping.selectItem(at: defaults.bool(forKey: "activityGroupByWorkspace") ? 1 : 0)
+        grouping.target = self
+        grouping.action = #selector(changeGrouping)
+        filters.orientation = .vertical
+        filters.alignment = .leading
+        filters.edgeInsets = NSEdgeInsets(top: 6, left: 8, bottom: 6, right: 8)
+        filters.addArrangedSubview(search)
+        filters.addArrangedSubview(grouping)
+        let container = NSView()
+        filters.translatesAutoresizingMaskIntoConstraints = false
+        scroll.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(filters)
+        container.addSubview(scroll)
+        view = container
+        unfilteredTop = scroll.topAnchor.constraint(equalTo: container.topAnchor)
+        filteredTop = scroll.topAnchor.constraint(equalTo: filters.bottomAnchor)
+        NSLayoutConstraint.activate([
+            filters.leadingAnchor.constraint(equalTo: container.leadingAnchor), filters.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            filters.topAnchor.constraint(equalTo: container.topAnchor),
+            scroll.leadingAnchor.constraint(equalTo: container.leadingAnchor), scroll.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            scroll.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            search.widthAnchor.constraint(equalTo: filters.widthAnchor, constant: -16)
+        ])
         switcher.target = self
         switcher.action = #selector(switchListMode)
         switcher.controlSize = .large
@@ -154,22 +184,47 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
                 workspace.effectiveRootPath.map { WorkspaceBranchStore.Target(id: workspace.id, rootPath: $0) }
             })
         }
-        var next: [Row] = store.sidebarVisibility.visibleFeatures.map { .mode($0.selection) }
-        next.append(.switcher)
+        filters.isHidden = listMode != .inbox
+        if filters.isHidden {
+            filteredTop.isActive = false
+            unfilteredTop.isActive = true
+        } else {
+            unfilteredTop.isActive = false
+            filteredTop.isActive = true
+        }
+        var next: [Row] = activityOnly ? [] : store.sidebarVisibility.visibleFeatures.map { .mode($0.selection) } + [.switcher]
         let workspacesByID = Dictionary(uniqueKeysWithValues: workspaces.map { ($0.id, $0) })
         cachedWorkspacesByID = workspacesByID
         // A job whose workspace is gone is dropped by the tracker's next poll.
-        let inbox = jobs.jobs.filter { workspacesByID[$0.workspaceID] != nil }
+        let query = search.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let inbox = jobs.jobs.filter { job in
+            guard let name = workspacesByID[job.workspaceID]?.name ?? job.fleetWorkspace else { return false }
+            return query.isEmpty || [name, job.title, job.agentName, job.statusText].contains { $0.localizedCaseInsensitiveContains(query) }
+        }
         let jobsByID = Dictionary(uniqueKeysWithValues: inbox.map { ($0.paneID, $0) })
         cachedJobsByID = jobsByID
         updateSwitcher(attention: inbox.count(where: \.needsAttention))
         switch listMode {
         case .inbox:
-            for state in AgentJobState.inboxOrder {
-                let section = inbox.filter { $0.state == state }
-                guard !section.isEmpty else { continue }
-                next.append(.jobSection(state))
-                if !collapsedInboxSections.contains(state) { next += section.map { .job($0.paneID) } }
+            if grouping.indexOfSelectedItem == 1 {
+                let groups = Dictionary(grouping: inbox, by: \.workspaceID)
+                for group in groups.values.sorted(by: { lhs, rhs in
+                    let left = lhs.first.flatMap { workspacesByID[$0.workspaceID]?.name ?? $0.fleetWorkspace } ?? ""
+                    let right = rhs.first.flatMap { workspacesByID[$0.workspaceID]?.name ?? $0.fleetWorkspace } ?? ""
+                    return left == right ? (lhs.first?.workspaceID.uuidString ?? "") < (rhs.first?.workspaceID.uuidString ?? "")
+                        : left.localizedStandardCompare(right) == .orderedAscending
+                }) {
+                    guard let first = group.first else { continue }
+                    next.append(.heading(workspacesByID[first.workspaceID]?.name ?? first.fleetWorkspace ?? "Drone"))
+                    next += group.map { .job($0.paneID) }
+                }
+            } else {
+                for state in AgentJobState.inboxOrder {
+                    let section = inbox.filter { $0.state == state }
+                    guard !section.isEmpty else { continue }
+                    next.append(.jobSection(state))
+                    if !collapsedInboxSections.contains(state) { next += section.map { .job($0.paneID) } }
+                }
             }
             if inbox.isEmpty { next.append(.emptyInbox) }
         case .workspaces:
@@ -197,7 +252,7 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
             switch row {
             case .job(let id):
                 guard let job = jobsByID[id] else { return .fixed }
-                return .job(job, workspacesByID[job.workspaceID]?.name ?? "")
+                return .job(job, workspacesByID[job.workspaceID]?.name ?? job.fleetWorkspace ?? "")
             case .workspace(let id, _):
                 guard let workspace = workspacesByID[id] else { return .fixed }
                 return .workspace(workspace.name, branches.branches[id], workspace.badgeCount, store.openTaskCounts[id] ?? 0)
@@ -266,7 +321,6 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
                 workspace.effectiveRootPath.map { WorkspaceBranchStore.Target(id: workspace.id, rootPath: $0) }
             })
         }
-        jobs.refresh(store: store)
         let visible = table.rows(in: table.visibleRect)
         guard visible.location != NSNotFound else { return }
         for index in visible.location..<min(rows.count, visible.location + visible.length) {
@@ -369,14 +423,29 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
 
     /// Shows the job's workspace with its pane selected; looking at a
     /// finished job moves it from Completed to Waiting for Input.
-    private func openJob(_ paneID: UUID) {
-        guard let job = jobs.jobs.first(where: { $0.paneID == paneID }),
-              let workspace = store.workspaces.first(where: { $0.id == job.workspaceID }),
+    func openJob(_ paneID: UUID) {
+        guard let job = jobs.jobs.first(where: { $0.paneID == paneID }) else { return }
+        if let origin = job.fleetWorkspace {
+            let details = NSAlert()
+            details.messageText = job.title
+            details.informativeText = [origin, job.agentName, job.statusText, job.id.uuidString].joined(separator: "\n")
+            if let window = view.window { details.beginSheetModal(for: window) }
+            jobs.markSeen(paneID)
+            return
+        }
+        guard let workspace = store.workspaces.first(where: { $0.id == job.workspaceID }),
               let pane = workspace.panes.first(where: { $0.id == paneID }) else { return }
-        onSelect?(.workspace(workspace.id))
         if pane.isCollapsed { workspace.expandPane(pane) }
         workspace.selectedPaneID = pane.id
+        onSelect?(.workspace(workspace.id))
         jobs.markSeen(paneID)
+    }
+
+    func controlTextDidChange(_ notification: Notification) { refresh() }
+
+    @objc private func changeGrouping() {
+        defaults.set(grouping.indexOfSelectedItem == 1, forKey: "activityGroupByWorkspace")
+        refresh()
     }
 
     func setListMode(_ mode: ListMode) {
@@ -439,7 +508,7 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
             guard let job = cachedJobsByID[id] ?? jobs.jobs.first(where: { $0.paneID == id }) else { return nil }
             let cell = (table.makeView(withIdentifier: NSUserInterfaceItemIdentifier("job.cell"), owner: self) as? AgentJobSidebarCell) ?? AgentJobSidebarCell()
             cell.identifier = NSUserInterfaceItemIdentifier("job.cell")
-            cell.configure(job: job, workspaceName: cachedWorkspacesByID[job.workspaceID]?.name ?? "")
+            cell.configure(job: job, workspaceName: cachedWorkspacesByID[job.workspaceID]?.name ?? job.fleetWorkspace ?? "")
             return cell
         case .emptyInbox:
             let id = NSUserInterfaceItemIdentifier("emptyInbox.cell")
@@ -586,6 +655,7 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
 
 @MainActor
 private final class WorkspaceSidebarCell: NSTableCellView {
+    private let hoverPreview = PaneHoverPreviewController()
     private let name = shellLabel("")
     private let branch = shellLabel("", secondary: true)
     private let gauge = WorkspaceGaugeView(frame: .zero)
@@ -646,6 +716,9 @@ private final class WorkspaceSidebarCell: NSTableCellView {
     }
 
     func configure(workspace: Workspace, branch: String?, openTaskCount: Int, indentation: CGFloat, store: WorkspaceStore) {
+        if workspaceID != workspace.id {
+            hoverPreview.bind(to: self, store: store) { [weak workspace] in workspace?.selectedPane ?? workspace?.frontmostTerminalPane }
+        }
         if workspaceID != workspace.id { coldTicks = 2; workspaceID = workspace.id; gauge.started = 0; gauge.running = 0 }
         let zoom = PilotUIZoomController.shared.factor
         if lastConfiguredZoom != zoom {
@@ -678,6 +751,11 @@ private final class WorkspaceSidebarCell: NSTableCellView {
         var started = 0
         var running = Set<UUID>()
         for pane in terminals {
+            if let state = TerminalSessionProvider.shared.existingSession(for: pane)?.runtimeSnapshot()?.programStatus?.aggregate {
+                started += 1
+                if state == .working { running.insert(pane.id) }
+                continue
+            }
             guard let status = pane.liveShellAgentStatus() else { continue }
             started += 1
             if status.agent.needsVisibleTerminalContentsForActivity && pane.visibleTerminalContents() == nil && coldTicks > 0 { coldTicks -= 1; return }
@@ -786,6 +864,8 @@ final class AgentJobSidebarCell: NSTableCellView {
     static func symbolName(for job: AgentJob) -> String {
         switch job.state {
         case .waiting: job.blocker == nil ? "ellipsis.bubble" : "exclamationmark.circle.fill"
+        case .failed: "xmark.circle.fill"
+        case .idle: "moon"
         case .working: "arrow.triangle.2.circlepath"
         case .completed: "checkmark.circle.fill"
         }
@@ -812,6 +892,8 @@ final class AgentJobSidebarCell: NSTableCellView {
         if backgroundStyle == .emphasized { status.contentTintColor = .white; return }
         status.contentTintColor = switch job.state {
         case .waiting: job.blocker == nil ? .secondaryLabelColor : .systemOrange
+        case .failed: .systemRed
+        case .idle: .secondaryLabelColor
         case .working: .controlAccentColor
         case .completed: .systemGreen
         }

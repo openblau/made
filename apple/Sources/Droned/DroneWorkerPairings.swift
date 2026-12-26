@@ -250,6 +250,16 @@ struct DroneWorkerTerminalPumps {
 }
 
 extension DroneWorkerService {
+    static func permissions(from names: [String]) -> DroneControllerPermissions {
+        var permissions: DroneControllerPermissions = []
+        if names.contains("terminal") { permissions.insert(.terminal) }
+        if names.contains("jobs") { permissions.insert(.jobs) }
+        if names.contains("files") { permissions.insert(.files) }
+        if names.contains("git") { permissions.insert(.git) }
+        if names.contains("agent") { permissions.insert(.agent) }
+        return permissions
+    }
+
     static func trustedPeerPolicies(
         from records: [DroneTrustedControllerRecord],
         excluding revoked: Set<UUID>
@@ -391,6 +401,42 @@ extension DroneWorkerService {
         if machineGate.finishJob(jobId: jobId) { broadcastMachineHeartbeat() }
     }
 
+    func activitySummary() async -> DroneActivitySummary {
+        let counts = await terminals.activityCounts()
+        let activeAgents = agentSessions.values.count { !$0.finalized }
+        return DroneActivitySummary(
+            runningJobs: jobs.runningJobCount + activeAgents, liveTerminals: counts.live,
+            attachedTerminals: counts.attached, recentOutput: counts.recentOutput
+        )
+    }
+
+    func reapParkedTerminals(_ controller: UUID) async {
+        do { try await terminals.reapParkedSessions(pairing: controller) } catch {
+            storageHealthy = false
+            onAudit?("terminal.close.persistence_failed")
+        }
+    }
+
+    func closeOrRestoreTerminal(_ envelope: DroneEnvelope, pairing: UUID, connection: DroneConnectionID) async throws {
+        guard let id = envelope.sessionID else { throw DroneProtocolError.malformedMessage }
+        let negotiated = negotiatedCapabilities[connection]?.contains("softClose.v1") == true
+        if envelope.kind == .undoClose {
+            guard negotiated else { throw DroneProtocolError.negotiationFailed }
+            try await terminals.undoClose(id, pairing: pairing)
+            try await send(DroneEnvelope(kind: .undoClosed, requestID: envelope.requestID, sessionID: id), on: connection)
+            return
+        }
+        if case .close(let body) = envelope.body, body.grace > 0 {
+            guard negotiated else { throw DroneProtocolError.negotiationFailed }
+            try await terminals.park(id, pairing: pairing, connection: connection.rawValue, seconds: body.grace)
+        } else {
+            try await terminals.close(id, pairingID: pairing, connectionID: connection.rawValue)
+            await uploads.retire(pairing: pairing, session: id.rawValue)
+        }
+        outputPumps.cancel(connectionID: connection, sessionID: id)
+        try await send(DroneEnvelope(kind: .closed, requestID: envelope.requestID, sessionID: id), on: connection)
+    }
+
     func sendResumeRecords(_ envelope: DroneEnvelope, pairing: UUID, connection: DroneConnectionID) async throws {
         guard negotiatedCapabilities[connection]?.contains("programResume.v1") == true, let resumeStore,
               case .resumeRecords(let offset) = envelope.body else { throw DroneProtocolError.negotiationFailed }
@@ -503,31 +549,6 @@ extension DroneWorkerService {
             toolOperations.removeValue(forKey: id)
         }
         toolHistoryOrder.removeAll { toolOperations[$0] == nil }
-    }
-
-    @discardableResult
-    func drain() -> DroneMachineStateSnapshot {
-        let snapshot = machineGate.drain(); onAudit?("machine.draining"); broadcastMachineHeartbeat(); return snapshot
-    }
-
-    func announceRestart() async throws {
-        guard machineGate.isDrainRequested else { throw DroneWorkerError.invalidArguments }
-        let hint = currentMachineHeartbeatEnvelope(restarting: true)
-        for connection in Array(pairings.keys) { try? await send(hint, on: connection) }
-    }
-
-    @discardableResult
-    func resume() -> DroneMachineStateSnapshot {
-        let snapshot = machineGate.resume(); onAudit?("machine.resumed"); broadcastMachineHeartbeat(); return snapshot
-    }
-
-    func activitySummary() async -> DroneActivitySummary {
-        let counts = await terminals.activityCounts()
-        let activeAgents = agentSessions.values.count { !$0.finalized }
-        return DroneActivitySummary(
-            runningJobs: jobs.runningJobCount + activeAgents, liveTerminals: counts.live,
-            attachedTerminals: counts.attached, recentOutput: counts.recentOutput
-        )
     }
 
     func connectedControllerIDs() -> [UUID] { Array(Set(pairings.values)).sorted { $0.uuidString < $1.uuidString } }
@@ -1211,18 +1232,6 @@ final class DroneAgentJobOwnerRegistry: @unchecked Sendable {
 }
 
 extension DroneWorkerService {
-    static func permissions(from names: [String]) -> DroneControllerPermissions {
-        var permissions: DroneControllerPermissions = []
-        if names.contains("terminal") { permissions.insert(.terminal) }
-        if names.contains("jobs") { permissions.insert(.jobs) }
-        if names.contains("files") { permissions.insert(.files) }
-        if names.contains("git") { permissions.insert(.git) }
-        if names.contains("agent") { permissions.insert(.agent) }
-        return permissions
-    }
-}
-
-extension DroneWorkerService {
     func handleFileTransfer(_ envelope: DroneEnvelope, pairing: UUID, connection: DroneConnectionID) async throws {
         try envelope.validateFileTransfer()
         try require([.files, .terminal], controllerID: pairing)
@@ -1291,6 +1300,38 @@ extension DroneWorkerService {
 }
 
 extension DroneWorkerService {
+    func attachTerminal(_ envelope: DroneEnvelope, connectionID: DroneConnectionID, pairingID: UUID) async throws {
+        guard let sessionID = envelope.sessionID, case .attach(let body) = envelope.body else { throw DroneProtocolError.malformedMessage }
+        outputPumps.cancel(connectionID: connectionID, sessionID: sessionID)
+        var response: DroneEnvelope.Body = .empty
+        do {
+            _ = try await terminals.attach(sessionID, pairingID: pairingID, connectionID: connectionID.rawValue,
+                                           after: DroneTerminalCursor(sequence: body.afterSequence, offset: body.afterOffset))
+        } catch DroneTerminalError.outputGap {
+            guard body.resyncIfGapped == true,
+                  negotiatedCapabilities[connectionID]?.contains(DroneProtocol.terminalAttachSnapshotCapability) == true
+            else { throw DroneTerminalError.outputGap }
+            _ = try await terminals.resynchronize(sessionID, pairingID: pairingID, connectionID: connectionID.rawValue)
+            let page = try await terminals.readOutput(sessionID, pairingID: pairingID, connectionID: connectionID.rawValue, maximumChunks: 1)
+            let first = page.chunks.first
+            let base = first.map { DroneTerminalCursor(sequence: $0.sequence, offset: $0.offset) } ?? page.cursor
+            response = .attached(DroneAttachedBody(snapshotCursor: base, screen: first))
+        }
+        var separateStatus: DroneProgramStatusSnapshot?
+        if negotiatedCapabilities[connectionID]?.contains("status.v1") == true {
+            let status = try await terminals.statusSnapshot(sessionID, pairingID: pairingID)
+            if case .empty = response { response = .programStatus(status) } else { separateStatus = status }
+        }
+        try await send(DroneEnvelope(kind: envelope.kind == .attach ? .attached : .reconnected,
+                                     requestID: envelope.requestID, sessionID: sessionID, body: response), on: connectionID)
+        if let separateStatus {
+            try await send(DroneEnvelope(kind: .terminalStatus, sessionID: sessionID, body: .programStatus(separateStatus)), on: connectionID)
+        }
+        startOutputPump(connectionID: connectionID, sessionID: sessionID, pairingID: pairingID)
+    }
+}
+
+extension DroneWorkerService {
     func startOutputPump(connectionID: DroneConnectionID, sessionID: DroneSessionID, pairingID: UUID) {
         let key = DroneWorkerTerminalPumps.Key(connectionID: connectionID, sessionID: sessionID)
         guard !outputPumps.contains(key) else { return }
@@ -1319,6 +1360,22 @@ extension DroneWorkerService {
         guard controllerGrants[controllerID]?.contains(permission) == true, Self.managedPermissions(effectiveDevicePolicy).contains(permission) else {
             onAudit?("authorization.failed"); throw DroneProtocolError.unauthorized
         }
+    }
+
+    func runLocalBenchmark(bytes: Int? = nil) async throws -> DroneControlBenchmarkSummary {
+        let probeBytes = bytes ?? (4 * 1_024 * 1_024)
+        let responder = benchmarkResponder
+        let result = try await DroneThroughputBenchmarker(probeByteCount: probeBytes).run(probeBytes: probeBytes) {
+            try await responder.handle($0)
+        }
+        let summary = DroneControlBenchmarkSummary(
+            latencyMs: result.latencyMs, throughputMbps: result.throughputMbps,
+            linkClass: result.linkClass.rawValue, measuredAt: result.measuredAt,
+            expiresAt: result.expiresAt, probeBytes: probeBytes
+        )
+        latestBenchmarkSummary = summary
+        if let cacheURL = benchmarkCacheURL { Self.saveBenchmarkSummary(summary, to: cacheURL) }
+        return summary
     }
 
     func syncedWorkspaceSummaries() async -> [DroneControlSyncedWorkspace] {
