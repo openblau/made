@@ -448,15 +448,20 @@ final class DroneRunTargetButton: NSPopUpButton, NSPopoverDelegate {
             onPick: { [weak self] in self?.onPick($0) },
             onAdd: { NSApp.sendAction(#selector(PilotAppDelegate.showDroneSettings(_:)), to: nil, from: nil) }
         )
-        let popover = NSPopover()
-        popover.behavior = .transient
-        popover.hasFullSizeContent = true
-        popover.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        popover.contentViewController = picker
+        let popover = Self.popover(showing: picker)
         popover.delegate = self
-        picker.onDismiss = { [weak popover] in popover?.close() }
         self.popover = popover
         popover.show(relativeTo: bounds, of: self, preferredEdge: isFlipped ? .maxY : .minY)
+    }
+
+    static func popover(showing picker: DroneRunTargetPicker) -> NSPopover {
+        // Full-size content would put the list's edges under the popover's margin.
+        let popover = NSPopover()
+        popover.behavior = .transient
+        popover.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        popover.contentViewController = picker
+        picker.onDismiss = { [weak popover] in popover?.close() }
+        return popover
     }
 
     func popoverWillClose(_ notification: Notification) {

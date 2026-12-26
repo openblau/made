@@ -208,17 +208,25 @@ struct TerminalRunTargetTests {
     @Test("The dropdown draws in light and dark", arguments: [NSAppearance.Name.aqua, .darkAqua])
     func dropdownRenders(name: NSAppearance.Name) async throws {
         let picker = DroneRunTargetPicker(content: { sampleList() }, onPick: { _ in }, onAdd: {})
-        let window = NSWindow(contentRect: NSRect(origin: .zero, size: NSSize(width: 100, height: 100)),
+        let window = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 400, height: 540),
                               styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.appearance = NSAppearance(named: name)
-        defer { window.close() }
-        window.contentView = picker.view
-        window.setContentSize(picker.preferredContentSize)
-        picker.view.frame.size = picker.preferredContentSize
+        let popover = DroneRunTargetButton.popover(showing: picker)
+        popover.animates = false
+        defer { popover.close(); window.close() }
+        window.orderFront(nil)
+        let content = try #require(window.contentView)
+        popover.show(relativeTo: NSRect(x: 150, y: 510, width: 100, height: 22), of: content, preferredEdge: .minY)
         picker.rowViews[3].isHighlighted = true
-        #expect(picker.addRow.frame.maxY < picker.view.bounds.maxY)
-        let png = try await SnapshotCapture.png(window)
+
+        // The popover shows the whole list, with the same margin on every side.
+        let view = picker.view, insets = view.safeAreaInsets
+        #expect(view.bounds.size == picker.preferredContentSize)
+        #expect([insets.top, insets.left, insets.bottom, insets.right].allSatisfy { $0 == 0 })
+        #expect(picker.addRow.frame.minX == view.bounds.maxX - picker.addRow.frame.maxX)
+        #expect(picker.addRow.frame.minX == view.bounds.maxY - picker.addRow.frame.maxY)
+        let png = try await SnapshotCapture.png(window, includingChildren: true)
         Attachment.record(png, named: "run-target-dropdown-\(name.rawValue).png")
     }
 
