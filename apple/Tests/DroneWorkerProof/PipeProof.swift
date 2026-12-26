@@ -80,8 +80,6 @@ extension DroneWorkerProof {
             _ = try await group.next()
         }
     }
-
-
 }
 
 struct ProofController {
