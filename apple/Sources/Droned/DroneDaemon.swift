@@ -330,7 +330,9 @@ final class DroneDaemon {
                         status.controllers = await workerService.connectedControllerIDs()
                         status.pairingProgress = await workerService.pairingProgress()
                         status.activity = await workerService.activitySummary()
-                        status.hostTelemetry = await workerService.telemetry
+                        let telemetry = await workerService.telemetry
+                        status.cpuFraction = telemetry?.cpuFraction
+                        status.memoryFraction = telemetry?.memoryFraction
                     }
                     if request.command == "status" {
                         let synced = await workerService.syncedWorkspaceSummaries()
