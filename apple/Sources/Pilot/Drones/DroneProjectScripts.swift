@@ -88,8 +88,13 @@ extension DroneProjectSync {
             cd "$F" 2>/dev/null && [ -s .git/blau-synced ] || { echo none; exit 0; }
             t=$(tree) || { echo "$t"; exit 1; }
             h=\(withHistory ? "$($G rev-parse -q --verify HEAD)" : "")
-            c=$($G commit-tree "$t" ${h:+-p "$h"} -m 'Drone snapshot') && $G update-ref refs/blau/result "$c" || exit 1
-            echo ok "$c" "$t" "${h:--}" "$(cat .git/blau-synced)"
+            synced=$(cat .git/blau-synced) || exit 1
+            c=$($G rev-parse -q --verify refs/blau/result) || c=$synced
+            if [ "$($G rev-parse "$c^{tree}" 2>/dev/null)" != "$t" ] || [ "$($G show -s --format=%P "$c" 2>/dev/null)" != "$h" ]; then
+              c=$($G commit-tree "$t" ${h:+-p "$h"} -m 'Drone snapshot') || exit 1
+            fi
+            $G update-ref refs/blau/result "$c" || exit 1
+            echo ok "$c" "$t" "${h:--}" "$synced"
             """
         }
 

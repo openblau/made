@@ -788,9 +788,13 @@ private struct DroneWorkspaceSyncApplier: Sendable {
         let header = try DroneWorkspaceBundleHeader.parse(fileURL: bundleURL)
         let heads = try verifyTip(header.heads, expectedTip: tip)
         let existingMirror = FileManager.default.fileExists(atPath: mirrorDir.appendingPathComponent("HEAD").path)
-        try await verifyBundleIntegrity(
-            bundleURL: bundleURL, header: header, existingMirror: existingMirror, mirrorDir: mirrorDir, context: context
-        )
+        if existingMirror {
+            try DroneSyncFileSystem.assertPrivateDirectory(mirrorDir, inside: workspacesRoot)
+        } else if !header.prerequisites.isEmpty {
+            throw DroneWorkspaceSyncError.bundleApplyFailed(reason: "Delta bundle requires prerequisite commits not present on first sync.")
+        }
+        // Git checks prerequisites when opening the bundle for clone/fetch and verifies imported
+        // objects with fsck enabled. Refs are installed by an atomic fetch or a staged mirror rename.
         try mapApply("Unsafe workspace directory.") {
             try DroneSyncFileSystem.assertContained(candidate: workspaceDir, inside: workspacesRoot)
             try DroneSyncFileSystem.ensurePrivateDirectory(workspaceDir)
@@ -886,33 +890,6 @@ private struct DroneWorkspaceSyncApplier: Sendable {
             throw DroneWorkspaceSyncError.tipMismatch(expected: expectedTip, actual: bundleHeadSHA)
         }
         return heads
-    }
-
-    private func verifyBundleIntegrity(
-        bundleURL: URL, header: DroneWorkspaceBundleHeader, existingMirror: Bool, mirrorDir: URL, context: Context
-    ) async throws {
-        if existingMirror {
-            try DroneSyncFileSystem.assertPrivateDirectory(mirrorDir, inside: workspacesRoot)
-            _ = try await requireGit(
-                ["--git-dir", mirrorDir.path, "bundle", "verify", bundleURL.path],
-                environment: context.environment, failure: "git bundle verify failed."
-            )
-            return
-        }
-        guard header.prerequisites.isEmpty else {
-            throw DroneWorkspaceSyncError.bundleApplyFailed(
-                reason: "Delta bundle requires prerequisite commits not present on first sync."
-            )
-        }
-        let verifyRepo = context.stagingDir.appendingPathComponent("verify.git", isDirectory: true)
-        _ = try await requireGit(
-            ["init", "--bare", "--quiet", verifyRepo.path],
-            environment: context.environment, failure: "Could not initialize bundle verification repo."
-        )
-        _ = try await requireGit(
-            ["--git-dir", verifyRepo.path, "bundle", "verify", bundleURL.path],
-            environment: context.environment, failure: "git bundle verify failed on initial sync."
-        )
     }
 
     private func applyInitialMirrorClone(

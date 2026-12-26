@@ -183,6 +183,20 @@ actor DroneProjectSync {
             ids = Self.newObjects(inDiff: try await run(
                 ["diff-tree", "-r", "-t", "-z", "--raw", "--no-abbrev", "--no-renames", base.tree, snapshot.tree], accepting: [0]
             )) + [snapshot.tree, snapshot.commit]
+        } else if let base {
+            // The synced marker confirms the exact base tree on this worker. Its older history can
+            // be shallow, so subtract that tree rather than assuming every ancestor blob also exists.
+            let history = Self.lines(try await run(["log", "--format=%H %T", "--max-count=\(historyDepth + 1)", snapshot.commit], accepting: [0]))
+            var trees = Set<String>()
+            for line in history {
+                let pair = line.split(separator: " ").map(String.init)
+                guard pair.count == 2, Self.isObjectID(pair[0]), Self.isObjectID(pair[1]) else { throw Failure.git("Invalid Git history record.") }
+                commits.append(pair[0])
+                trees.insert(pair[1])
+            }
+            let revisions = (trees.sorted() + ["^" + base.tree]).joined(separator: "\n") + "\n"
+            ids = Self.lines(try await run(["rev-list", "--objects", "--no-object-names", "--stdin"], accepting: [0], input: Data(revisions.utf8)))
+            ids += commits.filter { $0 != base.commit }
         } else {
             let count = "--max-count=\(historyDepth + 1)"
             async let all = run(["rev-list", "--objects", "--no-object-names", count, snapshot.commit], accepting: [0])
