@@ -150,6 +150,10 @@ final class DroneJobEngine: @unchecked Sendable {
         controlsLock.unlock()
     }
 
+    func liveProcessGroup(id: DroneJobID, controllerID: UUID) throws -> DroneProcessGroupRecord? {
+        try store.liveProcessGroup(id: id, controllerID: controllerID)
+    }
+
     func snapshot(id: DroneJobID, controllerID: UUID) throws -> DroneJobSnapshot {
         try store.snapshot(id: id, controllerID: controllerID)
     }

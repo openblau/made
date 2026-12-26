@@ -982,7 +982,8 @@ extension DroneWorkerService {
         try Task.checkCancellation()
         guard pairings[connection] == owner, !revokedControllers.contains(owner) else { throw DroneProtocolError.disconnected }
         let grants = controllerGrants[owner] ?? []
-        if event.topic == "ports_changed", !grants.contains(.terminal) { return }
+        if event.topic == "ports_changed",
+           !grants.contains(.terminal) || (event.target?.hasPrefix("job:") == true && !grants.contains(.jobs)) { return }
         if event.topic.hasPrefix("session."), grants.intersection([.terminal, .agent]).isEmpty { return }
         if event.topic.hasPrefix("job."), !grants.contains(.jobs) { return }
         if event.topic == "harvest.ready", !grants.contains(.agent) { return }
@@ -1085,11 +1086,12 @@ extension DroneWorkerService {
         guard pairings[key.connection] == owner, !revokedControllers.contains(owner), !stopping else { return nil }
         try require(.terminal, controllerID: owner)
         let list = portList(rows)
+        guard let root = try await ownedPortRoot(key.session, controller: owner) else { return nil }
         if list != previous {
-            await eventBus.publish("ports_changed", target: "term:" + key.session.rawValue.uuidString.lowercased(),
+            await eventBus.publish("ports_changed", target: root.target,
                                    owner: owner, payload: try .from(list))
         }
-        return try await terminals.portDiscoveryRoot(key.session, owner: owner) == nil ? nil : list
+        return list
     }
 
     private func portList(_ listeners: [DronePortDiscovery.Listener]) -> DronePortList {
@@ -1097,12 +1099,36 @@ extension DroneWorkerService {
                                                        pid: $0.pid, processName: $0.processName) })
     }
 
+    struct PortRoot: Equatable {
+        let identity: DronePortDiscovery.ProcessIdentity
+        let target: String
+    }
+
+    func ownedPortRoot(_ session: DroneSessionID, controller: UUID) async throws -> PortRoot? {
+        let uuid = session.rawValue.uuidString.lowercased()
+        do {
+            return try await terminals.portDiscoveryRoot(session, owner: controller).map { PortRoot(identity: $0, target: "term:" + uuid) }
+        } catch DroneTerminalError.invalidSession { }
+        let group: DroneProcessGroupRecord?, target: String
+        do {
+            group = try await pipes.liveProcessGroup(id: session, controllerID: controller)
+            target = "term:" + uuid
+        } catch DroneTerminalError.invalidSession {
+            try require(.jobs, controllerID: controller)
+            group = try jobs.liveProcessGroup(id: DroneJobID(rawValue: session.rawValue), controllerID: controller)
+            target = "job:" + uuid
+        }
+        guard let group, let identity = DronePortDiscovery.identify(group.groupID), identity.seconds == group.leaderStartSeconds,
+              identity.microseconds == group.leaderStartMicroseconds else { return nil }
+        return PortRoot(identity: identity, target: target)
+    }
+
     func discoveredPorts(session: DroneSessionID, owner: UUID) async throws -> [DronePortDiscovery.Listener] {
         guard !machineGate.isDrainRequested, machineGate.status != .draining else { throw DroneMachineGateError.draining }
-        guard let root = try await terminals.portDiscoveryRoot(session, owner: owner) else { return [] }
-        let found = try await DroneProcessWorkerPool.io.runAsync { DronePortDiscovery.listeners(root: root, session: session.rawValue) }
+        guard let root = try await ownedPortRoot(session, controller: owner) else { return [] }
+        let found = try await DroneProcessWorkerPool.io.runAsync { DronePortDiscovery.listeners(root: root.identity, session: session.rawValue) }
         guard !machineGate.isDrainRequested, machineGate.status != .draining,
-              try await terminals.portDiscoveryRoot(session, owner: owner) == root else { return [] }
+              try await ownedPortRoot(session, controller: owner) == root else { return [] }
         return found
     }
 

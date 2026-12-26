@@ -6,7 +6,7 @@ actor DroneWorkerService {
     private let telemetrySampler: DroneHostTelemetrySampler
     private(set) var telemetry: DroneFleetTelemetry?
     private let maxAgentSlots: Int
-    private let pipes: DronePipeEngine
+    let pipes: DronePipeEngine
     let workspaces: DroneWorkspaceRegistry
     let localReleaseDirectory: URL?
     let localTargetsURL: URL
@@ -1490,6 +1490,5 @@ private extension DroneWorkerService {
         }
         outputPumps.insert(task, key: key, generation: generation)
     }
-
 
 }

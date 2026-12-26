@@ -296,6 +296,13 @@ final class DroneJobStore: @unchecked Sendable {
         }
     }
 
+    func liveProcessGroup(id: DroneJobID, controllerID: UUID) throws -> DroneProcessGroupRecord? {
+        try indexLock.withLock {
+            let entry = try authorizedJobLocked(id: id, controllerID: controllerID)
+            return entry.job.state.isTerminal ? nil : entry.job.processGroup
+        }
+    }
+
     func snapshot(id: DroneJobID, controllerID: UUID) throws -> DroneJobSnapshot {
         try indexLock.withLock { try authorizedJobLocked(id: id, controllerID: controllerID).snapshot }
     }

@@ -87,6 +87,12 @@ actor DronePipeEngine {
         self.configuration = configuration
     }
 
+    func liveProcessGroup(id: DroneSessionID, controllerID: UUID) throws -> DroneProcessGroupRecord? {
+        guard let session = sessions[id] else { throw DroneTerminalError.invalidSession }
+        guard session.controllerID == controllerID else { throw DroneTerminalError.unauthorized }
+        return running.contains(id) ? session.process.processGroup : nil
+    }
+
     func owns(_ envelope: DroneEnvelope) -> Bool {
         if case .create(let body) = envelope.body { return body.pipe != nil }
         return envelope.sessionID.map { sessions[$0] != nil } ?? false
@@ -329,6 +335,7 @@ actor DronePipeEngine {
 
 /// A shell command in its own process group, with pipes for stdin and stdout.
 final class DronePipeProcess: @unchecked Sendable {
+    let processGroup: DroneProcessGroupRecord?
     private let pid: pid_t
     private let input: Int32
     private let output: Int32
@@ -387,6 +394,7 @@ final class DronePipeProcess: @unchecked Sendable {
             Darwin.close(stdout[0])
             throw DroneTerminalError.processFailed
         }
+        processGroup = DroneProcessGroupRecord.capture(leader: child)
         pid = child
         input = stdin[1]
         output = stdout[0]
