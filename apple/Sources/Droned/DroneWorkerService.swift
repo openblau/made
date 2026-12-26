@@ -2,6 +2,7 @@ import Foundation
 
 actor DroneWorkerService {
     let transport: DroneLANTransport
+    let uploads = DroneFileTransferEngine()
     let terminals: DroneTerminalEngine
     private let telemetrySampler: DroneHostTelemetrySampler
     private(set) var telemetry: DroneFleetTelemetry?
@@ -646,6 +647,7 @@ private extension DroneWorkerService {
         await cancelRevokedOperations(operations)
         await revokeAgentSessions(for: controllerID)
         await pipes.closeAll(controllerID: controllerID)
+        await uploads.retire(pairing: controllerID)
         removeRevokedJobRecords(controllerID)
         for connection in connections { await terminals.disconnect(pairingID: controllerID, connectionID: connection.rawValue) }
     }
@@ -656,6 +658,7 @@ private extension DroneWorkerService {
         operations: [DroneEnvelope] = []
     ) async {
         if !operations.isEmpty { await cancelRevokedOperations(operations) }
+        if !removed.intersection([.terminal, .files]).isEmpty { await uploads.retire(pairing: controllerID) }
         if removed.contains(.terminal) {
             await pipes.closeAll(controllerID: controllerID)
             for connection in pairings.filter({ $0.value == controllerID }).map(\.key) {
@@ -744,6 +747,7 @@ private extension DroneWorkerService {
     func handle(_ envelope: DroneEnvelope, connectionID: DroneConnectionID) async {
         guard !stopping, let pairingID = pairings[connectionID], !revokedControllers.contains(pairingID) else { return }
         do {
+            if case .transfer = envelope.body { return try await handleFileTransfer(envelope, pairing: pairingID, connection: connectionID) }
             if envelope.kind == .eventSubscribe {
                 try await subscribeToEvents(envelope, on: connectionID, owner: pairingID)
                 return
@@ -860,6 +864,7 @@ private extension DroneWorkerService {
         case .close:
             guard let sessionID = envelope.sessionID else { throw DroneProtocolError.malformedMessage }
             try await terminals.close(sessionID, pairingID: pairingID, connectionID: connectionID.rawValue)
+            await uploads.retire(pairing: pairingID, session: sessionID.rawValue)
             outputPumps.cancel(connectionID: connectionID, sessionID: sessionID)
             try await send(DroneEnvelope(kind: .closed, requestID: envelope.requestID, sessionID: sessionID), on: connectionID)
         case .cancel:
@@ -1478,12 +1483,6 @@ private extension DroneWorkerService {
             }
         }
         outputPumps.insert(task, key: key, generation: generation)
-    }
-
-    func require(_ permission: DroneControllerPermissions, controllerID: UUID) throws {
-        guard controllerGrants[controllerID]?.contains(permission) == true else {
-            onAudit?("authorization.failed"); throw DroneProtocolError.unauthorized
-        }
     }
 
 }

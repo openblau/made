@@ -658,6 +658,12 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         )
     }
 
+    func uploadRoot(_ sessionID: DroneSessionID, pairingID: UUID) throws -> URL {
+        let session = try liveSession(sessionID, pairingID: pairingID)
+        guard let root = workspaces[session.record.workspaceID] else { throw DroneTerminalError.invalidState }
+        return root
+    }
+
     func workingDirectory(
         _ sessionID: DroneSessionID,
         pairingID: UUID

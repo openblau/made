@@ -625,3 +625,68 @@ extension DroneEnvelope {
         }
     }
 }
+
+enum DroneFileTransferMessage: Codable, Equatable, Sendable {
+    case open(name: String, bytes: Int64)
+    case chunk(id: UUID, offset: Int64, data: Data)
+    case finish(id: UUID, sha256: String)
+    case cancel(id: UUID)
+    case ack(id: UUID, offset: Int64, path: String?)
+}
+
+extension DroneEnvelope {
+    func validateFileTransfer() throws {
+        guard requestID != nil, sessionID != nil, lease == nil, idempotencyKey == nil, case .transfer(let message) = body else {
+            throw DroneProtocolError.malformedMessage
+        }
+        let maxBytes: Int64 = 2 * 1024 * 1024 * 1024
+        switch (kind, message) {
+        case (.transferOpen, .open(let name, let bytes)) where (0...maxBytes).contains(bytes) && (1...1024).contains(name.utf8.count): break
+        case (.transferChunk, .chunk(_, let offset, let data)) where (0...maxBytes).contains(offset) && (1...256 * 1024).contains(data.count): break
+        case (.transferFinish, .finish(_, let sha)):
+            guard sha.utf8.count == 64 && sha.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { throw DroneProtocolError.malformedMessage }
+        case (.transferCancel, .cancel): break
+        case (.transferAck, .ack(_, let offset, let path)) where (0...maxBytes).contains(offset) && (path.map { $0.hasPrefix("/") && $0.utf8.count <= 4096 && !$0.utf8.contains(0) } ?? true): break
+        default: throw DroneProtocolError.malformedMessage
+        }
+    }
+}
+
+extension DroneProtocolCodec {
+    static func encodeFileChunk(_ envelope: DroneEnvelope, id: UUID, offset: Int64, payload: Data) -> Data? {
+        guard let request = envelope.requestID, let session = envelope.sessionID, offset >= 0 else { return nil }
+        var out = Data(capacity: 60 + payload.count)
+        out.append(contentsOf: [binaryFrameMagic, BinaryKind.transferChunk.rawValue, 0, 0])
+        appendUUID(request, to: &out)
+        appendUUID(session.rawValue, to: &out)
+        appendUUID(id, to: &out)
+        appendBE64(UInt64(offset), to: &out)
+        out.append(payload)
+        return out
+    }
+
+    static func decodeFileChunk(_ data: Data, flags: UInt8, reserved: UInt8) throws -> DroneEnvelope {
+        let base = data.startIndex
+        guard flags == 0, reserved == 0, (61...(60 + 256 * 1024)).contains(data.count),
+              let offset = Int64(exactly: readBE64(data, at: base + 52)) else { throw DroneProtocolError.malformedMessage }
+        return DroneEnvelope(kind: .transferChunk, requestID: readUUID(data, at: base + 4),
+                             sessionID: DroneSessionID(rawValue: readUUID(data, at: base + 20)),
+                             body: .transfer(.chunk(id: readUUID(data, at: base + 36), offset: offset, data: Data(data[(base + 60)...]))))
+    }
+}
+
+extension DroneEnvelope {
+    static func validate(rows: UInt16, columns: UInt16) throws {
+        guard rows > 0, columns > 0,
+              rows <= DroneLimits.maxTerminalRows,
+              columns <= DroneLimits.maxTerminalColumns
+        else { throw DroneProtocolError.malformedMessage }
+    }
+
+    static func isValidIdempotencyKey(_ value: String) -> Bool {
+        (16 ... 128).contains(value.utf8.count) && value.utf8.allSatisfy {
+            (48 ... 57).contains($0) || (65 ... 90).contains($0)
+                || (97 ... 122).contains($0) || $0 == 45 || $0 == 95
+        }
+    }
+}

@@ -1057,3 +1057,40 @@ extension DroneWorkerService {
         return permissions
     }
 }
+
+extension DroneWorkerService {
+    func require(_ permission: DroneControllerPermissions, controllerID: UUID) throws {
+        guard controllerGrants[controllerID]?.contains(permission) == true else {
+            onAudit?("authorization.failed"); throw DroneProtocolError.unauthorized
+        }
+    }
+
+    func handleFileTransfer(_ envelope: DroneEnvelope, pairing: UUID, connection: DroneConnectionID) async throws {
+        try envelope.validateFileTransfer()
+        try require([.files, .terminal], controllerID: pairing)
+        guard negotiatedCapabilities[connection]?.contains(DroneProtocol.transferCapability) == true,
+              let session = envelope.sessionID, case .transfer(let message) = envelope.body else { throw DroneProtocolError.negotiationFailed }
+        let root = try await terminals.uploadRoot(session, pairingID: pairing)
+        let owner = DroneFileTransferEngine.Owner(pairing: pairing, session: session.rawValue)
+        let reply: DroneFileTransferMessage
+        switch message {
+        case .open(let name, let bytes):
+            let idle = try await terminals.activity(session, pairingID: pairing).isIdle
+            let path = idle ? try await terminals.workingDirectory(session, pairingID: pairing).path : root.path
+            try require([.files, .terminal], controllerID: pairing)
+            let id = try await uploads.begin(owner: owner, root: root, directory: URL(fileURLWithPath: path), stash: !idle, name: name, bytes: bytes)
+            reply = .ack(id: id, offset: 0, path: nil)
+        case .chunk(let id, let offset, let data):
+            let written = try await uploads.append(data, offset: offset, id: id, owner: owner)
+            reply = .ack(id: id, offset: written, path: nil)
+        case .finish(let id, let sha):
+            let path = try await uploads.finish(id: id, owner: owner, sha256: sha)
+            reply = .ack(id: id, offset: 0, path: path)
+        case .cancel(let id):
+            try await uploads.cancel(id: id, owner: owner)
+            reply = .ack(id: id, offset: 0, path: nil)
+        case .ack: throw DroneProtocolError.malformedMessage
+        }
+        try await send(DroneEnvelope(kind: .transferAck, requestID: envelope.requestID, sessionID: session, body: .transfer(reply)), on: connection)
+    }
+}
