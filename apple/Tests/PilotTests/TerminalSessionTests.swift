@@ -523,7 +523,8 @@ final class TerminalSessionTests: XCTestCase {
         let expectedWireBytes = UInt64(chunk0.count + chunk1.count + chunk2.count + chunk3.count)
         XCTAssertEqual(session.resumeState.cursor, DroneTerminalCursor(sequence: 4, offset: expectedWireBytes))
         XCTAssertEqual(session.visibleContents(), "\u{1B}[32mok✓\u{1B}[0m")
-        XCTAssertEqual(rawCollected.data, Data("\u{1B}[32mok✓\u{1B}[0m".utf8))
+        let expectedDisplay = Data("\u{1B}[32mok✓\u{1B}[0m".utf8)
+        try await waitForNativeTerminal { rawCollected.data == expectedDisplay }
     }
 }
 

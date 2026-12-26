@@ -228,6 +228,7 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
             coalescedRenderTask?.cancel()
             coalescedRenderTask = nil
             resizeCoordinator.cancel()
+            updateControls()
             if !TerminalSessionProvider.shared.wantsRemoteStream(for: pane.id) { presentation.stop() }
         }
     }
