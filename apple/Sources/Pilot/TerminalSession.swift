@@ -1392,3 +1392,40 @@ final class DroneTerminalPresentation {
         if let observer { NotificationCenter.default.removeObserver(observer) }
     }
 }
+
+enum TerminalFastCommandStore {
+    private static let keyPrefix = "terminal.fastCommand."
+
+    static func command(for paneID: UUID, defaults: UserDefaults = .standard) -> String {
+        defaults.string(forKey: preferenceKey(for: paneID)) ?? ""
+    }
+
+    static func setCommand(
+        _ command: String,
+        for paneID: UUID,
+        defaults: UserDefaults = .standard
+    ) {
+        if command.isEmpty {
+            defaults.removeObject(forKey: preferenceKey(for: paneID))
+        } else {
+            defaults.set(command, forKey: preferenceKey(for: paneID))
+        }
+    }
+
+    static func removeCommand(for paneID: UUID, defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: preferenceKey(for: paneID))
+    }
+
+    static func executableCommand(from command: String) -> String? {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    static func executableCommand(for paneID: UUID) -> String? {
+        executableCommand(from: command(for: paneID))
+    }
+
+    static func preferenceKey(for paneID: UUID) -> String {
+        keyPrefix + paneID.uuidString.lowercased()
+    }
+}

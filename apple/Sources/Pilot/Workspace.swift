@@ -132,43 +132,6 @@ enum RootPathSource: String, Codable {
 /// UUID-keyed preferences rather than the versioned SwiftData graph: it is
 /// terminal UI state, and adding it must not force a migration of user notes
 /// and workspaces.
-enum TerminalFastCommandStore {
-    private static let keyPrefix = "terminal.fastCommand."
-
-    static func command(for paneID: UUID, defaults: UserDefaults = .standard) -> String {
-        defaults.string(forKey: preferenceKey(for: paneID)) ?? ""
-    }
-
-    static func setCommand(
-        _ command: String,
-        for paneID: UUID,
-        defaults: UserDefaults = .standard
-    ) {
-        if command.isEmpty {
-            defaults.removeObject(forKey: preferenceKey(for: paneID))
-        } else {
-            defaults.set(command, forKey: preferenceKey(for: paneID))
-        }
-    }
-
-    static func removeCommand(for paneID: UUID, defaults: UserDefaults = .standard) {
-        defaults.removeObject(forKey: preferenceKey(for: paneID))
-    }
-
-    static func executableCommand(from command: String) -> String? {
-        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
-    }
-
-    static func executableCommand(for paneID: UUID) -> String? {
-        executableCommand(from: command(for: paneID))
-    }
-
-    static func preferenceKey(for paneID: UUID) -> String {
-        keyPrefix + paneID.uuidString.lowercased()
-    }
-}
-
 enum PersistentTerminalSession {
     static var isAvailable: Bool { tmuxExecutablePath() != nil }
 
@@ -1069,7 +1032,7 @@ final class Workspace {
         return pane
     }
 
-    @discardableResult
+    @MainActor @discardableResult
     func removePane(
         _ pane: Pane,
         allowEmpty: Bool = false,
@@ -1089,7 +1052,7 @@ final class Workspace {
         }
         syncDefaultRootPathForPaneTransfer()
         guard let context else {
-            MainActor.assumeIsolated { runtimeTeardown.perform() }
+            runtimeTeardown.perform()
             return true
         }
         guard context.saveReporting(
@@ -1097,7 +1060,7 @@ final class Workspace {
             rollbackOnFailure: true,
             performSave: performSave
         ) else { return false }
-        MainActor.assumeIsolated { runtimeTeardown.perform() }
+        runtimeTeardown.perform()
         return true
     }
 
