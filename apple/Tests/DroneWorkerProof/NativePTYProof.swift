@@ -288,6 +288,7 @@ extension DroneWorkerProof {
         let name = "upload '" + UUID().uuidString.lowercased() + ".bin"
         let source = workspace.deletingLastPathComponent().appendingPathComponent(name)
         let data = Data((0..<(640 * 1024)).map { UInt8(truncatingIfNeeded: $0) })
+        try verifyCompressedFileChunk(Data(data.prefix(256 * 1024)))
         try data.write(to: source)
         defer { try? FileManager.default.removeItem(at: source) }
         do {
@@ -302,4 +303,24 @@ extension DroneWorkerProof {
         try FileManager.default.removeItem(at: uploaded)
         print("Terminal upload proof passed: authenticated grant enforcement and a three-chunk binary file round trip.")
     }
+    private static func verifyCompressedFileChunk(_ data: Data) throws {
+        let frame = DroneEnvelope(kind: .transferChunk, requestID: UUID(), sessionID: .init(rawValue: UUID()),
+                                  body: .transfer(.chunk(id: UUID(), offset: 5, data: data)))
+        let bytes = try DroneProtocolCodec.encodeNegotiated(frame, allowBinary: true)
+        guard bytes.count < data.count / 2, bytes[2] == 1,
+              try DroneProtocolCodec.decodeNegotiated(bytes, allowBinary: true) == frame else {
+            throw ProofError.failed("compressed transfer chunk did not round-trip")
+        }
+        var invalidLength = bytes
+        invalidLength[60] = 0x7f
+        var underreported = bytes
+        underreported[61] = 0
+        for invalid in [invalidLength, underreported, Data(bytes.dropLast()), bytes + Data("bvx$".utf8)] {
+            do {
+                _ = try DroneProtocolCodec.decodeNegotiated(invalid, allowBinary: true)
+                throw ProofError.failed("invalid compressed file chunk accepted")
+            } catch DroneProtocolError.malformedMessage { }
+        }
+    }
+
 }

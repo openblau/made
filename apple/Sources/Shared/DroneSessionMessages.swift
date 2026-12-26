@@ -1,3 +1,4 @@
+import Compression
 import Foundation
 
 // Message bodies for byte streams, session controls, and in-band tool-lease brokering (`leases.v1`).
@@ -655,23 +656,71 @@ extension DroneEnvelope {
 extension DroneProtocolCodec {
     static func encodeFileChunk(_ envelope: DroneEnvelope, id: UUID, offset: Int64, payload: Data) -> Data? {
         guard let request = envelope.requestID, let session = envelope.sessionID, offset >= 0 else { return nil }
-        var out = Data(capacity: 60 + payload.count)
-        out.append(contentsOf: [binaryFrameMagic, BinaryKind.transferChunk.rawValue, 0, 0])
+        let compressed = compressFileChunk(payload)
+        var out = Data(capacity: 64 + (compressed?.count ?? payload.count))
+        out.append(contentsOf: [binaryFrameMagic, BinaryKind.transferChunk.rawValue, compressed == nil ? 0 : 1, 0])
         appendUUID(request, to: &out)
         appendUUID(session.rawValue, to: &out)
         appendUUID(id, to: &out)
         appendBE64(UInt64(offset), to: &out)
-        out.append(payload)
+        if let compressed {
+            appendBE32(UInt32(payload.count), to: &out)
+            out.append(compressed)
+        } else { out.append(payload) }
         return out
+    }
+
+    private static func compressFileChunk(_ data: Data) -> Data? {
+        guard (1024...256 * 1024).contains(data.count) else { return nil }
+        // Leave incompressible data raw, including when the length prefix would eat the savings.
+        var output = Data(count: data.count - 5)
+        let length = data.withUnsafeBytes { source in
+            output.withUnsafeMutableBytes { target -> Int in
+                guard let src = source.bindMemory(to: UInt8.self).baseAddress,
+                      let dst = target.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                return compression_encode_buffer(dst, target.count, src, source.count, nil, COMPRESSION_LZFSE)
+            }
+        }
+        guard length > 0 else { return nil }
+        output.count = length
+        return output
+    }
+
+    private static func decompressFileChunk(_ compressed: Data, count: Int) throws -> Data {
+        guard (1...256 * 1024).contains(count), compressed.suffix(4).elementsEqual("bvx$".utf8) else { throw DroneProtocolError.malformedMessage }
+        var output = Data(count: count + 1)
+        try compressed.withUnsafeBytes { source in
+            try output.withUnsafeMutableBytes { target in
+                guard let src = source.bindMemory(to: UInt8.self).baseAddress, let dst = target.bindMemory(to: UInt8.self).baseAddress else {
+                    throw DroneProtocolError.malformedMessage
+                }
+                var stream = compression_stream(dst_ptr: dst, dst_size: 0, src_ptr: src, src_size: 0, state: nil)
+                guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_LZFSE) == COMPRESSION_STATUS_OK else { throw DroneProtocolError.malformedMessage }
+                defer { compression_stream_destroy(&stream) }
+                stream.src_ptr = src
+                stream.src_size = source.count
+                stream.dst_ptr = dst
+                stream.dst_size = target.count
+                guard compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue)) == COMPRESSION_STATUS_END,
+                      stream.src_size == 0, stream.dst_size == 1 else { throw DroneProtocolError.malformedMessage }
+            }
+        }
+        output.count = count
+        return output
     }
 
     static func decodeFileChunk(_ data: Data, flags: UInt8, reserved: UInt8) throws -> DroneEnvelope {
         let base = data.startIndex
-        guard flags == 0, reserved == 0, (61...(60 + 256 * 1024)).contains(data.count),
+        guard flags <= 1, reserved == 0, (61...(60 + 256 * 1024)).contains(data.count),
               let offset = Int64(exactly: readBE64(data, at: base + 52)) else { throw DroneProtocolError.malformedMessage }
+        let payload: Data
+        if flags == 1 {
+            guard data.count > 64 else { throw DroneProtocolError.malformedMessage }
+            payload = try decompressFileChunk(data[(base + 64)...], count: Int(readBE32(data, at: base + 60)))
+        } else { payload = data[(base + 60)...] }
         return DroneEnvelope(kind: .transferChunk, requestID: readUUID(data, at: base + 4),
                              sessionID: DroneSessionID(rawValue: readUUID(data, at: base + 20)),
-                             body: .transfer(.chunk(id: readUUID(data, at: base + 36), offset: offset, data: Data(data[(base + 60)...]))))
+                             body: .transfer(.chunk(id: readUUID(data, at: base + 36), offset: offset, data: payload)))
     }
 }
 
