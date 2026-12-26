@@ -93,12 +93,13 @@ final class MirrorModel {
     private(set) var actionsSnapshot: ActionsDashboardSnapshot?
     private(set) var usageSnapshot: UsageDashboardSnapshot?
     private(set) var runnersSnapshot: RunnersDashboardSnapshot?
+    private(set) var dronesSnapshot: DronesDashboardSnapshot?
     private(set) var actionsProjection: ActionsDashboardActivityProjection?
     private(set) var usageProjection: UsageDashboardActivityProjection?
     private(set) var runnersProjection: RunnersDashboardActivityProjection?
 
     var dashboardSnapshots: CopilotDashboardSnapshots {
-        CopilotDashboardSnapshots(actions: actionsSnapshot, usage: usageSnapshot, runners: runnersSnapshot)
+        CopilotDashboardSnapshots(actions: actionsSnapshot, usage: usageSnapshot, runners: runnersSnapshot, drones: dronesSnapshot)
     }
 
     private(set) var dashboardError: String?
@@ -220,6 +221,11 @@ final class MirrorModel {
                 self.runnersSnapshot = runners
                 self.runnersProjection = runners.activityProjection
                 restoredFamilies.insert(.runners)
+            }
+            if self.dronesSnapshot == nil, let drones = loaded.drones {
+                self.dronesSnapshot = drones
+
+                restoredFamilies.insert(.drones)
             }
             // Touching `dashboardActivities` initializes and restores active
             // Live Activities once (already guarded inside its init).
@@ -565,10 +571,15 @@ final class MirrorModel {
             runnersSnapshot = runners
             runnersProjection = runners.activityProjection
         }
+        if updated.contains(.drones), let drones = next.drones {
+            dronesSnapshot = drones
+
+        }
 
         let actionsToPersist = updated.contains(.actions) ? actionsSnapshot : nil
         let usageToPersist = updated.contains(.usage) ? usageSnapshot : nil
         let runnersToPersist = updated.contains(.runners) ? runnersSnapshot : nil
+        let dronesToPersist = updated.contains(.drones) ? dronesSnapshot : nil
         dashboardPersistGeneration &+= 1
         let generation = dashboardPersistGeneration
 
@@ -576,7 +587,7 @@ final class MirrorModel {
             let result = await dashboardPersistence.persist(
                 actions: actionsToPersist,
                 usage: usageToPersist,
-                runners: runnersToPersist
+                runners: runnersToPersist, drones: dronesToPersist
             )
             await MainActor.run { [weak self] in
                 guard let self else { return }
@@ -598,6 +609,7 @@ final class MirrorModel {
         let actions = families.contains(.actions) ? actionsSnapshot : nil
         let usage = families.contains(.usage) ? usageSnapshot : nil
         let runners = families.contains(.runners) ? runnersSnapshot : nil
+        let drones = families.contains(.drones) ? dronesSnapshot : nil
         Task { @MainActor [weak self] in
             guard let self else { return }
             if let actions {
@@ -608,6 +620,9 @@ final class MirrorModel {
             }
             if let runners {
                 await self.dashboardActivities.updateRunners(runners)
+            }
+            if let drones {
+                await self.dashboardActivities.updateDrones(drones)
             }
         }
     }
@@ -620,6 +635,8 @@ final class MirrorModel {
             WidgetCenter.shared.reloadTimelines(ofKind: DashboardWidgetKind.usage)
         case .runners:
             WidgetCenter.shared.reloadTimelines(ofKind: DashboardWidgetKind.runners)
+        case .drones:
+            WidgetCenter.shared.reloadTimelines(ofKind: DashboardWidgetKind.drones)
         }
     }
 
@@ -679,7 +696,8 @@ private actor DashboardPersistenceWorker {
     func persist(
         actions: ActionsDashboardSnapshot?,
         usage: UsageDashboardSnapshot?,
-        runners: RunnersDashboardSnapshot?
+        runners: RunnersDashboardSnapshot?,
+        drones: DronesDashboardSnapshot? = nil
     ) -> (changed: Set<DashboardFamily>, errors: [String]) {
         let store = ensureStore()
         var changed: Set<DashboardFamily> = []
@@ -706,6 +724,14 @@ private actor DashboardPersistenceWorker {
             } catch {
                 errors.append("\(DashboardFamily.runners.title): \(error.localizedDescription)")
                 plotterMirrorLog.error("dashboard: failed to persist runners: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+        if let drones {
+            do {
+                if try store.writeIfChanged(drones, for: .drones) { changed.insert(.drones) }
+            } catch {
+                errors.append("\(DashboardFamily.drones.title): \(error.localizedDescription)")
+                plotterMirrorLog.error("dashboard: failed to persist drones: \(error.localizedDescription, privacy: .public)")
             }
         }
         return (changed, errors)

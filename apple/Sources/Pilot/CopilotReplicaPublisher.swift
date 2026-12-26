@@ -104,6 +104,8 @@ final class CopilotReplicaPublisher {
 
     // MARK: - Publishing
 
+    func promptsChanged() { stateDirty = true; if isRunning { publish() } }
+
     private func publish() {
         guard isRunning else { return }
         let now = Date().timeIntervalSinceReferenceDate
@@ -158,7 +160,9 @@ final class CopilotReplicaPublisher {
 
         // Avoid resending full State when only Pilot's selected workspace changed
         // (Copilot maintains its own workspace selection once initialized).
+        let prompts = CompanionPromptCoordinator.shared.pending
         if let previous = lastState,
+           (previous.prompts ?? []) == prompts,
            previous.workspaces == built.workspaces,
            previous.sidebar == built.sidebar,
            previous.jobs == built.jobs {
@@ -169,7 +173,7 @@ final class CopilotReplicaPublisher {
             workspaces: built.workspaces,
             sidebar: built.sidebar,
             jobs: built.jobs,
-            cockpitWorkspaceID: store.selectedWorkspaceID
+            cockpitWorkspaceID: store.selectedWorkspaceID, prompts: prompts.isEmpty ? nil : prompts
         )
         lastState = state
         send(.kneeboardState(state))
@@ -311,7 +315,7 @@ final class CopilotReplicaPublisher {
             }
         }
         let jobReplicas = jobs.compactMap { job -> CopilotSync.Job? in
-            guard known.contains(job.workspaceID) else { return nil }
+            guard known.contains(job.workspaceID) || job.fleetWorkspace != nil else { return nil }
             let state: CopilotSync.JobState = switch job.state {
             case .waiting, .idle, .failed: .waiting
             case .working: .working
@@ -324,7 +328,7 @@ final class CopilotReplicaPublisher {
                 agentName: job.agentName,
                 state: state,
                 blocker: job.blocker,
-                since: job.since.timeIntervalSince1970
+                since: job.since.timeIntervalSince1970, droneName: job.droneName, failed: job.state == .failed ? true : nil, harvestReady: job.harvestReady ? true : nil
             )
         }
         return (replicas, sidebar, jobReplicas)
@@ -338,10 +342,11 @@ final class CopilotReplicaPublisher {
         case .editor: pane.editorState?.filePath
         default: nil
         }
+        let origin = WalkiePaneSnapshotBuilder.droneOrigin(for: pane)
         return CopilotSync.Pane(
             id: pane.id, kind: kind, title: pane.isChoosingMode ? "New Tab" : pane.displayTitle,
             detail: pane.isChoosingMode ? nil : detail,
-            isCollapsed: pane.isCollapsed, sizeFraction: pane.sizeFraction > 0 ? pane.sizeFraction : nil
+            isCollapsed: pane.isCollapsed, sizeFraction: pane.sizeFraction > 0 ? pane.sizeFraction : nil, droneName: origin?.name, droneStatus: origin?.status
         )
     }
 
@@ -408,7 +413,9 @@ final class CopilotReplicaPublisher {
     func handle(_ command: CopilotSync.Command) {
         guard isRunning else { return }
         switch command {
-        case .setMirroring:
+        case .replyToPrompt(let id, let option):
+            _ = CompanionPromptCoordinator.shared.respond(id: id, option: option)
+        case .setMirroring, .droneAction:
             return
         case .subscribeInspector(let workspaceID, let tab):
             setSubscription(workspaceID.map { ($0, tab) })

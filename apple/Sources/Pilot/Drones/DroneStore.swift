@@ -29,6 +29,7 @@ final class DroneStore {
     private(set) var records: [DroneRecord]
     private(set) var states: [UUID: DroneConnectionState] = [:]
     private(set) var diagnostics: [UUID: DroneDiagnostics] = [:]
+    @ObservationIgnored var pairingPromptChanged: ((DronePairingRequest?, UUID?) -> Void)?
     private(set) var pairingRequests: [UUID: DronePairingRequest] = [:]
     private(set) var awaitingWorkerApproval: [UUID: DronePairingRequest] = [:]
     private(set) var forgettingIDs: Set<UUID> = []
@@ -156,6 +157,7 @@ final class DroneStore {
             guard let self, case .connecting = states[request.peerID.rawValue] else { return }
             clearPairingRequests(for: request.peerID.rawValue)
             pairingRequests[request.id] = request
+            pairingPromptChanged?(request, nil)
         }
         discovery.onCandidatesChange = { [weak self] candidates in
             self?.applyDiscoveredCandidates(candidates)
@@ -175,11 +177,13 @@ final class DroneStore {
     private func clearPairingRequests(for id: UUID) {
         awaitingWorkerApproval.removeValue(forKey: id)
         guard pairingRequests.values.contains(where: { $0.peerID.rawValue == id }) else { return }
+        for request in pairingRequests.values where request.peerID.rawValue == id { pairingPromptChanged?(nil, request.id) }
         pairingRequests = pairingRequests.filter { $0.value.peerID.rawValue != id }
     }
 
     func resolvePairing(requestID: UUID, approved: Bool) {
         guard let request = pairingRequests.removeValue(forKey: requestID) else { return }
+        pairingPromptChanged?(nil, requestID)
         if approved { awaitingWorkerApproval[request.peerID.rawValue] = request }
         transport.resolvePairing(requestID: requestID, approved: approved)
     }

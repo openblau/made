@@ -201,6 +201,34 @@ extension PilotApp {
         NSApp.sendAction(selector, to: nil, from: nil)
     }
 
+    func handleCompanionDroneAction(_ action: CompanionDroneAction) {
+        switch action {
+        case .pauseDrone(let id), .resumeDrone(let id):
+            guard let record = droneStore.records.first(where: { $0.id == id }) else { return }
+            if case .pauseDrone = action, !record.isPaused { try? droneStore.pause(id: id) }
+            if case .resumeDrone = action, record.isPaused { try? droneStore.resume(id: id) }
+        case .markDroneHarvestSeen(let droneID, let jobID):
+            guard let artifact = droneStore.availableHarvests.values.first(where: {
+                UUID(uuidString: $0.jobId) == jobID && droneStore.harvestOrigins[$0.jobId] == droneID
+            }) else { return }
+            droneStore.dismissHarvest(artifact, from: droneID)
+        }
+    }
+
+    func sharePairingPrompt(_ request: DronePairingRequest) {
+        let host = droneStore.records.first { $0.id == request.peerID.rawValue }?.name ?? "Drone"
+        let octets = request.verificationCode.split(separator: ":", omittingEmptySubsequences: false)
+        guard octets.count == 8, octets.allSatisfy({ $0.utf8.count == 2 && $0.utf8.allSatisfy { (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) } }),
+              let prompt = CompanionInteractivePrompt(id: request.id, kind: .dronePairing, title: request.isKeyChange ? "Verify changed Drone identity" : "Verify Drone pairing",
+                  detail: "Compare " + request.verificationCode + " on the Drone before approving.", droneName: DashboardBound.string(host, max: 80),
+                  options: ["Approve matching code", "Reject"], expiresAt: Date().addingTimeInterval(180).timeIntervalSince1970) else { return }
+        CompanionPromptCoordinator.shared.present(prompt) { [weak self] index in
+            guard let self, self.companionsEnabled, droneStore.pairingRequests[request.id] == request else { return false }
+            droneStore.resolvePairing(requestID: request.id, approved: index == 0)
+            return true
+        }
+    }
+
     func setupSync() {
         guard !didSetupSync else {
             syncService.start()
@@ -247,7 +275,14 @@ extension PilotApp {
                 lastWalkieDetailSnapshot = nil
                 publishWalkieDetailIfNeeded(force: true)
                 return
-            case .workspaceState, .workspaceDetail, .buildRunUpdate:
+            case .droneAction(let action):
+                if companionsEnabled { handleCompanionDroneAction(action) }
+                return
+            case .interactivePromptReply(let id, let option):
+                guard companionsEnabled else { return }
+                _ = CompanionPromptCoordinator.shared.respond(id: id, option: option)
+                return
+            case .interactivePrompt, .interactivePromptDismissed, .workspaceState, .workspaceDetail, .buildRunUpdate:
                 return
             case .deviceStatus(let status):
                 peerDeviceStatus = status
@@ -319,7 +354,8 @@ extension PilotApp {
                         workflowRuns: runs,
                         actionsDashboard: dashboard.actions,
                         usageDashboard: dashboard.usage,
-                        runnersDashboard: dashboard.runners
+                        runnersDashboard: dashboard.runners,
+                        dronesDashboard: dashboard.drones
                     )
                     syncService.send(.workspaceState(state))
                 }

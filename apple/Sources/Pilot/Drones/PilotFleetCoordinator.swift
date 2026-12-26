@@ -71,6 +71,7 @@ final class PilotFleetCoordinator {
         let directory: URL
         let title: String
         let state: String
+        let droneID: UUID?
         let harvestReady: Bool
     }
 
@@ -78,7 +79,7 @@ final class PilotFleetCoordinator {
         jobs.values.map { job in
             Activity(id: job.id, workspaceKey: job.workspace, directory: job.repo,
                      title: job.harness ?? job.argv.first ?? "Workspace sync",
-                     state: job.status, harvestReady: job.artifact != nil)
+                     state: job.status, droneID: job.droneID, harvestReady: job.artifact.map { store.availableHarvests[$0.jobId] == $0 } ?? false)
         }
     }
 
