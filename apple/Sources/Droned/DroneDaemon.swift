@@ -325,15 +325,7 @@ final class DroneDaemon {
                     revokedSecretCount = result.revokedSecretCount
                 case "reload-config": try await reloader.reload()
                 case "reload-trusted":
-                    if let workerService {
-                        let identity = DroneMachineIdentity.current(configuredName: paths.displayName)
-                        try await workerService.reloadTrustedControllers(
-                            displayName: identity.displayName,
-                            hostName: identity.hostName,
-                            hardwareModel: identity.hardwareModel,
-                            processor: identity.processor
-                        )
-                    }
+                    try await Self.reloadTrusted(workerService, paths: paths)
                 default: throw DroneWorkerError.invalidResponse
                 }
                 let health = await workerService?.healthSnapshot(allowCachedProbe: request.command == "controllers")
@@ -387,6 +379,18 @@ final class DroneDaemon {
                     }
                 }
             }
+        }
+    }
+
+    private static func reloadTrusted(_ workerService: DroneWorkerService?, paths: DronePaths) async throws {
+        if let workerService {
+            let identity = DroneMachineIdentity.current(configuredName: paths.displayName)
+            try await workerService.reloadTrustedControllers(
+                displayName: identity.displayName,
+                hostName: identity.hostName,
+                hardwareModel: identity.hardwareModel,
+                processor: identity.processor
+            )
         }
     }
 

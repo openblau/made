@@ -762,7 +762,6 @@ struct DroneInstallationSnapshot {
     }
 }
 
-
 extension DronePaths {
     var daemonLock: URL { runtime.appendingPathComponent("daemon.lock") }
     var noRestoreRequest: URL { runtime.appendingPathComponent("no-restore-once") }

@@ -1485,7 +1485,6 @@ private extension DroneWorkerService {
         }
     }
 
-
 }
 
 private struct DroneTerminalSecretScrubberTransform: DroneTerminalOutputTransforming {
