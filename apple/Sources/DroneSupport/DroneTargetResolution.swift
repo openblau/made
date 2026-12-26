@@ -1,10 +1,20 @@
 import Foundation
+import CryptoKit
 
 struct DroneTarget: Codable, Equatable, Sendable {
     enum Kind: String, Codable, Sendable { case term, job, agent, pipe, ws }
     let kind: Kind
     let uuid: UUID
     var label: String?
+    static func workspace(_ key: String) -> DroneTarget {
+        if let id = UUID(uuidString: key) { return DroneTarget(kind: .ws, uuid: id, label: key) }
+        var bytes = Array(SHA256.hash(data: Data(("Drone workspace ID v1/" + key).utf8)).prefix(16))
+        bytes[6] = (bytes[6] & 15) | 128
+        bytes[8] = (bytes[8] & 63) | 128
+        let uuid = bytes.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
+        return DroneTarget(kind: .ws, uuid: uuid, label: key)
+    }
+
     var id: String { kind.rawValue + ":" + uuid.uuidString.lowercased() }
 }
 
