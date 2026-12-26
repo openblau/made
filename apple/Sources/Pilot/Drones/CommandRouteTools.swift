@@ -20,7 +20,7 @@ enum CommandRouteTools {
 
     static func install(in folder: URL) throws {
         let files = FileManager.default
-        for name in ["", "bin", "shell", "on", "commands"] {
+        for name in ["", "bin", "shell", "on", "commands", "cwd"] {
             let directory = folder.appendingPathComponent(name, isDirectory: true)
             try files.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         }
@@ -124,11 +124,17 @@ enum CommandRouteTools {
       return answer
     }
 
+    typeset -gi _pilot_seq=0
+    zmodload -F zsh/files b:zf_rm 2>/dev/null || true
+
     _pilot_run() {
-      local record=$(mktemp -t pilot-folder) code folder
+      local record=$_pilot_base/cwd/$$.$(( ++_pilot_seq )) code folder=""
       PILOT_CWD_FILE=$record $_pilot_base/bin/pilot-route --tty "$@"
       code=$?
-      folder=$(<$record); rm -f -- $record
+      if [[ -r $record ]]; then
+        folder=$(<$record)
+        (( $+builtins[zf_rm] )) && zf_rm -f -- $record || : >| $record
+      fi
       [[ -n $folder && $folder != $PWD && -d $folder ]] && cd -q -- $folder
       return $code
     }

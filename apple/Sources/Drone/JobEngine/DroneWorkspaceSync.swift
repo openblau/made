@@ -952,6 +952,9 @@ private struct DroneWorkspaceSyncApplier: Sendable {
                 ["-C", worktreeDir.path] + Self.safeGitConfigArgs + ["clean", cleanPolicy == .cleanAll ? "-ffdx" : "-ffd"],
                 environment: context.environment, failure: "git clean failed."
             )
+            if cleanPolicy == .preserveIgnored {
+                try removeUploadStagingDirectory(in: worktreeDir)
+            }
         } else {
             if FileManager.default.fileExists(atPath: worktreeDir.path) {
                 try mapApply("Could not clear stale worktree path.") {
@@ -979,6 +982,19 @@ private struct DroneWorkspaceSyncApplier: Sendable {
         try mapApply("Failed enforcing workspace permissions.") {
             try DroneSyncFileSystem.setMode(0o700, for: mirrorDir)
             try DroneSyncFileSystem.setMode(0o700, for: worktreeDir)
+        }
+    }
+
+    private func removeUploadStagingDirectory(in worktreeDir: URL) throws {
+        let staging = worktreeDir.appendingPathComponent(".drone-uploads", isDirectory: true).standardizedFileURL
+        try DroneSyncFileSystem.assertContained(candidate: staging, inside: worktreeDir)
+        var info = stat()
+        guard lstat(staging.path, &info) == 0 else { return }
+        guard (info.st_mode & S_IFMT) == S_IFDIR, info.st_uid == getuid() else {
+            throw DroneWorkspaceSyncError.bundleApplyFailed(reason: "Unsafe .drone-uploads entry in worktree.")
+        }
+        try mapApply("Failed removing .drone-uploads staging directory.") {
+            try FileManager.default.removeItem(at: staging)
         }
     }
 

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 @testable import Pilot
 import Testing
@@ -26,8 +27,8 @@ import Testing
 
     @Test func largeOutputArrivesUnchanged() async throws {
         let world = try RouteWorld(); defer { world.shutDown() }
-        let result = try await world.claude("i=0; while [ $i -lt 40000 ]; do echo \"$PWD/$i\"; i=$((i+1)); done")
-        #expect(result.output == (0 ..< 40_000).map { "\(world.mac.root.path)/\($0)\n" }.joined())
+        let result = try await world.claude("echo $COLORTERM; i=0; while [ $i -lt 40000 ]; do echo \"$PWD/$i\"; i=$((i+1)); done")
+        #expect(result.output == "the drone\n" + (0 ..< 40_000).map { "\(world.mac.root.path)/\($0)\n" }.joined())
     }
 
     @Test(arguments: ["git status --short; echo $COLORTERM", "cd sub && FOO=1 git log -1; echo $COLORTERM", "echo /tmp/claude-501/x; echo $COLORTERM"])
@@ -149,10 +150,151 @@ import Testing
     }
 
     @Test func classifiesProgramsInsideShellControlFlow() {
-        #expect(!RouteShell.requiresMac("touch started; until [ -e go ]; do sleep 0.05; done"))
-        #expect(RouteShell.requiresMac("while [ -e go ]; do git status; done"))
-        #expect(RouteShell.requiresMac("[ab]* --version"))
-        #expect(!RouteShell.requiresMac("grep 'git' file"))
+        #expect(!ShellTokenizer.requiresMac("touch started; until [ -e go ]; do sleep 0.05; done"))
+        #expect(ShellTokenizer.requiresMac("while [ -e go ]; do git status; done"))
+        #expect(ShellTokenizer.requiresMac("[ab]* --version"))
+        #expect(!ShellTokenizer.requiresMac("grep 'git' file"))
+        // Quoted local program names and arguments route to the Drone.
+        #expect(!ShellTokenizer.requiresMac(#"rg "open" src/"#))
+        #expect(!ShellTokenizer.requiresMac(#"echo "code more man""#))
+        #expect(!ShellTokenizer.requiresMac(#"rg $'it\'s open\ngit' src/"#))
+        #expect(!ShellTokenizer.requiresMac(#"cat <<< "git status""#))
+        #expect(!ShellTokenizer.requiresMac("i=0; while [ $i -lt 10 ]; do i=$((i+1)); echo $i; done"))
+        #expect(!ShellTokenizer.requiresMac("echo $(uname -m)"))
+        #expect(!ShellTokenizer.requiresMac("env -u FOO BAR=1 xargs -I {} echo 'git' {}"))
+        // Command-position local programs stay on Pilot across wrappers, pipes, subshells, and substitutions.
+        #expect(ShellTokenizer.requiresMac("$'git' status"))
+        #expect(ShellTokenizer.requiresMac("env -u FOO BAR=1 git status"))
+        #expect(ShellTokenizer.requiresMac("command -p gh pr list"))
+        #expect(ShellTokenizer.requiresMac("time ssh prod"))
+        #expect(ShellTokenizer.requiresMac("nohup claude --version"))
+        #expect(ShellTokenizer.requiresMac("exec -a custom codex"))
+        #expect(ShellTokenizer.requiresMac("xargs -I {} git add {}"))
+        #expect(ShellTokenizer.requiresMac("echo hi | (cd sub && security find-generic-password)"))
+        #expect(ShellTokenizer.requiresMac("echo $(git rev-parse HEAD)"))
+        #expect(ShellTokenizer.requiresMac("echo `git rev-parse HEAD`"))
+        #expect(ShellTokenizer.requiresMac("bash -o pipefail -c 'git status'"))
+        #expect(ShellTokenizer.requiresMac("diff <(cat a) <(git show HEAD:a)"))
+    }
+
+    @Test func zshIntegrationEliminatesMktempAndStty() {
+        #expect(!CommandRouteTools.zsh.contains("mktemp"))
+        #expect(!CommandRouteTools.zsh.contains("/bin/stty"))
+        #expect(CommandRouteTools.zsh.contains("zf_rm"))
+    }
+
+    @Test func warmExecRoutesAndForwardsSIGWINCHWithPixelsAndFallsBackCleanly() async throws {
+        let warm = try RouteWorld(supportsWarmExec: true); defer { warm.shutDown() }
+        warm.mac.write("sub/here.txt", "warm-body")
+        let res = try await warm.claude("cat sub/here.txt; echo $COLORTERM; echo created > warm.txt; cd sub; exit 2")
+        #expect(res.output == "warm-bodythe drone\n" && res.code == 2 && res.folder == "\(warm.mac.root.path)/sub")
+        #expect(warm.mac.read("warm.txt") == "created\n")
+
+        // Real SIGWINCH -> "W" (rows, cols, xpixel, ypixel) -> remote PTY TIOCSWINSZ.
+        var master: Int32 = -1, slave: Int32 = -1
+        var initialWin = winsize(ws_row: 28, ws_col: 92, ws_xpixel: 920, ws_ypixel: 560)
+        try #require(openpty(&master, &slave, nil, nil, &initialWin) == 0)
+        defer { close(master); close(slave) }
+        let ptyScript = """
+        python3 -u -c '
+        import fcntl, signal, struct, termios, time
+        def show():
+            r, c, xp, yp = struct.unpack("HHHH", fcntl.ioctl(0, termios.TIOCGWINSZ, b"\\0"*8))
+            print(f"SZ:{r}x{c}:{xp}x{yp}", flush=True)
+        done = False
+        def on_winch(sig, frame):
+            global done
+            show()
+            done = True
+        signal.signal(signal.SIGWINCH, on_winch)
+        show()
+        t = time.time() + 5.0
+        while not done and time.time() < t:
+            time.sleep(0.01)
+        '
+        """
+        let proc = Process()
+        proc.executableURL = warm.folder.appendingPathComponent("bin/pilot-route")
+        proc.arguments = ["--tty", ptyScript]
+        proc.currentDirectoryURL = warm.mac.root
+        proc.environment = ["PATH": "/usr/bin:/bin", "SHELL": "/bin/zsh", "COLORTERM": "this mac",
+                            "PILOT_PANE": warm.pane.uuidString.lowercased(), "HOME": warm.mac.root.deletingLastPathComponent().path]
+        let slaveHandle = FileHandle(fileDescriptor: slave, closeOnDealloc: false)
+        proc.standardInput = slaveHandle
+        proc.standardOutput = slaveHandle
+        proc.standardError = slaveHandle
+        try proc.run()
+
+        let masterHandle = FileHandle(fileDescriptor: master, closeOnDealloc: false)
+        let accumulator = OutputAccumulator()
+        masterHandle.readabilityHandler = { handle in
+            let chunk = handle.availableData
+            if chunk.isEmpty { handle.readabilityHandler = nil } else { accumulator.append(chunk) }
+        }
+        defer { masterHandle.readabilityHandler = nil }
+        try await warm.wait("initial PTY size") { accumulator.text.contains("SZ:28x92:920x560") }
+
+        var resizedWin = winsize(ws_row: 44, ws_col: 130, ws_xpixel: 1300, ws_ypixel: 880)
+        try #require(ioctl(master, TIOCSWINSZ, &resizedWin) == 0)
+        _ = kill(proc.processIdentifier, SIGWINCH)
+        try await warm.wait("resized PTY size") { accumulator.text.contains("SZ:44x130:1300x880") }
+        try await warm.wait("process exit") { !proc.isRunning }
+        #expect(proc.terminationStatus == 0)
+    }
+
+    @Test func gitRootCacheServesRepeatLookupsAndInvalidatesOnChange() async throws {
+        let world = try RouteWorld(supportsWarmExec: true); defer { world.shutDown() }
+        let root1 = try await world.router.server.resolveGitRoot(of: world.mac.root.path)
+        let root2 = try await world.router.server.resolveGitRoot(of: world.mac.root.path)
+        #expect(root1 == world.mac.root.path && root2 == world.mac.root.path)
+        #expect(await world.router.server.rootCacheMisses == 1)
+        #expect(await world.router.server.rootCacheHits == 1)
+
+        // Mutating a subdirectory (nested git init) changes directory mtime and invalidates cache.
+        let nested = world.mac.root.appendingPathComponent("nested", isDirectory: true)
+        try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+        _ = try await world.router.server.resolveGitRoot(of: nested.path)
+        let missesBefore = await world.router.server.rootCacheMisses
+        try await Task.sleep(for: .milliseconds(20))
+        LocalProject.shell("git init -q", in: nested)
+        let nestedRoot = try await world.router.server.resolveGitRoot(of: nested.path)
+        #expect(nestedRoot == nested.path)
+        #expect(await world.router.server.rootCacheMisses > missesBefore)
+    }
+
+    @Test func warmCopyRegistersInDroneWorktreeRegistryAndHoldsLeasesAcrossConcurrentPanes() async throws {
+        let registryURL = FileManager.default.temporaryDirectory.appendingPathComponent("pilot-wt-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: registryURL) }
+        let registry = DroneWorktreeRegistry(fileURL: registryURL)
+        let droneID = UUID()
+
+        let world = try RouteWorld(supportsWarmExec: true, droneID: droneID) { directory, tip, id in
+            let key = DroneEnvironmentPolicy.workspaceUUID(directory.standardizedFileURL.path).uuidString.lowercased()
+            _ = try await registry.recordSync(workspaceId: key, droneHostname: "mini.local", tip: tip,
+                                              preserveActiveJobId: true, droneId: id, plane: .chatSync)
+        }
+        defer { world.shutDown() }
+
+        // First command registers warm copy in DroneWorktreeRegistry.
+        let r1 = try await world.claude("echo first > f1.txt; echo ok")
+        #expect(r1.code == 0 && r1.output == "ok\n")
+        let key = DroneEnvironmentPolicy.workspaceUUID(world.mac.root.standardizedFileURL.path).uuidString.lowercased()
+        let recorded = try #require(try await registry.record(for: key))
+        #expect(recorded.droneId == droneID && recorded.plane == .chatSync)
+
+        // Concurrent panes targeting the same copy must not reset files under a running command.
+        let first = Task { @MainActor in
+            try await world.claude("echo alive > live.txt; touch started; until [ -e release ]; do sleep 0.02; done; cat live.txt")
+        }
+        try await world.wait("first command running") { world.copyFile("started") != nil }
+        // Edit a local file while pane 1 is running; pane 2's begin() must NOT reset the remote tree!
+        world.mac.write("local-edit.txt", "pending")
+        let second = try await world.claude("test -f live.txt && echo shared-ok")
+        #expect(second.code == 0 && second.output == "shared-ok\n")
+        world.touchCopy("release")
+        let firstResult = try await first.value
+        #expect(firstResult.code == 0 && firstResult.output == "alive\n")
+        #expect(world.mac.read("live.txt") == "alive\n")
     }
 
     @Test func anAgentsCommandOutlivesPilotWithNothingLostOrRepeated() async throws {
@@ -252,29 +394,41 @@ import Testing
     private(set) var router: CommandRouter
     private let target: CommandRouteTarget
 
-    init(isSmart: Bool = false, delay: Duration = .zero) throws {
-        let mac = try LocalProject(name: "made"), drone = try LocalDrone(delay: delay)
+    init(
+        isSmart: Bool = false,
+        supportsWarmExec: Bool = false,
+        delay: Duration = .zero,
+        droneID: UUID = UUID(),
+        recordSync: (@Sendable (URL, String, UUID) async throws -> Void)? = nil
+    ) throws {
+        let mac = try LocalProject(name: "made"), drone = try LocalDrone(supportsWarmExec: supportsWarmExec, delay: delay)
         self.mac = mac
         self.drone = drone
         // Short, because a socket's path has to fit in 104 bytes.
         folder = URL(fileURLWithPath: "/private/tmp/pilot-route-\(UUID().uuidString.prefix(8))/p")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let target = CommandRouteTarget(id: UUID(), name: "mini", isSmart: isSmart, endpoint: drone.endpoint)
+        let target = CommandRouteTarget(id: droneID, name: "mini", isSmart: isSmart, endpoint: drone.endpoint)
         self.target = target
-        router = Self.router(folder: folder, mac: mac, target: target)
+        self.recordSync = recordSync
+        router = Self.router(folder: folder, mac: mac, target: target, recordSync: recordSync)
         try router.start()
         choose("mini")
     }
 
-    private static func router(folder: URL, mac: LocalProject, target: CommandRouteTarget) -> CommandRouter {
+    private let recordSync: (@Sendable (URL, String, UUID) async throws -> Void)?
+
+    private static func router(
+        folder: URL, mac: LocalProject, target: CommandRouteTarget,
+        recordSync: (@Sendable (URL, String, UUID) async throws -> Void)? = nil
+    ) -> CommandRouter {
         CommandRouter(folder: folder, environment: ["PATH": "/usr/bin:/bin", "HOME": mac.root.deletingLastPathComponent().path],
-                      endpoint: { _ in target.endpoint }, decide: { _ in .drone(target) })
+                      endpoint: { _ in target.endpoint }, recordSync: recordSync, decide: { _ in .drone(target) })
     }
 
     /// Pilot quits and opens again; commands running on the Drone carry on.
     func restartPilot() {
         router.stop()
-        router = Self.router(folder: folder, mac: mac, target: target)
+        router = Self.router(folder: folder, mac: mac, target: target, recordSync: recordSync)
         try? router.start()
     }
 
@@ -367,4 +521,12 @@ import Testing
         while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(25)) }
         try #require(condition(), "Timed out waiting for \(what)")
     }
+}
+
+private final class OutputAccumulator: @unchecked Sendable {
+    private let lock = NSLock()
+    private var data = Data()
+
+    var text: String { lock.withLock { String(decoding: data, as: UTF8.self) } }
+    func append(_ chunk: Data) { lock.withLock { data.append(chunk) } }
 }

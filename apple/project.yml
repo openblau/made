@@ -208,6 +208,7 @@ targets:
     productName: Pilot
     sources:
       - Sources/Pilot
+      - Sources/PilotRoute/ShellTokenizer.swift
       - Sources/PilotRoute/RouteShell.swift
       - Sources/DroneSupport/DroneVersion.swift
       - Sources/DroneSupport/DroneControlV2.swift
@@ -739,10 +740,23 @@ targets:
         PRODUCT_NAME: pilot-route
         PRODUCT_BUNDLE_IDENTIFIER: app.blau.pilot.route
         SWIFT_OBJC_BRIDGING_HEADER: Sources/PilotRoute/RouteSignals.h
+        CODE_SIGN_INJECT_BASE_ENTITLEMENTS: false
         ENABLE_HARDENED_RUNTIME: true
         SKIP_INSTALL: true
       configs:
+        Debug:
+          CODE_SIGN_STYLE: Automatic
+          CODE_SIGN_IDENTITY: "Apple Development"
         Release:
+          CODE_SIGN_STYLE: Automatic
+          CODE_SIGN_INJECT_BASE_ENTITLEMENTS: false
+          ENABLE_HARDENED_RUNTIME: true
+          ARCHS: "arm64 x86_64"
+          ONLY_ACTIVE_ARCH: false
+        Chromium:
+          CODE_SIGN_STYLE: Automatic
+          CODE_SIGN_INJECT_BASE_ENTITLEMENTS: false
+          ENABLE_HARDENED_RUNTIME: true
           ARCHS: "arm64 x86_64"
           ONLY_ACTIVE_ARCH: false
 
