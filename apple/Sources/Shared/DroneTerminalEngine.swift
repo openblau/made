@@ -36,7 +36,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
 
     fileprivate struct Catalog: Codable {
         /// The catalog layout this build reads and writes. A catalog without a
-        /// version predates versioning and uses layout 1; any other is quarantined.
+        /// version predates versioning and uses layout 1. Future layouts prevent startup.
         static let currentSchemaVersion = 1
 
         var records: [Record] = []
@@ -1403,10 +1403,11 @@ private extension DroneTerminalEngine {
         guard FileManager.default.fileExists(atPath: url.path) else { return Catalog() }
         if let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
            let size = attributes[.size] as? Int, size <= maximumBytes,
-           let data = try? Data(contentsOf: url),
-           let catalog = try? JSONDecoder().decode(Catalog.self, from: data),
-           isTrusted(catalog) {
-            return catalog
+           let data = try? Data(contentsOf: url) {
+            struct Header: Decodable { let schemaVersion: Int? }
+            let version = try? JSONDecoder().decode(Header.self, from: data).schemaVersion
+            if let version, version > Catalog.currentSchemaVersion { throw DroneProtocolError.unsupportedVersion }
+            if let catalog = try? JSONDecoder().decode(Catalog.self, from: data), isTrusted(catalog) { return catalog }
         }
         do {
             let destination = quarantine.appendingPathComponent(UUID().uuidString, isDirectory: true)

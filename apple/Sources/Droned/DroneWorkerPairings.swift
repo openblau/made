@@ -997,3 +997,31 @@ extension DroneWorkerService {
         return .object(["id": .string("term:" + id.rawValue.uuidString.lowercased()), "sent": .bool(true)])
     }
 }
+
+final class DroneAgentJobOwnerRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var owners: [String: UUID] = [:]
+    private static let maxEntries = 256
+
+    func register(jobId: String, controllerID: UUID) {
+        lock.withLock {
+            if owners.count >= Self.maxEntries, owners[jobId] == nil, let first = owners.keys.first { owners.removeValue(forKey: first) }
+            owners[jobId] = controllerID
+        }
+    }
+    func remove(jobId: String) { lock.withLock { _ = owners.removeValue(forKey: jobId) } }
+    func removeAll() { lock.withLock { owners.removeAll() } }
+    func allows(jobId: String, controllerID: UUID) -> Bool { lock.withLock { owners[jobId] == controllerID } }
+}
+
+extension DroneWorkerService {
+    static func permissions(from names: [String]) -> DroneControllerPermissions {
+        var permissions: DroneControllerPermissions = []
+        if names.contains("terminal") { permissions.insert(.terminal) }
+        if names.contains("jobs") { permissions.insert(.jobs) }
+        if names.contains("files") { permissions.insert(.files) }
+        if names.contains("git") { permissions.insert(.git) }
+        if names.contains("agent") { permissions.insert(.agent) }
+        return permissions
+    }
+}

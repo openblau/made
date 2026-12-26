@@ -32,7 +32,7 @@ actor DroneWorkerService {
     var storageHealthy: Bool
     var stopping = false
     var revokedControllers = Set<UUID>()
-    let permissionCeiling: DroneControllerPermissions
+    private(set) var permissionCeiling: DroneControllerPermissions
     private let grantStore: DroneControllerGrantStore
     private let trustedControllerStore: DroneTrustedControllerStore?
     var controllerGrants: [UUID: DroneControllerPermissions] = [:]
@@ -421,6 +421,31 @@ actor DroneWorkerService {
         }
         lastHealthProbe = (.now, paired)
         return DroneWorkerHealthSnapshot(listenerReady: listenerReady && !stopping, paired: paired, storageHealthy: storageHealthy)
+    }
+
+    func applyConfiguration(ceiling: DroneControllerPermissions, name: String, harnesses: DroneAgentHarnessRegistry) async throws {
+        try await agentSessionManager?.replaceRegistry(harnesses)
+        permissionCeiling = ceiling
+        trustedControllerGrants = trustedControllerGrants.mapValues { $0.intersection(ceiling) }
+        var revoked: [(UUID, DroneControllerPermissions, [DroneEnvelope])] = []
+        for (id, grants) in controllerGrants {
+            let removed = grants.subtracting(ceiling)
+            guard !removed.isEmpty else { continue }
+            controllerGrants[id] = grants.intersection(ceiling)
+            approvals.revoke(controllerID: id)
+            revoked.append((id, removed, revokeLocalPermissionsSynchronously(controllerID: id, removed: removed)))
+        }
+        if !revoked.isEmpty {
+            do { try grantStore.save(controllerGrants, followers: ceilingFollowers) } catch {
+                storageHealthy = false
+                onAudit?("grants.storageFailed")
+            }
+        }
+        transport.updateWorkerDisplayName(name)
+        for (id, removed, operations) in revoked {
+            for connection in pairings.filter({ $0.value == id }).keys { transport.disconnect(connection) }
+            await disconnectRevokedPermissions(controllerID: id, removed: removed, operations: operations)
+        }
     }
 
     func reloadTrustedControllers(
@@ -1459,15 +1484,7 @@ private extension DroneWorkerService {
         }
     }
 
-    static func permissions(from names: [String]) -> DroneControllerPermissions {
-        var permissions: DroneControllerPermissions = []
-        if names.contains("terminal") { permissions.insert(.terminal) }
-        if names.contains("jobs") { permissions.insert(.jobs) }
-        if names.contains("files") { permissions.insert(.files) }
-        if names.contains("git") { permissions.insert(.git) }
-        if names.contains("agent") { permissions.insert(.agent) }
-        return permissions
-    }
+
 }
 
 private struct DroneTerminalSecretScrubberTransform: DroneTerminalOutputTransforming {
@@ -1477,20 +1494,4 @@ private struct DroneTerminalSecretScrubberTransform: DroneTerminalOutputTransfor
     func refreshPolicy() -> Data { streaming.refreshPolicy() }
     func transformResyncSnapshot(_ data: Data) -> Data { streaming.scrubResyncSnapshot(data) }
     func finish() -> Data { streaming.finish() }
-}
-
-final class DroneAgentJobOwnerRegistry: @unchecked Sendable {
-    private let lock = NSLock()
-    private var owners: [String: UUID] = [:]
-    private static let maxEntries = 256
-
-    func register(jobId: String, controllerID: UUID) {
-        lock.withLock {
-            if owners.count >= Self.maxEntries, owners[jobId] == nil, let first = owners.keys.first { owners.removeValue(forKey: first) }
-            owners[jobId] = controllerID
-        }
-    }
-    func remove(jobId: String) { lock.withLock { _ = owners.removeValue(forKey: jobId) } }
-    func removeAll() { lock.withLock { owners.removeAll() } }
-    func allows(jobId: String, controllerID: UUID) -> Bool { lock.withLock { owners[jobId] == controllerID } }
 }

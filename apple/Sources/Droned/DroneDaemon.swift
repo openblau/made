@@ -28,6 +28,7 @@ enum DroneDaemonMain {
 
 final class DroneDaemon {
     private let paths: DronePaths
+    private let reloader: DroneConfigurationReloader
     private let log: DroneLog
     private let machineGate: DroneMachineStateGate
     private let secretStore: DroneKeychainSecretStore
@@ -37,7 +38,8 @@ final class DroneDaemon {
     private let workerService: DroneWorkerService?
     private var isStopping = false
 
-    init(paths: DronePaths = DronePaths(), workerService suppliedService: DroneWorkerService? = nil) throws {
+    init(paths fallback: DronePaths = DronePaths(), workerService suppliedService: DroneWorkerService? = nil) throws {
+        let paths = try DroneWorkerConfiguration.load(from: fallback)?.applying(to: fallback) ?? fallback
         self.paths = paths
         log = DroneLog(paths: paths)
         try paths.prepareWorkerDirectories()
@@ -56,7 +58,7 @@ final class DroneDaemon {
                 workerService = try DroneWorkerService(
                     workspace: workspace,
                     stateDirectory: paths.state.appendingPathComponent("execution", isDirectory: true),
-                    permissions: Self.permissionsFromEnvironment(),
+                    permissions: Self.ceiling(paths.permissionsPolicy),
                     onAudit: log.record,
                     paths: paths,
                     machineGate: gate,
@@ -67,6 +69,7 @@ final class DroneDaemon {
             }
         }
         eventBus = workerService?.eventBus ?? DroneEventBus()
+        reloader = DroneConfigurationReloader(fallback: fallback, worker: workerService, events: eventBus)
     }
 
     func run() throws {
@@ -159,6 +162,15 @@ final class DroneDaemon {
     }
 
     private func installSignalHandlers() {
+        signal(SIGHUP, SIG_IGN)
+        let reload = DispatchSource.makeSignalSource(signal: SIGHUP, queue: .main)
+        reload.setEventHandler { [reloader, log] in
+            Task {
+                do { try await reloader.reload() } catch { log.record("config_incomplete") }
+            }
+        }
+        reload.resume()
+        signalSources.append(reload)
         for signalNumber in [SIGTERM, SIGINT] {
             signal(signalNumber, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: signalNumber, queue: .main)
@@ -192,7 +204,7 @@ final class DroneDaemon {
         }
 
         guard let channel = try? DroneControlChannel(client) else { _ = Darwin.close(client); return }
-        Task { [workerService, paths, log, machineGate, secretStore, eventBus] in
+        Task { [workerService, paths, log, machineGate, secretStore, eventBus, reloader] in
             defer { channel.stop() }
             var requestID: DroneJSON?
             do {
@@ -219,7 +231,7 @@ final class DroneDaemon {
                         try await Self.streamEvents(channel, id: call.id, params: call.params, bus: eventBus)
                         return
                     }
-                    let commands = ["machine.status": "status", "machine.drain": "drain", "machine.resume": "resume", "controller.list": "controllers"]
+                    let commands = ["machine.status": "status", "machine.drain": "drain", "machine.resume": "resume", "controller.list": "controllers", "config.reload": "reload-config"]
                     guard let command = commands[call.method] else { throw DroneWorkerError.invalidArguments }
                     request = DroneControlRequest(command: command)
                 } else {
@@ -300,6 +312,7 @@ final class DroneDaemon {
                     let result = try await workerService.ownerControl(request)
                     lease = result.toolLease
                     revokedSecretCount = result.revokedSecretCount
+                case "reload-config": try await reloader.reload()
                 case "reload-trusted":
                     if let workerService {
                         let identity = DroneMachineIdentity.current(configuredName: paths.displayName)
@@ -400,7 +413,7 @@ final class DroneDaemon {
     }
 
     private static func publishControlChange(_ request: DroneControlRequest, bus eventBus: DroneEventBus) async {
-        if request.command != "status" && request.command != "controllers" && request.command != "bench" && !request.command.hasPrefix("secrets-") {
+        if request.command != "reload-config" && request.command != "status" && request.command != "controllers" && request.command != "bench" && !request.command.hasPrefix("secrets-") {
             let topic: String
             switch request.command {
             case "drain": topic = "machine.draining"
@@ -479,8 +492,8 @@ final class DroneDaemon {
         return identifier
     }
 
-    private static func permissionsFromEnvironment() -> DroneControllerPermissions {
-        let raw = (ProcessInfo.processInfo.environment["BLAU_DRONE_PERMISSIONS"] ?? "")
+    fileprivate static func ceiling(_ policy: String?) -> DroneControllerPermissions {
+        let raw = (policy ?? "")
             .trimmingCharacters(in: .whitespacesAndNewlines)
         if raw == "all" { return .all }
         let names = raw.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -518,5 +531,39 @@ final class DroneDaemon {
             }
             CFRunLoopWakeUp(CFRunLoopGetMain())
         }
+    }
+}
+
+private actor DroneConfigurationReloader {
+    let fallback: DronePaths
+    let worker: DroneWorkerService?
+    let events: DroneEventBus
+    var current: Task<Void, any Error>?
+
+    init(fallback: DronePaths, worker: DroneWorkerService?, events: DroneEventBus) {
+        self.fallback = fallback
+        self.worker = worker
+        self.events = events
+    }
+
+    func reload() async throws {
+        if let current { return try await current.value }
+        let task = Task { [fallback, worker, events] in
+            do {
+                let (paths, harnesses) = try await DroneProcessWorkerPool.io.runAsync {
+                    let paths = try DroneWorkerConfiguration.load(from: fallback)?.applying(to: fallback) ?? fallback
+                    let registry = try DroneAgentHarnessRegistry.load(fromConfigDirectory: paths.configuration)
+                    return (paths, registry)
+                }
+                let name = DroneMachineIdentity.current(configuredName: paths.displayName).displayName
+                try await worker?.applyConfiguration(ceiling: DroneDaemon.ceiling(paths.permissionsPolicy), name: name, harnesses: harnesses)
+                await events.publish("config.reloaded", payload: .object([:]))
+            } catch {
+                throw DroneControlErrorEnvelope(code: "config_incomplete", message: "Worker settings or harness definitions are invalid")
+            }
+        }
+        current = task
+        defer { current = nil }
+        try await task.value
     }
 }

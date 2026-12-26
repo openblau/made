@@ -392,3 +392,11 @@ extension DroneLANTransport.ConnectionState {
         drainStarted = inFlightBulkBytes > 0 ? .now : nil
     }
 }
+
+extension DroneLANTransport {
+    static let serviceType = "_blau-drone._tcp"
+    static let maxConcurrentRaceAttemptsPerPeer = 2
+    static let defaultConnectTimeout: TimeInterval = DroneTransportDefaults.defaultConnectTimeout
+
+    static let defaultHello = DroneHello(capabilities: DroneProtocol.supportedCapabilities)
+}

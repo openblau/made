@@ -93,7 +93,7 @@ struct DroneInstaller {
     let paths: DronePaths
     let launchd: any DroneLaunchdManaging
 
-    func install(source: URL) throws {
+    func install(source: URL, configuration: DroneWorkerConfiguration? = nil) throws {
         try paths.prepareInstallationDirectories()
         let sourceCLI = source.appendingPathComponent("drone")
         let sourceDaemon = source.appendingPathComponent("droned")
@@ -117,6 +117,7 @@ struct DroneInstaller {
 
             try launchd.stop()
             stoppedPrevious = true
+            try configuration?.save(to: paths)
             try DroneFileSystem.replaceSymbolicLink(
                 target: "releases/\(release.lastPathComponent)",
                 at: paths.current
@@ -176,57 +177,6 @@ struct DroneInstaller {
             }
             .dropFirst()
         for release in obsolete { try? FileManager.default.removeItem(at: release) }
-    }
-}
-
-private struct DroneInstallationSnapshot {
-    let wasLoaded: Bool
-    private let target: String?
-    private let plist: Data?
-    private let plistMode: mode_t
-
-    init(paths: DronePaths, wasLoaded: Bool) throws {
-        self.wasLoaded = wasLoaded
-        if let info = try Self.metadata(paths.current) {
-            guard (info.st_mode & S_IFMT) == S_IFLNK else { throw DroneWorkerError.unsafeFile }
-            target = try FileManager.default.destinationOfSymbolicLink(atPath: paths.current.path)
-        } else {
-            target = nil
-        }
-        if let info = try Self.metadata(paths.launchAgent) {
-            guard (info.st_mode & S_IFMT) == S_IFREG else { throw DroneWorkerError.unsafeFile }
-            plist = try Data(contentsOf: paths.launchAgent)
-            plistMode = info.st_mode & 0o777
-        } else {
-            plist = nil
-            plistMode = 0o644
-        }
-        guard !wasLoaded || (target != nil && plist != nil) else {
-            throw DroneWorkerError.invalidInstallation
-        }
-    }
-
-    func restore(paths: DronePaths) throws {
-        if let target {
-            try DroneFileSystem.replaceSymbolicLink(target: target, at: paths.current)
-        } else if try Self.metadata(paths.current) != nil {
-            try FileManager.default.removeItem(at: paths.current)
-        }
-        if let plist {
-            try DroneFileSystem.writeAtomically(plist, to: paths.launchAgent, mode: plistMode)
-        } else if try Self.metadata(paths.launchAgent) != nil {
-            try FileManager.default.removeItem(at: paths.launchAgent)
-        }
-    }
-
-    private static func metadata(_ url: URL) throws -> stat? {
-        var info = stat()
-        guard lstat(url.path, &info) == 0 else {
-            if errno == ENOENT { return nil }
-            throw DroneWorkerError.unsafeFile
-        }
-        guard info.st_uid == getuid() else { throw DroneWorkerError.unsafeFile }
-        return info
     }
 }
 

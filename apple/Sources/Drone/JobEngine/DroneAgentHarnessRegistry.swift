@@ -1219,7 +1219,7 @@ actor DroneAgentSessionManager {
         }
     }
 
-    let registry: DroneAgentHarnessRegistry; let quotaGate: DroneAgentQuotaGate
+    private(set) var registry: DroneAgentHarnessRegistry; let quotaGate: DroneAgentQuotaGate
     let tmux: (any DroneAgentTmuxControlling)?; private let socketPrefix: String
     private let socketDirectory: URL?; private let historyLimit: Int; private let maxRetainedFinishedSessions: Int
     let outputScrubber: (@Sendable (Data) -> Data)?
@@ -1246,6 +1246,11 @@ actor DroneAgentSessionManager {
         self.historyLimit = max(1_000, min(DroneAgentTmuxRunner.maxHistoryLimit, historyLimit))
         self.maxRetainedFinishedSessions = max(1, maxRetainedFinishedSessions)
         self.outputScrubber = outputScrubber; self.scrubberRegistry = scrubberRegistry; self.now = now
+    }
+
+    func replaceRegistry(_ replacement: DroneAgentHarnessRegistry) async throws {
+        try await quotaGate.updateCaps(replacement.defaultCaps)
+        registry = replacement
     }
 
     /// Launches a configured harness detached inside an isolated `tmux` server.
