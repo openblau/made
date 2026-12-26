@@ -1023,10 +1023,8 @@ extension DroneWorkerService {
         return DroneSessionID(rawValue: target.uuid)
     }
 
-    func syncedWorkspaceSummaries() async -> [DroneControlSyncedWorkspace] {
-        await syncEngine.syncedWorkspaces.values.sorted { $0.workspaceId < $1.workspaceId }.prefix(64)
-            .map { DroneControlSyncedWorkspace(workspaceId: $0.workspaceId, tip: $0.tip, syncedAt: $0.syncedAt) }
-    }
+    func machineStateSnapshot() -> DroneMachineStateSnapshot { machineGate.snapshot() }
+    func connectedControllerIDs() -> [UUID] { Array(Set(pairings.values)).sorted { $0.uuidString < $1.uuidString } }
 
     func sendSessionPorts(_ request: DroneEnvelope, connection: DroneConnectionID, owner: UUID) async throws {
         guard negotiatedCapabilities[connection]?.contains("ports.v1") == true, let id = request.sessionID else { throw DroneProtocolError.negotiationFailed }

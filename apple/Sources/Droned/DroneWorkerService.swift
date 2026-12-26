@@ -371,9 +371,11 @@ actor DroneWorkerService {
         }
     }
 
-    func connectedControllerIDs() -> [UUID] { Array(Set(pairings.values)).sorted { $0.uuidString < $1.uuidString } }
     func pairingProgress() -> [UUID: DronePairingProgress] { approvals.approved.mapValues(\.progress) }
-    func machineStateSnapshot() -> DroneMachineStateSnapshot { machineGate.snapshot() }
+    func syncedWorkspaceSummaries() async -> [DroneControlSyncedWorkspace] {
+        await syncEngine.syncedWorkspaces.values.sorted { $0.workspaceId < $1.workspaceId }.prefix(64)
+            .map { DroneControlSyncedWorkspace(workspaceId: $0.workspaceId, tip: $0.tip, syncedAt: $0.syncedAt) }
+    }
     func benchmarkSummary() -> DroneControlBenchmarkSummary? { latestBenchmarkSummary }
 
     @discardableResult
