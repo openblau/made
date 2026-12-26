@@ -406,41 +406,39 @@ struct DroneToolSyncRequest: Codable, Equatable, Sendable {
         maxChunkBytes: Int = DroneLimits.maxSyncChunkBytes,
         transferId: UUID? = nil
     ) throws -> [DroneToolSyncRequest] {
-        guard (1 ... DroneLimits.maxSyncChunkBytes).contains(maxChunkBytes) else {
-            throw DroneProtocolError.resourceLimit
-        }
-        try DroneToolValidation.validate(syncTransfer: self)
-        if bundle.count <= maxChunkBytes {
-            return [self]
-        }
-        let resolvedTransferId = transferId ?? self.transferId ?? UUID()
-        let count = (bundle.count + maxChunkBytes - 1) / maxChunkBytes
-        guard count <= DroneLimits.maxSyncChunks else {
-            throw DroneProtocolError.resourceLimit
-        }
-        var chunks: [DroneToolSyncRequest] = []
-        chunks.reserveCapacity(count)
-        let baseIndex = bundle.startIndex
-        for index in 0 ..< count {
-            let start = baseIndex + index * maxChunkBytes
-            let end = min(start + maxChunkBytes, bundle.endIndex)
-            chunks.append(DroneToolSyncRequest(
-                workspaceId: workspaceId,
-                bundle: Data(bundle[start ..< end]),
-                tip: tip,
-                baseRef: baseRef,
-                compression: compression,
-                transferId: resolvedTransferId,
-                chunkIndex: index,
-                totalChunks: count,
-                totalBytes: bundle.count,
-                bundleSHA256: bundleSHA256
-            ))
-        }
-        return chunks
+        try Array(DroneToolSyncChunks(self, chunkBytes: maxChunkBytes, transferID: transferId))
     }
 }
 
+/// Generates only the current wire chunk, including when the caller holds a disk-mapped git bundle.
+struct DroneToolSyncChunks: RandomAccessCollection, Sendable {
+    let startIndex = 0
+    let endIndex: Int
+    private let request: DroneToolSyncRequest
+    private let chunkBytes: Int
+    private let transferID: UUID?
+
+    init(_ request: DroneToolSyncRequest, chunkBytes: Int, transferID: UUID? = nil) throws {
+        guard (1...DroneLimits.maxSyncChunkBytes).contains(chunkBytes) else { throw DroneProtocolError.resourceLimit }
+        try DroneToolValidation.validate(syncTransfer: request)
+        self.request = request
+        self.chunkBytes = chunkBytes
+        endIndex = Swift.max(1, (request.bundle.count + chunkBytes - 1) / chunkBytes)
+        guard endIndex <= DroneLimits.maxSyncChunks else { throw DroneProtocolError.resourceLimit }
+        self.transferID = transferID ?? request.transferId ?? UUID()
+    }
+
+    subscript(index: Int) -> DroneToolSyncRequest {
+        precondition(indices.contains(index))
+        if endIndex == 1 { return request }
+        let start = request.bundle.startIndex + index * chunkBytes
+        let end = Swift.min(start + chunkBytes, request.bundle.endIndex)
+        return DroneToolSyncRequest(workspaceId: request.workspaceId, bundle: Data(request.bundle[start..<end]),
+                                    tip: request.tip, baseRef: request.baseRef, compression: request.compression,
+                                    transferId: transferID, chunkIndex: index, totalChunks: endIndex,
+                                    totalBytes: request.bundle.count, bundleSHA256: request.bundleSHA256)
+    }
+}
 struct DroneToolSyncChunkAck: Codable, Equatable, Sendable {
     let transferId: UUID
     let chunkIndex: Int

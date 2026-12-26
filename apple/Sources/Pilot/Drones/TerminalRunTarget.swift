@@ -152,6 +152,8 @@ extension Pane {
         return TerminalRunTargetStore.isSmart(paneID: self.id) ? .smart : .drone(id)
     }
 
+    var runTargetDroneID: UUID? { terminalDestination.droneID ?? TerminalRunTargetStore.route(paneID: id)?.droneID }
+
     var runTargetName: String? { terminalDestination.droneName ?? TerminalRunTargetStore.route(paneID: id)?.name }
 
     /// Moves this terminal to another destination. A local tmux session keeps
@@ -324,6 +326,7 @@ final class DroneRunTargetButton: NSPopUpButton, NSPopoverDelegate {
     var selection: () -> TerminalRunTarget
     var onPick: (TerminalRunTarget) -> Void
     private let store: DroneStore
+    private let droneID: () -> UUID?
     private let droneName: () -> String?
     private let workspace: () -> Workspace?
     private var face: Face?
@@ -337,12 +340,14 @@ final class DroneRunTargetButton: NSPopUpButton, NSPopoverDelegate {
         store: DroneStore = .shared,
         workspace: @escaping () -> Workspace?,
         selection: @escaping () -> TerminalRunTarget,
+        droneID: @escaping () -> UUID? = { nil },
         droneName: @escaping () -> String? = { nil },
         onPick: @escaping (TerminalRunTarget) -> Void
     ) {
         self.store = store
         self.workspace = workspace
         self.selection = selection
+        self.droneID = droneID
         self.droneName = droneName
         self.onPick = onPick
         super.init(frame: .zero, pullsDown: true)
@@ -370,7 +375,7 @@ final class DroneRunTargetButton: NSPopUpButton, NSPopoverDelegate {
     @objc func refresh() {
         let (title, symbol) = presentation
         let progress = selection() == .local ? nil
-            : DroneCopyStatus.shared.progress(drone: droneName(), folder: workspace()?.effectiveRootPath)
+            : DroneTransferCenter.shared.progress(droneID: droneID(), folder: workspace()?.effectiveRootPath)
         let font = PilotTypography.font(size: 12, weight: .medium)
         // Only the digits change during a copy; the title stays where it is.
         let next = Face(title: showsTitle ? title : "", symbol: symbol, isCopying: showsTitle && progress != nil, font: font)

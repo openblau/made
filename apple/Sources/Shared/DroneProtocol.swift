@@ -36,6 +36,7 @@ enum DroneProtocol {
     static let pipeCapability = "pipe.v1"
     /// Takes a pipe's input in larger pieces, many at once and in any order.
     static let pipeWindowCapability = "pipe.v2"
+    static let pipeHalfCloseCapability = "pipe.v3"
     static let harnessCapabilityPrefix = "harness:"
     static let toolsV1Capability = "tools.v1"
     static let toolsV2Capability = "tools.v2"
@@ -55,6 +56,7 @@ enum DroneProtocol {
         "binary.v2",
         "pipe.v1",
         "pipe.v2",
+        "pipe.v3",
     ]
 
     static func isWorkerAdvertisedCapability(_ capability: String) -> Bool {
@@ -537,7 +539,8 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case .input:
             try validateRequest(sessionRequired: true)
             guard case .input(let value) = body,
-                  !value.data.isEmpty,
+                  value.isFinal != true || value.offset != nil,
+                  !value.data.isEmpty || value.isFinal == true,
                   value.data.count <= value.maximumBytes
             else { throw DroneProtocolError.malformedMessage }
         case .fastCommand:
@@ -853,7 +856,7 @@ enum DroneProtocolCodec {
             out.append(binaryFrameMagic)
             out.append(BinaryKind.input.rawValue)
             out.append(body.offset == nil ? 0 : 1)
-            out.append(0)
+            out.append(body.isFinal == true ? 1 : 0)
             appendUUID(requestID, to: &out)
             appendUUID(sessionID.rawValue, to: &out)
             if let offset = body.offset { appendBE64(offset, to: &out) }
@@ -985,9 +988,9 @@ enum DroneProtocolCodec {
         case .input:
             // b2 marks a pipe's input, which carries its offset.
             let headerBytes = b2 == 1 ? 44 : 36
-            guard data.count >= headerBytes, b2 <= 1, b3 == 0 else { throw DroneProtocolError.malformedMessage }
+            guard data.count >= headerBytes, b2 <= 1, b3 == 0 || (b2 == 1 && b3 == 1) else { throw DroneProtocolError.malformedMessage }
             let payloadCount = data.count - headerBytes
-            guard payloadCount > 0, payloadCount <= (b2 == 1 ? DroneLimits.maxPipeInputBytes : DroneLimits.maxInputBytes) else {
+            guard payloadCount > 0 || b3 == 1, payloadCount <= (b2 == 1 ? DroneLimits.maxPipeInputBytes : DroneLimits.maxInputBytes) else {
                 throw DroneProtocolError.malformedMessage
             }
             let requestID = readUUID(data, at: base + 4)
@@ -997,7 +1000,7 @@ enum DroneProtocolCodec {
                 kind: .input,
                 requestID: requestID,
                 sessionID: sessionID,
-                body: .input(DroneInputBody(data: payload, offset: b2 == 1 ? readBE64(data, at: base + 36) : nil))
+                body: .input(DroneInputBody(data: payload, offset: b2 == 1 ? readBE64(data, at: base + 36) : nil, isFinal: b3 == 1 ? true : nil))
             )
 
         case .toolOutput:

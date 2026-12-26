@@ -41,6 +41,7 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
                 guard let target = session.remote?.target else { return session.agent.routesCommands ? pane.commandRoute : .local }
                 return target.isSmart ? .smart : .drone(target.id)
             },
+            droneID: { [weak self] in self?.session.remote?.target.id ?? self?.pane.runTargetDroneID },
             droneName: { [weak self] in self?.session.remote?.target.name ?? self?.pane.runTargetName },
             onPick: { [weak self] in self?.run(on: $0) }
         )

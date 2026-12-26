@@ -40,6 +40,27 @@ final class DronePipeEngineTests: XCTestCase {
         await fulfillment(of: [released], timeout: 8)
     }
 
+    func testHalfCloseWaitsForMissingInputAndSurvivesReplay() async throws {
+        let peer = Peer(DronePipeEngine(directory: directory), controller)
+        let id = try await peer.create("cat; printf eof")
+        try await peer.attach(id)
+        try await peer.input(Data(), at: 3, id, deferInputAck: true, final: true)
+        await assertThrows { try await peer.input(Data("late".utf8), at: 3, id) }
+        try await peer.input(Data("abc".utf8), at: 0, id)
+        try await peer.input(Data(), at: 3, id, final: true)
+        try await wait { peer.isFinished }
+        XCTAssertEqual(peer.output, Data("abceof".utf8))
+    }
+
+    func testHalfCloseNegotiatedFrameRoundTrips() throws {
+        let eof = DroneEnvelope(kind: .input, requestID: UUID(), sessionID: DroneSessionID(),
+                                body: .input(DroneInputBody(data: Data(), offset: 29, isFinal: true)))
+        for binary in [false, true] {
+            let bytes = try DroneProtocolCodec.encodeNegotiated(eof, allowBinary: binary)
+            XCTAssertEqual(try DroneProtocolCodec.decodeNegotiated(bytes, allowBinary: binary), eof)
+        }
+    }
+
     func testRunsInTheWorkspaceWithoutInheritedSignalSettings() async throws {
         let engine = DronePipeEngine(directory: directory)
         let peer = Peer(engine, controller)
@@ -263,8 +284,8 @@ private final class Peer: @unchecked Sendable {
         try await handle(DroneEnvelope(kind: .attach, requestID: UUID(), sessionID: id, body: .attach(cursor.attachBody)))
     }
 
-    func input(_ data: Data, at offset: UInt64, _ id: DroneSessionID, deferInputAck: Bool = false) async throws {
-        try await handle(DroneEnvelope(kind: .input, requestID: UUID(), sessionID: id, body: .input(DroneInputBody(data: data, offset: offset))), deferInputAck: deferInputAck)
+    func input(_ data: Data, at offset: UInt64, _ id: DroneSessionID, deferInputAck: Bool = false, final: Bool = false) async throws {
+        try await handle(DroneEnvelope(kind: .input, requestID: UUID(), sessionID: id, body: .input(DroneInputBody(data: data, offset: offset, isFinal: final ? true : nil))), deferInputAck: deferInputAck)
     }
 
     func acknowledge(_ id: DroneSessionID) async throws {

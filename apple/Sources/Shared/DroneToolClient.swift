@@ -172,13 +172,16 @@ struct DroneToolClient: Sendable {
     func toolSync(
         _ sync: DroneToolSyncRequest,
         maxChunkBytes: Int = DroneLimits.maxSyncChunkBytes,
-        idempotencyKey: String = Self.makeIdempotencyKey()
+        idempotencyKey: String = Self.makeIdempotencyKey(),
+        onProgress: @Sendable (Int, Int) -> Void = { _, _ in }
     ) async throws -> DroneToolSyncResult {
         guard DroneEnvelope.isValidIdempotencyKey(idempotencyKey) else {
             throw DroneProtocolError.invalidIdentifier
         }
-        let chunks = try sync.chunked(maxChunkBytes: maxChunkBytes)
+        let chunks = try DroneToolSyncChunks(sync, chunkBytes: maxChunkBytes)
+        var accepted = 0
         for chunk in chunks {
+            try Task.checkCancellation()
             let chunkKey = Self.chunkIdempotencyKey(
                 base: idempotencyKey,
                 chunkIndex: chunk.chunkIndex,
@@ -194,6 +197,7 @@ struct DroneToolClient: Sendable {
                 guard case .toolSyncResult(let result) = response.body else {
                     throw DroneToolClientError.unexpectedResponse
                 }
+                onProgress(sync.bundle.count, sync.bundle.count)
                 return result
             }
             let response = try await performUnary(request, expectedKind: .toolSyncChunkAck)
@@ -201,6 +205,8 @@ struct DroneToolClient: Sendable {
                   ack.transferId == chunk.transferId,
                   ack.chunkIndex == chunk.chunkIndex
             else { throw DroneToolClientError.responseMismatch }
+            accepted += chunk.bundle.count
+            onProgress(accepted, sync.bundle.count)
         }
         throw DroneToolClientError.unexpectedResponse
     }
