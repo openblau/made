@@ -55,6 +55,7 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Droned/DroneWorkerEventQueue.swift" \
   "$APPLE_ROOT/Sources/Droned/DroneWorkerPairings.swift" \
   "$APPLE_ROOT/Sources/Droned/DroneWorkerService.swift" \
+  "$APPLE_ROOT/Sources/Droned/DroneCPULoad.swift" \
   "$APPLE_ROOT/Sources/Droned/DroneDaemon.swift" \
   "$APPLE_ROOT/Tests/DroneWorkerProof/PairingCLIProof.swift" \
   "$APPLE_ROOT/Tests/DroneWorkerProof/PipeProof.swift" \

@@ -11,6 +11,8 @@ struct DroneRunTargetList: Equatable {
         var note: String?
         /// Only this Mac and connected Drones have a known count.
         var jobs: Int?
+        /// The Drone's CPU use, 0–100, from Drone 0.0.9 on.
+        var cpu: Int?
         var isCurrent = false
         var isEnabled = true
     }
@@ -35,17 +37,19 @@ struct DroneRunTargetList: Equatable {
 }
 
 extension DroneRunTargetList {
+    /// `laneDrones` counts the other Drones Smart is using for this terminal's worktrees.
     @MainActor
     init(
-        store: DroneStore, workspace: Workspace?, current: TerminalRunTarget,
+        store: DroneStore, workspace: Workspace?, current: TerminalRunTarget, laneDrones: Int = 0,
         chats: AgentChatRegistry = .shared, terminalJobs: Int = PersistentTerminalSession.workingAgentCount()
     ) {
         self.init(candidates: store.smartCandidates(for: workspace, chats: chats),
-                  localJobs: terminalJobs + chats.workingCount(on: nil), current: current)
+                  localJobs: terminalJobs + chats.workingCount(on: nil), current: current, laneDrones: laneDrones)
     }
 
-    init(candidates: [DroneSmartCandidate], localJobs: Int, current: TerminalRunTarget) {
+    init(candidates: [DroneSmartCandidate], localJobs: Int, current: TerminalRunTarget, laneDrones: Int = 0) {
         let smart = DroneSmartCandidate.choose(from: candidates)
+        let detail = smart.map { current == .smart && laneDrones > 0 ? "\($0.name) +\(laneDrones)" : $0.name }
         let drones = candidates.map { drone in
             let note: String? = switch drone.status {
             case .busy where drone.jobs == 0: "Busy"
@@ -55,6 +59,7 @@ extension DroneRunTargetList {
             }
             return Row(target: .drone(drone.id), title: drone.name,
                        note: drone.isConnected ? note : nil, jobs: drone.isConnected ? drone.jobs : nil,
+                       cpu: drone.isConnected ? drone.cpu : nil,
                        isCurrent: current == .drone(drone.id), isEnabled: drone.isConnected && drone.status != .draining)
         }
         sections = [
@@ -62,7 +67,7 @@ extension DroneRunTargetList {
                 Row(target: .local, title: "Local", jobs: localJobs, isCurrent: current == .local),
             ]),
             Section(title: "Automatic", symbol: "sparkles", rows: [
-                Row(target: .smart, title: "Smart", detail: smart?.name, note: smart == nil ? "No Drone Available" : nil,
+                Row(target: .smart, title: "Smart", detail: detail, note: smart == nil ? "No Drone Available" : nil,
                     isCurrent: current == .smart, isEnabled: smart != nil),
             ]),
             Section(title: "Drones", symbol: "macmini", rows: drones.filter { $0.jobs != nil }),
@@ -323,7 +328,8 @@ final class DroneRunTargetRowView: NSView {
         self.row = row
         isEnabled = row.isEnabled
         if !isEnabled { isHighlighted = false }
-        let jobs = row.jobs.map { $0 == 1 ? "1 job running" : "\($0) jobs running" }
+        let count = row.jobs.map { $0 == 1 ? "1 job running" : "\($0) jobs running" }
+        let jobs = count.map { [$0, row.cpu.map { "\($0)% CPU" }].compactMap { $0 }.joined(separator: ", ") }
         toolTip = jobs
         setAccessibilityRole(.radioButton)
         setAccessibilityLabel([row.title, row.detail, row.note, jobs].compactMap { $0 }.joined(separator: ", "))
@@ -369,7 +375,9 @@ final class DroneRunTargetRowView: NSView {
             draw(symbol: name, size: (isHeading ? 12 : 13) * scale, color: text, centeredAt: 17 * scale)
         }
         var end = bounds.maxX - 10 * scale
-        if let jobs = row?.jobs {
+        if let jobs = row?.jobs, let cpu = row?.cpu {
+            end = drawGauge(jobs: jobs, cpu: cpu, endingAt: end, scale: scale) - 8 * scale
+        } else if let jobs = row?.jobs {
             end = drawBadge(jobs > 99 ? "99+" : "\(jobs)", endingAt: end, scale: scale) - 8 * scale
         }
         if let note = row?.note {
@@ -400,6 +408,33 @@ final class DroneRunTargetRowView: NSView {
         image.draw(in: NSRect(x: x - image.size.width / 2, y: (bounds.height - image.size.height) / 2,
                               width: image.size.width, height: image.size.height),
                    from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+    }
+
+    /// The job count inside a ring filled to the Drone's CPU use. Returns where it starts.
+    private func drawGauge(jobs: Int, cpu: Int, endingAt end: CGFloat, scale: CGFloat) -> CGFloat {
+        let size = 22 * scale, line = 2.5 * scale
+        let area = NSRect(x: end - size, y: (bounds.height - size) / 2, width: size, height: size)
+        // The arc is drawn y-up, with its gap at the bottom; this view is flipped.
+        let flip = AffineTransform(m11: 1, m12: 0, m21: 0, m22: -1, tX: 0, tY: 2 * area.midY)
+        func stroke(_ fraction: Double, _ color: NSColor) {
+            let path = WorkspaceGaugeArc(fraction: fraction).inset(by: line / 2).path(in: area)
+            path.transform(using: flip)
+            path.lineWidth = line
+            path.lineCapStyle = .round
+            color.setStroke()
+            path.stroke()
+        }
+        let onAccent = NSColor.alternateSelectedControlTextColor
+        stroke(1, isHighlighted ? onAccent.withAlphaComponent(0.3) : NSColor.labelColor.withAlphaComponent(0.15))
+        let load: NSColor = cpu >= 90 ? .systemRed : cpu >= 70 ? .systemOrange : .systemGreen
+        stroke(Double(cpu) / 100, isHighlighted ? onAccent : load)
+        let label = NSAttributedString(string: jobs > 99 ? "99+" : "\(jobs)", attributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: (jobs > 9 ? 8 : 10) * scale, weight: .semibold),
+            .foregroundColor: isHighlighted ? onAccent : NSColor.labelColor,
+        ])
+        let text = label.size()
+        label.draw(at: NSPoint(x: area.midX - text.width / 2, y: area.midY - text.height / 2))
+        return area.minX
     }
 
     /// Returns where the badge starts.

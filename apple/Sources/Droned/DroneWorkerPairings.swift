@@ -349,17 +349,19 @@ extension DroneWorkerService {
 extension DroneWorkerService {
     func broadcastMachineHeartbeat() {
         guard !stopping, !pairings.isEmpty else { return }
+        let envelope = currentMachineHeartbeatEnvelope()
+        for (connectionID, controllerID) in pairings where !revokedControllers.contains(controllerID) {
+            transport.send(envelope, on: connectionID)
+        }
+    }
+
+    func currentMachineHeartbeatEnvelope() -> DroneEnvelope {
         let snapshot = machineGate.heartbeatSnapshot()
         let wireStatus: DroneMachineStatus = switch snapshot.status {
         case .idle: .idle; case .busy: .busy; case .syncing: .syncing; case .draining: .draining
         }
-        let envelope = DroneEnvelope(
-            kind: .heartbeat,
-            body: .heartbeat(DroneHeartbeatBody(status: wireStatus, activeJobId: snapshot.activeJobId))
-        )
-        for (connectionID, controllerID) in pairings where !revokedControllers.contains(controllerID) {
-            transport.send(envelope, on: connectionID)
-        }
+        let heartbeat = DroneHeartbeatBody(status: wireStatus, activeJobId: snapshot.activeJobId, cpuPercent: DroneCPULoad.sample())
+        return DroneEnvelope(kind: .heartbeat, body: .heartbeat(heartbeat))
     }
 
     func cancelRevokedOperations(_ operations: [DroneEnvelope]) async {

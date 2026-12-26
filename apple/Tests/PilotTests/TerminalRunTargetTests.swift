@@ -61,7 +61,7 @@ struct TerminalRunTargetTests {
             try? FileManager.default.removeItem(at: folder)
             TerminalRunTargetStore.remove(paneID: pane.id)
         }
-        let router = CommandRouter(folder: folder) { DroneRunTargets.decide(paneID: $0, store: store) }
+        let router = CommandRouter(folder: folder) { DroneRunTargets.decide(paneID: $0, root: $1, store: store) }
         try CommandRouteTools.install(in: folder)
         let mark = folder.appendingPathComponent("on/\(pane.id.uuidString.lowercased())").path
         #expect(pane.runTarget == .local)
@@ -161,22 +161,27 @@ struct TerminalRunTargetTests {
     }
 
     private func sampleList(jobs: Int = 3) -> DroneRunTargetList {
-        func drone(_ name: String, jobs: Int = 0, status: DroneMachineStatus = .idle, connected: Bool = true) -> DroneSmartCandidate {
-            DroneSmartCandidate(id: Self.sampleIDs[name]!, name: name, isConnected: connected, status: status, jobs: jobs)
+        func drone(
+            _ name: String, jobs: Int = 0, cpu: Int? = nil, status: DroneMachineStatus = .idle, connected: Bool = true
+        ) -> DroneSmartCandidate {
+            DroneSmartCandidate(id: Self.sampleIDs[name]!, name: name, isConnected: connected, status: status, jobs: jobs, cpu: cpu)
         }
-        let first = drone("mini-m6-01", jobs: jobs)
+        // A gauge: the job count, in a ring filled to the CPU use. A Drone before
+        // 0.0.9 reports no CPU and keeps the plain count.
+        let first = drone("mini-m6-01", jobs: jobs, cpu: 40)
         return DroneRunTargetList(candidates: [
-            first, drone("mini-m6-02"), drone("mini-m6-03", jobs: 12),
-            drone("mini-m6-04", status: .draining), drone("mini-m4-01", connected: false),
+            first, drone("mini-m6-02", cpu: 0), drone("mini-m6-03", jobs: 12, cpu: 95),
+            drone("mini-m6-04", status: .draining), drone("mini-m6-05", jobs: 2), drone("mini-m4-01", connected: false),
         ], localJobs: 0, current: .drone(first.id))
     }
-    private static let sampleIDs = Dictionary(uniqueKeysWithValues: ["mini-m6-01", "mini-m6-02", "mini-m6-03", "mini-m6-04", "mini-m4-01"]
+    private static let sampleIDs = Dictionary(uniqueKeysWithValues: ["mini-m6-01", "mini-m6-02", "mini-m6-03", "mini-m6-04", "mini-m6-05", "mini-m4-01"]
         .map { ($0, UUID()) })
 
     @Test("The Smart preview follows the same counts as the badges")
     func smartPreview() {
         let rows = sampleList().rows
-        #expect(rows.map(\.jobs) == [0, nil, 3, 0, 12, 0, nil])
+        #expect(rows.map(\.jobs) == [0, nil, 3, 0, 12, 0, 2, nil])
+        #expect(rows.map(\.cpu) == [nil, nil, 40, 0, 95, nil, nil, nil])
         #expect(rows[1].detail == "mini-m6-02")
         #expect(sampleList(jobs: 0).rows[1].detail == "mini-m6-01")
     }
@@ -193,15 +198,15 @@ struct TerminalRunTargetTests {
             picker.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
         }
         func highlighted() -> String? { picker.rowViews.first(where: \.isHighlighted)?.row?.title }
-        #expect(picker.rowViews.count == 7 && picker.headings.count == 4 && highlighted() == nil)
+        #expect(picker.rowViews.count == 8 && picker.headings.count == 4 && highlighted() == nil)
         #expect(picker.rowViews[0].accessibilityLabel() == "Local, 0 jobs running")
-        #expect(picker.rowViews[3].toolTip == "0 jobs running")
-        #expect(picker.rowViews[6].toolTip == nil)
+        #expect(picker.rowViews[3].toolTip == "0 jobs running, 0% CPU")
+        #expect(picker.rowViews[7].toolTip == nil)
         press(#selector(NSResponder.insertNewline(_:)))
         #expect(picked.isEmpty)
 
         // Drones that can't take a command are skipped.
-        for name in ["Local", "Smart", "mini-m6-01", "mini-m6-02", "mini-m6-03", nil, "Local"] {
+        for name in ["Local", "Smart", "mini-m6-01", "mini-m6-02", "mini-m6-03", "mini-m6-05", nil, "Local"] {
             press(#selector(NSResponder.moveDown(_:)))
             #expect(highlighted() == name)
             #expect(picker.addRow.isHighlighted == (name == nil))
@@ -211,7 +216,8 @@ struct TerminalRunTargetTests {
         jobs = 1
         picker.refresh()
         #expect(picker.rowViews[2] === row && row.row?.jobs == 1 && highlighted() == "Local")
-        #expect(row.accessibilityLabel() == "mini-m6-01, 1 job running")
+        #expect(row.accessibilityLabel() == "mini-m6-01, 1 job running, 40% CPU")
+        #expect(picker.rowViews[6].accessibilityLabel() == "mini-m6-05, 2 jobs running")
 
         let height = picker.preferredContentSize.height
         type("M6 03")
@@ -311,7 +317,7 @@ struct TerminalRunTargetTests {
         #expect(badge.isHiddenOrHasHiddenAncestor)
 
         let route = (droneID: UUID(), name: "mini-m6-01")
-        DroneRunTargets.apply(route, paneID: pane.id, router: CommandRouter { _ in .local })
+        DroneRunTargets.apply(route, paneID: pane.id, router: CommandRouter { _, _ in .local })
         resize(460)
         #expect(!badge.isHiddenOrHasHiddenAncestor && badge.stringValue == "mini-m6-01")
         #expect(title.stringValue == pane.tabTitle && tab.accessibilityLabel()?.contains("mini-m6-01") == true)
@@ -326,7 +332,7 @@ struct TerminalRunTargetTests {
         resize(260)
         #expect(status.isHidden && !badge.isHiddenOrHasHiddenAncestor && title.frame.width == whole)
 
-        DroneRunTargets.apply(nil, paneID: pane.id, router: CommandRouter { _ in .local })
+        DroneRunTargets.apply(nil, paneID: pane.id, router: CommandRouter { _, _ in .local })
         #expect(badge.isHiddenOrHasHiddenAncestor)
     }
 

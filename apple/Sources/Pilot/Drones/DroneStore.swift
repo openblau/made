@@ -35,6 +35,7 @@ final class DroneStore {
     private(set) var persistenceError: String?
     private(set) var machineStatuses: [UUID: DroneMachineStatus] = [:]
     private(set) var activeJobIDs: [UUID: String] = [:]
+    private(set) var cpuPercents: [UUID: Int] = [:] // From heartbeats; the Run On gauge shows it only while connected.
     private(set) var benchmarkingIDs: Set<UUID> = []
     @ObservationIgnored private var benchmarkTasks: [UUID: (token: UUID, task: Task<DroneThroughputBenchmarkResult, Error>)] = [:]
     private(set) var benchmarks: [UUID: DroneThroughputBenchmarkResult] = [:]
@@ -1236,6 +1237,7 @@ extension DroneStore {
         let previousJobId = activeJobIDs[id]
         machineStatuses[id] = heartbeat.status
         activeJobIDs[id] = heartbeat.activeJobId
+        cpuPercents[id] = heartbeat.cpuPercent
 
         if fleetScheduler.node(for: id) == nil {
             upsertSchedulerNode(for: id, at: timestamp)

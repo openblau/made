@@ -109,11 +109,11 @@ final class CommandRouter {
     private nonisolated static let maximumRequestBytes = 1_048_576
     private static let maximumConnections = 64
 
-    static let shared = CommandRouter(endpoint: { DroneRunTargets.endpoint($0) }, decide: { DroneRunTargets.decide(paneID: $0) })
+    static let shared = CommandRouter(endpoint: { DroneRunTargets.endpoint($0) }, decide: { DroneRunTargets.decide(paneID: $0, root: $1) })
 
     let folder: URL
     var isIdle: Bool { connections.isEmpty }
-    private let decide: @MainActor (UUID) async -> CommandRouteDecision
+    private let decide: @MainActor (UUID, String?) async -> CommandRouteDecision
     private let endpoint: @MainActor (UUID) -> DronePipe.Endpoint
     /// How long an agent's command may take to come back before it is ended.
     private let returnLimit: Duration
@@ -125,11 +125,13 @@ final class CommandRouter {
     private var introduced: Set<String> = []
     /// How many commands each Drone is running for this Mac.
     private(set) var running: [UUID: Int] = [:]
+    /// Which Drone each project folder's commands go to, for Smart.
+    private(set) var lanes = DroneLanes()
 
     init(
         folder: URL = CommandRouteTools.defaultFolder, environment: [String: String] = ProcessInfo.processInfo.environment,
         returnLimit: Duration = .seconds(60), endpoint: @escaping @MainActor (UUID) -> DronePipe.Endpoint = { _ in { nil } },
-        decide: @escaping @MainActor (UUID) async -> CommandRouteDecision
+        decide: @escaping @MainActor (UUID, String?) async -> CommandRouteDecision
     ) {
         self.folder = folder
         self.returnLimit = returnLimit
@@ -178,13 +180,20 @@ final class CommandRouter {
         for command in waiting.values { Task { await command.pipe.abandon() } }
         waiting = [:]
         running = [:]
+        lanes = DroneLanes()
     }
 
     private var commands: URL { folder.appendingPathComponent("commands", isDirectory: true) }
 
-    private func count(_ change: Int, on id: UUID) {
+    private func count(_ change: Int, on id: UUID, name: String, root: String) {
         let next = running[id, default: 0] + change
         running[id] = next > 0 ? next : nil
+        if change > 0 { lanes.began(root, on: id, name: name, now: Date()) } else { lanes.ended(root, on: id, now: Date()) }
+    }
+
+    /// Keeps a project folder's commands on one Drone while it is in use.
+    func assignLane(_ root: String, to droneID: UUID, name: String, paneID: UUID) {
+        lanes.assign(root, to: droneID, name: name, pane: paneID, now: Date())
     }
 
     // MARK: Commands from an earlier Pilot
@@ -193,7 +202,7 @@ final class CommandRouter {
     /// or agent asks for it.
     private func wait(for file: RoutedCommandFile) {
         let command = file.value, token = file.token
-        count(1, on: command.droneID)
+        count(1, on: command.droneID, name: command.droneName, root: command.root)
         Task {
             let pipe = await DronePipe.resume(command.pipeID, after: command.output.cursor, endpoint: endpoint(command.droneID))
             guard listener != nil else { return await pipe.abandon() }
@@ -209,6 +218,7 @@ final class CommandRouter {
 
     /// Ends commands nothing will come back for, and brings back their files.
     func forget(paneID: UUID) {
+        lanes.forget(paneID: paneID)
         for (token, command) in waiting where command.file.value.paneID == paneID { Task { await end(token) } }
     }
 
@@ -226,7 +236,7 @@ final class CommandRouter {
         await command.pipe.close()
         _ = try? await copy(of: value.root, on: target(of: value))?.end()
         command.file.remove()
-        count(-1, on: value.droneID)
+        count(-1, on: value.droneID, name: value.droneName, root: value.root)
     }
 
     private func target(of command: RoutedCommand) -> CommandRouteTarget {
@@ -307,8 +317,9 @@ final class CommandRouter {
             }
             return
         }
+        let root = try? await DroneProjectSync.root(of: request.folder, environment: environment)
         let target: CommandRouteTarget
-        switch await decide(request.paneID) {
+        switch await decide(request.paneID, root) {
         case .local:
             return await Self.send("L", Data(), to: client)
         case .here(let reason):
@@ -319,7 +330,7 @@ final class CommandRouter {
             target = chosen
         }
         do {
-            guard let copy = try await copy(of: request.folder, on: target) else {
+            guard let root, let copy = try await copy(of: request.folder, root: root, on: target) else {
                 return await Self.send("L", Data("This folder isn't in a Git project, so this ran on this Mac.".utf8), to: client)
             }
             let place: DroneProjectCopy.Place
@@ -418,7 +429,7 @@ final class CommandRouter {
             paneID: request.paneID, droneID: target.id, droneName: target.name, root: copy.root, folder: place.folder,
             isTerminal: request.isTerminal, pipeID: pipe.id
         ), in: commands)
-        count(1, on: target.id)
+        count(1, on: target.id, name: target.name, root: copy.root)
         await Self.send("S", Data("\(file.token.uuidString.lowercased()) 0 0".utf8), to: client)
         let header = Self.encode(fields)
         do {
@@ -470,7 +481,7 @@ final class CommandRouter {
         }
         // Only now can nothing be asked for again.
         file.remove()
-        count(-1, on: target.id)
+        count(-1, on: target.id, name: target.name, root: value.root)
         await pipe.close(waiting: false)
         if let failure { throw failure }
     }
@@ -478,10 +489,14 @@ final class CommandRouter {
     // MARK: Project copies
 
     private func copy(of folder: String, on target: CommandRouteTarget) async throws -> DroneProjectCopy? {
-        let shell = DroneShell(endpoint: target.endpoint)
         let root: String
         do { root = try await DroneProjectSync.root(of: folder, environment: environment) } catch DroneProjectSync.Failure.notARepository { return nil }
+        return try await copy(of: folder, root: root, on: target)
+    }
+
+    private func copy(of folder: String, root: String, on target: CommandRouteTarget) async throws -> DroneProjectCopy? {
         guard folder == root || folder.hasPrefix(root + "/") else { return nil }
+        let shell = DroneShell(endpoint: target.endpoint)
         let key = target.id.uuidString + root
         if let existing = copies[key] { return existing }
         // The same project on the same Drone is one copy, whichever pane asks,
