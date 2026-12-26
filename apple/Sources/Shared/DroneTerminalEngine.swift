@@ -1423,27 +1423,6 @@ private extension DroneTerminalEngine {
         )
     }
 
-    private static func composeTapFactory(
-        transformFactory: DroneTerminalOutputTransformFactory?,
-        tapFactory: DronePTYOutputTapFactory?
-    ) -> DronePTYOutputTapFactory? {
-        switch (transformFactory, tapFactory) {
-        case (nil, nil):
-            return nil
-        case (let transform?, nil):
-            return { DroneTerminalOutputTransformTap(transform: transform($0)) }
-        case (nil, let tap?):
-            return tap
-        case (let transform?, let tap?):
-            return { sessionID in
-                DronePTYOutputTapChain(taps: [
-                    DroneTerminalOutputTransformTap(transform: transform(sessionID)),
-                    tap(sessionID),
-                ])
-            }
-        }
-    }
-
     private static func loadCatalog(from url: URL, quarantine: URL, maximumBytes: Int) throws -> Catalog {
         guard FileManager.default.fileExists(atPath: url.path) else { return Catalog() }
         if let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
@@ -1517,11 +1496,5 @@ private extension DroneTerminalEngine {
         "drone-\(sessionID.rawValue.uuidString.lowercased())"
     }
 
-    private static func split(_ data: Data) -> [Data] {
-        guard !data.isEmpty else { return [] }
-        return stride(from: 0, to: data.count, by: DroneLimits.maxOutputChunkBytes).map {
-            data.subdata(in: $0 ..< min($0 + DroneLimits.maxOutputChunkBytes, data.count))
-        }
-    }
 }
 #endif
