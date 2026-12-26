@@ -36,7 +36,6 @@ extension DroneTerminalOutputTransforming {
 
 typealias DroneTerminalOutputTransformFactory = @Sendable (DroneSessionID) -> any DroneTerminalOutputTransforming
 
-
 // MARK: - Pre-Buffer PTY Output Tap Seam (`DRONE-REX-03`, `DRONE-REX-09`, `DRONE-REX-14`, `DRONE-REX-16`)
 
 /// Synchronous pre-buffer output tap executed in strict PTY read order
