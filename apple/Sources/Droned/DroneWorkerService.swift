@@ -161,7 +161,13 @@ actor DroneWorkerService {
                 _ = try? await harvest.discardUnharvested(workspaceId: record.workspaceId)
             }
         )
-        pipes = DronePipeEngine(directory: workspace)
+        let gate = machineGate
+        pipes = DronePipeEngine(directory: workspace, admit: { id, workspace in
+            let key = "pipe-" + id.rawValue.uuidString.lowercased()
+            _ = try gate.tryBeginJob(jobId: key, workspaceId: workspace ?? key).get()
+        }, release: { id in
+            _ = gate.finishJob(jobId: "pipe-" + id.rawValue.uuidString.lowercased())
+        })
         let scrubbers = activeScrubbers
         terminals = try DroneTerminalEngine(
             workspaces: [workspaceID: workspace],
@@ -798,10 +804,6 @@ private extension DroneWorkerService {
     /// A pipe runs any command, as a terminal does, so it needs the same permission.
     func handlePipe(_ envelope: DroneEnvelope, connectionID: DroneConnectionID, pairingID: UUID) async throws {
         try require(.terminal, controllerID: pairingID)
-        if envelope.kind == .create {
-            if machineGate.isDrainRequested || machineGate.status == .draining { throw DroneMachineGateError.draining }
-            onAudit?("pipe.accepted")
-        }
         try await pipes.handle(envelope, controllerID: pairingID, connectionID: connectionID.rawValue, deferInputAck: true) { [weak self] reply in
             if reply.kind == .created, let id = reply.sessionID { try await self?.registerTarget(DroneTarget(kind: .pipe, uuid: id.rawValue)) }
             try await self?.send(reply, on: connectionID)

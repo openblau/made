@@ -26,10 +26,11 @@ actor DronePipeEngine {
     typealias Send = @Sendable (DroneEnvelope) async throws -> Void
 
     private final class Session {
-        let id = DroneSessionID()
+        let id: DroneSessionID
         let controllerID: UUID
         let key: String
         let command: String
+        let workspace: String?
         let process: DronePipeProcess
         var buffer: DroneTerminalOutputBuffer
         var acknowledged = DroneTerminalCursor.zero
@@ -48,7 +49,9 @@ actor DronePipeEngine {
         var expiry: Task<Void, Never>?
         var waiters: [CheckedContinuation<Void, Never>] = []
 
-        init(controllerID: UUID, key: String, command: String, process: DronePipeProcess, configuration: Configuration) {
+        init(id: DroneSessionID, workspace: String?, controllerID: UUID, key: String, command: String, process: DronePipeProcess, configuration: Configuration) {
+            self.id = id
+            self.workspace = workspace
             self.controllerID = controllerID
             self.key = key
             self.command = command
@@ -71,7 +74,14 @@ actor DronePipeEngine {
 
     var activeCount: Int { sessions.values.count { !$0.outputFinished } }
 
-    init(directory: URL, configuration: Configuration = Configuration()) {
+    private let admit: @Sendable (DroneSessionID, String?) throws -> Void
+    private let release: @Sendable (DroneSessionID) -> Void
+
+    init(directory: URL, configuration: Configuration = Configuration(),
+         admit: @escaping @Sendable (DroneSessionID, String?) throws -> Void = { _, _ in },
+         release: @escaping @Sendable (DroneSessionID) -> Void = { _ in }) {
+        self.admit = admit
+        self.release = release
         self.directory = directory
         self.configuration = configuration
     }
@@ -83,7 +93,7 @@ actor DronePipeEngine {
 
     func handle(_ envelope: DroneEnvelope, controllerID: UUID, connectionID: UUID, deferInputAck: Bool = false, send: @escaping Send) async throws {
         if case .create(let body) = envelope.body, let command = body.pipe, let key = envelope.idempotencyKey {
-            let id = try create(command, key: key, controllerID: controllerID)
+            let id = try create(command, key: key, workspace: body.workspaceKey, controllerID: controllerID)
             return try await send(DroneEnvelope(kind: .created, requestID: envelope.requestID, sessionID: id, idempotencyKey: key))
         }
         guard let id = envelope.sessionID, let session = sessions[id], session.controllerID == controllerID
@@ -167,18 +177,23 @@ actor DronePipeEngine {
         for session in sessions.values where controllerID == nil || session.controllerID == controllerID { close(session) }
     }
 
-    private func create(_ command: String, key: String, controllerID: UUID) throws -> DroneSessionID {
+    private func create(_ command: String, key: String, workspace: String?, controllerID: UUID) throws -> DroneSessionID {
         let owned = sessions.values.filter { $0.controllerID == controllerID }
         if let existing = owned.first(where: { $0.key == key }) {
-            guard existing.command == command else { throw DroneProtocolError.idempotencyConflict }
+            guard existing.command == command, existing.workspace == workspace else { throw DroneProtocolError.idempotencyConflict }
             return existing.id
         }
         guard owned.count < configuration.maximumSessionsPerController else { throw DroneTerminalError.resourceLimit }
+        let id = DroneSessionID()
+        try admit(id, workspace)
+        var committed = false
+        defer { if !committed { release(id) } }
         let session = Session(
-            controllerID: controllerID, key: key, command: command,
+            id: id, workspace: workspace, controllerID: controllerID, key: key, command: command,
             process: try DronePipeProcess(command: command, directory: directory), configuration: configuration
         )
         sessions[session.id] = session
+        committed = true
         expireUnlessAttached(session)
         Task { await self.collect(session) }
         return session.id
@@ -192,6 +207,7 @@ actor DronePipeEngine {
             while sessions[session.id] === session, isFull(session) { await wait(session) }
         }
         session.outputFinished = true
+        release(session.id)
         try? session.buffer.append(data: Data(), isFinal: true)
         session.wake()
     }
@@ -292,7 +308,7 @@ actor DronePipeEngine {
     }
 
     private func close(_ session: Session) {
-        sessions.removeValue(forKey: session.id)
+        if sessions.removeValue(forKey: session.id) != nil, !session.outputFinished { release(session.id) }
         session.delivery?.cancel()
         session.expiry?.cancel()
         session.process.close()
