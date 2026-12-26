@@ -872,6 +872,16 @@ actor DroneTerminalEngine: DroneTerminalServicing {
 
 // MARK: - Ordered PTY Output Ingestion, Backpressure, Persistence & Catalog
 
+extension DroneTerminalEngine {
+    func setStatusSink(_ sink: @escaping StatusSink) { statusSink = sink }
+
+    func statusSnapshot(_ id: DroneSessionID, pairingID: UUID) throws -> DroneProgramStatusSnapshot {
+        guard let session = sessions[id], session.record.pairingID == pairingID else { throw DroneTerminalError.invalidSession }
+        return DroneProgramStatusSnapshot(revision: session.statuses.revision, records: session.statuses.snapshot)
+    }
+
+}
+
 private extension DroneTerminalEngine {
     func attachPTY(_ pty: DronePTY, to session: Session) {
         stopPTYStream(for: session)
@@ -893,12 +903,6 @@ private extension DroneTerminalEngine {
         session.streamTask = nil
     }
 
-    func setStatusSink(_ sink: @escaping StatusSink) { statusSink = sink }
-
-    func statusSnapshot(_ id: DroneSessionID, pairingID: UUID) throws -> DroneProgramStatusSnapshot {
-        guard let session = sessions[id], session.record.pairingID == pairingID else { throw DroneTerminalError.invalidSession }
-        return DroneProgramStatusSnapshot(revision: session.statuses.revision, records: session.statuses.snapshot)
-    }
 
     private func publishStatus(_ session: Session, previous: UInt64) {
         guard session.statuses.revision != previous, let attachment = session.attachment, let sink = statusSink else { return }

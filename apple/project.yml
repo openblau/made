@@ -577,6 +577,7 @@ targets:
           - "DronePairing.swift"
           - "DroneProcessSupport.swift"
           - "DroneProtocol.swift"
+          - "DroneOSCProtocol.swift"
           - "DroneSecureChannel.swift"
           - "DroneTerminal.swift"
           - "DroneTerminalBackends.swift"
