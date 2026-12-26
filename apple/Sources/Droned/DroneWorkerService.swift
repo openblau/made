@@ -1322,14 +1322,6 @@ private extension DroneWorkerService {
         transport.send(currentMachineHeartbeatEnvelope(), on: connectionID)
     }
 
-    func currentMachineHeartbeatEnvelope() -> DroneEnvelope {
-        let snapshot = machineGate.heartbeatSnapshot()
-        let wireStatus: DroneMachineStatus = switch snapshot.status {
-        case .idle: .idle; case .busy: .busy; case .syncing: .syncing; case .draining: .draining
-        }
-        return DroneEnvelope(kind: .heartbeat, body: .heartbeat(DroneHeartbeatBody(status: wireStatus, activeJobId: snapshot.activeJobId, cpuPercent: DroneCPULoad.sample())))
-    }
-
     func resizeInOrder(
         _ body: DroneResizeBody, requestID: UUID?, sessionID: DroneSessionID,
         connectionID: DroneConnectionID, pairingID: UUID

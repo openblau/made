@@ -355,6 +355,15 @@ extension DroneWorkerService {
         }
     }
 
+    func currentMachineHeartbeatEnvelope() -> DroneEnvelope {
+        let snapshot = machineGate.heartbeatSnapshot()
+        let wireStatus: DroneMachineStatus = switch snapshot.status {
+        case .idle: .idle; case .busy: .busy; case .syncing: .syncing; case .draining: .draining
+        }
+        let heartbeat = DroneHeartbeatBody(status: wireStatus, activeJobId: snapshot.activeJobId, cpuPercent: DroneCPULoad.sample())
+        return DroneEnvelope(kind: .heartbeat, body: .heartbeat(heartbeat))
+    }
+
     func cancelRevokedOperations(_ operations: [DroneEnvelope]) async {
         for operation in operations {
             guard let lease = operation.lease, let id = operation.requestID else { continue }

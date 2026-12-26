@@ -249,8 +249,6 @@ enum DroneMachineStatus: String, Codable, Equatable, Hashable, Sendable {
     case draining
 }
 
-struct DroneEmptyBody: Codable, Equatable, Sendable {}
-
 enum DroneMessageKind: String, Codable, Sendable {
     case create
     case created
