@@ -158,6 +158,7 @@ struct DroneResumeLaunchContext: Sendable {
 struct DroneProgramResumeHooks: Sendable {
     let owner: @Sendable (Int32, Int32) -> DroneResumeOwner?
     let tokenChanged: @Sendable (UUID, String?) -> Void
+    let recover: @Sendable (DroneSessionID, UUID, String, String) async -> [String: String]
     let retire: @Sendable (DroneSessionID, UUID) async throws -> Void
     let report: @Sendable (DroneOSC7577Decision, DroneSessionID, UUID, Int32, DroneResumeLaunchContext) -> Void
 }

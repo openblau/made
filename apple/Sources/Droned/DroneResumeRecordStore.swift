@@ -8,6 +8,7 @@ struct DroneSavedResumeRecord: Codable, Equatable, Sendable {
     let cwd: String?
     let receivedAt: Date
     var alreadyTried: Bool
+    var skip: DroneResumeSkip? = nil
     var trust: DroneResumeAssessment?
 }
 
@@ -52,6 +53,8 @@ final class DroneResumeRecordStore: @unchecked Sendable {
             if let token {
                 scrubbers.register(DroneSecretScrubber(secretValues: [token]), for: key)
             } else { scrubbers.remove(for: key) }
+        }, recover: { [self] session, pairing, workspace, shell in
+            await prepare(session: session, pairing: pairing, workspace: workspace, shell: shell)
         }, retire: { [self] session, pairing in
             try await retire(session: session, pairing: pairing)
         }, report: { [self] decision, session, pairing, leader, context in
@@ -121,14 +124,33 @@ final class DroneResumeRecordStore: @unchecked Sendable {
         }
     }
 
-    func takeOnce(session: DroneSessionID, pairing: UUID, owner: DroneResumeOwner, now: Date = Date()) throws -> DroneSavedResumeRecord? {
-        try queue.sync {
-            var next = Self.fresh(records, now: now)
-            guard let index = next.firstIndex(where: { $0.session == session && $0.pairing == pairing && $0.owner == owner && !$0.alreadyTried && $0.trust?.programPath != nil }) else { return nil }
-            next[index].alreadyTried = true
-            try save(next)
-            records = next
-            return next[index]
+    private func prepare(session: DroneSessionID, pairing: UUID, workspace: String, shell: String) async -> [String: String] {
+        await withCheckedContinuation { continuation in
+            queue.async { [self] in
+                var next = Self.fresh(records, now: Date())
+                guard let index = next.indices.filter({ next[$0].session == session && next[$0].pairing == pairing })
+                    .max(by: { next[$0].receivedAt < next[$1].receivedAt }) else { continuation.resume(returning: [:]); return }
+                do {
+                    let record = next[index]
+                    guard !record.alreadyTried else { throw DroneResumeSkip.alreadyTried }
+                    guard let trust = record.trust, trust.programPath != nil else { throw DroneResumeSkip.notTrusted }
+                    let bootstrap = DroneResumeBootstrap(workspace: workspace, directory: record.cwd ?? workspace,
+                        configuration: configuration, reported: record.argv, assessment: trust)
+                    let environment = try bootstrap.stage(in: url.deletingLastPathComponent(), shell: shell)
+                    next[index].alreadyTried = true
+                    next[index].skip = nil
+                    do { try save(next) } catch {
+                        if let path = environment["ZDOTDIR"] { try? FileManager.default.removeItem(atPath: path) }
+                        throw error
+                    }
+                    records = next
+                    continuation.resume(returning: environment)
+                } catch {
+                    next[index].skip = error as? DroneResumeSkip ?? .settingsIncomplete
+                    if (try? save(next)) != nil { records = next }
+                    continuation.resume(returning: [:])
+                }
+            }
         }
     }
 
@@ -145,7 +167,8 @@ final class DroneResumeRecordStore: @unchecked Sendable {
                         "pid": .integer(Int64(record.owner.pid)),
                         "trusted": .bool(record.trust?.programPath != nil),
                         "untrusted_reason": record.trust?.reason.map { .string($0.rawValue) } ?? .null,
-                        "already_tried": .bool(record.alreadyTried)
+                        "already_tried": .bool(record.alreadyTried),
+                        "restart_skip": record.skip.map { .string($0.rawValue) } ?? .null
                     ])
                 }
                 continuation.resume(returning: .array(output))

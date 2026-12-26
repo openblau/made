@@ -1133,6 +1133,10 @@ private extension DroneTerminalEngine {
               FileManager.default.fileExists(atPath: directory.path)
         else { throw DroneTerminalError.unauthorized }
         var environment = terminalEnvironment(requested: session.record.environment)
+        if isRecovery, let raw = backend as? DroneRawPTYBackend, let resumeHooks {
+            let bootstrap = await resumeHooks.recover(session.record.sessionID, session.record.pairingID, directory.path, raw.shellExecutable)
+            environment.merge(bootstrap) { _, trusted in trusted }
+        }
         let resume = prepareResume(session.record.sessionID, directory: directory, environment: &environment)
         let spec = DroneTerminalSessionLaunchSpec(
             sessionID: session.record.sessionID,

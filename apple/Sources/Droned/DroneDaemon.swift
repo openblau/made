@@ -14,6 +14,7 @@ enum DroneDaemonMain {
             return
         }
         let options = Array(CommandLine.arguments.dropFirst())
+        if options.count == 2, options[0] == "--resume-bootstrap" { DroneResumeBootstrap.run(options[1]) }
         guard options.isEmpty || options == ["--restore=false"] else {
             FileHandle.standardError.write(Data("usage: droned [--version | --restore=false]\n".utf8))
             exit(64)

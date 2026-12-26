@@ -57,6 +57,7 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Droned/DroneWorkerEventQueue.swift" \
   "$APPLE_ROOT/Sources/Droned/DroneWorkerPairings.swift" \
   "$APPLE_ROOT/Sources/Droned/DroneResumeRecordStore.swift" \
+  "$APPLE_ROOT/Sources/Droned/DroneResumeBootstrap.swift" \
   "$APPLE_ROOT/Sources/Droned/DroneWorkerAgentRecovery.swift" \
   "$APPLE_ROOT/Sources/Droned/DroneWorkerService.swift" \
   "$APPLE_ROOT/Sources/Droned/DroneDaemon.swift" \
