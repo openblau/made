@@ -368,6 +368,12 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
 
     /// Returns once the program has taken `data`.
     func sendPipeInput(_ data: Data, at offset: UInt64, to id: UUID) async throws {
+        if capabilities.contains("flow.v1") {
+            // Transport admission is independent of the child consuming stdin. The
+            // request still completes only after the worker acknowledges this offset.
+            _ = try await request(kind: .input, sessionID: DroneSessionID(rawValue: id), body: .input(DroneInputBody(data: data, offset: offset)))
+            return
+        }
         unanswered[id, default: []].insert(offset)
         defer {
             unanswered[id]?.remove(offset)

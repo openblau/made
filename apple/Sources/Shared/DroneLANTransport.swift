@@ -170,113 +170,6 @@ final class DroneLANTransport: @unchecked Sendable {
         })
     }
 
-    private enum OutboundMode: Sendable {
-        case connect
-        case pair
-        case autoEnroll(Data)
-
-        var allowsUnpinnedPeer: Bool {
-            switch self {
-            case .connect: false
-            case .pair, .autoEnroll: true
-            }
-        }
-    }
-
-    func connect(
-        peerID: DronePeerID, host: String, port: UInt16,
-        connectionID: DroneConnectionID = DroneConnectionID(),
-        hello: DroneHello? = nil,
-        raceToken: UUID? = nil,
-        allowsUpgradeOfReadyConnection: Bool = false
-    ) {
-        begin(
-            id: connectionID,
-            peerID: peerID,
-            endpoint: .hostPort(host: NWEndpoint.Host(host), port: NWEndpoint.Port(integerLiteral: port)),
-            mode: .connect,
-            hello: hello,
-            raceToken: raceToken,
-            allowsUpgradeOfReadyConnection: allowsUpgradeOfReadyConnection
-        )
-    }
-
-    func connect(
-        peerID: DronePeerID, serviceName: String, type: String, domain: String,
-        connectionID: DroneConnectionID = DroneConnectionID(),
-        hello: DroneHello? = nil,
-        raceToken: UUID? = nil,
-        allowsUpgradeOfReadyConnection: Bool = false
-    ) {
-        begin(
-            id: connectionID,
-            peerID: peerID,
-            endpoint: .service(name: serviceName, type: type, domain: domain, interface: nil),
-            mode: .connect,
-            hello: hello,
-            raceToken: raceToken,
-            allowsUpgradeOfReadyConnection: allowsUpgradeOfReadyConnection
-        )
-    }
-
-    func pair(
-        peerID: DronePeerID, host: String, port: UInt16,
-        connectionID: DroneConnectionID = DroneConnectionID(),
-        hello: DroneHello? = nil
-    ) {
-        begin(
-            id: connectionID,
-            peerID: peerID,
-            endpoint: .hostPort(host: NWEndpoint.Host(host), port: NWEndpoint.Port(integerLiteral: port)),
-            mode: .pair,
-            hello: hello
-        )
-    }
-
-    func pair(
-        peerID: DronePeerID, serviceName: String, type: String, domain: String,
-        connectionID: DroneConnectionID = DroneConnectionID(),
-        hello: DroneHello? = nil
-    ) {
-        begin(
-            id: connectionID,
-            peerID: peerID,
-            endpoint: .service(name: serviceName, type: type, domain: domain, interface: nil),
-            mode: .pair,
-            hello: hello
-        )
-    }
-
-    func autoEnroll(
-        peerID: DronePeerID, host: String, port: UInt16,
-        enrollmentKey: Data,
-        connectionID: DroneConnectionID = DroneConnectionID(),
-        hello: DroneHello? = nil
-    ) {
-        begin(
-            id: connectionID,
-            peerID: peerID,
-            endpoint: .hostPort(host: NWEndpoint.Host(host), port: NWEndpoint.Port(integerLiteral: port)),
-            mode: .autoEnroll(enrollmentKey),
-            hello: hello
-        )
-    }
-
-    func autoEnroll(
-        peerID: DronePeerID, serviceName: String, type: String, domain: String,
-        enrollmentKey: Data,
-        connectionID: DroneConnectionID = DroneConnectionID(),
-        hello: DroneHello? = nil
-    ) {
-        begin(
-            id: connectionID,
-            peerID: peerID,
-            endpoint: .service(name: serviceName, type: type, domain: domain, interface: nil),
-            mode: .autoEnroll(enrollmentKey),
-            hello: hello
-        )
-    }
-
     /// Local lifecycle query used to retire owner approval prompts after a
     /// handshake closes. Never exposes pins, keys, or remote execution payloads.
     func pendingPairingRequestIDs() async -> Set<UUID> {
@@ -345,7 +238,7 @@ final class DroneLANTransport: @unchecked Sendable {
 
     func send(_ envelope: DroneEnvelope, on id: DroneConnectionID) {
         queue.async { [weak self] in
-            guard let self, let state = self.connections[id], !state.closed else { return }
+            guard let self, let state = self.connections[id], !state.closed, !state.endingSession else { return }
             self.submit(DroneSendReservation(envelope), state: state)
         }
     }
@@ -384,17 +277,24 @@ final class DroneLANTransport: @unchecked Sendable {
     }
 
     private func submit(_ reservation: DroneSendReservation, state: ConnectionState) {
-        guard let charge = reservation.envelope.creditCharge else {
-            sendLocked(reservation.envelope, state: state)
+        let envelope = reservation.envelope
+        let charge = envelope.creditCharge
+        let stream = envelope.sessionID?.rawValue ?? envelope.requestID
+        let followsPending = stream != nil && state.waitingSends.contains {
+            ($0.envelope.sessionID?.rawValue ?? $0.envelope.requestID) == stream
+        }
+        if charge == nil && (!followsPending || envelope.kind == .windowUpdate) {
+            sendLocked(envelope, state: state)
             reservation.finish(.success(()))
             return
         }
-        guard state.waitingSends.count < 256, charge.bytes <= DroneMuxScheduler.maximumBufferedBytes - state.queuedSendBytes else {
+        let bytes = charge?.bytes ?? 0
+        guard state.waitingSends.count < 256, bytes <= DroneMuxScheduler.maximumBufferedBytes - state.queuedSendBytes else {
             reservation.finish(.failure(DroneProtocolError.resourceLimit))
             return
         }
         state.waitingSends.append(reservation)
-        state.queuedSendBytes += charge.bytes
+        state.queuedSendBytes += bytes
         drainWaitingSends(state)
     }
 
@@ -402,7 +302,16 @@ final class DroneLANTransport: @unchecked Sendable {
         var waiting: [DroneSendReservation] = []
         var blocked: Set<UUID> = []
         for reservation in state.waitingSends {
-            guard let charge = reservation.envelope.creditCharge else { continue }
+            guard let charge = reservation.envelope.creditCharge else {
+                if reservation.isComplete { continue }
+                if let stream = reservation.envelope.sessionID?.rawValue ?? reservation.envelope.requestID, blocked.contains(stream) {
+                    waiting.append(reservation)
+                } else {
+                    sendLocked(reservation.envelope, state: state)
+                    reservation.finish(.success(()))
+                }
+                continue
+            }
             if reservation.isComplete { state.queuedSendBytes -= charge.bytes; continue }
             let limit = max(charge.bytes, state.sendWindow)
             guard !blocked.contains(charge.stream), state.inFlightBulkBytes <= limit - charge.bytes,
@@ -452,13 +361,12 @@ final class DroneLANTransport: @unchecked Sendable {
     func disconnect(_ id: DroneConnectionID) {
         queue.async { [weak self] in
             guard let self, let state = self.connections[id] else { return }
-            guard state.supportsResume, let processor = state.channel else { self.close(state, failure: nil); return }
+            guard state.supportsResume, state.channel != nil else { self.close(state, failure: nil); return }
             guard !state.endingSession else { return }
             state.endingSession = true
-            processor.seal(DroneEnvelope(kind: .sessionEnd)) { [weak self, weak state] result in
-                guard let self, let state, !state.closed else { return }
-                guard case .success(let record) = result else { self.close(state, failure: nil); return }
-                self.sendRecord(record, state: state, endSession: true)
+            self.sendLocked(DroneEnvelope(kind: .sessionEnd), state: state) { [weak self, weak state] in
+                guard let self, let state else { return }
+                self.close(state, failure: nil)
             }
             self.queue.asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self, weak state] in
                 if let state { self?.close(state, failure: nil) }
@@ -517,7 +425,7 @@ final class DroneLANTransport: @unchecked Sendable {
         }
     }
 
-    private func begin(
+    func begin(
         id: DroneConnectionID,
         peerID: DronePeerID,
         endpoint: NWEndpoint,
@@ -1079,7 +987,7 @@ final class DroneLANTransport: @unchecked Sendable {
 }
 
 private extension DroneLANTransport {
-    private func sendRecord(_ record: Data, state: ConnectionState, tracksProgress: Bool = false, endSession: Bool = false, drained: (@Sendable () -> Void)? = nil) {
+    private func sendRecord(_ record: Data, state: ConnectionState, tracksProgress: Bool = false, drained: (@Sendable () -> Void)? = nil) {
         guard !record.isEmpty, record.count <= DroneLimits.maxFrameBytes else {
             close(state, failure: .protocolViolation)
             return
@@ -1088,9 +996,7 @@ private extension DroneLANTransport {
         let header = withUnsafeBytes(of: &length) { Data($0) }
         let completion = NWConnection.SendCompletion.contentProcessed { [weak self, weak state] error in
             guard let self, let state, !state.closed else { return }
-            if endSession {
-                self.close(state, failure: nil)
-            } else if error != nil {
+            if error != nil {
                 self.close(state, failure: .disconnected)
             } else {
                 if tracksProgress { state.lastValidRecord = .now }

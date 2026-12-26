@@ -268,3 +268,112 @@ final class DroneSendReservation: @unchecked Sendable {
         continuation?.resume(with: completion)
     }
 }
+
+extension DroneLANTransport {
+    enum OutboundMode: Sendable {
+        case connect
+        case pair
+        case autoEnroll(Data)
+
+        var allowsUnpinnedPeer: Bool {
+            switch self {
+            case .connect: false
+            case .pair, .autoEnroll: true
+            }
+        }
+    }
+
+    func connect(
+        peerID: DronePeerID, host: String, port: UInt16,
+        connectionID: DroneConnectionID = DroneConnectionID(),
+        hello: DroneHello? = nil,
+        raceToken: UUID? = nil,
+        allowsUpgradeOfReadyConnection: Bool = false
+    ) {
+        begin(
+            id: connectionID,
+            peerID: peerID,
+            endpoint: .hostPort(host: NWEndpoint.Host(host), port: NWEndpoint.Port(integerLiteral: port)),
+            mode: .connect,
+            hello: hello,
+            raceToken: raceToken,
+            allowsUpgradeOfReadyConnection: allowsUpgradeOfReadyConnection
+        )
+    }
+
+    func connect(
+        peerID: DronePeerID, serviceName: String, type: String, domain: String,
+        connectionID: DroneConnectionID = DroneConnectionID(),
+        hello: DroneHello? = nil,
+        raceToken: UUID? = nil,
+        allowsUpgradeOfReadyConnection: Bool = false
+    ) {
+        begin(
+            id: connectionID,
+            peerID: peerID,
+            endpoint: .service(name: serviceName, type: type, domain: domain, interface: nil),
+            mode: .connect,
+            hello: hello,
+            raceToken: raceToken,
+            allowsUpgradeOfReadyConnection: allowsUpgradeOfReadyConnection
+        )
+    }
+
+    func pair(
+        peerID: DronePeerID, host: String, port: UInt16,
+        connectionID: DroneConnectionID = DroneConnectionID(),
+        hello: DroneHello? = nil
+    ) {
+        begin(
+            id: connectionID,
+            peerID: peerID,
+            endpoint: .hostPort(host: NWEndpoint.Host(host), port: NWEndpoint.Port(integerLiteral: port)),
+            mode: .pair,
+            hello: hello
+        )
+    }
+
+    func pair(
+        peerID: DronePeerID, serviceName: String, type: String, domain: String,
+        connectionID: DroneConnectionID = DroneConnectionID(),
+        hello: DroneHello? = nil
+    ) {
+        begin(
+            id: connectionID,
+            peerID: peerID,
+            endpoint: .service(name: serviceName, type: type, domain: domain, interface: nil),
+            mode: .pair,
+            hello: hello
+        )
+    }
+
+    func autoEnroll(
+        peerID: DronePeerID, host: String, port: UInt16,
+        enrollmentKey: Data,
+        connectionID: DroneConnectionID = DroneConnectionID(),
+        hello: DroneHello? = nil
+    ) {
+        begin(
+            id: connectionID,
+            peerID: peerID,
+            endpoint: .hostPort(host: NWEndpoint.Host(host), port: NWEndpoint.Port(integerLiteral: port)),
+            mode: .autoEnroll(enrollmentKey),
+            hello: hello
+        )
+    }
+
+    func autoEnroll(
+        peerID: DronePeerID, serviceName: String, type: String, domain: String,
+        enrollmentKey: Data,
+        connectionID: DroneConnectionID = DroneConnectionID(),
+        hello: DroneHello? = nil
+    ) {
+        begin(
+            id: connectionID,
+            peerID: peerID,
+            endpoint: .service(name: serviceName, type: type, domain: domain, interface: nil),
+            mode: .autoEnroll(enrollmentKey),
+            hello: hello
+        )
+    }
+}

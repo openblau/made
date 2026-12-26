@@ -666,6 +666,9 @@ extension DroneStore {
             )
 
         case .sync(let prepared):
+            let started = ContinuousClock.now
+            let route = benchmarkKey(for: droneID)
+            let generation = supervisors[droneID]?.currentGeneration
             let (syncResult, attempts) = try await sendToolSyncWithLockRetry(
                 prepared: prepared, droneID: droneID, lease: lease, transport: resolvedTransport,
                 maxLockRetries: maxLockRetries, defaultLockRetryDelayMs: defaultLockRetryDelayMs,
@@ -673,6 +676,9 @@ extension DroneStore {
             )
             guard syncResult.tip == prepared.tip else {
                 throw DroneFleetOffloadError.tipMismatch(expected: prepared.tip, actual: syncResult.tip)
+            }
+            if attempts == 1 {
+                await recordTransfer(bytes: prepared.wireBundleData.count, since: started, for: droneID, route: route, generation: generation)
             }
             try await syncExecutor.recordAckedSync(repoURL: repoURL, workspaceId: workspaceId, tip: syncResult.tip)
             let updatedRecord = try await worktreeRegistry.recordSync(
@@ -1067,6 +1073,22 @@ extension DroneStore {
         try? fleetScheduler.updateBenchmark(droneId: droneID, result: stored)
     }
 
+    private func recordTransfer(
+        bytes: Int, since start: ContinuousClock.Instant, for id: UUID, route: String, generation: UInt64?, duration: Duration? = nil
+    ) async {
+        guard bytes >= 64 * 1_024, let generation, supervisors[id]?.currentGeneration == generation,
+              benchmarkKey(for: id) == route, let rtt = supervisors[id]?.connection?.routeSnapshot?.lastRTTMilliseconds else { return }
+        let time = (duration ?? start.duration(to: .now)).components
+        let seconds = Double(time.seconds) + Double(time.attoseconds) / 1e18
+        guard seconds > 0 else { return }
+        let observed = Double(bytes) * 8 / seconds / 1_000_000
+        let previous = benchmarks[id]?.throughputMbps ?? 0
+        let rate = previous > 0 ? previous * 0.75 + observed * 0.25 : observed
+        let now = date()
+        let result = DroneThroughputBenchmarkResult(latencyMs: rtt, throughputMbps: rate, measuredAt: now)
+        try? await storeBenchmarkResult(result, for: id, generation: generation, now: now)
+    }
+
     private func benchmarkKey(for id: UUID) -> String {
         guard let route = supervisors[id]?.connection?.routeSnapshot else { return id.uuidString }
         return id.uuidString + ":" + route.benchmarkFingerprint
@@ -1333,6 +1355,9 @@ extension DroneStore {
         }
 
         let toolClient = try DroneToolClient(transport: resolvedTransport, lease: lease, now: date().timeIntervalSince1970)
+        let transferStart = ContinuousClock.now
+        let route = benchmarkKey(for: droneID)
+        let generation = supervisors[droneID]?.currentGeneration
         var archiveData = Data()
         archiveData.reserveCapacity(min(artifact.byteCount, 1_048_576))
         var offset: UInt64 = 0
@@ -1354,6 +1379,7 @@ extension DroneStore {
         guard archiveData.count == artifact.byteCount else {
             throw DroneFleetOffloadError.harvestSizeMismatch(expected: artifact.byteCount, actual: archiveData.count)
         }
+        let transferDuration = transferStart.duration(to: .now)
         let computedSHA = DroneGitBundleSyncValidation.sha256Hex(archiveData)
         if let expectedSHA = artifact.sha256 {
             let normalizedExpected = expectedSHA.lowercased()
@@ -1362,6 +1388,7 @@ extension DroneStore {
             }
         }
 
+        await recordTransfer(bytes: archiveData.count, since: transferStart, for: droneID, route: route, generation: generation, duration: transferDuration)
         let savedURL: URL?
         if let destinationURL {
             let canonical = destinationURL.standardizedFileURL
