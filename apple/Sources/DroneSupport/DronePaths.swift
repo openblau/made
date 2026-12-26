@@ -558,6 +558,7 @@ enum DroneFileSystem {
     static func withFileLock<T>(
         at lockURL: URL,
         exclusive: Bool = true,
+        wait: Bool = true,
         body: () throws -> T
     ) throws -> T {
         let fd = Darwin.open(lockURL.path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
@@ -569,7 +570,7 @@ enum DroneFileSystem {
               info.st_uid == getuid(),
               Darwin.fchmod(fd, 0o600) == 0
         else { throw DroneWorkerError.unsafeFile }
-        let operation = exclusive ? LOCK_EX : LOCK_SH
+        let operation = (exclusive ? LOCK_EX : LOCK_SH) | (wait ? 0 : LOCK_NB)
         while droneSupportFlock(fd, operation) != 0 {
             if errno == EINTR { continue }
             throw DroneWorkerError.operationFailed
@@ -648,5 +649,166 @@ enum DroneFileSystem {
             try? FileManager.default.removeItem(at: temporary)
             throw DroneWorkerError.operationFailed
         }
+    }
+}
+
+struct DroneWorkerConfiguration: Codable, Equatable, Sendable {
+    var schemaVersion = 1
+    var workspace: String?
+    var permissions: [String]?
+    var displayName: String?
+    var listenPort: UInt16?
+
+    static func load(from paths: DronePaths) throws -> Self? {
+        guard try DroneFileSystem.verifyPrivateDirectoryIfPresent(paths.configuration),
+              let data = try DroneFileSystem.readPrivateRegularFile(at: paths.workerConfigurationFile, maxBytes: 64 * 1024)
+        else { return nil }
+        let result = try JSONDecoder().decode(Self.self, from: data)
+        try result.validate()
+        return result
+    }
+
+    func validate() throws {
+        guard schemaVersion == 1 else { throw DroneWorkerError.unsupportedControlVersion }
+        if let workspace {
+            var directory: ObjCBool = false
+            guard workspace.hasPrefix("/"), !workspace.utf8.contains(0), workspace.utf8.count <= 4096,
+                  FileManager.default.fileExists(atPath: workspace, isDirectory: &directory), directory.boolValue
+            else { throw DroneWorkerError.invalidArguments }
+        }
+        if let permissions {
+            let known = Set(["terminal", "jobs", "files", "git", "agent"])
+            guard Set(permissions).isSubset(of: known), Set(permissions).count == permissions.count else { throw DroneWorkerError.invalidArguments }
+        }
+        if let displayName {
+            guard !displayName.isEmpty, DroneMachineIdentity.sanitizeDisplayName(displayName) == displayName else { throw DroneWorkerError.invalidArguments }
+        }
+        if listenPort == 0 { throw DroneWorkerError.invalidArguments }
+    }
+
+    func applying(to paths: DronePaths) -> DronePaths {
+        paths.configured(workspace: workspace.map { URL(fileURLWithPath: $0, isDirectory: true) },
+                         permissionsPolicy: permissions?.joined(separator: ","), listenPort: listenPort, displayName: displayName)
+    }
+
+    func save(to paths: DronePaths) throws {
+        try validate()
+        try DroneFileSystem.ensurePrivateDirectory(paths.configuration)
+        _ = try Self.load(from: paths)
+        try DroneFileSystem.writeAtomically(JSONEncoder().encode(self), to: paths.workerConfigurationFile, mode: 0o600)
+    }
+}
+
+extension DronePaths {
+    var workerConfigurationFile: URL { configuration.appendingPathComponent("worker.json") }
+}
+
+struct DroneInstallationSnapshot {
+    let wasLoaded: Bool
+    private let target: String?
+    private let workerConfig: Data?
+    private let plist: Data?
+    private let plistMode: mode_t
+
+    init(paths: DronePaths, wasLoaded: Bool) throws {
+        self.wasLoaded = wasLoaded
+        _ = try DroneWorkerConfiguration.load(from: paths)
+        workerConfig = try DroneFileSystem.readPrivateRegularFile(at: paths.workerConfigurationFile, maxBytes: 64 * 1024)
+        if let info = try Self.metadata(paths.current) {
+            guard (info.st_mode & S_IFMT) == S_IFLNK else { throw DroneWorkerError.unsafeFile }
+            target = try FileManager.default.destinationOfSymbolicLink(atPath: paths.current.path)
+        } else {
+            target = nil
+        }
+        if let info = try Self.metadata(paths.launchAgent) {
+            guard (info.st_mode & S_IFMT) == S_IFREG else { throw DroneWorkerError.unsafeFile }
+            plist = try Data(contentsOf: paths.launchAgent)
+            plistMode = info.st_mode & 0o777
+        } else {
+            plist = nil
+            plistMode = 0o644
+        }
+        guard !wasLoaded || (target != nil && plist != nil) else {
+            throw DroneWorkerError.invalidInstallation
+        }
+    }
+
+    func restore(paths: DronePaths) throws {
+        if let workerConfig {
+            try DroneFileSystem.writeAtomically(workerConfig, to: paths.workerConfigurationFile, mode: 0o600)
+        } else if try Self.metadata(paths.workerConfigurationFile) != nil {
+            try FileManager.default.removeItem(at: paths.workerConfigurationFile)
+        }
+        if let target {
+            try DroneFileSystem.replaceSymbolicLink(target: target, at: paths.current)
+        } else if try Self.metadata(paths.current) != nil {
+            try FileManager.default.removeItem(at: paths.current)
+        }
+        if let plist {
+            try DroneFileSystem.writeAtomically(plist, to: paths.launchAgent, mode: plistMode)
+        } else if try Self.metadata(paths.launchAgent) != nil {
+            try FileManager.default.removeItem(at: paths.launchAgent)
+        }
+    }
+
+    private static func metadata(_ url: URL) throws -> stat? {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else {
+            if errno == ENOENT { return nil }
+            throw DroneWorkerError.unsafeFile
+        }
+        guard info.st_uid == getuid() else { throw DroneWorkerError.unsafeFile }
+        return info
+    }
+}
+
+extension DronePaths {
+    var daemonLock: URL { runtime.appendingPathComponent("daemon.lock") }
+    var noRestoreRequest: URL { runtime.appendingPathComponent("no-restore-once") }
+
+    func consumeNoRestoreRequest() throws -> Bool {
+        guard let marker = try DroneFileSystem.readPrivateRegularFile(at: noRestoreRequest, maxBytes: 32) else { return false }
+        guard marker == Data("no-restore".utf8) else { throw DroneWorkerError.invalidArguments }
+        try FileManager.default.removeItem(at: noRestoreRequest)
+        return true
+    }
+
+    func discardSessionCatalogs() throws {
+        struct Header: Decodable { let schemaVersion: Int? }
+        let execution = state.appendingPathComponent("execution", isDirectory: true)
+        guard try DroneFileSystem.verifyPrivateDirectoryIfPresent(state),
+              try DroneFileSystem.verifyPrivateDirectoryIfPresent(execution) else { return }
+        let terminals = execution.appendingPathComponent("terminals", isDirectory: true)
+        var files = [execution.appendingPathComponent("agent-sessions.json"), execution.appendingPathComponent("resume-records.json")]
+        if try DroneFileSystem.verifyPrivateDirectoryIfPresent(terminals) { files.append(terminals.appendingPathComponent("terminals.json")) }
+        var disposable: [URL] = []
+        for file in files {
+            guard let bytes = try DroneFileSystem.readPrivateRegularFile(at: file, maxBytes: 64 * 1024 * 1024) else { continue }
+            if let header = try? JSONDecoder().decode(Header.self, from: bytes), let version = header.schemaVersion, version > 1 {
+                throw DroneWorkerError.unsupportedControlVersion
+            }
+            disposable.append(file)
+        }
+        for file in disposable { try FileManager.default.removeItem(at: file) }
+    }
+}
+
+extension DronePaths {
+    func defaultActivatedPort() -> UInt16 {
+        if let installed = NSDictionary(contentsOf: launchAgent),
+           let sockets = installed["Sockets"] as? [String: [String: Any]],
+           let value = sockets["DroneLAN"]?["SockServiceName"] as? String, let port = UInt16(value) { return port }
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return 0 }
+        defer { _ = Darwin.close(fd) }
+        let port: UInt16 = 9443
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = port.bigEndian
+        let available = withUnsafePointer(to: &address) { value in
+            value.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0 }
+        }
+        return available ? port : 0
     }
 }

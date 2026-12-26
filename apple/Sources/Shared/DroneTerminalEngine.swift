@@ -36,7 +36,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
 
     struct Catalog: Codable {
         /// The catalog layout this build reads and writes. A catalog without a
-        /// version predates versioning and uses layout 1; any other is quarantined.
+        /// version predates versioning and uses layout 1. Future layouts prevent startup.
         static let currentSchemaVersion = 1
 
         var records: [Record] = []

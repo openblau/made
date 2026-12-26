@@ -418,6 +418,25 @@ final class DroneMachineStateGate: @unchecked Sendable {
         }
     }
 
+    /// A verified detached process owns its slot even while admissions are drained.
+    func adoptExistingJob(jobId: String, workspaceId: String) throws {
+        guard DroneMachineStateIdentifier.isValidJobId(jobId), DroneMachineStateIdentifier.isValidWorkspaceId(workspaceId) else {
+            throw DroneMachineGateError.invalidIdentifier
+        }
+        try lock.withLock {
+            guard currentStatus == .idle || currentStatus == .draining else {
+                throw DroneMachineGateError.workspaceLocked(activeJobId: currentActiveJobId, retryAfterMs: Self.defaultSyncRetryAfterMs)
+            }
+            let now = Date()
+            currentStatus = .busy
+            currentActiveJobId = jobId
+            currentLockedWorkspaceId = workspaceId
+            operationStartedAt = now
+            lastTransitionAt = now
+            persistBestEffortLocked(updatedAt: now)
+        }
+    }
+
     /// Releases the active job and workspace lock for `jobId`, transitioning `.busy` -> `.idle`
     /// (or directly to `.draining` if `drain()` was requested while the job was running).
     @discardableResult
