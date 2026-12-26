@@ -23,6 +23,7 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Shared/DronePairing.swift" \
   "$APPLE_ROOT/Sources/Shared/PeerSyncAuthentication.swift" \
   "$APPLE_ROOT/Sources/Shared/SecureChannel/CryptoCore.swift" \
+  "$APPLE_ROOT/Sources/DroneSupport/PinnedPeerPublicKey.swift" \
   "$APPLE_ROOT/Sources/Shared/SecureChannel/DeviceIdentity.swift" \
   "$APPLE_ROOT/Sources/Shared/SecureChannel/NoiseIKHandshake.swift" \
   "$APPLE_ROOT/Sources/Shared/SecureChannel/PacketCodec.swift" \
