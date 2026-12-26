@@ -46,8 +46,7 @@ extension DroneCLI {
             do {
                 try client.callV2(method: "terminal.capture", params: params, streaming: params["follow"] == .bool(true)) { result in
                     if !quiet {
-                        if json { try Self.printJSON(result, pretty: isatty(STDOUT_FILENO) != 0) }
-                        else if let text = result.fields?["data"]?.text { try FileHandle.standardOutput.write(contentsOf: Data(text.utf8)) }
+                        if json { try Self.printJSON(result, pretty: isatty(STDOUT_FILENO) != 0) } else if let text = result.fields?["data"]?.text { try FileHandle.standardOutput.write(contentsOf: Data(text.utf8)) }
                     }
                     if result.fields?["final"] == .bool(true) { throw CaptureFinished.final }
                 }
@@ -64,8 +63,7 @@ extension DroneCLI {
             let words = args[..<split].filter { $0 != "--submit" } + (split == args.endIndex ? [] : Array(args.dropFirst(split + 1)))
             guard words.count <= 1 else { throw DroneCLIUsageError.unexpectedArguments }
             var text: String
-            if let first = words.first { text = first }
-            else {
+            if let first = words.first { text = first } else {
                 guard isatty(STDIN_FILENO) == 0, let value = String(data: try Self.readParams(.standardInput), encoding: .utf8) else { throw DroneCLIUsageError.unexpectedArguments }
                 text = value
                 if text.hasSuffix("\r\n") { text.removeLast() } else if text.hasSuffix("\n") { text.removeLast() }

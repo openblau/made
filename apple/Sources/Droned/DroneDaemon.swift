@@ -422,11 +422,9 @@ final class DroneDaemon {
             throw DroneWorkerError.invalidArguments
         }
         let initial: UInt64?
-        if case .integer(let value) = params["offset"], value >= 0 { initial = UInt64(value) }
-        else if params["offset"] == nil { initial = nil } else { throw DroneWorkerError.invalidArguments }
+        if case .integer(let value) = params["offset"], value >= 0 { initial = UInt64(value) } else if params["offset"] == nil { initial = nil } else { throw DroneWorkerError.invalidArguments }
         let lines: Int?
-        if case .integer(let value) = params["lines"], (1...4096).contains(value) { lines = Int(value) }
-        else if params["lines"] == nil { lines = nil } else { throw DroneWorkerError.invalidArguments }
+        if case .integer(let value) = params["lines"], (1...4096).contains(value) { lines = Int(value) } else if params["lines"] == nil { lines = nil } else { throw DroneWorkerError.invalidArguments }
         let task = Task {
             var offset = initial
             while !Task.isCancelled {
