@@ -227,7 +227,7 @@ actor DroneWorkerService {
             workerProfile: DroneWorkerProfile(physicalMemoryBytes: ProcessInfo.processInfo.physicalMemory,
                                               cpuCoreCount: ProcessInfo.processInfo.processorCount,
                                               harnesses: advertised.filter { $0.hasPrefix(DroneProtocol.harnessCapabilityPrefix) }.map { String($0.dropFirst(DroneProtocol.harnessCapabilityPrefix.count)) },
-                                              acpAdapters: [], maxAgentSlots: maxAgentSlots, maxJobSlots: DroneLimits.maxConcurrentJobs)
+                                              acpAdapters: DroneACPAdapters.available(), maxAgentSlots: maxAgentSlots, maxJobSlots: DroneLimits.maxConcurrentJobs)
         ))
 
         if let cacheURL = benchmarkCacheURL { latestBenchmarkSummary = Self.loadBenchmarkSummary(from: cacheURL) }

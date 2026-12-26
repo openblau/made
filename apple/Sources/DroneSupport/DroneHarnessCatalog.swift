@@ -29,3 +29,37 @@ enum DroneKnownHarness: String, Codable, CaseIterable, Equatable, Hashable, Send
         }
     }
 }
+
+enum DroneACPAdapters {
+    struct Pin: Sendable {
+        let name: String
+        let version: String
+        let sha512: String
+
+        var package: String { "@agentclientprotocol/" + name }
+        var tarball: String { "\(name)-\(version).tgz" }
+        var registryURL: String { "https://registry.npmjs.org/\(package)/-/\(tarball)" }
+    }
+
+    static let pins = [
+        Pin(name: "claude-agent-acp", version: "0.101.0", sha512: "c9YGBfdJrLcKiinRpXuDuibC+CRGqQpe9+ey/+TuuZ7ejHlVyEELbbvRkxHZN+Hf5XGecJD5i0kvP2opCseATA=="),
+        Pin(name: "codex-acp", version: "2.5.0", sha512: "7e/4OhJwpvSTqsjiokoVYRV7O1XGem1CAsQgO1opmGYbRD5LvmydwDlJrldzQYO5TcPWueGzQ2Jdvyvp6l3qDw=="),
+    ]
+
+    static let releaseDirectory = ".pilot/drone-adapters/" + pins.map { $0.version }.joined(separator: "-")
+    static let binDirectory = releaseDirectory + "/node_modules/.bin"
+
+    static func available(in release: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(releaseDirectory)) -> [String] {
+        pins.compactMap { pin in
+            let root = release.appendingPathComponent("node_modules/" + pin.package)
+            let file = root.appendingPathComponent("package.json")
+            guard let bytes = try? Data(contentsOf: file, options: .mappedIfSafe), bytes.count <= 256 * 1024,
+                  let fields = try? JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+                  fields["name"] as? String == pin.package, fields["version"] as? String == pin.version else { return nil }
+            let executable = release.appendingPathComponent("node_modules/.bin/" + pin.name).resolvingSymlinksInPath()
+            guard executable.path.hasPrefix(root.standardizedFileURL.resolvingSymlinksInPath().path + "/"),
+                  FileManager.default.isExecutableFile(atPath: executable.path) else { return nil }
+            return pin.name
+        }
+    }
+}

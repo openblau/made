@@ -102,7 +102,7 @@ struct DroneCLI {
     usage: drone setup [--workspace <dir>] [--permissions <list|all>] [--port <1-65535>] [--name <label>]
                        [--enroll <token> | --trust-controller <uuid:pubkey>]
                        [--no-pair] [--yes] [--secrets] [--secret <NAME=VALUE|NAME>]
-                       [--install-agent-tools | --skip-brew-bundle]
+                       [--install-agent-tools | --upgrade-agent-tools | --skip-brew-bundle] [--install-acp-adapters]
            drone install [--workspace <dir>] [--permissions <list|all>] [--port <1-65535>] [--name <label>]
            drone pair [--grant <list|all> | --no-grant]
            drone enroll <token> [--grant <list|all>]
@@ -489,6 +489,7 @@ struct DroneCLI {
 
         try DroneInstaller(paths: targetPaths, launchd: launchd).install(source: sourceDirectory())
 
+        if options.installACPAdapters { try DroneBootstrapper(paths: targetPaths).installACPAdapters() }
         let bootstrapOutcome: DroneBootstrapOutcome?
         if options.shouldInstallAgentTools {
             let outcome = try DroneBootstrapper(paths: targetPaths).bootstrapOnceIfNeeded()

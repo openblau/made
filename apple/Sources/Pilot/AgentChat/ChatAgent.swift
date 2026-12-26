@@ -28,6 +28,17 @@ enum ChatAgent: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    var fleetHarness: DroneKnownHarness {
+        switch self {
+        case .claude: .claudeCode
+        case .codex: .codex
+        case .cursor: .cursorCLI
+        case .grok: .grokBuild
+        case .kimi: .kimi
+        case .gemini: .antigravityCLI
+        }
+    }
+
     var displayName: String { provider.displayName }
 
     struct LaunchPlan: Equatable, Sendable {

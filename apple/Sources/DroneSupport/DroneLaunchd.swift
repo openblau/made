@@ -435,6 +435,7 @@ struct DroneSetupOptions: Equatable, Sendable {
     enum AgentTools: Equatable, Sendable {
         case install, skip
     }
+    var installACPAdapters = false
     var agentTools: AgentTools?
     var shouldInstallAgentTools: Bool { agentTools == .install }
 
@@ -515,9 +516,12 @@ struct DroneSetupOptions: Equatable, Sendable {
                 options.secretSpecs.append(try DroneSetupSecretSpec.parse(arguments[index + 1]))
                 options.configureSecrets = true
                 index += 2
-            case "--install-agent-tools", "--skip-brew-bundle":
+            case "--install-acp-adapters":
+                options.installACPAdapters = true
+                index += 1
+            case "--install-agent-tools", "--upgrade-agent-tools", "--skip-brew-bundle":
                 guard options.agentTools == nil else { throw DroneWorkerError.invalidArguments }
-                options.agentTools = argument == "--install-agent-tools" ? .install : .skip
+                options.agentTools = argument == "--skip-brew-bundle" ? .skip : .install
                 index += 1
             case "--enroll":
                 guard index + 1 < arguments.count, options.enrollToken == nil, options.trustController == nil else {
