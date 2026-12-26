@@ -23,6 +23,7 @@ enum DroneProtocol {
         "terminal.v1",
         "terminal.v2",
         "status.v1",
+        "programResume.v1",
         toolsV1Capability,
         toolsV2Capability,
         "binary.v1",
@@ -121,6 +122,8 @@ struct DroneHello: Codable, Equatable, Sendable {
     var resumeToken: Data?
     var workerProfile: DroneWorkerProfile?
     static let maxDisplayNameBytes = 80; static let maxMetadataFieldBytes = 128
+    var managedBy: [String]?
+    var policyDigest: String?
     let supportedVersions: [UInt16]; let capabilities: [String]; let selectedVersion: UInt16?
     var displayName: String?; let hostName: String?; let hardwareModel: String?; let processor: String?
 
@@ -136,6 +139,9 @@ struct DroneHello: Codable, Equatable, Sendable {
     }
 
     func validate() throws {
+        guard managedBy.map({ $0.count <= 4 && $0.allSatisfy { Self.isValidMetadataField($0, maxBytes: 256) } }) ?? true,
+              policyDigest.map({ $0.utf8.count == 64 && $0.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } }) ?? true
+        else { throw DroneProtocolError.malformedMessage }
         try workerProfile?.validate()
         guard resumeToken.map({ $0.count == 32 && capabilities.contains(DroneProtocol.sessionResumeCapability) }) ?? true,
               !supportedVersions.isEmpty, supportedVersions.count <= DroneLimits.maxProtocolVersions,
@@ -266,6 +272,7 @@ enum DroneMessageKind: String, Codable, Sendable {
     case activity
     case activityReport
     case terminalStatus
+    case resumeRecords, resumeRecordsResult
     case workingDirectory
     case workingDirectoryReport
     case ack
@@ -320,6 +327,8 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case attach(DroneAttachBody)
         case input(DroneInputBody)
         case fastCommand(DroneFastCommandBody)
+        case resumeRecords(offset: Int)
+        case resumeRecordsResult(DroneResumeRecordsPage)
         case programStatus(DroneProgramStatusSnapshot)
         case activityReport(DroneActivityBody)
         case workingDirectoryReport(DroneWorkingDirectoryBody)
@@ -402,6 +411,8 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
             body = .attach(try container.decode(DroneAttachBody.self, forKey: .body))
         case .input: body = .input(try container.decode(DroneInputBody.self, forKey: .body))
         case .fastCommand: body = .fastCommand(try container.decode(DroneFastCommandBody.self, forKey: .body))
+        case .resumeRecords: body = .resumeRecords(offset: try container.decode(Int.self, forKey: .body))
+        case .resumeRecordsResult: body = .resumeRecordsResult(try container.decode(DroneResumeRecordsPage.self, forKey: .body))
         case .terminalStatus: body = .programStatus(try container.decode(DroneProgramStatusSnapshot.self, forKey: .body))
         case .attached, .reconnected:
             if !container.contains(.body) || (try? container.decode([String: String].self, forKey: .body))?.isEmpty == true {
@@ -465,6 +476,8 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case .attach(let value): try container.encode(value, forKey: .body)
         case .input(let value): try container.encode(value, forKey: .body)
         case .fastCommand(let value): try container.encode(value, forKey: .body)
+        case .resumeRecords(let offset): try container.encode(offset, forKey: .body)
+        case .resumeRecordsResult(let page): try container.encode(page, forKey: .body)
         case .programStatus(let value): try container.encode(value, forKey: .body)
         case .activityReport(let value): try container.encode(value, forKey: .body)
         case .workingDirectoryReport(let value): try container.encode(value, forKey: .body)
@@ -503,11 +516,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
             throw DroneProtocolError.unsupportedVersion
         }
         guard kind.isTool || lease == nil else { throw DroneProtocolError.malformedMessage }
-        if let idempotencyKey {
-            guard Self.isValidIdempotencyKey(idempotencyKey) else {
-                throw DroneProtocolError.invalidIdentifier
-            }
-        }
+        if let idempotencyKey, !Self.isValidIdempotencyKey(idempotencyKey) { throw DroneProtocolError.invalidIdentifier }
 
         switch kind {
         case .create:
@@ -565,6 +574,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
             guard case .empty = body, idempotencyKey == nil else {
                 throw DroneProtocolError.malformedMessage
             }
+        case .resumeRecords, .resumeRecordsResult: try validateResumeQuery()
         case .terminalStatus, .attached, .reconnected:
             try validateTerminalSnapshot()
         case .detached, .closed, .cancelled, .ack:

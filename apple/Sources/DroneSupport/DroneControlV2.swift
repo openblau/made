@@ -96,6 +96,8 @@ struct DroneControlSchemaRegistry {
     }
 
     static let methods = [
+        Method("resume.records", "List owner-bound program resume decisions"),
+        Method("config.check", "Validate the local harness and resume policy"),
         Method("api.list", "List supported local methods"),
         Method("api.describe", "Describe one method", properties: ["method"], required: ["method"]),
         Method("api.llms", "Read the CLI and API guide for this binary"),

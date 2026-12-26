@@ -26,6 +26,7 @@ let package = Package(
             ],
             path: "apple/Sources/DroneSupport",
             exclude: [
+                "DevicePolicyCore.swift",
                 "DroneControl.swift",
                 "DroneControlChannel.swift",
                 "DroneEventBus.swift",

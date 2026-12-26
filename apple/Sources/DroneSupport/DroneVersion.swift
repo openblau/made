@@ -1,6 +1,12 @@
+import Foundation
+
 public enum DroneVersion {
     /// Always major.minor.patch, as the release and Homebrew tooling requires.
-    public static let marketing = "0.0.8"
+    public static let marketing: String = {
+        guard let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+              version.wholeMatch(of: /(0|[1-9]\d*)(\.(0|[1-9]\d*)){2}/) != nil else { return "1.0.0" }
+        return version
+    }()
     public static let build = "1"
     public static let protocolVersion: UInt16 = 1
     public static let control = 1
