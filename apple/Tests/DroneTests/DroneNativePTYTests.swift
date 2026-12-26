@@ -275,6 +275,24 @@ struct DroneNativePTYTests {
 
     // MARK: - VT Screen/Mode Tracker & Bounded Query-Response Queue
 
+    @Test("Capture respects primary scrollback, VT styling, alternate screens and soft wraps")
+    func captureScrollback() {
+        var screen = DroneVTScreenTracker(columns: 8, rows: 2)
+        screen.feed(Data("\u{1B}[31mfirst\u{1B}[0m\r\nsecond\r\nthird".utf8))
+        #expect(screen.visiblePlainText() == "second\nthird")
+        #expect(screen.captureText(trim: true, unwrap: false, limit: 3, styled: false) == "first\nsecond\nthird")
+        #expect(screen.captureText(trim: true, unwrap: false, limit: 3, styled: true).contains("[0;31mfirst"))
+        screen.feed(Data("\u{1B}[?1049hother".utf8))
+        #expect(screen.captureText(trim: true, unwrap: false, limit: 3, styled: false) == "other")
+        screen.feed(Data("\u{1B}[?1049l".utf8))
+        screen.compactForIdle()
+        #expect(screen.captureText(trim: true, unwrap: false, limit: 3, styled: false) == "first\nsecond\nthird")
+        screen.feed(Data("\u{1B}cabcdefghijklmnopq".utf8))
+        #expect(screen.captureText(trim: true, unwrap: true, limit: 2, styled: false) == "abcdefghijklmnopq")
+        screen.feed(Data("\u{1B}[3J".utf8))
+        #expect(screen.captureText(trim: true, unwrap: false, limit: 3, styled: false).isEmpty)
+    }
+
     @Test("DroneVTScreenTracker tracks Unicode, SGR truecolor, alt-screen, DEC modes, Kitty flags, resize, bounded DA1 floods, and idle compaction")
     func vtScreenTrackerModesResyncAndFloodBounds() {
         var vt = DroneVTScreenTracker(columns: 40, rows: 10)

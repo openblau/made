@@ -214,7 +214,7 @@ enum PersistentTerminalSession {
     /// startup files run once (in the tmux pane) rather than twice. The
     /// server and session options ride the same client invocation as a `\;`
     /// chain, so a new terminal costs one tmux process instead of several.
-    static func bootstrapCommand(sessionName: String, workingDirectory: String?, paneID: UUID? = nil) -> String? {
+    static func bootstrapCommand(sessionName: String, workingDirectory: String?, paneID: UUID? = nil, workspaceID: UUID? = nil) -> String? {
         guard let tmuxPath = tmuxExecutablePath() else { return nil }
         let name = shellEscape(sessionName)
         // `-c` only applies when the session is created; `-A` attaches an
@@ -232,7 +232,7 @@ enum PersistentTerminalSession {
         let sessionSuffix = sessionOptions.map(shellEscape).joined(separator: " ")
         return "env -u NO_COLOR -u TMUX \(shellEscape(tmuxPath)) \(serverPrefix)"
             + " new-session -A -s \(name)\(directory) -e COLORTERM=truecolor"
-            + (paneID.map { CommandRouteTools.environment(paneID: $0) } ?? [:]).sorted { $0.key < $1.key }.map { " -e " + shellEscape("\($0.key)=\($0.value)") }.joined() + " \(sessionSuffix)"
+            + (paneID.map { CommandRouteTools.environment(paneID: $0, workspaceID: workspaceID) } ?? [:]).sorted { $0.key < $1.key }.map { " -e " + shellEscape("\($0.key)=\($0.value)") }.joined() + " \(sessionSuffix)"
     }
 
     static func closeSession(sessionName: String) async -> Bool {

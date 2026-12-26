@@ -129,8 +129,9 @@ struct DroneCLI {
         var args = Array(arguments.dropFirst())
         let beforeSeparator = args.prefix { $0 != "--" }
         if beforeSeparator.contains("--help") || beforeSeparator.contains("-h") {
-            if ownOutput.contains(command) && command != "wait" { try runCommand(arguments: [command, "--help"]) }
-            else { Swift.print(Self.commandHelp(command)) }
+            if ownOutput.contains(command) && command != "wait" {
+                try runCommand(arguments: [command, "--help"])
+            } else { Swift.print(Self.commandHelp(command)) }
             return
         }
         if ownOutput.contains(command) { try runCommand(arguments: arguments); return }
