@@ -15,6 +15,7 @@ enum DroneWorkerProof {
         }
         let replayOnly = CommandLine.arguments.contains("--tool-replay-authorization") || reviewCase != nil
         try prepareWorkspace(workspace, includeGit: !replayOnly)
+        if !replayOnly { try await verifyAgentRecovery(in: root, workspace: workspace) }
         let workerIdentityStorage = ProofPairingStorage()
         let workerIdentity = DroneIdentityStore(role: .worker, storage: workerIdentityStorage)
         let workerID = try workerIdentity.loadOrCreatePeerID().rawValue
@@ -810,6 +811,10 @@ extension DroneWorkerProof {
         expect(otherRevoked.status == 0, "independent grant revocation failed")
         try await expectTerminalGrant(controller: controller, observed: observed)
 
+        try await verifyLiveReload(paths: paths, service: service, port: port, unaffected: controllerID) { arguments in
+            try await runCLI(cli, arguments: arguments, root: controlRoot).status
+        }
+        try await expectTerminalGrant(controller: controller, observed: observed)
         let firstRevoked = try await runCLI(
             cli,
             arguments: ["revoke-grants", controllerID.uuidString, "terminal"],
@@ -1070,14 +1075,6 @@ extension DroneWorkerProof {
         )
         let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
         return Set(names.filter { $0.hasSuffix(".json") && !$0.hasPrefix(".") })
-    }
-
-    private static func expectProcessStopped(_ pid: Int32) async throws {
-        for _ in 0..<120 {
-            if kill(pid, 0) == -1 && errno == ESRCH { return }
-            try await Task.sleep(for: .milliseconds(25))
-        }
-        throw ProofError.failed("owned process survived cancellation/shutdown")
     }
 
     static func connectController(service: DroneWorkerService, port: UInt16) async throws -> ProofController {

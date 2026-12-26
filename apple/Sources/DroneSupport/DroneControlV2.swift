@@ -107,6 +107,7 @@ struct DroneControlSchemaRegistry {
         Method("target.resolve", "Resolve one selector or a complete batch", properties: ["target", "targets"]),
         Method("events.subscribe", "Subscribe to local changes", properties: ["topics", "target"]),
         Method("machine.status", "Inspect the worker"),
+        Method("config.reload", "Reload worker settings and harness definitions"),
         Method("machine.drain", "Stop accepting new work"),
         Method("machine.resume", "Accept new work"),
         Method("controller.list", "List connected controllers")

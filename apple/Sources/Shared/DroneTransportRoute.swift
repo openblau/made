@@ -5,7 +5,7 @@ import Network
 struct DroneBonjourMetadata: Equatable, Sendable {
     static let maxFieldBytes = 64
 
-    let displayName: String?
+    var displayName: String?
     let hostName: String?
     let hardwareModel: String?
     let processor: String?

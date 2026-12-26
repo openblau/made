@@ -31,6 +31,7 @@ final class DroneWorkerSupervisor {
     private var discoveredBonjourFleetTag: String?
     private var lastBetterPathProbeAt: ContinuousClock.Instant?
     private(set) var connection: (any DroneConnection)?
+    private var restartDeadline: ContinuousClock.Instant?
     private var lastActivity = ContinuousClock.now
     private var lastActivityDiagnosticsUpdate = ContinuousClock.now
     private var isRunning = false
@@ -351,7 +352,7 @@ final class DroneWorkerSupervisor {
                     runTask = nil
                     return
                 }
-                let delay = Self.reconnectDelay(attempt: reconnectAttempt, unitJitter: jitter())
+                let delay = nextReconnectDelay(attempt: reconnectAttempt)
                 reconnectAttempt += 1
                 if issue == .busy {
                     transition(.busy(retryAttempt: reconnectAttempt))
@@ -460,10 +461,7 @@ final class DroneWorkerSupervisor {
 
             guard isCurrent(candidate) else { return }
             pairing = false
-            let delay = Self.reconnectDelay(
-                attempt: reconnectAttempt,
-                unitJitter: jitter()
-            )
+            let delay = nextReconnectDelay(attempt: reconnectAttempt)
             reconnectAttempt += 1
             if lastIssue == .busy {
                 transition(.busy(retryAttempt: reconnectAttempt))
@@ -978,6 +976,7 @@ final class DroneWorkerSupervisor {
             if case .heartbeat(let heartbeat) = envelope.body {
                 diagnostics.lastMachineHeartbeatAt = timestamp
                 lastMachineHeartbeatAt = timestamp
+                if heartbeat.restarting == true { restartDeadline = .now + .seconds(30) }
                 machineStatus = heartbeat.status
                 activeJobId = heartbeat.activeJobId
                 diagnostics.machineStatus = heartbeat.status
@@ -1066,6 +1065,12 @@ private extension DroneWorkerSupervisor {
 }
 
 extension DroneWorkerSupervisor {
+    private func nextReconnectDelay(attempt: Int) -> Duration {
+        if let restartDeadline, .now < restartDeadline { return .milliseconds(250) }
+        restartDeadline = nil
+        return Self.reconnectDelay(attempt: attempt, unitJitter: jitter())
+    }
+
     nonisolated static func reconnectDelay(attempt: Int, unitJitter: Double) -> Duration {
         let steps: [Double] = [1, 2, 4, 8, 30, 120]
         let base = steps[min(max(attempt, 0), steps.count - 1)]

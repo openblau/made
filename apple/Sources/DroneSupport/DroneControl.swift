@@ -213,7 +213,7 @@ struct DroneControlRequest: Codable, Equatable, Sendable {
     func validate() throws {
         guard version == DroneVersion.control else { throw DroneWorkerError.unsupportedControlVersion }
         switch command {
-        case "status", "controllers", "drain", "resume", "secrets-list", "reload-trusted":
+        case "status", "controllers", "drain", "resume", "secrets-list", "reload-trusted", "reload-config", "restart-hint":
             guard hasNoOptionalArguments else { throw DroneWorkerError.invalidArguments }
         case "bench":
             guard requestID == nil, controllerID == nil, workspaceID == nil,
@@ -403,6 +403,7 @@ struct DroneControlResponse: Codable, Equatable, Sendable {
     let executionEnabled: Bool
     let workerHealth: DroneWorkerHealthSnapshot?
     var approvals: [DroneApprovalSummary]
+    var socketActivated: Bool?
     var controllers: [UUID]?
     var pairingProgress: [UUID: DronePairingProgress]?
     var activity: DroneActivitySummary?

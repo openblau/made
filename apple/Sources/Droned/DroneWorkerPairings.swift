@@ -997,3 +997,67 @@ extension DroneWorkerService {
         return .object(["id": .string("term:" + id.rawValue.uuidString.lowercased()), "sent": .bool(true)])
     }
 }
+
+final class DroneAgentJobOwnerRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var owners: [String: UUID] = [:]
+    private static let maxEntries = 256
+
+    func register(jobId: String, controllerID: UUID) {
+        lock.withLock {
+            if owners.count >= Self.maxEntries, owners[jobId] == nil, let first = owners.keys.first { owners.removeValue(forKey: first) }
+            owners[jobId] = controllerID
+        }
+    }
+    func remove(jobId: String) { lock.withLock { _ = owners.removeValue(forKey: jobId) } }
+    func removeAll() { lock.withLock { owners.removeAll() } }
+    func allows(jobId: String, controllerID: UUID) -> Bool { lock.withLock { owners[jobId] == controllerID } }
+}
+
+extension DroneWorkerService {
+    static func permissions(from names: [String]) -> DroneControllerPermissions {
+        var permissions: DroneControllerPermissions = []
+        if names.contains("terminal") { permissions.insert(.terminal) }
+        if names.contains("jobs") { permissions.insert(.jobs) }
+        if names.contains("files") { permissions.insert(.files) }
+        if names.contains("git") { permissions.insert(.git) }
+        if names.contains("agent") { permissions.insert(.agent) }
+        return permissions
+    }
+}
+
+struct DroneTerminalSecretScrubberTransform: DroneTerminalOutputTransforming {
+    private let streaming: DroneActiveStreamingScrubber
+    init(registry: DroneActiveSecretScrubberRegistry) { streaming = registry.makeStreamingSession() }
+    func transform(_ data: Data) -> Data { streaming.scrub(data) }
+    func refreshPolicy() -> Data { streaming.refreshPolicy() }
+    func transformResyncSnapshot(_ data: Data) -> Data { streaming.scrubResyncSnapshot(data) }
+    func finish() -> Data { streaming.finish() }
+}
+
+extension DroneWorkerService {
+    func startMachineHeartbeatLoop() {
+        machineHeartbeatTask?.cancel()
+        let interval = machineGate.heartbeatIntervalSeconds
+        machineHeartbeatTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(interval))
+                guard let self, !Task.isCancelled else { return }
+                await self.broadcastMachineHeartbeat()
+            }
+        }
+    }
+
+    func sendMachineHeartbeat(on connectionID: DroneConnectionID) {
+        guard !stopping, let controllerID = pairings[connectionID], !revokedControllers.contains(controllerID) else { return }
+        transport.send(currentMachineHeartbeatEnvelope(), on: connectionID)
+    }
+
+    func currentMachineHeartbeatEnvelope(restarting: Bool? = nil) -> DroneEnvelope {
+        let snapshot = machineGate.heartbeatSnapshot()
+        let wireStatus: DroneMachineStatus = switch snapshot.status {
+        case .idle: .idle; case .busy: .busy; case .syncing: .syncing; case .draining: .draining
+        }
+        return DroneEnvelope(kind: .heartbeat, body: .heartbeat(DroneHeartbeatBody(status: wireStatus, activeJobId: snapshot.activeJobId, restarting: restarting)))
+    }
+}

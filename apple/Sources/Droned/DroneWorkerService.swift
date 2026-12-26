@@ -19,7 +19,8 @@ actor DroneWorkerService {
     private let benchmarkResponder = DroneBenchmarkResponder()
     let activeScrubbers = DroneActiveSecretScrubberRegistry()
     let agentJobOwners = DroneAgentJobOwnerRegistry()
-    private let agentSessionManager: DroneAgentSessionManager?
+    let recoveryCatalog: DroneAgentRecoveryCatalog?
+    let agentSessionManager: DroneAgentSessionManager?
     private let requireSyncBeforeCreate: Bool
     private let benchmarkCacheURL: URL?
 
@@ -32,7 +33,7 @@ actor DroneWorkerService {
     var storageHealthy: Bool
     var stopping = false
     var revokedControllers = Set<UUID>()
-    let permissionCeiling: DroneControllerPermissions
+    private(set) var permissionCeiling: DroneControllerPermissions
     private let grantStore: DroneControllerGrantStore
     private let trustedControllerStore: DroneTrustedControllerStore?
     var controllerGrants: [UUID: DroneControllerPermissions] = [:]
@@ -52,7 +53,7 @@ actor DroneWorkerService {
     private static let maxSyncManagedWorkspaces = 256
 
     private var syncManagedWorkspaces = Set<String>()
-    private var machineHeartbeatTask: Task<Void, Never>?
+    var machineHeartbeatTask: Task<Void, Never>?
     private var latestBenchmarkSummary: DroneControlBenchmarkSummary?
 
     struct AgentCreateKey: Hashable { let controllerID: UUID; let idempotencyKey: String }
@@ -83,7 +84,7 @@ actor DroneWorkerService {
     var onAudit: (@Sendable (String) -> Void)?
 
     init(
-        workspace: URL, stateDirectory: URL, transport: DroneLANTransport? = nil, workerID: UUID? = nil,
+        workspace: URL, stateDirectory: URL, recoveryDirectory: URL? = nil, transport: DroneLANTransport? = nil, workerID: UUID? = nil,
         pairingStore: DronePairingStore? = nil, permissions: DroneControllerPermissions = [],
         onAudit: (@Sendable (String) -> Void)? = nil, paths: DronePaths? = nil,
         machineGate suppliedMachineGate: DroneMachineStateGate? = nil,
@@ -116,7 +117,9 @@ actor DroneWorkerService {
         self.pairingStore = resolvedPairingStore
         healthProbeDirectory = stateDirectory
         localReleaseDirectory = paths?.current
-        localTargetsURL = stateDirectory.appendingPathComponent("control-targets.json")
+        let sessionState = recoveryDirectory ?? stateDirectory
+        recoveryCatalog = try paths.map { _ in try DroneAgentRecoveryCatalog(directory: sessionState) }
+        localTargetsURL = sessionState.appendingPathComponent("control-targets.json")
         localTargets = try DroneTargetResolution.load(from: localTargetsURL)
         permissionCeiling = permissions
         self.requireSyncBeforeCreate = requireSyncBeforeCreate
@@ -161,13 +164,13 @@ actor DroneWorkerService {
         let scrubbers = activeScrubbers
         terminals = try DroneTerminalEngine(
             workspaces: [workspaceID: workspace],
-            stateDirectory: stateDirectory.appendingPathComponent("terminals", isDirectory: true),
+            stateDirectory: sessionState.appendingPathComponent("terminals", isDirectory: true),
             backendMode: DroneTerminalBackendMode.fromEnvironment(),
             releaseDirectory: paths?.current,
             outputTransformFactory: { _ in DroneTerminalSecretScrubberTransform(registry: scrubbers) }
         )
         jobs = try DroneJobEngine(
-            stateURL: stateDirectory.appendingPathComponent("jobs", isDirectory: true),
+            stateURL: sessionState.appendingPathComponent("jobs", isDirectory: true),
             workspaces: workspaceRegistry,
             secretLookup: { try effectiveSecretStore.readSecret(name: $0) },
             harvestManager: harvest
@@ -249,7 +252,7 @@ actor DroneWorkerService {
         }
         // Recovery sets undecodable or newer-version records aside instead of
         // failing startup; report that as unhealthy storage while serving.
-        let quarantined = terminals.quarantinedCatalogCount + jobs.quarantinedRecordCount
+        let quarantined = terminals.quarantinedCatalogCount + jobs.quarantinedRecordCount + (recoveryCatalog?.quarantined == true ? 1 : 0)
             + loadedGrants.quarantinedCount + harnessConfigQuarantined
         storageHealthy = quarantined == 0 && !loadedGrants.storageError && !trustedLoadFailed
         if quarantined > 0 { onAudit?("storage.quarantined") }
@@ -362,6 +365,12 @@ actor DroneWorkerService {
         let snapshot = machineGate.drain(); onAudit?("machine.draining"); broadcastMachineHeartbeat(); return snapshot
     }
 
+    func announceRestart() async throws {
+        guard machineGate.isDrainRequested else { throw DroneWorkerError.invalidArguments }
+        let hint = currentMachineHeartbeatEnvelope(restarting: true)
+        for connection in Array(pairings.keys) { try? await send(hint, on: connection) }
+    }
+
     @discardableResult
     func resume() -> DroneMachineStateSnapshot {
         let snapshot = machineGate.resume(); onAudit?("machine.resumed"); broadcastMachineHeartbeat(); return snapshot
@@ -421,6 +430,31 @@ actor DroneWorkerService {
         }
         lastHealthProbe = (.now, paired)
         return DroneWorkerHealthSnapshot(listenerReady: listenerReady && !stopping, paired: paired, storageHealthy: storageHealthy)
+    }
+
+    func applyConfiguration(ceiling: DroneControllerPermissions, name: String, harnesses: DroneAgentHarnessRegistry) async throws {
+        try await agentSessionManager?.replaceRegistry(harnesses)
+        permissionCeiling = ceiling
+        trustedControllerGrants = trustedControllerGrants.mapValues { $0.intersection(ceiling) }
+        var revoked: [(UUID, DroneControllerPermissions, [DroneEnvelope])] = []
+        for (id, grants) in controllerGrants {
+            let removed = grants.subtracting(ceiling)
+            guard !removed.isEmpty else { continue }
+            controllerGrants[id] = grants.intersection(ceiling)
+            approvals.revoke(controllerID: id)
+            revoked.append((id, removed, revokeLocalPermissionsSynchronously(controllerID: id, removed: removed)))
+        }
+        if !revoked.isEmpty {
+            do { try grantStore.save(controllerGrants, followers: ceilingFollowers) } catch {
+                storageHealthy = false
+                onAudit?("grants.storageFailed")
+            }
+        }
+        transport.updateWorkerDisplayName(name)
+        for (id, removed, operations) in revoked {
+            for connection in pairings.filter({ $0.value == id }).keys { transport.disconnect(connection) }
+            await disconnectRevokedPermissions(controllerID: id, removed: removed, operations: operations)
+        }
     }
 
     func reloadTrustedControllers(
@@ -545,7 +579,8 @@ actor DroneWorkerService {
 
     func setOnListening(_ handler: @escaping @Sendable (UInt16) -> Void) { onListening = handler }
 
-    func start(port: UInt16 = 0, bonjourInstanceID: String, bonjourMetadata: DroneBonjourMetadata = .empty) {
+    func start(port: UInt16 = 0, bonjourInstanceID: String, bonjourMetadata: DroneBonjourMetadata = .empty) async {
+        await adoptDetachedAgents()
         guard !stopping else { return }
         listenerReady = false; listeningPort = nil
         if eventQueue == nil {
@@ -1005,7 +1040,7 @@ private extension DroneWorkerService {
 
 // MARK: - Detached Agent Harness Jobs & Harvest
 
-private extension DroneWorkerService {
+extension DroneWorkerService {
     func handleAgentCreate(
         _ body: DroneCreateBody, requestID: UUID?, idempotencyKey: String,
         connectionID: DroneConnectionID, pairingID: UUID
@@ -1018,6 +1053,11 @@ private extension DroneWorkerService {
         if let existing = agentCreates[createKey] {
             guard existing.body == body else { throw DroneProtocolError.idempotencyConflict }
             try await send(DroneEnvelope(kind: .created, requestID: requestID, sessionID: existing.sessionID, idempotencyKey: idempotencyKey), on: connectionID)
+            return
+        }
+        if let prior = try await recoveryCatalog?.match(owner: pairingID, key: idempotencyKey, request: body) {
+            guard agentSessions[prior] != nil else { throw DroneWorkerError.operationFailed }
+            try await send(DroneEnvelope(kind: .created, requestID: requestID, sessionID: prior, idempotencyKey: idempotencyKey), on: connectionID)
             return
         }
         guard agentCreates.count < DroneLimits.maxIdempotencyEntries else { throw DroneProtocolError.resourceLimit }
@@ -1047,7 +1087,14 @@ private extension DroneWorkerService {
             }
             let grant = DroneAgentGrantContext(controllerID: pairingID, grantedPermissions: controllerGrants[pairingID] ?? [], expiresAt: nil)
             let launchRequest = try DroneAgentLaunchRequest(from: body, workingDirectory: workingDirectory, jobId: jobId)
-            _ = try await agentManager.launch(launchRequest, grant: grant, resolvedSecrets: resolvedSecrets)
+            let snapshot = try await agentManager.launch(launchRequest, grant: grant, resolvedSecrets: resolvedSecrets)
+            do {
+                try await saveDetachedAgent(snapshot, session: sessionID, request: body, createKey: idempotencyKey, workingDirectory: workingDirectory,
+                                            secrets: resolvedSecrets, preserveEscapes: launchRequest.preserveEscapeSequences)
+            } catch {
+                _ = try? await agentManager.cancel(jobId: jobId, controllerID: pairingID)
+                throw error
+            }
             agentJobOwners.register(jobId: jobId, controllerID: pairingID)
             var entry = AgentSessionEntry(
                 sessionID: sessionID, jobId: jobId, controllerID: pairingID, workspaceId: body.effectiveWorkspaceId,
@@ -1272,6 +1319,9 @@ private extension DroneWorkerService {
         agentSessions[sessionID] = session
         let artifact = await task.value
         agentSessions[sessionID]?.harvestArtifact = artifact
+        if harvestSpec == nil || terminalState != .exited || artifact != nil {
+            do { try await recoveryCatalog?.remove(sessionID) } catch { storageHealthy = false }
+        }
         releaseMachineJobGate(jobId: jobId)
         if agentSessions[sessionID]?.attachedConnectionID == nil {
             activeScrubbers.remove(for: jobId)
@@ -1382,31 +1432,6 @@ private extension DroneWorkerService {
         }
     }
 
-    func startMachineHeartbeatLoop() {
-        machineHeartbeatTask?.cancel()
-        let interval = machineGate.heartbeatIntervalSeconds
-        machineHeartbeatTask = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(interval))
-                guard let self, !Task.isCancelled else { return }
-                await self.broadcastMachineHeartbeat()
-            }
-        }
-    }
-
-    func sendMachineHeartbeat(on connectionID: DroneConnectionID) {
-        guard !stopping, let controllerID = pairings[connectionID], !revokedControllers.contains(controllerID) else { return }
-        transport.send(currentMachineHeartbeatEnvelope(), on: connectionID)
-    }
-
-    func currentMachineHeartbeatEnvelope() -> DroneEnvelope {
-        let snapshot = machineGate.heartbeatSnapshot()
-        let wireStatus: DroneMachineStatus = switch snapshot.status {
-        case .idle: .idle; case .busy: .busy; case .syncing: .syncing; case .draining: .draining
-        }
-        return DroneEnvelope(kind: .heartbeat, body: .heartbeat(DroneHeartbeatBody(status: wireStatus, activeJobId: snapshot.activeJobId)))
-    }
-
     func resizeInOrder(
         _ body: DroneResizeBody, requestID: UUID?, sessionID: DroneSessionID,
         connectionID: DroneConnectionID, pairingID: UUID
@@ -1459,38 +1484,4 @@ private extension DroneWorkerService {
         }
     }
 
-    static func permissions(from names: [String]) -> DroneControllerPermissions {
-        var permissions: DroneControllerPermissions = []
-        if names.contains("terminal") { permissions.insert(.terminal) }
-        if names.contains("jobs") { permissions.insert(.jobs) }
-        if names.contains("files") { permissions.insert(.files) }
-        if names.contains("git") { permissions.insert(.git) }
-        if names.contains("agent") { permissions.insert(.agent) }
-        return permissions
-    }
-}
-
-private struct DroneTerminalSecretScrubberTransform: DroneTerminalOutputTransforming {
-    private let streaming: DroneActiveStreamingScrubber
-    init(registry: DroneActiveSecretScrubberRegistry) { streaming = registry.makeStreamingSession() }
-    func transform(_ data: Data) -> Data { streaming.scrub(data) }
-    func refreshPolicy() -> Data { streaming.refreshPolicy() }
-    func transformResyncSnapshot(_ data: Data) -> Data { streaming.scrubResyncSnapshot(data) }
-    func finish() -> Data { streaming.finish() }
-}
-
-final class DroneAgentJobOwnerRegistry: @unchecked Sendable {
-    private let lock = NSLock()
-    private var owners: [String: UUID] = [:]
-    private static let maxEntries = 256
-
-    func register(jobId: String, controllerID: UUID) {
-        lock.withLock {
-            if owners.count >= Self.maxEntries, owners[jobId] == nil, let first = owners.keys.first { owners.removeValue(forKey: first) }
-            owners[jobId] = controllerID
-        }
-    }
-    func remove(jobId: String) { lock.withLock { _ = owners.removeValue(forKey: jobId) } }
-    func removeAll() { lock.withLock { owners.removeAll() } }
-    func allows(jobId: String, controllerID: UUID) -> Bool { lock.withLock { owners[jobId] == controllerID } }
 }

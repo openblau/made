@@ -6,6 +6,13 @@ protocol DroneLaunchdManaging {
     var isLoaded: Bool { get throws }
     func bootstrap() throws
     func stop() throws
+    func handoffPID(for plist: Data) throws -> Int32?
+    func restartKeepingSockets(previousPID: Int32) throws
+}
+
+extension DroneLaunchdManaging {
+    func handoffPID(for plist: Data) throws -> Int32? { nil }
+    func restartKeepingSockets(previousPID: Int32) throws { throw DroneWorkerError.launchdUnavailable }
 }
 
 struct DroneLaunchd: DroneLaunchdManaging {
@@ -68,6 +75,26 @@ struct DroneLaunchd: DroneLaunchdManaging {
         try? FileManager.default.removeItem(at: paths.controlSocket)
     }
 
+    func handoffPID(for plist: Data) throws -> Int32? {
+        guard let old = try? Data(contentsOf: paths.launchAgent),
+              let proposed = try PropertyListSerialization.propertyList(from: plist, format: nil) as? NSDictionary,
+              let installed = try PropertyListSerialization.propertyList(from: old, format: nil) as? NSDictionary,
+              proposed == installed, let status = try? DroneControlClient(paths: paths, timeout: 2).status(),
+              status.socketActivated == true else { return nil }
+        return status.processIdentifier
+    }
+
+    func restartKeepingSockets(previousPID: Int32) throws {
+        guard try runLaunchd(["kill", "SIGUSR1", service]) == 0 else { throw DroneWorkerError.launchdUnavailable }
+        let deadline = ContinuousClock.now + .seconds(30)
+        while ContinuousClock.now < deadline {
+            if let status = try? DroneControlClient(paths: paths, timeout: 1).status(), status.processIdentifier != previousPID,
+               status.socketActivated == true, !status.executionEnabled || status.workerHealth?.listenerReady == true { return }
+            usleep(100_000)
+        }
+        throw DroneWorkerError.processTimedOut
+    }
+
     func restart() throws {
         guard FileManager.default.fileExists(atPath: paths.launchAgent.path) else {
             throw DroneWorkerError.notInstalled
@@ -93,7 +120,7 @@ struct DroneInstaller {
     let paths: DronePaths
     let launchd: any DroneLaunchdManaging
 
-    func install(source: URL) throws {
+    func install(source: URL, configuration: DroneWorkerConfiguration? = nil) throws {
         try paths.prepareInstallationDirectories()
         let sourceCLI = source.appendingPathComponent("drone")
         let sourceDaemon = source.appendingPathComponent("droned")
@@ -115,14 +142,16 @@ struct DroneInstaller {
             try DroneFileSystem.setMode(0o755, for: release.appendingPathComponent("droned"))
             let plist = try DroneLaunchAgent.encode(paths: paths)
 
-            try launchd.stop()
+            let handoff = try previous.wasLoaded ? launchd.handoffPID(for: plist) : nil
+            if handoff == nil { try launchd.stop() }
             stoppedPrevious = true
+            try configuration?.save(to: paths)
             try DroneFileSystem.replaceSymbolicLink(
                 target: "releases/\(release.lastPathComponent)",
                 at: paths.current
             )
             try DroneFileSystem.writeAtomically(plist, to: paths.launchAgent, mode: 0o644)
-            try launchd.bootstrap()
+            if let handoff { try launchd.restartKeepingSockets(previousPID: handoff) } else { try launchd.bootstrap() }
             pruneReleases()
         } catch {
             let installationError = error
@@ -161,8 +190,12 @@ struct DroneInstaller {
             options: [.skipsHiddenFiles]
         ) else { return }
         let currentRelease = paths.current.resolvingSymlinksInPath().standardizedFileURL
+        var executable = [CChar](repeating: 0, count: 4096)
+        let length = proc_pidpath(getpid(), &executable, UInt32(executable.count))
+        let runningRelease = length > 0 ? URL(fileURLWithPath: String(decoding: executable.prefix(Int(length)).map { UInt8(bitPattern: $0) }, as: UTF8.self))
+            .deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL : nil
         let obsolete = releases
-            .filter { $0.standardizedFileURL != currentRelease }
+            .filter { $0.standardizedFileURL != currentRelease && $0.standardizedFileURL != runningRelease }
             .sorted { lhs, rhs in
                 let left = (try? lhs.resourceValues(forKeys: [.contentModificationDateKey]))?
                     .contentModificationDate ?? .distantPast
@@ -172,57 +205,6 @@ struct DroneInstaller {
             }
             .dropFirst()
         for release in obsolete { try? FileManager.default.removeItem(at: release) }
-    }
-}
-
-private struct DroneInstallationSnapshot {
-    let wasLoaded: Bool
-    private let target: String?
-    private let plist: Data?
-    private let plistMode: mode_t
-
-    init(paths: DronePaths, wasLoaded: Bool) throws {
-        self.wasLoaded = wasLoaded
-        if let info = try Self.metadata(paths.current) {
-            guard (info.st_mode & S_IFMT) == S_IFLNK else { throw DroneWorkerError.unsafeFile }
-            target = try FileManager.default.destinationOfSymbolicLink(atPath: paths.current.path)
-        } else {
-            target = nil
-        }
-        if let info = try Self.metadata(paths.launchAgent) {
-            guard (info.st_mode & S_IFMT) == S_IFREG else { throw DroneWorkerError.unsafeFile }
-            plist = try Data(contentsOf: paths.launchAgent)
-            plistMode = info.st_mode & 0o777
-        } else {
-            plist = nil
-            plistMode = 0o644
-        }
-        guard !wasLoaded || (target != nil && plist != nil) else {
-            throw DroneWorkerError.invalidInstallation
-        }
-    }
-
-    func restore(paths: DronePaths) throws {
-        if let target {
-            try DroneFileSystem.replaceSymbolicLink(target: target, at: paths.current)
-        } else if try Self.metadata(paths.current) != nil {
-            try FileManager.default.removeItem(at: paths.current)
-        }
-        if let plist {
-            try DroneFileSystem.writeAtomically(plist, to: paths.launchAgent, mode: plistMode)
-        } else if try Self.metadata(paths.launchAgent) != nil {
-            try FileManager.default.removeItem(at: paths.launchAgent)
-        }
-    }
-
-    private static func metadata(_ url: URL) throws -> stat? {
-        var info = stat()
-        guard lstat(url.path, &info) == 0 else {
-            if errno == ENOENT { return nil }
-            throw DroneWorkerError.unsafeFile
-        }
-        guard info.st_uid == getuid() else { throw DroneWorkerError.unsafeFile }
-        return info
     }
 }
 
@@ -265,9 +247,14 @@ enum DroneLaunchAgent {
             "StandardOutPath": "/dev/null",
             "StandardErrorPath": crashLogURL(paths: paths).path,
         ]
-        if !paths.daemonEnvironment.isEmpty {
-            propertyList["EnvironmentVariables"] = paths.daemonEnvironment
+        var environment = paths.daemonEnvironment
+        environment["BLAU_DRONE_SOCKET_ACTIVATION"] = "1"
+        propertyList["EnvironmentVariables"] = environment
+        var sockets: [String: Any] = ["DroneControl": ["SockPathName": paths.controlSocket.path, "SockPathMode": 0o600, "SockType": "stream"]]
+        if paths.workspace != nil {
+            sockets["DroneLAN"] = ["SockServiceName": String(paths.listenPort ?? paths.defaultActivatedPort()), "SockType": "stream"]
         }
+        propertyList["Sockets"] = sockets
         return propertyList
     }
 
@@ -426,6 +413,10 @@ struct DroneSetupOptions: Equatable, Sendable {
     var permissions: [String]?
     var port: UInt16?
     var name: String?
+    var ifIdle = false
+    var graceful = false
+    var wait = false
+    var force = false
     var skipPairing = false
     var assumeYes = false
     var configureSecrets = false
@@ -499,6 +490,10 @@ struct DroneSetupOptions: Equatable, Sendable {
             let argument = arguments[index]
             if try common.consumeCommonFlag(argument, arguments: arguments, index: &index) { continue }
             switch argument {
+            case "--if-idle": options.ifIdle = true; index += 1
+            case "--graceful": options.graceful = true; index += 1
+            case "--wait": options.wait = true; index += 1
+            case "--force": options.force = true; index += 1
             case "--no-pair":
                 options.skipPairing = true
                 index += 1

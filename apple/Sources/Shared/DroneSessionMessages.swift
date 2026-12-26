@@ -509,14 +509,16 @@ enum DroneMachineStatus: String, Codable, Equatable, Hashable, Sendable {
 struct DroneHeartbeatBody: Codable, Equatable, Sendable {
     let status: DroneMachineStatus
     let activeJobId: String?
+    var restarting: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case status
+        case status, restarting
         case activeJobId = "active_job_id"
     }
 
-    init(status: DroneMachineStatus, activeJobId: String? = nil) {
+    init(status: DroneMachineStatus, activeJobId: String? = nil, restarting: Bool? = nil) {
         self.status = status
+        self.restarting = restarting
         self.activeJobId = activeJobId
     }
 
