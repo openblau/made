@@ -352,46 +352,106 @@ final class TerminalFastCommandToolbarView: NSStackView, PilotSelfBezeledToolbar
 enum TerminalCloseConfirmation {
     private static var pendingPaneIDs: Set<UUID> = []
 
+    enum Policy: String, CaseIterable { case never, automatic, always }
+    static let preference = "terminal.close.confirmation"
+    static var policy: Policy { UserDefaults.standard.string(forKey: preference).flatMap(Policy.init(rawValue:)) ?? .automatic }
+
     static func perform(
-        panes: [Pane],
-        activity: @MainActor (Pane) async -> TerminalProcessActivity = {
-            // If runtime state cannot be verified, ask before destroying it.
-            await $0.terminalSession.foregroundActivity(unavailableActivity: .running)
-        },
-        confirm: @MainActor ([Pane]) async -> Bool = { await present(for: $0) },
+        panes: [Pane], activity: @escaping @MainActor (Pane) async -> TerminalProcessActivity = foreground,
+        confirm: (@MainActor ([Pane]) async -> Bool)? = nil,
         action: @MainActor () -> Void
     ) async {
-        let terminals = panes.filter { $0.kind == .terminal }
-        let ids = Set(terminals.map(\.id))
-        guard pendingPaneIDs.isDisjoint(with: ids) else { return }
-        pendingPaneIDs.formUnion(ids)
-        defer { pendingPaneIDs.subtract(ids) }
-
-        var busy: [Pane] = []
-        for pane in terminals {
-            if await activity(pane) == .running {
-                busy.append(pane)
-            }
-        }
-        guard !Task.isCancelled else { return }
-        if !busy.isEmpty {
-            guard await confirm(busy), !Task.isCancelled else { return }
-        }
-        action()
+        if await approved(panes: panes, activity: activity, confirm: confirm) { action() }
     }
 
-    private static func present(for panes: [Pane]) async -> Bool {
+    static func approved(panes: [Pane], activity: @escaping @MainActor (Pane) async -> TerminalProcessActivity = foreground,
+                         extraDetails: [String] = [], verb: String? = nil,
+                         confirm: (@MainActor ([Pane]) async -> Bool)? = nil) async -> Bool {
+        guard policy != .never else { return true }
+        let candidates = panes.filter { $0.kind == .terminal || $0.kind == .agentChat }
+        let ids = Set(candidates.map(\.id))
+        guard pendingPaneIDs.isDisjoint(with: ids) else { return false }
+        pendingPaneIDs.formUnion(ids)
+        defer { pendingPaneIDs.subtract(ids) }
+        let affected: [Pane]
+        if policy == .always {
+            affected = candidates
+        } else {
+            // Only immutable IDs cross the group boundary. Model reads stay on the main actor.
+            let probes = candidates.map { pane in
+                Task { @MainActor in (pane.id, await activity(pane) == .running) }
+            }
+            let busy = await withTaskGroup(of: (UUID, Bool).self, returning: Set<UUID>.self) { group in
+                for probe in probes { group.addTask { await probe.value } }
+                var result = Set<UUID>()
+                for await (id, running) in group where running { result.insert(id) }
+                return result
+            }
+            affected = candidates.filter { busy.contains($0.id) }
+        }
+        if Task.isCancelled { return false }
+        if !affected.isEmpty || !extraDetails.isEmpty {
+            let allow = if let confirm { await confirm(affected) } else { await present(for: affected, details: extraDetails, verb: verb) }
+            guard allow else { return false }
+        }
+        return !Task.isCancelled
+    }
+
+    static func foreground(_ pane: Pane) async -> TerminalProcessActivity {
+        if detail(for: pane) != nil { return .running }
+        guard pane.kind == .terminal, !pane.isChoosingMode else { return .idle }
+        return await pane.terminalSession.foregroundActivity(unavailableActivity: .running)
+    }
+
+    private static func detail(for pane: Pane) -> String? {
+        if let chat = AgentChatRegistry.shared.existingSession(for: pane.id) {
+            if chat.pendingPermission != nil { return "Waiting for approval" }
+            if chat.isWorking { return "Agent session running" }
+        }
+        if let count = CommandRouter.shared.runningByPane[pane.id], count > 0 { return "\(count) routed command(s) running" }
+        if let name = pane.terminalDestination.droneName ?? TerminalRunTargetStore.route(paneID: pane.id)?.name,
+           DroneCopyStatus.shared.activeCount(drone: name, folder: pane.currentDirectory) > 0 { return "Project transfer in progress" }
+        if let session = pane.terminalDestination.remoteSessionID,
+           DroneStore.shared.availableHarvests.keys.contains(where: { UUID(uuidString: $0) == session }) { return "Harvest ready to collect" }
+        if pane.kind == .terminal, let runtime = TerminalSessionProvider.shared.existingSession(for: pane)?.runtimeSnapshot(),
+           let status = runtime.programStatus?.aggregate {
+            switch status {
+            case .working: return "Program running"
+            case .blocked: return "Program waiting for input"
+            case .done, .error:
+                if let changed = runtime.statusChangedAt, ContinuousClock.now - changed < .seconds(5) { return "Program just finished" }
+            case .idle: break
+            }
+        }
+        return nil
+    }
+
+    static func fleetDetails(store: DroneStore, droneID: UUID? = nil) -> [String] {
+        let harvests = store.harvestSources.values.count { droneID == nil || $0 == droneID }
+        let name = droneID.flatMap { id in store.records.first { $0.id == id }?.name }
+        let transfers = DroneCopyStatus.shared.activeCount(drone: name, folder: nil)
+        var details: [String] = []
+        if transfers > 0 { details.append("Transfers in progress: " + String(transfers)) }
+        if harvests > 0 { details.append("Harvests ready to collect: " + String(harvests)) }
+        return details
+    }
+
+    private static func present(for panes: [Pane], details: [String] = [], verb: String? = nil) async -> Bool {
         let alert = NSAlert()
         alert.alertStyle = .warning
         // MODAL-1: verb + object title, and a confirm button that repeats the
         // verb instead of "Anyway".
-        alert.messageText = panes.count == 1 ? "Close Busy Terminal?" : "Close Busy Terminals?"
-        alert.informativeText = "Closing will terminate running commands or AI sessions in "
-            + (panes.count == 1 ? "this terminal." : "\(panes.count) terminals.")
-            + " Any work in progress may be lost."
+        let action = verb ?? (panes.count == 1 ? "Close Tab" : "Close Tabs")
+        alert.messageText = action + "?"
+        let paneDetails = panes.prefix(12).map { pane in
+            pane.displayTitle + " — " + (detail(for: pane) ?? (policy == .always ? "Open tab" : "Active terminal"))
+        }
+        alert.informativeText = (paneDetails + details).joined(separator: "\n")
         alert.addButton(withTitle: "Cancel")
-        alert.addButton(withTitle: panes.count == 1 ? "Close Terminal" : "Close Terminals")
+        alert.addButton(withTitle: action)
         alert.buttons[0].keyEquivalent = "\r"
+        alert.buttons[1].keyEquivalent = "w"
+        alert.buttons[1].keyEquivalentModifierMask = [.command]
         alert.buttons[1].hasDestructiveAction = true
         if let window = NSApp.keyWindow {
             return await alert.beginSheetModal(for: window) == .alertSecondButtonReturn
@@ -426,7 +486,7 @@ extension Workspace {
     /// User-initiated close. Closing the last pane leaves the New Tab page in
     /// its place, so a workspace is never blank.
     @MainActor
-    func requestClosePane(_ pane: Pane, canRemove: @escaping @MainActor () -> Bool = { true }) {
+    func requestClosePane(_ pane: Pane, undoStack: ClosedPaneUndoStack = .shared, canRemove: @escaping @MainActor () -> Bool = { true }) {
         guard canClosePane(pane) else { return }
         Task {
             await TerminalCloseConfirmation.perform(panes: [pane]) {
@@ -434,10 +494,10 @@ extension Workspace {
                 // activity check or confirmation sheet is pending.
                 guard self.canClosePane(pane), canRemove() else { return }
                 guard self.panes.count == 1 else {
-                    self.removePane(pane)
+                    self.removePane(pane, undoable: true, undoStack: undoStack)
                     return
                 }
-                self.replaceLastPaneWithNewTab(pane)
+                self.replaceLastPaneWithNewTab(pane, undoStack: undoStack)
             }
         }
     }
@@ -448,7 +508,7 @@ extension Workspace {
     @MainActor
     @discardableResult
     func replaceLastPaneWithNewTab(
-        _ pane: Pane,
+        _ pane: Pane, undoStack: ClosedPaneUndoStack = .shared,
         performSave: (ModelContext) throws -> Void = { try $0.save() }
     ) -> Bool {
         guard panes.count == 1, panes.first === pane else { return false }
@@ -461,7 +521,7 @@ extension Workspace {
         let selection = selectedPaneID
         let frontmost = frontmostTerminalPaneID
         let placeholder = addPane(kind: .terminal, side: .right, chooseModeOnOpen: true, performSave: performSave)
-        guard !removePane(pane, performSave: performSave) else { return true }
+        guard !removePane(pane, undoable: true, placeholder: placeholder.id, undoStack: undoStack, performSave: performSave) else { return true }
         // Keep the original pane and drop the unused placeholder directly.
         // removePane(placeholder) would hit the same save-earlier gate when
         // the placeholder's own insert failed to save, leaving it behind.
@@ -489,7 +549,7 @@ extension Workspace {
                 // The user can change workspaces or move panes while the
                 // activity check or confirmation sheet is pending.
                 guard self.panes.contains(where: { $0 === pane }), canRemove() else { return }
-                self.removePane(pane, allowEmpty: allowEmpty)
+                self.removePane(pane, allowEmpty: allowEmpty, undoable: true)
             }
         }
     }

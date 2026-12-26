@@ -235,8 +235,17 @@ enum DroneRunTargets {
             DroneUsageHistory.record(droneID: route.droneID, project: pane.workspace?.effectiveRootPath)
             Task { await prepareShell(of: pane, name: route.name) }
         }
-        guard pane.terminalDestination.kind == .drone else { return commit() }
-        Task { await TerminalCloseConfirmation.perform(panes: [pane], confirm: confirmLeaving, action: commit) }
+        let endsSession = pane.terminalDestination.kind == .drone
+        let previous = TerminalRunTargetStore.route(paneID: pane.id)
+        let changingDrone = previous?.droneID != route?.droneID
+        let hasRoutedWork = router.runningByPane[pane.id, default: 0] > 0 || previous.map {
+            DroneCopyStatus.shared.activeCount(drone: $0.name, folder: pane.currentDirectory) > 0
+        } == true
+        guard endsSession || (changingDrone && hasRoutedWork) else { return commit() }
+        Task {
+            let verb = endsSession ? "End Drone Session" : "Switch Run Target"
+            if await TerminalCloseConfirmation.approved(panes: [pane], verb: verb) { commit() }
+        }
     }
 
     /// Where one command from a pane goes, decided when it starts.
@@ -299,21 +308,6 @@ enum DroneRunTargets {
         await PersistentTerminalSession.setEnvironment("PILOT_PANE", pane.id.uuidString.lowercased(), sessionName: session.persistentSessionName)
     }
 
-    private static func confirmLeaving(_ panes: [Pane]) async -> Bool {
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = "End Drone Session?"
-        alert.informativeText = "A command may still be running on \(panes.first?.terminalDestination.droneName ?? "this Drone"). "
-            + "Moving this terminal ends it, and any work in progress may be lost."
-        alert.addButton(withTitle: "Cancel")
-        alert.addButton(withTitle: "End Session")
-        alert.buttons[0].keyEquivalent = "\r"
-        alert.buttons[1].hasDestructiveAction = true
-        if let window = NSApp.keyWindow {
-            return await alert.beginSheetModal(for: window) == .alertSecondButtonReturn
-        }
-        return alert.runModal() == .alertSecondButtonReturn
-    }
 }
 
 // MARK: - Menu

@@ -401,6 +401,41 @@ extension DroneWorkerService {
         if machineGate.finishJob(jobId: jobId) { broadcastMachineHeartbeat() }
     }
 
+    func activitySummary() async -> DroneActivitySummary {
+        let counts = await terminals.activityCounts()
+        let activeAgents = agentSessions.values.count { !$0.finalized }
+        return DroneActivitySummary(
+            runningJobs: jobs.runningJobCount + activeAgents, liveTerminals: counts.live,
+            attachedTerminals: counts.attached, recentOutput: counts.recentOutput
+        )
+    }
+
+    func reapParkedTerminals(_ controller: UUID) async {
+        do { try await terminals.reapParkedSessions(pairing: controller) } catch {
+            storageHealthy = false
+            onAudit?("terminal.close.persistence_failed")
+        }
+    }
+
+    func closeOrRestoreTerminal(_ envelope: DroneEnvelope, pairing: UUID, connection: DroneConnectionID) async throws {
+        guard let id = envelope.sessionID else { throw DroneProtocolError.malformedMessage }
+        let negotiated = negotiatedCapabilities[connection]?.contains("softClose.v1") == true
+        if envelope.kind == .undoClose {
+            guard negotiated else { throw DroneProtocolError.negotiationFailed }
+            try await terminals.undoClose(id, pairing: pairing)
+            try await send(DroneEnvelope(kind: .undoClosed, requestID: envelope.requestID, sessionID: id), on: connection)
+            return
+        }
+        if case .close(let body) = envelope.body, body.grace > 0 {
+            guard negotiated else { throw DroneProtocolError.negotiationFailed }
+            try await terminals.park(id, pairing: pairing, connection: connection.rawValue, seconds: body.grace)
+        } else {
+            try await terminals.close(id, pairingID: pairing, connectionID: connection.rawValue)
+        }
+        outputPumps.cancel(connectionID: connection, sessionID: id)
+        try await send(DroneEnvelope(kind: .closed, requestID: envelope.requestID, sessionID: id), on: connection)
+    }
+
     func sendResumeRecords(_ envelope: DroneEnvelope, pairing: UUID, connection: DroneConnectionID) async throws {
         guard negotiatedCapabilities[connection]?.contains("programResume.v1") == true, let resumeStore,
               case .resumeRecords(let offset) = envelope.body else { throw DroneProtocolError.negotiationFailed }

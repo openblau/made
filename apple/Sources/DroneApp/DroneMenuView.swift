@@ -56,7 +56,7 @@ struct DroneMenuView: View {
         .padding(16)
         .frame(width: 364, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
-        .disabled(model.busy)
+        .disabled(model.busy && !model.waitingForIdle)
         .onAppear { model.monitor(expanded: true) }
         .onDisappear {
             confirmingStop = false
@@ -142,11 +142,15 @@ struct DroneMenuView: View {
             if confirmingStop {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Stop the worker?").fontWeight(.semibold)
-                    Text("This disconnects Pilot and interrupts running jobs. The worker starts again at login.")
+                    Text(model.activityDescription)
                         .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     HStack {
                         Spacer()
                         Button("Cancel") { confirmingStop = false }
+                        Button("Drain & Stop when idle") {
+                            confirmingStop = false
+                            model.perform(.stop, afterDrain: true)
+                        }
                         Button("Stop Worker", role: .destructive) {
                             confirmingStop = false
                             model.perform(.stop)
@@ -155,14 +159,18 @@ struct DroneMenuView: View {
                 }
             } else {
                 HStack {
-                    if let machine = status.response?.machineStatus {
+                    if !model.waitingForIdle, let machine = status.response?.machineStatus {
                         let paused = status.response?.drainRequested == true || machine == .draining
                         Button(paused ? "Resume Jobs" : "Pause New Jobs",
                                systemImage: paused ? "play.fill" : "pause.fill") {
                             model.perform(.control(DroneControlRequest(command: paused ? "resume" : "drain")))
                         }
                     }
-                    Button("Stop Worker…", systemImage: "stop.fill") { confirmingStop = true }
+                    if model.waitingForIdle {
+                        Button("Cancel pending stop", systemImage: "xmark.circle") { model.cancelIdleWait() }
+                    } else {
+                        Button("Stop Worker…", systemImage: "stop.fill") { confirmingStop = true }
+                    }
                 }
             }
         }

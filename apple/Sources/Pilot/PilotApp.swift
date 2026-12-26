@@ -764,6 +764,9 @@ final class PilotApp {
     }
 
     func stop() {
+        CommandRouter.shared.stop()
+        ClosedPaneUndoStack.shared.discardAll()
+        extensionWindow?.closedPaneUndo.discardAll()
         fleetCoordinator?.stop()
         fleetCoordinator = nil
         postLaunchTask?.cancel()

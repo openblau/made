@@ -52,6 +52,8 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
     let store: WorkspaceStore
     let extensionController: ExtensionWorkspaceController
     let surface: WorkspacePaneSurface
+    private lazy var extensionUndo = ClosedPaneUndoStack()
+    var closedPaneUndo: ClosedPaneUndoStack { surface == .main ? .shared : extensionUndo }
     let paneCache: PilotPaneControllerCache
 
     /// Title for a window showing `workspaceName`. The main surface shows only the
@@ -274,8 +276,17 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
         let ids = Set(workspaces.flatMap { $0.panes.map(\.id) })
         paneCache.prepareToClose(ids: ids) { [weak self] allowed in
             guard let self else { return }
-            self.closePending = false
-            if allowed { self.closeApproved = true; DispatchQueue.main.async { sender.performClose(nil) } }
+            guard allowed else { self.closePending = false; return }
+            Task { @MainActor in
+                let panes = workspaces.flatMap(\.panes).filter { ids.contains($0.id) }
+                let details = self.surface == .main ? TerminalCloseConfirmation.fleetDetails(store: .shared) : []
+                let approved = await TerminalCloseConfirmation.approved(panes: panes, extraDetails: details, verb: "Close Window")
+                self.closePending = false
+                if approved && self.paneCache.validateCloseReadiness(ids: ids) {
+                    self.closeApproved = true
+                    sender.performClose(nil)
+                }
+            }
         }
         return false
     }
@@ -486,7 +497,7 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
         guard let workspace = pane.workspace, workspace.canClosePane(pane) else { return }
         paneCache.prepareToClose(ids: [pane.id]) { [weak self, weak pane, weak workspace] allowed in
             guard allowed, let self, let pane, let workspace, workspace.panes.contains(where: { $0 === pane }) else { return }
-            workspace.requestClosePane(pane) { [weak self] in
+            workspace.requestClosePane(pane, undoStack: closedPaneUndo) { [weak self] in
                 self?.paneCache.validateCloseReadiness(ids: [pane.id]) ?? false
             }
             self.scheduleRefresh()

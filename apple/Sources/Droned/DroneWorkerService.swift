@@ -36,6 +36,7 @@ actor DroneWorkerService {
     private var lastHealthProbe: (time: ContinuousClock.Instant, paired: Bool)?
     var storageHealthy: Bool
     var stopping = false
+    private var drainingForStop = false
     var revokedControllers = Set<UUID>()
     private(set) var permissionCeiling: DroneControllerPermissions
     private let grantStore: DroneControllerGrantStore
@@ -320,6 +321,7 @@ actor DroneWorkerService {
             try grantStore.save(controllerGrants, followers: ceilingFollowers)
         } catch { storageHealthy = false; onAudit?("grants.storageFailed") }
         onAudit?("controller.grants.revoked")
+        if revoked.contains(.terminal) { await reapParkedTerminals(controllerID) }
         await disconnectRevokedPermissions(controllerID: controllerID, removed: revoked, operations: affected)
     }
 
@@ -370,7 +372,7 @@ actor DroneWorkerService {
             guard let controller = request.controllerID else { throw DroneWorkerError.invalidArguments }
             let revokedCount = try await revokeController(controller, revokeSecrets: request.revokeSecrets ?? false)
             return OwnerControlResult(revokedSecretCount: revokedCount)
-        case "drain": _ = drain(); return OwnerControlResult()
+        case "drain", "drain-stop": _ = drain(forStop: request.command == "drain-stop"); return OwnerControlResult()
         case "resume": _ = resume(); return OwnerControlResult()
         default: throw DroneWorkerError.invalidArguments
         }
@@ -382,7 +384,8 @@ actor DroneWorkerService {
     func benchmarkSummary() -> DroneControlBenchmarkSummary? { latestBenchmarkSummary }
 
     @discardableResult
-    func drain() -> DroneMachineStateSnapshot {
+    func drain(forStop: Bool = false) -> DroneMachineStateSnapshot {
+        drainingForStop = forStop
         let snapshot = machineGate.drain(); onAudit?("machine.draining"); broadcastMachineHeartbeat(); return snapshot
     }
 
@@ -394,6 +397,7 @@ actor DroneWorkerService {
 
     @discardableResult
     func resume() -> DroneMachineStateSnapshot {
+        drainingForStop = false
         let snapshot = machineGate.resume(); onAudit?("machine.resumed"); broadcastMachineHeartbeat(); return snapshot
     }
 
@@ -411,15 +415,6 @@ actor DroneWorkerService {
         latestBenchmarkSummary = summary
         if let cacheURL = benchmarkCacheURL { Self.saveBenchmarkSummary(summary, to: cacheURL) }
         return summary
-    }
-
-    func activitySummary() async -> DroneActivitySummary {
-        let counts = await terminals.activityCounts()
-        let activeAgents = agentSessions.values.count { !$0.finalized }
-        return DroneActivitySummary(
-            runningJobs: jobs.runningJobCount + activeAgents, liveTerminals: counts.live,
-            attachedTerminals: counts.attached, recentOutput: counts.recentOutput
-        )
     }
 
     func healthSnapshot(allowCachedProbe: Bool = false) async -> DroneWorkerHealthSnapshot {
@@ -520,6 +515,7 @@ actor DroneWorkerService {
     func revokeController(_ controllerID: UUID, revokeSecrets: Bool = false) async throws -> Int {
         defer { lastHealthProbe = nil }
         revokedControllers.insert(controllerID)
+        await reapParkedTerminals(controllerID)
         trustedControllerGrants.removeValue(forKey: controllerID)
         if let trustedControllerStore {
             do {
@@ -597,6 +593,7 @@ actor DroneWorkerService {
 
     func start(port: UInt16 = 0, bonjourInstanceID: String, bonjourMetadata: DroneBonjourMetadata = .empty) async {
         configureStatusSinks(terminals, agentSessionManager)
+        await terminals.recoverParkedSessions()
         await adoptDetachedAgents()
         guard !stopping else { return }
         listenerReady = false; listeningPort = nil
@@ -792,6 +789,7 @@ private extension DroneWorkerService {
                 try await handleTool(envelope, connectionID: connectionID, pairingID: pairingID); return
             }
             if envelope.kind == .create {
+                guard !drainingForStop else { throw DroneJobError.droneDraining }
                 guard case .create(let body) = envelope.body, let key = envelope.idempotencyKey else {
                     throw DroneProtocolError.malformedMessage
                 }
@@ -876,11 +874,8 @@ private extension DroneWorkerService {
             try await terminals.detach(sessionID, pairingID: pairingID, connectionID: connectionID.rawValue)
             outputPumps.cancel(connectionID: connectionID, sessionID: sessionID)
             try await send(DroneEnvelope(kind: .detached, requestID: envelope.requestID, sessionID: sessionID), on: connectionID)
-        case .close:
-            guard let sessionID = envelope.sessionID else { throw DroneProtocolError.malformedMessage }
-            try await terminals.close(sessionID, pairingID: pairingID, connectionID: connectionID.rawValue)
-            outputPumps.cancel(connectionID: connectionID, sessionID: sessionID)
-            try await send(DroneEnvelope(kind: .closed, requestID: envelope.requestID, sessionID: sessionID), on: connectionID)
+        case .close, .undoClose:
+            try await closeOrRestoreTerminal(envelope, pairing: pairingID, connection: connectionID)
         case .cancel:
             guard let sessionID = envelope.sessionID else { throw DroneProtocolError.malformedMessage }
             try await terminals.interrupt(sessionID, pairingID: pairingID, connectionID: connectionID.rawValue)
@@ -1184,6 +1179,7 @@ extension DroneWorkerService {
             _ = await finalizeAgentSessionIfNeeded(sessionID: sessionID, terminalState: snapshot.state)
             try await send(DroneEnvelope(kind: .cancelled, requestID: envelope.requestID, sessionID: sessionID), on: connectionID)
         case .close:
+            if case .close(let body) = envelope.body, body.grace > 0 { throw DroneProtocolError.invalidState }
             outputPumps.cancel(connectionID: connectionID, sessionID: sessionID)
             agentSessions[sessionID]?.monitorTask?.cancel()
             try await agentManager.close(jobId: session.jobId, controllerID: pairingID)
