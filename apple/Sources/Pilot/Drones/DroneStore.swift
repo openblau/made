@@ -13,9 +13,6 @@ final class DroneStore {
         return DroneStore()
     }()
 
-    /// A fixture may reach the singleton from a menu or launcher before its
-    /// window supplies dependencies. Keep that path out of the user's registry,
-    /// Keychain, and Bonjour discovery as well.
     static func isolated() -> DroneStore {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("cockpit-fixture-\(UUID().uuidString)", isDirectory: true)

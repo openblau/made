@@ -24,6 +24,7 @@ enum DroneProtocol {
     static let heartbeatIntervalSeconds: TimeInterval = 10
     static let heartbeatTimeoutSeconds: TimeInterval = 30
     static let fleetCapability = "fleet.v1"
+    static let keepaliveCapability = "keepalive.v1"
     static let leasesCapability = "leases.v1"
     static let agentCapability = "agent.v1"
     /// Programs with plain stdin and stdout; see `DroneCreateBody.pipe`.
@@ -37,6 +38,7 @@ enum DroneProtocol {
         "binary.v1",
         "fleet.v1",
         "leases.v1",
+        keepaliveCapability,
         "pipe.v1",
         "pipe.v2",
     ]
@@ -578,13 +580,14 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
                 throw DroneProtocolError.malformedMessage
             }
         case .heartbeat:
-            guard requestID == nil, sessionID == nil, idempotencyKey == nil else {
+            guard sessionID == nil, idempotencyKey == nil else {
                 throw DroneProtocolError.malformedMessage
             }
             switch body {
             case .empty:
                 break
             case .heartbeat(let heartbeat):
+                guard requestID == nil else { throw DroneProtocolError.malformedMessage }
                 try heartbeat.validate()
             default:
                 throw DroneProtocolError.malformedMessage

@@ -9,86 +9,6 @@ final class DroneLANTransport: @unchecked Sendable {
 
     static let defaultHello = DroneHello(capabilities: DroneProtocol.supportedCapabilities)
 
-    fileprivate enum Phase {
-        case connecting
-        case awaitingControllerPairing(
-            localKey: Curve25519.KeyAgreement.PrivateKey,
-            existingPin: Curve25519.KeyAgreement.PublicKey?
-        )
-        case awaitingControllerApproval(
-            localKey: Curve25519.KeyAgreement.PrivateKey,
-            candidate: DronePairingAnnouncement,
-            existingPin: Curve25519.KeyAgreement.PublicKey?
-        )
-        case awaitingControllerAutoEnroll(
-            localKey: Curve25519.KeyAgreement.PrivateKey,
-            localPeerID: DronePeerID,
-            localNonce: Data,
-            enrollmentKey: Data,
-            existingPin: Curve25519.KeyAgreement.PublicKey?
-        )
-        case awaitingNoiseResponse(DronePendingInitiator)
-        case awaitingWorkerNoise
-        case awaitingWorkerApproval(
-            localKey: Curve25519.KeyAgreement.PrivateKey,
-            request: DronePairingRequest,
-            candidate: DronePairingAnnouncement,
-            pendingNoise: Data?
-        )
-        case ready
-    }
-
-    fileprivate final class ConnectionState: @unchecked Sendable {
-        let id: DroneConnectionID
-        let endpoint: NWEndpoint?
-        let raceToken: UUID?
-        let allowsUpgradeOfReadyConnection: Bool
-        var connection: NWConnection
-        /// Set while a Bonjour `.service` connection over the regular network is still being tried.
-        var peerToPeerFallback: DispatchWorkItem?
-        var connectDeadline: DispatchWorkItem?
-        var connectStage: DroneConnectStage
-        var usedPeerToPeer = false
-        var phase: Phase
-        var channel: DroneRecordProcessor?
-        var pendingSeals = 0
-        var decoder = DroneWire.StreamDecoder(maxBufferedBytes:
-            DroneLimits.maxFrameBytes + DroneWire.headerSize + DroneLANTransport.receiveBatchBytes
-        )
-        var peerID: DronePeerID?
-        let offeredHello: DroneHello
-        var handshakeDeadline: DispatchWorkItem?
-        var requestedApproval = false
-        var handledPairingAnnouncement = false
-        var heartbeat: DispatchSourceTimer?
-        var lastValidRecord = ContinuousClock.now
-        var lastInboundRecord = ContinuousClock.now
-        var viabilityDeadline: DispatchWorkItem?
-        var closed = false
-
-        init(
-            id: DroneConnectionID,
-            endpoint: NWEndpoint? = nil,
-            raceToken: UUID? = nil,
-            allowsUpgradeOfReadyConnection: Bool = false,
-            connection: NWConnection,
-            phase: Phase,
-            peerID: DronePeerID?,
-            connectStage: DroneConnectStage = .tcpConnect,
-            offeredHello: DroneHello = DroneLANTransport.defaultHello
-        ) {
-            self.id = id
-            self.endpoint = endpoint
-            self.raceToken = raceToken
-            self.allowsUpgradeOfReadyConnection = allowsUpgradeOfReadyConnection
-            self.connection = connection
-            self.phase = phase
-            self.peerID = peerID
-            self.connectStage = connectStage
-            self.offeredHello = offeredHello
-        }
-    }
-
     private let role: DroneRole
     private let identityStore: DroneIdentityStore
     private let pairingStore: DronePairingStore
@@ -724,7 +644,7 @@ final class DroneLANTransport: @unchecked Sendable {
         sendRecord(started.message, state: state)
     }
 
-    private static let receiveBatchBytes = 262_144
+    static let receiveBatchBytes = 262_144
 
     private func receiveBatch(_ state: ConnectionState) {
         state.connection.receive(minimumIncompleteLength: 1, maximumLength: Self.receiveBatchBytes) {
@@ -757,6 +677,21 @@ final class DroneLANTransport: @unchecked Sendable {
                     state.lastValidRecord = state.lastInboundRecord
                 }
                 for envelope in envelopes {
+                    if envelope.kind == .heartbeat, let id = envelope.requestID {
+                        guard state.supportsEcho else {
+                            self.close(state, failure: .protocolViolation)
+                            return
+                        }
+                        if self.role == .worker {
+                            self.sendLocked(DroneEnvelope(kind: .heartbeat, requestID: id), state: state)
+                        } else if let echo = state.pendingEcho, echo.id == id {
+                            let duration = echo.sent.duration(to: .now).components
+                            state.lastRTTMilliseconds = Double(duration.seconds) * 1_000 + Double(duration.attoseconds) / 1e15
+                            state.pendingEcho = nil
+                            if let snapshot = self.routeSnapshot(for: state.id) { self.publishRouteSnapshotLocked(snapshot, for: state) }
+                        }
+                        continue
+                    }
                     self.emit(.envelope(id: state.id, peerID: peerID, envelope: envelope))
                 }
                 if atEOF { self.close(state, failure: .disconnected) } else { self.receiveBatch(state) }
@@ -938,6 +873,8 @@ final class DroneLANTransport: @unchecked Sendable {
         state.handshakeDeadline?.cancel()
         state.handshakeDeadline = nil
         state.lastValidRecord = .now
+        state.supportsEcho = advertisedHello.capabilities.contains(DroneProtocol.keepaliveCapability)
+            && hello.capabilities.contains(DroneProtocol.keepaliveCapability)
         if let raceToken = state.raceToken, let peerID = state.peerID {
             let losingSiblings = connections.values.filter {
                 $0.id != state.id && !$0.closed && $0.peerID == peerID && $0.raceToken == raceToken
@@ -983,7 +920,13 @@ private extension DroneLANTransport {
                 self.close(state, failure: .disconnected)
                 return
             }
-            self.sendLocked(DroneEnvelope(kind: .heartbeat), state: state)
+            if self.role == .controller, state.supportsEcho {
+                let id = UUID()
+                state.pendingEcho = (id, .now)
+                self.sendLocked(DroneEnvelope(kind: .heartbeat, requestID: id), state: state)
+            } else {
+                self.sendLocked(DroneEnvelope(kind: .heartbeat), state: state)
+            }
         }
         state.heartbeat = timer
         timer.resume()
@@ -1475,6 +1418,8 @@ private extension DroneLANTransport {
     }
 
     func publishRouteSnapshotLocked(_ snapshot: DroneTransportRouteSnapshot, for state: ConnectionState) {
+        var snapshot = snapshot
+        snapshot.lastRTTMilliseconds = state.lastRTTMilliseconds
         diagnosticsLock.withLock { routeSnapshotsByID[state.id] = snapshot }
         onRouteUpdate?(state.id, state.peerID, snapshot)
     }

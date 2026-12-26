@@ -329,6 +329,7 @@ struct DroneTransportRouteSnapshot: Codable, Equatable, Hashable, Sendable {
     let usedPeerToPeer: Bool
     let remoteIPFamily: DroneIPFamily
     let interfaceMTU: Int?
+    var lastRTTMilliseconds: Double?
     let hasLowMTUWarning: Bool
     let tailscalePathHint: DroneTailscalePathHint?
     let capturedAt: Date
