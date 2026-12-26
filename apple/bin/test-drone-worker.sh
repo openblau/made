@@ -66,6 +66,18 @@ xcrun swiftc \
   "$APPLE_ROOT/Tests/DroneWorkerProof/StorageQuarantineProof.swift" \
   "$APPLE_ROOT/Tests/DroneWorkerProof/AgentRecoveryProof.swift" \
   "$APPLE_ROOT/Tests/DroneWorkerProof/NativePTYProof.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DroneWorkerSupervisor.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DroneLANTransportFactory.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DroneDiscovery.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DroneRegistryPersistence.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DroneStore+Tailscale.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DroneStore.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DroneStore+Worktrees.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DroneWorktreeRegistry.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DroneTailscaleResolver.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/PilotFleetCoordinator.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/PilotFleetControlServer.swift" \
+  "$APPLE_ROOT/Tests/DroneWorkerProof/FleetControlProof.swift" \
   "$APPLE_ROOT/Tests/DroneWorkerProof/main.swift"
 
 xcrun swiftc -parse-as-library -swift-version 6 -o "$BUILD_DIR/drone" \
@@ -84,6 +96,7 @@ run_proof() {
 if [[ $# == 1 && "$1" == --all ]]; then
   run_proof
   run_proof --tool-replay-authorization
+  run_proof --review-case fleet-control
 else
   run_proof "$@"
 fi

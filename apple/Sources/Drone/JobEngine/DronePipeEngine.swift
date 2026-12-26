@@ -26,10 +26,11 @@ actor DronePipeEngine {
     typealias Send = @Sendable (DroneEnvelope) async throws -> Void
 
     private final class Session {
-        let id = DroneSessionID()
+        let id: DroneSessionID
         let controllerID: UUID
         let key: String
         let command: String
+        let workspace: String?
         let process: DronePipeProcess
         var buffer: DroneTerminalOutputBuffer
         var acknowledged = DroneTerminalCursor.zero
@@ -40,6 +41,7 @@ actor DronePipeEngine {
         var waitingInputBytes = 0
         var pendingInputAcks = 0
         var isWriting = false
+        var outputFinished = false
         var refusesInput = false
         var lostAttachment: (connection: UUID, expires: ContinuousClock.Instant)?
         var connectionID: UUID?
@@ -47,7 +49,9 @@ actor DronePipeEngine {
         var expiry: Task<Void, Never>?
         var waiters: [CheckedContinuation<Void, Never>] = []
 
-        init(controllerID: UUID, key: String, command: String, process: DronePipeProcess, configuration: Configuration) {
+        init(id: DroneSessionID, workspace: String?, controllerID: UUID, key: String, command: String, process: DronePipeProcess, configuration: Configuration) {
+            self.id = id
+            self.workspace = workspace
             self.controllerID = controllerID
             self.key = key
             self.command = command
@@ -68,7 +72,17 @@ actor DronePipeEngine {
     private let configuration: Configuration
     private var sessions: [DroneSessionID: Session] = [:]
 
-    init(directory: URL, configuration: Configuration = Configuration()) {
+    private var running: Set<DroneSessionID> = []
+    var activeCount: Int { running.count }
+
+    private let admit: @Sendable (DroneSessionID, String?) throws -> Void
+    private let release: @Sendable (DroneSessionID) -> Void
+
+    init(directory: URL, configuration: Configuration = Configuration(),
+         admit: @escaping @Sendable (DroneSessionID, String?) throws -> Void = { _, _ in },
+         release: @escaping @Sendable (DroneSessionID) -> Void = { _ in }) {
+        self.admit = admit
+        self.release = release
         self.directory = directory
         self.configuration = configuration
     }
@@ -80,7 +94,7 @@ actor DronePipeEngine {
 
     func handle(_ envelope: DroneEnvelope, controllerID: UUID, connectionID: UUID, deferInputAck: Bool = false, send: @escaping Send) async throws {
         if case .create(let body) = envelope.body, let command = body.pipe, let key = envelope.idempotencyKey {
-            let id = try create(command, key: key, controllerID: controllerID)
+            let id = try create(command, key: key, workspace: body.workspaceKey, controllerID: controllerID)
             return try await send(DroneEnvelope(kind: .created, requestID: envelope.requestID, sessionID: id, idempotencyKey: key))
         }
         guard let id = envelope.sessionID, let session = sessions[id], session.controllerID == controllerID
@@ -164,22 +178,34 @@ actor DronePipeEngine {
         for session in sessions.values where controllerID == nil || session.controllerID == controllerID { close(session) }
     }
 
-    private func create(_ command: String, key: String, controllerID: UUID) throws -> DroneSessionID {
+    private func create(_ command: String, key: String, workspace: String?, controllerID: UUID) throws -> DroneSessionID {
         let owned = sessions.values.filter { $0.controllerID == controllerID }
         if let existing = owned.first(where: { $0.key == key }) {
-            guard existing.command == command else { throw DroneProtocolError.idempotencyConflict }
+            guard existing.command == command, existing.workspace == workspace else { throw DroneProtocolError.idempotencyConflict }
             return existing.id
         }
         guard owned.count < configuration.maximumSessionsPerController else { throw DroneTerminalError.resourceLimit }
+        let id = DroneSessionID()
+        try admit(id, workspace)
+        var committed = false
+        defer { if !committed { release(id) } }
+        let process = try DronePipeProcess(command: command, directory: directory) { [weak self, release] in
+            release(id)
+            Task { await self?.didReap(id) }
+        }
+        running.insert(id)
         let session = Session(
-            controllerID: controllerID, key: key, command: command,
-            process: try DronePipeProcess(command: command, directory: directory), configuration: configuration
+            id: id, workspace: workspace, controllerID: controllerID, key: key, command: command,
+            process: process, configuration: configuration
         )
         sessions[session.id] = session
+        committed = true
         expireUnlessAttached(session)
         Task { await self.collect(session) }
         return session.id
     }
+
+    private func didReap(_ id: DroneSessionID) { running.remove(id) }
 
     /// Reads the program's output for as long as the controller keeps up.
     private func collect(_ session: Session) async {
@@ -188,6 +214,7 @@ actor DronePipeEngine {
             session.wake()
             while sessions[session.id] === session, isFull(session) { await wait(session) }
         }
+        session.outputFinished = true
         try? session.buffer.append(data: Data(), isFinal: true)
         session.wake()
     }
@@ -311,7 +338,7 @@ final class DronePipeProcess: @unchecked Sendable {
     private var closing = false
     private var reaped = false
 
-    init(command: String, directory: URL) throws {
+    init(command: String, directory: URL, onExit: @escaping @Sendable () -> Void) throws {
         var stdin: [Int32] = [-1, -1]
         var stdout: [Int32] = [-1, -1]
         guard Darwin.pipe(&stdin) == 0 else { throw DroneTerminalError.processFailed }
@@ -363,7 +390,10 @@ final class DronePipeProcess: @unchecked Sendable {
         pid = child
         input = stdin[1]
         output = stdout[0]
-        DroneProcessWorkerPool.io.submit { [self] in reap() }
+        DroneProcessWorkerPool.io.submit { [self] in
+            reap()
+            onExit()
+        }
     }
 
     /// The next output, or nil once the program is done with stdout.

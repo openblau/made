@@ -944,7 +944,7 @@ final class TerminalSessionProvider: @unchecked Sendable {
     init(droneClientResolver: @escaping DroneClientResolver = { _ in nil }) {
         self.droneClientResolver = droneClientResolver
         connectionObserver = NotificationCenter.default.addObserver(
-            forName: .droneTerminalClientDidChange, object: nil, queue: nil
+            forName: .droneTerminalClientDidChange, object: nil, queue: .main
         ) { [weak self] notification in
             guard let id = notification.object as? UUID else { return }
             // DroneStore publishes client changes synchronously on the main actor.
@@ -1003,6 +1003,7 @@ final class TerminalSessionProvider: @unchecked Sendable {
         lock.withLock { self.droneClientResolver = droneClientResolver }
     }
 
+    @MainActor
     func session(for pane: Pane) -> any PilotTerminalSession {
         let destination = pane.terminalDestination
         if let record = lock.withLock({ records[pane.id] }) {
@@ -1040,6 +1041,7 @@ final class TerminalSessionProvider: @unchecked Sendable {
         return makeSession(for: pane, destination: destination, generation: generation(for: pane.id))
     }
 
+    @MainActor
     func existingSession(for pane: Pane) -> (any PilotTerminalSession)? {
         let destination = pane.terminalDestination
         return lock.withLock {
@@ -1051,6 +1053,7 @@ final class TerminalSessionProvider: @unchecked Sendable {
         }
     }
 
+    @MainActor
     func reconnect(pane: Pane) -> any PilotTerminalSession {
         let destination = pane.terminalDestination
         _ = lock.withLock {
@@ -1069,6 +1072,7 @@ final class TerminalSessionProvider: @unchecked Sendable {
         return session(for: pane)
     }
 
+    @MainActor
     func isCurrent(_ identity: TerminalSessionIdentity, for pane: Pane) -> Bool {
         lock.withLock {
             records[pane.id]?.session.identity == identity
@@ -1131,6 +1135,7 @@ final class TerminalSessionProvider: @unchecked Sendable {
         }
     }
 
+    @MainActor
     private func makeSession(
         for pane: Pane,
         destination: TerminalDestination,
@@ -1208,14 +1213,17 @@ extension Pane {
         )
     }
 
+    @MainActor
     var terminalSession: any PilotTerminalSession {
         TerminalSessionProvider.shared.session(for: self)
     }
 
+    @MainActor
     func visibleTerminalContents() -> String? {
         terminalSession.visibleContents()
     }
 
+    @MainActor
     func liveShellCurrentDirectory() -> String? {
         guard kind == .terminal else { return nil }
         return terminalSession.currentDirectorySnapshot()
@@ -1256,7 +1264,7 @@ final class DroneTerminalPresentation {
         self.pane = pane
         self.provider = provider
         observer = NotificationCenter.default.addObserver(
-            forName: .droneTerminalClientDidChange, object: nil, queue: nil
+            forName: .droneTerminalClientDidChange, object: nil, queue: .main
         ) { [weak self] notification in
             guard let id = notification.object as? UUID else { return }
             MainActor.assumeIsolated {

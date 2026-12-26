@@ -102,7 +102,7 @@ struct DroneCLI {
     usage: drone setup [--workspace <dir>] [--permissions <list|all>] [--port <1-65535>] [--name <label>]
                        [--enroll <token> | --trust-controller <uuid:pubkey>]
                        [--no-pair] [--yes] [--secrets] [--secret <NAME=VALUE|NAME>]
-                       [--install-agent-tools | --skip-brew-bundle]
+                       [--install-agent-tools | --upgrade-agent-tools | --skip-brew-bundle] [--install-acp-adapters]
            drone start|restart [--no-restore]
            drone stop [--discard [--yes]]
            drone config reload
@@ -123,6 +123,7 @@ struct DroneCLI {
            drone grant <controller-uuid> <terminal,files,jobs,git,agent|all>
            drone revoke-grants <controller-uuid> <terminal,files,jobs,git,agent|all>
            drone grant-tools <controller-uuid> <workspace-uuid> <files,jobs,git,agent> <seconds:1-900|1-3600>
+           drone fleet <status|sync|run|jobs|capture|cancel|harvest> [--drone ID|LABEL|smart] [--workspace DIR] [--wait] [--json]
            drone revoke <controller-uuid [--revoke-secrets] | --secrets>
 
     New workers use ~/Developer/Drone and let a paired Pilot use terminals, jobs, files,
@@ -145,7 +146,7 @@ struct DroneCLI {
 
     func run(arguments: [String]) throws {
         guard let command = arguments.first else { Swift.print(Self.usage); return }
-        let ownOutput = ["api", "events", "run", "wait", "capture", "send", "send-key", "sessions", "describe", "label", "resolve"]
+        let ownOutput = ["fleet", "api", "events", "run", "wait", "capture", "send", "send-key", "sessions", "describe", "label", "resolve"]
         var args = Array(arguments.dropFirst())
         let beforeSeparator = args.prefix { $0 != "--" }
         if beforeSeparator.contains("--help") || beforeSeparator.contains("-h") {
@@ -197,6 +198,7 @@ struct DroneCLI {
         case "capture", "send", "send-key": try runTerminalControl(command, arguments: tail, client: DroneControlClient(paths: paths))
         case "sessions", "describe", "label", "resolve", "resume-records":
             try runTargetCommand(command, arguments: tail, client: DroneControlClient(paths: paths))
+        case "fleet": try runFleet(tail, paths: paths)
         case "start", "restart":
             guard tail == ["--no-restore"] else {
                 guard tail.isEmpty else { throw DroneWorkerError.invalidArguments }
@@ -591,6 +593,7 @@ struct DroneCLI {
         guard admission != .deferred else { print("upgrade=deferred"); return }
         defer { restoreAdmission(admission, launchd: launchd) }
 
+        if options.installACPAdapters { try DroneBootstrapper(paths: targetPaths).installACPAdapters() }
         let bootstrapOutcome: DroneBootstrapOutcome?
         if options.shouldInstallAgentTools {
             let outcome = try DroneBootstrapper(paths: targetPaths).bootstrapOnceIfNeeded()

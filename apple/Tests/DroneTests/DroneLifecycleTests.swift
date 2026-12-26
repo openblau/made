@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import XCTest
@@ -14,6 +15,21 @@ final class DroneLifecycleTests: XCTestCase {
 
     override func tearDownWithError() throws {
         if let temporaryRoot { try? FileManager.default.removeItem(at: temporaryRoot) }
+    }
+
+    func testLargeHarnessPromptReachesStdinIntactWithPTYOutput() async throws {
+        let prompt = "-" + String(repeating: "p", count: 64 * 1024 - 1)
+        let (arguments, data) = try DroneAgentTemplateResolver.prepareInput(["--print", "{{prompt}}"], variables: ["prompt": prompt], harness: "claude-code")
+        XCTAssertEqual(arguments, ["--print"])
+        let input = try DronePromptInput(XCTUnwrap(data), keepName: false)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: input.url.path))
+        let pty = try DronePTY(executable: "/usr/bin/shasum", arguments: ["-a", "256"], environment: ["PATH": "/usr/bin:/bin"],
+                               columns: 80, rows: 24, standardInputFD: input.descriptor)
+        defer { pty.close() }
+        var output = Data()
+        for await chunk in pty.outputStream { output.append(chunk); pty.didConsumeOutput(bytes: chunk.count) }
+        let digest = SHA256.hash(data: Data(prompt.utf8)).map { String(format: "%02x", $0) }.joined()
+        XCTAssertTrue(String(decoding: output, as: UTF8.self).contains(digest))
     }
 
     func testWorkerDirectoriesArePrivateAndMarkersCannotClaimPairing() throws {
