@@ -11,19 +11,24 @@ import SystemConfiguration
 @_silgen_name("flock")
 private func droneSupportFlock(_ fd: Int32, _ operation: Int32) -> Int32
 
-struct DroneMachineIdentity: Equatable, Sendable {
-    static let maxDisplayNameBytes = 64
-    static let maxHostNameBytes = 64
-    static let maxHardwareFieldBytes = 64
+public struct DroneMachineIdentity: Equatable, Sendable {
+    public static let maxDisplayNameBytes = 64
+    public static let maxHostNameBytes = 64
+    public static let maxHardwareFieldBytes = 64
 
-    let displayName: String
-    let hostName: String
-    let hardwareModel: String
-    let processor: String
+    public let displayName: String
+    public let hostName: String
+    public let hardwareModel: String
+    public let processor: String
 
-    static func current(configuredName: String? = nil) -> DroneMachineIdentity {
+    public static func current(configuredName: String? = nil) -> DroneMachineIdentity {
         #if os(Linux)
-        let hostName = sanitize(ProcessInfo.processInfo.hostName, maxBytes: maxHostNameBytes) ?? ""
+        let rawHostName: String = {
+            var buffer = [CChar](repeating: 0, count: 256)
+            guard gethostname(&buffer, buffer.count - 1) == 0 else { return "localhost" }
+            return String(decoding: buffer.prefix { $0 != 0 }.map(UInt8.init(bitPattern:)), as: UTF8.self)
+        }()
+        let hostName = sanitize(rawHostName, maxBytes: maxHostNameBytes) ?? ""
         let displayName = sanitizeDisplayName(configuredName) ?? sanitizeDisplayName(hostName) ?? "Linux"
         let product = try? String(contentsOfFile: "/sys/devices/virtual/dmi/id/product_name", encoding: .utf8)
         let hardwareModel = sanitize(product ?? "", maxBytes: maxHardwareFieldBytes) ?? ""
@@ -195,31 +200,31 @@ struct DroneMachineIdentity: Equatable, Sendable {
     #endif
 }
 
-struct DronePaths: Sendable {
-    static let productionLabel = "app.blau.drone"
+public struct DronePaths: Sendable {
+    public static let productionLabel = "app.blau.drone"
 
-    let root: URL
-    let configuration: URL
-    let state: URL
-    let identity: URL
-    let pairings: URL
-    let runtime: URL
-    let logs: URL
-    let releases: URL
-    let current: URL
-    let launchAgent: URL
-    let label: String
+    public let root: URL
+    public let configuration: URL
+    public let state: URL
+    public let identity: URL
+    public let pairings: URL
+    public let runtime: URL
+    public let logs: URL
+    public let releases: URL
+    public let current: URL
+    public let launchAgent: URL
+    public let label: String
     #if os(Linux)
     private let hasHostPartition: Bool
     #endif
-    let usesTestOverrides: Bool
-    let logLimit: Int
-    var workspace: URL?
-    var permissionsPolicy: String?
-    var listenPort: UInt16?
-    var displayName: String?
+    public let usesTestOverrides: Bool
+    public let logLimit: Int
+    public var workspace: URL?
+    public var permissionsPolicy: String?
+    public var listenPort: UInt16?
+    public var displayName: String?
 
-    init(
+    public init(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         workspaceOverride: URL? = nil,
         permissionsPolicyOverride: String? = nil,
@@ -291,7 +296,7 @@ struct DronePaths: Sendable {
 
     var legacyControlSocket: URL { runtime.appendingPathComponent("control.sock") }
 
-    var controlSocket: URL {
+    public var controlSocket: URL {
         #if os(Linux)
         return legacyControlSocket
         #else
@@ -319,7 +324,7 @@ struct DronePaths: Sendable {
     }
 
     /// Keychain secret reference metadata index (`secret-refs.json`) — names only, NEVER values.
-    var secretReferencesIndex: URL {
+    public var secretReferencesIndex: URL {
         state.appendingPathComponent("secret-refs.json")
     }
 
@@ -455,7 +460,7 @@ struct DronePaths: Sendable {
         return environment
     }
 
-    func prepareWorkerDirectories() throws {
+    public func prepareWorkerDirectories() throws {
         #if os(Linux)
         guard getuid() != 0, hasHostPartition else { throw DroneWorkerError.unsafeFile }
         try validateSocketPath()
@@ -481,18 +486,18 @@ struct DronePaths: Sendable {
         )
     }
 
-    func validateSocketPath() throws {
+    public func validateSocketPath() throws {
         guard controlSocket.path.utf8.count < 104 else { throw DroneWorkerError.unsafeFile }
     }
 
-    struct PermissionFinding: Codable, Sendable {
-        let path: String
-        let expectedMode: String
-        let actualMode: String?
-        let owner: UInt32?
+    public struct PermissionFinding: Codable, Sendable {
+        public let path: String
+        public let expectedMode: String
+        public let actualMode: String?
+        public let owner: UInt32?
     }
 
-    func permissionFindings() -> [PermissionFinding] {
+    public func permissionFindings() -> [PermissionFinding] {
         var checks: [(URL, mode_t, Bool)] = [root, configuration, state, identity, pairings, runtime, logs, releases].map { ($0, 0o700, false) }
         checks += [workspacesRoot, harvestStagingDirectory].map { ($0, 0o700, true) }
         checks += [(launchAgent, 0o644, false), (installedCLI, 0o755, false), (installedDaemon, 0o755, false)]
@@ -510,12 +515,12 @@ struct DronePaths: Sendable {
     func permissionsAreValid() -> Bool { permissionFindings().isEmpty }
 }
 
-enum DroneFileSystem {
-    static func ensurePrivateDirectory(_ url: URL) throws {
+public enum DroneFileSystem {
+    public static func ensurePrivateDirectory(_ url: URL) throws {
         try ensureDirectory(url, mode: 0o700, privateDirectory: true)
     }
 
-    static func ensureDirectory(_ url: URL, mode: mode_t, privateDirectory: Bool) throws {
+    public static func ensureDirectory(_ url: URL, mode: mode_t, privateDirectory: Bool) throws {
         let path = url.path
         let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
         var fd = open(path, flags)
@@ -541,7 +546,7 @@ enum DroneFileSystem {
         }
     }
 
-    static func verifyPrivateDirectoryIfPresent(_ url: URL) throws -> Bool {
+    public static func verifyPrivateDirectoryIfPresent(_ url: URL) throws -> Bool {
         let fd = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         if fd < 0 {
             if errno == ENOENT { return false }
@@ -557,7 +562,7 @@ enum DroneFileSystem {
         return true
     }
 
-    static func readPrivateRegularFile(
+    public static func readPrivateRegularFile(
         at url: URL,
         maxBytes: Int,
         requirePrivateMode: Bool = true
@@ -600,7 +605,7 @@ enum DroneFileSystem {
         }
     }
 
-    static func withFileLock<T>(
+    public static func withFileLock<T>(
         at lockURL: URL,
         exclusive: Bool = true,
         wait: Bool = true,
@@ -624,7 +629,7 @@ enum DroneFileSystem {
         return try body()
     }
 
-    static func setMode(_ mode: mode_t, for url: URL) throws {
+    public static func setMode(_ mode: mode_t, for url: URL) throws {
         guard chmod(url.path, mode) == 0 else { throw DroneWorkerError.unsafeFile }
     }
 
@@ -643,7 +648,7 @@ enum DroneFileSystem {
         else { throw DroneWorkerError.invalidInstallation }
     }
 
-    static func writeAtomically(_ data: Data, to url: URL, mode: mode_t) throws {
+    public static func writeAtomically(_ data: Data, to url: URL, mode: mode_t) throws {
         let parentDir = url.deletingLastPathComponent()
         let temporary = parentDir
             .appendingPathComponent(".\(url.lastPathComponent).\(UUID().uuidString).tmp")
@@ -807,7 +812,7 @@ struct DroneInstallationSnapshot {
     }
 }
 
-extension DronePaths {
+public extension DronePaths {
     var daemonLock: URL { runtime.appendingPathComponent("daemon.lock") }
     var noRestoreRequest: URL { runtime.appendingPathComponent("no-restore-once") }
 

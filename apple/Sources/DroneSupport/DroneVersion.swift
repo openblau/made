@@ -1,16 +1,16 @@
-enum DroneVersion {
+public enum DroneVersion {
     /// Always major.minor.patch, as the release and Homebrew tooling requires.
-    static let marketing = "0.0.8"
-    static let build = "1"
-    static let protocolVersion: UInt16 = 1
-    static let control = 1
+    public static let marketing = "0.0.8"
+    public static let build = "1"
+    public static let protocolVersion: UInt16 = 1
+    public static let control = 1
 
-    static var report: String {
+    public static var report: String {
         "drone \(marketing) (\(build)); protocol \(protocolVersion); execution opt-in"
     }
 }
 
-enum DroneWorkerError: Error, Equatable {
+public enum DroneWorkerError: Error, Equatable, Sendable {
     case invalidArguments
     case invalidInstallation
     case invalidResponse

@@ -253,8 +253,18 @@ if [ "$(uname -s)" = Linux ]; then
     mv -Tf "$link_dir/link" "$directory/$member"
     rmdir "$link_dir"
   done
-  systemctl --user daemon-reload
-  systemctl --user enable --now blau-drone.socket
+  if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+    systemctl --user daemon-reload
+    systemctl --user enable --now blau-drone.socket
+    if command -v loginctl >/dev/null 2>&1; then
+      linger_state=$(loginctl show-user "$(id -u)" --property=Linger --value 2>/dev/null || true)
+      if [ "$linger_state" = "no" ]; then
+        printf 'Note: user linger is disabled; run '\''loginctl enable-linger %s'\'' so SSH logout does not stop blau-drone.\n' "$(id -un)"
+      fi
+    fi
+  else
+    printf 'Installed into %s/bin; systemd --user bus unavailable, run '\''%s/bin/droned --foreground'\'' directly.\n' "$prefix" "$prefix"
+  fi
   exit 0
 fi
 if [ "$USER_INSTALL" -eq 1 ] || [ "$DRY_RUN" -eq 1 ]; then fail "--user and --dry-run are Linux installer options."; fi
