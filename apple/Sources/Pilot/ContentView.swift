@@ -85,10 +85,6 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
     private var drawingOverlay: NSViewController?
     private let inspectorContainer = NSViewController()
     private let sidebarContainer: PilotSidebarContainer?
-    /// The Inbox's job tracker and whether the sidebar is polling it now.
-    var inboxJobs: (tracker: AgentJobTracker, isPolled: Bool)? {
-        sidebarContainer.map { ($0.sidebar.jobs, $0.sidebar.isPollingJobs) }
-    }
     private var sidebarItem: NSSplitViewItem?
     private var inspectorItem: NSSplitViewItem!
     private var workspaceController: PilotWorkspaceViewController?

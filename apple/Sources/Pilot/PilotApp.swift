@@ -119,7 +119,6 @@ final class PilotApp {
     private(set) lazy var kneeboardPublisher = CopilotReplicaPublisher(
         store: store,
         send: { [weak self] in self?.frameSender.send($0) },
-        jobTracker: { [weak self] in self?.mainWindow?.inboxJobs },
         terminalView: { [weak self] in self?.terminalView(for: $0) }
     )
     /// True once a connected Copilot requests the mirror via `.setMirroring(true)`.
@@ -280,12 +279,15 @@ final class PilotApp {
         guard !isIsolated, activityTimer == nil else { return }
         store.agentJobs.fleetObservations = { [weak self] in self?.fleetObservations() ?? [] }
         activityAlerts.openPane = { [weak self] workspaceID, paneID in
-            guard let self, let workspace = store.workspaces.first(where: { $0.id == workspaceID }),
-                  let pane = workspace.panes.first(where: { $0.id == paneID }) else { return }
-            showMain()
-            if pane.isCollapsed { workspace.expandPane(pane) }
-            workspace.selectedPaneID = pane.id
-            mainWindow?.select(.workspace(workspaceID))
+            guard let self else { return }
+            self.showMain()
+            if self.mainWindow?.revealPane(withID: paneID) == true || self.extensionWindow?.revealPane(withID: paneID) == true {
+                self.store.agentJobs.markSeen(paneID)
+                return
+            }
+            guard self.store.agentJobs.jobs.contains(where: { $0.paneID == paneID && $0.workspaceID == workspaceID }) else { return }
+            self.mainWindow?.select(.activity)
+            (self.globalController(for: .activity) as? WorkspaceSidebarViewController)?.openJob(paneID)
         }
         UNUserNotificationCenter.current().delegate = activityAlerts
         activityTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in

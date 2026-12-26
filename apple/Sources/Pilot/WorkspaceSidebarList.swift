@@ -58,9 +58,6 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
     private var lastSwitcherZoom = 0.0
     private let defaults: UserDefaults
     var jobs: AgentJobTracker { store.agentJobs }
-    /// Whether the 2s status tick is refreshing `jobs` right now. It only
-    /// does while Pilot is frontmost with this sidebar on screen.
-    var isPollingJobs: Bool { isLive && monitoring && view.window?.isVisible == true && NSApp.isActive }
     private(set) var listMode: ListMode
     private let switcher = NSSegmentedControl(labels: ["Workspaces", "Inbox"], trackingMode: .selectOne, target: nil, action: nil)
 
@@ -409,7 +406,7 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
 
     /// Shows the job's workspace with its pane selected; looking at a
     /// finished job moves it from Completed to Waiting for Input.
-    private func openJob(_ paneID: UUID) {
+    func openJob(_ paneID: UUID) {
         guard let job = jobs.jobs.first(where: { $0.paneID == paneID }) else { return }
         if let origin = job.fleetWorkspace {
             let details = NSAlert()
