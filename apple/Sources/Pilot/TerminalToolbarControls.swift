@@ -212,6 +212,10 @@ final class TerminalFastCommandToolbarActions: NSView {
             while !Task.isCancelled {
                 // Read each time: the pane can move to a Drone and back.
                 guard let session = self?.pane.terminalSession else { return }
+                if !NSApp.isActive {
+                    do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                    continue
+                }
                 let activity = await session.foregroundActivity(unavailableActivity: .idle)
                 guard let self, generation == request, window != nil else { return }
                 if self.activity != activity {

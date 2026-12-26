@@ -93,6 +93,7 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
     private var inspectorItem: NSSplitViewItem!
     private var workspaceController: PilotWorkspaceViewController?
     private let streamDemandID = UUID()
+    private var requestedTerminalPanes: Set<UUID> = []
     private var workspaceControllers: [UUID: PilotWorkspaceViewController] = [:]
     private var globalControllers: [SidebarSelection: NSViewController] = [:]
     private var inspectorController: NSViewController?
@@ -281,7 +282,7 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
 
     func windowWillClose(_ notification: Notification) {
         windowVisible = false
-        TerminalSessionProvider.shared.updateWindowDemand([], for: streamDemandID)
+        updateTerminalDemand([])
         setDrawingActive(false)
         observedGeneration += 1
         workspaceController?.deactivate()
@@ -299,6 +300,16 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
         refresh()
         observe()
         focusSelectedPane()
+    }
+
+    private func updateTerminalDemand(_ panes: Set<UUID>) {
+        let provider = TerminalSessionProvider.shared
+        provider.updateWindowDemand(panes, for: streamDemandID)
+        for id in panes.symmetricDifference(requestedTerminalPanes) {
+            let controller = paneCache.existingController(for: id) as? DroneTerminalViewController
+            controller?.updateStreamDemand(provider.wantsRemoteStream(for: id))
+        }
+        requestedTerminalPanes = panes
     }
 
     func refresh() {
@@ -323,7 +334,7 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
             let neighbors = presentedWorkspaces[max(0, index - 1)...min(presentedWorkspaces.count - 1, index + 1)]
             streamPanes = Set(neighbors.flatMap { $0.panes.filter { !$0.isCollapsed && $0.terminalDestination.kind == .drone }.map(\.id) })
         } else { streamPanes = [] }
-        TerminalSessionProvider.shared.updateWindowDemand(streamPanes, for: streamDemandID)
+        updateTerminalDemand(streamPanes)
         let presentedWorkspaceIDs = Set(presentedWorkspaces.map(\.id))
         for id in workspaceControllers.keys.filter({ !presentedWorkspaceIDs.contains($0) }) {
             guard let stale = workspaceControllers.removeValue(forKey: id) else { continue }

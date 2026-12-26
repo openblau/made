@@ -177,7 +177,7 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
         }
         surfaceContainer.addSubview(surface)
         surface.cockpitPinToEdges(of: surfaceContainer)
-        surface.setPresentationActive(active)
+        surface.setPresentationActive(active && presentation.isConnected)
         presentation.onDrainedOutput = { data, done in bridge.write(data, completion: done) }
         presentation.onBind = { [weak self] in
             bridge.resetOutputSanitizer()
@@ -215,7 +215,7 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
         guard !closed else { return }
         if active != isActive { generation += 1 }
         active = isActive
-        surface?.setPresentationActive(isActive)
+        surface?.setPresentationActive(isActive && presentation.isConnected)
         if active {
             _ = view
             if surface == nil || surfaceGrid != nil { presentation.start() }
@@ -230,6 +230,12 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
             resizeCoordinator.cancel()
             if !TerminalSessionProvider.shared.wantsRemoteStream(for: pane.id) { presentation.stop() }
         }
+    }
+
+    func updateStreamDemand(_ demanded: Bool) {
+        guard !active, !closed, isViewLoaded else { return }
+        if demanded, surfaceGrid != nil || surface == nil { presentation.start() }
+        else if !demanded { presentation.stop() }
     }
 
     func focusPaneInput() {

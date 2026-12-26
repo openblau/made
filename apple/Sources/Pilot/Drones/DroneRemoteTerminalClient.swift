@@ -9,6 +9,7 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
     let authenticatedControllerID: UUID
     var authenticatedDroneID: UUID { droneID }
     let capabilities: Set<String>
+    nonisolated let directoryCache = TerminalRuntimeCache<String>()
     private var isClosed = false
     private let connection: any DroneConnection
     private var requests: [UUID: CheckedContinuation<DroneEnvelope, any Error>] = [:]

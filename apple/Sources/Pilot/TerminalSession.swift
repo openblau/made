@@ -635,16 +635,7 @@ final class DroneTerminalSession: PilotTerminalSession, @unchecked Sendable {
     private var attached = false
     private var restoration: (id: UUID, task: Task<TerminalSessionRestoration, any Error>)?
     private let initialWorkingDirectory: String?
-    private lazy var directoryCache: TerminalRuntimeCache<String> = {
-        TerminalRuntimeCache<String> { [weak self] _ in
-            guard let self, let droneID = identity.ownership.droneID else { return nil }
-            do {
-                return try await self.currentDirectory(droneID: droneID)
-            } catch {
-                return nil
-            }
-        }
-    }()
+    private let directoryCache: TerminalRuntimeCache<String>
 
     init(
         identity: TerminalSessionIdentity,
@@ -656,6 +647,7 @@ final class DroneTerminalSession: PilotTerminalSession, @unchecked Sendable {
         self.identity = identity
         self.resumeState = resumeState ?? DroneTerminalResumeState(sessionID: remoteSessionID)
         self.client = client
+        directoryCache = (client as? DroneRemoteTerminalClient)?.directoryCache ?? TerminalRuntimeCache<String>()
         initialWorkingDirectory = workingDirectory
         self.resumeState.activate(identity)
     }
@@ -669,6 +661,7 @@ final class DroneTerminalSession: PilotTerminalSession, @unchecked Sendable {
             retired = true
             restoration?.task.cancel()
         }
+        directoryCache.invalidate(identity.runtimeCacheKey)
         resumeState.deactivate(identity)
     }
 
@@ -818,7 +811,7 @@ final class DroneTerminalSession: PilotTerminalSession, @unchecked Sendable {
     }
 
     func currentDirectorySnapshot() -> String? {
-        directoryCache.snapshot(for: identity.runtimeCacheKey)
+        directoryCache.snapshot(for: identity.runtimeCacheKey) { [weak self] _ in await self?.currentDirectory() }
     }
 
     func runtimeSnapshot() -> TerminalSessionRuntime? {
