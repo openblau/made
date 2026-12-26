@@ -1077,9 +1077,7 @@ struct DroneGitBundleBuilder: Sendable {
         if let fileSize = values.fileSize, fileSize > maxBytes {
             throw DroneGitBundleSyncError.bundleTooLarge(actualBytes: fileSize, limitBytes: maxBytes)
         }
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        let data = try handle.read(upToCount: maxBytes + 1) ?? Data()
+        let data = try Data(contentsOf: url, options: .alwaysMapped)
         guard data.count <= maxBytes else {
             throw DroneGitBundleSyncError.bundleTooLarge(actualBytes: data.count, limitBytes: maxBytes)
         }

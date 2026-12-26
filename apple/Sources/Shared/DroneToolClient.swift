@@ -177,7 +177,7 @@ struct DroneToolClient: Sendable {
         guard DroneEnvelope.isValidIdempotencyKey(idempotencyKey) else {
             throw DroneProtocolError.invalidIdentifier
         }
-        let chunks = try sync.chunked(maxChunkBytes: maxChunkBytes)
+        let chunks = try DroneToolSyncChunks(sync, chunkBytes: maxChunkBytes)
         for chunk in chunks {
             let chunkKey = Self.chunkIdempotencyKey(
                 base: idempotencyKey,

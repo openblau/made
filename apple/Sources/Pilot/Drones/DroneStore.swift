@@ -838,6 +838,7 @@ extension DroneStore {
             now: date().timeIntervalSince1970
         )
         let request = prepared.makeSyncRequest()
+        let idempotencyKey = DroneToolClient.makeIdempotencyKey()
         let cappedMaxAttempts = max(1, min(maxLockRetries, 32))
         var attempt = 0
 
@@ -847,7 +848,7 @@ extension DroneStore {
             do {
                 let result = try await toolClient.toolSync(
                     request,
-                    idempotencyKey: DroneToolClient.makeIdempotencyKey()
+                    idempotencyKey: idempotencyKey
                 )
                 return (result, attempt)
             } catch let error as DroneToolClientError {
