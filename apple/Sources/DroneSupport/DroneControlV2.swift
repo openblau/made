@@ -159,7 +159,8 @@ struct DroneControlV2 {
         case .string(let text) where !text.isEmpty && text.utf8.count <= 128: break
         default: throw DroneControlErrorEnvelope(code: "invalid_request", message: "Invalid request id")
         }
-        if let streaming = fields["stream"], streaming != .bool(method == "events.subscribe") {
+        let streams = method == "events.subscribe" || (method == "terminal.capture" && params["follow"] == .bool(true))
+        if let streaming = fields["stream"], streaming != .bool(streams) {
             throw DroneControlErrorEnvelope(code: "invalid_request", message: "Invalid stream flag for this method")
         }
         try validate(method, params)
