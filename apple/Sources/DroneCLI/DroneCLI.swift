@@ -147,7 +147,7 @@ struct DroneCLI {
 
     func run(arguments: [String]) throws {
         guard let command = arguments.first else { Swift.print(Self.usage); return }
-        let ownOutput = ["fleet", "api", "events", "run", "wait", "capture", "send", "send-key", "sessions", "describe", "label", "resolve"]
+        let ownOutput = ["policy", "fleet", "api", "events", "run", "wait", "capture", "send", "send-key", "sessions", "describe", "label", "resolve"]
         var args = Array(arguments.dropFirst())
         let beforeSeparator = args.prefix { $0 != "--" }
         if beforeSeparator.contains("--help") || beforeSeparator.contains("-h") {
@@ -279,24 +279,7 @@ struct DroneCLI {
         case "secrets":
             let secretsCommand = try parseUsage { try DroneSecretsCommand.parse(tail) }
             try runSecretsCommand(secretsCommand)
-        case "policy":
-            let options = tail.first == "check" ? Array(tail.dropFirst()) : tail
-            guard options.isEmpty || options == ["--json"] else { throw DroneCLIUsageError.unexpectedArguments }
-            let policy = DevicePolicy.load(.drone)
-            if options == ["--json"] {
-                let encoder = JSONEncoder()
-                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-                encoder.keyEncodingStrategy = .convertToSnakeCase
-                print(String(decoding: try encoder.encode(policy), as: UTF8.self))
-            } else {
-                for store in policy.stores { print("\(store.health.rawValue)  \(store.source) (\(store.scope))") }
-                for (key, feature) in policy.features.sorted(by: { $0.key < $1.key }) {
-                    let detail = feature.allowed ? "allowed" : "locked by " + feature.lockedBy.joined(separator: ", ")
-                    print("\(key)  \(detail)")
-                }
-                if !policy.managedBy.isEmpty { print("Managed by " + policy.managedBy.joined(separator: ", ")) }
-            }
-            if policy.isUntrusted { throw DroneCLIError("Device policy is untrusted", exitCode: 1) }
+        case "policy": try runPolicy(tail)
         case "doctor":
             let options = try parseUsage { try DroneDoctorOptions.parse(tail) }
             try runDoctorCommand(options: options, launchd: launchd)
@@ -398,6 +381,27 @@ struct DroneCLI {
             print("active_job_id=\(activeJobId)")
         }
         print("drain_requested=false")
+    }
+
+    private func runPolicy(_ arguments: [String]) throws {
+        if arguments == ["--help"] { print("drone policy [check] [--json] [-q]"); return }
+        let options = arguments.filter { !["--json", "--quiet", "-q"].contains($0) }
+        guard options.isEmpty || options == ["check"] else { throw DroneCLIUsageError.unexpectedArguments }
+        let policy = DevicePolicy.load(.drone)
+        if arguments.contains("--json") {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            encoder.keyEncodingStrategy = .convertToSnakeCase
+            Swift.print(String(decoding: try encoder.encode(policy), as: UTF8.self))
+        } else if !arguments.contains("--quiet") && !arguments.contains("-q") {
+            for store in policy.stores { print("\(store.health.rawValue)  \(store.source) (\(store.scope))") }
+            for (key, feature) in policy.features.sorted(by: { $0.key < $1.key }) {
+                let detail = feature.allowed ? "allowed" : "locked by " + feature.lockedBy.joined(separator: ", ")
+                print("\(key)  \(detail)")
+            }
+            if !policy.managedBy.isEmpty { print("Managed by " + policy.managedBy.joined(separator: ", ")) }
+        }
+        if policy.isUntrusted { throw DroneCLIExit(code: 1) }
     }
 
     private func runDoctorCommand(options: DroneDoctorOptions, launchd: DroneLaunchd) throws {
