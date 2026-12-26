@@ -7,6 +7,7 @@ enum DroneProtocol {
     static let terminalV2Capability = "terminal.v2"
     static let fleetCapability = "fleet.v1"
     static let eventsCapability = "events.v1"
+    static let rekeyCapability = "rekey.v1"
     static let muxCapability = "mux.v1"
     static let sessionResumeCapability = "sessionResume.v1"
     static let keepaliveCapability = "keepalive.v1"
@@ -31,6 +32,7 @@ enum DroneProtocol {
         keepaliveCapability,
         sessionResumeCapability,
         muxCapability,
+        rekeyCapability,
         eventsCapability,
         "flow.v1",
         "binary.v2",

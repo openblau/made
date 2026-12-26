@@ -34,7 +34,8 @@ final class DronePendingInitiator {
                 receiveNonce: opened.keys.responderToInitiatorBaseNonce,
                 usesBinaryFraming: usesBinary,
                 usesBinaryControl: offeredHello.capabilities.contains("binary.v2") && hello.capabilities.contains("binary.v2"),
-                usesMux: offeredHello.capabilities.contains(DroneProtocol.muxCapability) && hello.capabilities.contains(DroneProtocol.muxCapability)
+                usesMux: offeredHello.capabilities.contains(DroneProtocol.muxCapability) && hello.capabilities.contains(DroneProtocol.muxCapability),
+                rekeyDirection: offeredHello.capabilities.contains(DroneProtocol.rekeyCapability) && hello.capabilities.contains(DroneProtocol.rekeyCapability) ? .initiatorToResponder : nil
             ),
             hello
         )
@@ -141,7 +142,8 @@ enum DroneHandshake {
                 receiveNonce: responded.keys.initiatorToResponderBaseNonce,
                 usesBinaryFraming: negotiatedCapabilities.contains("binary.v1"),
                 usesBinaryControl: negotiatedCapabilities.contains("binary.v2"),
-                usesMux: negotiatedCapabilities.contains(DroneProtocol.muxCapability)
+                usesMux: negotiatedCapabilities.contains(DroneProtocol.muxCapability),
+                rekeyDirection: negotiatedCapabilities.contains(DroneProtocol.rekeyCapability) ? .responderToInitiator : nil
             ),
             responded.message,
             peerHello,
@@ -151,10 +153,33 @@ enum DroneHandshake {
 }
 
 struct DroneSecureChannel {
-    private let sendKey: SymmetricKey
-    private let sendNonce: BaseNonce
-    private let receiveKey: SymmetricKey
-    private let receiveNonce: BaseNonce
+    struct RekeyThresholds: Sendable {
+        var packets: UInt64 = 1 << 30
+        var bytes: UInt64 = 1 << 30
+        var age: Duration = .seconds(120)
+    }
+
+    private struct Epoch {
+        let key: SymmetricKey
+        let nonce: BaseNonce
+        let number: UInt64
+        let firstCounter: UInt64
+        var phase: UInt8 { UInt8(number & 1) }
+
+        func next(starting counter: UInt64, direction: CryptoCore.Direction) -> Self {
+            let next = CryptoCore.rekey(key: key, baseNonce: nonce, epoch: number + 1, direction: direction)
+            return Self(key: next.0, nonce: next.1, number: number + 1, firstCounter: counter)
+        }
+    }
+
+    private var sendingEpoch: Epoch
+    private var receivingEpoch: Epoch
+    private var previousEpoch: Epoch?
+    private let rekeyDirection: CryptoCore.Direction?
+    private var epochStarted = ContinuousClock.now
+    private var epochBytes: UInt64 = 0
+    var rekeyThresholds = RekeyThresholds()
+    private static let hardCounterLimit: UInt64 = 1 << 48
     private let coders = DroneProtocolCodec.LockedCoders()
     fileprivate let usesMux: Bool
     private let usesBinaryControl: Bool
@@ -169,12 +194,12 @@ struct DroneSecureChannel {
         receiveNonce: BaseNonce,
         usesBinaryFraming: Bool = false,
         usesBinaryControl: Bool = false,
-        usesMux: Bool = false
+        usesMux: Bool = false,
+        rekeyDirection: CryptoCore.Direction? = nil
     ) {
-        self.sendKey = sendKey
-        self.sendNonce = sendNonce
-        self.receiveKey = receiveKey
-        self.receiveNonce = receiveNonce
+        sendingEpoch = Epoch(key: sendKey, nonce: sendNonce, number: 0, firstCounter: 0)
+        receivingEpoch = Epoch(key: receiveKey, nonce: receiveNonce, number: 0, firstCounter: 0)
+        self.rekeyDirection = rekeyDirection
         self.usesBinaryControl = usesBinaryControl
         self.usesBinaryFraming = usesBinaryFraming
         self.usesMux = usesMux
@@ -189,17 +214,23 @@ struct DroneSecureChannel {
     }
 
     fileprivate mutating func sealPayload(_ plaintext: Data) throws -> Data {
-        guard outboundCounter != UInt64.max else { throw DroneProtocolError.rejectedRecord }
-        let packet = try PacketCodec.seal(
-            type: .reliableControl,
-            counter: outboundCounter,
-            plaintext: plaintext,
-            key: sendKey,
-            baseNonce: sendNonce
-        )
-        guard packet.count <= DroneLimits.maxFrameBytes else {
-            throw DroneProtocolError.messageTooLarge
+        guard plaintext.count <= DroneLimits.maxEnvelopeBytes else { throw DroneProtocolError.messageTooLarge }
+        guard outboundCounter < Self.hardCounterLimit else { throw DroneProtocolError.rejectedRecord }
+        let now = ContinuousClock.now
+        let shouldRotate = outboundCounter > sendingEpoch.firstCounter &&
+            (outboundCounter - sendingEpoch.firstCounter >= rekeyThresholds.packets ||
+             epochBytes + UInt64(plaintext.count) > rekeyThresholds.bytes || now - epochStarted >= rekeyThresholds.age)
+        let epoch = rekeyDirection.flatMap { shouldRotate ? sendingEpoch.next(starting: outboundCounter, direction: $0) : nil } ?? sendingEpoch
+        let changed = epoch.number != sendingEpoch.number
+        let phase = rekeyDirection.map { _ in PacketCodec.PhaseHeader(phase: epoch.phase, update: changed, counter: outboundCounter) }
+        let packet = try PacketCodec.seal(type: .reliableControl, counter: outboundCounter, plaintext: plaintext,
+                                          key: epoch.key, baseNonce: epoch.nonce, phaseHeader: phase)
+        if changed {
+            sendingEpoch = epoch
+            epochStarted = now
+            epochBytes = 0
         }
+        if rekeyDirection != nil { epochBytes += UInt64(plaintext.count) }
         outboundCounter += 1
         return packet
     }
@@ -216,11 +247,29 @@ struct DroneSecureChannel {
         guard packet.count <= DroneLimits.maxFrameBytes else {
             throw DroneProtocolError.messageTooLarge
         }
+        if let direction = rekeyDirection {
+            let header = try PacketCodec.PhaseHeader.parse(packet)
+            guard header.counter < Self.hardCounterLimit, replay.canAccept(header.counter) else { throw DroneProtocolError.rejectedRecord }
+            let epoch: Epoch
+            if header.update {
+                guard header.phase != receivingEpoch.phase, header.counter > receivingEpoch.firstCounter else { throw DroneProtocolError.rejectedRecord }
+                epoch = receivingEpoch.next(starting: header.counter, direction: direction.opposite)
+            } else if header.phase == receivingEpoch.phase && header.counter >= receivingEpoch.firstCounter {
+                epoch = receivingEpoch
+            } else if let previousEpoch, header.phase == previousEpoch.phase,
+                      header.counter >= previousEpoch.firstCounter && header.counter < receivingEpoch.firstCounter {
+                epoch = previousEpoch
+            } else { throw DroneProtocolError.rejectedRecord }
+            let plaintext = try PacketCodec.openParsed(packet, counter: header.counter, key: epoch.key, baseNonce: epoch.nonce)
+            guard replay.accept(header.counter) else { throw DroneProtocolError.rejectedRecord }
+            if header.update { previousEpoch = receivingEpoch; receivingEpoch = epoch }
+            return plaintext
+        }
         let header = try PacketCodec.parseHeader(packet)
-        guard header.type == .reliableControl, replay.canAccept(header.counter) else {
+        guard header.type == .reliableControl, header.counter < Self.hardCounterLimit, replay.canAccept(header.counter) else {
             throw DroneProtocolError.rejectedRecord
         }
-        let plaintext = try PacketCodec.openParsed(packet, counter: header.counter, key: receiveKey, baseNonce: receiveNonce)
+        let plaintext = try PacketCodec.openParsed(packet, counter: header.counter, key: receivingEpoch.key, baseNonce: receivingEpoch.nonce)
         guard replay.accept(header.counter) else { throw DroneProtocolError.rejectedRecord }
         return plaintext
     }

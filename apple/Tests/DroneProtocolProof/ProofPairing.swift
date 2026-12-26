@@ -10,7 +10,32 @@ private final class ProofPairingStorage: PairingSecretStoring {
 }
 
 enum ProofPairing {
+    private static func verifyRotatingRecords() throws {
+        let first = Curve25519.KeyAgreement.PrivateKey(), second = Curve25519.KeyAgreement.PrivateKey()
+        let hello = DroneHello(capabilities: ["terminal.v1", DroneProtocol.rekeyCapability])
+        let request = try DroneHandshake.start(localKey: first, pinnedWorkerKey: second.publicKey, hello: hello)
+        let response = try DroneHandshake.accept(localKey: second, pinnedControllerKey: first.publicKey, message: request.message, hello: hello)
+        var sender = try request.pending.receive(response.response).channel
+        var receiver = response.channel
+        sender.rekeyThresholds.packets = 2
+        receiver.rekeyThresholds.packets = 1
+        let heartbeat = DroneEnvelope(kind: .heartbeat)
+        let records = try (0..<6).map { _ in try sender.seal(heartbeat) }
+        guard records.allSatisfy({ $0.first == 2 }), try receiver.open(records[0]) == heartbeat else { throw ProofError.pairingProofFailed }
+        var corrupted = records[2]
+        corrupted[corrupted.index(before: corrupted.endIndex)] ^= 1
+        guard (try? receiver.open(corrupted)) == nil,
+              try receiver.open(records[2]) == heartbeat, try receiver.open(records[1]) == heartbeat,
+              (try? receiver.open(records[1])) == nil, try receiver.open(records[4]) == heartbeat,
+              try receiver.open(records[3]) == heartbeat, try receiver.open(records[5]) == heartbeat else { throw ProofError.pairingProofFailed }
+        for _ in 0..<4 {
+            guard try sender.open(receiver.seal(heartbeat)) == heartbeat else { throw ProofError.pairingProofFailed }
+        }
+        print("Transport rekey proof passed in both directions, including one-epoch delayed delivery and duplicate rejection.")
+    }
+
     static func run() throws {
+        try verifyRotatingRecords()
         let storage = ProofPairingStorage()
         let identity = DroneIdentityStore(role: .controller, storage: storage)
         let pairings = DronePairingStore(role: .controller, storage: storage)
