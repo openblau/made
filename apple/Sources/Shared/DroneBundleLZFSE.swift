@@ -6,6 +6,8 @@ enum DroneBundleLZFSE {
     /// The caller maps the input file. Only one output buffer is allocated regardless of bundle size.
     static func transform(_ input: Data, writingTo url: URL, encode: Bool, maximumBytes: Int) throws {
         guard !input.isEmpty, maximumBytes > 0 else { throw DroneGitBundleSyncError.invalidBundleHeader }
+        // Compression can signal END on finalized input without the LZFSE end-of-stream block.
+        if !encode, !input.suffix(4).elementsEqual("bvx$".utf8) { throw DroneGitBundleSyncError.corruptBundle }
         let fd = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
