@@ -123,16 +123,20 @@ public enum CopilotSync {
         public let title: String
         /// Working directory, URL or file path, depending on the kind.
         public let detail: String?
+        public let droneName: String?
+        public let droneStatus: String?
         public let isCollapsed: Bool
         /// Share of the workspace along its axis, 0...1.
         public let sizeFraction: Double?
 
         public init(id: UUID, kind: PaneKind, title: String, detail: String? = nil,
-                    isCollapsed: Bool = false, sizeFraction: Double? = nil) {
+                    isCollapsed: Bool = false, sizeFraction: Double? = nil, droneName: String? = nil, droneStatus: String? = nil) {
             self.id = id
             self.kind = kind
             self.title = CopilotSync.text(title)
             self.detail = CopilotSync.optionalText(detail, max: CopilotSync.maxDetailLength)
+            self.droneName = CopilotSync.optionalText(droneName, max: 80)
+            self.droneStatus = CopilotSync.optionalText(droneStatus, max: 160)
             self.isCollapsed = isCollapsed
             self.sizeFraction = CopilotSync.fraction(sizeFraction)
         }
@@ -140,6 +144,7 @@ public enum CopilotSync {
         var isWithinBounds: Bool {
             CopilotSync.isValidText(title)
                 && CopilotSync.isValidOptionalText(detail, max: CopilotSync.maxDetailLength)
+                && CopilotSync.isValidOptionalText(droneName, max: 80) && CopilotSync.isValidOptionalText(droneStatus, max: 160)
                 && CopilotSync.isValidFraction(sizeFraction)
         }
     }
@@ -232,13 +237,18 @@ public enum CopilotSync {
         public let agentName: String
         public let state: JobState
         public let blocker: String?
+        public let droneName: String?
+        public let failed: Bool?
+        public let harvestReady: Bool?
         /// Seconds since 1970 when the job entered `state`.
         public let since: Double
 
         public var id: UUID { paneID }
-        public var needsAttention: Bool { state == .completed || blocker != nil }
+        public var needsAttention: Bool { state == .completed || failed == true || harvestReady == true || blocker != nil }
         public var statusText: String {
-            switch state {
+            if failed == true { return blocker ?? "Failed" }
+            if harvestReady == true { return "Harvest ready" }
+            return switch state {
             case .waiting: blocker ?? "Ready for input"
             case .working: "Working"
             case .completed: "Finished"
@@ -246,19 +256,22 @@ public enum CopilotSync {
         }
 
         public init(paneID: UUID, workspaceID: UUID, title: String, agentName: String,
-                    state: JobState, blocker: String? = nil, since: Double) {
+                    state: JobState, blocker: String? = nil, since: Double, droneName: String? = nil, failed: Bool? = nil, harvestReady: Bool? = nil) {
             self.paneID = paneID
             self.workspaceID = workspaceID
             self.title = CopilotSync.text(title)
             self.agentName = CopilotSync.text(agentName)
             self.state = state
+            self.droneName = CopilotSync.optionalText(droneName, max: 80)
+            self.failed = failed
+            self.harvestReady = harvestReady
             self.blocker = CopilotSync.optionalText(blocker)
             self.since = CopilotSync.epoch(since)
         }
 
         var isWithinBounds: Bool {
             CopilotSync.isValidText(title)
-                && CopilotSync.isValidText(agentName)
+                && CopilotSync.isValidText(agentName) && CopilotSync.isValidOptionalText(droneName, max: 80)
                 && CopilotSync.isValidOptionalText(blocker)
                 && CopilotSync.isValidEpoch(since)
         }
@@ -307,7 +320,7 @@ public enum CopilotSync {
                               hasRepository: workspace.hasRepository, axis: workspace.axis,
                               panes: workspace.panes.prefix(CopilotSync.maxPanesPerWorkspace).map {
                                   Pane(id: $0.id, kind: $0.kind, title: $0.title, detail: $0.detail,
-                                       isCollapsed: $0.isCollapsed, sizeFraction: $0.sizeFraction)
+                                       isCollapsed: $0.isCollapsed, sizeFraction: $0.sizeFraction, droneName: $0.droneName, droneStatus: $0.droneStatus)
                               }, selectedPaneID: workspace.selectedPaneID)
                 },
                 sidebar: sidebar.prefix(CopilotSync.maxWorkspaces + CopilotSync.maxGroups).map { item in
@@ -316,7 +329,7 @@ public enum CopilotSync {
                 },
                 jobs: jobs.prefix(CopilotSync.maxJobs).map {
                     Job(paneID: $0.paneID, workspaceID: $0.workspaceID, title: $0.title, agentName: $0.agentName,
-                        state: $0.state, blocker: $0.blocker, since: $0.since)
+                        state: $0.state, blocker: $0.blocker, since: $0.since, droneName: $0.droneName, failed: $0.failed, harvestReady: $0.harvestReady)
                 },
                 cockpitWorkspaceID: cockpitWorkspaceID
             )

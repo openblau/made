@@ -311,7 +311,7 @@ final class CopilotReplicaPublisher {
             }
         }
         let jobReplicas = jobs.compactMap { job -> CopilotSync.Job? in
-            guard known.contains(job.workspaceID) else { return nil }
+            guard known.contains(job.workspaceID) || job.fleetWorkspace != nil else { return nil }
             let state: CopilotSync.JobState = switch job.state {
             case .waiting, .idle, .failed: .waiting
             case .working: .working
@@ -324,7 +324,7 @@ final class CopilotReplicaPublisher {
                 agentName: job.agentName,
                 state: state,
                 blocker: job.blocker,
-                since: job.since.timeIntervalSince1970
+                since: job.since.timeIntervalSince1970, droneName: job.droneName, failed: job.state == .failed ? true : nil, harvestReady: job.harvestReady ? true : nil
             )
         }
         return (replicas, sidebar, jobReplicas)
@@ -338,10 +338,11 @@ final class CopilotReplicaPublisher {
         case .editor: pane.editorState?.filePath
         default: nil
         }
+        let origin = WalkiePaneSnapshotBuilder.droneOrigin(for: pane)
         return CopilotSync.Pane(
             id: pane.id, kind: kind, title: pane.isChoosingMode ? "New Tab" : pane.displayTitle,
             detail: pane.isChoosingMode ? nil : detail,
-            isCollapsed: pane.isCollapsed, sizeFraction: pane.sizeFraction > 0 ? pane.sizeFraction : nil
+            isCollapsed: pane.isCollapsed, sizeFraction: pane.sizeFraction > 0 ? pane.sizeFraction : nil, droneName: origin?.name, droneStatus: origin?.status
         )
     }
 

@@ -204,7 +204,7 @@ final class CopilotSidebarViewController: UIViewController, UICollectionViewDele
             guard let job = store.job(forPane: paneID) else { break }
             content.text = job.title
             let workspace = store.workspace(job.workspaceID)?.name ?? "Workspace"
-            content.secondaryText = "\(workspace) · \(job.agentName) · \(job.statusText)"
+            content.secondaryText = [workspace, job.droneName, job.agentName, job.statusText].compactMap { $0 }.joined(separator: " · ")
             content.secondaryTextProperties.color = .secondaryLabel
             content.image = UIImage(systemName: Self.symbol(for: job))
             content.imageProperties.tintColor = Self.tint(for: job)

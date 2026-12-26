@@ -120,6 +120,7 @@ enum WalkiePaneSnapshotBuilder {
                 kind: pane.kind.walkieKind,
                 subtitle: meta.subtitle,
                 statusText: meta.statusText,
+                droneName: meta.droneName, droneStatus: meta.droneStatus,
                 isActive: meta.isActive,
                 badgeCount: pane.activityBadgeCount + meta.extraBadges
             )
@@ -190,6 +191,8 @@ enum WalkiePaneSnapshotBuilder {
         var isActive = false
         var extraBadges = 0
         var agentName: String?
+        var droneName: String?
+        var droneStatus: String?
     }
 
     private static func numberedTitles(for panes: [Pane]) -> [String] {
@@ -204,9 +207,35 @@ enum WalkiePaneSnapshotBuilder {
         }
     }
 
+    static func droneOrigin(for pane: Pane) -> (name: String, status: String, active: Bool, agent: String?)? {
+        guard pane.kind == .terminal, let id = pane.terminalDestination.droneID else { return nil }
+        let host = DashboardBound.string(stripANSIEscapes(pane.terminalDestination.droneName ?? "Drone"), max: 80)
+        let state = DroneStore.shared.states[id]
+        if state?.isConnected == true,
+           let report = TerminalSessionProvider.shared.existingSession(for: pane)?.runtimeSnapshot()?.programStatus,
+           let aggregate = report.aggregate, let record = report.records.first(where: { $0.state == aggregate }) {
+            let text = DashboardBound.string(stripANSIEscapes(record.message ?? aggregate.rawValue.capitalized), max: 160)
+            let agent = (record.app ?? record.title).map { DashboardBound.string(stripANSIEscapes($0), max: 80) }
+            return (host, text, aggregate == .working, agent)
+        }
+        let status: String = switch state {
+        case .connected: "Connected"
+        case .paused: "Paused"
+        case .connecting, .busy: "Connecting"
+        case .pairing, .unauthorized: "Needs approval"
+        case .incompatible: "Incompatible"
+        default: "Offline"
+        }
+        return (host, status, false, nil)
+    }
+
     private static func paneMetadata(for pane: Pane) -> PaneMetadata {
         switch pane.kind {
         case .terminal:
+            if let origin = droneOrigin(for: pane) {
+                return PaneMetadata(subtitle: origin.agent ?? origin.name, statusText: origin.status, isActive: origin.active,
+                                    agentName: origin.agent, droneName: origin.name, droneStatus: origin.status)
+            }
             if let liveAgent = pane.liveShellAgentStatus() {
                 let active = liveAgent.activity == .running
                 return PaneMetadata(
@@ -215,10 +244,6 @@ enum WalkiePaneSnapshotBuilder {
                     isActive: active,
                     agentName: liveAgent.agent.displayName
                 )
-            }
-            if pane.terminalDestination.kind == .drone {
-                let host = pane.terminalDestination.droneName ?? "Drone"
-                return PaneMetadata(subtitle: host, statusText: "Remote shell", isActive: false)
             }
             let runtime = PersistentTerminalSession.paneRuntime(sessionName: pane.persistentSessionName)
             let command = runtime?.currentCommand
@@ -344,6 +369,7 @@ enum WalkiePaneSnapshotBuilder {
                 systemImageName: pane.kind.systemImageName,
                 subtitle: meta.subtitle,
                 statusText: meta.statusText,
+                droneName: meta.droneName, droneStatus: meta.droneStatus,
                 isActive: meta.isActive,
                 badgeCount: pane.activityBadgeCount,
                 terminalText: terminalText,
@@ -361,6 +387,7 @@ enum WalkiePaneSnapshotBuilder {
                 systemImageName: pane.kind.systemImageName,
                 subtitle: meta.subtitle,
                 statusText: meta.statusText,
+                droneName: meta.droneName, droneStatus: meta.droneStatus,
                 isActive: meta.isActive,
                 badgeCount: meta.extraBadges,
                 location: shortenedPath(session?.workingDirectory ?? pane.currentDirectory),
@@ -380,6 +407,7 @@ enum WalkiePaneSnapshotBuilder {
                 systemImageName: pane.kind.systemImageName,
                 subtitle: pageTitle?.isEmpty == false ? boundedInline(pageTitle!, limit: 120) : meta.subtitle,
                 statusText: meta.statusText,
+                droneName: meta.droneName, droneStatus: meta.droneStatus,
                 isActive: meta.isActive,
                 urlString: urlText?.isEmpty == false ? urlText : nil,
                 loadProgress: state?.isLoading == true ? state?.estimatedProgress : nil
@@ -395,6 +423,7 @@ enum WalkiePaneSnapshotBuilder {
                 systemImageName: pane.kind.systemImageName,
                 subtitle: meta.subtitle,
                 statusText: meta.statusText,
+                droneName: meta.droneName, droneStatus: meta.droneStatus,
                 isActive: false,
                 location: shortenedPath(path),
                 editorText: preview
@@ -408,6 +437,7 @@ enum WalkiePaneSnapshotBuilder {
                 systemImageName: pane.kind.systemImageName,
                 subtitle: meta.subtitle,
                 statusText: meta.statusText,
+                droneName: meta.droneName, droneStatus: meta.droneStatus,
                 isActive: meta.isActive
             )
         }

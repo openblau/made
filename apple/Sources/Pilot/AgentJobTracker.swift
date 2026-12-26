@@ -36,6 +36,8 @@ struct AgentJobObservation: Equatable, Sendable {
     let signal: Signal
     var progress: Double? = nil
     var fleetWorkspace: String? = nil
+    var droneName: String? = nil
+    var harvestReady = false
 }
 
 struct AgentJob: Equatable, Identifiable, Sendable {
@@ -51,6 +53,8 @@ struct AgentJob: Equatable, Identifiable, Sendable {
     var since: Date
     var progress: Double? = nil
     var fleetWorkspace: String? = nil
+    var droneName: String? = nil
+    var harvestReady = false
 
     var id: UUID { paneID }
     /// Counted on the Inbox switcher: blocked on the user, or finished unseen.
@@ -109,7 +113,8 @@ struct AgentJobLedger {
             let nextJob = AgentJob(
                 paneID: observation.paneID, workspaceID: observation.workspaceID, title: observation.title,
                 agentName: observation.agentName, state: state, blocker: blocker,
-                since: unchanged ? previous?.since ?? now : now, progress: state == .working ? observation.progress : nil, fleetWorkspace: observation.fleetWorkspace
+                since: unchanged ? previous?.since ?? now : now, progress: state == .working ? observation.progress : nil, fleetWorkspace: observation.fleetWorkspace,
+                droneName: observation.droneName, harvestReady: observation.harvestReady
             )
             if previous != nextJob { isDirty = true }
             let finishedSignal = observation.signal == .finished
@@ -238,7 +243,7 @@ final class AgentJobTracker {
                     }
                     result.append(AgentJobObservation(paneID: pane.id, workspaceID: workspace.id, title: pane.displayTitle,
                         agentName: record.app ?? record.title ?? "Terminal", signal: reading,
-                        progress: record.progress.map { Double($0) / 100 }))
+                        progress: record.progress.map { Double($0) / 100 }, droneName: pane.terminalDestination.droneName))
                     continue
                 }
                 guard let status = pane.liveShellAgentStatus() else { continue }

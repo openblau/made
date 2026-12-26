@@ -30,6 +30,8 @@ struct TabSummary: Identifiable, Codable, Sendable, Hashable {
     var systemImageName: String
     var kind: WalkiePaneKind?
     var subtitle: String?
+    var droneName: String?
+    var droneStatus: String?
     var statusText: String?
     var isActive: Bool
     var badgeCount: Int
@@ -41,6 +43,7 @@ struct TabSummary: Identifiable, Codable, Sendable, Hashable {
         kind: WalkiePaneKind? = nil,
         subtitle: String? = nil,
         statusText: String? = nil,
+        droneName: String? = nil, droneStatus: String? = nil,
         isActive: Bool = false,
         badgeCount: Int = 0
     ) {
@@ -50,6 +53,8 @@ struct TabSummary: Identifiable, Codable, Sendable, Hashable {
         self.kind = kind
         self.subtitle = subtitle
         self.statusText = statusText
+        self.droneName = droneName
+        self.droneStatus = droneStatus
         self.isActive = isActive
         self.badgeCount = badgeCount
     }
@@ -60,6 +65,8 @@ struct TabSummary: Identifiable, Codable, Sendable, Hashable {
         title = try container.decode(String.self, forKey: .title)
         systemImageName = try container.decode(String.self, forKey: .systemImageName)
         kind = try container.decodeIfPresent(WalkiePaneKind.self, forKey: .kind)
+        droneName = try container.decodeIfPresent(String.self, forKey: .droneName)
+        droneStatus = try container.decodeIfPresent(String.self, forKey: .droneStatus)
         subtitle = try container.decodeIfPresent(String.self, forKey: .subtitle)
         statusText = try container.decodeIfPresent(String.self, forKey: .statusText)
         isActive = try container.decodeIfPresent(Bool.self, forKey: .isActive) ?? false
@@ -109,6 +116,8 @@ struct PaneSnapshot: Identifiable, Codable, Sendable, Hashable {
     var title: String
     var systemImageName: String
     var subtitle: String?
+    var droneName: String?
+    var droneStatus: String?
     var statusText: String?
     var isActive: Bool
     var badgeCount: Int
@@ -128,6 +137,7 @@ struct PaneSnapshot: Identifiable, Codable, Sendable, Hashable {
         systemImageName: String,
         subtitle: String? = nil,
         statusText: String? = nil,
+        droneName: String? = nil, droneStatus: String? = nil,
         isActive: Bool = false,
         badgeCount: Int = 0,
         terminalText: String? = nil,
@@ -145,6 +155,8 @@ struct PaneSnapshot: Identifiable, Codable, Sendable, Hashable {
         self.systemImageName = systemImageName
         self.subtitle = subtitle
         self.statusText = statusText
+        self.droneName = droneName
+        self.droneStatus = droneStatus
         self.isActive = isActive
         self.badgeCount = badgeCount
         self.terminalText = terminalText

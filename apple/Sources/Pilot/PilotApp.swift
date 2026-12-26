@@ -262,7 +262,8 @@ final class PilotApp {
             default: .working
             }
             result.append(AgentJobObservation(paneID: job.id, workspaceID: workspace?.id ?? DroneEnvironmentPolicy.workspaceUUID(job.workspaceKey),
-                title: job.title, agentName: job.harvestReady ? "Harvest ready" : "Drone", signal: state, fleetWorkspace: job.directory.lastPathComponent))
+                title: job.title, agentName: job.harvestReady ? "Harvest ready" : "Drone", signal: state, fleetWorkspace: job.directory.lastPathComponent,
+                droneName: droneStore.records.first { $0.id == job.droneID }?.name, harvestReady: job.harvestReady))
             included.insert(job.id)
         }
         for artifact in droneStore.availableHarvests.values {
@@ -270,7 +271,8 @@ final class PilotApp {
             guard included.insert(id).inserted else { continue }
             let workspace = workspaceByKey[artifact.workspaceId.lowercased()]
             result.append(AgentJobObservation(paneID: id, workspaceID: workspace?.id ?? DroneEnvironmentPolicy.workspaceUUID(artifact.workspaceId),
-                title: "Harvest ready", agentName: "Drone", signal: .finished, fleetWorkspace: workspace?.name ?? artifact.workspaceId))
+                title: "Harvest ready", agentName: "Drone", signal: .finished, fleetWorkspace: workspace?.name ?? artifact.workspaceId,
+                droneName: droneStore.records.first { $0.id == droneStore.harvestOrigins[artifact.jobId] }?.name, harvestReady: true))
         }
         return result
     }
