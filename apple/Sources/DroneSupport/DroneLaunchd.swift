@@ -6,6 +6,13 @@ protocol DroneLaunchdManaging {
     var isLoaded: Bool { get throws }
     func bootstrap() throws
     func stop() throws
+    func handoffPID(for plist: Data) throws -> Int32?
+    func restartKeepingSockets(previousPID: Int32) throws
+}
+
+extension DroneLaunchdManaging {
+    func handoffPID(for plist: Data) throws -> Int32? { nil }
+    func restartKeepingSockets(previousPID: Int32) throws { throw DroneWorkerError.launchdUnavailable }
 }
 
 struct DroneLaunchd: DroneLaunchdManaging {
@@ -68,6 +75,26 @@ struct DroneLaunchd: DroneLaunchdManaging {
         try? FileManager.default.removeItem(at: paths.controlSocket)
     }
 
+    func handoffPID(for plist: Data) throws -> Int32? {
+        guard let old = try? Data(contentsOf: paths.launchAgent),
+              let proposed = try PropertyListSerialization.propertyList(from: plist, format: nil) as? NSDictionary,
+              let installed = try PropertyListSerialization.propertyList(from: old, format: nil) as? NSDictionary,
+              proposed == installed, let status = try? DroneControlClient(paths: paths, timeout: 2).status(),
+              status.socketActivated == true else { return nil }
+        return status.processIdentifier
+    }
+
+    func restartKeepingSockets(previousPID: Int32) throws {
+        guard try runLaunchd(["kill", "SIGUSR1", service]) == 0 else { throw DroneWorkerError.launchdUnavailable }
+        let deadline = ContinuousClock.now + .seconds(30)
+        while ContinuousClock.now < deadline {
+            if let status = try? DroneControlClient(paths: paths, timeout: 1).status(), status.processIdentifier != previousPID,
+               status.socketActivated == true, !status.executionEnabled || status.workerHealth?.listenerReady == true { return }
+            usleep(100_000)
+        }
+        throw DroneWorkerError.processTimedOut
+    }
+
     func restart() throws {
         guard FileManager.default.fileExists(atPath: paths.launchAgent.path) else {
             throw DroneWorkerError.notInstalled
@@ -115,7 +142,8 @@ struct DroneInstaller {
             try DroneFileSystem.setMode(0o755, for: release.appendingPathComponent("droned"))
             let plist = try DroneLaunchAgent.encode(paths: paths)
 
-            try launchd.stop()
+            let handoff = try previous.wasLoaded ? launchd.handoffPID(for: plist) : nil
+            if handoff == nil { try launchd.stop() }
             stoppedPrevious = true
             try configuration?.save(to: paths)
             try DroneFileSystem.replaceSymbolicLink(
@@ -123,7 +151,7 @@ struct DroneInstaller {
                 at: paths.current
             )
             try DroneFileSystem.writeAtomically(plist, to: paths.launchAgent, mode: 0o644)
-            try launchd.bootstrap()
+            if let handoff { try launchd.restartKeepingSockets(previousPID: handoff) } else { try launchd.bootstrap() }
             pruneReleases()
         } catch {
             let installationError = error
@@ -219,9 +247,14 @@ enum DroneLaunchAgent {
             "StandardOutPath": "/dev/null",
             "StandardErrorPath": crashLogURL(paths: paths).path,
         ]
-        if !paths.daemonEnvironment.isEmpty {
-            propertyList["EnvironmentVariables"] = paths.daemonEnvironment
+        var environment = paths.daemonEnvironment
+        environment["BLAU_DRONE_SOCKET_ACTIVATION"] = "1"
+        propertyList["EnvironmentVariables"] = environment
+        var sockets: [String: Any] = ["DroneControl": ["SockPathName": paths.controlSocket.path, "SockPathMode": 0o600, "SockType": "stream"]]
+        if paths.workspace != nil {
+            sockets["DroneLAN"] = ["SockServiceName": String(paths.listenPort ?? paths.defaultActivatedPort()), "SockType": "stream"]
         }
+        propertyList["Sockets"] = sockets
         return propertyList
     }
 

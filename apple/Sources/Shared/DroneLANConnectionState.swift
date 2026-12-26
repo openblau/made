@@ -394,6 +394,16 @@ extension DroneLANTransport.ConnectionState {
 }
 
 extension DroneLANTransport {
+    static func makeWorkerListener(parameters: NWParameters, port: UInt16) throws -> NWListener {
+        #if os(macOS)
+        if ProcessInfo.processInfo.environment["BLAU_DRONE_SOCKET_ACTIVATION"] == "1" {
+            guard let listener = NWListener(launchd: "DroneLAN", using: parameters) else { throw NWError.posix(.EINVAL) }
+            return listener
+        }
+        #endif
+        return try NWListener(using: parameters, on: .init(integerLiteral: port))
+    }
+
     static let serviceType = "_blau-drone._tcp"
     static let maxConcurrentRaceAttemptsPerPeer = 2
     static let defaultConnectTimeout: TimeInterval = DroneTransportDefaults.defaultConnectTimeout

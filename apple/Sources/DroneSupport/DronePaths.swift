@@ -792,3 +792,23 @@ extension DronePaths {
         for file in disposable { try FileManager.default.removeItem(at: file) }
     }
 }
+
+extension DronePaths {
+    func defaultActivatedPort() -> UInt16 {
+        if let installed = NSDictionary(contentsOf: launchAgent),
+           let sockets = installed["Sockets"] as? [String: [String: Any]],
+           let value = sockets["DroneLAN"]?["SockServiceName"] as? String, let port = UInt16(value) { return port }
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return 0 }
+        defer { _ = Darwin.close(fd) }
+        let port: UInt16 = 9443
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_port = port.bigEndian
+        let available = withUnsafePointer(to: &address) { value in
+            value.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0 }
+        }
+        return available ? port : 0
+    }
+}

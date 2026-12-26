@@ -22,8 +22,9 @@ enum DroneDaemonMain {
                 let requested = try paths.consumeNoRestoreRequest()
                 let daemon = try DroneDaemon(paths: paths, restore: options.isEmpty && !requested)
                 try daemon.run()
+                if daemon.relaunchRequested { throw DroneRelaunch.requested }
             }
-        } catch {
+        } catch DroneRelaunch.requested { exit(75) } catch {
             FileHandle.standardError.write(Data("droned: startup failed\n".utf8))
             exit(1)
         }
@@ -32,7 +33,11 @@ enum DroneDaemonMain {
 
 #endif
 
+private enum DroneRelaunch: Error { case requested }
+
 final class DroneDaemon {
+    private(set) var relaunchRequested = false
+    private var socketActivated = false
     private let paths: DronePaths
     private let reloader: DroneConfigurationReloader
     private let temporaryExecution: URL?
@@ -143,6 +148,39 @@ final class DroneDaemon {
     private let eventBus: DroneEventBus
 
     func startControlListener() throws {
+        if ProcessInfo.processInfo.environment["BLAU_DRONE_SOCKET_ACTIVATION"] == "1" {
+            listener = try Self.activateControlSocket(paths: paths)
+            socketActivated = true
+        } else {
+            try bindControlSocket()
+        }
+        let source = DispatchSource.makeReadSource(fileDescriptor: listener, queue: .main)
+        source.setEventHandler { [weak self] in self?.acceptConnection() }
+        source.setCancelHandler { [listener] in _ = Darwin.close(listener) }
+        acceptSource = source
+        source.resume()
+    }
+
+    private static func activateControlSocket(paths: DronePaths) throws -> Int32 {
+        var info = stat()
+        guard lstat(paths.controlSocket.path, &info) == 0, info.st_uid == getuid(), info.st_mode & S_IFMT == S_IFSOCK,
+              info.st_mode & 0o077 == 0 else { throw DroneWorkerError.unsafeFile }
+        return try withUnsafeTemporaryAllocation(of: UnsafeMutablePointer<Int32>.self, capacity: 1) { storage in
+            var count = 0
+            guard let slots = storage.baseAddress, launch_activate_socket("DroneControl", slots, &count) == 0 else { throw DroneWorkerError.launchdUnavailable }
+            let descriptors = storage[0]
+            defer { free(descriptors) }
+            guard count == 1 else {
+                for i in 0..<count { _ = Darwin.close(descriptors[i]) }
+                throw DroneWorkerError.invalidInstallation
+            }
+            let fd = descriptors[0]
+            _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+            return fd
+        }
+    }
+
+    private func bindControlSocket() throws {
         if FileManager.default.fileExists(atPath: paths.controlSocket.path) {
             var info = stat()
             guard lstat(paths.controlSocket.path, &info) == 0,
@@ -164,12 +202,6 @@ final class DroneDaemon {
         guard bound == 0, chmod(paths.controlSocket.path, 0o600) == 0, listen(listener, 64) == 0 else {
             throw DroneWorkerError.operationFailed
         }
-
-        let source = DispatchSource.makeReadSource(fileDescriptor: listener, queue: .main)
-        source.setEventHandler { [weak self] in self?.acceptConnection() }
-        source.setCancelHandler { [listener] in _ = Darwin.close(listener) }
-        acceptSource = source
-        source.resume()
     }
 
     private func installSignalHandlers() {
@@ -182,10 +214,13 @@ final class DroneDaemon {
         }
         reload.resume()
         signalSources.append(reload)
-        for signalNumber in [SIGTERM, SIGINT] {
+        for signalNumber in [SIGTERM, SIGINT, SIGUSR1] {
             signal(signalNumber, SIG_IGN)
             let source = DispatchSource.makeSignalSource(signal: signalNumber, queue: .main)
-            source.setEventHandler { [weak self] in self?.shutDown() }
+            source.setEventHandler { [weak self] in
+                self?.relaunchRequested = signalNumber == SIGUSR1
+                self?.shutDown()
+            }
             source.resume()
             signalSources.append(source)
         }
@@ -215,7 +250,7 @@ final class DroneDaemon {
         }
 
         guard let channel = try? DroneControlChannel(client) else { _ = Darwin.close(client); return }
-        Task { [workerService, paths, log, machineGate, secretStore, eventBus, reloader] in
+        Task { [workerService, paths, log, machineGate, secretStore, eventBus, reloader, socketActivated] in
             defer { channel.stop() }
             var requestID: DroneJSON?
             do {
@@ -330,6 +365,7 @@ final class DroneDaemon {
                 }
                 let health = await workerService?.healthSnapshot(allowCachedProbe: request.command == "controllers")
                 var status = DroneControlResponse(paths: paths, workerHealth: health)
+                status.socketActivated = socketActivated
                 status.toolLease = lease
                 status.revokedSecretCount = revokedSecretCount
                 let machineSnapshot = await workerService?.machineStateSnapshot() ?? machineGate.snapshot()
@@ -528,7 +564,7 @@ final class DroneDaemon {
     func stopControlListener() {
         acceptSource?.cancel()
         acceptSource = nil
-        try? FileManager.default.removeItem(at: paths.controlSocket)
+        if !socketActivated { try? FileManager.default.removeItem(at: paths.controlSocket) }
     }
 
     private func shutDown() {
@@ -538,7 +574,7 @@ final class DroneDaemon {
         stopControlListener()
         signalSources.forEach { $0.cancel() }
         signalSources.removeAll()
-        try? FileManager.default.removeItem(at: paths.controlSocket)
+        if !socketActivated { try? FileManager.default.removeItem(at: paths.controlSocket) }
         Task { [workerService] in
             await workerService?.stop()
             RunLoop.main.perform {

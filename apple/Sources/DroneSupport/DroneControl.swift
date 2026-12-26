@@ -403,6 +403,7 @@ struct DroneControlResponse: Codable, Equatable, Sendable {
     let executionEnabled: Bool
     let workerHealth: DroneWorkerHealthSnapshot?
     var approvals: [DroneApprovalSummary]
+    var socketActivated: Bool?
     var controllers: [UUID]?
     var pairingProgress: [UUID: DronePairingProgress]?
     var activity: DroneActivitySummary?

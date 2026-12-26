@@ -1336,7 +1336,7 @@ private extension DroneLANTransport {
                 connectTimeout: connectTimeout,
                 allowLocalEndpointReuse: true
             )
-            let listener = try NWListener(using: params, on: .init(integerLiteral: port))
+            let listener = try Self.makeWorkerListener(parameters: params, port: port)
             if let bonjourInstanceID {
                 activeBonjourInstanceID = bonjourInstanceID
                 let initialMetadata = bonjourMetadata.withBoundPort(port > 0 ? port : bonjourMetadata.boundPort)
