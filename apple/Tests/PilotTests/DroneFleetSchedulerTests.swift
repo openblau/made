@@ -175,9 +175,9 @@ struct DroneThroughputBenchmarkTests {
         }
     }
 
-    @Test("Streaming probe defaults to 64 MB and verifies streaming SHA-256 and throughput round-trip")
+    @Test("Streaming probe defaults to a 16 MiB cap and verifies streaming SHA-256 and throughput round-trip")
     func streamingProbeDefaultSizeAndChecksumRoundTrip() async throws {
-        let expectedDefaultSize = 64 * 1_024 * 1_024
+        let expectedDefaultSize = 16 * 1_024 * 1_024
         #expect(DroneThroughputBenchmarker.defaultProbeByteCount == expectedDefaultSize)
         #expect(DroneThroughputBenchmarker().probeByteCount == expectedDefaultSize)
         #expect(DroneBenchmarkConstants.defaultTotalBytes == expectedDefaultSize)
@@ -286,6 +286,7 @@ struct DroneThroughputBenchmarkTests {
         }
         #expect(abs(envelopeResult.latencyMs - 20.0) < 0.0001)
         #expect(envelopeResult.linkClass == .tailnet)
+        #expect(envelopeResult.throughputMbps == 0)
         #expect(envelopeResult.recommendedBundleCompression == .zstd)
     }
 

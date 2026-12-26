@@ -46,7 +46,18 @@ extension DroneLANTransport {
         var usedPeerToPeer = false
         var phase: Phase
         var channel: DroneRecordProcessor?
+        var usesCredits = false
+        var outboundCredits = DroneStreamCreditWindow()
+        var inboundCredits = DroneStreamCreditWindow()
+        var waitingSends: [DroneSendReservation] = []
+        var queuedSendBytes = 0
+        var inFlightBulkBytes = 0
+        var sendWindow = 1_024 * 1_024
+        var drainRate: Double?
+        var drainStarted: ContinuousClock.Instant?
         var pendingSeals = 0
+        var heldInbound: ArraySlice<DroneEnvelope> = []
+        var heldEOF = false
         var decoder = DroneWire.StreamDecoder(maxBufferedBytes:
             DroneLimits.maxFrameBytes + DroneWire.headerSize + DroneLANTransport.receiveBatchBytes
         )
@@ -65,6 +76,26 @@ extension DroneLANTransport {
         var lastInboundRecord = ContinuousClock.now
         var viabilityDeadline: DispatchWorkItem?
         var closed = false
+
+        func startHeartbeat(on queue: DispatchQueue, controller: Bool, tick: @escaping @Sendable (DroneEnvelope?) -> Void) {
+            heartbeat?.cancel()
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.schedule(deadline: .now() + DroneLimits.heartbeatInterval, repeating: DroneLimits.heartbeatInterval)
+            timer.setEventHandler { [weak self] in
+                guard let self, !closed else { return }
+                if heldInbound.isEmpty, ContinuousClock.now - lastValidRecord >= .seconds(DroneLimits.heartbeatTimeout) {
+                    tick(nil)
+                } else if controller && supportsEcho {
+                    let id = UUID()
+                    pendingEcho = (id, .now)
+                    tick(DroneEnvelope(kind: .heartbeat, requestID: id))
+                } else {
+                    tick(DroneEnvelope(kind: .heartbeat))
+                }
+            }
+            heartbeat = timer
+            timer.resume()
+        }
 
         init(
             id: DroneConnectionID,
@@ -162,5 +193,202 @@ extension DroneLANTransport {
     }
     static func isValidBonjourInstance(_ value: String) -> Bool {
         (16 ... 64).contains(value.utf8.count) && value.utf8.allSatisfy { (48 ... 57).contains($0) || (65 ... 90).contains($0) || (97 ... 122).contains($0) || $0 == 45 || $0 == 95 }
+    }
+}
+
+/// Both peers account for application bytes. Credits are returned after the consumer accepts the envelope.
+struct DroneStreamCreditWindow {
+    static let connectionLimit = 8 * 1_024 * 1_024
+    static let streamLimit = 2 * 1_024 * 1_024
+    private var total = 0
+    private var streams: [UUID: Int] = [:]
+
+    func hasSpace(stream: UUID, bytes: Int) -> Bool {
+        bytes > 0 && bytes <= Self.connectionLimit - total && bytes <= Self.streamLimit - (streams[stream] ?? 0)
+    }
+
+    mutating func reserve(stream: UUID, bytes: Int) -> Bool {
+        guard hasSpace(stream: stream, bytes: bytes) else { return false }
+        streams[stream, default: 0] += bytes
+        total += bytes
+        return true
+    }
+
+    mutating func release(stream: UUID, bytes: Int) -> Bool {
+        guard let current = streams[stream], bytes > 0, bytes <= current else { return false }
+        if bytes == current { streams.removeValue(forKey: stream) } else { streams[stream] = current - bytes }
+        total -= bytes
+        return true
+    }
+}
+
+extension DroneEnvelope {
+    var creditCharge: (stream: UUID, bytes: Int)? {
+        guard let key = sessionID?.rawValue ?? requestID else { return nil }
+        let bytes: Int
+        switch body {
+        case .input(let input) where input.offset != nil: bytes = input.data.count
+        case .output(let output): bytes = output.data.count
+        case .toolOutput(let output): bytes = output.data.count
+        case .toolReadResult(let result): bytes = result.data.count
+        case .toolSync(let sync): bytes = sync.bundle.count
+        case .benchmarkProbe(let probe): bytes = probe.payload.count
+        default: return nil
+        }
+        return bytes > 0 ? (key, bytes) : nil
+    }
+}
+
+final class DroneSendReservation: @unchecked Sendable {
+    let id = UUID()
+    let envelope: DroneEnvelope
+    private let lock = NSLock()
+    private var result: Result<Void, Error>?
+    private var waiter: CheckedContinuation<Void, Error>?
+
+    init(_ envelope: DroneEnvelope) { self.envelope = envelope }
+
+    var isComplete: Bool { lock.withLock { result != nil } }
+
+    func observe(_ continuation: CheckedContinuation<Void, Error>) {
+        let completed = lock.withLock {
+            if result == nil { waiter = continuation }
+            return result
+        }
+        if let completed { continuation.resume(with: completed) }
+    }
+
+    func finish(_ completion: Result<Void, Error>) {
+        let continuation: CheckedContinuation<Void, Error>? = lock.withLock {
+            guard result == nil else { return nil }
+            result = completion
+            defer { waiter = nil }
+            return waiter
+        }
+        continuation?.resume(with: completion)
+    }
+}
+
+extension DroneLANTransport {
+    enum OutboundMode: Sendable {
+        case connect
+        case pair
+        case autoEnroll(Data)
+
+        var allowsUnpinnedPeer: Bool {
+            switch self {
+            case .connect: false
+            case .pair, .autoEnroll: true
+            }
+        }
+    }
+
+    func connect(
+        peerID: DronePeerID, host: String, port: UInt16,
+        connectionID: DroneConnectionID = DroneConnectionID(),
+        hello: DroneHello? = nil,
+        raceToken: UUID? = nil,
+        allowsUpgradeOfReadyConnection: Bool = false
+    ) {
+        begin(
+            id: connectionID,
+            peerID: peerID,
+            endpoint: .hostPort(host: NWEndpoint.Host(host), port: NWEndpoint.Port(integerLiteral: port)),
+            mode: .connect,
+            hello: hello,
+            raceToken: raceToken,
+            allowsUpgradeOfReadyConnection: allowsUpgradeOfReadyConnection
+        )
+    }
+
+    func connect(
+        peerID: DronePeerID, serviceName: String, type: String, domain: String,
+        connectionID: DroneConnectionID = DroneConnectionID(),
+        hello: DroneHello? = nil,
+        raceToken: UUID? = nil,
+        allowsUpgradeOfReadyConnection: Bool = false
+    ) {
+        begin(
+            id: connectionID,
+            peerID: peerID,
+            endpoint: .service(name: serviceName, type: type, domain: domain, interface: nil),
+            mode: .connect,
+            hello: hello,
+            raceToken: raceToken,
+            allowsUpgradeOfReadyConnection: allowsUpgradeOfReadyConnection
+        )
+    }
+
+    func pair(
+        peerID: DronePeerID, host: String, port: UInt16,
+        connectionID: DroneConnectionID = DroneConnectionID(),
+        hello: DroneHello? = nil
+    ) {
+        begin(
+            id: connectionID,
+            peerID: peerID,
+            endpoint: .hostPort(host: NWEndpoint.Host(host), port: NWEndpoint.Port(integerLiteral: port)),
+            mode: .pair,
+            hello: hello
+        )
+    }
+
+    func pair(
+        peerID: DronePeerID, serviceName: String, type: String, domain: String,
+        connectionID: DroneConnectionID = DroneConnectionID(),
+        hello: DroneHello? = nil
+    ) {
+        begin(
+            id: connectionID,
+            peerID: peerID,
+            endpoint: .service(name: serviceName, type: type, domain: domain, interface: nil),
+            mode: .pair,
+            hello: hello
+        )
+    }
+
+    func autoEnroll(
+        peerID: DronePeerID, host: String, port: UInt16,
+        enrollmentKey: Data,
+        connectionID: DroneConnectionID = DroneConnectionID(),
+        hello: DroneHello? = nil
+    ) {
+        begin(
+            id: connectionID,
+            peerID: peerID,
+            endpoint: .hostPort(host: NWEndpoint.Host(host), port: NWEndpoint.Port(integerLiteral: port)),
+            mode: .autoEnroll(enrollmentKey),
+            hello: hello
+        )
+    }
+
+    func autoEnroll(
+        peerID: DronePeerID, serviceName: String, type: String, domain: String,
+        enrollmentKey: Data,
+        connectionID: DroneConnectionID = DroneConnectionID(),
+        hello: DroneHello? = nil
+    ) {
+        begin(
+            id: connectionID,
+            peerID: peerID,
+            endpoint: .service(name: serviceName, type: type, domain: domain, interface: nil),
+            mode: .autoEnroll(enrollmentKey),
+            hello: hello
+        )
+    }
+}
+
+extension DroneLANTransport.ConnectionState {
+    func finishedSending(bytes: Int) {
+        inFlightBulkBytes -= bytes
+        if let start = drainStarted {
+            let interval = start.duration(to: .now).components
+            let seconds = Double(interval.seconds) + Double(interval.attoseconds) / 1e18
+            let rate = Double(bytes) / max(0.0001, seconds)
+            drainRate = drainRate.map { $0 * 0.8 + rate * 0.2 } ?? rate
+            let rtt = max(1, min(1_000, lastRTTMilliseconds ?? 5))
+            sendWindow = Int(max(524_288, min(8_388_608, (drainRate ?? rate) * rtt / 500)))
+        }
+        drainStarted = inFlightBulkBytes > 0 ? .now : nil
     }
 }
