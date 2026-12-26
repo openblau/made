@@ -16,7 +16,7 @@ final class PaneDroneBadge: NSView {
         label.lineBreakMode = .byTruncatingTail
         label.textColor = .labelColor
         label.setAccessibilityIdentifier("pane.drone")
-        let row = NSStackView(views: [icon, label])
+        let row = NSStackView(views: [label, icon])
         row.spacing = 3
         row.alignment = .centerY
         row.translatesAutoresizingMaskIntoConstraints = false
