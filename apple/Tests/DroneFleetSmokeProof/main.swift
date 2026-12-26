@@ -410,8 +410,9 @@ private enum FleetSyncSmokeSteps {
         let bootstrapper = DroneBootstrapper(paths: miniPaths, runner: runner, searchPaths: [mockBinDir.path])
 
         try expect(try bootstrapper.loadBootstrapRecord() == nil, step: step, "Expected no bootstrap record before setup")
+        let expectedBinaries = Set(DroneBootstrapManifest.entries.flatMap(\.binaryNames))
         let preDoctor = bootstrapper.runDoctorChecks()
-        try expect(!preDoctor.passed && preDoctor.missingBinaries.count == DroneBootstrapManifest.entries.count, step: step, "Expected failing pre-bootstrap doctor")
+        try expect(!preDoctor.passed && Set(preDoctor.missingBinaries.map(\.binary)) == expectedBinaries, step: step, "Expected failing pre-bootstrap doctor")
 
         let firstOutcome = try bootstrapper.bootstrapOnceIfNeeded()
         try expect(!firstOutcome.wasAlreadyBootstrapped, step: step, "First bootstrap must run brew bundle")
@@ -439,7 +440,7 @@ private enum FleetSyncSmokeSteps {
 
         let postDoctor = bootstrapper.runDoctorChecks()
         try expect(
-            postDoctor.passed && postDoctor.brewBundleCheckPassed && postDoctor.allBinariesFound && postDoctor.binaries.count == DroneBootstrapManifest.entries.count
+            postDoctor.passed && postDoctor.brewBundleCheckPassed && postDoctor.allBinariesFound && Set(postDoctor.binaries.map(\.binary)) == expectedBinaries
                 && postDoctor.rendered.contains("bootstrap_gate=ok"),
             step: step,
             "Post-bootstrap doctor failed:\n\(postDoctor.rendered)"
@@ -680,7 +681,7 @@ private enum FleetSyncSmokeSteps {
           echo "Dependencies missing" >&2; exit 1
         fi
         if [ "${1:-}" = "bundle" ]; then
-          for bin in claude codex cursor-agent agy grok opencode kimi; do
+          for bin in claude codex cursor-agent agent agy grok opencode kimi; do
             printf '#!/bin/sh\\necho "mock-harness $0"\\n' > "\(binDir.path)/$bin"
             chmod 755 "\(binDir.path)/$bin"
           done

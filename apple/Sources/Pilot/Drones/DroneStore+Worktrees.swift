@@ -9,7 +9,6 @@ extension DroneStore {
         acceptProjectSync(record)
     }
 
-
     func worktreeRecord(for workspaceId: String) async throws -> DroneWorktreeRecord? {
         try await worktreeRegistry.record(for: workspaceId)
     }
