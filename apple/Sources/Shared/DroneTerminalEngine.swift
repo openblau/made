@@ -723,6 +723,78 @@ actor DroneTerminalEngine: DroneTerminalServicing {
     }
 
     /// Inspects tracked server-side VT modes for diagnostics and tests.
+    /// Same-UID control socket access leaves the active transport attachment and replay cursor intact.
+    func captureLocal(_ id: DroneSessionID, format: String, trim: Bool, unwrap: Bool, lines: Int?, offset: UInt64?) async throws -> (text: String, next: UInt64, final: Bool) {
+        guard let session = sessions[id], session.record.closedAt == nil else { throw DroneTerminalError.invalidState }
+        var tracker = session.vtTracker
+        let data: Data
+        var next = session.buffer.endCursor.offset
+        if let offset {
+            guard offset >= session.buffer.baseCursor.offset, offset <= next else { throw DroneTerminalError.outputGap }
+            var bytes = Data()
+            for chunk in session.buffer.chunks where chunk.offset + UInt64(chunk.data.count) > offset {
+                let skip = offset > chunk.offset ? Int(offset - chunk.offset) : 0
+                let remaining = 24 * 1024 - bytes.count
+                bytes.append(chunk.data.dropFirst(skip).prefix(remaining))
+                if bytes.count == 24 * 1024 { break }
+            }
+            next = offset + UInt64(bytes.count)
+            data = bytes
+            tracker = DroneVTScreenTracker(columns: session.record.columns, rows: session.record.rows)
+            tracker.feed(bytes)
+        } else if let external = try await backend.captureExternalResyncSnapshot(sessionName: session.record.tmuxName,
+                                                                                  environment: terminalEnvironment(requested: session.record.environment)) {
+            guard sessions[id] === session else { throw DroneTerminalError.invalidState }
+            data = session.outputTap?.processResyncSnapshot(external, sessionID: id) ?? external
+            tracker = DroneVTScreenTracker(columns: session.record.columns, rows: session.record.rows)
+            tracker.feed(data)
+        } else {
+            data = tracker.renderResyncSnapshot()
+        }
+        let rendered: String
+        if format == "vt" {
+            rendered = String(decoding: data, as: UTF8.self)
+        } else {
+            var text = tracker.visiblePlainText(trim: trim, unwrap: unwrap)
+            if let lines { text = text.components(separatedBy: "\n").suffix(lines).joined(separator: "\n") }
+            rendered = format == "html" ? "<pre>" + text.replacingOccurrences(of: "&", with: "&amp;")
+                .replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;") + "</pre>" : text
+        }
+        return (rendered, next, session.record.exited && next == session.buffer.endCursor.offset)
+    }
+
+    func sendLocal(_ id: DroneSessionID, parts: [(paste: String?, key: String?)]) throws {
+        guard let session = sessions[id], session.record.closedAt == nil, !session.record.exited else { throw DroneTerminalError.invalidState }
+        var bytes = Data()
+        let bracketed = session.vtTracker.modes.bracketedPaste
+        let keys = ["enter": "\r", "tab": "\t", "escape": "\u{1b}", "backspace": "\u{7f}", "ctrl-c": "\u{3}", "ctrl-d": "\u{4}",
+                    "up": "\u{1b}[A", "down": "\u{1b}[B", "right": "\u{1b}[C", "left": "\u{1b}[D"]
+        for part in parts {
+            if let paste = part.paste, part.key == nil {
+                guard !paste.contains("\u{1b}[201~"), !paste.contains("\u{9b}201~") else { throw DroneTerminalError.malformedInput }
+                if bracketed { bytes.append(contentsOf: "\u{1b}[200~".utf8) }
+                bytes.append(contentsOf: paste.utf8)
+                if bracketed { bytes.append(contentsOf: "\u{1b}[201~".utf8) }
+            } else if let key = part.key, part.paste == nil, let value = keys[key.lowercased()] {
+                bytes.append(contentsOf: value.utf8)
+            } else { throw DroneTerminalError.malformedInput }
+            guard bytes.count <= configuration.maximumInputBytes else { throw DroneTerminalError.malformedInput }
+        }
+        guard !bytes.isEmpty, session.inputBucket.consume() else { throw DroneTerminalError.inputRateLimit }
+        try requirePTY(session).write(bytes)
+    }
+
+    func waitLocalOutput(_ id: DroneSessionID, after offset: UInt64) async {
+        let token = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                guard !Task.isCancelled, let session = sessions[id], session.record.closedAt == nil, !session.record.exited,
+                      session.buffer.endCursor.offset == offset else { continuation.resume(); return }
+                outputWaiters[id, default: [:]][token] = continuation
+            }
+        } onCancel: { Task { await self.cancelOutputWaiter(sessionID: id, token: token) } }
+    }
+
     func vtModes(for sessionID: DroneSessionID, pairingID: UUID) throws -> DroneVTModes {
         try liveSession(sessionID, pairingID: pairingID).vtTracker.modes
     }

@@ -209,6 +209,11 @@ final class DroneDaemon {
                         try await channel.writeFrame(DroneControlV2.response(id: call.id, result: result, seq: eventBus.seq, revision: eventBus.revision))
                         return
                     }
+                    if call.method == "terminal.capture" {
+                        guard let workerService else { throw DroneWorkerError.notInstalled }
+                        try await Self.captureTerminal(channel, params: call.params, id: call.id, worker: workerService, bus: eventBus)
+                        return
+                    }
                     if let jobResult = try await Self.localJobCall(call.method, params: call.params, id: call.id, worker: workerService, bus: eventBus) {
                         try await channel.writeFrame(DroneControlV2.response(id: call.id, result: jobResult, seq: eventBus.seq, revision: eventBus.revision))
                         return
@@ -365,8 +370,9 @@ final class DroneDaemon {
     }
 
     private static func localJobCall(_ method: String, params: [String: DroneJSON], id: DroneJSON, worker: DroneWorkerService?, bus: DroneEventBus) async throws -> DroneJSON? {
-        guard ["job.run", "job.wait", "target.resolve", "target.list", "target.describe", "target.label"].contains(method) else { return nil }
+        guard ["terminal.send", "job.run", "job.wait", "target.resolve", "target.list", "target.describe", "target.label"].contains(method) else { return nil }
         guard let worker else { throw DroneControlErrorEnvelope(code: "execution_disabled", message: "The worker has no execution workspace") }
+        if method == "terminal.send" { return try await worker.sendLocalTerminal(params: params) }
         if method == "job.run" {
             let key: String
             if case .integer(let n) = id { key = "local-integer-" + String(n) } else { key = "local-string-" + (id.text ?? "") }
@@ -405,6 +411,36 @@ final class DroneDaemon {
             }
             await eventBus.publish(topic, target: request.controllerID?.uuidString, payload: .object(["command": .string(request.command)]))
         }
+    }
+
+    private static func captureTerminal(_ channel: DroneControlChannel, params: [String: DroneJSON], id: DroneJSON,
+                                        worker: DroneWorkerService, bus: DroneEventBus) async throws {
+        let target = try await worker.localTerminalID(params)
+        let format = params["format"]?.text ?? "text"
+        guard ["text", "html", "vt"].contains(format),
+              ["follow", "trim", "unwrap"].allSatisfy({ params[$0] == nil || params[$0] == .bool(true) || params[$0] == .bool(false) }) else {
+            throw DroneWorkerError.invalidArguments
+        }
+        let initial: UInt64?
+        if case .integer(let value) = params["offset"], value >= 0 { initial = UInt64(value) }
+        else if params["offset"] == nil { initial = nil } else { throw DroneWorkerError.invalidArguments }
+        let lines: Int?
+        if case .integer(let value) = params["lines"], (1...4096).contains(value) { lines = Int(value) }
+        else if params["lines"] == nil { lines = nil } else { throw DroneWorkerError.invalidArguments }
+        let task = Task {
+            var offset = initial
+            while !Task.isCancelled {
+                let capture = try await worker.terminals.captureLocal(target, format: format, trim: params["trim"] == .bool(true),
+                                                                      unwrap: params["unwrap"] == .bool(true), lines: lines, offset: offset)
+                let result = DroneJSON.object(["data": .string(capture.text), "next_offset": .integer(Int64(clamping: capture.next)), "final": .bool(capture.final)])
+                try await channel.writeFrame(DroneControlV2.response(id: id, result: result, seq: bus.seq, revision: bus.revision))
+                guard params["follow"] == .bool(true), !capture.final else { return }
+                await worker.terminals.waitLocalOutput(target, after: capture.next)
+                if initial != nil || format == "vt" { offset = capture.next }
+            }
+        }
+        channel.onDisconnect { task.cancel() }
+        try await task.value
     }
 
     private static func streamEvents(_ channel: DroneControlChannel, id: DroneJSON, params: [String: DroneJSON], bus: DroneEventBus) async throws {

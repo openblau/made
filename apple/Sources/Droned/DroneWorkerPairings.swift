@@ -906,3 +906,24 @@ struct DroneMachineStateSyncLockAdapter: DroneWorkspaceLockGate {
     }
     func releaseSyncLock(for workspaceId: String) async { _ = gate.finishSync(workspaceId: workspaceId) }
 }
+
+extension DroneWorkerService {
+    func localTerminalID(_ params: [String: DroneJSON]) throws -> DroneSessionID {
+        guard let selector = params["target"]?.text else { throw DroneWorkerError.invalidArguments }
+        let target = try localTarget(selector)
+        guard target.kind == .term else { throw DroneControlErrorEnvelope(code: "invalid_target_kind", message: "Expected a terminal target") }
+        return DroneSessionID(rawValue: target.uuid)
+    }
+
+    func sendLocalTerminal(params: [String: DroneJSON]) async throws -> DroneJSON {
+        let id = try localTerminalID(params)
+        guard case .array(let parts) = params["parts"], (1...64).contains(parts.count) else { throw DroneWorkerError.invalidArguments }
+        let input = try parts.map { part -> (paste: String?, key: String?) in
+            guard let fields = part.fields, fields.count == 1,
+                  (fields["paste"]?.text ?? fields["key"]?.text) != nil else { throw DroneWorkerError.invalidArguments }
+            return (fields["paste"]?.text, fields["key"]?.text)
+        }
+        try await terminals.sendLocal(id, parts: input)
+        return .object(["id": .string("term:" + id.rawValue.uuidString.lowercased()), "sent": .bool(true)])
+    }
+}

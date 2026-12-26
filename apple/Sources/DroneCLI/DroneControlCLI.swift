@@ -2,6 +2,83 @@ import Darwin
 import Foundation
 
 extension DroneCLI {
+    private enum CaptureFinished: Error { case final }
+
+    func runTerminalControl(_ command: String, arguments: [String], client: DroneControlClient) throws {
+        if arguments == ["--help"] || arguments == ["-h"] {
+            switch command {
+            case "capture": print("drone capture TARGET [--format text|vt|html] [--trim] [--unwrap] [--viewport | --lines N | --from-offset N] [--follow] [--json]")
+            case "send": print("drone send TARGET [--submit] [--] [TEXT]  (reads stdin when TEXT is omitted)")
+            default: print("drone send-key TARGET KEY...")
+            }
+            return
+        }
+        guard let target = arguments.first else { throw DroneCLIUsageError.unexpectedArguments }
+        var args = Array(arguments.dropFirst())
+        let json = args.contains("--json")
+        let quiet = args.contains("--quiet") || args.contains("-q")
+        if let separator = args.firstIndex(of: "--") {
+            args = args[..<separator].filter { !["--json", "--quiet", "-q"].contains($0) } + Array(args[separator...])
+        } else { args.removeAll { ["--json", "--quiet", "-q"].contains($0) } }
+        var params: [String: DroneJSON] = ["target": .string(target)]
+        if command == "capture" {
+            var index = 0
+            var rangeSpecified = false
+            while index < args.count {
+                let flag = args[index]
+                index += 1
+                if ["--lines", "--from-offset", "--viewport"].contains(flag) {
+                    guard !rangeSpecified else { throw DroneCLIUsageError.unexpectedArguments }
+                    rangeSpecified = true
+                }
+                switch flag {
+                case "--format":
+                    guard index < args.count else { throw DroneCLIUsageError.unexpectedArguments }
+                    params["format"] = .string(args[index]); index += 1
+                case "--lines", "--from-offset":
+                    guard index < args.count, let value = Int64(args[index]), value >= 0 else { throw DroneCLIUsageError.unexpectedArguments }
+                    params[flag == "--lines" ? "lines" : "offset"] = .integer(value); index += 1
+                case "--viewport": break
+                case "--trim", "--unwrap", "--follow": params[String(flag.dropFirst(2))] = .bool(true)
+                default: throw DroneCLIUsageError.unexpectedArguments
+                }
+            }
+            do {
+                try client.callV2(method: "terminal.capture", params: params, streaming: params["follow"] == .bool(true)) { result in
+                    if !quiet {
+                        if json { try Self.printJSON(result, pretty: isatty(STDOUT_FILENO) != 0) }
+                        else if let text = result.fields?["data"]?.text { try FileHandle.standardOutput.write(contentsOf: Data(text.utf8)) }
+                    }
+                    if result.fields?["final"] == .bool(true) { throw CaptureFinished.final }
+                }
+            } catch CaptureFinished.final { return }
+            return
+        }
+        var parts: [DroneJSON] = []
+        if command == "send-key" {
+            guard !args.isEmpty else { throw DroneCLIUsageError.unexpectedArguments }
+            parts = args.map { .object(["key": .string($0)]) }
+        } else {
+            let split = args.firstIndex(of: "--") ?? args.endIndex
+            let submit = args[..<split].contains("--submit")
+            let words = args[..<split].filter { $0 != "--submit" } + (split == args.endIndex ? [] : Array(args.dropFirst(split + 1)))
+            guard words.count <= 1 else { throw DroneCLIUsageError.unexpectedArguments }
+            var text: String
+            if let first = words.first { text = first }
+            else {
+                guard isatty(STDIN_FILENO) == 0, let value = String(data: try Self.readParams(.standardInput), encoding: .utf8) else { throw DroneCLIUsageError.unexpectedArguments }
+                text = value
+                if text.hasSuffix("\r\n") { text.removeLast() } else if text.hasSuffix("\n") { text.removeLast() }
+            }
+            if !text.isEmpty { parts.append(.object(["paste": .string(text)])) }
+            if submit { parts.append(.object(["key": .string("enter")])) }
+        }
+        params["parts"] = .array(parts)
+        try client.callV2(method: "terminal.send", params: params) { result in
+            if json && !quiet { try Self.printJSON(result, pretty: isatty(STDOUT_FILENO) != 0) }
+        }
+    }
+
     func runTargetCommand(_ command: String, arguments: [String], client: DroneControlClient) throws {
         if arguments.contains("--help") || arguments.contains("-h") {
             let usage = ["sessions": "", "describe": " TARGET", "label": " TARGET LABEL", "resolve": " TARGET..."]

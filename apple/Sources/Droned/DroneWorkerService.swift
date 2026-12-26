@@ -2,7 +2,7 @@ import Foundation
 
 actor DroneWorkerService {
     let transport: DroneLANTransport
-    private let terminals: DroneTerminalEngine
+    let terminals: DroneTerminalEngine
     private let pipes: DronePipeEngine
     let workspaces: DroneWorkspaceRegistry
     let localTargetsURL: URL
