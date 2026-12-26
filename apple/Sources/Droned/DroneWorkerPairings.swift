@@ -608,6 +608,38 @@ extension DroneWorkerService {
 }
 
 extension DroneWorkerService {
+    static func makeErrorBody(_ error: any Error) -> DroneErrorBody {
+        if let syncError = error as? DroneWorkspaceSyncError { return syncError.errorBody }
+        if let gateError = error as? DroneMachineGateError {
+            return DroneErrorBody(code: gateError.wireErrorCode, retryable: gateError.isRetryable, retryAfterMs: gateError.retryAfterMs)
+        }
+        if let agentError = error as? DroneAgentHarnessError {
+            return DroneErrorBody(code: agentError.wireErrorCode, retryable: agentError.isRetryable)
+        }
+        if error is DroneSpawnEnvironmentError || error is DroneKeychainSecretError {
+            return DroneErrorBody(code: DroneWireErrorCode.secretResolutionFailed, retryable: false)
+        }
+        if let jobError = error as? DroneJobError { return jobError.wireErrorBody }
+        if let harvestError = error as? DroneHarvestError { return harvestErrorBody(harvestError) }
+        if let benchError = error as? DroneThroughputBenchmarkError {
+            return DroneErrorBody(code: benchError == .tooManyActiveProbes ? DroneWireErrorCode.resourceLimit : "malformedMessage", retryable: false)
+        }
+        if let code = error as? DroneProtocolError { return DroneErrorBody(code: String(describing: code), retryable: false) }
+        if let code = error as? DroneTerminalError { return DroneErrorBody(code: String(describing: code), retryable: false) }
+        return DroneErrorBody(code: "remoteRejected", retryable: false)
+    }
+
+    static func harvestErrorBody(_ error: DroneHarvestError) -> DroneErrorBody {
+        switch error {
+        case .symlinkEscape: DroneErrorBody(code: "unauthorized", retryable: false)
+        case .tooManyPatterns, .tooManyMatchedFiles, .archiveTooLarge, .scanLimitExceeded:
+            DroneErrorBody(code: DroneWireErrorCode.resourceLimit, retryable: false)
+        case .invalidWorkspaceId, .invalidJobId, .invalidArchivePath, .archiveNotFound:
+            DroneErrorBody(code: "invalidIdentifier", retryable: false)
+        default: DroneErrorBody(code: "invalidState", retryable: false)
+        }
+    }
+
     func handleToolAttach(_ attach: DroneToolAttachBody, context: DroneToolRequestContext, connectionID: DroneConnectionID) async throws {
         let lease = context.lease
         guard (replayTasks[connectionID]?.count ?? 0) < DroneLimits.maxConcurrentJobs else {
