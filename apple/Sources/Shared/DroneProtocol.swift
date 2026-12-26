@@ -64,16 +64,6 @@ enum DroneProtocol {
     ]
 }
 
-enum DroneBundleCompression: String, Codable, Equatable, Hashable, Sendable {
-    case none
-    case zstd
-    case lzfse
-}
-
-enum DroneWorkspaceCleanPolicy: String, Codable, Sendable {
-    case preserveIgnored, cleanAll
-}
-
 enum DroneLimits {
     static let protocolVersion: UInt16 = 1
     static let maxFrameBytes = 1_048_576

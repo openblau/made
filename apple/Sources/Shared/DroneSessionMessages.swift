@@ -625,3 +625,13 @@ extension DroneEnvelope {
         }
     }
 }
+
+enum DroneBundleCompression: String, Codable, Equatable, Hashable, Sendable {
+    case none
+    case zstd
+    case lzfse
+}
+
+enum DroneWorkspaceCleanPolicy: String, Codable, Sendable {
+    case preserveIgnored, cleanAll
+}

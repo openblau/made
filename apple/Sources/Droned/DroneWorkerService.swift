@@ -1483,8 +1483,6 @@ private extension DroneWorkerService {
         outputPumps.insert(task, key: key, generation: generation)
     }
 
-
-
 }
 
 private struct DroneTerminalSecretScrubberTransform: DroneTerminalOutputTransforming {
