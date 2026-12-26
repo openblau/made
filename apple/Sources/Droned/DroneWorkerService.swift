@@ -607,6 +607,7 @@ actor DroneWorkerService {
         eventStreams.values.forEach { $0.task.cancel() }
         eventStreams.removeAll()
         stopping = true
+        await resumeStore?.beginShutdown()
         eventQueue?.stop()
         listenerReady = false
         machineHeartbeatTask?.cancel()
@@ -762,14 +763,7 @@ private extension DroneWorkerService {
     func handle(_ envelope: DroneEnvelope, connectionID: DroneConnectionID) async {
         guard !stopping, let pairingID = pairings[connectionID], !revokedControllers.contains(pairingID) else { return }
         do {
-            if envelope.kind == .resumeRecords {
-                guard negotiatedCapabilities[connectionID]?.contains("programResume.v1") == true, let resumeStore,
-                      case .resumeRecords(let offset) = envelope.body else { throw DroneProtocolError.negotiationFailed }
-                try require(.terminal, controllerID: pairingID)
-                let page = await resumeStore.page(pairing: pairingID, offset: offset)
-                try await send(DroneEnvelope(kind: .resumeRecordsResult, requestID: envelope.requestID, body: .resumeRecordsResult(page)), on: connectionID)
-                return
-            }
+            if envelope.kind == .resumeRecords { return try await sendResumeRecords(envelope, pairing: pairingID, connection: connectionID) }
             if envelope.kind == .eventSubscribe {
                 try await subscribeToEvents(envelope, on: connectionID, owner: pairingID)
                 return
@@ -1503,5 +1497,4 @@ private extension DroneWorkerService {
             onAudit?("authorization.failed"); throw DroneProtocolError.unauthorized
         }
     }
-
 }

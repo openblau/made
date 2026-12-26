@@ -29,6 +29,15 @@ final class DroneResumeRecordStore: @unchecked Sendable {
     private let url: URL
     private let configuration: URL
     private var records: [DroneSavedResumeRecord]
+    private struct OwnerKey: Hashable {
+        let session: DroneSessionID
+        let pairing: UUID
+        let owner: DroneResumeOwner
+    }
+    private var observedOwners = Set<OwnerKey>()
+    private var missingSince: [OwnerKey: ContinuousClock.Instant] = [:]
+    private var sweep: DispatchSourceTimer?
+    private var shuttingDown = false
     private let maximumBytes = 2 * 1024 * 1024
     private let pairingBytes = 128 * 1024
 
@@ -74,12 +83,12 @@ final class DroneResumeRecordStore: @unchecked Sendable {
     func submit(_ decision: DroneOSC7577Decision, session: DroneSessionID, pairing: UUID, leader: Int32, context: DroneResumeLaunchContext,
                 scrub: @escaping @Sendable (String) -> String, onFailure: @escaping @Sendable () -> Void) {
         queue.async { [self] in
-            do { try apply(decision, session: session, pairing: pairing, leader: leader, context: context, scrub: scrub) } catch { onFailure() }
+            do { try apply(decision, session: session, pairing: pairing, leader: leader, context: context, scrub: scrub, onFailure: onFailure) } catch { onFailure() }
         }
     }
 
     private func apply(_ decision: DroneOSC7577Decision, session: DroneSessionID, pairing: UUID, leader: Int32, context: DroneResumeLaunchContext,
-               now: Date = Date(), scrub: (String) -> String) throws {
+               now: Date = Date(), scrub: (String) -> String, onFailure: @escaping @Sendable () -> Void) throws {
         let owner: DroneResumeOwner
         var replacement: DroneSavedResumeRecord?
         switch decision {
@@ -100,12 +109,70 @@ final class DroneResumeRecordStore: @unchecked Sendable {
         }
         var next = Self.fresh(records, now: now).filter { $0.session != session || $0.pairing != pairing || $0.owner != owner }
         if let replacement { next.append(replacement) }
+        let key = OwnerKey(session: session, pairing: pairing, owner: owner)
+        if replacement == nil {
+            observedOwners.remove(key)
+            missingSince.removeValue(forKey: key)
+        }
         if next == records { return }
         do { try save(next) } catch {
             if replacement != nil { try remove(session: session, pairing: pairing, owner: owner) }
             throw error
         }
         records = next
+        if replacement != nil, !shuttingDown {
+            observedOwners.insert(key)
+            startExitSweepIfNeeded(onFailure: onFailure)
+        }
+    }
+
+    private func startExitSweepIfNeeded(onFailure: @escaping @Sendable () -> Void) {
+        guard sweep == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: queue)
+        timer.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(250), leeway: .milliseconds(50))
+        timer.setEventHandler { [weak self] in
+            do { try self?.retireExitedOwners() } catch { onFailure() }
+        }
+        sweep = timer
+        timer.resume()
+    }
+
+    private func retireExitedOwners() throws {
+        let now = ContinuousClock.now
+        var expired = Set<OwnerKey>()
+        for key in observedOwners {
+            let owner = key.owner
+            if let process = DroneProcessTable.entry(owner.pid), !process.isZombie, process.userID == owner.uid,
+               process.startSeconds == owner.startSeconds, process.startMicroseconds == owner.startMicroseconds {
+                missingSince.removeValue(forKey: key)
+            } else if let firstMissing = missingSince[key] {
+                if now - firstMissing >= .milliseconds(1500) { expired.insert(key) }
+            } else {
+                missingSince[key] = now
+            }
+        }
+        if !expired.isEmpty {
+            let retained = records.filter { !expired.contains(OwnerKey(session: $0.session, pairing: $0.pairing, owner: $0.owner)) }
+            if retained.count != records.count {
+                try save(retained)
+                records = retained
+            }
+            observedOwners.subtract(expired)
+            for key in expired { missingSince.removeValue(forKey: key) }
+        }
+        if observedOwners.isEmpty { sweep?.cancel(); sweep = nil }
+    }
+
+    /// Preserve the last report when the daemon itself terminates the PTY.
+    func beginShutdown() async {
+        await withCheckedContinuation { continuation in
+            queue.async { [self] in
+                shuttingDown = true
+                sweep?.cancel()
+                sweep = nil
+                continuation.resume()
+            }
+        }
     }
 
     private func remove(session: DroneSessionID, pairing: UUID, owner: DroneResumeOwner) throws {
@@ -124,6 +191,9 @@ final class DroneResumeRecordStore: @unchecked Sendable {
                         try save(retained)
                         records = retained
                     }
+                    let retired = observedOwners.filter { $0.session == session && $0.pairing == pairing }
+                    observedOwners.subtract(retired)
+                    for key in retired { missingSince.removeValue(forKey: key) }
                     continuation.resume()
                 } catch { continuation.resume(throwing: error) }
             }

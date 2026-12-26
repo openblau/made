@@ -385,6 +385,14 @@ extension DroneWorkerService {
         if machineGate.finishJob(jobId: jobId) { broadcastMachineHeartbeat() }
     }
 
+    func sendResumeRecords(_ envelope: DroneEnvelope, pairing: UUID, connection: DroneConnectionID) async throws {
+        guard negotiatedCapabilities[connection]?.contains("programResume.v1") == true, let resumeStore,
+              case .resumeRecords(let offset) = envelope.body else { throw DroneProtocolError.negotiationFailed }
+        try require(.terminal, controllerID: pairing)
+        let page = await resumeStore.page(pairing: pairing, offset: offset)
+        try await send(DroneEnvelope(kind: .resumeRecordsResult, requestID: envelope.requestID, body: .resumeRecordsResult(page)), on: connection)
+    }
+
     func send(_ envelope: DroneEnvelope, on connectionID: DroneConnectionID) async throws {
         guard !stopping, let controller = pairings[connectionID], !revokedControllers.contains(controller) else {
             throw DroneProtocolError.disconnected
