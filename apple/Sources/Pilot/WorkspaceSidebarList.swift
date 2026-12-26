@@ -303,7 +303,6 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
                 workspace.effectiveRootPath.map { WorkspaceBranchStore.Target(id: workspace.id, rootPath: $0) }
             })
         }
-        jobs.refresh(store: store)
         let visible = table.rows(in: table.visibleRect)
         guard visible.location != NSNotFound else { return }
         for index in visible.location..<min(rows.count, visible.location + visible.length) {

@@ -2,6 +2,7 @@ import AppKit
 import OSLog
 import Sparkle
 import SwiftData
+import UserNotifications
 
 /// Services and persistent sessions outlive their native windows.
 @MainActor
@@ -21,6 +22,8 @@ final class PilotApp {
     }
     let setupProgress: SetupProgress
     let store: WorkspaceStore
+    private lazy var activityAlerts = PilotActivityAlerts(defaults: preferences)
+    private var activityTimer: Timer?
     let extensionWorkspaceController: ExtensionWorkspaceController
     private var cachedDisplayName: String
     private var hostNameResolutionTask: Task<String, Never>?
@@ -242,7 +245,29 @@ final class PilotApp {
         return resolved
     }
 
+    private func startActivityMonitoring() {
+        guard !isIsolated, activityTimer == nil else { return }
+        activityAlerts.openPane = { [weak self] workspaceID, paneID in
+            guard let self, let workspace = store.workspaces.first(where: { $0.id == workspaceID }),
+                  let pane = workspace.panes.first(where: { $0.id == paneID }) else { return }
+            showMain()
+            if pane.isCollapsed { workspace.expandPane(pane) }
+            workspace.selectedPaneID = pane.id
+            mainWindow?.select(.workspace(workspaceID))
+        }
+        UNUserNotificationCenter.current().delegate = activityAlerts
+        activityTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                let focused = NSApp.isActive && activeWindowController?.window?.isKeyWindow == true ? activeWindowController?.selectedPane?.id : nil
+                store.agentJobs.refresh(store: store, focusedPaneID: focused)
+                activityAlerts.update(store.agentJobs.jobs, focused: focused)
+            }
+        }
+    }
+
     func start() {
+        startActivityMonitoring()
         PilotPaneControllerCache.shared.onCloseValidationFailure = { [weak self] id in
             guard let self else { return }
             if self.mainWindow?.revealPane(withID: id) != true {

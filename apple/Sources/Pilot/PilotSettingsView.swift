@@ -17,7 +17,7 @@ final class PilotSettingsViewController: NSViewController, NSTableViewDataSource
         Section(id: SettingsTab.general, title: "General", symbol: "gearshape", tint: .systemGray,
                 searchTerms: "General identity keys about version updates setup permissions tools Chromium"),
         Section(id: SettingsTab.sidebar, title: "Sidebar", symbol: "sidebar.left", tint: .systemBlue,
-                searchTerms: (["Sidebar", "show", "hide"] + SidebarFeature.allCases.map(\.title)).joined(separator: " ")),
+                searchTerms: (["Sidebar", "show", "hide", "activity alerts", "notifications", "Dock", "sound volume"] + SidebarFeature.allCases.map(\.title)).joined(separator: " ")),
         Section(id: SettingsTab.drones, title: "Drones", symbol: "antenna.radiowaves.left.and.right", tint: .systemIndigo,
                 searchTerms: "Drones remote workers pairing Bonjour"),
         Section(id: SettingsTab.usage, title: "Usage", symbol: "chart.bar", tint: .systemTeal,
@@ -281,7 +281,7 @@ final class PilotSettingsViewController: NSViewController, NSTableViewDataSource
         if let cached = controllers[selected] { controller = cached } else {
             switch selected {
             case SettingsTab.sidebar:
-                controller = SidebarSettingsViewController(visibility: sidebarVisibility)
+                controller = SidebarSettingsViewController(visibility: sidebarVisibility, defaults: defaults)
             case SettingsTab.drones:
                 controller = DroneSettingsViewController(store: droneStore, runsDiscovery: runsLiveChecks)
             case SettingsTab.usage:

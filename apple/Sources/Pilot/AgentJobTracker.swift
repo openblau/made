@@ -187,12 +187,16 @@ final class AgentJobTracker {
     func refresh(store: WorkspaceStore, now: Date = Date()) {
         var focused: UUID?
         if NSApp.isActive, store.isWorkspaceDetailVisible { focused = store.selectedWorkspace?.selectedPaneID }
+        refresh(store: store, focusedPaneID: focused, now: now)
+    }
+
+    func refresh(store: WorkspaceStore, focusedPaneID: UUID?, now: Date = Date()) {
         var collected: [AgentJobObservation] = []
         collected.reserveCapacity(store.workspaces.count * 2)
         for workspace in store.workspaces {
             Self.appendObservations(in: workspace, into: &collected)
         }
-        ingest(collected, focusedPaneID: focused, now: now)
+        ingest(collected, focusedPaneID: focusedPaneID, now: now)
     }
 
     func ingest(_ observations: [AgentJobObservation], focusedPaneID: UUID?, now: Date = Date()) {
