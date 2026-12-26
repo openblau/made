@@ -364,8 +364,10 @@ extension DroneWorkerProof {
         _ = try await put(restart(), name: "next.bin", stash: false)
         let kept = try Data(contentsOf: second)
         guard kept == Data([9]) else { throw ProofError.failed("user replacement was deleted") }
-        do { _ = try await put(restart(), name: "over.bin", stash: false); throw ProofError.failed("Quota reset on restart") }
-        catch DroneTerminalError.resourceLimit {}
+        do {
+            _ = try await put(restart(), name: "over.bin", stash: false)
+            throw ProofError.failed("Quota reset on restart")
+        } catch DroneTerminalError.resourceLimit {}
         try FileManager.default.removeItem(at: durable)
         _ = try await put(restart(), name: "again.bin", stash: false)
         print("Quota survived six worker restarts. FIFO evicted the oldest stash, preserved a user replacement, and released removed project files.")
