@@ -1057,3 +1057,11 @@ extension DroneWorkerService {
         return permissions
     }
 }
+
+extension DroneWorkerService {
+    func require(_ permission: DroneControllerPermissions, controllerID: UUID) throws {
+        guard controllerGrants[controllerID]?.contains(permission) == true else {
+            onAudit?("authorization.failed"); throw DroneProtocolError.unauthorized
+        }
+    }
+}

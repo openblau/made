@@ -332,16 +332,6 @@ enum DroneWireErrorCode {
     static let workerRestarted = "workerRestarted"
 }
 
-enum DroneBundleCompression: String, Codable, Equatable, Hashable, Sendable {
-    case none
-    case zstd
-    case lzfse
-}
-
-enum DroneWorkspaceCleanPolicy: String, Codable, Sendable {
-    case preserveIgnored, cleanAll
-}
-
 struct DroneToolSyncRequest: Codable, Equatable, Sendable {
     let workspaceId: String
     let bundle: Data
