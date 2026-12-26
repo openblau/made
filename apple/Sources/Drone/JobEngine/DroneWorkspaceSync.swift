@@ -411,6 +411,13 @@ actor DroneWorkspaceSyncEngine {
         return try await handleMultiChunk(request, owner: owner, leaseWorkspace: leaseWorkspace, key: key)
     }
 
+    func cancelWindowedTransfer(_ transferID: UUID, context: DroneToolRequestContext) async throws {
+        guard let transfer = pendingTransfers[transferID] else { return }
+        guard transfer.owner == context.lease.controllerID, transfer.leaseWorkspace == context.lease.workspaceID,
+              transfer.key == context.idempotencyKey else { throw DroneProtocolError.unauthorized }
+        await cancelPendingTransfer(transferID)
+    }
+
     func cancelPendingTransfer(_ transferId: UUID) async {
         guard let removed = pendingTransfers.removeValue(forKey: transferId) else { return }
         removed.expiry?.cancel()

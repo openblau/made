@@ -595,7 +595,17 @@ struct DroneBundleSyncTests {
         )
         let chunks = try prepared.makeSyncRequest().chunked(maxChunkBytes: 128, transferId: UUID())
         let final = try #require(chunks.last)
+        let transferID = try #require(final.transferId)
         #expect(chunks.count > 1)
+        _ = try await toolEngine.syncChunk(chunks[0], context: context, windowed: true)
+        let otherTransfer = DroneToolRequestContext(lease: lease, requestID: UUID(), idempotencyKey: "different-sync-transfer")
+        await #expect(throws: DroneProtocolError.unauthorized) {
+            try await syncEngine.cancelWindowedTransfer(transferID, context: otherTransfer)
+        }
+        _ = try await toolEngine.syncChunk(chunks[0], context: context, windowed: true)
+        try await syncEngine.cancelWindowedTransfer(transferID, context: context)
+        // Reopening immediately requires the cancellation to release the workspace lock.
+
         for chunk in chunks.dropLast() {
             _ = try await toolEngine.syncChunk(chunk, context: context, windowed: true)
         }

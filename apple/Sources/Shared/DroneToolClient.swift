@@ -180,13 +180,30 @@ struct DroneToolClient: Sendable {
         }
         let chunks = try DroneToolSyncChunks(sync, chunkBytes: maxChunkBytes)
         let windowed = chunks.count > 1 && transport.capabilities.contains(DroneProtocol.syncWindowCapability)
+        do {
+            return try await upload(chunks, totalBytes: sync.bundle.count, windowed: windowed,
+                                    idempotencyKey: idempotencyKey, onProgress: onProgress)
+        } catch {
+            if windowed, let transferID = chunks[0].transferId {
+                // The sending task may already be cancelled. Give the peer a fresh request to
+                // release its staging file and workspace lock. Disconnected peers also expire them.
+                let cancel = makeRequest(kind: .toolCancel, idempotencyKey: idempotencyKey,
+                    body: .toolCancel(DroneToolCancelBody(operationRequestID: transferID, syncTransfer: true)))
+                _ = await Task { try await performUnary(cancel, expectedKind: .toolCancelled) }.result
+            }
+            throw error
+        }
+    }
+
+    private func upload(_ chunks: DroneToolSyncChunks, totalBytes: Int, windowed: Bool,
+                        idempotencyKey: String, onProgress: @Sendable (Int, Int) -> Void) async throws -> DroneToolSyncResult {
         let last = chunks.count - 1
         var accepted = 0
         // Open and reserve the transfer before launching any later writes.
         if last > 0 {
             _ = try await sendSyncChunk(chunks[0], key: idempotencyKey, windowed: windowed)
             accepted = chunks[0].bundle.count
-            onProgress(accepted, sync.bundle.count)
+            onProgress(accepted, totalBytes)
         }
         try await withThrowingTaskGroup(of: (Int, Int).self) { group in
             var next = 1
@@ -207,13 +224,13 @@ struct DroneToolClient: Sendable {
                 confirmed.insert(index)
                 while confirmed.remove(firstUnconfirmed) != nil { firstUnconfirmed += 1 }
                 accepted += bytes
-                onProgress(accepted, sync.bundle.count)
+                onProgress(accepted, totalBytes)
             }
         }
         guard let result = try await sendSyncChunk(chunks[last], key: idempotencyKey, windowed: windowed) else {
             throw DroneToolClientError.unexpectedResponse
         }
-        onProgress(sync.bundle.count, sync.bundle.count)
+        onProgress(totalBytes, totalBytes)
         return result
     }
 

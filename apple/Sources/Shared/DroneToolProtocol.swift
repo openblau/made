@@ -236,6 +236,7 @@ struct DroneToolAttachBody: Codable, Equatable, Sendable {
 
 struct DroneToolCancelBody: Codable, Equatable, Sendable {
     let operationRequestID: UUID
+    var syncTransfer: Bool?
 }
 
 enum DroneToolCompletionStatus: String, Codable, Sendable {

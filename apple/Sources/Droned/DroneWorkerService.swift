@@ -962,10 +962,19 @@ private extension DroneWorkerService {
             try await handleToolAttach(attach, context: context, connectionID: connectionID)
         case .toolCancel:
             guard case .toolCancel(let cancel) = envelope.body else { throw DroneProtocolError.malformedMessage }
-            let permission = try await tools.operationPermission(context: context, operationRequestID: cancel.operationRequestID)
-            try toolLeases.authorizeReplay(permission: permission, lease: lease, now: Date().timeIntervalSince1970)
-            try await tools.cancel(context: context, operationRequestID: cancel.operationRequestID)
-            onAudit?("job.cancelled")
+            if cancel.syncTransfer == true {
+                guard negotiatedCapabilities[connectionID]?.contains(DroneProtocol.syncWindowCapability) == true else {
+                    throw DroneProtocolError.negotiationFailed
+                }
+                try toolLeases.authorizeReplay(permission: .git, lease: lease, now: Date().timeIntervalSince1970)
+                try await syncEngine.cancelWindowedTransfer(cancel.operationRequestID, context: context)
+                onAudit?("sync.cancelled")
+            } else {
+                let permission = try await tools.operationPermission(context: context, operationRequestID: cancel.operationRequestID)
+                try toolLeases.authorizeReplay(permission: permission, lease: lease, now: Date().timeIntervalSince1970)
+                try await tools.cancel(context: context, operationRequestID: cancel.operationRequestID)
+                onAudit?("job.cancelled")
+            }
             try await send(DroneEnvelope(kind: .toolCancelled, requestID: requestID, lease: lease, idempotencyKey: idempotencyKey), on: connectionID)
         default: throw DroneProtocolError.malformedMessage
         }
