@@ -336,6 +336,23 @@ project, and those that use Claude's temporary files, run here with a notice. If
 Drone chosen by name is unavailable the command fails; it never runs here instead.
 If Pilot is not open, commands run here with a notice.
 
+A command that has started keeps running when Pilot quits. Its terminal, or the
+agent that ran it, waits and shows a notice; when Pilot opens again it continues
+with the output and keys that had not arrived, so nothing is lost or repeated.
+Pilot holds one record per running command in `~/.pilot/commands`: the command's
+session on the Drone, its project folders, and how far its output and keys got.
+The command itself, its output, and typed keys are not written down. The record
+is removed once the command's files are back on this Mac.
+
+- A terminal that closed while Pilot was closed hands its command to the pane's
+  next shell, which continues it. Another shell in the same pane leaves it alone.
+- Control-C while waiting, or ending the waiting program, stops the command; the
+  next Pilot ends it on the Drone and brings back its files.
+- An agent's command that does not come back within a minute of Pilot opening is
+  ended the same way. So is any command of a pane that is deleted.
+- A Drone ends a program after 30 minutes without Pilot. A command that ended
+  that way reports it, and its files still come back.
+
 Smart may use either Mac. While more than 64 MB still has to be copied, or when no
 Drone can be reached, commands run here with a notice, and move to the Drone once
 the copy is complete. A command that has started never moves or runs twice.
