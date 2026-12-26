@@ -228,7 +228,7 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
             coalescedRenderTask?.cancel()
             coalescedRenderTask = nil
             resizeCoordinator.cancel()
-            presentation.stop()
+            if !TerminalSessionProvider.shared.wantsRemoteStream(for: pane.id) { presentation.stop() }
         }
     }
 
@@ -290,6 +290,7 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
         updateAccessHelp()
         // Not `isHidden`: the surface must keep its size to report its grid.
         surfaceContainer.alphaValue = surfaceHasConnected && accessHelp == nil ? 1 : 0
+        surface?.setPresentationActive(active && presentation.isConnected && accessHelp == nil)
         if active, surface == nil { scheduleRenderOutput(immediate: immediateRender) }
         updateControls()
         resizeRemoteTerminal()
