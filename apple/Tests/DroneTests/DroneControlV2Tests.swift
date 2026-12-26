@@ -2,15 +2,14 @@ import Foundation
 import Testing
 
 struct DroneControlV2Tests {
-
-    func testCaptureFollowUsesStreamingFraming() throws {
+    @Test func captureFollowUsesStreamingFraming() throws {
         func request(stream: Bool, follow: Bool) -> DroneJSON {
             .object(["version": .integer(2), "id": .integer(1), "method": .string("terminal.capture"),
                      "stream": .bool(stream), "params": .object(["target": .string("term:abcd"), "follow": .bool(follow)])])
         }
         _ = try DroneControlV2.request(request(stream: true, follow: true))
         _ = try DroneControlV2.request(request(stream: false, follow: false))
-        XCTAssertThrowsError(try DroneControlV2.request(request(stream: true, follow: false)))
+        #expect(throws: DroneControlErrorEnvelope.self) { try DroneControlV2.request(request(stream: true, follow: false)) }
     }
 
     @Test func registryRejectsUnknownNamesAndProperties() throws {
