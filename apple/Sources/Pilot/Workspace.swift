@@ -742,8 +742,8 @@ final class Pane {
         return kind.displayName
     }
 
-    func incrementBellCount() {
-        bellCount += 1
+    @MainActor var activityBadgeCount: Int {
+        max(kind == .terminal ? bellCount : 0, PaneTriageStore.shared.isUnread(id) ? 1 : 0)
     }
 
     func resetBellCount() {
@@ -942,8 +942,8 @@ final class Workspace {
         panes.sorted { $0.sortOrder < $1.sortOrder }
     }
 
-    var badgeCount: Int {
-        let bells = panes.filter { $0.kind == .terminal }.reduce(0) { $0 + $1.bellCount }
+    @MainActor var badgeCount: Int {
+        let bells = panes.reduce(0) { $0 + $1.activityBadgeCount }
         return bells + actionBadgeCount
     }
 

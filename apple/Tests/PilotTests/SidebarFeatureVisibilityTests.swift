@@ -19,7 +19,7 @@ struct SidebarFeatureVisibilityTests {
         let visibility = SidebarFeatureVisibility(defaults: fixture.defaults)
         #expect(visibility.hidden.isEmpty)
         #expect(visibility.visibleFeatures == SidebarFeature.allCases)
-        #expect(SidebarFeature.allCases.map(\.title) == ["Notes", "Remote Desktop", "Docker", "Agentic Use", "Runners", "Mock-ups"])
+        #expect(SidebarFeature.allCases.map(\.title) == ["Notes", "Remote Desktop", "Docker", "Agentic Use", "Runners", "Mock-ups", "Activity"])
         for feature in SidebarFeature.allCases {
             #expect(SidebarFeature(feature.selection) == feature)
             #expect(NSImage(systemSymbolName: feature.symbolName, accessibilityDescription: nil) != nil)
@@ -37,7 +37,7 @@ struct SidebarFeatureVisibilityTests {
         #expect(fixture.defaults.stringArray(forKey: SidebarFeatureVisibility.defaultsKey) == ["notes", "runners"])
         let reloaded = SidebarFeatureVisibility(defaults: fixture.defaults)
         #expect(reloaded.hidden == [.notes, .runners])
-        #expect(reloaded.visibleFeatures == [.remoteDesktop, .docker, .agenticUse, .mockups])
+        #expect(reloaded.visibleFeatures == [.remoteDesktop, .docker, .agenticUse, .mockups, .activity])
         reloaded.setVisible(true, for: .notes)
         reloaded.setVisible(true, for: .runners)
         #expect(fixture.defaults.object(forKey: SidebarFeatureVisibility.defaultsKey) == nil)
@@ -161,11 +161,11 @@ struct SidebarFeatureVisibilityTests {
                 sidebar.tableView(table, viewFor: table.tableColumns[0], row: $0)?.accessibilityIdentifier()
             }.filter { $0.hasPrefix("sidebar.mode.") }
         }
-        #expect(modeRows() == ["sidebar.mode.notes", "sidebar.mode.remoteDesktop", "sidebar.mode.docker", "sidebar.mode.runners", "sidebar.mode.mockups"])
+        #expect(modeRows() == ["sidebar.mode.notes", "sidebar.mode.remoteDesktop", "sidebar.mode.docker", "sidebar.mode.runners", "sidebar.mode.mockups", "sidebar.mode.activity"])
         fixture.store.sidebarVisibility.setVisible(false, for: .notes)
-        #expect(await eventually { modeRows() == ["sidebar.mode.remoteDesktop", "sidebar.mode.docker", "sidebar.mode.runners", "sidebar.mode.mockups"] })
+        #expect(await eventually { modeRows() == ["sidebar.mode.remoteDesktop", "sidebar.mode.docker", "sidebar.mode.runners", "sidebar.mode.mockups", "sidebar.mode.activity"] })
         fixture.store.sidebarVisibility.setVisible(true, for: .agenticUse)
-        #expect(await eventually { modeRows().count == 5 && modeRows()[2] == "sidebar.mode.agenticUse" })
+        #expect(await eventually { modeRows().count == 6 && modeRows()[2] == "sidebar.mode.agenticUse" })
         #expect(fixture.store.activeSidebarFeature == nil)
     }
 
@@ -208,11 +208,18 @@ struct SidebarFeatureVisibilityTests {
         let labels = descendants(root).compactMap { ($0 as? NSTextField)?.stringValue }
         // The page title lives in the Settings toolbar, not in the page.
         #expect(labels.first == "Show in Sidebar")
-        #expect(Array(labels.dropFirst()) == SidebarFeature.allCases.map(\.title), "No explanatory text beyond the rows")
+        #expect(Array(labels.dropFirst().prefix(SidebarFeature.allCases.count)) == SidebarFeature.allCases.map(\.title))
+        #expect(labels.contains("Activity Alerts") && labels.contains("Sound volume"))
+        let channelControls = descendants(root).compactMap { $0 as? NSButton }.compactMap { $0.identifier?.rawValue }
+        for state in PilotActivityAlertPolicy.State.allCases {
+            for channel in PilotActivityAlertPolicy.Channel.allCases {
+                #expect(channelControls.contains(state.rawValue + "." + channel.rawValue))
+            }
+        }
         let switches = descendants(root).compactMap { $0 as? NSSwitch }
         #expect(switches.map { $0.identifier?.rawValue } == SidebarFeature.allCases.map { "sidebar.visibility.\($0.rawValue)" })
         #expect(switches.map { $0.accessibilityLabel() } == SidebarFeature.allCases.map { "Show \($0.title) in Sidebar" })
-        #expect(switches.map(\.state) == [.on, .on, .on, .on, .off, .on])
+        #expect(switches.map(\.state) == [.on, .on, .on, .on, .off, .on, .on])
         #expect(descendants(root).compactMap { $0 as? NSImageView }.count == SidebarFeature.allCases.count)
         fixture.store.enterDockerMode()
         switches[2].performClick(nil)

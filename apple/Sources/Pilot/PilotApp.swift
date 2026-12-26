@@ -2,6 +2,7 @@ import AppKit
 import OSLog
 import Sparkle
 import SwiftData
+import UserNotifications
 
 /// Services and persistent sessions outlive their native windows.
 @MainActor
@@ -22,6 +23,8 @@ final class PilotApp {
     }
     let setupProgress: SetupProgress
     let store: WorkspaceStore
+    private lazy var activityAlerts = PilotActivityAlerts(defaults: preferences)
+    private var activityTimer: Timer?
     let extensionWorkspaceController: ExtensionWorkspaceController
     private var cachedDisplayName: String
     private var hostNameResolutionTask: Task<String, Never>?
@@ -116,7 +119,6 @@ final class PilotApp {
     private(set) lazy var kneeboardPublisher = CopilotReplicaPublisher(
         store: store,
         send: { [weak self] in self?.frameSender.send($0) },
-        jobTracker: { [weak self] in self?.mainWindow?.inboxJobs },
         terminalView: { [weak self] in self?.terminalView(for: $0) }
     )
     /// True once a connected Copilot requests the mirror via `.setMirroring(true)`.
@@ -243,7 +245,63 @@ final class PilotApp {
         return resolved
     }
 
+    private func fleetObservations() -> [AgentJobObservation] {
+        let workspaceByKey = store.workspaces.reduce(into: [String: Workspace]()) { result, workspace in
+            guard let path = workspace.effectiveRootPath else { return }
+            let canonical = URL(fileURLWithPath: path).standardizedFileURL.resolvingSymlinksInPath().path
+            result[DroneEnvironmentPolicy.workspaceUUID(canonical).uuidString.lowercased()] = workspace
+        }
+        var result: [AgentJobObservation] = []
+        var included: Set<UUID> = []
+        for job in fleetCoordinator?.activity ?? [] {
+            let workspace = workspaceByKey[job.workspaceKey.lowercased()]
+            let state: AgentJobObservation.Signal = switch job.state {
+            case "failed": .failed("Drone job failed")
+            case "cancelled": .inactive
+            case "done": .finished
+            default: .working
+            }
+            result.append(AgentJobObservation(paneID: job.id, workspaceID: workspace?.id ?? DroneEnvironmentPolicy.workspaceUUID(job.workspaceKey),
+                title: job.title, agentName: job.harvestReady ? "Harvest ready" : "Drone", signal: state, fleetWorkspace: job.directory.lastPathComponent))
+            included.insert(job.id)
+        }
+        for artifact in droneStore.availableHarvests.values {
+            let id = UUID(uuidString: artifact.jobId) ?? DroneEnvironmentPolicy.workspaceUUID("harvest:" + artifact.jobId)
+            guard included.insert(id).inserted else { continue }
+            let workspace = workspaceByKey[artifact.workspaceId.lowercased()]
+            result.append(AgentJobObservation(paneID: id, workspaceID: workspace?.id ?? DroneEnvironmentPolicy.workspaceUUID(artifact.workspaceId),
+                title: "Harvest ready", agentName: "Drone", signal: .finished, fleetWorkspace: workspace?.name ?? artifact.workspaceId))
+        }
+        return result
+    }
+
+    private func startActivityMonitoring() {
+        guard !isIsolated, activityTimer == nil else { return }
+        store.agentJobs.fleetObservations = { [weak self] in self?.fleetObservations() ?? [] }
+        activityAlerts.openPane = { [weak self] workspaceID, paneID in
+            guard let self else { return }
+            self.showMain()
+            if self.mainWindow?.revealPane(withID: paneID) == true || self.extensionWindow?.revealPane(withID: paneID) == true {
+                self.store.agentJobs.markSeen(paneID)
+                return
+            }
+            guard self.store.agentJobs.jobs.contains(where: { $0.paneID == paneID && $0.workspaceID == workspaceID }) else { return }
+            self.mainWindow?.select(.activity)
+            (self.globalController(for: .activity) as? WorkspaceSidebarViewController)?.openJob(paneID)
+        }
+        UNUserNotificationCenter.current().delegate = activityAlerts
+        activityTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                let focused = NSApp.isActive && self.activeWindowController?.window?.isKeyWindow == true ? self.activeWindowController?.selectedPane?.id : nil
+                self.store.agentJobs.refresh(store: self.store, focusedPaneID: focused)
+                self.activityAlerts.update(self.store.agentJobs.jobs, focused: focused)
+            }
+        }
+    }
+
     func start() {
+        startActivityMonitoring()
         PilotPaneControllerCache.shared.onCloseValidationFailure = { [weak self] id in
             guard let self else { return }
             if self.mainWindow?.revealPane(withID: id) != true {
@@ -419,6 +477,13 @@ final class PilotApp {
         if let existing = globalControllers[selection] { return existing }
         let controller: NSViewController
         switch selection {
+        case .activity:
+            let activity = WorkspaceSidebarViewController(store: store, defaults: preferences, isLive: !isIsolated, activityOnly: true)
+            activity.onSelect = { [weak self] selection in
+                self?.mainWindow?.select(selection)
+                self?.mainWindow?.focusSelectedPane()
+            }
+            controller = activity
         case .notes: controller = NotesViewController(store: store, defaults: preferences)
         case .remoteDesktop: controller = RemoteDesktopViewController(store: store, isLive: !isIsolated)
         case .docker: controller = DockerViewController(store: DockerStore(defaults: preferences), isLive: !isIsolated)

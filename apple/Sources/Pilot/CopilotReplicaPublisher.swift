@@ -17,8 +17,6 @@ final class CopilotReplicaPublisher {
 
     private let store: WorkspaceStore
     private let send: (FrameLink.Packet) -> Void
-    /// The sidebar's tracker, and whether the sidebar is polling it right now.
-    private let jobTracker: () -> (tracker: AgentJobTracker, isPolled: Bool)?
     private let terminalView: (UUID) -> GhosttyMetalView?
     private let branches = WorkspaceBranchStore()
     private let gitStore = RepositoryStore()
@@ -28,7 +26,6 @@ final class CopilotReplicaPublisher {
     private var lastState: CopilotSync.State?
     private var lastInspector: CopilotSync.Inspector?
     private var subscription: (workspaceID: UUID, tab: CopilotSync.InspectorTab)?
-    private var lastJobPoll = Date.distantPast
 
     private var observationGeneration = 0
     private var stateDirty = true
@@ -36,7 +33,6 @@ final class CopilotReplicaPublisher {
     private var tasksDirty = true
     private var pullRequestsDirty = true
     private var hasChoosingPanes = false
-    private var hadJobTracker = false
     private var knownWorkspaceIDs: Set<UUID> = []
     private var cachedBranchTargets: [WorkspaceBranchStore.Target] = []
     private var lastBranchesRefreshAt: TimeInterval = 0
@@ -50,8 +46,6 @@ final class CopilotReplicaPublisher {
 
     /// How often state is checked and, if dirty and changed, sent.
     static let publishInterval: TimeInterval = 1
-    /// Matches the sidebar's own agent poll.
-    static let jobPollInterval: TimeInterval = 2
     /// Matches `WorkspaceBranchStore`'s refresh cadence.
     private static let branchRefreshInterval: TimeInterval = 20
     /// Refresh cached relative issue ages without re-parsing ISO timestamps every second.
@@ -60,11 +54,9 @@ final class CopilotReplicaPublisher {
 
     init(store: WorkspaceStore,
          send: @escaping (FrameLink.Packet) -> Void,
-         jobTracker: @escaping () -> (tracker: AgentJobTracker, isPolled: Bool)?,
          terminalView: @escaping (UUID) -> GhosttyMetalView?) {
         self.store = store
         self.send = send
-        self.jobTracker = jobTracker
         self.terminalView = terminalView
     }
 
@@ -97,7 +89,6 @@ final class CopilotReplicaPublisher {
         tasksDirty = true
         pullRequestsDirty = true
         hasChoosingPanes = false
-        hadJobTracker = false
         knownWorkspaceIDs.removeAll()
         cachedBranchTargets.removeAll()
         lastBranchesRefreshAt = 0
@@ -116,17 +107,8 @@ final class CopilotReplicaPublisher {
     private func publish() {
         guard isRunning else { return }
         let now = Date().timeIntervalSinceReferenceDate
-        pollJobsIfNeeded()
-
-        let trackerPair = jobTracker()
-        let hasTracker = trackerPair != nil
-        if hasTracker != hadJobTracker {
-            hadJobTracker = hasTracker
-            stateDirty = true
-        }
-
         if stateDirty || hasChoosingPanes || lastState == nil {
-            rebuildState(now: now, tracker: trackerPair?.tracker)
+            rebuildState(now: now)
         } else if !cachedBranchTargets.isEmpty, now - lastBranchesRefreshAt >= Self.branchRefreshInterval {
             lastBranchesRefreshAt = now
             branches.refresh(cachedBranchTargets)
@@ -141,7 +123,7 @@ final class CopilotReplicaPublisher {
         }
     }
 
-    private func rebuildState(now: TimeInterval, tracker: AgentJobTracker?) {
+    private func rebuildState(now: TimeInterval) {
         let generation = observationGeneration
         stateDirty = false
         var workspaces: [Workspace] = []
@@ -157,7 +139,7 @@ final class CopilotReplicaPublisher {
                 workspaces: workspaces,
                 store: store,
                 branches: branches.branches,
-                jobs: tracker?.jobs ?? []
+                jobs: store.agentJobs.jobs
             )
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
@@ -272,15 +254,6 @@ final class CopilotReplicaPublisher {
         return formatted
     }
 
-    /// The sidebar only polls agents while Pilot is frontmost with its
-    /// sidebar showing; the Inbox on Copilot must stay live regardless.
-    private func pollJobsIfNeeded() {
-        guard let jobs = jobTracker(), !jobs.isPolled,
-              Date().timeIntervalSince(lastJobPoll) >= Self.jobPollInterval else { return }
-        lastJobPoll = Date()
-        jobs.tracker.refresh(store: store)
-    }
-
     static func state(store: WorkspaceStore, branches: [UUID: String], jobs: [AgentJob]) -> CopilotSync.State {
         let workspaces = store.workspaces
         let built = stateComponents(workspaces: workspaces, store: store, branches: branches, jobs: jobs)
@@ -340,7 +313,7 @@ final class CopilotReplicaPublisher {
         let jobReplicas = jobs.compactMap { job -> CopilotSync.Job? in
             guard known.contains(job.workspaceID) else { return nil }
             let state: CopilotSync.JobState = switch job.state {
-            case .waiting: .waiting
+            case .waiting, .idle, .failed: .waiting
             case .working: .working
             case .completed: .completed
             }
@@ -455,7 +428,7 @@ final class CopilotReplicaPublisher {
                 return
             }
         case .markJobSeen(let paneID):
-            jobTracker()?.tracker.markSeen(paneID)
+            store.agentJobs.markSeen(paneID)
             stateDirty = true
         case .setPinned(let workspaceID, let isPinned):
             guard let workspace = workspace(workspaceID), workspace.isPinned != isPinned else { return }

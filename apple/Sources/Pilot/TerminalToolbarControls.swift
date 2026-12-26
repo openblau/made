@@ -18,22 +18,28 @@ struct TerminalFastCommand {
     }
 
     @discardableResult
-    func run(using provider: TerminalSessionProvider = .shared) async -> Bool {
+    func run(using provider: TerminalSessionProvider = .shared, onStage: (@MainActor @Sendable (String) -> Void)? = nil) async -> Bool {
         let id = pane.id
         guard Self.running.insert(id).inserted else { return false }
         defer { Self.running.remove(id) }
+        onStage?("resolving terminal")
         let session = provider.session(for: pane)
         if let local = session as? LocalTerminalSession {
+            onStage?("building shell environment")
+            let environment = CommandRouteTools.environment(paneID: id, workspaceID: pane.workspace?.id)
+            onStage?("preparing tmux session")
             guard let preparation = await PersistentTerminalSession.prepareForFastCommand(
                 sessionName: local.persistentSessionName, workingDirectory: pane.currentDirectory,
-                routing: CommandRouteTools.environment(paneID: id, workspaceID: pane.workspace?.id)
+                routing: environment, onStage: onStage
             ) else { return false }
             if preparation == .created {
+                onStage?("sending literal input")
                 guard provider.isCurrent(session.identity, for: pane), !Task.isCancelled,
                       let literal = TerminalFastCommandStore.executableCommand(from: command),
                       await session.send(.literal(literal)) else { return false }
                 // A fresh interactive shell can consume queued input after startup.
                 // Interrupting it first can cancel its startup or discard that input.
+                onStage?("submitting input")
                 return await session.send(.enter)
             }
         } else {
@@ -41,6 +47,7 @@ struct TerminalFastCommand {
             guard (try? await provider.restore(pane: pane)) != nil else { return false }
         }
         guard provider.isCurrent(session.identity, for: pane), !Task.isCancelled else { return false }
+        onStage?("restarting command")
         return await session.runFastCommand(command)
     }
 }
@@ -110,6 +117,7 @@ final class TerminalFastCommandToolbarActions: NSView {
     private var activity: TerminalProcessActivity = .idle
     private var pollingTask: Task<Void, Never>?
     private var actionTask: Task<Void, Never>?
+    var onRunStage: (@MainActor @Sendable (String) -> Void)?
     private var isRunningAction = false
     private var generation = 0
     private var shownRunSymbol = ""
@@ -257,7 +265,11 @@ final class TerminalFastCommandToolbarActions: NSView {
 
     @objc private func run() {
         guard !isRunningAction, let command = TerminalFastCommand(pane: pane) else { return }
-        perform { await command.run() }
+        let onStage = onRunStage
+        perform {
+            let ran = await command.run(onStage: onStage)
+            onStage?(ran ? "finished" : "failed")
+        }
     }
 
     @objc private func stop() {

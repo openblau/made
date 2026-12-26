@@ -13,6 +13,7 @@ struct PaneRuntimeTeardown {
     @MainActor
     func perform(undo: ClosedPaneSnapshot? = nil, stack: ClosedPaneUndoStack = .shared) {
         // A placeholder may have started discovery while browsing device lists.
+        PaneTriageStore.shared.remove(paneID)
         NewTabProbes.release(paneID: paneID, keeping: nil)
         let parked = undo.map { stack.park($0, teardown: self) } ?? false
         if let terminalSession {
