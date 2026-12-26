@@ -128,47 +128,6 @@ enum RootPathSource: String, Codable {
     case manual
 }
 
-/// A terminal pane's persisted one-click command. This intentionally lives in
-/// UUID-keyed preferences rather than the versioned SwiftData graph: it is
-/// terminal UI state, and adding it must not force a migration of user notes
-/// and workspaces.
-enum TerminalFastCommandStore {
-    private static let keyPrefix = "terminal.fastCommand."
-
-    static func command(for paneID: UUID, defaults: UserDefaults = .standard) -> String {
-        defaults.string(forKey: preferenceKey(for: paneID)) ?? ""
-    }
-
-    static func setCommand(
-        _ command: String,
-        for paneID: UUID,
-        defaults: UserDefaults = .standard
-    ) {
-        if command.isEmpty {
-            defaults.removeObject(forKey: preferenceKey(for: paneID))
-        } else {
-            defaults.set(command, forKey: preferenceKey(for: paneID))
-        }
-    }
-
-    static func removeCommand(for paneID: UUID, defaults: UserDefaults = .standard) {
-        defaults.removeObject(forKey: preferenceKey(for: paneID))
-    }
-
-    static func executableCommand(from command: String) -> String? {
-        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
-    }
-
-    static func executableCommand(for paneID: UUID) -> String? {
-        executableCommand(from: command(for: paneID))
-    }
-
-    static func preferenceKey(for paneID: UUID) -> String {
-        keyPrefix + paneID.uuidString.lowercased()
-    }
-}
-
 enum PersistentTerminalSession {
     static var isAvailable: Bool { tmuxExecutablePath() != nil }
 
@@ -789,6 +748,19 @@ final class Pane {
         bellCount = 0
     }
 
+    @MainActor
+    var localWorkingDirectory: String? {
+        guard terminalDestination.kind == .local else { return nil }
+        return liveShellCurrentDirectory() ?? currentDirectory
+    }
+
+    @MainActor
+    var remoteWorkingDirectory: String? {
+        guard terminalDestination.kind == .drone else { return nil }
+        return liveShellCurrentDirectory() ?? currentDirectory
+    }
+
+    @MainActor
     func setCurrentDirectory(_ directory: String) {
         let trimmed = directory.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -820,23 +792,26 @@ final class Pane {
         _ = modelContext?.saveReporting(operation: "Binding Drone terminal session")
     }
 
+    @MainActor
     var hasTerminalRuntimeSnapshot: Bool {
         terminalSession.hasRuntimeSnapshot
     }
 
+    @MainActor
     func liveShellPID() -> pid_t? {
         guard kind == .terminal else { return nil }
         return terminalSession.runtimeSnapshot()?.shellPID
     }
 
+    @MainActor
     func liveShellAgent() -> TerminalAgent? {
-        guard let pid = liveShellPID() else { return nil }
+        guard terminalDestination.kind == .local, let pid = liveShellPID() else { return nil }
         return TerminalAgent.started(under: pid)
     }
 
     @MainActor
     func liveShellAgentStatus() -> LiveTerminalAgent? {
-        guard kind == .terminal,
+        guard kind == .terminal, terminalDestination.kind == .local,
               let runtime = terminalSession.runtimeSnapshot(),
               let shellPID = runtime.shellPID else { return nil }
         return LiveTerminalAgent.detect(under: shellPID, cursorVisible: runtime.cursorVisible,
@@ -846,6 +821,7 @@ final class Pane {
     /// Captures, without stopping, this pane's runtime while the model is live.
     /// Deletions perform it only after their save succeeds: a rollback cannot
     /// revive tmux, a fast command, an agent chat, or a capture session (#438).
+    @MainActor
     func prepareRuntimeTeardown() -> PaneRuntimeTeardown {
         PaneRuntimeTeardown(
             paneID: id, kind: kind, terminalSession: kind.isTerminalTool ? terminalSession : nil,
@@ -856,6 +832,7 @@ final class Pane {
     /// Suspends window-bound resources without destroying terminal execution.
     /// Local tmux stays attached on the next surface; a Drone detaches and keeps
     /// its remote session available for restoration.
+    @MainActor
     func suspendRuntimeResources() {
         if kind.isTerminalTool {
             let session = terminalSession
@@ -1000,6 +977,7 @@ final class Workspace {
     }
 
     @discardableResult
+    @MainActor
     func addPane(
         kind: PaneKind,
         side: Side,
@@ -1050,7 +1028,7 @@ final class Workspace {
         return pane
     }
 
-    @discardableResult
+    @MainActor @discardableResult
     func removePane(
         _ pane: Pane,
         allowEmpty: Bool = false,
@@ -1070,7 +1048,7 @@ final class Workspace {
         }
         syncDefaultRootPathForPaneTransfer()
         guard let context else {
-            MainActor.assumeIsolated { runtimeTeardown.perform() }
+            runtimeTeardown.perform()
             return true
         }
         guard context.saveReporting(
@@ -1078,7 +1056,7 @@ final class Workspace {
             rollbackOnFailure: true,
             performSave: performSave
         ) else { return false }
-        MainActor.assumeIsolated { runtimeTeardown.perform() }
+        runtimeTeardown.perform()
         return true
     }
 
@@ -1305,16 +1283,19 @@ final class Workspace {
         _ = modelContext?.saveReporting()
     }
 
+    @MainActor
     func syncDefaultRootPathIfNeeded(using pane: Pane? = nil) {
         syncDefaultRootPathIfNeeded(using: pane, save: true)
     }
 
     /// Re-evaluates an automatic root as part of a larger pane-transfer
     /// transaction. The caller owns the single save/rollback for the move.
+    @MainActor
     func syncDefaultRootPathForPaneTransfer() {
         syncDefaultRootPathIfNeeded(using: nil, save: false)
     }
 
+    @MainActor
     private func syncDefaultRootPathIfNeeded(using pane: Pane?, save: Bool) {
         guard rootPathSource == .automatic else { return }
 
@@ -1332,11 +1313,8 @@ final class Workspace {
             return
         }
 
-        let liveDirectory = rootTrackingTerminalPane.liveShellCurrentDirectory()?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let cachedDirectory = rootTrackingTerminalPane.currentDirectory
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let directory = (liveDirectory?.isEmpty == false ? liveDirectory! : cachedDirectory)
+        guard let localDirectory = rootTrackingTerminalPane.localWorkingDirectory else { return }
+        let directory = localDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
         // Resolved in-process: this runs on the main actor for every pane and
         // workspace switch, so it must never block on a git subprocess — and
         // never stat a network/FUSE mount, where a dead server blocks each
@@ -1379,7 +1357,7 @@ final class Workspace {
 
         if let selectedPaneID,
            let selectedPane = sortedPanes.first(where: { $0.id == selectedPaneID }),
-           selectedPane.kind == .terminal,
+           selectedPane.kind == .terminal, selectedPane.terminalDestination.kind == .local,
            !selectedPane.isCollapsed {
             let directory = selectedPane.currentDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
             if !directory.isEmpty {
@@ -1388,7 +1366,7 @@ final class Workspace {
         }
 
         if let existingTerminal = sortedPanes.first(where: {
-            $0.kind == .terminal && !$0.currentDirectory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            $0.kind == .terminal && $0.terminalDestination.kind == .local && !$0.currentDirectory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }) {
             return existingTerminal.currentDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
         }
