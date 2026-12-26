@@ -122,6 +122,12 @@ final class PilotFleetCoordinator {
         let patterns = try Self.strings(fields["patterns"])
         if !patterns.isEmpty { try DroneToolValidation.validate(harvest: DroneHarvestSpec(patterns: patterns)) }
         if method == "fleet.run", argv.isEmpty { throw Self.failure("invalid_params", "Pass an executable and its arguments after --") }
+        if method == "fleet.run", fields["harness"]?.text == nil, let program = argv.first {
+            let request = DroneToolProcessRequest(executable: program, arguments: Array(argv.dropFirst()))
+            do { try DroneToolValidation.validate(process: request) } catch {
+                throw Self.failure("invalid_params", "Use an executable name from the worker's search path and valid process arguments")
+            }
+        }
         guard jobs.values.filter({ !$0.finished }).count < 64 else { throw Self.failure("capacity", "The fleet queue is full") }
         let job = Job(repo: repo, workspace: key, argv: argv, harness: fields["harness"]?.text, patterns: patterns)
         var request = DroneFleetWorkRequest(id: job.id, workspaceId: key, requiredHarness: job.harness, requiresAgentGrant: job.harness != nil)

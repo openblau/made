@@ -36,6 +36,9 @@ extension DroneWorkerProof {
             guard id != workerID, store.toolTransport(for: id)?.authenticatedDroneID == workerID else {
                 throw ProofError.failed("manual record did not receive the authenticated worker identity")
             }
+            // Manual pin approval does not grant Git, file, or job execution.
+            // Exercise the worker owner's normal grant path before requesting leases.
+            try await service.grantController(store.authenticatedControllerID, permissions: [.files, .jobs, .git])
             let coordinator = PilotFleetCoordinator(store: store)
             try coordinator.start(directory: home.appendingPathComponent(".pilot"))
             defer { coordinator.stop() }
@@ -81,14 +84,14 @@ extension DroneWorkerProof {
         guard case .array(let machines) = status, machines.count == 1 else { throw ProofError.failed("fleet status omitted paired worker") }
         _ = try await invoke(["sync"] + selection)
         let run = try await invoke(["run", "--wait", "--harvest-pattern", "result.txt"] + selection
-                                   + ["--", "/bin/sh", "-c", "cat sample.txt > result.txt && cat result.txt"])
+                                   + ["--", "sh", "-c", "cat sample.txt > result.txt && cat result.txt"])
         guard let id = run.fields?["id"]?.text else { throw ProofError.failed("fleet run omitted job ID") }
         let captured = try await invoke(["capture", id, "--json"])
         guard captured.text?.contains("fleet proof") == true else { throw ProofError.failed("fleet capture lost process output") }
         let archive = home.appendingPathComponent("result.tar")
         _ = try await invoke(["harvest", id, archive.path, "--json"])
         guard let data = try? Data(contentsOf: archive), !data.isEmpty else { throw ProofError.failed("fleet harvest was not published") }
-        let running = try await invoke(["run"] + selection + ["--", "/bin/sleep", "60"])
+        let running = try await invoke(["run"] + selection + ["--", "sleep", "60"])
         guard let liveID = running.fields?["id"]?.text else { throw ProofError.failed("fleet async run omitted ID") }
         let canceled = try await invoke(["cancel", liveID, "--json"])
         guard canceled.fields?["status"]?.text == "cancelled" else { throw ProofError.failed("fleet cancel did not finalize job") }
