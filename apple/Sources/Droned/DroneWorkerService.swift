@@ -548,14 +548,7 @@ actor DroneWorkerService {
     func setOnListening(_ handler: @escaping @Sendable (UInt16) -> Void) { onListening = handler }
 
     func start(port: UInt16 = 0, bonjourInstanceID: String, bonjourMetadata: DroneBonjourMetadata = .empty) {
-        Task { [terminals, agentSessionManager, weak self] in
-            await agentSessionManager?.setStatusSink { [weak self] job, pairing, snapshot in
-                await self?.sendAgentStatus(job, pairing: pairing, snapshot: snapshot)
-            }
-            await terminals.setStatusSink { [weak self] session, pairing, rawConnection, snapshot in
-                await self?.sendStatus(session, pairing: pairing, connection: DroneConnectionID(rawValue: rawConnection), snapshot: snapshot)
-            }
-        }
+        configureStatusSinks(terminals, agentSessionManager)
         guard !stopping else { return }
         listenerReady = false; listeningPort = nil
         if eventQueue == nil {

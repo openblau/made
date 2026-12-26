@@ -1,40 +1,6 @@
 #if os(macOS)
 import Foundation
 
-/// Per-session pre-buffer output transformer executed inside `DroneTerminalEngine`
-/// strictly before `DroneTerminalOutputBuffer.append` assigns `(sequence, offset)`.
-/// Reusable across secret scrubbing (`DRONE-REX-03`) and terminal stream hooks
-/// (`DRONE-REX-09`, `DRONE-REX-14`) without breaking monotonic cursor offsets.
-protocol DroneTerminalOutputTransforming: Sendable {
-    /// Transforms an incoming live PTY chunk in stream order. May return empty
-    /// `Data` while buffering an incomplete line, or shorter/longer `Data`.
-    func transform(_ data: Data) -> Data
-
-    /// Re-evaluates buffered partial output when an external policy changes
-    /// (such as active secret scrubbers starting or stopping).
-    func refreshPolicy() -> Data
-
-    /// Transforms a full visible-screen resynchronization capture and resets any
-    /// prior streaming partial-line state.
-    func transformResyncSnapshot(_ data: Data) -> Data
-
-    /// Flushes any remaining buffered bytes at PTY EOF before the final marker.
-    func finish() -> Data
-}
-
-extension DroneTerminalOutputTransforming {
-    func refreshPolicy() -> Data { Data() }
-
-    func transformResyncSnapshot(_ data: Data) -> Data {
-        var output = transform(data)
-        let tail = finish()
-        if !tail.isEmpty { output.append(tail) }
-        return output
-    }
-}
-
-typealias DroneTerminalOutputTransformFactory = @Sendable (DroneSessionID) -> any DroneTerminalOutputTransforming
-
 actor DroneTerminalEngine: DroneTerminalServicing {
     fileprivate struct Attachment {
         let pairingID: UUID

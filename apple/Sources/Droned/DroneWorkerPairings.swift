@@ -725,6 +725,17 @@ extension DroneWorkerService {
 }
 
 extension DroneWorkerService {
+    func configureStatusSinks(_ terminals: DroneTerminalEngine, _ agentSessionManager: DroneAgentSessionManager?) {
+        Task { [terminals, agentSessionManager, weak self] in
+            await agentSessionManager?.setStatusSink { [weak self] job, pairing, snapshot in
+                await self?.sendAgentStatus(job, pairing: pairing, snapshot: snapshot)
+            }
+            await terminals.setStatusSink { [weak self] session, pairing, rawConnection, snapshot in
+                await self?.sendStatus(session, pairing: pairing, connection: DroneConnectionID(rawValue: rawConnection), snapshot: snapshot)
+            }
+        }
+    }
+
     func sendAgentStatus(_ job: String, pairing: UUID, snapshot: DroneProgramStatusSnapshot) async {
         guard let session = agentSessions.values.first(where: { $0.jobId == job && $0.controllerID == pairing }),
               let connection = session.attachedConnectionID else { return }
