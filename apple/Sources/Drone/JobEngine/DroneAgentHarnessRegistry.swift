@@ -263,6 +263,8 @@ struct DroneResolvedAgentCommand: Equatable, Sendable {
     let environmentReferences: [String: String]
     let effectiveCaps: DroneAgentResourceCaps
 
+    var standardInput: Data?
+
     var argv: [String] { [executable] + arguments }
 }
 
@@ -280,6 +282,27 @@ struct DroneHarnessAvailability: Equatable, Sendable {
 /// zero shell evaluation, and zero recursive re-expansion of substituted values.
 enum DroneAgentTemplateResolver {
     static let maxVariableNameBytes = 64
+
+    static func prepareInput(_ template: [String], variables: [String: String], harness: String) throws -> ([String], Data?) {
+        guard let prompt = variables["prompt"], prompt.utf8.count > 4 * 1024,
+              let position = template.firstIndex(of: "{{prompt}}") else { return (template, nil) }
+        try validateVariables(variables)
+        var args = template
+        args.remove(at: position)
+        guard !args.contains(where: { $0.contains("{{prompt}}") }) else {
+            throw DroneAgentHarnessError.invalidCommandTemplate("Large prompts require a single input placeholder.")
+        }
+        switch DroneKnownHarness(rawValue: harness) {
+        case .grokBuild where position > 0 && args[position - 1] == "--prompt":
+            args[position - 1] = "--prompt-file"
+            args.insert("/dev/stdin", at: position)
+        case .kimi where position > 0 && args[position - 1] == "--prompt":
+            args.insert("--stdin", at: position)
+        case .codex: args.insert("-", at: position)
+        default: break
+        }
+        return (args, Data(prompt.utf8))
+    }
 
     static func validateSyntax(_ template: [String]) throws {
         for element in template { _ = try parseSegments(of: element) }
@@ -495,13 +518,14 @@ struct DroneAgentHarnessRegistry: Equatable, Sendable {
         var mergedVars = variables
         let canonicalDir = try Self.validateWorkingDirectory(workingDirectory)
         if let canonicalDir, mergedVars["workspace"] == nil { mergedVars["workspace"] = canonicalDir }
-        let expandedArgs = try DroneAgentTemplateResolver.resolve(template: selectedTemplate, variables: mergedVars)
+        let (template, standardInput) = try DroneAgentTemplateResolver.prepareInput(selectedTemplate, variables: mergedVars, harness: harnessName)
+        let expandedArgs = try DroneAgentTemplateResolver.resolve(template: template, variables: mergedVars)
         guard let executable = locateBinary(for: def) else {
             throw DroneAgentHarnessError.binaryNotFound(harness: harnessName, candidates: def.candidateBinaries)
         }
         return DroneResolvedAgentCommand(
             harnessName: harnessName, executable: executable, arguments: expandedArgs, workingDirectory: canonicalDir,
-            environmentReferences: environmentReferences, effectiveCaps: Self.effectiveCaps(global: defaultCaps, override: def.resourceCaps)
+            environmentReferences: environmentReferences, effectiveCaps: Self.effectiveCaps(global: defaultCaps, override: def.resourceCaps), standardInput: standardInput
         )
     }
 
@@ -998,12 +1022,31 @@ struct DroneAgentTmuxRunner: DroneAgentTmuxControlling, Sendable {
         workingDirectory: String, columns: UInt16, rows: UInt16,
         environment: [String: String], historyLimit: Int
     ) throws {
+        let inputFile = try command.standardInput.map { try DronePromptInput($0, keepName: true) }
+        var invocation = command
+        if let inputFile {
+            guard let worker = Bundle.main.executableURL else { throw DroneAgentHarnessError.tmuxLaunchFailed(status: -1) }
+            invocation = DroneResolvedAgentCommand(harnessName: command.harnessName, executable: worker.path,
+                                                   arguments: ["--agent-prompt-stdin", inputFile.url.path] + command.argv,
+                                                   workingDirectory: command.workingDirectory, environmentReferences: command.environmentReferences,
+                                                   effectiveCaps: command.effectiveCaps)
+        }
         let args = Self.launchArguments(
-            target: target, command: command, workingDirectory: workingDirectory,
+            target: target, command: invocation, workingDirectory: workingDirectory,
             columns: columns, rows: rows, historyLimit: historyLimit
         )
         let res = try run(arguments: args, environment: environment, outputLimit: 16 * 1_024)
         guard res.status == 0 else { throw DroneAgentHarnessError.tmuxLaunchFailed(status: res.status) }
+        if let inputFile {
+            let deadline = ContinuousClock.now + .seconds(5)
+            while FileManager.default.fileExists(atPath: inputFile.url.path) {
+                guard ContinuousClock.now < deadline else {
+                    try? terminate(target: target, environment: environment)
+                    throw DroneAgentHarnessError.tmuxLaunchFailed(status: -1)
+                }
+                usleep(5_000)
+            }
+        }
     }
 
     func paneStatus(target: DroneAgentTmuxTarget, environment: [String: String]) throws -> DroneAgentTmuxPaneStatus {

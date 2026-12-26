@@ -6,6 +6,9 @@ import Foundation
 enum DroneDaemonMain {
     static func main() {
         umask(0o077)
+        if CommandLine.arguments.dropFirst().first == "--agent-prompt-stdin" {
+            DronePromptInput.execWithInput(Array(CommandLine.arguments.dropFirst(2)))
+        }
         if CommandLine.arguments.dropFirst().first == "--version" {
             print(DroneVersion.report)
             return

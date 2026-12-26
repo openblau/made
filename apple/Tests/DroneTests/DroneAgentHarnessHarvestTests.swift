@@ -480,6 +480,28 @@ struct DroneAgentHarnessTemplateTests {
         }
     }
 
+    @Test("A 64 KiB prompt reaches stdin byte-for-byte while stdout stays on the PTY")
+    func largePromptUsesAnonymousInput() async throws {
+        let sandbox = try TemporaryTestDirectory(prefix: "harness-stdin")
+        defer { sandbox.cleanup() }
+        let bin = try sandbox.makeDirectory("bin")
+        _ = try sandbox.createExecutable(named: "claude", content: "#!/bin/sh\n/usr/bin/shasum -a 256\n", in: bin)
+        let prompt = "-" + String(repeating: "p", count: 64 * 1024 - 1)
+        let registry = try DroneAgentHarnessRegistry(searchPaths: [bin.path])
+        let grant = DroneAgentGrantContext(controllerID: UUID(), grantedPermissions: .agent)
+        let command = try registry.resolveCommand(harnessName: "claude-code", variables: ["prompt": prompt], grant: grant)
+        #expect(command.arguments == ["--print"])
+        let bytes = try #require(command.standardInput)
+        let input = try DronePromptInput(bytes, keepName: false)
+        #expect(!FileManager.default.fileExists(atPath: input.url.path))
+        let pty = try DronePTY(executable: command.executable, arguments: command.arguments, environment: ["PATH": "/usr/bin:/bin"],
+                               columns: 80, rows: 24, standardInputFD: input.descriptor)
+        var output = Data()
+        for await chunk in pty.outputStream { output.append(chunk) }
+        let digest = SHA256.hash(data: Data(prompt.utf8)).map { String(format: "%02x", $0) }.joined()
+        #expect(String(decoding: output, as: UTF8.self).contains(digest))
+    }
+
     @Test("Shell metacharacters stay literal argv elements with zero shell execution or recursive expansion")
     func injectionSafetyKeepsMetacharactersLiteralWithoutShellExecution() throws {
         let sandbox = try TemporaryTestDirectory(prefix: "harness-injection")

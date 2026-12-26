@@ -35,15 +35,18 @@ extension DroneAgentSessionManager {
     ) async throws -> DronePTY {
         do {
             return try await DroneProcessWorkerPool.io.runAsync {
-                try DronePTY(
-                    executable: command.executable,
-                    arguments: command.arguments,
-                    workingDirectory: workingDirectory,
-                    argv0: command.executable,
-                    environment: launchEnvironment,
-                    columns: columns,
-                    rows: rows
-                )
+                let input = try command.standardInput.map { try DronePromptInput($0, keepName: false) }
+                return try withExtendedLifetime(input) {
+                    try DronePTY(
+                        executable: command.executable,
+                        arguments: command.arguments,
+                        workingDirectory: workingDirectory,
+                        argv0: command.executable,
+                        environment: launchEnvironment,
+                        columns: columns,
+                        rows: rows, standardInputFD: input?.descriptor
+                    )
+                }
             }
         } catch {
             throw DroneAgentHarnessError.tmuxLaunchFailed(status: -1)
@@ -404,6 +407,68 @@ extension DroneAgentSessionManager {
             await DroneProcessWorkerPool.io.runAsync { try? tmuxBackend.terminate(target: target, environment: env) }
         }
         if isTerminal { _ = await quotaGate.release(jobId: jobId) }
+    }
+}
+
+/// A one-shot owner-only prompt. Native PTYs receive an anonymous descriptor.
+/// A detached tmux server opens the named file in its child and unlinks it before exec.
+final class DronePromptInput {
+    let descriptor: Int32
+    let url: URL
+    private let keepName: Bool
+
+    init(_ data: Data, keepName: Bool) throws {
+        guard data.count <= DroneLimits.maxCommandTemplateTotalBytes else { throw DroneAgentHarnessError.invalidTemplateVariable("Prompt size") }
+        url = FileManager.default.temporaryDirectory.appendingPathComponent("blau-prompt-" + UUID().uuidString)
+        self.keepName = keepName
+        descriptor = Darwin.open(url.path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard descriptor >= 0 else { throw DroneAgentHarnessError.unsafeConfigurationFile }
+        do {
+            if !keepName, Darwin.unlink(url.path) != 0 { throw DroneAgentHarnessError.unsafeConfigurationFile }
+            try data.withUnsafeBytes { input in
+                var offset = 0
+                while offset < input.count {
+                    let count = Darwin.write(descriptor, input.baseAddress!.advanced(by: offset), input.count - offset)
+                    if count < 0 && errno == EINTR { continue }
+                    guard count > 0 else { throw DroneAgentHarnessError.unsafeConfigurationFile }
+                    offset += count
+                }
+            }
+            guard lseek(descriptor, 0, SEEK_SET) == 0 else { throw DroneAgentHarnessError.unsafeConfigurationFile }
+        } catch {
+            removeNamedFile()
+            throw error
+        }
+    }
+
+    deinit {
+        removeNamedFile()
+        if descriptor >= 0 { _ = Darwin.close(descriptor) }
+    }
+
+    private func removeNamedFile() {
+        guard keepName, descriptor >= 0 else { return }
+        var opened = stat()
+        var named = stat()
+        if fstat(descriptor, &opened) == 0, lstat(url.path, &named) == 0,
+           opened.st_dev == named.st_dev, opened.st_ino == named.st_ino { _ = Darwin.unlink(url.path) }
+    }
+
+    static func execWithInput(_ arguments: [String]) -> Never {
+        guard arguments.count >= 2, arguments[1].hasPrefix("/") else { _exit(64) }
+        let path = URL(fileURLWithPath: arguments[0]).standardizedFileURL
+        guard path.deletingLastPathComponent().resolvingSymlinksInPath().path == FileManager.default.temporaryDirectory.resolvingSymlinksInPath().path,
+              path.lastPathComponent.hasPrefix("blau-prompt-"), UUID(uuidString: String(path.lastPathComponent.dropFirst(12))) != nil
+        else { _exit(64) }
+        let fd = Darwin.open(path.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        var info = stat()
+        guard fd >= 0, fstat(fd, &info) == 0, info.st_uid == getuid(), (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_mode & 0o777 == 0o600, info.st_nlink == 1, info.st_size <= DroneLimits.maxCommandTemplateTotalBytes,
+              Darwin.unlink(path.path) == 0, dup2(fd, STDIN_FILENO) >= 0 else { _exit(66) }
+        if fd != STDIN_FILENO { _ = Darwin.close(fd) }
+        var argv = arguments.dropFirst().map { strdup($0) } + [nil]
+        _ = execv(arguments[1], &argv)
+        _exit(126)
     }
 }
 #endif
