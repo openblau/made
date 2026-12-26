@@ -121,7 +121,8 @@ enum DroneHandshake {
             displayName: hello.displayName,
             hostName: hello.hostName,
             hardwareModel: hello.hardwareModel,
-            processor: hello.processor
+            processor: hello.processor,
+            workerProfile: commonCapabilities.contains(DroneProtocol.fleetCapability) ? hello.workerProfile : nil
         )
         try prepareReply(matchedKey, peerHello, &negotiatedHello)
         let responded = try responder.respond(

@@ -206,6 +206,7 @@ final class DroneMachineStateGate: @unchecked Sendable {
         let workspace: String
         let job: String?
         let began: Date
+        let isWorkspaceAccess: Bool
     }
     private var reservations: [Reservation] = []
     private let maximumOperations: Int
@@ -360,7 +361,7 @@ final class DroneMachineStateGate: @unchecked Sendable {
 
     @discardableResult
     func finishSync(workspaceId: String, now: Date = Date()) -> Bool {
-        finish(now: now) { $0.workspace == workspaceId && $0.job == nil }
+        finish(now: now) { Self.sameWorkspace($0.workspace, workspaceId) && $0.job == nil }
     }
 
     func tryBeginJob(jobId: String, workspaceId: String, now: Date = Date()) -> Result<DroneMachineStateSnapshot, DroneMachineGateError> {
@@ -373,18 +374,33 @@ final class DroneMachineStateGate: @unchecked Sendable {
         finish(now: now) { $0.job == jobId }
     }
 
-    private func reserve(workspace: String, job: String?, now: Date) -> Result<DroneMachineStateSnapshot, DroneMachineGateError> {
+    /// A terminal open or file operation may accompany an existing job. A sync
+    /// must wait until every operation using the same checkout has released it.
+    func tryBeginWorkspaceAccess(id: UUID, workspaceId: String, now: Date = Date()) -> Result<DroneMachineStateSnapshot, DroneMachineGateError> {
+        reserve(workspace: workspaceId, job: id.uuidString, now: now, isWorkspaceAccess: true)
+    }
+
+    private func reserve(workspace: String, job: String?, now: Date, isWorkspaceAccess: Bool = false) -> Result<DroneMachineStateSnapshot, DroneMachineGateError> {
         guard DroneMachineStateIdentifier.isValidWorkspaceId(workspace) else { return .failure(.invalidIdentifier) }
         return transition {
             if drainRequested { return .failure(.draining) }
-            let conflict = reservations.first { $0.workspace == workspace || (job != nil && $0.job == job) }
+            let conflict = reservations.first { existing in
+                if job != nil && existing.job == job { return true }
+                guard Self.sameWorkspace(existing.workspace, workspace) else { return false }
+                if existing.job == nil || job == nil { return true }
+                return !isWorkspaceAccess && !existing.isWorkspaceAccess
+            }
             if let blocker = conflict ?? (reservations.count >= maximumOperations ? reservations.first : nil) {
                 return .failure(.workspaceLocked(activeJobId: blocker.job, retryAfterMs: blocker.job == nil ? syncRetryAfterMs : jobRetryAfterMs))
             }
-            reservations.append(Reservation(workspace: workspace, job: job, began: now))
+            reservations.append(Reservation(workspace: workspace, job: job, began: now, isWorkspaceAccess: isWorkspaceAccess))
             recompute(now: now)
             return .success(snapshotLocked())
         }
+    }
+
+    private static func sameWorkspace(_ lhs: String, _ rhs: String) -> Bool {
+        lhs == rhs || (UUID(uuidString: lhs) != nil && lhs.caseInsensitiveCompare(rhs) == .orderedSame)
     }
 
     private func finish(now: Date, matching predicate: (Reservation) -> Bool) -> Bool {
