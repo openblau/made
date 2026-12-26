@@ -110,14 +110,22 @@ enum ProofPairing {
 
         let peerID = try require(pairings.pairedPeerIDs().first)
         let original = try require(pairings.pinnedKey(for: peerID))
+        let pairKey = SymmetricKey(size: .bits256)
+        try pairings.storePairKey(pairKey, for: peerID, local: controller.publicKey, remote: original)
+        let reopened = DronePairingStore(role: .controller, storage: storage)
+        guard try reopened.pairKey(for: peerID, local: controller.publicKey, remote: original) == pairKey else {
+            throw ProofError.pairingProofFailed
+        }
         let replacement = Curve25519.KeyAgreement.PrivateKey().publicKey
         do {
             try pairings.approve(replacement, for: peerID, replacing: nil)
             throw ProofError.pairingProofFailed
         } catch DronePairingError.pinChanged { }
         try pairings.approve(replacement, for: peerID, replacing: original)
+        guard try reopened.pairKey(for: peerID, local: controller.publicKey, remote: replacement) == nil else { throw ProofError.pairingProofFailed }
         try pairings.revoke(peerID)
-        guard try pairings.pinnedKey(for: peerID) == nil else {
+        guard try reopened.pairKey(for: peerID, local: controller.publicKey, remote: original) == nil,
+              try pairings.pinnedKey(for: peerID) == nil else {
             throw ProofError.pairingProofFailed
         }
         print("pairing proof passed: 15 independent workers, explicit rotation and revocation")
