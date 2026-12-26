@@ -227,6 +227,17 @@ struct DroneRecord: Codable, Equatable, Identifiable, Sendable {
     var verifiedIdentityFingerprint: String?
     var createdAt: Date
     var lastConnectedAt: Date?
+    private var paused: Bool?
+    var isPaused: Bool {
+        get { paused == true }
+        set { paused = newValue ? true : nil }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, hardware, endpoints, capabilities, supportedVersions, negotiatedVersion, lastKnownStatus
+        case discoveryID, verifiedIdentityFingerprint, createdAt, lastConnectedAt
+        case paused = "isPaused"
+    }
 
     init(
         id: UUID = UUID(),
@@ -409,6 +420,7 @@ enum DroneConnectionState: Equatable, Sendable {
     case incompatible
     case busy(retryAttempt: Int)
     case forgetting
+    case paused
 
     var isConnected: Bool {
         if case .connected = self { return true }

@@ -23,11 +23,19 @@ struct DroneUsageHistory: Codable, Equatable {
     private(set) var drones: [String: Date] = [:]
     private(set) var projects: [String: [String: Date]] = [:]
 
-    static func load(defaults: UserDefaults = .standard) -> DroneUsageHistory {
-        defaults.data(forKey: defaultsKey).flatMap { try? JSONDecoder().decode(Self.self, from: $0) } ?? .init()
+    @MainActor private static var cachedData: Data?
+    @MainActor private static var cached = DroneUsageHistory()
+
+    @MainActor static func load(defaults: UserDefaults = .standard) -> DroneUsageHistory {
+        let data = defaults.data(forKey: defaultsKey)
+        if data != cachedData {
+            cachedData = data
+            cached = data.flatMap { try? JSONDecoder().decode(Self.self, from: $0) } ?? .init()
+        }
+        return cached
     }
 
-    static func record(droneID: UUID, project: String?, at date: Date = Date(), defaults: UserDefaults = .standard) {
+    @MainActor static func record(droneID: UUID, project: String?, at date: Date = Date(), defaults: UserDefaults = .standard) {
         var history = load(defaults: defaults)
         history.record(droneID: droneID, project: project, at: date)
         if let data = try? JSONEncoder().encode(history) { defaults.set(data, forKey: defaultsKey) }
@@ -72,6 +80,7 @@ struct DroneSmartCandidate: Equatable {
     var lastUsedForProject: Date?
     var lastUsed: Date?
     var fleetRank = Int.max
+    var unavailableReason: String?
 
     static func choose(from candidates: [DroneSmartCandidate]) -> DroneSmartCandidate? {
         candidates.filter { $0.isConnected && $0.status != .draining && ($0.availableSlots ?? 1) > 0 }.min { $0.precedes($1) }
@@ -122,7 +131,7 @@ extension DroneStore {
                 hasProject: hosts.contains(record.fleetHostname),
                 lastUsedForProject: usage.lastUsed(record.id, project: project),
                 lastUsed: usage.lastUsed(record.id),
-                fleetRank: ranks[record.id] ?? .max
+                fleetRank: ranks[record.id] ?? .max, unavailableReason: states[record.id]?.pickerNote
             )
         }
     }

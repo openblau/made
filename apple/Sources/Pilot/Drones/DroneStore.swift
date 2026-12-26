@@ -62,7 +62,7 @@ final class DroneStore {
     @ObservationIgnored private let makeID: () -> UUID
     @ObservationIgnored private let controllerID: UUID
     @ObservationIgnored private let syncExecutor: DroneGitBundleSyncExecutor
-    @ObservationIgnored private var supervisors: [UUID: DroneWorkerSupervisor] = [:]
+    @ObservationIgnored private(set) var supervisors: [UUID: DroneWorkerSupervisor] = [:]
     @ObservationIgnored private var eventTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var terminalClients: [UUID: DroneRemoteTerminalClient] = [:]
     @ObservationIgnored private var nodeHarnesses: [UUID: Set<String>] = [:]
@@ -271,7 +271,7 @@ final class DroneStore {
     }
 
     func retry(id: UUID, requestPairing: Bool = false) {
-        guard !forgettingIDs.contains(id) else { return }
+        guard !forgettingIDs.contains(id), states[id] != .paused else { return }
         if requestPairing {
             switch states[id] {
             case .pairing, .offline, .unauthorized(.unauthorized), .unauthorized(.revoked): break
@@ -485,7 +485,7 @@ final class DroneStore {
             }
         )
         supervisors[record.id] = supervisor
-        states[record.id] = initialState(for: record)
+        states[record.id] = record.isPaused ? .paused : initialState(for: record)
         diagnostics[record.id] = supervisor.diagnostics
     }
 
@@ -529,7 +529,7 @@ final class DroneStore {
                 }
             }
             handleDroneConnected(id: id, peer: peer, supervisor: supervisor)
-        case .offline, .unauthorized, .incompatible, .busy, .pairing, .connecting, .forgetting:
+        case .offline, .unauthorized, .incompatible, .busy, .pairing, .connecting, .forgetting, .paused:
             let client = terminalClients.removeValue(forKey: id)
             Task { await client?.closeRequests() }
             if previousState?.isConnected == true {
@@ -575,7 +575,7 @@ final class DroneStore {
             records[index].lastKnownStatus = .busy
         case .pairing:
             records[index].lastKnownStatus = .pairing
-        case .connecting, .forgetting:
+        case .connecting, .forgetting, .paused:
             break
         }
         if records[index] != previous {
@@ -589,7 +589,7 @@ final class DroneStore {
         }
     }
 
-    private func mutateRegistry(_ mutation: (inout [DroneRecord]) throws -> Void) throws {
+    func mutateRegistry(_ mutation: (inout [DroneRecord]) throws -> Void) throws {
         guard !isRegistryReadOnly else { throw DroneRegistryError.persistenceUnavailable }
         var updated = records
         try mutation(&updated)

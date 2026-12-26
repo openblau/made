@@ -349,8 +349,16 @@ private final class NativeDroneRow: NSView {
     init(id: UUID, store: DroneStore, rename: @escaping () -> Void, diagnostics: @escaping () -> Void, forget: @escaping () -> Void) {
         self.id = id
         self.store = store
-        actions = [{ store.retry(id: id) }, diagnostics, rename, forget]
-        menuItems = ["Retry", "Diagnostics", "Rename…", "Forget and Revoke…"].map {
+        actions = [{ store.retry(id: id) }, diagnostics, rename, forget, {
+            do {
+                if store.states[id] == .paused { try store.resume(id: id) } else { try store.pause(id: id) }
+            } catch { NSApp.presentError(error) }
+        }, {
+            do {
+                if store.machineStatuses[id] == .draining { store.resumeDrone(id) } else { try store.markDroneDraining(id) }
+            } catch { NSApp.presentError(error) }
+        }]
+        menuItems = ["Retry", "Diagnostics", "Rename…", "Forget and Revoke…", "Pause Connection", "Drain Worker"].map {
             NSMenuItem(title: $0, action: #selector(NativeDroneRow.performMenuAction(_:)), keyEquivalent: "")
         }
         super.init(frame: .zero)
@@ -459,7 +467,11 @@ private final class NativeDroneRow: NSView {
         code.isHidden = code.stringValue.isEmpty
         status.isHidden = status.stringValue.isEmpty
         detail.isHidden = detail.stringValue.isEmpty
-        for index in [0, 2, 3] { menuItems[index].isEnabled = !forgetting }
+        for index in [2, 3, 4] { menuItems[index].isEnabled = !forgetting }
+        menuItems[0].isEnabled = !forgetting && !record.isPaused
+        menuItems[4].title = record.isPaused ? "Resume Connection" : "Pause Connection"
+        menuItems[5].title = machineStatus == .draining ? "Resume Worker" : "Drain Worker"
+        menuItems[5].isEnabled = !forgetting && state.isConnected
     }
 
     private func rowAction(_ state: DroneConnectionState, record: DroneRecord) -> Action {
@@ -555,6 +567,8 @@ private final class NativeDroneRow: NSView {
             return ("Incompatible", DroneConnectionIssue.incompatible.recoveryInstruction, .systemRed)
         case .busy(let attempt):
             return ("Busy", "\(DroneConnectionIssue.busy.recoveryInstruction) Retry \(attempt) is scheduled.", .systemOrange)
+        case .paused:
+            return ("Paused", "Resume the connection to use this Drone.", .secondaryLabelColor)
         case .forgetting:
             return ("Forgetting", "Closing the connection and revoking the local pin.", .secondaryLabelColor)
         }

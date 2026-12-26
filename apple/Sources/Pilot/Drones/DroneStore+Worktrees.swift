@@ -54,3 +54,19 @@ extension DroneStore {
         return max(1, min(requested, hardCeiling))
     }
 }
+
+extension DroneStore {
+    func pause(id: UUID) throws { try setPaused(true, id: id) }
+    func resume(id: UUID) throws { try setPaused(false, id: id) }
+
+    private func setPaused(_ paused: Bool, id: UUID) throws {
+        guard !forgettingIDs.contains(id) else { return }
+        try mutateRegistry { records in
+            guard let index = records.firstIndex(where: { $0.id == id }) else { throw DroneRegistryError.missingDrone }
+            records[index].isPaused = paused
+        }
+        guard let record = records.first(where: { $0.id == id }), let supervisor = supervisors[id] else { return }
+        supervisor.updateRecord(record)
+        if !paused { supervisor.retry() }
+    }
+}

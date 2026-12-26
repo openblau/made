@@ -56,6 +56,7 @@ final class DroneWorkerSupervisor {
     ) {
         self.droneID = record.id
         self.record = record
+        if record.isPaused { state = .paused }
         self.transport = transport
         self.timing = timing
         self.autoEnrollPending = autoEnroll
@@ -70,7 +71,7 @@ final class DroneWorkerSupervisor {
     }
 
     func start() {
-        guard !isRunning else { return }
+        guard !record.isPaused, !isRunning else { return }
         isRunning = true
         beginGeneration()
     }
@@ -78,10 +79,11 @@ final class DroneWorkerSupervisor {
     func stop() {
         isRunning = false
         retireGeneration()
-        transition(.offline(issue: .disconnected, retryAttempt: nil))
+        transition(record.isPaused ? .paused : .offline(issue: .disconnected, retryAttempt: nil))
     }
 
     func retry(requestPairing: Bool = false, autoEnroll: Bool = false) {
+        guard !record.isPaused else { return }
         isRunning = true
         if autoEnroll { autoEnrollPending = true }
         beginGeneration(requestPairing: requestPairing)
@@ -143,6 +145,10 @@ final class DroneWorkerSupervisor {
         let identityChanged = self.record.verifiedIdentityFingerprint
             != record.verifiedIdentityFingerprint
         self.record = record
+        if record.isPaused {
+            if state != .paused { stop() }
+            return
+        }
         if identityChanged {
             retry()
             return
