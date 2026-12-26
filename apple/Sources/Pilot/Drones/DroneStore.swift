@@ -74,6 +74,7 @@ final class DroneStore {
     @ObservationIgnored private var harvestInsertionOrder: [String] = []
     @ObservationIgnored private var recoveryTask: Task<Void, Never>?
     @ObservationIgnored private var forgottenDiscoveryIDs: Set<String> = []
+    @ObservationIgnored private let networkMonitor = DroneNetworkMonitor()
     @ObservationIgnored private var isRunning = false
     @ObservationIgnored private var isRegistryReadOnly = false
 
@@ -192,11 +193,18 @@ final class DroneStore {
         supervisors.values.forEach { $0.start() }
         if discovery.isNetworkEnabled {
             discovery.start()
+            networkMonitor.start { [weak self] in
+                guard let self else { return }
+                for (id, supervisor) in self.supervisors where !self.forgettingIDs.contains(id) {
+                    supervisor.networkDidRecover()
+                }
+            }
         }
     }
 
     func stop() {
         isRunning = false
+        networkMonitor.stop()
         recoveryTask?.cancel()
         recoveryTask = nil
         discovery.stop()

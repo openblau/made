@@ -805,3 +805,36 @@ enum DroneTailscalePathProbe {
     }
     #endif
 }
+
+struct DroneConnectionID: Hashable, Sendable {
+    let rawValue: UUID
+
+    init(rawValue: UUID = UUID()) {
+        self.rawValue = rawValue
+    }
+}
+
+enum DroneTransportFailure: Error, Equatable {
+    case invalidRole
+    case invalidBonjourInstance
+    case pairingNotFound
+    case peerNotPaired
+    case peerRevoked
+    case connectionLimit
+    case storage
+    case authentication
+    case identityMismatch
+    case timedOut
+    case protocolViolation
+    case disconnected
+}
+
+enum DroneTransportEvent {
+    case listening(port: UInt16)
+    case connecting(id: DroneConnectionID, peerID: DronePeerID)
+    case connected(id: DroneConnectionID, peerID: DronePeerID, hello: DroneHello)
+    case envelope(id: DroneConnectionID, peerID: DronePeerID, envelope: DroneEnvelope)
+    case pairingRequired(DronePairingRequest)
+    case disconnected(id: DroneConnectionID, peerID: DronePeerID?)
+    case failed(id: DroneConnectionID?, failure: DroneTransportFailure)
+}
