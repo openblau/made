@@ -47,7 +47,7 @@ final class GhosttyRuntime: @unchecked Sendable {
 
         init(
             allowsClipboardRead: Bool = false,
-            allowsClipboardWrite: Bool = true
+            allowsClipboardWrite: Bool = false
         ) {
             self.allowsClipboardRead = allowsClipboardRead
             self.allowsClipboardWrite = allowsClipboardWrite
