@@ -206,6 +206,10 @@ final class DroneDaemon {
                         try await channel.writeFrame(DroneControlV2.response(id: call.id, result: result, seq: eventBus.seq, revision: eventBus.revision))
                         return
                     }
+                    if let jobResult = try await Self.localJobCall(call.method, params: call.params, id: call.id, worker: workerService, bus: eventBus) {
+                        try await channel.writeFrame(DroneControlV2.response(id: call.id, result: jobResult, seq: eventBus.seq, revision: eventBus.revision))
+                        return
+                    }
                     if call.method == "events.subscribe" {
                         try await Self.streamEvents(channel, id: call.id, params: call.params, bus: eventBus)
                         return
@@ -355,6 +359,19 @@ final class DroneDaemon {
                 }
             }
         }
+    }
+
+    private static func localJobCall(_ method: String, params: [String: DroneJSON], id: DroneJSON, worker: DroneWorkerService?, bus: DroneEventBus) async throws -> DroneJSON? {
+        guard ["job.run", "job.wait", "target.resolve"].contains(method) else { return nil }
+        guard let worker else { throw DroneControlErrorEnvelope(code: "execution_disabled", message: "The worker has no execution workspace") }
+        if method == "job.run" {
+            let key: String
+            if case .integer(let n) = id { key = "local-integer-" + String(n) } else { key = "local-string-" + (id.text ?? "") }
+            return try await worker.runLocalJob(params: params, operationID: key, bus: bus)
+        }
+        guard let target = params["target"]?.text else { throw DroneWorkerError.invalidArguments }
+        if method == "job.wait" { return try await worker.waitLocalJob(selector: target) }
+        return .string(try await worker.localTarget(target).id)
     }
 
     private static func publishControlChange(_ request: DroneControlRequest, bus eventBus: DroneEventBus) async {

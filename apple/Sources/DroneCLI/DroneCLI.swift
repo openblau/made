@@ -24,6 +24,10 @@ enum DroneCLIMain {
         }
         do {
             try DroneCLI().run(arguments: arguments)
+        } catch let error as DroneControlErrorEnvelope {
+            let suggestion = error.didYouMean.map { " (did you mean " + $0 + "?)" } ?? ""
+            writeError("drone: " + error.code + " — " + error.message + suggestion + "\n")
+            exit(["target_not_found", "ambiguous_target"].contains(error.code) ? 3 : (error.retryable ? 4 : 1))
         } catch let error as DroneCLIUsageError {
             writeError("drone: \(error.rawValue)\n\(DroneCLI.usage)\n")
             exit(64)
@@ -120,6 +124,13 @@ struct DroneCLI {
         let tail = Array(arguments.dropFirst())
         let launchd = DroneLaunchd(paths: paths)
         switch command {
+        case "run": try runJob(tail, client: DroneControlClient(paths: paths))
+        case "wait":
+            if tail == ["--help"] { print("drone wait TARGET [--json] [-q]"); return }
+            let flags = ["--json", "--quiet", "-q"]
+            let targets = tail.filter { !flags.contains($0) }
+            guard targets.count == 1 else { throw DroneWorkerError.invalidArguments }
+            try waitJob(targets[0], json: tail.contains("--json"), quiet: tail.contains("-q") || tail.contains("--quiet"), client: DroneControlClient(paths: paths))
         case "api": try runAPI(tail, client: DroneControlClient(paths: paths))
         case "events": try runEvents(tail, client: DroneControlClient(paths: paths))
         case "setup":

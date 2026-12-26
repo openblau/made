@@ -5,7 +5,8 @@ actor DroneWorkerService {
     private let terminals: DroneTerminalEngine
     private let pipes: DronePipeEngine
     let workspaces: DroneWorkspaceRegistry
-    private let jobs: DroneJobEngine
+    var localJobTargets: [DroneTarget] = []
+    let jobs: DroneJobEngine
     let tools: DroneJobToolEngine
     let pairingStore: DronePairingStore
     private let healthProbeDirectory: URL
@@ -154,6 +155,7 @@ actor DroneWorkerService {
         terminals = try DroneTerminalEngine(
             workspaces: [workspaceID: workspace],
             stateDirectory: stateDirectory.appendingPathComponent("terminals", isDirectory: true),
+            releaseDirectory: paths?.current,
             outputTransformFactory: { _ in DroneTerminalSecretScrubberTransform(registry: scrubbers) }
         )
         jobs = try DroneJobEngine(
@@ -644,6 +646,7 @@ private extension DroneWorkerService {
             listenerReady = true; listeningPort = port; onListening?(port)
         case .connecting: break
         case .connected(let id, let peerID, let hello):
+            guard peerID.rawValue != Self.localJobOwner else { transport.disconnect(id); return }
             guard !stopping, !revokedControllers.contains(peerID.rawValue) else { transport.disconnect(id); return }
             pairings[id] = peerID.rawValue; lastHealthProbe = nil
             negotiatedCapabilities[id] = Set(hello.capabilities).intersection(DroneProtocol.supportedCapabilities)

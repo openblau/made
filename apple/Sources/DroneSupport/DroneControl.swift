@@ -527,7 +527,7 @@ struct DroneControlClient {
     func callV2(method: String, params: [String: DroneJSON], streaming: Bool = false, receive: (DroneJSON) throws -> Void) throws {
         let descriptor = try connectSocket()
         defer { _ = Darwin.close(descriptor) }
-        if streaming {
+        if streaming || method == "job.wait" {
             var noTimeout = timeval()
             guard setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO, &noTimeout, socklen_t(MemoryLayout<timeval>.size)) == 0 else { throw DroneWorkerError.operationFailed }
         }

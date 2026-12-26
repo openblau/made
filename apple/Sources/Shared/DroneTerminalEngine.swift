@@ -111,6 +111,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
     }
 
     private let configuration: DroneTerminalConfiguration
+    private let releaseDirectory: URL?
     private let workspaces: [UUID: URL]
     private let tmux: DroneTmux
     private let catalogURL: URL
@@ -128,6 +129,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         tmuxExecutable: String? = DroneTmux.locate(),
         tmuxSocketName: String = "blau-drone",
         configuration: DroneTerminalConfiguration = DroneTerminalConfiguration(),
+        releaseDirectory: URL? = nil,
         outputTransformFactory: DroneTerminalOutputTransformFactory? = nil
     ) throws {
         guard let tmuxExecutable,
@@ -149,6 +151,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
                 >= configuration.maximumPairingCatalogBytes + DroneTerminalEngine.catalogEnvelopeBytes
         else { throw DroneTerminalError.tmuxUnavailable }
         self.configuration = configuration
+        self.releaseDirectory = releaseDirectory
         self.workspaces = workspaces.mapValues { $0.standardizedFileURL.resolvingSymlinksInPath() }
         self.outputTransformFactory = outputTransformFactory
         tmux = DroneTmux(executable: tmuxExecutable, socketName: tmuxSocketName)
@@ -231,7 +234,10 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         ) else { throw DroneTerminalError.resourceLimit }
 
         let sessionID = DroneSessionID()
-        let environment = terminalEnvironment(requested: body.environment)
+        var environment = terminalEnvironment(requested: body.environment)
+        let context = DroneEnvironmentPolicy.terminalContext(session: sessionID.rawValue, workspace: body.workspaceKey ?? "ws:" + body.workspaceID.uuidString.lowercased(),
+                                                           host: ProcessInfo.processInfo.hostName, release: releaseDirectory, path: environment["PATH"])
+        environment.merge(context) { _, trusted in trusted }
         let name = Self.tmuxName(for: sessionID)
         try tmux.create(
             sessionName: name,

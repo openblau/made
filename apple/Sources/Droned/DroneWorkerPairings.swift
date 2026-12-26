@@ -703,3 +703,92 @@ extension DroneWorkerService {
         }
     }
 }
+
+extension DroneWorkerService {
+    // Reserved for same-UID Unix socket operations. The network admission path
+    // rejects this ID, keeping local job handles separate from controller jobs.
+    static let localJobOwner = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1))
+
+    func runLocalJob(params: [String: DroneJSON], operationID: String, bus: DroneEventBus) throws -> DroneJSON {
+        guard case .array(let args) = params["argv"], !args.isEmpty, args.count <= 256,
+              args.allSatisfy({ $0.text != nil }), let program = args.first?.text, !program.isEmpty,
+              params["label"] == nil || (params["label"]?.text.map { !$0.isEmpty && $0.utf8.count <= 128 } ?? false)
+        else { throw DroneControlErrorEnvelope(code: "invalid_params", message: "argv must contain a program and string arguments") }
+        if machineGate.isDrainRequested { throw DroneControlErrorEnvelope(code: "draining", message: "Worker is draining", retryable: true) }
+        let executable: String
+        if program.hasPrefix("/") { executable = program } else {
+            let path = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"].map { $0 + "/" + program }
+            guard !program.contains("/"), let found = path.first(where: FileManager.default.isExecutableFile(atPath:)) else {
+                throw DroneControlErrorEnvelope(code: "executable_not_found", message: "The requested executable is unavailable")
+            }
+            executable = found
+        }
+        func strings(_ key: String) throws -> [String: String] {
+            guard case .object(let values) = params[key] ?? .object([:]), values.allSatisfy({ $0.value.text != nil }) else {
+                throw DroneControlErrorEnvelope(code: "invalid_params", message: key + " requires an object of strings")
+            }
+            return values.compactMapValues(\.text)
+        }
+        let refs = try strings("env_ref"), env = try strings("env")
+        guard Set(env.keys).isDisjoint(with: refs.keys), !env.values.contains(where: { $0.hasPrefix("secret:") }) else {
+            throw DroneControlErrorEnvelope(code: "invalid_params", message: "Use env_ref for secret references")
+        }
+        guard case .integer(let timeout) = params["timeout_ms"] ?? .integer(30_000), (1...3_600_000).contains(timeout),
+              case .string(let cwd) = params["cwd"] ?? .string(".") else { throw DroneWorkerError.invalidArguments }
+        let workspace: UUID
+        if let selector = params["workspace"] {
+            guard let text = selector.text, let id = UUID(uuidString: text.hasPrefix("ws:") ? String(text.dropFirst(3)) : text) else { throw DroneWorkerError.invalidArguments }
+            workspace = id
+        } else { workspace = DroneWorkspaceIDs.default }
+        let operation = DroneProcessOperation(executablePath: executable, arguments: args.dropFirst().compactMap(\.text),
+                                              relativeDirectory: cwd, timeoutMilliseconds: Int(timeout))
+        let request = DroneJobRequest(workspaceID: workspace, operation: .process(operation), environment: env,
+                                      environmentReferences: refs.isEmpty ? nil : refs)
+        let snapshot = try jobs.createJob(DroneJobCreate(controllerID: Self.localJobOwner, idempotencyKey: operationID, request: request))
+        let target = DroneTarget(kind: .job, uuid: snapshot.id.rawValue, label: params["label"]?.text)
+        if !localJobTargets.contains(where: { $0.uuid == target.uuid }) {
+            localJobTargets.append(target)
+            if localJobTargets.count > 1_024 { localJobTargets.removeFirst() }
+        }
+        Task { [jobs] in
+            var current = snapshot
+            while true {
+                await bus.publish("job.changed", target: target.id, payload: Self.localJobResult(current, target: target))
+                if current.state.isTerminal { return }
+                await jobs.waitForChange(id: current.id, controllerID: Self.localJobOwner, afterSequence: current.latestSequence)
+                guard let next = try? jobs.snapshot(id: current.id, controllerID: Self.localJobOwner) else { return }
+                current = next
+            }
+        }
+        return Self.localJobResult(snapshot, target: target)
+    }
+
+    func localTarget(_ selector: String) throws -> DroneTarget {
+        if selector.lowercased().hasPrefix("job:"), let uuid = UUID(uuidString: String(selector.dropFirst(4))),
+           let snapshot = try? jobs.snapshot(id: DroneJobID(rawValue: uuid), controllerID: Self.localJobOwner) {
+            return localJobTargets.first(where: { $0.uuid == uuid }) ?? DroneTarget(kind: .job, uuid: snapshot.id.rawValue)
+        }
+        guard let found = try DroneTargetResolution.resolve([selector], among: localJobTargets).first else { throw DroneWorkerError.invalidArguments }
+        return found
+    }
+
+    func waitLocalJob(selector: String) async throws -> DroneJSON {
+        let target = try localTarget(selector)
+        let id = DroneJobID(rawValue: target.uuid)
+        while true {
+            try Task.checkCancellation()
+            let state = try jobs.snapshot(id: id, controllerID: Self.localJobOwner)
+            if state.state.isTerminal { return Self.localJobResult(state, target: target) }
+            await jobs.waitForChange(id: id, controllerID: Self.localJobOwner, afterSequence: state.latestSequence)
+        }
+    }
+
+    private static func localJobResult(_ snapshot: DroneJobSnapshot, target: DroneTarget) -> DroneJSON {
+        var result: [String: DroneJSON] = ["id": .string(target.id), "state": .string(snapshot.state.rawValue)]
+        if let label = target.label { result["label"] = .string(label) }
+        if case .process(let process) = snapshot.result {
+            result["exit_code"] = .integer(Int64(process.exitCode ?? process.signal.map { 128 + $0 } ?? 1))
+        } else if snapshot.state.isTerminal { result["exit_code"] = .integer(1) }
+        return .object(result)
+    }
+}

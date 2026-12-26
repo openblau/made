@@ -64,6 +64,61 @@ extension DroneCLI {
         try client.callV2(method: "events.subscribe", params: params, streaming: true) { try Self.printJSON($0, pretty: false) }
     }
 
+    func runJob(_ arguments: [String], client: DroneControlClient) throws {
+        if arguments == ["--help"] {
+            print("drone run [--wait] [--json] [--label NAME] [--workspace ID] [--cwd DIR] [--env KEY=VALUE] [--env-ref KEY=REF] -- PROGRAM [ARG...]")
+            return
+        }
+        guard let delimiter = arguments.firstIndex(of: "--"), delimiter + 1 < arguments.count else { throw DroneWorkerError.invalidArguments }
+        var params: [String: DroneJSON] = ["argv": .array(arguments[(delimiter + 1)...].map(DroneJSON.string))]
+        var flags = arguments[..<delimiter].makeIterator()
+        var wait = false, json = false, quiet = false
+        var environment: [String: DroneJSON] = [:], refs: [String: DroneJSON] = [:]
+        while let flag = flags.next() {
+            switch flag {
+            case "--wait": wait = true
+            case "--json": json = true
+            case "--quiet", "-q": quiet = true
+            case "--shell=none": break
+            case "--label", "--workspace", "--cwd":
+                guard let value = flags.next() else { throw DroneWorkerError.invalidArguments }
+                params[String(flag.dropFirst(2))] = .string(value)
+            case "--timeout":
+                guard let value = flags.next(), let seconds = Int64(value), (1...3600).contains(seconds) else { throw DroneWorkerError.invalidArguments }
+                params["timeout_ms"] = .integer(seconds * 1_000)
+            case "--env", "--env-ref":
+                guard let value = flags.next(), let equal = value.firstIndex(of: "="), equal != value.startIndex else { throw DroneWorkerError.invalidArguments }
+                let name = String(value[..<equal]), body = DroneJSON.string(String(value[value.index(after: equal)...]))
+                guard environment[name] == nil, refs[name] == nil else { throw DroneWorkerError.invalidArguments }
+                if flag == "--env" { environment[name] = body } else { refs[name] = body }
+            default: throw DroneWorkerError.invalidArguments
+            }
+        }
+        params["env"] = .object(environment)
+        params["env_ref"] = .object(refs)
+        var id: String?
+        try client.callV2(method: "job.run", params: params) { result in
+            guard let created = result.fields?["id"]?.text else { throw DroneWorkerError.invalidResponse }
+            id = created
+            if !quiet {
+                if json {
+                    try Self.printJSON(result, pretty: isatty(STDOUT_FILENO) == 1)
+                } else { try FileHandle.standardOutput.write(contentsOf: Data((created + "\n").utf8)) }
+            }
+        }
+        if wait, let id { try waitJob(id, json: json, quiet: quiet, client: client) }
+    }
+
+    func waitJob(_ target: String, json: Bool, quiet: Bool, client: DroneControlClient) throws {
+        var code: Int32 = 1
+        try client.callV2(method: "job.wait", params: ["target": .string(target)]) { result in
+            guard case .integer(let status) = result.fields?["exit_code"] else { throw DroneWorkerError.invalidResponse }
+            code = Int32(truncatingIfNeeded: status) & 255
+            if json && !quiet { try Self.printJSON(result, pretty: isatty(STDOUT_FILENO) == 1) }
+        }
+        exit(code)
+    }
+
     private static func readParams(_ handle: FileHandle) throws -> Data {
         var data = Data()
         while data.count <= DroneControlV2.maximumBytes {
