@@ -137,6 +137,8 @@ enum DroneLimits {
 struct DroneHello: Codable, Equatable, Sendable {
     var resumeToken: Data?
     static let maxDisplayNameBytes = 80; static let maxMetadataFieldBytes = 128
+    var managedBy: [String]?
+    var policyDigest: String?
     let supportedVersions: [UInt16]; let capabilities: [String]; let selectedVersion: UInt16?
     let displayName: String?; let hostName: String?; let hardwareModel: String?; let processor: String?
 
@@ -151,6 +153,9 @@ struct DroneHello: Codable, Equatable, Sendable {
     }
 
     func validate() throws {
+        guard managedBy.map({ $0.count <= 4 && $0.allSatisfy { Self.isValidMetadataField($0, maxBytes: 256) } }) ?? true,
+              policyDigest.map({ $0.utf8.count == 64 && $0.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } }) ?? true
+        else { throw DroneProtocolError.malformedMessage }
         guard resumeToken.map({ $0.count == 32 && capabilities.contains(DroneProtocol.sessionResumeCapability) }) ?? true,
               !supportedVersions.isEmpty, supportedVersions.count <= DroneLimits.maxProtocolVersions,
               Set(supportedVersions).count == supportedVersions.count,

@@ -395,6 +395,8 @@ struct DroneActivitySummary: Codable, Equatable, Sendable {
 }
 
 struct DroneControlResponse: Codable, Equatable, Sendable {
+    var policyDigest: String?
+    var managedBy: [String]?
     let version: Int
     let workerVersion: String
     let protocolVersion: UInt16
@@ -420,6 +422,9 @@ struct DroneControlResponse: Codable, Equatable, Sendable {
 
     init(paths: DronePaths, workerHealth: DroneWorkerHealthSnapshot? = nil) {
         version = DroneVersion.control
+        let policy = DevicePolicy.load(.drone)
+        policyDigest = policy.digest
+        managedBy = policy.managedBy
         workerVersion = DroneVersion.marketing
         protocolVersion = DroneVersion.protocolVersion
         paired = workerHealth?.paired ?? false

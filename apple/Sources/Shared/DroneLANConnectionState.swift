@@ -4,6 +4,14 @@ import Network
 import Security
 
 extension DroneLANTransport {
+    static let serviceType = "_blau-drone._tcp"
+    static let maxConcurrentRaceAttemptsPerPeer = 2
+    static let defaultConnectTimeout: TimeInterval = DroneTransportDefaults.defaultConnectTimeout
+
+    static let defaultHello = DroneHello(capabilities: DroneProtocol.supportedCapabilities)
+
+    static let receiveBatchBytes = 262_144
+
     enum Phase {
         case connecting
         case awaitingControllerPairing(
@@ -390,5 +398,38 @@ extension DroneLANTransport.ConnectionState {
             sendWindow = Int(max(524_288, min(8_388_608, (drainRate ?? rate) * rtt / 500)))
         }
         drainStarted = inFlightBulkBytes > 0 ? .now : nil
+    }
+}
+
+extension DroneLANTransport.ConnectionState {
+    func socketReady() {
+        peerToPeerFallback?.cancel()
+        peerToPeerFallback = nil
+        connectDeadline?.cancel()
+        connectDeadline = nil
+        connectStage = .noiseHandshake
+    }
+
+    func verifyRoute(
+        required: Bool, provider: (@Sendable (String) -> DroneTailscalePathHint?)?,
+        probeQueue: DispatchQueue, callbackQueue: DispatchQueue,
+        completion: @escaping @Sendable (Bool, DroneTailscalePathHint?) -> Void
+    ) {
+        guard required else { completion(true, nil); return }
+        guard let ip = overlayPeerIP, let provider else { completion(false, nil); return }
+        probeQueue.async {
+            let hint = provider(ip)
+            callbackQueue.async {
+                guard !self.closed else { return }
+                completion(self.overlayPeerIP == ip && hint?.matchedPeerIP == true, hint)
+            }
+        }
+    }
+
+    private var overlayPeerIP: String? {
+        guard let path = connection.currentPath, path.usesInterfaceType(.other),
+              let ip = DroneTransportRouteSnapshot.extractRemoteIP(from: path.remoteEndpoint ?? endpoint).ip,
+              DroneTailscalePathProbe.isOverlayCandidateIP(ip) else { return nil }
+        return ip
     }
 }
