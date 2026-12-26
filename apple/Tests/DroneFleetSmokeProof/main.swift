@@ -411,14 +411,14 @@ private enum FleetSyncSmokeSteps {
 
         try expect(try bootstrapper.loadBootstrapRecord() == nil, step: step, "Expected no bootstrap record before setup")
         let preDoctor = bootstrapper.runDoctorChecks()
-        try expect(!preDoctor.passed && preDoctor.missingBinaries.count == 6, step: step, "Expected failing pre-bootstrap doctor")
+        try expect(!preDoctor.passed && preDoctor.missingBinaries.count == DroneBootstrapManifest.entries.count, step: step, "Expected failing pre-bootstrap doctor")
 
         let firstOutcome = try bootstrapper.bootstrapOnceIfNeeded()
         try expect(!firstOutcome.wasAlreadyBootstrapped, step: step, "First bootstrap must run brew bundle")
         let firstRecord = firstOutcome.record
         let expectedVersions: [String: String] = [
             "claude-code": "1.0.42", "codex": "0.14.0", "cursor-cli": "0.9.5",
-            "antigravity-cli": "1.2.0", "grok-build": "0.4.1", "opencode": "2.1.4",
+            "antigravity-cli": "1.2.0", "grok-build": "0.4.1", "opencode": "2.1.4", "kimi-code": "0.1.2",
         ]
         try expect(
             firstRecord.isBootstrapped
@@ -439,7 +439,7 @@ private enum FleetSyncSmokeSteps {
 
         let postDoctor = bootstrapper.runDoctorChecks()
         try expect(
-            postDoctor.passed && postDoctor.brewBundleCheckPassed && postDoctor.allBinariesFound && postDoctor.binaries.count == 6
+            postDoctor.passed && postDoctor.brewBundleCheckPassed && postDoctor.allBinariesFound && postDoctor.binaries.count == DroneBootstrapManifest.entries.count
                 && postDoctor.rendered.contains("bootstrap_gate=ok"),
             step: step,
             "Post-bootstrap doctor failed:\n\(postDoctor.rendered)"
@@ -680,13 +680,13 @@ private enum FleetSyncSmokeSteps {
           echo "Dependencies missing" >&2; exit 1
         fi
         if [ "${1:-}" = "bundle" ]; then
-          for bin in claude codex cursor-agent agy grok opencode; do
+          for bin in claude codex cursor-agent agy grok opencode kimi; do
             printf '#!/bin/sh\\necho "mock-harness $0"\\n' > "\(binDir.path)/$bin"
             chmod 755 "\(binDir.path)/$bin"
           done
           touch "\(markerFile.path)"; exit 0
         fi
-        if [ "${1:-}" = "list" ] && [ "${2:-}" = "--versions" ]; then echo "opencode 2.1.4"; exit 0; fi
+        if [ "${1:-}" = "list" ] && [ "${2:-}" = "--versions" ]; then printf 'opencode 2.1.4\\nkimi-code 0.1.2\\n'; exit 0; fi
         if [ "${1:-}" = "list" ] && [ "${2:-}" = "--cask" ] && [ "${3:-}" = "--versions" ]; then
           printf 'claude-code 1.0.42\\ncodex 0.14.0\\ncursor-cli 0.9.5\\nantigravity-cli 1.2.0\\ngrok-build 0.4.1\\n'
           exit 0

@@ -28,6 +28,7 @@ struct DroneBootstrapTests {
             "cask \"antigravity-cli\"",
             "cask \"grok-build\"",
             "brew \"opencode\"",
+            "brew \"kimi-code\"",
         ]
         #expect(DroneBootstrapManifest.entries.count == 7)
         #expect(DroneBootstrapManifest.entries.map(\.brewfileDirective) == expectedDirectives)
@@ -413,7 +414,7 @@ struct DroneBootstrapTests {
             #expect(report.passed)
             #expect(report.allBinariesFound)
             #expect(report.missingBinaries.isEmpty)
-            #expect(report.binaries.count == 7)
+            #expect(report.binaries.count == DroneBootstrapManifest.entries.count + 1)
             #expect(report.brewPath == fakeBrew.path)
             #expect(report.brewBundleCheckPassed)
             #expect(report.brewBundleCheckExitCode == 0)
