@@ -102,6 +102,7 @@ struct NewTabRow: Equatable {
     enum Action: Equatable {
         case push(NewTabPage)
         case open(NewTabChoice)
+        case forward(BrowserEngine, DroneDevServer)
         case selectWorkspace(UUID)
         case createWorkspace
         case revealInFinder
@@ -500,6 +501,10 @@ final class NewTabLiveSource: NewTabContentSource {
                       serverIsLive: serverLiveness[server.port] == true, port: server.port,
                       action: .open(.browser(engine, server.url)))
         }
+        rows += serverCatalog.droneServers(root: serverRoot).map { server in
+            NewTabRow(id: server.id, title: server.listener.processName + " · " + server.name, detail: "Drone · " + server.name,
+                      serverIsLive: true, port: Int(server.listener.port), action: .forward(engine, server))
+        }
         rows.append(NewTabRow(id: "start", title: "Open a URL", detail: "Enter an address", symbol: "globe",
                              shortcut: "0", action: .open(.browser(engine, nil))))
         let message: NewTabMessage
@@ -769,6 +774,12 @@ final class PilotNewTabView: NSView {
         switch row.action {
         case .push(let page):
             push(page)
+        case .forward(let engine, let server):
+            Task { [weak self] in
+                guard let self, let url = try? await server.url(), pane.applyOpeningChoice(.browser(engine, url)) else { return }
+                source.deactivate()
+                onChange?()
+            }
         case .open(let choice):
             guard pane.applyOpeningChoice(choice) else { return }
             source.deactivate()

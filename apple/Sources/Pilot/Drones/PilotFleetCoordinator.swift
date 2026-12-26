@@ -45,7 +45,7 @@ final class PilotFleetCoordinator {
     private var finalized: [UUID] = []
     private var server: PilotFleetControlServer?
 
-    init(store: DroneStore) { self.store = store; forwards = DronePortForwards(store: store) }
+    init(store: DroneStore) { self.store = store; forwards = store.portForwards }
 
     func start(directory: URL = DroneControlV2.pilotFleetDirectory) throws {
         guard server == nil else { return }

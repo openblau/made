@@ -15,16 +15,47 @@ struct LocalServer: Identifiable, Hashable, Sendable {
     var displayURL: String { "localhost:\(port)" }
 }
 
+struct DroneDevServer: Hashable, Sendable {
+    let host: UUID, name: String, listener: DroneSessionPort
+    var id: String { host.uuidString + "/" + listener.sessionID.uuidString + "/" + listener.bindFamily + "/" + String(listener.port) }
+    @MainActor func url() async throws -> URL {
+        let remote = URL(string: "http://localhost:" + String(listener.port) + "/")!
+        return try await DroneStore.shared.portForwards.forwardedURL(remote, host: host, target: listener)
+    }
+}
+
 /// Per-workspace cache of discovered dev servers, shared by the New Tab
 /// launcher and the browser start page. A known workspace shows its list
 /// immediately; a scan runs only when nothing is cached or the cached list is
 /// older than `refreshInterval`, and concurrent requests share one scan.
-@MainActor
+@Observable @MainActor
 final class LocalServerCatalog {
     static let shared = LocalServerCatalog()
     static let refreshInterval: Duration = .seconds(60)
     /// Bounded so long sessions across many workspaces don't grow without limit.
     static let maximumWorkspaces = 32
+
+    private struct RemoteBinding {
+        let host: UUID, session: UUID, root: String, hostName: String
+        var listeners: [DroneSessionPort]
+    }
+    private var remoteBindings: [UUID: RemoteBinding] = [:]
+
+    func register(pane: UUID, host: UUID, session: UUID, root: String, hostName: String) {
+        remoteBindings[pane] = RemoteBinding(host: host, session: session, root: root, hostName: hostName, listeners: [])
+    }
+    func unregister(pane: UUID) { remoteBindings.removeValue(forKey: pane) }
+    func updatePorts(host: UUID, session: UUID, listeners: [DroneSessionPort]) {
+        for (pane, binding) in remoteBindings where binding.host == host && binding.session == session {
+            remoteBindings[pane]?.listeners = listeners
+        }
+    }
+    func droneServers(root: String?) -> [DroneDevServer] {
+        let rows = remoteBindings.values.filter { $0.root == root }.flatMap { binding in
+            binding.listeners.map { DroneDevServer(host: binding.host, name: binding.hostName, listener: $0) }
+        }
+        return Set(rows).sorted { ($0.name, $0.listener.port, $0.id) < ($1.name, $1.listener.port, $1.id) }
+    }
 
     private struct Entry {
         var servers: [LocalServer]

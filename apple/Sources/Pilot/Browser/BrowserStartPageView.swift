@@ -451,6 +451,10 @@ final class BrowserEmptyPageView: NSView {
     func activate(_ row: NewTabRow) {
         guard row.isSelectable else { return }
         switch row.action {
+        case .forward(_, let server):
+            Task { [weak self] in
+                if let url = try? await server.url() { self?.onNavigate?(url) }
+            }
         case .open(.browser(_, let url?)):
             onNavigate?(url)
         case .open(.browser(_, nil)):

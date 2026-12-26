@@ -29,7 +29,7 @@ final class DronePortForwards {
         }
     }
 
-    private let store: DroneStore
+    private unowned let store: DroneStore
     private let queue = DispatchQueue(label: "app.blau.pilot.forward")
     private var entries: [UUID: Entry] = [:]
     init(store: DroneStore) { self.store = store }
@@ -58,6 +58,27 @@ final class DronePortForwards {
         if let ready = entry.port { port = ready } else { port = try await withCheckedThrowingContinuation { entry.waiters.append($0) } }
         if launchBrowser, let url = URL(string: "http://127.0.0.1:" + String(port) + "/") { NSWorkspace.shared.open(url) }
         return entry.info
+    }
+
+    func forwardedURL(_ url: URL, host: UUID, target: DroneSessionPort) async throws -> URL {
+        guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              ["http", "https"].contains(components.scheme?.lowercased()), components.user == nil, components.password == nil,
+              Self.loopbackPort(url) == target.port else { throw DroneProtocolError.malformedMessage }
+        let info = try await open(host: host, target: target, local: nil, launchBrowser: false)
+        guard case .integer(let port) = info.fields?["local_port"] else { throw DroneProtocolError.invalidState }
+        components.host = "127.0.0.1"
+        components.port = Int(port)
+        guard let forwarded = components.url else { throw DroneProtocolError.malformedMessage }
+        return forwarded
+    }
+
+    static func loopbackPort(_ url: URL) -> UInt16? {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let scheme = components.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let hostname = components.host?.lowercased(), ["localhost", "127.0.0.1", "::1", "[::1]"].contains(hostname),
+              components.user == nil, components.password == nil,
+              let port = UInt16(exactly: components.port ?? (scheme == "https" ? 443 : 80)), port > 0 else { return nil }
+        return port
     }
 
     func list(host: UUID?) async -> [DroneJSON] {

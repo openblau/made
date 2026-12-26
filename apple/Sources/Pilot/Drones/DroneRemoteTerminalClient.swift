@@ -63,11 +63,19 @@ actor DroneRemoteTerminalClient: DroneParkedTerminalClient, @preconcurrency Dron
         return stream
     }
 
-    func observeMachineStatus(_ update: @escaping @MainActor @Sendable (DroneMachineStatus) -> Void) async {
+    func observeMachineStatus(ports: @escaping @MainActor @Sendable (UUID, [DroneSessionPort]) -> Void = { _, _ in },
+                              _ update: @escaping @MainActor @Sendable (DroneMachineStatus) -> Void) async {
         do {
-            let stream = try await events(topics: ["machine.changed"])
+            let topics = capabilities.contains("ports.v1") ? ["machine.changed", "ports_changed"] : ["machine.changed"]
+            let stream = try await events(topics: topics)
             for try await event in stream {
                 guard !Task.isCancelled else { return }
+                if event.topic == "ports_changed", let target = event.target, let suffix = target.split(separator: ":").last,
+                   let session = UUID(uuidString: String(suffix)), let data = event.payload,
+                   let list = try? JSONDecoder().decode(DronePortList.self, from: data), (try? list.validate(session: session)) != nil {
+                    await ports(session, list.listeners)
+                    continue
+                }
                 guard event.topic == "machine.changed", let data = event.payload,
                       let message = try? JSONDecoder().decode([String: String].self, from: data),
                       let name = message["status"], let status = DroneMachineStatus(rawValue: name) else { continue }

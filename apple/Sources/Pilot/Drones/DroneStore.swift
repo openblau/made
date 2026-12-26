@@ -26,6 +26,7 @@ final class DroneStore {
         )
     }
 
+    @ObservationIgnored lazy var portForwards = DronePortForwards(store: self)
     private(set) var records: [DroneRecord]
     private(set) var states: [UUID: DroneConnectionState] = [:]
     private(set) var diagnostics: [UUID: DroneDiagnostics] = [:]
@@ -526,7 +527,9 @@ final class DroneStore {
                 eventTasks.removeValue(forKey: id)?.cancel()
                 if client.capabilities.contains(DroneProtocol.eventsCapability) {
                     eventTasks[id] = Task { [weak self] in
-                        await client.observeMachineStatus { [weak self] status in
+                        await client.observeMachineStatus(ports: { session, listeners in
+                            LocalServerCatalog.shared.updatePorts(host: id, session: session, listeners: listeners)
+                        }) { [weak self] status in
                             guard let self, !Task.isCancelled, terminalClients[id] === client else { return }
                             handleMachineHeartbeat(id: id, heartbeat: DroneHeartbeatBody(status: status, activeJobId: status == .idle ? nil : activeJobIDs[id]), at: date())
                         }
