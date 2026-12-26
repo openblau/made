@@ -10,7 +10,7 @@ import Observation
 @MainActor
 @Observable
 final class SecureChannelCore {
-    enum Role: CaseIterable, Equatable {
+    enum Role: CaseIterable, Equatable, Sendable {
         case initiator
         case responder
 
@@ -33,10 +33,134 @@ final class SecureChannelCore {
         }
     }
 
-    struct LogEntry: Identifiable {
+    struct LogEntry: Identifiable, Sendable {
         let id = UUID()
         let date = Date()
         let text: String
+    }
+
+    let role: Role
+    private(set) var state: ConnectionState = .signaling
+    private(set) var log: [LogEntry] = []
+    @ObservationIgnored private var revision: UInt64 = 0
+    @ObservationIgnored private let engine: SecureChannelEngine
+    @ObservationIgnored private let identityChanges: DeviceIdentity.ChangeSource?
+    @ObservationIgnored private let staticKey: Curve25519.KeyAgreement.PrivateKey
+    @ObservationIgnored private var identitySubscription: IdentityChangeSubscription?
+    @ObservationIgnored private var identityRetired = false
+    @ObservationIgnored private var observer: Task<Void, Never>?
+
+    nonisolated static let identityRotatedReason =
+        "This device's identity key changed. Connect again to prove the new key."
+
+    init(
+        role: Role,
+        signaling: SignalingClient,
+        token: String,
+        staticKey: Curve25519.KeyAgreement.PrivateKey,
+        peerStatic: Curve25519.KeyAgreement.PublicKey,
+        identityChanges: DeviceIdentity.ChangeSource?,
+        localPort: UInt16 = SecureChannelCore.randomEphemeralPort(),
+        socketReadinessTimeout: Duration = .seconds(8),
+        handshakeSchedule: HandshakeRetrySchedule = HandshakeRetrySchedule()
+    ) {
+        let updates = AsyncStream<SecureChannelEngine.Snapshot>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        self.role = role
+        self.identityChanges = identityChanges
+        self.staticKey = staticKey
+        self.engine = SecureChannelEngine(
+            role: role, signaling: signaling, token: token, staticKey: staticKey, peerStatic: peerStatic,
+            localPort: localPort, socketReadinessTimeout: socketReadinessTimeout,
+            handshakeSchedule: handshakeSchedule, updates: updates.continuation
+        )
+        observer = Task { [weak self, stream = updates.stream] in
+            for await snapshot in stream { self?.apply(snapshot) }
+        }
+        if let center = identityChanges?.center {
+            identitySubscription = IdentityChangeSubscription(center: center) { [weak self] in
+                // `SecureIdentity.regenerate()` posts on the main thread, so
+                // the channel closes before the rotation call returns.
+                if Thread.isMainThread {
+                    MainActor.assumeIsolated { self?.identityDidChange() }
+                } else {
+                    Task { @MainActor in self?.identityDidChange() }
+                }
+            }
+        }
+    }
+
+    nonisolated static func randomEphemeralPort() -> UInt16 {
+        UInt16.random(in: 20_000...60_000)
+    }
+
+    func connect() {
+        guard identityIsCurrent() else { retireIdentity(); return }
+        engine.enqueue { $0.connect() }
+    }
+
+    func disconnect() {
+        apply(engine.synchronize { $0.disconnect() })
+    }
+
+    func sendText(_ text: String) { engine.enqueue { $0.sendText(text) } }
+    func sendTestBlob() { engine.enqueue { $0.sendTestBlob() } }
+
+    private func apply(_ snapshot: SecureChannelEngine.Snapshot) {
+        guard snapshot.revision > revision else { return }
+        revision = snapshot.revision
+        state = snapshot.state
+        log = snapshot.log
+    }
+
+    /// The device identity rotated (issue #429). The handshake proves
+    /// `staticKey`, so once that is no longer the stored key the channel
+    /// (connected, mid-handshake with retries pending, or idle) is closed for
+    /// good instead of continuing to prove the rotated-out key.
+    private func identityDidChange() {
+        guard !identityIsCurrent() else { return }
+        retireIdentity()
+    }
+
+    /// Fails closed: an unreadable stored identity counts as rotated.
+    private func identityIsCurrent() -> Bool {
+        guard !identityRetired else { return false }
+        guard let identityChanges else { return true }
+        guard let stored = try? identityChanges.load() else { return false }
+        return stored.publicKey.rawRepresentation == staticKey.publicKey.rawRepresentation
+    }
+
+    private func retireIdentity() {
+        identityRetired = true
+        apply(engine.synchronize { $0.retireIdentity() })
+    }
+
+    deinit {
+        observer?.cancel()
+        engine.enqueue { $0.disconnect() }
+    }
+}
+
+private actor SecureChannelEngine {
+    typealias Role = SecureChannelCore.Role
+    typealias LogEntry = SecureChannelCore.LogEntry
+
+    struct Snapshot: Sendable {
+        let revision: UInt64
+        let state: ConnectionState
+        let log: [LogEntry]
+    }
+
+    nonisolated var unownedExecutor: UnownedSerialExecutor { socketQueue.asUnownedSerialExecutor() }
+    private let updates: AsyncStream<Snapshot>.Continuation
+    private var revision: UInt64 = 0
+    private var snapshot: Snapshot { Snapshot(revision: revision, state: state, log: log) }
+
+    nonisolated func enqueue(_ body: @escaping @Sendable (isolated SecureChannelEngine) -> Void) {
+        socketQueue.async { self.assumeIsolated(body) }
+    }
+
+    nonisolated func synchronize(_ body: @Sendable (isolated SecureChannelEngine) -> Void) -> Snapshot {
+        socketQueue.sync { self.assumeIsolated { engine in body(engine); return engine.snapshot } }
     }
 
     private struct TextEnvelope: Codable {
@@ -55,38 +179,25 @@ final class SecureChannelCore {
     private let localPort: UInt16
     private let socketReadinessTimeout: Duration
     private let handshakeSchedule: HandshakeRetrySchedule
-    /// Where identity rotations come from (issue #429): `.stored` in the
-    /// apps, a private source in tests, `nil` for a key that is not the
-    /// device identity.
-    private let identityChanges: DeviceIdentity.ChangeSource?
-    @ObservationIgnored private var identitySubscription: IdentityChangeSubscription?
-    /// Set once `staticKey` stopped being the stored identity. Absorbing: the
-    /// channel never connects again, and the UI builds a new one that loads
-    /// the current key.
-    @ObservationIgnored private var identityRetired = false
+    private var connection: NWConnection?
+    private var socketReady: CheckedContinuation<Void, Error>?
+    private var initiatorHandshake: NoiseIK.Initiator?
+    private var handshakePacket: Data?
+    private var handshakeRetryTask: Task<Void, Never>?
+    private var handshakeDeadlineTask: Task<Void, Never>?
+    private var handshakeResponseCache = HandshakeResponseCache()
+    private var transportKeys: TransportKeys?
 
-    nonisolated static let identityRotatedReason =
-        "This device's identity key changed. Connect again to prove the new key."
+    private var sendCounter: UInt64 = 0
+    private var replay = ReplayWindow()
+    private var messenger = ReliableMessenger()
+    private var ackTracker = AckTracker()
+    private var retransmitTask: Task<Void, Never>?
+    private var lifecycleTask: Task<Void, Never>?
+    private let jsonEncoder = JSONEncoder()
+    private let jsonDecoder = JSONDecoder()
 
-    @ObservationIgnored private var connection: NWConnection?
-    @ObservationIgnored private var socketReady: CheckedContinuation<Void, Error>?
-    @ObservationIgnored private var initiatorHandshake: NoiseIK.Initiator?
-    @ObservationIgnored private var handshakePacket: Data?
-    @ObservationIgnored private var handshakeRetryTask: Task<Void, Never>?
-    @ObservationIgnored private var handshakeDeadlineTask: Task<Void, Never>?
-    @ObservationIgnored private var handshakeResponseCache = HandshakeResponseCache()
-    @ObservationIgnored private var transportKeys: TransportKeys?
-
-    @ObservationIgnored private var sendCounter: UInt64 = 0
-    @ObservationIgnored private var replay = ReplayWindow()
-    @ObservationIgnored private var messenger = ReliableMessenger()
-    @ObservationIgnored private var ackTracker = AckTracker()
-    @ObservationIgnored private var retransmitTask: Task<Void, Never>?
-    @ObservationIgnored private var lifecycleTask: Task<Void, Never>?
-    @ObservationIgnored private let jsonEncoder = JSONEncoder()
-    @ObservationIgnored private let jsonDecoder = JSONDecoder()
-
-    private let socketQueue = DispatchQueue(label: "app.blau.secure-channel.socket", qos: .userInitiated)
+    nonisolated private let socketQueue = DispatchSerialQueue(label: "app.blau.secure-channel.socket", qos: .userInitiated)
     private let clockOrigin = ContinuousClock.now
     private var nowSeconds: Double {
         clockOrigin.duration(to: ContinuousClock.now).seconds
@@ -98,10 +209,10 @@ final class SecureChannelCore {
         token: String,
         staticKey: Curve25519.KeyAgreement.PrivateKey,
         peerStatic: Curve25519.KeyAgreement.PublicKey,
-        identityChanges: DeviceIdentity.ChangeSource?,
         localPort: UInt16 = SecureChannelCore.randomEphemeralPort(),
         socketReadinessTimeout: Duration = .seconds(8),
-        handshakeSchedule: HandshakeRetrySchedule = HandshakeRetrySchedule()
+        handshakeSchedule: HandshakeRetrySchedule,
+        updates: AsyncStream<Snapshot>.Continuation
     ) {
         self.role = role
         self.signaling = signaling
@@ -111,34 +222,13 @@ final class SecureChannelCore {
         self.localPort = localPort
         self.socketReadinessTimeout = socketReadinessTimeout
         self.handshakeSchedule = handshakeSchedule
-        self.identityChanges = identityChanges
-        if let center = identityChanges?.center {
-            identitySubscription = IdentityChangeSubscription(center: center) { [weak self] in
-                // `SecureIdentity.regenerate()` posts on the main thread, so
-                // the channel closes before the rotation call returns.
-                if Thread.isMainThread {
-                    MainActor.assumeIsolated { self?.identityDidChange() }
-                } else {
-                    Task { @MainActor in self?.identityDidChange() }
-                }
-            }
-        }
-    }
-
-    static func randomEphemeralPort() -> UInt16 {
-        UInt16.random(in: 20_000...60_000)
+        self.updates = updates
     }
 
     func connect() {
         guard lifecycleTask == nil else { return }
-        // Closes the window between the caller loading `staticKey` and this
-        // channel subscribing to rotations: a stale key never starts.
-        guard identityIsCurrent() else {
-            retireIdentity()
-            return
-        }
         appendLog("Connecting (local UDP port \(localPort))…")
-        lifecycleTask = Task { @MainActor [weak self] in
+        lifecycleTask = Task { [weak self] in
             await self?.runLifecycle()
         }
     }
@@ -197,30 +287,10 @@ final class SecureChannelCore {
         transmit(type: .bestEffortBlob, plaintext: blob, keys: keys)
     }
 
-    /// The device identity rotated (issue #429). The handshake proves
-    /// `staticKey`, so once that is no longer the stored key the channel
-    /// (connected, mid-handshake with retries pending, or idle) is closed for
-    /// good instead of continuing to prove the rotated-out key.
-    private func identityDidChange() {
-        guard !identityIsCurrent() else { return }
-        retireIdentity()
-    }
-
-    /// Fails closed: an unreadable stored identity counts as rotated.
-    private func identityIsCurrent() -> Bool {
-        guard !identityRetired else { return false }
-        guard let identityChanges else { return true }
-        guard let stored = try? identityChanges.load() else { return false }
-        return stored.publicKey.rawRepresentation == staticKey.publicKey.rawRepresentation
-    }
-
-    private func retireIdentity() {
-        identityRetired = true
-        // Cancels the lifecycle, handshake retries and deadline, retransmits,
-        // the socket, and drops the transport keys.
-        disconnect()
-        state = .failed(reason: Self.identityRotatedReason)
-        appendLog("Failed: \(Self.identityRotatedReason)")
+    func retireIdentity() {
+        clearTransport()
+        state = .failed(reason: SecureChannelCore.identityRotatedReason)
+        appendLog("Failed: \(SecureChannelCore.identityRotatedReason)")
     }
 
     private func runLifecycle() async {
@@ -232,10 +302,12 @@ final class SecureChannelCore {
                 publicKeyBase64: myKey,
                 port: localPort
             )
+            try Task.checkCancellation()
             if peer == nil {
                 appendLog("Waiting for peer to register…")
                 peer = try await signaling.waitForPeer(token: token, publicKeyBase64: myKey)
             }
+            try Task.checkCancellation()
             guard let peer else {
                 fail("Peer never registered.")
                 return
@@ -259,6 +331,7 @@ final class SecureChannelCore {
         } catch is CancellationError {
             // Explicit disconnect owns user-facing state reset.
         } catch {
+            guard !Task.isCancelled else { return }
             fail(error.localizedDescription)
         }
     }
@@ -279,16 +352,17 @@ final class SecureChannelCore {
         let connection = NWConnection(host: host, port: port, using: parameters)
         self.connection = connection
         connection.stateUpdateHandler = { [weak self, weak connection] networkState in
-            Task { @MainActor in
-                guard let self, let connection, connection === self.connection else { return }
-                self.handleSocketState(networkState)
+            guard let self, let connection else { return }
+            self.assumeIsolated { engine in
+                guard connection === engine.connection else { return }
+                engine.handleSocketState(networkState)
             }
         }
 
         try await SecureChannelDeadline.run(
             timeout: socketReadinessTimeout,
             timeoutError: .socketReadinessTimedOut
-        ) { @MainActor [weak self] in
+        ) { [weak self] in
             guard let self else { throw CancellationError() }
             try await self.waitForSocketReady(connection)
         }
@@ -302,10 +376,10 @@ final class SecureChannelCore {
                 connection.start(queue: socketQueue)
             }
         } onCancel: {
-            Task { @MainActor [weak self, weak connection] in
-                guard let self, let connection, connection === self.connection else { return }
+            self.enqueue { engine in
+                guard connection === engine.connection else { return }
                 connection.cancel()
-                self.resolveSocketReady(with: .failure(CancellationError()))
+                engine.resolveSocketReady(with: .failure(CancellationError()))
             }
         }
     }
@@ -340,15 +414,16 @@ final class SecureChannelCore {
 
     private func startReceiveLoop(on connection: NWConnection) {
         connection.receiveMessage { [weak self, weak connection] data, _, _, error in
-            Task { @MainActor in
-                guard let self, let connection, connection === self.connection else { return }
+            guard let self, let connection else { return }
+            self.assumeIsolated { engine in
+                guard connection === engine.connection else { return }
                 if let data, !data.isEmpty {
-                    self.handleInbound(data)
+                    engine.handleInbound(data)
                 }
                 if error == nil {
-                    self.startReceiveLoop(on: connection)
+                    engine.startReceiveLoop(on: connection)
                 } else {
-                    self.fail("Receive failed: \(error?.localizedDescription ?? "unknown error")")
+                    engine.fail("Receive failed: \(error?.localizedDescription ?? "unknown error")")
                 }
             }
         }
@@ -378,7 +453,7 @@ final class SecureChannelCore {
     private func startInitiatorHandshakeRetries() {
         handshakeRetryTask?.cancel()
         let schedule = handshakeSchedule
-        handshakeRetryTask = Task { @MainActor [weak self] in
+        handshakeRetryTask = Task {
             let clock = ContinuousClock()
             let deadline = clock.now.advanced(by: schedule.timeout)
             while !Task.isCancelled {
@@ -387,7 +462,7 @@ final class SecureChannelCore {
                 } catch {
                     return
                 }
-                guard let self, self.transportKeys == nil else { return }
+                guard !Task.isCancelled, self.transportKeys == nil else { return }
                 guard clock.now < deadline else {
                     self.handshakeRetryTask = nil
                     self.handshakePacket = nil
@@ -405,13 +480,13 @@ final class SecureChannelCore {
     private func startResponderHandshakeDeadline() {
         handshakeDeadlineTask?.cancel()
         let timeout = handshakeSchedule.timeout
-        handshakeDeadlineTask = Task { @MainActor [weak self] in
+        handshakeDeadlineTask = Task {
             do {
                 try await Task.sleep(for: timeout)
             } catch {
                 return
             }
-            guard let self, self.transportKeys == nil else { return }
+            guard !Task.isCancelled, self.transportKeys == nil else { return }
             self.handshakeDeadlineTask = nil
             self.connection?.cancel()
             self.fail(SecureChannelAttemptError.handshakeTimedOut.localizedDescription)
@@ -583,10 +658,10 @@ final class SecureChannelCore {
         }
         guard let deadline = result.nextDeadline else { return }
         let delay = max(0, deadline - nowSeconds)
-        retransmitTask = Task { @MainActor [weak self] in
+        retransmitTask = Task {
             do { try await Task.sleep(for: .seconds(delay)) } catch { return }
             guard !Task.isCancelled else { return }
-            self?.scheduleRetransmit()
+            self.scheduleRetransmit()
         }
     }
 
@@ -606,6 +681,8 @@ final class SecureChannelCore {
     private func appendLog(_ text: String) {
         log.append(LogEntry(text: text))
         if log.count > 200 { log.removeFirst(log.count - 200) }
+        revision &+= 1
+        updates.yield(snapshot)
     }
 }
 
