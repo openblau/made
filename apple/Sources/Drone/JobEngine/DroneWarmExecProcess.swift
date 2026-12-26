@@ -158,15 +158,22 @@ final class DroneRemoteCopyWatcher: @unchecked Sendable {
     )
 
     private final class State: @unchecked Sendable {
+        private struct Locked {
+            var generation: UInt64 = 1
+            var matcher = DroneGitIgnoreMatcher(content: "")
+            var stopped = false
+            var fenceWaiters: [String: CheckedContinuation<UInt64, Never>] = [:]
+        }
+
         let canonicalRoot: String
         let gitRoot: String
-        let lock = OSAllocatedUnfairLock<(generation: UInt64, matcher: DroneGitIgnoreMatcher)>(
-            initialState: (1, DroneGitIgnoreMatcher(content: ""))
-        )
+        let fenceDir: String
+        private let lock = OSAllocatedUnfairLock<Locked>(initialState: Locked())
 
         init(canonicalRoot: String) {
             self.canonicalRoot = canonicalRoot
             gitRoot = canonicalRoot + "/.git"
+            fenceDir = gitRoot + "/blau-fence"
             let matcher = DroneGitIgnoreMatcher.load(
                 root: URL(fileURLWithPath: canonicalRoot, isDirectory: true),
                 gitDirectory: URL(fileURLWithPath: gitRoot, isDirectory: true)
@@ -174,18 +181,99 @@ final class DroneRemoteCopyWatcher: @unchecked Sendable {
             lock.withLock { $0.matcher = matcher }
         }
 
+        var generation: UInt64 {
+            lock.withLock { $0.generation }
+        }
+
+        func bumpGeneration() {
+            lock.withLock { $0.generation &+= 1 }
+        }
+
+        func failClosedGeneration() -> UInt64 {
+            lock.withLock { state in
+                state.generation &+= 1
+                return state.generation
+            }
+        }
+
+        @discardableResult
+        func ensureFenceDirectory() -> Bool {
+            var info = stat()
+            guard Darwin.lstat(gitRoot, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else { return false }
+            if Darwin.mkdir(fenceDir, 0o700) == 0 || errno == EEXIST {
+                var fenceInfo = stat()
+                return Darwin.lstat(fenceDir, &fenceInfo) == 0 && (fenceInfo.st_mode & S_IFMT) == S_IFDIR
+            }
+            return false
+        }
+
+        func registerFence(token: String, continuation: CheckedContinuation<UInt64, Never>) -> Bool {
+            lock.withLock { state in
+                guard !state.stopped else { return false }
+                state.fenceWaiters[token] = continuation
+                return true
+            }
+        }
+
+        func failFence(token: String) {
+            let pending: (CheckedContinuation<UInt64, Never>, UInt64)? = lock.withLock { state in
+                guard let continuation = state.fenceWaiters.removeValue(forKey: token) else { return nil }
+                state.generation &+= 1
+                return (continuation, state.generation)
+            }
+            if let (continuation, generation) = pending {
+                continuation.resume(returning: generation)
+            }
+        }
+
+        func failAllFencesAndBump() {
+            let pending: ([CheckedContinuation<UInt64, Never>], UInt64) = lock.withLock { state in
+                state.generation &+= 1
+                let list = Array(state.fenceWaiters.values)
+                state.fenceWaiters.removeAll()
+                return (list, state.generation)
+            }
+            for continuation in pending.0 {
+                continuation.resume(returning: pending.1)
+            }
+        }
+
+        func markStoppedAndFailWaiters() {
+            let pending: ([CheckedContinuation<UInt64, Never>], UInt64) = lock.withLock { state in
+                state.stopped = true
+                if !state.fenceWaiters.isEmpty { state.generation &+= 1 }
+                let list = Array(state.fenceWaiters.values)
+                state.fenceWaiters.removeAll()
+                return (list, state.generation)
+            }
+            for continuation in pending.0 {
+                continuation.resume(returning: pending.1)
+            }
+        }
+
         func handleEvents(paths: [String], flags: UnsafePointer<FSEventStreamEventFlags>) {
             var bumped = false
             var reloadIgnore = false
+            var failSafe = false
+            var matchedFences: [String] = []
+            let fencePrefix = fenceDir + "/"
             let matcher = lock.withLock { $0.matcher }
             for idx in 0 ..< paths.count {
                 let flag = flags[idx]
                 if (flag & DroneRemoteCopyWatcher.failSafeFlags) != 0 {
                     bumped = true
                     reloadIgnore = true
+                    failSafe = true
                     break
                 }
                 let path = paths[idx]
+                if path.hasPrefix(fencePrefix) {
+                    matchedFences.append(String(path.dropFirst(fencePrefix.count)))
+                    continue
+                }
+                if path == fenceDir {
+                    continue
+                }
                 if path == canonicalRoot || path == gitRoot {
                     bumped = true
                     continue
@@ -211,17 +299,32 @@ final class DroneRemoteCopyWatcher: @unchecked Sendable {
                 bumped = true
             }
             let didBump = bumped
-            if reloadIgnore {
-                let fresh = DroneGitIgnoreMatcher.load(
+            let didFailSafe = failSafe
+            let fences = matchedFences
+            let freshMatcher: DroneGitIgnoreMatcher? = reloadIgnore
+                ? DroneGitIgnoreMatcher.load(
                     root: URL(fileURLWithPath: canonicalRoot, isDirectory: true),
                     gitDirectory: URL(fileURLWithPath: gitRoot, isDirectory: true)
                 )
-                lock.withLock {
-                    $0.matcher = fresh
-                    if didBump { $0.generation &+= 1 }
+                : nil
+            let wakeups: ([CheckedContinuation<UInt64, Never>], UInt64) = lock.withLock { state in
+                if let freshMatcher { state.matcher = freshMatcher }
+                if didBump { state.generation &+= 1 }
+                var list: [CheckedContinuation<UInt64, Never>] = []
+                if didFailSafe {
+                    list.append(contentsOf: state.fenceWaiters.values)
+                    state.fenceWaiters.removeAll()
+                } else {
+                    for token in fences {
+                        if let continuation = state.fenceWaiters.removeValue(forKey: token) {
+                            list.append(continuation)
+                        }
+                    }
                 }
-            } else if didBump {
-                lock.withLock { $0.generation &+= 1 }
+                return (list, state.generation)
+            }
+            for continuation in wakeups.0 {
+                continuation.resume(returning: wakeups.1)
             }
         }
 
@@ -247,8 +350,16 @@ final class DroneRemoteCopyWatcher: @unchecked Sendable {
     private let streamBox = StreamBox()
 
     init(canonicalRoot: String) {
-        self.canonicalRoot = canonicalRoot
-        state = State(canonicalRoot: canonicalRoot)
+        let resolved: String
+        if let raw = realpath(canonicalRoot, nil) {
+            defer { free(raw) }
+            resolved = String(cString: raw)
+        } else {
+            resolved = canonicalRoot
+        }
+        self.canonicalRoot = resolved
+        state = State(canonicalRoot: resolved)
+        state.ensureFenceDirectory()
         let suffix = UUID().uuidString.prefix(8)
         eventQueue = DispatchQueue(label: "app.blau.drone.warm-exec.fsevents.\(suffix)")
         flushQueue = DispatchQueue(label: "app.blau.drone.warm-exec.fsevents.flush.\(suffix)")
@@ -266,7 +377,7 @@ final class DroneRemoteCopyWatcher: @unchecked Sendable {
             },
             copyDescription: nil
         )
-        let paths = [canonicalRoot] as CFArray
+        let paths = [resolved] as CFArray
         let flags = FSEventStreamCreateFlags(
             kFSEventStreamCreateFlagFileEvents
                 | kFSEventStreamCreateFlagUseCFTypes
@@ -277,7 +388,7 @@ final class DroneRemoteCopyWatcher: @unchecked Sendable {
             let target = Unmanaged<State>.fromOpaque(info).takeUnretainedValue()
             let cfPaths = Unmanaged<CFArray>.fromOpaque(eventPaths).takeUnretainedValue()
             guard let array = cfPaths as? [String], array.count >= numEvents else {
-                target.lock.withLock { $0.generation &+= 1 }
+                target.failAllFencesAndBump()
                 return
             }
             target.handleEvents(paths: Array(array.prefix(numEvents)), flags: eventFlags)
@@ -301,34 +412,50 @@ final class DroneRemoteCopyWatcher: @unchecked Sendable {
     }
 
     var generation: UInt64 {
-        state.lock.withLock { $0.generation }
+        state.generation
     }
 
     func bumpGeneration() {
-        state.lock.withLock { $0.generation &+= 1 }
+        state.bumpGeneration()
     }
 
     func flush() async -> UInt64 {
+        let token = UUID().uuidString
         let box = streamBox
         return await withCheckedContinuation { continuation in
             flushQueue.async { [box, eventQueue, state] in
                 guard let activeStream = box.stream else {
                     // Watcher failed to start or stopped; fail closed by bumping generation every probe.
-                    let next = state.lock.withLock { current -> UInt64 in
-                        current.generation &+= 1
-                        return current.generation
-                    }
-                    continuation.resume(returning: next)
+                    continuation.resume(returning: state.failClosedGeneration())
                     return
                 }
-                FSEventStreamFlushSync(activeStream)
-                eventQueue.sync {}
-                continuation.resume(returning: state.lock.withLock { $0.generation })
+                guard state.registerFence(token: token, continuation: continuation) else {
+                    continuation.resume(returning: state.failClosedGeneration())
+                    return
+                }
+                eventQueue.asyncAfter(deadline: .now() + .milliseconds(500)) { [state] in
+                    state.failFence(token: token)
+                }
+                // Establish an XNU `/dev/fsevents` FIFO cookie barrier so writes that just
+                // finished in a fast child process are guaranteed delivered before returning.
+                let fencePath = state.fenceDir + "/" + token
+                var fd = Darwin.open(fencePath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+                if fd < 0 && errno == ENOENT && state.ensureFenceDirectory() {
+                    fd = Darwin.open(fencePath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0o600)
+                }
+                if fd >= 0 {
+                    _ = Darwin.close(fd)
+                    _ = Darwin.unlink(fencePath)
+                    FSEventStreamFlushAsync(activeStream)
+                } else {
+                    state.failFence(token: token)
+                }
             }
         }
     }
 
     func stop() {
+        state.markStoppedAndFailWaiters()
         flushQueue.sync {
             guard let activeStream = streamBox.stream else { return }
             streamBox.stream = nil
@@ -441,8 +568,9 @@ final class DroneWarmExecProcess: @unchecked Sendable {
                 Darwin.close(cwdPipe[0]); Darwin.close(cwdPipe[1])
                 throw DroneTerminalError.processFailed
             }
-            let trapPrefix = captureCWD ? "trap '_pilot_ec=$?; pwd -P >&8 2>/dev/null; exit $_pilot_ec' EXIT\n" : ""
-            let script = "exec <>\"$1\" >&0 2>&0\nset --\n" + trapPrefix + command
+            let script = captureCWD
+                ? "trap '_pilot_ec=$?; pwd -P >&8 2>/dev/null; exit $_pilot_ec' EXIT\n" + command
+                : command
             let pid: pid_t
             do {
                 pid = try Self.spawnTTY(
@@ -920,8 +1048,15 @@ final class DroneWarmExecProcess: @unchecked Sendable {
               posix_spawn_file_actions_addchdir(&actions, workingDirectory) == 0
         else { throw DroneTerminalError.processFailed }
 
-        return try spawn(executable: shell, arguments: [shell, "-c", script, shell, slavePath],
-                         fileActions: &actions, attributes: &attr, environment: environment)
+        // Open `slavePath` via `/bin/sh` inside the new session (`POSIX_SPAWN_SETSID`)
+        // so Darwin assigns it as the controlling terminal (`TIOCSCTTY`) — `/bin/zsh`
+        // opens `<>` with `O_NOCTTY` and would never receive `SIGWINCH` on `TIOCSWINSZ`.
+        let bootstrap = #"exec <>"$1" >&0 2>&0; shift; exec "$@""#
+        return try spawn(
+            executable: "/bin/sh",
+            arguments: ["/bin/sh", "-c", bootstrap, "_", slavePath, shell, "-c", script],
+            fileActions: &actions, attributes: &attr, environment: environment
+        )
     }
 
     private static func spawnPipes(

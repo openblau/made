@@ -110,7 +110,9 @@ struct DroneWarmExecTests {
             show()
             done = True
         signal.signal(signal.SIGWINCH, on_winch)
-        print(f"TTY:{os.isatty(0)}:COLOR:{os.environ.get(\"COLORTERM\")}:PWD:{os.environ.get(\"SECRET\")}", flush=True)
+        color = os.environ.get("COLORTERM")
+        secret = os.environ.get("SECRET")
+        print(f"TTY:{os.isatty(0)}:COLOR:{color}:PWD:{secret}", flush=True)
         show()
         deadline = time.time() + 5.0
         while not done and time.time() < deadline:
@@ -160,7 +162,7 @@ struct DroneWarmExecTests {
         #expect(stdout.contains("WIN:45x140:1400x900"))
         #expect(resizeElapsed < .milliseconds(500))
         #expect(exited.exitCode == 3)
-        #expect(exited.cwd == sub.resolvingSymlinksInPath().path)
+        #expect(exited.cwd == canonicalPath(of: sub))
     }
 
     // MARK: - Non-TTY Separate Streams & Warm No-Op Latency
@@ -197,7 +199,7 @@ struct DroneWarmExecTests {
         #expect(exit1.exitCode == 0)
         #expect(await collector.stdoutText() == "out-line\n")
         #expect(await collector.stderrText() == "err-line\n")
-        #expect(exit1.cwd == workspace.resolvingSymlinksInPath().path)
+        #expect(exit1.cwd == canonicalPath(of: workspace))
 
         // Warm no-op latency check (zero perl/script/IO::Select tail).
         // Warm once, then measure median of 5 runs (target <20ms on LAN/localhost).
@@ -248,7 +250,7 @@ struct DroneWarmExecTests {
 
         let probe1 = try await engine.probeCopy(folder: "pilot-chats/demo-11111111")
         #expect(probe1.syncedCommit == commit)
-        #expect(probe1.canonicalFolder == copyDir.resolvingSymlinksInPath().path)
+        #expect(probe1.canonicalFolder == canonicalPath(of: copyDir))
 
         // Read-only warm command must not bump dirtyGeneration.
         let cleanCollector = EventCollector()
@@ -383,6 +385,14 @@ struct DroneWarmExecTests {
     }
 
     // MARK: - Helpers
+
+    private func canonicalPath(of url: URL) -> String {
+        guard let resolved = realpath(url.path, nil) else {
+            return url.standardizedFileURL.resolvingSymlinksInPath().path
+        }
+        defer { free(resolved) }
+        return String(cString: resolved)
+    }
 
     private func makeWorkspace() throws -> URL {
         let base = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)

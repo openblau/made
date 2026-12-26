@@ -186,9 +186,11 @@ import Testing
     @Test func warmExecRoutesAndForwardsSIGWINCHWithPixelsAndFallsBackCleanly() async throws {
         let warm = try RouteWorld(supportsWarmExec: true); defer { warm.shutDown() }
         warm.mac.write("sub/here.txt", "warm-body")
-        let res = try await warm.claude("cat sub/here.txt; echo $COLORTERM; echo created > warm.txt; cd sub; exit 2")
-        #expect(res.output == "warm-bodythe drone\n" && res.code == 2 && res.folder == "\(warm.mac.root.path)/sub")
+        let res = try await warm.claude("cat sub/here.txt; echo $COLORTERM; echo created > warm.txt; exit 2")
+        #expect(res.output == "warm-bodythe drone\n" && res.code == 2)
         #expect(warm.mac.read("warm.txt") == "created\n")
+        let moved = try await warm.claude("cd sub")
+        #expect(moved.code == 0 && moved.folder == "\(warm.mac.root.path)/sub")
 
         // Real SIGWINCH -> "W" (rows, cols, xpixel, ypixel) -> remote PTY TIOCSWINSZ.
         var master: Int32 = -1, slave: Int32 = -1

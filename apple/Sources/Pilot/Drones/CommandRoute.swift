@@ -217,6 +217,29 @@ actor CommandRouteServer {
         return descriptor
     }
 
+    nonisolated func makeListenerSource(
+        descriptor: Int32, queue: DispatchQueue, generation: UInt64
+    ) -> any DispatchSourceRead {
+        let source = DispatchSource.makeReadSource(fileDescriptor: descriptor, queue: queue)
+        source.setEventHandler { [weak self] in
+            while true {
+                let fd = Darwin.accept(descriptor, nil, nil)
+                guard fd >= 0 else { return }
+                var user = uid_t.max, group = gid_t.max
+                guard let self, getpeereid(fd, &user, &group) == 0, user == getuid(), self.tryReserveConnection() else {
+                    close(fd)
+                    continue
+                }
+                _ = fcntl(fd, F_SETFL, 0)
+                let bridge = DroneTerminalBridge(connected: fd)
+                Task { await self.handleAccepted(bridge, generation: generation) }
+            }
+        }
+        source.setCancelHandler { close(descriptor) }
+        source.resume()
+        return source
+    }
+
     nonisolated func tryReserveConnection() -> Bool {
         stateLock.withLock { state in
             guard state.connections < Self.maximumConnections else { return false }
@@ -997,24 +1020,8 @@ final class CommandRouter {
         let files = RoutedCommandFile.load(from: folder.appendingPathComponent("commands", isDirectory: true))
         let routeServer = server
         let generation = routeServer.beginListening()
-        let source = DispatchSource.makeReadSource(fileDescriptor: descriptor, queue: acceptQueue)
-        source.setEventHandler {
-            while true {
-                let fd = Darwin.accept(descriptor, nil, nil)
-                guard fd >= 0 else { return }
-                var user = uid_t.max, group = gid_t.max
-                guard getpeereid(fd, &user, &group) == 0, user == getuid(), routeServer.tryReserveConnection() else {
-                    close(fd)
-                    continue
-                }
-                _ = fcntl(fd, F_SETFL, 0)
-                let bridge = DroneTerminalBridge(connected: fd)
-                Task { await routeServer.handleAccepted(bridge, generation: generation) }
-            }
-        }
-        source.setCancelHandler { close(descriptor) }
+        let source = routeServer.makeListenerSource(descriptor: descriptor, queue: acceptQueue, generation: generation)
         Task { await routeServer.restore(files: files, generation: generation) }
-        source.resume()
         listener = source
     }
 

@@ -124,12 +124,20 @@ final class LocalDrone: @unchecked Sendable {
 
     func remove(_ id: UUID) { lock.withLock { programs.removeValue(forKey: id) }?.stop() }
 
+    static func canonicalURL(of url: URL) -> URL {
+        if let resolved = realpath(url.path, nil) {
+            defer { free(resolved) }
+            return URL(fileURLWithPath: String(cString: resolved), isDirectory: true)
+        }
+        return url.standardized
+    }
+
     func probeWarmCopy(folder: String) async throws -> DroneExecProbeResultBody {
         let dir = workspace.appendingPathComponent(folder, isDirectory: true)
         guard FileManager.default.fileExists(atPath: dir.path) else {
             return DroneExecProbeResultBody(canonicalFolder: nil, syncedCommit: nil, dirtyGeneration: 0)
         }
-        let canonical = dir.standardizedFileURL.resolvingSymlinksInPath()
+        let canonical = Self.canonicalURL(of: dir)
         let watcher = ensureRemoteWatcher(for: folder, canonical: canonical)
         let gen = await watcher.flush()
         let marker = canonical.appendingPathComponent(".git/blau-synced")
@@ -261,10 +269,12 @@ final class LocalDroneClient: DronePipeClient, @unchecked Sendable {
     ) async throws -> (sessionID: DroneSessionID, started: DroneExecStartedBody) {
         try check()
         guard drone.supportsWarmExec else { throw DroneProtocolError.negotiationFailed }
-        let workingDir = request.workingDirectory.hasPrefix("/")
-            ? URL(fileURLWithPath: request.workingDirectory, isDirectory: true).resolvingSymlinksInPath()
-            : drone.workspace.appendingPathComponent(request.workingDirectory, isDirectory: true).resolvingSymlinksInPath()
-        let copyRoot = request.copyFolder.map { drone.workspace.appendingPathComponent($0, isDirectory: true).resolvingSymlinksInPath() }
+        let workingDir = LocalDrone.canonicalURL(
+            of: request.workingDirectory.hasPrefix("/")
+                ? URL(fileURLWithPath: request.workingDirectory, isDirectory: true)
+                : drone.workspace.appendingPathComponent(request.workingDirectory, isDirectory: true)
+        )
+        let copyRoot = request.copyFolder.map { LocalDrone.canonicalURL(of: drone.workspace.appendingPathComponent($0, isDirectory: true)) }
         let watcher = request.copyFolder.flatMap { folder in copyRoot.map { drone.ensureRemoteWatcher(for: folder, canonical: $0) } }
         let token = UUID()
         lock.withLock { disconnectHandlers[token] = onDisconnect }
@@ -496,13 +506,15 @@ final class LocalWarmSession: @unchecked Sendable {
             posix_spawn_file_actions_adddup2(&actions, s, 0)
             posix_spawn_file_actions_adddup2(&actions, s, 1)
             posix_spawn_file_actions_adddup2(&actions, s, 2)
-            let trapPrefix = request.captureCWD ? "trap '_ec=$?; pwd -P >&8 2>/dev/null; exit $_ec' EXIT\n" : ""
-            let script = "exec <>\"$1\" >&0 2>&0\nset --\n" + trapPrefix + request.command
-            let argvC = [request.shell, "-c", script, request.shell, slavePath].map { strdup($0) }
+            let script = request.captureCWD
+                ? "trap '_ec=$?; pwd -P >&8 2>/dev/null; exit $_ec' EXIT\n" + request.command
+                : request.command
+            let bootstrap = #"exec <>"$1" >&0 2>&0; shift; exec "$@""#
+            let argvC = ["/bin/sh", "-c", bootstrap, "_", slavePath, request.shell, "-c", script].map { strdup($0) }
             let envC = env.map { strdup("\($0.key)=\($0.value)") }
             defer { argvC.forEach { free($0) }; envC.forEach { free($0) } }
             var argv = argvC + [nil]; var envp = envC + [nil]
-            let rc = posix_spawn(&spawned, request.shell, &actions, &attr, &argv, &envp)
+            let rc = posix_spawn(&spawned, "/bin/sh", &actions, &attr, &argv, &envp)
             Darwin.close(s); Darwin.close(cwdPipe[1])
             guard rc == 0 else { Darwin.close(m); Darwin.close(cwdPipe[0]); throw DronePipe.Failure.closed }
             masterFD = m

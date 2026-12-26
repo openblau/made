@@ -84,9 +84,9 @@ actor DroneWarmExecEngine {
         admit: @escaping @Sendable (DroneSessionID, String?) throws -> Void = { _, _ in },
         release: @escaping @Sendable (DroneSessionID) -> Void = { _ in }
     ) {
-        let resolved = workspaceRoot.standardizedFileURL.resolvingSymlinksInPath()
-        self.workspaceRoot = resolved
-        canonicalRootPath = resolved.path
+        let canonical = Self.canonicalPath(of: workspaceRoot.path)
+        self.workspaceRoot = URL(fileURLWithPath: canonical, isDirectory: true)
+        canonicalRootPath = canonical
         self.configuration = configuration
         self.loginLoader = loginEnvironmentLoader ?? Self.defaultLoginEnvironmentLoader
         self.admit = admit
@@ -216,7 +216,7 @@ actor DroneWarmExecEngine {
         var resolvedCopyRoot: String?
         if let copyFolder = start.copyFolder {
             let dir = try resolveContainedDirectory(relative: copyFolder, mustExist: true)
-            let canonical = dir.resolvingSymlinksInPath().path
+            let canonical = dir.path
             resolvedCopyRoot = canonical
             _ = ensureWatcher(for: copyFolder, canonicalPath: canonical)
         }
@@ -470,17 +470,39 @@ actor DroneWarmExecEngine {
 
     // MARK: - Path Validation, Watchers & Memory-Only Login Environment
 
+    private static func canonicalPath(of path: String) -> String {
+        if let resolved = realpath(path, nil) {
+            defer { free(resolved) }
+            return String(cString: resolved)
+        }
+        var current = URL(fileURLWithPath: path).standardized
+        var tail: [String] = []
+        while current.path != "/" {
+            tail.append(current.lastPathComponent)
+            current = current.deletingLastPathComponent()
+            if let resolved = realpath(current.path, nil) {
+                defer { free(resolved) }
+                var base = URL(fileURLWithPath: String(cString: resolved), isDirectory: true)
+                for component in tail.reversed() {
+                    base.appendPathComponent(component)
+                }
+                return base.path
+            }
+        }
+        return URL(fileURLWithPath: path).standardized.path
+    }
+
     private func resolveWorkingDirectory(_ requested: String) throws -> String {
         if requested.isEmpty {
             return canonicalRootPath
         }
-        let candidate: URL
+        let candidatePath: String
         if requested.hasPrefix("/") {
-            candidate = URL(fileURLWithPath: requested, isDirectory: true).standardizedFileURL
+            candidatePath = requested
         } else {
-            candidate = try resolveContainedDirectory(relative: requested, mustExist: true)
+            candidatePath = try resolveContainedDirectory(relative: requested, mustExist: true).path
         }
-        guard let resolved = realpath(candidate.path, nil) else {
+        guard let resolved = realpath(candidatePath, nil) else {
             throw DroneTerminalError.invalidState
         }
         defer { free(resolved) }
@@ -501,17 +523,17 @@ actor DroneWarmExecEngine {
         guard !relative.isEmpty, !relative.hasPrefix("/"), !relative.contains("\\"), !relative.utf8.contains(0),
               components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." })
         else { throw DroneProtocolError.unauthorized }
-        let candidate = workspaceRoot.appendingPathComponent(relative, isDirectory: true).standardizedFileURL
         let prefix = canonicalRootPath.hasSuffix("/") ? canonicalRootPath : canonicalRootPath + "/"
-        guard candidate.path.hasPrefix(prefix) else { throw DroneProtocolError.unauthorized }
+        let candidatePath = prefix + relative
+        guard candidatePath.hasPrefix(prefix) else { throw DroneProtocolError.unauthorized }
         if mustExist {
-            guard let resolved = realpath(candidate.path, nil) else { throw DroneTerminalError.invalidState }
+            guard let resolved = realpath(candidatePath, nil) else { throw DroneTerminalError.invalidState }
             defer { free(resolved) }
             let canonical = String(cString: resolved)
             guard canonical.hasPrefix(prefix) else { throw DroneProtocolError.unauthorized }
             return URL(fileURLWithPath: canonical, isDirectory: true)
         }
-        return candidate
+        return URL(fileURLWithPath: candidatePath, isDirectory: true)
     }
 
     private func ensureWatcher(for folder: String, canonicalPath: String) -> DroneRemoteCopyWatcher {

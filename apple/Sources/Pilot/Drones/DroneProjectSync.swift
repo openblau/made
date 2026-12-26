@@ -702,8 +702,12 @@ actor DroneProjectSync {
     }
 
     private func pruneEmptyParents(startingAt directory: URL) {
-        let canonicalRoot = root.standardizedFileURL.resolvingSymlinksInPath().path
-        var current = directory.standardizedFileURL
+        let canonicalRoot = watcher.root.path
+        var current = directory.standardized
+        if let resolved = realpath(current.path, nil) {
+            defer { free(resolved) }
+            current = URL(fileURLWithPath: String(cString: resolved), isDirectory: true)
+        }
         while current.path.hasPrefix(canonicalRoot + "/") {
             guard Darwin.rmdir(current.path) == 0 else { break }
             current = current.deletingLastPathComponent()
@@ -763,12 +767,38 @@ actor DroneProjectSync {
         let index = FileManager.default.temporaryDirectory.appendingPathComponent("pilot-drone-\(UUID().uuidString).index")
         defer { try? FileManager.default.removeItem(at: index) }
         // Starting from the user's index keeps files Git tracks although they
-        // are ignored, and avoids reading every unchanged file again.
-        try? FileManager.default.copyItem(at: gitDirectory.appendingPathComponent("index"), to: index)
+        // are ignored, and avoids reading every unchanged file again. Copy by
+        // reading bytes rather than `FileManager.copyItem` so APFS `clonefile`
+        // does not emit an inode-metadata FSEvent on `.git/index`.
+        Self.copyFileContents(from: gitDirectory.appendingPathComponent("index"), to: index)
         let own = ["GIT_INDEX_FILE": index.path]
         try await git(["-c", "core.looseCompression=1", "add", "-A", "--", "."], environment: own, timeout: Self.transferTimeout)
         async let parent = try? git(["rev-parse", "-q", "--verify", "HEAD^{commit}"])
         return Files(tree: try await git(["write-tree"], environment: own), parent: await parent)
+    }
+
+    private static func copyFileContents(from source: URL, to destination: URL) {
+        let inFD = Darwin.open(source.path, O_RDONLY | O_CLOEXEC)
+        guard inFD >= 0 else { return }
+        defer { Darwin.close(inFD) }
+        let outFD = Darwin.open(destination.path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0o600)
+        guard outFD >= 0 else { return }
+        defer { Darwin.close(outFD) }
+        var buffer = [UInt8](repeating: 0, count: 65_536)
+        while true {
+            let n = Darwin.read(inFD, &buffer, buffer.count)
+            if n < 0 && errno == EINTR { continue }
+            guard n > 0 else { break }
+            var written = 0
+            while written < n {
+                let w = buffer.withUnsafeBytes { raw in
+                    Darwin.write(outFD, raw.baseAddress!.advanced(by: written), n - written)
+                }
+                if w < 0 && errno == EINTR { continue }
+                guard w > 0 else { return }
+                written += w
+            }
+        }
     }
 
     private func takeSnapshot(of files: Files) async throws -> Snapshot {
