@@ -58,9 +58,9 @@ struct DroneUsageHistory: Codable, Equatable {
     private static func latest(_ uses: [String: Date]) -> Date { uses.values.max() ?? .distantPast }
 }
 
-/// Smart's ordering: a free Drone first, then the one with the fewest of this
-/// Mac's folders and jobs, then one that has this project, then the one used
-/// most recently, then the fleet's own speed ranking.
+/// Prefer the least loaded Drone in the best available status group: fewest
+/// of this Mac's lanes, then fewest jobs. Break ties by project, recent use,
+/// then the fleet's speed ranking.
 struct DroneSmartCandidate: Equatable {
     var id: UUID
     var name: String
@@ -68,8 +68,9 @@ struct DroneSmartCandidate: Equatable {
     var status: DroneMachineStatus?
     /// Project folders this Mac has in use on the Drone.
     var lanes = 0
-    /// Commands, chats and fleet jobs running there.
     var jobs = 0
+    /// The Drone's CPU use, 0–100, from Drone 0.0.9 on. Shown, not ranked.
+    var cpu: Int?
     /// A synced worktree for this project is recorded on the Drone.
     var hasProject = false
     var lastUsedForProject: Date?
@@ -101,54 +102,55 @@ struct DroneSmartCandidate: Equatable {
 @MainActor
 extension DroneStore {
     func smartCandidate(
-        for workspace: Workspace?, usage: DroneUsageHistory = .load(), lanes: DroneLanes? = nil,
-        router: CommandRouter = .shared, now: Date = Date()
+        for workspace: Workspace?, usage: DroneUsageHistory = .load(), router: CommandRouter = .shared, now: Date = Date()
     ) -> DroneSmartCandidate? {
+        DroneSmartCandidate.choose(from: smartCandidates(for: workspace, usage: usage, router: router, now: now))
+    }
+
+    func smartCandidates(
+        for workspace: Workspace?, usage: DroneUsageHistory = .load(), router: CommandRouter = .shared,
+        chats: AgentChatRegistry = .shared, now: Date = Date()
+    ) -> [DroneSmartCandidate] {
         let project = workspace?.effectiveRootPath
         let keys = Set([workspace?.id.uuidString.lowercased(), project.map { ($0 as NSString).lastPathComponent }].compactMap { $0 })
-        return smartCandidate(project: project, keys: keys, usage: usage, lanes: lanes ?? router.lanes, router: router, now: now)
+        return candidates(project: project, keys: keys, usage: usage, router: router, chats: chats, now: now)
     }
 
     /// The Drone for a new lane: a worktree or project folder no Drone has yet.
     func smartCandidate(
-        forRoot root: String, usage: DroneUsageHistory = .load(), lanes: DroneLanes, router: CommandRouter = .shared,
+        forRoot root: String, usage: DroneUsageHistory = .load(), router: CommandRouter = .shared,
         now: Date = Date(), eligible: (UUID) -> Bool = { _ in true }
     ) -> DroneSmartCandidate? {
-        smartCandidate(project: root, keys: [(root as NSString).lastPathComponent], usage: usage, lanes: lanes, router: router,
-                       now: now, eligible: eligible)
+        DroneSmartCandidate.choose(from: candidates(project: root, keys: [(root as NSString).lastPathComponent], usage: usage,
+                                                    router: router, chats: .shared, now: now).filter { eligible($0.id) })
     }
 
-    private func smartCandidate(
-        project: String?, keys: Set<String>, usage: DroneUsageHistory, lanes: DroneLanes, router: CommandRouter,
-        now: Date, eligible: (UUID) -> Bool = { _ in true }
-    ) -> DroneSmartCandidate? {
+    private func candidates(
+        project: String?, keys: Set<String>, usage: DroneUsageHistory, router: CommandRouter, chats: AgentChatRegistry, now: Date
+    ) -> [DroneSmartCandidate] {
         let hosts = Set(worktreeRecords.filter { keys.contains($0.key) }.map(\.value.droneHostname))
         let ranks = Dictionary(rankedFleetNodes().enumerated().map { ($0.element.droneId, $0.offset) },
                                uniquingKeysWith: { first, _ in first })
-        return DroneSmartCandidate.choose(from: records.filter { eligible($0.id) }.map { record in
+        return records.map { record in
             DroneSmartCandidate(
                 id: record.id, name: record.name,
                 isConnected: states[record.id]?.isConnected == true,
                 status: machineStatuses[record.id],
-                lanes: lanes.held(on: record.id, now: now),
-                jobs: runningJobs(on: record.id, router: router),
+                lanes: router.lanes.held(on: record.id, now: now),
+                jobs: runningJobs(on: record.id, router: router, chats: chats),
+                cpu: cpuPercents[record.id],
                 hasProject: hosts.contains(record.fleetHostname),
                 lastUsedForProject: usage.lastUsed(record.id, project: project),
                 lastUsed: usage.lastUsed(record.id),
                 fleetRank: ranks[record.id] ?? .max
             )
-        })
+        }
     }
 
-    /// Shown beside a Drone that cannot take a command now, or is busy.
-    func runTargetNote(for id: UUID) -> String? {
-        guard states[id]?.isConnected == true else { return "Offline" }
-        return switch machineStatuses[id] {
-        case .busy: "Busy"
-        case .syncing: "Syncing"
-        case .draining: "Draining"
-        case .idle, nil: nil
-        }
+    /// Commands and chats Pilot runs there, plus the fleet job reported by the Drone.
+    func runningJobs(on id: UUID, router: CommandRouter = .shared, chats: AgentChatRegistry = .shared) -> Int {
+        guard states[id]?.isConnected == true else { return 0 }
+        return router.running[id, default: 0] + chats.workingCount(on: id) + (activeJobIDs[id] == nil ? 0 : 1)
     }
 
     func canRun(on id: UUID) -> Bool {
@@ -237,7 +239,7 @@ enum DroneRunTargets {
         case .local:
             route = nil
         case .smart:
-            guard let choice = store.smartCandidate(for: pane.workspace) else { return }
+            guard let choice = store.smartCandidate(for: pane.workspace, router: router) else { return }
             route = (choice.id, choice.name)
         case .drone(let id):
             guard let record = store.records.first(where: { $0.id == id }) else { return }
@@ -265,7 +267,7 @@ enum DroneRunTargets {
         guard var route = TerminalRunTargetStore.route(paneID: paneID) else { return .local }
         let isSmart = TerminalRunTargetStore.isSmart(paneID: paneID)
         if isSmart, !store.canRun(on: route.droneID) {
-            guard let choice = store.smartCandidate(for: nil, lanes: router.lanes, router: router, now: now) else {
+            guard let choice = store.smartCandidate(for: nil, router: router, now: now) else {
                 return .here("No Drone is available, so commands run on this Mac for now.")
             }
             route = (choice.id, choice.name)
@@ -274,7 +276,7 @@ enum DroneRunTargets {
         if isSmart, let root {
             let canUse = { (id: UUID) in store.canRun(on: id) && store.supportsPipes(id) }
             route = router.lanes.drone(for: root, paneID: paneID, home: route, now: now, canUse: canUse) {
-                store.smartCandidate(forRoot: root, lanes: router.lanes, router: router, now: now, eligible: canUse).map { ($0.id, $0.name) }
+                store.smartCandidate(forRoot: root, router: router, now: now, eligible: canUse).map { ($0.id, $0.name) }
             }
             router.assignLane(root, to: route.droneID, name: route.name, paneID: paneID)
         }
@@ -471,7 +473,7 @@ final class DroneRunTargetButton: NSPopUpButton, NSPopoverDelegate {
     // MARK: Dropdown
 
     var list: DroneRunTargetList {
-        DroneRunTargetList(store: store, workspace: workspace(), current: selection(), laneDrones: laneDrones()) { [store] in store.runningJobs(on: $0) }
+        DroneRunTargetList(store: store, workspace: workspace(), current: selection(), laneDrones: laneDrones())
     }
 
     private(set) var popover: NSPopover?

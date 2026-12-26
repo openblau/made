@@ -284,14 +284,20 @@ The window toolbar has a **Run on** menu while a terminal or Agent Chat pane is
 selected: Local (the default), Smart, then every paired Drone. Offline and
 draining Drones are listed but cannot be chosen. Type to filter the list.
 
-The number beside a Drone counts the jobs this Mac knows about: commands and
-chats Pilot is running there, plus a fleet job the Drone reports. Drones do not
-report commands sent by another Mac. From Drone 0.0.9, the number sits in a ring
-filled to the Drone's CPU use, from its heartbeat every 10 seconds: green, then
-orange from 70%, red from 90%. The Drone measures CPU time across all cores
-since its previous heartbeat (`DroneCPULoad`). A reading outside 0–100 is a
-malformed heartbeat, and Pilot drops the connection as for any other. Older
-Drones show the number alone.
+The badge beside Local counts working agents in Pilot terminals and Agent Chat
+across workspaces. Each connected Drone shows the number of active chats and
+commands Pilot runs there, plus any fleet job the Drone reports. A local agent
+that sends a command to a Drone counts on this Mac, and the command counts on
+the Drone while it runs. Drones don’t report commands from other Macs.
+
+The counts refresh once a second while the menu is open. Idle machines show
+zero. Offline machines have no badge.
+
+From Drone 0.0.9, a Drone's count sits in a ring filled to its CPU use, from its
+heartbeat every 10 seconds: green, then orange from 70%, red from 90%. The Drone
+measures CPU time across all cores since its previous heartbeat
+(`DroneCPULoad`). A reading outside 0–100 is a malformed heartbeat, and Pilot
+drops the connection as for any other. Older Drones show the count alone.
 
 The menu decides where commands run, not where the terminal is. The shell, its
 history, and any agent in it stay on this Mac. Requires Drone 0.0.7 or later and
@@ -363,13 +369,13 @@ use it to run commands on the Drone a pane has chosen, which is what a terminal 
 that Drone already allows. A terminal opened before Pilot could route loads the
 helper when a Drone is chosen; a running agent has to be restarted once.
 
-Smart considers connected Drones that are not draining, and prefers, in order: a
-Drone that is not busy or syncing, the one with the fewest lanes and then the
-fewest jobs from this Mac, one with a recorded worktree for this project, the one
-used most recently for this project, the one used most recently at all, then the
-fleet's link ranking. Drones do not report free disk or memory, so those are not
-considered. Smart chooses again when its Drone has disconnected or started
-draining.
+Smart considers connected Drones that aren’t draining. It prefers Drones that
+aren’t busy or syncing, then picks the one with the fewest of this Mac’s lanes,
+then the fewest running jobs using the same counts shown in the menu. A tie
+favors a recorded worktree for this project, then recent use for this project,
+recent use overall, and finally
+the fleet’s link ranking. Smart chooses again when you select it or when the
+Drone handling a pane’s commands disconnects or starts draining.
 
 With Smart, each Git folder a command runs in is a lane: the project, or a
 worktree such as the ones Claude Code's parallel agents work in. `DroneLanes`
