@@ -28,7 +28,7 @@ let package = Package(
                 exclude: ["DroneBootstrapManifest.swift", "DroneControl.swift", "DroneControlChannel.swift",
                           "DroneEnvironmentPolicy.swift", "DroneEventBus.swift", "DroneHarnessCatalog.swift", "DroneKeychainSecrets.swift",
                           "DroneLaunchd.swift", "DroneMachineState.swift", "DroneTargetResolution.swift", "DroneTrustedControllers.swift"],
-                sources: ["DroneLinuxControl.swift", "DroneControlV2.swift", "DronePaths.swift", "DroneLog.swift", "DroneVersion.swift", "DronePlatformPaths.swift", "DroneHostTelemetry.swift"]),
+                sources: ["DroneLinuxControl.swift", "DroneLinuxJobs.swift", "DroneControlV2.swift", "DronePaths.swift", "DroneLog.swift", "DroneVersion.swift", "DronePlatformPaths.swift", "DroneHostTelemetry.swift"]),
         .target(name: "DronePOSIX", path: "packaging/linux/DronePOSIX"),
         .target(name: "DroneCore", dependencies: [.target(name: "DronePOSIX", condition: .when(platforms: [.linux])), .product(name: "Crypto", package: "swift-crypto", condition: .when(platforms: [.linux]))],
                 path: "apple/Sources/Shared/SecureChannel",

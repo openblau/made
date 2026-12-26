@@ -22,4 +22,11 @@ int drone_accept_control(int fd);
 int drone_notify_ready(void);
 int drone_verify_socket_peer(int fd);
 ssize_t drone_socket_send(int fd, const void *data, size_t size);
+struct drone_job_usage {
+    int exit_code;
+    uint64_t peak_bytes;
+    uint64_t user_cpu_microseconds;
+    uint64_t system_cpu_microseconds;
+};
+int drone_run_job(char *const argv[], int timeout_ms, struct drone_job_usage *result);
 #endif

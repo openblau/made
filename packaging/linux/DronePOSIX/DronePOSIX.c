@@ -197,3 +197,55 @@ ssize_t drone_socket_send(int fd, const void *data, size_t size) {
     return send(fd, data, size, MSG_NOSIGNAL | MSG_DONTWAIT);
 }
 #endif
+
+#ifdef __linux__
+#include <sys/prctl.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <signal.h>
+
+// Called only by the single-job droned supervisor. The leader stays unreaped
+// while its process group is stopped, so the kernel cannot recycle its PID.
+int drone_run_job(char *const argv[], int timeout_ms, struct drone_job_usage *result) {
+    if (!argv || !argv[0] || argv[0][0] != '/' || !result || timeout_ms <= 0) { errno = EINVAL; return -1; }
+    int ready[2];
+    if (pipe2(ready, O_CLOEXEC) < 0) return -1;
+    long max_fd = sysconf(_SC_OPEN_MAX);
+    if (max_fd < 0) { close(ready[0]); return close_with_errno(ready[1], EINVAL); }
+    pid_t supervisor = getpid();
+    pid_t child = fork();
+    if (child == 0) {
+        close(ready[0]);
+        if (setsid() < 0 || prctl(PR_SET_PDEATHSIG, SIGKILL) < 0 || getppid() != supervisor) _exit(126);
+        if (write(ready[1], "1", 1) != 1) _exit(126);
+        close(ready[1]);
+        if (syscall(SYS_close_range, 3u, ~0u, 0) != 0) {
+            if (errno != ENOSYS) _exit(126);
+            for (long fd = 3; fd < max_fd; fd++) close((int)fd);
+        }
+        execv(argv[0], argv);
+        _exit(errno == ENOENT ? 127 : 126);
+    }
+    close(ready[1]);
+    if (child < 0) return close_with_errno(ready[0], errno);
+    char mark = 0;
+    ssize_t n;
+    do { n = read(ready[0], &mark, 1); } while (n < 0 && errno == EINTR);
+    close(ready[0]);
+    int fd = (int)syscall(SYS_pidfd_open, child, 0);
+    int exited = fd >= 0 && n == 1 ? drone_process_exited(fd, timeout_ms) : -1;
+    if (mark == '1') kill(-child, SIGKILL);
+    if (exited != 1) kill(child, SIGKILL);
+    if (fd >= 0) close(fd);
+    struct rusage usage = {0};
+    int status = 0;
+    pid_t waited;
+    do { waited = wait4(child, &status, 0, &usage); } while (waited < 0 && errno == EINTR);
+    if (waited != child || exited < 0) return -1;
+    result->exit_code = exited == 0 ? 124 : WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+    result->peak_bytes = (uint64_t)usage.ru_maxrss * 1024;
+    result->user_cpu_microseconds = (uint64_t)usage.ru_utime.tv_sec * 1000000 + usage.ru_utime.tv_usec;
+    result->system_cpu_microseconds = (uint64_t)usage.ru_stime.tv_sec * 1000000 + usage.ru_stime.tv_usec;
+    return 0;
+}
+#endif

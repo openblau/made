@@ -5,6 +5,21 @@ import Glibc
 import XCTest
 
 final class ProcessIdentityTests: XCTestCase {
+    func testSupervisedJobReportsExitAndEnforcesItsOwnDeadline() {
+        func run(_ arguments: [String], timeout: Int32) -> drone_job_usage {
+            let strings = arguments.map { strdup($0) } + [nil]
+            defer { strings.forEach { free($0) } }
+            var usage = drone_job_usage()
+            XCTAssertEqual(strings.withUnsafeBufferPointer { drone_run_job($0.baseAddress, timeout, &usage) }, 0)
+            return usage
+        }
+        let completed = run(["/bin/sh", "-c", "exit 7"], timeout: 3000)
+        XCTAssertEqual(completed.exit_code, 7)
+        XCTAssertGreaterThan(completed.peak_bytes, 0)
+        XCTAssertEqual(run(["/bin/sleep", "20"], timeout: 100).exit_code, 124)
+        XCTAssertEqual(run(["/bin/true"], timeout: 3000).exit_code, 0)
+    }
+
     func testBirthIdentityPinsTheChildUntilExit() throws {
         let child = Process()
         child.executableURL = URL(fileURLWithPath: "/bin/sleep")

@@ -5,9 +5,10 @@ import Glibc
 
 /// The per-user control socket used by the Linux CLI and systemd service.
 public enum DroneLinuxControl {
-    private static let methods = ["machine.status", "api.list", "api.describe"]
+    private static let methods = ["machine.status", "api.list", "api.describe", "job.run", "job.wait"]
 
     public static func serve() throws {
+        guard getuid() != 0, getuid() == geteuid() else { throw DroneWorkerError.unsafeFile }
         let paths = DronePaths()
         try paths.prepareWorkerDirectories()
         let lock = open(paths.daemonLock.path, O_CLOEXEC | O_CREAT | O_RDWR | O_NOFOLLOW, 0o600)
@@ -35,6 +36,7 @@ public enum DroneLinuxControl {
         guard fd >= 0 else { throw DroneWorkerError.operationFailed }
         defer { _ = close(fd) }
         guard drone_notify_ready() == 0 else { throw DroneWorkerError.operationFailed }
+        let jobs = DroneLinuxJobs(paths: paths)
         let slots = DispatchSemaphore(value: 32)
         let queue = DispatchQueue(label: "app.blau.drone.linux.control", attributes: .concurrent)
         while true {
@@ -47,21 +49,35 @@ public enum DroneLinuxControl {
             }
             queue.async {
                 defer { _ = close(peer); slots.signal() }
-                try? answer(peer)
+                try? answer(peer, jobs: jobs)
             }
         }
     }
 
-    public static func status() throws -> Data {
+    public static func status() throws -> Data { try call("machine.status", fields: [:]) }
+
+    public static func run(arguments: [String]) throws -> String {
+        let reply = try call("job.run", fields: ["argv": .array(arguments.map(DroneJSON.string))])
+        guard let id = try JSONDecoder().decode(DroneJSON.self, from: reply).fields?["id"]?.text else { throw DroneWorkerError.invalidResponse }
+        return id
+    }
+
+    public static func wait(target: String) throws -> (data: Data, exitCode: Int32) {
+        let data = try call("job.wait", fields: ["target": .string(target)])
+        guard case .integer(let status) = try JSONDecoder().decode(DroneJSON.self, from: data).fields?["exit_code"] else { throw DroneWorkerError.invalidResponse }
+        return (data, Int32(clamping: status))
+    }
+
+    private static func call(_ method: String, fields: [String: DroneJSON]) throws -> Data {
         let paths = DronePaths()
         guard try DroneFileSystem.verifyPrivateDirectoryIfPresent(paths.runtime) else { throw DroneWorkerError.unsafeFile }
         let fd = drone_connect_control(paths.controlSocket.path)
         guard fd >= 0 else { throw DroneWorkerError.operationFailed }
         defer { _ = close(fd) }
         let id = DroneJSON.string(UUID().uuidString)
-        let request = DroneJSON.object(["version": .integer(2), "id": id, "method": .string("machine.status"), "params": .object([:])])
+        let request = DroneJSON.object(["version": .integer(2), "id": id, "method": .string(method), "params": .object(fields)])
         try write(try JSONEncoder().encode(request), to: fd)
-        let response = try JSONDecoder().decode(DroneJSON.self, from: read(fd))
+        let response = try JSONDecoder().decode(DroneJSON.self, from: read(fd, timeout: method == "job.wait" ? .seconds(3610) : .seconds(10)))
         guard let fields = response.fields, fields["id"] == id, fields["ok"] == .bool(true), let value = fields["result"] else {
             throw DroneWorkerError.invalidResponse
         }
@@ -70,7 +86,7 @@ public enum DroneLinuxControl {
         return try encoder.encode(value)
     }
 
-    private static func answer(_ fd: Int32) throws {
+    private static func answer(_ fd: Int32, jobs: DroneLinuxJobs) throws {
         var id = DroneJSON.null
         do {
             let value = try JSONDecoder().decode(DroneJSON.self, from: read(fd))
@@ -82,6 +98,11 @@ public enum DroneLinuxControl {
                 result = .object(["platform": .string("linux"), "workerVersion": .string(DroneVersion.marketing),
                                   "protocolVersion": .integer(Int64(DroneVersion.protocolVersion)), "controlAPIVersion": .integer(2),
                                   "processIdentifier": .integer(Int64(getpid()))])
+            } else if request.method == "job.run" {
+                result = try jobs.run(request.params, operation: JSONEncoder().encode(id).base64EncodedString())
+            } else if request.method == "job.wait" {
+                guard let target = request.params["target"]?.text else { throw DroneWorkerError.invalidArguments }
+                result = try jobs.wait(target, peer: fd)
             } else if request.method == "api.list" {
                 result = try .from(DroneControlSchemaRegistry.methods.filter { methods.contains($0.name) })
             } else {
@@ -113,8 +134,8 @@ public enum DroneLinuxControl {
         }
     }
 
-    private static func read(_ fd: Int32) throws -> Data {
-        let deadline = ContinuousClock.now + .seconds(10)
+    private static func read(_ fd: Int32, timeout: Duration = .seconds(10)) throws -> Data {
+        let deadline = ContinuousClock.now + timeout
         var result = Data()
         var buffer = [UInt8](repeating: 0, count: 8192)
         while true {
