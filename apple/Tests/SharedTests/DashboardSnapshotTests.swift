@@ -6,6 +6,19 @@ import Testing
 struct DashboardSnapshotTests {
     private let updatedAt = 1_792_900_000.0
 
+    @Test func droneSnapshotsBoundRowsAndEscapedNames() throws {
+        let rows = (0..<15).map { _ in
+            DronesDashboardSnapshot.Row(id: UUID(), name: "\u{202e}" + String(repeating: "\\\"/", count: 75), status: .working)
+        }
+        let snapshot = DronesDashboardSnapshot(online: Int.max, working: Int.max, draining: Int.max, paused: Int.max, offline: Int.max,
+                                              activeJobs: Int.max, readyHarvests: Int.max, rows: rows, updatedAt: 1)
+        let data = try JSONEncoder().encode(snapshot)
+        #expect(data.count < 4096)
+        #expect(snapshot.rows.count == 8)
+        #expect(!snapshot.rows.contains { $0.name.contains("\u{202e}") })
+        #expect(try JSONDecoder().decode(DronesDashboardSnapshot.self, from: data) == snapshot)
+    }
+
     @Test("Actions reuse workflow runs, enforce bounds, and round-trip their activity projection")
     func actionsBoundsAndRoundTrip() throws {
         let workspaceID = UUID()

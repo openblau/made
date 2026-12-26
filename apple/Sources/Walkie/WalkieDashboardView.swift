@@ -88,6 +88,8 @@ struct WalkieDashboardView: View {
             UsageDashboardWidgetView(snapshot: model.usage)
         case .runners:
             RunnersDashboardWidgetView(snapshot: model.runners)
+        case .drones:
+            DronesDashboardWidgetView(snapshot: model.drones)
         }
     }
 
@@ -146,6 +148,7 @@ struct WalkieDashboardView: View {
         case .actions: model.actions != nil
         case .usage: model.usage != nil
         case .runners: model.runners != nil
+        case .drones: model.drones != nil
         }
     }
 
@@ -166,6 +169,8 @@ struct WalkieDashboardView: View {
                 if let snapshot = model.usage { try? await activities.startUsage(snapshot) }
             case .runners:
                 if let snapshot = model.runners { try? await activities.startRunners(snapshot) }
+            case .drones:
+                if let snapshot = model.drones { try? await activities.startDrones(snapshot) }
             }
         }
     }

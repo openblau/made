@@ -124,6 +124,8 @@ enum DashboardDeepLink {
             store.enterAgenticUseMode()
         case .runners:
             store.enterRunnersMode()
+        case .drones:
+            _ = store.enterActivityMode()
         }
         return true
     }
@@ -134,6 +136,7 @@ final class DashboardPublisher {
     private let actionWatcher: WorkspaceActionWatcher
     private let usageStore: UsageStore
     private let agenticUsageStore: AgenticUsageStore
+    private let droneStore: DroneStore?
     private let runnersStore: RunnersStore
     private let defaults: UserDefaults
     private let snapshotStore: DashboardSnapshotStore
@@ -158,6 +161,7 @@ final class DashboardPublisher {
         usageStore: UsageStore,
         agenticUsageStore: AgenticUsageStore,
         runnersStore: RunnersStore,
+        droneStore: DroneStore? = nil,
         defaults: UserDefaults = .standard,
         snapshotStore: DashboardSnapshotStore = DashboardSnapshotStore(appGroup: DashboardSnapshotStore.pilotAppGroup),
         notificationCenter: NotificationCenter = .default,
@@ -166,6 +170,7 @@ final class DashboardPublisher {
             case .actions: DashboardWidgetKind.actions
             case .usage: DashboardWidgetKind.usage
             case .runners: DashboardWidgetKind.runners
+            case .drones: DashboardWidgetKind.drones
             }
             WidgetCenter.shared.reloadTimelines(ofKind: kind)
         }
@@ -174,6 +179,7 @@ final class DashboardPublisher {
         self.usageStore = usageStore
         self.agenticUsageStore = agenticUsageStore
         self.runnersStore = runnersStore
+        self.droneStore = droneStore
         self.defaults = defaults
         self.snapshotStore = snapshotStore
         self.notificationCenter = notificationCenter
@@ -195,6 +201,7 @@ final class DashboardPublisher {
         observeActions()
         observeUsage()
         observeRunners()
+        observeDrones()
         suppressEnvelopeNotification = false
         if envelope != previousEnvelope {
             onEnvelopeChange?(envelope)
@@ -262,6 +269,17 @@ final class DashboardPublisher {
             }
         }
     }
+    private func observeDrones() {
+        let generation = observationGeneration
+        withObservationTracking {
+            publishDrones()
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.isRunning, self.observationGeneration == generation else { return }
+                self.observeDrones()
+            }
+        }
+    }
 
     func republish() {
         onEnvelopeChange?(envelope)
@@ -293,7 +311,7 @@ final class DashboardPublisher {
         envelope = DashboardSnapshotEnvelope(
             actions: nextActions,
             usage: envelope.usage,
-            runners: envelope.runners
+            runners: envelope.runners, drones: envelope.drones
         )
         if !suppressEnvelopeNotification {
             onEnvelopeChange?(envelope)
@@ -317,11 +335,45 @@ final class DashboardPublisher {
         envelope = DashboardSnapshotEnvelope(
             actions: envelope.actions,
             usage: nextUsage,
-            runners: envelope.runners
+            runners: envelope.runners, drones: envelope.drones
         )
         if !suppressEnvelopeNotification {
             onEnvelopeChange?(envelope)
         }
+    }
+
+    private func publishDrones() {
+        guard let droneStore else { return }
+        var counts: [DronesDashboardSnapshot.Status: Int] = [:]
+        var rows: [DronesDashboardSnapshot.Row] = []
+        var activeJobs = 0
+        for record in droneStore.records {
+            let state: DronesDashboardSnapshot.Status
+            switch droneStore.states[record.id] {
+            case .paused: state = .paused
+            case .connected:
+                let jobs = droneStore.fleetRunningJobs(on: record.id) ?? (droneStore.activeJobIDs[record.id] == nil ? 0 : 1)
+                activeJobs += max(0, jobs)
+                switch droneStore.machineStatuses[record.id] {
+                case .draining: state = .draining
+                case .busy, .syncing: state = .working
+                default: state = jobs > 0 ? .working : .online
+                }
+            default: state = .offline
+            }
+            counts[state, default: 0] += 1
+            if rows.count < DronesDashboardSnapshot.maxRows { rows.append(.init(id: record.id, name: record.name, status: state)) }
+        }
+        func snapshot(_ stamp: Double) -> DronesDashboardSnapshot {
+            .init(online: counts[.online, default: 0] + counts[.working, default: 0] + counts[.draining, default: 0],
+                  working: counts[.working, default: 0], draining: counts[.draining, default: 0], paused: counts[.paused, default: 0],
+                  offline: counts[.offline, default: 0], activeJobs: activeJobs, readyHarvests: droneStore.availableHarvests.count, rows: rows, updatedAt: stamp)
+        }
+        guard envelope.drones != snapshot(envelope.drones?.updatedAt ?? 0) else { return }
+        let next = snapshot(Date().timeIntervalSince1970)
+        guard persistValue(next, for: .drones) else { return }
+        envelope = DashboardSnapshotEnvelope(actions: envelope.actions, usage: envelope.usage, runners: envelope.runners, drones: next)
+        if !suppressEnvelopeNotification { onEnvelopeChange?(envelope) }
     }
 
     private func publishRunners() {
@@ -335,7 +387,7 @@ final class DashboardPublisher {
         envelope = DashboardSnapshotEnvelope(
             actions: envelope.actions,
             usage: envelope.usage,
-            runners: nextRunners
+            runners: nextRunners, drones: envelope.drones
         )
         if !suppressEnvelopeNotification {
             onEnvelopeChange?(envelope)

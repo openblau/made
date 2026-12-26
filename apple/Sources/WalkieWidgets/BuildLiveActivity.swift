@@ -12,9 +12,11 @@ struct WalkieWidgets: WidgetBundle {
         ActionsDashboardWidget(appGroup: Self.appGroup, urlScheme: Self.urlScheme)
         UsageDashboardWidget(appGroup: Self.appGroup, urlScheme: Self.urlScheme)
         RunnersDashboardWidget(appGroup: Self.appGroup, urlScheme: Self.urlScheme)
+        DronesDashboardWidget(appGroup: Self.appGroup, urlScheme: Self.urlScheme)
         ActionsDashboardLiveActivity()
         UsageDashboardLiveActivity()
         RunnersDashboardLiveActivity()
+        DronesDashboardLiveActivity()
     }
 }
 

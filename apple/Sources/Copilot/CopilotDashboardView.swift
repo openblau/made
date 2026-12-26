@@ -137,6 +137,8 @@ struct CopilotDashboardView: View {
                             .foregroundStyle(LegibleSecondaryText.color)
                     }
                 }
+            case .drones:
+                DronesDashboardWidgetView(snapshot: mirror.dronesSnapshot)
             case .runners:
                 if let snapshot = mirror.runnersSnapshot, let projection = mirror.runnersProjection {
                     RunnersDashboardActivityCard(
@@ -265,6 +267,7 @@ struct CopilotDashboardView: View {
         case .actions: mirror.actionsSnapshot != nil
         case .usage: mirror.usageSnapshot != nil
         case .runners: mirror.runnersSnapshot != nil
+        case .drones: mirror.dronesSnapshot != nil
         }
     }
 
@@ -283,6 +286,9 @@ struct CopilotDashboardView: View {
             case .runners:
                 guard let snapshot = mirror.runnersSnapshot else { return }
                 try await activities.toggleRunners(snapshot)
+            case .drones:
+                guard let snapshot = mirror.dronesSnapshot else { return }
+                try await activities.toggleDrones(snapshot)
             }
         } catch {
             // DashboardActivityController publishes the actionable error.

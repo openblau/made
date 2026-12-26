@@ -733,7 +733,8 @@ struct ContentView: View {
                 dashboard.receive(
                     actions: state.actionsDashboard,
                     usage: state.usageDashboard,
-                    runners: state.runnersDashboard
+                    runners: state.runnersDashboard,
+                    drones: state.dronesDashboard
                 )
             case .workspaceDetail(let snapshot):
                 if navigationPath.last == snapshot.workspaceID {

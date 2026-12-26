@@ -22,20 +22,23 @@ private actor DashboardPersistenceWorker {
     func readAll() -> (
         actions: ActionsDashboardSnapshot?,
         usage: UsageDashboardSnapshot?,
-        runners: RunnersDashboardSnapshot?
+        runners: RunnersDashboardSnapshot?,
+        drones: DronesDashboardSnapshot?
     ) {
         let activeStore = resolvedStore()
         return (
             activeStore.read(ActionsDashboardSnapshot.self, for: .actions),
             activeStore.read(UsageDashboardSnapshot.self, for: .usage),
-            activeStore.read(RunnersDashboardSnapshot.self, for: .runners)
+            activeStore.read(RunnersDashboardSnapshot.self, for: .runners),
+            activeStore.read(DronesDashboardSnapshot.self, for: .drones)
         )
     }
 
     func persistBatch(
         actions: ActionsDashboardSnapshot?,
         usage: UsageDashboardSnapshot?,
-        runners: RunnersDashboardSnapshot?
+        runners: RunnersDashboardSnapshot?,
+        drones: DronesDashboardSnapshot? = nil
     ) -> (written: [DashboardFamily], failed: Bool) {
         let activeStore = resolvedStore()
         var written: [DashboardFamily] = []
@@ -68,6 +71,15 @@ private actor DashboardPersistenceWorker {
                 failed = true
             }
         }
+        if let drones {
+            do {
+                if try activeStore.writeIfChanged(drones, for: .drones) {
+                    written.append(.drones)
+                }
+            } catch {
+                failed = true
+            }
+        }
         return (written, failed)
     }
 }
@@ -83,6 +95,7 @@ final class WalkieDashboardModel {
     private(set) var actions: ActionsDashboardSnapshot?
     private(set) var usage: UsageDashboardSnapshot?
     private(set) var runners: RunnersDashboardSnapshot?
+    private(set) var drones: DronesDashboardSnapshot?
     private(set) var persistenceError: String?
 
     @ObservationIgnored private var store: DashboardSnapshotStore?
@@ -95,6 +108,7 @@ final class WalkieDashboardModel {
     @ObservationIgnored private var pendingPersistActions: ActionsDashboardSnapshot?
     @ObservationIgnored private var pendingPersistUsage: UsageDashboardSnapshot?
     @ObservationIgnored private var pendingPersistRunners: RunnersDashboardSnapshot?
+    @ObservationIgnored private var pendingPersistDrones: DronesDashboardSnapshot?
     @ObservationIgnored private var persistTask: Task<Void, Never>?
 
     init(
@@ -108,6 +122,7 @@ final class WalkieDashboardModel {
             case .actions: kind = DashboardWidgetKind.actions
             case .usage: kind = DashboardWidgetKind.usage
             case .runners: kind = DashboardWidgetKind.runners
+            case .drones: kind = DashboardWidgetKind.drones
             }
             WidgetCenter.shared.reloadTimelines(ofKind: kind)
         }
@@ -125,6 +140,7 @@ final class WalkieDashboardModel {
             actions = resolvedStore.read(ActionsDashboardSnapshot.self, for: .actions)
             usage = resolvedStore.read(UsageDashboardSnapshot.self, for: .usage)
             runners = resolvedStore.read(RunnersDashboardSnapshot.self, for: .runners)
+            drones = resolvedStore.read(DronesDashboardSnapshot.self, for: .drones)
             hasLoadedInitialSnapshots = true
         }
     }
@@ -155,6 +171,10 @@ final class WalkieDashboardModel {
                 self.runners = loadedRunners
                 restoredFamilies.append(.runners)
             }
+            if self.drones == nil, let loadedDrones = loaded.drones {
+                self.drones = loadedDrones
+                restoredFamilies.append(.drones)
+            }
             if !restoredFamilies.isEmpty {
                 self.updateActivities(for: restoredFamilies)
             }
@@ -164,12 +184,14 @@ final class WalkieDashboardModel {
     func receive(
         actions: ActionsDashboardSnapshot?,
         usage: UsageDashboardSnapshot?,
-        runners: RunnersDashboardSnapshot?
+        runners: RunnersDashboardSnapshot?,
+        drones: DronesDashboardSnapshot? = nil
     ) {
         var changed: [DashboardFamily] = []
         var changedActions: ActionsDashboardSnapshot?
         var changedUsage: UsageDashboardSnapshot?
         var changedRunners: RunnersDashboardSnapshot?
+        var changedDrones: DronesDashboardSnapshot?
 
         if let actions, actions != self.actions {
             self.actions = actions
@@ -186,6 +208,11 @@ final class WalkieDashboardModel {
             changed.append(.runners)
             changedRunners = runners
         }
+        if let drones, drones != self.drones {
+            self.drones = drones
+            changed.append(.drones)
+            changedDrones = drones
+        }
 
         guard !changed.isEmpty else { return }
 
@@ -193,7 +220,7 @@ final class WalkieDashboardModel {
             enqueueBackgroundPersist(
                 actions: changedActions,
                 usage: changedUsage,
-                runners: changedRunners
+                runners: changedRunners, drones: changedDrones
             )
             updateActivities(for: changed)
             return
@@ -220,6 +247,13 @@ final class WalkieDashboardModel {
         if let changedRunners {
             switch persistSync(changedRunners, for: .runners, in: activeStore) {
             case .wrote: written.append(.runners)
+            case .unchanged: break
+            case .failed: persistenceFailed = true
+            }
+        }
+        if let changedDrones {
+            switch persistSync(changedDrones, for: .drones, in: activeStore) {
+            case .wrote: written.append(.drones)
             case .unchanged: break
             case .failed: persistenceFailed = true
             }
@@ -272,29 +306,33 @@ final class WalkieDashboardModel {
     private func enqueueBackgroundPersist(
         actions: ActionsDashboardSnapshot?,
         usage: UsageDashboardSnapshot?,
-        runners: RunnersDashboardSnapshot?
+        runners: RunnersDashboardSnapshot?,
+        drones: DronesDashboardSnapshot? = nil
     ) {
         if let actions { pendingPersistActions = actions }
         if let usage { pendingPersistUsage = usage }
         if let runners { pendingPersistRunners = runners }
+        if let drones { pendingPersistDrones = drones }
         guard persistTask == nil else { return }
         let worker = persistenceWorker
         persistTask = Task { [weak self] in
             guard let self else { return }
             while self.pendingPersistActions != nil
                 || self.pendingPersistUsage != nil
-                || self.pendingPersistRunners != nil {
+                || self.pendingPersistRunners != nil || self.pendingPersistDrones != nil {
                 let batchActions = self.pendingPersistActions
                 let batchUsage = self.pendingPersistUsage
                 let batchRunners = self.pendingPersistRunners
+                let batchDrones = self.pendingPersistDrones
                 self.pendingPersistActions = nil
                 self.pendingPersistUsage = nil
                 self.pendingPersistRunners = nil
+                self.pendingPersistDrones = nil
 
                 let result = await worker.persistBatch(
                     actions: batchActions,
                     usage: batchUsage,
-                    runners: batchRunners
+                    runners: batchRunners, drones: batchDrones
                 )
                 self.persistenceError = result.failed ? Self.persistenceErrorMessage : nil
                 result.written.forEach(self.reloadTimeline)
@@ -308,6 +346,7 @@ final class WalkieDashboardModel {
         let actions = actions
         let usage = usage
         let runners = runners
+        let drones = drones
         let activeFamilies = activities.activeFamilies
         let targets = families.filter { family in
             guard activeFamilies.contains(family) else { return false }
@@ -315,6 +354,7 @@ final class WalkieDashboardModel {
             case .actions: return actions != nil
             case .usage: return usage != nil
             case .runners: return runners != nil
+            case .drones: return drones != nil
             }
         }
         guard !targets.isEmpty else { return }
@@ -327,6 +367,8 @@ final class WalkieDashboardModel {
                     if let usage { await activities.updateUsage(usage) }
                 case .runners:
                     if let runners { await activities.updateRunners(runners) }
+                case .drones:
+                    if let drones { await activities.updateDrones(drones) }
                 }
             }
         }

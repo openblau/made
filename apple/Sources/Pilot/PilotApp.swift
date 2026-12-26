@@ -100,7 +100,7 @@ final class PilotApp {
                 .appendingPathComponent("pilot-fixture-dashboard-\(UUID().uuidString)", isDirectory: true)
             publisher = DashboardPublisher(
                 actionWatcher: actionWatcher, usageStore: usageStore,
-                agenticUsageStore: agenticUseStore, runnersStore: runnersStore,
+                agenticUsageStore: agenticUseStore, runnersStore: runnersStore, droneStore: droneStore,
                 defaults: preferences,
                 snapshotStore: DashboardSnapshotStore(directory: fixtureDirectory),
                 reloadTimelines: { _ in }
@@ -108,7 +108,7 @@ final class PilotApp {
         } else {
             publisher = DashboardPublisher(
                 actionWatcher: actionWatcher, usageStore: usageStore,
-                agenticUsageStore: agenticUseStore, runnersStore: runnersStore,
+                agenticUsageStore: agenticUseStore, runnersStore: runnersStore, droneStore: droneStore,
                 defaults: preferences
             )
         }

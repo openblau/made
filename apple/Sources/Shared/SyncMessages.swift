@@ -671,6 +671,7 @@ struct WorkspaceState: Codable, Sendable {
     var actionsDashboard: ActionsDashboardSnapshot? = nil
     var usageDashboard: UsageDashboardSnapshot? = nil
     var runnersDashboard: RunnersDashboardSnapshot? = nil
+    var dronesDashboard: DronesDashboardSnapshot? = nil
 }
 
 struct SelectWorkspace: Codable, Sendable {

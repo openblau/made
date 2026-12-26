@@ -319,7 +319,8 @@ extension PilotApp {
                         workflowRuns: runs,
                         actionsDashboard: dashboard.actions,
                         usageDashboard: dashboard.usage,
-                        runnersDashboard: dashboard.runners
+                        runnersDashboard: dashboard.runners,
+                        dronesDashboard: dashboard.drones
                     )
                     syncService.send(.workspaceState(state))
                 }
