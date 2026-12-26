@@ -56,7 +56,7 @@ struct DroneMenuView: View {
         .padding(16)
         .frame(width: 364, alignment: .leading)
         .fixedSize(horizontal: false, vertical: true)
-        .disabled(model.busy)
+        .disabled(model.busy && !model.waitingForIdle)
         .onAppear { model.monitor(expanded: true) }
         .onDisappear {
             confirmingStop = false
@@ -159,7 +159,7 @@ struct DroneMenuView: View {
                 }
             } else {
                 HStack {
-                    if let machine = status.response?.machineStatus {
+                    if !model.waitingForIdle, let machine = status.response?.machineStatus {
                         let paused = status.response?.drainRequested == true || machine == .draining
                         Button(paused ? "Resume Jobs" : "Pause New Jobs",
                                systemImage: paused ? "play.fill" : "pause.fill") {

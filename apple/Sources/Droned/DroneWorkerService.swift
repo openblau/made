@@ -379,7 +379,7 @@ actor DroneWorkerService {
 
     @discardableResult
     func drain(forStop: Bool = false) -> DroneMachineStateSnapshot {
-        if forStop { drainingForStop = true }
+        drainingForStop = forStop
         let snapshot = machineGate.drain(); onAudit?("machine.draining"); broadcastMachineHeartbeat(); return snapshot
     }
 

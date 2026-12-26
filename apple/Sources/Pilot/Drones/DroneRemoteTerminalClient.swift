@@ -186,8 +186,8 @@ actor DroneRemoteTerminalClient: DroneParkedTerminalClient, @preconcurrency Dron
 
     func foregroundActivity(for reference: DroneTerminalSessionReference) async throws -> TerminalProcessActivity {
         try validate(reference)
-        if capabilities.contains("status.v1") {
-            switch programStatus(for: reference)?.aggregate {
+        if capabilities.contains("status.v1"), let state = programStatus(for: reference)?.aggregate {
+            switch state {
             case .working, .blocked: return .running
             default: return .idle
             }

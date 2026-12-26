@@ -45,7 +45,7 @@ final class DroneStore {
     private(set) var harvestSources: [String: UUID] = [:]
     private(set) var availableHarvests: [String: DroneHarvestArtifact] = [:]
     private(set) var lastDrainRebalance: DroneFleetRebalanceResult?
-    internal(set) var tailnetDomain: String?
+    var tailnetDomain: String?
     let discovery: DroneDiscovery
 
     @ObservationIgnored let benchmarkCache: DroneBenchmarkCache

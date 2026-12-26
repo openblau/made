@@ -223,7 +223,7 @@ final class DroneMenuModel {
                         try await Task.sleep(for: .seconds(1))
                     }
                     if !waitingForIdle {
-                        if !wasDraining { try await worker.perform(.control(DroneControlRequest(command: "resume"))) }
+                        try await worker.perform(.control(DroneControlRequest(command: wasDraining ? "drain" : "resume")))
                         return
                     }
                     waitingForIdle = false

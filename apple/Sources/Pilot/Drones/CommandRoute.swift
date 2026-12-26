@@ -129,6 +129,7 @@ final class CommandRouter {
     private var introduced: Set<String> = []
     /// How many commands each Drone is running for this Mac.
     private(set) var running: [UUID: Int] = [:]
+    private(set) var runningByPane: [UUID: Int] = [:]
 
     init(
         folder: URL = CommandRouteTools.defaultFolder, environment: [String: String] = ProcessInfo.processInfo.environment,
@@ -184,11 +185,14 @@ final class CommandRouter {
         for command in waiting.values { Task { await command.pipe.abandon() } }
         waiting = [:]
         running = [:]
+        runningByPane = [:]
     }
 
     private var commands: URL { folder.appendingPathComponent("commands", isDirectory: true) }
 
-    private func count(_ change: Int, on id: UUID) {
+    private func count(_ change: Int, on id: UUID, paneID: UUID) {
+        let paneCount = runningByPane[paneID, default: 0] + change
+        runningByPane[paneID] = paneCount > 0 ? paneCount : nil
         let next = running[id, default: 0] + change
         running[id] = next > 0 ? next : nil
     }
@@ -199,7 +203,7 @@ final class CommandRouter {
     /// or agent asks for it.
     private func wait(for file: RoutedCommandFile) {
         let command = file.value, token = file.token
-        count(1, on: command.droneID)
+        count(1, on: command.droneID, paneID: command.paneID)
         Task {
             let pipe = await DronePipe.resume(command.pipeID, after: command.output.cursor, endpoint: endpoint(command.droneID))
             guard listener != nil else { return await pipe.abandon() }
@@ -232,7 +236,7 @@ final class CommandRouter {
         await command.pipe.close()
         _ = try? await copy(of: value.root, on: target(of: value))?.end()
         command.file.remove()
-        count(-1, on: value.droneID)
+        count(-1, on: value.droneID, paneID: value.paneID)
     }
 
     private func target(of command: RoutedCommand) -> CommandRouteTarget {
@@ -424,7 +428,7 @@ final class CommandRouter {
             paneID: request.paneID, droneID: target.id, droneName: target.name, root: copy.root, folder: place.folder,
             isTerminal: request.isTerminal, pipeID: pipe.id
         ), in: commands)
-        count(1, on: target.id)
+        count(1, on: target.id, paneID: file.value.paneID)
         await Self.send("S", Data("\(file.token.uuidString.lowercased()) 0 0".utf8), to: client)
         let header = Self.encode(fields)
         do {
@@ -476,7 +480,7 @@ final class CommandRouter {
         }
         // Only now can nothing be asked for again.
         file.remove()
-        count(-1, on: target.id)
+        count(-1, on: target.id, paneID: file.value.paneID)
         await pipe.close(waiting: false)
         if let failure { throw failure }
     }

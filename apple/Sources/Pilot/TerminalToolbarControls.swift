@@ -404,8 +404,8 @@ enum TerminalCloseConfirmation {
             if chat.pendingPermission != nil { return "Waiting for approval" }
             if chat.isWorking { return "Agent session running" }
         }
-        if let count = CommandRouter.shared.running[pane.id], count > 0 { return "\(count) routed command(s) running" }
-        if let name = pane.terminalDestination.droneName,
+        if let count = CommandRouter.shared.runningByPane[pane.id], count > 0 { return "\(count) routed command(s) running" }
+        if let name = pane.terminalDestination.droneName ?? TerminalRunTargetStore.route(paneID: pane.id)?.name,
            DroneCopyStatus.shared.activeCount(drone: name, folder: pane.currentDirectory) > 0 { return "Project transfer in progress" }
         if let session = pane.terminalDestination.remoteSessionID,
            DroneStore.shared.availableHarvests.keys.contains(where: { UUID(uuidString: $0) == session }) { return "Harvest ready to collect" }
