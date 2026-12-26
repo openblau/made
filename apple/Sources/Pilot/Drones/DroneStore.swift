@@ -62,6 +62,7 @@ final class DroneStore {
     @ObservationIgnored private let controllerID: UUID
     @ObservationIgnored private let syncExecutor: DroneGitBundleSyncExecutor
     @ObservationIgnored private var supervisors: [UUID: DroneWorkerSupervisor] = [:]
+    @ObservationIgnored private var eventTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var terminalClients: [UUID: DroneRemoteTerminalClient] = [:]
     @ObservationIgnored private var nodeHarnesses: [UUID: Set<String>] = [:]
     @ObservationIgnored private var nodeAgentGrants: [UUID: Bool] = [:]
@@ -520,9 +521,23 @@ final class DroneStore {
             if terminalClients[id] == nil || generationChanged, let connection = supervisor.connection {
                 let previous = terminalClients.removeValue(forKey: id)
                 Task { await previous?.closeRequests() }
-                terminalClients[id] = DroneRemoteTerminalClient(
-                    droneID: id, controllerID: controllerID, connection: connection
-                )
+                let client = DroneRemoteTerminalClient(droneID: id, controllerID: controllerID, connection: connection)
+                terminalClients[id] = client
+                eventTasks.removeValue(forKey: id)?.cancel()
+                if client.capabilities.contains(DroneProtocol.eventsCapability) {
+                    eventTasks[id] = Task { [weak self] in
+                        guard let stream = try? await client.events(topics: ["machine.changed"]) else { return }
+                        do {
+                            for try await event in stream {
+                                guard !Task.isCancelled, let self, terminalClients[id] === client else { return }
+                                guard event.topic == "machine.changed", let data = event.payload,
+                                      let message = try? JSONDecoder().decode([String: String].self, from: data),
+                                      let name = message["status"], let status = DroneMachineStatus(rawValue: name) else { continue }
+                                handleMachineHeartbeat(id: id, heartbeat: DroneHeartbeatBody(status: status, activeJobId: activeJobIDs[id]), at: date())
+                            }
+                        } catch { return }
+                    }
+                }
             }
             handleDroneConnected(id: id, peer: peer, supervisor: supervisor)
         case .offline, .unauthorized, .incompatible, .busy, .pairing, .connecting, .forgetting:
@@ -1220,6 +1235,7 @@ extension DroneStore {
     }
 
     private func handleDroneDisconnected(id: UUID) {
+        eventTasks.removeValue(forKey: id)?.cancel()
         markBenchmarkInvalidatedOnReconnect(for: id)
         machineStatuses.removeValue(forKey: id)
         activeJobIDs.removeValue(forKey: id)

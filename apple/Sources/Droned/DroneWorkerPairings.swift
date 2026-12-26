@@ -355,6 +355,13 @@ extension DroneWorkerService {
         let wireStatus: DroneMachineStatus = switch snapshot.status {
         case .idle: .idle; case .busy: .busy; case .syncing: .syncing; case .draining: .draining
         }
+        let owners = Set(pairings.values)
+        let status = snapshot.status.rawValue
+        Task { [eventBus] in
+            for owner in owners {
+                await eventBus.publish("machine.changed", owner: owner, payload: .object(["status": .string(status)]))
+            }
+        }
         let envelope = DroneEnvelope(
             kind: .heartbeat,
             body: .heartbeat(DroneHeartbeatBody(status: wireStatus, activeJobId: snapshot.activeJobId))
@@ -390,6 +397,17 @@ extension DroneWorkerService {
         }
         try envelope.validate()
         try await transport.sendWhenWritable(envelope, on: connectionID)
+        let topic: String
+        switch envelope.kind {
+        case .created, .attached, .detached, .closed, .reconnected: topic = "session.changed"
+        case .toolAccepted, .toolCompletion, .toolCancelled: topic = "job.changed"
+        case .toolLeaseGranted: topic = "tool_lease.issued"
+        case .harvestReady: topic = "harvest.ready"
+        default: return
+        }
+        let target = envelope.sessionID?.rawValue.uuidString ?? envelope.requestID?.uuidString
+        await eventBus.publish(topic, target: target, owner: controller, payload: .object(["kind": .string(envelope.kind.rawValue)]))
+
     }
 
     static func toolPermission(for envelope: DroneEnvelope) -> DroneControllerPermissions? {
@@ -822,7 +840,7 @@ extension DroneWorkerService {
                 }
             } catch {
                 if !Task.isCancelled, let reason = error as? DroneControlErrorEnvelope {
-                    try? await send(DroneEnvelope(kind: .error, requestID: request, body: .error(DroneErrorBody(code: reason.code, retryable: reason.retryable ?? false))), on: connection)
+                    try? await send(DroneEnvelope(kind: .error, requestID: request, body: .error(DroneErrorBody(code: reason.code, retryable: reason.retryable))), on: connection)
                 }
             }
             await eventBus.unsubscribe(sub.id)
