@@ -139,6 +139,8 @@ final class DroneLANTransport: @unchecked Sendable {
     private static let maxRecordedFailureStages = 256
     private var listener: NWListener?
     private var connections: [DroneConnectionID: ConnectionState] = [:]
+    private var recentInitiators: [Data: ContinuousClock.Instant] = [:]
+    private static let maximumRememberedHandshakes = 1_024
     private var requests: [UUID: DroneConnectionID] = [:]
     private var revokedPeerIDs: Set<DronePeerID> = []
     private var cachedLocalKey: Curve25519.KeyAgreement.PrivateKey?
@@ -636,7 +638,8 @@ final class DroneLANTransport: @unchecked Sendable {
             connection.cancel()
             return
         }
-        guard connections.count < DroneLimits.maxConnectionsPerWorker else {
+        let pending = connections.values.count { $0.channel == nil }
+        guard pending < DroneLimits.maxConnectionsPerWorker else {
             connection.cancel()
             emit(.failed(id: nil, failure: .connectionLimit))
             return
@@ -1219,6 +1222,15 @@ private extension DroneLANTransport {
         localKey suppliedLocalKey: Curve25519.KeyAgreement.PrivateKey?,
         pinnedControllers suppliedPins: [(DronePeerID, Curve25519.KeyAgreement.PublicKey)]?
     ) throws {
+        guard record.count >= NoiseIK.keyLength else { throw DroneTransportFailure.authentication }
+        let ephemeral = Data(record.prefix(NoiseIK.keyLength))
+        let now = ContinuousClock.now
+        if let until = recentInitiators[ephemeral], until > now {
+            throw DroneTransportFailure.authentication
+        }
+        guard connections.values.count(where: { $0.channel != nil }) < DroneLimits.maxConnectionsPerWorker else {
+            throw DroneTransportFailure.connectionLimit
+        }
         let localKey = try suppliedLocalKey ?? loadLocalKeyLocked()
         let usedCache = suppliedPins == nil && cachedPinnedControllers != nil
         var pinnedControllers: [(DronePeerID, Curve25519.KeyAgreement.PublicKey)]
@@ -1253,6 +1265,15 @@ private extension DroneLANTransport {
         guard let peerID = pinnedControllers.first(where: {
             $0.1.rawRepresentation == accepted.controllerKey.rawRepresentation
         })?.0 else { throw DroneTransportFailure.authentication }
+        // Only authenticated handshakes may occupy the bounded replay cache.
+        if recentInitiators.count >= Self.maximumRememberedHandshakes {
+            recentInitiators = recentInitiators.filter { $0.value > now }
+            if recentInitiators.count == Self.maximumRememberedHandshakes,
+               let oldest = recentInitiators.min(by: { $0.value < $1.value })?.key {
+                recentInitiators.removeValue(forKey: oldest)
+            }
+        }
+        recentInitiators[ephemeral] = now + .seconds(120)
         state.peerID = peerID
         state.channel = accepted.channel
         state.phase = .ready

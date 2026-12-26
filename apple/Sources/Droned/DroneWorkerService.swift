@@ -20,6 +20,7 @@ actor DroneWorkerService {
     private let requireSyncBeforeCreate: Bool
     private let benchmarkCacheURL: URL?
 
+    private var eventQueue: DroneWorkerEventQueue?
     private var listenerReady = false
     private(set) var listeningPort: UInt16?
     private var lastHealthProbe: (time: ContinuousClock.Instant, paired: Bool)?
@@ -542,13 +543,21 @@ actor DroneWorkerService {
     func start(port: UInt16 = 0, bonjourInstanceID: String, bonjourMetadata: DroneBonjourMetadata = .empty) {
         guard !stopping else { return }
         listenerReady = false; listeningPort = nil
-        transport.onEvent = { [weak self] event in Task { await self?.handle(event) } }
+        if eventQueue == nil {
+            let queue = DroneWorkerEventQueue(
+                handle: { [weak self] event in await self?.handle(event) },
+                disconnect: { [weak transport] id in transport?.disconnect(id) }
+            )
+            eventQueue = queue
+            transport.onEvent = { event in queue.receive(event) }
+        }
         transport.startListening(port: port, bonjourInstanceID: bonjourInstanceID, bonjourMetadata: bonjourMetadata)
         startMachineHeartbeatLoop()
     }
 
     func stop() async {
         stopping = true
+        eventQueue?.stop()
         listenerReady = false
         machineHeartbeatTask?.cancel()
         machineHeartbeatTask = nil
@@ -655,7 +664,7 @@ private extension DroneWorkerService {
             }
             sendMachineHeartbeat(on: id)
         case .pairingRequired(let request): approvals.pending[request.id] = request
-        case .envelope(let id, _, let envelope): Task { await self.handle(envelope, connectionID: id) }
+        case .envelope(let id, _, let envelope): await handle(envelope, connectionID: id)
         case .disconnected(let id, _):
             approvals.remove(id: id.rawValue)
             negotiatedCapabilities.removeValue(forKey: id)
@@ -849,14 +858,20 @@ private extension DroneWorkerService {
             let wsId = lease.workspaceID.uuidString
             if syncManagedWorkspaces.contains(wsId) { _ = try await syncEngine.requireSynced(workspaceId: wsId) }
             try acquireMachineJobGate(jobId: requestID.uuidString, workspaceId: wsId)
-            defer { releaseMachineJobGate(jobId: requestID.uuidString) }
-            try registerToolOperation(envelope)
-            let stream: AsyncThrowingStream<DroneToolEvent, Error>
-            do { stream = try await tools.run(request, context: context) } catch {
-                toolOperations.removeValue(forKey: requestID); throw error
+            do {
+                try registerToolOperation(envelope)
+                let stream: AsyncThrowingStream<DroneToolEvent, Error>
+                do { stream = try await tools.run(request, context: context) } catch {
+                    toolOperations.removeValue(forKey: requestID); throw error
+                }
+                Task {
+                    defer { releaseMachineJobGate(jobId: requestID.uuidString) }
+                    await deliverToolStream(stream, envelope: envelope, connectionID: connectionID)
+                }
+            } catch {
+                releaseMachineJobGate(jobId: requestID.uuidString)
+                throw error
             }
-            // Execution ownership outlives delivery to this connection.
-            try await streamTool(stream, envelope: envelope, connectionID: connectionID)
         case .toolDiff:
             guard case .toolDiff(let request) = envelope.body else { throw DroneProtocolError.malformedMessage }
             try requireNotSyncing()
@@ -865,7 +880,7 @@ private extension DroneWorkerService {
             do { stream = try await tools.diff(request, context: context) } catch {
                 toolOperations.removeValue(forKey: requestID); throw error
             }
-            try await streamTool(stream, envelope: envelope, connectionID: connectionID)
+            Task { await deliverToolStream(stream, envelope: envelope, connectionID: connectionID) }
         case .toolAttach:
             guard case .toolAttach(let attach) = envelope.body else { throw DroneProtocolError.malformedMessage }
             try await handleToolAttach(attach, context: context, connectionID: connectionID)
@@ -931,6 +946,15 @@ private extension DroneWorkerService {
         if toolOperations.count >= 128, !toolHistoryOrder.isEmpty { evictOldestToolHistory() }
         guard toolOperations.count < 128 else { throw DroneProtocolError.resourceLimit }
         toolOperations[id] = envelope
+    }
+
+    func deliverToolStream(_ stream: AsyncThrowingStream<DroneToolEvent, Error>, envelope: DroneEnvelope, connectionID: DroneConnectionID) async {
+        do {
+            try await streamTool(stream, envelope: envelope, connectionID: connectionID)
+        } catch {
+            try? await send(DroneEnvelope(kind: .error, requestID: envelope.requestID, idempotencyKey: envelope.idempotencyKey,
+                                          body: .error(Self.makeErrorBody(error))), on: connectionID)
+        }
     }
 
     func streamTool(_ stream: AsyncThrowingStream<DroneToolEvent, Error>, envelope: DroneEnvelope, connectionID: DroneConnectionID) async throws {
