@@ -1459,30 +1459,6 @@ private extension DroneWorkerService {
         try await task.value
     }
 
-    func startOutputPump(connectionID: DroneConnectionID, sessionID: DroneSessionID, pairingID: UUID) {
-        let key = DroneWorkerTerminalPumps.Key(connectionID: connectionID, sessionID: sessionID)
-        guard !outputPumps.contains(key) else { return }
-        let generation = UUID()
-        let task = Task {
-            defer { outputPumps.finish(key, generation: generation) }
-            while !Task.isCancelled {
-                do {
-                    let page = try await terminals.readOutput(sessionID, pairingID: pairingID, connectionID: connectionID.rawValue, maximumChunks: 32)
-                    guard !Task.isCancelled else { return }
-                    // Secret scrubbing executes pre-buffer in DroneTerminalEngine before (sequence, offset) assignment.
-                    for output in page.chunks {
-                        guard !Task.isCancelled else { return }
-                        try await send(DroneEnvelope(kind: .output, sessionID: sessionID, body: .output(output)), on: connectionID)
-                    }
-                    if page.isFinal { return }
-                    if !page.chunks.isEmpty { continue }
-                    try await terminals.waitForOutput(sessionID, pairingID: pairingID, connectionID: connectionID.rawValue)
-                } catch { return }
-            }
-        }
-        outputPumps.insert(task, key: key, generation: generation)
-    }
-
     func require(_ permission: DroneControllerPermissions, controllerID: UUID) throws {
         guard controllerGrants[controllerID]?.contains(permission) == true else {
             onAudit?("authorization.failed"); throw DroneProtocolError.unauthorized

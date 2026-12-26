@@ -1087,18 +1087,6 @@ final class DroneAgentJobOwnerRegistry: @unchecked Sendable {
     }
 }
 
-extension DroneWorkerService {
-    static func permissions(from names: [String]) -> DroneControllerPermissions {
-        var permissions: DroneControllerPermissions = []
-        if names.contains("terminal") { permissions.insert(.terminal) }
-        if names.contains("jobs") { permissions.insert(.jobs) }
-        if names.contains("files") { permissions.insert(.files) }
-        if names.contains("git") { permissions.insert(.git) }
-        if names.contains("agent") { permissions.insert(.agent) }
-        return permissions
-    }
-}
-
 struct DroneTerminalSecretScrubberTransform: DroneTerminalOutputTransforming {
     private let streaming: DroneActiveStreamingScrubber
     init(registry: DroneActiveSecretScrubberRegistry) { streaming = registry.makeStreamingSession() }
@@ -1165,5 +1153,31 @@ extension DroneWorkerService {
             try await send(DroneEnvelope(kind: .terminalStatus, sessionID: sessionID, body: .programStatus(separateStatus)), on: connectionID)
         }
         startOutputPump(connectionID: connectionID, sessionID: sessionID, pairingID: pairingID)
+    }
+}
+
+extension DroneWorkerService {
+    func startOutputPump(connectionID: DroneConnectionID, sessionID: DroneSessionID, pairingID: UUID) {
+        let key = DroneWorkerTerminalPumps.Key(connectionID: connectionID, sessionID: sessionID)
+        guard !outputPumps.contains(key) else { return }
+        let generation = UUID()
+        let task = Task {
+            defer { outputPumps.finish(key, generation: generation) }
+            while !Task.isCancelled {
+                do {
+                    let page = try await terminals.readOutput(sessionID, pairingID: pairingID, connectionID: connectionID.rawValue, maximumChunks: 32)
+                    guard !Task.isCancelled else { return }
+                    // Secret scrubbing executes pre-buffer in DroneTerminalEngine before (sequence, offset) assignment.
+                    for output in page.chunks {
+                        guard !Task.isCancelled else { return }
+                        try await send(DroneEnvelope(kind: .output, sessionID: sessionID, body: .output(output)), on: connectionID)
+                    }
+                    if page.isFinal { return }
+                    if !page.chunks.isEmpty { continue }
+                    try await terminals.waitForOutput(sessionID, pairingID: pairingID, connectionID: connectionID.rawValue)
+                } catch { return }
+            }
+        }
+        outputPumps.insert(task, key: key, generation: generation)
     }
 }
