@@ -418,10 +418,9 @@ struct DronePaths: Sendable {
     }
 
     func prepareWorkerDirectories() throws {
-        try DroneFileSystem.ensurePrivateDirectory(controlSocket.deletingLastPathComponent())
         for directory in [
             root, configuration, state, identity, pairings, runtime, logs,
-            workspacesRoot, harvestStagingDirectory,
+            workspacesRoot, harvestStagingDirectory, controlSocket.deletingLastPathComponent(),
         ] {
             try DroneFileSystem.ensurePrivateDirectory(directory)
         }
