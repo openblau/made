@@ -139,21 +139,6 @@ struct DronePTYOutputTapChain: DronePTYOutputTap {
 
 // MARK: - Backend Mode & Protocol
 
-enum DroneTerminalBackendMode: String, Codable, Equatable, Sendable {
-    case rawPTY = "raw_pty"
-    case legacyTmux = "legacy_tmux"
-
-    static func fromEnvironment(_ environment: [String: String] = ProcessInfo.processInfo.environment) -> DroneTerminalBackendMode {
-        let raw = environment["BLAU_DRONE_TERMINAL_BACKEND"]?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .lowercased()
-        if raw == "tmux" || raw == "legacy_tmux" || raw == "v1" {
-            return .legacyTmux
-        }
-        return .rawPTY
-    }
-}
-
 /// This launch description lives only in memory. Catalog records contain no command or resolved secret.
 struct DroneLocalPTYLaunch: Sendable {
     let executable: String

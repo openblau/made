@@ -451,8 +451,8 @@ struct DroneCLI {
     }
 
     private func runSetup(options: DroneSetupOptions, launchd: DroneLaunchd) throws {
-        guard Self.locateTmux() != nil else {
-            throw DroneCLIError("tmux is required; install it with 'brew install tmux' and re-run 'drone setup'")
+        if DroneTerminalBackendMode.fromEnvironment() == .legacyTmux, Self.locateTmux() == nil {
+            throw DroneCLIError("The legacy terminal backend requires tmux. Install it with 'brew install tmux' and re-run 'drone setup'")
         }
         let interactive = isatty(STDIN_FILENO) != 0 && !options.assumeYes
         let workspaceURL = try resolveSetupWorkspace(options: options, interactive: interactive)
