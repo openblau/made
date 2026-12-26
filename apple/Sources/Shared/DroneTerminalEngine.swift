@@ -686,7 +686,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         for session in Array(sessions.values) where session.record.undoUntil != nil {
             // A raw PTY belonged to the previous daemon process. Only tmux survives a restart.
             guard let deadline = session.record.undoUntil else { continue }
-            if session.record.backendMode != .tmux || deadline <= Date() {
+            if session.record.backendMode != .legacyTmux || deadline <= Date() {
                 try? await close(session.record.sessionID, pairingID: session.record.pairingID)
             } else { scheduleUndoExpiry(session) }
         }

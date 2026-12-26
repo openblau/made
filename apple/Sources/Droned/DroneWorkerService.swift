@@ -1497,5 +1497,4 @@ private extension DroneWorkerService {
             onAudit?("authorization.failed"); throw DroneProtocolError.unauthorized
         }
     }
-
 }
