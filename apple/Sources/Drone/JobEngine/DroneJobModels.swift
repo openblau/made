@@ -211,6 +211,7 @@ struct DroneJobToolCorrelation: Codable, Equatable, Sendable {
     var requestID: UUID
     var idempotencyKey: String
     var droneID: UUID
+    var leaseJobID: DroneJobID? = nil
 }
 
 struct DroneJobRequest: Codable, Equatable, Sendable {
@@ -418,6 +419,7 @@ struct DroneJobSnapshot: Equatable, Sendable {
     var droppedEventCount: UInt64
     var cancellationRequested: Bool
     var harvestArtifact: DroneHarvestArtifact?
+    var resumeHint: DroneJobResumeHint? = nil
 }
 
 struct DroneJobEventPage: Equatable, Sendable {
@@ -537,6 +539,7 @@ struct DroneStoredJob: Codable, Equatable {
     /// not be confirmed gone, so the controller sees why.
     var processGroupUnverified: Bool?
     var harvestArtifact: DroneHarvestArtifact?
+    var resumeHint: DroneJobResumeHint? = nil
     /// Cumulative output counters persisted across retention rollovers and restarts (`tools.v2`).
     var totalOutputEventCount: UInt64?
     var cumulativeStdoutBytes: UInt64?
@@ -563,7 +566,7 @@ struct DroneStoredJob: Codable, Equatable {
             earliestRetainedSequence: earliestRetainedSequence,
             droppedEventCount: droppedEventCount,
             cancellationRequested: cancellationRequested,
-            harvestArtifact: harvestArtifact
+            harvestArtifact: harvestArtifact, resumeHint: resumeHint
         )
     }
 

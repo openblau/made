@@ -106,7 +106,7 @@ final class PilotFleetControlServer: @unchecked Sendable {
 
 enum PilotFleetControlMethods {
     static let parameters: [String: Set<String>] = [
-        "fleet.status": ["drone"], "fleet.sync": ["drone", "workspace"], "fleet.jobs": ["drone"],
+        "fleet.resume-records": ["drone", "offset"], "fleet.status": ["drone"], "fleet.sync": ["drone", "workspace"], "fleet.jobs": ["drone"],
         "fleet.run": ["drone", "workspace", "argv", "harness", "wait", "patterns"],
         "fleet.capture": ["drone", "job"], "fleet.cancel": ["drone", "job"], "fleet.harvest": ["drone", "job", "destination"],
     ]
