@@ -1,6 +1,10 @@
 #if os(macOS)
 import Foundation
 
+struct DroneAgentScrollbackReadResult: Equatable, Sendable {
+    let chunk: DroneAgentScrollbackChunk; let snapshot: DroneAgentSessionSnapshot
+}
+
 /// Per-session live native raw-PTY handle owned by `DroneAgentSessionManager`
 /// when running without legacy `tmux`. Streams coalesced PTY output directly
 /// and monitors process exit via `kqueue` (`EVFILT_PROC`/`NOTE_EXIT`).

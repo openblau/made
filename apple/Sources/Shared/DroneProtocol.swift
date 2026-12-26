@@ -122,7 +122,7 @@ struct DroneHello: Codable, Equatable, Sendable {
     var workerProfile: DroneWorkerProfile?
     static let maxDisplayNameBytes = 80; static let maxMetadataFieldBytes = 128
     let supportedVersions: [UInt16]; let capabilities: [String]; let selectedVersion: UInt16?
-    let displayName: String?; let hostName: String?; let hardwareModel: String?; let processor: String?
+    var displayName: String?; let hostName: String?; let hardwareModel: String?; let processor: String?
 
     init(
         supportedVersions: [UInt16] = [DroneLimits.protocolVersion], capabilities: [String] = ["terminal.v1"],
