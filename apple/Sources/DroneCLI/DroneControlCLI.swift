@@ -323,7 +323,7 @@ extension DroneCLI {
             guard positions.isEmpty else { throw DroneWorkerError.invalidArguments }
             if verb == "sync" || verb == "run", fields["workspace"] == nil { fields["workspace"] = .string(FileManager.default.currentDirectoryPath) }
         }
-        let url = DronePaths.pilotFleetDirectory.appendingPathComponent("fleet.sock")
+        let url = DroneControlV2.pilotFleetDirectory.appendingPathComponent("fleet.sock")
         let client = DroneControlClient(paths: paths, timeout: 10, endpoint: url)
         try client.callV2(method: "fleet." + verb, params: fields) { result in
             if !quiet {

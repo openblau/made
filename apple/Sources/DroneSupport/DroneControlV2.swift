@@ -147,6 +147,10 @@ struct DroneControlSchemaRegistry {
 }
 
 struct DroneControlV2 {
+    static var pilotFleetDirectory: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".pilot", isDirectory: true)
+    }
+
     static let maximumBytes = 256 * 1_024
     static func request(_ value: DroneJSON, validate: (String, [String: DroneJSON]) throws -> Void = DroneControlSchemaRegistry.validate) throws -> (id: DroneJSON, method: String, params: [String: DroneJSON]) {
         guard let fields = value.fields, Set(fields.keys).isSubset(of: ["version", "id", "method", "params", "stream"]),
