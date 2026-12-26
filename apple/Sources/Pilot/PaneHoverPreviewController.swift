@@ -2,7 +2,7 @@ import AppKit
 
 /// A stalled pointer can inspect a pane without selecting it or taking terminal input focus.
 @MainActor
-final class PaneHoverPreviewController: NSObject {
+final class PaneHoverPreviewController: NSResponder {
     private weak var host: NSView?
     private var source: (() -> Pane?)?
     private weak var store: WorkspaceStore?
