@@ -508,11 +508,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
             throw DroneProtocolError.unsupportedVersion
         }
         guard kind.isTool || lease == nil else { throw DroneProtocolError.malformedMessage }
-        if let idempotencyKey {
-            guard Self.isValidIdempotencyKey(idempotencyKey) else {
-                throw DroneProtocolError.invalidIdentifier
-            }
-        }
+        if let idempotencyKey, !Self.isValidIdempotencyKey(idempotencyKey) { throw DroneProtocolError.invalidIdentifier }
 
         switch kind {
         case .create:

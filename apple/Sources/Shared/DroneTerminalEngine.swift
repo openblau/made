@@ -1476,7 +1476,6 @@ private extension DroneTerminalEngine {
         configuration.maximumCatalogBytes - Self.catalogEnvelopeBytes
     }
 
-
     private static let recordFootprintBytes = 640
     private static let createFootprintBytes = 512
     private static let catalogEnvelopeBytes = 1_024
