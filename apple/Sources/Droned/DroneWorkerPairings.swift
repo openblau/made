@@ -391,6 +391,32 @@ extension DroneWorkerService {
         if machineGate.finishJob(jobId: jobId) { broadcastMachineHeartbeat() }
     }
 
+    func reapParkedTerminals(_ controller: UUID) async {
+        do { try await terminals.reapParkedSessions(pairing: controller) } catch {
+            storageHealthy = false
+            onAudit?("terminal.close.persistence_failed")
+        }
+    }
+
+    func closeOrRestoreTerminal(_ envelope: DroneEnvelope, pairing: UUID, connection: DroneConnectionID) async throws {
+        guard let id = envelope.sessionID else { throw DroneProtocolError.malformedMessage }
+        let negotiated = negotiatedCapabilities[connection]?.contains("softClose.v1") == true
+        if envelope.kind == .undoClose {
+            guard negotiated else { throw DroneProtocolError.negotiationFailed }
+            try await terminals.undoClose(id, pairing: pairing)
+            try await send(DroneEnvelope(kind: .undoClosed, requestID: envelope.requestID, sessionID: id), on: connection)
+            return
+        }
+        if case .close(let body) = envelope.body, body.grace > 0 {
+            guard negotiated else { throw DroneProtocolError.negotiationFailed }
+            try await terminals.park(id, pairing: pairing, connection: connection.rawValue, seconds: body.grace)
+        } else {
+            try await terminals.close(id, pairingID: pairing, connectionID: connection.rawValue)
+        }
+        outputPumps.cancel(connectionID: connection, sessionID: id)
+        try await send(DroneEnvelope(kind: .closed, requestID: envelope.requestID, sessionID: id), on: connection)
+    }
+
     func send(_ envelope: DroneEnvelope, on connectionID: DroneConnectionID) async throws {
         guard !stopping, let controller = pairings[connectionID], !revokedControllers.contains(controller) else {
             throw DroneProtocolError.disconnected

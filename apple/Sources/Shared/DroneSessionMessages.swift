@@ -645,3 +645,9 @@ extension DroneEnvelope {
         }
     }
 }
+
+
+struct DroneCloseBody: Codable, Equatable, Sendable {
+    let undoableForSeconds: UInt16?
+    var grace: UInt16 { min(600, undoableForSeconds ?? 0) }
+}

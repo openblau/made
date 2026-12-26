@@ -22,7 +22,7 @@ enum DroneProtocol {
     static let supportedCapabilities: [String] = [
         "terminal.v1",
         "terminal.v2",
-        "status.v1",
+        "status.v1", "softClose.v1",
         toolsV1Capability,
         toolsV2Capability,
         "binary.v1",
@@ -256,6 +256,7 @@ enum DroneMessageKind: String, Codable, Sendable {
     case detached
     case close
     case closed
+    case undoClose, undoClosed
     case cancel
     case cancelled
     case reconnect
@@ -316,6 +317,7 @@ enum DroneProtocolError: Error, Equatable {
 struct DroneEnvelope: Codable, Equatable, Sendable {
     enum Body: Equatable, Sendable {
         case empty
+        case close(DroneCloseBody)
         case create(DroneCreateBody)
         case attach(DroneAttachBody)
         case input(DroneInputBody)
@@ -443,8 +445,11 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case .toolAttached:
             let attached = try container.nestedContainer(keyedBy: DroneToolAttachedBody.CodingKeys.self, forKey: .body)
             body = attached.allKeys.isEmpty ? .empty : .toolAttached(try container.decode(DroneToolAttachedBody.self, forKey: .body))
-        case .created, .attached, .detached, .closed, .cancelled, .reconnected,
-             .detach, .close, .cancel, .resync, .activity, .workingDirectory,
+        case .close:
+            let value = try container.decode(DroneCloseBody.self, forKey: .body)
+            body = value.undoableForSeconds == nil ? .empty : .close(value)
+        case .created, .attached, .detached, .closed, .undoClosed, .undoClose, .cancelled, .reconnected,
+             .detach, .cancel, .resync, .activity, .workingDirectory,
              .ack, .toolAccepted, .toolCancelled, .leaseRevoked, .sessionEnd:
             _ = try container.decode(DroneEmptyBody.self, forKey: .body)
             body = .empty
@@ -461,6 +466,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         try container.encodeIfPresent(idempotencyKey, forKey: .idempotencyKey)
         switch body {
         case .empty: try container.encode(DroneEmptyBody(), forKey: .body)
+        case .close(let value): try container.encode(value, forKey: .body)
         case .create(let value): try container.encode(value, forKey: .body)
         case .attach(let value): try container.encode(value, forKey: .body)
         case .input(let value): try container.encode(value, forKey: .body)
@@ -560,14 +566,18 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
                   !value.path.isEmpty, value.path.utf8.count <= 4 * 1_024,
                   !value.path.utf8.contains(0)
             else { throw DroneProtocolError.malformedMessage }
-        case .detach, .close, .cancel, .resync, .activity, .workingDirectory:
+        case .close:
+            try validateRequest(sessionRequired: true)
+            guard idempotencyKey == nil else { throw DroneProtocolError.malformedMessage }
+            switch body { case .empty, .close: break; default: throw DroneProtocolError.malformedMessage }
+        case .detach, .undoClose, .cancel, .resync, .activity, .workingDirectory:
             try validateRequest(sessionRequired: true)
             guard case .empty = body, idempotencyKey == nil else {
                 throw DroneProtocolError.malformedMessage
             }
         case .terminalStatus, .attached, .reconnected:
             try validateTerminalSnapshot()
-        case .detached, .closed, .cancelled, .ack:
+        case .detached, .closed, .undoClosed, .cancelled, .ack:
             try validateResponse(sessionRequired: true, idempotencyRequired: false)
             guard case .empty = body, idempotencyKey == nil else {
                 throw DroneProtocolError.malformedMessage

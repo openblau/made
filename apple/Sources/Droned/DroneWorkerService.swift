@@ -314,6 +314,7 @@ actor DroneWorkerService {
             try grantStore.save(controllerGrants, followers: ceilingFollowers)
         } catch { storageHealthy = false; onAudit?("grants.storageFailed") }
         onAudit?("controller.grants.revoked")
+        if revoked.contains(.terminal) { await reapParkedTerminals(controllerID) }
         await disconnectRevokedPermissions(controllerID: controllerID, removed: revoked, operations: affected)
     }
 
@@ -519,6 +520,7 @@ actor DroneWorkerService {
     func revokeController(_ controllerID: UUID, revokeSecrets: Bool = false) async throws -> Int {
         defer { lastHealthProbe = nil }
         revokedControllers.insert(controllerID)
+        await reapParkedTerminals(controllerID)
         trustedControllerGrants.removeValue(forKey: controllerID)
         if let trustedControllerStore {
             do {
@@ -596,6 +598,7 @@ actor DroneWorkerService {
 
     func start(port: UInt16 = 0, bonjourInstanceID: String, bonjourMetadata: DroneBonjourMetadata = .empty) async {
         configureStatusSinks(terminals, agentSessionManager)
+        await terminals.recoverParkedSessions()
         await adoptDetachedAgents()
         guard !stopping else { return }
         listenerReady = false; listeningPort = nil
@@ -882,11 +885,8 @@ private extension DroneWorkerService {
             try await terminals.detach(sessionID, pairingID: pairingID, connectionID: connectionID.rawValue)
             outputPumps.cancel(connectionID: connectionID, sessionID: sessionID)
             try await send(DroneEnvelope(kind: .detached, requestID: envelope.requestID, sessionID: sessionID), on: connectionID)
-        case .close:
-            guard let sessionID = envelope.sessionID else { throw DroneProtocolError.malformedMessage }
-            try await terminals.close(sessionID, pairingID: pairingID, connectionID: connectionID.rawValue)
-            outputPumps.cancel(connectionID: connectionID, sessionID: sessionID)
-            try await send(DroneEnvelope(kind: .closed, requestID: envelope.requestID, sessionID: sessionID), on: connectionID)
+        case .close, .undoClose:
+            try await closeOrRestoreTerminal(envelope, pairing: pairingID, connection: connectionID)
         case .cancel:
             guard let sessionID = envelope.sessionID else { throw DroneProtocolError.malformedMessage }
             try await terminals.interrupt(sessionID, pairingID: pairingID, connectionID: connectionID.rawValue)
@@ -1190,6 +1190,7 @@ extension DroneWorkerService {
             _ = await finalizeAgentSessionIfNeeded(sessionID: sessionID, terminalState: snapshot.state)
             try await send(DroneEnvelope(kind: .cancelled, requestID: envelope.requestID, sessionID: sessionID), on: connectionID)
         case .close:
+            if case .close(let body) = envelope.body, body.grace > 0 { throw DroneProtocolError.invalidState }
             outputPumps.cancel(connectionID: connectionID, sessionID: sessionID)
             agentSessions[sessionID]?.monitorTask?.cancel()
             try await agentManager.close(jobId: session.jobId, controllerID: pairingID)

@@ -683,4 +683,86 @@ extension DroneTerminalEngine {
         }
     }
 }
+
+extension DroneTerminalEngine {
+    struct Record: Codable {
+        let sessionID: DroneSessionID
+        let pairingID: UUID
+        let workspaceID: UUID
+        let tmuxName: String
+        let environment: [String: String]
+        var columns: UInt16
+        var rows: UInt16
+        var cursor: DroneTerminalCursor
+        let createdAt: Date
+        var closedAt: Date?
+        var undoUntil: Date?
+        var exited: Bool
+        var lastOutputTimestamp: Double?
+        var backendMode: DroneTerminalBackendMode?
+        var localLaunchFingerprint: String?
+        var keepOpen: Bool?
+        var exitCode: Int32?
+    }
+
+    struct CreateRecord: Codable {
+        let key: String
+        let pairingID: UUID
+        let body: DroneCreateBody
+        let sessionID: DroneSessionID
+        let storedAt: Date
+    }
+
+    struct Catalog: Codable {
+        /// The catalog layout this build reads and writes. A catalog without a
+        /// version predates versioning and uses layout 1. Future layouts prevent startup.
+        static let currentSchemaVersion = 1
+
+        var records: [Record] = []
+        var creates: [CreateRecord] = []
+        var schemaVersion: Int? = Catalog.currentSchemaVersion
+    }
+
+    static func loadCatalog(from url: URL, quarantine: URL, maximumBytes: Int) throws -> Catalog {
+        guard FileManager.default.fileExists(atPath: url.path) else { return Catalog() }
+        if let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+           let size = attributes[.size] as? Int, size <= maximumBytes,
+           let data = try? Data(contentsOf: url) {
+            struct Header: Decodable { let schemaVersion: Int? }
+            let version = try? JSONDecoder().decode(Header.self, from: data).schemaVersion
+            if let version, version > Catalog.currentSchemaVersion { throw DroneProtocolError.unsupportedVersion }
+            if let catalog = try? JSONDecoder().decode(Catalog.self, from: data), isTrusted(catalog) { return catalog }
+        }
+        do {
+            let destination = quarantine.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(
+                at: destination,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            try FileManager.default.moveItem(
+                at: url,
+                to: destination.appendingPathComponent(url.lastPathComponent)
+            )
+        } catch {
+            throw DroneTerminalError.persistenceFailed
+        }
+        return Catalog()
+    }
+
+    private static func isTrusted(_ catalog: Catalog) -> Bool {
+        guard (catalog.schemaVersion ?? 1) == Catalog.currentSchemaVersion else { return false }
+        var sessionIDs = Set<DroneSessionID>()
+        for var record in catalog.records {
+            if record.localLaunchFingerprint != nil, !record.exited {
+                record.exited = true
+                record.exitCode = 1
+            }
+            guard record.tmuxName == tmuxName(for: record.sessionID),
+                  sessionIDs.insert(record.sessionID).inserted
+            else { return false }
+        }
+        return true
+    }
+}
 #endif
