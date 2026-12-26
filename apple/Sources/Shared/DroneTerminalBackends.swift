@@ -647,6 +647,15 @@ final class DroneTerminalCatalogWriter: @unchecked Sendable {
 }
 
 extension DroneTerminalEngine {
+    func terminalEnvironment(requested: [String: String]) -> [String: String] {
+        DroneEnvironmentPolicy.sanitizedBaseEnvironment(
+            requested: requested,
+            includeTerm: true,
+            includeColorTerm: true,
+            includeTemporaryDirectory: true
+        )
+    }
+
     static func entryCount(in directory: URL) -> Int {
         (try? FileManager.default.contentsOfDirectory(
             at: directory,

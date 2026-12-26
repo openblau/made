@@ -570,14 +570,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
             guard case .empty = body, idempotencyKey == nil else {
                 throw DroneProtocolError.malformedMessage
             }
-        case .resumeRecords:
-            guard requestID != nil, sessionID == nil, lease == nil, idempotencyKey == nil,
-                  case .resumeRecords(let offset) = body, (0...8192).contains(offset) else { throw DroneProtocolError.malformedMessage }
-        case .resumeRecordsResult:
-            guard requestID != nil, sessionID == nil, lease == nil, idempotencyKey == nil,
-                  case .resumeRecordsResult(let page) = body, page.records.count <= 48,
-                  page.nextOffset.map({ (1...8192).contains($0) }) ?? true else { throw DroneProtocolError.malformedMessage }
-            for record in page.records { try record.validate() }
+        case .resumeRecords, .resumeRecordsResult: try validateResumeQuery()
         case .terminalStatus, .attached, .reconnected:
             try validateTerminalSnapshot()
         case .detached, .closed, .cancelled, .ack:

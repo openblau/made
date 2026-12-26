@@ -1476,14 +1476,6 @@ private extension DroneTerminalEngine {
         configuration.maximumCatalogBytes - Self.catalogEnvelopeBytes
     }
 
-    private func terminalEnvironment(requested: [String: String]) -> [String: String] {
-        DroneEnvironmentPolicy.sanitizedBaseEnvironment(
-            requested: requested,
-            includeTerm: true,
-            includeColorTerm: true,
-            includeTemporaryDirectory: true
-        )
-    }
 
     private static let recordFootprintBytes = 640
     private static let createFootprintBytes = 512

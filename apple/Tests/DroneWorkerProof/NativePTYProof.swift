@@ -321,7 +321,6 @@ private final class NativePTYSecretBroker: DroneKeychainSecretBrokering, @unchec
     }
 }
 
-
 extension DroneWorkerProof {
     static func verifyResumeShell(root: URL, workspace: URL) async throws {
         let config = root.appendingPathComponent("config")
@@ -356,8 +355,10 @@ extension DroneWorkerProof {
             guard FileManager.default.fileExists(atPath: workspace.appendingPathComponent("rc-loaded").path) else {
                 throw ProofError.failed("login shell failed to load its normal rc file")
             }
-            do { _ = try DroneResumeBootstrap.consume(command); throw ProofError.failed("receipt could be reused") }
-            catch is DroneResumeSkip { }
+            do {
+                _ = try DroneResumeBootstrap.consume(command)
+                throw ProofError.failed("receipt could be reused")
+            } catch is DroneResumeSkip { }
         } catch { await pty.closeAndReap(); throw error }
         await pty.closeAndReap()
         print("Program resume proof passed: interactive login shell, verified executable and arguments, rc environment, single-use receipt.")
