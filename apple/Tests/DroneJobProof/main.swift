@@ -1330,6 +1330,11 @@ extension DroneJobProof {
             onTruncated: { _ in fatalError("unexpected stdin truncation") }
         )
         expect(stdinOutcome.exitCode == 0 && received == payload, "stdinData round-trip corrupted")
+        expect((stdinOutcome.resourceUsage?.peakRssBytes ?? 0) > 0, "wait4 rusage missing peakRssBytes")
+        expect(
+            DroneJobFailureSanitizer.sanitize(POSIXError(.ENOENT), scrubber: nil).contains("POSIX \(ENOENT)"),
+            "POSIX failure reason collapsed to opaque message"
+        )
         expect(maxChunk > 4_096 && maxChunk <= DroneLimits.maxOutputChunkBytes,
                "pipe reads did not coalesce beyond 4 KiB (maxChunk=\(maxChunk), chunks=\(chunkCount))")
 

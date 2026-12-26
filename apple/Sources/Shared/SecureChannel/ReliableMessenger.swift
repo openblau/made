@@ -9,16 +9,20 @@ import Foundation
 /// tracked here.
 ///
 /// This type is the pure, socket-free bookkeeping layer: it decides *when* a
-/// message should be (re)sent and *which* in-flight messages an incoming ACK
-/// clears. The transport plugs it into a real `NWConnection` + timer; tests
-/// drive it directly with a synthetic clock.
-struct ReliableMessenger {
+/// message should be (re)sent, *which* messages exhausted their retry budget,
+/// and *when* the next timer wakeup is due. The transport drives it via a
+/// single `due(now:)` path for both initial send and retransmission so there
+/// is never an immediate `<1ms` double-transmission or 100ms polling loop.
+struct ReliableMessenger: Sendable {
 
     /// Caps retransmission so a dead peer doesn't keep a message queued forever.
     static let defaultMaxAttempts = 8
     /// First retransmit delay; doubles each attempt up to `maxBackoff`.
     static let defaultBaseBackoff: TimeInterval = 0.25
     static let defaultMaxBackoff: TimeInterval = 8.0
+    /// Strictly `< AckTracker.defaultWindowSize / 2` (2,048) so unacked
+    /// messages can never wrap past the receiver's deduplication window.
+    static let defaultMaxInFlight = 1_024
     /// Keep only recent delivery failures for diagnostics.
     static let defaultAbandonedHistoryLimit = 256
 
@@ -29,16 +33,22 @@ struct ReliableMessenger {
     }
 
     /// Result of asking the messenger for work at a given time.
-    enum SendDecision: Equatable {
-        /// (Re)send these messages now.
-        case send([Message])
-        /// Nothing due yet; ask again no sooner than this absolute time.
-        case waitUntil(TimeInterval)
-        /// No outstanding reliable messages.
-        case idle
+    /// Carries both the messages to transmit right now, any messages that just
+    /// exhausted `maxAttempts`, and the exact next wakeup deadline (or `nil`
+    /// when idle), eliminating 100ms polling loops.
+    struct DueResult: Equatable, Sendable {
+        let toSend: [Message]
+        let abandoned: [UInt64]
+        let nextDeadline: TimeInterval?
+
+        static let idle = DueResult(toSend: [], abandoned: [], nextDeadline: nil)
+
+        var isIdle: Bool {
+            toSend.isEmpty && abandoned.isEmpty && nextDeadline == nil
+        }
     }
 
-    private struct InFlight {
+    private struct InFlight: Sendable {
         var message: Message
         var attempts: Int
         var nextFireAt: TimeInterval
@@ -47,6 +57,7 @@ struct ReliableMessenger {
     private let maxAttempts: Int
     private let baseBackoff: TimeInterval
     private let maxBackoff: TimeInterval
+    let maxInFlight: Int
     private let abandonedHistoryLimit: Int
 
     private var nextID: UInt64 = 1
@@ -58,27 +69,46 @@ struct ReliableMessenger {
         maxAttempts: Int = ReliableMessenger.defaultMaxAttempts,
         baseBackoff: TimeInterval = ReliableMessenger.defaultBaseBackoff,
         maxBackoff: TimeInterval = ReliableMessenger.defaultMaxBackoff,
+        maxInFlight: Int = ReliableMessenger.defaultMaxInFlight,
         abandonedHistoryLimit: Int = ReliableMessenger.defaultAbandonedHistoryLimit
     ) {
+        precondition(maxInFlight > 0 && UInt64(maxInFlight) < AckTracker.defaultWindowSize / 2)
         precondition(abandonedHistoryLimit > 0)
         self.maxAttempts = maxAttempts
         self.baseBackoff = baseBackoff
         self.maxBackoff = maxBackoff
+        self.maxInFlight = maxInFlight
         self.abandonedHistoryLimit = abandonedHistoryLimit
     }
 
     /// Number of messages still awaiting an ACK.
     var outstandingCount: Int { inFlight.count }
 
+    /// Whether another message can be admitted within `maxInFlight`.
+    var canEnqueue: Bool { inFlight.count < maxInFlight }
+
     /// Whether `id` is still awaiting an ACK.
     func isOutstanding(_ id: UInt64) -> Bool { inFlight[id] != nil }
 
+    /// Earliest scheduled wakeup deadline across all outstanding messages, or
+    /// `nil` when idle. Used to re-arm or cancel the timer after ACKs without
+    /// advancing attempt counters.
+    var nextDeadline: TimeInterval? {
+        var soonest: TimeInterval?
+        for entry in inFlight.values {
+            soonest = min(soonest ?? entry.nextFireAt, entry.nextFireAt)
+        }
+        return soonest
+    }
+
     /// Enqueue a new reliable message for delivery. Returns the assigned
-    /// `msgID`, which the receiver will echo in its ACK. The first send is due
-    /// immediately (`now`); the caller transmits it on the next `due(now:)`.
+    /// `Message` (or `nil` when `outstandingCount >= maxInFlight`). The first
+    /// send is due immediately (`now`); the caller transmits exclusively via
+    /// `due(now:)` so initial transmission and retransmission share one path.
     /// IDs use wrapping UInt64 serial arithmetic; the receiver's bounded
-    /// `AckTracker` handles rollover. A reconnect resets both sides to ID 1.
-    mutating func enqueue(_ payload: Data, now: TimeInterval) -> Message {
+    /// `AckTracker` (`.wrappingSerial`) handles rollover.
+    mutating func enqueue(_ payload: Data, now: TimeInterval) -> Message? {
+        guard inFlight.count < maxInFlight else { return nil }
         let id = nextID
         nextID &+= 1
         let message = Message(id: id, payload: payload)
@@ -96,6 +126,11 @@ struct ReliableMessenger {
         inFlight.values[index].message = Message(id: id, payload: payload)
     }
 
+    /// Cancel an unsent reservation (e.g. if encoding failed before `due(now:)`).
+    mutating func discard(_ id: UInt64) {
+        inFlight.removeValue(forKey: id)
+    }
+
     /// Record an incoming ACK for `id`. Returns `true` if it cleared an
     /// in-flight message, `false` if the ID was unknown (duplicate/late ACK).
     @discardableResult
@@ -104,10 +139,9 @@ struct ReliableMessenger {
     }
 
     /// Ask what should be transmitted at `now`. Messages whose timer has fired
-    /// are returned for (re)send and rescheduled with doubled backoff; ones that
-    /// exhaust `maxAttempts` are abandoned. Capped backoff prevents unbounded
-    /// growth.
-    mutating func due(now: TimeInterval) -> SendDecision {
+    /// are returned in `toSend` and rescheduled with doubled backoff; ones that
+    /// exhaust `maxAttempts` are removed and returned in `abandoned`.
+    mutating func due(now: TimeInterval) -> DueResult {
         guard !inFlight.isEmpty else { return .idle }
         var toSend: [Message] = []
         var expired: [UInt64] = []
@@ -148,38 +182,50 @@ struct ReliableMessenger {
             }
         }
 
-        if !toSend.isEmpty {
+        if toSend.count > 1 {
             // Deterministic ordering for tests / predictable wire traffic.
-            if toSend.count > 1 {
-                toSend.sort { $0.id < $1.id }
-            }
-            return .send(toSend)
+            toSend.sort { $0.id < $1.id }
         }
-        if let soonest { return .waitUntil(soonest) }
-        return .idle
+        return DueResult(toSend: toSend, abandoned: expired, nextDeadline: soonest)
     }
 }
 
 /// Receiver-side ACK bookkeeping: tracks which reliable `msgID`s have already
-/// been delivered to the app so duplicates (from sender retransmits) are
-/// ACK'd again but not re-delivered.
-struct AckTracker {
+/// been delivered to the app, distinguishing first delivery (`.accepted`),
+/// in-window retransmit (`.duplicate`, safe to re-ACK), and stale out-of-window
+/// IDs (`.belowWindow`, never delivered and never ACK'd).
+struct AckTracker: Sendable {
     static let defaultWindowSize: UInt64 = 4_096
 
+    enum ReceiveResult: Equatable, Sendable {
+        case accepted
+        case duplicate
+        case belowWindow
+    }
+
+    let windowSize: UInt64
     private var delivered: ReplayWindow
 
     init(windowSize: UInt64 = AckTracker.defaultWindowSize) {
-        delivered = ReplayWindow(size: windowSize)
+        self.windowSize = windowSize
+        delivered = ReplayWindow(size: windowSize, mode: .wrappingSerial)
     }
 
     var retainedCount: Int { delivered.retainedCount }
 
-    /// Register receipt of a reliable message. Returns `true` if this is the
-    /// first time (deliver it to the app); `false` for a duplicate (still ACK
-    /// it so the sender stops retransmitting, but don't re-deliver).
+    /// Classify receipt of a reliable message:
+    /// - `.accepted`: first delivery; deliver to app and ACK.
+    /// - `.duplicate`: already delivered inside the window; re-ACK without re-delivering.
+    /// - `.belowWindow`: older than the tracking window; neither deliver nor ACK.
     @discardableResult
-    mutating func receive(_ id: UInt64) -> Bool {
-        delivered.accept(id)
+    mutating func receive(_ id: UInt64) -> ReceiveResult {
+        if delivered.contains(id) {
+            return .duplicate
+        }
+        if delivered.accept(id) {
+            return .accepted
+        }
+        return .belowWindow
     }
 
     func hasDelivered(_ id: UInt64) -> Bool { delivered.contains(id) }

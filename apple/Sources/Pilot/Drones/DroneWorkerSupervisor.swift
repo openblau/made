@@ -10,7 +10,7 @@ final class DroneWorkerSupervisor {
     private let jitter: () -> Double
     private let date: () -> Date
     private let onUpdate: (UUID) -> Void
-    private let onEnvelope: (UUID, DroneEnvelope) -> Void
+    private let onEnvelope: ((UUID, DroneEnvelope) -> Void)?
     private let onMachineHeartbeat: (UUID, DroneHeartbeatBody, Date) -> Void
     private let onHarvestReady: (UUID, DroneHarvestArtifact) -> Void
 
@@ -34,6 +34,7 @@ final class DroneWorkerSupervisor {
     private var autoEnrollPending: Bool
     private let pendingRequests = PendingEnvelopeRequests()
     private let activityClock = SupervisorActivityClock()
+    private let directSink = DirectEnvelopeSink()
 
     var currentGeneration: UInt64 { generation }
 
@@ -45,7 +46,7 @@ final class DroneWorkerSupervisor {
         jitter: @escaping () -> Double = { .random(in: 0..<1) },
         date: @escaping () -> Date = Date.init,
         onUpdate: @escaping (UUID) -> Void,
-        onEnvelope: @escaping (UUID, DroneEnvelope) -> Void = { _, _ in },
+        onEnvelope: ((UUID, DroneEnvelope) -> Void)? = nil,
         onMachineHeartbeat: @escaping (UUID, DroneHeartbeatBody, Date) -> Void = { _, _, _ in },
         onHarvestReady: @escaping (UUID, DroneHarvestArtifact) -> Void = { _, _ in }
     ) {
@@ -202,6 +203,17 @@ final class DroneWorkerSupervisor {
         }
     }
 
+    func setDirectEnvelopeConsumer(
+        forGeneration generation: UInt64,
+        _ consumer: (@Sendable (DroneEnvelope) async -> Void)?
+    ) {
+        directSink.set(consumer, forGeneration: generation)
+    }
+
+    func clearDirectEnvelopeConsumer(forGeneration generation: UInt64) {
+        directSink.clear(generation: generation)
+    }
+
     private func beginGeneration(requestPairing: Bool = false) {
         retireGeneration()
         generation &+= 1
@@ -220,6 +232,7 @@ final class DroneWorkerSupervisor {
         let previous = generation
         generation &+= 1
         pendingRequests.deactivate(generation: previous, error: DroneTransportError.disconnected)
+        directSink.clear(generation: previous)
         activityClock.clear(generation: previous)
         upgradeTask?.cancel()
         upgradeTask = nil
@@ -272,6 +285,7 @@ final class DroneWorkerSupervisor {
             do {
                 defer {
                     pendingRequests.deactivate(generation: candidate, error: DroneTransportError.disconnected)
+                    directSink.clear(generation: candidate)
                     activityClock.clear(generation: candidate)
                     promoted.connection.close()
                 }
@@ -431,6 +445,7 @@ final class DroneWorkerSupervisor {
             // This generation owns this connection even if validation or supervision fails.
             defer {
                 pendingRequests.deactivate(generation: candidate, error: DroneTransportError.disconnected)
+                directSink.clear(generation: candidate)
                 activityClock.clear(generation: candidate)
                 connection.close()
             }
@@ -846,60 +861,26 @@ final class DroneWorkerSupervisor {
         _ connection: any DroneConnection,
         generation candidate: UInt64
     ) async throws {
-        let pending = pendingRequests
-        let clock = activityClock
-        try await withThrowingTaskGroup(of: Void.self) { group in
-            group.addTask { [timing] in
-                while !Task.isCancelled {
-                    try await timing.sleep(timing.heartbeatInterval)
-                    try Task.checkCancellation()
-                    try await connection.send(DroneEnvelope(kind: .heartbeat))
-                }
-            }
-            group.addTask { [weak self, timing, pending, clock] in
-                while !Task.isCancelled {
-                    let envelope = try await connection.receive()
-                    try Self.validateIncoming(envelope)
-                    let now = timing.now()
-                    clock.touch(generation: candidate, at: now)
-                    if let requestID = envelope.requestID,
-                       pending.resolve(requestID: requestID, generation: candidate, envelope: envelope) {
-                        continue
-                    }
-                    await self?.receiveIncoming(envelope, generation: candidate, at: now)
-                }
-            }
-            group.addTask { [weak self, timing, clock] in
-                while !Task.isCancelled {
-                    let checkInterval = Self.timeoutCheckInterval(timing)
-                    try await timing.sleep(checkInterval)
-                    let now = timing.now()
-                    let elapsed: Duration?
-                    if let tracked = clock.elapsed(generation: candidate, now: now) {
-                        elapsed = tracked
-                    } else {
-                        elapsed = await self?.timeSinceLastActivity(generation: candidate, now: now)
-                    }
-                    guard let elapsed else { return }
-                    if elapsed >= timing.heartbeatTimeout {
-                        throw DroneTransportError.heartbeatTimedOut
-                    }
-                }
-            }
-            _ = try await group.next()
-            group.cancelAll()
-            throw DroneTransportError.disconnected
-        }
+        let hasMainActorEnvelopeHandler = onEnvelope != nil
+        try await Self.runSupervise(
+            supervisor: self,
+            connection: connection,
+            generation: candidate,
+            timing: timing,
+            pending: pendingRequests,
+            clock: activityClock,
+            directSink: directSink,
+            hasMainActorEnvelopeHandler: hasMainActorEnvelopeHandler
+        )
     }
 
-    private func receiveIncoming(
+    private func receiveMainActorControl(
         _ envelope: DroneEnvelope,
         generation candidate: UInt64,
         at instant: ContinuousClock.Instant
     ) {
         guard isCurrent(candidate) else { return }
         lastActivity = instant
-        let publishInterval = min(timing.heartbeatInterval, .seconds(5))
         if envelope.kind == .heartbeat {
             lastActivityDiagnosticsUpdate = instant
             let timestamp = date()
@@ -923,14 +904,29 @@ final class DroneWorkerSupervisor {
             diagnostics.record("harvest ready: \(artifact.jobId) (\(artifact.byteCount) bytes)", at: timestamp)
             onHarvestReady(droneID, artifact)
             onUpdate(droneID)
-        } else if instant - lastActivityDiagnosticsUpdate >= publishInterval {
-            lastActivityDiagnosticsUpdate = instant
-            let timestamp = date()
-            diagnostics.lastHeartbeatAt = timestamp
-            diagnostics.record("valid record received", at: timestamp)
-            onUpdate(droneID)
         }
-        onEnvelope(droneID, envelope)
+        onEnvelope?(droneID, envelope)
+    }
+
+    private func publishThrottledActivity(
+        generation candidate: UInt64,
+        at instant: ContinuousClock.Instant
+    ) {
+        guard isCurrent(candidate) else { return }
+        lastActivity = instant
+        lastActivityDiagnosticsUpdate = instant
+        let timestamp = date()
+        diagnostics.lastHeartbeatAt = timestamp
+        diagnostics.record("valid record received", at: timestamp)
+        onUpdate(droneID)
+    }
+
+    private func deliverMainActorEnvelope(
+        _ envelope: DroneEnvelope,
+        generation candidate: UInt64
+    ) {
+        guard isCurrent(candidate) else { return }
+        onEnvelope?(droneID, envelope)
     }
 
     private func timeSinceLastActivity(
@@ -1001,6 +997,91 @@ final class DroneWorkerSupervisor {
 
     nonisolated private static func timeoutCheckInterval(_ timing: DroneSupervisorTiming) -> Duration {
         min(timing.heartbeatInterval, timing.heartbeatTimeout)
+    }
+}
+
+private extension DroneWorkerSupervisor {
+    /// Runs the connection receive, heartbeat send, and liveness watch loops
+    /// strictly off `@MainActor`. Hot-path envelopes (`.output`, `.toolOutput`,
+    /// `.ack`, `.toolSyncChunkAck`, tool replies, and session replies) flow
+    /// directly into the off-`@MainActor` bounded FIFO consumer on
+    /// `DroneRemoteTerminalClient`; `@MainActor` is hopped only for `.heartbeat`,
+    /// `.harvestReady`, and throttled diagnostic timestamp refreshes.
+    nonisolated static func runSupervise(
+        supervisor: DroneWorkerSupervisor,
+        connection: any DroneConnection,
+        generation candidate: UInt64,
+        timing: DroneSupervisorTiming,
+        pending: PendingEnvelopeRequests,
+        clock: SupervisorActivityClock,
+        directSink: DirectEnvelopeSink,
+        hasMainActorEnvelopeHandler: Bool
+    ) async throws {
+        let publishInterval = min(timing.heartbeatInterval, .seconds(5))
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            group.addTask {
+                while !Task.isCancelled {
+                    try await timing.sleep(timing.heartbeatInterval)
+                    try Task.checkCancellation()
+                    try await connection.send(DroneEnvelope(kind: .heartbeat))
+                }
+            }
+            group.addTask { [weak supervisor] in
+                while !Task.isCancelled {
+                    let envelope = try await connection.receive()
+                    try Self.validateIncoming(envelope)
+                    let now = timing.now()
+                    let shouldPublishActivity = clock.touch(
+                        generation: candidate,
+                        at: now,
+                        publishInterval: publishInterval
+                    )
+                    if let requestID = envelope.requestID,
+                       pending.resolve(requestID: requestID, generation: candidate, envelope: envelope) {
+                        if shouldPublishActivity {
+                            Task { @MainActor [weak supervisor] in
+                                supervisor?.publishThrottledActivity(generation: candidate, at: now)
+                            }
+                        }
+                        continue
+                    }
+                    if envelope.kind == .heartbeat || envelope.kind == .harvestReady {
+                        clock.markPublished(generation: candidate, at: now)
+                        await supervisor?.receiveMainActorControl(envelope, generation: candidate, at: now)
+                        continue
+                    }
+                    if shouldPublishActivity {
+                        Task { @MainActor [weak supervisor] in
+                            supervisor?.publishThrottledActivity(generation: candidate, at: now)
+                        }
+                    }
+                    let deliveredDirectly = await directSink.deliver(envelope, generation: candidate)
+                    if !deliveredDirectly, hasMainActorEnvelopeHandler {
+                        await supervisor?.deliverMainActorEnvelope(envelope, generation: candidate)
+                    }
+                }
+            }
+            group.addTask { [weak supervisor] in
+                while !Task.isCancelled {
+                    let checkInterval = Self.timeoutCheckInterval(timing)
+                    try await timing.sleep(checkInterval)
+                    let now = timing.now()
+                    let elapsed: Duration?
+                    if let tracked = clock.elapsed(generation: candidate, now: now) {
+                        elapsed = tracked
+                    } else {
+                        elapsed = await supervisor?.timeSinceLastActivity(generation: candidate, now: now)
+                    }
+                    guard let elapsed else { return }
+                    if elapsed >= timing.heartbeatTimeout {
+                        throw DroneTransportError.heartbeatTimedOut
+                    }
+                }
+            }
+            _ = try await group.next()
+            group.cancelAll()
+            throw DroneTransportError.disconnected
+        }
     }
 }
 
@@ -1104,22 +1185,76 @@ private final class PendingEnvelopeRequests: @unchecked Sendable {
     }
 }
 
+private final class DirectEnvelopeSink: @unchecked Sendable {
+    private let lock = NSLock()
+    private var activeGeneration: UInt64?
+    private var consumer: (@Sendable (DroneEnvelope) async -> Void)?
+
+    func set(_ consumer: (@Sendable (DroneEnvelope) async -> Void)?, forGeneration generation: UInt64) {
+        lock.withLock {
+            if let consumer {
+                activeGeneration = generation
+                self.consumer = consumer
+            } else if activeGeneration == generation {
+                activeGeneration = nil
+                self.consumer = nil
+            }
+        }
+    }
+
+    func clear(generation: UInt64) {
+        lock.withLock {
+            guard activeGeneration == generation else { return }
+            activeGeneration = nil
+            consumer = nil
+        }
+    }
+
+    func deliver(_ envelope: DroneEnvelope, generation: UInt64) async -> Bool {
+        let handler: (@Sendable (DroneEnvelope) async -> Void)? = lock.withLock {
+            guard activeGeneration == generation else { return nil }
+            return consumer
+        }
+        guard let handler else { return false }
+        await handler(envelope)
+        return true
+    }
+}
+
 private final class SupervisorActivityClock: @unchecked Sendable {
     private let lock = NSLock()
     private var activeGeneration: UInt64?
     private var lastActivity: ContinuousClock.Instant?
+    private var lastDiagnosticPublish: ContinuousClock.Instant?
 
     func activate(generation: UInt64, at instant: ContinuousClock.Instant) {
         lock.withLock {
             activeGeneration = generation
             lastActivity = instant
+            lastDiagnosticPublish = instant
         }
     }
 
-    func touch(generation: UInt64, at instant: ContinuousClock.Instant) {
+    func touch(
+        generation: UInt64,
+        at instant: ContinuousClock.Instant,
+        publishInterval: Duration
+    ) -> Bool {
+        lock.withLock {
+            guard activeGeneration == generation else { return false }
+            lastActivity = instant
+            if let lastPublish = lastDiagnosticPublish, instant - lastPublish >= publishInterval {
+                lastDiagnosticPublish = instant
+                return true
+            }
+            return false
+        }
+    }
+
+    func markPublished(generation: UInt64, at instant: ContinuousClock.Instant) {
         lock.withLock {
             guard activeGeneration == generation else { return }
-            lastActivity = instant
+            lastDiagnosticPublish = instant
         }
     }
 
@@ -1128,6 +1263,7 @@ private final class SupervisorActivityClock: @unchecked Sendable {
             guard activeGeneration == generation else { return }
             activeGeneration = nil
             lastActivity = nil
+            lastDiagnosticPublish = nil
         }
     }
 

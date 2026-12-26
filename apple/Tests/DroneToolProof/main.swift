@@ -87,6 +87,7 @@ enum DroneToolProof {
         try await expectFailure(mode: .gap, lease: lease, expected: .outputGap)
         try await expectFailure(mode: .outputLimit, lease: lease, expected: .outputLimit)
         try await expectFailure(mode: .wrongLease, lease: lease, expected: .responseMismatch)
+        try await verifyReconnectableClientAndPublicAttach(lease: lease)
         do {
             _ = try await client.read(path: "../etc/passwd")
             throw ProofError.failed("path traversal accepted")
@@ -98,7 +99,7 @@ enum DroneToolProof {
             ))
             throw ProofError.failed("secret environment forwarded")
         } catch DroneProtocolError.unauthorized {}
-        print("Drone tool proof passed: driver cycle, idempotency, resume, cancellation, leases, bounds, and adversarial inputs.")
+        print("Drone tool proof passed: driver cycle, idempotency, resume, cancellation, leases, bounds, reconnectable provider, public attach, and adversarial inputs.")
     }
 
     private static func verifyWorkerLeaseRegistry() throws {
@@ -282,6 +283,141 @@ enum DroneToolProof {
         if !condition() {
             FileHandle.standardError.write(Data("Drone tool proof failed: \(message)\n".utf8))
             exit(1)
+        }
+    }
+
+    private static func verifyReconnectableClientAndPublicAttach(lease: DroneToolLease) async throws {
+        // Shared backing worker state across multiple simulated transport generations and refreshed leases.
+        let backing = DroneReconnectableWorkerBackend(
+            anchorLease: lease,
+            files: ["Sources/Main.swift": Data("let state = \"v1\"\n".utf8)]
+        )
+        let generationCounter = CounterBox()
+        let refreshedLease2 = DroneToolLease(
+            id: UUID(),
+            controllerID: lease.controllerID,
+            droneID: lease.droneID,
+            jobID: DroneJobID(),
+            workspaceID: lease.workspaceID,
+            expiresAt: lease.expiresAt + 300
+        )
+        let refreshedLease3 = DroneToolLease(
+            id: UUID(),
+            controllerID: lease.controllerID,
+            droneID: lease.droneID,
+            jobID: DroneJobID(),
+            workspaceID: lease.workspaceID,
+            expiresAt: lease.expiresAt + 600
+        )
+        let sessionLeases = [lease, refreshedLease2, refreshedLease3]
+
+        let client = DroneToolClient(
+            retryPolicy: DroneToolClient.RetryPolicy(
+                maxReconnectAttempts: 2,
+                initialBackoff: .milliseconds(10),
+                maxBackoff: .milliseconds(25)
+            ),
+            now: { 1 },
+            sessionProvider: {
+                let index = generationCounter.next()
+                let activeLease = sessionLeases[min(index, sessionLeases.count - 1)]
+                let transport = DroneReconnectableTransport(
+                    lease: activeLease,
+                    backend: backing,
+                    generation: index
+                )
+                return DroneToolSession(transport: transport, lease: activeLease)
+            }
+        )
+
+        // 1. Unary edit drops with custom DroneDisconnectRepresentableError -> swaps transport + refreshed lease cleanly.
+        await backing.armFailure(
+            forKey: "reconnect-edit-0001",
+            mode: .throwDisconnectRepresentable
+        )
+        let editResult = try await client.edit(
+            DroneToolEditRequest(
+                path: "Sources/Main.swift",
+                expectedSHA256: nil,
+                oldData: Data("v1".utf8),
+                newData: Data("v2".utf8)
+            ),
+            idempotencyKey: "reconnect-edit-0001"
+        )
+        expect(editResult.bytesWritten > 0, "reconnectable edit failed")
+        let backedEditCount = await backing.editCount
+        expect(backedEditCount == 1, "reconnectable edit duplicated commit")
+        expect(generationCounter.current >= 2, "session provider did not rotate transport on disconnect")
+
+        // 2. Streaming run suffers abrupt EOF mid-stream (nil without .toolCompletion) -> reconnects with
+        // refreshed lease via .toolAttach and delivers remaining chunks without duplication or loss.
+        await backing.armFailure(
+            forKey: "reconnect-stream-eof-0001",
+            mode: .abruptEOFAfterFirstChunk
+        )
+        let streamCollector = ProofEventCollector()
+        let runCompletion = try await client.run(
+            DroneToolProcessRequest(executable: "swiftc"),
+            idempotencyKey: "reconnect-stream-eof-0001",
+            onEvent: { event in await streamCollector.record(event) }
+        )
+        expect(runCompletion.status == .succeeded, "abrupt EOF resume failed")
+        let resumedOutputs = await streamCollector.outputCount
+        let resumedAttaches = await backing.attachCount
+        expect(resumedOutputs == 2, "abrupt EOF resume duplicated or dropped output")
+        expect(resumedAttaches == 1, "abrupt EOF did not resume via toolAttach")
+
+        // 3. Public attach(originalRequestID:nextSequence:offsets:onEvent:) works directly with a refreshed lease.
+        let originalRequestID = try await backing.lastRunRequestID()
+        let firstChunkBytes = await backing.firstOutputByteCount(for: originalRequestID)
+        let manualCollector = ProofEventCollector()
+        let attachedCompletion = try await client.attach(
+            originalRequestID: originalRequestID,
+            nextSequence: 1,
+            offsets: DroneToolStreamOffsets(standardOutput: UInt64(firstChunkBytes)),
+            onEvent: { event in await manualCollector.record(event) }
+        )
+        expect(attachedCompletion.status == .succeeded, "public attach did not finish cleanly")
+        let manualOutputs = await manualCollector.outputCount
+        expect(manualOutputs == 1, "public attach replayed wrong tail count")
+
+        // 4. Refreshed lease changing controllerID or workspaceID is rejected fail-closed.
+        let foreignLease = DroneToolLease(
+            id: UUID(),
+            controllerID: UUID(),
+            droneID: lease.droneID,
+            jobID: DroneJobID(),
+            workspaceID: lease.workspaceID,
+            expiresAt: lease.expiresAt + 900
+        )
+        let swapCounter = CounterBox()
+        let mismatchedClient = DroneToolClient(
+            retryPolicy: DroneToolClient.RetryPolicy(maxReconnectAttempts: 1, initialBackoff: .milliseconds(5)),
+            now: { 1 },
+            sessionProvider: {
+                let index = swapCounter.next()
+                let picked = index == 0 ? lease : foreignLease
+                let transport = DroneReconnectableTransport(lease: picked, backend: backing, generation: index)
+                return DroneToolSession(transport: transport, lease: picked)
+            }
+        )
+        await backing.armFailure(forKey: "foreign-lease-swap-01", mode: .throwDisconnectRepresentable)
+        do {
+            _ = try await mismatchedClient.read(path: "Sources/Main.swift", idempotencyKey: "foreign-lease-swap-01")
+            throw ProofError.failed("foreign refreshed lease was accepted on reconnect")
+        } catch DroneProtocolError.unauthorized {}
+    }
+}
+
+private final class CounterBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = 0
+    var current: Int { lock.withLock { value } }
+    func next() -> Int {
+        lock.withLock {
+            let result = value
+            value += 1
+            return result
         }
     }
 }

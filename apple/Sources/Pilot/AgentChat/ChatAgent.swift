@@ -358,8 +358,9 @@ final class AgentChatRegistry {
         sessions[paneID]
     }
 
-    /// Chats whose agent runs on this Drone and is busy with a turn.
-    func workingCount(on droneID: UUID) -> Int {
+    /// Count the agent where it runs, even when it sends commands elsewhere.
+    /// A nil Drone ID means this Mac.
+    func workingCount(on droneID: UUID?) -> Int {
         sessions.values.count { $0.remote?.target.id == droneID && $0.isWorking }
     }
 

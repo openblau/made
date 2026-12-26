@@ -481,3 +481,253 @@ actor DroneAdversarialTransport: DroneToolTransport {
         }
     }
 }
+
+enum SyntheticTransportDisconnectError: Error, DroneDisconnectRepresentableError {
+    case disconnected
+    var isDroneDisconnectError: Bool { true }
+}
+
+actor DroneReconnectableWorkerBackend {
+    enum FailureMode: Sendable {
+        case throwDisconnectRepresentable
+        case abruptEOFAfterFirstChunk
+    }
+
+    private let anchorLease: DroneToolLease
+    private var files: [String: Data]
+    private var armedFailures: [String: FailureMode] = [:]
+    private var unaryResponses: [String: DroneEnvelope] = [:]
+    private var histories: [UUID: (lease: DroneToolLease, envelopes: [DroneEnvelope])] = [:]
+    private var lastRunID: UUID?
+    private(set) var editCount = 0
+    private(set) var attachCount = 0
+
+    init(anchorLease: DroneToolLease, files: [String: Data]) {
+        self.anchorLease = anchorLease
+        self.files = files
+    }
+
+    func armFailure(forKey key: String, mode: FailureMode) {
+        armedFailures[key] = mode
+    }
+
+    func lastRunRequestID() throws -> UUID {
+        guard let lastRunID else { throw DroneProtocolError.invalidState }
+        return lastRunID
+    }
+
+    func firstOutputByteCount(for requestID: UUID) -> Int {
+        guard let first = histories[requestID]?.envelopes.first,
+              case .toolOutput(let output) = first.body
+        else { return 0 }
+        return output.data.count
+    }
+
+    func handle(
+        _ request: DroneEnvelope,
+        authenticatedControllerID: UUID,
+        authenticatedDroneID: UUID,
+        lease: DroneToolLease
+    ) throws -> AsyncThrowingStream<DroneEnvelope, Error> {
+        try DroneToolWorkerAuthorization.authorize(
+            request,
+            authenticatedControllerID: authenticatedControllerID,
+            authenticatedDroneID: authenticatedDroneID,
+            approvedLease: lease,
+            now: 1
+        )
+        guard let key = request.idempotencyKey, let requestID = request.requestID else {
+            throw DroneProtocolError.malformedMessage
+        }
+
+        if armedFailures[key] == .throwDisconnectRepresentable {
+            armedFailures.removeValue(forKey: key)
+            // Simulate disconnect before commit or before unary response delivery.
+            if case .toolEdit(let edit) = request.body {
+                _ = try commitEdit(edit, requestID: requestID, lease: lease, key: key)
+            }
+            throw SyntheticTransportDisconnectError.disconnected
+        }
+
+        if request.kind == .toolAttach {
+            guard case .toolAttach(let attach) = request.body,
+                  let stored = histories[attach.originalRequestID]
+            else { throw DroneProtocolError.invalidIdentifier }
+            try DroneToolWorkerAuthorization.authorizeReplay(
+                storedLease: stored.lease,
+                requestingLease: lease
+            )
+            attachCount += 1
+            var offsets = DroneToolStreamOffsets()
+            for envelope in stored.envelopes.prefix(Int(attach.nextSequence)) {
+                guard case .toolOutput(let output) = envelope.body else {
+                    throw DroneProtocolError.malformedMessage
+                }
+                offsets[output.stream] += UInt64(output.data.count)
+            }
+            guard offsets == attach.offsets else { throw DroneToolClientError.outputGap }
+            let attached = DroneEnvelope(
+                kind: .toolAttached,
+                requestID: requestID,
+                lease: lease,
+                idempotencyKey: key
+            )
+            let tail = stored.envelopes.dropFirst(Int(attach.nextSequence)).map { item in
+                DroneEnvelope(
+                    kind: item.kind,
+                    requestID: item.requestID,
+                    lease: lease,
+                    idempotencyKey: item.idempotencyKey,
+                    body: item.body
+                )
+            }
+            return Self.makeStream([attached] + tail)
+        }
+
+        if let existing = unaryResponses[key] {
+            return Self.makeStream([DroneEnvelope(
+                kind: existing.kind,
+                requestID: requestID,
+                lease: lease,
+                idempotencyKey: key,
+                body: existing.body
+            )])
+        }
+
+        switch request.body {
+        case .toolRead(let read):
+            let data = files[read.path] ?? Data()
+            let response = DroneEnvelope(
+                kind: .toolReadResult,
+                requestID: requestID,
+                lease: lease,
+                idempotencyKey: key,
+                body: .toolReadResult(DroneToolReadResult(
+                    data: data.prefix(read.maxBytes),
+                    truncated: data.count > read.maxBytes
+                ))
+            )
+            unaryResponses[key] = response
+            return Self.makeStream([response])
+
+        case .toolEdit(let edit):
+            let response = try commitEdit(edit, requestID: requestID, lease: lease, key: key)
+            return Self.makeStream([response])
+
+        case .toolRun(let process):
+            let first = Data("\(process.executable) chunk-0\n".utf8)
+            let second = Data("\(process.executable) chunk-1\n".utf8)
+            let out0 = DroneEnvelope(
+                kind: .toolOutput,
+                requestID: requestID,
+                lease: lease,
+                idempotencyKey: key,
+                body: .toolOutput(DroneToolOutputBody(
+                    sequence: 0,
+                    offset: 0,
+                    stream: .standardOutput,
+                    data: first,
+                    truncated: false
+                ))
+            )
+            let out1 = DroneEnvelope(
+                kind: .toolOutput,
+                requestID: requestID,
+                lease: lease,
+                idempotencyKey: key,
+                body: .toolOutput(DroneToolOutputBody(
+                    sequence: 1,
+                    offset: UInt64(first.count),
+                    stream: .standardOutput,
+                    data: second,
+                    truncated: false
+                ))
+            )
+            let done = DroneEnvelope(
+                kind: .toolCompletion,
+                requestID: requestID,
+                lease: lease,
+                idempotencyKey: key,
+                body: .toolCompletion(DroneToolCompletionBody(
+                    status: .succeeded,
+                    exitCode: 0,
+                    finalSequence: 2
+                ))
+            )
+            histories[requestID] = (lease: lease, envelopes: [out0, out1, done])
+            lastRunID = requestID
+            let accepted = DroneEnvelope(
+                kind: .toolAccepted,
+                requestID: requestID,
+                lease: lease,
+                idempotencyKey: key
+            )
+            if armedFailures.removeValue(forKey: key) == .abruptEOFAfterFirstChunk {
+                // Abrupt stream EOF (finishes without throwing and without .toolCompletion).
+                return Self.makeStream([accepted, out0])
+            }
+            return Self.makeStream([accepted, out0, out1, done])
+
+        default:
+            throw DroneProtocolError.malformedMessage
+        }
+    }
+
+    private func commitEdit(
+        _ edit: DroneToolEditRequest,
+        requestID: UUID,
+        lease: DroneToolLease,
+        key: String
+    ) throws -> DroneEnvelope {
+        guard var data = files[edit.path],
+              let range = data.range(of: edit.oldData)
+        else { throw DroneProtocolError.invalidState }
+        data.replaceSubrange(range, with: edit.newData)
+        files[edit.path] = data
+        editCount += 1
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        let response = DroneEnvelope(
+            kind: .toolEditResult,
+            requestID: requestID,
+            lease: lease,
+            idempotencyKey: key,
+            body: .toolEditResult(DroneToolEditResult(bytesWritten: data.count, sha256: digest))
+        )
+        unaryResponses[key] = response
+        return response
+    }
+
+    private static func makeStream(_ envelopes: [DroneEnvelope]) -> AsyncThrowingStream<DroneEnvelope, Error> {
+        AsyncThrowingStream { continuation in
+            for envelope in envelopes { continuation.yield(envelope) }
+            continuation.finish()
+        }
+    }
+}
+
+actor DroneReconnectableTransport: DroneToolTransport {
+    let authenticatedControllerID: UUID
+    let authenticatedDroneID: UUID
+    let capabilities: Set<String> = ["terminal.v1", "tools.v1"]
+
+    private let lease: DroneToolLease
+    private let backend: DroneReconnectableWorkerBackend
+    let generation: Int
+
+    init(lease: DroneToolLease, backend: DroneReconnectableWorkerBackend, generation: Int) {
+        self.lease = lease
+        self.backend = backend
+        self.generation = generation
+        authenticatedControllerID = lease.controllerID
+        authenticatedDroneID = lease.droneID
+    }
+
+    func perform(_ request: DroneEnvelope) async throws -> AsyncThrowingStream<DroneEnvelope, Error> {
+        try await backend.handle(
+            request,
+            authenticatedControllerID: authenticatedControllerID,
+            authenticatedDroneID: authenticatedDroneID,
+            lease: lease
+        )
+    }
+}

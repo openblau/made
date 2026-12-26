@@ -458,12 +458,7 @@ extension DroneWorkerService {
         for operation in operations {
             guard let id = operation.requestID else { continue }
             toolOperations.removeValue(forKey: id)
-            toolHistories.removeValue(forKey: id)
-            if let bytes = toolHistoryBytes.removeValue(forKey: id) {
-                totalToolHistoryBytes -= bytes
-            }
         }
-        toolHistoryOrder.removeAll { toolHistories[$0] == nil }
     }
 
     func handleRequestToolLease(

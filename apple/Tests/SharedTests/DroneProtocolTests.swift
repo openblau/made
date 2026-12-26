@@ -215,7 +215,7 @@ final class DroneProtocolTests: XCTestCase {
             pinnedControllerKey: controllerKey.publicKey,
             message: started.message
         )
-        let received = try started.pending.receive(accepted.response)
+        let received = try started.receive(accepted.response)
         var controller = received.channel
         var worker = accepted.channel
         XCTAssertEqual(received.peerHello.selectedVersion, DroneLimits.protocolVersion)
@@ -317,7 +317,7 @@ final class DroneProtocolTests: XCTestCase {
             message: richStart.message,
             hello: richWorkerHello
         )
-        let received = try richStart.pending.receive(richAccepted.response)
+        let received = try richStart.receive(richAccepted.response)
         XCTAssertEqual(received.peerHello.displayName, "Mini 1")
         XCTAssertEqual(received.peerHello.hostName, "mini-1.local")
         XCTAssertEqual(received.peerHello.hardwareModel, "Mac mini (2024)")
@@ -461,6 +461,119 @@ final class DroneProtocolTests: XCTestCase {
             ))
         )
         XCTAssertThrowsError(try DroneProtocolCodec.encode(overCapGranted))
+    }
+
+    func testCoalescedStreamDecoderPreAEADReplayAndStrikeRegister() async throws {
+        // 1. Coalesced 256 KiB StreamDecoder drains multiple frames and guards pre-auth handshake cap.
+        var decoder = DroneWire.StreamDecoder(
+            maxBufferedBytes: DroneLimits.maxFrameBytes + 262_144 + DroneWire.headerSize
+        )
+        let f1 = try DroneWire.frame(Data("first-frame".utf8))
+        let f2 = try DroneWire.frame(Data(repeating: 0x5A, count: 4_096))
+        var coalesced = Data()
+        coalesced.append(f1)
+        coalesced.append(f2)
+        try decoder.enqueue(coalesced).get()
+        XCTAssertEqual(try decoder.nextRecord(maxFrameLength: DroneLimits.maxFrameBytes).get(), Data("first-frame".utf8))
+        XCTAssertEqual(try decoder.nextRecord(maxFrameLength: DroneLimits.maxFrameBytes).get(), Data(repeating: 0x5A, count: 4_096))
+        XCTAssertNil(try decoder.nextRecord(maxFrameLength: DroneLimits.maxFrameBytes).get())
+        XCTAssertEqual(decoder.bufferedByteCount, 0)
+
+        let oversizedHandshake = try DroneWire.frame(Data(repeating: 0xAA, count: DroneLimits.maxHandshakeBytes + 1))
+        try decoder.enqueue(oversizedHandshake).get()
+        switch decoder.nextRecord(maxFrameLength: DroneLimits.maxHandshakeBytes) {
+        case .failure(let error):
+            XCTAssertEqual(error, .messageTooLarge)
+        case .success:
+            XCTFail("Expected oversized handshake frame to be rejected")
+        }
+
+        // 2. Single-pass DroneHandshake.accept across 32 pinned controllers, sealFramed parity,
+        // and pre-AEAD replay check without poisoning replay state on tampered ciphertexts.
+        let workerKey = Curve25519.KeyAgreement.PrivateKey()
+        let initiatorKey = Curve25519.KeyAgreement.PrivateKey()
+        var allowed: [Curve25519.KeyAgreement.PublicKey] = (0..<31).map { _ in
+            Curve25519.KeyAgreement.PrivateKey().publicKey
+        }
+        allowed.insert(initiatorKey.publicKey, at: 17)
+
+        let started = try DroneHandshake.start(
+            localKey: initiatorKey,
+            pinnedWorkerKey: workerKey.publicKey,
+            hello: DroneHello()
+        )
+        let accepted = try DroneHandshake.accept(
+            localKey: workerKey,
+            pinnedControllerKeys: allowed,
+            message: started.message,
+            hello: DroneHello()
+        )
+        XCTAssertEqual(accepted.controllerKey.rawRepresentation, initiatorKey.publicKey.rawRepresentation)
+        var initiatorChannel = try started.receive(accepted.response).channel
+        var responderChannel = accepted.channel
+
+        let heartbeat = DroneEnvelope(kind: .heartbeat)
+        let framed = try initiatorChannel.sealFramed(heartbeat)
+        var rxDecoder = DroneWire.StreamDecoder()
+        try rxDecoder.enqueue(framed).get()
+        let wirePacket = try XCTUnwrap(try rxDecoder.nextRecord(maxFrameLength: DroneLimits.maxFrameBytes).get())
+
+        // Tamper the ciphertext/tag with a valid unused counter (0): must fail AEAD without poisoning counter 0.
+        var tampered = wirePacket
+        tampered[tampered.count - 1] ^= 0xFF
+        XCTAssertThrowsError(try responderChannel.open(tampered))
+
+        // Authentic packet with counter 0 still succeeds after tampered attempt.
+        let decoded = try responderChannel.open(wirePacket)
+        XCTAssertEqual(decoded.kind, .heartbeat)
+
+        // Exact replay of counter 0 is rejected by pre-AEAD replay check.
+        XCTAssertThrowsError(try responderChannel.open(wirePacket)) { error in
+            XCTAssertEqual(error as? DroneProtocolError, .rejectedRecord)
+        }
+
+        // 3. DroneHandshakeStrikeRegister bounded LRU + TTL eviction.
+        var strikes = DroneHandshakeStrikeRegister(capacity: 2, ttl: 10)
+        let k1 = Data(repeating: 1, count: 32)
+        let k2 = Data(repeating: 2, count: 32)
+        let k3 = Data(repeating: 3, count: 32)
+        XCTAssertFalse(strikes.contains(k1, now: 100))
+        strikes.record(k1, now: 100)
+        XCTAssertTrue(strikes.contains(k1, now: 105))
+        strikes.record(k2, now: 101)
+        // Inserting k3 evicts oldest (k1).
+        strikes.record(k3, now: 102)
+        XCTAssertFalse(strikes.contains(k1, now: 105))
+        XCTAssertTrue(strikes.contains(k2, now: 105))
+        XCTAssertTrue(strikes.contains(k3, now: 105))
+        // After TTL expires, k2 and k3 are pruned.
+        XCTAssertFalse(strikes.contains(k2, now: 112))
+        XCTAssertFalse(strikes.contains(k3, now: 113))
+
+        // 4. Per-connection lock-free DroneProtocolCoder works cleanly across concurrent tasks.
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for idx in 0..<8 {
+                group.addTask {
+                    let coder = DroneProtocolCoder()
+                    for seq in 0..<32 {
+                        let env = DroneEnvelope(
+                            kind: .output,
+                            sessionID: DroneSessionID(),
+                            body: .output(DroneOutputBody(
+                                sequence: UInt64(seq),
+                                offset: UInt64(seq),
+                                data: Data("worker-\(idx)-\(seq)".utf8),
+                                isFinal: false
+                            ))
+                        )
+                        let wire = try coder.encode(env)
+                        let roundTrip = try coder.decode(wire)
+                        XCTAssertEqual(roundTrip, env)
+                    }
+                }
+            }
+            try await group.waitForAll()
+        }
     }
 
     private func makeCreate(idempotencyKey: String) -> DroneEnvelope {

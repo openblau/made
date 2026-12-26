@@ -60,7 +60,8 @@ enum DroneSupervisorProof {
         expect(last.closeCount > 0, "stop did not close connection")
         expect(forwarded == 2, "unexpected envelope delivery")
         try await proveHappyEyeballsAndMakeBeforeBreak()
-        print("Drone supervisor proof passed: late receive, stale cleanup, replacement liveness, repeated flapping, stop, happy-eyeballs racing, make-before-break promotion.")
+        try await proveOffMainActorDirectEnvelopeRouting()
+        print("Drone supervisor proof passed: late receive, stale cleanup, replacement liveness, repeated flapping, stop, happy-eyeballs racing, make-before-break promotion, and off-@MainActor FIFO data plane.")
     }
 
     @MainActor
@@ -124,6 +125,54 @@ enum DroneSupervisorProof {
         defer { seqSupervisor.stop() }
         await wait { seqSupervisor.state.isConnected }
         expect(seqTransport.maxConcurrent == 1, "interactive pairing raced concurrently")
+    }
+
+    @MainActor
+    static func proveOffMainActorDirectEnvelopeRouting() async throws {
+        let transport = ControlledTransport()
+        var mainActorKinds: [DroneMessageKind] = []
+        let supervisor = DroneWorkerSupervisor(
+            record: DroneRecord(name: "HotPath", endpoints: [.hostPort(host: "hotpath.invalid", port: 7400)]),
+            transport: transport,
+            timing: DroneSupervisorTiming(heartbeatInterval: .seconds(60), heartbeatTimeout: .seconds(120)),
+            onUpdate: { _ in },
+            onEnvelope: { _, envelope in mainActorKinds.append(envelope.kind) }
+        )
+        let recorder = DirectEnvelopeOrderRecorder()
+        supervisor.start()
+        defer { supervisor.stop() }
+        await wait { transport.connections.count == 1 && supervisor.state.isConnected }
+        supervisor.setDirectEnvelopeConsumer(forGeneration: supervisor.currentGeneration) { envelope in
+            recorder.record(envelope)
+        }
+        let connection = transport.connections[0]
+        await wait { connection.isReceiving }
+
+        let sessionID = DroneSessionID()
+        let count = 200
+        for seq in 0..<count {
+            await wait { connection.isReceiving }
+            connection.deliver(DroneEnvelope(
+                kind: .output,
+                sessionID: sessionID,
+                body: .output(DroneOutputBody(
+                    sequence: UInt64(seq),
+                    offset: UInt64(seq),
+                    data: Data([0x41]),
+                    isFinal: false
+                ))
+            ))
+        }
+        await wait { recorder.sequences.count == count }
+        expect(recorder.sequences == Array(0..<UInt64(count)), "hot-path .output reordered across FIFO lane")
+        expect(recorder.mainThreadCount == 0, "hot-path .output bounced through @MainActor")
+        expect(mainActorKinds.isEmpty, "hot-path .output reached @MainActor onEnvelope")
+
+        // Control-plane .heartbeat still hops to @MainActor onEnvelope.
+        await wait { connection.isReceiving }
+        connection.deliver(DroneEnvelope(kind: .heartbeat))
+        await wait { mainActorKinds == [.heartbeat] }
+        expect(recorder.sequences.count == count, ".heartbeat unexpectedly routed to hot-path direct consumer")
     }
 
     @MainActor
@@ -253,4 +302,23 @@ private final class RacingControlledTransport: DroneTransportFactory {
     }
 
     func revoke(droneID: UUID) async throws {}
+}
+
+private final class DirectEnvelopeOrderRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recordedSequences: [UInt64] = []
+    private var mainThreadHits = 0
+
+    var sequences: [UInt64] { lock.withLock { recordedSequences } }
+    var mainThreadCount: Int { lock.withLock { mainThreadHits } }
+
+    func record(_ envelope: DroneEnvelope) {
+        let onMainThread = Thread.isMainThread
+        lock.withLock {
+            if onMainThread { mainThreadHits += 1 }
+            if case .output(let body) = envelope.body {
+                recordedSequences.append(body.sequence)
+            }
+        }
+    }
 }

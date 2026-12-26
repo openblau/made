@@ -58,6 +58,7 @@ SOURCES=(
   "$APPLE_ROOT/Sources/Shared/WingmanDeliveryState.swift"
   "$APPLE_ROOT/Sources/CopilotShared/CopilotGeometry.swift"
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneJobModels.swift"
+  "$APPLE_ROOT/Sources/Drone/JobEngine/DroneJobSidecarIndex.swift"
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneSecretAutomaton.swift"
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneSecretScrubber.swift"
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneProcessRunner.swift"

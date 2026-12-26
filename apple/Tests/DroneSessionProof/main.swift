@@ -80,6 +80,7 @@ enum DroneSessionProof {
         try await closeDuringAttachProof()
         try await resyncAndResizeProof()
         try await resizeOrderingProof()
+        try await boundedTimeoutsDynamicCapabilitiesAndToolAttachProof()
 
         factory.revokeFails = true
         await store.forget(id: id)
@@ -267,6 +268,150 @@ enum DroneSessionProof {
             DroneResizeBody(columns: 80, rows: 24),
             DroneResizeBody(columns: 132, rows: 43),
         ], "resize completion order changed the final dimensions")
+    }
+
+    @MainActor
+    private static func boundedTimeoutsDynamicCapabilitiesAndToolAttachProof() async throws {
+        let droneID = UUID()
+        let controllerID = UUID()
+        let customCaps = ["terminal.v1", "tools.v1", "custom.probe.v2"]
+        let connection = SilentRPCConnection(capabilities: customCaps)
+        let client = DroneRemoteTerminalClient(
+            droneID: droneID,
+            controllerID: controllerID,
+            connection: connection,
+            requestTimeout: .milliseconds(80)
+        )
+        defer { Task { await client.closeRequests() } }
+
+        // 1. Dynamic capabilities come from connection.peer.hello.capabilities.
+        precondition(client.capabilities == Set(customCaps), "capabilities were hardcoded instead of reading peer.hello")
+
+        // 2. Default bounded request timeout rejects with .timedOut and leaks zero continuations.
+        let defaultStart = ContinuousClock.now
+        do {
+            _ = try await client.request(kind: .activity, sessionID: DroneSessionID())
+            preconditionFailure("silent RPC did not time out")
+        } catch DroneTransportError.timedOut {}
+        precondition(ContinuousClock.now - defaultStart < .seconds(1), "default timeout took too long")
+        precondition(client.pendingRequestCount == 0, "timed out request leaked continuation")
+
+        // 3. Per-call timeout override (e.g., tighter close probe) works and leaks zero continuations.
+        let overrideStart = ContinuousClock.now
+        do {
+            _ = try await client.request(
+                kind: .close,
+                sessionID: DroneSessionID(),
+                timeout: .milliseconds(35)
+            )
+            preconditionFailure("per-call timeout override did not time out")
+        } catch DroneTransportError.timedOut {}
+        precondition(ContinuousClock.now - overrideStart < .milliseconds(500), "override timeout did not trigger early")
+        precondition(client.pendingRequestCount == 0, "override timeout leaked continuation")
+
+        // 4. Task cancellation cleans up pending continuation immediately via withTaskCancellationHandler.
+        let cancelling = Task {
+            try await client.request(kind: .activity, sessionID: DroneSessionID(), timeout: .seconds(10))
+        }
+        await wait { client.pendingRequestCount == 1 }
+        cancelling.cancel()
+        do {
+            _ = try await cancelling.value
+            preconditionFailure("cancelled request succeeded")
+        } catch is CancellationError {}
+        await wait { client.pendingRequestCount == 0 }
+
+        // 5. Off-@MainActor bounded FIFO enqueue preserves strict order for 200 sequential chunks.
+        let streamSessionID = UUID()
+        let resume = DroneTerminalResumeState(sessionID: streamSessionID)
+        let ref = DroneTerminalSessionReference(droneID: droneID, sessionID: streamSessionID, generation: 1)
+        await client.setOutputHandler({ resume.append($0) != nil }, for: ref)
+        await Task.detached {
+            for idx in 0..<200 {
+                await client.enqueue(DroneEnvelope(
+                    kind: .output,
+                    sessionID: DroneSessionID(rawValue: streamSessionID),
+                    body: .output(DroneOutputBody(
+                        sequence: UInt64(idx),
+                        offset: UInt64(idx),
+                        data: Data([0x78]),
+                        isFinal: false
+                    ))
+                ))
+            }
+        }.value
+        await wait { resume.contents?.utf8.count == 200 }
+
+        // 6. DroneToolTransport stream cancellation propagates onTermination cleanup,
+        // and .toolAttach correlates both attachRequestID (.toolAttached) and originalRequestID (replay).
+        let lease = DroneToolLease(
+            id: UUID(),
+            controllerID: controllerID,
+            droneID: droneID,
+            jobID: DroneJobID(),
+            workspaceID: UUID(),
+            expiresAt: Date().timeIntervalSince1970 + 300
+        )
+        let cancelledRun = DroneEnvelope(
+            kind: .toolRun,
+            requestID: UUID(),
+            lease: lease,
+            idempotencyKey: "cancel-stream-cleanup-01",
+            body: .toolRun(DroneToolProcessRequest(executable: "sleep"))
+        )
+        let cancellableStream = try await client.perform(cancelledRun)
+        precondition(client.activeToolRequestCount == 1, "active tool stream not registered")
+        let consumer = Task {
+            for try await _ in cancellableStream {}
+        }
+        consumer.cancel()
+        _ = try? await consumer.value
+        await wait { client.activeToolRequestCount == 0 }
+
+        let originalID = UUID()
+        let attachID = UUID()
+        let attachEnvelope = DroneEnvelope(
+            kind: .toolAttach,
+            requestID: attachID,
+            lease: lease,
+            idempotencyKey: "attach-dual-key-01",
+            body: .toolAttach(DroneToolAttachBody(
+                originalRequestID: originalID,
+                nextSequence: 1,
+                offsets: DroneToolStreamOffsets(standardOutput: 4)
+            ))
+        )
+        let attachStream = try await client.perform(attachEnvelope)
+        await client.enqueue(DroneEnvelope(
+            kind: .toolAttached,
+            requestID: attachID,
+            lease: lease,
+            idempotencyKey: "attach-dual-key-01"
+        ))
+        await client.enqueue(DroneEnvelope(
+            kind: .toolOutput,
+            requestID: originalID,
+            lease: lease,
+            idempotencyKey: "orig-key-01",
+            body: .toolOutput(DroneToolOutputBody(
+                sequence: 1,
+                offset: 4,
+                stream: .standardOutput,
+                data: Data("tail".utf8),
+                truncated: false
+            ))
+        ))
+        await client.enqueue(DroneEnvelope(
+            kind: .toolCompletion,
+            requestID: originalID,
+            lease: lease,
+            idempotencyKey: "orig-key-01",
+            body: .toolCompletion(DroneToolCompletionBody(status: .succeeded, exitCode: 0, finalSequence: 2))
+        ))
+        var kinds: [DroneMessageKind] = []
+        for try await item in attachStream { kinds.append(item.kind) }
+        precondition(kinds == [.toolAttached, .toolOutput, .toolCompletion], "toolAttach dual-key routing failed: \(kinds)")
+        await wait { client.activeToolRequestCount == 0 }
     }
 
     @MainActor
@@ -561,4 +706,29 @@ private final class DisplayRecorder: @unchecked Sendable {
     private var value = ""
     var latest: String { lock.withLock { value } }
     func record(_ text: String) { lock.withLock { value = text } }
+}
+
+private final class SilentRPCConnection: DroneConnection, @unchecked Sendable {
+    let peer: DroneAuthenticatedPeer
+    private let stream: AsyncThrowingStream<DroneEnvelope, any Error>
+    private let continuation: AsyncThrowingStream<DroneEnvelope, any Error>.Continuation
+
+    init(capabilities: [String]) {
+        peer = DroneAuthenticatedPeer(
+            identityFingerprint: "silent-rpc",
+            hardware: .unknown,
+            hello: DroneHello(capabilities: capabilities, selectedVersion: DroneLimits.protocolVersion)
+        )
+        (stream, continuation) = AsyncThrowingStream.makeStream()
+    }
+
+    func send(_ envelope: DroneEnvelope) async throws {}
+
+    func receive() async throws -> DroneEnvelope {
+        var iterator = stream.makeAsyncIterator()
+        guard let envelope = try await iterator.next() else { throw DroneTransportError.disconnected }
+        return envelope
+    }
+
+    func close() { continuation.finish() }
 }

@@ -82,7 +82,7 @@ final class DronePairingTests: XCTestCase {
                 pinnedControllerKey: controller.publicKey,
                 message: started.message
             )
-            var controllerChannel = try started.pending.receive(accepted.response).channel
+            var controllerChannel = try started.receive(accepted.response).channel
             var workerChannel = accepted.channel
             let record = try controllerChannel.seal(DroneEnvelope(kind: .heartbeat))
             XCTAssertEqual(try workerChannel.open(record), DroneEnvelope(kind: .heartbeat))
@@ -205,7 +205,7 @@ final class DronePairingTests: XCTestCase {
             message: started.message
         )
         XCTAssertEqual(accepted.controllerKey.rawRepresentation, selected.publicKey.rawRepresentation)
-        var controller = try started.pending.receive(accepted.response).channel
+        var controller = try started.receive(accepted.response).channel
         var workerChannel = accepted.channel
         XCTAssertEqual(
             try workerChannel.open(controller.seal(DroneEnvelope(kind: .heartbeat))),
@@ -235,7 +235,7 @@ final class DronePairingTests: XCTestCase {
             pinnedControllerKey: controller.publicKey,
             message: started.message
         )
-        var controllerChannel = try started.pending.receive(accepted.response).channel
+        var controllerChannel = try started.receive(accepted.response).channel
         var workerChannel = accepted.channel
         let record = try controllerChannel.seal(DroneEnvelope(kind: .heartbeat))
 

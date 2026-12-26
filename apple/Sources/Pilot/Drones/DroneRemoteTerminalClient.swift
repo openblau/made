@@ -7,12 +7,18 @@ enum DroneRemoteTerminalError: Error, Equatable {
 actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolTransport {
     let droneID: UUID
     let authenticatedControllerID: UUID
-    var authenticatedDroneID: UUID { droneID }
-    let capabilities: Set<String> = ["terminal.v1", "tools.v1"]
+    nonisolated var authenticatedDroneID: UUID { droneID }
+    /// Dynamically populated from the authenticated peer's negotiated `DroneHello.capabilities`.
+    nonisolated let capabilities: Set<String>
+    nonisolated let takesPipeInputAhead: Bool
+
     private var isClosed = false
     private let connection: any DroneConnection
-    private var requests: [UUID: CheckedContinuation<DroneEnvelope, any Error>] = [:]
-    private var toolRequests: [UUID: AsyncThrowingStream<DroneEnvelope, any Error>.Continuation] = [:]
+    private let defaultRequestTimeout: Duration
+    private let pendingRequests = PendingTerminalRequestTable()
+    private let toolRequests = ToolRequestRegistry()
+    private let inboundMailbox: DroneEnvelopeMailbox
+
     private struct Subscription {
         let token = UUID()
         let generation: UInt64
@@ -25,23 +31,49 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
     private static let ackChunkBatchSize = 8
     private static let ackByteBatchSize = 32 * 1_024
     private static let ackFlushDelay: Duration = .milliseconds(30)
+    private static let defaultMailboxCapacity = 1_024
     private var subscriptions: [UUID: Subscription] = [:]
     private struct ResizeOperation {
         let id: UUID
         let task: Task<Void, any Error>
     }
     private var resizeOperations: [UUID: ResizeOperation] = [:]
-    nonisolated let takesPipeInputAhead: Bool
     private var flow = DronePipeFlow()
     private var flowWaiters: [CheckedContinuation<Void, Never>] = []
     /// Where each pipe's unanswered pieces start.
     private var unanswered: [UUID: Set<UInt64>] = [:]
 
-    init(droneID: UUID, controllerID: UUID, connection: any DroneConnection) {
+    init(
+        droneID: UUID,
+        controllerID: UUID,
+        connection: any DroneConnection,
+        requestTimeout: Duration = .seconds(DroneLimits.requestTimeout),
+        mailboxCapacity: Int = DroneRemoteTerminalClient.defaultMailboxCapacity
+    ) {
         self.droneID = droneID
-        takesPipeInputAhead = connection.peer.hello.capabilities.contains(DroneProtocol.pipeWindowCapability)
-        authenticatedControllerID = controllerID
+        self.authenticatedControllerID = controllerID
+        let peerCapabilities = Set(connection.peer.hello.capabilities)
+        self.capabilities = peerCapabilities
+        self.takesPipeInputAhead = peerCapabilities.contains(DroneProtocol.pipeWindowCapability)
         self.connection = connection
+        self.defaultRequestTimeout = requestTimeout
+        self.inboundMailbox = DroneEnvelopeMailbox(capacity: mailboxCapacity)
+        self.inboundMailbox.start { [weak self] envelope in
+            await self?.handle(envelope)
+        }
+    }
+
+    deinit {
+        inboundMailbox.close()
+        pendingRequests.failAll(error: DroneTransportError.disconnected)
+        toolRequests.failAll(error: DroneTransportError.disconnected)
+    }
+
+    /// Off-`@MainActor` bounded FIFO ingress used directly by `DroneWorkerSupervisor.supervise`.
+    /// Preserves strict TCP wire ordering for `.output`, `.toolOutput`, `.ack`,
+    /// `.toolSyncChunkAck`, and control replies without bouncing through `@MainActor`.
+    nonisolated func enqueue(_ envelope: DroneEnvelope) async {
+        await inboundMailbox.enqueue(envelope)
     }
 
     func createTerminal(
@@ -148,13 +180,18 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
     }
 
     func close(_ reference: DroneTerminalSessionReference) async throws {
+        try await close(reference, timeout: nil)
+    }
+
+    func close(_ reference: DroneTerminalSessionReference, timeout: Duration?) async throws {
         try validate(reference)
         let subscriptionToken = subscriptions[reference.sessionID]?.token
         subscriptions[reference.sessionID]?.ackFlushTask?.cancel()
         subscriptions[reference.sessionID]?.ackFlushTask = nil
         _ = try await request(
             kind: .close,
-            sessionID: DroneSessionID(rawValue: reference.sessionID)
+            sessionID: DroneSessionID(rawValue: reference.sessionID),
+            timeout: timeout
         )
         if subscriptions[reference.sessionID]?.token == subscriptionToken {
             subscriptions.removeValue(forKey: reference.sessionID)?.ackFlushTask?.cancel()
@@ -198,10 +235,42 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
     ) async throws -> AsyncThrowingStream<DroneEnvelope, any Error> {
         guard !isClosed else { throw DroneTransportError.disconnected }
         guard let requestID = request.requestID else { throw DroneProtocolError.malformedMessage }
-        let stream = AsyncThrowingStream<DroneEnvelope, any Error> { continuation in
-            toolRequests[requestID] = continuation
+        let correlatedOriginalID: UUID? = if request.kind == .toolAttach,
+                                             case .toolAttach(let attach) = request.body {
+            attach.originalRequestID
+        } else {
+            nil
         }
-        try await connection.send(request)
+        let registry = toolRequests
+        let entryID = UUID()
+        let (stream, continuation) = AsyncThrowingStream<DroneEnvelope, any Error>.makeStream()
+        guard registry.register(
+            entryID: entryID,
+            requestID: requestID,
+            secondaryRequestID: correlatedOriginalID,
+            continuation: continuation
+        ) else {
+            continuation.finish(throwing: DroneTransportError.disconnected)
+            throw DroneTransportError.disconnected
+        }
+        continuation.onTermination = { _ in
+            registry.unregister(
+                entryID: entryID,
+                requestID: requestID,
+                secondaryRequestID: correlatedOriginalID
+            )
+        }
+        do {
+            try await connection.send(request)
+        } catch {
+            registry.unregister(
+                entryID: entryID,
+                requestID: requestID,
+                secondaryRequestID: correlatedOriginalID
+            )
+            continuation.finish(throwing: error)
+            throw error
+        }
         return stream
     }
 
@@ -227,22 +296,19 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
 
     func handle(_ envelope: DroneEnvelope) {
         guard !isClosed else { return }
-        if envelope.kind.isTool, let requestID = envelope.requestID,
-           let continuation = toolRequests[requestID] {
-            continuation.yield(envelope)
-            switch envelope.kind {
+        if envelope.kind.isTool, let requestID = envelope.requestID {
+            let terminal: Bool = switch envelope.kind {
             case .toolAccepted, .toolAttached, .toolOutput:
-                break
+                false
             default:
-                toolRequests.removeValue(forKey: requestID)
-                continuation.finish()
+                true
             }
-            return
+            if toolRequests.deliver(envelope, for: requestID, finishAfterDelivery: terminal) {
+                return
+            }
         }
         if envelope.kind == .error, let requestID = envelope.requestID,
-           let continuation = toolRequests.removeValue(forKey: requestID) {
-            continuation.yield(envelope)
-            continuation.finish()
+           toolRequests.deliver(envelope, for: requestID, finishAfterDelivery: true) {
             return
         }
         if envelope.kind == .output, case .output(let output) = envelope.body {
@@ -289,20 +355,17 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
             return
         }
         if envelope.kind == .error {
-            guard let requestID = envelope.requestID,
-                  let continuation = requests.removeValue(forKey: requestID)
-            else { return }
-            if case .error(let error) = envelope.body {
-                continuation.resume(throwing: DroneRemoteTerminalError.remote(code: error.code))
+            guard let requestID = envelope.requestID else { return }
+            let error: any Error = if case .error(let body) = envelope.body {
+                DroneRemoteTerminalError.remote(code: body.code)
             } else {
-                continuation.resume(throwing: DroneTransportError.remoteRejected)
+                DroneTransportError.remoteRejected
             }
+            pendingRequests.fail(requestID: requestID, error: error)
             return
         }
-        guard let requestID = envelope.requestID,
-              let continuation = requests.removeValue(forKey: requestID)
-        else { return }
-        continuation.resume(returning: envelope)
+        guard let requestID = envelope.requestID else { return }
+        pendingRequests.resolve(requestID: requestID, envelope: envelope)
     }
 
     // MARK: Pipes
@@ -338,7 +401,9 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
         }
         // The Drone answers a pipe's pieces in order. Its first one always goes,
         // or later pieces could use up the limit while the Drone waits for it.
-        while !flow.allows(data.count), unanswered[id]?.min() != offset, !isClosed { await withCheckedContinuation { flowWaiters.append($0) } }
+        while !flow.allows(data.count), unanswered[id]?.min() != offset, !isClosed {
+            await withCheckedContinuation { flowWaiters.append($0) }
+        }
         let sent = ProcessInfo.processInfo.systemUptime
         flow.send(data.count, now: sent)
         do {
@@ -370,19 +435,19 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
 
     func closeRequests() {
         isClosed = true
+        inboundMailbox.close()
         wakeSenders()
         for subscription in subscriptions.values {
             subscription.ackFlushTask?.cancel()
         }
         subscriptions.removeAll()
-        let continuations = requests.values
-        requests.removeAll()
-        for continuation in continuations {
-            continuation.resume(throwing: DroneTransportError.disconnected)
-        }
-        for continuation in toolRequests.values { continuation.finish() }
-        toolRequests.removeAll()
+        pendingRequests.failAll(error: DroneTransportError.disconnected)
+        toolRequests.failAll(error: DroneTransportError.disconnected)
     }
+
+    /// Exposed for unit/proof tests to verify zero leaked continuations or tool streams.
+    nonisolated var pendingRequestCount: Int { pendingRequests.count }
+    nonisolated var activeToolRequestCount: Int { toolRequests.count }
 
     private func flushPendingAck(for sessionID: UUID, expectedToken: UUID? = nil) async {
         guard !isClosed, var subscription = subscriptions[sessionID] else { return }
@@ -418,30 +483,410 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
         ))
     }
 
-    private func request(
+    func request(
         kind: DroneMessageKind,
         sessionID: DroneSessionID? = nil,
         body: DroneEnvelope.Body = .empty,
-        idempotencyKey: String? = nil
+        idempotencyKey: String? = nil,
+        timeout: Duration? = nil
     ) async throws -> DroneEnvelope {
         guard !isClosed else { throw DroneTransportError.disconnected }
+        try Task.checkCancellation()
         let requestID = UUID()
-        return try await withCheckedThrowingContinuation { continuation in
-            requests[requestID] = continuation
-            Task {
-                do {
-                    guard !isClosed else { throw DroneTransportError.disconnected }
-                    try await connection.send(DroneEnvelope(
-                        kind: kind,
-                        requestID: requestID,
-                        sessionID: sessionID,
-                        idempotencyKey: idempotencyKey,
-                        body: body
-                    ))
-                } catch {
-                    requests.removeValue(forKey: requestID)?.resume(throwing: error)
+        let effectiveTimeout = timeout ?? defaultRequestTimeout
+        let pending = pendingRequests
+        let conn = connection
+        let envelope = DroneEnvelope(
+            kind: kind,
+            requestID: requestID,
+            sessionID: sessionID,
+            idempotencyKey: idempotencyKey,
+            body: body
+        )
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                switch pending.register(requestID: requestID, continuation: continuation) {
+                case .registered:
+                    break
+                case .cancelled:
+                    continuation.resume(throwing: CancellationError())
+                    return
+                case .disconnected:
+                    continuation.resume(throwing: DroneTransportError.disconnected)
+                    return
+                }
+                let timeoutTask = Task {
+                    do {
+                        try await Task.sleep(for: effectiveTimeout)
+                        pending.fail(requestID: requestID, error: DroneTransportError.timedOut)
+                    } catch {
+                        // Cancelled when the response resolves or caller cancels first.
+                    }
+                }
+                pending.attachTimeout(timeoutTask, for: requestID)
+                Task {
+                    do {
+                        try await conn.send(envelope)
+                    } catch {
+                        pending.fail(requestID: requestID, error: error)
+                    }
                 }
             }
+        } onCancel: {
+            pending.fail(requestID: requestID, error: CancellationError())
+        }
+    }
+}
+
+/// Bounded off-`@MainActor` FIFO envelope mailbox with lossless backpressure
+/// and cancellation-safe producer suspension.
+private final class DroneEnvelopeMailbox: @unchecked Sendable {
+    private let capacity: Int
+    private let lock = NSLock()
+    private var ring: [DroneEnvelope?]
+    private var head = 0
+    private var bufferedCount = 0
+    private var closed = false
+    private var consumerWaiter: CheckedContinuation<DroneEnvelope?, Never>?
+    private var producerWaiters: [(id: UUID, envelope: DroneEnvelope, continuation: CheckedContinuation<Void, Never>)] = []
+    private var consumerTask: Task<Void, Never>?
+
+    init(capacity: Int) {
+        let bounded = max(1, capacity)
+        self.capacity = bounded
+        self.ring = [DroneEnvelope?](repeating: nil, count: bounded)
+    }
+
+    func start(consumer: @escaping @Sendable (DroneEnvelope) async -> Void) {
+        let task = Task { [weak self] in
+            while let self, let envelope = await self.dequeue() {
+                await consumer(envelope)
+            }
+        }
+        let shouldCancel: Bool = lock.withLock {
+            guard !closed else { return true }
+            consumerTask = task
+            return false
+        }
+        if shouldCancel {
+            task.cancel()
+        }
+    }
+
+    func enqueue(_ envelope: DroneEnvelope) async {
+        enum FastPath {
+            case delivered(CheckedContinuation<DroneEnvelope?, Never>?)
+            case needWait
+        }
+        let fast: FastPath = lock.withLock {
+            guard !closed else { return .delivered(nil) }
+            if let waiter = consumerWaiter {
+                consumerWaiter = nil
+                return .delivered(waiter)
+            }
+            if bufferedCount < capacity {
+                pushLocked(envelope)
+                return .delivered(nil)
+            }
+            return .needWait
+        }
+        if case .delivered(let waiter) = fast {
+            waiter?.resume(returning: envelope)
+            return
+        }
+
+        let waiterID = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                enum SlowPath {
+                    case resumeNow(CheckedContinuation<DroneEnvelope?, Never>?)
+                    case suspended
+                }
+                let result: SlowPath = lock.withLock {
+                    if closed || Task.isCancelled {
+                        return .resumeNow(nil)
+                    }
+                    if let waiter = consumerWaiter {
+                        consumerWaiter = nil
+                        return .resumeNow(waiter)
+                    }
+                    if bufferedCount < capacity {
+                        pushLocked(envelope)
+                        return .resumeNow(nil)
+                    }
+                    producerWaiters.append((waiterID, envelope, continuation))
+                    return .suspended
+                }
+                if case .resumeNow(let consumerWaiter) = result {
+                    consumerWaiter?.resume(returning: envelope)
+                    continuation.resume()
+                }
+            }
+        } onCancel: {
+            let cancelled: CheckedContinuation<Void, Never>? = lock.withLock {
+                guard let index = producerWaiters.firstIndex(where: { $0.id == waiterID }) else {
+                    return nil
+                }
+                return producerWaiters.remove(at: index).continuation
+            }
+            cancelled?.resume()
+        }
+    }
+
+    func close() {
+        let (task, consumer, producers): (
+            Task<Void, Never>?,
+            CheckedContinuation<DroneEnvelope?, Never>?,
+            [CheckedContinuation<Void, Never>]
+        ) = lock.withLock {
+            guard !closed else { return (nil, nil, []) }
+            closed = true
+            let task = consumerTask
+            consumerTask = nil
+            let consumer = consumerWaiter
+            consumerWaiter = nil
+            let producers = producerWaiters.map(\.continuation)
+            producerWaiters.removeAll()
+            ring = [DroneEnvelope?](repeating: nil, count: capacity)
+            head = 0
+            bufferedCount = 0
+            return (task, consumer, producers)
+        }
+        task?.cancel()
+        consumer?.resume(returning: nil)
+        for producer in producers {
+            producer.resume()
+        }
+    }
+
+    private func dequeue() async -> DroneEnvelope? {
+        let immediate: (envelope: DroneEnvelope?, wokenProducer: CheckedContinuation<Void, Never>?, isClosed: Bool) =
+            lock.withLock {
+                if bufferedCount > 0 {
+                    let item = popLocked()
+                    var woken: CheckedContinuation<Void, Never>?
+                    if !producerWaiters.isEmpty {
+                        let next = producerWaiters.removeFirst()
+                        pushLocked(next.envelope)
+                        woken = next.continuation
+                    }
+                    return (item, woken, false)
+                }
+                return (nil, nil, closed)
+            }
+        immediate.wokenProducer?.resume()
+        if let envelope = immediate.envelope {
+            return envelope
+        }
+        if immediate.isClosed {
+            return nil
+        }
+        return await withCheckedContinuation { continuation in
+            let fallback: (result: DroneEnvelope??, wokenProducer: CheckedContinuation<Void, Never>?) =
+                lock.withLock {
+                    if bufferedCount > 0 {
+                        let item = popLocked()
+                        var woken: CheckedContinuation<Void, Never>?
+                        if !producerWaiters.isEmpty {
+                            let next = producerWaiters.removeFirst()
+                            pushLocked(next.envelope)
+                            woken = next.continuation
+                        }
+                        return (.some(item), woken)
+                    }
+                    if closed {
+                        return (.some(nil), nil)
+                    }
+                    consumerWaiter = continuation
+                    return (.none, nil)
+                }
+            fallback.wokenProducer?.resume()
+            if case .some(let value) = fallback.result {
+                continuation.resume(returning: value)
+            }
+        }
+    }
+
+    private func pushLocked(_ envelope: DroneEnvelope) {
+        let index = (head + bufferedCount) % capacity
+        ring[index] = envelope
+        bufferedCount += 1
+    }
+
+    private func popLocked() -> DroneEnvelope {
+        let item = ring[head]!
+        ring[head] = nil
+        head = (head + 1) % capacity
+        bufferedCount -= 1
+        return item
+    }
+}
+
+/// Lock-protected pending RPC table guaranteeing exactly-once continuation
+/// resumption, bounded timeouts, and synchronous cancellation cleanup with
+/// zero locks held across `await` or `resume`.
+private final class PendingTerminalRequestTable: @unchecked Sendable {
+    enum RegistrationResult {
+        case registered
+        case cancelled
+        case disconnected
+    }
+
+    private struct Entry {
+        let continuation: CheckedContinuation<DroneEnvelope, any Error>
+        var timeoutTask: Task<Void, Never>?
+    }
+
+    private let lock = NSLock()
+    private var closed = false
+    private var entries: [UUID: Entry] = [:]
+
+    var count: Int { lock.withLock { entries.count } }
+
+    func register(
+        requestID: UUID,
+        continuation: CheckedContinuation<DroneEnvelope, any Error>
+    ) -> RegistrationResult {
+        lock.withLock {
+            if closed { return .disconnected }
+            if Task.isCancelled { return .cancelled }
+            entries[requestID] = Entry(continuation: continuation)
+            return .registered
+        }
+    }
+
+    func attachTimeout(_ task: Task<Void, Never>, for requestID: UUID) {
+        let shouldCancel: Bool = lock.withLock {
+            guard var entry = entries[requestID] else { return true }
+            entry.timeoutTask = task
+            entries[requestID] = entry
+            return false
+        }
+        if shouldCancel {
+            task.cancel()
+        }
+    }
+
+    func resolve(requestID: UUID, envelope: DroneEnvelope) {
+        let entry: Entry? = lock.withLock { entries.removeValue(forKey: requestID) }
+        guard let entry else { return }
+        entry.timeoutTask?.cancel()
+        entry.continuation.resume(returning: envelope)
+    }
+
+    func fail(requestID: UUID, error: any Error) {
+        let entry: Entry? = lock.withLock { entries.removeValue(forKey: requestID) }
+        guard let entry else { return }
+        entry.timeoutTask?.cancel()
+        entry.continuation.resume(throwing: error)
+    }
+
+    func failAll(error: any Error) {
+        let dropped: [Entry] = lock.withLock {
+            closed = true
+            let all = Array(entries.values)
+            entries.removeAll()
+            return all
+        }
+        for entry in dropped {
+            entry.timeoutTask?.cancel()
+            entry.continuation.resume(throwing: error)
+        }
+    }
+}
+
+/// Lock-protected registry of active `DroneToolTransport` streams, supporting
+/// synchronous `onTermination` cancellation cleanup and dual-key routing for
+/// `.toolAttach` (`attachRequestID` for `.toolAttached` and `originalRequestID`
+/// for replayed `.toolOutput` / `.toolCompletion`).
+private final class ToolRequestRegistry: @unchecked Sendable {
+    private struct Entry {
+        let id: UUID
+        let primaryKey: UUID
+        let secondaryKey: UUID?
+        let continuation: AsyncThrowingStream<DroneEnvelope, any Error>.Continuation
+    }
+
+    private let lock = NSLock()
+    private var closed = false
+    private var entriesByKey: [UUID: Entry] = [:]
+
+    var count: Int {
+        lock.withLock { Set(entriesByKey.values.map(\.id)).count }
+    }
+
+    func register(
+        entryID: UUID,
+        requestID: UUID,
+        secondaryRequestID: UUID?,
+        continuation: AsyncThrowingStream<DroneEnvelope, any Error>.Continuation
+    ) -> Bool {
+        lock.withLock {
+            guard !closed else { return false }
+            let entry = Entry(
+                id: entryID,
+                primaryKey: requestID,
+                secondaryKey: secondaryRequestID,
+                continuation: continuation
+            )
+            entriesByKey[requestID] = entry
+            if let secondaryRequestID {
+                entriesByKey[secondaryRequestID] = entry
+            }
+            return true
+        }
+    }
+
+    func unregister(entryID: UUID, requestID: UUID, secondaryRequestID: UUID?) {
+        lock.withLock {
+            if entriesByKey[requestID]?.id == entryID {
+                entriesByKey.removeValue(forKey: requestID)
+            }
+            if let secondaryRequestID, entriesByKey[secondaryRequestID]?.id == entryID {
+                entriesByKey.removeValue(forKey: secondaryRequestID)
+            }
+        }
+    }
+
+    func deliver(
+        _ envelope: DroneEnvelope,
+        for requestID: UUID,
+        finishAfterDelivery: Bool
+    ) -> Bool {
+        let matched: Entry? = lock.withLock {
+            guard let entry = entriesByKey[requestID] else { return nil }
+            if finishAfterDelivery {
+                if entriesByKey[entry.primaryKey]?.id == entry.id {
+                    entriesByKey.removeValue(forKey: entry.primaryKey)
+                }
+                if let secondary = entry.secondaryKey, entriesByKey[secondary]?.id == entry.id {
+                    entriesByKey.removeValue(forKey: secondary)
+                }
+            }
+            return entry
+        }
+        guard let matched else { return false }
+        matched.continuation.yield(envelope)
+        if finishAfterDelivery {
+            matched.continuation.finish()
+        }
+        return true
+    }
+
+    func failAll(error: any Error) {
+        let uniqueEntries: [Entry] = lock.withLock {
+            closed = true
+            var seen = Set<UUID>()
+            var result: [Entry] = []
+            for entry in entriesByKey.values where seen.insert(entry.id).inserted {
+                result.append(entry)
+            }
+            entriesByKey.removeAll()
+            return result
+        }
+        for entry in uniqueEntries {
+            entry.continuation.finish(throwing: error)
         }
     }
 }

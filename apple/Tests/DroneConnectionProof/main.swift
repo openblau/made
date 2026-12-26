@@ -43,16 +43,19 @@ enum DroneConnectionProof {
             return try await factory.connect(request)
         }
         await wait { server.acceptedCount == 3 }
-        // An early failure has a connection ID and cannot fail the stalled peer.
-        storage.failIdentityRead = true
+        // `begin()` caches localKey across outbound connections (single identity read).
+        precondition(storage.identityReadCount == 1, "localKey was not cached in begin(): \(storage.identityReadCount) reads")
+        // An early storage failure in `begin()` has a connection ID and cannot fail the stalled peer.
         var failingRequest = request
-        failingRequest.droneID = UUID()
+        let failingPeer = UUID()
+        failingRequest.droneID = failingPeer
+        storage.failSecondPairingReadForAccount = pairings.account(for: DronePeerID(rawValue: failingPeer))
         do {
             _ = try await factory.connect(failingRequest)
-            fatalError("failing identity unexpectedly connected")
+            fatalError("failing pairing read unexpectedly connected")
         } catch DroneTransportError.remoteRejected {}
         precondition(!retainedCompleted, "one peer's failure ended another peer's attempt")
-        storage.failIdentityRead = false
+        storage.failSecondPairingReadForAccount = nil
         try await factory.revoke(droneID: peer)
         do {
             _ = try await retained.value
@@ -101,15 +104,21 @@ private final class StalledServer: @unchecked Sendable {
 private final class MemoryStorage: PairingSecretStoring, @unchecked Sendable {
     private let lock = NSLock()
     private var values: [String: Data] = [:]
-    private var failRead = false
-    var failIdentityRead: Bool {
-        get { lock.withLock { failRead } }
-        set { lock.withLock { failRead = newValue } }
+    private var readCounts: [String: Int] = [:]
+    private var failAccount: String?
+    var identityReadCount: Int {
+        lock.withLock { readCounts["app.blau.drone.identity.controller", default: 0] }
+    }
+    var failSecondPairingReadForAccount: String? {
+        get { lock.withLock { failAccount } }
+        set { lock.withLock { failAccount = newValue } }
     }
     func read(account: String) throws -> Data? {
         try lock.withLock {
-            if failRead && account == "app.blau.drone.identity.controller" {
-                throw DronePairingError.invalidIdentity
+            let count = readCounts[account, default: 0] + 1
+            readCounts[account] = count
+            if let failAccount, account == failAccount, count >= 2 {
+                throw DronePairingError.invalidPublicKey
             }
             return values[account]
         }

@@ -169,6 +169,9 @@ struct DroneJobToolProof {
         try await verifyUnaryReadCompactEditIdempotencyAndWorkspaceHardening(
             root: root, workspaceID: workspaceID, droneID: droneID
         )
+        try await verifyToolsV2ZeroHoldbackCursorAndHarvest(
+            root: root, workspaceID: workspaceID, droneID: droneID
+        )
         var gapLimits = DroneJobEngineLimits()
         gapLimits.maximumHistoryEvents = 3
         let gapJobs = try DroneJobEngine(
@@ -504,6 +507,111 @@ struct DroneJobToolProof {
         )
         let didShutDown = await jobs.shutdown()
         precondition(didShutDown)
+    }
+
+    private static func verifyToolsV2ZeroHoldbackCursorAndHarvest(
+        root: URL,
+        workspaceID: UUID,
+        droneID: UUID
+    ) async throws {
+        let ws = root.appendingPathComponent("v2-workspace", isDirectory: true)
+        let staging = root.appendingPathComponent("v2-harvest-staging", isDirectory: true)
+        try FileManager.default.createDirectory(at: ws, withIntermediateDirectories: true)
+        let registry = try DroneWorkspaceRegistry(workspaces: [workspaceID: ws])
+        var limits = DroneJobEngineLimits()
+        limits.maximumHistoryEvents = 10
+        let harvestManager = DroneHarvestManager(stagingRoot: staging)
+        let jobs = try DroneJobEngine(
+            stateURL: root.appendingPathComponent("v2-state", isDirectory: true),
+            workspaces: registry,
+            limits: limits,
+            harvestManager: harvestManager
+        )
+        let tools = DroneJobToolEngine(jobs: jobs, harvestManager: harvestManager)
+        let controller = UUID()
+
+        // 1. Zero-holdback NDJSON flush + rusage + harvest end-to-end under tools.v2.
+        let reqID = UUID()
+        let v2Stream = try await tools.run(
+            DroneToolProcessRequest(
+                executable: "sh",
+                arguments: ["-c", """
+                printf '{"line":1}\\n'
+                ticks=0
+                while [ ! -f .release-v2 ] && [ "$ticks" -lt 250 ]; do /bin/sleep 0.02; ticks=$((ticks + 1)); done
+                printf 'harvest-payload\\n' > artifact.txt
+                printf '{"line":2}\\n'
+                """],
+                harvest: DroneHarvestSpec(patterns: ["artifact.txt"])
+            ),
+            context: proofContext(
+                workspaceID: workspaceID, droneID: droneID, controller: controller,
+                requestID: reqID, idempotencyKey: "proof-v2-zero-holdback-01"
+            ),
+            protocolVersion: .v2
+        )
+        var it = v2Stream.makeAsyncIterator()
+        guard case .output(let first)? = try await it.next() else {
+            fatalError("v2 zero-holdback first line missing")
+        }
+        precondition(String(decoding: first.data, as: UTF8.self) == "{\"line\":1}\n")
+        try Data("ok".utf8).write(to: ws.appendingPathComponent(".release-v2"))
+        var completion: DroneToolCompletionBody?
+        while let event = try await it.next() {
+            if case .completed(let body) = event { completion = body }
+        }
+        guard let completion, let artifact = completion.harvestArtifact else {
+            fatalError("v2 completion or harvestArtifact missing")
+        }
+        precondition(completion.status == .succeeded && (completion.rusage?.peakRssBytes ?? 0) > 0)
+        precondition(completion.standardOutputTruncated == false && completion.standardErrorTruncated == false)
+        let readArchive = try await tools.read(
+            DroneToolReadRequest(path: artifact.archivePath, maxBytes: DroneLimits.maxToolReadBytes),
+            context: proofContext(
+                workspaceID: workspaceID, droneID: droneID, controller: controller,
+                idempotencyKey: "proof-v2-harvest-read-001"
+            )
+        )
+        precondition(readArchive.data.count == artifact.byteCount && !readArchive.truncated)
+
+        // 2. Offset-indexed cursor replay beyond 10-event RAM window directly from `.events.bin`.
+        let spillReqID = UUID()
+        let spillEvents = try await collectToolEvents(tools.run(
+            DroneToolProcessRequest(
+                executable: "sh",
+                arguments: ["-c", "i=0; while [ $i -lt 25 ]; do printf 'chunk-%02d\\n' $i; /bin/sleep 0.005; i=$((i+1)); done"]
+            ),
+            context: proofContext(
+                workspaceID: workspaceID, droneID: droneID, controller: controller,
+                requestID: spillReqID, idempotencyKey: "proof-v2-spill-cursor-001"
+            ),
+            protocolVersion: .v2
+        ))
+        let spillOutputs: [DroneToolOutputBody] = spillEvents.compactMap {
+            if case .output(let body) = $0 { return body }
+            return nil
+        }
+        precondition(spillOutputs.count > 12)
+        let attachReplay = try await tools.attach(
+            DroneToolAttachBody(
+                originalRequestID: spillReqID,
+                nextSequence: 2,
+                offsets: DroneToolStreamOffsets(standardOutput: spillOutputs[2].offset)
+            ),
+            context: proofContext(
+                workspaceID: workspaceID, droneID: droneID, controller: controller,
+                idempotencyKey: "proof-v2-spill-attach-001"
+            ),
+            protocolVersion: .v2
+        )
+        precondition(attachReplay.attached?.resynced == false)
+        let replayedOutputs: [DroneToolOutputBody] = try await collectToolEvents(attachReplay.events).compactMap {
+            if case .output(let body) = $0 { return body }
+            return nil
+        }
+        precondition(replayedOutputs == Array(spillOutputs[2...]))
+        let shutDown = await jobs.shutdown()
+        precondition(shutDown)
     }
 }
 

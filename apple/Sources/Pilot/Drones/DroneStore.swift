@@ -460,10 +460,6 @@ final class DroneStore {
             autoEnroll: autoEnroll,
             date: date,
             onUpdate: { [weak self] id in self?.publish(id) },
-            onEnvelope: { [weak self] id, envelope in
-                guard let client = self?.terminalClients[id] else { return }
-                Task { await client.handle(envelope) }
-            },
             onMachineHeartbeat: { [weak self] id, heartbeat, timestamp in
                 self?.handleMachineHeartbeat(id: id, heartbeat: heartbeat, at: timestamp)
             },
@@ -503,12 +499,17 @@ final class DroneStore {
             if terminalClients[id] == nil || generationChanged, let connection = supervisor.connection {
                 let previous = terminalClients.removeValue(forKey: id)
                 Task { await previous?.closeRequests() }
-                terminalClients[id] = DroneRemoteTerminalClient(
+                let client = DroneRemoteTerminalClient(
                     droneID: id, controllerID: controllerID, connection: connection
                 )
+                terminalClients[id] = client
+                supervisor.setDirectEnvelopeConsumer(forGeneration: supervisor.currentGeneration) { envelope in
+                    await client.enqueue(envelope)
+                }
             }
             handleDroneConnected(id: id, peer: peer, supervisor: supervisor)
         case .offline, .unauthorized, .incompatible, .busy, .pairing, .connecting, .forgetting:
+            supervisor.clearDirectEnvelopeConsumer(forGeneration: supervisor.currentGeneration)
             let client = terminalClients.removeValue(forKey: id)
             Task { await client?.closeRequests() }
             if previousState?.isConnected == true {

@@ -565,6 +565,7 @@ targets:
           - "DroneFleetScheduler.swift"
           - "DroneGitBundleSync.swift"
           - "DroneLANTransport.swift"
+          - "DroneLANTransportIO.swift"
           - "DroneTransportRoute.swift"
           - "DronePTY.swift"
           - "DronePairing.swift"
@@ -582,6 +583,7 @@ targets:
           - "SecureChannel/ActiveConnection.swift"
           - "SecureChannel/ReliableMessenger.swift"
           - "SecureChannel/SecureChannelCore.swift"
+          - "SecureChannel/SecureChannelEngine.swift"
           - "SecureChannel/SecureChannelDeadline.swift"
           - "SecureChannel/SecureChannelResponder.swift"
           - "SecureChannel/SignalingClient.swift"
@@ -714,6 +716,7 @@ targets:
       - Sources/Shared/DroneSecureChannel.swift
       - Sources/Shared/DronePairing.swift
       - Sources/Shared/DroneLANTransport.swift
+      - Sources/Shared/DroneLANTransportIO.swift
       - Sources/Shared/DroneTransportRoute.swift
       - Sources/Shared/DroneTerminal.swift
       - Sources/Shared/DroneTmux.swift
@@ -790,6 +793,7 @@ targets:
       - Sources/Shared/DroneSecureChannel.swift
       - Sources/Shared/DronePairing.swift
       - Sources/Shared/DroneLANTransport.swift
+      - Sources/Shared/DroneLANTransportIO.swift
       - Sources/Shared/DroneTransportRoute.swift
       - Sources/Shared/DroneTerminal.swift
       - Sources/Shared/DroneTmux.swift

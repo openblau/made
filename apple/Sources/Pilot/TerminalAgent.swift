@@ -379,4 +379,10 @@ enum TerminalAgent: String, CaseIterable, Sendable {
 struct LiveTerminalAgent: Equatable, Sendable {
     let agent: TerminalAgent
     let activity: TerminalProcessActivity
+
+    static func detect(under shellPID: pid_t, cursorVisible: Bool, contents: @autoclosure () -> String?) -> Self? {
+        guard let agent = TerminalAgent.started(under: shellPID) else { return nil }
+        let viewport = agent.needsVisibleTerminalContentsForActivity ? contents() : nil
+        return Self(agent: agent, activity: agent.activity(cursorVisible: cursorVisible, visibleTerminalContents: viewport))
+    }
 }

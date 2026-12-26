@@ -160,6 +160,10 @@ enum DroneWorkerProof {
             return
         }
 
+        try await verifyInboundDispatchAndDetachedToolCancel(
+            controller: controller, connectionID: connectionID, controllerID: controllerID,
+            service: service, observed: observed
+        )
         try await verifyWorkerAgentCycle(
             controller: controller,
             connectionID: connectionID,

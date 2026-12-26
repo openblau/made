@@ -265,6 +265,16 @@ enum PersistentTerminalSession {
         runtimeCache.snapshot(for: runtimeCacheKey)?[sessionName]
     }
 
+    /// A routed command runs on its Drone, but the agent in the local
+    /// shell still works here. Include sessions in other workspaces too.
+    static func workingAgentCount() -> Int {
+        guard let runtimes = runtimeCache.snapshot(for: runtimeCacheKey) else { return 0 }
+        return runtimes.count { name, runtime in
+            LiveTerminalAgent.detect(under: runtime.shellPID, cursorVisible: runtime.cursorVisible,
+                                     contents: visibleContents(sessionName: name))?.activity == .running
+        }
+    }
+
     /// Whether a fresh batched runtime snapshot exists right now. `false`
     /// means "unknown", not "no panes": the snapshot has aged out (Pilot sat
     /// inactive past the cache TTL, or tmux is stalled) and this read has
@@ -828,20 +838,9 @@ final class Pane {
     func liveShellAgentStatus() -> LiveTerminalAgent? {
         guard kind == .terminal,
               let runtime = terminalSession.runtimeSnapshot(),
-              let shellPID = runtime.shellPID,
-              let agent = TerminalAgent.started(under: shellPID) else { return nil }
-        let contents: String? = if agent.needsVisibleTerminalContentsForActivity {
-            terminalSession.visibleContents()
-        } else {
-            nil
-        }
-        return LiveTerminalAgent(
-            agent: agent,
-            activity: agent.activity(
-                cursorVisible: runtime.cursorVisible,
-                visibleTerminalContents: contents
-            )
-        )
+              let shellPID = runtime.shellPID else { return nil }
+        return LiveTerminalAgent.detect(under: shellPID, cursorVisible: runtime.cursorVisible,
+                                        contents: terminalSession.visibleContents())
     }
 
     /// Captures, without stopping, this pane's runtime while the model is live.

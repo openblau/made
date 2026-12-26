@@ -18,11 +18,12 @@ final class SecureChannelTests: XCTestCase {
         let initiatorStatic = Curve25519.KeyAgreement.PrivateKey()
         let responderStatic = Curve25519.KeyAgreement.PrivateKey()
 
-        let (initiatorState, msg1) = try NoiseIK.Initiator.start(
+        let started = try NoiseIK.Initiator.start(
             staticKey: initiatorStatic,
             responderStatic: responderStatic.publicKey,
             payload: Data("hello".utf8)
         )
+        let msg1 = started.message
 
         let responder = try NoiseIK.Responder.receive(
             staticKey: responderStatic,
@@ -37,7 +38,7 @@ final class SecureChannelTests: XCTestCase {
         )
 
         let (responderKeys, msg2) = try responder.respond(payload: Data("world".utf8))
-        let (initiatorKeys, responderPayload) = try initiatorState.receive(msg2)
+        let (initiatorKeys, responderPayload) = try started.receive(msg2)
         XCTAssertEqual(responderPayload, Data("world".utf8))
 
         // Both sides MUST agree on both directional keys + base nonces.
@@ -111,20 +112,21 @@ final class SecureChannelTests: XCTestCase {
         let wrongResponder = Curve25519.KeyAgreement.PrivateKey()
 
         // Initiator addresses the WRONG responder public key.
-        let (_, msg1) = try NoiseIK.Initiator.start(
+        let msg1 = try NoiseIK.Initiator.start(
             staticKey: initiatorStatic,
             responderStatic: wrongResponder.publicKey
-        )
+        ).message
 
         // The real responder (different static key) can't open msg1: DH(e,s)
         // differs, so the AEAD key differs and the open fails.
-        XCTAssertThrowsError(
-            try NoiseIK.Responder.receive(
+        do {
+            _ = try NoiseIK.Responder.receive(
                 staticKey: realResponder,
                 message: msg1,
                 expectedInitiator: initiatorStatic.publicKey
             )
-        ) { error in
+            XCTFail("Expected wrong responder static key to fail decryption")
+        } catch {
             XCTAssertEqual(error as? NoiseIK.HandshakeError, .decryptFailed)
         }
     }
@@ -138,19 +140,21 @@ final class SecureChannelTests: XCTestCase {
         let responderA = Curve25519.KeyAgreement.PrivateKey()
         let responderB = Curve25519.KeyAgreement.PrivateKey()
 
-        let (initiatorState, msg1) = try NoiseIK.Initiator.start(
+        let started = try NoiseIK.Initiator.start(
             staticKey: initiatorStatic,
             responderStatic: responderA.publicKey
         )
+        let msg1 = started.message
         // responderB happens to also receive msg1 — but it was sealed to A, so
         // it cannot even open it.
-        XCTAssertThrowsError(
-            try NoiseIK.Responder.receive(
+        do {
+            _ = try NoiseIK.Responder.receive(
                 staticKey: responderB,
                 message: msg1,
                 expectedInitiator: initiatorStatic.publicKey
             )
-        )
+            XCTFail("Expected responderB to fail opening msg1 sealed to responderA")
+        } catch {}
         // And the legitimate A completes fine (control).
         let respA = try NoiseIK.Responder.receive(
             staticKey: responderA,
@@ -158,25 +162,26 @@ final class SecureChannelTests: XCTestCase {
             expectedInitiator: initiatorStatic.publicKey
         )
         let (_, msg2) = try respA.respond()
-        XCTAssertNoThrow(try initiatorState.receive(msg2))
+        _ = try started.receive(msg2)
     }
 
     func testResponderRejectsUnpinnedInitiatorBeforeReleasingKeys() throws {
         let pairedInitiator = Curve25519.KeyAgreement.PrivateKey()
         let attacker = Curve25519.KeyAgreement.PrivateKey()
         let responder = Curve25519.KeyAgreement.PrivateKey()
-        let (_, attackerMessage) = try NoiseIK.Initiator.start(
+        let attackerMessage = try NoiseIK.Initiator.start(
             staticKey: attacker,
             responderStatic: responder.publicKey
-        )
+        ).message
 
-        XCTAssertThrowsError(
-            try NoiseIK.Responder.receive(
+        do {
+            _ = try NoiseIK.Responder.receive(
                 staticKey: responder,
                 message: attackerMessage,
                 expectedInitiator: pairedInitiator.publicKey
             )
-        ) { error in
+            XCTFail("Expected unpinned initiator to be rejected")
+        } catch {
             XCTAssertEqual(error as? NoiseIK.HandshakeError, .unauthorizedPeer)
         }
     }
@@ -283,6 +288,39 @@ final class SecureChannelTests: XCTestCase {
         XCTAssertEqual(n1.count, 12)
         // Low byte should be base ^ 1.
         XCTAssertEqual(n1[11], base[11] ^ 0x01)
+
+        // Stack BaseNonce matches Data nonce bytes and handles sliced packets with non-zero startIndex.
+        let stackNonce = PacketCodec.BaseNonce(base)
+        XCTAssertEqual(stackNonce.nonceBytes(counter: 0), n0)
+        XCTAssertEqual(stackNonce.nonceBytes(counter: 1), n1)
+        XCTAssertEqual(
+            stackNonce.nonceBytes(counter: UInt64.max),
+            PacketCodec.nonce(baseNonce: base, counter: UInt64.max)
+        )
+    }
+
+    func testZeroCopyOpenParsedHandlesNonZeroSliceStartIndex() throws {
+        let keys = try completeHandshake().initiator
+        let packet = try PacketCodec.seal(
+            type: .reliableControl,
+            counter: 42,
+            plaintext: Data("zero-copy-slice".utf8),
+            key: keys.initiatorToResponderKey,
+            baseNonce: PacketCodec.BaseNonce(keys.initiatorToResponderBaseNonce)
+        )
+        var padded = Data([0xDE, 0xAD, 0xBE, 0xEF])
+        padded.append(packet)
+        let slice = padded[4...]
+        let header = try PacketCodec.parseHeader(slice)
+        XCTAssertEqual(header.type, .reliableControl)
+        XCTAssertEqual(header.counter, 42)
+        let opened = try PacketCodec.openParsed(
+            slice,
+            counter: header.counter,
+            key: keys.initiatorToResponderKey,
+            baseNonce: PacketCodec.BaseNonce(keys.initiatorToResponderBaseNonce)
+        )
+        XCTAssertEqual(opened, Data("zero-copy-slice".utf8))
     }
 
     // MARK: - Replay window
@@ -318,13 +356,76 @@ final class SecureChannelTests: XCTestCase {
         XCTAssertFalse(window.accept(512))
     }
 
-    func testReplayWindowHandlesCounterRollover() {
-        var window = ReplayWindow(size: 16)
+    func testReplayWindowHandlesCounterRolloverInWrappingSerialMode() {
+        var window = ReplayWindow(size: 16, mode: .wrappingSerial)
         XCTAssertTrue(window.accept(UInt64.max - 1))
         XCTAssertTrue(window.accept(UInt64.max))
         XCTAssertTrue(window.accept(0))
         XCTAssertTrue(window.accept(1))
         XCTAssertFalse(window.accept(UInt64.max))
+    }
+
+    func testReplayWindowMonotonicAEADRejectsRolloverAndFreshWindowUnderflow() {
+        var rolloverWindow = ReplayWindow(size: 16, mode: .monotonicAEAD)
+        XCTAssertTrue(rolloverWindow.accept(UInt64.max - 1))
+        XCTAssertTrue(rolloverWindow.accept(UInt64.max))
+        XCTAssertFalse(rolloverWindow.canAccept(0))
+        XCTAssertFalse(rolloverWindow.accept(0))
+        XCTAssertFalse(rolloverWindow.canAccept(1))
+        XCTAssertFalse(rolloverWindow.accept(1))
+        XCTAssertFalse(rolloverWindow.contains(0))
+
+        // Fresh window (`high < size`) must reject `[UInt64.max - size + 1 ... UInt64.max]`.
+        var fresh = ReplayWindow(size: 16, mode: .monotonicAEAD)
+        XCTAssertTrue(fresh.accept(0))
+        for underflowCounter in (UInt64.max - 16 + 1)...UInt64.max {
+            XCTAssertFalse(fresh.canAccept(underflowCounter))
+            XCTAssertFalse(fresh.accept(underflowCounter))
+            XCTAssertFalse(fresh.contains(underflowCounter))
+        }
+        XCTAssertTrue(fresh.accept(5))
+        for underflowCounter in (UInt64.max - 16 + 1)...UInt64.max {
+            XCTAssertFalse(fresh.canAccept(underflowCounter))
+            XCTAssertFalse(fresh.accept(underflowCounter))
+        }
+        XCTAssertTrue(fresh.accept(3))
+        XCTAssertFalse(fresh.accept(3))
+        XCTAssertTrue(fresh.contains(3))
+    }
+
+    func testSecureChannelSendCounterFailsClosedBeforeWrap() {
+        var counter: UInt64 = SecureChannelEngine.maxSendCounter - 1
+        XCTAssertEqual(SecureChannelEngine.nextSendCounter(&counter), SecureChannelEngine.maxSendCounter - 1)
+        XCTAssertEqual(counter, SecureChannelEngine.maxSendCounter)
+        XCTAssertNil(SecureChannelEngine.nextSendCounter(&counter))
+        XCTAssertEqual(counter, SecureChannelEngine.maxSendCounter)
+    }
+
+    func testDualStackLocalBindEndpointMatchesPeerAddressFamily() throws {
+        let port = try XCTUnwrap(NWEndpoint.Port(rawValue: 41_234))
+        XCTAssertEqual(
+            SecureChannelEngine.localBindEndpoint(forPeerIP: "127.0.0.1", localPort: port),
+            .hostPort(host: .ipv4(.any), port: port)
+        )
+        XCTAssertEqual(
+            SecureChannelEngine.localBindEndpoint(forPeerIP: "::1", localPort: port),
+            .hostPort(host: .ipv6(.any), port: port)
+        )
+        XCTAssertEqual(
+            SecureChannelEngine.localBindEndpoint(forPeerIP: "[fd7a:115c:a1e0::1]", localPort: port),
+            .hostPort(host: .ipv6(.any), port: port)
+        )
+        XCTAssertNil(SecureChannelEngine.localBindEndpoint(forPeerIP: "peer.example.com", localPort: port))
+    }
+
+    func testHandshakeRetryScheduleDefaultsToExponentialBackoff() {
+        let schedule = HandshakeRetrySchedule()
+        XCTAssertEqual(schedule.delays, [.milliseconds(50), .milliseconds(100), .milliseconds(250), .milliseconds(500)])
+        XCTAssertEqual(schedule.delay(forRetry: 0), .milliseconds(50))
+        XCTAssertEqual(schedule.delay(forRetry: 1), .milliseconds(100))
+        XCTAssertEqual(schedule.delay(forRetry: 2), .milliseconds(250))
+        XCTAssertEqual(schedule.delay(forRetry: 3), .milliseconds(500))
+        XCTAssertEqual(schedule.delay(forRetry: 10), .milliseconds(500))
     }
 
     func testReplayWindowTracksBitsAcrossSkipsAndEvictions() {
@@ -347,7 +448,7 @@ final class SecureChannelTests: XCTestCase {
     }
 
     func testReplayWindowRetainsOutOfOrderCountersAcrossNonPowerOfTwoRollover() {
-        var window = ReplayWindow(size: 10)
+        var window = ReplayWindow(size: 10, mode: .wrappingSerial)
         XCTAssertTrue(window.accept(UInt64.max - 5))
         XCTAssertTrue(window.accept(UInt64.max))
         XCTAssertTrue(window.accept(0))
@@ -392,9 +493,9 @@ final class SecureChannelTests: XCTestCase {
 
     // MARK: - Reliable delivery / ACK bookkeeping
 
-    func testReliableMessengerAckClearsInFlight() {
+    func testReliableMessengerAckClearsInFlight() throws {
         var sender = ReliableMessenger()
-        let m = sender.enqueue(Data("ctrl".utf8), now: 0)
+        let m = try XCTUnwrap(sender.enqueue(Data("ctrl".utf8), now: 0))
         XCTAssertTrue(sender.isOutstanding(m.id))
         XCTAssertEqual(sender.outstandingCount, 1)
 
@@ -406,72 +507,79 @@ final class SecureChannelTests: XCTestCase {
         XCTAssertFalse(sender.acknowledge(m.id))
     }
 
-    func testReliableMessengerRetransmitsWithBackoffUntilAcked() {
+    func testReliableMessengerRetransmitsWithBackoffUntilAcked() throws {
         var sender = ReliableMessenger(maxAttempts: 8, baseBackoff: 1.0, maxBackoff: 100)
-        let m = sender.enqueue(Data("ctrl".utf8), now: 0)
+        let m = try XCTUnwrap(sender.enqueue(Data("ctrl".utf8), now: 0))
 
-        // First send is due immediately.
-        guard case .send(let first) = sender.due(now: 0) else {
-            return XCTFail("expected initial send")
-        }
-        XCTAssertEqual(first.map(\.id), [m.id])
+        // First send is due immediately and reports exact next wakeup deadline.
+        let first = sender.due(now: 0)
+        XCTAssertEqual(first.toSend.map(\.id), [m.id])
+        XCTAssertTrue(first.abandoned.isEmpty)
+        XCTAssertEqual(try XCTUnwrap(first.nextDeadline), 1.0, accuracy: 0.0001)
 
         // Nothing due before the first backoff (1.0s) elapses.
-        guard case .waitUntil(let t) = sender.due(now: 0.5) else {
-            return XCTFail("expected waitUntil")
-        }
-        XCTAssertEqual(t, 1.0, accuracy: 0.0001)
+        let waiting = sender.due(now: 0.5)
+        XCTAssertTrue(waiting.toSend.isEmpty)
+        XCTAssertEqual(try XCTUnwrap(waiting.nextDeadline), 1.0, accuracy: 0.0001)
 
         // At 1.0s a retransmit fires; next backoff doubles to 2.0s.
-        guard case .send(let second) = sender.due(now: 1.0) else {
-            return XCTFail("expected retransmit")
-        }
-        XCTAssertEqual(second.map(\.id), [m.id])
-        guard case .waitUntil(let t2) = sender.due(now: 1.5) else {
-            return XCTFail("expected waitUntil after retransmit")
-        }
-        XCTAssertEqual(t2, 3.0, accuracy: 0.0001)  // 1.0 + 2.0
+        let second = sender.due(now: 1.0)
+        XCTAssertEqual(second.toSend.map(\.id), [m.id])
+        XCTAssertEqual(try XCTUnwrap(second.nextDeadline), 3.0, accuracy: 0.0001)
 
         // Once ACK'd, it goes idle.
         XCTAssertTrue(sender.acknowledge(m.id))
         XCTAssertEqual(sender.due(now: 100), .idle)
     }
 
-    func testReliableMessengerAbandonsAfterMaxAttempts() {
+    func testReliableMessengerEnforcesMaxInFlightBelowHalfAckWindow() throws {
+        var sender = ReliableMessenger(maxInFlight: 4)
+        XCTAssertLessThan(UInt64(ReliableMessenger.defaultMaxInFlight), AckTracker.defaultWindowSize / 2)
+        for index in 0..<4 {
+            XCTAssertNotNil(sender.enqueue(Data([UInt8(index)]), now: 0))
+        }
+        XCTAssertFalse(sender.canEnqueue)
+        XCTAssertNil(sender.enqueue(Data([99]), now: 0))
+    }
+
+    func testReliableMessengerAbandonsAfterMaxAttempts() throws {
         var sender = ReliableMessenger(maxAttempts: 3, baseBackoff: 1.0, maxBackoff: 100)
-        let m = sender.enqueue(Data("ctrl".utf8), now: 0)
+        let m = try XCTUnwrap(sender.enqueue(Data("ctrl".utf8), now: 0))
 
         // Drive the clock forward well past every backoff window so each call
         // fires the next attempt. After maxAttempts sends, it's abandoned.
         var now: TimeInterval = 0
+        var surfacedAbandoned: [UInt64] = []
         for _ in 0..<10 {
-            _ = sender.due(now: now)
+            let result = sender.due(now: now)
+            surfacedAbandoned.append(contentsOf: result.abandoned)
             now += 1000
         }
         XCTAssertFalse(sender.isOutstanding(m.id))
+        XCTAssertEqual(surfacedAbandoned, [m.id])
         XCTAssertTrue(sender.abandoned.contains(m.id))
         XCTAssertEqual(sender.due(now: now), .idle)
     }
 
-    func testAckTrackerDeliversOnceDedupesRetransmits() {
+    func testAckTrackerDeliversOnceDedupesRetransmitsAndSeparatesBelowWindow() {
         var tracker = AckTracker()
-        XCTAssertTrue(tracker.receive(42))   // first delivery
-        XCTAssertFalse(tracker.receive(42))  // retransmit: ack again, don't redeliver
+        XCTAssertEqual(tracker.receive(42), .accepted)   // first delivery
+        XCTAssertEqual(tracker.receive(42), .duplicate)  // retransmit: ack again, don't redeliver
         XCTAssertTrue(tracker.hasDelivered(42))
-        XCTAssertTrue(tracker.receive(43))
+        XCTAssertEqual(tracker.receive(43), .accepted)
     }
 
     func testAckTrackerUsesBoundedSlidingWindowWithReordering() {
         var tracker = AckTracker(windowSize: 64)
         for id in UInt64(0)..<10_000 {
-            XCTAssertTrue(tracker.receive(id))
+            XCTAssertEqual(tracker.receive(id), .accepted)
         }
 
         XCTAssertLessThanOrEqual(tracker.retainedCount, 64)
-        XCTAssertFalse(tracker.receive(9_999)) // recent duplicate
-        XCTAssertFalse(tracker.receive(1)) // too old to re-deliver
-        XCTAssertTrue(tracker.receive(10_002))
-        XCTAssertTrue(tracker.receive(10_001)) // bounded reordering
+        XCTAssertEqual(tracker.receive(9_999), .duplicate) // recent duplicate
+        XCTAssertEqual(tracker.receive(1), .belowWindow)   // too old: never deliver, never ACK
+        XCTAssertEqual(tracker.receive(10_002), .accepted)
+        XCTAssertEqual(tracker.receive(10_001), .accepted) // bounded reordering
     }
 
     func testAbandonedDiagnosticsAreBounded() {
@@ -488,17 +596,14 @@ final class SecureChannelTests: XCTestCase {
         XCTAssertEqual(sender.abandoned, Array(93...100))
     }
 
-    // MARK: - SecureChannelCore handshake state (#427)
+    // MARK: - SecureChannelCore off-@MainActor engine, zero blind sleep, single initial send, cache expiry
 
-    /// An initiator msg1 retry can land inside the responder's hole-punch
-    /// window because the receive loop is already running. Before #427 the
-    /// responder installed transport keys there, the `.holePunching ->
-    /// .connected` edge was silently dropped, and the responder stayed in
-    /// `.handshake` forever: later retries only re-sent msg2 and `sendText`
-    /// refused to send. Keys are now installed only in `.handshake`, so the
-    /// early msg1 is ignored and the next retry completes the channel.
+    /// Verifies that the 750ms blind hole-punch sleep is gone (responder accepts
+    /// msg1 on arrival), `sendText` transmits once (no `<1ms` double-send), and
+    /// `HandshakeResponseCache` replays msg2 before the first authenticated
+    /// packet then expires immediately on the first authenticated transport packet.
     @MainActor
-    func testHandshakeDuringHolePunchingDoesNotStrandResponder() async throws {
+    func testResponderConnectsImmediatelyWithoutBlindSleepAndExpiresHandshakeCache() async throws {
         let initiatorStatic = Curve25519.KeyAgreement.PrivateKey()
         let responderStatic = Curve25519.KeyAgreement.PrivateKey()
         let responderPort = SecureChannelCore.randomEphemeralPort()
@@ -507,8 +612,6 @@ final class SecureChannelTests: XCTestCase {
             peerPort = SecureChannelCore.randomEphemeralPort()
         }
 
-        // The test plays the initiator over a real loopback UDP socket so it
-        // controls exactly when msg1 reaches the responder.
         let peer = try LoopbackUDPPeer(localPort: peerPort)
         defer { peer.stop() }
         try await waitUntil("test peer socket ready") { peer.isReady }
@@ -542,36 +645,26 @@ final class SecureChannelTests: XCTestCase {
             )
         )
         defer { responder.disconnect() }
+        let startedAt = ContinuousClock.now
         responder.connect()
 
-        // The first hole-punch byte proves the responder's socket and receive
-        // loop are live while it is still in its 750 ms hole-punch window.
-        try await waitUntil("responder hole-punch byte") { !peer.datagrams.isEmpty }
-        let stateWhenMsg1Sent = responder.state
-        XCTAssertEqual(stateWhenMsg1Sent, .holePunching)
+        // Responder punches immediately and transitions to `.handshake` without sleeping 750ms.
+        try await waitUntil("responder enters handshake immediately") {
+            !peer.datagrams.isEmpty && responder.state == .handshake
+        }
+        XCTAssertLessThan(startedAt.duration(to: .now), .milliseconds(500))
 
-        let (initiator, msg1) = try NoiseIK.Initiator.start(
+        let startedInitiator = try NoiseIK.Initiator.start(
             staticKey: initiatorStatic,
             responderStatic: responderStatic.publicKey
         )
         var msg1Packet = PacketCodec.encodeHeader(type: .handshake, counter: 0)
-        msg1Packet.append(msg1)
+        msg1Packet.append(startedInitiator.message)
         peer.send(msg1Packet)
 
-        try await waitUntil("responder leaves hole punching") {
-            responder.state != .holePunching
-        }
-
-        // The initiator's retry timer re-sends the identical msg1 packet.
-        peer.send(msg1Packet)
-        try await waitUntil("responder connects on the retried msg1") {
+        try await waitUntil("responder connects on first msg1") {
             responder.state == .connected
         }
-
-        // The responder hands msg2 to the socket and then transitions to
-        // .connected in the same main-actor task, but the test peer records
-        // the datagram only after loopback delivery and a main-queue hop, so
-        // wait for msg2 itself rather than reading it straight after connect.
         try await waitUntil("responder msg2 reply") {
             peer.datagrams.contains { (try? PacketCodec.parse($0))?.type == .handshake }
         }
@@ -579,27 +672,64 @@ final class SecureChannelTests: XCTestCase {
             peer.datagrams
                 .compactMap { try? PacketCodec.parse($0) }
                 .first { $0.type == .handshake },
-            "responder must answer the retried msg1 with msg2"
+            "responder must answer msg1 with msg2"
         )
-        let initiatorKeys = try initiator.receive(reply.ciphertextAndTag).keys
+        let initiatorKeys = try startedInitiator.receive(reply.ciphertextAndTag).keys
 
-        // The responder is genuinely usable: it sends traffic the initiator's
-        // keys can open, instead of refusing with "Not connected".
-        // Look up the ping by type rather than by index: a late duplicate
-        // msg2 from the cached re-send path may land after `sentBefore`.
+        // Duplicate msg1 BEFORE first authenticated packet replays cached msg2.
+        let handshakeCountBeforeReplay = peer.datagrams.filter {
+            (try? PacketCodec.parse($0))?.type == .handshake
+        }.count
+        peer.send(msg1Packet)
+        try await waitUntil("cached msg2 replayed on duplicate msg1") {
+            peer.datagrams.filter { (try? PacketCodec.parse($0))?.type == .handshake }.count
+                > handshakeCountBeforeReplay
+        }
+
+        // First authenticated transport packet expires HandshakeResponseCache.
+        let sendKey = SecureChannelCore.Role.initiator.sendKey(from: initiatorKeys)
+        let blobPacket = try PacketCodec.seal(
+            type: .bestEffortBlob,
+            counter: 0,
+            plaintext: Data("auth-confirm".utf8),
+            key: sendKey.key,
+            baseNonce: sendKey.nonce
+        )
+        peer.send(blobPacket)
+        try await waitUntil("responder processes authenticated blob") {
+            responder.log.contains { $0.text.contains("best-effort blob") }
+        }
+        let handshakeCountAfterAuth = peer.datagrams.filter {
+            (try? PacketCodec.parse($0))?.type == .handshake
+        }.count
+        peer.send(msg1Packet)
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(
+            peer.datagrams.filter { (try? PacketCodec.parse($0))?.type == .handshake }.count,
+            handshakeCountAfterAuth,
+            "HandshakeResponseCache must expire on first authenticated transport packet"
+        )
+
+        // Single initial transmit (no <1ms guaranteed double-send before 250ms backoff).
         let sentBefore = peer.datagrams.count
-        func firstControlPacket() -> Data? {
-            peer.datagrams.dropFirst(sentBefore).first {
+        func controlPackets() -> [Data] {
+            peer.datagrams.dropFirst(sentBefore).filter {
                 (try? PacketCodec.parse($0))?.type == .reliableControl
             }
         }
         responder.sendText("ping")
         try await waitUntil("responder sends encrypted text") {
-            firstControlPacket() != nil
+            !controlPackets().isEmpty
         }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(
+            controlPackets().count,
+            1,
+            "sendText must transmit once before the 250ms retransmit backoff"
+        )
         let receive = SecureChannelCore.Role.initiator.receiveKey(from: initiatorKeys)
         let opened = try PacketCodec.open(
-            try XCTUnwrap(firstControlPacket()),
+            try XCTUnwrap(controlPackets().first),
             key: receive.key,
             baseNonce: receive.nonce
         )
@@ -780,17 +910,17 @@ final class SecureChannelTests: XCTestCase {
     private func completeHandshake() throws -> (initiator: TransportKeys, responder: TransportKeys) {
         let initiatorStatic = Curve25519.KeyAgreement.PrivateKey()
         let responderStatic = Curve25519.KeyAgreement.PrivateKey()
-        let (initiatorState, msg1) = try NoiseIK.Initiator.start(
+        let started = try NoiseIK.Initiator.start(
             staticKey: initiatorStatic,
             responderStatic: responderStatic.publicKey
         )
         let responder = try NoiseIK.Responder.receive(
             staticKey: responderStatic,
-            message: msg1,
+            message: started.message,
             expectedInitiator: initiatorStatic.publicKey
         )
         let (responderKeys, msg2) = try responder.respond()
-        let (initiatorKeys, _) = try initiatorState.receive(msg2)
+        let (initiatorKeys, _) = try started.receive(msg2)
         return (initiatorKeys, responderKeys)
     }
 

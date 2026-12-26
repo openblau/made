@@ -40,24 +40,52 @@ enum SecureChannelDeadline {
 }
 
 /// Pure retry schedule shared by production and tests. Attempt zero is sent
-/// immediately; subsequent attempts are spaced evenly until the deadline.
-struct HandshakeRetrySchedule: Equatable {
-    let interval: Duration
+/// immediately; subsequent attempts follow exponential backoff
+/// (`50ms -> 100ms -> 250ms -> 500ms`) until `timeout`.
+struct HandshakeRetrySchedule: Equatable, Sendable {
+    static let defaultDelays: [Duration] = [
+        .milliseconds(50),
+        .milliseconds(100),
+        .milliseconds(250),
+        .milliseconds(500),
+    ]
+
+    let delays: [Duration]
     let timeout: Duration
 
-    init(interval: Duration = .milliseconds(500), timeout: Duration = .seconds(8)) {
-        precondition(interval > .zero && timeout > interval)
-        self.interval = interval
+    /// Steady-state retry interval (the final step of `delays`).
+    var interval: Duration { delays.last ?? .milliseconds(500) }
+
+    init(
+        delays: [Duration] = HandshakeRetrySchedule.defaultDelays,
+        timeout: Duration = .seconds(8)
+    ) {
+        precondition(!delays.isEmpty && delays.allSatisfy { $0 > .zero } && timeout > .zero)
+        self.delays = delays
         self.timeout = timeout
+    }
+
+    init(interval: Duration, timeout: Duration = .seconds(8)) {
+        precondition(interval > .zero && timeout > interval)
+        self.delays = [interval]
+        self.timeout = timeout
+    }
+
+    func delay(forRetry retryIndex: Int) -> Duration {
+        guard !delays.isEmpty else { return .milliseconds(500) }
+        return delays[min(max(retryIndex, 0), delays.count - 1)]
     }
 }
 
 /// Remembers the authenticated msg1/msg2 pair so a responder can recover from
 /// a lost UDP reply without running the handshake twice or accepting a
-/// different request after keys have been established.
-struct HandshakeResponseCache {
+/// different request after keys have been established. Cleared on the first
+/// authenticated transport packet.
+struct HandshakeResponseCache: Sendable {
     private var request: Data?
     private var response: Data?
+
+    var isEmpty: Bool { request == nil && response == nil }
 
     mutating func record(request: Data, response: Data) {
         self.request = request

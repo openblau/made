@@ -289,3 +289,175 @@ extension DroneCreateBody {
         else { throw DroneProtocolError.malformedMessage }
     }
 }
+
+/// Per-connection lock-free JSON/binary envelope coder, eliminating global
+/// `NSLock` contention across concurrent Drone channels.
+final class DroneProtocolCoder {
+    private let encoder: JSONEncoder
+    private let decoder = JSONDecoder()
+
+    init() {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        self.encoder = encoder
+    }
+
+    func encode(_ envelope: DroneEnvelope) throws -> Data {
+        try envelope.validate()
+        let data = try encoder.encode(envelope)
+        guard data.count <= DroneLimits.maxEnvelopeBytes else {
+            throw DroneProtocolError.messageTooLarge
+        }
+        return data
+    }
+
+    func decode(_ data: Data) throws -> DroneEnvelope {
+        guard !data.isEmpty else { throw DroneProtocolError.malformedMessage }
+        guard data.count <= DroneLimits.maxEnvelopeBytes else {
+            throw DroneProtocolError.messageTooLarge
+        }
+        let envelope = try decoder.decode(DroneEnvelope.self, from: data)
+        try envelope.validate()
+        return envelope
+    }
+
+    func encodeNegotiated(_ envelope: DroneEnvelope, allowBinary: Bool) throws -> Data {
+        guard allowBinary else { return try encode(envelope) }
+        try envelope.validate()
+        if let binary = try DroneProtocolCodec.encodeBinaryIfSupported(envelope) {
+            guard binary.count <= DroneLimits.maxEnvelopeBytes else {
+                throw DroneProtocolError.messageTooLarge
+            }
+            return binary
+        }
+        let data = try encoder.encode(envelope)
+        guard data.count <= DroneLimits.maxEnvelopeBytes else {
+            throw DroneProtocolError.messageTooLarge
+        }
+        return data
+    }
+
+    func decodeNegotiated(_ data: Data, allowBinary: Bool) throws -> DroneEnvelope {
+        guard !data.isEmpty else { throw DroneProtocolError.malformedMessage }
+        guard data.count <= DroneLimits.maxEnvelopeBytes else {
+            throw DroneProtocolError.messageTooLarge
+        }
+        if allowBinary, data[data.startIndex] == DroneProtocolCodec.binaryFrameMagic {
+            let envelope = try DroneProtocolCodec.decodeBinary(data)
+            try envelope.validate()
+            return envelope
+        }
+        let envelope = try decoder.decode(DroneEnvelope.self, from: data)
+        try envelope.validate()
+        return envelope
+    }
+
+    func encodeHello(_ hello: DroneHello) throws -> Data {
+        try hello.validate()
+        let data = try encoder.encode(hello)
+        guard data.count <= DroneLimits.maxHandshakeBytes else {
+            throw DroneProtocolError.messageTooLarge
+        }
+        return data
+    }
+
+    func decodeHello(_ data: Data) throws -> DroneHello {
+        guard !data.isEmpty, data.count <= DroneLimits.maxHandshakeBytes else {
+            throw DroneProtocolError.malformedMessage
+        }
+        let hello = try decoder.decode(DroneHello.self, from: data)
+        try hello.validate()
+        return hello
+    }
+}
+
+// MARK: - Tool Streaming v2 Wire Telemetry & Tail-Resync (`tools.v2`)
+
+enum DroneToolProtocolVersion: Equatable, Hashable, Sendable {
+    case v1
+    case v2
+}
+
+struct DroneProcessResourceUsage: Codable, Equatable, Sendable {
+    let userCpuMicros: UInt64
+    let sysCpuMicros: UInt64
+    let peakRssBytes: UInt64
+
+    init(userCpuMicros: UInt64, sysCpuMicros: UInt64, peakRssBytes: UInt64) {
+        self.userCpuMicros = userCpuMicros
+        self.sysCpuMicros = sysCpuMicros
+        self.peakRssBytes = peakRssBytes
+    }
+}
+
+/// Optional response body on `.toolAttached` under negotiated `tools.v2`.
+/// Legacy `tools.v1` peers continue to send and receive an empty `{}` body.
+struct DroneToolAttachedBody: Codable, Equatable, Sendable {
+    let resynced: Bool
+    let nextSequence: UInt64
+    let offsets: DroneToolStreamOffsets
+    let droppedBytes: DroneToolStreamOffsets
+    let droppedEvents: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case resynced
+        case nextSequence
+        case offsets
+        case droppedBytes
+        case droppedEvents
+    }
+
+    init(
+        resynced: Bool = false,
+        nextSequence: UInt64,
+        offsets: DroneToolStreamOffsets,
+        droppedBytes: DroneToolStreamOffsets = DroneToolStreamOffsets(),
+        droppedEvents: UInt64 = 0
+    ) {
+        self.resynced = resynced
+        self.nextSequence = nextSequence
+        self.offsets = offsets
+        self.droppedBytes = droppedBytes
+        self.droppedEvents = droppedEvents
+    }
+
+    var totalDroppedBytes: UInt64 {
+        let (ab, o1) = droppedBytes.standardOutput.addingReportingOverflow(droppedBytes.standardError)
+        let (abc, o2) = ab.addingReportingOverflow(droppedBytes.diff)
+        return (o1 || o2) ? UInt64.max : abc
+    }
+}
+
+extension DroneToolValidation {
+    static let maxFailureReasonBytes = 512
+
+    static func validate(attached: DroneToolAttachedBody) throws {
+        if !attached.resynced {
+            guard attached.droppedEvents == 0,
+                  attached.droppedBytes == DroneToolStreamOffsets()
+            else { throw DroneProtocolError.malformedMessage }
+        }
+        guard attached.droppedBytes.standardOutput <= attached.offsets.standardOutput,
+              attached.droppedBytes.standardError <= attached.offsets.standardError,
+              attached.droppedBytes.diff <= attached.offsets.diff,
+              attached.droppedEvents <= attached.nextSequence
+        else { throw DroneProtocolError.malformedMessage }
+    }
+
+    static func validateCompletionV2Fields(_ completion: DroneToolCompletionBody) throws {
+        if let signal = completion.signal {
+            guard (1 ... 64).contains(signal) else { throw DroneProtocolError.malformedMessage }
+        }
+        if let failureCode = completion.failureCode {
+            guard !failureCode.isEmpty,
+                  failureCode.utf8.count <= 64,
+                  failureCode.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "_" })
+            else { throw DroneProtocolError.malformedMessage }
+        }
+        if let failureReason = completion.failureReason {
+            guard failureReason.utf8.count <= maxFailureReasonBytes,
+                  !failureReason.utf8.contains(0)
+            else { throw DroneProtocolError.malformedMessage }
+        }
+    }
+}

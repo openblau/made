@@ -384,7 +384,7 @@ enum DroneConnectionIssue: String, Codable, Equatable, Sendable {
     }
 }
 
-enum DroneTransportError: Error, Equatable {
+enum DroneTransportError: Error, Equatable, DroneDisconnectRepresentableError {
     case transportUnavailable
     case connectionFailed
     case timedOut
@@ -398,6 +398,8 @@ enum DroneTransportError: Error, Equatable {
     case busy
     case remoteRejected
     case revocationFailed
+
+    var isDroneDisconnectError: Bool { self == .disconnected }
 }
 
 enum DroneConnectionState: Equatable, Sendable {

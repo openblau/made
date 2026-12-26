@@ -469,7 +469,11 @@ enum DroneFileSystem {
             return
         }
         guard errno == ENOENT else { throw DroneWorkerError.unsafeFile }
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(
+            at: url,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: Int(mode)]
+        )
         let createdFD = Darwin.open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
         guard createdFD >= 0 else { throw DroneWorkerError.unsafeFile }
         defer { _ = Darwin.close(createdFD) }

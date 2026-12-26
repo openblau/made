@@ -1,4 +1,3 @@
-import CryptoKit
 import Darwin
 import Foundation
 
@@ -25,30 +24,39 @@ struct DroneHarvestConfiguration: Equatable, Sendable {
     var maxScannedEntries: Int
     var maxDirectoryDepth: Int
     var maxWildcardsPerPattern: Int
-    var tarTimeoutSeconds: TimeInterval
-    var tarExecutablePath: String
+    var zstdExecutablePath: String?
 
-    static let `default` = DroneHarvestConfiguration(
-        maxPatterns: DroneLimits.maxHarvestPatterns,
-        maxIncludedPaths: DroneLimits.maxHarvestIncludedPaths,
-        maxArchiveBytes: DroneLimits.maxHarvestArchiveBytes,
-        maxScannedEntries: 100_000,
-        maxDirectoryDepth: 64,
-        maxWildcardsPerPattern: 16,
-        tarTimeoutSeconds: 60,
-        tarExecutablePath: "/usr/bin/tar"
-    )
+    init(
+        maxPatterns: Int = DroneLimits.maxHarvestPatterns,
+        maxIncludedPaths: Int = DroneLimits.maxHarvestIncludedPaths,
+        maxArchiveBytes: Int = DroneLimits.maxHarvestArchiveBytes,
+        maxScannedEntries: Int = 100_000,
+        maxDirectoryDepth: Int = 64,
+        maxWildcardsPerPattern: Int = 16,
+        zstdExecutablePath: String? = nil
+    ) {
+        self.maxPatterns = maxPatterns
+        self.maxIncludedPaths = maxIncludedPaths
+        self.maxArchiveBytes = maxArchiveBytes
+        self.maxScannedEntries = maxScannedEntries
+        self.maxDirectoryDepth = maxDirectoryDepth
+        self.maxWildcardsPerPattern = maxWildcardsPerPattern
+        self.zstdExecutablePath = zstdExecutablePath
+    }
+
+    static let `default` = DroneHarvestConfiguration()
 }
 
 /// Packages completed job outputs matched by a `DroneHarvestSpec` into a deterministic,
-/// size-bounded `.tar` archive staged for `toolRead`, and discards unharvested output
-/// before the next workspace sync wipes the tree (§8).
+/// size-bounded `.tar` (or optional `.tar.zst` under `tools.v2`) archive staged for `toolRead`,
+/// running directory walks, single-pass streaming USTAR/PAX archiving, and SHA-256 hashing off
+/// the actor executor on `DroneProcessWorkerPool.io` with cooperative cancellation (§8).
 actor DroneHarvestManager {
     static let harvestReadPathPrefix = ".drone-harvest"
     static let archiveFilename = "harvest.tar"
+    static let compressedArchiveFilename = "harvest.tar.zst"
 
     private static let metadataFilename = "metadata.json"
-    private static let emptyTarArchiveByteCount = 1_024
     private static let maxMetadataBytes = 256 * 1_024
 
     private struct StagedHarvestRecord: Codable, Equatable, Sendable {
@@ -66,16 +74,19 @@ actor DroneHarvestManager {
     let stagingRoot: URL
     let configuration: DroneHarvestConfiguration
     private let now: @Sendable () -> Date
+    private let onBeforeEntry: (@Sendable (String) -> Void)?
     private var stagedRecords: [String: [String: StagedHarvestRecord]] = [:]
 
     init(
         stagingRoot: URL,
         configuration: DroneHarvestConfiguration = .default,
-        now: @escaping @Sendable () -> Date = Date.init
+        now: @escaping @Sendable () -> Date = Date.init,
+        onBeforeEntry: (@Sendable (String) -> Void)? = nil
     ) {
         self.stagingRoot = stagingRoot.standardizedFileURL
         self.configuration = configuration
         self.now = now
+        self.onBeforeEntry = onBeforeEntry
     }
 
     // MARK: - Validation & Glob Matching
@@ -168,10 +179,23 @@ actor DroneHarvestManager {
         return DroneHarvestGlob.matches(pathSegments: pathSegments, patternSegments: patternSegments)
     }
 
-    nonisolated static func relativeArchivePath(workspaceId: String, jobId: String) throws -> String {
+    nonisolated static func archiveFilename(for compression: DroneBundleCompression?) -> String {
+        compression == .zstd ? compressedArchiveFilename : archiveFilename
+    }
+
+    nonisolated static func isValidArchiveFilename(_ filename: String) -> Bool {
+        filename == archiveFilename || filename == compressedArchiveFilename
+    }
+
+    nonisolated static func relativeArchivePath(
+        workspaceId: String,
+        jobId: String,
+        compression: DroneBundleCompression? = nil
+    ) throws -> String {
         try validateWorkspaceId(workspaceId)
         try validateJobId(jobId)
-        let path = "\(harvestReadPathPrefix)/\(workspaceId)/\(jobId)/\(archiveFilename)"
+        let filename = archiveFilename(for: compression)
+        let path = "\(harvestReadPathPrefix)/\(workspaceId)/\(jobId)/\(filename)"
         do {
             try DroneToolValidation.validate(path: path)
         } catch {
@@ -184,7 +208,7 @@ actor DroneHarvestManager {
         relativePath.hasPrefix("\(harvestReadPathPrefix)/")
     }
 
-    // MARK: - Harvest Packaging
+    // MARK: - Non-Blocking Cancellable Harvest Packaging
 
     func harvest(
         workspaceRoot: URL,
@@ -192,69 +216,136 @@ actor DroneHarvestManager {
         jobId: String,
         spec: DroneHarvestSpec,
         ownerControllerId: UUID? = nil
-    ) throws -> DroneHarvestArtifact {
+    ) async throws -> DroneHarvestArtifact {
+        try Task.checkCancellation()
         try Self.validateWorkspaceId(workspaceId)
         try Self.validateJobId(jobId)
         try Self.validateSpec(spec, configuration: configuration)
 
+        let stagingRoot = self.stagingRoot
+        let config = self.configuration
+        let clock = self.now
+        let entryHook = self.onBeforeEntry
+        let compression = spec.compression ?? .none
+        let filename = Self.archiveFilename(for: spec.compression)
+        let wirePath = try Self.relativeArchivePath(
+            workspaceId: workspaceId,
+            jobId: jobId,
+            compression: spec.compression
+        )
+        let cancellation = DroneHarvestCancellationToken()
+
+        let record: StagedHarvestRecord = try await withTaskCancellationHandler {
+            try await DroneProcessWorkerPool.io.runAsync {
+                try Self.performHarvestOffActor(
+                    workspaceRoot: workspaceRoot,
+                    stagingRoot: stagingRoot,
+                    workspaceId: workspaceId,
+                    jobId: jobId,
+                    spec: spec,
+                    compression: compression,
+                    archiveFilename: filename,
+                    wirePath: wirePath,
+                    ownerControllerId: ownerControllerId,
+                    configuration: config,
+                    now: clock,
+                    cancellation: cancellation,
+                    onBeforeEntry: entryHook
+                )
+            }
+        } onCancel: {
+            cancellation.cancel()
+        }
+
+        try Task.checkCancellation()
+        var workspaceRecords = stagedRecords[workspaceId] ?? [:]
+        workspaceRecords[jobId] = record
+        stagedRecords[workspaceId] = workspaceRecords
+        return record.artifact
+    }
+
+    private nonisolated static func performHarvestOffActor(
+        workspaceRoot: URL,
+        stagingRoot: URL,
+        workspaceId: String,
+        jobId: String,
+        spec: DroneHarvestSpec,
+        compression: DroneBundleCompression,
+        archiveFilename: String,
+        wirePath: String,
+        ownerControllerId: UUID?,
+        configuration: DroneHarvestConfiguration,
+        now: @Sendable () -> Date,
+        cancellation: DroneHarvestCancellationToken,
+        onBeforeEntry: (@Sendable (String) -> Void)?
+    ) throws -> StagedHarvestRecord {
+        try cancellation.checkCancelled()
         let canonicalRoot = try DroneHarvestFS.canonicalWorkspaceRoot(workspaceRoot)
         let compiledPatterns = spec.patterns.map(DroneHarvestCompiledPattern.init)
         let matched = try DroneHarvestScanner.collectMatchedFiles(
             in: canonicalRoot,
             patterns: compiledPatterns,
-            configuration: configuration
+            configuration: configuration,
+            cancellation: cancellation
         )
+        try cancellation.checkCancelled()
 
         let effectiveMaxArchiveBytes = min(configuration.maxArchiveBytes, DroneLimits.maxHarvestArchiveBytes)
-        guard matched.totalRawBytes <= effectiveMaxArchiveBytes else {
-            throw DroneHarvestError.archiveTooLarge(
-                bytes: matched.totalRawBytes,
-                limit: effectiveMaxArchiveBytes
-            )
-        }
-
-        let jobDir = try prepareJobStagingDirectory(workspaceId: workspaceId, jobId: jobId)
-        let archiveURL = jobDir.appendingPathComponent(Self.archiveFilename)
-        let tempArchiveURL = jobDir.appendingPathComponent(".\(Self.archiveFilename).\(UUID().uuidString).tmp")
-
-        do {
-            if matched.relativePaths.isEmpty {
-                try DroneHarvestFS.writeAtomicallyWithFsync(
-                    Data(repeating: 0, count: Self.emptyTarArchiveByteCount),
-                    to: archiveURL,
-                    mode: 0o600
-                )
-            } else {
-                try DroneHarvestArchiver.createDeterministicTarArchive(
-                    destination: tempArchiveURL,
-                    workspaceRoot: canonicalRoot,
-                    relativePaths: matched.relativePaths,
-                    configuration: configuration
-                )
-                try DroneHarvestArchiver.finalizeStagedArchive(
-                    from: tempArchiveURL,
-                    to: archiveURL,
-                    maxBytes: effectiveMaxArchiveBytes
+        if compression == .none {
+            guard matched.totalRawBytes <= effectiveMaxArchiveBytes else {
+                throw DroneHarvestError.archiveTooLarge(
+                    bytes: matched.totalRawBytes,
+                    limit: effectiveMaxArchiveBytes
                 )
             }
+        }
+
+        let jobDir = try prepareJobStagingDirectory(
+            stagingRoot: stagingRoot,
+            workspaceId: workspaceId,
+            jobId: jobId
+        )
+        let archiveURL = jobDir.appendingPathComponent(archiveFilename)
+        let tempArchiveURL = jobDir.appendingPathComponent(".\(archiveFilename).\(UUID().uuidString).tmp")
+
+        let streamed: DroneHarvestStreamResult
+        do {
+            streamed = try DroneHarvestStreamer.streamDeterministicArchive(
+                to: tempArchiveURL,
+                finalArchiveURL: archiveURL,
+                workspaceRoot: canonicalRoot,
+                matchedFiles: matched.files,
+                maxArchiveBytes: effectiveMaxArchiveBytes,
+                compression: compression,
+                zstdExecutablePath: configuration.zstdExecutablePath,
+                cancellation: cancellation,
+                onBeforeEntry: onBeforeEntry
+            )
+            // Remove alternate extension if a prior job re-harvested with different compression.
+            let alternateName = archiveFilename == Self.archiveFilename
+                ? Self.compressedArchiveFilename
+                : Self.archiveFilename
+            _ = Darwin.unlink(jobDir.appendingPathComponent(alternateName).path)
         } catch {
             _ = Darwin.unlink(tempArchiveURL.path)
+            if error is CancellationError {
+                _ = Darwin.unlink(archiveURL.path)
+                DroneHarvestFS.removeDirectoryIfEmpty(jobDir)
+                DroneHarvestFS.removeDirectoryIfEmpty(jobDir.deletingLastPathComponent())
+            }
             throw error
         }
 
-        let (byteCount, digest) = try DroneHarvestArchiver.inspectAndHashArchive(
-            at: archiveURL,
-            maxBytes: effectiveMaxArchiveBytes
-        )
-        let wirePath = try Self.relativeArchivePath(workspaceId: workspaceId, jobId: jobId)
+        try cancellation.checkCancelled()
         let artifact = DroneHarvestArtifact(
             jobId: jobId,
             workspaceId: workspaceId,
             archivePath: wirePath,
             includedPaths: matched.relativePaths,
-            byteCount: byteCount,
-            sha256: digest,
-            createdAt: now()
+            byteCount: streamed.byteCount,
+            sha256: streamed.sha256,
+            createdAt: now(),
+            compression: spec.compression
         )
         try DroneToolValidation.validate(harvestArtifact: artifact)
 
@@ -264,10 +355,7 @@ actor DroneHarvestManager {
             ownerControllerId: ownerControllerId
         )
         try persistRecord(record, in: jobDir)
-        var workspaceRecords = stagedRecords[workspaceId] ?? [:]
-        workspaceRecords[jobId] = record
-        stagedRecords[workspaceId] = workspaceRecords
-        return artifact
+        return record
     }
 
     /// Fail-closed ownership check that survives daemon restarts via persisted `metadata.json`.
@@ -290,18 +378,35 @@ actor DroneHarvestManager {
     // MARK: - Archive Lookup & Chunked toolRead Support
 
     func resolveArchiveURL(forRelativePath relativePath: String) throws -> URL {
-        let (workspaceId, jobId) = try parseRelativeArchivePath(relativePath)
-        return try resolveArchiveURL(workspaceId: workspaceId, jobId: jobId)
+        let (workspaceId, jobId, filename) = try parseRelativeArchivePath(relativePath)
+        return try resolveArchiveURL(workspaceId: workspaceId, jobId: jobId, archiveFilename: filename)
     }
 
-    func resolveArchiveURL(workspaceId: String, jobId: String) throws -> URL {
-        try Self.validateWorkspaceId(workspaceId)
-        try Self.validateJobId(jobId)
+    func resolveArchiveURL(
+        workspaceId: String,
+        jobId: String,
+        archiveFilename: String? = nil
+    ) throws -> URL {
+        try Self.resolveArchiveURLOffActor(
+            stagingRoot: stagingRoot,
+            workspaceId: workspaceId,
+            jobId: jobId,
+            archiveFilename: archiveFilename
+        )
+    }
 
-        let canonicalStaging = try existingCanonicalStagingRoot()
+    private nonisolated static func resolveArchiveURLOffActor(
+        stagingRoot: URL,
+        workspaceId: String,
+        jobId: String,
+        archiveFilename: String?
+    ) throws -> URL {
+        try validateWorkspaceId(workspaceId)
+        try validateJobId(jobId)
+
+        let canonicalStaging = try existingCanonicalStagingRoot(stagingRoot: stagingRoot)
         let workspaceDir = canonicalStaging.appendingPathComponent(workspaceId, isDirectory: true)
         let jobDir = workspaceDir.appendingPathComponent(jobId, isDirectory: true)
-        let archiveURL = jobDir.appendingPathComponent(Self.archiveFilename)
 
         var dirInfo = stat()
         guard Darwin.lstat(workspaceDir.path, &dirInfo) == 0,
@@ -310,12 +415,25 @@ actor DroneHarvestManager {
               (dirInfo.st_mode & S_IFMT) == S_IFDIR
         else { throw DroneHarvestError.archiveNotFound }
 
-        var fileInfo = stat()
-        guard Darwin.lstat(archiveURL.path, &fileInfo) == 0 else {
-            throw DroneHarvestError.archiveNotFound
+        let candidates: [String] = if let archiveFilename {
+            [archiveFilename]
+        } else {
+            [Self.archiveFilename, Self.compressedArchiveFilename]
         }
-        guard (fileInfo.st_mode & S_IFMT) == S_IFREG, fileInfo.st_uid == getuid() else {
-            throw DroneHarvestError.unsafeStagingDirectory
+        var foundURL: URL?
+        for candidate in candidates {
+            let candidateURL = jobDir.appendingPathComponent(candidate)
+            var fileInfo = stat()
+            if Darwin.lstat(candidateURL.path, &fileInfo) == 0 {
+                guard (fileInfo.st_mode & S_IFMT) == S_IFREG, fileInfo.st_uid == getuid() else {
+                    throw DroneHarvestError.unsafeStagingDirectory
+                }
+                foundURL = candidateURL
+                break
+            }
+        }
+        guard let archiveURL = foundURL else {
+            throw DroneHarvestError.archiveNotFound
         }
         let canonicalArchive = try DroneHarvestFS.canonicalPath(of: archiveURL)
         guard DroneHarvestFS.isContained(canonicalArchive, within: canonicalStaging) else {
@@ -324,8 +442,8 @@ actor DroneHarvestManager {
         return canonicalArchive
     }
 
-    func readArchive(_ request: DroneToolReadRequest) throws -> DroneToolReadResult {
-        try readArchive(
+    func readArchive(_ request: DroneToolReadRequest) async throws -> DroneToolReadResult {
+        try await readArchive(
             relativePath: request.path,
             offset: request.offset ?? 0,
             maxBytes: request.maxBytes
@@ -336,61 +454,70 @@ actor DroneHarvestManager {
         relativePath: String,
         offset: UInt64 = 0,
         maxBytes: Int = DroneLimits.maxToolReadBytes
-    ) throws -> DroneToolReadResult {
+    ) async throws -> DroneToolReadResult {
         try DroneToolValidation.validate(
             read: DroneToolReadRequest(path: relativePath, maxBytes: maxBytes, offset: offset)
         )
-        let archiveURL = try resolveArchiveURL(forRelativePath: relativePath)
-        let fd = Darwin.open(archiveURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else { throw DroneHarvestError.archiveNotFound }
-        defer { _ = Darwin.close(fd) }
-
-        var info = stat()
-        guard Darwin.fstat(fd, &info) == 0,
-              (info.st_mode & S_IFMT) == S_IFREG,
-              info.st_uid == getuid()
-        else { throw DroneHarvestError.unsafeStagingDirectory }
-
-        let fileSize = max(0, info.st_size)
+        let (workspaceId, jobId, filename) = try parseRelativeArchivePath(relativePath)
+        let stagingRoot = self.stagingRoot
         let effectiveLimit = min(configuration.maxArchiveBytes, DroneLimits.maxHarvestArchiveBytes)
-        guard fileSize <= Int64(effectiveLimit) else {
-            throw DroneHarvestError.archiveTooLarge(bytes: Int(clamping: fileSize), limit: effectiveLimit)
-        }
-        if offset >= UInt64(fileSize) {
-            return DroneToolReadResult(data: Data(), truncated: false)
-        }
+        return try await DroneProcessWorkerPool.io.runAsync {
+            let archiveURL = try Self.resolveArchiveURLOffActor(
+                stagingRoot: stagingRoot,
+                workspaceId: workspaceId,
+                jobId: jobId,
+                archiveFilename: filename
+            )
+            let fd = Darwin.open(archiveURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { throw DroneHarvestError.archiveNotFound }
+            defer { _ = Darwin.close(fd) }
 
-        let remaining = Int64(fileSize) - Int64(offset)
-        let wantBytes = Int(min(remaining, Int64(maxBytes) + 1))
-        var buffer = Data(count: wantBytes)
-        var bytesRead = 0
-        try buffer.withUnsafeMutableBytes { rawBuffer in
-            guard let base = rawBuffer.baseAddress else { return }
-            while bytesRead < wantBytes {
-                let currentOffset = off_t(offset) + off_t(bytesRead)
-                let transferred = Darwin.pread(
-                    fd,
-                    base.advanced(by: bytesRead),
-                    wantBytes - bytesRead,
-                    currentOffset
-                )
-                if transferred > 0 {
-                    bytesRead += transferred
-                } else if transferred == 0 {
-                    break
-                } else if errno == EINTR {
-                    continue
-                } else {
-                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            var info = stat()
+            guard Darwin.fstat(fd, &info) == 0,
+                  (info.st_mode & S_IFMT) == S_IFREG,
+                  info.st_uid == getuid()
+            else { throw DroneHarvestError.unsafeStagingDirectory }
+
+            let fileSize = max(0, info.st_size)
+            guard fileSize <= Int64(effectiveLimit) else {
+                throw DroneHarvestError.archiveTooLarge(bytes: Int(clamping: fileSize), limit: effectiveLimit)
+            }
+            if offset >= UInt64(fileSize) {
+                return DroneToolReadResult(data: Data(), truncated: false)
+            }
+
+            let remaining = Int64(fileSize) - Int64(offset)
+            let wantBytes = Int(min(remaining, Int64(maxBytes) + 1))
+            var buffer = Data(count: wantBytes)
+            var bytesRead = 0
+            try buffer.withUnsafeMutableBytes { rawBuffer in
+                guard let base = rawBuffer.baseAddress else { return }
+                while bytesRead < wantBytes {
+                    let currentOffset = off_t(offset) + off_t(bytesRead)
+                    let transferred = Darwin.pread(
+                        fd,
+                        base.advanced(by: bytesRead),
+                        wantBytes - bytesRead,
+                        currentOffset
+                    )
+                    if transferred > 0 {
+                        bytesRead += transferred
+                    } else if transferred == 0 {
+                        break
+                    } else if errno == EINTR {
+                        continue
+                    } else {
+                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    }
                 }
             }
+            buffer.count = bytesRead
+            let truncated = bytesRead > maxBytes
+            return DroneToolReadResult(
+                data: truncated ? Data(buffer.prefix(maxBytes)) : buffer,
+                truncated: truncated
+            )
         }
-        buffer.count = bytesRead
-        let truncated = bytesRead > maxBytes
-        return DroneToolReadResult(
-            data: truncated ? Data(buffer.prefix(maxBytes)) : buffer,
-            truncated: truncated
-        )
     }
 
     func artifact(workspaceId: String, jobId: String) throws -> DroneHarvestArtifact? {
@@ -492,7 +619,11 @@ actor DroneHarvestManager {
 
     // MARK: - Staging Helpers
 
-    private func prepareJobStagingDirectory(workspaceId: String, jobId: String) throws -> URL {
+    private nonisolated static func prepareJobStagingDirectory(
+        stagingRoot: URL,
+        workspaceId: String,
+        jobId: String
+    ) throws -> URL {
         try DroneHarvestFS.ensurePrivateDirectory(stagingRoot)
         let canonicalStaging = try DroneHarvestFS.canonicalPath(of: stagingRoot)
 
@@ -513,6 +644,10 @@ actor DroneHarvestManager {
     }
 
     private func existingCanonicalStagingRoot() throws -> URL {
+        try Self.existingCanonicalStagingRoot(stagingRoot: stagingRoot)
+    }
+
+    private nonisolated static func existingCanonicalStagingRoot(stagingRoot: URL) throws -> URL {
         var info = stat()
         guard Darwin.lstat(stagingRoot.path, &info) == 0 else {
             throw DroneHarvestError.archiveNotFound
@@ -546,7 +681,7 @@ actor DroneHarvestManager {
         return canonicalWorkspace
     }
 
-    private func persistRecord(_ record: StagedHarvestRecord, in jobDir: URL) throws {
+    private nonisolated static func persistRecord(_ record: StagedHarvestRecord, in jobDir: URL) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         encoder.dateEncodingStrategy = .iso8601
@@ -582,7 +717,12 @@ actor DroneHarvestManager {
               record.artifact.jobId == jobId
         else { return nil }
         try DroneToolValidation.validate(harvestArtifact: record.artifact)
-        guard (try? resolveArchiveURL(workspaceId: workspaceId, jobId: jobId)) != nil else {
+        let expectedFilename = Self.archiveFilename(for: record.artifact.compression)
+        guard (try? resolveArchiveURL(
+            workspaceId: workspaceId,
+            jobId: jobId,
+            archiveFilename: expectedFilename
+        )) != nil else {
             return nil
         }
         var workspaceRecords = stagedRecords[workspaceId] ?? [:]
@@ -591,7 +731,9 @@ actor DroneHarvestManager {
         return record
     }
 
-    private func parseRelativeArchivePath(_ relativePath: String) throws -> (workspaceId: String, jobId: String) {
+    private func parseRelativeArchivePath(
+        _ relativePath: String
+    ) throws -> (workspaceId: String, jobId: String, archiveFilename: String) {
         do {
             try DroneToolValidation.validate(path: relativePath)
         } catch {
@@ -600,13 +742,13 @@ actor DroneHarvestManager {
         let components = relativePath.split(separator: "/", omittingEmptySubsequences: false)
         guard components.count == 4,
               components[0] == Self.harvestReadPathPrefix,
-              components[3] == Self.archiveFilename
+              Self.isValidArchiveFilename(String(components[3]))
         else { throw DroneHarvestError.invalidArchivePath }
         let workspaceId = String(components[1])
         let jobId = String(components[2])
         try Self.validateWorkspaceId(workspaceId)
         try Self.validateJobId(jobId)
-        return (workspaceId, jobId)
+        return (workspaceId, jobId, String(components[3]))
     }
 
     private nonisolated static func isASCIIAlphaNum(_ byte: UInt8) -> Bool {
@@ -641,6 +783,7 @@ private struct DroneHarvestCompiledPattern: Sendable {
 }
 
 private struct DroneHarvestMatchedFiles {
+    let files: [DroneHarvestMatchedFile]
     let relativePaths: [String]
     let totalRawBytes: Int
 }
@@ -659,22 +802,25 @@ private enum DroneHarvestScanner {
         let isRegularFile: Bool
         let isDirectory: Bool
         let fileSize: Int
+        let posixMode: mode_t
         let identity: FileIdentity
     }
 
     static func collectMatchedFiles(
         in canonicalRoot: URL,
         patterns: [DroneHarvestCompiledPattern],
-        configuration: DroneHarvestConfiguration
+        configuration: DroneHarvestConfiguration,
+        cancellation: DroneHarvestCancellationToken
     ) throws -> DroneHarvestMatchedFiles {
         let maxFiles = min(configuration.maxIncludedPaths, DroneLimits.maxHarvestIncludedPaths)
-        var matchedSizes: [String: Int] = [:]
+        var matchedMap: [String: DroneHarvestMatchedFile] = [:]
         var scannedCount = 0
 
         let literalPatterns = patterns.filter { !$0.hasWildcards }
         let globPatterns = patterns.filter(\.hasWildcards)
 
         for pattern in literalPatterns {
+            try cancellation.checkCancelled()
             guard let resolved = try resolveWorkspaceEntry(
                 segments: pattern.segments,
                 canonicalRoot: canonicalRoot
@@ -682,9 +828,11 @@ private enum DroneHarvestScanner {
             if resolved.isRegularFile {
                 try recordMatchedFile(
                     relativePath: pattern.raw,
+                    canonicalURL: resolved.canonicalURL,
                     fileSize: resolved.fileSize,
+                    posixMode: resolved.posixMode,
                     maxFiles: maxFiles,
-                    matchedSizes: &matchedSizes
+                    matchedMap: &matchedMap
                 )
             } else if resolved.isDirectory {
                 try walkDirectory(
@@ -694,8 +842,9 @@ private enum DroneHarvestScanner {
                     globPatterns: nil,
                     configuration: configuration,
                     maxFiles: maxFiles,
+                    cancellation: cancellation,
                     scannedCount: &scannedCount,
-                    matchedSizes: &matchedSizes
+                    matchedMap: &matchedMap
                 )
             }
         }
@@ -708,25 +857,33 @@ private enum DroneHarvestScanner {
                 globPatterns: globPatterns,
                 configuration: configuration,
                 maxFiles: maxFiles,
+                cancellation: cancellation,
                 scannedCount: &scannedCount,
-                matchedSizes: &matchedSizes
+                matchedMap: &matchedMap
             )
         }
 
-        let sortedPaths = matchedSizes.keys.sorted {
+        let sortedPaths = matchedMap.keys.sorted {
             $0.utf8.lexicographicallyPrecedes($1.utf8)
         }
         let maxArchiveBytes = min(configuration.maxArchiveBytes, DroneLimits.maxHarvestArchiveBytes)
         var totalRawBytes = 0
+        var orderedFiles: [DroneHarvestMatchedFile] = []
+        orderedFiles.reserveCapacity(sortedPaths.count)
         for path in sortedPaths {
-            guard let fileSize = matchedSizes[path] else { continue }
-            let (sum, overflow) = totalRawBytes.addingReportingOverflow(fileSize)
+            guard let file = matchedMap[path] else { continue }
+            let (sum, overflow) = totalRawBytes.addingReportingOverflow(file.fileSize)
             if overflow {
                 throw DroneHarvestError.archiveTooLarge(bytes: Int.max, limit: maxArchiveBytes)
             }
             totalRawBytes = sum
+            orderedFiles.append(file)
         }
-        return DroneHarvestMatchedFiles(relativePaths: sortedPaths, totalRawBytes: totalRawBytes)
+        return DroneHarvestMatchedFiles(
+            files: orderedFiles,
+            relativePaths: sortedPaths,
+            totalRawBytes: totalRawBytes
+        )
     }
 
     private static func walkDirectory(
@@ -736,8 +893,9 @@ private enum DroneHarvestScanner {
         globPatterns: [DroneHarvestCompiledPattern]?,
         configuration: DroneHarvestConfiguration,
         maxFiles: Int,
+        cancellation: DroneHarvestCancellationToken,
         scannedCount: inout Int,
-        matchedSizes: inout [String: Int]
+        matchedMap: inout [String: DroneHarvestMatchedFile]
     ) throws {
         var visited = Set<FileIdentity>()
         if let rootIdentity = fileIdentity(atPath: startDirectory.path) {
@@ -748,8 +906,10 @@ private enum DroneHarvestScanner {
         ]
 
         while let current = stack.popLast() {
+            try cancellation.checkCancelled()
             let entries = try DroneHarvestFS.sortedDirectoryEntries(at: current.url)
             for name in entries.reversed() {
+                try cancellation.checkCancelled()
                 scannedCount += 1
                 guard scannedCount <= configuration.maxScannedEntries else {
                     throw DroneHarvestError.scanLimitExceeded
@@ -782,9 +942,11 @@ private enum DroneHarvestScanner {
                     if target.isRegularFile, matchesFile {
                         try recordMatchedFile(
                             relativePath: childRelPath,
+                            canonicalURL: target.canonicalURL,
                             fileSize: target.fileSize,
+                            posixMode: target.posixMode,
                             maxFiles: maxFiles,
-                            matchedSizes: &matchedSizes
+                            matchedMap: &matchedMap
                         )
                     } else if target.isDirectory,
                               matchesPrefix,
@@ -799,9 +961,11 @@ private enum DroneHarvestScanner {
                     }
                     try recordMatchedFile(
                         relativePath: childRelPath,
+                        canonicalURL: canonicalFile,
                         fileSize: Int(clamping: max(0, info.st_size)),
+                        posixMode: info.st_mode & 0o777,
                         maxFiles: maxFiles,
-                        matchedSizes: &matchedSizes
+                        matchedMap: &matchedMap
                     )
                 } else if fileType == S_IFDIR, matchesPrefix {
                     guard current.depth + 1 <= configuration.maxDirectoryDepth else { continue }
@@ -816,23 +980,30 @@ private enum DroneHarvestScanner {
 
     private static func recordMatchedFile(
         relativePath: String,
+        canonicalURL: URL,
         fileSize: Int,
+        posixMode: mode_t,
         maxFiles: Int,
-        matchedSizes: inout [String: Int]
+        matchedMap: inout [String: DroneHarvestMatchedFile]
     ) throws {
         do {
             try DroneToolValidation.validate(path: relativePath)
         } catch {
             throw DroneHarvestError.invalidPattern(relativePath)
         }
-        if matchedSizes[relativePath] == nil {
-            guard matchedSizes.count < maxFiles else {
+        if matchedMap[relativePath] == nil {
+            guard matchedMap.count < maxFiles else {
                 throw DroneHarvestError.tooManyMatchedFiles(
-                    count: matchedSizes.count + 1,
+                    count: matchedMap.count + 1,
                     limit: maxFiles
                 )
             }
-            matchedSizes[relativePath] = fileSize
+            matchedMap[relativePath] = DroneHarvestMatchedFile(
+                relativePath: relativePath,
+                canonicalURL: canonicalURL,
+                fileSize: fileSize,
+                posixMode: posixMode
+            )
         }
     }
 
@@ -875,6 +1046,7 @@ private enum DroneHarvestScanner {
                         isRegularFile: false,
                         isDirectory: true,
                         fileSize: 0,
+                        posixMode: 0,
                         identity: FileIdentity(device: info.st_dev, inode: info.st_ino)
                     )
                 }
@@ -890,6 +1062,7 @@ private enum DroneHarvestScanner {
                     isRegularFile: true,
                     isDirectory: false,
                     fileSize: Int(clamping: max(0, info.st_size)),
+                    posixMode: info.st_mode & 0o777,
                     identity: FileIdentity(device: info.st_dev, inode: info.st_ino)
                 )
             } else {
@@ -949,6 +1122,7 @@ private enum DroneHarvestScanner {
                 isRegularFile: fileType == S_IFREG,
                 isDirectory: fileType == S_IFDIR,
                 fileSize: fileType == S_IFREG ? Int(clamping: max(0, targetInfo.st_size)) : 0,
+                posixMode: fileType == S_IFREG ? (targetInfo.st_mode & 0o777) : 0,
                 identity: FileIdentity(device: targetInfo.st_dev, inode: targetInfo.st_ino)
             )
         }
@@ -959,187 +1133,6 @@ private enum DroneHarvestScanner {
         var info = stat()
         guard Darwin.lstat(path, &info) == 0 else { return nil }
         return FileIdentity(device: info.st_dev, inode: info.st_ino)
-    }
-}
-
-// MARK: - Deterministic Tar Archiver
-
-private enum DroneHarvestArchiver {
-    private static let hashChunkBytes = 64 * 1_024
-    private static let maxStderrBytes = 8 * 1_024
-    private static let hexDigits: [UInt8] = Array("0123456789abcdef".utf8)
-
-    static func createDeterministicTarArchive(
-        destination: URL,
-        workspaceRoot: URL,
-        relativePaths: [String],
-        configuration: DroneHarvestConfiguration
-    ) throws {
-        guard FileManager.default.isExecutableFile(atPath: configuration.tarExecutablePath) else {
-            throw DroneHarvestError.archiveCreationFailed(exitCode: 127)
-        }
-
-        var pathListData = Data()
-        for path in relativePaths {
-            pathListData.append(contentsOf: path.utf8)
-            pathListData.append(0)
-        }
-
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: configuration.tarExecutablePath)
-        process.arguments = [
-            "--no-xattrs",
-            "--no-mac-metadata",
-            "--no-acls",
-            "--no-fflags",
-            "--no-recursion",
-            "--uid", "0",
-            "--gid", "0",
-            "--uname", "",
-            "--gname", "",
-            "--format", "gnutar",
-            "-cf", destination.path,
-            "-C", workspaceRoot.path,
-            "--null",
-            "-T", "-",
-        ]
-        process.environment = [
-            "PATH": "/usr/bin:/bin",
-            "COPYFILE_DISABLE": "1",
-            "LC_ALL": "C",
-            "TZ": "UTC",
-        ]
-
-        let stdinPipe = Pipe()
-        let stderrPipe = Pipe()
-        process.standardInput = stdinPipe
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = stderrPipe
-
-        let exitSemaphore = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in exitSemaphore.signal() }
-
-        do {
-            try process.run()
-        } catch {
-            throw DroneHarvestError.archiveCreationFailed(exitCode: -1)
-        }
-
-        let ioGroup = DispatchGroup()
-        let inputBytes = pathListData
-        let writerHandle = stdinPipe.fileHandleForWriting
-        ioGroup.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            defer {
-                try? writerHandle.close()
-                ioGroup.leave()
-            }
-            DroneHarvestFS.writeDataIgnoringBrokenPipe(inputBytes, to: writerHandle.fileDescriptor)
-        }
-
-        let stderrHandle = stderrPipe.fileHandleForReading
-        ioGroup.enter()
-        DispatchQueue.global(qos: .utility).async {
-            defer {
-                try? stderrHandle.close()
-                ioGroup.leave()
-            }
-            DroneHarvestFS.drainBounded(stderrHandle.fileDescriptor, maxBytes: maxStderrBytes)
-        }
-
-        let timeout = max(1, configuration.tarTimeoutSeconds)
-        if exitSemaphore.wait(timeout: .now() + timeout) == .timedOut {
-            process.terminate()
-            if exitSemaphore.wait(timeout: .now() + 2) == .timedOut {
-                _ = Darwin.kill(process.processIdentifier, SIGKILL)
-                _ = exitSemaphore.wait(timeout: .now() + 2)
-            }
-            ioGroup.wait()
-            throw DroneHarvestError.archiveCreationFailed(exitCode: -1)
-        }
-        ioGroup.wait()
-
-        guard process.terminationReason == .exit, process.terminationStatus == 0 else {
-            throw DroneHarvestError.archiveCreationFailed(exitCode: process.terminationStatus)
-        }
-    }
-
-    static func finalizeStagedArchive(
-        from tempArchiveURL: URL,
-        to finalArchiveURL: URL,
-        maxBytes: Int
-    ) throws {
-        var info = stat()
-        guard Darwin.lstat(tempArchiveURL.path, &info) == 0,
-              (info.st_mode & S_IFMT) == S_IFREG
-        else { throw DroneHarvestError.archiveCreationFailed(exitCode: -1) }
-
-        let size = Int(clamping: max(0, info.st_size))
-        guard size <= maxBytes else {
-            throw DroneHarvestError.archiveTooLarge(bytes: size, limit: maxBytes)
-        }
-
-        guard Darwin.chmod(tempArchiveURL.path, 0o600) == 0 else {
-            throw DroneHarvestError.unsafeStagingDirectory
-        }
-        let fd = Darwin.open(tempArchiveURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        if fd >= 0 {
-            _ = Darwin.fsync(fd)
-            _ = Darwin.close(fd)
-        }
-        guard Darwin.rename(tempArchiveURL.path, finalArchiveURL.path) == 0 else {
-            throw DroneHarvestError.unsafeStagingDirectory
-        }
-        DroneHarvestFS.fsyncDirectory(finalArchiveURL.deletingLastPathComponent())
-    }
-
-    static func inspectAndHashArchive(
-        at archiveURL: URL,
-        maxBytes: Int
-    ) throws -> (byteCount: Int, sha256: String) {
-        let fd = Darwin.open(archiveURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        guard fd >= 0 else { throw DroneHarvestError.archiveNotFound }
-        defer { _ = Darwin.close(fd) }
-
-        var info = stat()
-        guard Darwin.fstat(fd, &info) == 0,
-              (info.st_mode & S_IFMT) == S_IFREG
-        else { throw DroneHarvestError.unsafeStagingDirectory }
-
-        let byteCount = Int(clamping: max(0, info.st_size))
-        guard byteCount <= maxBytes else {
-            throw DroneHarvestError.archiveTooLarge(bytes: byteCount, limit: maxBytes)
-        }
-
-        var hasher = SHA256()
-        var buffer = [UInt8](repeating: 0, count: hashChunkBytes)
-        while true {
-            let bytesRead = buffer.withUnsafeMutableBytes { raw -> Int in
-                guard let base = raw.baseAddress else { return 0 }
-                return Darwin.read(fd, base, raw.count)
-            }
-            if bytesRead > 0 {
-                hasher.update(data: buffer.prefix(bytesRead))
-            } else if bytesRead == 0 {
-                break
-            } else if errno == EINTR {
-                continue
-            } else {
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-            }
-        }
-        return (byteCount, hexDigest(hasher.finalize()))
-    }
-
-    private static func hexDigest(_ digest: SHA256.Digest) -> String {
-        var utf8 = [UInt8](repeating: 0, count: 64)
-        var index = 0
-        for byte in digest {
-            utf8[index] = hexDigits[Int(byte >> 4)]
-            utf8[index + 1] = hexDigits[Int(byte & 0x0F)]
-            index += 2
-        }
-        return String(decoding: utf8, as: UTF8.self)
     }
 }
 
@@ -1274,41 +1267,6 @@ private enum DroneHarvestFS {
                 } else {
                     throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
                 }
-            }
-        }
-    }
-
-    static func writeDataIgnoringBrokenPipe(_ data: Data, to fd: Int32) {
-        data.withUnsafeBytes { raw in
-            guard let base = raw.baseAddress else { return }
-            var written = 0
-            while written < raw.count {
-                let bytesWritten = Darwin.write(fd, base.advanced(by: written), raw.count - written)
-                if bytesWritten > 0 {
-                    written += bytesWritten
-                } else if bytesWritten < 0, errno == EINTR {
-                    continue
-                } else {
-                    break
-                }
-            }
-        }
-    }
-
-    static func drainBounded(_ fd: Int32, maxBytes: Int) {
-        var buffer = [UInt8](repeating: 0, count: 1_024)
-        var total = 0
-        while total < maxBytes {
-            let bytesRead = buffer.withUnsafeMutableBytes { raw -> Int in
-                guard let base = raw.baseAddress else { return 0 }
-                return Darwin.read(fd, base, raw.count)
-            }
-            if bytesRead > 0 {
-                total += bytesRead
-            } else if bytesRead < 0, errno == EINTR {
-                continue
-            } else {
-                break
             }
         }
     }

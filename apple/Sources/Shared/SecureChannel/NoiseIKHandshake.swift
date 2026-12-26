@@ -56,11 +56,15 @@ enum NoiseIK {
 
     fileprivate static func openRaw(_ sealed: Data, key: SymmetricKey) throws -> Data {
         guard sealed.count >= PacketCodec.tagLength else { throw HandshakeError.malformedMessage }
-        var combined = Data(capacity: 12 + sealed.count)
-        combined.append(contentsOf: repeatElement(UInt8(0), count: 12))
-        combined.append(sealed)
+        let tagStart = sealed.endIndex - PacketCodec.tagLength
+        let ciphertext = sealed[sealed.startIndex..<tagStart]
+        let tag = sealed[tagStart..<sealed.endIndex]
         do {
-            let box = try ChaChaPoly.SealedBox(combined: combined)
+            let box = try ChaChaPoly.SealedBox(
+                nonce: zeroNonce,
+                ciphertext: ciphertext,
+                tag: tag
+            )
             return try ChaChaPoly.open(box, using: key)
         } catch {
             throw HandshakeError.decryptFailed
@@ -82,8 +86,19 @@ enum NoiseIK {
 
     // MARK: - Initiator
 
-    /// State carried by the initiator between sending msg1 and receiving msg2.
-    struct Initiator {
+    /// Single-use state carried by the initiator between sending msg1 and
+    /// receiving msg2. Noncopyability enforces that each ephemeral key pair is
+    /// consumed at most once.
+    struct Initiator: ~Copyable {
+        struct StartResult: ~Copyable {
+            let state: Initiator
+            let message: Data
+
+            consuming func receive(_ response: Data) throws -> (keys: TransportKeys, payload: Data) {
+                try state.receive(response)
+            }
+        }
+
         let staticKey: Curve25519.KeyAgreement.PrivateKey
         let responderStatic: Curve25519.KeyAgreement.PublicKey
         fileprivate let staticPublicRaw: Data
@@ -92,12 +107,12 @@ enum NoiseIK {
         fileprivate var transcript: CryptoCore.Transcript
         fileprivate var chainingKey: Data
 
-        /// Build msg1. Returns the handshake state plus the wire bytes to send.
+        /// Build msg1. Returns the single-use handshake state plus wire bytes.
         static func start(
             staticKey: Curve25519.KeyAgreement.PrivateKey,
             responderStatic: Curve25519.KeyAgreement.PublicKey,
             payload: Data = Data()
-        ) throws -> (state: Initiator, message: Data) {
+        ) throws -> StartResult {
             let ephemeral = Curve25519.KeyAgreement.PrivateKey()
             var transcript = CryptoCore.Transcript(initialDigest: NoiseIK.initialProtocolDigest)
             var ck = NoiseIK.initialChainingKey
@@ -146,12 +161,12 @@ enum NoiseIK {
                 transcript: transcript,
                 chainingKey: ck
             )
-            return (state, message)
+            return StartResult(state: state, message: message)
         }
 
         /// Consume msg2 from the responder. Returns the derived transport keys
         /// plus any responder payload. Throws on auth failure.
-        func receive(_ message: Data) throws -> (keys: TransportKeys, payload: Data) {
+        consuming func receive(_ message: Data) throws -> (keys: TransportKeys, payload: Data) {
             var transcript = transcript
             var ck = chainingKey
 
@@ -191,8 +206,10 @@ enum NoiseIK {
 
     // MARK: - Responder
 
-    /// State carried by the responder between receiving msg1 and sending msg2.
-    struct Responder {
+    /// Single-use state carried by the responder between receiving msg1 and
+    /// sending msg2. Noncopyability enforces that each ephemeral key pair is
+    /// consumed at most once.
+    struct Responder: ~Copyable {
         let staticKey: Curve25519.KeyAgreement.PrivateKey
         /// Initiator's authenticated static public key, recovered from msg1.
         let initiatorStatic: Curve25519.KeyAgreement.PublicKey
@@ -315,8 +332,8 @@ enum NoiseIK {
             )
         }
 
-        /// Build msg2 and derive the final transport keys.
-        func respond(payload: Data = Data()) throws -> (keys: TransportKeys, message: Data) {
+        /// Build msg2 and derive the final transport keys, consuming this responder state.
+        consuming func respond(payload: Data = Data()) throws -> (keys: TransportKeys, message: Data) {
             var transcript = transcript
             var ck = chainingKey
 

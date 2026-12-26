@@ -32,6 +32,54 @@ enum PacketCodec {
         case openFailed
     }
 
+    /// Stack-only 96-bit base nonce (`hi: UInt32`, `lo: UInt64`) avoiding heap
+    /// allocation when constructing per-packet `ChaChaPoly.Nonce` values.
+    struct BaseNonce: Equatable, Sendable {
+        let hi: UInt32
+        let lo: UInt64
+
+        init(hi: UInt32, lo: UInt64) {
+            self.hi = hi
+            self.lo = lo
+        }
+
+        init(_ data: Data) {
+            precondition(data.count == 12, "base nonce must be 12 bytes")
+            var rawHi: UInt32 = 0
+            var rawLo: UInt64 = 0
+            data.withUnsafeBytes { src in
+                withUnsafeMutableBytes(of: &rawHi) { dst in
+                    dst.copyMemory(from: UnsafeRawBufferPointer(rebasing: src[0..<4]))
+                }
+                withUnsafeMutableBytes(of: &rawLo) { dst in
+                    dst.copyMemory(from: UnsafeRawBufferPointer(rebasing: src[4..<12]))
+                }
+            }
+            hi = UInt32(bigEndian: rawHi)
+            lo = UInt64(bigEndian: rawLo)
+        }
+
+        func makeNonce(counter: UInt64) throws -> ChaChaPoly.Nonce {
+            let xored = lo ^ counter
+            var words: (UInt32, UInt32, UInt32) = (
+                hi.bigEndian,
+                UInt32(truncatingIfNeeded: xored >> 32).bigEndian,
+                UInt32(truncatingIfNeeded: xored).bigEndian
+            )
+            return try withUnsafeBytes(of: &words) { try ChaChaPoly.Nonce(data: $0) }
+        }
+
+        func nonceBytes(counter: UInt64) -> Data {
+            let xored = lo ^ counter
+            var words: (UInt32, UInt32, UInt32) = (
+                hi.bigEndian,
+                UInt32(truncatingIfNeeded: xored >> 32).bigEndian,
+                UInt32(truncatingIfNeeded: xored).bigEndian
+            )
+            return withUnsafeBytes(of: &words) { Data($0) }
+        }
+    }
+
     /// A decoded-but-still-sealed packet: header fields plus the encrypted body.
     struct SealedPacket {
         let type: PacketType
@@ -60,36 +108,7 @@ enum PacketCodec {
     /// into the low 8 bytes of the 12-byte base nonce, guaranteeing a unique
     /// nonce per (direction, counter) for the lifetime of the key.
     static func nonce(baseNonce: Data, counter: UInt64) -> Data {
-        precondition(baseNonce.count == 12, "base nonce must be 12 bytes")
-        var data = Data(count: 12)
-        var be = counter.bigEndian
-        data.withUnsafeMutableBytes { dst in
-            baseNonce.withUnsafeBytes { src in
-                dst.copyMemory(from: src)
-            }
-            withUnsafeBytes(of: &be) { ctr in
-                for index in 0..<8 {
-                    dst[4 + index] ^= ctr[index]
-                }
-            }
-        }
-        return data
-    }
-
-    private static func makeNonce(baseNonce: Data, counter: UInt64) throws -> ChaChaPoly.Nonce {
-        precondition(baseNonce.count == 12, "base nonce must be 12 bytes")
-        var be = counter.bigEndian
-        return try withUnsafeTemporaryAllocation(byteCount: 12, alignment: 1) { dst in
-            baseNonce.withUnsafeBytes { src in
-                dst.copyMemory(from: src)
-            }
-            withUnsafeBytes(of: &be) { ctr in
-                for index in 0..<8 {
-                    dst[4 + index] ^= ctr[index]
-                }
-            }
-            return try ChaChaPoly.Nonce(data: UnsafeRawBufferPointer(dst))
-        }
+        BaseNonce(baseNonce).nonceBytes(counter: counter)
     }
 
     // MARK: - Seal / Open
@@ -102,9 +121,26 @@ enum PacketCodec {
         key: SymmetricKey,
         baseNonce: Data
     ) throws -> Data {
+        try seal(
+            type: type,
+            counter: counter,
+            plaintext: plaintext,
+            key: key,
+            baseNonce: BaseNonce(baseNonce)
+        )
+    }
+
+    /// Seal a plaintext into a complete on-wire packet using a stack `BaseNonce`.
+    static func seal(
+        type: PacketType,
+        counter: UInt64,
+        plaintext: Data,
+        key: SymmetricKey,
+        baseNonce: BaseNonce
+    ) throws -> Data {
         var packet = Data(capacity: headerLength + plaintext.count + tagLength)
         appendHeader(type: type, counter: counter, to: &packet)
-        let aeadNonce = try makeNonce(baseNonce: baseNonce, counter: counter)
+        let aeadNonce = try baseNonce.makeNonce(counter: counter)
         let box = try ChaChaPoly.seal(
             plaintext,
             using: key,
@@ -114,6 +150,38 @@ enum PacketCodec {
         packet.append(box.ciphertext)
         packet.append(box.tag)
         return packet
+    }
+
+    /// Seal a plaintext directly into a 4-byte length-prefixed wire frame in one
+    /// pre-sized allocation, eliminating the separate `DroneWire.frame` copy.
+    static func sealLengthPrefixed(
+        type: PacketType,
+        counter: UInt64,
+        plaintext: Data,
+        key: SymmetricKey,
+        baseNonce: BaseNonce,
+        maxFrameBytes: Int
+    ) throws -> Data? {
+        let packetLength = headerLength + plaintext.count + tagLength
+        guard packetLength <= maxFrameBytes,
+              let wireLength = UInt32(exactly: packetLength)
+        else { return nil }
+        var framed = Data(capacity: 4 + packetLength)
+        var lengthBE = wireLength.bigEndian
+        withUnsafeBytes(of: &lengthBE) { framed.append(contentsOf: $0) }
+        let headerStart = framed.count
+        appendHeader(type: type, counter: counter, to: &framed)
+        let headerSlice = framed[headerStart..<(headerStart + headerLength)]
+        let aeadNonce = try baseNonce.makeNonce(counter: counter)
+        let box = try ChaChaPoly.seal(
+            plaintext,
+            using: key,
+            nonce: aeadNonce,
+            authenticating: headerSlice
+        )
+        framed.append(box.ciphertext)
+        framed.append(box.tag)
+        return framed
     }
 
     /// Parse and validate only the 10-byte clear header without copying the body.
@@ -140,47 +208,49 @@ enum PacketCodec {
         return SealedPacket(type: header.type, counter: header.counter, ciphertextAndTag: body)
     }
 
-    private static func appendNonceBytes(baseNonce: Data, counter: UInt64, to output: inout Data) {
-        precondition(baseNonce.count == 12, "base nonce must be 12 bytes")
-        var be = counter.bigEndian
-        withUnsafeTemporaryAllocation(byteCount: 12, alignment: 1) { dst in
-            baseNonce.withUnsafeBytes { src in
-                dst.copyMemory(from: src)
-            }
-            withUnsafeBytes(of: &be) { ctr in
-                for index in 0..<8 {
-                    dst[4 + index] ^= ctr[index]
-                }
-            }
-            output.append(contentsOf: UnsafeRawBufferPointer(dst))
+    /// Zero-copy open for a packet whose header was already parsed and validated
+    /// by ``parseHeader(_:)``, slicing ciphertext and tag directly without
+    /// allocating a `combined` buffer.
+    static func openParsed(
+        _ packet: Data,
+        counter: UInt64,
+        key: SymmetricKey,
+        baseNonce: BaseNonce
+    ) throws -> Data {
+        guard packet.count >= headerLength + tagLength else { throw CodecError.shortPacket }
+        let base = packet.startIndex
+        let headerEnd = base + headerLength
+        let tagStart = packet.endIndex - tagLength
+        let header = packet[base..<headerEnd]
+        let ciphertext = packet[headerEnd..<tagStart]
+        let tag = packet[tagStart..<packet.endIndex]
+
+        do {
+            let aeadNonce = try baseNonce.makeNonce(counter: counter)
+            let box = try ChaChaPoly.SealedBox(
+                nonce: aeadNonce,
+                ciphertext: ciphertext,
+                tag: tag
+            )
+            return try ChaChaPoly.open(box, using: key, authenticating: header)
+        } catch {
+            throw CodecError.openFailed
         }
     }
 
-    /// Open a packet whose header was already parsed and validated by
-    /// ``parseHeader(_:)``, avoiding a second header parse and internal
-    /// `SealedBox` geometric reallocations.
+    /// Zero-copy open using raw 12-byte base-nonce `Data`.
     static func openParsed(
         _ packet: Data,
         counter: UInt64,
         key: SymmetricKey,
         baseNonce: Data
     ) throws -> Data {
-        guard packet.count >= headerLength + tagLength else { throw CodecError.shortPacket }
-        let base = packet.startIndex
-        let headerEnd = base + headerLength
-        let header = packet[base..<headerEnd]
-        let body = packet[headerEnd..<packet.endIndex]
-
-        var combined = Data(capacity: 12 + body.count)
-        appendNonceBytes(baseNonce: baseNonce, counter: counter, to: &combined)
-        combined.append(body)
-
-        do {
-            let box = try ChaChaPoly.SealedBox(combined: combined)
-            return try ChaChaPoly.open(box, using: key, authenticating: header)
-        } catch {
-            throw CodecError.openFailed
-        }
+        try openParsed(
+            packet,
+            counter: counter,
+            key: key,
+            baseNonce: BaseNonce(baseNonce)
+        )
     }
 
     /// Open a sealed packet, authenticating the clear header as AAD. Throws
@@ -195,7 +265,7 @@ enum PacketCodec {
             packet,
             counter: header.counter,
             key: key,
-            baseNonce: baseNonce
+            baseNonce: BaseNonce(baseNonce)
         )
         return (header.type, header.counter, plaintext)
     }

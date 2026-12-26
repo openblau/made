@@ -9,6 +9,7 @@ struct DroneProcessRunOutcome {
     var wasCancelled: Bool
     var deadlineExceeded: Bool
     var keventWakeupCount: Int = 0
+    var resourceUsage: DroneProcessResourceUsage?
 }
 
 /// Guarded runtime lookup for macOS TCC responsibility disclaiming so spawned
@@ -587,9 +588,12 @@ enum DroneProcessRunner {
         stdoutPipe.closeWriter()
         stderrPipe.closeWriter()
         control.register(groupID: pid)
+        var cleanedUp = false
         defer {
-            control.finish()
-            reap(pid)
+            if !cleanedUp {
+                control.finish()
+                _ = reap(pid)
+            }
         }
         // The leader starts suspended. Persist its group identity before it
         // runs a single instruction, so a worker crash at any later point
@@ -703,7 +707,13 @@ enum DroneProcessRunner {
             }
         }
         if let handlerError { throw handlerError }
-        guard let waitStatus else {
+        // Kill any surviving descendants while the unreaped leader still reserves the PGID (#441),
+        // then reap via wait4 to collect authoritative rusage without blocking on stuck zombies.
+        control.finish()
+        let reaped = reap(pid)
+        cleanedUp = true
+        let effectiveWaitStatus = waitStatus ?? reaped.status
+        guard let effectiveWaitStatus else {
             return DroneProcessRunOutcome(
                 exitCode: nil,
                 signal: nil,
@@ -711,10 +721,11 @@ enum DroneProcessRunner {
                 standardErrorTruncated: stderr.truncated,
                 wasCancelled: control.requestedStop == .cancelled,
                 deadlineExceeded: control.requestedStop == .deadline,
-                keventWakeupCount: waker.wakeupCount
+                keventWakeupCount: waker.wakeupCount,
+                resourceUsage: reaped.resourceUsage
             )
         }
-        let termination = decodeWaitStatus(waitStatus)
+        let termination = decodeWaitStatus(effectiveWaitStatus)
         return DroneProcessRunOutcome(
             exitCode: termination.exitCode,
             signal: termination.signal,
@@ -722,7 +733,8 @@ enum DroneProcessRunner {
             standardErrorTruncated: stderr.truncated,
             wasCancelled: control.requestedStop == .cancelled,
             deadlineExceeded: control.requestedStop == .deadline,
-            keventWakeupCount: waker.wakeupCount
+            keventWakeupCount: waker.wakeupCount,
+            resourceUsage: reaped.resourceUsage
         )
     }
 
@@ -745,20 +757,40 @@ enum DroneProcessRunner {
         }
     }
 
-    private static func reap(_ pid: pid_t) {
+    @discardableResult
+    private static func reap(_ pid: pid_t) -> (status: Int32?, resourceUsage: DroneProcessResourceUsage?) {
         var status: Int32 = 0
+        var usage = rusage()
         var result: pid_t
         repeat {
-            result = Darwin.waitpid(pid, &status, WNOHANG)
+            result = Darwin.wait4(pid, &status, WNOHANG, &usage)
         } while result < 0 && errno == EINTR
+        if result == pid {
+            return (status, makeResourceUsage(from: usage))
+        }
         if result == 0 {
             // A forced-stop deadline must not block the caller indefinitely,
             // but the owned child still needs a waiter to prevent a zombie.
             DroneProcessWorkerPool.io.submit {
-                var status: Int32 = 0
-                while Darwin.waitpid(pid, &status, 0) < 0, errno == EINTR {}
+                var backgroundStatus: Int32 = 0
+                while Darwin.waitpid(pid, &backgroundStatus, 0) < 0, errno == EINTR {}
             }
         }
+        return (nil, nil)
+    }
+
+    private static func makeResourceUsage(from usage: rusage) -> DroneProcessResourceUsage {
+        let userSec = UInt64(max(0, usage.ru_utime.tv_sec))
+        let userUsec = UInt64(max(0, usage.ru_utime.tv_usec))
+        let sysSec = UInt64(max(0, usage.ru_stime.tv_sec))
+        let sysUsec = UInt64(max(0, usage.ru_stime.tv_usec))
+        // On Darwin/macOS, `ru_maxrss` is reported directly in bytes.
+        let peakRss = UInt64(max(0, usage.ru_maxrss))
+        return DroneProcessResourceUsage(
+            userCpuMicros: userSec.multipliedReportingOverflow(by: 1_000_000).partialValue + userUsec,
+            sysCpuMicros: sysSec.multipliedReportingOverflow(by: 1_000_000).partialValue + sysUsec,
+            peakRssBytes: peakRss
+        )
     }
 
     private static func decodeWaitStatus(_ status: Int32) -> (exitCode: Int32?, signal: Int32?) {
