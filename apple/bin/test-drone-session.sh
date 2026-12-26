@@ -25,6 +25,7 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/DroneSupport/DroneHarnessCatalog.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneToolProtocol.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneGitBundleSync.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneBundleLZFSE.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneThroughputBenchmark.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneFleetScheduler.swift" \
   "$APPLE_ROOT/Sources/Shared/PeerSyncAuthentication.swift" \
@@ -42,6 +43,8 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneRegistryPersistence.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneStore+Tailscale.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneStore.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DroneTransferCenter.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DroneHarvestDownload.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneStore+Worktrees.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneWorktreeRegistry.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneTailscaleResolver.swift" \
@@ -57,6 +60,7 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Pilot/TerminalRuntimeCache.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneToolClient.swift" \
   "$APPLE_ROOT/Tests/DroneSessionProof/HostFixtures.swift" \
+  "$APPLE_ROOT/Tests/DroneSessionProof/HarvestProof.swift" \
   "$APPLE_ROOT/Tests/DroneSessionProof/main.swift"
 
 "$BUILD_DIR/DroneSessionProof"

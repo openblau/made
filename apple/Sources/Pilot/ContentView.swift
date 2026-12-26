@@ -45,6 +45,10 @@ struct PilotConnectionStatus: Equatable {
     let symbol: String
     let isConnected: Bool
     var detail: String? = nil
+    var fleet: DroneStore?
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.name == rhs.name && lhs.symbol == rhs.symbol && lhs.isConnected == rhs.isConnected && lhs.detail == rhs.detail && lhs.fleet === rhs.fleet
+    }
 }
 
 @MainActor
@@ -1023,6 +1027,7 @@ private final class PilotStatusBar: NSView {
         shellPin(stack, to: surface.content)
     }
     private func statusController(_ item: PilotConnectionStatus) -> NSViewController {
+        if let fleet = item.fleet { return DroneFleetStatusPopover(store: fleet) }
         let controller = NSViewController()
         let stack = shellStack([shellLabel(item.name), shellLabel(item.isConnected ? "Connected" : "Not connected", secondary: true), shellLabel(item.detail ?? "", secondary: true)])
         stack.edgeInsets = NSEdgeInsets(top: 16, left: 16, bottom: 16, right: 16)

@@ -655,6 +655,7 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
 
 @MainActor
 private final class WorkspaceSidebarCell: NSTableCellView {
+    private let hoverPreview = PaneHoverPreviewController()
     private let name = shellLabel("")
     private let branch = shellLabel("", secondary: true)
     private let gauge = WorkspaceGaugeView(frame: .zero)
@@ -715,6 +716,9 @@ private final class WorkspaceSidebarCell: NSTableCellView {
     }
 
     func configure(workspace: Workspace, branch: String?, openTaskCount: Int, indentation: CGFloat, store: WorkspaceStore) {
+        if workspaceID != workspace.id {
+            hoverPreview.bind(to: self, store: store) { [weak workspace] in workspace?.selectedPane ?? workspace?.frontmostTerminalPane }
+        }
         if workspaceID != workspace.id { coldTicks = 2; workspaceID = workspace.id; gauge.started = 0; gauge.running = 0 }
         let zoom = PilotUIZoomController.shared.factor
         if lastConfiguredZoom != zoom {

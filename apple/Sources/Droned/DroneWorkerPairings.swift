@@ -550,15 +550,6 @@ extension DroneWorkerService {
         toolHistoryOrder.removeAll { toolOperations[$0] == nil }
     }
 
-    func activitySummary() async -> DroneActivitySummary {
-        let counts = await terminals.activityCounts()
-        let activeAgents = agentSessions.values.count { !$0.finalized }
-        return DroneActivitySummary(
-            runningJobs: jobs.runningJobCount + activeAgents, liveTerminals: counts.live,
-            attachedTerminals: counts.attached, recentOutput: counts.recentOutput
-        )
-    }
-
     func connectedControllerIDs() -> [UUID] { Array(Set(pairings.values)).sorted { $0.uuidString < $1.uuidString } }
     func pairingProgress() -> [UUID: DronePairingProgress] { approvals.approved.mapValues(\.progress) }
     func machineStateSnapshot() -> DroneMachineStateSnapshot { machineGate.snapshot() }

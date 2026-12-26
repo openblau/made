@@ -774,12 +774,17 @@ final class PilotApp {
 
     func refreshPresentations() {
         let audio = headphoneDetector.audioOutput
-        let devices = [
+        var devices = [
             PilotConnectionStatus(name: "Walkie", symbol: "iphone", isConnected: _syncService?.isConnected ?? false, detail: _syncService?.statusText ?? "Idle"),
             PilotConnectionStatus(name: "Copilot", symbol: "ipad", isConnected: plotterClientCount > 0, detail: nil),
             PilotConnectionStatus(name: "Trigger", symbol: "applewatch", isConnected: peerDeviceStatus.isWatchConnected, detail: nil),
             PilotConnectionStatus(name: audio?.name ?? "Audio", symbol: audio?.kind.systemImageName ?? "headphones", isConnected: audio != nil, detail: nil)
         ]
+        if let fleet = _droneStore, !fleet.records.isEmpty {
+            let online = fleet.records.count { fleet.states[$0.id]?.isConnected == true }
+            devices.append(PilotConnectionStatus(name: "Drone fleet", symbol: "server.rack", isConnected: online > 0,
+                                                 detail: "\(online) of \(fleet.records.count) online", fleet: fleet))
+        }
         mainWindow?.statusItems = devices
         extensionWindow?.statusItems = devices
         var isRecording = walkieInput.isRecording

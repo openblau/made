@@ -227,6 +227,17 @@ struct DroneRecord: Codable, Equatable, Identifiable, Sendable {
     var verifiedIdentityFingerprint: String?
     var createdAt: Date
     var lastConnectedAt: Date?
+    private var paused: Bool?
+    var isPaused: Bool {
+        get { paused == true }
+        set { paused = newValue ? true : nil }
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, name, hardware, endpoints, capabilities, supportedVersions, negotiatedVersion, lastKnownStatus
+        case discoveryID, verifiedIdentityFingerprint, createdAt, lastConnectedAt
+        case paused = "isPaused"
+    }
 
     init(
         id: UUID = UUID(),
@@ -409,6 +420,7 @@ enum DroneConnectionState: Equatable, Sendable {
     case incompatible
     case busy(retryAttempt: Int)
     case forgetting
+    case paused
 
     var isConnected: Bool {
         if case .connected = self { return true }
@@ -417,12 +429,23 @@ enum DroneConnectionState: Equatable, Sendable {
 }
 
 struct DroneDiagnosticEntry: Equatable, Sendable {
+    enum Category: String, Sendable { case connection, route, auth, sync, transfer, mark }
     var timestamp: Date
+    var category: Category
     var event: String
+
+    static func markText(_ text: String) -> String {
+        var result = ""
+        for scalar in text.unicodeScalars where !CharacterSet.controlCharacters.contains(scalar) {
+            guard result.utf8.count + scalar.utf8.count <= 256 else { break }
+            result.unicodeScalars.append(scalar)
+        }
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 }
 
 struct DroneDiagnostics: Equatable, Sendable {
-    static let maxEntries = 20
+    static let maxEntries = 100
 
     var generation: UInt64 = 0
     var connectAttempts = 0
@@ -440,8 +463,8 @@ struct DroneDiagnostics: Equatable, Sendable {
     var routeSnapshot: DroneTransportRouteSnapshot?
     var entries: [DroneDiagnosticEntry] = []
 
-    mutating func record(_ event: String, at date: Date) {
-        entries.append(DroneDiagnosticEntry(timestamp: date, event: event))
+    mutating func record(_ event: String, at date: Date, category: DroneDiagnosticEntry.Category = .connection) {
+        entries.append(DroneDiagnosticEntry(timestamp: date, category: category, event: event))
         if entries.count > Self.maxEntries {
             entries.removeFirst(entries.count - Self.maxEntries)
         }

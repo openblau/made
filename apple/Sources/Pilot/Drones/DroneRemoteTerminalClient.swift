@@ -113,6 +113,7 @@ actor DroneRemoteTerminalClient: DroneParkedTerminalClient, @preconcurrency Dron
         let task: Task<Void, any Error>
     }
     private var resizeOperations: [UUID: ResizeOperation] = [:]
+    nonisolated let supportsHalfClose: Bool
     nonisolated let takesPipeInputAhead: Bool
     private var flow = DronePipeFlow()
     private var pipeAdmissions: Set<UUID> = []
@@ -123,6 +124,7 @@ actor DroneRemoteTerminalClient: DroneParkedTerminalClient, @preconcurrency Dron
     init(droneID: UUID, controllerID: UUID, connection: any DroneConnection) {
         capabilities = Set(connection.peer.hello.capabilities)
         self.droneID = droneID
+        supportsHalfClose = connection.peer.hello.capabilities.contains(DroneProtocol.pipeHalfCloseCapability)
         // A manual address gets a local record ID before the first handshake.
         // Leases use the worker identity from the pinned connection's hello.
         authenticatedDroneID = connection.peer.hello.workerProfile?.identityID ?? droneID
@@ -546,6 +548,13 @@ actor DroneRemoteTerminalClient: DroneParkedTerminalClient, @preconcurrency Dron
     }
 
     /// Returns once the program has taken `data`.
+    func finishPipeInput(at offset: UInt64, to id: UUID) async throws {
+        guard supportsHalfClose else { throw DroneProtocolError.negotiationFailed }
+        let response = try await request(kind: .input, sessionID: DroneSessionID(rawValue: id),
+                                         body: .input(DroneInputBody(data: Data(), offset: offset, isFinal: true)))
+        guard response.kind == .ack else { throw DroneTransportError.remoteRejected }
+    }
+
     func sendPipeInput(_ data: Data, at offset: UInt64, to id: UUID) async throws {
         unanswered[id, default: []].insert(offset)
         defer {

@@ -311,6 +311,7 @@ final class TerminalFastCommandToolbarView: NSStackView, PilotSelfBezeledToolbar
         target = DroneRunTargetButton(
             workspace: { [weak pane] in pane?.workspace },
             selection: { [weak pane] in pane?.runTarget ?? .local },
+            droneID: { [weak pane] in pane?.runTargetDroneID },
             droneName: { [weak pane] in pane?.runTargetName },
             onPick: { [weak pane] in if let pane { DroneRunTargets.select($0, for: pane) } }
         )
@@ -421,8 +422,8 @@ enum TerminalCloseConfirmation {
             if chat.isWorking { return "Agent session running" }
         }
         if let count = CommandRouter.shared.runningByPane[pane.id], count > 0 { return "\(count) routed command(s) running" }
-        if let name = pane.terminalDestination.droneName ?? TerminalRunTargetStore.route(paneID: pane.id)?.name,
-           DroneCopyStatus.shared.activeCount(drone: name, folder: pane.currentDirectory) > 0 { return "Project transfer in progress" }
+        if let host = pane.runTargetDroneID,
+           DroneTransferCenter.shared.activeCount(droneID: host, folder: pane.currentDirectory) > 0 { return "Project transfer in progress" }
         if let session = pane.terminalDestination.remoteSessionID,
            DroneStore.shared.availableHarvests.keys.contains(where: { UUID(uuidString: $0) == session }) { return "Harvest ready to collect" }
         if pane.kind == .terminal, let runtime = TerminalSessionProvider.shared.existingSession(for: pane)?.runtimeSnapshot(),
@@ -439,9 +440,8 @@ enum TerminalCloseConfirmation {
     }
 
     static func fleetDetails(store: DroneStore, droneID: UUID? = nil) -> [String] {
-        let harvests = store.harvestSources.values.count { droneID == nil || $0 == droneID }
-        let name = droneID.flatMap { id in store.records.first { $0.id == id }?.name }
-        let transfers = DroneCopyStatus.shared.activeCount(drone: name, folder: nil)
+        let harvests = store.harvestOrigins.values.count { droneID == nil || $0 == droneID }
+        let transfers = DroneTransferCenter.shared.activeCount(droneID: droneID, folder: nil)
         var details: [String] = []
         if transfers > 0 { details.append("Transfers in progress: " + String(transfers)) }
         if harvests > 0 { details.append("Harvests ready to collect: " + String(harvests)) }

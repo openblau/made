@@ -259,14 +259,21 @@ struct TerminalRunTargetTests {
         let folder = NSTemporaryDirectory() + "pilot-\(UUID().uuidString)"
         let workspace = Workspace(name: "powder"); workspace.rootPath = folder
         let drone = "mini-\(UUID().uuidString.prefix(5))"
-        let button = DroneRunTargetButton(store: .isolated(), workspace: { workspace }, selection: { name == "Smart" ? .smart : .drone(UUID()) },
-                                          droneName: { drone }, onPick: { _ in })
+        let transfer = DroneTransferCenter.ID(droneID: UUID())
+        let button = DroneRunTargetButton(store: .isolated(), workspace: { workspace }, selection: { name == "Smart" ? .smart : .drone(transfer.droneID) },
+                                          droneID: { transfer.droneID }, droneName: { drone }, onPick: { _ in })
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 60), styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        defer { window.close(); DroneCopyStatus.shared.set(nil, drone: drone, root: folder) }
+        defer { window.close(); DroneTransferCenter.shared.finish(transfer) }
         window.contentView?.addSubview(button)
+        var sample = ContinuousClock.now
         func show(_ percent: Int?) -> NSRect {
-            DroneCopyStatus.shared.set(percent.map { DroneCopyProgress(sent: $0 * 1_000, total: 100_000) }, drone: drone, root: folder)
+            let center = DroneTransferCenter.shared
+            if let percent {
+                if center.active[transfer] == nil { center.begin(transfer, kind: .project, root: folder, total: 100_000) {} }
+                sample += .seconds(1)
+                center.update(transfer, sent: percent * 1_000, total: 100_000, at: sample)
+            } else { center.finish(transfer) }
             button.frame = NSRect(origin: NSPoint(x: 10, y: 20), size: button.intrinsicContentSize)
             button.layoutSubtreeIfNeeded()
             return button.percentage.frame

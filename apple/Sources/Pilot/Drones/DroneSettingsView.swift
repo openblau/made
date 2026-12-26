@@ -7,6 +7,10 @@ final class DroneSettingsViewController: NSViewController {
     private let observation = NativeSettingsObservation()
     private let body = NativeSettingsUI.column()
     private let saved = NativeSettingsGroupView()
+    private let transfers = NativeSettingsGroupView()
+    private lazy var transferSection = NativeSettingsUI.group("Active Transfers", box: transfers)
+    private var transferOrder: [DroneTransferCenter.ID] = []
+    private var transferLabels: [DroneTransferCenter.ID: NSTextField] = [:]
     private let autoPair = NativeSettingsGroupView()
     private let discovered = NativeSettingsGroupView()
     private let pairingHelp = NativeSettingsGroupView()
@@ -34,6 +38,7 @@ final class DroneSettingsViewController: NSViewController {
         let savedSection = NativeSettingsUI.group(savedHeading, box: saved)
         savedSection.toolTip = "Offline and unauthorized Drones stay listed. Pilot never substitutes Local when a Drone is unavailable."
         NativeSettingsUI.fillWidth(savedSection, in: body)
+        NativeSettingsUI.fillWidth(transferSection, in: body)
         let copyAutoPair = NativeSettingsButton("Copy Setup Command") { [weak self] in self?.copyAutoPairCommand() }
         copyAutoPair.toolTip = "Copy a command that installs or updates Drone on another Mac, allows terminals, jobs, files, and Git, and pairs it "
             + "with this Pilot. It restarts an existing Drone. It contains a secret token."
@@ -71,6 +76,8 @@ final class DroneSettingsViewController: NSViewController {
         let add = NativeSettingsButton("Add by Address…") { [weak self] in self?.addManual() }
         add.toolTip = "Add a Drone by LAN IP, Tailscale IP (100.x.y.z / fd7a:…), or MagicDNS hostname over Noise-encrypted TCP."
         discoveryRow = NativeSettingsUI.formRow("Local Network & Tailscale", subtitle: discoveryStatus, icon: "network", accessories: [retry, add])
+        let domain = NativeSettingsButton("Set MagicDNS Domain…") { [weak self] in self?.editTailnetDomain() }
+        NativeSettingsUI.fillWidth(NativeSettingsUI.formRow("Tailnet", icon: "network", accessories: [domain]), in: body)
         let discover = NativeSettingsUI.group("Discover", box: discovered)
         discover.toolTip = "Bonjour names, addresses, and protocol advertisements are hints only. A Drone becomes connected only after authenticated identity and capability negotiation."
         NativeSettingsUI.fillWidth(discover, in: body)
@@ -94,6 +101,7 @@ final class DroneSettingsViewController: NSViewController {
         errors.stringValue = [store.persistenceError, actionError].compactMap { $0 }.joined(separator: "\n")
         errors.isHidden = errors.stringValue.isEmpty
         savedHeading.stringValue = "Saved Drones (\(store.records.count)/\(DroneLimits.maxPairedWorkers))"
+        refreshTransfers()
         let records = store.records
         let ids = records.map(\.id)
         if ids != recordOrder || !savedRowsInstalled {
@@ -152,6 +160,29 @@ final class DroneSettingsViewController: NSViewController {
                 ))
             }
             discovered.setRows(discoveredRows)
+        }
+    }
+
+    private func refreshTransfers() {
+        let center = DroneTransferCenter.shared
+        let entries = center.active.values.sorted { $0.progress.started < $1.progress.started }
+        transferSection.isHidden = entries.isEmpty
+        let ids = entries.map(\.id)
+        if ids != transferOrder {
+            transferLabels = [:]
+            transfers.setRows(entries.map { entry in
+                let label = NativeSettingsUI.label("", size: 11, color: .secondaryLabelColor)
+                transferLabels[entry.id] = label
+                let name = (entry.root as NSString).lastPathComponent
+                let cancel = NativeSettingsButton("Cancel") { center.cancel(entry.id) }
+                return NativeSettingsUI.formRow(name, subtitle: label, icon: "arrow.up.arrow.down", accessories: [cancel])
+            })
+            transferOrder = ids
+        }
+        for entry in entries {
+            let drone = store.records.first { $0.id == entry.id.droneID }?.name ?? "Drone"
+            let progress = entry.progress.total > 0 ? entry.progress.summary() : "Preparing…"
+            transferLabels[entry.id]?.stringValue = "\(drone) · \(entry.kind.rawValue.capitalized) · \(progress)"
         }
     }
 
@@ -229,6 +260,23 @@ final class DroneSettingsViewController: NSViewController {
         ) { [weak self] values in
             guard let self else { return "This settings window is no longer available." }
             do { try self.store.rename(id: id, to: values[0]); self.actionError = nil; return nil } catch { return Self.describe(error) }
+        }
+        presentAsSheet(form)
+    }
+
+    private func editTailnetDomain() {
+        let form = NativeSettingsFormController(title: "Tailnet MagicDNS Domain", detail: "Clear the field to remove the saved domain.",
+            fields: [.init(title: "Domain", value: store.tailnetDomain ?? "", placeholder: "example.ts.net")], confirmTitle: "Save") { [weak self] values in
+            guard let self else { return "This settings window is no longer available." }
+            let text = values[0].trimmingCharacters(in: .whitespacesAndNewlines)
+            do {
+                let domain = text.isEmpty ? nil : try DroneTailscaleResolver.validateTailnetDomain(text)
+                Task {
+                    do { try await store.setTailnetDomain(domain); actionError = nil } catch { actionError = Self.describe(error) }
+                    refresh()
+                }
+                return nil
+            } catch { return "Enter a valid MagicDNS domain." }
         }
         presentAsSheet(form)
     }
@@ -346,6 +394,7 @@ private final class NativeDroneRow: NSView {
         }
     }
 
+    private let drainButton = NativeSettingsButton("Drain") {}
     private let actionsButton = NSButton()
     private let actions: [() -> Void]
     private let menuItems: [NSMenuItem]
@@ -353,8 +402,16 @@ private final class NativeDroneRow: NSView {
     init(id: UUID, store: DroneStore, rename: @escaping () -> Void, diagnostics: @escaping () -> Void, forget: @escaping () -> Void) {
         self.id = id
         self.store = store
-        actions = [{ store.retry(id: id) }, diagnostics, rename, forget]
-        menuItems = ["Retry", "Diagnostics", "Rename…", "Forget and Revoke…"].map {
+        actions = [{ store.retry(id: id) }, diagnostics, rename, forget, {
+            do {
+                if store.states[id] == .paused { try store.resume(id: id) } else { try store.pause(id: id) }
+            } catch { NSApp.presentError(error) }
+        }, {
+            do {
+                if store.machineStatuses[id] == .draining { store.resumeDrone(id) } else { try store.markDroneDraining(id) }
+            } catch { NSApp.presentError(error) }
+        }]
+        menuItems = ["Retry", "Diagnostics", "Rename…", "Forget and Revoke…", "Pause Connection", "Drain Worker"].map {
             NSMenuItem(title: $0, action: #selector(NativeDroneRow.performMenuAction(_:)), keyEquivalent: "")
         }
         super.init(frame: .zero)
@@ -369,6 +426,9 @@ private final class NativeDroneRow: NSView {
         actionsButton.contentTintColor = .secondaryLabelColor
         actionsButton.toolTip = "Drone Actions"
         actionsButton.setAccessibilityLabel("Drone Actions")
+        drainButton.target = self
+        drainButton.action = #selector(toggleDrain)
+        drainButton.setAccessibilityIdentifier("drone.worker-drain")
         actionsButton.target = self
         actionsButton.action = #selector(showActions)
         status.alignment = .right
@@ -382,9 +442,11 @@ private final class NativeDroneRow: NSView {
         let subtitle = NativeSettingsUI.column([summary, code, detail], spacing: 2)
         for label in [summary, detail] { label.widthAnchor.constraint(equalTo: subtitle.widthAnchor).isActive = true }
         NativeSettingsUI.pin(NativeSettingsUI.formRow(name, subtitle: subtitle, icon: "desktopcomputer", status: status,
-                                                      accessories: [controls, actionsButton]), to: self)
+                                                      accessories: [controls, drainButton, actionsButton]), to: self)
     }
     required init?(coder: NSCoder) { nil }
+
+    @objc private func toggleDrain() { actions[5]() }
 
     @objc private func showActions() {
         let menu = NSMenu()
@@ -427,7 +489,9 @@ private final class NativeDroneRow: NSView {
             name.stringValue = "\(candidate.displayName) · \(shortName)"
         }
         let endpoints = record.endpoints.map(\.displayText).filter { $0 != record.name }
-        summary.stringValue = ([record.hardware.displayText] + endpoints.map(DroneSettingsViewController.displayName))
+        let link = state.isConnected ? store.diagnostics[id]?.routeSnapshot.map { $0.tailscalePathHint?.kind.rawValue ?? $0.interfaceType.rawValue } : nil
+        let load = state.isConnected ? store.fleetSlotCapacity(on: id).map { "\($0) slots free" } : nil
+        summary.stringValue = ([record.hardware.displayText] + endpoints.map(DroneSettingsViewController.displayName) + [link, load].compactMap { $0 })
             .filter { !$0.isEmpty }.joined(separator: " · ")
         summary.isHidden = summary.stringValue.isEmpty
         let presentation = Self.presentation(
@@ -463,7 +527,15 @@ private final class NativeDroneRow: NSView {
         code.isHidden = code.stringValue.isEmpty
         status.isHidden = status.stringValue.isEmpty
         detail.isHidden = detail.stringValue.isEmpty
-        for index in [0, 2, 3] { menuItems[index].isEnabled = !forgetting }
+        for index in [2, 3, 4] { menuItems[index].isEnabled = !forgetting }
+        menuItems[0].isEnabled = !forgetting && !record.isPaused
+        menuItems[4].title = record.isPaused ? "Resume Connection" : "Pause Connection"
+        menuItems[5].title = machineStatus == .draining ? "Resume Worker" : "Drain Worker"
+        menuItems[5].isEnabled = !forgetting && state.isConnected
+        drainButton.isHidden = !state.isConnected
+        drainButton.title = machineStatus == .draining ? "Resume" : "Drain"
+        drainButton.setAccessibilityLabel(menuItems[5].title)
+        drainButton.isEnabled = menuItems[5].isEnabled
     }
 
     private func rowAction(_ state: DroneConnectionState, record: DroneRecord) -> Action {
@@ -559,6 +631,8 @@ private final class NativeDroneRow: NSView {
             return ("Incompatible", DroneConnectionIssue.incompatible.recoveryInstruction, .systemRed)
         case .busy(let attempt):
             return ("Busy", "\(DroneConnectionIssue.busy.recoveryInstruction) Retry \(attempt) is scheduled.", .systemOrange)
+        case .paused:
+            return ("Paused", "Resume the connection to use this Drone.", .secondaryLabelColor)
         case .forgetting:
             return ("Forgetting", "Closing the connection and revoking the local pin.", .secondaryLabelColor)
         }
@@ -566,13 +640,14 @@ private final class NativeDroneRow: NSView {
 }
 
 @MainActor
-private final class DroneDiagnosticsViewController: NSViewController {
+final class DroneDiagnosticsViewController: NSViewController {
     private let store: DroneStore
     private let id: UUID
     private let text = NativeSettingsTextView()
     private let heading = NativeSettingsUI.label("", size: 20, weight: .semibold)
     private let observation = NativeSettingsObservation()
     private var benchmarkButton: NSButton?
+    private var exportText = ""
     init(store: DroneStore, id: UUID) {
         self.store = store
         self.id = id
@@ -591,16 +666,18 @@ private final class DroneDiagnosticsViewController: NSViewController {
         let copy = NativeSettingsButton("Copy Diagnostics") { [weak self] in
             guard let self else { return }
             NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(self.text.string, forType: .string)
+            NSPasteboard.general.setString(self.exportText, forType: .string)
         }
         let benchmark = NativeSettingsButton("Run Benchmark") { [weak self] in
             guard let self else { return }
-            Task { _ = try? await self.store.runBenchmark(for: self.id) }
+            if self.store.benchmarkingIDs.contains(self.id) { self.store.cancelBenchmark(for: self.id); return }
+            Task { do { _ = try await self.store.runBenchmark(for: self.id) } catch is CancellationError { } catch { NSApp.presentError(error) } }
         }
+        let mark = NativeSettingsButton("Add Mark…") { [weak self] in self?.addMark() }
         benchmarkButton = benchmark
         let done = NativeSettingsButton("Done") { [weak self] in guard let self else { return }; self.dismiss(self) }
         done.keyEquivalent = "\r"
-        let stack = NativeSettingsUI.column([heading, scroll, NativeSettingsUI.row([copy, benchmark, NativeSettingsUI.spacer(), done])])
+        let stack = NativeSettingsUI.column([heading, scroll, NativeSettingsUI.row([copy, mark, benchmark, NativeSettingsUI.spacer(), done])])
         NativeSettingsUI.fillWidth(NSView(), in: stack)
         view = NSView()
         NativeSettingsUI.pin(stack, to: view, inset: 24)
@@ -611,6 +688,22 @@ private final class DroneDiagnosticsViewController: NSViewController {
     }
     override func viewWillAppear() { super.viewWillAppear(); observation.start { [weak self] in self?.refresh() } }
     override func viewWillDisappear() { super.viewWillDisappear(); observation.stop() }
+    private func addMark() {
+        guard let window = view.window else { return }
+        let alert = NSAlert()
+        alert.messageText = "Add Diagnostic Mark"
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
+        field.placeholderString = "What happened?"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Add Mark")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn, let self else { return }
+            store.addDiagnosticMark(field.stringValue, to: id)
+        }
+    }
+
     private func refresh() {
         guard let record = store.records.first(where: { $0.id == id }) else {
             heading.stringValue = "Drone removed"
@@ -620,6 +713,7 @@ private final class DroneDiagnosticsViewController: NSViewController {
         }
         let state = store.states[id] ?? .pairing
         benchmarkButton?.isEnabled = state.isConnected
+        benchmarkButton?.title = store.benchmarkingIDs.contains(id) ? "Cancel Benchmark" : "Run Benchmark"
         let diagnostics = store.diagnostics[id] ?? DroneDiagnostics()
         let resolvedEndpoint = store.resolvedEndpoint(for: id)
         let machineStatus = store.machineStatuses[id] ?? diagnostics.machineStatus
@@ -651,8 +745,22 @@ private final class DroneDiagnosticsViewController: NSViewController {
             "Synced worktrees: \(worktreeSummary)",
             "Last issue: \(diagnostics.lastIssue?.title ?? "None")", "", "Recent non-secret events"
         ]
-        let events = diagnostics.entries.map { "\($0.timestamp.formatted(date: .omitted, time: .standard)) · \($0.event)" }
-        let next = (header + events).joined(separator: "\n")
+        var route: [String] = []
+        if let snapshot = diagnostics.routeSnapshot {
+            route.append("Interface: " + (snapshot.usedPeerToPeer ? "Peer-to-peer" : snapshot.interfaceType.rawValue))
+            if let hint = snapshot.tailscalePathHint { route.append("Tailscale path: " + hint.kind.rawValue) }
+            if let mtu = snapshot.interfaceMTU { route.append("MTU: " + String(mtu) + (snapshot.hasLowMTUWarning ? " (low)" : "")) }
+            if let rtt = snapshot.lastRTTMilliseconds { route.append("RTT: " + String(format: "%.1f ms", rtt)) }
+        }
+        if case .connected(let peer) = state {
+            let full = peer.hello.capabilities.contains(DroneProtocol.terminalV2Capability) && peer.hello.capabilities.contains(DroneProtocol.toolsV2Capability)
+            route.append("Compatibility: " + (full ? "Full" : "Works with limits"))
+        }
+        let events = diagnostics.entries.map { "\($0.timestamp.formatted(date: .omitted, time: .standard)) · \($0.category.rawValue) · \($0.event)" }
+        // Export typed transport fields and event timing. Operator text, hostnames, IPs, job IDs and pins stay in the inspector.
+        let timeline = diagnostics.entries.map { "\($0.timestamp.ISO8601Format()) \($0.category.rawValue)" }
+        exportText = (route + ["Attempts: " + String(diagnostics.connectAttempts), "Successful connections: " + String(diagnostics.successfulConnections)] + timeline).joined(separator: "\n")
+        let next = (header + route + events).joined(separator: "\n")
         if text.string != next { text.string = next }
     }
 }
