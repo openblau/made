@@ -697,9 +697,7 @@ extension DroneTerminalEngine {
             struct Header: Decodable { let schemaVersion: Int? }
             let version = try? JSONDecoder().decode(Header.self, from: data).schemaVersion
             if let version, version > Catalog.currentSchemaVersion { throw DroneProtocolError.unsupportedVersion }
-            if
-           let catalog = try? JSONDecoder().decode(Catalog.self, from: data),
-           isTrusted(catalog) { return catalog }
+            if let catalog = try? JSONDecoder().decode(Catalog.self, from: data), isTrusted(catalog) { return catalog }
         }
         do {
             let destination = quarantine.appendingPathComponent(UUID().uuidString, isDirectory: true)

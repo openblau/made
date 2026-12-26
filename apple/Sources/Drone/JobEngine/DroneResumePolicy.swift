@@ -91,6 +91,20 @@ struct DroneResumePolicy: Codable, Equatable, Sendable {
         return result
     }
 
+    /// OS arguments corroborate an authenticated report. They never create a resume command.
+    func verifyLaunch(arguments: [String], report: [String], directory: String, workspace: String) throws {
+        guard let program = report.first, let rule = rules?[(program as NSString).lastPathComponent]
+                ?? (defaultsEnabled == false ? nil : Self.builtIn[(program as NSString).lastPathComponent]) else {
+            throw DroneResumeTrustReason.noRule
+        }
+        if arguments.contains(where: { rule.except?.contains($0) == true }) { throw DroneResumeTrustReason.wordExcepted }
+        let prefix = Array(report.dropFirst().prefix(rule.command.count))
+        let launched = arguments.starts(with: prefix) ? [program] + arguments : [program] + prefix + arguments
+        guard try reconstruct(argv: launched, directory: directory, workspace: workspace) == report else {
+            throw DroneResumeTrustReason.flagsDiffer
+        }
+    }
+
     private static func name(_ value: String) -> Bool {
         !value.isEmpty && value.utf8.count <= 128 && !value.hasPrefix("-") && value.utf8.allSatisfy { alphanumeric($0) || [45, 46, 95].contains($0) }
     }

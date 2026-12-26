@@ -212,6 +212,7 @@ struct DroneResumeAssessment: Codable, Equatable, Sendable {
     let reason: DroneResumeTrustReason?
     let programPath: String?
     let arguments: [String]?
+    var interpreter: String? = nil
 
     static func inspect(owner: DroneResumeOwner, leader: Int32, argv: [String], cwd: String?,
                         context: DroneResumeLaunchContext, configuration: URL) -> Self {
@@ -227,16 +228,30 @@ struct DroneResumeAssessment: Codable, Equatable, Sendable {
             guard let path, let pinned = DroneResumePolicy.canonical(path) else { throw DroneResumeTrustReason.programNotFound }
             guard !DroneResumePolicy.inside(pinned, context.workspace, allowRoot: true),
                   !DroneResumePolicy.inside(path, directory, allowRoot: true) else { throw DroneResumeTrustReason.programInDirectory }
-            guard live == pinned, !command[0].hasPrefix("/") || DroneResumePolicy.canonical(command[0]) == pinned else {
-                throw DroneResumeTrustReason.programDiffers
+            guard !command[0].hasPrefix("/") || DroneResumePolicy.canonical(command[0]) == pinned,
+                  let launch = launchArguments(owner.pid), !launch.isEmpty else { throw DroneResumeTrustReason.launchUnreadable }
+            var interpreter: String?
+            let arguments: [String]
+            if live == pinned {
+                arguments = Array(launch.dropFirst())
+            } else {
+                // npm's executable shim resolves to the script. Pin both script and interpreter.
+                let node = context.searchPath.split(separator: ":").filter { $0.hasPrefix("/") }
+                    .map { String($0) + "/node" }.first { access($0, X_OK) == 0 }
+                guard let node, DroneResumePolicy.canonical(node) == live, launch.count >= 2,
+                      DroneResumePolicy.canonical(launch[1]) == pinned,
+                      !DroneResumePolicy.inside(live, context.workspace, allowRoot: true) else { throw DroneResumeTrustReason.programDiffers }
+                interpreter = live
+                arguments = Array(launch.dropFirst(2))
             }
+            try policy.verifyLaunch(arguments: arguments, report: command, directory: directory, workspace: context.workspace)
             if owner.pid != leader {
                 guard let entry = DroneProcessTable.entry(owner.pid), entry.parentPID == leader,
                       let parent = executable(leader), ["/bin/bash", "/bin/zsh", "/bin/sh", "/opt/homebrew/bin/fish", "/usr/local/bin/fish"]
                         .contains(where: { DroneResumePolicy.canonical($0) == parent }) else { throw DroneResumeTrustReason.wrapped }
             }
             guard DroneResumeOwner.resolve(owner.pid, terminalLeader: leader) == owner else { throw DroneResumeTrustReason.launchUnreadable }
-            return Self(reason: nil, programPath: pinned, arguments: Array(command.dropFirst()))
+            return Self(reason: nil, programPath: pinned, arguments: Array(command.dropFirst()), interpreter: interpreter)
         } catch {
             return Self(reason: error as? DroneResumeTrustReason ?? .configIncomplete, programPath: nil, arguments: nil)
         }
@@ -248,6 +263,26 @@ struct DroneResumeAssessment: Codable, Equatable, Sendable {
         if lstat(file.path, &info) == 0 { return try DroneAgentHarnessConfigFile.load(from: file).resumePolicy ?? DroneResumePolicy() }
         guard errno == ENOENT else { throw DroneResumeTrustReason.configIncomplete }
         return DroneResumePolicy()
+    }
+
+    private static func launchArguments(_ pid: Int32) -> [String]? {
+        var mib: [Int32] = [CTL_KERN, KERN_PROCARGS2, pid]
+        var size = 0
+        guard sysctl(&mib, 3, nil, &size, nil, 0) == 0, (5...262144).contains(size) else { return nil }
+        var bytes = [UInt8](repeating: 0, count: size)
+        guard sysctl(&mib, 3, &bytes, &size, nil, 0) == 0, size >= 5, size <= bytes.count else { return nil }
+        let count = bytes.withUnsafeBytes { $0.loadUnaligned(as: Int32.self) }
+        guard (1...66).contains(count), let pathEnd = bytes[4..<size].firstIndex(of: 0),
+              let first = bytes[pathEnd..<size].firstIndex(where: { $0 != 0 }) else { return nil }
+        var index = first
+        var arguments: [String] = []
+        for _ in 0..<count {
+            guard index < size, let end = bytes[index..<size].firstIndex(of: 0), end - index <= 4096,
+                  let value = String(bytes: bytes[index..<end], encoding: .utf8) else { return nil }
+            arguments.append(value)
+            index = end + 1
+        }
+        return arguments
     }
 
     private static func executable(_ pid: Int32) -> String? {

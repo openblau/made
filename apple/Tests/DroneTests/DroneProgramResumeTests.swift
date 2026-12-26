@@ -44,6 +44,10 @@ final class DroneProgramResumeTests: XCTestCase {
         let allowed = ["agent", "resume", session]
         XCTAssertEqual(try policy.reconstruct(argv: allowed + ["--legacy", "old", "--model", "sonnet", "--dangerously-skip-permissions"],
                                               directory: directory, workspace: directory), allowed + ["--model", "sonnet"])
+        let kept = allowed + ["--model", "sonnet"]
+        XCTAssertNoThrow(try policy.verifyLaunch(arguments: ["--model", "sonnet"], report: kept, directory: directory, workspace: directory))
+        XCTAssertThrowsError(try policy.verifyLaunch(arguments: [], report: kept, directory: directory, workspace: directory))
+        XCTAssertThrowsError(try policy.verifyLaunch(arguments: ["exec"], report: allowed, directory: directory, workspace: directory))
         for (tail, reason) in [(["exec"], DroneResumeTrustReason.wordExcepted), (["--model", "../secret"], .flagValue),
                                (["--script"], .flagNotListed), (["--unknown"], .flagNotListed), (["anything"], .extraArgument)] {
             XCTAssertThrowsError(try policy.reconstruct(argv: allowed + tail, directory: directory, workspace: directory)) {
