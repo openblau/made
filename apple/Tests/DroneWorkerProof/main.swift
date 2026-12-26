@@ -72,7 +72,9 @@ enum DroneWorkerProof {
             switch event {
             case .pairingRequired(let request):
                 controller.resolvePairing(requestID: request.id, approved: true)
-            case .connected(let id, _, _):
+            case .connected(let id, _, let hello):
+                expect(hello.workerProfile?.identityID == workerID && hello.workerProfile?.physicalMemoryBytes == ProcessInfo.processInfo.physicalMemory,
+                       "authenticated hello lost the worker lease identity or hardware profile")
                 observed.set(connectionID: id)
             case .envelope(_, _, let envelope):
                 observed.record(envelope)
