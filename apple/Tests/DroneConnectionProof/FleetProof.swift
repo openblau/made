@@ -75,9 +75,9 @@ enum FleetProof {
         worker.startListening()
         await wait { remote.port != nil }
         let relay = try LoopbackRelay(target: remote.port!)
-        await wait { relay.port != nil }
+        let relayPort = try await relay.start()
         let first = DroneConnectionID()
-        pilot.connect(peerID: workerID, host: "127.0.0.1", port: relay.port!, connectionID: first)
+        pilot.connect(peerID: workerID, host: "127.0.0.1", port: relayPort, connectionID: first)
         await wait { local.connected.contains(first) && remote.connected.count == 1 }
         let prior = remote.connected.first!
         relay.drop()
@@ -310,8 +310,12 @@ enum FleetProof {
         precondition(DroneLimits.maxConnectionsPerWorker == 8)
     }
 
-    private static func wait(_ predicate: () -> Bool) async {
-        while !predicate() { try? await Task.sleep(for: .milliseconds(5)) }
+    private static func wait(file: StaticString = #fileID, line: UInt = #line, _ predicate: () -> Bool) async {
+        let deadline = ContinuousClock.now + .seconds(8)
+        while !predicate() {
+            precondition(ContinuousClock.now < deadline, "Fleet transition timed out", file: file, line: line)
+            try? await Task.sleep(for: .milliseconds(5))
+        }
     }
 }
 
@@ -381,7 +385,6 @@ private final class LoopbackRelay: @unchecked Sendable {
     private let queue = DispatchQueue(label: "app.blau.proof.loopback-relay")
     private let listener: NWListener
     private var sockets: [NWConnection] = []
-    var port: UInt16? { queue.sync { listener.port?.rawValue } }
 
     init(target: UInt16) throws {
         listener = try NWListener(using: .tcp, on: .any)
@@ -394,7 +397,24 @@ private final class LoopbackRelay: @unchecked Sendable {
             self.forward(source, to: destination)
             self.forward(destination, to: source)
         }
-        listener.start(queue: queue)
+    }
+
+    func start() async throws -> UInt16 {
+        try await withCheckedThrowingContinuation { continuation in
+            listener.stateUpdateHandler = { [self] state in
+                switch state {
+                case .ready:
+                    guard let port = listener.port, port.rawValue != 0 else { return }
+                    listener.stateUpdateHandler = nil
+                    continuation.resume(returning: port.rawValue)
+                case .failed(let error):
+                    listener.stateUpdateHandler = nil
+                    continuation.resume(throwing: error)
+                default: break
+                }
+            }
+            listener.start(queue: queue)
+        }
     }
 
     private func forward(_ source: NWConnection, to destination: NWConnection) {
