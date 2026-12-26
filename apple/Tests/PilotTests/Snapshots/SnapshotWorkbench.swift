@@ -105,6 +105,8 @@ final class SnapshotWorkbench {
         case .runners:
             fixtures.defaults.set("cards", forKey: "runners.layout")
             return RunnersViewController(store: fixtures.runners, defaults: fixtures.defaults, isLive: false)
+        case .activity:
+            return WorkspaceSidebarViewController(store: fixtures.workspace, defaults: fixtures.defaults, isLive: false, activityOnly: true)
         case .mockups:
             let studio = MockupsViewController(defaults: fixtures.defaults)
             studio.document.background = .gradient(MockupGradient.presets[5])

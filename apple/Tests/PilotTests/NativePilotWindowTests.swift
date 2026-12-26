@@ -88,11 +88,10 @@ final class NativePilotWindowTests: XCTestCase {
         fixture.store.addWorkspace()
         let sidebar = WorkspaceSidebarViewController(store: fixture.store, defaults: fixture.defaults, isLive: false)
         let table = try XCTUnwrap(descendants(sidebar.view).compactMap { $0 as? NSTableView }.first)
-        // Six global modes (Notes … Mock-ups), the Workspaces/Inbox switcher,
-        // then Pinned + 1, Workspaces + 1.
-        XCTAssertEqual(table.numberOfRows, 11, "Both sections remain expanded even with old collapsed preferences")
-        XCTAssertFalse(sidebar.tableView(table, shouldSelectRow: 6), "The list switcher is not a selectable row")
-        for row in [7, 9] {
+        let switcherRow = fixture.store.sidebarVisibility.visibleFeatures.count
+        XCTAssertEqual(table.numberOfRows, switcherRow + 5, "Both sections remain expanded even with old collapsed preferences")
+        XCTAssertFalse(sidebar.tableView(table, shouldSelectRow: switcherRow), "The list switcher is not a selectable row")
+        for row in [switcherRow + 1, switcherRow + 3] {
             XCTAssertTrue(sidebar.tableView(table, isGroupRow: row))
             XCTAssertFalse(sidebar.tableView(table, shouldSelectRow: row))
             let view = try XCTUnwrap(sidebar.tableView(table, viewFor: table.tableColumns[0], row: row))
@@ -1058,11 +1057,12 @@ extension NativePilotWindowTests {
         root.layoutSubtreeIfNeeded()
         let footer = try XCTUnwrap(descendants(root).first { $0.accessibilityIdentifier() == "sidebar.status-footer" })
         let container = try XCTUnwrap(footer.superview)
-        let scroll = try XCTUnwrap(container.subviews.compactMap { $0 as? NSScrollView }.first)
+        let scroll = try XCTUnwrap(descendants(container).compactMap { $0 as? NSTableView }.first?.enclosingScrollView)
+        let scrollFrame = scroll.convert(scroll.bounds, to: container)
         let inset = PilotPageLayout.pageInsets.bottom
-        XCTAssertEqual(footer.frame.minX - scroll.frame.minX, inset, accuracy: 0.5)
-        XCTAssertEqual(scroll.frame.maxX - footer.frame.maxX, inset, accuracy: 0.5)
-        XCTAssertFalse(footer.frame.intersects(scroll.frame))
+        XCTAssertEqual(footer.frame.minX - scrollFrame.minX, inset, accuracy: 0.5)
+        XCTAssertEqual(scrollFrame.maxX - footer.frame.maxX, inset, accuracy: 0.5)
+        XCTAssertFalse(footer.frame.intersects(scrollFrame))
         let idle = try XCTUnwrap(descendants(root).first { $0.accessibilityIdentifier() == "sidebar.microphone-status" } as? NSButton)
         XCTAssertEqual(idle.accessibilityLabel(), "Microphone idle")
         XCTAssertNotNil(idle.target)
@@ -1202,15 +1202,18 @@ extension NativePilotWindowTests {
         var selections: [SidebarSelection] = []
         sidebar.onSelect = { selections.append($0) }
         let table = try XCTUnwrap(descendants(sidebar.view).compactMap { $0 as? NSTableView }.first)
-        let switcherCell = try XCTUnwrap(sidebar.tableView(table, viewFor: table.tableColumns[0], row: 6))
+        let switcherRow = fixture.store.sidebarVisibility.visibleFeatures.count
+        let headingRow = switcherRow + 1
+        let jobRow = headingRow + 1
+        let switcherCell = try XCTUnwrap(sidebar.tableView(table, viewFor: table.tableColumns[0], row: switcherRow))
         let switcher = try XCTUnwrap(descendants(switcherCell).compactMap { $0 as? NSSegmentedControl }.first)
         XCTAssertEqual(switcher.selectedSegment, 0)
 
         sidebar.setListMode(.inbox)
         XCTAssertEqual(fixture.defaults.string(forKey: WorkspaceSidebarViewController.listModeKey), "inbox")
-        // Six modes, the switcher, and the empty-Inbox placeholder.
-        XCTAssertEqual(table.numberOfRows, 8)
-        XCTAssertFalse(sidebar.tableView(table, shouldSelectRow: 7))
+        // Global modes, the switcher, and the empty-Inbox placeholder.
+        XCTAssertEqual(table.numberOfRows, headingRow + 1)
+        XCTAssertFalse(sidebar.tableView(table, shouldSelectRow: headingRow))
 
         let observation = { (signal: AgentJobObservation.Signal) in
             AgentJobObservation(paneID: pane.id, workspaceID: workspace.id, title: "Fix the build", agentName: "Claude", signal: signal)
@@ -1218,29 +1221,29 @@ extension NativePilotWindowTests {
         sidebar.jobs.ingest([observation(.working)], focusedPaneID: nil)
         sidebar.jobs.ingest([observation(.idle)], focusedPaneID: nil)
         sidebar.refresh()
-        // Six modes, the switcher, the Completed heading, and the job.
-        XCTAssertEqual(table.numberOfRows, 9)
+        // Global modes, the switcher, the Completed heading, and the job.
+        XCTAssertEqual(table.numberOfRows, jobRow + 1)
         XCTAssertEqual(switcher.label(forSegment: 1), "Inbox (1)")
-        let heading = try XCTUnwrap(sidebar.tableView(table, viewFor: table.tableColumns[0], row: 7))
+        let heading = try XCTUnwrap(sidebar.tableView(table, viewFor: table.tableColumns[0], row: headingRow))
         XCTAssertEqual(heading.accessibilityIdentifier(), "sidebar.section.completed")
         let section = try XCTUnwrap(heading as? InboxSectionHeaderView)
         XCTAssertEqual(section.count, 1, "The section title carries its job count")
         XCTAssertTrue(section.isExpanded)
-        let cell = try XCTUnwrap(sidebar.tableView(table, viewFor: table.tableColumns[0], row: 8) as? AgentJobSidebarCell)
+        let cell = try XCTUnwrap(sidebar.tableView(table, viewFor: table.tableColumns[0], row: jobRow) as? AgentJobSidebarCell)
         XCTAssertEqual(cell.accessibilityLabel(), "\(workspace.name), Claude, Finished", "The workspace names the job, not the pane")
 
         // Collapsing a section hides its jobs and is remembered; the count stays.
         section.toggle()
-        XCTAssertEqual(table.numberOfRows, 8)
+        XCTAssertEqual(table.numberOfRows, headingRow + 1)
         XCTAssertEqual(fixture.defaults.stringArray(forKey: WorkspaceSidebarViewController.collapsedInboxSectionsKey), ["Completed"])
-        let collapsed = try XCTUnwrap(sidebar.tableView(table, viewFor: table.tableColumns[0], row: 7) as? InboxSectionHeaderView)
+        let collapsed = try XCTUnwrap(sidebar.tableView(table, viewFor: table.tableColumns[0], row: headingRow) as? InboxSectionHeaderView)
         XCTAssertFalse(collapsed.isExpanded)
         XCTAssertEqual(collapsed.count, 1)
         collapsed.toggle()
-        XCTAssertEqual(table.numberOfRows, 9)
+        XCTAssertEqual(table.numberOfRows, jobRow + 1)
         XCTAssertEqual(AgentJobState.inboxOrder, [.waiting, .failed, .completed, .working, .idle], "Waiting for Input is the first Inbox section")
 
-        table.selectRowIndexes(IndexSet(integer: 8), byExtendingSelection: false)
+        table.selectRowIndexes(IndexSet(integer: jobRow), byExtendingSelection: false)
         XCTAssertEqual(selections, [.workspace(workspace.id)])
         XCTAssertEqual(workspace.selectedPaneID, pane.id)
         XCTAssertEqual(sidebar.jobs.jobs.map(\.state), [.waiting], "Opening a finished job marks it seen")
