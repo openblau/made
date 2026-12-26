@@ -32,6 +32,11 @@ enum DroneWorkerProof {
             pairingStore: DronePairingStore(role: .worker, storage: workerPairingStorage),
             permissions: .all
         )
+        if reviewCase == "fleet-control" {
+            try await verifyFleetCLI(service: service, workerID: workerID)
+            print("Fleet CLI proof passed: manual pairing, sync, run, capture, cancel, and verified harvest.")
+            return
+        }
         if !replayOnly || reviewCase == "local-pty" {
             try await verifyLocalPTYRun(service: service)
             if reviewCase == "local-pty" { await service.stop(); print("Local PTY control proof passed."); return }
@@ -937,13 +942,13 @@ extension DroneWorkerProof {
         } catch DroneProtocolError.unauthorized {}
     }
 
-    private static func runCLI(_ executable: String, arguments: [String], root: URL) async throws -> ProofCLIResult {
+    static func runCLI(_ executable: String, arguments: [String], root: URL) async throws -> ProofCLIResult {
         try await Task.detached {
             let process = Process()
             process.executableURL = URL(fileURLWithPath: executable)
             process.arguments = arguments
             process.environment = [
-                "PATH": "/usr/bin:/bin", "HOME": root.path,
+                "PATH": "/usr/bin:/bin", "HOME": root.path, "CFFIXED_USER_HOME": root.path,
                 "TMPDIR": FileManager.default.temporaryDirectory.path, "BLAU_DRONE_ROOT": root.path,
             ]
             let output = Pipe()
@@ -1358,7 +1363,7 @@ private func runProcess(_ executable: String, _ arguments: [String], directory: 
     guard process.terminationStatus == 0 else { throw ProofError.failed("git setup failed") }
 }
 
-private struct ProofCLIResult: Sendable {
+struct ProofCLIResult: Sendable {
     let status: Int32
     let output: Data
 }
