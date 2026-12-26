@@ -237,7 +237,7 @@ final class DroneSettingsViewController: NSViewController {
         guard let record = store.records.first(where: { $0.id == id }), let window = view.window else { return }
         let alert = NSAlert()
         alert.messageText = "Forget and Revoke Drone?"
-        var impact = ["This removes " + record.name + " and its local pairing pin."]
+        var impact = ["This closes " + record.name + ", removes its saved metadata, and deletes its local pairing pin. Remote sessions continue on the worker."]
         impact.append(contentsOf: TerminalCloseConfirmation.fleetDetails(store: store, droneID: id))
         if let state = store.machineStatuses[id], state == .busy { impact.append("The worker has an active job.") }
         alert.informativeText = impact.joined(separator: "\n")
