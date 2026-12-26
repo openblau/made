@@ -11,6 +11,7 @@ xcrun swiftc \
   -module-name DroneConnectionProof \
   -o "$BUILD_DIR/DroneConnectionProof" \
   "$APPLE_ROOT/Sources/DroneSupport/DroneEnvironmentPolicy.swift" \
+  "$APPLE_ROOT/Sources/DroneSupport/DevicePolicyCore.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneProtocol.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneSecureChannel.swift" \
   "$APPLE_ROOT/Sources/Shared/DronePairing.swift" \
@@ -20,6 +21,7 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Shared/DroneTerminal.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneSessionMessages.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneOSCProtocol.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneProgramResume.swift" \
   "$APPLE_ROOT/Sources/DroneSupport/DroneHarnessCatalog.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneToolProtocol.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneGitBundleSync.swift" \

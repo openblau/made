@@ -54,11 +54,11 @@ final class GhosttyRuntime: @unchecked Sendable {
         }
 
         func allowsRemoteClipboardRead(surfaceID: UInt) -> Bool {
-            allowsClipboardRead
+            allowsClipboardRead && DevicePolicy.load(.pilot).allows("allow_remote_clipboard")
         }
 
         func allowsRemoteClipboardWrite(surfaceID: UInt, byteCount: Int) -> Bool {
-            allowsClipboardWrite && byteCount <= GhosttyRuntime.maxRemoteClipboardWriteBytes
+            allowsClipboardWrite && byteCount <= GhosttyRuntime.maxRemoteClipboardWriteBytes && DevicePolicy.load(.pilot).allows("allow_remote_clipboard")
         }
     }
 

@@ -7,19 +7,23 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         let connectionID: UUID
     }
 
-    fileprivate typealias Catalog = DroneTerminalCatalog
-    fileprivate typealias Record = DroneTerminalCatalog.Record
-    fileprivate typealias CreateRecord = DroneTerminalCatalog.CreateRecord
+    typealias Catalog = DroneTerminalCatalog
+    typealias Record = DroneTerminalCatalog.Record
+    typealias CreateRecord = DroneTerminalCatalog.CreateRecord
 
     fileprivate final class Session {
         var record: Record
         var buffer: DroneTerminalOutputBuffer
         var statuses = DroneOSCInterceptor()
+        var resumeVerifier: DroneProgramResumeVerifier?
+        var resumeRegistration: DronePTYProgramResume?
+        var resumeHandoff: DroneResumeHandoff?
         var pendingStatus: Task<Void, Never>?
         var vtTracker: DroneVTScreenTracker
         let outputTap: (any DronePTYOutputTap)?
         let isSimulated: Bool
         var pty: DronePTY?
+        var startingPTY: Task<Void, Error>?
         var streamTask: Task<Void, Never>?
         var deadlineTask: Task<Void, Never>?
         var idleCompactionTask: Task<Void, Never>?
@@ -68,6 +72,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
     private let catalogWriter: DroneTerminalCatalogWriter
     typealias StatusSink = @Sendable (DroneSessionID, UUID, UUID, DroneProgramStatusSnapshot) async -> Void
     private var statusSink: StatusSink?
+    private let resumeHooks: DroneProgramResumeHooks?
     private let scrubStatusText: @Sendable (String) -> String
     private let outputTapFactory: DronePTYOutputTapFactory?
     /// Catalogs recovery moved aside instead of loading; nonzero is unhealthy storage.
@@ -88,6 +93,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         tmuxSocketName: String = "blau-drone",
         shellExecutable: String? = nil,
         configuration: DroneTerminalConfiguration = DroneTerminalConfiguration(),
+        resumeHooks: DroneProgramResumeHooks? = nil,
         scrubStatusText: @escaping @Sendable (String) -> String = { $0 },
         releaseDirectory: URL? = nil,
         outputTransformFactory: DroneTerminalOutputTransformFactory? = nil,
@@ -119,6 +125,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         self.configuration = configuration
         self.releaseDirectory = releaseDirectory
         self.workspaces = workspaces.mapValues { $0.standardizedFileURL.resolvingSymlinksInPath() }
+        self.resumeHooks = resumeHooks
         self.scrubStatusText = scrubStatusText
         self.outputTapFactory = Self.composeTapFactory(
             transformFactory: outputTransformFactory,
@@ -235,6 +242,9 @@ actor DroneTerminalEngine: DroneTerminalServicing {
             recovered: false,
             outputTap: outputTapFactory?(sessionID)
         )
+        if localLaunch == nil, let resume = prepareResume(sessionID, directory: directory, environment: &environment) {
+            (session.resumeVerifier, session.resumeRegistration) = resume
+        }
         sessions[sessionID] = session
         creates.append(CreateRecord(
             key: idempotencyKey,
@@ -668,7 +678,10 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         guard let session = sessions[sessionID], session.record.pairingID == pairingID else {
             throw DroneTerminalError.invalidSession
         }
-        if session.record.closedAt != nil { return }
+        if session.record.closedAt != nil {
+            try await resumeHooks?.retire(sessionID, pairingID)
+            return
+        }
         if let connectionID, let attachment = session.attachment {
             guard attachment.pairingID == pairingID,
                   attachment.connectionID == connectionID
@@ -680,6 +693,9 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         session.pty = nil
         session.attachment = nil
         session.record.closedAt = Date()
+        session.resumeVerifier = nil
+        session.resumeRegistration = nil
+        session.resumeHandoff = nil
         wakeOutputWaiters(for: sessionID)
         if !session.isSimulated {
             let environment = terminalEnvironment(requested: session.record.environment)
@@ -691,6 +707,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
             )
         }
         try await persistImmediate()
+        try await resumeHooks?.retire(sessionID, pairingID)
     }
 
     func snapshot(_ sessionID: DroneSessionID, pairingID: UUID) throws -> DroneTerminalSnapshot {
@@ -820,6 +837,9 @@ actor DroneTerminalEngine: DroneTerminalServicing {
                 session.pty = nil
             }
             session.attachment = nil
+            session.resumeVerifier = nil
+            session.resumeRegistration = nil
+            session.resumeHandoff = nil
             wakeOutputWaiters(for: session.record.sessionID)
         }
         // Persist terminals.json atomically BEFORE tearing down process groups.
@@ -989,7 +1009,13 @@ private extension DroneTerminalEngine {
             scheduleIdleCompaction(for: session)
         }
         let previous = session.statuses.revision
-        let replies = session.statuses.consume(data, scrub: scrubStatusText)
+        let replies = session.statuses.consume(data, resume: { body in
+            guard let hooks = resumeHooks, let registration = session.resumeRegistration else { return }
+            let now = Int64(Date().timeIntervalSince1970)
+            if let decision = session.resumeVerifier?.inspect(body, now: now, ownerForPID: { hooks.owner($0, source.childPID) }), decision != .ignored {
+                hooks.report(decision, sessionID, session.record.pairingID, source.childPID, registration.context)
+            }
+        }, scrub: scrubStatusText)
         for _ in 0..<replies { try? source.write(DroneOSCInterceptor.reply) }
         publishStatus(session, previous: previous)
         let display = session.statuses.displayBytes(data)
@@ -1056,6 +1082,9 @@ private extension DroneTerminalEngine {
         try? session.buffer.append(data: Data(), isFinal: true)
         session.record.cursor = session.buffer.endCursor
         session.record.exited = true
+        session.resumeVerifier = nil
+        session.resumeRegistration = nil
+        session.resumeHandoff = nil
         session.pty?.close()
         session.pty = nil
         session.streamTask = nil
@@ -1064,19 +1093,43 @@ private extension DroneTerminalEngine {
         scheduleDebouncedPersist()
     }
 
+    private func prepareResume(_ id: DroneSessionID, directory: URL, environment: inout [String: String])
+        -> (DroneProgramResumeVerifier, DronePTYProgramResume)? {
+        guard backendMode == .rawPTY, let resumeHooks, let verifier = DroneProgramResumeVerifier() else { return nil }
+        let registration = DronePTYProgramResume(session: id, token: verifier.token, hooks: resumeHooks,
+            context: .init(workspace: directory.path, searchPath: environment["PATH"] ?? ""))
+        environment["OSC7577_TOKEN"] = verifier.token
+        return (verifier, registration)
+    }
+
     private func startPTYIfNeeded(for session: Session, isRecovery: Bool) async throws {
         guard !session.isSimulated, session.pty == nil else { return }
+        if let existing = session.startingPTY { return try await existing.value }
+        let task = Task { try await launchPTY(for: session, isRecovery: isRecovery) }
+        session.startingPTY = task
+        defer { session.startingPTY = nil }
+        try await task.value
+    }
+
+    private func launchPTY(for session: Session, isRecovery: Bool) async throws {
         guard !session.record.exited, session.record.closedAt == nil else {
             throw DroneTerminalError.invalidState
         }
         guard let directory = workspaces[session.record.workspaceID],
               FileManager.default.fileExists(atPath: directory.path)
         else { throw DroneTerminalError.unauthorized }
+        var environment = terminalEnvironment(requested: session.record.environment)
+        var handoff: DroneResumeHandoff?
+        if isRecovery, let raw = backend as? DroneRawPTYBackend, let resumeHooks {
+            handoff = await resumeHooks.recover(session.record.sessionID, session.record.pairingID, directory.path, raw.shellExecutable)
+            environment.merge(handoff?.environment ?? [:]) { _, trusted in trusted }
+        }
+        let resume = prepareResume(session.record.sessionID, directory: directory, environment: &environment)
         let spec = DroneTerminalSessionLaunchSpec(
             sessionID: session.record.sessionID,
             tmuxName: session.record.tmuxName,
             workingDirectory: directory.path,
-            environment: terminalEnvironment(requested: session.record.environment),
+            environment: environment,
             columns: session.record.columns,
             rows: session.record.rows
         )
@@ -1089,6 +1142,8 @@ private extension DroneTerminalEngine {
                 throw DroneTerminalError.invalidState
             }
             if session.pty == nil {
+                session.resumeHandoff = handoff
+                if let resume { (session.resumeVerifier, session.resumeRegistration) = resume }
                 attachPTY(pty, to: session)
             } else {
                 pty.close()
@@ -1394,57 +1449,6 @@ private extension DroneTerminalEngine {
         configuration.maximumCatalogBytes - Self.catalogEnvelopeBytes
     }
 
-    private func terminalEnvironment(requested: [String: String]) -> [String: String] {
-        DroneEnvironmentPolicy.sanitizedBaseEnvironment(
-            requested: requested,
-            includeTerm: true,
-            includeColorTerm: true,
-            includeTemporaryDirectory: true
-        )
-    }
-
-    private static func loadCatalog(from url: URL, quarantine: URL, maximumBytes: Int) throws -> Catalog {
-        guard FileManager.default.fileExists(atPath: url.path) else { return Catalog() }
-        if let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-           let size = attributes[.size] as? Int, size <= maximumBytes,
-           let data = try? Data(contentsOf: url) {
-            struct Header: Decodable { let schemaVersion: Int? }
-            let version = try? JSONDecoder().decode(Header.self, from: data).schemaVersion
-            if let version, version > Catalog.currentSchemaVersion { throw DroneProtocolError.unsupportedVersion }
-            if let catalog = try? JSONDecoder().decode(Catalog.self, from: data), isTrusted(catalog) { return catalog }
-        }
-        do {
-            let destination = quarantine.appendingPathComponent(UUID().uuidString, isDirectory: true)
-            try FileManager.default.createDirectory(
-                at: destination,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
-            try FileManager.default.moveItem(
-                at: url,
-                to: destination.appendingPathComponent(url.lastPathComponent)
-            )
-        } catch {
-            throw DroneTerminalError.persistenceFailed
-        }
-        return Catalog()
-    }
-
-    private static func isTrusted(_ catalog: Catalog) -> Bool {
-        guard (catalog.schemaVersion ?? 1) == Catalog.currentSchemaVersion else { return false }
-        var sessionIDs = Set<DroneSessionID>()
-        for var record in catalog.records {
-            if record.localLaunchFingerprint != nil, !record.exited {
-                record.exited = true
-                record.exitCode = 1
-            }
-            guard record.tmuxName == tmuxName(for: record.sessionID),
-                  sessionIDs.insert(record.sessionID).inserted
-            else { return false }
-        }
-        return true
-    }
-
     private static let recordFootprintBytes = 640
     private static let createFootprintBytes = 512
     private static let catalogEnvelopeBytes = 1_024
@@ -1464,10 +1468,5 @@ private extension DroneTerminalEngine {
     private static func isFinished(_ record: Record) -> Bool {
         record.closedAt != nil || record.exited
     }
-
-    private static func tmuxName(for sessionID: DroneSessionID) -> String {
-        "drone-\(sessionID.rawValue.uuidString.lowercased())"
-    }
-
 }
 #endif

@@ -186,6 +186,7 @@ struct DroneAgentHarnessConfigFile: Codable, Equatable, Sendable {
     var schemaVersion = Self.currentSchemaVersion
     var resourceCaps: DroneAgentResourceCaps?
     var searchPaths: [String]?
+    var resumePolicy: DroneResumePolicy?
     var harnesses: [DroneAgentHarnessDefinition] = []
 
     enum CodingKeys: String, CodingKey {
@@ -193,6 +194,7 @@ struct DroneAgentHarnessConfigFile: Codable, Equatable, Sendable {
         case schemaVersion = "schema_version"
         case resourceCaps = "resource_caps"
         case searchPaths = "search_paths"
+        case resumePolicy = "resume_policy"
     }
 
     func validate() throws {
@@ -206,6 +208,7 @@ struct DroneAgentHarnessConfigFile: Codable, Equatable, Sendable {
             guard searchPaths.count <= Self.maximumSearchPaths else { throw DroneAgentHarnessError.invalidConfiguration("Too many search_paths entries.") }
             for path in searchPaths { try Self.validateSearchPath(path) }
         }
+        try resumePolicy?.validate()
         guard harnesses.count <= Self.maximumHarnessEntries else { throw DroneAgentHarnessError.invalidConfiguration("Too many harness definitions.") }
         var seen = Set<String>()
         for harness in harnesses {
@@ -219,37 +222,6 @@ struct DroneAgentHarnessConfigFile: Codable, Equatable, Sendable {
         guard path.hasPrefix("/"), path.utf8.count <= 4 * 1_024, !path.utf8.contains(0), !path.contains("\\"),
               !parts.contains(".."), !parts.contains(".")
         else { throw DroneAgentHarnessError.invalidConfiguration("Invalid search path: \(path)") }
-    }
-
-    /// Reads and validates a local `harnesses.json`; rejects symlinks, foreign
-    /// ownership, group/world-writable modes, and oversized files.
-    static func load(from url: URL) throws -> DroneAgentHarnessConfigFile {
-        var info = stat()
-        guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == getuid(), (info.st_mode & 0o022) == 0
-        else { throw DroneAgentHarnessError.unsafeConfigurationFile }
-        guard info.st_size >= 0, info.st_size <= off_t(Self.maximumFileBytes) else { throw DroneAgentHarnessError.configurationTooLarge }
-        let data: Data
-        do {
-            let handle = try FileHandle(forReadingFrom: url); defer { try? handle.close() }
-            data = try handle.read(upToCount: Self.maximumFileBytes + 1) ?? Data()
-        } catch { throw DroneAgentHarnessError.unsafeConfigurationFile }
-        guard data.count <= Self.maximumFileBytes else { throw DroneAgentHarnessError.configurationTooLarge }
-        let decoded: DroneAgentHarnessConfigFile
-        do { decoded = try JSONDecoder().decode(DroneAgentHarnessConfigFile.self, from: data) } catch {
-            throw DroneAgentHarnessError.invalidConfiguration("Malformed harnesses.json payload.")
-        }
-        try decoded.validate()
-        return decoded
-    }
-}
-
-extension DroneAgentHarnessConfigFile {
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? Self.currentSchemaVersion
-        resourceCaps = try c.decodeIfPresent(DroneAgentResourceCaps.self, forKey: .resourceCaps)
-        searchPaths = try c.decodeIfPresent([String].self, forKey: .searchPaths)
-        harnesses = try c.decodeIfPresent([DroneAgentHarnessDefinition].self, forKey: .harnesses) ?? []
     }
 }
 
@@ -1215,6 +1187,7 @@ struct DroneAgentLaunchRequest: Equatable, Sendable {
     var columns: UInt16 = 120; var rows: UInt16 = 40
     var requestedDurationSeconds: TimeInterval?; var requestedMemoryBytes: Int64?
     var requestedOutputBytes: Int?; var preserveEscapeSequences = false
+    var leaseWorkspaceID: UUID? = nil
 }
 
 extension DroneAgentLaunchRequest {
@@ -1232,7 +1205,7 @@ extension DroneAgentLaunchRequest {
             environment: create.environment, environmentReferences: create.envReferences ?? [:],
             columns: create.columns, rows: create.rows, requestedDurationSeconds: requestedDurationSeconds,
             requestedMemoryBytes: requestedMemoryBytes, requestedOutputBytes: requestedOutputBytes,
-            preserveEscapeSequences: preserveEscapeSequences
+            preserveEscapeSequences: preserveEscapeSequences, leaseWorkspaceID: create.workspaceID
         )
     }
 }
@@ -1254,6 +1227,9 @@ actor DroneAgentSessionManager {
         let preserveEscapeSequences: Bool; var finishedAt: TimeInterval?
         var scrollback: DroneAgentScrollbackBuffer; let streamingScrubber: DroneActiveStreamingScrubber?
         var programStatus = DroneOSCInterceptor()
+        var resumeVerifier: DroneProgramResumeVerifier?
+        let resumeSessionID: DroneSessionID?
+        var resumeRegistration: DronePTYProgramResume?
         var scheduledStatus: Task<Void, Never>?
         var quotaReleased: Bool
         mutating func syncSnapshotFromBuffer() {
@@ -1265,6 +1241,7 @@ actor DroneAgentSessionManager {
     private(set) var registry: DroneAgentHarnessRegistry; let quotaGate: DroneAgentQuotaGate
     let tmux: (any DroneAgentTmuxControlling)?; private let socketPrefix: String
     private let socketDirectory: URL?; private let historyLimit: Int; private let maxRetainedFinishedSessions: Int
+    let resumeHooks: DroneProgramResumeHooks?
     let outputScrubber: (@Sendable (Data) -> Data)?
     let scrubberRegistry: DroneActiveSecretScrubberRegistry?; let now: @Sendable () -> TimeInterval
     var sessions: [String: SessionRecord] = [:]
@@ -1281,7 +1258,7 @@ actor DroneAgentSessionManager {
         tmux: (any DroneAgentTmuxControlling)? = nil, socketPrefix: String = "blau-agent",
         socketDirectory: URL? = nil, historyLimit: Int = DroneAgentTmuxRunner.defaultHistoryLimit,
         maxRetainedFinishedSessions: Int = 64, outputScrubber: (@Sendable (Data) -> Data)? = nil,
-        scrubberRegistry: DroneActiveSecretScrubberRegistry? = nil,
+        scrubberRegistry: DroneActiveSecretScrubberRegistry? = nil, resumeHooks: DroneProgramResumeHooks? = nil,
         now: @escaping @Sendable () -> TimeInterval = { Date().timeIntervalSince1970 }
     ) throws {
         guard Self.isValidSocketPrefix(socketPrefix) else { throw DroneAgentHarnessError.invalidTmuxSocketName(socketPrefix) }
@@ -1289,6 +1266,7 @@ actor DroneAgentSessionManager {
         self.socketDirectory = socketDirectory?.standardizedFileURL.resolvingSymlinksInPath()
         self.historyLimit = max(1_000, min(DroneAgentTmuxRunner.maxHistoryLimit, historyLimit))
         self.maxRetainedFinishedSessions = max(1, maxRetainedFinishedSessions)
+        self.resumeHooks = resumeHooks
         self.outputScrubber = outputScrubber; self.scrubberRegistry = scrubberRegistry; self.now = now
     }
 
@@ -1338,6 +1316,14 @@ actor DroneAgentSessionManager {
         let controlEnv = Self.baseControlEnvironment(requested: request.environment)
         var launchEnv = controlEnv
         for (key, value) in resolvedSecrets { launchEnv[key] = value }
+        let resumeVerifier = tmux == nil && resumeHooks != nil ? DroneProgramResumeVerifier() : nil
+        var registration: DronePTYProgramResume?
+        if let resumeVerifier, let resumeHooks {
+            let id = DroneSessionID(rawValue: UUID(uuidString: request.jobId) ?? UUID())
+            registration = DronePTYProgramResume(session: id, token: resumeVerifier.token, hooks: resumeHooks,
+                                                context: .init(workspace: request.workingDirectory.path, searchPath: launchEnv["PATH"] ?? "", agentWorkspaceID: request.leaseWorkspaceID))
+            launchEnv["OSC7577_TOKEN"] = resumeVerifier.token
+        }
         let launchEnvironment = launchEnv
         var nativePTY: DronePTY?
         do {
@@ -1365,7 +1351,7 @@ actor DroneAgentSessionManager {
         sessions[request.jobId] = SessionRecord(
             snapshot: snap, controlEnvironment: controlEnv, preserveEscapeSequences: request.preserveEscapeSequences,
             finishedAt: nil, scrollback: DroneAgentScrollbackBuffer(maxOutputBytes: lease.maxOutputBytes),
-            streamingScrubber: scrubberRegistry?.makeStreamingSession(), quotaReleased: false
+            streamingScrubber: scrubberRegistry?.makeStreamingSession(), resumeVerifier: resumeVerifier, resumeSessionID: registration?.session, resumeRegistration: registration, quotaReleased: false
         )
         if let nativePTY { attachNativePTY(nativePTY, to: request.jobId, deadlineSeconds: lease.maxDurationSeconds) }
         evictOldestFinishedIfNeeded(); return snap
@@ -1417,6 +1403,7 @@ actor DroneAgentSessionManager {
             await DroneProcessWorkerPool.io.runAsync { try? tmuxBackend.terminate(target: target, environment: env) }
         } else { await closeNativeSession(jobId: jobId) }
         if !record.quotaReleased { _ = await quotaGate.release(jobId: jobId) }
+        if let resumeID = record.resumeSessionID { try await resumeHooks?.retire(resumeID, controllerID) }
     }
 
     func enforceDeadlines() async -> [String] {
