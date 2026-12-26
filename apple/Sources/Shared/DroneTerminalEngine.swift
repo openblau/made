@@ -502,11 +502,16 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         if !session.isBackpressured { session.pty?.resumeReading() }
     }
 
+    func resize(columns: UInt16, rows: UInt16, sessionID: DroneSessionID, pairingID: UUID, connectionID: UUID) async throws {
+        try await resize(columns: columns, rows: rows, pixelWidth: nil, pixelHeight: nil,
+                         sessionID: sessionID, pairingID: pairingID, connectionID: connectionID)
+    }
+
     func resize(
         columns: UInt16,
         rows: UInt16,
-        pixelWidth: UInt16? = nil,
-        pixelHeight: UInt16? = nil,
+        pixelWidth: UInt16?,
+        pixelHeight: UInt16?,
         sessionID: DroneSessionID,
         pairingID: UUID,
         connectionID: UUID

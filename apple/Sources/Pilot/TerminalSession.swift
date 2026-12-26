@@ -356,6 +356,7 @@ final class DroneTerminalResumeState: @unchecked Sendable {
     private var storedCursor = DroneTerminalCursor.zero
     private var displayCursor = DroneTerminalCursor.zero
     private var initialGrid: DroneResizeBody?
+    private var appliedGrid: DroneResizeBody?
     private var outputSanitizer: DroneTerminalOutputSanitizer
     private var storage = ContiguousArray<UInt8>()
     private var head = 0
@@ -387,6 +388,9 @@ final class DroneTerminalResumeState: @unchecked Sendable {
     func prepareInitialGrid(_ grid: DroneResizeBody) {
         lock.withLock { if initialGrid == nil { initialGrid = grid } }
     }
+
+    func alreadySized(to grid: DroneResizeBody) -> Bool { lock.withLock { appliedGrid == grid } }
+    func recordSize(_ grid: DroneResizeBody) { lock.withLock { appliedGrid = grid } }
 
     var createGrid: DroneResizeBody? { lock.withLock { initialGrid } }
 
@@ -729,6 +733,7 @@ final class DroneTerminalSession: PilotTerminalSession, @unchecked Sendable {
             let requestID = TerminalRunTargetStore.requestID(paneID: identity.paneID)
             if let grid = resumeState.createGrid, let remote = client as? DroneRemoteTerminalClient {
                 sessionID = try await remote.createTerminal(requestID: requestID, grid: grid)
+                resumeState.recordSize(grid)
             } else {
                 sessionID = try await client.createTerminal(workingDirectory: workingDirectory,
                                                            generation: identity.generation, requestID: requestID)
@@ -866,7 +871,9 @@ final class DroneTerminalSession: PilotTerminalSession, @unchecked Sendable {
         do {
             _ = try await restore(workingDirectory: nil)
             if usesNativePTY, let remote = client as? DroneRemoteTerminalClient {
+                if resumeState.alreadySized(to: grid) { return true }
                 try await remote.resize(grid, for: reference())
+                resumeState.recordSize(grid)
             } else {
                 try await client.resize(columns: grid.columns, rows: grid.rows, for: reference())
             }
