@@ -1022,6 +1022,15 @@ extension DroneWorkerService {
         return DroneSessionID(rawValue: target.uuid)
     }
 
+    func discoveredPorts(session: DroneSessionID, owner: UUID) async throws -> [DronePortDiscovery.Listener] {
+        guard !machineGate.isDrainRequested, machineGate.status != .draining else { throw DroneMachineGateError.draining }
+        guard let root = try await terminals.portDiscoveryRoot(session, owner: owner) else { return [] }
+        let found = try await DroneProcessWorkerPool.io.runAsync { DronePortDiscovery.listeners(root: root, session: session.rawValue) }
+        guard !machineGate.isDrainRequested, machineGate.status != .draining,
+              try await terminals.portDiscoveryRoot(session, owner: owner) == root else { return [] }
+        return found
+    }
+
     func sendLocalTerminal(params: [String: DroneJSON]) async throws -> DroneJSON {
         let id = try localTerminalID(params)
         guard case .array(let parts) = params["parts"], (1...64).contains(parts.count) else { throw DroneWorkerError.invalidArguments }

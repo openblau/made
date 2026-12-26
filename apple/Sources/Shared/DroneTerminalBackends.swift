@@ -683,4 +683,9 @@ extension DroneTerminalEngine {
         }
     }
 }
+extension DroneTerminalEngine {
+    static func tmuxName(for sessionID: DroneSessionID) -> String {
+        "drone-\(sessionID.rawValue.uuidString.lowercased())"
+    }
+}
 #endif

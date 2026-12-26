@@ -784,6 +784,9 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         try requirePTY(session).write(bytes)
     }
 
+    func portDiscoveryRoot(_ id: DroneSessionID, owner: UUID) throws -> DronePortDiscovery.ProcessIdentity? {
+        try liveSession(id, pairingID: owner).pty?.portDiscoveryRoot
+    }
     func localProcessExit(_ id: DroneSessionID, owner: UUID) throws -> Int32? {
         guard let session = sessions[id], session.record.pairingID == owner, session.record.localLaunchFingerprint != nil else { throw DroneTerminalError.unauthorized }
         return session.record.exited || session.record.closedAt != nil ? session.record.exitCode ?? 1 : nil
@@ -1491,10 +1494,5 @@ private extension DroneTerminalEngine {
     private static func isFinished(_ record: Record) -> Bool {
         record.closedAt != nil || record.exited
     }
-
-    private static func tmuxName(for sessionID: DroneSessionID) -> String {
-        "drone-\(sessionID.rawValue.uuidString.lowercased())"
-    }
-
 }
 #endif
