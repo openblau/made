@@ -9,11 +9,13 @@ actor DroneFileTransferEngine {
         let session: UUID
     }
 
+    private enum LookupFailure: Error { case missingDirectory }
+
     private final class Destination {
         let fd: Int32
         let path: String
 
-        init(root: URL, directory: URL, stash: Bool) throws {
+        init(root: URL, directory: URL, stash: Bool, lookupOnly: Bool = false) throws {
             let spelling = root.standardizedFileURL.path
             guard let resolved = realpath(spelling, nil) else { throw DroneTerminalError.invalidState }
             defer { free(resolved) }
@@ -29,15 +31,21 @@ actor DroneFileTransferEngine {
                 for part in parts {
                     guard part != ".", part != ".." else { throw DroneTerminalError.unauthorized }
                     let next = openat(current, String(part), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
-                    guard next >= 0 else { throw DroneTerminalError.invalidState }
+                    guard next >= 0 else {
+                        if lookupOnly, errno == ENOENT || errno == ENOTDIR || errno == ELOOP { throw LookupFailure.missingDirectory }
+                        throw DroneTerminalError.invalidState
+                    }
                     close(current)
                     current = next
                 }
                 if stash {
                     let name = ".drone-uploads"
-                    guard mkdirat(current, name, 0o700) == 0 || errno == EEXIST else { throw DroneTerminalError.persistenceFailed }
+                    if !lookupOnly, mkdirat(current, name, 0o700) != 0 && errno != EEXIST { throw DroneTerminalError.persistenceFailed }
                     let next = openat(current, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
-                    guard next >= 0 else { throw DroneTerminalError.unauthorized }
+                    guard next >= 0 else {
+                        if lookupOnly, errno == ENOENT || errno == ENOTDIR || errno == ELOOP { throw LookupFailure.missingDirectory }
+                        throw DroneTerminalError.unauthorized
+                    }
                     close(current)
                     current = next
                     var info = stat()
@@ -258,7 +266,10 @@ actor DroneFileTransferEngine {
 
     private func storedFile(_ receipt: Receipt, in root: URL) throws -> Destination? {
         guard receipt.root.standardizedFileURL == root.standardizedFileURL else { throw DroneTerminalError.unauthorized }
-        let dir = try Destination(root: root, directory: receipt.directory, stash: receipt.stashed)
+        let dir: Destination
+        do {
+            dir = try Destination(root: root, directory: receipt.directory, stash: receipt.stashed, lookupOnly: true)
+        } catch LookupFailure.missingDirectory { return nil }
         var info = stat()
         if fstatat(dir.fd, receipt.name, &info, AT_SYMLINK_NOFOLLOW) != 0 {
             if errno == ENOENT { return nil }

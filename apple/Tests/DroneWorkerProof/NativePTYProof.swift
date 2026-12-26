@@ -350,8 +350,8 @@ extension DroneWorkerProof {
         let journal = root.appendingPathComponent("state", isDirectory: true)
         let owner = DroneFileTransferEngine.Owner(pairing: UUID(), session: UUID())
         let bytes = Data(repeating: 4, count: 8)
-        func put(_ engine: DroneFileTransferEngine, name: String, stash: Bool) async throws -> URL {
-            let id = try await engine.begin(owner: owner, root: root, directory: root, stash: stash, name: name, bytes: Int64(bytes.count))
+        func put(_ engine: DroneFileTransferEngine, name: String, stash: Bool, directory: URL? = nil) async throws -> URL {
+            let id = try await engine.begin(owner: owner, root: root, directory: directory ?? root, stash: stash, name: name, bytes: Int64(bytes.count))
             _ = try await engine.append(bytes, offset: 0, id: id, owner: owner)
             return URL(fileURLWithPath: try await engine.finish(id: id, owner: owner, sha256: SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()))
         }
@@ -369,7 +369,17 @@ extension DroneWorkerProof {
             throw ProofError.failed("Quota reset on restart")
         } catch DroneTerminalError.resourceLimit {}
         try FileManager.default.removeItem(at: durable)
-        _ = try await put(restart(), name: "again.bin", stash: false)
+        let again = try await put(restart(), name: "again.bin", stash: false)
+        try FileManager.default.removeItem(at: again)
+        let nested = root.appendingPathComponent("original", isDirectory: true)
+        let moved = root.appendingPathComponent("moved", isDirectory: true)
+        try DroneFileSystem.ensurePrivateDirectory(nested)
+        _ = try await put(restart(), name: "nested.bin", stash: false, directory: nested)
+        try FileManager.default.moveItem(at: nested, to: moved)
+        _ = try await put(restart(), name: "after-move.bin", stash: false)
+        guard try Data(contentsOf: moved.appendingPathComponent("nested.bin")) == bytes else {
+            throw ProofError.failed("moving an upload directory lost its file")
+        }
         print("Quota survived six worker restarts. FIFO evicted the oldest stash, preserved a user replacement, and released removed project files.")
     }
 
