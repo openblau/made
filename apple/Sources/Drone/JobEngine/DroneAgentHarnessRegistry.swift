@@ -1245,10 +1245,6 @@ struct DroneAgentSessionSnapshot: Equatable, Sendable {
     var cursor: DroneAgentScrollbackCursor; var earliestCursor: DroneAgentScrollbackCursor; var outputTruncated: Bool
 }
 
-struct DroneAgentScrollbackReadResult: Equatable, Sendable {
-    let chunk: DroneAgentScrollbackChunk; let snapshot: DroneAgentSessionSnapshot
-}
-
 /// Coordinates agent grant validation, command resolution, independent agent
 /// quota reservation, event-driven native raw-PTY (or opt-in legacy `tmux`)
 /// lifecycle, secret-scrubbed scrollback capture, and offset-based resume.

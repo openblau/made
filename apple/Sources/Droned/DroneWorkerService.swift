@@ -666,7 +666,6 @@ actor DroneWorkerService {
 
 // MARK: - Transport, Terminal & Benchmark Dispatch
 
-
 private extension DroneWorkerService {
     func cleanupRevokedController(
         _ controllerID: UUID, operations: [DroneEnvelope], connections: [DroneConnectionID]
