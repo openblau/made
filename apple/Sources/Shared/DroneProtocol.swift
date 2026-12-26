@@ -566,15 +566,9 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
                   !value.path.isEmpty, value.path.utf8.count <= 4 * 1_024,
                   !value.path.utf8.contains(0)
             else { throw DroneProtocolError.malformedMessage }
-        case .close:
+        case .close, .detach, .undoClose, .cancel, .resync, .activity, .workingDirectory:
             try validateRequest(sessionRequired: true)
-            guard idempotencyKey == nil else { throw DroneProtocolError.malformedMessage }
-            switch body { case .empty, .close: break; default: throw DroneProtocolError.malformedMessage }
-        case .detach, .undoClose, .cancel, .resync, .activity, .workingDirectory:
-            try validateRequest(sessionRequired: true)
-            guard case .empty = body, idempotencyKey == nil else {
-                throw DroneProtocolError.malformedMessage
-            }
+            try validateTerminalCommandBody()
         case .terminalStatus, .attached, .reconnected:
             try validateTerminalSnapshot()
         case .detached, .closed, .undoClosed, .cancelled, .ack:

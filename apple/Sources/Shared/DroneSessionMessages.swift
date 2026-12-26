@@ -646,8 +646,18 @@ extension DroneEnvelope {
     }
 }
 
-
 struct DroneCloseBody: Codable, Equatable, Sendable {
     let undoableForSeconds: UInt16?
     var grace: UInt16 { min(600, undoableForSeconds ?? 0) }
+}
+
+extension DroneEnvelope {
+    func validateTerminalCommandBody() throws {
+        guard idempotencyKey == nil else { throw DroneProtocolError.malformedMessage }
+        switch body {
+        case .empty: return
+        case .close where kind == .close: return
+        default: throw DroneProtocolError.malformedMessage
+        }
+    }
 }

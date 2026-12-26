@@ -32,6 +32,7 @@ extension DroneWorkerProof {
         root: URL,
         workspace: URL
     ) async throws {
+        try await verifyParkedTerminal(root: root, workspace: workspace)
         let state = root.appendingPathComponent("native-pty-worker-state", isDirectory: true)
         let binDir = root.appendingPathComponent("native-agent-bin", isDirectory: true)
         try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
@@ -318,5 +319,42 @@ private final class NativePTYSecretBroker: DroneKeychainSecretBrokering, @unchec
         accessPolicy _: DroneKeychainAccessPolicy
     ) throws {
         lock.withLock { _ = items.removeValue(forKey: "\(service)::\(account)") }
+    }
+}
+
+extension DroneWorkerProof {
+    static func verifyParkedTerminal(root: URL, workspace: URL) async throws {
+        let workspaceID = UUID(), owner = UUID(), connection = UUID()
+        let engine = try DroneTerminalEngine(workspaces: [workspaceID: workspace], stateDirectory: root.appendingPathComponent("parked-terminals"),
+                                             backendMode: .rawPTY, shellExecutable: "/bin/sh")
+        let request = DroneCreateBody(workspaceID: workspaceID, environment: [:], columns: 80, rows: 24)
+        let id = try await engine.create(request, pairingID: owner, idempotencyKey: UUID().uuidString).sessionID
+        _ = try await engine.attach(id, pairingID: owner, connectionID: connection, after: .zero)
+        try await engine.input(Data("saved_pid=$$\n".utf8), sessionID: id, pairingID: owner, connectionID: connection)
+        try await engine.park(id, pairing: owner, connection: connection, seconds: 30)
+        guard await engine.activityCounts().live == 1 else { throw ProofError.failed("parked terminal stopped counting against capacity") }
+        do {
+            _ = try await engine.attach(id, pairingID: owner, connectionID: connection, after: .zero)
+            throw ProofError.failed("parked terminal accepted an ordinary attach")
+        } catch DroneTerminalError.invalidState { }
+        do {
+            try await engine.undoClose(id, pairing: UUID())
+            throw ProofError.failed("another pairing restored a parked terminal")
+        } catch DroneTerminalError.invalidState { }
+        try await engine.undoClose(id, pairing: owner)
+        _ = try await engine.attach(id, pairingID: owner, connectionID: connection, after: .zero)
+        try await engine.input(Data("test \"$saved_pid\" = \"$$\" && touch soft-close-same-shell\n".utf8),
+                               sessionID: id, pairingID: owner, connectionID: connection)
+        let marker = workspace.appendingPathComponent("soft-close-same-shell")
+        for _ in 0..<100 where !FileManager.default.fileExists(atPath: marker.path) { try await Task.sleep(for: .milliseconds(25)) }
+        guard FileManager.default.fileExists(atPath: marker.path) else { throw ProofError.failed("undo lost the original shell process") }
+        try await engine.park(id, pairing: owner, connection: connection, seconds: 1)
+        for _ in 0..<100 {
+            if await engine.activityCounts().live == 0 { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        guard await engine.activityCounts().live == 0 else { throw ProofError.failed("parked terminal survived expiry") }
+        await engine.shutdown()
+        print("Soft-close proof passed: live shell identity, pairing ownership, capacity, and expiry.")
     }
 }
