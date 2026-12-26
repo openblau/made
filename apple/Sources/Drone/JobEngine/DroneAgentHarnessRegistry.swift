@@ -223,42 +223,6 @@ struct DroneAgentHarnessConfigFile: Codable, Equatable, Sendable {
               !parts.contains(".."), !parts.contains(".")
         else { throw DroneAgentHarnessError.invalidConfiguration("Invalid search path: \(path)") }
     }
-
-    /// Reads and validates a local `harnesses.json`; rejects symlinks, foreign
-    /// ownership, group/world-writable modes, and oversized files.
-    static func load(from url: URL) throws -> DroneAgentHarnessConfigFile {
-        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
-        guard fd >= 0 else { throw DroneAgentHarnessError.unsafeConfigurationFile }
-        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        defer { try? handle.close() }
-        var info = stat()
-        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == getuid(), (info.st_mode & 0o022) == 0
-        else { throw DroneAgentHarnessError.unsafeConfigurationFile }
-        guard info.st_size >= 0, info.st_size <= off_t(Self.maximumFileBytes) else { throw DroneAgentHarnessError.configurationTooLarge }
-        let data: Data
-        do {
-            data = try handle.read(upToCount: Self.maximumFileBytes + 1) ?? Data()
-        } catch { throw DroneAgentHarnessError.unsafeConfigurationFile }
-        guard data.count <= Self.maximumFileBytes else { throw DroneAgentHarnessError.configurationTooLarge }
-        let decoded: DroneAgentHarnessConfigFile
-        do { decoded = try JSONDecoder().decode(DroneAgentHarnessConfigFile.self, from: data) } catch {
-            throw DroneAgentHarnessError.invalidConfiguration("Malformed harnesses.json payload.")
-        }
-        guard decoded.resumePolicy == nil || (info.st_mode & 0o777) == 0o600 else { throw DroneAgentHarnessError.unsafeConfigurationFile }
-        try decoded.validate()
-        return decoded
-    }
-}
-
-extension DroneAgentHarnessConfigFile {
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        schemaVersion = try c.decodeIfPresent(Int.self, forKey: .schemaVersion) ?? Self.currentSchemaVersion
-        resourceCaps = try c.decodeIfPresent(DroneAgentResourceCaps.self, forKey: .resourceCaps)
-        searchPaths = try c.decodeIfPresent([String].self, forKey: .searchPaths)
-        resumePolicy = try c.decodeIfPresent(DroneResumePolicy.self, forKey: .resumePolicy)
-        harnesses = try c.decodeIfPresent([DroneAgentHarnessDefinition].self, forKey: .harnesses) ?? []
-    }
 }
 
 // MARK: - Command Template Resolution
