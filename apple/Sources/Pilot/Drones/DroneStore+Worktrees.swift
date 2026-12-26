@@ -1,6 +1,10 @@
 import Foundation
 
 extension DroneStore {
+    func worktreeRecord(for workspaceId: String) async throws -> DroneWorktreeRecord? {
+        try await worktreeRegistry.record(for: workspaceId)
+    }
+
     func activeWorktreeJobs() async throws -> [DroneWorktreeRecord] {
         try await worktreeRegistry.activeJobs()
     }

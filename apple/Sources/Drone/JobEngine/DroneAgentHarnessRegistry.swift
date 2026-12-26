@@ -286,8 +286,11 @@ enum DroneAgentTemplateResolver {
     }
 
     static func validateVariables(_ variables: [String: String]) throws {
-        do { try DroneAuthorization.validateTemplateVariables(variables) }
-        catch { throw DroneAgentHarnessError.invalidTemplateVariable("Invalid template variable name, value or size.") }
+        do {
+            try DroneAuthorization.validateTemplateVariables(variables)
+        } catch {
+            throw DroneAgentHarnessError.invalidTemplateVariable("Invalid template variable name, value or size.")
+        }
     }
 
     static func resolve(template: [String], variables: [String: String]) throws -> [String] {

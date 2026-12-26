@@ -1484,9 +1484,6 @@ extension DroneStore {
         return removed
     }
 
-    func worktreeRecord(for workspaceId: String) async throws -> DroneWorktreeRecord? {
-        try await worktreeRegistry.record(for: workspaceId)
-    }
 }
 
 extension DroneStore {

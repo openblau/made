@@ -627,6 +627,16 @@ actor DroneWorkerService {
 
 // MARK: - Transport, Terminal & Benchmark Dispatch
 
+extension DroneWorkerService {
+    func currentMachineHeartbeatEnvelope() -> DroneEnvelope {
+        let snapshot = machineGate.heartbeatSnapshot()
+        let wireStatus: DroneMachineStatus = switch snapshot.status {
+        case .idle: .idle; case .busy: .busy; case .syncing: .syncing; case .draining: .draining
+        }
+        return DroneEnvelope(kind: .heartbeat, body: .heartbeat(DroneHeartbeatBody(status: wireStatus, activeJobId: snapshot.activeJobId, telemetry: telemetry)))
+    }
+}
+
 private extension DroneWorkerService {
     func cleanupRevokedController(
         _ controllerID: UUID, operations: [DroneEnvelope], connections: [DroneConnectionID]
@@ -1410,14 +1420,6 @@ private extension DroneWorkerService {
     func sendMachineHeartbeat(on connectionID: DroneConnectionID) {
         guard !stopping, let controllerID = pairings[connectionID], !revokedControllers.contains(controllerID) else { return }
         transport.send(currentMachineHeartbeatEnvelope(), on: connectionID)
-    }
-
-    func currentMachineHeartbeatEnvelope() -> DroneEnvelope {
-        let snapshot = machineGate.heartbeatSnapshot()
-        let wireStatus: DroneMachineStatus = switch snapshot.status {
-        case .idle: .idle; case .busy: .busy; case .syncing: .syncing; case .draining: .draining
-        }
-        return DroneEnvelope(kind: .heartbeat, body: .heartbeat(DroneHeartbeatBody(status: wireStatus, activeJobId: snapshot.activeJobId, telemetry: telemetry)))
     }
 
     func resizeInOrder(
