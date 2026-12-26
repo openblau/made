@@ -22,3 +22,15 @@ extension DroneStore {
         try await worktreeRegistry.fleetStatusJSON(prettyPrinted: prettyPrinted)
     }
 }
+
+extension DroneStore {
+    static func clampedLockRetryDelayMs(
+        serverRetryAfterMs: Int?,
+        fallbackMs: Int,
+        ceilingMs: Int
+    ) -> Int {
+        let hardCeiling = max(1, min(ceilingMs, DroneLimits.maxRetryAfterMs))
+        let requested = (serverRetryAfterMs ?? 0) > 0 ? (serverRetryAfterMs ?? fallbackMs) : fallbackMs
+        return max(1, min(requested, hardCeiling))
+    }
+}

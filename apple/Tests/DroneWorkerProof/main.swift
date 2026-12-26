@@ -32,6 +32,10 @@ enum DroneWorkerProof {
             pairingStore: DronePairingStore(role: .worker, storage: workerPairingStorage),
             permissions: .all
         )
+        if !replayOnly || reviewCase == "local-pty" {
+            try await verifyLocalPTYRun(service: service)
+            if reviewCase == "local-pty" { await service.stop(); print("Local PTY control proof passed."); return }
+        }
         let beforeStart = await service.healthSnapshot()
         expect(!beforeStart.listenerReady && !beforeStart.paired && beforeStart.storageHealthy,
                "initial health invented listener or pairing state")
@@ -920,7 +924,7 @@ extension DroneWorkerProof {
             ["grant-tools", controller.controllerID.uuidString, DroneWorkspaceIDs.default.uuidString, "files,files", "60"],
         ] {
             let result = try await runCLI(cli, arguments: invalid, root: root)
-            expect(result.status == 64 && result.output.isEmpty, "invalid owner command did not fail before execution")
+            expect(result.status == 2 && result.output.isEmpty, "invalid owner command did not fail before execution")
         }
         let revoked = try await runCLI(cli, arguments: ["revoke", controller.controllerID.uuidString], root: root)
         expect(revoked.status == 0 && String(decoding: revoked.output, as: UTF8.self) == "revoked\n",

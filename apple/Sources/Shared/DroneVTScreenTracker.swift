@@ -53,11 +53,24 @@ struct DroneVTScreenTracker: Sendable {
     struct Cell: Equatable, Sendable {
         static let blank = Cell(scalar: 0x20, width: 1, style: .default)
 
+        var wrapsToNextRow = false
         var scalar: UInt32
         /// 1 = normal cell, 2 = wide leading cell, 0 = wide trailing continuation cell.
         var width: UInt8
         var style: Style
     }
+
+    private struct CaptureRow: Sendable {
+        let cells: [Cell]
+        let columns: Int
+        let wraps: Bool
+    }
+
+    // Bounded primary-screen history. Evict by sequence number without shifting the array.
+    private var history: [UInt64: CaptureRow] = [:]
+    private var firstHistoryRow: UInt64 = 0
+    private var nextHistoryRow: UInt64 = 0
+    private var historyBytes = 0
 
     private struct SavedCursor: Equatable, Sendable {
         var row = 0
@@ -132,7 +145,7 @@ struct DroneVTScreenTracker: Sendable {
         let primaryBytes = primaryCells.capacity * cellSize
         let altBytes = (alternateCells?.capacity ?? 0) * cellSize
         let compactBytes = compactedPrimarySnapshot?.count ?? 0
-        return primaryBytes + altBytes + compactBytes + queryResponseBytes
+        return primaryBytes + altBytes + compactBytes + queryResponseBytes + historyBytes
             + csiBuffer.capacity + controlStringBuffer.capacity
     }
 
@@ -218,26 +231,68 @@ struct DroneVTScreenTracker: Sendable {
     }
 
     /// Returns the current visible screen text (trimmed per line) for diagnostics/tests.
-    mutating func visiblePlainText() -> String {
+    mutating func visiblePlainText(trim: Bool = true, unwrap: Bool = false) -> String {
+        captureText(trim: trim, unwrap: unwrap, limit: nil, styled: false)
+    }
+
+    mutating func captureText(trim: Bool, unwrap: Bool, limit: Int?, styled: Bool) -> String {
         ensureExpanded()
-        let grid = activeGrid
-        var lines: [String] = []
-        lines.reserveCapacity(rows)
-        for row in 0 ..< rows {
-            var line = ""
-            let base = row * columns
-            for col in 0 ..< columns {
-                let cell = grid[base + col]
-                if cell.width == 0 { continue }
-                if let scalar = UnicodeScalar(cell.scalar) {
-                    line.unicodeScalars.append(scalar)
-                }
+        var capture: [CaptureRow] = []
+        if limit != nil, !modes.alternateScreen {
+            for index in firstHistoryRow ..< nextHistoryRow {
+                if let row = history[index] { capture.append(row) }
             }
-            while line.last == " " { line.removeLast() }
-            lines.append(line)
         }
-        while lines.last?.isEmpty == true { lines.removeLast() }
-        return lines.joined(separator: "\n")
+        let grid = activeGrid
+        for row in 0 ..< rows {
+            let start = row * columns
+            capture.append(Self.captureRow(grid[start ..< start + columns]))
+        }
+        if trim { while capture.last?.cells.isEmpty == true { capture.removeLast() } }
+        var lines: [String] = []
+        var previousWrapped = false
+        for row in capture {
+            var line = ""
+            var style = Style.default
+            for cell in row.cells where cell.width != 0 {
+                if styled, cell.style != style {
+                    line += Self.sgrSequence(for: cell.style)
+                    style = cell.style
+                }
+                if let scalar = UnicodeScalar(cell.scalar) { line.unicodeScalars.append(scalar) }
+            }
+            if styled, style != .default { line += Self.sgrSequence(for: .default) }
+            if !trim { line += String(repeating: " ", count: row.columns - row.cells.count) }
+            if unwrap, previousWrapped, !lines.isEmpty { lines[lines.count - 1] += line } else { lines.append(line) }
+            previousWrapped = row.wraps
+        }
+        return lines.suffix(limit ?? lines.count).joined(separator: "\n")
+    }
+
+    private static func captureRow(_ cells: ArraySlice<Cell>) -> CaptureRow {
+        let last = cells.lastIndex { $0 != .blank }
+        return CaptureRow(cells: last.map { Array(cells[...$0]) } ?? [], columns: cells.count, wraps: cells.last?.wrapsToNextRow == true)
+    }
+
+    private mutating func rememberScrolledRow(_ index: Int) {
+        let start = index * columns
+        let row = Self.captureRow(primaryCells[start ..< start + columns])
+        history[nextHistoryRow] = row
+        nextHistoryRow += 1
+        historyBytes += row.cells.count * MemoryLayout<Cell>.stride + 64
+        while historyBytes > 512 * 1024 || history.count > 4096 {
+            if let old = history.removeValue(forKey: firstHistoryRow) {
+                historyBytes -= old.cells.count * MemoryLayout<Cell>.stride + 64
+            }
+            firstHistoryRow += 1
+        }
+    }
+
+    private mutating func clearHistory() {
+        history.removeAll()
+        firstHistoryRow = 0
+        nextHistoryRow = 0
+        historyBytes = 0
     }
 
     // MARK: - Compaction & Rehydration
@@ -784,6 +839,8 @@ private extension DroneVTScreenTracker {
         let width = Self.displayWidth(of: scalar)
         if width == 0 { return }
         if pendingWrap {
+            let last = cursorRow * columns + columns - 1
+            withActiveGrid { $0[last].wrapsToNextRow = true }
             pendingWrap = false
             cursorColumn = 0
             lineFeed()
@@ -791,7 +848,7 @@ private extension DroneVTScreenTracker {
         if width == 2 && cursorColumn == columns - 1 && columns > 1 {
             if modes.autoWrap {
                 let pos = cursorRow * columns + cursorColumn
-                withActiveGrid { $0[pos] = .blank }
+                withActiveGrid { $0[pos] = .blank; $0[pos].wrapsToNextRow = true }
                 cursorColumn = 0
                 lineFeed()
             } else {
@@ -854,6 +911,9 @@ private extension DroneVTScreenTracker {
     private mutating func scrollUp(lines: Int, top: Int, bottom: Int) {
         let count = min(lines, bottom - top + 1)
         guard count > 0 else { return }
+        if top == 0, bottom == rows - 1, !modes.alternateScreen {
+            for index in 0 ..< count { rememberScrolledRow(index) }
+        }
         let cols = columns
         withActiveGrid { grid in
             if top + count <= bottom {
@@ -894,6 +954,7 @@ private extension DroneVTScreenTracker {
     }
 
     private mutating func eraseDisplay(mode: Int) {
+        if mode == 3, !modes.alternateScreen { clearHistory() }
         let cols = columns
         let total = rows * cols
         let cursorPos = cursorRow * cols + cursorColumn
@@ -1000,6 +1061,7 @@ private extension DroneVTScreenTracker {
     }
 
     private mutating func fullReset() {
+        clearHistory()
         modes = DroneVTModes()
         primaryCells = Array(repeating: .blank, count: columns * rows)
         alternateCells = nil

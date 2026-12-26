@@ -130,14 +130,14 @@ final class DroneMenuModel {
     var error: String?
     private(set) var busy = false
     var onUpdate: (() -> Void)?
-    @ObservationIgnored private var polling: Task<Void, Never>?
+    @ObservationIgnored private var monitoring: Task<Void, Never>?
     private var expanded = false
 
     func monitor(expanded: Bool = false) {
         self.expanded = expanded
         stopMonitoring()
         guard !busy else { return }
-        polling = Task { [weak self, worker] in
+        monitoring = Task { [weak self, worker] in
             while !Task.isCancelled {
                 let snapshot = await worker.read()
                 guard !Task.isCancelled, let self else { return }
@@ -145,17 +145,29 @@ final class DroneMenuModel {
                     status = snapshot
                     onUpdate?()
                 }
-                let seconds = expanded ? 1 : (snapshot.response == nil ? 10 : 3)
+                if (snapshot.response?.controlAPIVersion ?? 1) >= 2 {
+                    do {
+                        for try await _ in await worker.statusChanges() {
+                            guard !Task.isCancelled else { return }
+                            let updated = await worker.read()
+                            guard !Task.isCancelled else { return }
+                            if status != updated { status = updated; onUpdate?() }
+                        }
+                    } catch {
+                        if Task.isCancelled { return }
+                    }
+                }
+                // Older workers and unavailable sockets have no event stream. Reconnect with backoff.
                 do {
-                    try await Task.sleep(for: .seconds(seconds), tolerance: .milliseconds(200))
+                    try await Task.sleep(for: .seconds(snapshot.response == nil ? 10 : (expanded ? 1 : 3)))
                 } catch { return }
             }
         }
     }
 
     func stopMonitoring() {
-        polling?.cancel()
-        polling = nil
+        monitoring?.cancel()
+        monitoring = nil
     }
 
     func perform(_ action: DroneLocalWorker.Action, onSuccess: (() -> Void)? = nil) {
