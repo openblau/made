@@ -49,7 +49,7 @@ enum DroneACPAdapters {
     static let releaseDirectory = ".pilot/drone-adapters/" + pins.map { $0.version }.joined(separator: "-")
     static let binDirectory = releaseDirectory + "/node_modules/.bin"
 
-    static func available(in release: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(releaseDirectory)) -> [String] {
+    static func available(in release: URL = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true).appendingPathComponent(releaseDirectory)) -> [String] {
         pins.compactMap { pin in
             let root = release.appendingPathComponent("node_modules/" + pin.package)
             let file = root.appendingPathComponent("package.json")
