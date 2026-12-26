@@ -55,6 +55,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         let outputTap: (any DronePTYOutputTap)?
         let isSimulated: Bool
         var pty: DronePTY?
+        var startingPTY: Task<Void, Error>?
         var streamTask: Task<Void, Never>?
         var deadlineTask: Task<Void, Never>?
         var idleCompactionTask: Task<Void, Never>?
@@ -1126,6 +1127,14 @@ private extension DroneTerminalEngine {
 
     private func startPTYIfNeeded(for session: Session, isRecovery: Bool) async throws {
         guard !session.isSimulated, session.pty == nil else { return }
+        if let existing = session.startingPTY { return try await existing.value }
+        let task = Task { try await launchPTY(for: session, isRecovery: isRecovery) }
+        session.startingPTY = task
+        defer { session.startingPTY = nil }
+        try await task.value
+    }
+
+    private func launchPTY(for session: Session, isRecovery: Bool) async throws {
         guard !session.record.exited, session.record.closedAt == nil else {
             throw DroneTerminalError.invalidState
         }

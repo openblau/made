@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-enum DroneResumeTrustReason: String, Codable, Error, Sendable {
+enum DroneResumeTrustReason: String, Codable, CaseIterable, Error, Sendable {
     case noRule = "no_rule", programDiffers = "program_differs", programNotFound = "program_not_found"
     case programInDirectory = "program_in_dir", wrapped
     case flagNotListed = "flag_not_listed", flagValue = "flag_value", wordExcepted = "word_excepted"

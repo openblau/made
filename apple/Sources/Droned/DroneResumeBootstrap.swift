@@ -1,7 +1,7 @@
 import Darwin
 import Foundation
 
-enum DroneResumeSkip: String, Codable, Error {
+enum DroneResumeSkip: String, Codable, CaseIterable, Error {
     case notTrusted = "not_trusted", settingsIncomplete = "settings_incomplete", directoryGone = "dir_gone"
     case programGone = "program_gone", programUnusable = "program_unusable", alreadyTried = "already_tried"
     case shellUnsupported = "shell_unsupported", programResumeOff = "program_resume_off", unknownSource = "unknown_source"
