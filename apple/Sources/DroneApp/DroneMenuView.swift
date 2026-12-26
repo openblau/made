@@ -16,7 +16,7 @@ struct DroneMenuView: View {
                     counters(response)
                     if status.approvals.isEmpty {
                         Divider()
-                        DroneResourceMeters()
+                        DroneResourceMeters(telemetry: response.hostTelemetry)
                     }
                 }
                 .padding(LiquidGlassMetrics.Spacing.small)
@@ -191,24 +191,15 @@ struct DroneMenuView: View {
 }
 
 private struct DroneResourceMeters: View {
-    @State private var usage = DroneMacUsage()
+    let telemetry: DroneFleetTelemetry?
 
     var body: some View {
         HStack(spacing: 20) {
-            meter("CPU", value: usage.cpu)
-            meter("Memory", value: usage.memory)
+            meter("CPU", value: telemetry?.cpuFraction)
+            meter("Memory", value: telemetry?.memoryFraction)
         }
         .help("System-wide CPU and memory use on this Mac")
-        .task {
-            var sample = DroneMacUsage()
-            while !Task.isCancelled {
-                sample.sample()
-                usage = sample
-                do {
-                    try await Task.sleep(for: .seconds(1), tolerance: .milliseconds(150))
-                } catch { return }
-            }
-        }
+
     }
 
     private func meter(_ title: String, value: Double?) -> some View {

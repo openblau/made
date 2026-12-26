@@ -4,7 +4,7 @@ actor DroneWorkerService {
     let transport: DroneLANTransport
     let terminals: DroneTerminalEngine
     private let telemetrySampler: DroneHostTelemetrySampler
-    private var telemetry: DroneFleetTelemetry?
+    private(set) var telemetry: DroneFleetTelemetry?
     private let maxAgentSlots: Int
     private let pipes: DronePipeEngine
     let workspaces: DroneWorkspaceRegistry
@@ -1401,6 +1401,7 @@ private extension DroneWorkerService {
                                        onACPower: host.onACPower, activeJobs: activity.runningJobs, activeAgentJobs: agentSessions.values.count { !$0.finalized },
                                        maxAgentSlots: maxAgentSlots, liveTerminals: activity.liveTerminals, attachedTerminals: activity.attachedTerminals,
                                        activePipes: await pipes.activeCount, recentOutput: activity.recentOutput)
+        await eventBus.publish("host.telemetry", target: nil, owner: nil, payload: .object([:]))
     }
 
     func startMachineHeartbeatLoop() {
