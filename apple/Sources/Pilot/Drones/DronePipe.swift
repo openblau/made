@@ -6,6 +6,7 @@ protocol DronePipeClient: AnyObject, Sendable {
     /// 0.0.8 take one small piece at a time.
     var takesPipeInputAhead: Bool { get }
     var supportsHalfClose: Bool { get }
+    var supportsWarmExec: Bool { get }
     func finishPipeInput(at offset: UInt64, to id: UUID) async throws
     func createPipe(_ command: String, key: String) async throws -> UUID
     func attachPipe(
@@ -14,11 +15,54 @@ protocol DronePipeClient: AnyObject, Sendable {
     func sendPipeInput(_ data: Data, at offset: UInt64, to id: UUID) async throws
     func acknowledgePipe(_ id: UUID, through cursor: DroneTerminalCursor) async
     func closePipe(_ id: UUID) async throws
+    func probeWarmCopy(folder: String) async throws -> DroneExecProbeResultBody
+    func startWarmExec(
+        _ request: DroneExecStartBody,
+        onOutput: @escaping @Sendable (DroneExecOutputBody) -> Void,
+        onExit: @escaping @Sendable (DroneExecExitedBody) -> Void,
+        onDisconnect: @escaping @Sendable () -> Void
+    ) async throws -> (sessionID: DroneSessionID, started: DroneExecStartedBody)
+    func attachWarmExec(
+        _ sessionID: DroneSessionID,
+        afterSequence: UInt64,
+        inputOffset: UInt64?,
+        onOutput: @escaping @Sendable (DroneExecOutputBody) -> Void,
+        onExit: @escaping @Sendable (DroneExecExitedBody) -> Void,
+        onDisconnect: @escaping @Sendable () -> Void
+    ) async throws
+    func sendWarmExecInput(_ data: Data, at offset: UInt64?, isFinal: Bool?, to sessionID: DroneSessionID) async throws
+    func resizeWarmExec(_ size: DroneExecResizeBody, to sessionID: DroneSessionID) async throws
+    func cancelWarmExec(_ sessionID: DroneSessionID) async throws
+    func closeWarmExec(_ sessionID: DroneSessionID) async throws
 }
 
 extension DronePipeClient {
     var supportsHalfClose: Bool { false }
+    var supportsWarmExec: Bool { false }
     func finishPipeInput(at offset: UInt64, to id: UUID) async throws { throw DroneProtocolError.negotiationFailed }
+    func probeWarmCopy(folder: String) async throws -> DroneExecProbeResultBody { throw DroneProtocolError.negotiationFailed }
+    func startWarmExec(
+        _ request: DroneExecStartBody,
+        onOutput: @escaping @Sendable (DroneExecOutputBody) -> Void,
+        onExit: @escaping @Sendable (DroneExecExitedBody) -> Void,
+        onDisconnect: @escaping @Sendable () -> Void
+    ) async throws -> (sessionID: DroneSessionID, started: DroneExecStartedBody) { throw DroneProtocolError.negotiationFailed }
+    func attachWarmExec(
+        _ sessionID: DroneSessionID,
+        afterSequence: UInt64,
+        inputOffset: UInt64?,
+        onOutput: @escaping @Sendable (DroneExecOutputBody) -> Void,
+        onExit: @escaping @Sendable (DroneExecExitedBody) -> Void,
+        onDisconnect: @escaping @Sendable () -> Void
+    ) async throws { throw DroneProtocolError.negotiationFailed }
+    func sendWarmExecInput(_ data: Data, at offset: UInt64?, isFinal: Bool?, to sessionID: DroneSessionID) async throws {
+        throw DroneProtocolError.negotiationFailed
+    }
+    func resizeWarmExec(_ size: DroneExecResizeBody, to sessionID: DroneSessionID) async throws {
+        throw DroneProtocolError.negotiationFailed
+    }
+    func cancelWarmExec(_ sessionID: DroneSessionID) async throws { throw DroneProtocolError.negotiationFailed }
+    func closeWarmExec(_ sessionID: DroneSessionID) async throws { throw DroneProtocolError.negotiationFailed }
 }
 
 extension DroneRemoteTerminalClient: DronePipeClient {}

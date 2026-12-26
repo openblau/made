@@ -64,8 +64,11 @@ private final class RouteClient {
         } else {
             socketFD = RouteIO.connect(base: request.base)
             guard socketFD >= 0 else { note("Pilot isn't open, so this ran on this Mac."); throw RouteEnd.local }
-            let fields = ["1", paneName, FileManager.default.currentDirectoryPath, ProcessInfo.processInfo.environment["PWD"] ?? "",
-                          request.tty ? "1" : "0", String(size.rows), String(size.columns), request.shell, request.command]
+            let fields = [
+                "4", paneName, FileManager.default.currentDirectoryPath, ProcessInfo.processInfo.environment["PWD"] ?? "",
+                request.tty ? "1" : "0", String(size.rows), String(size.columns), String(size.xpixel), String(size.ypixel),
+                request.shell, request.command,
+            ]
             guard let header = RouteIO.fields(fields), RouteIO.write(header, to: socketFD) else { throw RouteEnd.exit(1) }
         }
         if request.tty && isatty(STDIN_FILENO) != 0 {
@@ -77,9 +80,11 @@ private final class RouteClient {
         }
         while true {
             if socketFD < 0 { try rejoin(pane: paneName) }
-            var sources = [pollfd(fd: signalFD, events: Int16(POLLIN), revents: 0),
-                           pollfd(fd: socketFD, events: Int16(POLLIN), revents: 0),
-                           pollfd(fd: typing && pending.count < RouteIO.limit ? STDIN_FILENO : -1, events: Int16(POLLIN), revents: 0)]
+            var sources = [
+                pollfd(fd: signalFD, events: Int16(POLLIN), revents: 0),
+                pollfd(fd: socketFD, events: Int16(POLLIN), revents: 0),
+                pollfd(fd: typing && pending.count < RouteIO.limit ? STDIN_FILENO : -1, events: Int16(POLLIN), revents: 0),
+            ]
             let ready = poll(&sources, nfds_t(sources.count), socketFD < 0 ? 500 : -1)
             if ready < 0 && errno == EINTR { continue }
             guard ready >= 0 else { throw RouteEnd.exit(1) }
@@ -93,8 +98,11 @@ private final class RouteClient {
         guard let token else { note("The connection to Pilot ended before this command finished."); throw RouteEnd.exit(1) }
         let fd = RouteIO.connect(base: request.base)
         if fd >= 0 {
-            let fields = ["2", pane, token.uuidString.lowercased(), known ? String(shown) : "", known ? String(confirmed) : ""]
-            if let header = RouteIO.fields(fields), RouteIO.write(header, to: fd), RouteIO.write(pending, to: fd) {
+            let fields = ["5", pane, token.uuidString.lowercased(), known ? String(shown) : "", known ? String(confirmed) : ""]
+            let wroteHeader = RouteIO.fields(fields).map { RouteIO.write($0, to: fd) } ?? false
+            let wrotePending = wroteHeader && RouteIO.writeInputFrames(pending, to: fd)
+            let wroteSize = wrotePending && (!request.tty || RouteIO.write(RouteIO.resizeFrame(RouteIO.terminalSize()), to: fd))
+            if wroteSize {
                 socketFD = fd; warned = false; return
             }
             close(fd)
@@ -110,30 +118,28 @@ private final class RouteClient {
         let data = Data(bytes.prefix(count))
         if socketFD < 0 && data.contains(3) { stopIfAway(); throw RouteEnd.exit(130) }
         pending.append(data)
-        if socketFD >= 0 && !RouteIO.write(data, to: socketFD) { disconnected() }
+        if socketFD >= 0 && !RouteIO.writeInputFrames(data, to: socketFD) { disconnected() }
     }
 
     private func handleSignals() throws {
         var signals = [UInt8](repeating: 0, count: 64)
         let count = Darwin.read(signalFD, &signals, signals.count)
         guard count > 0 else { return }
+        var sawResize = false
         for signal in signals.prefix(count) {
             switch Int32(signal) {
             case SIGWINCH:
-                if let pane = request.pane, let token, socketFD >= 0 {
-                    let size = RouteIO.terminalSize()
-                    let fd = RouteIO.connect(base: request.base)
-                    if fd >= 0 {
-                        let fields = ["3", pane.uuidString.lowercased(), token.uuidString.lowercased(), String(size.rows), String(size.columns)]
-                        if let message = RouteIO.fields(fields) { _ = RouteIO.write(message, to: fd) }
-                        close(fd)
-                    }
-                }
+                sawResize = true
             case SIGHUP:
                 if !request.tty { stopIfAway() }
                 throw RouteEnd.exit(129)
-            default: stopIfAway(); throw RouteEnd.exit(130)
+            default:
+                stopIfAway(); throw RouteEnd.exit(130)
             }
+        }
+        if sawResize, request.tty, socketFD >= 0 {
+            let frame = RouteIO.resizeFrame(RouteIO.terminalSize())
+            if !RouteIO.write(frame, to: socketFD) { disconnected() }
         }
     }
 
@@ -191,7 +197,7 @@ private final class RouteClient {
 
 private func route() -> Int32 {
     let args = Array(CommandLine.arguments.dropFirst())
-    if args.first == "--classify", args.count == 2 { return RouteShell.requiresMac(args[1]) ? 0 : 1 }
+    if args.first == "--classify", args.count == 2 { return ShellTokenizer.requiresMac(args[1]) ? 0 : 1 }
     let request = RouteInvocation(arguments: args, environment: ProcessInfo.processInfo.environment, executable: CommandLine.arguments[0])
     if args.drop(while: { $0 == "--tty" }).first == "--resume" && !request.wantsRemote { return 0 }
     if !request.wantsRemote { return request.runLocally() }
