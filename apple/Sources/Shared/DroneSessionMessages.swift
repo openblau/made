@@ -887,3 +887,32 @@ extension DroneEnvelope {
         }
     }
 }
+
+extension DroneEnvelope {
+    func validateSessionPortQuery() throws {
+        switch kind {
+        case .portForwardOpen:
+            try validateRequest(sessionRequired: true)
+            guard case .forwardPort(let listener) = body, idempotencyKey == nil else { throw DroneProtocolError.malformedMessage }
+            try DronePortList([listener]).validate(session: sessionID?.rawValue)
+        case .portsResult:
+            try validateResponse(sessionRequired: true, idempotencyRequired: false)
+            guard case .ports(let list) = body else { throw DroneProtocolError.malformedMessage }
+            try list.validate(session: sessionID?.rawValue)
+        case .activityReport:
+            try validateResponse(sessionRequired: true, idempotencyRequired: false)
+            guard case .activityReport(let value) = body, value.shellPID > 0,
+                  !value.command.isEmpty, value.command.utf8.count <= 256,
+                  !value.command.utf8.contains(0),
+                  value.lastOutputTimestamp?.isFinite != false
+            else { throw DroneProtocolError.malformedMessage }
+        case .workingDirectoryReport:
+            try validateResponse(sessionRequired: true, idempotencyRequired: false)
+            guard case .workingDirectoryReport(let value) = body,
+                  !value.path.isEmpty, value.path.utf8.count <= 4 * 1_024,
+                  !value.path.utf8.contains(0)
+            else { throw DroneProtocolError.malformedMessage }
+        default: throw DroneProtocolError.malformedMessage
+        }
+    }
+}

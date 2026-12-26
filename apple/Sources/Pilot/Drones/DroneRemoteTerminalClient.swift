@@ -217,11 +217,22 @@ actor DroneRemoteTerminalClient: DroneParkedTerminalClient, @preconcurrency Dron
         return activity.isIdle ? .idle : .running
     }
 
+    func openForward(to listener: DroneSessionPort) async throws -> UUID {
+        guard capabilities.contains("portForward.v1") else { throw DroneProtocolError.negotiationFailed }
+        let reply = try await request(kind: .portForwardOpen, sessionID: .init(rawValue: listener.sessionID), body: .forwardPort(listener))
+        guard reply.kind == .portForwardReady, let id = reply.sessionID else { throw DroneProtocolError.malformedMessage }
+        return id.rawValue
+    }
+
     func listeningPorts(for reference: DroneTerminalSessionReference) async throws -> [DroneSessionPort] {
         try validate(reference)
+        return try await listeningPorts(session: reference.sessionID)
+    }
+
+    func listeningPorts(session: UUID) async throws -> [DroneSessionPort] {
         guard capabilities.contains("ports.v1") else { return [] }
-        let response = try await request(kind: .ports, sessionID: DroneSessionID(rawValue: reference.sessionID))
-        guard response.sessionID?.rawValue == reference.sessionID, case .ports(let list) = response.body else { throw DroneProtocolError.malformedMessage }
+        let response = try await request(kind: .ports, sessionID: DroneSessionID(rawValue: session))
+        guard response.sessionID?.rawValue == session, case .ports(let list) = response.body else { throw DroneProtocolError.malformedMessage }
         return list.listeners
     }
 

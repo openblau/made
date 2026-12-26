@@ -1177,6 +1177,37 @@ extension DroneWorkerService {
         return DroneSessionID(rawValue: target.uuid)
     }
 
+    func openSessionForward(_ request: DroneEnvelope, connection: DroneConnectionID, owner: UUID) async throws {
+        guard negotiatedCapabilities[connection]?.contains("portForward.v1") == true, let id = request.sessionID,
+              case .forwardPort(let listener) = request.body else { throw DroneProtocolError.negotiationFailed }
+        try require(.terminal, controllerID: owner)
+        let active = await pipes.forwardCount(owner: owner)
+        guard connectingForwards[owner, default: 0] < 64 - active else { throw DroneTerminalError.resourceLimit }
+        connectingForwards[owner, default: 0] += 1
+        defer {
+            connectingForwards[owner, default: 1] -= 1
+            if connectingForwards[owner] == 0 { connectingForwards[owner] = nil }
+        }
+        guard let birth = DronePortDiscovery.identify(listener.pid),
+              portList(try await discoveredPorts(session: id, owner: owner)).listeners.contains(listener) else { throw DroneProtocolError.unauthorized }
+        let socket = try DroneForwardSocket(port: listener.port, ipv6: listener.bindFamily == "ipv6")
+        do {
+            try await socket.connect()
+            guard DronePortDiscovery.identify(listener.pid) == birth,
+                  portList(try await discoveredPorts(session: id, owner: owner)).listeners.contains(listener),
+                  pairings[connection] == owner, !revokedControllers.contains(owner) else { throw DroneProtocolError.unauthorized }
+            try require(.terminal, controllerID: owner)
+            let stream = try await pipes.openForward(socket, listener: listener, owner: owner, generation: connection.rawValue)
+            do {
+                guard pairings[connection] == owner, !revokedControllers.contains(owner) else { throw DroneProtocolError.unauthorized }
+                try await send(.init(kind: .portForwardReady, requestID: request.requestID, sessionID: stream), on: connection)
+            } catch {
+                await pipes.discardForward(stream, owner: owner, generation: connection.rawValue)
+                throw error
+            }
+        } catch { socket.close(); throw error }
+    }
+
     func sendSessionPorts(_ request: DroneEnvelope, connection: DroneConnectionID, owner: UUID) async throws {
         guard negotiatedCapabilities[connection]?.contains("ports.v1") == true, let id = request.sessionID else { throw DroneProtocolError.negotiationFailed }
         try require(.terminal, controllerID: owner)

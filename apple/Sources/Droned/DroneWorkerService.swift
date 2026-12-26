@@ -47,6 +47,7 @@ actor DroneWorkerService {
     private var trustedControllerGrants: [UUID: DroneControllerPermissions] = [:]
     private(set) var approvals = DroneWorkerPairings()
     var toolLeases: DroneToolLeaseRegistry
+    var connectingForwards: [UUID: Int] = [:]
     var portWatches: [PortWatch: Task<Void, Never>] = [:]
     var pairings: [DroneConnectionID: UUID] = [:]
     var negotiatedCapabilities: [DroneConnectionID: Set<String>] = [:]
@@ -784,6 +785,7 @@ private extension DroneWorkerService {
             if envelope.kind == .heartbeat { return }
             try enforceControlPolicy(envelope, controller: pairingID, connection: connectionID)
             if envelope.kind == .resumeRecords { return try await sendResumeRecords(envelope, pairing: pairingID, connection: connectionID) }
+            if envelope.kind == .portForwardOpen { return try await openSessionForward(envelope, connection: connectionID, owner: pairingID) }
             if envelope.kind == .ports { return try await sendSessionPorts(envelope, connection: connectionID, owner: pairingID) }
             if envelope.kind == .eventSubscribe {
                 try await subscribeToEvents(envelope, on: connectionID, owner: pairingID)

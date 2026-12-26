@@ -124,6 +124,7 @@ struct DroneCLI {
            drone grant <controller-uuid> <terminal,files,jobs,git,agent|all>
            drone revoke-grants <controller-uuid> <terminal,files,jobs,git,agent|all>
            drone grant-tools <controller-uuid> <workspace-uuid> <files,jobs,git,agent> <seconds:1-900|1-3600>
+           drone forward new|open|ls|close [--drone ID|LABEL] [--port PORT] [--local-port PORT]
            drone fleet <status|sync|run|jobs|capture|cancel|harvest> [--drone ID|LABEL|smart] [--workspace DIR] [--wait] [--json]
            drone revoke <controller-uuid [--revoke-secrets] | --secrets>
 
@@ -199,6 +200,7 @@ struct DroneCLI {
         case "capture", "send", "send-key": try runTerminalControl(command, arguments: tail, client: DroneControlClient(paths: paths))
         case "sessions", "describe", "label", "resolve", "resume-records":
             try runTargetCommand(command, arguments: tail, client: DroneControlClient(paths: paths))
+        case "forward": try runForward(tail, paths: paths)
         case "fleet": try runFleet(tail, paths: paths)
         case "start", "restart":
             guard tail == ["--no-restore"] else {

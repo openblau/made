@@ -108,6 +108,8 @@ enum PilotFleetControlMethods {
     static let parameters: [String: Set<String>] = [
         "fleet.resume-records": ["drone", "offset"], "fleet.status": ["drone"], "fleet.sync": ["drone", "workspace"], "fleet.jobs": ["drone"],
         "fleet.run": ["drone", "workspace", "argv", "harness", "wait", "patterns"],
+        "forward.new": ["drone", "session", "port", "local_port"], "forward.open": ["drone", "session", "port", "local_port"],
+        "forward.ls": ["drone"], "forward.close": ["drone", "id", "orphaned"],
         "fleet.capture": ["drone", "job"], "fleet.cancel": ["drone", "job"], "fleet.harvest": ["drone", "job", "destination"],
     ]
 

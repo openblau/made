@@ -299,6 +299,44 @@ final class DroneCLIConsole {
 }
 
 extension DroneCLI {
+    func runForward(_ arguments: [String], paths: DronePaths) throws {
+        guard let verb = arguments.first, ["new", "open", "ls", "close"].contains(verb) else { throw DroneWorkerError.invalidArguments }
+        var fields: [String: DroneJSON] = [:], position: String?
+        var index = 1
+        while index < arguments.count {
+            let word = arguments[index]; index += 1
+            switch word {
+            case "--port", "--local-port", "--drone":
+                guard index < arguments.count else { throw DroneWorkerError.invalidArguments }
+                let value = arguments[index]; index += 1
+                if word == "--drone" { fields["drone"] = .string(value) } else {
+                    guard ["new", "open"].contains(verb), let port = UInt16(value), port > 0 else { throw DroneWorkerError.invalidArguments }
+                    fields[word == "--port" ? "port" : "local_port"] = .integer(Int64(port))
+                }
+            case "--orphaned":
+                guard verb == "close" else { throw DroneWorkerError.invalidArguments }
+                fields["orphaned"] = .bool(true)
+            case "--json": continue
+            default:
+                guard position == nil, !word.hasPrefix("-") else { throw DroneWorkerError.invalidArguments }
+                position = word
+            }
+        }
+        switch verb {
+        case "new", "open":
+            guard let position else { throw DroneWorkerError.invalidArguments }
+            fields["session"] = .string(position)
+        case "close":
+            guard (position != nil) != (fields["orphaned"] != nil) else { throw DroneWorkerError.invalidArguments }
+            if let position { fields["id"] = .string(position) }
+        default: guard position == nil else { throw DroneWorkerError.invalidArguments }
+        }
+        let url = DroneControlV2.pilotFleetDirectory.appendingPathComponent("fleet.sock")
+        try DroneControlClient(paths: paths, timeout: 10, endpoint: url).callV2(method: "forward." + verb, params: fields) {
+            try Self.printJSON($0, pretty: isatty(STDOUT_FILENO) == 1)
+        }
+    }
+
     func runFleet(_ arguments: [String], paths: DronePaths) throws {
         if arguments.contains("--help") && !arguments.prefix(while: { $0 != "--help" }).contains("--") {
             print("drone fleet status|jobs [--drone ID|LABEL|smart] [--json]")

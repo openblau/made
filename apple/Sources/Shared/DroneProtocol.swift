@@ -40,7 +40,7 @@ enum DroneProtocol {
         keepaliveCapability,
         sessionResumeCapability,
         muxCapability,
-        eventsCapability, "ports.v1",
+        eventsCapability, "ports.v1", "portForward.v1",
         "flow.v1",
         "binary.v2",
         "pipe.v1",
@@ -224,7 +224,7 @@ enum DroneMessageKind: String, Codable, Sendable {
     case resync
     case fastCommand
     case activity
-    case ports, portsResult
+    case ports, portsResult, portForwardOpen, portForwardReady
     case activityReport
     case terminalStatus
     case resumeRecords, resumeRecordsResult
@@ -288,6 +288,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case resumeRecordsResult(DroneResumeRecordsPage)
         case programStatus(DroneProgramStatusSnapshot)
         case ports(DronePortList)
+        case forwardPort(DroneSessionPort)
         case activityReport(DroneActivityBody)
         case workingDirectoryReport(DroneWorkingDirectoryBody)
         case resize(DroneResizeBody)
@@ -380,6 +381,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
                 body = keys.allKeys.isEmpty ? .programStatus(try container.decode(DroneProgramStatusSnapshot.self, forKey: .body))
                     : .attached(try container.decode(DroneAttachedBody.self, forKey: .body))
             }
+        case .portForwardOpen: body = .forwardPort(try container.decode(DroneSessionPort.self, forKey: .body))
         case .portsResult: body = .ports(try container.decode(DronePortList.self, forKey: .body))
         case .activityReport: body = .activityReport(try container.decode(DroneActivityBody.self, forKey: .body))
         case .workingDirectoryReport:
@@ -421,7 +423,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
             let value = try container.decode(DroneCloseBody.self, forKey: .body)
             body = value.undoableForSeconds == nil ? .empty : .close(value)
         case .created, .detached, .closed, .undoClosed, .undoClose, .cancelled,
-             .detach, .cancel, .resync, .activity, .ports, .workingDirectory,
+             .portForwardReady, .detach, .cancel, .resync, .activity, .ports, .workingDirectory,
              .ack, .toolAccepted, .toolCancelled, .leaseRevoked, .sessionEnd:
             _ = try container.decode(DroneEmptyBody.self, forKey: .body)
             body = .empty
@@ -447,6 +449,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case .resumeRecords(let offset): try container.encode(offset, forKey: .body)
         case .resumeRecordsResult(let page): try container.encode(page, forKey: .body)
         case .programStatus(let value): try container.encode(value, forKey: .body)
+        case .forwardPort(let listener): try container.encode(listener, forKey: .body)
         case .ports(let list): try container.encode(list, forKey: .body)
         case .activityReport(let value): try container.encode(value, forKey: .body)
         case .workingDirectoryReport(let value): try container.encode(value, forKey: .body)
@@ -525,30 +528,15 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
                   case .output(let value) = body,
                   value.isValidChunk
             else { throw DroneProtocolError.malformedMessage }
-        case .portsResult:
-            try validateResponse(sessionRequired: true, idempotencyRequired: false)
-            guard case .ports(let list) = body else { throw DroneProtocolError.malformedMessage }
-            try list.validate(session: sessionID?.rawValue)
-        case .activityReport:
-            try validateResponse(sessionRequired: true, idempotencyRequired: false)
-            guard case .activityReport(let value) = body, value.shellPID > 0,
-                  !value.command.isEmpty, value.command.utf8.count <= 256,
-                  !value.command.utf8.contains(0),
-                  value.lastOutputTimestamp?.isFinite != false
-            else { throw DroneProtocolError.malformedMessage }
-        case .workingDirectoryReport:
-            try validateResponse(sessionRequired: true, idempotencyRequired: false)
-            guard case .workingDirectoryReport(let value) = body,
-                  !value.path.isEmpty, value.path.utf8.count <= 4 * 1_024,
-                  !value.path.utf8.contains(0)
-            else { throw DroneProtocolError.malformedMessage }
+        case .portForwardOpen, .portsResult, .activityReport, .workingDirectoryReport:
+            try validateSessionPortQuery()
         case .close, .detach, .undoClose, .cancel, .resync, .activity, .ports, .workingDirectory:
             try validateRequest(sessionRequired: true)
             try validateTerminalCommandBody()
         case .resumeRecords, .resumeRecordsResult: try validateResumeQuery()
         case .terminalStatus, .attached, .reconnected:
             try validateTerminalSnapshot()
-        case .detached, .closed, .undoClosed, .cancelled, .ack:
+        case .portForwardReady, .detached, .closed, .undoClosed, .cancelled, .ack:
             try validateResponse(sessionRequired: true, idempotencyRequired: false)
             guard case .empty = body, idempotencyKey == nil else {
                 throw DroneProtocolError.malformedMessage
@@ -610,13 +598,13 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         }
     }
 
-    private func validateRequest(sessionRequired: Bool) throws {
+    func validateRequest(sessionRequired: Bool) throws {
         guard requestID != nil, idempotencyKey == nil,
               !sessionRequired || sessionID != nil
         else { throw DroneProtocolError.malformedMessage }
     }
 
-    private func validateResponse(sessionRequired: Bool, idempotencyRequired: Bool) throws {
+    func validateResponse(sessionRequired: Bool, idempotencyRequired: Bool) throws {
         guard requestID != nil,
               !sessionRequired || sessionID != nil,
               !idempotencyRequired || idempotencyKey != nil
