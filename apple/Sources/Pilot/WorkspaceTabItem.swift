@@ -213,7 +213,7 @@ final class PilotPaneTab: NSView, NSDraggingSource, PilotAccessibilityRefreshabl
                 guard let self else { return }
                 if NSApp.isActive {
                     let agent = self.pane.liveShellAgent()?.displayName
-                    let directory = self.pane.liveShellCurrentDirectory() ?? self.pane.currentDirectory
+                    let directory = self.pane.localWorkingDirectory ?? ""
                     let dirty = directory.isEmpty ? nil : await GitDirtyStateCache.shared.isDirty(directory: directory)
                     guard !Task.isCancelled else { return }
                     self.updateStatus(agentName: agent, isDirty: dirty)

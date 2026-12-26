@@ -405,7 +405,7 @@ extension Workspace {
     }
 
     /// A workspace with no panes shows the New Tab page.
-    @discardableResult
+    @MainActor @discardableResult
     func ensureNewTabWhenEmpty() -> Pane? {
         guard panes.isEmpty else { return nil }
         return addPane(kind: .terminal, side: .right, chooseModeOnOpen: true)
@@ -480,5 +480,46 @@ extension Workspace {
                 self.removePane(pane, allowEmpty: allowEmpty)
             }
         }
+    }
+}
+
+/// A terminal pane's persisted one-click command. This intentionally lives in
+/// UUID-keyed preferences rather than the versioned SwiftData graph: it is
+/// terminal UI state, and adding it must not force a migration of user notes
+/// and workspaces.
+enum TerminalFastCommandStore {
+    private static let keyPrefix = "terminal.fastCommand."
+
+    static func command(for paneID: UUID, defaults: UserDefaults = .standard) -> String {
+        defaults.string(forKey: preferenceKey(for: paneID)) ?? ""
+    }
+
+    static func setCommand(
+        _ command: String,
+        for paneID: UUID,
+        defaults: UserDefaults = .standard
+    ) {
+        if command.isEmpty {
+            defaults.removeObject(forKey: preferenceKey(for: paneID))
+        } else {
+            defaults.set(command, forKey: preferenceKey(for: paneID))
+        }
+    }
+
+    static func removeCommand(for paneID: UUID, defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: preferenceKey(for: paneID))
+    }
+
+    static func executableCommand(from command: String) -> String? {
+        let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    static func executableCommand(for paneID: UUID) -> String? {
+        executableCommand(from: command(for: paneID))
+    }
+
+    static func preferenceKey(for paneID: UUID) -> String {
+        keyPrefix + paneID.uuidString.lowercased()
     }
 }

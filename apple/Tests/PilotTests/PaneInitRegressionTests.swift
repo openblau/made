@@ -29,7 +29,7 @@ struct PaneInitRegressionTests {
         #expect(pane.browserState?.engine == .chromium)
     }
 
-    @Test
+    @Test @MainActor
     func workspaceBrowserCreationCarriesTheSelectedEngine() {
         let workspace = Workspace(name: "Browser engines")
         let pane = workspace.addBrowserPane(engine: .chromium, side: .right)
