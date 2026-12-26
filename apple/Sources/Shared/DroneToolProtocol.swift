@@ -157,30 +157,21 @@ struct DroneToolEditResult: Codable, Equatable, Sendable {
 }
 
 struct DroneToolProcessRequest: Codable, Equatable, Sendable {
-    let executable: String
-    let arguments: [String]
-    let workingDirectory: String?
-    let environment: [String: String]
-    let envReferences: [String: String]?
-    let timeout: TimeInterval
-    let outputLimit: Int
+    let executable: String; let arguments: [String]; let workingDirectory: String?
+    let environment: [String: String]; let envReferences: [String: String]?
+    let timeout: TimeInterval; let outputLimit: Int
+    let workspaceKey: String?; let harvest: DroneHarvestSpec?
 
     init(
-        executable: String,
-        arguments: [String] = [],
-        workingDirectory: String? = nil,
-        environment: [String: String] = [:],
-        envReferences: [String: String]? = nil,
-        timeout: TimeInterval = 300,
-        outputLimit: Int = DroneLimits.maxToolOperationBytes
+        executable: String, arguments: [String] = [], workingDirectory: String? = nil,
+        environment: [String: String] = [:], envReferences: [String: String]? = nil,
+        timeout: TimeInterval = 300, outputLimit: Int = DroneLimits.maxToolOperationBytes,
+        workspaceKey: String? = nil, harvest: DroneHarvestSpec? = nil
     ) {
-        self.executable = executable
-        self.arguments = arguments
-        self.workingDirectory = workingDirectory
-        self.environment = environment
-        self.envReferences = envReferences
-        self.timeout = timeout
-        self.outputLimit = outputLimit
+        self.executable = executable; self.arguments = arguments; self.workingDirectory = workingDirectory
+        self.environment = environment; self.envReferences = envReferences
+        self.timeout = timeout; self.outputLimit = outputLimit
+        self.workspaceKey = workspaceKey; self.harvest = harvest
     }
 }
 
@@ -254,21 +245,25 @@ enum DroneToolCompletionStatus: String, Codable, Sendable {
 }
 
 struct DroneToolCompletionBody: Codable, Equatable, Sendable {
-    let status: DroneToolCompletionStatus
-    let exitCode: Int32?
-    let finalSequence: UInt64
-    let harvestArtifact: DroneHarvestArtifact?
+    let status: DroneToolCompletionStatus; let exitCode: Int32?; let finalSequence: UInt64
+    let harvestArtifact: DroneHarvestArtifact?; let signal: Int32?
+    let standardOutputTruncated: Bool?; let standardErrorTruncated: Bool?; let diffTruncated: Bool?
+    let failureCode: String?; let failureReason: String?
+    let rusage: DroneProcessResourceUsage?; let droppedBytes: DroneToolStreamOffsets?
 
     init(
-        status: DroneToolCompletionStatus,
-        exitCode: Int32? = nil,
-        finalSequence: UInt64,
-        harvestArtifact: DroneHarvestArtifact? = nil
+        status: DroneToolCompletionStatus, exitCode: Int32? = nil, finalSequence: UInt64,
+        harvestArtifact: DroneHarvestArtifact? = nil, signal: Int32? = nil,
+        standardOutputTruncated: Bool? = nil, standardErrorTruncated: Bool? = nil, diffTruncated: Bool? = nil,
+        failureCode: String? = nil, failureReason: String? = nil,
+        rusage: DroneProcessResourceUsage? = nil, droppedBytes: DroneToolStreamOffsets? = nil
     ) {
-        self.status = status
-        self.exitCode = exitCode
-        self.finalSequence = finalSequence
-        self.harvestArtifact = harvestArtifact
+        self.status = status; self.exitCode = exitCode; self.finalSequence = finalSequence
+        self.harvestArtifact = harvestArtifact; self.signal = signal
+        self.standardOutputTruncated = standardOutputTruncated
+        self.standardErrorTruncated = standardErrorTruncated; self.diffTruncated = diffTruncated
+        self.failureCode = failureCode; self.failureReason = failureReason
+        self.rusage = rusage; self.droppedBytes = droppedBytes
     }
 }
 
@@ -835,61 +830,43 @@ struct DroneMachineStateMachine: Equatable, Sendable {
 }
 
 struct DroneHarvestSpec: Codable, Equatable, Sendable {
-    let patterns: [String]
-    let discardUnharvested: Bool
+    let patterns: [String]; let discardUnharvested: Bool; let compression: DroneBundleCompression?
 
     private enum CodingKeys: String, CodingKey {
-        case patterns
-        case discardUnharvested = "discard_unharvested"
+        case patterns; case discardUnharvested = "discard_unharvested"; case compression
     }
 
-    init(patterns: [String], discardUnharvested: Bool = true) {
-        self.patterns = patterns
-        self.discardUnharvested = discardUnharvested
+    init(patterns: [String], discardUnharvested: Bool = true, compression: DroneBundleCompression? = nil) {
+        self.patterns = patterns; self.discardUnharvested = discardUnharvested; self.compression = compression
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         patterns = try container.decode([String].self, forKey: .patterns)
         discardUnharvested = try container.decodeIfPresent(Bool.self, forKey: .discardUnharvested) ?? true
+        compression = try container.decodeIfPresent(DroneBundleCompression.self, forKey: .compression)
     }
 }
 
 struct DroneHarvestArtifact: Codable, Equatable, Sendable {
-    let jobId: String
-    let workspaceId: String
-    let archivePath: String
-    let includedPaths: [String]
-    let byteCount: Int
-    let sha256: String?
-    let createdAt: Date
+    let jobId: String; let workspaceId: String; let archivePath: String
+    let includedPaths: [String]; let byteCount: Int; let sha256: String?
+    let createdAt: Date; let compression: DroneBundleCompression?
 
     private enum CodingKeys: String, CodingKey {
-        case jobId = "job_id"
-        case workspaceId = "workspace_id"
-        case archivePath = "archive_path"
-        case includedPaths = "included_paths"
-        case byteCount = "byte_count"
-        case sha256
-        case createdAt = "created_at"
+        case jobId = "job_id"; case workspaceId = "workspace_id"; case archivePath = "archive_path"
+        case includedPaths = "included_paths"; case byteCount = "byte_count"
+        case sha256; case createdAt = "created_at"; case compression
     }
 
     init(
-        jobId: String,
-        workspaceId: String,
-        archivePath: String,
-        includedPaths: [String],
-        byteCount: Int,
-        sha256: String? = nil,
-        createdAt: Date = Date()
+        jobId: String, workspaceId: String, archivePath: String, includedPaths: [String],
+        byteCount: Int, sha256: String? = nil, createdAt: Date = Date(),
+        compression: DroneBundleCompression? = nil
     ) {
-        self.jobId = jobId
-        self.workspaceId = workspaceId
-        self.archivePath = archivePath
-        self.includedPaths = includedPaths
-        self.byteCount = byteCount
-        self.sha256 = sha256
-        self.createdAt = createdAt
+        self.jobId = jobId; self.workspaceId = workspaceId; self.archivePath = archivePath
+        self.includedPaths = includedPaths; self.byteCount = byteCount; self.sha256 = sha256
+        self.createdAt = createdAt; self.compression = compression
     }
 }
 
@@ -1040,6 +1017,8 @@ enum DroneToolValidation {
         try validate(optionalPath: request.workingDirectory)
         try DroneAuthorization.validateEnvironment(request.environment)
         try DroneAuthorization.validateEnvironmentReferences(request.envReferences)
+        if let workspaceKey = request.workspaceKey { try validate(workspaceId: workspaceKey) }
+        if let harvest = request.harvest { try validate(harvest: harvest) }
     }
 
     static func validate(
@@ -1065,6 +1044,7 @@ enum DroneToolValidation {
     static func validate(completion: DroneToolCompletionBody) throws {
         if completion.status == .cancelled, completion.exitCode != nil { throw DroneProtocolError.malformedMessage }
         if let artifact = completion.harvestArtifact { try validate(harvestArtifact: artifact) }
+        try validateCompletionV2Fields(completion)
     }
 
     static func validate(workspaceId: String) throws {

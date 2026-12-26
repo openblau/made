@@ -149,9 +149,9 @@ enum DroneHandshake {
 
 struct DroneSecureChannel {
     private let sendKey: SymmetricKey
-    private let sendNonce: Data
+    private let sendNonce: BaseNonce
     private let receiveKey: SymmetricKey
-    private let receiveNonce: Data
+    private let receiveNonce: BaseNonce
     private let coders = DroneProtocolCodec.LockedCoders()
     fileprivate let usesMux: Bool
     private let usesBinaryControl: Bool
@@ -161,9 +161,9 @@ struct DroneSecureChannel {
 
     fileprivate init(
         sendKey: SymmetricKey,
-        sendNonce: Data,
+        sendNonce: BaseNonce,
         receiveKey: SymmetricKey,
-        receiveNonce: Data,
+        receiveNonce: BaseNonce,
         usesBinaryFraming: Bool = false,
         usesBinaryControl: Bool = false,
         usesMux: Bool = false

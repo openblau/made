@@ -60,36 +60,13 @@ enum PacketCodec {
     /// into the low 8 bytes of the 12-byte base nonce, guaranteeing a unique
     /// nonce per (direction, counter) for the lifetime of the key.
     static func nonce(baseNonce: Data, counter: UInt64) -> Data {
-        precondition(baseNonce.count == 12, "base nonce must be 12 bytes")
-        var data = Data(count: 12)
-        var be = counter.bigEndian
-        data.withUnsafeMutableBytes { dst in
-            baseNonce.withUnsafeBytes { src in
-                dst.copyMemory(from: src)
-            }
-            withUnsafeBytes(of: &be) { ctr in
-                for index in 0..<8 {
-                    dst[4 + index] ^= ctr[index]
-                }
-            }
+        baseNonce.withUnsafeBytes { raw in
+            BaseNonce(raw).withBytes(counter: counter) { Data($0) }
         }
-        return data
     }
 
-    private static func makeNonce(baseNonce: Data, counter: UInt64) throws -> ChaChaPoly.Nonce {
-        precondition(baseNonce.count == 12, "base nonce must be 12 bytes")
-        var be = counter.bigEndian
-        return try withUnsafeTemporaryAllocation(byteCount: 12, alignment: 1) { dst in
-            baseNonce.withUnsafeBytes { src in
-                dst.copyMemory(from: src)
-            }
-            withUnsafeBytes(of: &be) { ctr in
-                for index in 0..<8 {
-                    dst[4 + index] ^= ctr[index]
-                }
-            }
-            return try ChaChaPoly.Nonce(data: UnsafeRawBufferPointer(dst))
-        }
+    private static func makeNonce(baseNonce: BaseNonce, counter: UInt64) throws -> ChaChaPoly.Nonce {
+        try baseNonce.withBytes(counter: counter) { try ChaChaPoly.Nonce(data: $0) }
     }
 
     // MARK: - Seal / Open
@@ -100,7 +77,7 @@ enum PacketCodec {
         counter: UInt64,
         plaintext: Data,
         key: SymmetricKey,
-        baseNonce: Data
+        baseNonce: BaseNonce
     ) throws -> Data {
         var packet = Data(capacity: headerLength + plaintext.count + tagLength)
         appendHeader(type: type, counter: counter, to: &packet)
@@ -147,7 +124,7 @@ enum PacketCodec {
         _ packet: Data,
         counter: UInt64,
         key: SymmetricKey,
-        baseNonce: Data
+        baseNonce: BaseNonce
     ) throws -> Data {
         guard packet.count >= headerLength + tagLength else { throw CodecError.shortPacket }
         let base = packet.startIndex
@@ -171,7 +148,7 @@ enum PacketCodec {
     static func open(
         _ packet: Data,
         key: SymmetricKey,
-        baseNonce: Data
+        baseNonce: BaseNonce
     ) throws -> (type: PacketType, counter: UInt64, plaintext: Data) {
         let header = try parseHeader(packet)
         let plaintext = try openParsed(

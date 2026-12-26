@@ -96,9 +96,12 @@ struct DroneToolClient: Sendable {
         return result
     }
 
+    var supportsToolsV2: Bool { transport.capabilities.contains(DroneProtocol.toolsV2Capability) }
+
     func run(
         _ process: DroneToolProcessRequest,
         idempotencyKey: String = Self.makeIdempotencyKey(),
+        onAttached: (@Sendable (DroneToolAttachedBody) async throws -> Void)? = nil,
         onEvent: @Sendable (DroneToolEvent) async throws -> Void = { _ in }
     ) async throws -> DroneToolCompletionBody {
         let request = makeRequest(
@@ -109,13 +112,14 @@ struct DroneToolClient: Sendable {
         return try await performStreaming(
             request,
             outputLimit: process.outputLimit,
-            onEvent: onEvent
+            onAttached: onAttached, onEvent: onEvent
         )
     }
 
     func diff(
         _ diff: DroneToolDiffRequest,
         idempotencyKey: String = Self.makeIdempotencyKey(),
+        onAttached: (@Sendable (DroneToolAttachedBody) async throws -> Void)? = nil,
         onEvent: @Sendable (DroneToolEvent) async throws -> Void = { _ in }
     ) async throws -> DroneToolCompletionBody {
         let request = makeRequest(
@@ -126,7 +130,7 @@ struct DroneToolClient: Sendable {
         return try await performStreaming(
             request,
             outputLimit: diff.maxBytes,
-            onEvent: onEvent
+            onAttached: onAttached, onEvent: onEvent
         )
     }
 
@@ -136,6 +140,7 @@ struct DroneToolClient: Sendable {
         nextSequence: UInt64,
         offsets: DroneToolStreamOffsets,
         outputLimit: Int = DroneLimits.maxToolOperationBytes,
+        onAttached: (@Sendable (DroneToolAttachedBody) async throws -> Void)? = nil,
         onEvent: @Sendable (DroneToolEvent) async throws -> Void
     ) async throws -> DroneToolCompletionBody {
         let request = makeRequest(
@@ -147,7 +152,7 @@ struct DroneToolClient: Sendable {
             request,
             outputLimit: outputLimit,
             originalKey: idempotencyKey,
-            onEvent: onEvent
+            onAttached: onAttached, onEvent: onEvent
         )
     }
 
@@ -279,6 +284,7 @@ struct DroneToolClient: Sendable {
         _ request: DroneEnvelope,
         outputLimit: Int,
         originalKey: String? = nil,
+        onAttached: (@Sendable (DroneToolAttachedBody) async throws -> Void)? = nil,
         onEvent: @Sendable (DroneToolEvent) async throws -> Void
     ) async throws -> DroneToolCompletionBody {
         try request.validate()
@@ -326,6 +332,11 @@ struct DroneToolClient: Sendable {
                         throw DroneToolClientError.unexpectedResponse
                     }
 
+                    if case .toolAttached(let attached) = accepted.body {
+                        guard client.supportsToolsV2 else { throw DroneToolClientError.unexpectedResponse }
+                        try state.applyAttached(attached)
+                        try await onAttached?(attached)
+                    }
                     while let envelope = try await iterator.next() {
                         try client.validate(
                             envelope,
@@ -430,6 +441,42 @@ private struct DroneToolStreamState {
         self.outputLimit = outputLimit
         self.nextSequence = nextSequence
         self.offsets = offsets
+    }
+
+    mutating func applyAttached(_ attached: DroneToolAttachedBody) throws {
+        if !attached.resynced {
+            guard attached.nextSequence == nextSequence,
+                  attached.offsets == offsets,
+                  attached.droppedEvents == 0,
+                  attached.droppedBytes == DroneToolStreamOffsets()
+            else { throw DroneToolClientError.outputGap }
+            return
+        }
+        guard attached.nextSequence >= nextSequence,
+              attached.offsets.standardOutput >= offsets.standardOutput,
+              attached.offsets.standardError >= offsets.standardError,
+              attached.offsets.diff >= offsets.diff
+        else { throw DroneToolClientError.outputGap }
+        let expectedDroppedEvents = attached.nextSequence - nextSequence
+        let expectedDropped = DroneToolStreamOffsets(
+            standardOutput: attached.offsets.standardOutput - offsets.standardOutput,
+            standardError: attached.offsets.standardError - offsets.standardError,
+            diff: attached.offsets.diff - offsets.diff
+        )
+        guard attached.droppedEvents == expectedDroppedEvents,
+              attached.droppedBytes == expectedDropped
+        else { throw DroneToolClientError.outputGap }
+        let droppedTotal = attached.totalDroppedBytes
+        guard let droppedInt = Int(exactly: droppedTotal) else {
+            throw DroneToolClientError.outputLimit
+        }
+        let (newTotalBytes, overflow) = receivedBytes.addingReportingOverflow(droppedInt)
+        guard !overflow, newTotalBytes <= outputLimit else {
+            throw DroneToolClientError.outputLimit
+        }
+        receivedBytes = newTotalBytes
+        nextSequence = attached.nextSequence
+        offsets = attached.offsets
     }
 
     mutating func append(_ output: DroneToolOutputBody) throws {

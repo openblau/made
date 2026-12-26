@@ -44,6 +44,7 @@ final class DroneJobStore: @unchecked Sendable {
         var job: DroneStoredJob
         var eventsHead = 0
         var outputBytes: Int
+        var sidecarIndex: DroneJobSidecarIndex
         var sidecarFD: Int32 = -1
         var sidecarBytes = 0
         var hasSidecarFile = false
@@ -53,13 +54,18 @@ final class DroneJobStore: @unchecked Sendable {
             self.job = job
             self.storageStem = DroneJobStore.storageStem(for: job.idempotencyKey)
             self.outputBytes = DroneJobStore.computeOutputBytes(job.events)
+            self.sidecarIndex = DroneJobSidecarIndex(job: job)
         }
 
         var liveEventCount: Int { job.events.count - eventsHead }
         var earliestRetainedSequence: UInt64 {
             eventsHead < job.events.count ? job.events[eventsHead].sequence : job.latestSequence + 1
         }
-        var snapshot: DroneJobSnapshot { job.snapshot(earliestRetainedSequence: earliestRetainedSequence) }
+        var earliestAvailableSequence: UInt64 {
+            let ram = earliestRetainedSequence
+            return min(ram, sidecarIndex.earliestSidecarJobSequence ?? ram)
+        }
+        var snapshot: DroneJobSnapshot { job.snapshot(earliestRetainedSequence: earliestAvailableSequence) }
 
         func compactEventsIfNeeded(force: Bool = false) {
             guard eventsHead > 0 else { return }
@@ -324,35 +330,57 @@ final class DroneJobStore: @unchecked Sendable {
         }
     }
 
+    func isCancellationRequested(id: DroneJobID) -> Bool {
+        indexLock.withLock { jobs[id]?.job.cancellationRequested ?? false }
+    }
+
+    func seekOutputCursor(
+        id: DroneJobID,
+        controllerID: UUID,
+        outputSequence: UInt64,
+        offsets: DroneToolStreamOffsets,
+        outputLimit: Int,
+        isDiff: Bool,
+        allowTailResync: Bool
+    ) throws -> DroneJobCursorSeekResult {
+        try indexLock.withLock {
+            let entry = try authorizedJobLocked(id: id, controllerID: controllerID)
+            return try entry.sidecarIndex.seekOutputCursor(
+                requestedSequence: outputSequence,
+                requestedOffsets: offsets,
+                outputLimit: outputLimit,
+                isDiff: isDiff,
+                latestJobSequence: entry.job.latestSequence,
+                allowTailResync: allowTailResync
+            )
+        }
+    }
+
     func events(
         id: DroneJobID, controllerID: UUID, afterSequence: UInt64, maximumEvents: Int = 256
     ) throws -> DroneJobEventPage {
-        try indexLock.withLock {
+        enum EventsFetch {
+            case page(DroneJobEventPage)
+            case spill(LiveJob)
+        }
+        let initial: EventsFetch = try indexLock.withLock {
             let entry = try authorizedJobLocked(id: id, controllerID: controllerID)
-            let job = entry.job
-            guard maximumEvents > 0, maximumEvents <= 256, afterSequence <= job.latestSequence else {
+            guard maximumEvents > 0, maximumEvents <= 256, afterSequence <= entry.job.latestSequence else {
                 throw DroneJobError.invalidRequest
             }
-            if afterSequence < job.latestSequence + 1, afterSequence + 1 < entry.earliestRetainedSequence {
+            if afterSequence < entry.job.latestSequence + 1, afterSequence + 1 < entry.earliestAvailableSequence {
                 throw DroneJobError.outputGap
             }
-            var selected: [DroneJobEvent] = []
-            let start = firstEventIndex(in: entry, afterSequence: afterSequence)
-            let remaining = job.events.count - start
-            if remaining > 0 { selected.reserveCapacity(min(maximumEvents, remaining)) }
-            var outputBytes = 0
-            var index = start
-            while index < job.events.count && selected.count < maximumEvents {
-                let event = job.events[index]
-                if case .output(let output) = event.payload {
-                    guard outputBytes + output.data.count <= DroneLimits.maxReconnectQueueBytes else { break }
-                    outputBytes += output.data.count
-                }
-                selected.append(event)
-                index += 1
+            if afterSequence + 1 >= entry.earliestRetainedSequence {
+                return .page(readRAMEventsLocked(from: entry, afterSequence: afterSequence, maximumEvents: maximumEvents))
             }
-            return DroneJobEventPage(
-                events: selected, latestSequence: job.latestSequence, droppedEventCount: job.droppedEventCount
+            return .spill(entry)
+        }
+        switch initial {
+        case .page(let page): return page
+        case .spill(let entry):
+            return try readSpilledEventsHoldingIOLock(
+                entry: entry, controllerID: controllerID, afterSequence: afterSequence, maximumEvents: maximumEvents
             )
         }
     }
@@ -496,17 +524,24 @@ final class DroneJobStore: @unchecked Sendable {
                 if let target { try recordUnverifiedGroupOutsideIndexLock(of: target) }
             }
             let timestamp = now()
-            let prepared: DroneStoredJob? = try indexLock.withLock {
+            let prepared: (
+                candidate: DroneStoredJob,
+                terminalEvents: [DroneJobEvent],
+                preserveSpilledSidecar: Bool,
+                baseIndex: DroneJobSidecarIndex
+            )? = try indexLock.withLock {
                 guard !entry.removed else { throw DroneJobError.jobNotFound }
                 guard !entry.job.state.isTerminal else { return nil }
                 var candidate = entry.compactedJobCopy()
                 var outputBytes = entry.outputBytes
+                var addedEvents: [DroneJobEvent] = []
                 if processGroupSurvived, candidate.processGroupUnverified != true {
                     candidate.processGroupUnverified = true
                     try Self.appendEvent(
                         .notice(.processGroupUnverified), timestamp: timestamp,
                         to: &candidate, outputBytes: &outputBytes, limits: limits
                     )
+                    if let last = candidate.events.last { addedEvents.append(last) }
                 }
                 let finalState = candidate.cancellationRequested ? DroneJobState.cancelled : state
                 candidate.state = finalState
@@ -517,12 +552,45 @@ final class DroneJobStore: @unchecked Sendable {
                     .state(finalState), timestamp: timestamp,
                     to: &candidate, outputBytes: &outputBytes, limits: limits
                 )
+                if let last = candidate.events.last { addedEvents.append(last) }
                 candidate.updatedAt = timestamp
-                return candidate
+                let minCandidateSeq = candidate.events.first?.sequence ?? (candidate.latestSequence + 1)
+                let preserveSpill = entry.hasSidecarFile && entry.sidecarIndex.hasFramesOlderThan(minCandidateSeq)
+                return (candidate, addedEvents, preserveSpill, entry.sidecarIndex)
             }
-            guard let candidate = prepared else { return [] }
+            guard let prepared else { return [] }
+            var candidate = prepared.candidate
+            let terminalFrames = prepared.terminalEvents.map { DroneJobSidecarCodec.encodeEvent($0) }
+            let terminalBytes = terminalFrames.reduce(0) { $0 + $1.count }
+            if prepared.preserveSpilledSidecar,
+               entry.sidecarBytes + terminalBytes <= limits.maximumStoredRecordBytes {
+                var writtenLocations: [(UInt64, Int64, UInt32)] = []
+                for (event, frame) in zip(prepared.terminalEvents, terminalFrames) {
+                    let offset = Int64(entry.sidecarBytes)
+                    try writeSidecarFrameHoldingIOLock(frame, fsync: false, for: entry)
+                    writtenLocations.append((event.sequence, offset, UInt32(frame.count)))
+                }
+                closeSidecar(for: entry)
+                prepared.baseIndex.applyCounters(to: &candidate)
+                try persistCanonical(candidate)
+                return indexLock.withLock {
+                    for loc in writtenLocations {
+                        entry.sidecarIndex.recordSidecarLocationOnly(
+                            jobSequence: loc.0, fileOffset: loc.1, frameLength: loc.2
+                        )
+                    }
+                    entry.job = candidate; entry.eventsHead = 0
+                    entry.outputBytes = Self.computeOutputBytes(candidate.events)
+                    markJobTerminalLocked(entry)
+                    return drainWaitersLocked(for: id)
+                }
+            }
+            var compactedIndex = prepared.baseIndex
+            compactedIndex.compactToRetainedEvents(candidate.events)
+            compactedIndex.applyCounters(to: &candidate)
             try compactAndPersistHoldingIOLock(candidate, entry: entry)
             return indexLock.withLock {
+                entry.sidecarIndex = compactedIndex
                 entry.job = candidate; entry.eventsHead = 0
                 entry.outputBytes = Self.computeOutputBytes(candidate.events)
                 markJobTerminalLocked(entry)
@@ -642,24 +710,30 @@ private extension DroneJobStore {
         let event = DroneJobEvent(sequence: nextSequence, timestamp: timestamp, payload: payload)
         let frame = DroneJobSidecarCodec.encodeEvent(event)
         if entry.sidecarBytes + frame.count > limits.maximumStoredRecordBytes {
-            let candidate: DroneStoredJob = try indexLock.withLock {
+            let (candidate, compactedIndex): (DroneStoredJob, DroneJobSidecarIndex) = try indexLock.withLock {
                 var copy = entry.compactedJobCopy(); var outputBytes = entry.outputBytes
                 if let newState { copy.state = newState }
                 try Self.appendEvent(payload, timestamp: timestamp, to: &copy, outputBytes: &outputBytes, limits: limits)
                 copy.updatedAt = timestamp
-                return copy
+                var nextIndex = entry.sidecarIndex
+                nextIndex.compactToRetainedEvents(copy.events)
+                nextIndex.applyCounters(to: &copy)
+                return (copy, nextIndex)
             }
             try compactAndPersistHoldingIOLock(candidate, entry: entry)
             return indexLock.withLock {
+                entry.sidecarIndex = compactedIndex
                 entry.job = candidate; entry.eventsHead = 0
                 entry.outputBytes = Self.computeOutputBytes(candidate.events)
                 return (entry.snapshot, drainWaitersLocked(for: entry.job.id))
             }
         }
+        let frameOffset = Int64(entry.sidecarBytes)
         try writeSidecarFrameHoldingIOLock(frame, fsync: false, for: entry)
         return indexLock.withLock {
             if let newState { entry.job.state = newState }
             entry.job.latestSequence = nextSequence; entry.job.events.append(event)
+            entry.sidecarIndex.recordSidecarAppend(event: event, fileOffset: frameOffset, frameLength: UInt32(frame.count))
             if case .output(let output) = payload { entry.outputBytes += output.data.count }
             trimHistoryLocked(of: entry); entry.job.updatedAt = timestamp
             return (entry.snapshot, drainWaitersLocked(for: entry.job.id))
@@ -670,11 +744,16 @@ private extension DroneJobStore {
         frame: Data, timestamp: TimeInterval, to entry: LiveJob, mutate: (inout DroneStoredJob) -> Void
     ) throws -> [CheckedContinuation<Void, Never>] {
         if entry.sidecarBytes + frame.count > limits.maximumStoredRecordBytes {
-            let candidate: DroneStoredJob = indexLock.withLock {
-                var copy = entry.compactedJobCopy(); mutate(&copy); copy.updatedAt = timestamp; return copy
+            let (candidate, compactedIndex): (DroneStoredJob, DroneJobSidecarIndex) = indexLock.withLock {
+                var copy = entry.compactedJobCopy(); mutate(&copy); copy.updatedAt = timestamp
+                var nextIndex = entry.sidecarIndex
+                nextIndex.compactToRetainedEvents(copy.events)
+                nextIndex.applyCounters(to: &copy)
+                return (copy, nextIndex)
             }
             try compactAndPersistHoldingIOLock(candidate, entry: entry)
             return indexLock.withLock {
+                entry.sidecarIndex = compactedIndex
                 entry.job = candidate; entry.eventsHead = 0
                 entry.outputBytes = Self.computeOutputBytes(candidate.events)
                 return drainWaitersLocked(for: entry.job.id)
@@ -684,6 +763,100 @@ private extension DroneJobStore {
         return indexLock.withLock {
             mutate(&entry.job); entry.job.updatedAt = timestamp
             return drainWaitersLocked(for: entry.job.id)
+        }
+    }
+
+    func readRAMEventsLocked(
+        from entry: LiveJob, afterSequence: UInt64, maximumEvents: Int
+    ) -> DroneJobEventPage {
+        let job = entry.job
+        var selected: [DroneJobEvent] = []
+        let start = firstEventIndex(in: entry, afterSequence: afterSequence)
+        let remaining = job.events.count - start
+        if remaining > 0 { selected.reserveCapacity(min(maximumEvents, remaining)) }
+        var outputBytes = 0
+        var index = start
+        while index < job.events.count && selected.count < maximumEvents {
+            let event = job.events[index]
+            if case .output(let output) = event.payload {
+                guard outputBytes + output.data.count <= DroneLimits.maxReconnectQueueBytes else { break }
+                outputBytes += output.data.count
+            }
+            selected.append(event)
+            index += 1
+        }
+        return DroneJobEventPage(
+            events: selected, latestSequence: job.latestSequence, droppedEventCount: job.droppedEventCount
+        )
+    }
+
+    func readSpilledEventsHoldingIOLock(
+        entry: LiveJob, controllerID: UUID, afterSequence: UInt64, maximumEvents: Int
+    ) throws -> DroneJobEventPage {
+        try entry.ioLock.withLock {
+            let plan: (
+                ramPage: DroneJobEventPage?,
+                locations: [DroneJobFrameLocation],
+                path: String,
+                ramEarliest: UInt64,
+                latestSequence: UInt64,
+                droppedEventCount: UInt64
+            ) = try indexLock.withLock {
+                guard !entry.removed else { throw DroneJobError.jobNotFound }
+                guard entry.job.controllerID == controllerID else { throw DroneJobError.unauthorized }
+                guard afterSequence <= entry.job.latestSequence else { throw DroneJobError.invalidRequest }
+                if afterSequence < entry.job.latestSequence + 1, afterSequence + 1 < entry.earliestAvailableSequence {
+                    throw DroneJobError.outputGap
+                }
+                if afterSequence + 1 >= entry.earliestRetainedSequence {
+                    let page = readRAMEventsLocked(from: entry, afterSequence: afterSequence, maximumEvents: maximumEvents)
+                    return (page, [], "", entry.earliestRetainedSequence, entry.job.latestSequence, entry.job.droppedEventCount)
+                }
+                let ramEarliest = entry.earliestRetainedSequence
+                let locs = entry.sidecarIndex.sidecarLocations(
+                    afterSequence: afterSequence, beforeSequence: ramEarliest, maximumEvents: maximumEvents
+                )
+                let path = sidecarPath(controllerID: entry.job.controllerID, stem: entry.storageStem)
+                return (nil, locs, path, ramEarliest, entry.job.latestSequence, entry.job.droppedEventCount)
+            }
+            if let ramPage = plan.ramPage { return ramPage }
+            var selected = try DroneJobSidecarIndex.readFramesFromSidecar(
+                atPath: plan.path, locations: plan.locations,
+                maxPayloadBytes: limits.maximumStoredRecordBytes,
+                maxOutputBytes: DroneLimits.maxReconnectQueueBytes
+            )
+            let lastSeq = selected.last?.sequence ?? afterSequence
+            if selected.count < maximumEvents && lastSeq + 1 >= plan.ramEarliest {
+                let usedOutputBytes = selected.reduce(0) { acc, event in
+                    if case .output(let out) = event.payload { return acc + out.data.count }
+                    return acc
+                }
+                let ramTail: (events: [DroneJobEvent], latest: UInt64, dropped: UInt64) = indexLock.withLock {
+                    guard !entry.removed else { return ([], plan.latestSequence, plan.droppedEventCount) }
+                    let budget = DroneLimits.maxReconnectQueueBytes - usedOutputBytes
+                    let start = firstEventIndex(in: entry, afterSequence: lastSeq)
+                    var extra: [DroneJobEvent] = []
+                    var extraBytes = 0
+                    var idx = start
+                    while idx < entry.job.events.count && (selected.count + extra.count) < maximumEvents {
+                        let event = entry.job.events[idx]
+                        if case .output(let out) = event.payload {
+                            guard extraBytes + out.data.count <= budget else { break }
+                            extraBytes += out.data.count
+                        }
+                        extra.append(event)
+                        idx += 1
+                    }
+                    return (extra, entry.job.latestSequence, entry.job.droppedEventCount)
+                }
+                selected.append(contentsOf: ramTail.events)
+                return DroneJobEventPage(
+                    events: selected, latestSequence: ramTail.latest, droppedEventCount: ramTail.dropped
+                )
+            }
+            return DroneJobEventPage(
+                events: selected, latestSequence: plan.latestSequence, droppedEventCount: plan.droppedEventCount
+            )
         }
     }
 
@@ -1135,12 +1308,29 @@ private extension DroneJobStore {
         }
         if modified {
             entry.compactEventsIfNeeded(force: true); entry.job.updatedAt = now()
+            entry.sidecarIndex.compactToRetainedEvents(entry.job.events)
+            entry.sidecarIndex.applyCounters(to: &entry.job)
             try persistCanonical(entry.job)
             if needsFilenameMigration, jsonPath != filePath(controllerID: entry.job.controllerID, stem: entry.storageStem) {
                 _ = Darwin.unlink(jsonPath)
             }
+            if let sidecarPath { _ = Darwin.unlink(sidecarPath) }
+        } else if let sidecarPath {
+            let minCanonicalSeq = entry.job.events.first?.sequence ?? (entry.job.latestSequence + 1)
+            if let sidecarData = Self.readBoundedRegularFile(atPath: sidecarPath, maximumBytes: limits.maximumStoredRecordBytes),
+               let scanned = DroneJobSidecarCodec.scanSidecarFrames(
+                   data: sidecarData, maxPayloadBytes: limits.maximumStoredRecordBytes
+               ),
+               let firstSeq = scanned.first?.sequence, firstSeq < minCanonicalSeq {
+                entry.sidecarIndex.attachRecoveredSidecar(
+                    frames: scanned, canonicalEvents: entry.job.events, storedJob: entry.job
+                )
+                entry.hasSidecarFile = true
+                entry.sidecarBytes = sidecarData.count
+            } else {
+                _ = Darwin.unlink(sidecarPath)
+            }
         }
-        if let sidecarPath { _ = Darwin.unlink(sidecarPath) }
         return entry
     }
 
@@ -1258,86 +1448,21 @@ private extension DroneJobStore {
     }
 
     static func ensurePrivateDirectoryPOSIX(atPath path: String) throws {
-        var info = stat()
-        if stat(path, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR {
-            if (info.st_mode & 0o7777) != 0o700, Darwin.chmod(path, 0o700) != 0 {
-                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-            }
-            return
-        }
-        if Darwin.mkdir(path, 0o700) == 0 { return }
-        if errno == ENOENT {
-            let parent = (path as NSString).deletingLastPathComponent
-            if !parent.isEmpty, parent != path,
-               Darwin.mkdir(parent, 0o700) == 0 || errno == EEXIST,
-               Darwin.mkdir(path, 0o700) == 0 { return }
-        }
-        try createPrivateDirectory(at: URL(fileURLWithPath: path, isDirectory: true))
+        try DroneJobStorePOSIX.ensurePrivateDirectory(atPath: path)
     }
-
     static func createPrivateDirectory(at url: URL) throws {
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: url.path)
+        try DroneJobStorePOSIX.createPrivateDirectory(at: url)
     }
-
     static func writeAll(_ data: Data, to descriptor: Int32) throws {
-        try data.withUnsafeBytes { bytes in
-            guard let base = bytes.baseAddress else { return }
-            var written = 0
-            while written < data.count {
-                let bytesWritten = Darwin.write(descriptor, base.advanced(by: written), data.count - written)
-                if bytesWritten > 0 { written += bytesWritten } else if bytesWritten < 0, errno == EINTR { continue } else {
-                    throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-                }
-            }
-        }
+        try DroneJobStorePOSIX.writeAll(data, to: descriptor)
     }
-
     static func isDirectory(atPath path: String) -> Bool {
-        var info = stat()
-        return stat(path, &info) == 0 && (info.st_mode & S_IFMT) == S_IFDIR
+        DroneJobStorePOSIX.isDirectory(atPath: path)
     }
-
     static func listVisibleEntries(atPath path: String) -> [String]? {
-        guard let dir = Darwin.opendir(path) else { return nil }
-        defer { _ = Darwin.closedir(dir) }
-        var names: [String] = []
-        while let entry = Darwin.readdir(dir) {
-            let nameLength = Int(entry.pointee.d_namlen)
-            guard nameLength > 0 else { continue }
-            let name: String = withUnsafePointer(to: &entry.pointee.d_name) { ptr in
-                ptr.withMemoryRebound(to: UInt8.self, capacity: nameLength) { bytes in
-                    bytes[0] == 0x2E ? "" : String(decoding: UnsafeBufferPointer(start: bytes, count: nameLength), as: UTF8.self)
-                }
-            }
-            if !name.isEmpty { names.append(name) }
-        }
-        return names
+        DroneJobStorePOSIX.listVisibleEntries(atPath: path)
     }
-
     static func readBoundedRegularFile(atPath path: String, maximumBytes: Int) -> Data? {
-        let fd = Darwin.open(path, O_RDONLY | O_CLOEXEC)
-        guard fd >= 0 else { return nil }
-        defer { _ = Darwin.close(fd) }
-        var info = stat()
-        guard Darwin.fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
-              info.st_size >= 0, info.st_size <= Int64(maximumBytes)
-        else { return nil }
-        let expectedSize = Int(info.st_size)
-        if expectedSize == 0 { return Data() }
-        var data = Data(count: expectedSize); var offset = 0
-        let readOK = data.withUnsafeMutableBytes { raw -> Bool in
-            guard let base = raw.baseAddress else { return false }
-            while offset < expectedSize {
-                let bytesRead = Darwin.read(fd, base.advanced(by: offset), expectedSize - offset)
-                if bytesRead > 0 { offset += bytesRead } else if bytesRead == 0 { break } else if errno == EINTR {
-                    continue
-                } else { return false }
-            }
-            return true
-        }
-        guard readOK else { return nil }
-        if offset < expectedSize { data.removeSubrange(offset ..< expectedSize) }
-        return data
+        DroneJobStorePOSIX.readBoundedRegularFile(atPath: path, maximumBytes: maximumBytes)
     }
 }

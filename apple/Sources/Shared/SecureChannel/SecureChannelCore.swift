@@ -14,7 +14,7 @@ final class SecureChannelCore {
         case initiator
         case responder
 
-        func sendKey(from keys: TransportKeys) -> (key: SymmetricKey, nonce: Data) {
+        func sendKey(from keys: TransportKeys) -> (key: SymmetricKey, nonce: BaseNonce) {
             switch self {
             case .initiator:
                 (keys.initiatorToResponderKey, keys.initiatorToResponderBaseNonce)
@@ -23,7 +23,7 @@ final class SecureChannelCore {
             }
         }
 
-        func receiveKey(from keys: TransportKeys) -> (key: SymmetricKey, nonce: Data) {
+        func receiveKey(from keys: TransportKeys) -> (key: SymmetricKey, nonce: BaseNonce) {
             switch self {
             case .initiator:
                 (keys.responderToInitiatorKey, keys.responderToInitiatorBaseNonce)
