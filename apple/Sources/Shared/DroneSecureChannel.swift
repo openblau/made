@@ -303,7 +303,7 @@ struct DroneMuxScheduler {
         var offset = 0
 
         init(_ envelope: DroneEnvelope, bytes: Data, deliver: @escaping Delivery) {
-            stream = envelope.sessionID?.rawValue ?? envelope.requestID ?? id
+            stream = envelope.schedulingStream ?? id
             switch envelope.kind {
             case .heartbeat, .sessionEnd, .windowUpdate, .cancel, .close, .toolCancel, .acknowledge, .ack, .toolSyncChunkAck: tier = 0
             case .resize, .fastCommand: tier = 1

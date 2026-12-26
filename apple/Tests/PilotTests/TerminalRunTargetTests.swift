@@ -9,10 +9,10 @@ import Testing
 @MainActor
 struct TerminalRunTargetTests {
     private func candidate(
-        _ name: String, connected: Bool = true, status: DroneMachineStatus? = .idle, hasProject: Bool = false,
+        _ name: String, connected: Bool = true, status: DroneMachineStatus? = .idle, jobs: Int = 0, hasProject: Bool = false,
         project: TimeInterval? = nil, used: TimeInterval? = nil, rank: Int = .max
     ) -> DroneSmartCandidate {
-        DroneSmartCandidate(id: UUID(), name: name, isConnected: connected, status: status, hasProject: hasProject,
+        DroneSmartCandidate(id: UUID(), name: name, isConnected: connected, status: status, jobs: jobs, hasProject: hasProject,
                             lastUsedForProject: project.map(Date.init(timeIntervalSince1970:)),
                             lastUsed: used.map(Date.init(timeIntervalSince1970:)), fleetRank: rank)
     }
@@ -26,7 +26,10 @@ struct TerminalRunTargetTests {
             return forward?.name
         }
         #expect(pick(candidate("busy", status: .busy, hasProject: true), candidate("free")) == "free")
-        #expect(pick(candidate("recent", used: 900), candidate("synced", hasProject: true)) == "synced")
+        #expect(pick(candidate("synced", jobs: 2, hasProject: true), candidate("empty")) == "empty")
+        #expect(pick(candidate("recent", jobs: 3, used: 900), candidate("lighter", jobs: 1)) == "lighter")
+        #expect(pick(candidate("busy", status: .busy, jobs: 2), candidate("lighter", status: .busy, jobs: 1)) == "lighter")
+        #expect(pick(candidate("recent", jobs: 1, used: 900), candidate("synced", jobs: 1, hasProject: true)) == "synced")
         #expect(pick(candidate("recent", used: 900), candidate("project", project: 10, used: 10)) == "project")
         #expect(pick(candidate("older", used: 5, rank: 0), candidate("newer", used: 9, rank: 4)) == "newer")
         #expect(pick(candidate("slow", rank: 3), candidate("fast", rank: 1)) == "fast")
@@ -143,22 +146,40 @@ struct TerminalRunTargetTests {
         #expect(button.itemTitle(at: 0) == "Local")
     }
 
-    private func sampleList(jobs: Int = 3) -> DroneRunTargetList {
-        func drone(_ name: String, jobs: Int = 0, note: String? = nil, current: Bool = false, enabled: Bool = true) -> DroneRunTargetList.Row {
-            .init(target: .drone(Self.sampleIDs[name]!), title: name, note: note, jobs: jobs, isCurrent: current, isEnabled: enabled)
+    @Test("Local combines working chat and terminal agents and ignores idle panes")
+    func localJobs() {
+        let chats = AgentChatRegistry(), store = DroneStore.isolated()
+        let chat = chats.session(for: UUID(), workingDirectory: NSTemporaryDirectory())
+        func count(terminals: Int) -> Int? {
+            DroneRunTargetList(store: store, workspace: nil, current: .local, chats: chats, terminalJobs: terminals).rows[0].jobs
         }
-        return DroneRunTargetList(sections: [
-            .init(title: "This Mac", symbol: "laptopcomputer", rows: [.init(target: .local, title: "Local")]),
-            .init(title: "Automatic", symbol: "sparkles", rows: [.init(target: .smart, title: "Smart", detail: "mini-m6-02")]),
-            .init(title: "Drones", symbol: "macmini", rows: [
-                drone("mini-m6-01", jobs: jobs, current: true), drone("mini-m6-02"), drone("mini-m6-03", jobs: 12),
-                drone("mini-m6-04", note: "Draining", enabled: false),
-            ]),
-            .init(title: "Offline", symbol: "wifi.slash", rows: [drone("mini-m4-01", enabled: false)]),
-        ])
+        #expect(count(terminals: 0) == 0)
+        chat.start()
+        #expect(count(terminals: 2) == 3)
+        chat.shutDown()
+        #expect(count(terminals: 2) == 2)
+    }
+
+    private func sampleList(jobs: Int = 3) -> DroneRunTargetList {
+        func drone(_ name: String, jobs: Int = 0, status: DroneMachineStatus = .idle, connected: Bool = true) -> DroneSmartCandidate {
+            DroneSmartCandidate(id: Self.sampleIDs[name]!, name: name, isConnected: connected, status: status, jobs: jobs)
+        }
+        let first = drone("mini-m6-01", jobs: jobs)
+        return DroneRunTargetList(candidates: [
+            first, drone("mini-m6-02"), drone("mini-m6-03", jobs: 12),
+            drone("mini-m6-04", status: .draining), drone("mini-m4-01", connected: false),
+        ], localJobs: 0, current: .drone(first.id))
     }
     private static let sampleIDs = Dictionary(uniqueKeysWithValues: ["mini-m6-01", "mini-m6-02", "mini-m6-03", "mini-m6-04", "mini-m4-01"]
         .map { ($0, UUID()) })
+
+    @Test("The Smart preview follows the same counts as the badges")
+    func smartPreview() {
+        let rows = sampleList().rows
+        #expect(rows.map(\.jobs) == [0, nil, 3, 0, 12, 0, nil])
+        #expect(rows[1].detail == "mini-m6-02")
+        #expect(sampleList(jobs: 0).rows[1].detail == "mini-m6-01")
+    }
 
     @Test("Typing filters the dropdown, and the arrows and Return choose")
     func dropdownKeyboard() throws {
@@ -173,6 +194,9 @@ struct TerminalRunTargetTests {
         }
         func highlighted() -> String? { picker.rowViews.first(where: \.isHighlighted)?.row?.title }
         #expect(picker.rowViews.count == 7 && picker.headings.count == 4 && highlighted() == nil)
+        #expect(picker.rowViews[0].accessibilityLabel() == "Local, 0 jobs running")
+        #expect(picker.rowViews[3].toolTip == "0 jobs running")
+        #expect(picker.rowViews[6].toolTip == nil)
         press(#selector(NSResponder.insertNewline(_:)))
         #expect(picked.isEmpty)
 
