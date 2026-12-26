@@ -3612,6 +3612,7 @@
 				B5596DA703FEDA5BAEB1D738 /* Embed Dependencies */,
 				85759931CF5DDC4FACA67F7D /* Embed AirPlay Receiver */,
 				3186586A8619152F0BF3CA41 /* Embed Sparkle */,
+				776F53700D99F89A5AF41E5C /* Sign Embedded Helpers */,
 				3E549B8695046D723CC66B3A /* Assemble Chromium Runtime */,
 			);
 			buildRules = (
@@ -3889,6 +3890,26 @@
 			runOnlyForDeploymentPostprocessing = 0;
 			shellPath = /bin/sh;
 			shellScript = "if [[ \"$CONFIGURATION\" != \"Chromium\" ]]; then\n  exit 0\nfi\n\"$SRCROOT/bin/assemble-chromium-runtime.sh\" \\\n  \"$TARGET_BUILD_DIR/$WRAPPER_NAME\" \\\n  \"$BUILT_PRODUCTS_DIR/PilotChromiumHelperTemplate.app\" \\\n  \"$EXPANDED_CODE_SIGN_IDENTITY\"\n";
+		};
+		776F53700D99F89A5AF41E5C /* Sign Embedded Helpers */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputFileListPaths = (
+			);
+			inputPaths = (
+				"$(TARGET_BUILD_DIR)/$(WRAPPER_NAME)/Contents/Helpers/PilotRemotePTYHelper",
+			);
+			name = "Sign Embedded Helpers";
+			outputFileListPaths = (
+			);
+			outputPaths = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/sh;
+			shellScript = "\"$SRCROOT/bin/sign-pilot-helpers.sh\"\n";
 		};
 		85759931CF5DDC4FACA67F7D /* Embed AirPlay Receiver */ = {
 			isa = PBXShellScriptBuildPhase;
@@ -5670,6 +5691,8 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ARCHS = "arm64 x86_64";
+				CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO;
+				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
 				LD_RUNPATH_SEARCH_PATHS = (
@@ -6584,12 +6607,16 @@
 		ECFCF8F029BCDD2414E68DF1 /* Chromium */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ARCHS = "arm64 x86_64";
+				CODE_SIGN_INJECT_BASE_ENTITLEMENTS = NO;
+				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
+				ONLY_ACTIVE_ARCH = NO;
 				PRODUCT_BUNDLE_IDENTIFIER = "app.blau.pilot.remote-pty-helper";
 				SDKROOT = macosx;
 				SKIP_INSTALL = YES;
