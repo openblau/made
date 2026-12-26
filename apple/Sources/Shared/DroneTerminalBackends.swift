@@ -1,0 +1,611 @@
+#if os(macOS)
+import Darwin
+import Foundation
+
+// MARK: - Pre-Buffer PTY Output Tap Seam (`DRONE-REX-03`, `DRONE-REX-09`, `DRONE-REX-14`, `DRONE-REX-16`)
+
+/// Synchronous pre-buffer output tap executed in strict PTY read order
+/// immediately ahead of `DroneVTScreenTracker` and `DroneTerminalOutputBuffer.append`.
+/// Hosts `DRONE-REX-03`'s secret scrubber and exposes the exact seam consumed by
+/// `DRONE-REX-14`/`DRONE-REX-16` OSC 7501/7577 parsers without duplicating output
+/// pipelines or breaking contiguous `(sequence, offset)` `DroneTerminalCursor` offsets.
+protocol DronePTYOutputTap: Sendable {
+    func processOutput(_ data: Data, sessionID: DroneSessionID) -> Data
+    func refreshPolicy(sessionID: DroneSessionID) -> Data
+    func processResyncSnapshot(_ data: Data, sessionID: DroneSessionID) -> Data
+    func finishOutput(sessionID: DroneSessionID) -> Data
+}
+
+extension DronePTYOutputTap {
+    func refreshPolicy(sessionID _: DroneSessionID) -> Data { Data() }
+
+    func processResyncSnapshot(_ data: Data, sessionID: DroneSessionID) -> Data {
+        var output = processOutput(data, sessionID: sessionID)
+        let tail = finishOutput(sessionID: sessionID)
+        if !tail.isEmpty { output.append(tail) }
+        return output
+    }
+
+    func finishOutput(sessionID _: DroneSessionID) -> Data { Data() }
+}
+
+typealias DronePTYOutputTapFactory = @Sendable (DroneSessionID) -> any DronePTYOutputTap
+
+/// Adapts Wave 0's `DroneTerminalOutputTransforming` directly onto `DronePTYOutputTap`.
+struct DroneTerminalOutputTransformTap: DronePTYOutputTap {
+    let transform: any DroneTerminalOutputTransforming
+
+    func processOutput(_ data: Data, sessionID _: DroneSessionID) -> Data {
+        transform.transform(data)
+    }
+
+    func refreshPolicy(sessionID _: DroneSessionID) -> Data {
+        transform.refreshPolicy()
+    }
+
+    func processResyncSnapshot(_ data: Data, sessionID _: DroneSessionID) -> Data {
+        transform.transformResyncSnapshot(data)
+    }
+
+    func finishOutput(sessionID _: DroneSessionID) -> Data {
+        transform.finish()
+    }
+}
+
+/// Composes multiple `DronePTYOutputTap` stages sequentially in strict read order.
+struct DronePTYOutputTapChain: DronePTYOutputTap {
+    let taps: [any DronePTYOutputTap]
+
+    func processOutput(_ data: Data, sessionID: DroneSessionID) -> Data {
+        var current = data
+        for tap in taps {
+            current = tap.processOutput(current, sessionID: sessionID)
+            if current.isEmpty { return Data() }
+        }
+        return current
+    }
+
+    func refreshPolicy(sessionID: DroneSessionID) -> Data {
+        var combined = Data()
+        for (index, tap) in taps.enumerated() {
+            var drained = tap.refreshPolicy(sessionID: sessionID)
+            guard !drained.isEmpty else { continue }
+            for downstream in taps.dropFirst(index + 1) {
+                drained = downstream.processOutput(drained, sessionID: sessionID)
+                if drained.isEmpty { break }
+            }
+            if !drained.isEmpty { combined.append(drained) }
+        }
+        return combined
+    }
+
+    func processResyncSnapshot(_ data: Data, sessionID: DroneSessionID) -> Data {
+        var current = data
+        for tap in taps {
+            current = tap.processResyncSnapshot(current, sessionID: sessionID)
+            if current.isEmpty { return Data() }
+        }
+        return current
+    }
+
+    func finishOutput(sessionID: DroneSessionID) -> Data {
+        var combined = Data()
+        for (index, tap) in taps.enumerated() {
+            var tail = tap.finishOutput(sessionID: sessionID)
+            guard !tail.isEmpty else { continue }
+            for downstream in taps.dropFirst(index + 1) {
+                tail = downstream.processOutput(tail, sessionID: sessionID)
+                if tail.isEmpty { break }
+            }
+            if !tail.isEmpty { combined.append(tail) }
+        }
+        return combined
+    }
+}
+
+// MARK: - Backend Mode & Protocol
+
+enum DroneTerminalBackendMode: String, Codable, Equatable, Sendable {
+    case rawPTY = "raw_pty"
+    case legacyTmux = "legacy_tmux"
+
+    static func fromEnvironment(_ environment: [String: String] = ProcessInfo.processInfo.environment) -> DroneTerminalBackendMode {
+        let raw = environment["BLAU_DRONE_TERMINAL_BACKEND"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if raw == "tmux" || raw == "legacy_tmux" || raw == "v1" {
+            return .legacyTmux
+        }
+        return .rawPTY
+    }
+}
+
+struct DroneTerminalSessionLaunchSpec: Sendable {
+    let sessionID: DroneSessionID
+    let tmuxName: String
+    let workingDirectory: String
+    let environment: [String: String]
+    let columns: UInt16
+    let rows: UInt16
+}
+
+struct DroneTerminalActivitySample: Equatable, Sendable {
+    let command: String
+    let shellPID: Int32
+    let isIdle: Bool
+}
+
+protocol DroneTerminalBackend: Sendable {
+    var mode: DroneTerminalBackendMode { get }
+
+    func startSession(
+        _ spec: DroneTerminalSessionLaunchSpec,
+        isRecovery: Bool
+    ) async throws -> DronePTY
+
+    func resize(
+        pty: DronePTY,
+        sessionName: String,
+        columns: UInt16,
+        rows: UInt16,
+        environment: [String: String]
+    ) async throws
+
+    func activity(
+        pty: DronePTY?,
+        sessionName: String,
+        environment: [String: String]
+    ) async throws -> DroneTerminalActivitySample
+
+    func workingDirectory(
+        pty: DronePTY?,
+        sessionName: String,
+        fallbackDirectory: String,
+        environment: [String: String]
+    ) async throws -> String
+
+    func sendFastCommand(
+        _ command: String,
+        pty: DronePTY,
+        sessionName: String,
+        environment: [String: String]
+    ) async throws
+
+    func captureExternalResyncSnapshot(
+        sessionName: String,
+        environment: [String: String]
+    ) async throws -> Data?
+
+    func terminateSession(
+        pty: DronePTY?,
+        sessionName: String,
+        environment: [String: String],
+        waitForExit: Bool
+    ) async
+
+    func shutdownSessions(_ ptys: [DronePTY]) async
+}
+
+// MARK: - In-Process Darwin PTY Process Inspection
+
+enum DronePTYProcessInspector {
+    static let interactiveShells: Set<String> = [
+        "bash", "csh", "dash", "fish", "ksh", "nu", "pwsh", "sh", "tcsh", "xonsh", "zsh",
+    ]
+
+    static func commandName(_ command: String) -> String {
+        command.split(separator: "/").last.map(String.init)?
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+            .lowercased() ?? ""
+    }
+
+    static func foregroundProcessGroup(for pty: DronePTY) -> pid_t? {
+        pty.withMasterDescriptor { fd -> pid_t? in
+            let pgrp = tcgetpgrp(fd)
+            return pgrp > 0 ? pgrp : nil
+        } ?? nil
+    }
+
+    static func processName(for pid: pid_t) -> String? {
+        guard pid > 0 else { return nil }
+        var buffer = [CChar](repeating: 0, count: 256)
+        let len = proc_name(pid, &buffer, UInt32(buffer.count))
+        if len > 0 {
+            let name = buffer.withUnsafeBufferPointer { ptr -> String in
+                guard let base = ptr.baseAddress else { return "" }
+                return String(cString: base)
+            }
+            if !name.isEmpty { return name }
+        }
+        var bsdInfo = proc_bsdinfo()
+        let bsdSize = Int32(MemoryLayout<proc_bsdinfo>.size)
+        if proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsdInfo, bsdSize) == bsdSize {
+            let comm = withUnsafeBytes(of: bsdInfo.pbi_comm) { raw -> String in
+                let bytes = raw.prefix { $0 != 0 }
+                return String(decoding: bytes, as: UTF8.self)
+            }
+            if !comm.isEmpty { return comm }
+        }
+        return nil
+    }
+
+    static func workingDirectory(for pid: pid_t) -> String? {
+        guard pid > 0 else { return nil }
+        var info = proc_vnodepathinfo()
+        let size = Int32(MemoryLayout<proc_vnodepathinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDVNODEPATHINFO, 0, &info, size) == size else {
+            return nil
+        }
+        let path = withUnsafeBytes(of: info.pvi_cdir.vip_path) { raw -> String in
+            let bytes = raw.prefix { $0 != 0 }
+            return String(decoding: bytes, as: UTF8.self)
+        }
+        guard !path.isEmpty, path.utf8.count <= 4 * 1_024, !path.utf8.contains(0) else {
+            return nil
+        }
+        return path
+    }
+
+    static func activity(pty: DronePTY, fallbackShellName: String) -> DroneTerminalActivitySample {
+        let shellPID = pty.childPID
+        let fgPID = foregroundProcessGroup(for: pty) ?? shellPID
+        let command = processName(for: fgPID) ?? processName(for: shellPID) ?? fallbackShellName
+        let isIdle = fgPID == shellPID && interactiveShells.contains(commandName(command))
+        return DroneTerminalActivitySample(
+            command: command.isEmpty ? fallbackShellName : command,
+            shellPID: shellPID,
+            isIdle: isIdle
+        )
+    }
+
+    static func workingDirectory(pty: DronePTY, fallback: String) -> String {
+        if let fgPID = foregroundProcessGroup(for: pty),
+           let fgPath = workingDirectory(for: fgPID) {
+            return fgPath
+        }
+        if let shellPath = workingDirectory(for: pty.childPID) {
+            return shellPath
+        }
+        return fallback
+    }
+}
+
+// MARK: - Native Raw-PTY Backend (`terminal.v2` Default)
+
+struct DroneRawPTYBackend: DroneTerminalBackend {
+    let mode: DroneTerminalBackendMode = .rawPTY
+    let shellExecutable: String
+
+    init(shellExecutable: String? = nil) throws {
+        guard let resolved = Self.resolveLoginShell(preferred: shellExecutable) else {
+            throw DroneTerminalError.processFailed
+        }
+        self.shellExecutable = resolved
+    }
+
+    static func resolveLoginShell(preferred: String? = nil) -> String? {
+        var candidates: [String] = []
+        if let preferred, !preferred.isEmpty {
+            candidates.append(preferred)
+        }
+        if let passwd = getpwuid(getuid()), let shellPtr = passwd.pointee.pw_shell {
+            let pwShell = String(cString: shellPtr)
+            if !pwShell.isEmpty { candidates.append(pwShell) }
+        }
+        if let envShell = ProcessInfo.processInfo.environment["SHELL"], !envShell.isEmpty {
+            candidates.append(envShell)
+        }
+        candidates.append(contentsOf: ["/bin/zsh", "/bin/bash", "/bin/sh"])
+        for candidate in candidates where candidate.hasPrefix("/")
+            && !candidate.utf8.contains(0)
+            && FileManager.default.isExecutableFile(atPath: candidate) {
+            return candidate
+        }
+        return nil
+    }
+
+    func startSession(
+        _ spec: DroneTerminalSessionLaunchSpec,
+        isRecovery _: Bool
+    ) async throws -> DronePTY {
+        let shell = shellExecutable
+        let shellName = URL(fileURLWithPath: shell).lastPathComponent
+        var env = spec.environment
+        env["SHELL"] = shell
+        if env["USER"] == nil { env["USER"] = NSUserName() }
+        if env["LOGNAME"] == nil { env["LOGNAME"] = NSUserName() }
+        let launchEnv = env
+        return try await DroneProcessWorkerPool.io.runAsync {
+            try DronePTY(
+                executable: shell,
+                arguments: [],
+                workingDirectory: spec.workingDirectory,
+                argv0: "-\(shellName)",
+                environment: launchEnv,
+                columns: spec.columns,
+                rows: spec.rows
+            )
+        }
+    }
+
+    func resize(
+        pty: DronePTY,
+        sessionName _: String,
+        columns: UInt16,
+        rows: UInt16,
+        environment _: [String: String]
+    ) async throws {
+        try pty.resize(columns: columns, rows: rows)
+    }
+
+    func activity(
+        pty: DronePTY?,
+        sessionName _: String,
+        environment _: [String: String]
+    ) async throws -> DroneTerminalActivitySample {
+        guard let pty else { throw DroneTerminalError.invalidState }
+        let fallback = URL(fileURLWithPath: shellExecutable).lastPathComponent
+        return DronePTYProcessInspector.activity(pty: pty, fallbackShellName: fallback)
+    }
+
+    func workingDirectory(
+        pty: DronePTY?,
+        sessionName _: String,
+        fallbackDirectory: String,
+        environment _: [String: String]
+    ) async throws -> String {
+        guard let pty else { throw DroneTerminalError.invalidState }
+        return DronePTYProcessInspector.workingDirectory(pty: pty, fallback: fallbackDirectory)
+    }
+
+    func sendFastCommand(
+        _ command: String,
+        pty: DronePTY,
+        sessionName _: String,
+        environment _: [String: String]
+    ) async throws {
+        try pty.write(Data((command + "\r").utf8))
+    }
+
+    func captureExternalResyncSnapshot(
+        sessionName _: String,
+        environment _: [String: String]
+    ) async throws -> Data? {
+        nil
+    }
+
+    func terminateSession(
+        pty: DronePTY?,
+        sessionName _: String,
+        environment _: [String: String],
+        waitForExit: Bool
+    ) async {
+        guard let pty else { return }
+        if waitForExit {
+            await pty.closeAndReap()
+        } else {
+            pty.close()
+        }
+    }
+
+    func shutdownSessions(_ ptys: [DronePTY]) async {
+        await DronePTY.closeAllInParallel(ptys)
+    }
+}
+
+// MARK: - Opt-In Legacy Hardened `tmux` Backend (`terminal.v1` Fallback)
+
+struct DroneTmuxBackend: DroneTerminalBackend {
+    let mode: DroneTerminalBackendMode = .legacyTmux
+    let tmux: DroneTmux
+
+    init(executable: String?, socketName: String) throws {
+        guard let executable,
+              !socketName.isEmpty,
+              socketName.utf8.count <= 128,
+              socketName.allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }),
+              FileManager.default.isExecutableFile(atPath: executable)
+        else { throw DroneTerminalError.tmuxUnavailable }
+        tmux = DroneTmux(executable: executable, socketName: socketName)
+    }
+
+    func startSession(
+        _ spec: DroneTerminalSessionLaunchSpec,
+        isRecovery: Bool
+    ) async throws -> DronePTY {
+        let tmux = self.tmux
+        return try await DroneProcessWorkerPool.io.runAsync {
+            if isRecovery {
+                guard tmux.hasSession(spec.tmuxName, environment: spec.environment) else {
+                    throw DroneTerminalError.invalidState
+                }
+            } else {
+                try tmux.create(
+                    sessionName: spec.tmuxName,
+                    directory: spec.workingDirectory,
+                    columns: spec.columns,
+                    rows: spec.rows,
+                    environment: spec.environment
+                )
+            }
+            do {
+                return try DronePTY(
+                    executable: tmux.executable,
+                    arguments: tmux.attachArguments(sessionName: spec.tmuxName),
+                    environment: spec.environment,
+                    columns: spec.columns,
+                    rows: spec.rows
+                )
+            } catch {
+                if !isRecovery {
+                    try? tmux.killSession(spec.tmuxName, environment: spec.environment)
+                }
+                throw error
+            }
+        }
+    }
+
+    func resize(
+        pty: DronePTY,
+        sessionName: String,
+        columns: UInt16,
+        rows: UInt16,
+        environment: [String: String]
+    ) async throws {
+        try pty.resize(columns: columns, rows: rows)
+        let tmux = self.tmux
+        try await DroneProcessWorkerPool.io.runAsync {
+            try tmux.resize(
+                sessionName: sessionName,
+                columns: columns,
+                rows: rows,
+                environment: environment
+            )
+        }
+    }
+
+    func activity(
+        pty _: DronePTY?,
+        sessionName: String,
+        environment: [String: String]
+    ) async throws -> DroneTerminalActivitySample {
+        let tmux = self.tmux
+        let runtime = try await DroneProcessWorkerPool.io.runAsync {
+            try tmux.activity(sessionName: sessionName, environment: environment)
+        }
+        return DroneTerminalActivitySample(
+            command: runtime.command,
+            shellPID: runtime.shellPID,
+            isIdle: DronePTYProcessInspector.interactiveShells.contains(
+                DronePTYProcessInspector.commandName(runtime.command)
+            )
+        )
+    }
+
+    func workingDirectory(
+        pty _: DronePTY?,
+        sessionName: String,
+        fallbackDirectory _: String,
+        environment: [String: String]
+    ) async throws -> String {
+        let tmux = self.tmux
+        return try await DroneProcessWorkerPool.io.runAsync {
+            try tmux.workingDirectory(sessionName: sessionName, environment: environment)
+        }
+    }
+
+    func sendFastCommand(
+        _ command: String,
+        pty _: DronePTY,
+        sessionName: String,
+        environment: [String: String]
+    ) async throws {
+        let tmux = self.tmux
+        try await DroneProcessWorkerPool.io.runAsync {
+            try tmux.sendLiteralAndEnter(command, sessionName: sessionName, environment: environment)
+        }
+    }
+
+    func captureExternalResyncSnapshot(
+        sessionName: String,
+        environment: [String: String]
+    ) async throws -> Data? {
+        let tmux = self.tmux
+        return try await DroneProcessWorkerPool.io.runAsync {
+            try tmux.captureVisibleOutput(sessionName: sessionName, environment: environment)
+        }
+    }
+
+    func terminateSession(
+        pty: DronePTY?,
+        sessionName: String,
+        environment: [String: String],
+        waitForExit: Bool
+    ) async {
+        pty?.close()
+        let tmux = self.tmux
+        let killWork: @Sendable () -> Void = {
+            if tmux.hasSession(sessionName, environment: environment) {
+                try? tmux.killSession(sessionName, environment: environment)
+            }
+        }
+        if waitForExit {
+            await DroneProcessWorkerPool.io.runAsync(killWork)
+        } else {
+            DroneProcessWorkerPool.io.submit(killWork)
+        }
+    }
+
+    func shutdownSessions(_ ptys: [DronePTY]) async {
+        await DronePTY.closeAllInParallel(ptys)
+    }
+}
+
+// MARK: - Burst-Tolerant Token-Bucket Rate Limiter
+
+struct DroneInputTokenBucket: Sendable {
+    private let refillPerSecond: Double
+    private let capacity: Double
+    private var tokens: Double
+    private var lastRefill: ContinuousClock.Instant
+
+    init(ratePerSecond: Int, burstCapacity: Int, now: ContinuousClock.Instant = .now) {
+        let rate = Double(max(1, ratePerSecond))
+        let burst = Double(max(ratePerSecond, burstCapacity))
+        refillPerSecond = rate
+        capacity = burst
+        tokens = burst
+        lastRefill = now
+    }
+
+    mutating func consume(now: ContinuousClock.Instant = .now) -> Bool {
+        let elapsed = lastRefill.duration(to: now)
+        let seconds = Double(elapsed.components.seconds)
+            + Double(elapsed.components.attoseconds) / 1_000_000_000_000_000_000.0
+        if seconds > 0 {
+            tokens = min(capacity, tokens + seconds * refillPerSecond)
+            lastRefill = now
+        }
+        guard tokens >= 1.0 else { return false }
+        tokens -= 1.0
+        return true
+    }
+}
+
+// MARK: - Serialized Off-Actor Atomic Catalog Writer
+
+/// Serializes atomic `0600` `terminals.json` writes off Swift's cooperative pool,
+/// skipping superseded revisions so concurrent/debounced flushes can never write
+/// stale state over newer snapshots.
+final class DroneTerminalCatalogWriter: @unchecked Sendable {
+    private let catalogURL: URL
+    private let writeLock = NSLock()
+    private var latestWrittenRevision: UInt64 = 0
+
+    init(catalogURL: URL) {
+        self.catalogURL = catalogURL
+    }
+
+    func write(data: Data, revision: UInt64) async throws {
+        try await DroneProcessWorkerPool.io.runAsync { [self] in
+            try self.writeSynchronously(data: data, revision: revision)
+        }
+    }
+
+    func writeSynchronously(data: Data, revision: UInt64) throws {
+        try writeLock.withLock {
+            guard revision > latestWrittenRevision else { return }
+            do {
+                try data.write(to: catalogURL, options: .atomic)
+                try FileManager.default.setAttributes(
+                    [.posixPermissions: 0o600],
+                    ofItemAtPath: catalogURL.path
+                )
+                latestWrittenRevision = revision
+            } catch {
+                throw DroneTerminalError.persistenceFailed
+            }
+        }
+    }
+}
+#endif

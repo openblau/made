@@ -18,8 +18,11 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Shared/DroneLANConnectionState.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneTransportRoute.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneTerminal.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneProcessSupport.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneTmux.swift" \
   "$APPLE_ROOT/Sources/Shared/DronePTY.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneVTScreenTracker.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneTerminalBackends.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneTerminalEngine.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneModels.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneTransport.swift" \
@@ -56,6 +59,7 @@ xcrun swiftc \
   "$APPLE_ROOT/Tests/DroneWorkerProof/PairingCLIProof.swift" \
   "$APPLE_ROOT/Tests/DroneWorkerProof/PipeProof.swift" \
   "$APPLE_ROOT/Tests/DroneWorkerProof/StorageQuarantineProof.swift" \
+  "$APPLE_ROOT/Tests/DroneWorkerProof/NativePTYProof.swift" \
   "$APPLE_ROOT/Tests/DroneWorkerProof/main.swift"
 
 xcrun swiftc -parse-as-library -swift-version 6 -o "$BUILD_DIR/drone" \

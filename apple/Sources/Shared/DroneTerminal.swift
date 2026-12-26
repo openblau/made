@@ -25,11 +25,14 @@ struct DroneTerminalConfiguration: Sendable {
     var maximumLiveSessions = DroneLimits.maxLiveSessions
     var maximumInputBytes = DroneLimits.maxInputBytes
     var maximumInputsPerSecond = 128
+    var maximumInputBurst = 256
     var maximumScrollbackBytes = DroneLimits.maxTerminalScrollbackBytes
     var maximumScrollbackRecords = 16_384
     var maximumReconnectQueueBytes = DroneLimits.maxReconnectQueueBytes
     var maximumReconnectQueueRecords = DroneLimits.maxReconnectQueueRecords
     var maximumFastCommandBytes = 4 * 1_024
+    var persistenceDebounceInterval: TimeInterval = 1.0
+    var idleCompactionDelay: TimeInterval = 5.0
     var maximumIdempotencyEntries = DroneLimits.maxIdempotencyEntries
     var idempotencyLifetime = DroneLimits.idempotencyLifetime
     /// Finished (closed or exited) terminals kept per pairing (#442). One that
@@ -93,18 +96,18 @@ protocol DroneTerminalServicing: Actor {
         _ body: DroneCreateBody,
         pairingID: UUID,
         idempotencyKey: String
-    ) throws -> DroneTerminalSnapshot
+    ) async throws -> DroneTerminalSnapshot
     func attach(
         _ sessionID: DroneSessionID,
         pairingID: UUID,
         connectionID: UUID,
         after cursor: DroneTerminalCursor
-    ) throws -> DroneTerminalSnapshot
+    ) async throws -> DroneTerminalSnapshot
     func resynchronize(
         _ sessionID: DroneSessionID,
         pairingID: UUID,
         connectionID: UUID
-    ) throws -> DroneTerminalSnapshot
+    ) async throws -> DroneTerminalSnapshot
     func input(
         _ data: Data,
         sessionID: DroneSessionID,
@@ -129,7 +132,7 @@ protocol DroneTerminalServicing: Actor {
         sessionID: DroneSessionID,
         pairingID: UUID,
         connectionID: UUID
-    ) throws
+    ) async throws
     func detach(
         _ sessionID: DroneSessionID,
         pairingID: UUID,
@@ -150,16 +153,16 @@ protocol DroneTerminalServicing: Actor {
     func activity(
         _ sessionID: DroneSessionID,
         pairingID: UUID
-    ) throws -> DroneActivityBody
+    ) async throws -> DroneActivityBody
     func workingDirectory(
         _ sessionID: DroneSessionID,
         pairingID: UUID
-    ) throws -> DroneWorkingDirectoryBody
+    ) async throws -> DroneWorkingDirectoryBody
     func close(
         _ sessionID: DroneSessionID,
         pairingID: UUID,
         connectionID: UUID?
-    ) throws
+    ) async throws
 }
 
 struct DroneTerminalOutputBuffer {
@@ -239,8 +242,40 @@ struct DroneTerminalOutputBuffer {
         return result
     }
 
+    var storageCapacity: Int { storage.count }
+
     func contains(_ cursor: DroneTerminalCursor) -> Bool {
         cursor == endCursor || logicalIndex(for: cursor) != nil
+    }
+
+    /// Shrinks the ring backing storage to the smallest power-of-two capacity
+    /// fitting `chunkCount` (or empty when zero) without changing any stored
+    /// `(sequence, offset)` cursor boundary.
+    mutating func compactStorage() {
+        guard chunkCount > 0 else {
+            storage.removeAll(keepingCapacity: false)
+            head = 0
+            return
+        }
+        var targetCapacity = 16
+        while targetCapacity < chunkCount {
+            targetCapacity *= 2
+        }
+        guard targetCapacity < storage.count else { return }
+        var compacted = [DroneOutputBody?](repeating: nil, count: targetCapacity)
+        let oldMask = storage.count - 1
+        for offset in 0 ..< chunkCount {
+            if let chunk = storage[(head + offset) & oldMask] {
+                compacted[offset] = DroneOutputBody(
+                    sequence: chunk.sequence,
+                    offset: chunk.offset,
+                    data: Data(chunk.data),
+                    isFinal: chunk.isFinal
+                )
+            }
+        }
+        storage = compacted
+        head = 0
     }
 
     private func logicalIndex(for cursor: DroneTerminalCursor) -> Int? {
