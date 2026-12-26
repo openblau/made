@@ -65,7 +65,6 @@ class GhosttyMetalView: NSView, CALayerDelegate {
     let rendersRemote: Bool
     /// The grid Ghostty chose for the current size and font.
     var onGridSizeChange: ((DroneResizeBody) -> Void)?
-    var onRemoteFileDrop: (([URL]) -> Bool)?
     private var reportedGrid: DroneResizeBody?
     private var markedTextStorage = NSMutableAttributedString()
     private var hasActivePreedit = false

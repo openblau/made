@@ -87,15 +87,7 @@ actor DroneProjectCopy {
             try Task.checkCancellation()
             let token = UUID()
             try await withTaskCancellationHandler {
-                try await withCheckedThrowingContinuation { continuation in
-                    if Task.isCancelled {
-                        continuation.resume(throwing: CancellationError())
-                    } else if !isSyncing {
-                        continuation.resume()
-                    } else {
-                        waiting.append((token, continuation))
-                    }
-                }
+                try await waitForSyncSlot(token: token)
             } onCancel: {
                 Task { await self.cancelWaiter(token) }
             }
@@ -109,6 +101,18 @@ actor DroneProjectCopy {
             next.forEach { $0.continuation.resume() }
         }
         return try await body(self)
+    }
+
+    private func waitForSyncSlot(token: UUID) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+            if Task.isCancelled {
+                continuation.resume(throwing: CancellationError())
+            } else if !isSyncing {
+                continuation.resume()
+            } else {
+                waiting.append((token, continuation))
+            }
+        }
     }
 
     private func cancelWaiter(_ token: UUID) {

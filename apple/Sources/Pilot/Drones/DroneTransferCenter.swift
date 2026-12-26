@@ -90,7 +90,7 @@ final class DroneTransferCenter {
     func update(_ id: ID, sent: Int, total: Int, at now: ContinuousClock.Instant = .now) {
         guard var entry = active[id] else { return }
         let elapsed = (now - entry.sampledAt) / .seconds(1)
-        guard elapsed >= 0.1 || sent == total else { return }
+        guard elapsed >= 0.1 || sent == total || entry.progress.total != total else { return }
         let bytes = min(max(0, sent), max(0, total))
         if elapsed > 0, bytes >= entry.progress.sent {
             let rate = Double(bytes - entry.progress.sent) / elapsed

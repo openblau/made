@@ -814,21 +814,57 @@ enum DroneFileTransferMessage: Codable, Equatable, Sendable {
     case finish(id: UUID, sha256: String)
     case cancel(id: UUID)
     case ack(id: UUID, offset: Int64, path: String?)
+    case openPath(workspace: String?, relativePath: String, bytes: Int64, makeDirectory: Bool)
+    case inspect(workspace: String?, relativePath: String)
+    case inspected(exists: Bool, isDirectory: Bool, bytes: Int64, entries: [String]?)
+    case read(workspace: String?, relativePath: String, offset: Int64, maxBytes: Int)
+    case readData(offset: Int64, data: Data, eof: Bool)
 }
 
 extension DroneEnvelope {
+    private static func isValidTransferRelativePath(_ path: String) -> Bool {
+        (1...1024).contains(path.utf8.count) && !path.utf8.contains(0) && !path.hasPrefix("/")
+    }
+
+    private static func isValidTransferWorkspace(_ workspace: String?) -> Bool {
+        guard let workspace else { return true }
+        return (try? DroneToolValidation.validate(workspaceId: workspace)) != nil
+    }
+
     func validateFileTransfer() throws {
-        guard requestID != nil, sessionID != nil, lease == nil, idempotencyKey == nil, case .transfer(let message) = body else {
+        guard requestID != nil, lease == nil, idempotencyKey == nil, case .transfer(let message) = body else {
             throw DroneProtocolError.malformedMessage
         }
         let maxBytes: Int64 = 2 * 1024 * 1024 * 1024
         switch (kind, message) {
-        case (.transferOpen, .open(let name, let bytes)) where (0...maxBytes).contains(bytes) && (1...1024).contains(name.utf8.count): break
-        case (.transferChunk, .chunk(_, let offset, let data)) where (0...maxBytes).contains(offset) && (1...256 * 1024).contains(data.count): break
+        case (.transferOpen, .open(let name, let bytes)) where sessionID != nil
+            && (0...maxBytes).contains(bytes) && (1...1024).contains(name.utf8.count): break
+        case (.transferOpen, .openPath(let workspace, let path, let bytes, let makeDir))
+            where sessionID == nil && Self.isValidTransferWorkspace(workspace)
+            && Self.isValidTransferRelativePath(path) && (0...maxBytes).contains(bytes)
+            && (!makeDir || bytes == 0): break
+        case (.transferOpen, .inspect(let workspace, let path))
+            where sessionID == nil && Self.isValidTransferWorkspace(workspace)
+            && (path.isEmpty || Self.isValidTransferRelativePath(path)): break
+        case (.transferOpen, .read(let workspace, let path, let offset, let maxChunk))
+            where sessionID == nil && Self.isValidTransferWorkspace(workspace)
+            && Self.isValidTransferRelativePath(path) && (0...maxBytes).contains(offset)
+            && (1...256 * 1024).contains(maxChunk): break
+        case (.transferChunk, .chunk(_, let offset, let data))
+            where (0...maxBytes).contains(offset) && (1...256 * 1024).contains(data.count): break
         case (.transferFinish, .finish(_, let sha)):
-            guard sha.utf8.count == 64 && sha.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { throw DroneProtocolError.malformedMessage }
+            guard sha.utf8.count == 64 && sha.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else {
+                throw DroneProtocolError.malformedMessage
+            }
         case (.transferCancel, .cancel): break
-        case (.transferAck, .ack(_, let offset, let path)) where (0...maxBytes).contains(offset) && (path.map { $0.hasPrefix("/") && $0.utf8.count <= 4096 && !$0.utf8.contains(0) } ?? true): break
+        case (.transferAck, .ack(_, let offset, let path))
+            where (0...maxBytes).contains(offset)
+            && (path.map { $0.hasPrefix("/") && $0.utf8.count <= 4096 && !$0.utf8.contains(0) } ?? true): break
+        case (.transferAck, .inspected(_, _, let bytes, let entries))
+            where sessionID == nil && (0...maxBytes).contains(bytes)
+            && (entries.map { $0.count <= 4096 && $0.allSatisfy { (1...255).contains($0.utf8.count) && !$0.utf8.contains(0) } } ?? true): break
+        case (.transferAck, .readData(let offset, let data, _))
+            where sessionID == nil && (0...maxBytes).contains(offset) && data.count <= 256 * 1024: break
         default: throw DroneProtocolError.malformedMessage
         }
     }
@@ -877,12 +913,20 @@ extension DroneEnvelope {
 }
 extension DroneProtocolCodec {
     static func encodeFileChunk(_ envelope: DroneEnvelope, id: UUID, offset: Int64, payload: Data) -> Data? {
-        guard let request = envelope.requestID, let session = envelope.sessionID, offset >= 0 else { return nil }
+        guard let request = envelope.requestID, offset >= 0 else { return nil }
         let compressed = compressFileChunk(payload)
+        var flags: UInt8 = compressed == nil ? 0 : 1
+        let sessionUUID: UUID
+        if let session = envelope.sessionID {
+            sessionUUID = session.rawValue
+        } else {
+            flags |= 2
+            sessionUUID = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+        }
         var out = Data(capacity: 64 + (compressed?.count ?? payload.count))
-        out.append(contentsOf: [binaryFrameMagic, BinaryKind.transferChunk.rawValue, compressed == nil ? 0 : 1, 0])
+        out.append(contentsOf: [binaryFrameMagic, BinaryKind.transferChunk.rawValue, flags, 0])
         appendUUID(request, to: &out)
-        appendUUID(session.rawValue, to: &out)
+        appendUUID(sessionUUID, to: &out)
         appendUUID(id, to: &out)
         appendBE64(UInt64(offset), to: &out)
         if let compressed {
@@ -937,15 +981,18 @@ extension DroneProtocolCodec {
 
     static func decodeFileChunk(_ data: Data, flags: UInt8, reserved: UInt8) throws -> DroneEnvelope {
         let base = data.startIndex
-        guard flags <= 1, reserved == 0, (61...(60 + 256 * 1024)).contains(data.count),
+        guard flags <= 3, reserved == 0, (61...(60 + 256 * 1024)).contains(data.count),
               let offset = Int64(exactly: readBE64(data, at: base + 52)) else { throw DroneProtocolError.malformedMessage }
+        let isCompressed = (flags & 1) != 0
+        let hasNoSession = (flags & 2) != 0
         let payload: Data
-        if flags == 1 {
+        if isCompressed {
             guard data.count > 64 else { throw DroneProtocolError.malformedMessage }
             payload = try decompressFileChunk(data[(base + 64)...], count: Int(readBE32(data, at: base + 60)))
         } else { payload = data[(base + 60)...] }
+        let session = hasNoSession ? nil : DroneSessionID(rawValue: readUUID(data, at: base + 20))
         return DroneEnvelope(kind: .transferChunk, requestID: readUUID(data, at: base + 4),
-                             sessionID: DroneSessionID(rawValue: readUUID(data, at: base + 20)),
+                             sessionID: session,
                              body: .transfer(.chunk(id: readUUID(data, at: base + 36), offset: offset, data: payload)))
     }
 }

@@ -80,6 +80,7 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneWorktreeRegistry.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneTailscaleResolver.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/PilotFleetCoordinator.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/PilotFleetCopy.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/PilotFleetControlServer.swift" \
   "$APPLE_ROOT/Tests/DroneWorkerProof/FleetControlProof.swift" \
   "$APPLE_ROOT/Tests/DroneWorkerProof/main.swift"

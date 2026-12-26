@@ -360,4 +360,59 @@ extension DroneCLI {
             }
         }
     }
+
+    private enum CopyFinished: Error { case done }
+
+    func runCopy(_ arguments: [String], paths: DronePaths) throws {
+        if arguments.contains("--help") || arguments.contains("-h") {
+            print("drone cp [-r] [--progress] [--drone ID|LABEL|smart] [--workspace KEY] [--json] [-q] <source> <destination>")
+            print("  Remote paths use DRONE:PATH (or :PATH with --drone). Supports atomic file/directory copies including non-Git folders and .env.")
+            return
+        }
+        let spec = try DroneCopySpec.parse(arguments)
+        var fields: [String: DroneJSON] = [
+            "drone": .string(spec.drone),
+            "direction": .string(spec.direction.rawValue),
+            "source": .string(spec.direction == .push ? spec.localPath : spec.remotePath),
+            "destination": .string(spec.direction == .push ? spec.remotePath : spec.localPath),
+            "recursive": .bool(spec.recursive),
+            "progress": .bool(spec.progress),
+        ]
+        if let workspace = spec.workspace { fields["workspace"] = .string(workspace) }
+        let url = DroneControlV2.pilotFleetDirectory.appendingPathComponent("fleet.sock")
+        let client = DroneControlClient(paths: paths, timeout: 10, endpoint: url)
+        let stderrIsTTY = isatty(STDERR_FILENO) != 0
+        do {
+            try client.callV2(method: "fleet.copy", params: fields, streaming: spec.progress) { result in
+                if result.fields?["phase"]?.text == "progress" {
+                    guard !spec.quiet else { return }
+                    if spec.json {
+                        try Self.printJSON(result, pretty: false)
+                    } else if case .integer(let sent) = result.fields?["sent"],
+                              case .integer(let total) = result.fields?["total"],
+                              case .integer(let pct) = result.fields?["percent"] {
+                        let line = stderrIsTTY
+                            ? "\r\u{1B}[2K\(pct)% (\(sent)/\(total) bytes)"
+                            : "\(pct)% (\(sent)/\(total) bytes)\n"
+                        try FileHandle.standardError.write(contentsOf: Data(line.utf8))
+                    }
+                    return
+                }
+                if spec.progress && stderrIsTTY && !spec.json && !spec.quiet {
+                    try? FileHandle.standardError.write(contentsOf: Data("\r\u{1B}[2K".utf8))
+                }
+                if !spec.quiet {
+                    if spec.json {
+                        try Self.printJSON(result, pretty: isatty(STDOUT_FILENO) != 0)
+                    } else if let destination = result.fields?["destination"]?.text,
+                              case .integer(let files) = result.fields?["files"],
+                              case .integer(let bytes) = result.fields?["bytes"] {
+                        let unit = files == 1 ? "file" : "files"
+                        print("copied \(files) \(unit) (\(bytes) bytes) -> \(destination)")
+                    }
+                }
+                if spec.progress { throw CopyFinished.done }
+            }
+        } catch CopyFinished.done { return }
+    }
 }

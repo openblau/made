@@ -561,7 +561,8 @@ struct DroneControlClient {
         let descriptor = try connectSocket()
         defer { lifetime?.unregister(); _ = Darwin.close(descriptor) }
         try lifetime?.register(descriptor)
-        if streaming || method == "job.wait" || method == "fleet.sync" || (method == "fleet.run" && params["wait"] == .bool(true)) {
+        if streaming || method == "job.wait" || method == "fleet.sync" || method == "fleet.copy"
+            || (method == "fleet.run" && params["wait"] == .bool(true)) {
             var noTimeout = timeval()
             guard setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO, &noTimeout, socklen_t(MemoryLayout<timeval>.size)) == 0 else { throw DroneWorkerError.operationFailed }
         }

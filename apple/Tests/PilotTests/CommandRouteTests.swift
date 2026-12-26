@@ -233,6 +233,21 @@ import Testing
             #expect(String(decoding: result, as: UTF8.self) == "x/a/made/y /w/copy /a/made")
         }
     }
+
+    @Test func optInGitignoredOverlaysSyncWithoutDirtyingGitIndex() async throws {
+        let world = try RouteWorld(); defer { world.shutDown() }
+        world.mac.write(".gitignore", ".env\n.env.secret\n")
+        world.mac.write(".droneinclude", "# opt-in overlays\n.env\n../escape\n")
+        world.mac.write(".env", "OVERLAY_VALUE=synced\n")
+        world.mac.write(".env.secret", "MUST_STAY_LOCAL=1\n")
+
+        let result = try await world.claude("cat .env; test ! -e .env.secret && echo excluded; echo 'UPDATED=1' >> .env")
+        #expect(result.code == 0)
+        #expect(result.output == "OVERLAY_VALUE=synced\nexcluded\n")
+        #expect(world.mac.read(".env") == "OVERLAY_VALUE=synced\nUPDATED=1\n")
+        let status = world.mac.shell("git status --porcelain")
+        #expect(!status.contains(".env"))
+    }
 }
 
 @MainActor private final class RouteWorld {

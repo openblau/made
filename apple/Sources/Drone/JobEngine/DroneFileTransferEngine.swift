@@ -9,6 +9,13 @@ actor DroneFileTransferEngine {
         let session: UUID
     }
 
+    struct PathInspection: Equatable, Sendable {
+        let exists: Bool
+        let isDirectory: Bool
+        let bytes: Int64
+        let entries: [String]?
+    }
+
     private enum LookupFailure: Error { case missingDirectory }
 
     private final class Destination {
@@ -33,6 +40,7 @@ actor DroneFileTransferEngine {
                     let next = openat(current, String(part), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
                     guard next >= 0 else {
                         if lookupOnly, errno == ENOENT || errno == ENOTDIR || errno == ELOOP { throw LookupFailure.missingDirectory }
+                        if errno == ELOOP { throw DroneTerminalError.unauthorized }
                         throw DroneTerminalError.invalidState
                     }
                     close(current)
@@ -59,6 +67,42 @@ actor DroneFileTransferEngine {
             }
         }
 
+        init(root: URL, components: [String], createMissing: Bool) throws {
+            let spelling = root.standardizedFileURL.path
+            guard let resolved = realpath(spelling, nil) else { throw DroneTerminalError.invalidState }
+            defer { free(resolved) }
+            let canonical = String(cString: resolved)
+            var current = open(canonical, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+            guard current >= 0 else { throw DroneTerminalError.invalidState }
+            var built = canonical
+            do {
+                for part in components {
+                    if createMissing, mkdirat(current, part, 0o700) != 0 && errno != EEXIST {
+                        throw DroneTerminalError.persistenceFailed
+                    }
+                    let next = openat(current, part, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+                    guard next >= 0 else {
+                        if errno == ELOOP { throw DroneTerminalError.unauthorized }
+                        if !createMissing && errno == ENOENT { throw LookupFailure.missingDirectory }
+                        throw DroneTerminalError.invalidState
+                    }
+                    var info = stat()
+                    guard fstat(next, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR, info.st_uid == getuid() else {
+                        close(next)
+                        throw DroneTerminalError.unauthorized
+                    }
+                    close(current)
+                    current = next
+                    built += "/" + part
+                }
+                fd = current
+                path = built
+            } catch {
+                close(current)
+                throw error
+            }
+        }
+
         deinit { close(fd) }
     }
 
@@ -70,16 +114,21 @@ actor DroneFileTransferEngine {
         let fd: Int32
         let byteCount: Int64
         let stashed: Bool
+        let replaceTarget: Bool
         var hasher = SHA256()
         var written: Int64 = 0
         var lastUsed = ContinuousClock.now
 
-        init(id: UUID, owner: Owner, directory: Destination, name: String, bytes: Int64, stash: Bool) throws {
+        init(
+            id: UUID, owner: Owner, directory: Destination, name: String,
+            bytes: Int64, stash: Bool, replaceTarget: Bool = false
+        ) throws {
             self.owner = owner
             self.directory = directory
             self.name = name
             self.byteCount = bytes
             self.stashed = stash
+            self.replaceTarget = replaceTarget
             temporary = ".drone-upload-" + id.uuidString.lowercased()
             fd = openat(directory.fd, temporary, O_WRONLY | O_CREAT | O_EXCL | O_EXLOCK | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW, 0o600)
             guard fd >= 0 else { throw DroneTerminalError.persistenceFailed }
@@ -149,6 +198,198 @@ actor DroneFileTransferEngine {
         return clean
     }
 
+    static func relativeComponents(_ rawPath: String, allowEmpty: Bool = false) throws -> [String] {
+        guard rawPath.utf8.count <= 1024, !rawPath.utf8.contains(0), !rawPath.hasPrefix("/") else {
+            throw DroneTerminalError.malformedInput
+        }
+        let trimmed = rawPath.hasPrefix("./") ? String(rawPath.dropFirst(2)) : rawPath
+        if trimmed.isEmpty || trimmed == "." {
+            guard allowEmpty else { throw DroneTerminalError.malformedInput }
+            return []
+        }
+        let rawParts = trimmed.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        var cleaned: [String] = []
+        cleaned.reserveCapacity(rawParts.count)
+        for (index, part) in rawParts.enumerated() {
+            if part.isEmpty {
+                if index == rawParts.count - 1 { continue }
+                throw DroneTerminalError.malformedInput
+            }
+            guard part != ".", part != ".." else { throw DroneTerminalError.unauthorized }
+            let sanitized = try filename(part)
+            guard sanitized == part else { throw DroneTerminalError.malformedInput }
+            cleaned.append(part)
+        }
+        guard cleaned.count <= 64 else { throw DroneTerminalError.resourceLimit }
+        if cleaned.isEmpty {
+            guard allowEmpty else { throw DroneTerminalError.malformedInput }
+        }
+        return cleaned
+    }
+
+    func beginPath(
+        owner: Owner, root: URL, relativePath: String, bytes: Int64, makeDirectory: Bool
+    ) throws -> (id: UUID, createdPath: String?) {
+        guard (0...quota).contains(bytes), uploads.count < 64,
+              uploads.values.filter({ $0.owner == owner }).count < 8 else { throw DroneTerminalError.resourceLimit }
+        let parts = try Self.relativeComponents(relativePath, allowEmpty: makeDirectory)
+        if parts.isEmpty {
+            let destination = try Destination(root: root, components: [], createMissing: false)
+            return (UUID(), destination.path)
+        }
+        let parentParts = Array(parts.dropLast())
+        let leaf = parts[parts.count - 1]
+        let destination = try Destination(root: root, components: parentParts, createMissing: true)
+        var existing = stat()
+        let exists = fstatat(destination.fd, leaf, &existing, AT_SYMLINK_NOFOLLOW) == 0
+        if !exists, errno != ENOENT { throw DroneTerminalError.persistenceFailed }
+        if exists {
+            let fileType = existing.st_mode & S_IFMT
+            guard fileType == S_IFREG || fileType == S_IFDIR, existing.st_uid == getuid() else {
+                throw DroneTerminalError.unauthorized
+            }
+            if makeDirectory {
+                guard fileType == S_IFDIR else { throw DroneTerminalError.invalidState }
+                return (UUID(), destination.path + "/" + leaf)
+            }
+            guard fileType == S_IFREG else { throw DroneTerminalError.invalidState }
+        } else if makeDirectory {
+            guard mkdirat(destination.fd, leaf, 0o700) == 0 || errno == EEXIST else {
+                throw DroneTerminalError.persistenceFailed
+            }
+            var created = stat()
+            guard fstatat(destination.fd, leaf, &created, AT_SYMLINK_NOFOLLOW) == 0,
+                  (created.st_mode & S_IFMT) == S_IFDIR, created.st_uid == getuid(),
+                  fsync(destination.fd) == 0 else { throw DroneTerminalError.unauthorized }
+            return (UUID(), destination.path + "/" + leaf)
+        }
+        let reserved = uploads.values.reduce(UInt64(0)) { $0 + UInt64($1.byteCount - $1.written) }
+        try checkFreeSpace(fd: destination.fd, needed: reserved + UInt64(bytes))
+        let id = UUID()
+        let upload = try Upload(
+            id: id, owner: owner, directory: destination, name: leaf,
+            bytes: bytes, stash: false, replaceTarget: true
+        )
+        if let journal = stagingJournal(id) {
+            var info = stat()
+            guard fstat(upload.fd, &info) == 0 else { throw DroneTerminalError.persistenceFailed }
+            let record = StagingRecord(
+                root: root, parent: URL(fileURLWithPath: destination.path, isDirectory: true), stashed: false,
+                device: info.st_dev, inode: info.st_ino,
+                birthSeconds: info.st_birthtimespec.tv_sec, birthNanoseconds: info.st_birthtimespec.tv_nsec
+            )
+            try DroneFileSystem.writeAtomically(JSONEncoder().encode(record), to: journal, mode: 0o600)
+        }
+        uploads[id] = upload
+        roots[id] = root
+        startSweepIfNeeded()
+        return (id, nil)
+    }
+
+    func inspectPath(root: URL, relativePath: String) throws -> PathInspection {
+        let parts = try Self.relativeComponents(relativePath, allowEmpty: true)
+        let parent: Destination
+        do {
+            parent = try Destination(root: root, components: Array(parts.dropLast()), createMissing: false)
+        } catch LookupFailure.missingDirectory {
+            return PathInspection(exists: false, isDirectory: false, bytes: 0, entries: nil)
+        }
+        let targetFD: Int32
+        var closesTarget = false
+        var info = stat()
+        if let leaf = parts.last {
+            guard fstatat(parent.fd, leaf, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+                if errno == ENOENT { return PathInspection(exists: false, isDirectory: false, bytes: 0, entries: nil) }
+                throw DroneTerminalError.persistenceFailed
+            }
+            let fileType = info.st_mode & S_IFMT
+            if fileType == S_IFLNK || (fileType != S_IFREG && fileType != S_IFDIR) {
+                throw DroneTerminalError.unauthorized
+            }
+            guard info.st_uid == getuid() else { throw DroneTerminalError.unauthorized }
+            if fileType == S_IFREG {
+                return PathInspection(exists: true, isDirectory: false, bytes: info.st_size, entries: nil)
+            }
+            targetFD = openat(parent.fd, leaf, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+            guard targetFD >= 0 else { throw DroneTerminalError.unauthorized }
+            closesTarget = true
+        } else {
+            targetFD = dup(parent.fd)
+            guard targetFD >= 0 else { throw DroneTerminalError.persistenceFailed }
+            closesTarget = true
+        }
+        guard let dir = fdopendir(targetFD) else {
+            if closesTarget { close(targetFD) }
+            throw DroneTerminalError.persistenceFailed
+        }
+        defer { closedir(dir) }
+        var entries: [String] = []
+        while let entry = readdir(dir) {
+            let name = withUnsafePointer(to: entry.pointee.d_name) {
+                $0.withMemoryRebound(to: CChar.self, capacity: Int(MAXNAMLEN) + 1) { String(cString: $0) }
+            }
+            if name == "." || name == ".." || name.hasPrefix(".drone-upload-") { continue }
+            var child = stat()
+            guard fstatat(dirfd(dir), name, &child, AT_SYMLINK_NOFOLLOW) == 0 else { continue }
+            let kind = child.st_mode & S_IFMT
+            guard kind == S_IFREG || kind == S_IFDIR else { continue }
+            entries.append(name)
+            if entries.count > 4096 { throw DroneTerminalError.resourceLimit }
+        }
+        return PathInspection(exists: true, isDirectory: true, bytes: 0, entries: entries.sorted())
+    }
+
+    func readPath(root: URL, relativePath: String, offset: Int64, maxBytes: Int) throws -> (data: Data, eof: Bool) {
+        guard offset >= 0, (1...256 * 1024).contains(maxBytes) else { throw DroneTerminalError.malformedInput }
+        let parts = try Self.relativeComponents(relativePath, allowEmpty: false)
+        let parent: Destination
+        do {
+            parent = try Destination(root: root, components: Array(parts.dropLast()), createMissing: false)
+        } catch LookupFailure.missingDirectory {
+            throw DroneTerminalError.invalidState
+        }
+        let leaf = parts[parts.count - 1]
+        let fd = openat(parent.fd, leaf, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else {
+            if errno == ELOOP { throw DroneTerminalError.unauthorized }
+            throw DroneTerminalError.invalidState
+        }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_uid == getuid() else {
+            throw DroneTerminalError.unauthorized
+        }
+        guard offset <= info.st_size else { throw DroneTerminalError.invalidCursor }
+        let remaining = info.st_size - offset
+        let toRead = Int(min(Int64(maxBytes), remaining))
+        if toRead == 0 { return (Data(), true) }
+        var buffer = Data(count: toRead)
+        var filled = 0
+        try buffer.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { throw DroneTerminalError.persistenceFailed }
+            while filled < toRead {
+                let n = pread(fd, base.advanced(by: filled), toRead - filled, off_t(offset) + off_t(filled))
+                if n < 0 && errno == EINTR { continue }
+                guard n >= 0 else { throw DroneTerminalError.persistenceFailed }
+                if n == 0 { break }
+                filled += n
+            }
+        }
+        if filled != toRead { buffer.count = filled }
+        return (buffer, offset + Int64(filled) >= info.st_size)
+    }
+
+    private func startSweepIfNeeded() {
+        if sweep == nil {
+            sweep = Task { [weak self] in
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .seconds(15)) } catch { return }
+                    guard await self?.expireIdle() == true else { return }
+                }
+            }
+        }
+    }
+
     func begin(owner: Owner, root: URL, directory: URL, stash: Bool, name: String, bytes: Int64) throws -> UUID {
         guard (0...quota).contains(bytes), uploads.count < 64, uploads.values.filter({ $0.owner == owner }).count < 8 else { throw DroneTerminalError.resourceLimit }
         let filename = try Self.filename(name)
@@ -168,14 +409,7 @@ actor DroneFileTransferEngine {
         }
         uploads[id] = upload
         roots[id] = root
-        if sweep == nil {
-            sweep = Task { [weak self] in
-                while !Task.isCancelled {
-                    do { try await Task.sleep(for: .seconds(15)) } catch { return }
-                    guard await self?.expireIdle() == true else { return }
-                }
-            }
-        }
+        startSweepIfNeeded()
         return id
     }
 
@@ -209,6 +443,19 @@ actor DroneFileTransferEngine {
         guard upload.written == upload.byteCount, sha256 == digest else { throw DroneTerminalError.malformedInput }
         var info = stat()
         guard fsync(upload.fd) == 0, fstat(upload.fd, &info) == 0 else { throw DroneTerminalError.persistenceFailed }
+        if upload.replaceTarget {
+            var existing = stat()
+            if fstatat(upload.directory.fd, upload.name, &existing, AT_SYMLINK_NOFOLLOW) == 0 {
+                guard (existing.st_mode & S_IFMT) == S_IFREG, existing.st_uid == getuid() else {
+                    throw DroneTerminalError.unauthorized
+                }
+            } else if errno != ENOENT {
+                throw DroneTerminalError.persistenceFailed
+            }
+            guard renameat(upload.directory.fd, upload.temporary, upload.directory.fd, upload.name) == 0,
+                  fsync(upload.directory.fd) == 0 else { throw DroneTerminalError.persistenceFailed }
+            return upload.directory.path + "/" + upload.name
+        }
         let original = upload.name as NSString
         for index in 0..<1024 {
             let suffix = original.pathExtension
