@@ -106,7 +106,8 @@ extension DroneStore {
         for workspace: Workspace?, usage: DroneUsageHistory = .load(), router: CommandRouter = .shared, chats: AgentChatRegistry = .shared
     ) -> [DroneSmartCandidate] {
         let project = workspace?.effectiveRootPath
-        let keys = Set([workspace?.id.uuidString.lowercased(), project.map { ($0 as NSString).lastPathComponent }]
+        let keys = Set([workspace?.id.uuidString.lowercased(), project.map { ($0 as NSString).lastPathComponent },
+                        project.map { DroneEnvironmentPolicy.workspaceUUID($0).uuidString.lowercased() }]
             .compactMap { $0 })
         let hosts = Set(worktreeRecords.filter { keys.contains($0.key) }.map(\.value.droneHostname))
         let ranks = Dictionary(rankedFleetNodes().enumerated().map { ($0.element.droneId, $0.offset) },
@@ -243,7 +244,8 @@ enum DroneRunTargets {
         guard var route = TerminalRunTargetStore.route(paneID: paneID) else { return .local }
         let isSmart = TerminalRunTargetStore.isSmart(paneID: paneID)
         if isSmart, !store.canRun(on: route.droneID) {
-            guard let choice = store.smartCandidate(for: nil, router: router) else {
+            let workspace = router.workspaceStore?.workspaces.first { $0.panes.contains(where: { $0.id == paneID }) }
+            guard let choice = store.smartCandidate(for: workspace, router: router) else {
                 return .here("No Drone is available, so commands run on this Mac for now.")
             }
             route = (choice.id, choice.name)

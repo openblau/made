@@ -181,7 +181,9 @@ final class AgentChatDroneRun: AgentChatRemote {
 
     private func openSync(_ directory: String) async throws -> DroneProjectSync {
         if let sync, syncDirectory == directory { return sync }
-        let opened = try await DroneProjectSync.open(directory: directory, id: paneID, shell: shell, environment: await environment())
+        let opened = try await DroneProjectSync.open(directory: directory, id: paneID, shell: shell, environment: await environment()) { [droneID = target.id] directory, tip in
+            try await DroneStore.shared.recordProjectSync(root: directory, tip: tip, droneID: droneID)
+        }
         sync = opened
         syncDirectory = directory
         return opened

@@ -65,6 +65,7 @@ actor DroneProjectSync {
     private let environment: [String: String]
     private let shell: DroneShell
     /// How many of the project's commits go along.
+    private let recordSync: (@Sendable (URL, String) async throws -> Void)?
     private let historyDepth: Int
     /// Merged by an `update` that then could not finish.
     private var unreported = Changes()
@@ -73,7 +74,8 @@ actor DroneProjectSync {
 
     /// The default is enough for `git log` and `git blame` without the whole past.
     static func open(
-        directory: String, id: UUID, shell: DroneShell, environment: [String: String], historyDepth: Int = 50
+        directory: String, id: UUID, shell: DroneShell, environment: [String: String], historyDepth: Int = 50,
+        recordSync: (@Sendable (URL, String) async throws -> Void)? = nil
     ) async throws -> DroneProjectSync {
         let directory = URL(fileURLWithPath: directory, isDirectory: true)
         guard let text = try? await git(["rev-parse", "--show-toplevel", "--absolute-git-dir", "--show-prefix"], in: directory, environment)
@@ -82,7 +84,7 @@ actor DroneProjectSync {
         guard lines.count >= 2, lines[0].hasPrefix("/"), lines[1].hasPrefix("/") else { throw Failure.notARepository }
         return DroneProjectSync(
             root: URL(fileURLWithPath: lines[0], isDirectory: true), gitDirectory: URL(fileURLWithPath: lines[1], isDirectory: true),
-            subfolder: lines.count > 2 ? lines[2] : "", id: id.uuidString.lowercased(), shell: shell, environment: environment, historyDepth: historyDepth
+            subfolder: lines.count > 2 ? lines[2] : "", id: id.uuidString.lowercased(), shell: shell, environment: environment, historyDepth: historyDepth, recordSync: recordSync
         )
     }
 
@@ -95,7 +97,8 @@ actor DroneProjectSync {
     }
 
     private init(
-        root: URL, gitDirectory: URL, subfolder: String, id: String, shell: DroneShell, environment: [String: String], historyDepth: Int
+        root: URL, gitDirectory: URL, subfolder: String, id: String, shell: DroneShell, environment: [String: String], historyDepth: Int,
+        recordSync: (@Sendable (URL, String) async throws -> Void)?
     ) {
         self.root = root
         self.gitDirectory = gitDirectory
@@ -103,6 +106,7 @@ actor DroneProjectSync {
         self.id = id
         self.shell = shell
         self.environment = environment
+        self.recordSync = recordSync
         self.historyDepth = historyDepth
         folder = Self.folder(for: root, id: id)
     }
@@ -144,7 +148,10 @@ actor DroneProjectSync {
     }
 
     private func push(_ files: Files, base: Snapshot?, limit: Int?, report: @escaping DroneObjectTransfer.Report) async throws {
-        if let base, base.tree == files.tree, base.parent == files.parent { return }
+        if let base, base.tree == files.tree, base.parent == files.parent {
+            try await recordSync?(root, base.commit)
+            return
+        }
         let snapshot = try await takeSnapshot(of: files)
         let (objects, commits) = try await missingObjects(for: snapshot, base: base)
         let batches = DroneObjectTransfer.batches(objects)
@@ -161,6 +168,7 @@ actor DroneProjectSync {
             timeout: Self.transferTimeout
         )
         guard answer.hasSuffix("ok \(snapshot.commit)") else { throw Failure.copyFailed(String(answer.suffix(300))) }
+        try await recordSync?(root, snapshot.commit)
     }
 
     /// What the copy needs for `snapshot` and does not have, and the commits

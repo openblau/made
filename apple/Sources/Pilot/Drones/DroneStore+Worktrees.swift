@@ -1,6 +1,15 @@
 import Foundation
 
 extension DroneStore {
+    func recordProjectSync(root: URL, tip: String, droneID: UUID) async throws {
+        guard let drone = records.first(where: { $0.id == droneID }) else { throw DroneTransportError.disconnected }
+        let key = DroneEnvironmentPolicy.workspaceUUID(root.standardizedFileURL.path).uuidString.lowercased()
+        let record = try await worktreeRegistry.recordSync(workspaceId: key, droneHostname: drone.fleetHostname, tip: tip,
+                                                           preserveActiveJobId: true, droneId: droneID, plane: .chatSync)
+        acceptProjectSync(record)
+    }
+
+
     func worktreeRecord(for workspaceId: String) async throws -> DroneWorktreeRecord? {
         try await worktreeRegistry.record(for: workspaceId)
     }

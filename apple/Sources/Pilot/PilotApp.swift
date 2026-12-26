@@ -598,6 +598,7 @@ final class PilotApp {
         let activeDroneStore = droneStore
         activeDroneStore.start()
         if !isIsolated {
+            CommandRouter.shared.workspaceStore = store
             do { try CommandRouter.shared.start() } catch {
                 Logger(subsystem: "app.blau.pilot", category: "drones")
                     .error("Command routing could not start: \(error.localizedDescription, privacy: .public)")

@@ -39,6 +39,7 @@ final class DroneStore {
     @ObservationIgnored private var benchmarkTasks: [UUID: (token: UUID, task: Task<DroneThroughputBenchmarkResult, Error>)] = [:]
     private(set) var benchmarks: [UUID: DroneThroughputBenchmarkResult] = [:]
     private(set) var worktreeRecords: [String: DroneWorktreeRecord] = [:]
+    func acceptProjectSync(_ record: DroneWorktreeRecord) { worktreeRecords[record.workspaceId] = record }
     private(set) var worktreeRecoveryError: String?
     private(set) var queuedWork: [DroneFleetQueuedItem] = []
     private(set) var availableHarvests: [String: DroneHarvestArtifact] = [:]
@@ -664,7 +665,7 @@ extension DroneStore {
 
         switch plan {
         case .upToDate(let wsId, let tip, let baseRef):
-            let updatedRecord = try await worktreeRegistry.recordSync(workspaceId: wsId, droneHostname: droneHostname, tip: tip)
+            let updatedRecord = try await worktreeRegistry.recordSync(workspaceId: wsId, droneHostname: droneHostname, tip: tip, droneId: droneID, plane: .bundle)
             worktreeRecords[wsId] = updatedRecord
             clearUnharvestedArtifacts(forWorkspace: wsId)
             supervisors[droneID]?.recordDiagnostic("toolSync up-to-date \(wsId) @ \(String(tip.prefix(12)))")
@@ -691,7 +692,7 @@ extension DroneStore {
             }
             try await syncExecutor.recordAckedSync(repoURL: repoURL, workspaceId: workspaceId, tip: syncResult.tip)
             let updatedRecord = try await worktreeRegistry.recordSync(
-                workspaceId: workspaceId, droneHostname: droneHostname, tip: syncResult.tip
+                workspaceId: workspaceId, droneHostname: droneHostname, tip: syncResult.tip, droneId: droneID, plane: .bundle
             )
             worktreeRecords[workspaceId] = updatedRecord
             clearUnharvestedArtifacts(forWorkspace: workspaceId)
@@ -1452,7 +1453,7 @@ extension DroneStore {
         worktreeRecoveryError = nil
         activeWorkspaceByJobID.removeAll()
         for record in recovered.values {
-            if let activeJobId = record.activeJobId {
+            for activeJobId in record.jobs {
                 activeWorkspaceByJobID[activeJobId] = record.workspaceId
             }
         }

@@ -98,6 +98,7 @@ final class CommandRouter {
     private nonisolated static let maximumFrameBytes = 65_536
     private static let maximumConnections = 64
 
+    weak var workspaceStore: WorkspaceStore?
     static let shared = CommandRouter { DroneRunTargets.decide(paneID: $0) }
 
     let folder: URL
@@ -379,7 +380,9 @@ final class CommandRouter {
         let digest = Array(SHA256.hash(data: Data(key.utf8)))
         let id = digest.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
         // Git commands run here, so the copy needs no history beyond HEAD.
-        let sync = try await DroneProjectSync.open(directory: root, id: id, shell: shell, environment: environment, historyDepth: 1)
+        let sync = try await DroneProjectSync.open(directory: root, id: id, shell: shell, environment: environment, historyDepth: 1) { [droneID = target.id] directory, tip in
+            try await DroneStore.shared.recordProjectSync(root: directory, tip: tip, droneID: droneID)
+        }
         if let existing = copies[key] { return existing }
         let name = target.name
         let copy = DroneProjectCopy(sync: sync, shell: shell, root: root) { progress in

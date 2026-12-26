@@ -156,7 +156,10 @@ actor DroneWorktreeRegistry {
     @discardableResult
     func loadRecoveryMap() throws -> [String: DroneWorktreeRecord] {
         let loaded = try readSnapshotFromDisk()
-        records = loaded.worktrees
+        let cutoff = now().addingTimeInterval(-30 * 24 * 60 * 60)
+        let retained = loaded.worktrees.filter { !$0.value.jobs.isEmpty || $0.value.updatedAt >= cutoff }
+        if retained.count != loaded.worktrees.count { try persistAtomically(retained) }
+        records = retained
         isLoaded = true
         return records
     }
@@ -201,7 +204,7 @@ actor DroneWorktreeRegistry {
         workspaceId: String,
         droneHostname: String,
         tip: String,
-        preserveActiveJobId: Bool = false
+        preserveActiveJobId: Bool = false, droneId: UUID? = nil, plane: DroneWorktreeRecord.Plane? = nil
     ) throws -> DroneWorktreeRecord {
         try loadIfNeeded()
         let existing = records[workspaceId]
@@ -209,8 +212,8 @@ actor DroneWorktreeRegistry {
             workspaceId: workspaceId,
             droneHostname: droneHostname,
             lastSyncedTip: tip,
-            activeJobId: preserveActiveJobId ? existing?.activeJobId : nil,
-            updatedAt: now()
+            updatedAt: now(), droneId: droneId ?? (existing?.droneHostname == droneHostname ? existing?.droneId : nil),
+            activeJobIds: preserveActiveJobId ? existing?.jobs : nil, plane: plane ?? existing?.plane
         )
         try record.validate()
 
@@ -248,8 +251,8 @@ actor DroneWorktreeRegistry {
             workspaceId: workspaceId,
             droneHostname: resolvedHostname,
             lastSyncedTip: resolvedTip,
-            activeJobId: jobId,
-            updatedAt: now()
+            updatedAt: now(), droneId: existing?.droneId,
+            activeJobIds: (existing?.jobs.filter { $0 != jobId } ?? []) + [jobId], plane: existing?.plane
         )
         try record.validate()
 
@@ -281,7 +284,7 @@ actor DroneWorktreeRegistry {
         guard let existing = records[workspaceId] else {
             throw DroneWorktreeRegistryError.workspaceNotFound(workspaceId)
         }
-        if let jobId, let currentActive = existing.activeJobId, currentActive != jobId {
+        if let jobId, let currentActive = existing.activeJobId, !existing.jobs.contains(jobId) {
             throw DroneWorktreeRegistryError.mismatchedJobId(
                 expected: currentActive,
                 actual: jobId
@@ -292,8 +295,8 @@ actor DroneWorktreeRegistry {
             workspaceId: existing.workspaceId,
             droneHostname: existing.droneHostname,
             lastSyncedTip: existing.lastSyncedTip,
-            activeJobId: nil,
-            updatedAt: now()
+            updatedAt: now(), droneId: existing.droneId,
+            activeJobIds: jobId.map { finished in existing.jobs.filter { $0 != finished } }, plane: existing.plane
         )
         try updated.validate()
 
@@ -329,7 +332,7 @@ actor DroneWorktreeRegistry {
         }
         let droneSummaries = grouped.keys.sorted().map { hostname -> DroneFleetWorktreeStatusSummary.DroneSummary in
             let entries = grouped[hostname] ?? []
-            let activeIds = entries.compactMap(\.activeJobId).sorted()
+            let activeIds = entries.flatMap(\.jobs).sorted()
             let workspaceIds = entries.map(\.workspaceId).sorted()
             let latestUpdate = entries.map(\.updatedAt).max()
             return DroneFleetWorktreeStatusSummary.DroneSummary(
@@ -341,7 +344,7 @@ actor DroneWorktreeRegistry {
                 lastUpdatedAt: latestUpdate
             )
         }
-        let totalActiveJobs = sorted.reduce(0) { $0 + ($1.activeJobId == nil ? 0 : 1) }
+        let totalActiveJobs = sorted.reduce(0) { $0 + $1.jobs.count }
         return DroneFleetWorktreeStatusSummary(
             generatedAt: now(),
             totalWorktrees: sorted.count,

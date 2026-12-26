@@ -64,7 +64,12 @@ struct DroneFleetNodeSnapshot: Codable, Equatable, Sendable {
     var availableSlots: Int {
         guard status != .draining else { return 0 }
         guard let telemetry else { return status == .idle && activeJobId == nil ? 1 : 0 }
-        guard telemetry.thermalState < 3, (telemetry.workspaceFreeBytes ?? UInt64.max) >= 256 * 1024 * 1024 else { return 0 }
+        let minimumDisk: UInt64 = 2 * 1024 * 1024 * 1024
+        guard telemetry.thermalState < 2,
+              (telemetry.workspaceFreeBytes ?? .max) >= minimumDisk,
+              (telemetry.stateFreeBytes ?? .max) >= minimumDisk,
+              (telemetry.availableMemoryBytes ?? .max) >= 256 * 1024 * 1024,
+              (telemetry.memoryFraction ?? 0) < 0.95 else { return 0 }
         return max(0, telemetry.maxAgentSlots - max(telemetry.activeJobs, telemetry.activeAgentJobs) - (reservedWorkspaces?.count ?? 0))
     }
 
