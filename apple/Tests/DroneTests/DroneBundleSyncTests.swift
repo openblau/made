@@ -7,6 +7,26 @@ import Testing
 struct DroneBundleSyncTests {
     // MARK: - Smoke #2: Full Bundle Sync
 
+    @Test func nativeCompressionRejectsTruncatedFramesAndBoundsDecodedOutput() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let encoded = root.appendingPathComponent("encoded")
+        let decoded = root.appendingPathComponent("decoded")
+        let data = Data(repeating: 17, count: 2 * 1024 * 1024)
+        try DroneBundleLZFSE.transform(data, writingTo: encoded, encode: true, maximumBytes: data.count)
+        let wire = try Data(contentsOf: encoded)
+        #expect(throws: DroneGitBundleSyncError.self) {
+            try DroneBundleLZFSE.transform(wire.dropLast(), writingTo: decoded, encode: false, maximumBytes: data.count)
+        }
+        #expect(throws: DroneGitBundleSyncError.self) {
+            try DroneBundleLZFSE.transform(wire, writingTo: decoded, encode: false, maximumBytes: data.count - 1)
+        }
+        #expect(!FileManager.default.fileExists(atPath: decoded.path))
+        try DroneBundleLZFSE.transform(wire, writingTo: decoded, encode: false, maximumBytes: data.count)
+        #expect(try Data(contentsOf: decoded) == data)
+    }
+
     @Test func workspaceAccessBlocksOnlyConflictingSyncUntilRelease() throws {
         let gate = DroneMachineStateGate(maximumOperations: 5)
         let workspace = UUID().uuidString

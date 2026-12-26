@@ -1173,6 +1173,7 @@ enum DroneToolValidation {
     }
 
     static func validate(harvestArtifact artifact: DroneHarvestArtifact) throws {
+        guard artifact.compression != .lzfse else { throw DroneProtocolError.malformedMessage }
         try validate(workspaceId: artifact.workspaceId)
         guard (1 ... 128).contains(artifact.jobId.utf8.count),
               !artifact.jobId.utf8.contains(0),
