@@ -21,6 +21,7 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Shared/DroneTransportRoute.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneSessionMessages.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneOSCProtocol.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneProgramResume.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneTerminal.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneProcessSupport.swift" \
   "$APPLE_ROOT/Sources/Shared/DronePTY.swift" \

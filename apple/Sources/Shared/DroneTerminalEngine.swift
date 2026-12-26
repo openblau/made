@@ -48,6 +48,8 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         var record: Record
         var buffer: DroneTerminalOutputBuffer
         var statuses = DroneOSCInterceptor()
+        var resumeVerifier: DroneProgramResumeVerifier?
+        var resumeRegistration: DronePTYProgramResume?
         var pendingStatus: Task<Void, Never>?
         var vtTracker: DroneVTScreenTracker
         let outputTap: (any DronePTYOutputTap)?
@@ -101,6 +103,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
     private let catalogWriter: DroneTerminalCatalogWriter
     typealias StatusSink = @Sendable (DroneSessionID, UUID, UUID, DroneProgramStatusSnapshot) async -> Void
     private var statusSink: StatusSink?
+    private let resumeHooks: DroneProgramResumeHooks?
     private let scrubStatusText: @Sendable (String) -> String
     private let outputTapFactory: DronePTYOutputTapFactory?
     /// Catalogs recovery moved aside instead of loading; nonzero is unhealthy storage.
@@ -121,6 +124,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         tmuxSocketName: String = "blau-drone",
         shellExecutable: String? = nil,
         configuration: DroneTerminalConfiguration = DroneTerminalConfiguration(),
+        resumeHooks: DroneProgramResumeHooks? = nil,
         scrubStatusText: @escaping @Sendable (String) -> String = { $0 },
         releaseDirectory: URL? = nil,
         outputTransformFactory: DroneTerminalOutputTransformFactory? = nil,
@@ -152,6 +156,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         self.configuration = configuration
         self.releaseDirectory = releaseDirectory
         self.workspaces = workspaces.mapValues { $0.standardizedFileURL.resolvingSymlinksInPath() }
+        self.resumeHooks = resumeHooks
         self.scrubStatusText = scrubStatusText
         self.outputTapFactory = Self.composeTapFactory(
             transformFactory: outputTransformFactory,
@@ -268,6 +273,11 @@ actor DroneTerminalEngine: DroneTerminalServicing {
             recovered: false,
             outputTap: outputTapFactory?(sessionID)
         )
+        if backendMode == .rawPTY, localLaunch == nil, let resumeHooks, let verifier = DroneProgramResumeVerifier() {
+            session.resumeVerifier = verifier
+            session.resumeRegistration = DronePTYProgramResume(session: sessionID, token: verifier.token, hooks: resumeHooks)
+            environment["OSC7577_TOKEN"] = verifier.token
+        }
         sessions[sessionID] = session
         creates.append(CreateRecord(
             key: idempotencyKey,
@@ -707,6 +717,8 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         session.pty = nil
         session.attachment = nil
         session.record.closedAt = Date()
+        session.resumeVerifier = nil
+        session.resumeRegistration = nil
         wakeOutputWaiters(for: sessionID)
         if !session.isSimulated {
             let environment = terminalEnvironment(requested: session.record.environment)
@@ -847,6 +859,8 @@ actor DroneTerminalEngine: DroneTerminalServicing {
                 session.pty = nil
             }
             session.attachment = nil
+            session.resumeVerifier = nil
+            session.resumeRegistration = nil
             wakeOutputWaiters(for: session.record.sessionID)
         }
         // Persist terminals.json atomically BEFORE tearing down process groups.
@@ -1016,7 +1030,13 @@ private extension DroneTerminalEngine {
             scheduleIdleCompaction(for: session)
         }
         let previous = session.statuses.revision
-        let replies = session.statuses.consume(data, scrub: scrubStatusText)
+        let replies = session.statuses.consume(data, resume: { body in
+            guard let hooks = resumeHooks, session.resumeRegistration != nil else { return }
+            let now = Int64(Date().timeIntervalSince1970)
+            if let decision = session.resumeVerifier?.inspect(body, now: now, ownerForPID: { hooks.owner($0, source.childPID) }), decision != .ignored {
+                hooks.report(decision, sessionID, session.record.pairingID)
+            }
+        }, scrub: scrubStatusText)
         for _ in 0..<replies { try? source.write(DroneOSCInterceptor.reply) }
         publishStatus(session, previous: previous)
         let display = session.statuses.displayBytes(data)
@@ -1083,6 +1103,8 @@ private extension DroneTerminalEngine {
         try? session.buffer.append(data: Data(), isFinal: true)
         session.record.cursor = session.buffer.endCursor
         session.record.exited = true
+        session.resumeVerifier = nil
+        session.resumeRegistration = nil
         session.pty?.close()
         session.pty = nil
         session.streamTask = nil
