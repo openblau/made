@@ -162,9 +162,6 @@ final class DroneDaemon {
     }
 
     private static func activateControlSocket(paths: DronePaths) throws -> Int32 {
-        var info = stat()
-        guard lstat(paths.controlSocket.path, &info) == 0, info.st_uid == getuid(), info.st_mode & S_IFMT == S_IFSOCK,
-              info.st_mode & 0o077 == 0 else { throw DroneWorkerError.unsafeFile }
         return try withUnsafeTemporaryAllocation(of: UnsafeMutablePointer<Int32>.self, capacity: 1) { storage in
             var count = 0
             guard let slots = storage.baseAddress, launch_activate_socket("DroneControl", slots, &count) == 0 else { throw DroneWorkerError.launchdUnavailable }
@@ -175,7 +172,12 @@ final class DroneDaemon {
                 throw DroneWorkerError.invalidInstallation
             }
             let fd = descriptors[0]
-            _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+            var info = stat()
+            guard lstat(paths.controlSocket.path, &info) == 0, info.st_uid == getuid(), info.st_mode & S_IFMT == S_IFSOCK,
+                  info.st_mode & 0o077 == 0, listen(fd, 64) == 0, fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 else {
+                _ = Darwin.close(fd)
+                throw DroneWorkerError.unsafeFile
+            }
             return fd
         }
     }
@@ -391,16 +393,8 @@ final class DroneDaemon {
                         status.benchmarkSummary = await workerService.benchmarkSummary()
                     }
                 }
-                if request.command != "controllers", let bootstrapRecord = try? DroneBootstrapRecord.load(from: paths.bootstrapManifest) {
-                    status.bootstrapState = bootstrapRecord.controlBootstrapState(
-                        brewfileCheckPassed: bootstrapRecord.isBootstrapped
-                    )
-                }
-                if request.command != "controllers", let references = try? secretStore.listSecretReferenceMetadata() {
-                    status.secretReferenceCount = references.count
-                    if includeSecretReferences {
-                        status.secretReferences = references
-                    }
+                if request.command != "controllers" {
+                    Self.addBootstrapAndSecretStatus(to: &status, paths: paths, secretStore: secretStore, includeReferences: includeSecretReferences)
                 }
                 await Self.publishControlChange(request, bus: eventBus)
                 if let requestID {
@@ -416,6 +410,17 @@ final class DroneDaemon {
                     }
                 }
             }
+        }
+    }
+
+    private static func addBootstrapAndSecretStatus(to status: inout DroneControlResponse, paths: DronePaths,
+                                                    secretStore: DroneKeychainSecretStore, includeReferences: Bool) {
+        if let record = try? DroneBootstrapRecord.load(from: paths.bootstrapManifest) {
+            status.bootstrapState = record.controlBootstrapState(brewfileCheckPassed: record.isBootstrapped)
+        }
+        if let references = try? secretStore.listSecretReferenceMetadata() {
+            status.secretReferenceCount = references.count
+            if includeReferences { status.secretReferences = references }
         }
     }
 
