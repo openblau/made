@@ -1,6 +1,26 @@
 import Compression
 import Foundation
 
+struct DroneSessionID: Codable, Hashable, Sendable {
+    let rawValue: UUID
+
+    init(rawValue: UUID = UUID()) {
+        self.rawValue = rawValue
+    }
+}
+
+struct DroneJobID: Codable, Hashable, Sendable {
+    let rawValue: UUID
+
+    init(rawValue: UUID = UUID()) {
+        self.rawValue = rawValue
+    }
+}
+
+enum DroneWorkspaceIDs {
+    static let `default` = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+}
+
 // Message bodies for byte streams, session controls, and in-band tool-lease brokering (`leases.v1`).
 
 struct DroneActivityBody: Codable, Equatable, Sendable {
@@ -554,16 +574,18 @@ struct DroneFleetTelemetry: Codable, Equatable, Sendable {
 struct DroneHeartbeatBody: Codable, Equatable, Sendable {
     let status: DroneMachineStatus
     let activeJobId: String?
+    var restarting: Bool?
     var telemetry: DroneFleetTelemetry?
 
     enum CodingKeys: String, CodingKey {
-        case status, telemetry
+        case status, telemetry, restarting
         case activeJobId = "active_job_id"
     }
 
-    init(status: DroneMachineStatus, activeJobId: String? = nil, telemetry: DroneFleetTelemetry? = nil) {
+    init(status: DroneMachineStatus, activeJobId: String? = nil, telemetry: DroneFleetTelemetry? = nil, restarting: Bool? = nil) {
         self.telemetry = telemetry
         self.status = status
+        self.restarting = restarting
         self.activeJobId = activeJobId
     }
 
@@ -698,9 +720,13 @@ extension DroneProtocolCodec {
                 guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_LZFSE) == COMPRESSION_STATUS_OK else { throw DroneProtocolError.malformedMessage }
                 defer { compression_stream_destroy(&stream) }
                 stream.src_ptr = src
-                stream.src_size = source.count
+                stream.src_size = source.count - 4
                 stream.dst_ptr = dst
                 stream.dst_size = target.count
+                // Feed the end marker separately. The framework can otherwise consume trailing input on END.
+                guard compression_stream_process(&stream, 0) == COMPRESSION_STATUS_OK, stream.src_size == 0 else { throw DroneProtocolError.malformedMessage }
+                stream.src_ptr = src.advanced(by: source.count - 4)
+                stream.src_size = 4
                 guard compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue)) == COMPRESSION_STATUS_END,
                       stream.src_size == 0, stream.dst_size == 1 else { throw DroneProtocolError.malformedMessage }
             }
