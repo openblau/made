@@ -533,7 +533,7 @@ final class DroneStore {
                                 guard event.topic == "machine.changed", let data = event.payload,
                                       let message = try? JSONDecoder().decode([String: String].self, from: data),
                                       let name = message["status"], let status = DroneMachineStatus(rawValue: name) else { continue }
-                                handleMachineHeartbeat(id: id, heartbeat: DroneHeartbeatBody(status: status, activeJobId: activeJobIDs[id]), at: date())
+                                handleMachineHeartbeat(id: id, heartbeat: DroneHeartbeatBody(status: status, activeJobId: status == .idle ? nil : activeJobIDs[id]), at: date())
                             }
                         } catch { return }
                     }

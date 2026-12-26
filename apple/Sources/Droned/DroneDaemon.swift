@@ -384,7 +384,8 @@ final class DroneDaemon {
             let match = try await worker.localTarget(target)
             return .object(["id": .string(match.id), "kind": .string(match.kind.rawValue), "label": match.label.map(DroneJSON.string) ?? .null])
         }
-        if method == "target.label", let label = params["label"]?.text {
+        if method == "target.label" {
+            guard let label = params["label"]?.text else { throw DroneWorkerError.invalidArguments }
             return .string(try await worker.labelTarget(target, label: label).id)
         }
         if method == "job.wait" { return try await worker.waitLocalJob(selector: target) }
