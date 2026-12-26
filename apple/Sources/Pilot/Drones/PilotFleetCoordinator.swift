@@ -11,6 +11,7 @@ final class PilotFleetCoordinator {
         let patterns: [String]
         var droneID: UUID?
         var status = "queued"
+        var errorCode: String?
         var exitCode: Int32?
         var output = Data()
         var artifact: DroneHarvestArtifact?
@@ -33,6 +34,7 @@ final class PilotFleetCoordinator {
         func describe() -> DroneJSON {
             .object(["id": .string(id.uuidString.lowercased()), "status": .string(status), "workspace": .string(workspace),
                      "drone": droneID.map { .string($0.uuidString.lowercased()) } ?? .null,
+                     "error_code": errorCode.map(DroneJSON.string) ?? .null,
                      "exit_code": exitCode.map { .integer(Int64($0)) } ?? .null, "harvest_ready": .bool(artifact != nil)])
         }
     }
@@ -44,7 +46,7 @@ final class PilotFleetCoordinator {
 
     init(store: DroneStore) { self.store = store }
 
-    func start(directory: URL = DronePaths.pilotFleetDirectory) throws {
+    func start(directory: URL = DroneControlV2.pilotFleetDirectory) throws {
         guard server == nil else { return }
         let listener = PilotFleetControlServer(directory: directory) { [weak self] method, fields in
             guard let self else { throw CancellationError() }
@@ -175,7 +177,10 @@ final class PilotFleetCoordinator {
                 job.exitCode = completed.exitCode
                 job.artifact = completed.harvestArtifact
                 finish(job, status: completed.status == .succeeded ? "done" : completed.status == .cancelled ? "cancelled" : "failed")
-            } catch { finish(job, status: Task.isCancelled ? "cancelled" : "failed") }
+            } catch {
+                job.errorCode = Self.errorCode(error)
+                finish(job, status: Task.isCancelled ? "cancelled" : "failed")
+            }
         }
     }
 
@@ -232,6 +237,19 @@ final class PilotFleetCoordinator {
             throw failure("invalid_params", "Expected an array of strings")
         }
         return values.compactMap(\.text)
+    }
+
+    private static func errorCode(_ error: any Error) -> String {
+        switch error {
+        case DroneRemoteTerminalError.remote(let code), DroneToolClientError.remote(let code, _, _),
+             DroneFleetOffloadError.syncFailed(let code, _, _): return code
+        case let error as DroneProtocolError: return String(describing: error)
+        case let error as DroneTransportError: return String(describing: error)
+        case DroneGitBundleSyncError.zstdUnavailable: return "zstd_unavailable"
+        case DroneGitBundleSyncError.gitCommandFailed: return "git_command_failed"
+        case let error as DroneGitBundleSyncError: return error.wireErrorCode ?? "git_bundle_failed"
+        default: return String(describing: type(of: error))
+        }
     }
 
     private static func failure(_ code: String, _ message: String) -> DroneControlErrorEnvelope {

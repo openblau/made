@@ -200,10 +200,6 @@ struct DronePaths: Sendable {
     var listenPort: UInt16?
     var displayName: String?
 
-    static var pilotFleetDirectory: URL {
-        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".pilot", isDirectory: true)
-    }
-
     init(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         workspaceOverride: URL? = nil,
