@@ -20,8 +20,8 @@ actor DroneWorkerService {
     private let requireSyncBeforeCreate: Bool
     private let benchmarkCacheURL: URL?
 
-    private var listenerReady = false
-    private(set) var listeningPort: UInt16?
+    var listenerReady = false
+    var listeningPort: UInt16?
     private var lastHealthProbe: (time: ContinuousClock.Instant, paired: Bool)?
     var storageHealthy: Bool
     var stopping = false
@@ -106,6 +106,8 @@ actor DroneWorkerService {
             resolvedPairingStore = pairingStore ?? DronePairingStore(role: .worker)
             resolvedTransport = transport ?? DroneLANTransport(role: .worker)
         }
+        resolvedTransport.requiresTailnet = { DevicePolicy.load(.drone).requirements.contains("require_tailnet_only") }
+        resolvedTransport.permitsEnrollment = { DevicePolicy.load(.drone).allows("allow_auto_enroll") }
         self.transport = resolvedTransport
         self.pairingStore = resolvedPairingStore
         healthProbeDirectory = stateDirectory
@@ -298,6 +300,9 @@ actor DroneWorkerService {
         guard !stopping, !revokedControllers.contains(controllerID), isPinnedController(controllerID),
               workspaces.contains(workspaceID: workspaceID), requested.isSubset(of: permissionCeiling)
         else { throw DroneProtocolError.unauthorized }
+        let policy = DevicePolicy.load(.drone)
+        guard permittedController(controllerID, policy: policy), requested.isSubset(of: Self.managedPermissions(policy)) else { throw DroneProtocolError.unauthorized }
+        let lifetime = min(lifetime, policy.maxToolLeaseSeconds.map(Double.init) ?? lifetime)
         let lease = try toolLeases.issue(
             controllerID: controllerID, workspaceID: workspaceID,
             permissions: requested, lifetime: lifetime, now: Date().timeIntervalSince1970
@@ -539,16 +544,30 @@ actor DroneWorkerService {
 
     func setOnListening(_ handler: @escaping @Sendable (UInt16) -> Void) { onListening = handler }
 
+    private var policySweep: Task<Void, Never>?
+    var appliedListenerPolicy: [Bool]?
+    var effectiveDevicePolicy = DevicePolicy()
+    var lastPolicyDigest: String?
+
     func start(port: UInt16 = 0, bonjourInstanceID: String, bonjourMetadata: DroneBonjourMetadata = .empty) {
         guard !stopping else { return }
         listenerReady = false; listeningPort = nil
         transport.onEvent = { [weak self] event in Task { await self?.handle(event) } }
-        transport.startListening(port: port, bonjourInstanceID: bonjourInstanceID, bonjourMetadata: bonjourMetadata)
+        applyDevicePolicy(port: port, instance: bonjourInstanceID, metadata: bonjourMetadata)
+        policySweep?.cancel()
+        policySweep = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .seconds(60)) } catch { return }
+                await self?.applyDevicePolicy(port: port, instance: bonjourInstanceID, metadata: bonjourMetadata)
+            }
+        }
         startMachineHeartbeatLoop()
     }
 
     func stop() async {
         stopping = true
+        policySweep?.cancel()
+        policySweep = nil
         listenerReady = false
         machineHeartbeatTask?.cancel()
         machineHeartbeatTask = nil
@@ -588,6 +607,7 @@ actor DroneWorkerService {
     }
 
     private func resolvePairing(requestID: UUID, approved: Bool, grants: DroneControllerPermissions?) {
+        let approved = approved && DevicePolicy.load(.drone).allows("allow_pairing")
         guard let controller = approvals.resolve(id: requestID, accepting: approved, grants: grants) else { return }
         if approved { revokedControllers.remove(controller) }
         onAudit?(approved ? "pairing.approved" : "pairing.rejected")
@@ -637,7 +657,7 @@ private extension DroneWorkerService {
             listenerReady = true; listeningPort = port; onListening?(port)
         case .connecting: break
         case .connected(let id, let peerID, let hello):
-            guard !stopping, !revokedControllers.contains(peerID.rawValue) else { transport.disconnect(id); return }
+            guard !stopping, !revokedControllers.contains(peerID.rawValue), permittedController(peerID.rawValue, policy: DevicePolicy.load(.drone)) else { transport.disconnect(id); return }
             pairings[id] = peerID.rawValue; lastHealthProbe = nil
             negotiatedCapabilities[id] = Set(hello.capabilities).intersection(DroneProtocol.supportedCapabilities)
             if let pairing = approvals.approved[id.rawValue], pairing.controllerID == peerID.rawValue {
@@ -654,7 +674,12 @@ private extension DroneWorkerService {
                 }
             }
             sendMachineHeartbeat(on: id)
-        case .pairingRequired(let request): approvals.pending[request.id] = request
+        case .pairingRequired(let request):
+            if DevicePolicy.load(.drone).allows("allow_pairing") {
+                approvals.pending[request.id] = request
+            } else {
+                transport.resolvePairing(requestID: request.id, approved: false)
+            }
         case .envelope(let id, _, let envelope): Task { await self.handle(envelope, connectionID: id) }
         case .disconnected(let id, _):
             approvals.remove(id: id.rawValue)
@@ -678,6 +703,7 @@ private extension DroneWorkerService {
         guard !stopping, let pairingID = pairings[connectionID], !revokedControllers.contains(pairingID) else { return }
         do {
             if envelope.kind == .heartbeat { return }
+            try enforceControlPolicy(envelope, controller: pairingID, connection: connectionID)
             if envelope.kind == .benchmarkProbe {
                 try await send(try await benchmarkResponder.handleEnvelope(envelope), on: connectionID); return
             }
@@ -713,6 +739,7 @@ private extension DroneWorkerService {
                 return
             }
             if await pipes.owns(envelope) {
+                guard effectiveDevicePolicy.allows("allow_pipes") else { throw DroneProtocolError.unauthorized }
                 try await handlePipe(envelope, connectionID: connectionID, pairingID: pairingID)
                 return
             }
@@ -1377,7 +1404,7 @@ private extension DroneWorkerService {
     }
 
     func require(_ permission: DroneControllerPermissions, controllerID: UUID) throws {
-        guard controllerGrants[controllerID]?.contains(permission) == true else {
+        guard controllerGrants[controllerID]?.contains(permission) == true, Self.managedPermissions(effectiveDevicePolicy).contains(permission) else {
             onAudit?("authorization.failed"); throw DroneProtocolError.unauthorized
         }
     }

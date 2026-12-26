@@ -120,7 +120,7 @@ enum DroneHandshake {
             }
         }
         let negotiatedCapabilities = commonCapabilities.sorted()
-        let negotiatedHello = DroneHello(
+        var negotiatedHello = DroneHello(
             supportedVersions: responseHello.supportedVersions,
             capabilities: negotiatedCapabilities,
             selectedVersion: responseHello.selectedVersion,
@@ -129,6 +129,8 @@ enum DroneHandshake {
             hardwareModel: hello.hardwareModel,
             processor: hello.processor
         )
+        negotiatedHello.managedBy = hello.managedBy
+        negotiatedHello.policyDigest = hello.policyDigest
         let responded = try responder.respond(
             payload: DroneProtocolCodec.encodeHello(negotiatedHello)
         )

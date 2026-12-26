@@ -2,6 +2,14 @@ import Darwin
 import Foundation
 import Network
 
+struct DroneConnectionID: Hashable, Sendable {
+    let rawValue: UUID
+
+    init(rawValue: UUID = UUID()) {
+        self.rawValue = rawValue
+    }
+}
+
 enum DroneTransportDefaults {
     static let defaultListenPort: UInt16 = 9_443
     static let defaultConnectTimeout: TimeInterval = 5

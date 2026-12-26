@@ -86,6 +86,7 @@ struct DroneCLI {
            drone untrust <controller-uuid>
            drone trusted
            drone secrets <add <name> [value] | list | remove <name> | verify [name]>
+           drone policy [check] [--json]
            drone doctor [--skip-brew-check | --brewfile <path>]
            drone doctor --bench [--local | --host <host> [--port <port>]] [--bytes <n>]
            drone <drain|resume|uninstall|start|stop|restart|status|pairings|controllers|version>
@@ -150,6 +151,24 @@ struct DroneCLI {
         case "secrets":
             let secretsCommand = try parseUsage { try DroneSecretsCommand.parse(tail) }
             try runSecretsCommand(secretsCommand)
+        case "policy":
+            let options = tail.first == "check" ? Array(tail.dropFirst()) : tail
+            guard options.isEmpty || options == ["--json"] else { throw DroneCLIUsageError.unexpectedArguments }
+            let policy = DevicePolicy.load(.drone)
+            if options == ["--json"] {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+                encoder.keyEncodingStrategy = .convertToSnakeCase
+                print(String(decoding: try encoder.encode(policy), as: UTF8.self))
+            } else {
+                for store in policy.stores { print("\(store.health.rawValue)  \(store.source) (\(store.scope))") }
+                for (key, feature) in policy.features.sorted(by: { $0.key < $1.key }) {
+                    let detail = feature.allowed ? "allowed" : "locked by " + feature.lockedBy.joined(separator: ", ")
+                    print("\(key)  \(detail)")
+                }
+                if !policy.managedBy.isEmpty { print("Managed by " + policy.managedBy.joined(separator: ", ")) }
+            }
+            if policy.isUntrusted { throw DroneCLIError("Device policy is untrusted", exitCode: 1) }
         case "doctor":
             let options = try parseUsage { try DroneDoctorOptions.parse(tail) }
             try runDoctorCommand(options: options, launchd: launchd)
@@ -252,6 +271,8 @@ struct DroneCLI {
         }
         let report = doctor(launchd: launchd, options: options)
         print(report.rendered)
+        let policy = DevicePolicy.load(.drone)
+        print("Device policy " + policy.digest + (policy.managedBy.isEmpty ? "" : " · " + policy.managedBy.joined(separator: ", ")))
         if ![.disabled, .listening, .paired].contains(report.state) { exit(2) }
         if !report.healthy { exit(2) }
     }

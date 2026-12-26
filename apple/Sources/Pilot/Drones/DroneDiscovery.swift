@@ -56,7 +56,7 @@ final class DroneDiscovery {
     }
 
     func start() {
-        guard allowsNetwork, browser == nil else { return }
+        guard allowsNetwork, DevicePolicy.load(.pilot).allows("allow_bonjour"), browser == nil else { return }
         let parameters = NWParameters()
         parameters.includePeerToPeer = false
         let browser = NWBrowser(

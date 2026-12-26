@@ -14,6 +14,10 @@ struct DroneMenuView: View {
             if let response = status.response, response.executionEnabled, status.phase != .incompatible {
                 VStack(spacing: LiquidGlassMetrics.Spacing.small) {
                     counters(response)
+                    if let names = response.managedBy, !names.isEmpty {
+                        Text("Managed by " + names.joined(separator: ", "))
+                            .help(response.policyDigest ?? "")
+                    }
                     if status.approvals.isEmpty {
                         Divider()
                         DroneResourceMeters()

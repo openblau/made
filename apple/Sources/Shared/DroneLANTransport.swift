@@ -2,14 +2,6 @@ import CryptoKit
 import Foundation
 import Network
 
-struct DroneConnectionID: Hashable, Sendable {
-    let rawValue: UUID
-
-    init(rawValue: UUID = UUID()) {
-        self.rawValue = rawValue
-    }
-}
-
 enum DroneTransportFailure: Error, Equatable {
     case invalidRole
     case invalidBonjourInstance
@@ -284,6 +276,9 @@ final class DroneLANTransport: @unchecked Sendable {
         }
     }
 
+    var requiresTailnet: @Sendable () -> Bool = { false }
+    var permitsEnrollment: @Sendable () -> Bool = { true }
+
     func updateTrustedControllers(_ policies: [DroneTrustedPeerPolicy]) {
         queue.async { [weak self] in
             self?.trustedControllers = policies
@@ -302,6 +297,13 @@ final class DroneLANTransport: @unchecked Sendable {
                 type: Self.serviceType,
                 txtRecord: NWTXTRecord(effective.txtDictionary())
             )
+        }
+    }
+
+    func updatePolicyMetadata(managedBy: [String], digest: String) {
+        queue.async { [weak self] in
+            self?.advertisedHello.managedBy = Array(managedBy.prefix(4))
+            self?.advertisedHello.policyDigest = digest
         }
     }
 
@@ -789,15 +791,33 @@ final class DroneLANTransport: @unchecked Sendable {
                 state.connectDeadline = nil
                 state.connectStage = .noiseHandshake
                 self.installPathHandlersLocked(for: state)
-                do {
-                    try ready()
-                    self.scheduleHandshakeDeadline(state)
-                    self.receivePrefix(state)
-                } catch let failure as DroneTransportFailure {
-                    self.close(state, failure: failure, stage: .noiseHandshake)
-                } catch {
-                    self.close(state, failure: .authentication, stage: .noiseHandshake)
+                let start: @Sendable () -> Void = { [weak self, weak state] in
+                    guard let self, let state, !state.closed else { return }
+                    do {
+                        try ready()
+                        self.scheduleHandshakeDeadline(state)
+                        self.receivePrefix(state)
+                    } catch let failure as DroneTransportFailure {
+                        self.close(state, failure: failure, stage: .noiseHandshake)
+                    } catch {
+                        self.close(state, failure: .authentication, stage: .noiseHandshake)
+                    }
                 }
+                if self.requiresTailnet() {
+                    guard let path = state.connection.currentPath, path.usesInterfaceType(.other),
+                          let ip = DroneTransportRouteSnapshot.extractRemoteIP(from: path.remoteEndpoint ?? state.endpoint).ip,
+                          DroneTailscalePathProbe.isOverlayCandidateIP(ip), let provider = self.tailscaleHintProvider else {
+                        self.close(state, failure: .authentication)
+                        return
+                    }
+                    Self.tailscaleProbeQueue.async {
+                        let verified = provider(ip)?.matchedPeerIP == true
+                        self.queue.async {
+                            guard !state.closed else { return }
+                            if verified { start() } else { self.close(state, failure: .authentication) }
+                        }
+                    }
+                } else { start() }
             case .failed(let error):
                 let stage = self.failureStageForCurrentPhase(state, error: error)
                 if Self.shouldSkipPeerToPeerFallback(for: error) {
@@ -1159,7 +1179,7 @@ private extension DroneLANTransport {
                 )
         }
         if let initProof = candidate.enrollmentProof {
-            guard let trustedPolicy,
+            guard permitsEnrollment(), let trustedPolicy,
                   !revokedPeerIDs.contains(candidate.senderID),
                   let enrollmentKey = trustedPolicy.enrollmentKey,
                   trustedPolicy.enrollmentExpiresAt.map({ Date() < $0 }) ?? true,

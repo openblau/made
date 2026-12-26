@@ -209,6 +209,7 @@ targets:
     sources:
       - Sources/Pilot
       - Sources/DroneSupport/DroneEnvironmentPolicy.swift
+      - Sources/DroneSupport/DevicePolicyCore.swift
       - path: Brand/Icons/Pilot.icon
         type: file
         buildPhase: resources
@@ -735,6 +736,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.blau.drone
         PRODUCT_NAME: droned
+        CREATE_INFOPLIST_SECTION_IN_BINARY: true
         MARKETING_VERSION: "1.0.0"
         CURRENT_PROJECT_VERSION: 1
         GENERATE_INFOPLIST_FILE: true
@@ -762,6 +764,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.blau.drone.cli
         PRODUCT_NAME: drone
+        CREATE_INFOPLIST_SECTION_IN_BINARY: true
         MARKETING_VERSION: "1.0.0"
         CURRENT_PROJECT_VERSION: 1
         GENERATE_INFOPLIST_FILE: true

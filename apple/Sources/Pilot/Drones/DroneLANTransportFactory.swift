@@ -47,6 +47,7 @@ final class DroneLANTransportFactory: DroneTransportFactory {
             identityStore: identity,
             pairingStore: store
         )
+        self.transport.requiresTailnet = { DevicePolicy.load(.pilot).requirements.contains("require_tailnet_only") }
         let router = self.router
         self.transport.onRouteUpdate = { id, _, snapshot in
             router.deliverRouteUpdate(snapshot, for: id)
@@ -184,6 +185,14 @@ final class DroneLANTransportFactory: DroneTransportFactory {
         case .bonjour:
             normalizedHostPort = nil
         }
+
+        let policy = DevicePolicy.load(.pilot)
+        guard policy.allows("allow_remote_access"), !policy.requirements.contains("require_post_quantum"),
+              !request.requestPairing || policy.allows("allow_pairing"),
+              !request.autoEnroll || policy.allows("allow_auto_enroll"),
+              !policy.requirements.contains("require_tailnet_only") || normalizedHostPort?.addressKind.isTailscale == true,
+              normalizedHostPort != nil || policy.allows("allow_bonjour")
+        else { throw DroneTransportError.unauthorized }
 
         let peerID = DronePeerID(rawValue: request.droneID)
         let existingPin = try pairingStore.pinnedKey(for: peerID)
