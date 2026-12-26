@@ -1366,53 +1366,14 @@ extension DroneStore {
         let transferStart = ContinuousClock.now
         let route = benchmarkKey(for: droneID)
         let generation = supervisors[droneID]?.currentGeneration
-        var archiveData = Data()
-        archiveData.reserveCapacity(min(artifact.byteCount, 1_048_576))
-        var offset: UInt64 = 0
-        let maxIterations = (effectiveMaxBytes / effectiveChunkBytes) + 2
-
-        for _ in 0 ..< maxIterations {
-            try Task.checkCancellation()
-            let page = try await toolClient.read(path: artifact.archivePath, maxBytes: effectiveChunkBytes, offset: offset)
-            if page.data.isEmpty, page.truncated { throw DroneFleetOffloadError.unexpectedResponse }
-            let (newCount, overflow) = archiveData.count.addingReportingOverflow(page.data.count)
-            guard !overflow, newCount <= effectiveMaxBytes else {
-                throw DroneFleetOffloadError.harvestArchiveTooLarge(bytes: overflow ? Int.max : newCount, limit: effectiveMaxBytes)
-            }
-            archiveData.append(page.data)
-            offset += UInt64(page.data.count)
-            if !page.truncated { break }
-        }
-
-        guard archiveData.count == artifact.byteCount else {
-            throw DroneFleetOffloadError.harvestSizeMismatch(expected: artifact.byteCount, actual: archiveData.count)
-        }
-        let transferDuration = transferStart.duration(to: .now)
-        let computedSHA = DroneGitBundleSyncValidation.sha256Hex(archiveData)
-        if let expectedSHA = artifact.sha256 {
-            let normalizedExpected = expectedSHA.lowercased()
-            guard computedSHA == normalizedExpected else {
-                throw DroneFleetOffloadError.harvestChecksumMismatch(expected: normalizedExpected, actual: computedSHA)
-            }
-        }
-
-        await recordTransfer(bytes: archiveData.count, since: transferStart, for: droneID, route: route, generation: generation, duration: transferDuration)
-        let savedURL: URL?
-        if let destinationURL {
-            let canonical = destinationURL.standardizedFileURL
-            try FileManager.default.createDirectory(at: canonical.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try archiveData.write(to: canonical, options: .atomic)
-            _ = Darwin.chmod(canonical.path, 0o600)
-            savedURL = canonical
-        } else {
-            savedURL = nil
-        }
-
+        let result = try await DroneHarvestDownload.receive(artifact, client: toolClient, chunkBytes: effectiveChunkBytes, destination: destinationURL)
+        await recordTransfer(bytes: result.data.count, since: transferStart, for: droneID, route: route,
+                             generation: generation, duration: transferStart.duration(to: .now))
         availableHarvests.removeValue(forKey: artifact.jobId)
         harvestInsertionOrder.removeAll { $0 == artifact.jobId }
-        supervisors[droneID]?.recordDiagnostic("harvest fetched: \(artifact.jobId) (\(archiveData.count) bytes)")
+        supervisors[droneID]?.recordDiagnostic("harvest fetched: \(artifact.jobId) (\(result.data.count) bytes)")
         return DroneFetchedHarvest(
-            droneID: droneID, artifact: artifact, archiveData: archiveData, sha256: computedSHA, savedURL: savedURL
+            droneID: droneID, artifact: artifact, archiveData: result.data, sha256: result.digest, savedURL: result.destination
         )
     }
 
