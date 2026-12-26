@@ -52,6 +52,7 @@ SOURCES=(
   "$APPLE_ROOT/Sources/Shared/DroneProtocol.swift"
   "$APPLE_ROOT/Sources/Shared/DroneSessionMessages.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneOSCProtocol.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneProgramResume.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneToolProtocol.swift"
   "$APPLE_ROOT/Sources/Shared/DronePairing.swift"
   "$APPLE_ROOT/Sources/Shared/DroneSecureChannel.swift"

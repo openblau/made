@@ -159,10 +159,13 @@ actor DroneWorkerService {
         )
         pipes = DronePipeEngine(directory: workspace)
         let scrubbers = activeScrubbers
+        let resumeStore = try? DroneResumeRecordStore(directory: stateDirectory)
+        if resumeStore == nil { onAudit?("config_incomplete.program_resume") }
         terminals = try DroneTerminalEngine(
             workspaces: [workspaceID: workspace],
             stateDirectory: stateDirectory.appendingPathComponent("terminals", isDirectory: true),
             backendMode: DroneTerminalBackendMode.fromEnvironment(),
+            resumeHooks: resumeStore?.hooks(scrubbers: scrubbers, audit: onAudit),
             scrubStatusText: { scrubbers.snapshot().scrubber.scrubText($0) },
             releaseDirectory: paths?.current,
             outputTransformFactory: { _ in DroneTerminalSecretScrubberTransform(registry: scrubbers) }

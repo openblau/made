@@ -54,6 +54,9 @@ enum DroneProcessTable {
         var startSeconds: UInt64
         var startMicroseconds: UInt64
 
+        var parentPID: pid_t = 0
+        var terminalDevice: dev_t = -1
+
         var isZombie: Bool { status == DroneProcessTable.zombieStatus }
     }
 
@@ -78,7 +81,9 @@ enum DroneProcessTable {
             userID: info.kp_eproc.e_ucred.cr_uid,
             status: UInt32(UInt8(bitPattern: info.kp_proc.p_stat)),
             startSeconds: UInt64(start.tv_sec),
-            startMicroseconds: UInt64(start.tv_usec)
+            startMicroseconds: UInt64(start.tv_usec),
+            parentPID: info.kp_eproc.e_ppid,
+            terminalDevice: info.kp_eproc.e_tdev
         )
     }
 
