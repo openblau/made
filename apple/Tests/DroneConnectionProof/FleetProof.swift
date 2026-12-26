@@ -76,19 +76,22 @@ enum FleetProof {
         await wait { remote.port != nil }
         let relay = try LoopbackRelay(target: remote.port!)
         await wait { relay.port != nil }
-        let first = pilot.connect(peerID: workerID, host: "127.0.0.1", port: relay.port!)
+        let first = DroneConnectionID()
+        pilot.connect(peerID: workerID, host: "127.0.0.1", port: relay.port!, connectionID: first)
         await wait { local.connected.contains(first) && remote.connected.count == 1 }
         let prior = remote.connected.first!
         relay.drop()
         await wait { local.disconnectedIDs.contains(first) && remote.disconnectedIDs.contains(prior) }
-        let second = pilot.connect(peerID: workerID, host: "127.0.0.1", port: remote.port!)
+        let second = DroneConnectionID()
+        pilot.connect(peerID: workerID, host: "127.0.0.1", port: remote.port!, connectionID: second)
         await wait { local.connected.contains(second) && remote.connected.count == 1 }
         let resumed = remote.connected.first!
         precondition(worker.consumeResumedGeneration(on: resumed) == prior)
         precondition(worker.consumeResumedGeneration(on: resumed) == nil)
         pilot.disconnect(second)
         await wait { local.disconnectedIDs.contains(second) && remote.disconnectedIDs.contains(resumed) }
-        let third = pilot.connect(peerID: workerID, host: "127.0.0.1", port: remote.port!)
+        let third = DroneConnectionID()
+        pilot.connect(peerID: workerID, host: "127.0.0.1", port: remote.port!, connectionID: third)
         await wait { local.connected.contains(third) && remote.connected.count == 1 }
         precondition(worker.consumeResumedGeneration(on: remote.connected.first!) == nil)
     }
@@ -396,9 +399,9 @@ private final class LoopbackRelay: @unchecked Sendable {
 
     private func forward(_ source: NWConnection, to destination: NWConnection) {
         source.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] bytes, _, ended, error in
-            guard let bytes, !bytes.isEmpty, error == nil else { destination.cancel(); return }
+            guard let self, let bytes, !bytes.isEmpty, error == nil else { destination.cancel(); return }
             destination.send(content: bytes, completion: .contentProcessed { error in
-                if ended || error != nil { destination.cancel() } else { self?.forward(source, to: destination) }
+                if ended || error != nil { destination.cancel() } else { self.forward(source, to: destination) }
             })
         }
     }
