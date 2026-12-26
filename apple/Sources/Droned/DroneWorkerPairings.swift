@@ -1330,6 +1330,22 @@ extension DroneWorkerService {
         }
     }
 
+    func runLocalBenchmark(bytes: Int? = nil) async throws -> DroneControlBenchmarkSummary {
+        let probeBytes = bytes ?? (4 * 1_024 * 1_024)
+        let responder = benchmarkResponder
+        let result = try await DroneThroughputBenchmarker(probeByteCount: probeBytes).run(probeBytes: probeBytes) {
+            try await responder.handle($0)
+        }
+        let summary = DroneControlBenchmarkSummary(
+            latencyMs: result.latencyMs, throughputMbps: result.throughputMbps,
+            linkClass: result.linkClass.rawValue, measuredAt: result.measuredAt,
+            expiresAt: result.expiresAt, probeBytes: probeBytes
+        )
+        latestBenchmarkSummary = summary
+        if let cacheURL = benchmarkCacheURL { Self.saveBenchmarkSummary(summary, to: cacheURL) }
+        return summary
+    }
+
     func syncedWorkspaceSummaries() async -> [DroneControlSyncedWorkspace] {
         await syncEngine.syncedWorkspaces.values.sorted { $0.workspaceId < $1.workspaceId }.prefix(64)
             .map { DroneControlSyncedWorkspace(workspaceId: $0.workspaceId, tip: $0.tip, syncedAt: $0.syncedAt) }

@@ -404,22 +404,6 @@ actor DroneWorkerService {
         let snapshot = machineGate.resume(); onAudit?("machine.resumed"); broadcastMachineHeartbeat(); return snapshot
     }
 
-    func runLocalBenchmark(bytes: Int? = nil) async throws -> DroneControlBenchmarkSummary {
-        let probeBytes = bytes ?? (4 * 1_024 * 1_024)
-        let responder = benchmarkResponder
-        let result = try await DroneThroughputBenchmarker(probeByteCount: probeBytes).run(probeBytes: probeBytes) {
-            try await responder.handle($0)
-        }
-        let summary = DroneControlBenchmarkSummary(
-            latencyMs: result.latencyMs, throughputMbps: result.throughputMbps,
-            linkClass: result.linkClass.rawValue, measuredAt: result.measuredAt,
-            expiresAt: result.expiresAt, probeBytes: probeBytes
-        )
-        latestBenchmarkSummary = summary
-        if let cacheURL = benchmarkCacheURL { Self.saveBenchmarkSummary(summary, to: cacheURL) }
-        return summary
-    }
-
     func healthSnapshot(allowCachedProbe: Bool = false) async -> DroneWorkerHealthSnapshot {
         // Avoid writing a probe file and scanning Keychain every time the menu polls.
         if allowCachedProbe, let lastHealthProbe, lastHealthProbe.time.duration(to: .now) < .seconds(30) {
