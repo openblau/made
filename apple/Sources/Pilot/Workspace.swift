@@ -385,7 +385,8 @@ enum PersistentTerminalSession {
                     arguments: ["send-keys", "-t", "=\(sessionName):"] + keys,
                     timeout: .seconds(2),
                     standardOutputLimit: 1_024,
-                    standardErrorLimit: 4_096
+                    standardErrorLimit: 4_096,
+                    qualityOfService: .userInitiated
                 )
             )
             return true
@@ -406,7 +407,8 @@ enum PersistentTerminalSession {
                     arguments: ["send-keys", "-l", "-t", "=\(sessionName):", "--", text],
                     timeout: .seconds(2),
                     standardOutputLimit: 1_024,
-                    standardErrorLimit: 4_096
+                    standardErrorLimit: 4_096,
+                    qualityOfService: .userInitiated
                 )
             )
             return true
