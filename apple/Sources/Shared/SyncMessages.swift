@@ -213,6 +213,10 @@ struct SelectTab: Codable, Sendable {
 }
 
 enum SyncMessage: Codable, Sendable {
+    case interactivePrompt(CompanionInteractivePrompt)
+    case interactivePromptDismissed(UUID)
+    case droneAction(CompanionDroneAction)
+    case interactivePromptReply(id: UUID, option: Int)
     case workspaceState(WorkspaceState)
     case selectWorkspace(SelectWorkspace)
     case selectTab(SelectTab)

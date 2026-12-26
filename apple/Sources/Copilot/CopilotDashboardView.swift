@@ -15,6 +15,10 @@ struct CopilotDashboardView: View {
         _activities = ObservedObject(wrappedValue: mirror.dashboardActivities)
     }
 
+    private func sendDroneAction(_ action: CompanionDroneAction) {
+        _ = mirror.sendCommand(.droneAction(action))
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
@@ -139,6 +143,18 @@ struct CopilotDashboardView: View {
                 }
             case .drones:
                 DronesDashboardWidgetView(snapshot: mirror.dronesSnapshot)
+                if mirror.isPilotConnected, let rows = mirror.dronesSnapshot?.rows {
+                    ForEach(rows) { row in
+                        Menu(row.name) {
+                            Button(row.status == .paused ? "Resume connection" : "Pause connection") {
+                                sendDroneAction(row.status == .paused ? .resumeDrone(row.id) : .pauseDrone(row.id))
+                            }
+                            if let job = row.readyHarvestID {
+                                Button("Mark harvest seen") { sendDroneAction(.markDroneHarvestSeen(droneID: row.id, jobID: job)) }
+                            }
+                        }
+                    }
+                }
             case .runners:
                 if let snapshot = mirror.runnersSnapshot, let projection = mirror.runnersProjection {
                     RunnersDashboardActivityCard(

@@ -143,6 +143,7 @@ final class AgentChatSession {
     @ObservationIgnored private var lastStopReason: String?
     /// Recorded approvals not yet resolved (queued or being answered): the
     /// asking session by JSON-RPC id.
+    @ObservationIgnored private var companionApprovals: [JSONValue: UUID] = [:]
     @ObservationIgnored private var openApprovals: [JSONValue: String] = [:]
     @ObservationIgnored private let barriers = ACPBarrierGate()
 
@@ -594,6 +595,7 @@ final class AgentChatSession {
     private func deliver(_ request: ACPPermissionRequest, result: JSONValue, decision: Decision, autoApproved: Bool = false) {
         guard permissionQueue.contains(request), let connection else { return }
         permissionQueue.removeAll { $0.requestID == request.requestID }
+        if let id = companionApprovals.removeValue(forKey: request.requestID) { CompanionPromptCoordinator.shared.dismiss(id) }
         let generation = generation
         Task {
             do {
@@ -933,7 +935,31 @@ final class AgentChatSession {
         let name = agentName(forSession: request.sessionID)
         transcript.recordApproval(request, agentName: name, now: now())
         log(.approvalRecorded(requestID: id, agentName: name))
-        if isAutoApproveEnabled { autoApprove(request) }
+        if isAutoApproveEnabled { autoApprove(request) } else { sharePermission(request) }
+    }
+
+    private func sharePermission(_ request: ACPPermissionRequest) {
+        let labels = request.options.compactMap { option -> String? in
+            switch option.kind {
+            case .allowOnce: "Allow once"
+            case .allowAlways: "Always allow"
+            case .rejectOnce: "Reject once"
+            case .rejectAlways: "Always reject"
+            case nil: nil
+            }
+        }
+        // The tool's arguments and supplied option text can contain credentials. Publish only recognized decision labels.
+        guard labels.count == request.options.count, Set(labels).count == labels.count,
+              let prompt = CompanionInteractivePrompt(kind: .agentApproval, title: "Agent permission request",
+                    detail: request.toolKind.map { "Requested tool operation: " + $0.rawValue } ?? "Review the agent request in Pilot.", paneID: paneID, options: labels,
+                    expiresAt: Date().addingTimeInterval(300).timeIntervalSince1970) else { return }
+        companionApprovals[request.requestID] = prompt.id
+        if !CompanionPromptCoordinator.shared.present(prompt, reply: { [weak self] index in
+            guard let self, permissionQueue.contains(request), request.options.indices.contains(index),
+                  companionApprovals[request.requestID] == prompt.id else { return false }
+            answerPermission(request, optionID: request.options[index].id)
+            return true
+        }) { companionApprovals[request.requestID] = nil }
     }
 
     /// `$/cancel_request`: the agent withdrew an open request. The id must
@@ -961,6 +987,7 @@ final class AgentChatSession {
     }
 
     private func resolveApproval(_ requestID: JSONValue, _ decision: Decision, autoApproved: Bool = false) {
+        if let id = companionApprovals.removeValue(forKey: requestID) { CompanionPromptCoordinator.shared.dismiss(id) }
         guard let sessionID = openApprovals.removeValue(forKey: requestID) else { return }
         transcript.resolveApproval(requestID: requestID, sessionID: sessionID, decision: decision, autoApproved: autoApproved)
         log(.approvalResolved(requestID: requestID, decision: decision))

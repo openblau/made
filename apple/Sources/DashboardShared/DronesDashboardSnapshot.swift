@@ -7,7 +7,10 @@ public struct DronesDashboardSnapshot: Codable, Hashable, Sendable {
         public let name: String
         public let status: Status
 
-        public init(id: UUID, name: String, status: Status) {
+        public let readyHarvestID: UUID?
+
+        public init(id: UUID, name: String, status: Status, readyHarvestID: UUID? = nil) {
+            self.readyHarvestID = readyHarvestID
             self.id = id
             let bounded = DashboardBound.string(name, max: 80)
             self.name = String(bounded.unicodeScalars.filter { !$0.properties.isDefaultIgnorableCodePoint && !CharacterSet.controlCharacters.contains($0) })
@@ -17,7 +20,7 @@ public struct DronesDashboardSnapshot: Codable, Hashable, Sendable {
         public init(from decoder: Decoder) throws {
             let values = try decoder.container(keyedBy: CodingKeys.self)
             self.init(id: try values.decode(UUID.self, forKey: .id), name: try values.decode(String.self, forKey: .name),
-                      status: try values.decode(Status.self, forKey: .status))
+                      status: try values.decode(Status.self, forKey: .status), readyHarvestID: try values.decodeIfPresent(UUID.self, forKey: .readyHarvestID))
         }
     }
 

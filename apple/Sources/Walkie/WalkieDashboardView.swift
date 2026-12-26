@@ -5,8 +5,13 @@ struct WalkieDashboardView: View {
     @ObservedObject var activities: DashboardActivityController
     let connected: Bool
     @Binding var selectedFamily: DashboardFamily
+    var performDroneAction: (CompanionDroneAction) -> Void = { _ in }
     @Environment(\.dismiss) private var dismiss
     @State private var isUpdatingActivity = false
+
+    private func sendDroneAction(_ action: CompanionDroneAction) {
+        performDroneAction(action)
+    }
 
     var body: some View {
         NavigationStack {
@@ -90,6 +95,18 @@ struct WalkieDashboardView: View {
             RunnersDashboardWidgetView(snapshot: model.runners)
         case .drones:
             DronesDashboardWidgetView(snapshot: model.drones)
+                if connected, let rows = model.drones?.rows {
+                    ForEach(rows) { row in
+                        Menu(row.name) {
+                            Button(row.status == .paused ? "Resume connection" : "Pause connection") {
+                                sendDroneAction(row.status == .paused ? .resumeDrone(row.id) : .pauseDrone(row.id))
+                            }
+                            if let job = row.readyHarvestID {
+                                Button("Mark harvest seen") { sendDroneAction(.markDroneHarvestSeen(droneID: row.id, jobID: job)) }
+                            }
+                        }
+                    }
+                }
         }
     }
 

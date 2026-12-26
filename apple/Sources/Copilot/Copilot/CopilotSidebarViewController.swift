@@ -34,6 +34,8 @@ final class CopilotSidebarViewController: UIViewController, UICollectionViewDele
         let menuTitle: String
     }
 
+    private weak var promptAlert: UIAlertController?
+    private var displayedPrompt: UUID?
     private let store: CopilotStore
     /// True in a compact window, where selecting a row pushes the workspace.
     private let isCompact: Bool
@@ -232,8 +234,28 @@ final class CopilotSidebarViewController: UIViewController, UICollectionViewDele
 
     // MARK: - Rendering
 
+    private func refreshPrompt() {
+        let next = store.isConnected ? store.state.prompts?.first(where: { $0.isWithinBounds && $0.expiresAt > Date().timeIntervalSince1970 }) : nil
+        if displayedPrompt == next?.id { return }
+        if let alert = promptAlert {
+            displayedPrompt = nil
+            promptAlert = nil
+            alert.dismiss(animated: false) { [weak self] in self?.refreshPrompt() }
+            return
+        }
+        guard let next, viewIfLoaded?.window != nil, presentedViewController == nil else { displayedPrompt = nil; return }
+        let alert = UIAlertController(title: next.title, message: [next.droneName, next.detail].compactMap { $0 }.joined(separator: "\n"), preferredStyle: .alert)
+        for (index, title) in next.options.enumerated() {
+            alert.addAction(UIAlertAction(title: title, style: .default) { [weak self] _ in self?.store.respond(to: next, option: index) })
+        }
+        displayedPrompt = next.id
+        promptAlert = alert
+        present(alert, animated: true)
+    }
+
     private func render(changes: CopilotStore.Change, animated: Bool) {
         guard isViewLoaded else { return }
+        refreshPrompt()
 
         if changes.contains(.connection) || changes.contains(.statusText) {
             renderStatus()

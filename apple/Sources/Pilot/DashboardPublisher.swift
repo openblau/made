@@ -347,6 +347,10 @@ final class DashboardPublisher {
         var counts: [DronesDashboardSnapshot.Status: Int] = [:]
         var rows: [DronesDashboardSnapshot.Row] = []
         var activeJobs = 0
+        var readyHarvests: [UUID: UUID] = [:]
+        for job in droneStore.availableHarvests.keys.sorted() {
+            if let owner = droneStore.harvestOrigins[job], readyHarvests[owner] == nil { readyHarvests[owner] = UUID(uuidString: job) }
+        }
         for record in droneStore.records {
             let state: DronesDashboardSnapshot.Status
             switch droneStore.states[record.id] {
@@ -362,7 +366,7 @@ final class DashboardPublisher {
             default: state = .offline
             }
             counts[state, default: 0] += 1
-            if rows.count < DronesDashboardSnapshot.maxRows { rows.append(.init(id: record.id, name: record.name, status: state)) }
+            if rows.count < DronesDashboardSnapshot.maxRows { rows.append(.init(id: record.id, name: record.name, status: state, readyHarvestID: readyHarvests[record.id])) }
         }
         func snapshot(_ stamp: Double) -> DronesDashboardSnapshot {
             .init(online: counts[.online, default: 0] + counts[.working, default: 0] + counts[.draining, default: 0],

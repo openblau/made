@@ -287,16 +287,18 @@ public enum CopilotSync {
         /// in `workspaces` order.
         public let sidebar: [SidebarItem]
         public let jobs: [Job]
+        public let prompts: [CompanionInteractivePrompt]?
         /// The workspace showing on Pilot; informational only.
         public let cockpitWorkspaceID: UUID?
 
         public init(workspaces: [Workspace] = [], sidebar: [SidebarItem] = [], jobs: [Job] = [],
-                    cockpitWorkspaceID: UUID? = nil) {
+                    cockpitWorkspaceID: UUID? = nil, prompts: [CompanionInteractivePrompt]? = nil) {
             version = Self.schemaVersion
             self.workspaces = Array(workspaces.prefix(CopilotSync.maxWorkspaces))
             self.sidebar = Array(sidebar.prefix(CopilotSync.maxWorkspaces + CopilotSync.maxGroups))
             self.jobs = Array(jobs.prefix(CopilotSync.maxJobs))
             self.cockpitWorkspaceID = cockpitWorkspaceID
+            self.prompts = prompts.map { Array($0.filter(\.isWithinBounds).prefix(32)) }
         }
 
         public var attentionCount: Int { jobs.count(where: \.needsAttention) }
@@ -310,6 +312,7 @@ public enum CopilotSync {
                 && workspaces.allSatisfy(\.isWithinBounds)
                 && sidebar.allSatisfy(\.isWithinBounds)
                 && jobs.allSatisfy(\.isWithinBounds)
+                && (prompts?.count ?? 0) <= 32 && (prompts?.allSatisfy(\.isWithinBounds) ?? true)
         }
 
         var bounded: State {
@@ -331,7 +334,7 @@ public enum CopilotSync {
                     Job(paneID: $0.paneID, workspaceID: $0.workspaceID, title: $0.title, agentName: $0.agentName,
                         state: $0.state, blocker: $0.blocker, since: $0.since, droneName: $0.droneName, failed: $0.failed, harvestReady: $0.harvestReady)
                 },
-                cockpitWorkspaceID: cockpitWorkspaceID
+                cockpitWorkspaceID: cockpitWorkspaceID, prompts: prompts
             )
         }
     }
@@ -519,6 +522,8 @@ public enum CopilotSync {
     /// Copilot → Pilot. Pilot validates every identifier against its
     /// own store before acting.
     public enum Command: Codable, Hashable, Sendable {
+        case droneAction(CompanionDroneAction)
+        case replyToPrompt(id: UUID, option: Int)
         /// Whether Pilot should stream its window as video. The native
         /// replica does not show it, so Copilot turns it off.
         case setMirroring(Bool)
@@ -536,6 +541,7 @@ public enum CopilotSync {
 
         var isWithinBounds: Bool {
             switch self {
+            case .replyToPrompt(_, let option): (0..<32).contains(option)
             case .renameWorkspace(_, let name): !name.isEmpty && CopilotSync.isValidText(name)
             case .sendIssuePrompt(_, let number): (1...9_999_999).contains(number)
             case .addPane(_, let kind): kind.canBeAddedRemotely

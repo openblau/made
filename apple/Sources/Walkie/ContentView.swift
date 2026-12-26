@@ -93,6 +93,7 @@ struct ContentView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showModelDownloadConfirmation = false
     @State private var showSpeechStorage = false
+    @State private var companionPrompts: [CompanionInteractivePrompt] = []
     /// The error that sent the user to the storage sheet ("Manage Storage"),
     /// kept after the alert clears `modelErrorMessage` so the sheet can still
     /// say why the download stopped (FORM-4).
@@ -200,6 +201,7 @@ struct ContentView: View {
                         .animation(LiquidGlassMetrics.spring, value: isPeerConnected)
                 }
                 .safeAreaInset(edge: .top) {
+                    if let prompt = companionPrompts.first, isPeerConnected { companionPromptCard(prompt) }
                     WalkieTopInsetView(
                         transcription: transcription,
                         walkie: walkie,
@@ -260,7 +262,8 @@ struct ContentView: View {
                     model: dashboard,
                     activities: activities,
                     connected: isPeerConnected,
-                    selectedFamily: $dashboardFamily
+                    selectedFamily: $dashboardFamily,
+                    performDroneAction: { action in syncService?.send(.droneAction(action)) }
                 )
             }
         }
@@ -321,6 +324,7 @@ struct ContentView: View {
             sendDeviceStatus()
         }
         .onChange(of: syncService?.isConnected ?? false) { _, connected in
+            if !connected { companionPrompts.removeAll() }
             watchDelegate.updatePilotConnected(connected)
             guard connected else {
                 walkie.interrupt()
@@ -706,6 +710,28 @@ struct ContentView: View {
         }
     }
 
+    private func companionPromptCard(_ prompt: CompanionInteractivePrompt) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(prompt.title).font(.headline)
+            if let host = prompt.droneName { Label(host, systemImage: "server.rack").font(.caption) }
+            Text(prompt.detail).font(.subheadline)
+            Menu("Respond") {
+                ForEach(prompt.options.indices, id: \.self) { index in
+                    Button(prompt.options[index]) {
+                        guard isPeerConnected, prompt.expiresAt > Date().timeIntervalSince1970 else { return }
+                        syncService?.send(.interactivePromptReply(id: prompt.id, option: index))
+                    }
+                }
+            }
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .task(id: prompt.id) {
+            do { try await Task.sleep(for: .seconds(max(0, prompt.expiresAt - Date().timeIntervalSince1970))) } catch { return }
+            companionPrompts.removeAll { $0.id == prompt.id }
+        }
+    }
+
     private var selectedWorkspace: WorkspaceSummary? {
         workspaces.first { $0.id == selectedID }
     }
@@ -736,6 +762,12 @@ struct ContentView: View {
                     runners: state.runnersDashboard,
                     drones: state.dronesDashboard
                 )
+            case .interactivePrompt(let prompt):
+                guard prompt.isWithinBounds, prompt.expiresAt > Date().timeIntervalSince1970, companionPrompts.count < 32,
+                      !companionPrompts.contains(where: { $0.id == prompt.id }) else { return }
+                companionPrompts.append(prompt)
+            case .interactivePromptDismissed(let id): companionPrompts.removeAll { $0.id == id }
+            case .interactivePromptReply, .droneAction: break
             case .workspaceDetail(let snapshot):
                 if navigationPath.last == snapshot.workspaceID {
                     workspaceDetail = snapshot
