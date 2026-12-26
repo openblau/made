@@ -5,6 +5,7 @@ import Observation
 @Observable
 @MainActor
 final class WorkspaceStore {
+    let agentJobs = AgentJobTracker()
     let modelContext: ModelContext
     private let defaults: UserDefaults
     let workspaceGroups: WorkspaceGroups

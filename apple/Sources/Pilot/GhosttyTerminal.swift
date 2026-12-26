@@ -148,7 +148,10 @@ class GhosttyMetalView: NSView, CALayerDelegate {
                         self.pane.setCurrentDirectory(pwd)
                     }
                 },
-                onBellDidRing: { [weak self] in Self.dispatchToMain { self?.pane.incrementBellCount() } },
+                onBellDidRing: { [weak self] in Self.dispatchToMain {
+                    guard let self else { return }
+                    PaneTriageStore.shared.bell(pane.id, focused: window?.isKeyWindow == true && window?.firstResponder === self)
+                } },
                 onMouseShapeDidChange: { [weak self] shape in Self.dispatchToMain { self?.handleMouseShapeDidChange(shape) } },
                 onMouseOverLinkDidChange: { [weak self] url in Self.dispatchToMain { self?.handleMouseOverLinkDidChange(url) } },
                 onOpenURL: { [weak self] url, kind in Self.dispatchToMain { self?.handleOpenURL(url, kind: kind) } }
@@ -239,7 +242,9 @@ class GhosttyMetalView: NSView, CALayerDelegate {
         Self.blurOtherTerminalSurfaces(in: window, excluding: self)
         setSurfaceFocus(true)
         pane.workspace?.setFrontmostTerminalPaneID(pane.id)
-        return super.becomeFirstResponder()
+        let accepted = super.becomeFirstResponder()
+        if accepted, window?.isKeyWindow == true { PaneTriageStore.shared.didFocus(pane) }
+        return accepted
     }
 
     override func viewDidMoveToWindow() {

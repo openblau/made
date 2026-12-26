@@ -1238,7 +1238,7 @@ extension NativePilotWindowTests {
         XCTAssertEqual(collapsed.count, 1)
         collapsed.toggle()
         XCTAssertEqual(table.numberOfRows, 9)
-        XCTAssertEqual(AgentJobState.inboxOrder, [.waiting, .working, .completed], "Waiting for Input is the first Inbox section")
+        XCTAssertEqual(AgentJobState.inboxOrder, [.waiting, .failed, .completed, .working, .idle], "Waiting for Input is the first Inbox section")
 
         table.selectRowIndexes(IndexSet(integer: 8), byExtendingSelection: false)
         XCTAssertEqual(selections, [.workspace(workspace.id)])

@@ -340,7 +340,7 @@ final class CopilotReplicaPublisher {
         let jobReplicas = jobs.compactMap { job -> CopilotSync.Job? in
             guard known.contains(job.workspaceID) else { return nil }
             let state: CopilotSync.JobState = switch job.state {
-            case .waiting: .waiting
+            case .waiting, .idle, .failed: .waiting
             case .working: .working
             case .completed: .completed
             }

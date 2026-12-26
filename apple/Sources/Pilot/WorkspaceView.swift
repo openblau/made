@@ -388,6 +388,7 @@ final class PilotWorkspaceViewController: NSViewController {
             }
             return
         }
+        if view.window?.isKeyWindow == true { PaneTriageStore.shared.didFocus(pane) }
         if pane.isChoosingMode { panes[pane.id]?.focusOpeningChoice(); return }
         guard let controller = cache.existingController(for: pane.id) else { return }
         if let focusing = controller as? PilotPaneInputFocusing { focusing.focusPaneInput(); return }
@@ -406,6 +407,10 @@ final class PilotWorkspaceViewController: NSViewController {
             if pane.isCollapsed { self?.workspace.expandPane(pane) } else { self?.workspace.collapsePane(pane) }
         })
         menu.addItem(ShellMenuItem(workspace.focusedPaneID == pane.id ? "Restore Pane Layout" : "Focus Pane") { [weak self] in self?.workspace.focusPane(pane) })
+        menu.addItem(ShellMenuItem(PaneTriageStore.shared.isMuted(pane.id) ? "Unmute Tab" : "Mute Tab") {
+            PaneTriageStore.shared.toggleMute(pane.id)
+        })
+        menu.addItem(ShellMenuItem("Mark as Unread") { PaneTriageStore.shared.markUnread(pane.id) })
         menu.addItem(ShellMenuItem("Close Pane", enabledWhen: { [weak self] in (self?.workspace.panes.count ?? 0) > 1 || self?.surface == .extension }) { [weak self] in self?.onClosePane?(pane) })
         menu.addItem(.separator())
         let launcher = WorkspacePaneLauncher(workspace: workspace)

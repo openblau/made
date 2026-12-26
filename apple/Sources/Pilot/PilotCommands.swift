@@ -116,6 +116,9 @@ final class PilotMenuController: NSObject, NSMenuDelegate {
         }
         observeSidebarVisibility()
         view.addItem(.separator())
+        view.addItem(command("Mark as Unread", key: "u", modifiers: [.option, .command], requiresPane: true) { window in
+            if let pane = window.selectedPane { PaneTriageStore.shared.markUnread(pane.id) }
+        })
         let layout = submenu("Layout", in: view)
         layout.addItem(command("Focus or Restore Selected Pane", key: "f", modifiers: [.command, .shift], requiresPane: true) { window in
             if let pane = window.selectedPane { window.selectedWorkspace?.focusPane(pane); window.refresh(); window.focusSelectedPane() }

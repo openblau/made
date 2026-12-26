@@ -53,7 +53,7 @@ final class WorkspaceSidebarViewController: NSViewController, NSTableViewDataSou
     private var lastSwitcherMode: ListMode?
     private var lastSwitcherZoom = 0.0
     private let defaults: UserDefaults
-    let jobs = AgentJobTracker()
+    var jobs: AgentJobTracker { store.agentJobs }
     /// Whether the 2s status tick is refreshing `jobs` right now. It only
     /// does while Pilot is frontmost with this sidebar on screen.
     var isPollingJobs: Bool { isLive && monitoring && view.window?.isVisible == true && NSApp.isActive }
@@ -786,6 +786,8 @@ final class AgentJobSidebarCell: NSTableCellView {
     static func symbolName(for job: AgentJob) -> String {
         switch job.state {
         case .waiting: job.blocker == nil ? "ellipsis.bubble" : "exclamationmark.circle.fill"
+        case .failed: "xmark.circle.fill"
+        case .idle: "moon"
         case .working: "arrow.triangle.2.circlepath"
         case .completed: "checkmark.circle.fill"
         }
@@ -812,6 +814,8 @@ final class AgentJobSidebarCell: NSTableCellView {
         if backgroundStyle == .emphasized { status.contentTintColor = .white; return }
         status.contentTintColor = switch job.state {
         case .waiting: job.blocker == nil ? .secondaryLabelColor : .systemOrange
+        case .failed: .systemRed
+        case .idle: .secondaryLabelColor
         case .working: .controlAccentColor
         case .completed: .systemGreen
         }

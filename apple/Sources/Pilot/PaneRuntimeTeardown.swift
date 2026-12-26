@@ -12,6 +12,7 @@ struct PaneRuntimeTeardown {
     @MainActor
     func perform() {
         // A placeholder may have started discovery while browsing device lists.
+        PaneTriageStore.shared.remove(paneID)
         NewTabProbes.release(paneID: paneID, keeping: nil)
         if let terminalSession {
             TerminalSessionProvider.shared.invalidate(paneID: paneID, session: terminalSession)

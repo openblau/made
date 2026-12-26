@@ -121,7 +121,7 @@ enum WalkiePaneSnapshotBuilder {
                 subtitle: meta.subtitle,
                 statusText: meta.statusText,
                 isActive: meta.isActive,
-                badgeCount: pane.bellCount + meta.extraBadges
+                badgeCount: pane.activityBadgeCount + meta.extraBadges
             )
         }
     }
@@ -345,7 +345,7 @@ enum WalkiePaneSnapshotBuilder {
                 subtitle: meta.subtitle,
                 statusText: meta.statusText,
                 isActive: meta.isActive,
-                badgeCount: pane.bellCount,
+                badgeCount: pane.activityBadgeCount,
                 terminalText: terminalText,
                 location: location,
                 agentName: meta.agentName

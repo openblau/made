@@ -12,6 +12,33 @@ struct AgentJobTrackerTests {
         AgentJobObservation(paneID: pane, workspaceID: workspace, title: title, agentName: "Claude", signal: signal)
     }
 
+    @Test("Focused and muted bells stay quiet, background bells coalesce and legacy counts clear on focus")
+    func triage() throws {
+        let name = "pane-triage-" + UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let triage = PaneTriageStore(defaults: defaults)
+        let pane = Pane(kind: .terminal)
+        triage.bell(pane.id, focused: true)
+        #expect(!triage.isUnread(pane.id))
+        triage.bell(pane.id, focused: false)
+        triage.bell(pane.id, focused: false)
+        #expect(triage.isUnread(pane.id))
+        #expect(pane.bellCount == 0)
+        pane.bellCount = 5
+        triage.didFocus(pane)
+        #expect(pane.bellCount == 0)
+        triage.toggleMute(pane.id)
+        triage.bell(pane.id, focused: false)
+        #expect(!triage.isUnread(pane.id))
+        triage.markUnread(pane.id)
+        let restored = PaneTriageStore(defaults: defaults)
+        #expect(restored.isMuted(pane.id) && restored.isUnread(pane.id))
+        restored.remove(pane.id)
+        #expect(!PaneTriageStore(defaults: defaults).isUnread(pane.id))
+        #expect(!PaneTriageStore(defaults: defaults).isMuted(pane.id))
+    }
+
     @Test("An idle agent seen for the first time is waiting for input")
     func firstIdleSightingWaits() {
         var ledger = AgentJobLedger()
