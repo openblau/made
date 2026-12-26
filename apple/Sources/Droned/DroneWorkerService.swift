@@ -157,6 +157,7 @@ actor DroneWorkerService {
         terminals = try DroneTerminalEngine(
             workspaces: [workspaceID: workspace],
             stateDirectory: stateDirectory.appendingPathComponent("terminals", isDirectory: true),
+            backendMode: DroneTerminalBackendMode.fromEnvironment(),
             outputTransformFactory: { _ in DroneTerminalSecretScrubberTransform(registry: scrubbers) }
         )
         jobs = try DroneJobEngine(
@@ -190,14 +191,12 @@ actor DroneWorkerService {
             }
         }
         let agentQuotaGate = try DroneAgentQuotaGate(caps: resolvedHarnessRegistry.defaultCaps)
-        if let tmuxController = suppliedAgentTmux ?? (try? DroneAgentTmuxRunner()) {
-            agentSessionManager = try DroneAgentSessionManager(
-                registry: resolvedHarnessRegistry, quotaGate: agentQuotaGate,
-                tmux: tmuxController, scrubberRegistry: activeScrubbers
-            )
-        } else {
-            agentSessionManager = nil
-        }
+        let resolvedAgentTmux: (any DroneAgentTmuxControlling)? = suppliedAgentTmux
+            ?? (DroneTerminalBackendMode.fromEnvironment() == .legacyTmux ? (try? DroneAgentTmuxRunner()) : nil)
+        agentSessionManager = try DroneAgentSessionManager(
+            registry: resolvedHarnessRegistry, quotaGate: agentQuotaGate,
+            tmux: resolvedAgentTmux, scrubberRegistry: activeScrubbers
+        )
         var advertised = DroneProtocol.supportedCapabilities
         if permissions.contains(.agent), agentSessionManager != nil {
             advertised.append(DroneProtocol.agentCapability)
@@ -591,7 +590,7 @@ actor DroneWorkerService {
         agentJobOwners.removeAll(); activeScrubbers.removeAll()
         outputPumps.cancelAll(); transport.stop()
         // Persist terminals.json BEFORE tearing down active jobs.
-        await terminals.shutdown(); await pipes.closeAll()
+        await terminals.shutdown(); await agentSessionManager?.shutdownNativeSessions(); await pipes.closeAll()
         if !(await jobs.shutdown()) { storageHealthy = false; onAudit?("shutdown.incomplete") }
     }
 
@@ -1130,6 +1129,11 @@ private extension DroneWorkerService {
                 startSequence: 0, startByteOffset: snapshot.earliestCursor.byteOffset
             )
         case .resize:
+            if case .resize(let body) = envelope.body {
+                try? await agentManager.resize(
+                    columns: body.columns, rows: body.rows, jobId: session.jobId, controllerID: pairingID, grant: grant
+                )
+            }
             try await send(DroneEnvelope(kind: .ack, requestID: envelope.requestID, sessionID: sessionID), on: connectionID)
         case .acknowledge:
             guard session.attachedConnectionID == connectionID, case .attach(let body) = envelope.body,
@@ -1143,9 +1147,17 @@ private extension DroneWorkerService {
 
     func startAgentMonitor(sessionID: DroneSessionID, grant: DroneAgentGrantContext) -> Task<Void, Never> {
         Task { [weak self] in
+            guard let self else { return }
+            if let agentManager = self.agentSessionManager, !agentManager.usesPollingBackend {
+                guard let session = await self.agentSessions[sessionID] else { return }
+                if let terminalState = await agentManager.waitForExit(jobId: session.jobId, controllerID: session.controllerID) {
+                    _ = await self.finalizeAgentSessionIfNeeded(sessionID: sessionID, terminalState: terminalState)
+                }
+                return
+            }
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(150))
-                guard let self, !Task.isCancelled else { return }
+                guard !Task.isCancelled else { return }
                 if await self.pollAgentMonitorOnce(sessionID: sessionID, grant: grant) { return }
             }
         }
@@ -1224,7 +1236,7 @@ private extension DroneWorkerService {
                         return
                     }
                     if chunk.hasMore { continue }
-                    try await Task.sleep(for: .milliseconds(100))
+                    try await agentManager.waitForOutput(jobId: session.jobId, controllerID: pairingID, afterByteOffset: byteOffset)
                 } catch { return }
             }
         }
