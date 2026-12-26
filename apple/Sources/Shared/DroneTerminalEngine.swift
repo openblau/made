@@ -1471,8 +1471,5 @@ private extension DroneTerminalEngine {
     private static func isFinished(_ record: Record) -> Bool {
         record.closedAt != nil || record.exited
     }
-
-
-
 }
 #endif
