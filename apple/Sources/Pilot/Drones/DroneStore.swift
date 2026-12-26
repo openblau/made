@@ -39,6 +39,7 @@ final class DroneStore {
     @ObservationIgnored private var benchmarkTasks: [UUID: (token: UUID, task: Task<DroneThroughputBenchmarkResult, Error>)] = [:]
     private(set) var benchmarks: [UUID: DroneThroughputBenchmarkResult] = [:]
     private(set) var worktreeRecords: [String: DroneWorktreeRecord] = [:]
+    func acceptProjectSync(_ record: DroneWorktreeRecord) { worktreeRecords[record.workspaceId] = record }
     private(set) var worktreeRecoveryError: String?
     private(set) var queuedWork: [DroneFleetQueuedItem] = []
     private(set) var availableHarvests: [String: DroneHarvestArtifact] = [:]
@@ -62,6 +63,7 @@ final class DroneStore {
     @ObservationIgnored private let controllerID: UUID
     @ObservationIgnored private let syncExecutor: DroneGitBundleSyncExecutor
     @ObservationIgnored private var supervisors: [UUID: DroneWorkerSupervisor] = [:]
+    @ObservationIgnored private var eventTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var terminalClients: [UUID: DroneRemoteTerminalClient] = [:]
     @ObservationIgnored private var nodeHarnesses: [UUID: Set<String>] = [:]
     @ObservationIgnored private var nodeAgentGrants: [UUID: Bool] = [:]
@@ -404,18 +406,12 @@ final class DroneStore {
         return terminalClients[id]
     }
 
-    /// Drones before 0.0.7 cannot run a program with plain pipes.
-    func supportsPipes(_ id: UUID) -> Bool {
-        guard case .connected(let peer) = states[id] else { return false }
-        return peer.hello.capabilities.contains(DroneProtocol.pipeCapability)
-    }
-
     func toolTransport(for id: UUID) -> (any DroneToolTransport)? {
         guard case .connected(let peer) = states[id],
               let client = terminalClients[id]
         else { return nil }
         return DroneStoreToolTransport(
-            droneID: id,
+            droneID: client.authenticatedDroneID,
             controllerID: controllerID,
             capabilities: Set(peer.hello.capabilities),
             client: client
@@ -520,9 +516,17 @@ final class DroneStore {
             if terminalClients[id] == nil || generationChanged, let connection = supervisor.connection {
                 let previous = terminalClients.removeValue(forKey: id)
                 Task { await previous?.closeRequests() }
-                terminalClients[id] = DroneRemoteTerminalClient(
-                    droneID: id, controllerID: controllerID, connection: connection
-                )
+                let client = DroneRemoteTerminalClient(droneID: id, controllerID: controllerID, connection: connection)
+                terminalClients[id] = client
+                eventTasks.removeValue(forKey: id)?.cancel()
+                if client.capabilities.contains(DroneProtocol.eventsCapability) {
+                    eventTasks[id] = Task { [weak self] in
+                        await client.observeMachineStatus { [weak self] status in
+                            guard let self, !Task.isCancelled, terminalClients[id] === client else { return }
+                            handleMachineHeartbeat(id: id, heartbeat: DroneHeartbeatBody(status: status, activeJobId: status == .idle ? nil : activeJobIDs[id]), at: date())
+                        }
+                    }
+                }
             }
             handleDroneConnected(id: id, peer: peer, supervisor: supervisor)
         case .offline, .unauthorized, .incompatible, .busy, .pairing, .connecting, .forgetting:
@@ -595,8 +599,6 @@ final class DroneStore {
     }
 }
 
-// MARK: - §2 Pilot-Side toolSync Offload & §4 Agent Job Offload
-
 extension DroneStore {
     /// Syncs a local Git repository worktree to a paired Drone using `DroneGitBundleSyncPlanner`
     /// and `DroneToolClient.toolSync`:
@@ -655,7 +657,7 @@ extension DroneStore {
 
         switch plan {
         case .upToDate(let wsId, let tip, let baseRef):
-            let updatedRecord = try await worktreeRegistry.recordSync(workspaceId: wsId, droneHostname: droneHostname, tip: tip)
+            let updatedRecord = try await worktreeRegistry.recordSync(workspaceId: wsId, droneHostname: droneHostname, tip: tip, droneId: droneID, plane: .bundle)
             worktreeRecords[wsId] = updatedRecord
             clearUnharvestedArtifacts(forWorkspace: wsId)
             supervisors[droneID]?.recordDiagnostic("toolSync up-to-date \(wsId) @ \(String(tip.prefix(12)))")
@@ -682,7 +684,7 @@ extension DroneStore {
             }
             try await syncExecutor.recordAckedSync(repoURL: repoURL, workspaceId: workspaceId, tip: syncResult.tip)
             let updatedRecord = try await worktreeRegistry.recordSync(
-                workspaceId: workspaceId, droneHostname: droneHostname, tip: syncResult.tip
+                workspaceId: workspaceId, droneHostname: droneHostname, tip: syncResult.tip, droneId: droneID, plane: .bundle
             )
             worktreeRecords[workspaceId] = updatedRecord
             clearUnharvestedArtifacts(forWorkspace: workspaceId)
@@ -702,6 +704,8 @@ extension DroneStore {
     /// enters `.draining` (§7), and atomically updates `worktrees.json` (§9).
     func offloadAgentJob(
         _ job: DroneAgentJobRequest,
+        preferredDroneID: UUID? = nil,
+        assignment: DroneFleetAssignment? = nil,
         leaseProvider: @Sendable (UUID) async throws -> DroneToolLease,
         droneAdvertisedCompression: DroneBundleCompression = .none,
         forceFullBundle: Bool = false,
@@ -712,18 +716,25 @@ extension DroneStore {
     ) async throws -> DroneAgentOffloadOutcome {
         let createBody = job.createBody
         try DroneAuthorization.validateCreateFields(createBody)
-        let workRequest = DroneFleetWorkRequest(
+        var workRequest = DroneFleetWorkRequest(
             id: job.id,
             from: createBody,
             priority: job.priority,
             estimatedDurationSeconds: job.estimatedDurationSeconds,
             enqueuedAt: date()
         )
+        workRequest.preferredDroneID = preferredDroneID
         try workRequest.validate()
 
         let maxRedirects = max(1, records.count)
+        var reservation = assignment
         for _ in 0 ..< maxRedirects {
-            let decision = try scheduleWork(workRequest)
+            let decision: DroneFleetScheduleDecision
+            if let reserved = reservation {
+                guard reserved.request.id == job.id else { throw DroneTransportError.remoteRejected }
+                decision = .assign(droneId: reserved.droneId, hostname: reserved.hostname, compression: reserved.compression)
+                reservation = nil
+            } else { decision = try scheduleWork(workRequest) }
             switch decision {
             case .queued(let position, let estimatedWaitSeconds):
                 return .queued(
@@ -908,15 +919,6 @@ extension DroneStore {
         }
     }
 
-    private static func clampedLockRetryDelayMs(
-        serverRetryAfterMs: Int?,
-        fallbackMs: Int,
-        ceilingMs: Int
-    ) -> Int {
-        let hardCeiling = max(1, min(ceilingMs, DroneLimits.maxRetryAfterMs))
-        let requested = (serverRetryAfterMs ?? 0) > 0 ? (serverRetryAfterMs ?? fallbackMs) : fallbackMs
-        return max(1, min(requested, hardCeiling))
-    }
 }
 
 // MARK: - §6 Throughput Benchmark & Expiry
@@ -1152,6 +1154,11 @@ extension DroneStore {
         return cancelled
     }
 
+    func fleetSlotCapacity(on id: UUID) -> Int? {
+        guard let node = fleetScheduler.node(for: id), node.telemetry != nil else { return nil }
+        return node.availableSlots
+    }
+
     func rankedFleetNodes() -> [DroneFleetNodeSnapshot] {
         fleetScheduler.rankedNodes(now: date())
     }
@@ -1220,6 +1227,7 @@ extension DroneStore {
     }
 
     private func handleDroneDisconnected(id: UUID) {
+        eventTasks.removeValue(forKey: id)?.cancel()
         markBenchmarkInvalidatedOnReconnect(for: id)
         machineStatuses.removeValue(forKey: id)
         activeJobIDs.removeValue(forKey: id)
@@ -1444,7 +1452,7 @@ extension DroneStore {
         worktreeRecoveryError = nil
         activeWorkspaceByJobID.removeAll()
         for record in recovered.values {
-            if let activeJobId = record.activeJobId {
+            for activeJobId in record.jobs {
                 activeWorkspaceByJobID[activeJobId] = record.workspaceId
             }
         }
@@ -1476,9 +1484,6 @@ extension DroneStore {
         return removed
     }
 
-    func worktreeRecord(for workspaceId: String) async throws -> DroneWorktreeRecord? {
-        try await worktreeRegistry.record(for: workspaceId)
-    }
 }
 
 extension DroneStore {

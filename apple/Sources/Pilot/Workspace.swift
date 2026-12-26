@@ -160,6 +160,7 @@ enum PersistentTerminalSession {
         "start-server", ";", "set-option", "-sq", "terminal-features[99]", "*:hyperlinks", ";",
     ]
     static let sessionOptions = [
+        ";", "set-option", "allow-passthrough", "on",
         ";", "set-option", "status", "off", ";", "set-option", "mouse", "on",
         ";", "set-environment", "-gu", "NO_COLOR", ";", "set-environment", "-u", "NO_COLOR",
         ";", "set-environment", "COLORTERM", "truecolor",
@@ -172,7 +173,7 @@ enum PersistentTerminalSession {
     /// startup files run once (in the tmux pane) rather than twice. The
     /// server and session options ride the same client invocation as a `\;`
     /// chain, so a new terminal costs one tmux process instead of several.
-    static func bootstrapCommand(sessionName: String, workingDirectory: String?, paneID: UUID? = nil) -> String? {
+    static func bootstrapCommand(sessionName: String, workingDirectory: String?, paneID: UUID? = nil, workspaceID: UUID? = nil) -> String? {
         guard let tmuxPath = tmuxExecutablePath() else { return nil }
         let name = shellEscape(sessionName)
         // `-c` only applies when the session is created; `-A` attaches an
@@ -190,7 +191,7 @@ enum PersistentTerminalSession {
         let sessionSuffix = sessionOptions.map(shellEscape).joined(separator: " ")
         return "env -u NO_COLOR -u TMUX \(shellEscape(tmuxPath)) \(serverPrefix)"
             + " new-session -A -s \(name)\(directory) -e COLORTERM=truecolor"
-            + (paneID.map { CommandRouteTools.environment(paneID: $0) } ?? [:]).sorted { $0.key < $1.key }.map { " -e " + shellEscape("\($0.key)=\($0.value)") }.joined() + " \(sessionSuffix)"
+            + (paneID.map { CommandRouteTools.environment(paneID: $0, workspaceID: workspaceID) } ?? [:]).sorted { $0.key < $1.key }.map { " -e " + shellEscape("\($0.key)=\($0.value)") }.joined() + " \(sessionSuffix)"
     }
 
     static func closeSession(sessionName: String) async -> Bool {
@@ -384,7 +385,8 @@ enum PersistentTerminalSession {
                     arguments: ["send-keys", "-t", "=\(sessionName):"] + keys,
                     timeout: .seconds(2),
                     standardOutputLimit: 1_024,
-                    standardErrorLimit: 4_096
+                    standardErrorLimit: 4_096,
+                    qualityOfService: .userInitiated
                 )
             )
             return true
@@ -405,7 +407,8 @@ enum PersistentTerminalSession {
                     arguments: ["send-keys", "-l", "-t", "=\(sessionName):", "--", text],
                     timeout: .seconds(2),
                     standardOutputLimit: 1_024,
-                    standardErrorLimit: 4_096
+                    standardErrorLimit: 4_096,
+                    qualityOfService: .userInitiated
                 )
             )
             return true

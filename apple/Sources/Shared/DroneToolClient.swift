@@ -100,6 +100,7 @@ struct DroneToolClient: Sendable {
 
     func run(
         _ process: DroneToolProcessRequest,
+        operationID: UUID = UUID(),
         idempotencyKey: String = Self.makeIdempotencyKey(),
         onAttached: (@Sendable (DroneToolAttachedBody) async throws -> Void)? = nil,
         onEvent: @Sendable (DroneToolEvent) async throws -> Void = { _ in }
@@ -107,7 +108,7 @@ struct DroneToolClient: Sendable {
         let request = makeRequest(
             kind: .toolRun,
             idempotencyKey: idempotencyKey,
-            body: .toolRun(process)
+            body: .toolRun(process), requestID: operationID
         )
         return try await performStreaming(
             request,

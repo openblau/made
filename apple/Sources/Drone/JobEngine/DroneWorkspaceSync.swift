@@ -274,7 +274,7 @@ actor DroneWorkspaceSyncEngine {
     private let now: @Sendable () -> Date
     private let onBeforeLockRelease: (@Sendable (DroneSyncedWorkspaceRecord) async -> Void)?
     private var synced: [String: DroneSyncedWorkspaceRecord] = [:]
-    private var syncingWorkspaceId: String?
+    private var syncingWorkspaces: Set<String> = []
     private var pendingTransfers: [UUID: PendingTransfer] = [:]
 
     init(
@@ -621,30 +621,30 @@ actor DroneWorkspaceSyncEngine {
     }
 
     private func acquireExclusiveSyncLock(for workspaceId: String) async throws {
-        guard syncingWorkspaceId == nil else {
+        let key = UUID(uuidString: workspaceId)?.uuidString ?? workspaceId
+        guard syncingWorkspaces.insert(key).inserted else {
             throw DroneWorkspaceSyncError.workspaceLocked(
                 workspaceId: workspaceId, retryAfterMs: configuration.defaultRetryAfterMs
             )
         }
         // Reserve locally before suspending so concurrent tasks cannot race across `await`.
-        syncingWorkspaceId = workspaceId
         switch await lockGate.acquireSyncLock(for: workspaceId) {
         case .acquired:
             return
         case .locked(let retryAfterMs, let activeJobId):
-            syncingWorkspaceId = nil
+            syncingWorkspaces.remove(key)
             throw DroneWorkspaceSyncError.workspaceLocked(
                 workspaceId: workspaceId, retryAfterMs: retryAfterMs, activeJobId: activeJobId
             )
         case .draining:
-            syncingWorkspaceId = nil
+            syncingWorkspaces.remove(key)
             throw DroneWorkspaceSyncError.droneDraining
         }
     }
 
     private func releaseExclusiveSyncLock(for workspaceId: String) async {
         await lockGate.releaseSyncLock(for: workspaceId)
-        if syncingWorkspaceId == workspaceId { syncingWorkspaceId = nil }
+        syncingWorkspaces.remove(UUID(uuidString: workspaceId)?.uuidString ?? workspaceId)
     }
 
     private func runApplier(

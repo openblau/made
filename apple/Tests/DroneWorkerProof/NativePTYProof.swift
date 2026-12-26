@@ -3,6 +3,28 @@ import Foundation
 
 // Kept beside main.swift so DroneWorkerProof stays within the SwiftLint file-length limit.
 extension DroneWorkerProof {
+    static func verifyLocalPTYRun(service: DroneWorkerService) async throws {
+        let command = "test -t 0 && test -t 1 && test -t 2 || exit 90; printf '%s\\n' \"$1\"; exit 23"
+        let literal = "dollar $HOME and space"
+        let params: [String: DroneJSON] = ["argv": .array([.string("/bin/sh"), .string("-c"), .string(command), .string("proof"), .string(literal)]),
+                                           "pty": .bool(true), "keep_open": .bool(true), "label": .string("local-proof")]
+        let key = UUID().uuidString
+        let created = try await service.runLocalJob(params: params, operationID: key)
+        guard let target = created.fields?["id"]?.text, target.hasPrefix("term:"),
+              let uuid = UUID(uuidString: String(target.dropFirst(5))) else { throw ProofError.failed("Local PTY did not return a terminal target") }
+        let result = try await service.waitLocalJob(selector: "local-proof")
+        expect(result.fields?["exit_code"] == .integer(23), "PTY wait lost the child's exit code or TTY")
+        let capture = try await service.terminals.captureLocal(DroneSessionID(rawValue: uuid), format: "text", trim: true, unwrap: true, lines: nil, offset: nil)
+        expect(capture.text == literal && capture.final, "keep-open did not retain literal argv output")
+        let repeated = try await service.runLocalJob(params: params, operationID: key)
+        expect(repeated.fields?["id"] == .string(target), "PTY retry launched the command twice")
+        let timed = try await service.runLocalJob(params: ["argv": .array([.string("/bin/sleep"), .string("5")]), "pty": .bool(true), "timeout_ms": .integer(50)],
+                                                  operationID: UUID().uuidString)
+        guard let timedTarget = timed.fields?["id"]?.text else { throw ProofError.failed("Local PTY did not return a terminal target") }
+        let expired = try await service.waitLocalJob(selector: timedTarget)
+        expect(expired.fields?["exit_code"] == .integer(124), "PTY deadline failed to terminate the process")
+    }
+
     /// DRONE-REX-09: verifies `terminal.v2` negotiation, tmux-less native raw-PTY
     /// terminal & event-driven agent execution, secret scrubbing across disconnect/
     /// reconnect, and zero 100ms/150ms polling on the native raw-PTY host.
@@ -16,17 +38,23 @@ extension DroneWorkerProof {
 
         let secretToken = "sk-rex09-native-agent-secret-918273"
         let triggerFile = root.appendingPathComponent("native-agent-phase2.go")
+        let statusGo = root.appendingPathComponent("native-status.go")
+        let finishGo = root.appendingPathComponent("native-status-finish.go")
+        let message = Data(secretToken.utf8).base64EncodedString()
         let mockAgent = binDir.appendingPathComponent("claude")
         let script = """
         #!/bin/sh
         printf 'NATIVE_AGENT_P1\\n'
         printf 'SECRET_LEAK=%s\\n' "$ANTHROPIC_API_KEY"
         : > "\(root.appendingPathComponent("p1-ready").path)"
+        while [ ! -f "\(statusGo.path)" ]; do /bin/sleep 0.02; done
+        printf '\\033]7501;state=blocked:app=build:kind=question:msg=\(message)\\007'
         i=0
         while [ ! -f "\(triggerFile.path)" ] && [ "$i" -lt 200 ]; do
             /bin/sleep 0.02
             i=$((i + 1))
         done
+        while [ ! -f "\(finishGo.path)" ]; do /bin/sleep 0.02; done
         printf 'NATIVE_AGENT_P2_DONE\\n'
         exit 0
         """
@@ -121,6 +149,9 @@ extension DroneWorkerProof {
         // detach, trigger Phase 2, reattach at offset, and receive final output + clean exit.
         let outputCollector = NativeOutputCollector()
         observed.onEnvelope = { env in
+            if case .programStatus(let snapshot) = env.body {
+                outputCollector.observeStatus(snapshot, kind: env.kind)
+            }
             if env.kind == .output, case .output(let body) = env.body {
                 outputCollector.append(body)
             }
@@ -166,6 +197,16 @@ extension DroneWorkerProof {
         expect(phase1Text.contains("NATIVE_AGENT_P1"), "native agent phase 1 output missing: \(phase1Text)")
         expect(!phase1Text.contains(secretToken) && !phase1Text.contains("SECRET_LEAK"), "secret leaked in native agent phase 1")
 
+        try Data().write(to: statusGo)
+        for _ in 0..<250 {
+            if outputCollector.blockedReport != nil { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        guard let live = outputCollector.blockedReport, let entry = live.records.first(where: { $0.state == .blocked }) else {
+            throw ProofError.failed("The worker did not publish the agent's OSC status")
+        }
+        expect(entry.kind == .question && entry.message != secretToken, "Status leaked a resolved secret or lost the question kind")
+        expect(!outputCollector.text.contains("7501;"), "OSC status was forwarded into the Pilot display")
         let resumeOffset = outputCollector.nextOffset
         let detachReq = UUID()
         controller.send(DroneEnvelope(kind: .detach, requestID: detachReq, sessionID: agentSessionID), on: connID)
@@ -180,6 +221,13 @@ extension DroneWorkerProof {
             sessionID: agentSessionID,
             body: .attach(DroneAttachBody(afterSequence: outputCollector.chunkCount, afterOffset: resumeOffset))
         ), on: connID)
+        for _ in 0..<250 {
+            if outputCollector.reconnectReport == live { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        expect(outputCollector.reconnectReport == live, "Reconnect lost the blocked status record or revision")
+        try Data().write(to: finishGo)
+
         for _ in 0 ..< 250 {
             if outputCollector.sawFinal { break }
             try await Task.sleep(for: .milliseconds(20))
@@ -210,6 +258,18 @@ private final class NativeOutputCollector: @unchecked Sendable {
     private var nextByteOffset: UInt64 = 0
     private var count: UInt64 = 0
     private var finalSeen = false
+
+    private var liveStatus: DroneProgramStatusSnapshot?
+    private var attachedStatus: DroneProgramStatusSnapshot?
+    var blockedReport: DroneProgramStatusSnapshot? { lock.withLock { liveStatus } }
+    var reconnectReport: DroneProgramStatusSnapshot? { lock.withLock { attachedStatus } }
+
+    func observeStatus(_ status: DroneProgramStatusSnapshot, kind: DroneMessageKind) {
+        guard status.aggregate == .blocked else { return }
+        lock.withLock {
+            if kind == .terminalStatus { liveStatus = status } else if kind == .reconnected { attachedStatus = status }
+        }
+    }
 
     func append(_ body: DroneOutputBody) {
         lock.withLock {

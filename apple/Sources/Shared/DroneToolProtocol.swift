@@ -471,15 +471,6 @@ struct DroneToolSyncResult: Codable, Equatable, Sendable {
     }
 }
 
-enum DroneKnownHarness: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
-    case claudeCode = "claude-code"
-    case codex = "codex"
-    case cursorCLI = "cursor-cli"
-    case antigravityCLI = "antigravity-cli"
-    case grokBuild = "grok-build"
-    case opencode = "opencode"
-}
-
 struct DroneAgentResourceCaps: Codable, Equatable, Sendable {
     static let `default` = DroneAgentResourceCaps()
 
@@ -875,6 +866,11 @@ struct DroneWorktreeRecord: Codable, Equatable, Hashable, Sendable {
     let droneHostname: String
     let lastSyncedTip: String
     let activeJobId: String?
+    enum Plane: String, Codable, Sendable { case bundle, chatSync }
+    let droneId: UUID?
+    let activeJobIds: [String]?
+    let plane: Plane?
+    var jobs: [String] { activeJobIds ?? activeJobId.map { [$0] } ?? [] }
     let updatedAt: Date
 
     private enum CodingKeys: String, CodingKey {
@@ -883,6 +879,9 @@ struct DroneWorktreeRecord: Codable, Equatable, Hashable, Sendable {
         case lastSyncedTip = "last_synced_tip"
         case activeJobId = "active_job_id"
         case updatedAt = "updated_at"
+        case droneId = "drone_id"
+        case activeJobIds = "active_job_ids"
+        case plane
     }
 
     init(
@@ -890,12 +889,15 @@ struct DroneWorktreeRecord: Codable, Equatable, Hashable, Sendable {
         droneHostname: String,
         lastSyncedTip: String,
         activeJobId: String? = nil,
-        updatedAt: Date = Date()
+        updatedAt: Date = Date(), droneId: UUID? = nil, activeJobIds: [String]? = nil, plane: Plane? = nil
     ) {
         self.workspaceId = workspaceId
         self.droneHostname = droneHostname
         self.lastSyncedTip = lastSyncedTip
-        self.activeJobId = activeJobId
+        self.activeJobId = activeJobIds?.first ?? activeJobId
+        self.activeJobIds = activeJobIds
+        self.droneId = droneId
+        self.plane = plane
         self.updatedAt = updatedAt
     }
 
@@ -907,7 +909,9 @@ struct DroneWorktreeRecord: Codable, Equatable, Hashable, Sendable {
               !droneHostname.utf8.contains(0)
         else { throw DroneProtocolError.invalidIdentifier }
         try DroneToolValidation.validate(gitSHA: lastSyncedTip)
-        if let activeJobId {
+        guard jobs.count <= DroneLimits.maxConcurrentJobs, Set(jobs).count == jobs.count,
+              jobs.first == activeJobId else { throw DroneProtocolError.invalidIdentifier }
+        for activeJobId in jobs {
             guard (1 ... 128).contains(activeJobId.utf8.count),
                   !activeJobId.utf8.contains(0),
                   activeJobId.utf8.allSatisfy({ $0 >= 0x21 && $0 <= 0x7E })

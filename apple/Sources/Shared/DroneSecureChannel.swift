@@ -121,7 +121,8 @@ enum DroneHandshake {
             displayName: hello.displayName,
             hostName: hello.hostName,
             hardwareModel: hello.hardwareModel,
-            processor: hello.processor
+            processor: hello.processor,
+            workerProfile: commonCapabilities.contains(DroneProtocol.fleetCapability) ? hello.workerProfile : nil
         )
         negotiatedHello.managedBy = hello.managedBy
         negotiatedHello.policyDigest = hello.policyDigest

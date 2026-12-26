@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 enum DroneRemoteTerminalError: Error, Equatable {
     case remote(code: String)
@@ -7,9 +8,70 @@ enum DroneRemoteTerminalError: Error, Equatable {
 actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolTransport {
     let droneID: UUID
     let authenticatedControllerID: UUID
-    var authenticatedDroneID: UUID { droneID }
+    let authenticatedDroneID: UUID
     let capabilities: Set<String>
     private var isClosed = false
+    private let programStatuses = Mutex<[UUID: (generation: UInt64, status: DroneProgramStatusSnapshot)]>([:])
+
+    nonisolated func programStatus(for reference: DroneTerminalSessionReference) -> DroneProgramStatusSnapshot? {
+        guard reference.droneID == droneID else { return nil }
+        return programStatuses.withLock { values in
+            guard let value = values[reference.sessionID], value.generation == reference.generation else { return nil }
+            return value.status
+        }
+    }
+
+    private func updateProgramStatus(_ response: DroneEnvelope, generation: UInt64) {
+        guard capabilities.contains("status.v1"), let id = response.sessionID?.rawValue,
+              case .programStatus(let status) = response.body else { return }
+        programStatuses.withLock { values in
+            if let old = values[id], old.generation > generation || (old.generation == generation && old.status.revision > status.revision) { return }
+            if values.count >= 256, values[id] == nil, let victim = values.keys.first { values.removeValue(forKey: victim) }
+            values[id] = (generation, status)
+        }
+    }
+
+    private var eventFeed: (id: UUID, continuation: AsyncThrowingStream<DroneWireEvent, Error>.Continuation)?
+
+    func events(topics: [String], target: String? = nil) async throws -> AsyncThrowingStream<DroneWireEvent, Error> {
+        guard !isClosed, eventFeed == nil, capabilities.contains(DroneProtocol.eventsCapability) else {
+            throw DroneProtocolError.negotiationFailed
+        }
+        let id = UUID()
+        let (stream, continuation) = AsyncThrowingStream<DroneWireEvent, Error>.makeStream(bufferingPolicy: .bufferingOldest(128))
+        eventFeed = (id, continuation)
+        continuation.onTermination = { [weak self] _ in Task { await self?.endEvents(id) } }
+        do {
+            let filter = DroneEventSubscriptionBody(topics: topics, target: target, cancel: false)
+            try await connection.send(DroneEnvelope(kind: .eventSubscribe, requestID: id, body: .eventSubscribe(filter)))
+        } catch {
+            eventFeed = nil
+            continuation.finish(throwing: error)
+            throw error
+        }
+        return stream
+    }
+
+    func observeMachineStatus(_ update: @escaping @MainActor @Sendable (DroneMachineStatus) -> Void) async {
+        do {
+            let stream = try await events(topics: ["machine.changed"])
+            for try await event in stream {
+                guard !Task.isCancelled else { return }
+                guard event.topic == "machine.changed", let data = event.payload,
+                      let message = try? JSONDecoder().decode([String: String].self, from: data),
+                      let name = message["status"], let status = DroneMachineStatus(rawValue: name) else { continue }
+                await update(status)
+            }
+        } catch { return }
+    }
+
+    private func endEvents(_ id: UUID) async {
+        guard eventFeed?.id == id else { return }
+        eventFeed = nil
+        let cancel = DroneEventSubscriptionBody(topics: [], target: nil, cancel: true)
+        try? await connection.send(DroneEnvelope(kind: .eventSubscribe, requestID: id, body: .eventSubscribe(cancel)))
+    }
+
     private let connection: any DroneConnection
     private var requests: [UUID: CheckedContinuation<DroneEnvelope, any Error>] = [:]
     private struct ToolReply {
@@ -47,9 +109,24 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
     init(droneID: UUID, controllerID: UUID, connection: any DroneConnection) {
         capabilities = Set(connection.peer.hello.capabilities)
         self.droneID = droneID
+        // A manual address gets a local record ID before the first handshake.
+        // Leases use the worker identity from the pinned connection's hello.
+        authenticatedDroneID = connection.peer.hello.workerProfile?.identityID ?? droneID
         takesPipeInputAhead = connection.peer.hello.capabilities.contains(DroneProtocol.pipeWindowCapability)
         authenticatedControllerID = controllerID
         self.connection = connection
+    }
+
+    func fleetLease(permissions: [String]) async throws -> DroneToolLease {
+        guard capabilities.contains(DroneProtocol.leasesCapability) else { throw DroneTransportError.remoteRejected }
+        let workspace = DroneWorkspaceIDs.default
+        let body = DroneToolLeaseRequestBody(workspaceID: workspace, permissions: permissions, lifetimeSeconds: 900)
+        let response = try await request(kind: .requestToolLease, body: .requestToolLease(body))
+        guard case .toolLeaseGranted(let grant) = response.body, grant.lease.controllerID == authenticatedControllerID,
+              grant.lease.droneID == authenticatedDroneID, grant.lease.workspaceID == workspace, Set(permissions).isSubset(of: Set(grant.permissions)) else {
+            throw DroneTransportError.remoteRejected
+        }
+        return grant.lease
     }
 
     func createTerminal(
@@ -79,11 +156,12 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
 
     func attachTerminal(_ reference: DroneTerminalSessionReference, after cursor: DroneTerminalCursor) async throws {
         try validate(reference)
-        _ = try await request(
+        let response = try await request(
             kind: .attach,
             sessionID: DroneSessionID(rawValue: reference.sessionID),
             body: .attach(cursor.attachBody)
         )
+        updateProgramStatus(response, generation: reference.generation)
     }
 
     func sendInput(_ data: Data, to reference: DroneTerminalSessionReference) async throws {
@@ -98,6 +176,12 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
 
     func foregroundActivity(for reference: DroneTerminalSessionReference) async throws -> TerminalProcessActivity {
         try validate(reference)
+        if capabilities.contains("status.v1") {
+            switch programStatus(for: reference)?.aggregate {
+            case .working, .blocked: return .running
+            default: return .idle
+            }
+        }
         let response = try await request(
             kind: .activity,
             sessionID: DroneSessionID(rawValue: reference.sessionID)
@@ -269,6 +353,15 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
 
     func handle(_ envelope: DroneEnvelope) {
         guard !isClosed else { return }
+        if let feed = eventFeed, envelope.requestID == feed.id {
+            switch envelope.body {
+            case .event(let event):
+                if case .dropped = feed.continuation.yield(event) { feed.continuation.finish(throwing: DroneProtocolError.disconnected) }
+            case .error(let error): feed.continuation.finish(throwing: DroneRemoteTerminalError.remote(code: error.code))
+            default: feed.continuation.finish(throwing: DroneProtocolError.malformedMessage)
+            }
+            return
+        }
         if envelope.kind.isTool || envelope.kind == .error,
            let requestID = envelope.requestID, let reply = toolRequests[requestID] {
             if case .dropped = reply.continuation.yield(envelope) {
@@ -281,6 +374,12 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
             default:
                 removeToolReply(requestID, token: reply.token)
                 reply.continuation.finish()
+            }
+            return
+        }
+        if envelope.kind == .terminalStatus {
+            if let id = envelope.sessionID?.rawValue, let generation = subscriptions[id]?.generation {
+                updateProgramStatus(envelope, generation: generation)
             }
             return
         }
@@ -418,6 +517,9 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
 
     func closeRequests() {
         isClosed = true
+        programStatuses.withLock { $0.removeAll() }
+        eventFeed?.continuation.finish(throwing: DroneProtocolError.disconnected)
+        eventFeed = nil
         wakeSenders()
         for subscription in subscriptions.values {
             subscription.ackFlushTask?.cancel()

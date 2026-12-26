@@ -74,6 +74,7 @@ final class GhosttyRuntime: @unchecked Sendable {
         let remoteSurfacePolicy: (any RemoteSurfacePolicy)?
         let onNeedsDisplay: @Sendable () -> Void
         let onWorkingDirectoryDidChange: @Sendable (String) -> Void
+        let onProgramStatus: @Sendable (DroneProgramStatus.State?, Int?) -> Void
         let onBellDidRing: @Sendable () -> Void
         let onMouseShapeDidChange: @Sendable (ghostty_action_mouse_shape_e) -> Void
         let onMouseOverLinkDidChange: @Sendable (String?) -> Void
@@ -82,6 +83,7 @@ final class GhosttyRuntime: @unchecked Sendable {
         init(
             isRemoteUntrusted: Bool = false,
             remoteSurfacePolicy: (any RemoteSurfacePolicy)? = nil,
+            onProgramStatus: @escaping @Sendable (DroneProgramStatus.State?, Int?) -> Void = { _, _ in },
             onNeedsDisplay: @escaping @Sendable () -> Void,
             onWorkingDirectoryDidChange: @escaping @Sendable (String) -> Void,
             onBellDidRing: @escaping @Sendable () -> Void,
@@ -93,6 +95,7 @@ final class GhosttyRuntime: @unchecked Sendable {
             self.remoteSurfacePolicy = remoteSurfacePolicy
             self.onNeedsDisplay = onNeedsDisplay
             self.onWorkingDirectoryDidChange = onWorkingDirectoryDidChange
+            self.onProgramStatus = onProgramStatus
             self.onBellDidRing = onBellDidRing
             self.onMouseShapeDidChange = onMouseShapeDidChange
             self.onMouseOverLinkDidChange = onMouseOverLinkDidChange
@@ -548,6 +551,25 @@ final class GhosttyRuntime: @unchecked Sendable {
             if let handler = GhosttyRuntime.shared.surfaceHandler(for: surfaceID) {
                 guard !handler.isRemoteUntrusted else { return true }
                 handler.onWorkingDirectoryDidChange(String(cString: pwd))
+            }
+            return true
+        case GHOSTTY_ACTION_PROGRESS_REPORT, GHOSTTY_ACTION_COMMAND_FINISHED:
+            guard target.tag == GHOSTTY_TARGET_SURFACE,
+                  let handler = shared.surfaceHandler(for: UInt(bitPattern: target.target.surface)),
+                  !handler.isRemoteUntrusted else { return true }
+            if action.tag == GHOSTTY_ACTION_COMMAND_FINISHED {
+                let code = action.action.command_finished.exit_code
+                handler.onProgramStatus(code < 0 ? nil : (code == 0 ? .done : .error), nil)
+            } else {
+                let report = action.action.progress_report
+                let state: DroneProgramStatus.State?
+                switch report.state {
+                case GHOSTTY_PROGRESS_STATE_SET, GHOSTTY_PROGRESS_STATE_INDETERMINATE: state = .working
+                case GHOSTTY_PROGRESS_STATE_ERROR: state = .error
+                case GHOSTTY_PROGRESS_STATE_PAUSE: state = .blocked
+                default: state = nil
+                }
+                handler.onProgramStatus(state, (0...100).contains(report.progress) ? Int(report.progress) : nil)
             }
             return true
         case GHOSTTY_ACTION_RING_BELL:

@@ -9,11 +9,8 @@ final class DroneLANTransport: @unchecked Sendable {
     private let connectTimeout: TimeInterval
     private let regularNetworkTimeout: TimeInterval
     private let tailscaleHintProvider: (@Sendable (String) -> DroneTailscalePathHint?)?
-    private let queue = DispatchQueue(label: "app.blau.drone.transport")
-    private static let tailscaleProbeQueue = DispatchQueue(
-        label: "app.blau.drone.transport.tailscale-probe",
-        qos: .utility
-    )
+    let queue = DispatchQueue(label: "app.blau.drone.transport")
+    private static let tailscaleProbeQueue = DispatchQueue(label: "app.blau.drone.transport.tailscale-probe", qos: .utility)
     private let diagnosticsLock = NSLock()
     private var routeSnapshotsByID: [DroneConnectionID: DroneTransportRouteSnapshot] = [:]
     private var failureStagesByID: [DroneConnectionID: DroneConnectStage] = [:]
@@ -38,7 +35,7 @@ final class DroneLANTransport: @unchecked Sendable {
     private var activeBonjourInstanceID: String?
     private var activeBonjourMetadata: DroneBonjourMetadata = .empty
     private var activeListeningPort: UInt16?
-    private var advertisedHello: DroneHello
+    var advertisedHello: DroneHello
     private var resumeTickets = DroneResumeTickets()
     private var peerTickets: [DronePeerID: (generation: DroneConnectionID, workerPin: Data, controllerPin: Data, token: Data)] = [:]
     private var lostGenerations: [DroneConnectionID: ContinuousClock.Instant] = [:]
@@ -110,29 +107,25 @@ final class DroneLANTransport: @unchecked Sendable {
     func updateBonjourMetadata(_ metadata: DroneBonjourMetadata) {
         queue.async { [weak self] in
             guard let self else { return }
-            self.activeBonjourMetadata = metadata
-            guard let listener = self.listener, let instanceID = self.activeBonjourInstanceID else { return }
-            let effective = metadata.withBoundPort(self.activeListeningPort ?? metadata.boundPort)
-            listener.service = NWListener.Service(
-                name: instanceID,
-                type: Self.serviceType,
-                txtRecord: NWTXTRecord(effective.txtDictionary())
-            )
+            self.publishBonjourMetadata(metadata)
         }
     }
 
-    func updatePolicyMetadata(managedBy: [String], digest: String) {
+    func updateWorkerDisplayName(_ name: String) {
         queue.async { [weak self] in
-            self?.advertisedHello.managedBy = Array(managedBy.prefix(4))
-            self?.advertisedHello.policyDigest = digest
+            guard let self else { return }
+            self.advertisedHello.displayName = name
+            var metadata = self.activeBonjourMetadata
+            metadata.displayName = name
+            self.publishBonjourMetadata(metadata)
         }
     }
 
-    func updateAdvertisedHello(_ hello: DroneHello) {
-        guard (try? hello.validate()) != nil else { return }
-        queue.async { [weak self] in
-            self?.advertisedHello = hello
-        }
+    private func publishBonjourMetadata(_ metadata: DroneBonjourMetadata) {
+        activeBonjourMetadata = metadata
+        guard let listener, let instanceID = activeBonjourInstanceID else { return }
+        let effective = metadata.withBoundPort(activeListeningPort ?? metadata.boundPort)
+        listener.service = NWListener.Service(name: instanceID, type: Self.serviceType, txtRecord: NWTXTRecord(effective.txtDictionary()))
     }
 
     deinit {
@@ -1336,7 +1329,7 @@ private extension DroneLANTransport {
                 connectTimeout: connectTimeout,
                 allowLocalEndpointReuse: true
             )
-            let listener = try NWListener(using: params, on: .init(integerLiteral: port))
+            let listener = try Self.makeWorkerListener(parameters: params, port: port)
             if let bonjourInstanceID {
                 activeBonjourInstanceID = bonjourInstanceID
                 let initialMetadata = bonjourMetadata.withBoundPort(port > 0 ? port : bonjourMetadata.boundPort)

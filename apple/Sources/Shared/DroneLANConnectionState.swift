@@ -433,3 +433,29 @@ extension DroneLANTransport.ConnectionState {
         return ip
     }
 }
+
+extension DroneLANTransport {
+    func updatePolicyMetadata(managedBy: [String], digest: String) {
+        queue.async { [weak self] in
+            self?.advertisedHello.managedBy = Array(managedBy.prefix(4))
+            self?.advertisedHello.policyDigest = digest
+        }
+    }
+
+    func updateAdvertisedHello(_ hello: DroneHello) {
+        guard (try? hello.validate()) != nil else { return }
+        queue.async { [weak self] in
+            self?.advertisedHello = hello
+        }
+    }
+
+    static func makeWorkerListener(parameters: NWParameters, port: UInt16) throws -> NWListener {
+        #if os(macOS)
+        if ProcessInfo.processInfo.environment["BLAU_DRONE_SOCKET_ACTIVATION"] == "1" {
+            guard let listener = NWListener(launchd: "DroneLAN", using: parameters) else { throw NWError.posix(.EINVAL) }
+            return listener
+        }
+        #endif
+        return try NWListener(using: parameters, on: .init(integerLiteral: port))
+    }
+}
