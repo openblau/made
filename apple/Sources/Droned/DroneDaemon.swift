@@ -125,7 +125,10 @@ final class DroneDaemon {
         DroneInterfaceMTUInspector.lowMTUWarnings(from: samples)
     }
 
+    private let eventBus = DroneEventBus()
+
     func startControlListener() throws {
+        try DroneFileSystem.ensurePrivateDirectory(paths.controlSocket.deletingLastPathComponent())
         if FileManager.default.fileExists(atPath: paths.controlSocket.path) {
             var info = stat()
             guard lstat(paths.controlSocket.path, &info) == 0,
@@ -144,7 +147,7 @@ final class DroneDaemon {
                 bind(listener, socketAddress, socklen_t(MemoryLayout<sockaddr_un>.size))
             }
         }
-        guard bound == 0, chmod(paths.controlSocket.path, 0o600) == 0, listen(listener, 4) == 0 else {
+        guard bound == 0, chmod(paths.controlSocket.path, 0o600) == 0, listen(listener, 64) == 0 else {
             throw DroneWorkerError.operationFailed
         }
 
@@ -188,11 +191,32 @@ final class DroneDaemon {
             return
         }
 
-        Task { [workerService, paths, log, machineGate, secretStore] in
-            defer { _ = Darwin.close(client) }
+        guard let channel = try? DroneControlChannel(client) else { _ = Darwin.close(client); return }
+        Task { [workerService, paths, log, machineGate, secretStore, eventBus] in
+            defer { channel.stop() }
+            var requestID: DroneJSON?
             do {
-                let data = try DroneUnixSocket.readLine(from: client, maximum: DroneControlCodec.maximumBytes)
-                let request = try JSONDecoder().decode(DroneControlRequest.self, from: data)
+                let data = try await channel.readRequest()
+                let value = try JSONDecoder().decode(DroneJSON.self, from: data)
+                let request: DroneControlRequest
+                if value.fields?["version"] == .integer(2) {
+                    requestID = value.fields?["id"] ?? .null
+                    let call = try DroneControlV2.request(value)
+                    if let result = try DroneControlSchemaRegistry.describe(call.method, params: call.params) {
+                        try await channel.writeFrame(DroneControlV2.response(id: call.id, result: result, seq: eventBus.seq, revision: eventBus.revision))
+                        return
+                    }
+                    if call.method == "events.subscribe" {
+                        try await Self.streamEvents(channel, id: call.id, params: call.params, bus: eventBus)
+                        return
+                    }
+                    let commands = ["machine.status": "status", "machine.drain": "drain", "machine.resume": "resume", "controller.list": "controllers"]
+                    guard let command = commands[call.method] else { throw DroneWorkerError.invalidArguments }
+                    request = DroneControlRequest(command: command)
+                } else {
+                    guard data.count <= DroneControlCodec.maximumBytes else { throw DroneWorkerError.invalidArguments }
+                    request = try JSONDecoder().decode(DroneControlRequest.self, from: data)
+                }
                 try request.validate()
                 var lease: DroneControlToolLease?
                 var revokedSecretCount: Int?
@@ -316,13 +340,57 @@ final class DroneDaemon {
                         status.secretReferences = references
                     }
                 }
-                var response = try DroneControlCodec.encode(status)
-                response.append(0x0A)
-                try DroneUnixSocket.writeAll(response, to: client)
+                await Self.publishControlChange(request, bus: eventBus)
+                if let requestID {
+                    let result = try DroneJSON.from(status)
+                    try await channel.writeFrame(DroneControlV2.response(id: requestID, result: result, seq: eventBus.seq, revision: eventBus.revision))
+                } else { try await channel.writeFrame(DroneControlCodec.encode(status)) }
             } catch {
                 log.record("control.request.rejected")
+                if requestID != nil || error is DroneControlErrorEnvelope {
+                    let failure = error as? DroneControlErrorEnvelope ?? DroneControlErrorEnvelope(code: "request_failed", message: "The worker rejected the request")
+                    if let body = try? DroneJSON.from(failure) {
+                        try? await channel.writeFrame(DroneControlV2.response(id: requestID ?? .null, result: body, seq: eventBus.seq, revision: eventBus.revision, failed: true))
+                    }
+                }
             }
         }
+    }
+
+    private static func publishControlChange(_ request: DroneControlRequest, bus eventBus: DroneEventBus) async {
+        if request.command != "status" && request.command != "controllers" && request.command != "bench" && !request.command.hasPrefix("secrets-") {
+            let topic: String
+            switch request.command {
+            case "drain": topic = "machine.draining"
+            case "resume": topic = "machine.resumed"
+            case "approve", "reject": topic = "pairing.changed"
+            case "grant-tools": topic = "tool_lease.issued"
+            case "reload-trusted": topic = "config.reloaded"
+            default: topic = "controller.changed"
+            }
+            await eventBus.publish(topic, target: request.controllerID?.uuidString, payload: .object(["command": .string(request.command)]))
+        }
+    }
+
+    private static func streamEvents(_ channel: DroneControlChannel, id: DroneJSON, params: [String: DroneJSON], bus: DroneEventBus) async throws {
+        guard case .array(let filters) = params["topics"] ?? .array([]), filters.allSatisfy({ $0.text != nil }),
+              params["target"] == nil || params["target"]?.text != nil else {
+            throw DroneControlErrorEnvelope(code: "invalid_params", message: "Expected string topics and an optional string target")
+        }
+        let sub = try await bus.subscribe(topics: filters.compactMap(\.text), target: params["target"]?.text)
+        channel.onDisconnect { Task { await bus.unsubscribe(sub.id) } }
+        do {
+            let snapshot = DroneJSON.object(["snapshot_seq": .integer(sub.snapshotSeq), "events": try .from(sub.snapshot)])
+            try await channel.writeFrame(DroneControlV2.response(id: id, result: snapshot, seq: sub.snapshotSeq, revision: sub.revision))
+            while !Task.isCancelled {
+                let event = try await bus.next(sub.id)
+                try await channel.writeFrame(DroneControlV2.response(id: id, result: try .from(event), seq: event.seq, revision: event.revision))
+            }
+        } catch {
+            await bus.unsubscribe(sub.id)
+            throw error
+        }
+        await bus.unsubscribe(sub.id)
     }
 
     private func bonjourInstanceID(identity: DroneMachineIdentity) throws -> String {

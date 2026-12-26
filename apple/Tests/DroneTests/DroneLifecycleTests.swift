@@ -342,8 +342,9 @@ final class DroneLifecycleTests: XCTestCase {
             "BLAU_DRONE_ROOT": longRoot.path,
             "BLAU_DRONE_LABEL": "app.blau.drone.test",
         ])
-        XCTAssertThrowsError(try paths.validateSocketPath())
-        XCTAssertThrowsError(try DroneUnixSocket.address(for: paths.controlSocket))
+        XCTAssertNoThrow(try paths.validateSocketPath())
+        XCTAssertNoThrow(try DroneUnixSocket.address(for: paths.controlSocket))
+        XCTAssertThrowsError(try DroneUnixSocket.address(for: paths.legacyControlSocket))
     }
 
     func testSetupInstallPairAndApproveOptionParsing() throws {

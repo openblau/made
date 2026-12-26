@@ -120,6 +120,8 @@ struct DroneCLI {
         let tail = Array(arguments.dropFirst())
         let launchd = DroneLaunchd(paths: paths)
         switch command {
+        case "api": try runAPI(tail, client: DroneControlClient(paths: paths))
+        case "events": try runEvents(tail, client: DroneControlClient(paths: paths))
         case "setup":
             let options = try parseUsage { try DroneSetupOptions.parse(tail) }
             try runSetup(options: options, launchd: launchd)
