@@ -17,6 +17,8 @@ struct DroneWorkingDirectoryBody: Codable, Equatable, Sendable {
 struct DroneResizeBody: Codable, Equatable, Sendable {
     let columns: UInt16
     let rows: UInt16
+    var pixelWidth: UInt16?
+    var pixelHeight: UInt16?
 }
 
 struct DroneEmptyBody: Codable, Equatable, Sendable {}
@@ -310,6 +312,7 @@ enum DroneBinaryControl {
             tag = .windowUpdate
             try appendCount(bytes, to: &payload)
         case (.resize, .resize(let body)):
+            guard body.pixelWidth == nil, body.pixelHeight == nil else { return nil }
             tag = .resize
             DroneProtocolCodec.appendBE16(body.columns, to: &payload)
             DroneProtocolCodec.appendBE16(body.rows, to: &payload)

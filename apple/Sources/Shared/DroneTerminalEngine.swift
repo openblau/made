@@ -242,7 +242,9 @@ actor DroneTerminalEngine: DroneTerminalServicing {
             workspaceID: body.workspaceID,
             environment: [:],
             columns: body.columns,
-            rows: body.rows
+            rows: body.rows,
+            pixelWidth: body.pixelWidth,
+            pixelHeight: body.pixelHeight
         )
         guard reserveCatalogSpace(
             Self.recordFootprintBytes + Self.environmentFootprint(body.environment)
@@ -290,7 +292,9 @@ actor DroneTerminalEngine: DroneTerminalServicing {
             workingDirectory: directory.path,
             environment: environment,
             columns: body.columns,
-            rows: body.rows
+            rows: body.rows,
+            pixelWidth: body.pixelWidth,
+            pixelHeight: body.pixelHeight
         )
         do {
             try await persistImmediate()
@@ -501,6 +505,8 @@ actor DroneTerminalEngine: DroneTerminalServicing {
     func resize(
         columns: UInt16,
         rows: UInt16,
+        pixelWidth: UInt16? = nil,
+        pixelHeight: UInt16? = nil,
         sessionID: DroneSessionID,
         pairingID: UUID,
         connectionID: UUID
@@ -522,6 +528,8 @@ actor DroneTerminalEngine: DroneTerminalServicing {
             sessionName: sessionName,
             columns: columns,
             rows: rows,
+            pixelWidth: pixelWidth ?? 0,
+            pixelHeight: pixelHeight ?? 0,
             environment: environment
         )
         guard let current = sessions[sessionID], current.record.closedAt == nil else { return }

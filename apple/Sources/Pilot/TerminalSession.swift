@@ -355,6 +355,7 @@ final class DroneTerminalResumeState: @unchecked Sendable {
     private var storedSessionID: UUID?
     private var storedCursor = DroneTerminalCursor.zero
     private var displayCursor = DroneTerminalCursor.zero
+    private var initialGrid: DroneResizeBody?
     private var outputSanitizer: DroneTerminalOutputSanitizer
     private var storage = ContiguousArray<UInt8>()
     private var head = 0
@@ -382,6 +383,12 @@ final class DroneTerminalResumeState: @unchecked Sendable {
     var contents: String? {
         lock.withLock { byteCount == 0 ? nil : decodeLocked() }
     }
+
+    func prepareInitialGrid(_ grid: DroneResizeBody) {
+        lock.withLock { if initialGrid == nil { initialGrid = grid } }
+    }
+
+    var createGrid: DroneResizeBody? { lock.withLock { initialGrid } }
 
     func activate(_ identity: TerminalSessionIdentity) {
         lock.withLock { displayIdentity = identity }
@@ -706,6 +713,14 @@ final class DroneTerminalSession: PilotTerminalSession, @unchecked Sendable {
         }
     }
 
+    var usesNativePTY: Bool {
+        (client as? DroneRemoteTerminalClient)?.capabilities.contains(DroneProtocol.terminalV2Capability) == true
+    }
+
+    func prepareInitialGrid(_ grid: DroneResizeBody) {
+        if usesNativePTY { resumeState.prepareInitialGrid(grid) }
+    }
+
     private func performRestore(workingDirectory: String?) async throws -> TerminalSessionRestoration {
         guard !lock.withLock({ retired }) else { throw TerminalSessionFailure.staleGeneration }
         guard client.droneID == identity.ownership.droneID else {
@@ -715,11 +730,13 @@ final class DroneTerminalSession: PilotTerminalSession, @unchecked Sendable {
         if let remoteSessionID {
             sessionID = remoteSessionID
         } else {
-            sessionID = try await client.createTerminal(
-                workingDirectory: workingDirectory,
-                generation: identity.generation,
-                requestID: TerminalRunTargetStore.requestID(paneID: identity.paneID)
-            )
+            let requestID = TerminalRunTargetStore.requestID(paneID: identity.paneID)
+            if let grid = resumeState.createGrid, let remote = client as? DroneRemoteTerminalClient {
+                sessionID = try await remote.createTerminal(requestID: requestID, grid: grid)
+            } else {
+                sessionID = try await client.createTerminal(workingDirectory: workingDirectory,
+                                                           generation: identity.generation, requestID: requestID)
+            }
             try resumeState.adopt(sessionID)
         }
         let reference = try reference()
@@ -843,9 +860,17 @@ final class DroneTerminalSession: PilotTerminalSession, @unchecked Sendable {
     }
 
     func resize(columns: UInt16, rows: UInt16) async -> Bool {
+        await resize(DroneResizeBody(columns: columns, rows: rows))
+    }
+
+    func resize(_ grid: DroneResizeBody) async -> Bool {
         do {
             _ = try await restore(workingDirectory: nil)
-            try await client.resize(columns: columns, rows: rows, for: reference())
+            if usesNativePTY, let remote = client as? DroneRemoteTerminalClient {
+                try await remote.resize(grid, for: reference())
+            } else {
+                try await client.resize(columns: grid.columns, rows: grid.rows, for: reference())
+            }
             return true
         } catch {
             return false
@@ -1276,6 +1301,8 @@ final class DroneTerminalPresentation {
     /// and `onBind` runs before the first byte of each connection.
     @ObservationIgnored var onRawOutput: (@Sendable (Data) -> Void)?
     @ObservationIgnored var onDrainedOutput: DroneTerminalResumeState.DrainHandler?
+    @ObservationIgnored var initialGrid: DroneResizeBody?
+    private(set) var usesNativePTY = false
     @ObservationIgnored var onBind: (() -> Void)?
     @ObservationIgnored var accessRetryInterval: Duration = .seconds(5)
     @ObservationIgnored private let pane: Pane
@@ -1333,6 +1360,9 @@ final class DroneTerminalPresentation {
             guard let self else { return }
             do {
                 let session = provider.session(for: pane)
+                let remote = session as? DroneTerminalSession
+                usesNativePTY = remote?.usesNativePTY == true
+                if let initialGrid { remote?.prepareInitialGrid(initialGrid) }
                 if let onDrainedOutput {
                     onBind?()
                     (session as? DroneTerminalSession)?.setDrainingOutputHandler(onDrainedOutput)
@@ -1382,10 +1412,16 @@ final class DroneTerminalPresentation {
     }
 
     func resize(columns: UInt16, rows: UInt16) async -> Bool {
+        await resize(DroneResizeBody(columns: columns, rows: rows))
+    }
+
+    func resize(_ grid: DroneResizeBody) async -> Bool {
         guard isActive, isConnected else { return false }
         let candidate = generation
         let session = provider.session(for: pane)
-        let resized = await session.resize(columns: columns, rows: rows)
+        let resized: Bool
+        if let remote = session as? DroneTerminalSession { resized = await remote.resize(grid) }
+        else { resized = await session.resize(columns: grid.columns, rows: grid.rows) }
         return resized && isCurrent(candidate) && provider.isCurrent(session.identity, for: pane)
     }
 

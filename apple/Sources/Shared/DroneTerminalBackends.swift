@@ -127,6 +127,8 @@ struct DroneTerminalSessionLaunchSpec: Sendable {
     let environment: [String: String]
     let columns: UInt16
     let rows: UInt16
+    var pixelWidth: UInt16?
+    var pixelHeight: UInt16?
 }
 
 struct DroneTerminalActivitySample: Equatable, Sendable {
@@ -148,6 +150,8 @@ protocol DroneTerminalBackend: Sendable {
         sessionName: String,
         columns: UInt16,
         rows: UInt16,
+        pixelWidth: UInt16,
+        pixelHeight: UInt16,
         environment: [String: String]
     ) async throws
 
@@ -323,7 +327,9 @@ struct DroneRawPTYBackend: DroneTerminalBackend {
                 argv0: "-\(shellName)",
                 environment: launchEnv,
                 columns: spec.columns,
-                rows: spec.rows
+                rows: spec.rows,
+                pixelWidth: spec.pixelWidth ?? 0,
+                pixelHeight: spec.pixelHeight ?? 0
             )
         }
     }
@@ -333,9 +339,11 @@ struct DroneRawPTYBackend: DroneTerminalBackend {
         sessionName _: String,
         columns: UInt16,
         rows: UInt16,
+        pixelWidth: UInt16,
+        pixelHeight: UInt16,
         environment _: [String: String]
     ) async throws {
-        try pty.resize(columns: columns, rows: rows)
+        try pty.resize(columns: columns, rows: rows, pixelWidth: pixelWidth, pixelHeight: pixelHeight)
     }
 
     func activity(
@@ -450,9 +458,11 @@ struct DroneTmuxBackend: DroneTerminalBackend {
         sessionName: String,
         columns: UInt16,
         rows: UInt16,
+        pixelWidth: UInt16,
+        pixelHeight: UInt16,
         environment: [String: String]
     ) async throws {
-        try pty.resize(columns: columns, rows: rows)
+        try pty.resize(columns: columns, rows: rows, pixelWidth: pixelWidth, pixelHeight: pixelHeight)
         let tmux = self.tmux
         try await DroneProcessWorkerPool.io.runAsync {
             try tmux.resize(

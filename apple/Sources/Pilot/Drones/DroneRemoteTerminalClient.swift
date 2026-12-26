@@ -58,13 +58,16 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
         generation: UInt64,
         requestID: UUID
     ) async throws -> UUID {
+        try await createTerminal(requestID: requestID, grid: DroneResizeBody(columns: 80, rows: 24))
+    }
+
+    func createTerminal(requestID: UUID, grid: DroneResizeBody) async throws -> UUID {
         let response = try await request(
             kind: .create,
             body: .create(DroneCreateBody(
                 workspaceID: DroneWorkspaceIDs.default,
                 environment: [:],
-                columns: 80,
-                rows: 24
+                columns: grid.columns, rows: grid.rows, pixelWidth: grid.pixelWidth, pixelHeight: grid.pixelHeight
             )),
             idempotencyKey: "terminal-\(requestID.uuidString)"
         )
@@ -180,6 +183,10 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
     }
 
     func resize(columns: UInt16, rows: UInt16, for reference: DroneTerminalSessionReference) async throws {
+        try await resize(DroneResizeBody(columns: columns, rows: rows), for: reference)
+    }
+
+    func resize(_ grid: DroneResizeBody, for reference: DroneTerminalSessionReference) async throws {
         try validate(reference)
         let id = UUID()
         let previous = resizeOperations[reference.sessionID]?.task
@@ -189,7 +196,7 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
             let response = try await request(
                 kind: .resize,
                 sessionID: DroneSessionID(rawValue: reference.sessionID),
-                body: .resize(DroneResizeBody(columns: columns, rows: rows))
+                body: .resize(grid)
             )
             guard response.kind == .ack else { throw DroneTransportError.remoteRejected }
         }

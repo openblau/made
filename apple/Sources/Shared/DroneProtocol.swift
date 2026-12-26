@@ -191,6 +191,8 @@ struct DroneCreateBody: Codable, Equatable, Sendable {
     let environment: [String: String]
     let columns: UInt16
     let rows: UInt16
+    let pixelWidth: UInt16?
+    let pixelHeight: UInt16?
     let workspaceKey: String?
     let envReferences: [String: String]?
     let harness: String?
@@ -206,6 +208,8 @@ struct DroneCreateBody: Codable, Equatable, Sendable {
         environment: [String: String],
         columns: UInt16,
         rows: UInt16,
+        pixelWidth: UInt16? = nil,
+        pixelHeight: UInt16? = nil,
         workspaceKey: String? = nil,
         envReferences: [String: String]? = nil,
         harness: String? = nil,
@@ -218,6 +222,8 @@ struct DroneCreateBody: Codable, Equatable, Sendable {
         self.environment = environment
         self.columns = columns
         self.rows = rows
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
         self.workspaceKey = workspaceKey
         self.envReferences = envReferences
         self.harness = harness

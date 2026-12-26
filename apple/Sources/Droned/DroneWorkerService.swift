@@ -195,6 +195,7 @@ actor DroneWorkerService {
             tmux: resolvedAgentTmux, scrubberRegistry: activeScrubbers
         )
         var advertised = DroneProtocol.supportedCapabilities
+        if terminals.backendMode == .legacyTmux { advertised.removeAll { $0 == DroneProtocol.terminalV2Capability } }
         if permissions.contains(.agent), agentSessionManager != nil {
             advertised.append(DroneProtocol.agentCapability)
             for item in resolvedHarnessRegistry.inspectAllHarnesses() where item.isAvailable {
@@ -1384,7 +1385,7 @@ private extension DroneWorkerService {
             try? await previous?.value
             try Task.checkCancellation()
             try await terminals.resize(
-                columns: body.columns, rows: body.rows,
+                columns: body.columns, rows: body.rows, pixelWidth: body.pixelWidth, pixelHeight: body.pixelHeight,
                 sessionID: sessionID, pairingID: pairingID, connectionID: connectionID.rawValue
             )
             try Task.checkCancellation()

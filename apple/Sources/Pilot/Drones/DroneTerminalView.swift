@@ -179,9 +179,9 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
         surface.cockpitPinToEdges(of: surfaceContainer)
         surface.setPresentationActive(active)
         presentation.onDrainedOutput = { data, done in bridge.write(data, completion: done) }
-        presentation.onBind = {
+        presentation.onBind = { [weak self] in
             bridge.resetOutputSanitizer()
-            bridge.write(Self.surfacePrologue)
+            if self?.presentation.usesNativePTY != true { bridge.write(Self.surfacePrologue) }
         }
         inputTask = Task.detached { [weak self, presentation] in
             while let data = await bridge.readInput(), !Task.isCancelled {
@@ -218,7 +218,7 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
         surface?.setPresentationActive(isActive)
         if active {
             _ = view
-            presentation.start()
+            if surface == nil || surfaceGrid != nil { presentation.start() }
             refreshPresentation(immediateRender: true)
             if isSelected, let window = view.window,
                window.firstResponder == nil || window.firstResponder === window.contentView {
@@ -249,13 +249,24 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
     /// later. A local program learns the size after that; a Drone told sooner
     /// would redraw onto the old grid and leave stale, wrongly wrapped text.
     private func surfaceGridDidChange(columns: UInt16, rows: UInt16) {
+        guard !closed, let surface else { return }
+        let pixels = surface.convertToBacking(surface.bounds).size
+        let grid = DroneResizeBody(columns: min(columns, DroneLimits.maxTerminalColumns),
+                                   rows: min(rows, DroneLimits.maxTerminalRows),
+                                   pixelWidth: UInt16(clamping: Int(pixels.width.rounded())),
+                                   pixelHeight: UInt16(clamping: Int(pixels.height.rounded())))
+        surfaceGrid = grid
+        presentation.initialGrid = grid
+        if active { presentation.start() }
         gridTask?.cancel()
-        gridTask = Task { [weak self] in
-            try? await Task.sleep(for: Self.gridSettleTime)
-            guard let self, !Task.isCancelled, !closed else { return }
-            surfaceGrid = DroneResizeBody(columns: min(columns, DroneLimits.maxTerminalColumns),
-                                          rows: min(rows, DroneLimits.maxTerminalRows))
+        if presentation.usesNativePTY {
             resizeRemoteTerminal()
+        } else {
+            gridTask = Task { [weak self] in
+                try? await Task.sleep(for: Self.gridSettleTime)
+                guard let self, !Task.isCancelled, !closed else { return }
+                resizeRemoteTerminal()
+            }
         }
     }
 
@@ -335,11 +346,11 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
     /// makes the worker's tmux client redraw the whole screen.
     private func resizeRemoteToSurface() {
         guard active, presentation.isConnected, !closed, let grid = surfaceGrid, grid != lastDimensions else { return }
-        let needsRedraw = lastDimensions == nil && grid.rows > 1
+        let needsRedraw = !presentation.usesNativePTY && lastDimensions == nil && grid.rows > 1
         lastDimensions = grid
         resizeCoordinator.resize { [weak self, presentation] in
             if needsRedraw { _ = await presentation.resize(columns: grid.columns, rows: grid.rows - 1) }
-            let resized = await presentation.resize(columns: grid.columns, rows: grid.rows)
+            let resized = await presentation.resize(grid)
             guard let self, lastDimensions == grid, !resized else { return }
             lastDimensions = nil
         }
