@@ -52,7 +52,9 @@ struct RouteShell {
                 }
                 if let equals = word.firstIndex(of: "="), isName(word[..<equals]) { continue }
                 if reserved.contains(word) { continue }
-                guard !dynamic, !word.isEmpty else { return true }
+                // A bare "[" invokes the POSIX test utility. Longer bracket
+                // patterns in command position can expand to an unknown program.
+                guard !word.isEmpty, !dynamic || word == "[" else { return true }
                 let name = (word as NSString).lastPathComponent
                 if desktopPrograms.contains(name) { return true }
                 if prefixWords.contains(name) { wrapper = name; continue }

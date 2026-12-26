@@ -148,6 +148,13 @@ import Testing
         #expect(history.contains("cd .. && sh -c 'echo x >g.txt; exit 6'") && !history.contains("@mini"))
     }
 
+    @Test func classifiesProgramsInsideShellControlFlow() {
+        #expect(!RouteShell.requiresMac("touch started; until [ -e go ]; do sleep 0.05; done"))
+        #expect(RouteShell.requiresMac("while [ -e go ]; do git status; done"))
+        #expect(RouteShell.requiresMac("[ab]* --version"))
+        #expect(!RouteShell.requiresMac("grep 'git' file"))
+    }
+
     @Test func anAgentsCommandOutlivesPilotWithNothingLostOrRepeated() async throws {
         let world = try RouteWorld(); defer { world.shutDown() }
         let output = Pipe(), errors = Pipe()
