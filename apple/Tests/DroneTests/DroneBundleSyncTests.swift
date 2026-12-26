@@ -19,6 +19,26 @@ struct DroneBundleSyncTests {
         #expect(gate.status == .draining)
     }
 
+    @Test func nativeCompressionRejectsTruncatedFramesAndBoundsDecodedOutput() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let encoded = root.appendingPathComponent("encoded")
+        let decoded = root.appendingPathComponent("decoded")
+        let data = Data(repeating: 17, count: 2 * 1024 * 1024)
+        try DroneBundleLZFSE.transform(data, writingTo: encoded, encode: true, maximumBytes: data.count)
+        let wire = try Data(contentsOf: encoded)
+        #expect(throws: DroneGitBundleSyncError.self) {
+            try DroneBundleLZFSE.transform(wire.dropLast(), writingTo: decoded, encode: false, maximumBytes: data.count)
+        }
+        #expect(throws: DroneGitBundleSyncError.self) {
+            try DroneBundleLZFSE.transform(wire, writingTo: decoded, encode: false, maximumBytes: data.count - 1)
+        }
+        #expect(!FileManager.default.fileExists(atPath: decoded.path))
+        try DroneBundleLZFSE.transform(wire, writingTo: decoded, encode: false, maximumBytes: data.count)
+        #expect(try Data(contentsOf: decoded) == data)
+    }
+
     @Test func workspaceAccessBlocksOnlyConflictingSyncUntilRelease() throws {
         let gate = DroneMachineStateGate(maximumOperations: 5)
         let workspace = UUID().uuidString
@@ -590,7 +610,7 @@ struct DroneBundleSyncTests {
         // Perform toolSync through DroneJobToolEngine.
         let builder = DroneGitBundleBuilder()
         let prepared = try #require(
-            try builder.buildSyncPlan(repoURL: fixture.pilotRepo, workspaceId: workspaceId, compression: .none).preparedBundle
+            try builder.buildSyncPlan(repoURL: fixture.pilotRepo, workspaceId: workspaceId, compression: .lzfse).preparedBundle
         )
         let lease = DroneToolLease(
             id: UUID(),
@@ -605,8 +625,33 @@ struct DroneBundleSyncTests {
             requestID: UUID(),
             idempotencyKey: "tool-sync-ordering-0001"
         )
-        let syncResult = try await toolEngine.sync(prepared.makeSyncRequest(), context: context)
+        let chunks = try prepared.makeSyncRequest().chunked(maxChunkBytes: 128, transferId: UUID())
+        let final = try #require(chunks.last)
+        let transferID = try #require(final.transferId)
+        #expect(chunks.count > 1)
+        _ = try await toolEngine.syncChunk(chunks[0], context: context, windowed: true)
+        let otherTransfer = DroneToolRequestContext(lease: lease, requestID: UUID(), idempotencyKey: "different-sync-transfer")
+        await #expect(throws: DroneProtocolError.unauthorized) {
+            try await syncEngine.cancelWindowedTransfer(transferID, context: otherTransfer)
+        }
+        _ = try await toolEngine.syncChunk(chunks[0], context: context, windowed: true)
+        try await syncEngine.cancelWindowedTransfer(transferID, context: context)
+        // Reopening immediately requires the cancellation to release the workspace lock.
+
+        for chunk in chunks.dropLast() {
+            _ = try await toolEngine.syncChunk(chunk, context: context, windowed: true)
+        }
+        async let firstCommit = toolEngine.syncChunk(final, context: context, windowed: true)
+        async let retry = toolEngine.syncChunk(final, context: context, windowed: true)
+        let (response, replay) = try await (firstCommit, retry)
+        #expect(response == replay)
+        guard case let .completed(syncResult) = response else {
+            Issue.record("Expected a committed workspace")
+            return
+        }
         #expect(syncResult.tip == tip)
+        let later = try await toolEngine.syncChunk(final, context: context, windowed: true)
+        #expect(later == response)
 
         // Immediately after toolSync succeeds, both requireSynced and job create succeed.
         let syncedRecord = try await syncEngine.requireSynced(for: createBody)
@@ -735,11 +780,31 @@ struct DroneBundleSyncTests {
         let zstdChunks = try planner.prepareChunks(for: zstdBundle)
         #expect(zstdChunks.count > 1)
         var zstdResult: DroneToolSyncResult?
-        for chunk in zstdChunks {
-            switch try await engine.receiveChunk(chunk) {
+        let owner = UUID()
+        let workspaceLease = UUID()
+        let transferKey = "fixture-windowed-bundle"
+        var order = Array(zstdChunks.indices)
+        if order.count >= 4 { order.swapAt(1, 2) }
+        for index in order {
+            var chunk = zstdChunks[index]
+            chunk.windowed = true
+            if index == 0 {
+                let wire = DroneEnvelope(kind: .toolSync, requestID: UUID(), lease: lease, idempotencyKey: transferKey, body: .toolSync(chunk))
+                let frame = try DroneProtocolCodec.encodeNegotiated(wire, allowBinary: true)
+                #expect(try DroneProtocolCodec.decodeNegotiated(frame, allowBinary: true) == wire)
+            }
+            switch try await engine.receiveChunk(chunk, owner: owner, leaseWorkspace: workspaceLease, key: transferKey) {
             case .chunkAck(let ack):
                 #expect(!chunk.isFinalChunk)
                 #expect(ack.chunkIndex == chunk.chunkIndex)
+                if index == 0 {
+                    await #expect(throws: DroneWorkspaceSyncError.self) {
+                        try await engine.receiveChunk(zstdChunks[1], owner: UUID(), leaseWorkspace: workspaceLease, key: transferKey)
+                    }
+                    guard case .chunkAck(let duplicate) = try await engine.receiveChunk(chunk, owner: owner, leaseWorkspace: workspaceLease, key: transferKey)
+                    else { Issue.record("Duplicate open did not return its existing receipt"); return }
+                    #expect(duplicate.receivedBytes == ack.receivedBytes)
+                }
             case .completed(let result):
                 #expect(chunk.isFinalChunk)
                 zstdResult = result

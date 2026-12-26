@@ -499,10 +499,7 @@ final class CommandRouter {
             try await recordSync?(directory, tip, droneID)
         }
         if let existing = copies[key] { return existing }
-        let name = target.name
-        let copy = DroneProjectCopy(sync: sync, shell: shell, root: root) { progress in
-            Task { @MainActor in DroneCopyStatus.shared.set(progress, drone: name, root: root) }
-        }
+        let copy = DroneProjectCopy(sync: sync, shell: shell, root: root, droneID: target.id)
         copies[key] = copy
         return copy
     }

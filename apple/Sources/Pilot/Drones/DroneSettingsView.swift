@@ -7,6 +7,10 @@ final class DroneSettingsViewController: NSViewController {
     private let observation = NativeSettingsObservation()
     private let body = NativeSettingsUI.column()
     private let saved = NativeSettingsGroupView()
+    private let transfers = NativeSettingsGroupView()
+    private lazy var transferSection = NativeSettingsUI.group("Active Transfers", box: transfers)
+    private var transferOrder: [DroneTransferCenter.ID] = []
+    private var transferLabels: [DroneTransferCenter.ID: NSTextField] = [:]
     private let autoPair = NativeSettingsGroupView()
     private let discovered = NativeSettingsGroupView()
     private let pairingHelp = NativeSettingsGroupView()
@@ -34,6 +38,7 @@ final class DroneSettingsViewController: NSViewController {
         let savedSection = NativeSettingsUI.group(savedHeading, box: saved)
         savedSection.toolTip = "Offline and unauthorized Drones stay listed. Pilot never substitutes Local when a Drone is unavailable."
         NativeSettingsUI.fillWidth(savedSection, in: body)
+        NativeSettingsUI.fillWidth(transferSection, in: body)
         let copyAutoPair = NativeSettingsButton("Copy Setup Command") { [weak self] in self?.copyAutoPairCommand() }
         copyAutoPair.toolTip = "Copy a command that installs or updates Drone on another Mac, allows terminals, jobs, files, and Git, and pairs it "
             + "with this Pilot. It restarts an existing Drone. It contains a secret token."
@@ -94,6 +99,7 @@ final class DroneSettingsViewController: NSViewController {
         errors.stringValue = [store.persistenceError, actionError].compactMap { $0 }.joined(separator: "\n")
         errors.isHidden = errors.stringValue.isEmpty
         savedHeading.stringValue = "Saved Drones (\(store.records.count)/\(DroneLimits.maxPairedWorkers))"
+        refreshTransfers()
         let records = store.records
         let ids = records.map(\.id)
         if ids != recordOrder || !savedRowsInstalled {
@@ -152,6 +158,29 @@ final class DroneSettingsViewController: NSViewController {
                 ))
             }
             discovered.setRows(discoveredRows)
+        }
+    }
+
+    private func refreshTransfers() {
+        let center = DroneTransferCenter.shared
+        let entries = center.active.values.sorted { $0.progress.started < $1.progress.started }
+        transferSection.isHidden = entries.isEmpty
+        let ids = entries.map(\.id)
+        if ids != transferOrder {
+            transferLabels = [:]
+            transfers.setRows(entries.map { entry in
+                let label = NativeSettingsUI.label("", size: 11, color: .secondaryLabelColor)
+                transferLabels[entry.id] = label
+                let name = (entry.root as NSString).lastPathComponent
+                let cancel = NativeSettingsButton("Cancel") { center.cancel(entry.id) }
+                return NativeSettingsUI.formRow(name, subtitle: label, icon: "arrow.up.arrow.down", accessories: [cancel])
+            })
+            transferOrder = ids
+        }
+        for entry in entries {
+            let drone = store.records.first { $0.id == entry.id.droneID }?.name ?? "Drone"
+            let progress = entry.progress.total > 0 ? entry.progress.summary() : "Preparing…"
+            transferLabels[entry.id]?.stringValue = "\(drone) · \(entry.kind.rawValue.capitalized) · \(progress)"
         }
     }
 

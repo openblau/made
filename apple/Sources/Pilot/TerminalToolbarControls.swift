@@ -295,6 +295,7 @@ final class TerminalFastCommandToolbarView: NSStackView, PilotSelfBezeledToolbar
         target = DroneRunTargetButton(
             workspace: { [weak pane] in pane?.workspace },
             selection: { [weak pane] in pane?.runTarget ?? .local },
+            droneID: { [weak pane] in pane?.runTargetDroneID },
             droneName: { [weak pane] in pane?.runTargetName },
             onPick: { [weak pane] in if let pane { DroneRunTargets.select($0, for: pane) } }
         )

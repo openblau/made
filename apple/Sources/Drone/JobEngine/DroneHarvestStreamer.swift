@@ -99,6 +99,9 @@ enum DroneHarvestStreamer {
                     onBeforeEntry: onBeforeEntry
                 )
                 result = try sink.finish()
+            case .lzfse:
+                // LZFSE is negotiated for Git bundles. Harvest filenames describe tar or tar.zst.
+                throw DroneHarvestError.invalidArchivePath
             case .zstd:
                 guard let zstdPath = resolveZstdExecutable(override: zstdExecutablePath) else {
                     throw DroneHarvestError.archiveCreationFailed(exitCode: 127)

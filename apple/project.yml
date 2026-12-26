@@ -493,6 +493,7 @@ targets:
         excludes:
           - "DroneAgentDriver.swift"
           - "DroneGitBundleSync.swift"
+          - "DroneBundleLZFSE.swift"
           - "DronePTY.swift"
           - "DroneProcessSupport.swift"
           - "DroneTerminal.swift"
@@ -578,6 +579,7 @@ targets:
           - "DroneAgentDriver.swift"
           - "DroneFleetScheduler.swift"
           - "DroneGitBundleSync.swift"
+          - "DroneBundleLZFSE.swift"
           - "DroneLANTransport.swift"
           - "DroneLANConnectionState.swift"
           - "DroneTransportRoute.swift"
@@ -746,6 +748,7 @@ targets:
       - Sources/Shared/DroneSessionMessages.swift
       - Sources/Shared/DroneOSCProtocol.swift
       - Sources/Shared/DroneGitBundleSync.swift
+      - Sources/Shared/DroneBundleLZFSE.swift
       - Sources/Shared/DroneThroughputBenchmark.swift
       - Sources/Shared/DroneFleetScheduler.swift
       - Sources/Shared/PeerSyncAuthentication.swift
@@ -828,6 +831,7 @@ targets:
       - Sources/Shared/DroneOSCProtocol.swift
       - Sources/Shared/DroneToolClient.swift
       - Sources/Shared/DroneGitBundleSync.swift
+      - Sources/Shared/DroneBundleLZFSE.swift
       - Sources/Shared/DroneThroughputBenchmark.swift
       - Sources/Shared/DroneFleetScheduler.swift
       - Sources/Shared/PeerSyncAuthentication.swift

@@ -40,6 +40,7 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Shared/DroneOSCProtocol.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneToolProtocol.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneGitBundleSync.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneBundleLZFSE.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneThroughputBenchmark.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneFleetScheduler.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneToolClient.swift" \
@@ -68,6 +69,8 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneDiscovery.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneRegistryPersistence.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneStore+Tailscale.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DroneTransferCenter.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DroneHarvestDownload.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneStore.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneStore+Worktrees.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneWorktreeRegistry.swift" \

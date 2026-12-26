@@ -830,6 +830,10 @@ private extension DroneWorkerService {
     /// A pipe runs any command, as a terminal does, so it needs the same permission.
     func handlePipe(_ envelope: DroneEnvelope, connectionID: DroneConnectionID, pairingID: UUID) async throws {
         try require(.terminal, controllerID: pairingID)
+        if case .input(let input) = envelope.body, input.isFinal == true,
+           negotiatedCapabilities[connectionID]?.contains(DroneProtocol.pipeHalfCloseCapability) != true {
+            throw DroneProtocolError.negotiationFailed
+        }
         try await pipes.handle(envelope, controllerID: pairingID, connectionID: connectionID.rawValue, deferInputAck: true) { [weak self] reply in
             if reply.kind == .created, let id = reply.sessionID { try await self?.registerTarget(DroneTarget(kind: .pipe, uuid: id.rawValue)) }
             try await self?.send(reply, on: connectionID)
@@ -866,7 +870,7 @@ private extension DroneWorkerService {
             try await send(DroneEnvelope(kind: envelope.kind == .attach ? .attached : .reconnected, requestID: envelope.requestID, sessionID: sessionID, body: status), on: connectionID)
             startOutputPump(connectionID: connectionID, sessionID: sessionID, pairingID: pairingID)
         case .input:
-            guard let sessionID = envelope.sessionID, case .input(let body) = envelope.body else { throw DroneProtocolError.malformedMessage }
+            guard let sessionID = envelope.sessionID, case .input(let body) = envelope.body, body.isFinal != true else { throw DroneProtocolError.malformedMessage }
             try await terminals.input(body.data, sessionID: sessionID, pairingID: pairingID, connectionID: connectionID.rawValue)
         case .resize:
             guard let sessionID = envelope.sessionID, case .resize(let body) = envelope.body else { throw DroneProtocolError.malformedMessage }
@@ -939,7 +943,12 @@ private extension DroneWorkerService {
             if syncManagedWorkspaces.count < Self.maxSyncManagedWorkspaces || syncManagedWorkspaces.contains(request.workspaceId) {
                 syncManagedWorkspaces.insert(request.workspaceId)
             }
-            switch try await tools.syncChunk(request, context: context) {
+            guard request.compression != .lzfse || negotiatedCapabilities[connectionID]?.contains(DroneProtocol.syncLZFSECapability) == true else {
+                throw DroneProtocolError.negotiationFailed
+            }
+            let windowed = request.windowed == true
+            guard !windowed || negotiatedCapabilities[connectionID]?.contains(DroneProtocol.syncWindowCapability) == true else { throw DroneProtocolError.negotiationFailed }
+            switch try await tools.syncChunk(request, context: context, windowed: windowed) {
             case .chunkAck(let ack):
                 try await send(DroneEnvelope(kind: .toolSyncChunkAck, requestID: requestID, lease: lease, idempotencyKey: idempotencyKey, body: .toolSyncChunkAck(ack)), on: connectionID)
             case .completed(let result):
@@ -985,10 +994,19 @@ private extension DroneWorkerService {
             try await handleToolAttach(attach, context: context, connectionID: connectionID)
         case .toolCancel:
             guard case .toolCancel(let cancel) = envelope.body else { throw DroneProtocolError.malformedMessage }
-            let permission = try await tools.operationPermission(context: context, operationRequestID: cancel.operationRequestID)
-            try toolLeases.authorizeReplay(permission: permission, lease: lease, now: Date().timeIntervalSince1970)
-            try await tools.cancel(context: context, operationRequestID: cancel.operationRequestID)
-            onAudit?("job.cancelled")
+            if cancel.syncTransfer == true {
+                guard negotiatedCapabilities[connectionID]?.contains(DroneProtocol.syncWindowCapability) == true else {
+                    throw DroneProtocolError.negotiationFailed
+                }
+                try toolLeases.authorizeReplay(permission: .git, lease: lease, now: Date().timeIntervalSince1970)
+                try await syncEngine.cancelWindowedTransfer(cancel.operationRequestID, context: context)
+                onAudit?("sync.cancelled")
+            } else {
+                let permission = try await tools.operationPermission(context: context, operationRequestID: cancel.operationRequestID)
+                try toolLeases.authorizeReplay(permission: permission, lease: lease, now: Date().timeIntervalSince1970)
+                try await tools.cancel(context: context, operationRequestID: cancel.operationRequestID)
+                onAudit?("job.cancelled")
+            }
             try await send(DroneEnvelope(kind: .toolCancelled, requestID: requestID, lease: lease, idempotencyKey: idempotencyKey), on: connectionID)
         default: throw DroneProtocolError.malformedMessage
         }
@@ -1179,7 +1197,7 @@ extension DroneWorkerService {
                 startSequence: body.afterSequence, startByteOffset: body.afterOffset
             )
         case .input:
-            guard case .input(let body) = envelope.body else { throw DroneProtocolError.malformedMessage }
+            guard case .input(let body) = envelope.body, body.isFinal != true else { throw DroneProtocolError.malformedMessage }
             try await agentManager.sendInput(body.data, jobId: session.jobId, controllerID: pairingID, grant: grant)
         case .detach:
             outputPumps.cancel(connectionID: connectionID, sessionID: sessionID)
