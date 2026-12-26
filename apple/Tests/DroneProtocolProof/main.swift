@@ -20,6 +20,7 @@ struct DroneProtocolProof {
     static func main() {
         do {
             try verifyCompressedOutput()
+            try verifySnapshotAttach()
             switch CommandLine.arguments.dropFirst().first {
             case "server":
                 var server = ProofServer()
@@ -34,6 +35,25 @@ struct DroneProtocolProof {
             exit(1)
         }
     }
+    private static func verifySnapshotAttach() throws {
+        let request = UUID()
+        let session = DroneSessionID(rawValue: UUID())
+        let base = DroneTerminalCursor(sequence: 31, offset: 1023)
+        let screen = DroneOutputBody(sequence: base.sequence, offset: base.offset, data: Data("visible".utf8), isFinal: false)
+        let attached = DroneEnvelope(kind: .attached, requestID: request, sessionID: session,
+                                     body: .attached(DroneAttachedBody(snapshotCursor: base, screen: screen)))
+        try attached.validate()
+        let decoded = try JSONDecoder().decode(DroneEnvelope.self, from: JSONEncoder().encode(attached))
+        guard decoded == attached else { throw ProofError.unexpectedMessage }
+        let legacy = DroneEnvelope(kind: .attached, requestID: request, sessionID: session)
+        let legacyDecoded = try JSONDecoder().decode(DroneEnvelope.self, from: JSONEncoder().encode(legacy))
+        guard legacyDecoded == legacy else { throw ProofError.unexpectedMessage }
+        do {
+            try DroneAttachedBody(snapshotCursor: .zero, screen: screen).validate()
+            throw ProofError.unexpectedMessage
+        } catch DroneProtocolError.malformedMessage {}
+    }
+
     private static func verifyCompressedOutput() throws {
         let body = DroneOutputBody(sequence: 8, offset: 96_012, data: Data(String(repeating: "building target...\r\n", count: 2048).utf8), isFinal: false)
         let envelope = DroneEnvelope(kind: .output, sessionID: DroneSessionID(), body: .output(body))

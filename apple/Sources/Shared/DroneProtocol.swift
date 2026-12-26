@@ -25,6 +25,7 @@ enum DroneProtocol {
     static let heartbeatTimeoutSeconds: TimeInterval = 30
     static let terminalV1Capability = "terminal.v1"
     static let terminalV2Capability = "terminal.v2"
+    static let terminalAttachSnapshotCapability = "terminal.attach-snapshot.v1"
     static let terminalCompressionCapability = "terminal.compress.v1"
     static let fleetCapability = "fleet.v1"
     static let muxCapability = "mux.v1"
@@ -43,6 +44,7 @@ enum DroneProtocol {
         "terminal.v1",
         "terminal.v2",
         terminalCompressionCapability,
+        terminalAttachSnapshotCapability,
         toolsV1Capability,
         toolsV2Capability,
         "binary.v1",
@@ -186,62 +188,6 @@ struct DroneHello: Codable, Equatable, Sendable {
     }
 }
 
-struct DroneCreateBody: Codable, Equatable, Sendable {
-    let workspaceID: UUID
-    let environment: [String: String]
-    let columns: UInt16
-    let rows: UInt16
-    let pixelWidth: UInt16?
-    let pixelHeight: UInt16?
-    let workspaceKey: String?
-    let envReferences: [String: String]?
-    let harness: String?
-    let commandTemplate: [String]?
-    let templateVariables: [String: String]?
-    let harvest: DroneHarvestSpec?
-    /// A shell command to run with plain pipes instead of a terminal. Input to
-    /// it carries offsets, and its output waits for acknowledgement.
-    let pipe: String?
-
-    init(
-        workspaceID: UUID,
-        environment: [String: String],
-        columns: UInt16,
-        rows: UInt16,
-        pixelWidth: UInt16? = nil,
-        pixelHeight: UInt16? = nil,
-        workspaceKey: String? = nil,
-        envReferences: [String: String]? = nil,
-        harness: String? = nil,
-        commandTemplate: [String]? = nil,
-        templateVariables: [String: String]? = nil,
-        harvest: DroneHarvestSpec? = nil,
-        pipe: String? = nil
-    ) {
-        self.workspaceID = workspaceID
-        self.environment = environment
-        self.columns = columns
-        self.rows = rows
-        self.pixelWidth = pixelWidth
-        self.pixelHeight = pixelHeight
-        self.workspaceKey = workspaceKey
-        self.envReferences = envReferences
-        self.harness = harness
-        self.commandTemplate = commandTemplate
-        self.templateVariables = templateVariables
-        self.harvest = harvest
-        self.pipe = pipe
-    }
-
-    var effectiveWorkspaceId: String {
-        workspaceKey ?? workspaceID.uuidString
-    }
-
-    var requiresAgentGrant: Bool {
-        harness != nil || (envReferences?.isEmpty == false)
-    }
-}
-
 struct DroneOutputBody: Codable, Equatable, Sendable {
     let sequence: UInt64
     let offset: UInt64
@@ -338,6 +284,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case empty
         case create(DroneCreateBody)
         case attach(DroneAttachBody)
+        case attached(DroneAttachedBody)
         case input(DroneInputBody)
         case fastCommand(DroneFastCommandBody)
         case activityReport(DroneActivityBody)
@@ -453,7 +400,10 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case .toolAttached:
             let attached = try container.nestedContainer(keyedBy: DroneToolAttachedBody.CodingKeys.self, forKey: .body)
             body = attached.allKeys.isEmpty ? .empty : .toolAttached(try container.decode(DroneToolAttachedBody.self, forKey: .body))
-        case .created, .attached, .detached, .closed, .cancelled, .reconnected,
+        case .attached, .reconnected:
+            let attached = try container.decode(DroneAttachedBody.self, forKey: .body)
+            body = attached.snapshotCursor == nil && attached.screen == nil ? .empty : .attached(attached)
+        case .created, .detached, .closed, .cancelled,
              .detach, .close, .cancel, .resync, .activity, .workingDirectory,
              .ack, .toolAccepted, .toolCancelled, .leaseRevoked, .sessionEnd:
             _ = try container.decode(DroneEmptyBody.self, forKey: .body)
@@ -473,6 +423,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case .empty: try container.encode(DroneEmptyBody(), forKey: .body)
         case .create(let value): try container.encode(value, forKey: .body)
         case .attach(let value): try container.encode(value, forKey: .body)
+        case .attached(let value): try container.encode(value, forKey: .body)
         case .input(let value): try container.encode(value, forKey: .body)
         case .fastCommand(let value): try container.encode(value, forKey: .body)
         case .activityReport(let value): try container.encode(value, forKey: .body)
@@ -551,8 +502,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case .output:
             guard requestID == nil, sessionID != nil, idempotencyKey == nil,
                   case .output(let value) = body,
-                  value.data.count <= DroneLimits.maxOutputChunkBytes,
-                  !value.data.isEmpty || value.isFinal
+                  value.isValidChunk
             else { throw DroneProtocolError.malformedMessage }
         case .activityReport:
             try validateResponse(sessionRequired: true, idempotencyRequired: false)
@@ -572,7 +522,11 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
             guard case .empty = body, idempotencyKey == nil else {
                 throw DroneProtocolError.malformedMessage
             }
-        case .attached, .reconnected, .detached, .closed, .cancelled, .ack:
+        case .attached, .reconnected:
+            try validateResponse(sessionRequired: true, idempotencyRequired: false)
+            if case .attached(let value) = body { try value.validate() }
+            else if body != .empty { throw DroneProtocolError.malformedMessage }
+        case .detached, .closed, .cancelled, .ack:
             try validateResponse(sessionRequired: true, idempotencyRequired: false)
             guard case .empty = body, idempotencyKey == nil else {
                 throw DroneProtocolError.malformedMessage

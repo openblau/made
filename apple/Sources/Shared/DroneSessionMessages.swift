@@ -23,9 +23,107 @@ struct DroneResizeBody: Codable, Equatable, Sendable {
 
 struct DroneEmptyBody: Codable, Equatable, Sendable {}
 
+struct DroneCreateBody: Codable, Equatable, Sendable {
+    let workspaceID: UUID
+    let environment: [String: String]
+    let columns: UInt16
+    let rows: UInt16
+    let pixelWidth: UInt16?
+    let pixelHeight: UInt16?
+    let workspaceKey: String?
+    let envReferences: [String: String]?
+    let harness: String?
+    let commandTemplate: [String]?
+    let templateVariables: [String: String]?
+    let harvest: DroneHarvestSpec?
+    /// A shell command to run with plain pipes instead of a terminal. Input to
+    /// it carries offsets, and its output waits for acknowledgement.
+    let pipe: String?
+
+    init(
+        workspaceID: UUID,
+        environment: [String: String],
+        columns: UInt16,
+        rows: UInt16,
+        pixelWidth: UInt16? = nil,
+        pixelHeight: UInt16? = nil,
+        workspaceKey: String? = nil,
+        envReferences: [String: String]? = nil,
+        harness: String? = nil,
+        commandTemplate: [String]? = nil,
+        templateVariables: [String: String]? = nil,
+        harvest: DroneHarvestSpec? = nil,
+        pipe: String? = nil
+    ) {
+        self.workspaceID = workspaceID
+        self.environment = environment
+        self.columns = columns
+        self.rows = rows
+        self.pixelWidth = pixelWidth
+        self.pixelHeight = pixelHeight
+        self.workspaceKey = workspaceKey
+        self.envReferences = envReferences
+        self.harness = harness
+        self.commandTemplate = commandTemplate
+        self.templateVariables = templateVariables
+        self.harvest = harvest
+        self.pipe = pipe
+    }
+
+    var effectiveWorkspaceId: String {
+        workspaceKey ?? workspaceID.uuidString
+    }
+
+    var requiresAgentGrant: Bool {
+        harness != nil || (envReferences?.isEmpty == false)
+    }
+}
+
+struct DroneTerminalCursor: Codable, Equatable, Sendable {
+    static let zero = DroneTerminalCursor(sequence: 0, offset: 0)
+
+    let sequence: UInt64
+    let offset: UInt64
+
+    init(sequence: UInt64, offset: UInt64) {
+        self.sequence = sequence
+        self.offset = offset
+    }
+
+    init(output: DroneOutputBody) {
+        sequence = output.sequence + 1
+        offset = output.offset + UInt64(output.data.count)
+    }
+
+    var attachBody: DroneAttachBody {
+        DroneAttachBody(afterSequence: sequence, afterOffset: offset)
+    }
+}
+
 struct DroneAttachBody: Codable, Equatable, Sendable {
     let afterSequence: UInt64
     let afterOffset: UInt64
+    var resyncIfGapped: Bool?
+}
+
+struct DroneAttachedBody: Codable, Equatable, Sendable {
+    let snapshotCursor: DroneTerminalCursor?
+    let screen: DroneOutputBody?
+
+    func validate() throws {
+        guard let cursor = snapshotCursor else { throw DroneProtocolError.malformedMessage }
+        if let screen {
+            guard screen.sequence == cursor.sequence, screen.offset == cursor.offset, screen.isValidChunk
+            else { throw DroneProtocolError.malformedMessage }
+        }
+    }
+}
+
+extension DroneOutputBody {
+    var isValidChunk: Bool {
+        data.count <= DroneLimits.maxOutputChunkBytes && (!data.isEmpty || isFinal)
+            && sequence < UInt64.max && offset <= UInt64.max - UInt64(data.count)
+    }
 }
 
 struct DroneInputBody: Codable, Equatable, Sendable {

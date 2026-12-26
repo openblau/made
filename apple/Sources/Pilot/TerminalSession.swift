@@ -487,16 +487,16 @@ final class DroneTerminalResumeState: @unchecked Sendable {
         }
     }
 
-    func resetForResynchronization() {
+    func resetForResynchronization(at cursor: DroneTerminalCursor? = nil) {
         lock.withLock {
-            storedCursor = .zero
-            displayCursor = .zero
+            storedCursor = cursor ?? .zero
+            displayCursor = cursor ?? .zero
             outputSanitizer.reset()
             storage.removeAll(keepingCapacity: false)
             head = 0
             byteCount = 0
             cachedDecoded = nil
-            awaitingSnapshot = true
+            awaitingSnapshot = cursor == nil
         }
     }
 
@@ -850,6 +850,9 @@ final class DroneTerminalSession: PilotTerminalSession, @unchecked Sendable {
             await remote.setDrainingOutputHandler({ [weak self] output, done in
                 guard let self, !lock.withLock({ retired }) else { done(false); return }
                 resumeState.deliver(output, identity: identity, completion: done)
+            }, onResync: { [weak self] cursor in
+                guard let self, !lock.withLock({ retired }) else { return }
+                resumeState.resetForResynchronization(at: cursor)
             }, for: reference)
         } else {
             await client.setOutputHandler({ [weak self] output in
