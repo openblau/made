@@ -908,7 +908,7 @@ extension DroneStore {
 // MARK: - §6 Throughput Benchmark & Expiry
 
 extension DroneStore {
-    /// Streams a 64 MB probe (by default) over the authenticated Noise link, classifies the link
+    /// Measures RTT and runs a bounded pipelined probe on low-latency routes over the authenticated Noise link, classifies the link
     /// (`.local` / `.tailnet` / `.remote`), caches it for 24 h, and updates the fleet scheduler.
     @discardableResult
     func runBenchmark(
@@ -924,7 +924,8 @@ extension DroneStore {
 
         let result = try await benchmarker.runOverEnvelope(
             probeBytes: probeBytes,
-            chunkBytes: chunkBytes
+            chunkBytes: chunkBytes ?? (supervisor.connection?.peer.hello.capabilities.contains("binary.v1") == true
+                ? DroneBenchmarkConstants.defaultChunkBytes : benchmarker.chunkByteCount)
         ) { envelope in
             try await supervisor.performEnvelopeRequest(envelope)
         }
