@@ -120,8 +120,8 @@ enum DroneEnvironmentPolicy {
     /// Builds a minimal, sanitized child-process base environment without inheriting
     /// ambient daemon variables (never leaking `OSC7577_TOKEN`, loader vars, or secrets),
     /// merging only allowlisted standard variables from `requested`.
-    static func terminalContext(session: UUID, workspace: String?, host: String, release: URL?, path: String?) -> [String: String] {
-        var context = ["DRONE_SESSION": "term:" + session.uuidString.lowercased(), "DRONE_HOST": host]
+    static func terminalContext(session: UUID, kind: String = "term", workspace: String?, host: String, release: URL?, path: String?) -> [String: String] {
+        var context = ["DRONE_SESSION": kind + ":" + session.uuidString.lowercased(), "DRONE_HOST": host]
         if let workspace { context["DRONE_WORKSPACE"] = workspace }
         let current = release ?? URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true).appendingPathComponent("Library/Application Support/app.blau.drone/current")
         let directory = current.resolvingSymlinksInPath()

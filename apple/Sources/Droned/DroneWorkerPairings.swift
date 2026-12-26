@@ -760,6 +760,7 @@ extension DroneWorkerService {
             guard let text = selector.text, let id = UUID(uuidString: text.hasPrefix("ws:") ? String(text.dropFirst(3)) : text) else { throw DroneWorkerError.invalidArguments }
             workspace = id
         } else { workspace = DroneWorkspaceIDs.default }
+        try registerTarget(DroneTarget.workspace(workspace.uuidString))
         let operation = DroneProcessOperation(executablePath: executable, arguments: args.dropFirst().compactMap(\.text),
                                               relativeDirectory: cwd, timeoutMilliseconds: Int(timeout))
         let request = DroneJobRequest(workspaceID: workspace, operation: .process(operation), environment: env,

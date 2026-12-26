@@ -148,7 +148,7 @@ extension DroneCLI {
         var args = arguments.makeIterator()
         while let flag = args.next() {
             switch flag {
-            case "--json": continue
+            case "--json", "-q", "--quiet": continue
             case "--topic":
                 guard let topic = args.next() else { throw DroneWorkerError.invalidArguments }
                 topics.append(.string(topic))
@@ -159,7 +159,10 @@ extension DroneCLI {
             }
         }
         params["topics"] = .array(topics)
-        try client.callV2(method: "events.subscribe", params: params, streaming: true) { try Self.printJSON($0, pretty: false) }
+        let quiet = arguments.contains("-q") || arguments.contains("--quiet")
+        try client.callV2(method: "events.subscribe", params: params, streaming: true) {
+            if !quiet { try Self.printJSON($0, pretty: false) }
+        }
     }
 
     func runJob(_ arguments: [String], client: DroneControlClient) throws {
@@ -229,6 +232,40 @@ extension DroneCLI {
     private static func printJSON(_ result: DroneJSON, pretty: Bool) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = pretty ? [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes] : [.sortedKeys, .withoutEscapingSlashes]
+        var bytes = try encoder.encode(result)
+        bytes.append(10)
+        try FileHandle.standardOutput.write(contentsOf: bytes)
+    }
+}
+
+final class DroneCLIConsole {
+    private var json = false
+    private var quiet = false
+    private var messages: [String] = []
+    var value: DroneJSON?
+
+    func configure(json: Bool, quiet: Bool) {
+        self.json = json
+        self.quiet = quiet
+        messages.removeAll()
+        value = nil
+    }
+
+    func write(_ message: String, terminator: String) {
+        if terminator.isEmpty, json || quiet {
+            try? FileHandle.standardError.write(contentsOf: Data(message.utf8))
+        } else if !quiet {
+            if json {
+                if value == nil { messages.append(message) }
+            } else { Swift.print(message, terminator: terminator) }
+        }
+    }
+
+    func finish(command: String) throws {
+        guard json, !quiet else { return }
+        let result = value ?? .object(["command": .string(command), "messages": .array(messages.map(DroneJSON.string))])
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = isatty(STDOUT_FILENO) != 0 ? [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes] : [.sortedKeys, .withoutEscapingSlashes]
         var bytes = try encoder.encode(result)
         bytes.append(10)
         try FileHandle.standardOutput.write(contentsOf: bytes)
