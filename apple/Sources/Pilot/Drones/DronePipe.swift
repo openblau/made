@@ -22,7 +22,10 @@ extension DroneRemoteTerminalClient: DronePipeClient {}
 /// attaches again when `endpoint` offers a new client, and offsets make sure
 /// no byte is lost or repeated. One caller reads and one caller writes.
 actor DronePipe {
-    enum Failure: Error, Equatable { case unavailable, closed, corrupted, tooMuchOutput, timedOut }
+    enum Failure: Error, Equatable { case unavailable, closed, corrupted, tooMuchOutput, timedOut, abandoned }
+
+    /// One piece of output and where it starts and ends.
+    struct Piece: Sendable { var start: DroneTerminalCursor, end: DroneTerminalCursor, data: Data }
 
     typealias Endpoint = @Sendable () async -> (any DronePipeClient)?
 
@@ -31,7 +34,10 @@ actor DronePipe {
     /// More than the Drone sends without an acknowledgement.
     private static let maximumPendingRecords = 20_000
 
-    private let id: UUID
+    /// The program's session on the Drone.
+    let id: UUID
+    /// The reader says itself which output it no longer needs.
+    private let readerAcknowledges: Bool
     private let endpoint: Endpoint
     private var client: (any DronePipeClient)?
     private var failure: (any Error)?
@@ -52,39 +58,59 @@ actor DronePipe {
     /// When the program last took input or printed something.
     private var lastActivity = ContinuousClock.now
 
-    static func open(_ command: String, endpoint: @escaping Endpoint) async throws -> DronePipe {
+    static func open(_ command: String, readerAcknowledges: Bool = false, endpoint: @escaping Endpoint) async throws -> DronePipe {
         guard let client = await endpoint() else { throw Failure.unavailable }
         let id = try await client.createPipe(command, key: "pipe-\(UUID().uuidString)")
-        let pipe = DronePipe(id: id, endpoint: endpoint)
+        let pipe = DronePipe(id: id, readerAcknowledges: readerAcknowledges, endpoint: endpoint)
         await pipe.start()
         return pipe
     }
 
-    private init(id: UUID, endpoint: @escaping Endpoint) {
+    /// Returns to a program an earlier Pilot started, from a place in its
+    /// output that was never acknowledged. It attaches once the Drone connects.
+    static func resume(_ id: UUID, after cursor: DroneTerminalCursor, endpoint: @escaping Endpoint) async -> DronePipe {
+        let pipe = DronePipe(id: id, readerAcknowledges: true, endpoint: endpoint)
+        await pipe.start(after: cursor)
+        return pipe
+    }
+
+    private init(id: UUID, readerAcknowledges: Bool, endpoint: @escaping Endpoint) {
         self.id = id
+        self.readerAcknowledges = readerAcknowledges
         self.endpoint = endpoint
     }
 
     deinit { observer.map(NotificationCenter.default.removeObserver) }
 
-    private func start() async {
+    private func start(after cursor: DroneTerminalCursor = .zero) async {
+        consumed = cursor
+        acknowledged = cursor
         observer = NotificationCenter.default.addObserver(
             forName: .droneTerminalClientDidChange, object: nil, queue: nil
         ) { [weak self] _ in Task { await self?.attach() } }
         await attach()
     }
 
+    /// Whether the Drone has answered: the program is there, or is known to be gone.
+    var isSettled: Bool { client != nil || failure != nil }
+
+    /// Where the next `write` continues in the program's input.
+    func continueInput(at offset: UInt64) { inputOffset = offset }
+
     /// The program's next output, or nil once it has ended.
-    func read() async throws -> Data? {
-        await acknowledgeIfNeeded()
+    func read() async throws -> Data? { try await readPiece()?.data }
+
+    func readPiece() async throws -> Piece? {
+        if !readerAcknowledges { await acknowledgeIfNeeded() }
         while true {
             try Task.checkCancellation()
             if isFinished { return nil }
             if let chunk = pending.removeValue(forKey: consumed.sequence) {
                 guard chunk.offset == consumed.offset else { throw fail(Failure.corrupted) }
+                let start = consumed
                 consumed = DroneTerminalCursor(output: chunk)
                 isFinished = chunk.isFinal
-                if !chunk.data.isEmpty { return chunk.data }
+                if !chunk.data.isEmpty { return Piece(start: start, end: consumed, data: chunk.data) }
                 continue
             }
             if let failure { throw failure }
@@ -151,6 +177,14 @@ actor DronePipe {
         self.client = nil
         let closing = Task { [id] in try? await client?.closePipe(id) }
         if waiting { _ = await closing.value }
+    }
+
+    /// Lets go of the program without ending it, for a later `resume`.
+    func abandon() {
+        _ = fail(Failure.abandoned)
+        observer.map(NotificationCenter.default.removeObserver)
+        observer = nil
+        client = nil
     }
 
     private func send(_ chunk: Data, at offset: UInt64) async throws {
@@ -224,6 +258,11 @@ actor DronePipe {
             let client else { return }
         acknowledged = consumed
         await client.acknowledgePipe(id, through: consumed)
+    }
+
+    func acknowledge(through cursor: DroneTerminalCursor) async {
+        acknowledged = cursor
+        await client?.acknowledgePipe(id, through: cursor)
     }
 
     private func fail(_ error: any Error) -> any Error {
