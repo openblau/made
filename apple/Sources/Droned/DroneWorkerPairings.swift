@@ -807,3 +807,19 @@ final class DroneAgentJobOwnerRegistry: @unchecked Sendable {
     func removeAll() { lock.withLock { owners.removeAll() } }
     func allows(jobId: String, controllerID: UUID) -> Bool { lock.withLock { owners[jobId] == controllerID } }
 }
+
+struct DroneMachineStateSyncLockAdapter: DroneWorkspaceLockGate {
+    let gate: DroneMachineStateGate
+    let onSyncStarted: @Sendable () -> Void
+    func acquireSyncLock(for workspaceId: String) async -> DroneWorkspaceLockDecision {
+        switch gate.tryBeginSync(workspaceId: workspaceId) {
+        case .success: onSyncStarted(); return .acquired
+        case .failure(.draining): return .draining
+        case .failure(.workspaceLocked(let activeJobId, let retryAfterMs)):
+            return .locked(retryAfterMs: retryAfterMs, activeJobId: activeJobId)
+        case .failure(.invalidIdentifier):
+            return .locked(retryAfterMs: DroneWorkspaceLockRetryPolicy.defaultRetryAfterMs, activeJobId: gate.activeJobId)
+        }
+    }
+    func releaseSyncLock(for workspaceId: String) async { _ = gate.finishSync(workspaceId: workspaceId) }
+}
