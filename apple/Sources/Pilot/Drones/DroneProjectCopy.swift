@@ -75,7 +75,12 @@ actor DroneProjectCopy {
     func loginEnvironment() async -> [Data] {
         if let environment, ContinuousClock.now - environment.date < .seconds(600) { return environment.values }
         let output = try? await shell.output(CommandRouteTools.loginEnvironment, limit: 262_144, timeout: .seconds(15))
-        let values = (output ?? Data()).split(separator: 0).prefix(4_096).map { Data($0) }
+        let values = (output ?? Data()).split(separator: 0).prefix(4_096).compactMap { field -> Data? in
+            guard let delimiter = field.firstIndex(of: 61),
+                  let name = String(data: field[..<delimiter], encoding: .utf8),
+                  DroneEnvironmentPolicy.allowedStandardEnvironmentNames.contains(name) else { return nil }
+            return Data(field)
+        }
         if !values.isEmpty { environment = (values, .now) }
         return values
     }

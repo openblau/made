@@ -283,7 +283,12 @@ enum CommandRouteTools {
     // MARK: On the Drone
 
     /// The login shell's environment, NUL-separated.
-    static let loginEnvironment = #""$SHELL" -l -i -c '/usr/bin/env -0 >&9' 9>&1 </dev/null >/dev/null 2>&1"#
+    static let loginEnvironment: String = {
+        let fields = DroneEnvironmentPolicy.allowedStandardEnvironmentNames.sorted().map { name in
+            "if [ \"${\(name)+x}\" = x ]; then printf '%s\\0' \"\(name)=$\(name)\" >&9; fi"
+        }
+        return #""$SHELL" -l -i -c "# + DroneShellCommand.quoted(fields.joined(separator: "; ")) + " 9>&1 </dev/null >/dev/null 2>&1"
+    }()
 
     /// Reads one command from stdin, runs it, and prints framed output:
     /// a letter, a length, and data. `X` ends it with the exit code and folder.

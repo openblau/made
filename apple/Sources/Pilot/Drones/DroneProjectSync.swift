@@ -300,6 +300,25 @@ actor DroneProjectSync {
         return (Snapshot(commit: words[1], tree: words[2], parent: words[3] == "-" ? nil : words[3]), words[4])
     }
 
+    private func pruneConflictRefs(keeping current: String) async throws {
+        let prefix = refs + "/conflicts/"
+        let list = try await git(["for-each-ref", "--sort=-committerdate", "--format=%(objectname) %(committerdate:unix) %(refname)", prefix])
+        let cutoff = Int(Date().timeIntervalSince1970) - 14 * 24 * 3600
+        var retained = 1
+        var deletions: [String] = []
+        for line in list.split(separator: "\n") {
+            let fields = line.split(separator: " ").map(String.init)
+            guard fields.count == 3, Self.isObjectID(fields[0]), let date = Int(fields[1]),
+                  fields[2] == prefix + fields[0].prefix(12), fields[0] != current else { continue }
+            if retained < 32 && date >= cutoff { retained += 1 } else {
+                deletions.append("delete " + fields[2] + " " + fields[0])
+            }
+        }
+        if !deletions.isEmpty {
+            _ = try await run(["update-ref", "--stdin"], accepting: [0], input: Data((deletions.joined(separator: "\n") + "\n").utf8))
+        }
+    }
+
     private func merge(_ drone: String, base: String) async throws -> Changes {
         // Files saved here between the snapshot and the patch make the patch
         // refuse as a whole, so take a new snapshot and try again.
@@ -315,6 +334,7 @@ actor DroneProjectSync {
             if !changes.conflicts.isEmpty {
                 changes.conflictCommit = drone
                 try await git(["update-ref", "\(refs)/conflicts/\(drone.prefix(12))", drone])
+                try await pruneConflictRefs(keeping: drone)
                 if changes.conflicts.count > Self.maximumConflicts { return changes }
             }
             let patch = FileManager.default.temporaryDirectory.appendingPathComponent("pilot-drone-\(UUID().uuidString).patch")
@@ -401,11 +421,12 @@ actor DroneProjectSync {
 
     static let gitURL = URL(fileURLWithPath: "/usr/bin/git")
     /// The user's hooks and background maintenance have no part in this.
-    static let options = ["-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0", "-c", "advice.addEmbeddedRepo=false"]
+    static let options = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "fetch.fsckObjects=true", "-c", "transfer.fsckObjects=true", "-c", "gc.auto=0", "-c", "advice.addEmbeddedRepo=false"]
 
     static func gitEnvironment(_ base: [String: String]) -> [String: String] {
         var environment = base.filter { !$0.key.hasPrefix("GIT_") || $0.key.hasPrefix("GIT_SSH") || $0.key == "GIT_INDEX_FILE" }
         environment["GIT_TERMINAL_PROMPT"] = "0"
+        environment["GIT_LFS_SKIP_SMUDGE"] = "1"
         environment["LC_ALL"] = "C"
         for role in ["AUTHOR", "COMMITTER"] {
             environment["GIT_\(role)_NAME"] = "Pilot"
