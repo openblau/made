@@ -464,7 +464,7 @@ final class DroneDaemon {
         if method == "ports" {
             guard let selector = params["target"]?.text else { throw DroneWorkerError.invalidArguments }
             let target = try await worker.localTarget(selector)
-            guard target.kind == .term || target.kind == .job else { throw DroneWorkerError.invalidArguments }
+            guard target.kind == .term || target.kind == .job || target.kind == .pipe else { throw DroneWorkerError.invalidArguments }
             return try .from(await worker.discoveredPorts(session: .init(rawValue: target.uuid), owner: DroneWorkerService.localJobOwner))
         }
         if method == "terminal.send" { return try await worker.sendLocalTerminal(params: params) }

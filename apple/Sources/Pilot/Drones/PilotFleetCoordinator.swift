@@ -100,7 +100,7 @@ final class PilotFleetCoordinator {
     private func handle(_ method: String, _ fields: [String: DroneJSON]) async throws -> DroneJSON {
         let target = try drone(fields["drone"]?.text)
         switch method {
-        case "forward.ls": return .array(await forwards.list(host: target))
+        case "forward.ls": return .array(await forwards.list(host: target, orphanedOnly: fields["orphaned"] == .bool(true)))
         case "forward.close":
             if fields["orphaned"] == .bool(true) {
                 await forwards.closeOrphans(host: target)

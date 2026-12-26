@@ -206,14 +206,14 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
         self.bridge = bridge
         self.surface = surface
         surface.linkState.openResolvedURLHandler = { [weak self] url, kind in
-            guard let self, let port = DronePortForwards.loopbackPort(url),
+            guard let self, DronePortForwards.loopbackPort(url) != nil,
                   let host = pane.terminalDestination.droneID, let session = pane.terminalRemoteSessionIDRaw.flatMap(UUID.init(uuidString:)) else {
                 return GhosttyTerminalLinkOpener.openResolvedURL(url, kind: kind)
             }
             Task {
                 guard let client = DroneStore.shared.terminalClient(for: host) as? DroneRemoteTerminalClient,
                       let listeners = try? await client.listeningPorts(session: session),
-                      let listener = listeners.first(where: { $0.port == port }),
+                      let listener = DronePortForwards.matchingListener(for: url, in: listeners),
                       let forwarded = try? await DroneStore.shared.portForwards.forwardedURL(url, host: host, target: listener),
                       let workspace = pane.workspace, !closed else { NSSound.beep(); return }
                 let browser = workspace.addBrowserPane(side: .right)

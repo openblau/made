@@ -32,26 +32,55 @@ final class LocalServerCatalog {
     /// Bounded so long sessions across many workspaces don't grow without limit.
     static let maximumWorkspaces = 32
 
+    private struct RemoteBindingKey: Hashable {
+        let pane: UUID
+        let session: UUID
+    }
+
     private struct RemoteBinding {
         let host: UUID, session: UUID, root: String, hostName: String
         var listeners: [DroneSessionPort]
     }
-    private var remoteBindings: [UUID: RemoteBinding] = [:]
+    private var remoteBindings: [RemoteBindingKey: RemoteBinding] = [:]
 
     func register(pane: UUID, host: UUID, session: UUID, root: String, hostName: String) {
-        remoteBindings[pane] = RemoteBinding(host: host, session: session, root: root, hostName: hostName, listeners: [])
+        remoteBindings[RemoteBindingKey(pane: pane, session: session)] = RemoteBinding(
+            host: host, session: session, root: Self.normalizeRoot(root), hostName: hostName, listeners: []
+        )
     }
-    func unregister(pane: UUID) { remoteBindings.removeValue(forKey: pane) }
-    func updatePorts(host: UUID, session: UUID, listeners: [DroneSessionPort]) {
-        for (pane, binding) in remoteBindings where binding.host == host && binding.session == session {
-            remoteBindings[pane]?.listeners = listeners
+
+    func unregister(pane: UUID) {
+        for key in Array(remoteBindings.keys) where key.pane == pane {
+            remoteBindings.removeValue(forKey: key)
         }
     }
+
+    func unregister(pane: UUID, session: UUID) {
+        remoteBindings.removeValue(forKey: RemoteBindingKey(pane: pane, session: session))
+    }
+
+    func clearPorts(host: UUID) {
+        for (key, binding) in remoteBindings where binding.host == host {
+            remoteBindings[key]?.listeners = []
+        }
+    }
+
+    func updatePorts(host: UUID, session: UUID, listeners: [DroneSessionPort]) {
+        for (key, binding) in remoteBindings where binding.host == host && binding.session == session {
+            remoteBindings[key]?.listeners = listeners
+        }
+    }
+
     func droneServers(root: String?) -> [DroneDevServer] {
-        let rows = remoteBindings.values.filter { $0.root == root }.flatMap { binding in
+        let normalized = root.map(Self.normalizeRoot)
+        let rows = remoteBindings.values.filter { $0.root == normalized }.flatMap { binding in
             binding.listeners.map { DroneDevServer(host: binding.host, name: binding.hostName, listener: $0) }
         }
         return Set(rows).sorted { ($0.name, $0.listener.port, $0.id) < ($1.name, $1.listener.port, $1.id) }
+    }
+
+    private static func normalizeRoot(_ path: String) -> String {
+        path.hasSuffix("/") && path.count > 1 ? String(path.dropLast()) : path
     }
 
     private struct Entry {

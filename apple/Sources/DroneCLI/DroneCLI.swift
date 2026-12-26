@@ -149,7 +149,7 @@ struct DroneCLI {
 
     func run(arguments: [String]) throws {
         guard let command = arguments.first else { Swift.print(Self.usage); return }
-        let ownOutput = ["policy", "fleet", "api", "events", "run", "wait", "capture", "send", "send-key", "sessions", "describe", "label", "resolve", "resume-records"]
+        let ownOutput = ["policy", "fleet", "forward", "api", "events", "run", "wait", "capture", "send", "send-key", "sessions", "describe", "label", "resolve", "resume-records"]
         var args = Array(arguments.dropFirst())
         let beforeSeparator = args.prefix { $0 != "--" }
         if beforeSeparator.contains("--help") || beforeSeparator.contains("-h") {

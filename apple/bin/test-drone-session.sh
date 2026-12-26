@@ -12,6 +12,7 @@ xcrun swiftc \
   -o "$BUILD_DIR/DroneSessionProof" \
   "$APPLE_ROOT/Sources/DroneSupport/DroneEnvironmentPolicy.swift" \
   "$APPLE_ROOT/Sources/DroneSupport/DevicePolicyCore.swift" \
+  "$APPLE_ROOT/Sources/DroneSupport/DroneControlV2.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneProtocol.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneSecureChannel.swift" \
   "$APPLE_ROOT/Sources/Shared/DronePairing.swift" \

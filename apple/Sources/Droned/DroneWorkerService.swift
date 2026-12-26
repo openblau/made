@@ -36,7 +36,7 @@ actor DroneWorkerService {
     private var lastHealthProbe: (time: ContinuousClock.Instant, paired: Bool)?
     var storageHealthy: Bool
     var stopping = false
-    private var drainingForStop = false
+    private(set) var drainingForStop = false
     var revokedControllers = Set<UUID>()
     private(set) var permissionCeiling: DroneControllerPermissions
     private let grantStore: DroneControllerGrantStore
@@ -171,7 +171,7 @@ actor DroneWorkerService {
             }
         )
         let gate = machineGate
-        pipes = DronePipeEngine(directory: workspace, admit: { id, workspace in
+        pipes = DronePipeEngine(directory: workspace, releaseDirectory: paths?.current, admit: { id, workspace in
             let key = "pipe-" + id.rawValue.uuidString.lowercased()
             _ = try gate.tryBeginJob(jobId: key, workspaceId: workspace ?? key).get()
         }, release: { id in
@@ -674,6 +674,8 @@ private extension DroneWorkerService {
     func cleanupRevokedController(
         _ controllerID: UUID, operations: [DroneEnvelope], connections: [DroneConnectionID]
     ) async {
+        for connection in connections { stopWatchingPorts(connection: connection) }
+        stopWatchingPorts(controller: controllerID)
         await cancelRevokedOperations(operations)
         await revokeAgentSessions(for: controllerID)
         await pipes.closeAll(controllerID: controllerID)
@@ -693,6 +695,7 @@ private extension DroneWorkerService {
     ) async {
         if !operations.isEmpty { await cancelRevokedOperations(operations) }
         if removed.contains(.terminal) {
+            stopWatchingPorts(controller: controllerID)
             await pipes.closeAll(controllerID: controllerID)
             for connection in pairings.filter({ $0.value == controllerID }).map(\.key) {
                 outputPumps.cancel(connectionID: connection)

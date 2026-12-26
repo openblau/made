@@ -70,6 +70,7 @@ actor DronePipeEngine {
     }
 
     private let directory: URL
+    private let releaseDirectory: URL?
     private let configuration: Configuration
     private var sessions: [DroneSessionID: Session] = [:]
 
@@ -79,12 +80,13 @@ actor DronePipeEngine {
     private let admit: @Sendable (DroneSessionID, String?) throws -> Void
     private let release: @Sendable (DroneSessionID) -> Void
 
-    init(directory: URL, configuration: Configuration = Configuration(),
+    init(directory: URL, releaseDirectory: URL? = nil, configuration: Configuration = Configuration(),
          admit: @escaping @Sendable (DroneSessionID, String?) throws -> Void = { _, _ in },
          release: @escaping @Sendable (DroneSessionID) -> Void = { _ in }) {
         self.admit = admit
         self.release = release
         self.directory = directory
+        self.releaseDirectory = releaseDirectory
         self.configuration = configuration
     }
 
@@ -233,7 +235,7 @@ actor DronePipeEngine {
         try admit(id, workspace)
         var committed = false
         defer { if !committed { release(id) } }
-        let process = try DronePipeProcess(command: command, directory: directory, sessionID: id.rawValue) { [weak self, release] in
+        let process = try DronePipeProcess(command: command, directory: directory, sessionID: id.rawValue, releaseDirectory: releaseDirectory) { [weak self, release] in
             release(id)
             Task { await self?.didReap(id) }
         }
@@ -327,7 +329,10 @@ actor DronePipeEngine {
             if written {
                 session.inputOffset += UInt64(next.count)
                 if session.finalInputOffset == session.inputOffset { session.process.closeInput() }
-            } else { session.refusesInput = true }
+            } else {
+                session.refusesInput = true
+                if session.forwardConnection != nil { session.process.close() }
+            }
             session.wake()
         }
     }
@@ -386,7 +391,7 @@ final class DronePipeProcess: DronePipeBackend, @unchecked Sendable {
     private var inputClosed = false
     private var reaped = false
 
-    init(command: String, directory: URL, sessionID: UUID? = nil, onExit: @escaping @Sendable () -> Void) throws {
+    init(command: String, directory: URL, sessionID: UUID? = nil, releaseDirectory: URL? = nil, onExit: @escaping @Sendable () -> Void) throws {
         var stdin: [Int32] = [-1, -1]
         var stdout: [Int32] = [-1, -1]
         guard Darwin.pipe(&stdin) == 0 else { throw DroneTerminalError.processFailed }
@@ -429,7 +434,10 @@ final class DronePipeProcess: DronePipeBackend, @unchecked Sendable {
         let arguments = ["/bin/sh", "-c", command].map { strdup($0) }
         var childEnvironment = Self.environment()
         if let sessionID {
-            let context = DroneEnvironmentPolicy.terminalContext(session: sessionID, kind: "pipe", workspace: nil, host: NSUserName(), release: nil, path: childEnvironment["PATH"])
+            let context = DroneEnvironmentPolicy.terminalContext(
+                session: sessionID, kind: "pipe", workspace: nil,
+                host: ProcessInfo.processInfo.hostName, release: releaseDirectory, path: childEnvironment["PATH"]
+            )
             childEnvironment.merge(context) { _, trusted in trusted }
             DroneEnvironmentPolicy.configureBrowser(in: &childEnvironment, bin: context["DRONE_BIN_DIR"])
         }

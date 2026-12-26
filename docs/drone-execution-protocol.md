@@ -129,7 +129,9 @@ version fail validation and close the connection after an authenticated
 protocol error when one can be sent.
 
 Version 1 is the only version defined here. `DroneProtocol.supportedCapabilities`
-advertises `terminal.v1`, `tools.v1`, `binary.v1`, `fleet.v1`, `leases.v1`, `pipe.v1`, and `pipe.v2`. When both
+advertises `terminal.v1`, `terminal.v2`, `tools.v1`, `tools.v2`, `binary.v1`,
+`binary.v2`, `fleet.v1`, `leases.v1`, `events.v1`, `ports.v1`, `portForward.v1`,
+`mux.v1`, `flow.v1`, `pipe.v1`, `pipe.v2`, and `pipe.v3`. When both
 peers negotiate `binary.v1`, binary-heavy envelopes (`output`, `input`,
 `toolOutput`, `toolReadResult`, `toolEdit`, `toolSync`, and `benchmarkProbe`)
 use compact binary framing prefixed with magic byte `0x01`, while smaller
@@ -191,6 +193,9 @@ Swift schema is `DroneEnvelope`; the required shape is:
 | `requestToolLease` | `workspaceID`, `permissions` (`files`, `jobs`, `git`, `agent`, or `["all"]` excluding `agent`), optional `lifetimeSeconds`, optional `replaceLeaseID` | request ID; requires negotiated `leases.v1`; must not carry an input `lease` |
 | `toolLeaseGranted` | worker-minted `DroneToolLease` (`expiresAt`), canonical granted `permissions`, and relative `ttlSeconds` | request ID; worker-owned issuance response |
 | `revokeLease` / `leaseRevoked` | optional `leaseID` or `workspaceID` (or empty for all caller leases) / empty body | request ID; revokes caller-owned tool leases and cancels dependent active operations |
+| `ports` / `portsResult` | empty / `DronePortList` (`[(sessionID, port, bindFamily, pid, processName)]`, max 64) | request + session; requires negotiated `ports.v1` and `terminal` grant (plus `jobs` for job targets) |
+| `portForwardOpen` / `portForwardReady` | `DroneSessionPort` / empty (assigned stream session ID) | request + session; requires negotiated `portForward.v1` and `terminal` grant; worker re-verifies PID birth stamp and ownership |
+| `clientUrlOpen` | validated `http://` or `https://` URL string (`<= 8,192` bytes, no userinfo/control chars) | session only (worker → controller); requires negotiated `portForward.v1` and caller ancestry inside the owned session |
 
 `DroneProtocolCodec` is the authority for field requirements. `DroneWire` and
 `DroneSecureChannel` enforce bounds before JSON decoding or state mutation.
@@ -226,6 +231,63 @@ sessions and uses the existing messages:
   last received cursor continues it on a new connection.
 - A controller can have 32 pipes. `close`, revoking the permission or the
   controller, and stopping the worker end the program's whole process group.
+
+### Session Port Discovery (`ports.v1`), Multiplexed TCP Forwarding (`portForward.v1`), & `$BROWSER=drone-open`
+
+1. **Native child-process port discovery (`ports.v1`):** `droned` inspects child
+   process trees of active controller-owned terminals, routed pipes, and jobs
+   using native macOS `proc_listchildpids`, `proc_pidinfo(PROC_PIDLISTFDS)`, and
+   `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)` (`SOCKINFO_TCP` in `TSI_S_LISTEN` on
+   loopback or wildcard addresses, zero `lsof` spawns). Ownership, parent
+   ancestry, and process birth stamps (`pbi_start_tvsec` / `pbi_start_tvusec`)
+   are re-verified after reading file descriptors. Calling the `ports` RPC
+   returns the bounded listener list `(sessionID, port, bindFamily, pid,
+   processName)` and starts a 250 ms-debounced watcher (capped at 16 per
+   controller and 64 total) that pushes `ports_changed` events over `events.v1`
+   whenever the session's listeners change or the session ends.
+
+2. **Multiplexed remote-to-local TCP forwarding (`portForward.v1`):** Pilot
+   binds local forwarding listeners strictly to `127.0.0.1` or `::1` loopback
+   (never `0.0.0.0`, and zero reverse `-R` Pilot-to-Drone forwarding). Each
+   accepted loopback TCP connection sends `portForwardOpen` over the existing
+   pinned Noise IK channel; `droned` re-verifies controller ownership, non-draining
+   state, PID birth stamp, and loopback reachability before connecting a
+   `DroneForwardSocket` to the session's local listener and returning
+   `portForwardReady` with a multiplexed pipe stream ID. Both sides enforce
+   per-controller caps of 16 active forwarded listeners and 64 concurrent tunneled
+   streams. Far-side EOF and RST propagate immediately via half-close
+   (`pipe.v3`) and stream cancellation so local browsers never hang. Pilot
+   tracks a 3-state tunnel lifecycle (`active`, `away`, `orphaned`), marks
+   tunnels `away` on disconnect while preserving their local listener, adopts
+   same-machine orphaned or restarted-PID tunnels on reconnect without
+   `EADDRINUSE`, and tears down all tunnels synchronously on controller
+   revocation or forget.
+
+3. **`$BROWSER=drone-open` and `clientUrlOpen`:** `DroneApp/Contents/Helpers`
+   and installed Drone releases ship `drone-open` (symlinked to `drone`) on
+   `DRONE_BIN_DIR` `PATH`. Drone PTYs and warm routed commands inject
+   `BROWSER=drone-open` unless `BROWSER` is already set or `DRONE_BROWSER=off`.
+   Invoking `drone-open <url>` sends local `browser.open` to `droned`, which
+   verifies the caller's process ancestry beneath `DRONE_SESSION` and emits
+   `clientUrlOpen` to the owning paired Pilot. Both sides enforce strict
+   `http://`/`https://`-only URL validation (rejecting `file://`, `javascript:`,
+   `data:`, custom schemes, credentials, backslashes, and control characters).
+   Pilot detects direct loopback targets and OAuth callback query parameters
+   (`redirect_uri`, `callback`, `return_to`), opens an ephemeral
+   `portForward.v1` tunnel to that session's discovered callback port, displays
+   a Drone origin banner, opens the URL in the browser, and automatically tears
+   down the tunnel after callback completion or a 5-minute idle TTL. All
+   diagnostics and logs record only the redacted `scheme://host[:port]` origin
+   with query strings and OAuth tokens stripped.
+
+4. **Pilot browser integration and `drone forward` CLI:** Discovered session dev
+   servers appear in `LocalServerCatalog`, New Tab, and the browser start page
+   with Drone provenance badges. Cmd-clicking `http(s)://localhost:<port>` in
+   either a remote Drone or Drone-routed `GhosttyMetalView` allocates or reuses
+   a local forward and opens it in Pilot's embedded browser. The CLI provides
+   `drone forward new|open <session> [--drone ID|LABEL] [--port PORT] [--local-port PORT]`,
+   `drone forward ls [--drone ID|LABEL] [--orphaned]`, and
+   `drone forward close <id>|--orphaned [--drone ID|LABEL]`.
 
 ## Lifecycle and state transitions
 
@@ -325,6 +387,7 @@ These are worker/controller protocol requirements, not UI hints:
 | Throughput benchmark probe | 64 MiB default/max total probe, 256 KiB default / 512 KiB max chunk, up to 2,048 chunks; 24-hour TTL or invalidated on reconnect |
 | Agent harness jobs (`agent` grant) | separate quota bucket: 4 concurrent default (16 ceiling), 3,600 s duration default (14,400 s ceiling), 4 GiB memory default (64 GiB ceiling), 16 MiB output default (64 MiB ceiling); tool lease max lifetime 3,600 s |
 | Harvest packaging | at most 64 relative/glob patterns, 1,024 included paths, and 64 MiB tar archive (`toolRead` offset capped at 1 GiB) |
+| Port discovery & forwarding (`ports.v1` / `portForward.v1`) | max 64 discovered listeners per session, 16 active port watches / forwarded listeners and 64 concurrent tunneled streams per controller, loopback-only (`127.0.0.1` / `::1`), 5-minute max ephemeral OAuth tunnel idle TTL |
 
 Only `HOME`, `LANG`, `LC_ALL`, `PATH`, `TERM`, `COLORTERM`, and `TMPDIR` may be
 requested directly in `environment`. The worker may further restrict or replace
