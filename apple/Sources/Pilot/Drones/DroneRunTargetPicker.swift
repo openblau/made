@@ -1,5 +1,4 @@
 import AppKit
-import Observation
 
 extension DroneConnectionState {
     var pickerNote: String? {
@@ -109,7 +108,7 @@ final class DroneRunTargetPicker: NSViewController, NSSearchFieldDelegate {
         self?.onAdd()
     }
     private var shown: DroneRunTargetList?
-    private var observationGeneration = 0
+    private let observation = NativeSettingsObservation()
 
     private let scale = CGFloat(PilotUIZoomController.shared.factor)
     private var width: CGFloat { 280 * scale }
@@ -179,22 +178,12 @@ final class DroneRunTargetPicker: NSViewController, NSSearchFieldDelegate {
     override func viewDidAppear() {
         super.viewDidAppear()
         view.window?.makeFirstResponder(field)
-        observationGeneration += 1
-        observe(generation: observationGeneration)
-    }
-
-    private func observe(generation: Int) {
-        guard generation == observationGeneration else { return }
-        withObservationTracking {
-            refresh()
-        } onChange: { [weak self] in
-            Task { @MainActor in self?.observe(generation: generation) }
-        }
+        observation.start { [weak self] in self?.refresh() }
     }
 
     override func viewWillDisappear() {
         super.viewWillDisappear()
-        observationGeneration += 1
+        observation.stop()
     }
 
     // MARK: Content

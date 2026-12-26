@@ -44,7 +44,7 @@ final class DroneStore {
     private(set) var queuedWork: [DroneFleetQueuedItem] = []
     private(set) var availableHarvests: [String: DroneHarvestArtifact] = [:]
     private(set) var lastDrainRebalance: DroneFleetRebalanceResult?
-    private(set) var tailnetDomain: String?
+    var tailnetDomain: String?
     let discovery: DroneDiscovery
 
     @ObservationIgnored let benchmarkCache: DroneBenchmarkCache
@@ -946,6 +946,13 @@ extension DroneStore {
         return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
     }
 
+    func cancelBenchmark(for id: UUID) { benchmarkTasks[id]?.task.cancel() }
+
+    func addDiagnosticMark(_ text: String, to id: UUID) {
+        let mark = DroneDiagnosticEntry.markText(text)
+        if !mark.isEmpty { supervisors[id]?.recordDiagnostic(mark, category: .mark) }
+    }
+
     private func measureBenchmark(
         for droneID: UUID, probeBytes: Int?, chunkBytes: Int?
     ) async throws -> DroneThroughputBenchmarkResult {
@@ -1410,7 +1417,7 @@ extension DroneStore {
 
         availableHarvests.removeValue(forKey: artifact.jobId)
         harvestInsertionOrder.removeAll { $0 == artifact.jobId }
-        supervisors[droneID]?.recordDiagnostic("harvest fetched: \(artifact.jobId) (\(archiveData.count) bytes)")
+        supervisors[droneID]?.recordDiagnostic("harvest fetched: \(artifact.jobId) (\(archiveData.count) bytes)", category: .transfer)
         return DroneFetchedHarvest(
             droneID: droneID, artifact: artifact, archiveData: archiveData, sha256: computedSHA, savedURL: savedURL
         )
@@ -1484,16 +1491,4 @@ extension DroneStore {
         return removed
     }
 
-}
-
-extension DroneStore {
-    func setTailnetDomain(_ domain: String?) async throws {
-        try await tailscaleResolver.setTailnetDomain(domain)
-        tailnetDomain = await tailscaleResolver.tailnetDomain
-    }
-
-    private func loadTailscaleConfiguration() async {
-        _ = try? await tailscaleResolver.loadSavedHosts()
-        tailnetDomain = await tailscaleResolver.tailnetDomain
-    }
 }

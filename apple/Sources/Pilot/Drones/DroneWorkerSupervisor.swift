@@ -168,8 +168,8 @@ final class DroneWorkerSupervisor {
         retry()
     }
 
-    func recordDiagnostic(_ event: String) {
-        diagnostics.record(event, at: date())
+    func recordDiagnostic(_ event: String, category: DroneDiagnosticEntry.Category = .connection) {
+        diagnostics.record(event, at: date(), category: category)
         onUpdate(droneID)
     }
 
@@ -419,7 +419,7 @@ final class DroneWorkerSupervisor {
                     guard isCurrent(candidate) else { return }
                     diagnostics.connectAttempts += 1
                     diagnostics.lastEndpoint = endpoint
-                    diagnostics.record("connecting to \(endpoint.displayText)", at: date())
+                    diagnostics.record("connecting to \(endpoint.displayText)", at: date(), category: .route)
                     transition(.connecting(attempt: diagnostics.connectAttempts))
 
                     do {
@@ -523,7 +523,7 @@ final class DroneWorkerSupervisor {
             diagnostics.routeSnapshot = connection.routeSnapshot
             diagnostics.successfulConnections += 1
             diagnostics.lastIssue = nil
-            diagnostics.record("authenticated and negotiated via \(endpoint.displayText)", at: date())
+            diagnostics.record("authenticated and negotiated via \(endpoint.displayText)", at: date(), category: .route)
             attachConnectionCallbacks(connection, generation: candidate)
             transition(.connected(connection.peer))
             try await supervise(connection, generation: candidate)
@@ -578,7 +578,7 @@ final class DroneWorkerSupervisor {
     ) {
         diagnostics.connectAttempts += 1
         diagnostics.lastEndpoint = endpoint
-        diagnostics.record("racing \(endpoint.displayText)", at: date())
+        diagnostics.record("racing \(endpoint.displayText)", at: date(), category: .route)
         transition(.connecting(attempt: diagnostics.connectAttempts))
         let request = makeTransportRequest(
             endpoint: endpoint,
@@ -716,7 +716,7 @@ final class DroneWorkerSupervisor {
                     guard winner == nil else { continue }
                     if error is CancellationError { continue }
                     let issue = Self.issue(for: error)
-                    diagnostics.record("race candidate \(endpoint.displayText) failed: \(issue.rawValue)", at: date())
+                    diagnostics.record("race candidate \(endpoint.displayText) failed: \(issue.rawValue)", at: date(), category: .route)
                     if issue.isTerminal {
                         if terminalError == nil { terminalError = error }
                     } else {
@@ -813,7 +813,7 @@ final class DroneWorkerSupervisor {
         lastBetterPathProbeAt = timing.now()
         upgradingEndpoint = endpoint
         let baseGeneration = generation
-        diagnostics.record("probing LAN upgrade via \(endpoint.displayText)", at: date())
+        diagnostics.record("probing LAN upgrade via \(endpoint.displayText)", at: date(), category: .route)
         onUpdate(droneID)
         let request = makeTransportRequest(
             endpoint: endpoint,
@@ -838,7 +838,7 @@ final class DroneWorkerSupervisor {
                     || replacement.peer.verifiedKeyRotation
                 else {
                     replacement.close()
-                    self.diagnostics.record("LAN upgrade probe rejected: identityMismatch", at: self.date())
+                    self.diagnostics.record("LAN upgrade probe rejected: identityMismatch", at: self.date(), category: .auth)
                     self.onUpdate(self.droneID)
                     return
                 }
@@ -852,7 +852,7 @@ final class DroneWorkerSupervisor {
                 self.upgradingEndpoint = nil
                 guard self.isCurrent(baseGeneration), !(error is CancellationError) else { return }
                 let issue = Self.issue(for: error)
-                self.diagnostics.record("LAN upgrade probe failed: \(issue.rawValue)", at: self.date())
+                self.diagnostics.record("LAN upgrade probe failed: \(issue.rawValue)", at: self.date(), category: .route)
                 self.onUpdate(self.droneID)
             }
         }
@@ -878,7 +878,7 @@ final class DroneWorkerSupervisor {
         diagnostics.routeSnapshot = replacement.routeSnapshot
         diagnostics.successfulConnections += 1
         diagnostics.lastIssue = nil
-        diagnostics.record("promoted make-before-break to \(endpoint.displayText)", at: date())
+        diagnostics.record("promoted make-before-break to \(endpoint.displayText)", at: date(), category: .route)
 
         record.verifiedIdentityFingerprint = replacement.peer.identityFingerprint
         autoEnrollPending = false
@@ -993,7 +993,7 @@ final class DroneWorkerSupervisor {
         } else if envelope.kind == .harvestReady, case .harvestReady(let artifact) = envelope.body {
             let timestamp = date()
             latestHarvestArtifact = artifact
-            diagnostics.record("harvest ready: \(artifact.jobId) (\(artifact.byteCount) bytes)", at: timestamp)
+            diagnostics.record("harvest ready: \(artifact.jobId) (\(artifact.byteCount) bytes)", at: timestamp, category: .transfer)
             onHarvestReady(droneID, artifact)
             onUpdate(droneID)
         } else if instant - lastActivityDiagnosticsUpdate >= publishInterval {

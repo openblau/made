@@ -70,3 +70,15 @@ extension DroneStore {
         if !paused { supervisor.retry() }
     }
 }
+
+extension DroneStore {
+    func setTailnetDomain(_ domain: String?) async throws {
+        try await tailscaleResolver.setTailnetDomain(domain)
+        tailnetDomain = await tailscaleResolver.tailnetDomain
+    }
+
+    func loadTailscaleConfiguration() async {
+        _ = try? await tailscaleResolver.loadSavedHosts()
+        tailnetDomain = await tailscaleResolver.tailnetDomain
+    }
+}

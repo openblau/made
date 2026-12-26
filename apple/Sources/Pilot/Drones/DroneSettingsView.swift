@@ -583,6 +583,7 @@ private final class DroneDiagnosticsViewController: NSViewController {
     private let heading = NativeSettingsUI.label("", size: 20, weight: .semibold)
     private let observation = NativeSettingsObservation()
     private var benchmarkButton: NSButton?
+    private var exportText = ""
     init(store: DroneStore, id: UUID) {
         self.store = store
         self.id = id
@@ -601,16 +602,18 @@ private final class DroneDiagnosticsViewController: NSViewController {
         let copy = NativeSettingsButton("Copy Diagnostics") { [weak self] in
             guard let self else { return }
             NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(self.text.string, forType: .string)
+            NSPasteboard.general.setString(self.exportText, forType: .string)
         }
         let benchmark = NativeSettingsButton("Run Benchmark") { [weak self] in
             guard let self else { return }
-            Task { _ = try? await self.store.runBenchmark(for: self.id) }
+            if self.store.benchmarkingIDs.contains(self.id) { self.store.cancelBenchmark(for: self.id); return }
+            Task { do { _ = try await self.store.runBenchmark(for: self.id) } catch is CancellationError { } catch { NSApp.presentError(error) } }
         }
+        let mark = NativeSettingsButton("Add Mark…") { [weak self] in self?.addMark() }
         benchmarkButton = benchmark
         let done = NativeSettingsButton("Done") { [weak self] in guard let self else { return }; self.dismiss(self) }
         done.keyEquivalent = "\r"
-        let stack = NativeSettingsUI.column([heading, scroll, NativeSettingsUI.row([copy, benchmark, NativeSettingsUI.spacer(), done])])
+        let stack = NativeSettingsUI.column([heading, scroll, NativeSettingsUI.row([copy, mark, benchmark, NativeSettingsUI.spacer(), done])])
         NativeSettingsUI.fillWidth(NSView(), in: stack)
         view = NSView()
         NativeSettingsUI.pin(stack, to: view, inset: 24)
@@ -621,6 +624,22 @@ private final class DroneDiagnosticsViewController: NSViewController {
     }
     override func viewWillAppear() { super.viewWillAppear(); observation.start { [weak self] in self?.refresh() } }
     override func viewWillDisappear() { super.viewWillDisappear(); observation.stop() }
+    private func addMark() {
+        guard let window = view.window else { return }
+        let alert = NSAlert()
+        alert.messageText = "Add Diagnostic Mark"
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
+        field.placeholderString = "What happened?"
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Add Mark")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+        alert.beginSheetModal(for: window) { [weak self] response in
+            guard response == .alertFirstButtonReturn, let self else { return }
+            store.addDiagnosticMark(field.stringValue, to: id)
+        }
+    }
+
     private func refresh() {
         guard let record = store.records.first(where: { $0.id == id }) else {
             heading.stringValue = "Drone removed"
@@ -630,6 +649,7 @@ private final class DroneDiagnosticsViewController: NSViewController {
         }
         let state = store.states[id] ?? .pairing
         benchmarkButton?.isEnabled = state.isConnected
+        benchmarkButton?.title = store.benchmarkingIDs.contains(id) ? "Cancel Benchmark" : "Run Benchmark"
         let diagnostics = store.diagnostics[id] ?? DroneDiagnostics()
         let resolvedEndpoint = store.resolvedEndpoint(for: id)
         let machineStatus = store.machineStatuses[id] ?? diagnostics.machineStatus
@@ -661,8 +681,22 @@ private final class DroneDiagnosticsViewController: NSViewController {
             "Synced worktrees: \(worktreeSummary)",
             "Last issue: \(diagnostics.lastIssue?.title ?? "None")", "", "Recent non-secret events"
         ]
-        let events = diagnostics.entries.map { "\($0.timestamp.formatted(date: .omitted, time: .standard)) · \($0.event)" }
-        let next = (header + events).joined(separator: "\n")
+        var route: [String] = []
+        if let snapshot = diagnostics.routeSnapshot {
+            route.append("Interface: " + (snapshot.usedPeerToPeer ? "Peer-to-peer" : snapshot.interfaceType.rawValue))
+            if let hint = snapshot.tailscalePathHint { route.append("Tailscale path: " + hint.kind.rawValue) }
+            if let mtu = snapshot.interfaceMTU { route.append("MTU: " + String(mtu) + (snapshot.hasLowMTUWarning ? " (low)" : "")) }
+            if let rtt = snapshot.lastRTTMilliseconds { route.append("RTT: " + String(format: "%.1f ms", rtt)) }
+        }
+        if case .connected(let peer) = state {
+            let full = peer.hello.capabilities.contains(DroneProtocol.terminalV2Capability) && peer.hello.capabilities.contains(DroneProtocol.toolsV2Capability)
+            route.append("Compatibility: " + (full ? "Full" : "Works with limits"))
+        }
+        let events = diagnostics.entries.map { "\($0.timestamp.formatted(date: .omitted, time: .standard)) · \($0.category.rawValue) · \($0.event)" }
+        // Export typed transport fields and event timing. Operator text, hostnames, IPs, job IDs and pins stay in the inspector.
+        let timeline = diagnostics.entries.map { "\($0.timestamp.ISO8601Format()) \($0.category.rawValue)" }
+        exportText = (route + ["Attempts: " + String(diagnostics.connectAttempts), "Successful connections: " + String(diagnostics.successfulConnections)] + timeline).joined(separator: "\n")
+        let next = (header + route + events).joined(separator: "\n")
         if text.string != next { text.string = next }
     }
 }

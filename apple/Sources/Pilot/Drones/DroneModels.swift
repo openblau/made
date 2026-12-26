@@ -429,12 +429,23 @@ enum DroneConnectionState: Equatable, Sendable {
 }
 
 struct DroneDiagnosticEntry: Equatable, Sendable {
+    enum Category: String, Sendable { case connection, route, auth, sync, transfer, mark }
     var timestamp: Date
+    var category: Category
     var event: String
+
+    static func markText(_ text: String) -> String {
+        var result = ""
+        for scalar in text.unicodeScalars where !CharacterSet.controlCharacters.contains(scalar) {
+            guard result.utf8.count + scalar.utf8.count <= 256 else { break }
+            result.unicodeScalars.append(scalar)
+        }
+        return result.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
 }
 
 struct DroneDiagnostics: Equatable, Sendable {
-    static let maxEntries = 20
+    static let maxEntries = 100
 
     var generation: UInt64 = 0
     var connectAttempts = 0
@@ -452,8 +463,8 @@ struct DroneDiagnostics: Equatable, Sendable {
     var routeSnapshot: DroneTransportRouteSnapshot?
     var entries: [DroneDiagnosticEntry] = []
 
-    mutating func record(_ event: String, at date: Date) {
-        entries.append(DroneDiagnosticEntry(timestamp: date, event: event))
+    mutating func record(_ event: String, at date: Date, category: DroneDiagnosticEntry.Category = .connection) {
+        entries.append(DroneDiagnosticEntry(timestamp: date, category: category, event: event))
         if entries.count > Self.maxEntries {
             entries.removeFirst(entries.count - Self.maxEntries)
         }
