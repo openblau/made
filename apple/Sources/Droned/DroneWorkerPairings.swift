@@ -1177,6 +1177,20 @@ extension DroneWorkerService {
         return DroneSessionID(rawValue: target.uuid)
     }
 
+    func openControllerURL(_ text: String, target: String, caller: DronePortDiscovery.ProcessIdentity) async throws {
+        let parts = target.split(separator: ":")
+        guard DroneBrowserURL.web(text) != nil, parts.count == 2, ["term", "pipe"].contains(parts[0]),
+              let uuid = UUID(uuidString: String(parts[1])) else { throw DroneWorkerError.invalidArguments }
+        let id = DroneSessionID(rawValue: uuid)
+        let owner = parts[0] == "term" ? await terminals.portOwner(id) : await pipes.portOwner(id)
+        guard let owner, let root = try await ownedPortRoot(id, controller: owner),
+              DronePortDiscovery.contains(caller, beneath: root.identity), !revokedControllers.contains(owner),
+              let recipient = pairings.first(where: { $0.value == owner && negotiatedCapabilities[$0.key]?.contains("portForward.v1") == true })?.key
+        else { throw DroneProtocolError.unauthorized }
+        try require(.terminal, controllerID: owner)
+        try await send(.init(kind: .clientUrlOpen, sessionID: id, body: .clientURL(text)), on: recipient)
+    }
+
     func openSessionForward(_ request: DroneEnvelope, connection: DroneConnectionID, owner: UUID) async throws {
         guard negotiatedCapabilities[connection]?.contains("portForward.v1") == true, let id = request.sessionID,
               case .forwardPort(let listener) = request.body else { throw DroneProtocolError.negotiationFailed }

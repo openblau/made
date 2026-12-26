@@ -891,6 +891,9 @@ extension DroneEnvelope {
 extension DroneEnvelope {
     func validateSessionPortQuery() throws {
         switch kind {
+        case .clientUrlOpen:
+            guard sessionID != nil, requestID == nil, idempotencyKey == nil, lease == nil,
+                  case .clientURL(let text) = body, DroneBrowserURL.web(text) != nil else { throw DroneProtocolError.malformedMessage }
         case .portForwardOpen:
             try validateRequest(sessionRequired: true)
             guard case .forwardPort(let listener) = body, idempotencyKey == nil else { throw DroneProtocolError.malformedMessage }

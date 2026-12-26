@@ -299,6 +299,20 @@ final class DroneCLIConsole {
 }
 
 extension DroneCLI {
+    func runWaitCommand(_ tail: [String], paths: DronePaths) throws {
+        if tail == ["--help"] { print("drone wait TARGET [--json] [-q]"); return }
+        let flags = ["--json", "--quiet", "-q"]
+        let targets = tail.filter { !flags.contains($0) }
+        guard targets.count == 1 else { throw DroneWorkerError.invalidArguments }
+        try waitJob(targets[0], json: tail.contains("--json"), quiet: tail.contains("-q") || tail.contains("--quiet"), client: DroneControlClient(paths: paths))
+    }
+
+    func openBrowserURL(_ tail: [String], paths: DronePaths) throws {
+        guard tail.count == 1, DroneBrowserURL.web(tail[0]) != nil,
+              let session = ProcessInfo.processInfo.environment["DRONE_SESSION"] else { throw DroneWorkerError.invalidArguments }
+        try DroneControlClient(paths: paths).callV2(method: "browser.open", params: ["target": .string(session), "url": .string(tail[0])]) { _ in }
+    }
+
     func runForward(_ arguments: [String], paths: DronePaths) throws {
         guard let verb = arguments.first, ["new", "open", "ls", "close"].contains(verb) else { throw DroneWorkerError.invalidArguments }
         var fields: [String: DroneJSON] = [:], position: String?

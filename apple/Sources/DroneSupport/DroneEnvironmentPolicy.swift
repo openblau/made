@@ -138,6 +138,16 @@ enum DroneEnvironmentPolicy {
         return context
     }
 
+    static func configureBrowser(in environment: inout [String: String], bin: String?, requested: [String: String] = [:]) {
+        let worker = ProcessInfo.processInfo.environment
+        if let current = environment["BROWSER"] ?? requested["BROWSER"] ?? worker["BROWSER"] {
+            environment["BROWSER"] = current
+        } else if requested["DRONE_BROWSER"] != "off", worker["DRONE_BROWSER"] != "off",
+                  let bin, FileManager.default.isExecutableFile(atPath: bin + "/drone-open") {
+            environment["BROWSER"] = "drone-open"
+        }
+    }
+
     /// Builds a minimal, sanitized child-process base environment without inheriting
     /// ambient daemon variables (never leaking `OSC7577_TOKEN`, loader vars, or secrets),
     /// merging only allowlisted standard variables from `requested`.
@@ -197,5 +207,24 @@ enum DroneTerminalBackendMode: String, Codable, Equatable, Sendable {
             return .legacyTmux
         }
         return .rawPTY
+    }
+}
+
+/// Web links requested by a paired shell are kept in memory only.
+enum DroneBrowserURL {
+    static func web(_ text: String) -> URL? {
+        guard !text.isEmpty, text.utf8.count <= 8192, !text.contains("\\"),
+              text.unicodeScalars.allSatisfy({ !CharacterSet.whitespacesAndNewlines.contains($0) && !CharacterSet.controlCharacters.contains($0) && !$0.properties.isDefaultIgnorableCodePoint }),
+              let parts = URLComponents(string: text), let scheme = parts.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = parts.host, !host.isEmpty, parts.user == nil, parts.password == nil,
+              parts.port.map({ (1...65535).contains($0) }) ?? true else { return nil }
+        return parts.url
+    }
+
+    static func callback(in url: URL) -> URL? {
+        let names: Set<String> = ["redirect_uri", "callback", "return_to"]
+        guard let values = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return nil }
+        let callbacks = values.filter { names.contains($0.name.lowercased()) }.compactMap { $0.value.flatMap(web) }
+        return callbacks.first { ["localhost", "127.0.0.1", "::1", "[::1]"].contains($0.host?.lowercased() ?? "") }
     }
 }

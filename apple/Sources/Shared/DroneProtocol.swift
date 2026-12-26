@@ -224,7 +224,7 @@ enum DroneMessageKind: String, Codable, Sendable {
     case resync
     case fastCommand
     case activity
-    case ports, portsResult, portForwardOpen, portForwardReady
+    case ports, portsResult, portForwardOpen, portForwardReady, clientUrlOpen
     case activityReport
     case terminalStatus
     case resumeRecords, resumeRecordsResult
@@ -289,6 +289,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case programStatus(DroneProgramStatusSnapshot)
         case ports(DronePortList)
         case forwardPort(DroneSessionPort)
+        case clientURL(String)
         case activityReport(DroneActivityBody)
         case workingDirectoryReport(DroneWorkingDirectoryBody)
         case resize(DroneResizeBody)
@@ -381,6 +382,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
                 body = keys.allKeys.isEmpty ? .programStatus(try container.decode(DroneProgramStatusSnapshot.self, forKey: .body))
                     : .attached(try container.decode(DroneAttachedBody.self, forKey: .body))
             }
+        case .clientUrlOpen: body = .clientURL(try container.decode(String.self, forKey: .body))
         case .portForwardOpen: body = .forwardPort(try container.decode(DroneSessionPort.self, forKey: .body))
         case .portsResult: body = .ports(try container.decode(DronePortList.self, forKey: .body))
         case .activityReport: body = .activityReport(try container.decode(DroneActivityBody.self, forKey: .body))
@@ -449,6 +451,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case .resumeRecords(let offset): try container.encode(offset, forKey: .body)
         case .resumeRecordsResult(let page): try container.encode(page, forKey: .body)
         case .programStatus(let value): try container.encode(value, forKey: .body)
+        case .clientURL(let text): try container.encode(text, forKey: .body)
         case .forwardPort(let listener): try container.encode(listener, forKey: .body)
         case .ports(let list): try container.encode(list, forKey: .body)
         case .activityReport(let value): try container.encode(value, forKey: .body)
@@ -528,7 +531,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
                   case .output(let value) = body,
                   value.isValidChunk
             else { throw DroneProtocolError.malformedMessage }
-        case .portForwardOpen, .portsResult, .activityReport, .workingDirectoryReport:
+        case .clientUrlOpen, .portForwardOpen, .portsResult, .activityReport, .workingDirectoryReport:
             try validateSessionPortQuery()
         case .close, .detach, .undoClose, .cancel, .resync, .activity, .ports, .workingDirectory:
             try validateRequest(sessionRequired: true)

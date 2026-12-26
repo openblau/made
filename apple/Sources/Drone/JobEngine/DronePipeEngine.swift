@@ -88,6 +88,8 @@ actor DronePipeEngine {
         self.configuration = configuration
     }
 
+    func portOwner(_ id: DroneSessionID) -> UUID? { sessions[id]?.controllerID }
+
     func liveProcessGroup(id: DroneSessionID, controllerID: UUID) throws -> DroneProcessGroupRecord? {
         guard let session = sessions[id] else { throw DroneTerminalError.invalidSession }
         guard session.controllerID == controllerID else { throw DroneTerminalError.unauthorized }
@@ -231,7 +233,7 @@ actor DronePipeEngine {
         try admit(id, workspace)
         var committed = false
         defer { if !committed { release(id) } }
-        let process = try DronePipeProcess(command: command, directory: directory) { [weak self, release] in
+        let process = try DronePipeProcess(command: command, directory: directory, sessionID: id.rawValue) { [weak self, release] in
             release(id)
             Task { await self?.didReap(id) }
         }
@@ -384,7 +386,7 @@ final class DronePipeProcess: DronePipeBackend, @unchecked Sendable {
     private var inputClosed = false
     private var reaped = false
 
-    init(command: String, directory: URL, onExit: @escaping @Sendable () -> Void) throws {
+    init(command: String, directory: URL, sessionID: UUID? = nil, onExit: @escaping @Sendable () -> Void) throws {
         var stdin: [Int32] = [-1, -1]
         var stdout: [Int32] = [-1, -1]
         guard Darwin.pipe(&stdin) == 0 else { throw DroneTerminalError.processFailed }
@@ -425,7 +427,13 @@ final class DronePipeProcess: DronePipeBackend, @unchecked Sendable {
         ))
         DroneProcessSpawnSecurity.applyTCCDisclaim(to: &attributes)
         let arguments = ["/bin/sh", "-c", command].map { strdup($0) }
-        let environment = Self.environment().map { strdup("\($0.key)=\($0.value)") }
+        var childEnvironment = Self.environment()
+        if let sessionID {
+            let context = DroneEnvironmentPolicy.terminalContext(session: sessionID, kind: "pipe", workspace: nil, host: NSUserName(), release: nil, path: childEnvironment["PATH"])
+            childEnvironment.merge(context) { _, trusted in trusted }
+            DroneEnvironmentPolicy.configureBrowser(in: &childEnvironment, bin: context["DRONE_BIN_DIR"])
+        }
+        let environment = childEnvironment.map { strdup("\($0.key)=\($0.value)") }
         defer { (arguments + environment).forEach { free($0) } }
         var child: pid_t = 0
         guard posix_spawn(&child, "/bin/sh", &actions, &attributes, arguments + [nil], environment + [nil]) == 0 else {

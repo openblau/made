@@ -522,7 +522,11 @@ final class DroneStore {
             if terminalClients[id] == nil || generationChanged, let connection = supervisor.connection {
                 let previous = terminalClients.removeValue(forKey: id)
                 Task { await previous?.closeRequests() }
-                let client = DroneRemoteTerminalClient(droneID: id, controllerID: controllerID, connection: connection)
+                let browserGeneration = supervisor.currentGeneration
+                let client = DroneRemoteTerminalClient(droneID: id, controllerID: controllerID, connection: connection) { [weak self, weak supervisor] session, url in
+                    guard let self, let supervisor, supervisors[id] === supervisor, supervisor.currentGeneration == browserGeneration, supervisor.state.isConnected else { return }
+                    await portForwards.openRequestedURL(url, host: id, session: session)
+                }
                 terminalClients[id] = client
                 eventTasks.removeValue(forKey: id)?.cancel()
                 if client.capabilities.contains(DroneProtocol.eventsCapability) {

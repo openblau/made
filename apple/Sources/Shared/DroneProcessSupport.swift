@@ -53,6 +53,19 @@ enum DronePortDiscovery {
         return .init(pid: pid, parent: pid_t(info.pbi_ppid), seconds: info.pbi_start_tvsec, microseconds: info.pbi_start_tvusec)
     }
 
+    static func contains(_ child: ProcessIdentity, beneath root: ProcessIdentity) -> Bool {
+        var current = child
+        var visited: [ProcessIdentity] = []
+        for _ in 0..<256 {
+            guard identify(current.pid) == current else { return false }
+            visited.append(current)
+            if current == root { return visited.allSatisfy { identify($0.pid) == $0 } }
+            guard current.parent > 1, let parent = identify(current.parent), parent.pid != current.pid else { return false }
+            current = parent
+        }
+        return false
+    }
+
     static func listeners(root: ProcessIdentity, session: UUID) -> [Listener] {
         guard identify(root.pid) == root else { return [] }
         var tree = [root.pid: root]

@@ -159,6 +159,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         let context = DroneEnvironmentPolicy.terminalContext(session: sessionID.rawValue, workspace: "ws:" + DroneEnvironmentPolicy.workspaceUUID(body.effectiveWorkspaceId).uuidString.lowercased(),
                                                            host: ProcessInfo.processInfo.hostName, release: releaseDirectory, path: environment["PATH"])
         environment.merge(context) { _, trusted in trusted }
+        if localLaunch == nil { DroneEnvironmentPolicy.configureBrowser(in: &environment, bin: context["DRONE_BIN_DIR"], requested: body.environment) }
         let name = Self.tmuxName(for: sessionID)
         let now = Date()
         let record = Record(
@@ -793,6 +794,10 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         try requirePTY(session).write(bytes)
     }
 
+    func portOwner(_ id: DroneSessionID) -> UUID? {
+        guard let session = sessions[id], session.record.closedAt == nil, !session.record.exited else { return nil }
+        return session.record.pairingID
+    }
     func portDiscoveryRoot(_ id: DroneSessionID, owner: UUID) throws -> DronePortDiscovery.ProcessIdentity? {
         try liveSession(id, pairingID: owner).pty?.portDiscoveryRoot
     }

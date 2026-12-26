@@ -18,10 +18,7 @@ struct LocalServer: Identifiable, Hashable, Sendable {
 struct DroneDevServer: Hashable, Sendable {
     let host: UUID, name: String, listener: DroneSessionPort
     var id: String { host.uuidString + "/" + listener.sessionID.uuidString + "/" + listener.bindFamily + "/" + String(listener.port) }
-    @MainActor func url() async throws -> URL {
-        let remote = URL(string: "http://localhost:" + String(listener.port) + "/")!
-        return try await DroneStore.shared.portForwards.forwardedURL(remote, host: host, target: listener)
-    }
+
 }
 
 /// Per-workspace cache of discovered dev servers, shared by the New Tab

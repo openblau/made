@@ -129,7 +129,11 @@ actor DroneRemoteTerminalClient: DroneParkedTerminalClient, @preconcurrency Dron
     /// Where each pipe's unanswered pieces start.
     private var unanswered: [UUID: Set<UInt64>] = [:]
 
-    init(droneID: UUID, controllerID: UUID, connection: any DroneConnection) {
+    private let onClientURL: @MainActor @Sendable (UUID, URL) async -> Void
+
+    init(droneID: UUID, controllerID: UUID, connection: any DroneConnection,
+         onClientURL: @escaping @MainActor @Sendable (UUID, URL) async -> Void = { _, _ in }) {
+        self.onClientURL = onClientURL
         capabilities = Set(connection.peer.hello.capabilities)
         self.droneID = droneID
         supportsHalfClose = connection.peer.hello.capabilities.contains(DroneProtocol.pipeHalfCloseCapability)
@@ -476,6 +480,12 @@ actor DroneRemoteTerminalClient: DroneParkedTerminalClient, @preconcurrency Dron
     }
 
     func handle(_ envelope: DroneEnvelope) {
+        if envelope.kind == .clientUrlOpen {
+            guard !isClosed, capabilities.contains("portForward.v1"), let session = envelope.sessionID,
+                  case .clientURL(let text) = envelope.body, let url = DroneBrowserURL.web(text) else { return }
+            Task { await onClientURL(session.rawValue, url) }
+            return
+        }
         guard !isClosed else { return }
         if let feed = eventFeed, envelope.requestID == feed.id {
             switch envelope.body {

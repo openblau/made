@@ -6,6 +6,7 @@ enum DroneCLIMain {
     static func main() {
         umask(0o077)
         var arguments = Array(CommandLine.arguments.dropFirst())
+        if (CommandLine.arguments[0] as NSString).lastPathComponent == "drone-open" { arguments.insert("open-url", at: 0) }
         let globals = arguments.prefix { ["--json", "--quiet", "-q"].contains($0) }
         if !globals.isEmpty, let command = arguments.dropFirst(globals.count).first {
             arguments = [command] + globals + arguments.dropFirst(globals.count + 1)
@@ -191,15 +192,11 @@ struct DroneCLI {
         let launchd = DroneLaunchd(paths: paths)
         switch command {
         case "run": try runJob(tail, client: DroneControlClient(paths: paths))
-        case "wait":
-            if tail == ["--help"] { print("drone wait TARGET [--json] [-q]"); return }
-            let flags = ["--json", "--quiet", "-q"]
-            let targets = tail.filter { !flags.contains($0) }
-            guard targets.count == 1 else { throw DroneWorkerError.invalidArguments }
-            try waitJob(targets[0], json: tail.contains("--json"), quiet: tail.contains("-q") || tail.contains("--quiet"), client: DroneControlClient(paths: paths))
+        case "wait": try runWaitCommand(tail, paths: paths)
         case "capture", "send", "send-key": try runTerminalControl(command, arguments: tail, client: DroneControlClient(paths: paths))
         case "sessions", "describe", "label", "resolve", "resume-records":
             try runTargetCommand(command, arguments: tail, client: DroneControlClient(paths: paths))
+        case "open-url": try openBrowserURL(tail, paths: paths)
         case "forward": try runForward(tail, paths: paths)
         case "fleet": try runFleet(tail, paths: paths)
         case "start", "restart":
