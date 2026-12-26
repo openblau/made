@@ -1,0 +1,14 @@
+[Unit]
+Description=Drone worker
+Requires=blau-drone.socket
+After=blau-drone.socket
+
+[Service]
+Type=notify
+ExecStart=%h/.local/bin/droned --foreground
+NotifyAccess=main
+Restart=on-failure
+UMask=0077
+
+[Install]
+WantedBy=default.target

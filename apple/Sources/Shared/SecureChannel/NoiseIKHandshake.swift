@@ -38,19 +38,19 @@ enum NoiseIK {
     /// 32-byte X25519 public key length.
     static let keyLength = 32
 
-    private static let initialProtocolDigest = SHA256.hash(data: Data(protocolLabel.utf8))
+    private static var initialProtocolDigest: SHA256Digest { SHA256.hash(data: Data(protocolLabel.utf8)) }
     private static let initialChainingKey = Data(initialProtocolDigest)
 
     // A throwaway all-zero nonce is safe here: each handshake AEAD uses a
     // freshly derived one-time key (HKDF output is unique per handshake), so the
     // (key, nonce) pair never repeats.
-    fileprivate static let zeroNonce: ChaChaPoly.Nonce = {
+    fileprivate static var zeroNonce: ChaChaPoly.Nonce {
         do {
             return try ChaChaPoly.Nonce(data: Data(count: 12))
         } catch {
             fatalError("12-byte zero nonce must be valid: \(error)")
         }
-    }()
+    }
 
     fileprivate static func appendSealed(_ plaintext: Data, key: SymmetricKey, to output: inout Data) throws {
         let box = try ChaChaPoly.seal(plaintext, using: key, nonce: zeroNonce)
@@ -75,8 +75,8 @@ enum NoiseIK {
 
     private static func constantTimeEqual(_ lhs: Data, _ rhs: Data) -> Bool {
         guard lhs.count == rhs.count else { return false }
-        return lhs.withUnsafeBytes { left in
-            rhs.withUnsafeBytes { right in
+        return lhs.withUnsafeBytes { (left: UnsafeRawBufferPointer) in
+            rhs.withUnsafeBytes { (right: UnsafeRawBufferPointer) in
                 var diff: UInt8 = 0
                 for index in 0..<left.count {
                     diff |= left[index] ^ right[index]
