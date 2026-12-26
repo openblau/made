@@ -54,11 +54,13 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Drone/JobEngine/"*.swift \
   "$APPLE_ROOT/Sources/Droned/DroneWorkerEventQueue.swift" \
   "$APPLE_ROOT/Sources/Droned/DroneWorkerPairings.swift" \
+  "$APPLE_ROOT/Sources/Droned/DroneWorkerAgentRecovery.swift" \
   "$APPLE_ROOT/Sources/Droned/DroneWorkerService.swift" \
   "$APPLE_ROOT/Sources/Droned/DroneDaemon.swift" \
   "$APPLE_ROOT/Tests/DroneWorkerProof/PairingCLIProof.swift" \
   "$APPLE_ROOT/Tests/DroneWorkerProof/PipeProof.swift" \
   "$APPLE_ROOT/Tests/DroneWorkerProof/StorageQuarantineProof.swift" \
+  "$APPLE_ROOT/Tests/DroneWorkerProof/AgentRecoveryProof.swift" \
   "$APPLE_ROOT/Tests/DroneWorkerProof/NativePTYProof.swift" \
   "$APPLE_ROOT/Tests/DroneWorkerProof/main.swift"
 

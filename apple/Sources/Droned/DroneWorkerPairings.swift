@@ -1034,3 +1034,30 @@ struct DroneTerminalSecretScrubberTransform: DroneTerminalOutputTransforming {
     func transformResyncSnapshot(_ data: Data) -> Data { streaming.scrubResyncSnapshot(data) }
     func finish() -> Data { streaming.finish() }
 }
+
+extension DroneWorkerService {
+    func startMachineHeartbeatLoop() {
+        machineHeartbeatTask?.cancel()
+        let interval = machineGate.heartbeatIntervalSeconds
+        machineHeartbeatTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(interval))
+                guard let self, !Task.isCancelled else { return }
+                await self.broadcastMachineHeartbeat()
+            }
+        }
+    }
+
+    func sendMachineHeartbeat(on connectionID: DroneConnectionID) {
+        guard !stopping, let controllerID = pairings[connectionID], !revokedControllers.contains(controllerID) else { return }
+        transport.send(currentMachineHeartbeatEnvelope(), on: connectionID)
+    }
+
+    func currentMachineHeartbeatEnvelope(restarting: Bool? = nil) -> DroneEnvelope {
+        let snapshot = machineGate.heartbeatSnapshot()
+        let wireStatus: DroneMachineStatus = switch snapshot.status {
+        case .idle: .idle; case .busy: .busy; case .syncing: .syncing; case .draining: .draining
+        }
+        return DroneEnvelope(kind: .heartbeat, body: .heartbeat(DroneHeartbeatBody(status: wireStatus, activeJobId: snapshot.activeJobId, restarting: restarting)))
+    }
+}

@@ -15,6 +15,7 @@ enum DroneWorkerProof {
         }
         let replayOnly = CommandLine.arguments.contains("--tool-replay-authorization") || reviewCase != nil
         try prepareWorkspace(workspace, includeGit: !replayOnly)
+        if !replayOnly { try await verifyAgentRecovery(in: root, workspace: workspace) }
         let workerIdentityStorage = ProofPairingStorage()
         let workerIdentity = DroneIdentityStore(role: .worker, storage: workerIdentityStorage)
         let workerID = try workerIdentity.loadOrCreatePeerID().rawValue
