@@ -64,7 +64,7 @@ xcrun swiftc \
 
 xcrun swiftc -parse-as-library -swift-version 6 -o "$BUILD_DIR/drone" \
   "$APPLE_ROOT/Sources/DroneSupport/"*.swift \
-  "$APPLE_ROOT/Sources/DroneCLI/DroneCLI.swift"
+  "$APPLE_ROOT/Sources/DroneCLI/"*.swift
 
 run_proof() {
   "$BUILD_DIR/DroneWorkerProof" "$@" --proof-cli "$BUILD_DIR/drone"

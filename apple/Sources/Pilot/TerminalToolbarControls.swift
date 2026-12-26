@@ -24,10 +24,18 @@ struct TerminalFastCommand {
         defer { Self.running.remove(id) }
         let session = provider.session(for: pane)
         if let local = session as? LocalTerminalSession {
-            guard await PersistentTerminalSession.prepareForFastCommand(
+            guard let preparation = await PersistentTerminalSession.prepareForFastCommand(
                 sessionName: local.persistentSessionName, workingDirectory: pane.currentDirectory,
-                routing: CommandRouteTools.environment(paneID: id)
+                routing: CommandRouteTools.environment(paneID: id, workspaceID: pane.workspace?.id)
             ) else { return false }
+            if preparation == .created {
+                guard provider.isCurrent(session.identity, for: pane), !Task.isCancelled,
+                      let literal = TerminalFastCommandStore.executableCommand(from: command),
+                      await session.send(.literal(literal)) else { return false }
+                // A fresh interactive shell can consume queued input after startup.
+                // Interrupting it first can cancel its startup or discard that input.
+                return await session.send(.enter)
+            }
         } else {
             // A restored Drone pane may have no attached view to bind its session.
             guard (try? await provider.restore(pane: pane)) != nil else { return false }

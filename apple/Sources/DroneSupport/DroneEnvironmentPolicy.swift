@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Single source of truth for environment variable validation, forbidden loader/runtime
@@ -117,6 +118,26 @@ enum DroneEnvironmentPolicy {
         }
     }
 
+    static func workspaceUUID(_ key: String) -> UUID {
+        if let id = UUID(uuidString: key) { return id }
+        var bytes = Array(SHA256.hash(data: Data(("Drone workspace ID v1/" + key).utf8)).prefix(16))
+        bytes[6] = (bytes[6] & 15) | 128
+        bytes[8] = (bytes[8] & 63) | 128
+        return bytes.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
+    }
+
+    static func terminalContext(session: UUID, kind: String = "term", workspace: String?, host: String, release: URL?, path: String?) -> [String: String] {
+        var context = ["DRONE_SESSION": kind + ":" + session.uuidString.lowercased(), "DRONE_HOST": host]
+        if let workspace { context["DRONE_WORKSPACE"] = workspace }
+        let current = release ?? URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true).appendingPathComponent("Library/Application Support/app.blau.drone/current")
+        let directory = current.resolvingSymlinksInPath()
+        if FileManager.default.isExecutableFile(atPath: directory.appendingPathComponent("drone").path) {
+            context["DRONE_BIN_DIR"] = directory.path
+            context["PATH"] = ([directory.path] + (path ?? "/usr/bin:/bin").split(separator: ":").map(String.init).filter { $0 != directory.path }).joined(separator: ":")
+        }
+        return context
+    }
+
     /// Builds a minimal, sanitized child-process base environment without inheriting
     /// ambient daemon variables (never leaking `OSC7577_TOKEN`, loader vars, or secrets),
     /// merging only allowlisted standard variables from `requested`.
@@ -161,5 +182,20 @@ enum DroneEnvironmentPolicy {
         (0x30 ... 0x39).contains(byte)
             || (0x41 ... 0x5A).contains(byte)
             || (0x61 ... 0x7A).contains(byte)
+    }
+}
+
+enum DroneTerminalBackendMode: String, Codable, Equatable, Sendable {
+    case rawPTY = "raw_pty"
+    case legacyTmux = "legacy_tmux"
+
+    static func fromEnvironment(_ environment: [String: String] = ProcessInfo.processInfo.environment) -> DroneTerminalBackendMode {
+        let raw = environment["BLAU_DRONE_TERMINAL_BACKEND"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        if raw == "tmux" || raw == "legacy_tmux" || raw == "v1" {
+            return .legacyTmux
+        }
+        return .rawPTY
     }
 }
