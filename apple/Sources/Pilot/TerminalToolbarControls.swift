@@ -26,7 +26,7 @@ struct TerminalFastCommand {
         if let local = session as? LocalTerminalSession {
             guard await PersistentTerminalSession.prepareForFastCommand(
                 sessionName: local.persistentSessionName, workingDirectory: pane.currentDirectory,
-                routing: CommandRouteTools.environment(paneID: id)
+                routing: CommandRouteTools.environment(paneID: id, workspaceID: pane.workspace?.id)
             ) else { return false }
         } else {
             // A restored Drone pane may have no attached view to bind its session.

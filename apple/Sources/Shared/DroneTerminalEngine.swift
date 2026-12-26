@@ -255,7 +255,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
 
         let sessionID = DroneSessionID()
         var environment = terminalEnvironment(requested: body.environment)
-        let context = DroneEnvironmentPolicy.terminalContext(session: sessionID.rawValue, workspace: body.workspaceKey ?? "ws:" + body.workspaceID.uuidString.lowercased(),
+        let context = DroneEnvironmentPolicy.terminalContext(session: sessionID.rawValue, workspace: "ws:" + DroneEnvironmentPolicy.workspaceUUID(body.effectiveWorkspaceId).uuidString.lowercased(),
                                                            host: ProcessInfo.processInfo.hostName, release: releaseDirectory, path: environment["PATH"])
         environment.merge(context) { _, trusted in trusted }
         let name = Self.tmuxName(for: sessionID)
@@ -742,7 +742,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
             data = bytes
             tracker = DroneVTScreenTracker(columns: session.record.columns, rows: session.record.rows)
             tracker.feed(bytes)
-        } else if let external = try await backend.captureExternalResyncSnapshot(sessionName: session.record.tmuxName,
+        } else if lines == nil, let external = try await backend.captureExternalResyncSnapshot(sessionName: session.record.tmuxName,
                                                                                   environment: terminalEnvironment(requested: session.record.environment)) {
             guard sessions[id] === session else { throw DroneTerminalError.invalidState }
             data = session.outputTap?.processResyncSnapshot(external, sessionID: id) ?? external
@@ -752,11 +752,10 @@ actor DroneTerminalEngine: DroneTerminalServicing {
             data = tracker.renderResyncSnapshot()
         }
         let rendered: String
-        if format == "vt" {
+        if format == "vt", offset != nil || (lines == nil && !trim && !unwrap) {
             rendered = String(decoding: data, as: UTF8.self)
         } else {
-            var text = tracker.visiblePlainText(trim: trim, unwrap: unwrap)
-            if let lines { text = text.components(separatedBy: "\n").suffix(lines).joined(separator: "\n") }
+            let text = tracker.captureText(trim: trim, unwrap: unwrap, limit: lines, styled: format == "vt")
             rendered = format == "html" ? "<pre>" + text.replacingOccurrences(of: "&", with: "&amp;")
                 .replacingOccurrences(of: "<", with: "&lt;").replacingOccurrences(of: ">", with: "&gt;") + "</pre>" : text
         }

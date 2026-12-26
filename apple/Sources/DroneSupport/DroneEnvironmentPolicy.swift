@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Single source of truth for environment variable validation, forbidden loader/runtime
@@ -117,9 +118,14 @@ enum DroneEnvironmentPolicy {
         }
     }
 
-    /// Builds a minimal, sanitized child-process base environment without inheriting
-    /// ambient daemon variables (never leaking `OSC7577_TOKEN`, loader vars, or secrets),
-    /// merging only allowlisted standard variables from `requested`.
+    static func workspaceUUID(_ key: String) -> UUID {
+        if let id = UUID(uuidString: key) { return id }
+        var bytes = Array(SHA256.hash(data: Data(("Drone workspace ID v1/" + key).utf8)).prefix(16))
+        bytes[6] = (bytes[6] & 15) | 128
+        bytes[8] = (bytes[8] & 63) | 128
+        return bytes.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
+    }
+
     static func terminalContext(session: UUID, kind: String = "term", workspace: String?, host: String, release: URL?, path: String?) -> [String: String] {
         var context = ["DRONE_SESSION": kind + ":" + session.uuidString.lowercased(), "DRONE_HOST": host]
         if let workspace { context["DRONE_WORKSPACE"] = workspace }
@@ -132,6 +138,9 @@ enum DroneEnvironmentPolicy {
         return context
     }
 
+    /// Builds a minimal, sanitized child-process base environment without inheriting
+    /// ambient daemon variables (never leaking `OSC7577_TOKEN`, loader vars, or secrets),
+    /// merging only allowlisted standard variables from `requested`.
     static func sanitizedBaseEnvironment(
         requested: [String: String],
         includeTerm: Bool = false,

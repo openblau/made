@@ -198,6 +198,7 @@ struct LocalTerminalSession: PilotTerminalSession {
     let identity: TerminalSessionIdentity
     let persistentSessionName: String
     private let companionInput: CompanionInput?
+    private let workspaceID: UUID?
 
     var destination: TerminalDestination { .local }
     var hasRuntimeSnapshot: Bool { PersistentTerminalSession.hasPaneRuntimeSnapshot() }
@@ -205,10 +206,12 @@ struct LocalTerminalSession: PilotTerminalSession {
     init(
         identity: TerminalSessionIdentity,
         persistentSessionName: String,
+        workspaceID: UUID? = nil,
         companionInput: CompanionInput? = nil
     ) {
         self.identity = identity
         self.persistentSessionName = persistentSessionName
+        self.workspaceID = workspaceID
         self.companionInput = companionInput
     }
 
@@ -216,7 +219,8 @@ struct LocalTerminalSession: PilotTerminalSession {
         .local(command: PersistentTerminalSession.bootstrapCommand(
             sessionName: persistentSessionName,
             workingDirectory: workingDirectory,
-            paneID: identity.paneID
+            paneID: identity.paneID,
+            workspaceID: workspaceID
         ))
     }
 
@@ -1130,7 +1134,8 @@ final class TerminalSessionProvider: @unchecked Sendable {
             case .local:
                 session = LocalTerminalSession(
                     identity: identity,
-                    persistentSessionName: pane.persistentSessionName
+                    persistentSessionName: pane.persistentSessionName,
+                    workspaceID: pane.workspace?.id
                 )
             case .drone:
                 guard let droneID = destination.droneID else {
