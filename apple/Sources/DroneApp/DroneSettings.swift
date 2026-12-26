@@ -129,9 +129,10 @@ struct DroneSettings: View {
         .fixedSize(horizontal: false, vertical: true)
         .alert("Restart this worker?", isPresented: $confirmRestart) {
             Button("Cancel", role: .cancel) {}
+            Button("Drain & Restart when idle") { install(afterDrain: true) }
             Button("Apply & Restart", role: .destructive) { install() }
         } message: {
-            Text("This installs the bundled worker with these settings. It disconnects Pilot and interrupts running jobs.")
+            Text(model.activityDescription)
         }
     }
 
@@ -145,7 +146,7 @@ struct DroneSettings: View {
         if panel.runModal() == .OK, let selected = panel.url { folder = selected.resolvingSymlinksInPath() }
     }
 
-    private func install() {
+    private func install(afterDrain: Bool = false) {
         guard hasTmux else { return }
         let trimmed = DroneMachineIdentity.sanitizeDisplayName(displayName)
         let customName = (trimmed == nil || (model.status.displayName == nil && trimmed == model.computerName))
@@ -162,7 +163,7 @@ struct DroneSettings: View {
             folder, options.filter(permissions.contains), customName,
             installAgentTools: installAgentTools,
             enrollToken: trimmedToken.isEmpty ? nil : trimmedToken
-        )) { finish(true) }
+        ), afterDrain: afterDrain) { finish(true) }
     }
 }
 

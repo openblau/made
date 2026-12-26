@@ -142,11 +142,15 @@ struct DroneMenuView: View {
             if confirmingStop {
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Stop the worker?").fontWeight(.semibold)
-                    Text("This disconnects Pilot and interrupts running jobs. The worker starts again at login.")
+                    Text(model.activityDescription)
                         .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                     HStack {
                         Spacer()
                         Button("Cancel") { confirmingStop = false }
+                        Button("Drain & Stop when idle") {
+                            confirmingStop = false
+                            model.perform(.stop, afterDrain: true)
+                        }
                         Button("Stop Worker", role: .destructive) {
                             confirmingStop = false
                             model.perform(.stop)
@@ -162,7 +166,11 @@ struct DroneMenuView: View {
                             model.perform(.control(DroneControlRequest(command: paused ? "resume" : "drain")))
                         }
                     }
-                    Button("Stop Worker…", systemImage: "stop.fill") { confirmingStop = true }
+                    if model.waitingForIdle {
+                        Button("Cancel pending stop", systemImage: "xmark.circle") { model.cancelIdleWait() }
+                    } else {
+                        Button("Stop Worker…", systemImage: "stop.fill") { confirmingStop = true }
+                    }
                 }
             }
         }

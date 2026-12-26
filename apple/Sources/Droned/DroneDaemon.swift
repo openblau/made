@@ -300,9 +300,9 @@ final class DroneDaemon {
                 switch request.command {
                 case "status", "controllers": break
                 case "restart-hint": try await workerService?.announceRestart()
-                case "drain":
+                case "drain", "drain-stop":
                     if let workerService {
-                        _ = await workerService.drain()
+                        _ = await workerService.drain(forStop: request.command == "drain-stop")
                     } else {
                         _ = machineGate.drain()
                         log.record("machine.draining")
@@ -483,7 +483,7 @@ final class DroneDaemon {
             let topic: String
             switch request.command {
             case "restart-hint": topic = "machine.restarting"
-            case "drain": topic = "machine.draining"
+            case "drain", "drain-stop": topic = "machine.draining"
             case "resume": topic = "machine.resumed"
             case "approve", "reject": topic = "pairing.changed"
             case "grant-tools": topic = "tool_lease.issued"

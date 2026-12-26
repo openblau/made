@@ -370,8 +370,9 @@ enum TerminalCloseConfirmation {
         pendingPaneIDs.formUnion(ids)
         defer { pendingPaneIDs.subtract(ids) }
         let affected: [Pane]
-        if policy == .always { affected = candidates }
-        else {
+        if policy == .always {
+            affected = candidates
+        } else {
             // Only immutable IDs cross the group boundary. Model reads stay on the main actor.
             let probes = candidates.map { pane in
                 Task { @MainActor in (pane.id, await activity(pane) == .running) }

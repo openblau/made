@@ -35,6 +35,7 @@ actor DroneWorkerService {
     private var lastHealthProbe: (time: ContinuousClock.Instant, paired: Bool)?
     var storageHealthy: Bool
     var stopping = false
+    private var drainingForStop = false
     var revokedControllers = Set<UUID>()
     private(set) var permissionCeiling: DroneControllerPermissions
     private let grantStore: DroneControllerGrantStore
@@ -365,7 +366,7 @@ actor DroneWorkerService {
             guard let controller = request.controllerID else { throw DroneWorkerError.invalidArguments }
             let revokedCount = try await revokeController(controller, revokeSecrets: request.revokeSecrets ?? false)
             return OwnerControlResult(revokedSecretCount: revokedCount)
-        case "drain": _ = drain(); return OwnerControlResult()
+        case "drain", "drain-stop": _ = drain(forStop: request.command == "drain-stop"); return OwnerControlResult()
         case "resume": _ = resume(); return OwnerControlResult()
         default: throw DroneWorkerError.invalidArguments
         }
@@ -377,7 +378,8 @@ actor DroneWorkerService {
     func benchmarkSummary() -> DroneControlBenchmarkSummary? { latestBenchmarkSummary }
 
     @discardableResult
-    func drain() -> DroneMachineStateSnapshot {
+    func drain(forStop: Bool = false) -> DroneMachineStateSnapshot {
+        if forStop { drainingForStop = true }
         let snapshot = machineGate.drain(); onAudit?("machine.draining"); broadcastMachineHeartbeat(); return snapshot
     }
 
@@ -389,6 +391,7 @@ actor DroneWorkerService {
 
     @discardableResult
     func resume() -> DroneMachineStateSnapshot {
+        drainingForStop = false
         let snapshot = machineGate.resume(); onAudit?("machine.resumed"); broadcastMachineHeartbeat(); return snapshot
     }
 
@@ -411,15 +414,6 @@ actor DroneWorkerService {
         latestBenchmarkSummary = summary
         if let cacheURL = benchmarkCacheURL { Self.saveBenchmarkSummary(summary, to: cacheURL) }
         return summary
-    }
-
-    func activitySummary() async -> DroneActivitySummary {
-        let counts = await terminals.activityCounts()
-        let activeAgents = agentSessions.values.count { !$0.finalized }
-        return DroneActivitySummary(
-            runningJobs: jobs.runningJobCount + activeAgents, liveTerminals: counts.live,
-            attachedTerminals: counts.attached, recentOutput: counts.recentOutput
-        )
     }
 
     func healthSnapshot(allowCachedProbe: Bool = false) async -> DroneWorkerHealthSnapshot {
@@ -792,6 +786,7 @@ private extension DroneWorkerService {
                 try await handleTool(envelope, connectionID: connectionID, pairingID: pairingID); return
             }
             if envelope.kind == .create {
+                guard !drainingForStop else { throw DroneJobError.droneDraining }
                 guard case .create(let body) = envelope.body, let key = envelope.idempotencyKey else {
                     throw DroneProtocolError.malformedMessage
                 }

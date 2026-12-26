@@ -391,6 +391,15 @@ extension DroneWorkerService {
         if machineGate.finishJob(jobId: jobId) { broadcastMachineHeartbeat() }
     }
 
+    func activitySummary() async -> DroneActivitySummary {
+        let counts = await terminals.activityCounts()
+        let activeAgents = agentSessions.values.count { !$0.finalized }
+        return DroneActivitySummary(
+            runningJobs: jobs.runningJobCount + activeAgents, liveTerminals: counts.live,
+            attachedTerminals: counts.attached, recentOutput: counts.recentOutput
+        )
+    }
+
     func reapParkedTerminals(_ controller: UUID) async {
         do { try await terminals.reapParkedSessions(pairing: controller) } catch {
             storageHealthy = false
