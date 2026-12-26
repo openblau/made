@@ -7,7 +7,7 @@ import Testing
         let world = try RouteWorld(); defer { world.shutDown() }
         world.mac.write("sub/here.txt", "from this mac")
 
-        var result = try await world.claude("cat sub/here.txt; echo $WHERE; echo made >made.txt; cd sub; exit 3")
+        var result = try await world.claude("test -z \"$WHERE\" || exit 9; cat sub/here.txt; echo $COLORTERM; echo made >made.txt; cd sub; exit 3")
         #expect(result.output == "from this macthe drone\n" && result.code == 3)
         #expect(result.errors.contains("Commands now run on mini"))
         #expect(world.mac.read("made.txt") == "made\n")
@@ -30,7 +30,7 @@ import Testing
         #expect(result.output == (0 ..< 40_000).map { "\(world.mac.root.path)/\($0)\n" }.joined())
     }
 
-    @Test(arguments: ["git status --short; echo $WHERE", "cd sub && FOO=1 git log -1; echo $WHERE", "echo /tmp/claude-501/x; echo $WHERE"])
+    @Test(arguments: ["git status --short; echo $COLORTERM", "cd sub && FOO=1 git log -1; echo $COLORTERM", "echo /tmp/claude-501/x; echo $COLORTERM"])
     func repositoryCommandsStayHere(_ command: String) async throws {
         let world = try RouteWorld(); defer { world.shutDown() }
         world.mac.write("sub/x", "x")
@@ -39,20 +39,20 @@ import Testing
 
     @Test func hooksAndLocalPanesNeverLeaveThisMac() async throws {
         let world = try RouteWorld(); defer { world.shutDown() }
-        #expect(try await world.route(["echo $WHERE"]).output == "this mac\n")
+        #expect(try await world.route(["echo $COLORTERM"]).output == "this mac\n")
         world.choose(nil)
-        #expect(try await world.claude("echo $WHERE").output == "this mac\n")
+        #expect(try await world.claude("echo $COLORTERM").output == "this mac\n")
         // Pilot has quit: it says so, and the terminal still works.
         world.choose("mini")
         world.router.stop()
-        let result = try await world.claude("echo $WHERE; exit 4")
+        let result = try await world.claude("echo $COLORTERM; exit 4")
         #expect(result.output == "this mac\n" && result.code == 4 && result.errors.contains("Pilot isn't open"))
     }
 
     @Test func anUnreachableDroneIsAnErrorNotALocalRun() async throws {
         let world = try RouteWorld(); defer { world.shutDown() }
         world.drone.isOffline = true
-        let result = try await world.claude("echo ran >ran.txt; echo $WHERE")
+        let result = try await world.claude("echo ran >ran.txt; echo $COLORTERM")
         #expect(result.output.isEmpty && result.code == 1 && result.errors.contains("mini isn't connected"))
         #expect(world.mac.read("ran.txt") == nil)
     }
@@ -81,17 +81,17 @@ import Testing
     @Test func smartKeepsWorkingHereUntilTheCopyIsReady() async throws {
         let world = try RouteWorld(isSmart: true, delay: .milliseconds(150)); defer { world.shutDown() }
         world.mac.shell("head -c 80000000 /dev/urandom >asset.bin")
-        var result = try await world.claude("echo $WHERE")
+        var result = try await world.claude("echo $COLORTERM")
         #expect(result.output == "this mac\n" && result.errors.contains("Copying made to mini. Commands run on this Mac until it's there."))
-        result = try await world.claude("echo $WHERE; echo made >made.txt")
+        result = try await world.claude("echo $COLORTERM; echo made >made.txt")
         #expect(result.output == "this mac\n" && !result.errors.contains("Copying"))
         try await world.wait("the copy") { world.copyFile("asset.bin", exists: true) }
         for _ in 0 ..< 100 where !result.output.contains("the drone") {
-            result = try await world.claude("echo $WHERE; cat made.txt")
+            result = try await world.claude("echo $COLORTERM; cat made.txt")
         }
         #expect(result.output == "the drone\nmade\n" && result.errors.contains("Commands now run on mini"))
         world.drone.isOffline = true
-        result = try await world.claude("echo $WHERE")
+        result = try await world.claude("echo $COLORTERM")
         #expect(result.output == "this mac\n" && result.code == 0 && result.errors.contains("mini isn't connected"))
     }
 
@@ -115,7 +115,7 @@ import Testing
         world.mac.write("sub/x", "x")
         let home = world.folder.deletingLastPathComponent().appendingPathComponent("home")
         try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-        let setup = "MINE=yes; WHERE='this mac'; export WHERE; HISTFILE=$HOME/history; SAVEHIST=100; HISTSIZE=100; setopt INC_APPEND_HISTORY\n"
+        let setup = "MINE=yes; COLORTERM='this mac'; export COLORTERM; HISTFILE=$HOME/history; SAVEHIST=100; HISTSIZE=100; setopt INC_APPEND_HISTORY\n"
         try Data(setup.utf8).write(to: home.appendingPathComponent(".zshrc"))
         let shell = Process(), keys = Pipe(), screen = Pipe()
         shell.executableURL = URL(fileURLWithPath: "/usr/bin/script")
@@ -136,14 +136,14 @@ import Testing
             try await world.wait("\(line)") { world.mac.read(file) == text }
         }
         try await type("cd sub; print $MINE $ZDOTDIR >../a.txt", makes: "a.txt", "yes\n")
-        try await type("sh -c 'echo \"$WHERE\" >b.txt; test -t 0 && echo tty >>b.txt'", makes: "sub/b.txt", "the drone\ntty\n")
+        try await type("sh -c 'echo \"$COLORTERM\" >b.txt; test -t 0 && echo tty >>b.txt'", makes: "sub/b.txt", "the drone\ntty\n")
         // A folder change on the Drone carries over, as does the exit code.
         try await type("cd .. && sh -c 'echo x >g.txt; exit 6'", makes: "g.txt", "x\n")
         try await type("print $? $PWD >c.txt", makes: "c.txt", "6 \(world.mac.root.path)\n")
-        try await type("X=1; FOO=2 sh -c 'echo $FOO$WHERE >>e.txt'; print $X >>e.txt", makes: "e.txt", "2this mac\n1\n")
-        try await type("FOO=3 sh -c 'echo $FOO$WHERE >f.txt'", makes: "f.txt", "3the drone\n")
+        try await type("X=1; FOO=2 sh -c 'echo $FOO$COLORTERM >>e.txt'; print $X >>e.txt", makes: "e.txt", "2this mac\n1\n")
+        try await type("FOO=3 sh -c 'echo $FOO$COLORTERM >f.txt'", makes: "f.txt", "3the drone\n")
         world.choose(nil)
-        try await type("sh -c 'echo $WHERE >d.txt'", makes: "d.txt", "this mac\n")
+        try await type("sh -c 'echo $COLORTERM >d.txt'", makes: "d.txt", "this mac\n")
         let history = try String(contentsOf: home.appendingPathComponent("history"), encoding: .utf8)
         #expect(history.contains("cd .. && sh -c 'echo x >g.txt; exit 6'") && !history.contains("@mini"))
     }
@@ -335,7 +335,7 @@ import Testing
         process.executableURL = folder.appendingPathComponent("bin/pilot-route")
         process.arguments = arguments
         process.currentDirectoryURL = mac.root.appendingPathComponent(subfolder)
-        process.environment = ["PATH": "/usr/bin:/bin", "SHELL": "/bin/zsh", "WHERE": "this mac", "PILOT_PANE": pane.uuidString.lowercased(),
+        process.environment = ["PATH": "/usr/bin:/bin", "SHELL": "/bin/zsh", "COLORTERM": "this mac", "PILOT_PANE": pane.uuidString.lowercased(),
                                "HOME": mac.root.deletingLastPathComponent().path]
         process.standardInput = input ?? FileHandle.nullDevice
         process.standardOutput = output

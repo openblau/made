@@ -169,7 +169,7 @@ final class LocalDrone: @unchecked Sendable {
         let shell = """
         #!/bin/sh
         echo 'Welcome to your shell'; cat >/dev/null
-        export WHERE='\(place)' PATH='\(bin.path):/usr/bin:/bin' CLAUDE_CONFIG_DIR='\(home.path)/claude'
+        export WHERE='\(place)' COLORTERM='\(place)' PATH='\(bin.path):/usr/bin:/bin' CLAUDE_CONFIG_DIR='\(home.path)/claude'
         exec /bin/sh -c "$4"
         """
         for (name, text) in ["claude-agent-acp": agent, "kimi": agent, "claude": "#!/bin/sh\n", "login-shell": shell] {
