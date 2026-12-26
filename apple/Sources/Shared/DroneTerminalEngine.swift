@@ -1466,14 +1466,6 @@ private extension DroneTerminalEngine {
         return true
     }
 
-    private static func entryCount(in directory: URL) -> Int {
-        (try? FileManager.default.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        ))?.count ?? 0
-    }
-
     private static let recordFootprintBytes = 640
     private static let createFootprintBytes = 512
     private static let catalogEnvelopeBytes = 1_024

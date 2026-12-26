@@ -662,6 +662,14 @@ final class DroneTerminalCatalogWriter: @unchecked Sendable {
 }
 
 extension DroneTerminalEngine {
+    static func entryCount(in directory: URL) -> Int {
+        (try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ))?.count ?? 0
+    }
+
     static func composeTapFactory(
         transformFactory: DroneTerminalOutputTransformFactory?,
         tapFactory: DronePTYOutputTapFactory?

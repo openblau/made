@@ -271,7 +271,6 @@ private final class NativeOutputCollector: @unchecked Sendable {
         }
     }
 
-
     func append(_ body: DroneOutputBody) {
         lock.withLock {
             data.append(body.data)
