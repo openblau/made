@@ -43,6 +43,8 @@ enum DroneProtocol {
         keepaliveCapability,
         sessionResumeCapability,
         muxCapability,
+        "flow.v1",
+        "binary.v2",
         "pipe.v1",
         "pipe.v2",
     ]
@@ -768,8 +770,9 @@ enum DroneProtocolCodec {
     /// Encodes binary-heavy PTY and tool envelopes into compact framing when
     /// both peers negotiated `"binary.v1"`, falling back to JSON v1 for small
     /// control messages.
-    static func encodeNegotiated(_ envelope: DroneEnvelope, allowBinary: Bool, coders: LockedCoders = coders) throws -> Data {
+    static func encodeNegotiated(_ envelope: DroneEnvelope, allowBinary: Bool, allowControl: Bool = false, coders: LockedCoders = coders) throws -> Data {
         try envelope.validate()
+        if allowControl, let binary = try DroneBinaryControl.encode(envelope) { return binary }
         if allowBinary, let binary = try encodeBinaryIfSupported(envelope) {
             guard binary.count <= DroneLimits.maxEnvelopeBytes else {
                 throw DroneProtocolError.messageTooLarge
@@ -783,10 +786,15 @@ enum DroneProtocolCodec {
         return data
     }
 
-    static func decodeNegotiated(_ data: Data, allowBinary: Bool, coders: LockedCoders = coders) throws -> DroneEnvelope {
+    static func decodeNegotiated(_ data: Data, allowBinary: Bool, allowControl: Bool = false, coders: LockedCoders = coders) throws -> DroneEnvelope {
         guard !data.isEmpty else { throw DroneProtocolError.malformedMessage }
         guard data.count <= DroneLimits.maxEnvelopeBytes else {
             throw DroneProtocolError.messageTooLarge
+        }
+        if allowControl, data.first == DroneBinaryControl.marker {
+            let control = try DroneBinaryControl.decode(data)
+            try control.validate()
+            return control
         }
         if allowBinary, data[data.startIndex] == binaryFrameMagic {
             let envelope = try decodeBinary(data)
