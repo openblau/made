@@ -4,6 +4,9 @@ import Foundation
 @main
 enum DroneWorkerProof {
     static func main() async throws {
+        if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--resume-bootstrap" {
+            DroneResumeBootstrap.run(CommandLine.arguments[2])
+        }
         await verifyTerminalPumps()
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("drone-worker-proof-\(UUID().uuidString)", isDirectory: true)
@@ -15,6 +18,10 @@ enum DroneWorkerProof {
         }
         let replayOnly = CommandLine.arguments.contains("--tool-replay-authorization") || reviewCase != nil
         try prepareWorkspace(workspace, includeGit: !replayOnly)
+        if reviewCase == "program-resume" || !replayOnly {
+            try await verifyResumeShell(root: root, workspace: workspace)
+            if reviewCase == "program-resume" { return }
+        }
         if !replayOnly { try await verifyAgentRecovery(in: root, workspace: workspace) }
         let workerIdentityStorage = ProofPairingStorage()
         let workerIdentity = DroneIdentityStore(role: .worker, storage: workerIdentityStorage)

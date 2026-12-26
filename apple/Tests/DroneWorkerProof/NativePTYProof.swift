@@ -320,3 +320,46 @@ private final class NativePTYSecretBroker: DroneKeychainSecretBrokering, @unchec
         lock.withLock { _ = items.removeValue(forKey: "\(service)::\(account)") }
     }
 }
+
+
+extension DroneWorkerProof {
+    static func verifyResumeShell(root: URL, workspace: URL) async throws {
+        let config = root.appendingPathComponent("config")
+        try DroneFileSystem.ensurePrivateDirectory(config)
+        let json = #"{"schema_version":1,"harnesses":[],"resume_policy":{"defaults_enabled":false,"rules":{"touch":{"command":["<name>"]}}}}"#
+        try DroneFileSystem.writeAtomically(Data(json.utf8), to: DroneAgentHarnessRegistry.defaultConfigURL(in: config), mode: 0o600)
+        let program = "/usr/bin/touch"
+        let receipt = DroneResumeBootstrap(workspace: workspace.path, directory: workspace.path, configuration: config,
+            reported: ["touch", "resumed-once"], assessment: .init(reason: nil, programPath: program, arguments: ["resumed-once"]))
+        var env = try receipt.stage(in: root, shell: "/bin/zsh")
+        guard let location = env["ZDOTDIR"] else { throw ProofError.failed("missing shell bootstrap") }
+        let command = URL(fileURLWithPath: location).appendingPathComponent("command.json")
+        env["HOME"] = root.path
+        env["PATH"] = "/usr/bin:/bin"
+        env["TERM"] = "xterm-256color"
+        try Data("export DRONE_LOGIN_RC_SEEN=1\n".utf8).write(to: root.appendingPathComponent(".zshrc"))
+        let pty = try DronePTY(executable: "/bin/zsh", arguments: [], workingDirectory: workspace.path, argv0: "-zsh",
+                               environment: env, columns: 80, rows: 24)
+        do {
+            let deadline = ContinuousClock.now + .seconds(10)
+            let marker = workspace.appendingPathComponent("resumed-once")
+            while !FileManager.default.fileExists(atPath: marker.path), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            guard FileManager.default.fileExists(atPath: marker.path), !FileManager.default.fileExists(atPath: command.path) else {
+                throw ProofError.failed("interactive shell did not consume its receipt")
+            }
+            try pty.write(Data("test \"$DRONE_LOGIN_RC_SEEN\" = 1 && /usr/bin/touch rc-loaded\n".utf8))
+            while !FileManager.default.fileExists(atPath: workspace.appendingPathComponent("rc-loaded").path), ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            guard FileManager.default.fileExists(atPath: workspace.appendingPathComponent("rc-loaded").path) else {
+                throw ProofError.failed("login shell failed to load its normal rc file")
+            }
+            do { _ = try DroneResumeBootstrap.consume(command); throw ProofError.failed("receipt could be reused") }
+            catch is DroneResumeSkip { }
+        } catch { await pty.closeAndReap(); throw error }
+        await pty.closeAndReap()
+        print("Program resume proof passed: interactive login shell, verified executable and arguments, rc environment, single-use receipt.")
+    }
+}
