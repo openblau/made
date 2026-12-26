@@ -5,7 +5,25 @@ import Foundation
 enum DroneCLIMain {
     static func main() {
         umask(0o077)
-        let arguments = Array(CommandLine.arguments.dropFirst())
+        var arguments = Array(CommandLine.arguments.dropFirst())
+        let globals = arguments.prefix { ["--json", "--quiet", "-q"].contains($0) }
+        if !globals.isEmpty, let command = arguments.dropFirst(globals.count).first {
+            arguments = [command] + globals + arguments.dropFirst(globals.count + 1)
+        }
+        let json = arguments.prefix { $0 != "--" }.contains("--json")
+        func fail(_ error: DroneControlErrorEnvelope, _ code: Int32, usage: Bool = false) -> Never {
+            if json {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = isatty(STDERR_FILENO) == 1 ? [.prettyPrinted, .sortedKeys] : [.sortedKeys]
+                if let payload = try? DroneJSON.from(error), var bytes = try? encoder.encode(DroneJSON.object(["ok": .bool(false), "error": payload])) {
+                    bytes.append(10); FileHandle.standardError.write(bytes)
+                }
+            } else {
+                let suggestion = error.didYouMean.map { " (did you mean " + $0 + "?)" } ?? ""
+                writeError("drone: " + error.message + suggestion + "\n" + (usage ? DroneCLI.usage + "\n" : ""))
+            }
+            exit(code)
+        }
         if arguments.isEmpty {
             print(DroneCLI.usage)
             return
@@ -27,35 +45,33 @@ enum DroneCLIMain {
         } catch let output as DroneCLIExit {
             exit(output.code)
         } catch let error as DroneControlErrorEnvelope {
-            let suggestion = error.didYouMean.map { " (did you mean " + $0 + "?)" } ?? ""
-            writeError("drone: " + error.code + " — " + error.message + suggestion + "\n")
-            exit(["target_not_found", "ambiguous_target"].contains(error.code) ? 3 : (error.retryable ? 4 : 1))
+            let code: Int32
+            switch error.code {
+            case "ambiguous_target", "target_not_found": code = 3
+            case "invalid_params", "unknown_method", "unknown_topic": code = 2
+            default: code = error.retryable ? 4 : 1
+            }
+            fail(error, code)
         } catch let error as DroneCLIUsageError {
-            writeError("drone: \(error.rawValue)\n\(DroneCLI.usage)\n")
-            exit(2)
+            fail(.init(code: "usage", message: error.rawValue), 2, usage: true)
+        } catch DroneWorkerError.invalidArguments, is DecodingError {
+            fail(.init(code: "invalid_params", message: "Invalid arguments"), 2)
+        } catch DroneWorkerError.processTimedOut {
+            fail(.init(code: "timeout", message: "Worker request timed out", retryable: true), 4)
         } catch let error as DroneCLIError {
-            writeError("drone: \(error.message)\n")
-            exit(error.exitCode)
+            fail(.init(code: "command_failed", message: error.message), error.exitCode)
         } catch let error as DroneKeychainSecretError {
-            writeError("drone: \(error.errorDescription ?? "keychain secret operation failed")\n")
-            exit(1)
+            fail(.init(code: "keychain_error", message: error.errorDescription ?? "keychain secret operation failed"), 1)
         } catch let error as DroneBootstrapError {
-            writeError("drone: \(DroneBootstrapErrorFormatter.describe(error))\n")
-            exit(1)
+            fail(.init(code: "bootstrap_failed", message: DroneBootstrapErrorFormatter.describe(error)), 1)
         } catch let error as DroneCLIBenchmarkError {
-            writeError("drone: \(error.errorDescription ?? "benchmark probe failed")\n")
-            exit(1)
+            fail(.init(code: "benchmark_failed", message: error.errorDescription ?? "benchmark probe failed"), 1)
         } catch DroneWorkerError.rollbackFailed {
-            writeError(
-                "drone: install failed and rollback could not complete; releases retained; run drone doctor\n"
-            )
-            exit(1)
+            fail(.init(code: "rollback_failed", message: "Install failed and rollback could not complete. Releases are retained. Run drone doctor."), 1)
         } catch DroneWorkerError.notInstalled {
-            writeError("drone: worker is not installed\n")
-            exit(1)
+            fail(.init(code: "not_installed", message: "Worker is not installed"), 1)
         } catch {
-            writeError("drone: operation failed; run drone doctor\n")
-            exit(1)
+            fail(.init(code: "operation_failed", message: "Operation failed. Run drone doctor."), 1)
         }
     }
 

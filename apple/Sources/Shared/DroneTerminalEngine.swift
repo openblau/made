@@ -784,12 +784,17 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         try requirePTY(session).write(bytes)
     }
 
+    func localProcessExit(_ id: DroneSessionID, owner: UUID) throws -> Int32? {
+        guard let session = sessions[id], session.record.pairingID == owner, session.record.localLaunchFingerprint != nil else { throw DroneTerminalError.unauthorized }
+        return session.record.exited || session.record.closedAt != nil ? session.record.exitCode ?? 1 : nil
+    }
+
     func waitLocalProcess(_ id: DroneSessionID, owner: UUID) async throws -> Int32 {
         while true {
             try Task.checkCancellation()
-            guard let session = sessions[id], session.record.pairingID == owner, session.record.localLaunchFingerprint != nil else { throw DroneTerminalError.unauthorized }
-            if session.record.exited || session.record.closedAt != nil { return session.record.exitCode ?? 1 }
-            await waitLocalOutput(id, after: session.buffer.endCursor.offset)
+            if let code = try localProcessExit(id, owner: owner) { return code }
+            guard let offset = sessions[id]?.buffer.endCursor.offset else { throw DroneTerminalError.invalidState }
+            await waitLocalOutput(id, after: offset)
         }
     }
 

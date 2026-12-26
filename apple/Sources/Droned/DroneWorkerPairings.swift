@@ -760,7 +760,8 @@ extension DroneWorkerService {
     // rejects this ID, keeping local job handles separate from controller jobs.
     static let localJobOwner = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1))
 
-    func runLocalJob(params: [String: DroneJSON], operationID: String, bus: DroneEventBus) async throws -> DroneJSON {
+    func runLocalJob(params: [String: DroneJSON], operationID: String) async throws -> DroneJSON {
+        let bus = eventBus
         guard case .array(let args) = params["argv"], !args.isEmpty, args.count <= 256,
               args.allSatisfy({ $0.text != nil }), let program = args.first?.text, !program.isEmpty,
               params["label"] == nil || (params["label"]?.text.map { !$0.isEmpty && $0.utf8.count <= 128 } ?? false)
@@ -898,18 +899,31 @@ extension DroneWorkerService {
 
     func waitLocalJob(selector: String) async throws -> DroneJSON {
         let target = try localTarget(selector)
-        if target.kind == .term {
-            let code = try await terminals.waitLocalProcess(DroneSessionID(rawValue: target.uuid), owner: Self.localJobOwner)
-            return Self.localPTYResult(target, code: code)
+        guard target.kind == .term || target.kind == .job else { throw DroneWorkerError.invalidArguments }
+        let subscription = try await eventBus.subscribe(topics: ["job.changed"], target: target.id)
+        do {
+            let result: DroneJSON
+            if target.kind == .term, let code = try await terminals.localProcessExit(DroneSessionID(rawValue: target.uuid), owner: Self.localJobOwner) {
+                result = Self.localPTYResult(target, code: code)
+            } else if target.kind == .job, let known = try localCompletedJob(target) {
+                result = known
+            } else {
+                while true {
+                    let event = try await eventBus.next(subscription.id)
+                    if event.payload.fields?["exit_code"] != nil { result = event.payload; break }
+                }
+            }
+            await eventBus.unsubscribe(subscription.id)
+            return result
+        } catch {
+            await eventBus.unsubscribe(subscription.id)
+            throw error
         }
-        guard target.kind == .job else { throw DroneWorkerError.invalidArguments }
-        let id = DroneJobID(rawValue: target.uuid)
-        while true {
-            try Task.checkCancellation()
-            let state = try jobs.snapshot(id: id, controllerID: Self.localJobOwner)
-            if state.state.isTerminal { return Self.localJobResult(state, target: target) }
-            await jobs.waitForChange(id: id, controllerID: Self.localJobOwner, afterSequence: state.latestSequence)
-        }
+    }
+
+    private func localCompletedJob(_ target: DroneTarget) throws -> DroneJSON? {
+        let snapshot = try jobs.snapshot(id: DroneJobID(rawValue: target.uuid), controllerID: Self.localJobOwner)
+        return snapshot.state.isTerminal ? Self.localJobResult(snapshot, target: target) : nil
     }
 
     private static func localJobResult(_ snapshot: DroneJobSnapshot, target: DroneTarget) -> DroneJSON {
