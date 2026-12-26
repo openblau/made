@@ -36,6 +36,9 @@ extension DroneWorkerProof {
             guard id != workerID, store.toolTransport(for: id)?.authenticatedDroneID == workerID else {
                 throw ProofError.failed("manual record did not receive the authenticated worker identity")
             }
+            // Manual pin approval does not grant Git, file, or job execution.
+            // Exercise the worker owner's normal grant path before requesting leases.
+            try await service.grantController(store.authenticatedControllerID, permissions: [.files, .jobs, .git])
             let coordinator = PilotFleetCoordinator(store: store)
             try coordinator.start(directory: home.appendingPathComponent(".pilot"))
             defer { coordinator.stop() }
