@@ -44,7 +44,7 @@ final class PilotFleetCoordinator {
 
     init(store: DroneStore) { self.store = store }
 
-    func start(directory: URL = CommandRouteTools.defaultFolder) throws {
+    func start(directory: URL = DronePaths.pilotFleetDirectory) throws {
         guard server == nil else { return }
         let listener = PilotFleetControlServer(directory: directory) { [weak self] method, fields in
             guard let self else { throw CancellationError() }

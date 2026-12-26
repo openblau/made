@@ -161,7 +161,7 @@ struct DroneFleetIntegrationTests {
     }
 
     @Test("A manually added Drone uses its pinned worker identity for tool leases")
-    func manualFleetRecordAndWorkerIdentityAreIndependent() throws {
+    func manualFleetRecordAndWorkerIdentityAreIndependent() async throws {
         let recordID = UUID()
         let workerID = UUID()
         let controller = UUID()
@@ -172,7 +172,8 @@ struct DroneFleetIntegrationTests {
         let remote = DroneRemoteTerminalClient(droneID: recordID, controllerID: controller, connection: ScriptedDroneConnection(peer: peer))
         let lease = DroneToolLease(id: UUID(), controllerID: controller, droneID: workerID, jobID: DroneJobID(),
                                    workspaceID: DroneWorkspaceIDs.default, expiresAt: Date().timeIntervalSince1970 + 60)
-        #expect(remote.droneID == recordID)
+        let localID = await remote.droneID
+        #expect(localID == recordID)
         _ = try DroneToolClient(transport: remote, lease: lease)
     }
 

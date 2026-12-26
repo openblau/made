@@ -942,25 +942,6 @@ extension DroneWorkerProof {
         } catch DroneProtocolError.unauthorized {}
     }
 
-    static func runCLI(_ executable: String, arguments: [String], root: URL) async throws -> ProofCLIResult {
-        try await Task.detached {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: executable)
-            process.arguments = arguments
-            process.environment = [
-                "PATH": "/usr/bin:/bin", "HOME": root.path, "CFFIXED_USER_HOME": root.path,
-                "TMPDIR": FileManager.default.temporaryDirectory.path, "BLAU_DRONE_ROOT": root.path,
-            ]
-            let output = Pipe()
-            process.standardOutput = output
-            process.standardError = FileHandle.nullDevice
-            try process.run()
-            let bytes = output.fileHandleForReading.readDataToEndOfFile()
-            process.waitUntilExit()
-            return ProofCLIResult(status: process.terminationStatus, output: bytes)
-        }.value
-    }
-
     private static func verifyRevocationAndHealth(
         controller: DroneLANTransport,
         connectionID: DroneConnectionID,
