@@ -1353,7 +1353,7 @@ extension DroneWorkerProof {
     }
 }
 
-private func runProcess(_ executable: String, _ arguments: [String], directory: URL) throws {
+func runProcess(_ executable: String, _ arguments: [String], directory: URL) throws {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: executable)
     process.arguments = arguments
