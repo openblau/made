@@ -21,9 +21,7 @@ enum DroneProtocol {
     static let toolsV1Capability = "tools.v1"
     static let toolsV2Capability = "tools.v2"
     static let supportedCapabilities: [String] = [
-        "terminal.v1",
-        "terminal.v2",
-        "status.v1",
+        terminalV1Capability, terminalV2Capability, "status.v1",
         toolsV1Capability,
         toolsV2Capability,
         "binary.v1",
@@ -33,12 +31,15 @@ enum DroneProtocol {
         sessionResumeCapability,
         muxCapability,
         rekeyCapability,
+        "pqc.v1",
         eventsCapability,
         "flow.v1",
         "binary.v2",
-        "pipe.v1",
-        "pipe.v2",
-    ]
+        pipeCapability, pipeWindowCapability,
+    ] + {
+        if #available(macOS 26, iOS 26, watchOS 26, tvOS 26, visionOS 26, *) { return ["mlkem768.v1"] }
+        return []
+    }()
 
     static func isWorkerAdvertisedCapability(_ capability: String) -> Bool {
         if capability == agentCapability { return true }
@@ -123,6 +124,8 @@ struct DroneHello: Codable, Equatable, Sendable {
     var resumeToken: Data?
     var workerProfile: DroneWorkerProfile?
     static let maxDisplayNameBytes = 80; static let maxMetadataFieldBytes = 128
+    var keyExchange: String?
+    var pqc: Bool?
     var managedBy: [String]?
     var policyDigest: String?
     let supportedVersions: [UInt16]; let capabilities: [String]; let selectedVersion: UInt16?
@@ -140,7 +143,8 @@ struct DroneHello: Codable, Equatable, Sendable {
     }
 
     func validate() throws {
-        guard managedBy.map({ $0.count <= 4 && $0.allSatisfy { Self.isValidMetadataField($0, maxBytes: 256) } }) ?? true,
+        guard keyExchange.map({ Self.isValidMetadataField($0, maxBytes: 96) }) ?? true,
+              managedBy.map({ $0.count <= 4 && $0.allSatisfy { Self.isValidMetadataField($0, maxBytes: 256) } }) ?? true,
               policyDigest.map({ $0.utf8.count == 64 && $0.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } }) ?? true
         else { throw DroneProtocolError.malformedMessage }
         try workerProfile?.validate()
@@ -450,7 +454,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case .toolAttached:
             let attached = try container.nestedContainer(keyedBy: DroneToolAttachedBody.CodingKeys.self, forKey: .body)
             body = attached.allKeys.isEmpty ? .empty : .toolAttached(try container.decode(DroneToolAttachedBody.self, forKey: .body))
-        case .created, .attached, .detached, .closed, .cancelled, .reconnected,
+        case .created, .detached, .closed, .cancelled,
              .detach, .close, .cancel, .resync, .activity, .workingDirectory,
              .ack, .toolAccepted, .toolCancelled, .leaseRevoked, .sessionEnd:
             _ = try container.decode(DroneEmptyBody.self, forKey: .body)

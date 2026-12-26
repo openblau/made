@@ -35,17 +35,17 @@ final class DroneLANTransport: @unchecked Sendable {
     private var activeBonjourInstanceID: String?
     private var activeBonjourMetadata: DroneBonjourMetadata = .empty
     private var activeListeningPort: UInt16?
+    var requiresPostQuantum = false
+    private var modernPeerPins: [DronePeerID: (pin: Data, hybrid: Bool)] = [:]
     var advertisedHello: DroneHello
     private var resumeTickets = DroneResumeTickets()
     private var peerTickets: [DronePeerID: (generation: DroneConnectionID, workerPin: Data, controllerPin: Data, token: Data)] = [:]
     private var lostGenerations: [DroneConnectionID: ContinuousClock.Instant] = [:]
     private var resumedGenerations: [DroneConnectionID: DroneConnectionID] = [:]
     private var running = false
-
     func shouldRetainAttachments(for connection: DroneConnectionID) -> Bool {
         diagnosticsLock.withLock { (lostGenerations[connection] ?? .now) > .now }
     }
-
     func consumeResumedGeneration(on connection: DroneConnectionID) -> DroneConnectionID? {
         diagnosticsLock.withLock { resumedGenerations.removeValue(forKey: connection) }
     }
@@ -639,17 +639,19 @@ final class DroneLANTransport: @unchecked Sendable {
         localKey: Curve25519.KeyAgreement.PrivateKey,
         workerKey: Curve25519.KeyAgreement.PublicKey
     ) throws {
+        guard let peer = state.peerID else { throw DroneTransportFailure.authentication }
         var offer = state.offeredHello
-        if offer.capabilities.contains(DroneProtocol.sessionResumeCapability), let peer = state.peerID,
+        if offer.capabilities.contains(DroneProtocol.sessionResumeCapability),
            let ticket = peerTickets[peer], ticket.workerPin == workerKey.rawRepresentation,
            ticket.controllerPin == localKey.publicKey.rawRepresentation {
             offer.resumeToken = ticket.token
         }
-        let started = try DroneHandshake.start(
-            localKey: localKey,
-            pinnedWorkerKey: workerKey,
-            hello: offer
-        )
+        let pairKey = try pairingStore.pairKey(for: peer, local: localKey.publicKey, remote: workerKey)
+        let known = modernPeerPins[peer]
+        let matches = known?.pin == workerKey.rawRepresentation
+        let suite = try DroneNoiseSuite.preferred(knownModern: matches, knownHybrid: matches && known?.hybrid == true,
+                                                 hasPairKey: pairKey != nil, required: offer.pqc == true)
+        let started = try DroneHandshake.start(localKey: localKey, pinnedWorkerKey: workerKey, hello: offer, suite: suite, pairedKey: pairKey)
         state.phase = .awaitingNoiseResponse(started.pending)
         sendRecord(started.message, state: state)
     }
@@ -878,6 +880,8 @@ final class DroneLANTransport: @unchecked Sendable {
                     replacing: nil
                 )
             }
+            let pairKey = try DroneNoiseSuite.pairKey(enrollmentSecret: enrollmentKey, initiator: localKey.publicKey, responder: candidate.publicKey)
+            try pairingStore.storePairKey(pairKey, for: peerID, local: localKey.publicKey, remote: candidate.publicKey)
             self.revokedPeerIDs.remove(peerID)
             self.cachedPinnedControllers = nil
             try self.startNoise(state, localKey: localKey, workerKey: candidate.publicKey)
@@ -928,6 +932,10 @@ final class DroneLANTransport: @unchecked Sendable {
         state.handshakeDeadline?.cancel()
         state.handshakeDeadline = nil
         state.lastValidRecord = .now
+        if role == .controller, let peer = state.peerID, hello.capabilities.contains("pqc.v1"),
+           let pin = try? pairingStore.pinnedKey(for: peer), modernPeerPins.count < DroneLimits.maxPairedWorkers || modernPeerPins[peer] != nil {
+            modernPeerPins[peer] = (pin.rawRepresentation, hello.capabilities.contains("mlkem768.v1"))
+        }
         state.supportsResume = (role == .controller ? state.offeredHello : advertisedHello).capabilities.contains(DroneProtocol.sessionResumeCapability)
             && hello.capabilities.contains(DroneProtocol.sessionResumeCapability)
         state.usesCredits = state.offeredHello.capabilities.contains("flow.v1") && hello.capabilities.contains("flow.v1")
@@ -1123,6 +1131,8 @@ private extension DroneLANTransport {
                   )
             else { throw DroneTransportFailure.authentication }
             try pinTrustedControllerLocked(candidate.publicKey, for: candidate.senderID)
+            let pairKey = try DroneNoiseSuite.pairKey(enrollmentSecret: enrollmentKey, initiator: candidate.publicKey, responder: localKey.publicKey)
+            try pairingStore.storePairKey(pairKey, for: candidate.senderID, local: localKey.publicKey, remote: candidate.publicKey)
             if let tokenID = trustedPolicy.enrollmentTokenID {
                 consumedEnrollmentTokenIDs.insert(tokenID)
             }
@@ -1224,7 +1234,8 @@ private extension DroneLANTransport {
         pinnedControllers suppliedPins: [(DronePeerID, Curve25519.KeyAgreement.PublicKey)]?
     ) throws {
         guard record.count >= NoiseIK.keyLength else { throw DroneTransportFailure.authentication }
-        let ephemeral = Data(record.prefix(NoiseIK.keyLength))
+        let flight = try DroneNoiseSuite.parse(record, initiator: true)
+        let ephemeral = Data(flight.message.prefix(NoiseIK.keyLength))
         let now = ContinuousClock.now
         if let until = recentInitiators[ephemeral], until > now {
             throw DroneTransportFailure.authentication
@@ -1250,7 +1261,11 @@ private extension DroneLANTransport {
             channel: DroneSecureChannel, response: Data, peerHello: DroneHello, controllerKey: Curve25519.KeyAgreement.PublicKey
         ) {
             try DroneHandshake.accept(
-                localKey: localKey, pinnedControllerKeys: controllers.map(\.1), message: record, hello: advertisedHello
+                localKey: localKey, pinnedControllerKeys: controllers.map(\.1), message: record, hello: advertisedHello,
+                requirePostQuantum: requiresPostQuantum, pairedKey: { key in
+                    guard let peer = controllers.first(where: { $0.1.rawRepresentation == key.rawRepresentation })?.0 else { return nil }
+                    return try self.pairingStore.pairKey(for: peer, local: localKey.publicKey, remote: key)
+                }
             ) { matched, offer, reply in
                 guard reply.capabilities.contains(DroneProtocol.sessionResumeCapability) else { return }
                 guard let peer = controllers.first(where: { $0.1.rawRepresentation == matched.rawRepresentation })?.0,
@@ -1425,14 +1440,6 @@ private extension DroneLANTransport {
             } else {
                 state.peerToPeerFallback?.perform()
             }
-        }
-    }
-
-    func failureStageForCurrentPhase(_ state: ConnectionState, error: NWError) -> DroneConnectStage? {
-        switch state.phase {
-        case .connecting: Self.connectStage(for: error, current: state.connectStage)
-        case .ready: nil
-        default: .noiseHandshake
         }
     }
 

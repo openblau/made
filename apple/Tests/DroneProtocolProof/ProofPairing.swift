@@ -34,8 +34,49 @@ enum ProofPairing {
         print("Transport rekey proof passed in both directions, including one-epoch delayed delivery and duplicate rejection.")
     }
 
+    private static func verifyNegotiatedSuite(_ suite: DroneNoiseSuite) throws {
+        let controller = Curve25519.KeyAgreement.PrivateKey(), worker = Curve25519.KeyAgreement.PrivateKey()
+        let secret = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        let start = try DroneHandshake.start(localKey: controller, pinnedWorkerKey: worker.publicKey, suite: suite, enrollmentSecret: secret)
+        let response = try DroneHandshake.accept(localKey: worker, pinnedControllerKeys: [controller.publicKey], message: start.message,
+                                                 requirePostQuantum: true, enrollmentSecret: { _ in secret })
+        var sender = try start.pending.receive(response.response).channel
+        var recipient = response.channel
+        let heartbeat = DroneEnvelope(kind: .heartbeat)
+        guard try recipient.open(sender.seal(heartbeat)) == heartbeat, try sender.open(recipient.seal(heartbeat)) == heartbeat else {
+            throw ProofError.pairingProofFailed
+        }
+        let first = try DroneNoiseSuite.parse(start.message, initiator: true)
+        let second = try DroneNoiseSuite.parse(response.response, initiator: false)
+        guard first.suite == suite, second.suite == suite, first.kem.count == (suite == .ik25519MLKEM768 ? 1184 : 0),
+              second.kem.count == (suite == .ik25519MLKEM768 ? 1088 : 0) else { throw ProofError.pairingProofFailed }
+        let mismatch = try DroneHandshake.start(localKey: controller, pinnedWorkerKey: worker.publicKey, suite: suite, enrollmentSecret: secret)
+        let otherSecret = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        let mismatchReply = try DroneHandshake.accept(localKey: worker, pinnedControllerKeys: [controller.publicKey],
+                                                      message: mismatch.message, enrollmentSecret: { _ in otherSecret })
+        do {
+            _ = try mismatch.pending.receive(mismatchReply.response)
+            throw ProofError.pairingProofFailed
+        } catch NoiseIK.HandshakeError.decryptFailed {}
+
+        if suite == .ik25519MLKEM768 {
+            let existingPin = try DroneHandshake.start(localKey: controller, pinnedWorkerKey: worker.publicKey, suite: suite)
+            let reply = try DroneHandshake.accept(localKey: worker, pinnedControllerKeys: [controller.publicKey],
+                                                  message: existingPin.message, requirePostQuantum: true)
+            guard try existingPin.pending.receive(reply.response).peerHello.pqc == true else { throw ProofError.pairingProofFailed }
+        }
+        let legacy = try DroneHandshake.start(localKey: controller, pinnedWorkerKey: worker.publicKey)
+        do {
+            _ = try DroneHandshake.accept(localKey: worker, pinnedControllerKeys: [controller.publicKey], message: legacy.message, requirePostQuantum: true)
+            throw ProofError.pairingProofFailed
+        } catch DroneProtocolError.negotiationFailed {}
+        print("Verified the paired transport suite", suite.label, "with a two-flight handshake.")
+    }
+
     static func run() throws {
         try verifyRotatingRecords()
+        try verifyNegotiatedSuite(.ik25519Psk2)
+        if #available(macOS 26, *) { try verifyNegotiatedSuite(.ik25519MLKEM768) }
         let storage = ProofPairingStorage()
         let identity = DroneIdentityStore(role: .controller, storage: storage)
         let pairings = DronePairingStore(role: .controller, storage: storage)

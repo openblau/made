@@ -514,6 +514,18 @@ extension DroneWorkerService {
         )
     }
 
+    func removeRevokedJobRecords(_ controllerID: UUID) {
+        do { try jobs.removeFinishedJobs(controllerID: controllerID) } catch {
+            storageHealthy = false; onAudit?("revocation.jobPurgeFailed")
+        }
+    }
+
+    func setOnListening(_ handler: @escaping @Sendable (UInt16) -> Void) { onListening = handler }
+
+    func activeTransportSummaries() -> [DroneControllerTransport] {
+        controllerTransports.values.sorted { $0.connectionID.uuidString < $1.connectionID.uuidString }
+    }
+
     func connectedControllerIDs() -> [UUID] { Array(Set(pairings.values)).sorted { $0.uuidString < $1.uuidString } }
     func pairingProgress() -> [UUID: DronePairingProgress] { approvals.approved.mapValues(\.progress) }
     func machineStateSnapshot() -> DroneMachineStateSnapshot { machineGate.snapshot() }
@@ -533,11 +545,11 @@ extension DroneWorkerService {
                 }
             }
             lastPolicyDigest = policy.digest
-            transport.updatePolicyMetadata(managedBy: policy.managedBy, digest: policy.digest)
+            transport.updatePolicyMetadata(managedBy: policy.managedBy, digest: policy.digest, requirePostQuantum: policy.requirements.contains("require_post_quantum"))
             onAudit?("policy." + policy.digest)
         }
         let listen = policy.allows("allow_remote_access") && policy.allows("allow_lan_listener")
-            && !policy.requirements.contains("require_post_quantum")
+
         let advertise = policy.allows("allow_bonjour")
         if appliedListenerPolicy != [listen, advertise] {
             appliedListenerPolicy = [listen, advertise]
@@ -555,14 +567,15 @@ extension DroneWorkerService {
     }
 
     func permittedController(_ id: UUID, policy: DevicePolicy) -> Bool {
-        guard policy.allows("allow_remote_access"), !policy.requirements.contains("require_post_quantum") else { return false }
+        guard policy.allows("allow_remote_access") else { return false }
         guard policy.allowlists["allowed_controller_keys"] != nil else { return true }
         guard let key = try? pairingStore.pinnedKey(for: DronePeerID(rawValue: id)) else { return false }
         return policy.allows(key.rawRepresentation.base64EncodedString(), in: "allowed_controller_keys")
     }
 
     private func permittedPath(_ connection: DroneConnectionID, policy: DevicePolicy) -> Bool {
-        !policy.requirements.contains("require_tailnet_only") || transport.routeSnapshot(for: connection)?.tailscalePathHint?.matchedPeerIP == true
+        (!policy.requirements.contains("require_post_quantum") || controllerTransports[connection]?.pqc == true)
+            && (!policy.requirements.contains("require_tailnet_only") || transport.routeSnapshot(for: connection)?.tailscalePathHint?.matchedPeerIP == true)
     }
 
     func enforceControlPolicy(_ envelope: DroneEnvelope, controller: UUID, connection: DroneConnectionID) throws {

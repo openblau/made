@@ -99,13 +99,21 @@ enum CryptoCore {
 
     // MARK: - HKDF chaining
 
+    static func mixKey(chainingKey: SymmetricKey, inputKeyMaterial: SymmetricKey, transcript: SHA256Digest) -> (chainingKey: SymmetricKey, messageKey: SymmetricKey) {
+        let info = Data(mixKeyLabel) + Data(transcript)
+        let output = chainingKey.withUnsafeBytes { salt in
+            HKDF<SHA256>.deriveKey(inputKeyMaterial: inputKeyMaterial, salt: salt, info: info, outputByteCount: 64)
+        }
+        return splitMixKeyOutput(output)
+    }
+
     /// Mix a DH output directly from a `SharedSecret` into the running chaining
     /// key without intermediate `Data` / `SymmetricKey` copies.
     static func mixKey(
-        chainingKey: Data,
+        chainingKey: SymmetricKey,
         sharedSecret: SharedSecret,
         transcript: SHA256Digest
-    ) -> (chainingKey: Data, messageKey: SymmetricKey) {
+    ) -> (chainingKey: SymmetricKey, messageKey: SymmetricKey) {
         let infoCount = mixKeyLabel.count + SHA256.byteCount
         let okm = withUnsafeTemporaryAllocation(byteCount: infoCount, alignment: 1) { buffer in
             mixKeyLabel.withUnsafeBytes { label in
@@ -114,12 +122,10 @@ enum CryptoCore {
             transcript.withUnsafeBytes { hash in
                 UnsafeMutableRawBufferPointer(rebasing: buffer[mixKeyLabel.count..<infoCount]).copyMemory(from: hash)
             }
-            return sharedSecret.hkdfDerivedSymmetricKey(
-                using: SHA256.self,
-                salt: chainingKey,
-                sharedInfo: UnsafeRawBufferPointer(buffer),
-                outputByteCount: 64
-            )
+            return chainingKey.withUnsafeBytes { salt in
+                sharedSecret.hkdfDerivedSymmetricKey(using: SHA256.self, salt: salt,
+                                                     sharedInfo: UnsafeRawBufferPointer(buffer), outputByteCount: 64)
+            }
         }
         return splitMixKeyOutput(okm)
     }
@@ -134,7 +140,7 @@ enum CryptoCore {
         chainingKey: Data,
         input: Data,
         transcript: Data
-    ) -> (chainingKey: Data, messageKey: SymmetricKey) {
+    ) -> (chainingKey: SymmetricKey, messageKey: SymmetricKey) {
         let infoCount = mixKeyLabel.count + transcript.count
         let okm = withUnsafeTemporaryAllocation(byteCount: infoCount, alignment: 1) { buffer in
             mixKeyLabel.withUnsafeBytes { label in
@@ -159,7 +165,7 @@ enum CryptoCore {
     /// either side produces different keys and the first transport (or the
     /// handshake AEAD) fails to open — that is the authentication guarantee.
     static func splitTransport(
-        chainingKey: Data,
+        chainingKey: SymmetricKey,
         transcript: SHA256Digest,
         initiatorStaticRaw: Data,
         responderStaticRaw: Data
@@ -189,7 +195,7 @@ enum CryptoCore {
             }
             // 2 keys (32 each) + 2 base nonces (12 each) = 88 bytes.
             return HKDF<SHA256>.deriveKey(
-                inputKeyMaterial: SymmetricKey(data: chainingKey),
+                inputKeyMaterial: chainingKey,
                 salt: emptySalt,
                 info: UnsafeRawBufferPointer(buffer),
                 outputByteCount: 88
@@ -235,9 +241,9 @@ enum CryptoCore {
         return splitTransportOutput(okm)
     }
 
-    private static func splitMixKeyOutput(_ okm: SymmetricKey) -> (chainingKey: Data, messageKey: SymmetricKey) {
+    private static func splitMixKeyOutput(_ okm: SymmetricKey) -> (chainingKey: SymmetricKey, messageKey: SymmetricKey) {
         okm.withUnsafeBytes { raw in
-            let newCK = Data(raw[0..<32])
+            let newCK = SymmetricKey(data: UnsafeRawBufferPointer(rebasing: raw[0..<32]))
             let mk = SymmetricKey(data: UnsafeRawBufferPointer(rebasing: raw[32..<64]))
             return (newCK, mk)
         }

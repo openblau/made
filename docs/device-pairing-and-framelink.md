@@ -160,3 +160,23 @@ there is no second connection and no change to pairing.
 
 Pairing state is stored with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`
 and is never synchronized to another device or written to `UserDefaults`.
+
+## Companion transport migration
+
+Walkie control sync and Copilot FrameLink currently use their existing paired-device
+transports. A companion upgrade can reuse the Drone handshake's suite dispatcher
+and rotating packet codec. Each service needs its own transcript label and its own
+pairing-store namespace. The existing X25519 public key remains the peer identity.
+
+Ship the responder and legacy-frame decoder first. After a pinned connection
+succeeds, store the remote protocol capabilities against that peer's current
+public key. On reconnection, select a supported suite before sending the first
+handshake message. A hybrid-capable peer can use the existing static pin with a
+fresh CryptoKit ML-KEM-768 exchange. A pair with a separately provisioned
+high-entropy secret can mix its per-pair key into the second flight. The
+human-readable pairing comparison code is for display and confirmation only.
+
+When policy requires the upgraded transport, end the connection on an unsupported
+suite or failed handshake. Enable the new record format only after both endpoints
+confirm support. Exercise control replies, stream resumption, rotation, revocation,
+and older paired clients in both directions before enabling the new suite by default.
