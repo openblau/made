@@ -317,6 +317,14 @@ for source in uxplay.tar.gz libplist.tar.bz2 openssl.tar.gz main.cpp bounds.patc
     fail "AirPlay corresponding source is missing: $source"
 done
 
+native_helper="$APP/Contents/Helpers/PilotRemotePTYHelper"
+[[ -x "$native_helper" ]] || fail "Remote PTY helper is missing"
+[[ "$(sorted_architectures "$native_helper")" == "arm64 x86_64" ]] ||
+  fail "Remote PTY helper is not universal"
+verify_signature "$native_helper" "Remote PTY helper" "$app_team"
+verify_exact_entitlements "$native_helper" "" "Remote PTY helper"
+printf '%s\n' "${native_helper#"$APP/"}" >> "$allowed_code"
+
 widgets_extension="$APP/Contents/PlugIns/PilotWidgets.appex"
 widgets_binary="$widgets_extension/Contents/MacOS/PilotWidgets"
 [[ -x "$widgets_binary" ]] || fail "PilotWidgets extension is missing"
