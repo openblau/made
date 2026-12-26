@@ -471,15 +471,6 @@ struct DroneToolSyncResult: Codable, Equatable, Sendable {
     }
 }
 
-enum DroneKnownHarness: String, Codable, CaseIterable, Equatable, Hashable, Sendable {
-    case claudeCode = "claude-code"
-    case codex = "codex"
-    case cursorCLI = "cursor-cli"
-    case antigravityCLI = "antigravity-cli"
-    case grokBuild = "grok-build"
-    case opencode = "opencode"
-}
-
 struct DroneAgentResourceCaps: Codable, Equatable, Sendable {
     static let `default` = DroneAgentResourceCaps()
 

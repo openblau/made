@@ -139,14 +139,9 @@ struct DroneAgentHarnessDefinition: Codable, Equatable, Sendable {
     }
 
     static func builtIn(for known: DroneKnownHarness) -> DroneAgentHarnessDefinition {
-        switch known {
-        case .claudeCode: .init(name: known.rawValue, binary: "claude", defaultCommandTemplate: ["--print", "{{prompt}}"])
-        case .codex: .init(name: known.rawValue, binary: "codex", defaultCommandTemplate: ["exec", "{{prompt}}"])
-        case .cursorCLI: .init(name: known.rawValue, binary: "cursor-agent", fallbackBinaries: ["agent"], defaultCommandTemplate: ["--print", "{{prompt}}"])
-        case .antigravityCLI: .init(name: known.rawValue, binary: "agy", defaultCommandTemplate: ["--print", "{{prompt}}"])
-        case .grokBuild: .init(name: known.rawValue, binary: "grok", defaultCommandTemplate: ["--prompt", "{{prompt}}"])
-        case .opencode: .init(name: known.rawValue, binary: "opencode", defaultCommandTemplate: ["run", "{{prompt}}"])
-        }
+        let entry = known.entry
+        return .init(name: known.rawValue, binary: entry.binaries[0], fallbackBinaries: Array(entry.binaries.dropFirst()),
+                     defaultCommandTemplate: [entry.promptCommand, "{{prompt}}"])
     }
 
     static func validateBinaryCandidate(_ candidate: String) throws {
@@ -285,21 +280,14 @@ struct DroneHarnessAvailability: Equatable, Sendable {
 /// zero shell evaluation, and zero recursive re-expansion of substituted values.
 enum DroneAgentTemplateResolver {
     static let maxVariableNameBytes = 64
-    static let maxVariableCount = 64
 
     static func validateSyntax(_ template: [String]) throws {
         for element in template { _ = try parseSegments(of: element) }
     }
 
     static func validateVariables(_ variables: [String: String]) throws {
-        guard variables.count <= maxVariableCount else {
-            throw DroneAgentHarnessError.invalidTemplateVariable("Too many template variables.")
-        }
-        for (name, value) in variables {
-            guard isValidVariableName(name), !value.utf8.contains(0),
-                  value.utf8.count <= DroneLimits.maxCommandTemplateArgBytes
-            else { throw DroneAgentHarnessError.invalidTemplateVariable(name) }
-        }
+        do { try DroneAuthorization.validateTemplateVariables(variables) }
+        catch { throw DroneAgentHarnessError.invalidTemplateVariable("Invalid template variable name, value or size.") }
     }
 
     static func resolve(template: [String], variables: [String: String]) throws -> [String] {
@@ -325,11 +313,20 @@ enum DroneAgentTemplateResolver {
                 }
             }
             let argBytes = output.utf8.count
-            guard argBytes <= DroneLimits.maxCommandTemplateArgBytes, !output.utf8.contains(0) else {
+            let isPrompt = element == "{{prompt}}"
+            let limit = isPrompt ? DroneLimits.maxCommandTemplateTotalBytes : DroneLimits.maxCommandTemplateArgBytes
+            guard argBytes <= limit, !output.utf8.contains(0) else {
                 throw DroneAgentHarnessError.invalidCommandTemplate("Expanded argument exceeds byte limit.")
             }
-            totalBytes += argBytes
-            guard totalBytes <= DroneLimits.maxCommandTemplateTotalBytes else {
+            if isPrompt, output.hasPrefix("-"), resolved.last != "--" {
+                if let flag = resolved.last, ["--prompt", "-p"].contains(flag) {
+                    resolved.removeLast()
+                    output = flag + "=" + output
+                } else { resolved.append("--") }
+            }
+            totalBytes += output.utf8.count
+            let allowance = variables["prompt"] == nil ? 0 : DroneLimits.maxCommandTemplateArgBytes
+            guard totalBytes <= DroneLimits.maxCommandTemplateTotalBytes + allowance else {
                 throw DroneAgentHarnessError.invalidCommandTemplate("Expanded arguments exceed total byte limit.")
             }
             resolved.append(output)

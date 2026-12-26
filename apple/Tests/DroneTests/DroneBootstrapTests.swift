@@ -8,7 +8,7 @@ struct DroneBootstrapTests {
     // MARK: - §5 Canonical Brewfile & packaging/drone/Brewfile Parity
 
     @Test("Canonical Brewfile matches packaging/drone/Brewfile byte-for-byte with all 6 entries")
-    func canonicalBrewfileMatchesPackagedBrewfileAndListsAllSixHarnesses() throws {
+    func canonicalBrewfileMatchesPackagedBrewfileAndListsAllHarnesses() throws {
         let brewfileURL = Self.repositoryRootURL()
             .appendingPathComponent("packaging/drone/Brewfile")
         let packagedData = try Data(contentsOf: brewfileURL)
@@ -29,7 +29,7 @@ struct DroneBootstrapTests {
             "cask \"grok-build\"",
             "brew \"opencode\"",
         ]
-        #expect(DroneBootstrapManifest.entries.count == 6)
+        #expect(DroneBootstrapManifest.entries.count == 7)
         #expect(DroneBootstrapManifest.entries.map(\.brewfileDirective) == expectedDirectives)
 
         let parsedDirectives = packagedContent
@@ -59,7 +59,7 @@ struct DroneBootstrapTests {
                 "grok-build",
             ]
         )
-        #expect(DroneBootstrapManifest.brewPackages == ["opencode"])
+        #expect(DroneBootstrapManifest.brewPackages == ["opencode", "kimi-code"])
         #expect(
             DroneBootstrapManifest.entries.map(\.primaryBinary) == [
                 "claude",
@@ -68,6 +68,7 @@ struct DroneBootstrapTests {
                 "agy",
                 "grok",
                 "opencode",
+                "kimi",
             ]
         )
 
@@ -362,7 +363,7 @@ struct DroneBootstrapTests {
     // MARK: - drone doctor Pass-Fail Gate
 
     @Test("Doctor passes when all 6 harness binaries are on PATH and brew bundle check exits 0")
-    func doctorPassesWhenAllSixBinariesExistAndBrewBundleCheckSucceeds() throws {
+    func doctorPassesWhenAllHarnessBinariesExistAndBrewBundleCheckSucceeds() throws {
         try withBootstrapSandbox { sandbox in
             let fakeBrew = try sandbox.installFakeBrew()
             // Install 5 direct executables and 1 Homebrew-style symlink to verify symlink resolution.
@@ -412,7 +413,7 @@ struct DroneBootstrapTests {
             #expect(report.passed)
             #expect(report.allBinariesFound)
             #expect(report.missingBinaries.isEmpty)
-            #expect(report.binaries.count == 6)
+            #expect(report.binaries.count == 7)
             #expect(report.brewPath == fakeBrew.path)
             #expect(report.brewBundleCheckPassed)
             #expect(report.brewBundleCheckExitCode == 0)

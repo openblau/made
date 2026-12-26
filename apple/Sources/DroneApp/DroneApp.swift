@@ -184,7 +184,7 @@ final class DroneMenuModel {
                 try await worker.perform(action)
                 onSuccess?()
             } catch DroneBootstrapError.brewNotFound {
-                self.error = "Worker installed, but Homebrew wasn’t found to bootstrap the 6 agent harnesses. Install Homebrew and try again."
+                self.error = "Worker installed, but Homebrew wasn’t found to bootstrap the agent harnesses. Install Homebrew and try again."
             } catch let bootstrapError as DroneBootstrapError {
                 self.error = "Worker installed, but \(DroneBootstrapErrorFormatter.describe(bootstrapError))."
             } catch {

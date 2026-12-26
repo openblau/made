@@ -1296,7 +1296,8 @@ enum DroneAuthorization {
             guard (1 ... 64).contains(nameBytes.count),
                   nameBytes.allSatisfy({ isASCIIAlphaNum($0) || $0 == 95 })
             else { throw DroneProtocolError.invalidIdentifier }
-            guard !value.utf8.contains(0), value.utf8.count <= DroneLimits.maxCommandTemplateTotalBytes else {
+            let limit = name == "prompt" ? DroneLimits.maxCommandTemplateTotalBytes : DroneLimits.maxCommandTemplateArgBytes
+            guard !value.utf8.contains(0), value.utf8.count <= limit else {
                 throw DroneProtocolError.resourceLimit
             }
             totalBytes += value.utf8.count
