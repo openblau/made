@@ -8,6 +8,7 @@ actor DroneWorkerService {
     private let maxAgentSlots: Int
     private let pipes: DronePipeEngine
     let workspaces: DroneWorkspaceRegistry
+    let localReleaseDirectory: URL?
     let localTargetsURL: URL
     var localTargets: [DroneTarget]
     let jobs: DroneJobEngine
@@ -121,6 +122,7 @@ actor DroneWorkerService {
         self.pairingStore = resolvedPairingStore
         telemetrySampler = DroneHostTelemetrySampler(workspace: workspace, state: stateDirectory)
         healthProbeDirectory = stateDirectory
+        localReleaseDirectory = paths?.current
         localTargetsURL = stateDirectory.appendingPathComponent("control-targets.json")
         localTargets = try DroneTargetResolution.load(from: localTargetsURL)
         permissionCeiling = permissions
@@ -808,6 +810,7 @@ private extension DroneWorkerService {
         if requiresSync(for: body) { _ = try await syncEngine.requireSynced(for: body) }
         let created = try await terminals.create(body, pairingID: pairingID, idempotencyKey: idempotencyKey)
         onAudit?("terminal.accepted")
+        try registerTarget(DroneTarget.workspace(body.effectiveWorkspaceId))
         try registerTarget(DroneTarget(kind: .term, uuid: created.sessionID.rawValue))
         try await send(DroneEnvelope(kind: .created, requestID: requestID, sessionID: created.sessionID, idempotencyKey: idempotencyKey), on: connectionID)
     }
@@ -1037,7 +1040,12 @@ private extension DroneWorkerService {
 
         var registeredScrubber = false
         do {
-            let baseEnvironment = try DroneJobEnvironment.make(requested: body.environment)
+            var baseEnvironment = try DroneJobEnvironment.make(requested: body.environment)
+            let workspaceTarget = DroneTarget.workspace(body.effectiveWorkspaceId)
+            try registerTarget(workspaceTarget)
+            let context = DroneEnvironmentPolicy.terminalContext(session: sessionID.rawValue, kind: "agent", workspace: workspaceTarget.id,
+                                                                 host: ProcessInfo.processInfo.hostName, release: localReleaseDirectory, path: baseEnvironment["PATH"])
+            baseEnvironment.merge(context) { _, trusted in trusted }
             let spawnEnv = try await resolveAgentSecrets(baseEnvironment: baseEnvironment, envReferences: body.envReferences)
             var resolvedSecrets: [String: String] = [:]
             for envName in spawnEnv.injectedVariableNames {

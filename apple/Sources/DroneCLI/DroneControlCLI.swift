@@ -46,8 +46,7 @@ extension DroneCLI {
             do {
                 try client.callV2(method: "terminal.capture", params: params, streaming: params["follow"] == .bool(true)) { result in
                     if !quiet {
-                        if json { try Self.printJSON(result, pretty: isatty(STDOUT_FILENO) != 0) }
-                        else if let text = result.fields?["data"]?.text { try FileHandle.standardOutput.write(contentsOf: Data(text.utf8)) }
+                        if json { try Self.printJSON(result, pretty: isatty(STDOUT_FILENO) != 0) } else if let text = result.fields?["data"]?.text { try FileHandle.standardOutput.write(contentsOf: Data(text.utf8)) }
                     }
                     if result.fields?["final"] == .bool(true) { throw CaptureFinished.final }
                 }
@@ -64,8 +63,7 @@ extension DroneCLI {
             let words = args[..<split].filter { $0 != "--submit" } + (split == args.endIndex ? [] : Array(args.dropFirst(split + 1)))
             guard words.count <= 1 else { throw DroneCLIUsageError.unexpectedArguments }
             var text: String
-            if let first = words.first { text = first }
-            else {
+            if let first = words.first { text = first } else {
                 guard isatty(STDIN_FILENO) == 0, let value = String(data: try Self.readParams(.standardInput), encoding: .utf8) else { throw DroneCLIUsageError.unexpectedArguments }
                 text = value
                 if text.hasSuffix("\r\n") { text.removeLast() } else if text.hasSuffix("\n") { text.removeLast() }
@@ -150,7 +148,7 @@ extension DroneCLI {
         var args = arguments.makeIterator()
         while let flag = args.next() {
             switch flag {
-            case "--json": continue
+            case "--json", "-q", "--quiet": continue
             case "--topic":
                 guard let topic = args.next() else { throw DroneWorkerError.invalidArguments }
                 topics.append(.string(topic))
@@ -161,7 +159,10 @@ extension DroneCLI {
             }
         }
         params["topics"] = .array(topics)
-        try client.callV2(method: "events.subscribe", params: params, streaming: true) { try Self.printJSON($0, pretty: false) }
+        let quiet = arguments.contains("-q") || arguments.contains("--quiet")
+        try client.callV2(method: "events.subscribe", params: params, streaming: true) {
+            if !quiet { try Self.printJSON($0, pretty: false) }
+        }
     }
 
     func runJob(_ arguments: [String], client: DroneControlClient) throws {
@@ -231,6 +232,40 @@ extension DroneCLI {
     private static func printJSON(_ result: DroneJSON, pretty: Bool) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = pretty ? [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes] : [.sortedKeys, .withoutEscapingSlashes]
+        var bytes = try encoder.encode(result)
+        bytes.append(10)
+        try FileHandle.standardOutput.write(contentsOf: bytes)
+    }
+}
+
+final class DroneCLIConsole {
+    private var json = false
+    private var quiet = false
+    private var messages: [String] = []
+    var value: DroneJSON?
+
+    func configure(json: Bool, quiet: Bool) {
+        self.json = json
+        self.quiet = quiet
+        messages.removeAll()
+        value = nil
+    }
+
+    func write(_ message: String, terminator: String) {
+        if terminator.isEmpty, json || quiet {
+            try? FileHandle.standardError.write(contentsOf: Data(message.utf8))
+        } else if !quiet {
+            if json {
+                if value == nil { messages.append(message) }
+            } else { Swift.print(message, terminator: terminator) }
+        }
+    }
+
+    func finish(command: String) throws {
+        guard json, !quiet else { return }
+        let result = value ?? .object(["command": .string(command), "messages": .array(messages.map(DroneJSON.string))])
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = isatty(STDOUT_FILENO) != 0 ? [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes] : [.sortedKeys, .withoutEscapingSlashes]
         var bytes = try encoder.encode(result)
         bytes.append(10)
         try FileHandle.standardOutput.write(contentsOf: bytes)

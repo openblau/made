@@ -24,13 +24,15 @@ enum DroneCLIMain {
         }
         do {
             try DroneCLI().run(arguments: arguments)
+        } catch let output as DroneCLIExit {
+            exit(output.code)
         } catch let error as DroneControlErrorEnvelope {
             let suggestion = error.didYouMean.map { " (did you mean " + $0 + "?)" } ?? ""
             writeError("drone: " + error.code + " — " + error.message + suggestion + "\n")
             exit(["target_not_found", "ambiguous_target"].contains(error.code) ? 3 : (error.retryable ? 4 : 1))
         } catch let error as DroneCLIUsageError {
             writeError("drone: \(error.rawValue)\n\(DroneCLI.usage)\n")
-            exit(64)
+            exit(2)
         } catch let error as DroneCLIError {
             writeError("drone: \(error.message)\n")
             exit(error.exitCode)
@@ -61,6 +63,8 @@ enum DroneCLIMain {
         FileHandle.standardError.write(Data(message.utf8))
     }
 }
+
+struct DroneCLIExit: Error { let code: Int32 }
 
 enum DroneCLIUsageError: String, Error {
     case unknownCommand = "unknown command"
@@ -108,12 +112,49 @@ struct DroneCLI {
     """
 
     private let paths: DronePaths
+    private let console: DroneCLIConsole
 
     init(paths: DronePaths = DronePaths()) {
         self.paths = paths
+        console = DroneCLIConsole()
+    }
+
+    func print(_ message: String = "", terminator: String = "\n") {
+        console.write(message, terminator: terminator)
     }
 
     func run(arguments: [String]) throws {
+        guard let command = arguments.first else { Swift.print(Self.usage); return }
+        let ownOutput = ["api", "events", "run", "wait", "capture", "send", "send-key", "sessions", "describe", "label", "resolve"]
+        var args = Array(arguments.dropFirst())
+        let beforeSeparator = args.prefix { $0 != "--" }
+        if beforeSeparator.contains("--help") || beforeSeparator.contains("-h") {
+            if ownOutput.contains(command) && command != "wait" { try runCommand(arguments: [command, "--help"]) }
+            else { Swift.print(Self.commandHelp(command)) }
+            return
+        }
+        if ownOutput.contains(command) { try runCommand(arguments: arguments); return }
+        let quiet = beforeSeparator.contains("-q") || beforeSeparator.contains("--quiet")
+        let json = beforeSeparator.contains("--json")
+        let split = args.firstIndex(of: "--") ?? args.endIndex
+        args = args[..<split].filter { !["--quiet", "-q", "--json"].contains($0) } + Array(args[split...])
+        console.configure(json: json, quiet: quiet)
+        do {
+            try runCommand(arguments: [command] + args)
+            try console.finish(command: command)
+        } catch let outcome as DroneCLIExit {
+            try console.finish(command: command)
+            throw outcome
+        }
+    }
+
+    private static func commandHelp(_ command: String) -> String {
+        let relevant = usage.split(separator: "\n").first { $0.contains("drone " + command + " ") || $0.contains("drone " + command + "]") }
+        let line = relevant.map { $0.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "usage: ", with: "") } ?? "drone " + command
+        return line + " [--json] [--quiet]"
+    }
+
+    private func runCommand(arguments: [String]) throws {
         guard let command = arguments.first else {
             print(Self.usage)
             return
@@ -221,9 +262,10 @@ struct DroneCLI {
             try runResumeCommand()
         case "status":
             let report = status(launchd: launchd)
+            console.value = try report.json()
             print(report.rendered)
-            if report.state == .stopped { exit(1) }
-            if report.state == .unhealthy || report.state == .incompatible { exit(2) }
+            if report.state == .stopped { throw DroneCLIExit(code: 1) }
+            if report.state == .unhealthy || report.state == .incompatible { throw DroneCLIExit(code: 2) }
         case "pairings":
             let response = try DroneControlClient(paths: paths).status()
             for approval in response.approvals {
@@ -276,9 +318,12 @@ struct DroneCLI {
             return
         }
         let report = doctor(launchd: launchd, options: options)
+        console.value = .object(["status": try report.status.json(), "healthy": .bool(report.healthy), "socket_healthy": .bool(report.socketHealthy),
+                                 "permissions_valid": .bool(report.permissionsValid), "path_findings": try .from(paths.permissionFindings()),
+                                 "signatures_valid": .bool(report.signaturesValid), "logs_bounded": .bool(report.logsBounded),
+                                 "bootstrap": try .from(report.bootstrapReport)])
         print(report.rendered)
-        if ![.disabled, .listening, .paired].contains(report.state) { exit(2) }
-        if !report.healthy { exit(2) }
+        if !report.healthy { throw DroneCLIExit(code: 2) }
     }
 
     private func runBenchmark(options: DroneDoctorOptions) throws -> DroneCLIBenchmarkResult {
@@ -1161,6 +1206,13 @@ struct DroneStatusReport {
     let bootstrapRecord: DroneBootstrapRecord?
     let secretReferenceCount: Int
     let worktrees: DroneCLIWorktreeLoadResult
+
+    func json() throws -> DroneJSON {
+        .object(["state": .string(state.rawValue), "installed": .bool(installed), "launchd_loaded": .bool(launchdLoaded),
+                 "machine_status": .string(machineStatus.rawValue), "active_job_id": activeJobId.map(DroneJSON.string) ?? .null,
+                 "drain_requested": .bool(drainRequested), "secret_reference_count": .integer(Int64(secretReferenceCount)),
+                 "worker": try .from(response)])
+    }
 
     var rendered: String {
         var lines = [

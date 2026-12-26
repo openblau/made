@@ -53,14 +53,6 @@ extension DroneWorkerProof {
         for _ in 0 ..< 200 where kill(program, 0) == 0 { try await Task.sleep(for: .milliseconds(25)) }
         expect(kill(program, 0) != 0, "a revoked controller's program kept running")
     }
-}
-
-struct ProofController {
-    let transport: DroneLANTransport
-    let connectionID: DroneConnectionID
-    let controllerID: UUID
-    let peerID: DronePeerID
-    let observed: ProofObserved
     private static func verifyScopedEvents(service: DroneWorkerService, client: DroneRemoteTerminalClient, owner: UUID) async throws {
         let bus = service.eventBus
         await bus.publish("controller.changed", target: "own", owner: owner, payload: .string("visible"))
@@ -88,5 +80,13 @@ struct ProofController {
             _ = try await group.next()
         }
     }
+}
+
+struct ProofController {
+    let transport: DroneLANTransport
+    let connectionID: DroneConnectionID
+    let controllerID: UUID
+    let peerID: DronePeerID
+    let observed: ProofObserved
 
 }
