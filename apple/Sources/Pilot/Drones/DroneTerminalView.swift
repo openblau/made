@@ -177,7 +177,7 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
         }
         surfaceContainer.addSubview(surface)
         surface.cockpitPinToEdges(of: surfaceContainer)
-        surface.setPresentationActive(active && presentation.isConnected)
+        surface.setPresentationActive(active)
         presentation.onDrainedOutput = { data, done in bridge.write(data, completion: done) }
         presentation.onBind = { [weak self] in
             bridge.resetOutputSanitizer()
@@ -215,7 +215,7 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
         guard !closed else { return }
         if active != isActive { generation += 1 }
         active = isActive
-        surface?.setPresentationActive(isActive && presentation.isConnected)
+        surface?.setPresentationActive(isActive && accessHelp == nil)
         if active {
             _ = view
             if surface == nil || surfaceGrid != nil { presentation.start() }
@@ -294,9 +294,9 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
         }
         if presentation.isConnected { surfaceHasConnected = true }
         updateAccessHelp()
-        // Not `isHidden`: the surface must keep its size to report its grid.
+        // Geometry must run before attach. Alpha keeps startup pixels covered until the worker connects.
         surfaceContainer.alphaValue = surfaceHasConnected && accessHelp == nil ? 1 : 0
-        surface?.setPresentationActive(active && presentation.isConnected && accessHelp == nil)
+        surface?.setPresentationActive(active && accessHelp == nil)
         if active, surface == nil { scheduleRenderOutput(immediate: immediateRender) }
         updateControls()
         resizeRemoteTerminal()
