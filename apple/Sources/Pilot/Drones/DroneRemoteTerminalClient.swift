@@ -572,7 +572,7 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
 
     func resumeRecords(offset: Int) async throws -> DroneResumeRecordsPage {
         guard capabilities.contains("programResume.v1") else { throw DroneProtocolError.negotiationFailed }
-        let reply = try await request(kind: .resumeRecords, body: .resumeRecords(offset), timeout: .seconds(2))
+        let reply = try await request(kind: .resumeRecords, body: .resumeRecords(offset: offset), timeout: .seconds(2))
         try reply.validateResumeQuery()
         guard case .resumeRecordsResult(let page) = reply.body,
               page.nextOffset.map({ !page.records.isEmpty && $0 == offset + page.records.count }) ?? true else {
