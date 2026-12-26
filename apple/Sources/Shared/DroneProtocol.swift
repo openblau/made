@@ -24,6 +24,7 @@ enum DroneProtocol {
     static let heartbeatIntervalSeconds: TimeInterval = 10
     static let heartbeatTimeoutSeconds: TimeInterval = 30
     static let fleetCapability = "fleet.v1"
+    static let sessionResumeCapability = "sessionResume.v1"
     static let keepaliveCapability = "keepalive.v1"
     static let leasesCapability = "leases.v1"
     static let agentCapability = "agent.v1"
@@ -39,6 +40,7 @@ enum DroneProtocol {
         "fleet.v1",
         "leases.v1",
         keepaliveCapability,
+        sessionResumeCapability,
         "pipe.v1",
         "pipe.v2",
     ]
@@ -123,6 +125,7 @@ enum DroneLimits {
 }
 
 struct DroneHello: Codable, Equatable, Sendable {
+    var resumeToken: Data?
     static let maxDisplayNameBytes = 80; static let maxMetadataFieldBytes = 128
     let supportedVersions: [UInt16]; let capabilities: [String]; let selectedVersion: UInt16?
     let displayName: String?; let hostName: String?; let hardwareModel: String?; let processor: String?
@@ -138,7 +141,8 @@ struct DroneHello: Codable, Equatable, Sendable {
     }
 
     func validate() throws {
-        guard !supportedVersions.isEmpty, supportedVersions.count <= DroneLimits.maxProtocolVersions,
+        guard resumeToken.map({ $0.count == 32 && capabilities.contains(DroneProtocol.sessionResumeCapability) }) ?? true,
+              !supportedVersions.isEmpty, supportedVersions.count <= DroneLimits.maxProtocolVersions,
               Set(supportedVersions).count == supportedVersions.count,
               capabilities.count <= DroneLimits.maxCapabilities, Set(capabilities).count == capabilities.count,
               capabilities.allSatisfy({ !$0.isEmpty && $0.utf8.count <= DroneLimits.maxCapabilityBytes }),
@@ -303,6 +307,7 @@ enum DroneMessageKind: String, Codable, Sendable {
     case workingDirectoryReport
     case ack
     case heartbeat
+    case sessionEnd
     case error
     case toolRead
     case toolReadResult
@@ -459,7 +464,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
             body = heartbeatContainer.allKeys.isEmpty ? .empty : .heartbeat(try container.decode(DroneHeartbeatBody.self, forKey: .body))
         case .created, .attached, .detached, .closed, .cancelled, .reconnected,
              .detach, .close, .cancel, .resync, .activity, .workingDirectory,
-             .ack, .toolAccepted, .toolCancelled, .toolAttached, .leaseRevoked:
+             .ack, .toolAccepted, .toolCancelled, .toolAttached, .leaseRevoked, .sessionEnd:
             _ = try container.decode(DroneEmptyBody.self, forKey: .body)
             body = .empty
         }
@@ -577,6 +582,10 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case .attached, .reconnected, .detached, .closed, .cancelled, .ack:
             try validateResponse(sessionRequired: true, idempotencyRequired: false)
             guard case .empty = body, idempotencyKey == nil else {
+                throw DroneProtocolError.malformedMessage
+            }
+        case .sessionEnd:
+            guard requestID == nil, sessionID == nil, idempotencyKey == nil, lease == nil, case .empty = body else {
                 throw DroneProtocolError.malformedMessage
             }
         case .heartbeat:

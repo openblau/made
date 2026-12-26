@@ -665,6 +665,14 @@ private extension DroneWorkerService {
                     try? await grantController(peerID.rawValue, permissions: merged)
                 }
             }
+            if let previous = transport.consumeResumedGeneration(on: id),
+               controllerGrants[peerID.rawValue]?.contains(.terminal) == true {
+                let restored = await terminals.resumeAttachments(
+                    pairingID: peerID.rawValue, previous: previous.rawValue, replacement: id.rawValue
+                )
+                guard pairings[id] == peerID.rawValue, !revokedControllers.contains(peerID.rawValue) else { return }
+                for session in restored { startOutputPump(connectionID: id, sessionID: session, pairingID: peerID.rawValue) }
+            }
             sendMachineHeartbeat(on: id)
         case .pairingRequired(let request): approvals.pending[request.id] = request
         case .envelope(let id, _, let envelope): await handle(envelope, connectionID: id)
@@ -674,7 +682,9 @@ private extension DroneWorkerService {
             negotiatedCapabilities.removeValue(forKey: id)
             if let pairingID = pairings.removeValue(forKey: id) {
                 outputPumps.cancel(connectionID: id); detachAgentSessions(for: id)
-                Task { await pipes.disconnect(id.rawValue); await terminals.disconnect(pairingID: pairingID, connectionID: id.rawValue) }
+                let retain = transport.shouldRetainAttachments(for: id)
+                await pipes.disconnect(id.rawValue)
+                await terminals.disconnect(pairingID: pairingID, connectionID: id.rawValue, retainForResume: retain)
             }
         case .failed(let id, let failure):
             if let id {
@@ -686,7 +696,9 @@ private extension DroneWorkerService {
             if failure == .storage { storageHealthy = false }
             if let id, let pairingID = pairings.removeValue(forKey: id) {
                 outputPumps.cancel(connectionID: id); detachAgentSessions(for: id)
-                Task { await pipes.disconnect(id.rawValue); await terminals.disconnect(pairingID: pairingID, connectionID: id.rawValue) }
+                let retain = transport.shouldRetainAttachments(for: id)
+                await pipes.disconnect(id.rawValue)
+                await terminals.disconnect(pairingID: pairingID, connectionID: id.rawValue, retainForResume: retain)
             }
         }
     }

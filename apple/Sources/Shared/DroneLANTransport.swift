@@ -45,7 +45,19 @@ final class DroneLANTransport: @unchecked Sendable {
     private var activeBonjourMetadata: DroneBonjourMetadata = .empty
     private var activeListeningPort: UInt16?
     private var advertisedHello: DroneHello
+    private var resumeTickets = DroneResumeTickets()
+    private var peerTickets: [DronePeerID: (generation: DroneConnectionID, workerPin: Data, controllerPin: Data, token: Data)] = [:]
+    private var lostGenerations: [DroneConnectionID: ContinuousClock.Instant] = [:]
+    private var resumedGenerations: [DroneConnectionID: DroneConnectionID] = [:]
     private var running = false
+
+    func shouldRetainAttachments(for connection: DroneConnectionID) -> Bool {
+        diagnosticsLock.withLock { (lostGenerations[connection] ?? .now) > .now }
+    }
+
+    func consumeResumedGeneration(on connection: DroneConnectionID) -> DroneConnectionID? {
+        diagnosticsLock.withLock { resumedGenerations.removeValue(forKey: connection) }
+    }
 
     var onEvent: ((DroneTransportEvent) -> Void)?
     var onRouteUpdate: (@Sendable (DroneConnectionID, DronePeerID?, DroneTransportRouteSnapshot) -> Void)?
@@ -355,7 +367,18 @@ final class DroneLANTransport: @unchecked Sendable {
     func disconnect(_ id: DroneConnectionID) {
         queue.async { [weak self] in
             guard let self, let state = self.connections[id] else { return }
-            self.close(state, failure: nil)
+            guard state.supportsResume, let processor = state.channel else { self.close(state, failure: nil); return }
+            guard !state.endingSession else { return }
+            state.endingSession = true
+            processor.seal(DroneEnvelope(kind: .sessionEnd)) { [weak self, weak state] result in
+                guard let self, let state, !state.closed else { return }
+                guard case .success(let record) = result else { self.close(state, failure: nil); return }
+                self.sendRecord(record, state: state, endSession: true)
+            }
+            self.queue.asyncAfter(deadline: .now() + .milliseconds(250)) { [weak self, weak state] in
+                if let state { self?.close(state, failure: nil) }
+            }
+
         }
     }
 
@@ -366,6 +389,8 @@ final class DroneLANTransport: @unchecked Sendable {
         // Retain the transport until the caller receives a definitive storage result.
         queue.async { [self] in
             revokedPeerIDs.insert(peerID)
+            resumeTickets.revoke(peerID)
+            peerTickets.removeValue(forKey: peerID)
             cachedPinnedControllers = nil
             for state in Array(connections.values) where state.peerID == peerID {
                 close(state, failure: nil)
@@ -635,10 +660,16 @@ final class DroneLANTransport: @unchecked Sendable {
         localKey: Curve25519.KeyAgreement.PrivateKey,
         workerKey: Curve25519.KeyAgreement.PublicKey
     ) throws {
+        var offer = state.offeredHello
+        if offer.capabilities.contains(DroneProtocol.sessionResumeCapability), let peer = state.peerID,
+           let ticket = peerTickets[peer], ticket.workerPin == workerKey.rawRepresentation,
+           ticket.controllerPin == localKey.publicKey.rawRepresentation {
+            offer.resumeToken = ticket.token
+        }
         let started = try DroneHandshake.start(
             localKey: localKey,
             pinnedWorkerKey: workerKey,
-            hello: state.offeredHello
+            hello: offer
         )
         state.phase = .awaitingNoiseResponse(started.pending)
         sendRecord(started.message, state: state)
@@ -677,6 +708,10 @@ final class DroneLANTransport: @unchecked Sendable {
                     state.lastValidRecord = state.lastInboundRecord
                 }
                 for envelope in envelopes {
+                    if envelope.kind == .sessionEnd {
+                        self.close(state, failure: state.supportsResume ? nil : .protocolViolation)
+                        return
+                    }
                     if envelope.kind == .heartbeat, let id = envelope.requestID {
                         guard state.supportsEcho else {
                             self.close(state, failure: .protocolViolation)
@@ -834,6 +869,11 @@ final class DroneLANTransport: @unchecked Sendable {
 
         case .awaitingNoiseResponse(let pending):
             let received = try pending.receive(record)
+            if state.offeredHello.capabilities.contains(DroneProtocol.sessionResumeCapability),
+               let token = received.peerHello.resumeToken, let peer = state.peerID,
+               let pin = try pairingStore.pinnedKey(for: peer) {
+                peerTickets[peer] = (state.id, pin.rawRepresentation, try loadLocalKeyLocked().publicKey.rawRepresentation, token)
+            }
             state.channel = DroneRecordProcessor(received.channel, lifecycle: queue)
             state.phase = .ready
             didAuthenticate(state, hello: received.peerHello)
@@ -873,6 +913,8 @@ final class DroneLANTransport: @unchecked Sendable {
         state.handshakeDeadline?.cancel()
         state.handshakeDeadline = nil
         state.lastValidRecord = .now
+        state.supportsResume = (role == .controller ? state.offeredHello : advertisedHello).capabilities.contains(DroneProtocol.sessionResumeCapability)
+            && hello.capabilities.contains(DroneProtocol.sessionResumeCapability)
         state.supportsEcho = advertisedHello.capabilities.contains(DroneProtocol.keepaliveCapability)
             && hello.capabilities.contains(DroneProtocol.keepaliveCapability)
         if let raceToken = state.raceToken, let peerID = state.peerID {
@@ -888,7 +930,9 @@ final class DroneLANTransport: @unchecked Sendable {
         }
         startHeartbeat(state)
         guard let peerID = state.peerID else { return }
-        emit(.connected(id: state.id, peerID: peerID, hello: hello))
+        var publicHello = hello
+        publicHello.resumeToken = nil
+        emit(.connected(id: state.id, peerID: peerID, hello: publicHello))
     }
 
     private func scheduleHandshakeDeadline(_ state: ConnectionState) {
@@ -932,7 +976,7 @@ private extension DroneLANTransport {
         timer.resume()
     }
 
-    private func sendRecord(_ record: Data, state: ConnectionState, tracksProgress: Bool = false) {
+    private func sendRecord(_ record: Data, state: ConnectionState, tracksProgress: Bool = false, endSession: Bool = false) {
         guard !record.isEmpty, record.count <= DroneLimits.maxFrameBytes else {
             close(state, failure: .protocolViolation)
             return
@@ -941,14 +985,16 @@ private extension DroneLANTransport {
         let header = withUnsafeBytes(of: &length) { Data($0) }
         let completion = NWConnection.SendCompletion.contentProcessed { [weak self, weak state] error in
             guard let self, let state, !state.closed else { return }
-            if error != nil {
+            if endSession {
+                self.close(state, failure: nil)
+            } else if error != nil {
                 self.close(state, failure: .disconnected)
             } else if tracksProgress {
                 state.lastValidRecord = .now
             }
         }
         state.connection.batch {
-            state.connection.send(content: header, completion: completion)
+            state.connection.send(content: header, completion: .idempotent)
             state.connection.send(content: record, completion: completion)
         }
     }
@@ -960,6 +1006,20 @@ private extension DroneLANTransport {
     ) {
         guard !state.closed else { return }
         let phaseAtClose = state.phase
+        let lost = failure == .disconnected || failure == .timedOut
+        resumeTickets.end(state.id, lost: lost && state.supportsResume)
+        _ = diagnosticsLock.withLock { resumedGenerations.removeValue(forKey: state.id) }
+        if lost && state.supportsResume {
+            let id = state.id
+            diagnosticsLock.withLock { lostGenerations[id] = .now + .seconds(60) }
+            queue.asyncAfter(deadline: .now() + 60) { [weak self] in
+                guard let self else { return }
+                self.resumeTickets.prune()
+                _ = self.diagnosticsLock.withLock { self.lostGenerations.removeValue(forKey: id) }
+            }
+        } else if let peer = state.peerID, peerTickets[peer]?.generation == state.id {
+            peerTickets.removeValue(forKey: peer)
+        }
         state.closed = true
         state.channel = nil
         state.peerToPeerFallback?.cancel()
@@ -1015,6 +1075,8 @@ private extension DroneLANTransport {
 
     private func stopLocked() {
         running = false
+        resumeTickets = DroneResumeTickets()
+        peerTickets.removeAll()
         listenerRetry?.cancel()
         listenerRetry = nil
         listenerRetryDelay = 1
@@ -1187,22 +1249,30 @@ private extension DroneLANTransport {
             peerHello: DroneHello,
             controllerKey: Curve25519.KeyAgreement.PublicKey
         )
+        func accept(_ controllers: [(DronePeerID, Curve25519.KeyAgreement.PublicKey)]) throws -> (
+            channel: DroneSecureChannel, response: Data, peerHello: DroneHello, controllerKey: Curve25519.KeyAgreement.PublicKey
+        ) {
+            try DroneHandshake.accept(
+                localKey: localKey, pinnedControllerKeys: controllers.map(\.1), message: record, hello: advertisedHello
+            ) { matched, offer, reply in
+                guard reply.capabilities.contains(DroneProtocol.sessionResumeCapability) else { return }
+                guard let peer = controllers.first(where: { $0.1.rawRepresentation == matched.rawRepresentation })?.0,
+                      !self.revokedPeerIDs.contains(peer) else { throw DroneTransportFailure.authentication }
+                let owner = DroneResumeTickets.Owner(controller: peer, worker: try self.loadLocalPeerIDLocked(),
+                                                     controllerPin: matched.rawRepresentation, workerPin: localKey.publicKey.rawRepresentation)
+                let issued = try self.resumeTickets.issue(for: state.id, owner: owner, presenting: offer.resumeToken)
+                reply.resumeToken = issued.secret
+                if let previous = issued.previous {
+                    self.diagnosticsLock.withLock { self.resumedGenerations[state.id] = previous }
+                }
+            }
+        }
         do {
-            accepted = try DroneHandshake.accept(
-                localKey: localKey,
-                pinnedControllerKeys: pinnedControllers.map(\.1),
-                message: record,
-                hello: advertisedHello
-            )
+            accepted = try accept(pinnedControllers)
         } catch NoiseIK.HandshakeError.unauthorizedPeer where usedCache {
             cachedPinnedControllers = nil
             pinnedControllers = try loadPinnedControllersLocked()
-            accepted = try DroneHandshake.accept(
-                localKey: localKey,
-                pinnedControllerKeys: pinnedControllers.map(\.1),
-                message: record,
-                hello: advertisedHello
-            )
+            accepted = try accept(pinnedControllers)
         }
         guard let peerID = pinnedControllers.first(where: {
             $0.1.rawRepresentation == accepted.controllerKey.rawRepresentation
@@ -1422,23 +1492,5 @@ private extension DroneLANTransport {
         snapshot.lastRTTMilliseconds = state.lastRTTMilliseconds
         diagnosticsLock.withLock { routeSnapshotsByID[state.id] = snapshot }
         onRouteUpdate?(state.id, state.peerID, snapshot)
-    }
-}
-
-extension DroneLANTransport {
-    static func allowsPeerToPeerFallback(for endpoint: NWEndpoint) -> Bool { DroneTransportPolicy.allowsPeerToPeerFallback(for: endpoint) }
-    static func shouldSkipPeerToPeerFallback(for error: NWError) -> Bool { DroneTransportPolicy.shouldSkipPeerToPeerFallback(for: error) }
-    static func isUnreachableWaitingError(_ error: NWError) -> Bool { DroneTransportPolicy.isUnreachableWaitingError(error) }
-    static func isTimeoutError(_ error: NWError) -> Bool { DroneTransportPolicy.isTimeoutError(error) }
-    static func isPortConflictError(_ error: NWError) -> Bool { DroneTransportPolicy.isPortConflictError(error) }
-    static func initialConnectStage(for endpoint: NWEndpoint) -> DroneConnectStage { DroneTransportPolicy.initialConnectStage(for: endpoint) }
-    static func connectStage(for error: NWError, current: DroneConnectStage) -> DroneConnectStage { DroneTransportPolicy.connectStage(for: error, current: current) }
-    static func makeTCPParameters(
-        peerToPeer: Bool = true, connectTimeout: TimeInterval = DroneLANTransport.defaultConnectTimeout, allowLocalEndpointReuse: Bool = false
-    ) -> NWParameters {
-        DroneTransportPolicy.makeTCPParameters(peerToPeer: peerToPeer, connectTimeout: connectTimeout, allowLocalEndpointReuse: allowLocalEndpointReuse)
-    }
-    static func isValidBonjourInstance(_ value: String) -> Bool {
-        (16 ... 64).contains(value.utf8.count) && value.utf8.allSatisfy { (48 ... 57).contains($0) || (65 ... 90).contains($0) || (97 ... 122).contains($0) || $0 == 45 || $0 == 95 }
     }
 }

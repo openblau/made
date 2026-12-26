@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import Network
+import Security
 
 extension DroneLANTransport {
     enum Phase {
@@ -55,6 +56,8 @@ extension DroneLANTransport {
         var requestedApproval = false
         var handledPairingAnnouncement = false
         var heartbeat: DispatchSourceTimer?
+        var supportsResume = false
+        var endingSession = false
         var supportsEcho = false
         var pendingEcho: (id: UUID, sent: ContinuousClock.Instant)?
         var lastRTTMilliseconds: Double?
@@ -84,5 +87,80 @@ extension DroneLANTransport {
             self.connectStage = connectStage
             self.offeredHello = offeredHello
         }
+    }
+}
+
+/// Tickets exist only in memory. The worker checks both identities after the pinned handshake.
+struct DroneResumeTickets {
+    struct Owner: Equatable {
+        let controller: DronePeerID
+        let worker: DronePeerID
+        let controllerPin: Data
+        let workerPin: Data
+    }
+
+    private struct Ticket {
+        let secret: Data
+        let owner: Owner
+        var expiresAt: ContinuousClock.Instant?
+    }
+
+    private var tickets: [DroneConnectionID: Ticket] = [:]
+
+    mutating func issue(
+        for connection: DroneConnectionID, owner: Owner, presenting: Data?,
+        now: ContinuousClock.Instant = .now
+    ) throws -> (secret: Data, previous: DroneConnectionID?) {
+        prune(now: now)
+        var bytes = [UInt8](repeating: 0, count: 32)
+        guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
+            throw DroneTransportFailure.authentication
+        }
+        let previous = tickets.first { _, ticket in
+            ticket.owner == owner && ticket.expiresAt != nil && ticket.secret == presenting
+        }?.key
+        if let previous { tickets.removeValue(forKey: previous) }
+        if tickets.count >= 2 * DroneLimits.maxPairedWorkers {
+            guard let oldest = tickets.compactMap({ id, ticket in ticket.expiresAt.map { (id, $0) } })
+                .min(by: { $0.1 < $1.1 })?.0 else { throw DroneTransportFailure.connectionLimit }
+            tickets.removeValue(forKey: oldest)
+        }
+        let secret = Data(bytes)
+        tickets[connection] = Ticket(secret: secret, owner: owner)
+        return (secret, previous)
+    }
+
+    mutating func end(_ connection: DroneConnectionID, lost: Bool, now: ContinuousClock.Instant = .now) {
+        if lost {
+            tickets[connection]?.expiresAt = now + .seconds(60)
+        } else {
+            tickets.removeValue(forKey: connection)
+        }
+    }
+
+    mutating func revoke(_ controller: DronePeerID) {
+        tickets = tickets.filter { $0.value.owner.controller != controller }
+    }
+
+    mutating func prune(now: ContinuousClock.Instant = .now) {
+        tickets = tickets.filter { $0.value.expiresAt.map { $0 > now } ?? true }
+    }
+}
+
+extension DroneLANTransport {
+    static func allowsPeerToPeerFallback(for endpoint: NWEndpoint) -> Bool { DroneTransportPolicy.allowsPeerToPeerFallback(for: endpoint) }
+    static func shouldSkipPeerToPeerFallback(for error: NWError) -> Bool { DroneTransportPolicy.shouldSkipPeerToPeerFallback(for: error) }
+    static func isUnreachableWaitingError(_ error: NWError) -> Bool { DroneTransportPolicy.isUnreachableWaitingError(error) }
+    static func isTimeoutError(_ error: NWError) -> Bool { DroneTransportPolicy.isTimeoutError(error) }
+    static func isPortConflictError(_ error: NWError) -> Bool { DroneTransportPolicy.isPortConflictError(error) }
+    static func initialConnectStage(for endpoint: NWEndpoint) -> DroneConnectStage { DroneTransportPolicy.initialConnectStage(for: endpoint) }
+    static func connectStage(for error: NWError, current: DroneConnectStage) -> DroneConnectStage { DroneTransportPolicy.connectStage(for: error, current: current) }
+    static func makeTCPParameters(
+        peerToPeer: Bool = true, connectTimeout: TimeInterval = DroneLANTransport.defaultConnectTimeout, allowLocalEndpointReuse: Bool = false
+    ) -> NWParameters {
+        DroneTransportPolicy.makeTCPParameters(peerToPeer: peerToPeer, connectTimeout: connectTimeout, allowLocalEndpointReuse: allowLocalEndpointReuse)
+    }
+    static func isValidBonjourInstance(_ value: String) -> Bool {
+        (16 ... 64).contains(value.utf8.count) && value.utf8.allSatisfy { (48 ... 57).contains($0) || (65 ... 90).contains($0) || (97 ... 122).contains($0) || $0 == 45 || $0 == 95 }
     }
 }
