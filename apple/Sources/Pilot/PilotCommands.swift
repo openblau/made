@@ -79,9 +79,9 @@ final class PilotMenuController: NSObject, NSMenuDelegate {
             if let window = self?.windowProvider() { window.closeSelectedPane() } else { self?.keyWindowProvider()?.performClose(nil) }
         })
         file.addItem(ShellMenuItem("Reopen Closed Tab", key: "t", modifiers: [.command, .shift],
-                                   enabledWhen: { ClosedPaneUndoStack.shared.canReopen }) { [weak self] in
+                                   enabledWhen: { [weak self] in self?.windowProvider()?.closedPaneUndo.canReopen == true }) { [weak self] in
             guard let window = self?.windowProvider() else { return }
-            Task { await ClosedPaneUndoStack.shared.reopen(in: window) }
+            Task { await window.closedPaneUndo.reopen(in: window) }
         })
         file.addItem(ShellMenuItem("Close Window", key: "w", modifiers: [.command, .shift], enabledWhen: { [weak self] in self?.keyWindowProvider() != nil }) { [weak self] in self?.keyWindowProvider()?.performClose(nil) })
         file.addItem(ShellMenuItem("Close All Windows", key: "w", modifiers: [.command, .option, .shift]) {

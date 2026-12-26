@@ -11,10 +11,10 @@ struct PaneRuntimeTeardown {
     let parkedLocalSessionName: String?
 
     @MainActor
-    func perform(undo: ClosedPaneSnapshot? = nil) {
+    func perform(undo: ClosedPaneSnapshot? = nil, stack: ClosedPaneUndoStack = .shared) {
         // A placeholder may have started discovery while browsing device lists.
         NewTabProbes.release(paneID: paneID, keeping: nil)
-        let parked = undo.map { ClosedPaneUndoStack.shared.park($0, teardown: self) } ?? false
+        let parked = undo.map { stack.park($0, teardown: self) } ?? false
         if let terminalSession {
             TerminalSessionProvider.shared.invalidate(paneID: paneID, session: terminalSession)
             if !parked { Task { _ = await terminalSession.close() } }
@@ -113,7 +113,11 @@ final class ClosedPaneUndoStack {
         reopening = true
         defer { reopening = false }
         let snapshot = entry.snapshot
-        guard await entry.ready.value, let workspace = window.store.workspaces.first(where: { $0.id == snapshot.workspace }),
+        func workspaceInWindow() -> Workspace? {
+            if window.surface == .main { return window.store.workspaces.first { $0.id == snapshot.workspace } }
+            return window.extensionController.mountedWorkspaces.first { $0.workspace.id == snapshot.workspace }?.workspace
+        }
+        guard await entry.ready.value, let workspace = workspaceInWindow(),
               entry.expires > .now, !workspace.panes.contains(where: { $0.id == snapshot.pane }) else { expire(pane: snapshot.pane); return }
         var remote: (any DroneParkedTerminalClient)?
         if snapshot.destination.kind == .drone {
@@ -122,7 +126,7 @@ final class ClosedPaneUndoStack {
             do { try await client.undoClose(sessionID: id); remote = client } catch { return }
         }
         guard let index = entries.firstIndex(where: { $0.snapshot.pane == snapshot.pane }),
-              window.store.workspaces.contains(where: { $0 === workspace }), workspace.restoreClosedTerminal(snapshot) else {
+              workspaceInWindow() === workspace, workspace.restoreClosedTerminal(snapshot) else {
             if let remote, let id = snapshot.destination.remoteSessionID {
                 let remaining = ContinuousClock.now.duration(to: entry.expires).components.seconds
                 try? await remote.reparkAfterFailedRestore(sessionID: id, seconds: UInt16(clamping: max(1, remaining)))
@@ -132,8 +136,7 @@ final class ClosedPaneUndoStack {
         entries.remove(at: index).timer?.cancel()
         TerminalFastCommandStore.setCommand(snapshot.fastCommand, for: snapshot.pane)
         TerminalRunTargetStore.setParkedLocalSession(entry.parkedLocal, paneID: snapshot.pane)
-        window.select(.workspace(workspace.id))
-        window.focusSelectedPane()
+        _ = window.revealPane(withID: snapshot.pane)
     }
 }
 

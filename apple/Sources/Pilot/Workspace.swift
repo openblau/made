@@ -1035,7 +1035,7 @@ final class Workspace {
     @MainActor @discardableResult
     func removePane(
         _ pane: Pane,
-        allowEmpty: Bool = false, undoable: Bool = false, placeholder: UUID? = nil,
+        allowEmpty: Bool = false, undoable: Bool = false, placeholder: UUID? = nil, undoStack: ClosedPaneUndoStack = .shared,
         performSave: (ModelContext) throws -> Void = { try $0.save() }
     ) -> Bool {
         let context = modelContext // #437: earlier unsaved work is saved first, or blocks the removal, so a rollback stays local.
@@ -1053,7 +1053,7 @@ final class Workspace {
         }
         syncDefaultRootPathForPaneTransfer()
         guard let context else {
-            runtimeTeardown.perform(undo: undo)
+            runtimeTeardown.perform(undo: undo, stack: undoStack)
             return true
         }
         guard context.saveReporting(
@@ -1061,7 +1061,7 @@ final class Workspace {
             rollbackOnFailure: true,
             performSave: performSave
         ) else { return false }
-        runtimeTeardown.perform(undo: undo)
+        runtimeTeardown.perform(undo: undo, stack: undoStack)
         return true
     }
 

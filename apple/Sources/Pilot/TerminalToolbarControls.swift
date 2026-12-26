@@ -482,7 +482,7 @@ extension Workspace {
     /// User-initiated close. Closing the last pane leaves the New Tab page in
     /// its place, so a workspace is never blank.
     @MainActor
-    func requestClosePane(_ pane: Pane, canRemove: @escaping @MainActor () -> Bool = { true }) {
+    func requestClosePane(_ pane: Pane, undoStack: ClosedPaneUndoStack = .shared, canRemove: @escaping @MainActor () -> Bool = { true }) {
         guard canClosePane(pane) else { return }
         Task {
             await TerminalCloseConfirmation.perform(panes: [pane]) {
@@ -490,10 +490,10 @@ extension Workspace {
                 // activity check or confirmation sheet is pending.
                 guard self.canClosePane(pane), canRemove() else { return }
                 guard self.panes.count == 1 else {
-                    self.removePane(pane, undoable: true)
+                    self.removePane(pane, undoable: true, undoStack: undoStack)
                     return
                 }
-                self.replaceLastPaneWithNewTab(pane)
+                self.replaceLastPaneWithNewTab(pane, undoStack: undoStack)
             }
         }
     }
@@ -504,7 +504,7 @@ extension Workspace {
     @MainActor
     @discardableResult
     func replaceLastPaneWithNewTab(
-        _ pane: Pane,
+        _ pane: Pane, undoStack: ClosedPaneUndoStack = .shared,
         performSave: (ModelContext) throws -> Void = { try $0.save() }
     ) -> Bool {
         guard panes.count == 1, panes.first === pane else { return false }
@@ -517,7 +517,7 @@ extension Workspace {
         let selection = selectedPaneID
         let frontmost = frontmostTerminalPaneID
         let placeholder = addPane(kind: .terminal, side: .right, chooseModeOnOpen: true, performSave: performSave)
-        guard !removePane(pane, undoable: true, placeholder: placeholder.id, performSave: performSave) else { return true }
+        guard !removePane(pane, undoable: true, placeholder: placeholder.id, undoStack: undoStack, performSave: performSave) else { return true }
         // Keep the original pane and drop the unused placeholder directly.
         // removePane(placeholder) would hit the same save-earlier gate when
         // the placeholder's own insert failed to save, leaving it behind.
