@@ -430,7 +430,7 @@ extension Workspace {
                 // activity check or confirmation sheet is pending.
                 guard self.canClosePane(pane), canRemove() else { return }
                 guard self.panes.count == 1 else {
-                    self.removePane(pane)
+                    self.removePane(pane, undoable: true)
                     return
                 }
                 self.replaceLastPaneWithNewTab(pane)
@@ -457,7 +457,7 @@ extension Workspace {
         let selection = selectedPaneID
         let frontmost = frontmostTerminalPaneID
         let placeholder = addPane(kind: .terminal, side: .right, chooseModeOnOpen: true, performSave: performSave)
-        guard !removePane(pane, performSave: performSave) else { return true }
+        guard !removePane(pane, undoable: true, placeholder: placeholder.id, performSave: performSave) else { return true }
         // Keep the original pane and drop the unused placeholder directly.
         // removePane(placeholder) would hit the same save-earlier gate when
         // the placeholder's own insert failed to save, leaving it behind.
@@ -485,7 +485,7 @@ extension Workspace {
                 // The user can change workspaces or move panes while the
                 // activity check or confirmation sheet is pending.
                 guard self.panes.contains(where: { $0 === pane }), canRemove() else { return }
-                self.removePane(pane, allowEmpty: allowEmpty)
+                self.removePane(pane, allowEmpty: allowEmpty, undoable: true)
             }
         }
     }

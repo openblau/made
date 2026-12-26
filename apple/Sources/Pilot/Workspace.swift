@@ -1035,12 +1035,13 @@ final class Workspace {
     @MainActor @discardableResult
     func removePane(
         _ pane: Pane,
-        allowEmpty: Bool = false,
+        allowEmpty: Bool = false, undoable: Bool = false, placeholder: UUID? = nil,
         performSave: (ModelContext) throws -> Void = { try $0.save() }
     ) -> Bool {
         let context = modelContext // #437: earlier unsaved work is saved first, or blocks the removal, so a rollback stays local.
         guard panes.count > 1 || allowEmpty, panes.contains(where: { $0 === pane }), context?.saveEarlierChangesBeforeDestructiveChange(operation: "Removing pane", performSave: performSave) ?? true else { return false }
         if focusedPaneID == pane.id { restoreFocusedPane(save: false) } // rolled back with this removal
+        let undo = undoable ? ClosedPaneSnapshot(pane: pane, workspace: self, placeholder: placeholder) : nil
         let runtimeTeardown = pane.prepareRuntimeTeardown()
         panes.removeAll { $0.id == pane.id }
         if selectedPaneID == pane.id {
@@ -1052,7 +1053,7 @@ final class Workspace {
         }
         syncDefaultRootPathForPaneTransfer()
         guard let context else {
-            runtimeTeardown.perform()
+            runtimeTeardown.perform(undo: undo)
             return true
         }
         guard context.saveReporting(
@@ -1060,7 +1061,7 @@ final class Workspace {
             rollbackOnFailure: true,
             performSave: performSave
         ) else { return false }
-        runtimeTeardown.perform()
+        runtimeTeardown.perform(undo: undo)
         return true
     }
 

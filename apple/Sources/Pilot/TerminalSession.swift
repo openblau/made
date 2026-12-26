@@ -345,6 +345,12 @@ protocol DroneTerminalClient: AnyObject, Sendable {
     ) async
 }
 
+protocol DroneParkedTerminalClient: DroneTerminalClient {
+    var supportsSoftClose: Bool { get }
+    func park(_ reference: DroneTerminalSessionReference, seconds: UInt16) async throws
+    func undoClose(sessionID: UUID) async throws
+}
+
 extension DroneTerminalClient {
     func programStatus(for reference: DroneTerminalSessionReference) -> DroneProgramStatusSnapshot? { nil }
 
@@ -828,7 +834,13 @@ final class DroneTerminalSession: PilotTerminalSession, @unchecked Sendable {
         }
     }
 
-    func close() async -> Bool {
+    var canPark: Bool {
+        (client as? any DroneParkedTerminalClient)?.supportsSoftClose == true && remoteSessionID != nil
+    }
+
+    func close() async -> Bool { await close(undoableSeconds: nil) }
+
+    func close(undoableSeconds: UInt16?) async -> Bool {
         let task = lock.withLock { () -> Task<Bool, Never> in
             if let closeTask { return closeTask }
             retired = true
@@ -850,7 +862,11 @@ final class DroneTerminalSession: PilotTerminalSession, @unchecked Sendable {
                 )
                 await client.setOutputHandler({ _ in false }, for: reference)
                 do {
-                    try await client.close(reference)
+                    if let seconds = undoableSeconds, let parking = client as? any DroneParkedTerminalClient, parking.supportsSoftClose {
+                        try await parking.park(reference, seconds: seconds)
+                    } else {
+                        try await client.close(reference)
+                    }
                     return true
                 } catch {
                     return false
@@ -997,6 +1013,11 @@ final class TerminalSessionProvider: @unchecked Sendable {
                                      workingDirectory: record.workingDirectory)
         }
         (replacement as? DroneTerminalSession)?.startRestoring()
+    }
+
+    func parkedClient(for id: UUID) -> (any DroneParkedTerminalClient)? {
+        let resolve = lock.withLock { droneClientResolver }
+        return resolve(id) as? any DroneParkedTerminalClient
     }
 
     func configure(droneClientResolver: @escaping DroneClientResolver) {

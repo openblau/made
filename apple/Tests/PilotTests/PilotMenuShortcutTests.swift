@@ -16,6 +16,7 @@ struct PilotMenuShortcutTests {
             "Pilot › Quit Pilot": "⌘Q",
             "File › Show Main Window": "⌘N",
             "File › New Workspace…": "⇧⌘N",
+            "File › Reopen Closed Tab": "⇧⌘T",
             "File › New Tab": "⌘T",
             "File › Open…": "⌘O",
             "File › Save": "⌘S",

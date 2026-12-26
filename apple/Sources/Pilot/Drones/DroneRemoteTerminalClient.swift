@@ -5,7 +5,7 @@ enum DroneRemoteTerminalError: Error, Equatable {
     case remote(code: String)
 }
 
-actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolTransport {
+actor DroneRemoteTerminalClient: DroneParkedTerminalClient, @preconcurrency DroneToolTransport {
     let droneID: UUID
     let authenticatedControllerID: UUID
     let authenticatedDroneID: UUID
@@ -239,15 +239,29 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
         }
     }
 
-    func close(_ reference: DroneTerminalSessionReference) async throws {
+    nonisolated var supportsSoftClose: Bool { capabilities.contains("softClose.v1") }
+
+    func park(_ reference: DroneTerminalSessionReference, seconds: UInt16) async throws {
+        guard supportsSoftClose else { throw DroneTransportError.remoteRejected }
+        try await finish(reference, body: .close(DroneCloseBody(undoableForSeconds: seconds)))
+    }
+
+    func undoClose(sessionID: UUID) async throws {
+        guard supportsSoftClose else { throw DroneTransportError.remoteRejected }
+        let response = try await request(kind: .undoClose, sessionID: DroneSessionID(rawValue: sessionID), timeout: .seconds(2))
+        guard response.kind == .undoClosed, response.sessionID?.rawValue == sessionID else { throw DroneTransportError.remoteRejected }
+    }
+
+    func close(_ reference: DroneTerminalSessionReference) async throws { try await finish(reference, body: .empty) }
+
+    private func finish(_ reference: DroneTerminalSessionReference, body: DroneEnvelope.Body) async throws {
         try validate(reference)
         let subscriptionToken = subscriptions[reference.sessionID]?.token
         subscriptions[reference.sessionID]?.ackFlushTask?.cancel()
         subscriptions[reference.sessionID]?.ackFlushTask = nil
-        _ = try await request(
-            kind: .close,
-            sessionID: DroneSessionID(rawValue: reference.sessionID)
-        )
+        let response = try await request(kind: .close, sessionID: DroneSessionID(rawValue: reference.sessionID),
+                                         body: body, timeout: .seconds(2))
+        guard response.kind == .closed, response.sessionID?.rawValue == reference.sessionID else { throw DroneTransportError.remoteRejected }
         if subscriptions[reference.sessionID]?.token == subscriptionToken {
             subscriptions.removeValue(forKey: reference.sessionID)?.ackFlushTask?.cancel()
         }
