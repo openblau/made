@@ -1021,7 +1021,6 @@ private extension DroneWorkerService {
             return
         }
         guard agentCreates.count < DroneLimits.maxIdempotencyEntries else { throw DroneProtocolError.resourceLimit }
-        try requireIdleForAgentCreate()
         let workingDirectory = try await resolveAgentWorkingDirectory(for: body)
         let sessionID = DroneSessionID()
         let jobId = sessionID.rawValue.uuidString
@@ -1267,6 +1266,7 @@ private extension DroneWorkerService {
         agentSessions[sessionID] = session
         let artifact = await task.value
         agentSessions[sessionID]?.harvestArtifact = artifact
+        agentJobOwners.finalize(jobId: jobId)
         releaseMachineJobGate(jobId: jobId)
         if agentSessions[sessionID]?.attachedConnectionID == nil {
             activeScrubbers.remove(for: jobId)
@@ -1367,16 +1367,6 @@ private extension DroneWorkerService {
         }
     }
 
-    func requireIdleForAgentCreate() throws {
-        if machineGate.isDrainRequested || machineGate.status == .draining { throw DroneMachineGateError.draining }
-        if machineGate.status != .idle {
-            let retryMs = machineGate.status == .syncing
-                ? DroneMachineStateGate.defaultSyncRetryAfterMs
-                : DroneMachineStateGate.defaultJobRetryAfterMs
-            throw DroneMachineGateError.workspaceLocked(activeJobId: machineGate.activeJobId, retryAfterMs: retryMs)
-        }
-    }
-
     func startMachineHeartbeatLoop() {
         machineHeartbeatTask?.cancel()
         let interval = machineGate.heartbeatIntervalSeconds
@@ -1472,20 +1462,4 @@ private struct DroneTerminalSecretScrubberTransform: DroneTerminalOutputTransfor
     func refreshPolicy() -> Data { streaming.refreshPolicy() }
     func transformResyncSnapshot(_ data: Data) -> Data { streaming.scrubResyncSnapshot(data) }
     func finish() -> Data { streaming.finish() }
-}
-
-final class DroneAgentJobOwnerRegistry: @unchecked Sendable {
-    private let lock = NSLock()
-    private var owners: [String: UUID] = [:]
-    private static let maxEntries = 256
-
-    func register(jobId: String, controllerID: UUID) {
-        lock.withLock {
-            if owners.count >= Self.maxEntries, owners[jobId] == nil, let first = owners.keys.first { owners.removeValue(forKey: first) }
-            owners[jobId] = controllerID
-        }
-    }
-    func remove(jobId: String) { lock.withLock { _ = owners.removeValue(forKey: jobId) } }
-    func removeAll() { lock.withLock { owners.removeAll() } }
-    func allows(jobId: String, controllerID: UUID) -> Bool { lock.withLock { owners[jobId] == controllerID } }
 }
