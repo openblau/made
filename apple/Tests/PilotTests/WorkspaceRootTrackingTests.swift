@@ -3,6 +3,7 @@ import Testing
 @testable import Pilot
 
 @Suite("Workspace root tracking")
+@MainActor
 struct WorkspaceRootTrackingTests {
 
     @Test

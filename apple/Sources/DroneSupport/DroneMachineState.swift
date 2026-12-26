@@ -380,10 +380,10 @@ final class DroneMachineStateGate: @unchecked Sendable {
         reserve(workspace: workspaceId, job: id.uuidString, now: now, isWorkspaceAccess: true)
     }
 
-    private func reserve(workspace: String, job: String?, now: Date, isWorkspaceAccess: Bool = false) -> Result<DroneMachineStateSnapshot, DroneMachineGateError> {
+    private func reserve(workspace: String, job: String?, now: Date, isWorkspaceAccess: Bool = false, adopting: Bool = false) -> Result<DroneMachineStateSnapshot, DroneMachineGateError> {
         guard DroneMachineStateIdentifier.isValidWorkspaceId(workspace) else { return .failure(.invalidIdentifier) }
         return transition {
-            if drainRequested { return .failure(.draining) }
+            if drainRequested && !adopting { return .failure(.draining) }
             let conflict = reservations.first { existing in
                 if job != nil && existing.job == job { return true }
                 guard Self.sameWorkspace(existing.workspace, workspace) else { return false }
@@ -397,6 +397,11 @@ final class DroneMachineStateGate: @unchecked Sendable {
             recompute(now: now)
             return .success(snapshotLocked())
         }
+    }
+
+    func adoptExistingJob(jobId: String, workspaceId: String) throws {
+        guard DroneMachineStateIdentifier.isValidJobId(jobId) else { throw DroneMachineGateError.invalidIdentifier }
+        _ = try reserve(workspace: workspaceId, job: jobId, now: Date(), adopting: true).get()
     }
 
     private static func sameWorkspace(_ lhs: String, _ rhs: String) -> Bool {

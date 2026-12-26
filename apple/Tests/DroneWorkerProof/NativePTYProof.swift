@@ -38,17 +38,23 @@ extension DroneWorkerProof {
 
         let secretToken = "sk-rex09-native-agent-secret-918273"
         let triggerFile = root.appendingPathComponent("native-agent-phase2.go")
+        let statusGo = root.appendingPathComponent("native-status.go")
+        let finishGo = root.appendingPathComponent("native-status-finish.go")
+        let message = Data(secretToken.utf8).base64EncodedString()
         let mockAgent = binDir.appendingPathComponent("claude")
         let script = """
         #!/bin/sh
         printf 'NATIVE_AGENT_P1\\n'
         printf 'SECRET_LEAK=%s\\n' "$ANTHROPIC_API_KEY"
         : > "\(root.appendingPathComponent("p1-ready").path)"
+        while [ ! -f "\(statusGo.path)" ]; do /bin/sleep 0.02; done
+        printf '\\033]7501;state=blocked:app=build:kind=question:msg=\(message)\\007'
         i=0
         while [ ! -f "\(triggerFile.path)" ] && [ "$i" -lt 200 ]; do
             /bin/sleep 0.02
             i=$((i + 1))
         done
+        while [ ! -f "\(finishGo.path)" ]; do /bin/sleep 0.02; done
         printf 'NATIVE_AGENT_P2_DONE\\n'
         exit 0
         """
@@ -143,6 +149,9 @@ extension DroneWorkerProof {
         // detach, trigger Phase 2, reattach at offset, and receive final output + clean exit.
         let outputCollector = NativeOutputCollector()
         observed.onEnvelope = { env in
+            if case .programStatus(let snapshot) = env.body {
+                outputCollector.observeStatus(snapshot, kind: env.kind)
+            }
             if env.kind == .output, case .output(let body) = env.body {
                 outputCollector.append(body)
             }
@@ -188,6 +197,16 @@ extension DroneWorkerProof {
         expect(phase1Text.contains("NATIVE_AGENT_P1"), "native agent phase 1 output missing: \(phase1Text)")
         expect(!phase1Text.contains(secretToken) && !phase1Text.contains("SECRET_LEAK"), "secret leaked in native agent phase 1")
 
+        try Data().write(to: statusGo)
+        for _ in 0..<250 {
+            if outputCollector.blockedReport != nil { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        guard let live = outputCollector.blockedReport, let entry = live.records.first(where: { $0.state == .blocked }) else {
+            throw ProofError.failed("The worker did not publish the agent's OSC status")
+        }
+        expect(entry.kind == .question && entry.message != secretToken, "Status leaked a resolved secret or lost the question kind")
+        expect(!outputCollector.text.contains("7501;"), "OSC status was forwarded into the Pilot display")
         let resumeOffset = outputCollector.nextOffset
         let detachReq = UUID()
         controller.send(DroneEnvelope(kind: .detach, requestID: detachReq, sessionID: agentSessionID), on: connID)
@@ -202,6 +221,13 @@ extension DroneWorkerProof {
             sessionID: agentSessionID,
             body: .attach(DroneAttachBody(afterSequence: outputCollector.chunkCount, afterOffset: resumeOffset))
         ), on: connID)
+        for _ in 0..<250 {
+            if outputCollector.reconnectReport == live { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        expect(outputCollector.reconnectReport == live, "Reconnect lost the blocked status record or revision")
+        try Data().write(to: finishGo)
+
         for _ in 0 ..< 250 {
             if outputCollector.sawFinal { break }
             try await Task.sleep(for: .milliseconds(20))
@@ -232,6 +258,18 @@ private final class NativeOutputCollector: @unchecked Sendable {
     private var nextByteOffset: UInt64 = 0
     private var count: UInt64 = 0
     private var finalSeen = false
+
+    private var liveStatus: DroneProgramStatusSnapshot?
+    private var attachedStatus: DroneProgramStatusSnapshot?
+    var blockedReport: DroneProgramStatusSnapshot? { lock.withLock { liveStatus } }
+    var reconnectReport: DroneProgramStatusSnapshot? { lock.withLock { attachedStatus } }
+
+    func observeStatus(_ status: DroneProgramStatusSnapshot, kind: DroneMessageKind) {
+        guard status.aggregate == .blocked else { return }
+        lock.withLock {
+            if kind == .terminalStatus { liveStatus = status } else if kind == .reconnected { attachedStatus = status }
+        }
+    }
 
     func append(_ body: DroneOutputBody) {
         lock.withLock {
@@ -281,4 +319,46 @@ private final class NativePTYSecretBroker: DroneKeychainSecretBrokering, @unchec
     ) throws {
         lock.withLock { _ = items.removeValue(forKey: "\(service)::\(account)") }
     }
+}
+
+extension DroneWorkerProof {
+    static func verifyTerminalUpload(session: DroneTerminalSession, service: DroneWorkerService, controller: UUID, workspace: URL) async throws {
+        let name = "upload '" + UUID().uuidString.lowercased() + ".bin"
+        let source = workspace.deletingLastPathComponent().appendingPathComponent(name)
+        let data = Data((0..<(640 * 1024)).map { UInt8(truncatingIfNeeded: $0) })
+        try verifyCompressedFileChunk(Data(data.prefix(256 * 1024)))
+        try data.write(to: source)
+        defer { try? FileManager.default.removeItem(at: source) }
+        do {
+            _ = try await session.uploadFile(source, root: workspace.path)
+            throw ProofError.failed("terminal-only grant allowed a file upload")
+        } catch DroneRemoteTerminalError.remote { }
+        try await service.grantController(controller, permissions: [.terminal, .files])
+        let path = try await session.uploadFile(source, root: workspace.path)
+        try await service.grantController(controller, permissions: .terminal)
+        let uploaded = URL(fileURLWithPath: path)
+        guard uploaded.lastPathComponent == name, try Data(contentsOf: uploaded) == data else { throw ProofError.failed("uploaded bytes or name differed") }
+        try FileManager.default.removeItem(at: uploaded)
+        print("Terminal upload proof passed: authenticated grant enforcement and a three-chunk binary file round trip.")
+    }
+    private static func verifyCompressedFileChunk(_ data: Data) throws {
+        let frame = DroneEnvelope(kind: .transferChunk, requestID: UUID(), sessionID: .init(rawValue: UUID()),
+                                  body: .transfer(.chunk(id: UUID(), offset: 5, data: data)))
+        let bytes = try DroneProtocolCodec.encodeNegotiated(frame, allowBinary: true)
+        guard bytes.count < data.count / 2, bytes[2] == 1,
+              try DroneProtocolCodec.decodeNegotiated(bytes, allowBinary: true) == frame else {
+            throw ProofError.failed("compressed transfer chunk did not round-trip")
+        }
+        var invalidLength = bytes
+        invalidLength[60] = 0x7f
+        var underreported = bytes
+        underreported[61] = 0
+        for invalid in [invalidLength, underreported, Data(bytes.dropLast()), bytes + Data("bvx$".utf8)] {
+            do {
+                _ = try DroneProtocolCodec.decodeNegotiated(invalid, allowBinary: true)
+                throw ProofError.failed("invalid compressed file chunk accepted")
+            } catch DroneProtocolError.malformedMessage { }
+        }
+    }
+
 }

@@ -27,6 +27,18 @@ struct DroneBundleSyncTests {
         #expect(try Data(contentsOf: decoded) == data)
     }
 
+    @Test func adoptedProcessesKeepIndependentReservationsWhileDraining() throws {
+        let gate = DroneMachineStateGate(maximumOperations: 2)
+        _ = gate.drain()
+        try gate.adoptExistingJob(jobId: "restored-one", workspaceId: "checkout-one")
+        try gate.adoptExistingJob(jobId: "restored-two", workspaceId: "checkout-two")
+        #expect(gate.tryBeginJob(jobId: "new-job", workspaceId: "checkout-three") == .failure(.draining))
+        #expect(gate.finishJob(jobId: "restored-one"))
+        #expect(gate.status == .busy)
+        #expect(gate.finishJob(jobId: "restored-two"))
+        #expect(gate.status == .draining)
+    }
+
     @Test func workspaceAccessBlocksOnlyConflictingSyncUntilRelease() throws {
         let gate = DroneMachineStateGate(maximumOperations: 5)
         let workspace = UUID().uuidString

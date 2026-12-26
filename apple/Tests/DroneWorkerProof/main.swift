@@ -15,6 +15,7 @@ enum DroneWorkerProof {
         }
         let replayOnly = CommandLine.arguments.contains("--tool-replay-authorization") || reviewCase != nil
         try prepareWorkspace(workspace, includeGit: !replayOnly)
+        if !replayOnly { try await verifyAgentRecovery(in: root, workspace: workspace) }
         let workerIdentityStorage = ProofPairingStorage()
         let workerIdentity = DroneIdentityStore(role: .worker, storage: workerIdentityStorage)
         let workerID = try workerIdentity.loadOrCreatePeerID().rawValue
@@ -225,7 +226,7 @@ extension DroneWorkerProof {
         guard let sessionID else { throw ProofError.failed("terminal was not created") }
         try await verifyUngrantedInput(service: service, port: port, sessionID: sessionID, workspace: workspace)
         let terminal = try await verifyEncryptedTerminal(
-            controller: controller, connectionID: connectionID, controllerID: controllerID,
+            service: service, controller: controller, connectionID: connectionID, controllerID: controllerID,
             workerID: workerID, sessionID: sessionID, workspace: workspace, observed: observed
         )
         let terminalSession = terminal.session
@@ -298,7 +299,7 @@ extension DroneWorkerProof {
     }
 
     private static func verifyEncryptedTerminal(
-        controller: DroneLANTransport,
+        service: DroneWorkerService, controller: DroneLANTransport,
         connectionID: DroneConnectionID,
         controllerID: UUID,
         workerID: UUID,
@@ -323,7 +324,7 @@ extension DroneWorkerProof {
         }
 
         let terminalConnection = ProofTerminalConnection(
-            controller: controller, connectionID: connectionID, controllerID: controllerID, droneID: workerID
+            controller: controller, connectionID: connectionID, controllerID: controllerID, droneID: workerID, capabilities: ["terminal.v1", DroneProtocol.transferCapability]
         )
         let terminalClient = DroneRemoteTerminalClient(
             droneID: workerID, controllerID: controllerID, connection: terminalConnection
@@ -354,6 +355,7 @@ extension DroneWorkerProof {
             resumeState: resumeState
         )
         _ = try await terminalSession.restore(workingDirectory: nil)
+        try await verifyTerminalUpload(session: terminalSession, service: service, controller: controllerID, workspace: workspace)
         async let olderResize = terminalSession.resize(columns: 80, rows: 24)
         for _ in 0..<200 {
             if terminalConnection.resizeCount == 1 { break }
@@ -817,6 +819,10 @@ extension DroneWorkerProof {
         expect(otherRevoked.status == 0, "independent grant revocation failed")
         try await expectTerminalGrant(controller: controller, observed: observed)
 
+        try await verifyLiveReload(paths: paths, service: service, port: port, unaffected: controllerID) { arguments in
+            try await runCLI(cli, arguments: arguments, root: controlRoot).status
+        }
+        try await expectTerminalGrant(controller: controller, observed: observed)
         let firstRevoked = try await runCLI(
             cli,
             arguments: ["revoke-grants", controllerID.uuidString, "terminal"],
@@ -1058,14 +1064,6 @@ extension DroneWorkerProof {
         )
         let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
         return Set(names.filter { $0.hasSuffix(".json") && !$0.hasPrefix(".") })
-    }
-
-    private static func expectProcessStopped(_ pid: Int32) async throws {
-        for _ in 0..<120 {
-            if kill(pid, 0) == -1 && errno == ESRCH { return }
-            try await Task.sleep(for: .milliseconds(25))
-        }
-        throw ProofError.failed("owned process survived cancellation/shutdown")
     }
 
     static func connectController(service: DroneWorkerService, port: UInt16) async throws -> ProofController {

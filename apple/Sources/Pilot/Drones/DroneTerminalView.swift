@@ -33,6 +33,7 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
     private var surface: GhosttyMetalView?
     private var bridge: DroneTerminalBridge?
     private var inputTask: Task<Void, Never>?
+    private var uploadTask: Task<Void, Never>?
     private var surfaceGrid: DroneResizeBody?
     private var gridTask: Task<Void, Never>?
     private let surfaceContainer = NSView()
@@ -171,6 +172,8 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
         self.surface?.removeFromSuperview()
         self.bridge = bridge
         self.surface = surface
+        surface.onRemoteFileDrop = { [weak self] urls in self?.upload(urls) ?? false }
+        surface.onRemoteImagePaste = { [weak self] data, suffix in self?.uploadImage(data, suffix: suffix) ?? false }
         surfaceGrid = nil
         surfaceHasConnected = false
         surface.onGridSizeChange = { [weak self] columns, rows in
@@ -496,7 +499,44 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
         }
     }
 
+    private func upload(_ files: [URL], cleanup: URL? = nil) -> Bool {
+        guard !closed, uploadTask == nil, !files.isEmpty, files.count <= TerminalDropText.maxFileURLs,
+              let session = pane.terminalSession as? DroneTerminalSession else { return false }
+        let root = pane.currentDirectory
+        uploadTask = Task { [weak self] in
+            defer {
+                if let cleanup { try? FileManager.default.removeItem(at: cleanup) }
+                self?.uploadTask = nil
+            }
+            do {
+                var paths: [String] = []
+                for file in files { paths.append(try await session.uploadFile(file, root: root)) }
+                try Task.checkCancellation()
+                guard let self, !closed, pane.terminalSession.identity == session.identity else { return }
+                let text = paths.map(DroneShellCommand.quoted).joined(separator: " ")
+                guard await session.send(.literal(text)) else { throw DroneProtocolError.disconnected }
+            } catch is CancellationError { } catch {
+                guard let self, !closed else { return }
+                statusLabel.stringValue = "Upload failed. Check the Drone connection, file access, and free space."
+            }
+        }
+        return true
+    }
+
+    private func uploadImage(_ data: Data, suffix: String) -> Bool {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            let image = directory.appendingPathComponent("Screenshot." + suffix)
+            try data.write(to: image, options: .withoutOverwriting)
+            if upload([image], cleanup: directory) { return true }
+        } catch { statusLabel.stringValue = "Could not prepare the screenshot for upload." }
+        try? FileManager.default.removeItem(at: directory)
+        return false
+    }
+
     func closePane() {
+        uploadTask?.cancel()
         closed = true
         generation += 1
         coalescedRenderTask?.cancel()

@@ -1,4 +1,25 @@
+import Compression
 import Foundation
+
+struct DroneSessionID: Codable, Hashable, Sendable {
+    let rawValue: UUID
+
+    init(rawValue: UUID = UUID()) {
+        self.rawValue = rawValue
+    }
+}
+
+struct DroneJobID: Codable, Hashable, Sendable {
+    let rawValue: UUID
+
+    init(rawValue: UUID = UUID()) {
+        self.rawValue = rawValue
+    }
+}
+
+enum DroneWorkspaceIDs {
+    static let `default` = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+}
 
 // Message bodies for byte streams, session controls, and in-band tool-lease brokering (`leases.v1`).
 
@@ -553,16 +574,18 @@ struct DroneFleetTelemetry: Codable, Equatable, Sendable {
 struct DroneHeartbeatBody: Codable, Equatable, Sendable {
     let status: DroneMachineStatus
     let activeJobId: String?
+    var restarting: Bool?
     var telemetry: DroneFleetTelemetry?
 
     enum CodingKeys: String, CodingKey {
-        case status, telemetry
+        case status, telemetry, restarting
         case activeJobId = "active_job_id"
     }
 
-    init(status: DroneMachineStatus, activeJobId: String? = nil, telemetry: DroneFleetTelemetry? = nil) {
+    init(status: DroneMachineStatus, activeJobId: String? = nil, telemetry: DroneFleetTelemetry? = nil, restarting: Bool? = nil) {
         self.telemetry = telemetry
         self.status = status
+        self.restarting = restarting
         self.activeJobId = activeJobId
     }
 
@@ -634,4 +657,121 @@ enum DroneBundleCompression: String, Codable, Equatable, Hashable, Sendable {
 
 enum DroneWorkspaceCleanPolicy: String, Codable, Sendable {
     case preserveIgnored, cleanAll
+}
+
+enum DroneFileTransferMessage: Codable, Equatable, Sendable {
+    case open(name: String, bytes: Int64)
+    case chunk(id: UUID, offset: Int64, data: Data)
+    case finish(id: UUID, sha256: String)
+    case cancel(id: UUID)
+    case ack(id: UUID, offset: Int64, path: String?)
+}
+
+extension DroneEnvelope {
+    func validateFileTransfer() throws {
+        guard requestID != nil, sessionID != nil, lease == nil, idempotencyKey == nil, case .transfer(let message) = body else {
+            throw DroneProtocolError.malformedMessage
+        }
+        let maxBytes: Int64 = 2 * 1024 * 1024 * 1024
+        switch (kind, message) {
+        case (.transferOpen, .open(let name, let bytes)) where (0...maxBytes).contains(bytes) && (1...1024).contains(name.utf8.count): break
+        case (.transferChunk, .chunk(_, let offset, let data)) where (0...maxBytes).contains(offset) && (1...256 * 1024).contains(data.count): break
+        case (.transferFinish, .finish(_, let sha)):
+            guard sha.utf8.count == 64 && sha.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }) else { throw DroneProtocolError.malformedMessage }
+        case (.transferCancel, .cancel): break
+        case (.transferAck, .ack(_, let offset, let path)) where (0...maxBytes).contains(offset) && (path.map { $0.hasPrefix("/") && $0.utf8.count <= 4096 && !$0.utf8.contains(0) } ?? true): break
+        default: throw DroneProtocolError.malformedMessage
+        }
+    }
+}
+
+extension DroneProtocolCodec {
+    static func encodeFileChunk(_ envelope: DroneEnvelope, id: UUID, offset: Int64, payload: Data) -> Data? {
+        guard let request = envelope.requestID, let session = envelope.sessionID, offset >= 0 else { return nil }
+        let compressed = compressFileChunk(payload)
+        var out = Data(capacity: 64 + (compressed?.count ?? payload.count))
+        out.append(contentsOf: [binaryFrameMagic, BinaryKind.transferChunk.rawValue, compressed == nil ? 0 : 1, 0])
+        appendUUID(request, to: &out)
+        appendUUID(session.rawValue, to: &out)
+        appendUUID(id, to: &out)
+        appendBE64(UInt64(offset), to: &out)
+        if let compressed {
+            appendBE32(UInt32(payload.count), to: &out)
+            out.append(compressed)
+        } else { out.append(payload) }
+        return out
+    }
+
+    private static func compressFileChunk(_ data: Data) -> Data? {
+        guard (1024...256 * 1024).contains(data.count) else { return nil }
+        // Leave incompressible data raw, including when the length prefix would eat the savings.
+        var output = Data(count: data.count - 5)
+        let length = data.withUnsafeBytes { source in
+            output.withUnsafeMutableBytes { target -> Int in
+                guard let src = source.bindMemory(to: UInt8.self).baseAddress,
+                      let dst = target.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                return compression_encode_buffer(dst, target.count, src, source.count, nil, COMPRESSION_LZFSE)
+            }
+        }
+        guard length > 0 else { return nil }
+        output.count = length
+        return output
+    }
+
+    private static func decompressFileChunk(_ compressed: Data, count: Int) throws -> Data {
+        guard (1...256 * 1024).contains(count), compressed.suffix(4).elementsEqual("bvx$".utf8) else { throw DroneProtocolError.malformedMessage }
+        var output = Data(count: count + 1)
+        try compressed.withUnsafeBytes { source in
+            try output.withUnsafeMutableBytes { target in
+                guard let src = source.bindMemory(to: UInt8.self).baseAddress, let dst = target.bindMemory(to: UInt8.self).baseAddress else {
+                    throw DroneProtocolError.malformedMessage
+                }
+                var stream = compression_stream(dst_ptr: dst, dst_size: 0, src_ptr: src, src_size: 0, state: nil)
+                guard compression_stream_init(&stream, COMPRESSION_STREAM_DECODE, COMPRESSION_LZFSE) == COMPRESSION_STATUS_OK else { throw DroneProtocolError.malformedMessage }
+                defer { compression_stream_destroy(&stream) }
+                stream.src_ptr = src
+                stream.src_size = source.count - 4
+                stream.dst_ptr = dst
+                stream.dst_size = target.count
+                // Feed the end marker separately. The framework can otherwise consume trailing input on END.
+                guard compression_stream_process(&stream, 0) == COMPRESSION_STATUS_OK, stream.src_size == 0 else { throw DroneProtocolError.malformedMessage }
+                stream.src_ptr = src.advanced(by: source.count - 4)
+                stream.src_size = 4
+                guard compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue)) == COMPRESSION_STATUS_END,
+                      stream.src_size == 0, stream.dst_size == 1 else { throw DroneProtocolError.malformedMessage }
+            }
+        }
+        output.count = count
+        return output
+    }
+
+    static func decodeFileChunk(_ data: Data, flags: UInt8, reserved: UInt8) throws -> DroneEnvelope {
+        let base = data.startIndex
+        guard flags <= 1, reserved == 0, (61...(60 + 256 * 1024)).contains(data.count),
+              let offset = Int64(exactly: readBE64(data, at: base + 52)) else { throw DroneProtocolError.malformedMessage }
+        let payload: Data
+        if flags == 1 {
+            guard data.count > 64 else { throw DroneProtocolError.malformedMessage }
+            payload = try decompressFileChunk(data[(base + 64)...], count: Int(readBE32(data, at: base + 60)))
+        } else { payload = data[(base + 60)...] }
+        return DroneEnvelope(kind: .transferChunk, requestID: readUUID(data, at: base + 4),
+                             sessionID: DroneSessionID(rawValue: readUUID(data, at: base + 20)),
+                             body: .transfer(.chunk(id: readUUID(data, at: base + 36), offset: offset, data: payload)))
+    }
+}
+
+extension DroneEnvelope {
+    static func validate(rows: UInt16, columns: UInt16) throws {
+        guard rows > 0, columns > 0,
+              rows <= DroneLimits.maxTerminalRows,
+              columns <= DroneLimits.maxTerminalColumns
+        else { throw DroneProtocolError.malformedMessage }
+    }
+
+    static func isValidIdempotencyKey(_ value: String) -> Bool {
+        (16 ... 128).contains(value.utf8.count) && value.utf8.allSatisfy {
+            (48 ... 57).contains($0) || (65 ... 90).contains($0)
+                || (97 ... 122).contains($0) || $0 == 45 || $0 == 95
+        }
+    }
 }

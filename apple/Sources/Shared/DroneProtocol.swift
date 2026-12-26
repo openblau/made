@@ -1,25 +1,5 @@
 import Foundation
 
-struct DroneSessionID: Codable, Hashable, Sendable {
-    let rawValue: UUID
-
-    init(rawValue: UUID = UUID()) {
-        self.rawValue = rawValue
-    }
-}
-
-struct DroneJobID: Codable, Hashable, Sendable {
-    let rawValue: UUID
-
-    init(rawValue: UUID = UUID()) {
-        self.rawValue = rawValue
-    }
-}
-
-enum DroneWorkspaceIDs {
-    static let `default` = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
-}
-
 enum DroneProtocol {
     static let heartbeatIntervalSeconds: TimeInterval = 10
     static let heartbeatTimeoutSeconds: TimeInterval = 30
@@ -39,6 +19,7 @@ enum DroneProtocol {
     static let pipeHalfCloseCapability = "pipe.v3"
     static let syncCleanCapability = "toolSync.clean.v1"
     static let syncLZFSECapability = "toolSync.lzfse.v1"
+    static let transferCapability = "transfer.v1"
     static let syncWindowCapability = "toolSync.window.v1"
     static let harnessCapabilityPrefix = "harness:"
     static let toolsV1Capability = "tools.v1"
@@ -46,6 +27,7 @@ enum DroneProtocol {
     static let supportedCapabilities: [String] = [
         "terminal.v1",
         "terminal.v2",
+        "status.v1",
         toolsV1Capability,
         toolsV2Capability,
         "binary.v1",
@@ -60,7 +42,7 @@ enum DroneProtocol {
         "pipe.v1",
         "pipe.v2",
         pipeHalfCloseCapability,
-        syncWindowCapability, syncLZFSECapability, syncCleanCapability,
+        syncWindowCapability, syncLZFSECapability, syncCleanCapability, transferCapability,
     ]
 }
 
@@ -140,7 +122,7 @@ struct DroneHello: Codable, Equatable, Sendable {
     var workerProfile: DroneWorkerProfile?
     static let maxDisplayNameBytes = 80; static let maxMetadataFieldBytes = 128
     let supportedVersions: [UInt16]; let capabilities: [String]; let selectedVersion: UInt16?
-    let displayName: String?; let hostName: String?; let hardwareModel: String?; let processor: String?
+    var displayName: String?; let hostName: String?; let hardwareModel: String?; let processor: String?
 
     init(
         supportedVersions: [UInt16] = [DroneLimits.protocolVersion], capabilities: [String] = ["terminal.v1"],
@@ -283,6 +265,7 @@ enum DroneMessageKind: String, Codable, Sendable {
     case fastCommand
     case activity
     case activityReport
+    case terminalStatus
     case workingDirectory
     case workingDirectoryReport
     case ack
@@ -290,6 +273,7 @@ enum DroneMessageKind: String, Codable, Sendable {
     case sessionEnd
     case windowUpdate
     case eventSubscribe, event
+    case transferOpen, transferChunk, transferFinish, transferCancel, transferAck
     case error
     case toolRead
     case toolReadResult
@@ -337,6 +321,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case attach(DroneAttachBody)
         case input(DroneInputBody)
         case fastCommand(DroneFastCommandBody)
+        case programStatus(DroneProgramStatusSnapshot)
         case activityReport(DroneActivityBody)
         case workingDirectoryReport(DroneWorkingDirectoryBody)
         case resize(DroneResizeBody)
@@ -358,6 +343,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case toolAttached(DroneToolAttachedBody)
         case toolCancel(DroneToolCancelBody)
         case toolSync(DroneToolSyncRequest)
+        case transfer(DroneFileTransferMessage)
         case toolSyncChunkAck(DroneToolSyncChunkAck)
         case toolSyncResult(DroneToolSyncResult)
         case benchmarkProbe(DroneBenchmarkProbeRequest)
@@ -418,6 +404,11 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
             body = .attach(try container.decode(DroneAttachBody.self, forKey: .body))
         case .input: body = .input(try container.decode(DroneInputBody.self, forKey: .body))
         case .fastCommand: body = .fastCommand(try container.decode(DroneFastCommandBody.self, forKey: .body))
+        case .terminalStatus: body = .programStatus(try container.decode(DroneProgramStatusSnapshot.self, forKey: .body))
+        case .attached, .reconnected:
+            if !container.contains(.body) || (try? container.decode([String: String].self, forKey: .body))?.isEmpty == true {
+                body = .empty
+            } else { body = .programStatus(try container.decode(DroneProgramStatusSnapshot.self, forKey: .body)) }
         case .activityReport: body = .activityReport(try container.decode(DroneActivityBody.self, forKey: .body))
         case .workingDirectoryReport:
             body = .workingDirectoryReport(try container.decode(DroneWorkingDirectoryBody.self, forKey: .body))
@@ -435,6 +426,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case .toolAttach: body = .toolAttach(try container.decode(DroneToolAttachBody.self, forKey: .body))
         case .toolCancel: body = .toolCancel(try container.decode(DroneToolCancelBody.self, forKey: .body))
         case .toolSync: body = .toolSync(try container.decode(DroneToolSyncRequest.self, forKey: .body))
+        case .transferOpen, .transferChunk, .transferFinish, .transferCancel, .transferAck: body = .transfer(try container.decode(DroneFileTransferMessage.self, forKey: .body))
         case .toolSyncChunkAck:
             body = .toolSyncChunkAck(try container.decode(DroneToolSyncChunkAck.self, forKey: .body))
         case .toolSyncResult: body = .toolSyncResult(try container.decode(DroneToolSyncResult.self, forKey: .body))
@@ -476,6 +468,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case .attach(let value): try container.encode(value, forKey: .body)
         case .input(let value): try container.encode(value, forKey: .body)
         case .fastCommand(let value): try container.encode(value, forKey: .body)
+        case .programStatus(let value): try container.encode(value, forKey: .body)
         case .activityReport(let value): try container.encode(value, forKey: .body)
         case .workingDirectoryReport(let value): try container.encode(value, forKey: .body)
         case .resize(let value): try container.encode(value, forKey: .body)
@@ -494,6 +487,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case .toolAttached(let value): try container.encode(value, forKey: .body)
         case .toolCancel(let value): try container.encode(value, forKey: .body)
         case .toolSync(let value): try container.encode(value, forKey: .body)
+        case .transfer(let value): try container.encode(value, forKey: .body)
         case .toolSyncChunkAck(let value): try container.encode(value, forKey: .body)
         case .toolSyncResult(let value): try container.encode(value, forKey: .body)
         case .benchmarkProbe(let value): try container.encode(value, forKey: .body)
@@ -508,7 +502,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         }
     }
 
-    func validate() throws {
+    private func validateHeader() throws {
         guard version == DroneLimits.protocolVersion else {
             throw DroneProtocolError.unsupportedVersion
         }
@@ -518,8 +512,13 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
                 throw DroneProtocolError.invalidIdentifier
             }
         }
+    }
+
+    func validate() throws {
+        try validateHeader()
 
         switch kind {
+        case .transferOpen, .transferChunk, .transferFinish, .transferCancel, .transferAck: try validateFileTransfer()
         case .create:
             guard requestID != nil, sessionID == nil,
                   let idempotencyKey, Self.isValidIdempotencyKey(idempotencyKey),
@@ -576,7 +575,9 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
             guard case .empty = body, idempotencyKey == nil else {
                 throw DroneProtocolError.malformedMessage
             }
-        case .attached, .reconnected, .detached, .closed, .cancelled, .ack:
+        case .terminalStatus, .attached, .reconnected:
+            try validateTerminalSnapshot()
+        case .detached, .closed, .cancelled, .ack:
             try validateResponse(sessionRequired: true, idempotencyRequired: false)
             guard case .empty = body, idempotencyKey == nil else {
                 throw DroneProtocolError.malformedMessage
@@ -712,19 +713,6 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         }
     }
 
-    private static func validate(rows: UInt16, columns: UInt16) throws {
-        guard rows > 0, columns > 0,
-              rows <= DroneLimits.maxTerminalRows,
-              columns <= DroneLimits.maxTerminalColumns
-        else { throw DroneProtocolError.malformedMessage }
-    }
-
-    static func isValidIdempotencyKey(_ value: String) -> Bool {
-        (16 ... 128).contains(value.utf8.count) && value.utf8.allSatisfy {
-            (48 ... 57).contains($0) || (65 ... 90).contains($0)
-                || (97 ... 122).contains($0) || $0 == 45 || $0 == 95
-        }
-    }
 }
 
 enum DroneProtocolCodec {
@@ -828,12 +816,15 @@ enum DroneProtocolCodec {
         case toolEdit = 5
         case toolSync = 6
         case benchmarkProbe = 7
+        case transferChunk = 8
     }
 
     static let leaseBinaryBytes = 88
 
     private static func encodeBinaryIfSupported(_ envelope: DroneEnvelope) throws -> Data? {
         switch (envelope.kind, envelope.body) {
+        case (.transferChunk, .transfer(.chunk(let id, let offset, let payload))):
+            return encodeFileChunk(envelope, id: id, offset: offset, payload: payload)
         case (.output, .output(let body)):
             guard let sessionID = envelope.sessionID else { return nil }
             var out = Data(capacity: 36 + body.data.count)
@@ -1133,6 +1124,8 @@ enum DroneProtocolCodec {
                 ))
             )
 
+        case .transferChunk:
+            return try decodeFileChunk(data, flags: b2, reserved: b3)
         case .toolSync:
             return try decodeBinaryToolSync(data, b2: b2, b3: b3)
 
