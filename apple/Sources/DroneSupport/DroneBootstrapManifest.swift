@@ -1007,8 +1007,7 @@ extension DroneBootstrapper {
         guard installed.succeeded, DroneACPAdapters.available(in: stage).count == DroneACPAdapters.pins.count else {
             throw DroneWorkerError.invalidInstallation
         }
-        do { try FileManager.default.moveItem(at: stage, to: release) }
-        catch {
+        do { try FileManager.default.moveItem(at: stage, to: release) } catch {
             guard DroneACPAdapters.available(in: release).count == DroneACPAdapters.pins.count else { throw error }
         }
     }

@@ -169,9 +169,9 @@ final class PilotFleetCoordinator {
                 job.status = "running"
                 let process = DroneToolProcessRequest(executable: executable, arguments: Array(job.argv.dropFirst()),
                                                       workspaceKey: job.workspace, harvest: harvest)
-                let completed = try await client.run(process, operationID: job.id, idempotencyKey: job.id.uuidString) { [weak self, id = job.id] event in
+                let completed = try await client.run(process, operationID: job.id, idempotencyKey: job.id.uuidString, onEvent: { [weak self, id = job.id] event in
                     if case .output(let record) = event { await self?.append(record.data, jobID: id) }
-                }
+                })
                 job.exitCode = completed.exitCode
                 job.artifact = completed.harvestArtifact
                 finish(job, status: completed.status == .succeeded ? "done" : completed.status == .cancelled ? "cancelled" : "failed")
@@ -207,8 +207,7 @@ final class PilotFleetCoordinator {
         let token = UUID()
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                if Task.isCancelled { continuation.resume(throwing: CancellationError()) }
-                else { job.waiters[token] = continuation }
+                if Task.isCancelled { continuation.resume(throwing: CancellationError()) } else { job.waiters[token] = continuation }
             }
         } onCancel: {
             Task { @MainActor in job.waiters.removeValue(forKey: token)?.resume(throwing: CancellationError()) }

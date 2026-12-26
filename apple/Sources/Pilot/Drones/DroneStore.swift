@@ -406,12 +406,6 @@ final class DroneStore {
         return terminalClients[id]
     }
 
-    /// Drones before 0.0.7 cannot run a program with plain pipes.
-    func supportsPipes(_ id: UUID) -> Bool {
-        guard case .connected(let peer) = states[id] else { return false }
-        return peer.hello.capabilities.contains(DroneProtocol.pipeCapability)
-    }
-
     func toolTransport(for id: UUID) -> (any DroneToolTransport)? {
         guard case .connected(let peer) = states[id],
               let client = terminalClients[id]
@@ -1166,8 +1160,6 @@ extension DroneStore {
         guard let node = fleetScheduler.node(for: id), node.telemetry != nil else { return nil }
         return node.availableSlots
     }
-
-    func fleetRunningJobs(on id: UUID) -> Int? { fleetScheduler.node(for: id)?.telemetry?.activeJobs }
 
     func rankedFleetNodes() -> [DroneFleetNodeSnapshot] {
         fleetScheduler.rankedNodes(now: date())

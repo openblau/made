@@ -304,9 +304,7 @@ extension DroneCLI {
                 guard index < arguments.count else { throw DroneWorkerError.invalidArguments }
                 let value = arguments[index]
                 index += 1
-                if argument == "--harvest-pattern" { patterns.append(.string(value)) }
-                else if argument == "--workspace" { fields["workspace"] = .string(URL(fileURLWithPath: value).standardizedFileURL.path) }
-                else { fields[String(argument.dropFirst(2))] = .string(value) }
+                if argument == "--harvest-pattern" { patterns.append(.string(value)) } else if argument == "--workspace" { fields["workspace"] = .string(URL(fileURLWithPath: value).standardizedFileURL.path) } else { fields[String(argument.dropFirst(2))] = .string(value) }
             case "--wait": fields["wait"] = .bool(true)
             case "--json": json = true
             case "-q", "--quiet": quiet = true
@@ -323,19 +321,17 @@ extension DroneCLI {
             if verb == "harvest" { fields["destination"] = .string(URL(fileURLWithPath: positions[1]).standardizedFileURL.path) }
         default:
             guard positions.isEmpty else { throw DroneWorkerError.invalidArguments }
-            if (verb == "sync" || verb == "run"), fields["workspace"] == nil { fields["workspace"] = .string(FileManager.default.currentDirectoryPath) }
+            if verb == "sync" || verb == "run", fields["workspace"] == nil { fields["workspace"] = .string(FileManager.default.currentDirectoryPath) }
         }
         let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".pilot/fleet.sock")
         let client = DroneControlClient(paths: paths, timeout: 10, endpoint: url)
         try client.callV2(method: "fleet." + verb, params: fields) { result in
             if !quiet {
-                if !json, let text = result.text { print(text) }
-                else { try Self.printJSON(result, pretty: !json) }
+                if !json, let text = result.text { print(text) } else { try Self.printJSON(result, pretty: !json) }
             }
             if verb == "sync" || fields["wait"] == .bool(true), let state = result.fields?["status"]?.text, state != "done" {
                 let code: Int32
-                if case .integer(let value) = result.fields?["exit_code"] { code = Int32(truncatingIfNeeded: value) & 255 }
-                else { code = state == "cancelled" ? 130 : 1 }
+                if case .integer(let value) = result.fields?["exit_code"] { code = Int32(truncatingIfNeeded: value) & 255 } else { code = state == "cancelled" ? 130 : 1 }
                 throw DroneCLIExit(code: code)
             }
         }
