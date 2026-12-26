@@ -155,10 +155,23 @@ struct DroneResumeLaunchContext: Sendable {
     let searchPath: String
 }
 
+/// Owns the staged receipt until the PTY has consumed it or ended.
+final class DroneResumeHandoff: Sendable {
+    let environment: [String: String]
+    private let cleanUp: @Sendable () -> Void
+
+    init(environment: [String: String], cleanUp: @escaping @Sendable () -> Void) {
+        self.environment = environment
+        self.cleanUp = cleanUp
+    }
+
+    deinit { cleanUp() }
+}
+
 struct DroneProgramResumeHooks: Sendable {
     let owner: @Sendable (Int32, Int32) -> DroneResumeOwner?
     let tokenChanged: @Sendable (UUID, String?) -> Void
-    let recover: @Sendable (DroneSessionID, UUID, String, String) async -> [String: String]
+    let recover: @Sendable (DroneSessionID, UUID, String, String) async -> DroneResumeHandoff?
     let retire: @Sendable (DroneSessionID, UUID) async throws -> Void
     let report: @Sendable (DroneOSC7577Decision, DroneSessionID, UUID, Int32, DroneResumeLaunchContext) -> Void
 }

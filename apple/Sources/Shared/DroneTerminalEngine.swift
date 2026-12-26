@@ -50,6 +50,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         var statuses = DroneOSCInterceptor()
         var resumeVerifier: DroneProgramResumeVerifier?
         var resumeRegistration: DronePTYProgramResume?
+        var resumeHandoff: DroneResumeHandoff?
         var pendingStatus: Task<Void, Never>?
         var vtTracker: DroneVTScreenTracker
         let outputTap: (any DronePTYOutputTap)?
@@ -721,6 +722,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         session.record.closedAt = Date()
         session.resumeVerifier = nil
         session.resumeRegistration = nil
+        session.resumeHandoff = nil
         wakeOutputWaiters(for: sessionID)
         if !session.isSimulated {
             let environment = terminalEnvironment(requested: session.record.environment)
@@ -864,6 +866,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
             session.attachment = nil
             session.resumeVerifier = nil
             session.resumeRegistration = nil
+            session.resumeHandoff = nil
             wakeOutputWaiters(for: session.record.sessionID)
         }
         // Persist terminals.json atomically BEFORE tearing down process groups.
@@ -1108,6 +1111,7 @@ private extension DroneTerminalEngine {
         session.record.exited = true
         session.resumeVerifier = nil
         session.resumeRegistration = nil
+        session.resumeHandoff = nil
         session.pty?.close()
         session.pty = nil
         session.streamTask = nil
@@ -1142,9 +1146,10 @@ private extension DroneTerminalEngine {
               FileManager.default.fileExists(atPath: directory.path)
         else { throw DroneTerminalError.unauthorized }
         var environment = terminalEnvironment(requested: session.record.environment)
+        var handoff: DroneResumeHandoff?
         if isRecovery, let raw = backend as? DroneRawPTYBackend, let resumeHooks {
-            let bootstrap = await resumeHooks.recover(session.record.sessionID, session.record.pairingID, directory.path, raw.shellExecutable)
-            environment.merge(bootstrap) { _, trusted in trusted }
+            handoff = await resumeHooks.recover(session.record.sessionID, session.record.pairingID, directory.path, raw.shellExecutable)
+            environment.merge(handoff?.environment ?? [:]) { _, trusted in trusted }
         }
         let resume = prepareResume(session.record.sessionID, directory: directory, environment: &environment)
         let spec = DroneTerminalSessionLaunchSpec(
@@ -1164,6 +1169,7 @@ private extension DroneTerminalEngine {
                 throw DroneTerminalError.invalidState
             }
             if session.pty == nil {
+                session.resumeHandoff = handoff
                 if let resume { (session.resumeVerifier, session.resumeRegistration) = resume }
                 attachPTY(pty, to: session)
             } else {

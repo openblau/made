@@ -66,6 +66,18 @@ struct DroneResumeBootstrap: Codable {
         }
     }
 
+    static func removeUnclaimed(environment: [String: String]) {
+        guard let path = environment["ZDOTDIR"], URL(fileURLWithPath: path).lastPathComponent.hasPrefix("resume-bootstrap-") else { return }
+        let directory = open(path, O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        guard directory >= 0 else { return }
+        defer { close(directory) }
+        var info = stat()
+        guard fstat(directory, &info) == 0, info.st_uid == getuid(), info.st_mode & 0o077 == 0 else { return }
+        _ = unlinkat(directory, "command.json", 0)
+        _ = unlinkat(directory, ".zshenv", 0)
+        _ = rmdir(path)
+    }
+
     static func consume(_ url: URL) throws -> Self {
         let directory = url.deletingLastPathComponent()
         guard url.lastPathComponent == "command.json", directory.lastPathComponent.hasPrefix("resume-bootstrap-"),

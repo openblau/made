@@ -124,12 +124,12 @@ final class DroneResumeRecordStore: @unchecked Sendable {
         }
     }
 
-    private func prepare(session: DroneSessionID, pairing: UUID, workspace: String, shell: String) async -> [String: String] {
+    private func prepare(session: DroneSessionID, pairing: UUID, workspace: String, shell: String) async -> DroneResumeHandoff? {
         await withCheckedContinuation { continuation in
             queue.async { [self] in
                 var next = Self.fresh(records, now: Date())
                 guard let index = next.indices.filter({ next[$0].session == session && next[$0].pairing == pairing })
-                    .max(by: { next[$0].receivedAt < next[$1].receivedAt }) else { continuation.resume(returning: [:]); return }
+                    .max(by: { next[$0].receivedAt < next[$1].receivedAt }) else { continuation.resume(returning: nil); return }
                 do {
                     let record = next[index]
                     guard !record.alreadyTried else { throw DroneResumeSkip.alreadyTried }
@@ -140,15 +140,18 @@ final class DroneResumeRecordStore: @unchecked Sendable {
                     next[index].alreadyTried = true
                     next[index].skip = nil
                     do { try save(next) } catch {
-                        if let path = environment["ZDOTDIR"] { try? FileManager.default.removeItem(atPath: path) }
+                        DroneResumeBootstrap.removeUnclaimed(environment: environment)
                         throw error
                     }
                     records = next
-                    continuation.resume(returning: environment)
+                    let handoff = DroneResumeHandoff(environment: environment) { [queue] in
+                        queue.async { DroneResumeBootstrap.removeUnclaimed(environment: environment) }
+                    }
+                    continuation.resume(returning: handoff)
                 } catch {
                     next[index].skip = error as? DroneResumeSkip ?? .settingsIncomplete
                     if (try? save(next)) != nil { records = next }
-                    continuation.resume(returning: [:])
+                    continuation.resume(returning: nil)
                 }
             }
         }
