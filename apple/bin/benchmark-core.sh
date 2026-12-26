@@ -55,6 +55,7 @@ SOURCES=(
   "$APPLE_ROOT/Sources/Shared/DronePairing.swift"
   "$APPLE_ROOT/Sources/Shared/DroneSecureChannel.swift"
   "$APPLE_ROOT/Sources/Shared/DroneTerminal.swift"
+  "$APPLE_ROOT/Sources/Shared/DroneProcessSupport.swift"
   "$APPLE_ROOT/Sources/Shared/WingmanDeliveryState.swift"
   "$APPLE_ROOT/Sources/CopilotShared/CopilotGeometry.swift"
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneJobModels.swift"

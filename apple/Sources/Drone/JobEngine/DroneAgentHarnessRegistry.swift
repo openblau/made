@@ -1205,10 +1205,10 @@ struct DroneAgentScrollbackReadResult: Equatable, Sendable {
 }
 
 /// Coordinates agent grant validation, command resolution, independent agent
-/// quota reservation, detached `tmux` lifecycle, secret-scrubbed scrollback
-/// capture, and offset-based resume across Pilot disconnect/reconnect.
+/// quota reservation, event-driven native raw-PTY (or opt-in legacy `tmux`)
+/// lifecycle, secret-scrubbed scrollback capture, and offset-based resume.
 actor DroneAgentSessionManager {
-    private struct SessionRecord {
+    struct SessionRecord {
         var snapshot: DroneAgentSessionSnapshot; let controlEnvironment: [String: String]
         let preserveEscapeSequences: Bool; var finishedAt: TimeInterval?
         var scrollback: DroneAgentScrollbackBuffer; let streamingScrubber: DroneActiveStreamingScrubber?
@@ -1219,18 +1219,22 @@ actor DroneAgentSessionManager {
         }
     }
 
-    private let registry: DroneAgentHarnessRegistry; private let quotaGate: DroneAgentQuotaGate
-    private let tmux: any DroneAgentTmuxControlling; private let socketPrefix: String
+    let registry: DroneAgentHarnessRegistry; let quotaGate: DroneAgentQuotaGate
+    let tmux: (any DroneAgentTmuxControlling)?; private let socketPrefix: String
     private let socketDirectory: URL?; private let historyLimit: Int; private let maxRetainedFinishedSessions: Int
-    private let outputScrubber: (@Sendable (Data) -> Data)?
-    private let scrubberRegistry: DroneActiveSecretScrubberRegistry?; private let now: @Sendable () -> TimeInterval
-    private var sessions: [String: SessionRecord] = [:]
+    let outputScrubber: (@Sendable (Data) -> Data)?
+    let scrubberRegistry: DroneActiveSecretScrubberRegistry?; let now: @Sendable () -> TimeInterval
+    var sessions: [String: SessionRecord] = [:]
+    var nativeSessions: [String: DroneAgentNativePTYSession] = [:]
+    var outputWaiters: [String: [UUID: CheckedContinuation<Void, Never>]] = [:]
+    var exitWaiters: [String: [UUID: CheckedContinuation<DroneAgentSessionState?, Never>]] = [:]
     private var launchingJobIDs = Set<String>()
-    private var refreshTasks: [String: Task<Void, any Error>] = [:]
+    var refreshTasks: [String: Task<Void, any Error>] = [:]
+    nonisolated var usesPollingBackend: Bool { tmux != nil }
 
     init(
         registry: DroneAgentHarnessRegistry, quotaGate: DroneAgentQuotaGate,
-        tmux: any DroneAgentTmuxControlling, socketPrefix: String = "blau-agent",
+        tmux: (any DroneAgentTmuxControlling)? = nil, socketPrefix: String = "blau-agent",
         socketDirectory: URL? = nil, historyLimit: Int = DroneAgentTmuxRunner.defaultHistoryLimit,
         maxRetainedFinishedSessions: Int = 64, outputScrubber: (@Sendable (Data) -> Data)? = nil,
         scrubberRegistry: DroneActiveSecretScrubberRegistry? = nil,
@@ -1285,12 +1289,21 @@ actor DroneAgentSessionManager {
         let controlEnv = Self.baseControlEnvironment(requested: request.environment)
         var launchEnv = controlEnv
         for (key, value) in resolvedSecrets { launchEnv[key] = value }
-        let (tmuxBackend, history, launchEnvironment) = (tmux, historyLimit, launchEnv)
+        let launchEnvironment = launchEnv
+        var nativePTY: DronePTY?
         do {
-            try await DroneProcessWorkerPool.io.runAsync {
-                try tmuxBackend.launchDetached(
-                    target: target, command: resolved, workingDirectory: canonicalDir,
-                    columns: request.columns, rows: request.rows, environment: launchEnvironment, historyLimit: history
+            if let tmuxBackend = tmux {
+                let history = historyLimit
+                try await DroneProcessWorkerPool.io.runAsync {
+                    try tmuxBackend.launchDetached(
+                        target: target, command: resolved, workingDirectory: canonicalDir,
+                        columns: request.columns, rows: request.rows, environment: launchEnvironment, historyLimit: history
+                    )
+                }
+            } else {
+                nativePTY = try await launchNativeRawPTY(
+                    jobId: request.jobId, command: resolved, workingDirectory: canonicalDir,
+                    columns: request.columns, rows: request.rows, launchEnvironment: launchEnvironment
                 )
             }
         } catch { _ = await quotaGate.release(jobId: request.jobId); throw error }
@@ -1305,6 +1318,7 @@ actor DroneAgentSessionManager {
             finishedAt: nil, scrollback: DroneAgentScrollbackBuffer(maxOutputBytes: lease.maxOutputBytes),
             streamingScrubber: scrubberRegistry?.makeStreamingSession(), quotaReleased: false
         )
+        if let nativePTY { attachNativePTY(nativePTY, to: request.jobId, deadlineSeconds: lease.maxDurationSeconds) }
         evictOldestFinishedIfNeeded(); return snap
     }
 
@@ -1330,8 +1344,10 @@ actor DroneAgentSessionManager {
         try requireOwnedGrant(grant, controllerID: controllerID)
         let record = try ownedSession(jobId: jobId, controllerID: controllerID)
         guard record.snapshot.state == .running else { throw DroneAgentHarnessError.jobNotFound(jobId) }
-        let (tmuxBackend, target, env) = (tmux, record.snapshot.tmuxTarget, record.controlEnvironment)
-        try await DroneProcessWorkerPool.io.runAsync { try tmuxBackend.sendInput(data, target: target, environment: env) }
+        if let tmuxBackend = tmux {
+            let (target, env) = (record.snapshot.tmuxTarget, record.controlEnvironment)
+            try await DroneProcessWorkerPool.io.runAsync { try tmuxBackend.sendInput(data, target: target, environment: env) }
+        } else { try sendNativeInput(data, jobId: jobId) }
     }
 
     func snapshot(jobId: String, controllerID: UUID) throws -> DroneAgentSessionSnapshot {
@@ -1347,8 +1363,10 @@ actor DroneAgentSessionManager {
     func close(jobId: String, controllerID: UUID) async throws {
         let record = try ownedSession(jobId: jobId, controllerID: controllerID)
         sessions.removeValue(forKey: jobId); refreshTasks.removeValue(forKey: jobId)
-        let (tmuxBackend, target, env) = (tmux, record.snapshot.tmuxTarget, record.controlEnvironment)
-        await DroneProcessWorkerPool.io.runAsync { try? tmuxBackend.terminate(target: target, environment: env) }
+        if let tmuxBackend = tmux {
+            let (target, env) = (record.snapshot.tmuxTarget, record.controlEnvironment)
+            await DroneProcessWorkerPool.io.runAsync { try? tmuxBackend.terminate(target: target, environment: env) }
+        } else { await closeNativeSession(jobId: jobId) }
         if !record.quotaReleased { _ = await quotaGate.release(jobId: jobId) }
     }
 
@@ -1381,74 +1399,11 @@ actor DroneAgentSessionManager {
         return DroneAgentScrollbackReadResult(chunk: try reader(record.scrollback), snapshot: record.snapshot)
     }
 
-    @discardableResult
-    private func applyCapturedSnapshot(_ rawCapture: Data?, to record: inout SessionRecord, isFinal: Bool) -> Data {
-        let delta = rawCapture.map { record.scrollback.extractSnapshotDelta($0) } ?? Data()
-        var scrubbed = delta
-        if let streaming = record.streamingScrubber {
-            scrubbed = delta.isEmpty ? Data() : streaming.scrub(delta)
-            if isFinal { let tail = streaming.finish(); if !tail.isEmpty { scrubbed.append(tail) } }
-        } else if let outputScrubber, !delta.isEmpty { scrubbed = outputScrubber(delta) }
-        return record.scrollback.append(scrubbed, isFinal: isFinal)
-    }
-
-    private func finalizeRunningSession(jobId: String, terminalState: DroneAgentSessionState, captureFinalOutput: Bool) async {
-        guard let initial = sessions[jobId], initial.snapshot.state == .running else { return }
-        let (tmuxBackend, target, env) = (tmux, initial.snapshot.tmuxTarget, initial.controlEnvironment)
-        let (preserveEsc, maxOutput) = (initial.preserveEscapeSequences, initial.scrollback.maxOutputBytes)
-        let captured: Data? = captureFinalOutput ? await DroneProcessWorkerPool.io.runAsync {
-            try? tmuxBackend.captureScrollback(target: target, environment: env, preserveEscapeSequences: preserveEsc, outputLimit: maxOutput)
-        } : nil
-        var shouldTerminate = false
-        if var latest = sessions[jobId], latest.snapshot.state == .running {
-            _ = applyCapturedSnapshot(captured, to: &latest, isFinal: true)
-            latest.snapshot.state = terminalState; latest.finishedAt = now(); latest.quotaReleased = true
-            latest.syncSnapshotFromBuffer(); sessions[jobId] = latest; shouldTerminate = true; evictOldestFinishedIfNeeded()
-        }
-        if shouldTerminate {
-            await DroneProcessWorkerPool.io.runAsync { try? tmuxBackend.terminate(target: target, environment: env) }
-            _ = await quotaGate.release(jobId: jobId)
-        }
-    }
-
-    private func refreshSession(jobId: String, controllerID: UUID) async throws {
-        guard try ownedSession(jobId: jobId, controllerID: controllerID).snapshot.state == .running else { return }
-        if let inFlight = refreshTasks[jobId] { try await inFlight.value; return }
-        let task = Task<Void, any Error> { try await performRefresh(jobId: jobId, controllerID: controllerID) }
-        refreshTasks[jobId] = task; defer { refreshTasks.removeValue(forKey: jobId) }
-        try await task.value
-    }
-
-    private func performRefresh(jobId: String, controllerID: UUID) async throws {
-        let initial = try ownedSession(jobId: jobId, controllerID: controllerID)
-        guard initial.snapshot.state == .running else { return }
-        let (tmuxBackend, target, env) = (tmux, initial.snapshot.tmuxTarget, initial.controlEnvironment)
-        let (preserveEsc, maxOutput, deadlineAt) = (initial.preserveEscapeSequences, initial.scrollback.maxOutputBytes, initial.snapshot.deadlineAt)
-        let (status, rawCapture) = try await DroneProcessWorkerPool.io.runAsync { () -> (DroneAgentTmuxPaneStatus, Data?) in
-            let pane = try tmuxBackend.paneStatus(target: target, environment: env)
-            let data = try? tmuxBackend.captureScrollback(target: target, environment: env, preserveEscapeSequences: preserveEsc, outputLimit: maxOutput)
-            return (pane, data)
-        }
-        let currentTime = now(); let isTerminal = !status.isRunning || currentTime >= deadlineAt
-        guard var latest = sessions[jobId], latest.snapshot.controllerID == controllerID, latest.snapshot.state == .running else { return }
-        let accepted = applyCapturedSnapshot(rawCapture, to: &latest, isFinal: isTerminal)
-        latest.syncSnapshotFromBuffer()
-        let shouldTerminate = isTerminal && status.isRunning
-        if isTerminal {
-            latest.snapshot.state = status.isRunning ? .timedOut : .exited
-            if !status.isRunning { latest.snapshot.exitCode = status.exitCode }
-            latest.finishedAt = currentTime; latest.quotaReleased = true; sessions[jobId] = latest; evictOldestFinishedIfNeeded()
-        } else { sessions[jobId] = latest }
-        if !accepted.isEmpty { _ = try? await quotaGate.consumeOutputBytes(accepted.count, for: jobId) }
-        if shouldTerminate { await DroneProcessWorkerPool.io.runAsync { try? tmuxBackend.terminate(target: target, environment: env) } }
-        if isTerminal { _ = await quotaGate.release(jobId: jobId) }
-    }
-
-    private func requireOwnedGrant(_ grant: DroneAgentGrantContext, controllerID: UUID) throws {
+    func requireOwnedGrant(_ grant: DroneAgentGrantContext, controllerID: UUID) throws {
         try grant.requireAgentGrant(now: now())
         guard grant.controllerID == controllerID else { throw DroneAgentHarnessError.agentGrantRequired }
     }
-    private func ownedSession(jobId: String, controllerID: UUID) throws -> SessionRecord {
+    func ownedSession(jobId: String, controllerID: UUID) throws -> SessionRecord {
         guard let record = sessions[jobId] else { throw DroneAgentHarnessError.jobNotFound(jobId) }
         guard record.snapshot.controllerID == controllerID else { throw DroneAgentHarnessError.agentGrantRequired }
         return record
@@ -1463,14 +1418,16 @@ actor DroneAgentSessionManager {
         }
         return DroneAgentTmuxTarget(socketName: socketName, socketPath: socketPath, sessionName: "agent-\(digest)")
     }
-    private func evictOldestFinishedIfNeeded() {
+    func evictOldestFinishedIfNeeded() {
         let finished = sessions.values.filter { $0.snapshot.state != .running }
             .sorted { ($0.finishedAt ?? $0.snapshot.startedAt) < ($1.finishedAt ?? $1.snapshot.startedAt) }
         guard finished.count > maxRetainedFinishedSessions else { return }
         for record in finished.prefix(finished.count - maxRetainedFinishedSessions) {
             sessions.removeValue(forKey: record.snapshot.jobId)
-            let (tmuxBackend, target, env) = (tmux, record.snapshot.tmuxTarget, record.controlEnvironment)
-            DroneProcessWorkerPool.io.submit { try? tmuxBackend.terminate(target: target, environment: env) }
+            if let tmuxBackend = tmux {
+                let (target, env) = (record.snapshot.tmuxTarget, record.controlEnvironment)
+                DroneProcessWorkerPool.io.submit { try? tmuxBackend.terminate(target: target, environment: env) }
+            }
         }
     }
     private static func validateResolvedSecrets(_ secrets: [String: String], declaredReferences: [String: String]) throws {

@@ -31,14 +31,36 @@ struct DroneTmux: Sendable {
         rows: UInt16,
         environment: [String: String]
     ) throws {
-        // Chain session creation and option setup into a single tmux command
-        // invocation (1 subprocess instead of 3).
-        _ = try requireSuccess([
+        // Chain session creation and hardened modern terminal options into a
+        // single tmux command invocation (1 subprocess instead of 8).
+        _ = try requireSuccess(
+            Self.createSubcommandArguments(
+                sessionName: sessionName,
+                directory: directory,
+                columns: columns,
+                rows: rows
+            ),
+            environment: environment
+        )
+    }
+
+    static func createSubcommandArguments(
+        sessionName: String,
+        directory: String,
+        columns: UInt16,
+        rows: UInt16
+    ) -> [String] {
+        [
             "new-session", "-d", "-s", sessionName, "-c", directory,
             "-x", String(columns), "-y", String(rows),
+            ";", "set-option", "-s", "escape-time", "0",
+            ";", "set-option", "-s", "focus-events", "on",
+            ";", "set-option", "-s", "extended-keys", "on",
+            ";", "set-option", "-as", "terminal-features", "*:hyperlinks",
+            ";", "set-option", "-t", sessionName, "allow-passthrough", "on",
             ";", "set-option", "-t", sessionName, "status", "off",
             ";", "set-option", "-t", sessionName, "mouse", "on",
-        ], environment: environment)
+        ]
     }
 
     func hasSession(_ sessionName: String, environment: [String: String]) -> Bool {
@@ -134,7 +156,7 @@ struct DroneTmux: Sendable {
         return result.standardOutput
     }
 
-    private var baseArguments: [String] { ["-L", socketName] }
+    var baseArguments: [String] { ["-f", "/dev/null", "-L", socketName] }
 
     private func requireSuccess(
         _ arguments: [String],
@@ -346,13 +368,14 @@ struct DroneTmux: Sendable {
                   Int16(POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF)
               ) == 0
         else { throw DroneTerminalError.processFailed }
+        DroneProcessSpawnSecurity.applyTCCDisclaim(to: &attributes)
 
         var fileActions: posix_spawn_file_actions_t?
         guard posix_spawn_file_actions_init(&fileActions) == 0 else {
             throw DroneTerminalError.processFailed
         }
         defer { posix_spawn_file_actions_destroy(&fileActions) }
-        let nullFD = Darwin.open("/dev/null", O_RDWR)
+        let nullFD = Darwin.open("/dev/null", O_RDWR | O_CLOEXEC)
         guard nullFD >= 0 else { throw DroneTerminalError.processFailed }
         defer { _ = Darwin.close(nullFD) }
         guard posix_spawn_file_actions_adddup2(&fileActions, nullFD, STDIN_FILENO) == 0,
@@ -366,7 +389,11 @@ struct DroneTmux: Sendable {
         let envC = envStrings.map { strdup($0) }
         defer {
             for ptr in argvC { free(ptr) }
-            for ptr in envC { free(ptr) }
+            for case let ptr? in envC {
+                let len = strlen(ptr)
+                if len > 0 { _ = memset_s(ptr, len, 0, len) }
+                free(ptr)
+            }
         }
         var argv = argvC + [nil]
         var envp = envC + [nil]
