@@ -671,11 +671,16 @@ extension DroneStore {
             let started = ContinuousClock.now
             let route = benchmarkKey(for: droneID)
             let generation = supervisors[droneID]?.currentGeneration
-            let (syncResult, attempts) = try await sendToolSyncWithLockRetry(
-                prepared: prepared, droneID: droneID, lease: lease, transport: resolvedTransport,
-                maxLockRetries: maxLockRetries, defaultLockRetryDelayMs: defaultLockRetryDelayMs,
-                maxLockRetryDelayMs: maxLockRetryDelayMs
-            )
+            let transfer = DroneTransferCenter.ID(droneID: droneID)
+            let (syncResult, attempts) = try await DroneTransferCenter.shared.track(
+                id: transfer, kind: .sync, root: repoURL.standardizedFileURL.path, total: prepared.wireBundleData.count
+            ) { update in
+                try await self.sendToolSyncWithLockRetry(
+                    prepared: prepared, droneID: droneID, lease: lease, transport: resolvedTransport,
+                    maxLockRetries: maxLockRetries, defaultLockRetryDelayMs: defaultLockRetryDelayMs,
+                    maxLockRetryDelayMs: maxLockRetryDelayMs, transferID: transfer.transferID, onProgress: update
+                )
+            }
             guard syncResult.tip == prepared.tip else {
                 throw DroneFleetOffloadError.tipMismatch(expected: prepared.tip, actual: syncResult.tip)
             }
@@ -830,15 +835,16 @@ extension DroneStore {
         transport: any DroneToolTransport,
         maxLockRetries: Int,
         defaultLockRetryDelayMs: Int,
-        maxLockRetryDelayMs: Int
+        maxLockRetryDelayMs: Int,
+        transferID: UUID,
+        onProgress: @Sendable (Int, Int) -> Void
     ) async throws -> (result: DroneToolSyncResult, attempts: Int) {
         let toolClient = try DroneToolClient(
             transport: transport,
             lease: lease,
             now: date().timeIntervalSince1970
         )
-        let transferID = prepared.wireBundleData.count > DroneLimits.maxSyncChunkBytes ? UUID() : nil
-        let request = prepared.makeSyncRequest(transferId: transferID)
+        let request = prepared.makeSyncRequest(transferId: prepared.wireBundleData.count > DroneLimits.maxSyncChunkBytes ? transferID : nil)
         let idempotencyKey = DroneToolClient.makeIdempotencyKey()
         let cappedMaxAttempts = max(1, min(maxLockRetries, 32))
         var attempt = 0
@@ -849,7 +855,7 @@ extension DroneStore {
             do {
                 let result = try await toolClient.toolSync(
                     request,
-                    idempotencyKey: idempotencyKey
+                    idempotencyKey: idempotencyKey, onProgress: onProgress
                 )
                 return (result, attempt)
             } catch let error as DroneToolClientError {
@@ -1368,7 +1374,11 @@ extension DroneStore {
         let transferStart = ContinuousClock.now
         let route = benchmarkKey(for: droneID)
         let generation = supervisors[droneID]?.currentGeneration
-        let result = try await DroneHarvestDownload.receive(artifact, client: toolClient, chunkBytes: effectiveChunkBytes, destination: destinationURL)
+        let result = try await DroneTransferCenter.shared.track(
+            id: .init(droneID: droneID), kind: .harvest, root: destinationURL?.deletingLastPathComponent().path ?? artifact.workspaceId, total: artifact.byteCount
+        ) { update in
+            try await DroneHarvestDownload.receive(artifact, client: toolClient, chunkBytes: effectiveChunkBytes, destination: destinationURL, onProgress: update)
+        }
         await recordTransfer(bytes: result.data.count, since: transferStart, for: droneID, route: route,
                              generation: generation, duration: transferStart.duration(to: .now))
         availableHarvests.removeValue(forKey: artifact.jobId)

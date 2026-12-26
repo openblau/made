@@ -11,7 +11,8 @@ enum DroneHarvestDownload {
 
     /// Read at most four ranges ahead. Commit and hash pages in order, keeping
     /// both queued network data and the amount waiting for disk bounded.
-    static func receive(_ artifact: DroneHarvestArtifact, client: DroneToolClient, chunkBytes: Int, destination: URL?) async throws -> Result {
+    static func receive(_ artifact: DroneHarvestArtifact, client: DroneToolClient, chunkBytes: Int, destination: URL?,
+                        onProgress: @Sendable (Int, Int) -> Void = { _, _ in }) async throws -> Result {
         let destination = destination?.standardizedFileURL
         let folder = destination?.deletingLastPathComponent() ?? FileManager.default.temporaryDirectory
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -48,6 +49,7 @@ enum DroneHarvestDownload {
                     try file.write(contentsOf: next)
                     hash.update(data: next)
                     written += next.count
+                    onProgress(written, total)
                 }
             } while written < total
         }
