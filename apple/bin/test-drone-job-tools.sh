@@ -28,6 +28,7 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneProcessRunner.swift" \
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneJobEngine.swift" \
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneJobToolEngine.swift" \
+  "$APPLE_ROOT/Sources/Drone/JobEngine/DroneSyncCommitReceipts.swift" \
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneSecretAutomaton.swift" \
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneSecretScrubber.swift" \
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneSyncFileSystem.swift" \

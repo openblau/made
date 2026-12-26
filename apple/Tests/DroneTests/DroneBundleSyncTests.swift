@@ -593,8 +593,23 @@ struct DroneBundleSyncTests {
             requestID: UUID(),
             idempotencyKey: "tool-sync-ordering-0001"
         )
-        let syncResult = try await toolEngine.sync(prepared.makeSyncRequest(), context: context)
+        let chunks = try prepared.makeSyncRequest().chunked(maxChunkBytes: 128, transferId: UUID())
+        let final = try #require(chunks.last)
+        #expect(chunks.count > 1)
+        for chunk in chunks.dropLast() {
+            _ = try await toolEngine.syncChunk(chunk, context: context, windowed: true)
+        }
+        async let firstCommit = toolEngine.syncChunk(final, context: context, windowed: true)
+        async let retry = toolEngine.syncChunk(final, context: context, windowed: true)
+        let (response, replay) = try await (firstCommit, retry)
+        #expect(response == replay)
+        guard case let .completed(syncResult) = response else {
+            Issue.record("Expected a committed workspace")
+            return
+        }
         #expect(syncResult.tip == tip)
+        let later = try await toolEngine.syncChunk(final, context: context, windowed: true)
+        #expect(later == response)
 
         // Immediately after toolSync succeeds, both requireSynced and job create succeed.
         let syncedRecord = try await syncEngine.requireSynced(for: createBody)
