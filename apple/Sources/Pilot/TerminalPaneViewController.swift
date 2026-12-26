@@ -58,9 +58,9 @@ final class TerminalPaneViewController: NSViewController, PilotPanePresenting, P
         runtime.userZoomFactor = PilotUIZoomController.shared.factor
         if destination.kind == .drone, destination.isValid {
             let pane = pane
-            let controller = DroneTerminalViewController(pane: pane, makeSurface: { command in
-                guard let app = runtime.app else { return nil }
-                let terminal = GhosttyMetalView(app: app, pane: pane, remoteCommand: command)
+            let controller = DroneTerminalViewController(pane: pane, makeSurface: { socket in
+                guard let app = runtime.remoteApp else { return nil }
+                let terminal = GhosttyMetalView(app: app, pane: pane, remoteSocket: socket)
                 return terminal.surface == nil ? nil : terminal
             })
             controller.onSelect = { [weak self] in self?.onSelect?() }

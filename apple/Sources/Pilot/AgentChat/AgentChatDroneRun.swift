@@ -32,7 +32,7 @@ final class AgentChatDroneRun: AgentChatRemote {
     private var sync: DroneProjectSync?
     private var syncDirectory: String?
     private var isCopying = false
-    private var running: (bridge: DroneTerminalBridge, task: Task<Void, Never>)?
+    private var running: (bridge: DroneSocketBridge, task: Task<Void, Never>)?
     private var lastOperation: Task<Void, Never>?
 
     convenience init(paneID: UUID, target: AgentChatDroneTarget, store: DroneStore = .shared) {
@@ -191,8 +191,8 @@ final class AgentChatDroneRun: AgentChatRemote {
     private func startAgent(_ agent: ChatAgent, directory: String) async throws -> ACPConnection.LaunchConfiguration {
         await stopAgent()
         let pipe = try await DronePipe.open(Script.agent(agent.launchPlan, directory: directory, paneID: paneID), endpoint: shell.endpoint)
-        let bridge: DroneTerminalBridge
-        do { bridge = try DroneTerminalBridge() } catch {
+        let bridge: DroneSocketBridge
+        do { bridge = try DroneSocketBridge() } catch {
             await pipe.close()
             throw error
         }
