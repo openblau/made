@@ -346,6 +346,13 @@ struct DroneMultiPathTests {
             #expect(factory.lastConnectStage(for: peerID.rawValue) == .noiseHandshake)
         }
 
+        noTagRequest.autoEnroll = true
+        do {
+            _ = try await factory.connect(noTagRequest)
+            Issue.record("Enrollment intent alone must not retry a disconnected pinned endpoint")
+        } catch DroneTransportError.disconnected {}
+        noTagRequest.autoEnroll = false
+
         // 3. Matching Bonjour fleetTag on post-TCP rejection DOES run BLAUDRONEPAIR2 and succeeds
         // when the worker presents a valid BLAUDRONEPAIR3 prior-key rotation proof.
         var matchingTagRequest = noTagRequest

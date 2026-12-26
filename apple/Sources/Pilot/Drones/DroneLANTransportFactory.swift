@@ -207,17 +207,8 @@ final class DroneLANTransportFactory: DroneTransportFactory {
         }
         let fleetKey = try? enrollmentKeyStore?.load()
         let activeTag = fleetKey.map { DroneFleetEnrollment.fleetTag(for: $0) }
-        let matchesBonjourFleetTag: Bool = {
-            guard let activeTag else { return false }
-            if let rawTag = request.bonjourFleetTag?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-               rawTag == activeTag {
-                return true
-            }
-            if request.autoEnroll, case .bonjour = request.endpoint {
-                return true
-            }
-            return false
-        }()
+        let advertisedTag = request.bonjourFleetTag?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let matchesBonjourFleetTag = activeTag != nil && advertisedTag == activeTag
 
         if request.requestPairing {
             return try await runAttempt(request, resolved: normalizedHostPort, mode: .pair)
@@ -226,6 +217,7 @@ final class DroneLANTransportFactory: DroneTransportFactory {
             return try await runAttempt(request, resolved: normalizedHostPort, mode: .autoEnroll(fleetKey))
         }
         guard let existingPin else {
+            guard effectiveRaceToken == nil, !effectiveUpgrade else { throw DroneTransportError.pairingRequired }
             return try await runAttempt(request, resolved: normalizedHostPort, mode: .pair)
         }
         do {
@@ -241,6 +233,10 @@ final class DroneLANTransportFactory: DroneTransportFactory {
             let error = failure.error
             let isPostTCP = failure.stage == .noiseHandshake
 
+            let eligibleForAutoEnrollRecovery = isPostTCP && (
+                error == .unauthorized || error == .pairingRequired || (error == .disconnected && matchesBonjourFleetTag)
+            )
+
             if request.expectedIdentityFingerprint == nil,
                (error == .disconnected && isPostTCP) || error == .unauthorized || error == .pairingRequired {
                 // Pilot saves its pin on local approval. If the worker never confirmed,
@@ -249,7 +245,7 @@ final class DroneLANTransportFactory: DroneTransportFactory {
                 guard try pairingStore.pinnedKey(for: peerID)?.rawRepresentation == existingPin.rawRepresentation else {
                     throw DroneTransportError.identityMismatch
                 }
-                if let fleetKey, request.autoEnroll {
+                if let fleetKey, request.autoEnroll, eligibleForAutoEnrollRecovery {
                     return try await runAttempt(request, resolved: normalizedHostPort, mode: .autoEnroll(fleetKey))
                 }
                 return try await runAttempt(request, resolved: normalizedHostPort, mode: .pair)
@@ -260,15 +256,7 @@ final class DroneLANTransportFactory: DroneTransportFactory {
             // Only reconnect via BLAUDRONEPAIR2 when the peer keeps its pinned static
             // identity or presents a valid prior-key-signed rotation proof. Never silently
             // overwrite an existing verified pin or swallow `.identityMismatch`.
-            let eligibleForAutoEnrollRecovery: Bool = switch error {
-            case .unauthorized, .pairingRequired:
-                isPostTCP || failure.stage == nil
-            case .disconnected:
-                isPostTCP && (matchesBonjourFleetTag || request.autoEnroll)
-            default:
-                false
-            }
-            if let fleetKey, !effectiveUpgrade, eligibleForAutoEnrollRecovery {
+            if let fleetKey, effectiveRaceToken == nil, !effectiveUpgrade, eligibleForAutoEnrollRecovery {
                 do {
                     return try await runAttempt(request, resolved: normalizedHostPort, mode: .autoEnroll(fleetKey))
                 } catch is CancellationError {
