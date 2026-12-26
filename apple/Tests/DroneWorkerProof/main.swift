@@ -225,7 +225,7 @@ extension DroneWorkerProof {
         guard let sessionID else { throw ProofError.failed("terminal was not created") }
         try await verifyUngrantedInput(service: service, port: port, sessionID: sessionID, workspace: workspace)
         let terminal = try await verifyEncryptedTerminal(
-            controller: controller, connectionID: connectionID, controllerID: controllerID,
+            service: service, controller: controller, connectionID: connectionID, controllerID: controllerID,
             workerID: workerID, sessionID: sessionID, workspace: workspace, observed: observed
         )
         let terminalSession = terminal.session
@@ -298,7 +298,7 @@ extension DroneWorkerProof {
     }
 
     private static func verifyEncryptedTerminal(
-        controller: DroneLANTransport,
+        service: DroneWorkerService, controller: DroneLANTransport,
         connectionID: DroneConnectionID,
         controllerID: UUID,
         workerID: UUID,
@@ -323,7 +323,7 @@ extension DroneWorkerProof {
         }
 
         let terminalConnection = ProofTerminalConnection(
-            controller: controller, connectionID: connectionID, controllerID: controllerID, droneID: workerID
+            controller: controller, connectionID: connectionID, controllerID: controllerID, droneID: workerID, capabilities: ["terminal.v1", DroneProtocol.transferCapability]
         )
         let terminalClient = DroneRemoteTerminalClient(
             droneID: workerID, controllerID: controllerID, connection: terminalConnection
@@ -354,6 +354,7 @@ extension DroneWorkerProof {
             resumeState: resumeState
         )
         _ = try await terminalSession.restore(workingDirectory: nil)
+        try await verifyTerminalUpload(session: terminalSession, service: service, controller: controllerID, workspace: workspace)
         async let olderResize = terminalSession.resize(columns: 80, rows: 24)
         for _ in 0..<200 {
             if terminalConnection.resizeCount == 1 { break }

@@ -282,3 +282,24 @@ private final class NativePTYSecretBroker: DroneKeychainSecretBrokering, @unchec
         lock.withLock { _ = items.removeValue(forKey: "\(service)::\(account)") }
     }
 }
+
+extension DroneWorkerProof {
+    static func verifyTerminalUpload(session: DroneTerminalSession, service: DroneWorkerService, controller: UUID, workspace: URL) async throws {
+        let name = "upload '" + UUID().uuidString.lowercased() + ".bin"
+        let source = workspace.deletingLastPathComponent().appendingPathComponent(name)
+        let data = Data((0..<(640 * 1024)).map { UInt8(truncatingIfNeeded: $0) })
+        try data.write(to: source)
+        defer { try? FileManager.default.removeItem(at: source) }
+        do {
+            _ = try await session.uploadFile(source, root: workspace.path)
+            throw ProofError.failed("terminal-only grant allowed a file upload")
+        } catch DroneRemoteTerminalError.remote { }
+        try await service.grantController(controller, permissions: [.terminal, .files])
+        let path = try await session.uploadFile(source, root: workspace.path)
+        try await service.grantController(controller, permissions: .terminal)
+        let uploaded = URL(fileURLWithPath: path)
+        guard uploaded.lastPathComponent == name, try Data(contentsOf: uploaded) == data else { throw ProofError.failed("uploaded bytes or name differed") }
+        try FileManager.default.removeItem(at: uploaded)
+        print("Terminal upload proof passed: authenticated grant enforcement and a three-chunk binary file round trip.")
+    }
+}
