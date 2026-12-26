@@ -1,12 +1,13 @@
 import CryptoKit
 import Foundation
 
-struct DronePendingInitiator {
-    private let state: NoiseIK.Initiator
+final class DronePendingInitiator {
+    private let lock = NSLock()
+    private var state: NoiseIK.Initiator?
     private let offeredHello: DroneHello
 
-    fileprivate init(state: NoiseIK.Initiator, offeredHello: DroneHello) {
-        self.state = state
+    fileprivate init(state: consuming NoiseIK.Initiator, offeredHello: DroneHello) {
+        self.state = consume state
         self.offeredHello = offeredHello
     }
 
@@ -14,7 +15,11 @@ struct DronePendingInitiator {
         guard !message.isEmpty, message.count <= DroneLimits.maxHandshakeBytes else {
             throw DroneProtocolError.malformedMessage
         }
-        let opened = try state.receive(message)
+        lock.lock()
+        let pending = state.take()
+        lock.unlock()
+        guard let pending = consume pending else { throw DroneProtocolError.invalidState }
+        let opened = try pending.receive(message)
         let hello = try DroneProtocolCodec.decodeHello(opened.payload)
         guard hello.selectedVersion == DroneLimits.protocolVersion,
               offeredHello.supportedVersions.contains(DroneLimits.protocolVersion)

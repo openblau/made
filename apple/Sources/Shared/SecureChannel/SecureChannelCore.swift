@@ -359,11 +359,13 @@ final class SecureChannelCore {
     }
 
     private func startInitiatorHandshake() throws {
-        let (state, message) = try NoiseIK.Initiator.start(
+        let started = try NoiseIK.Initiator.start(
             staticKey: staticKey,
             responderStatic: peerStatic
         )
-        initiatorHandshake = state
+        let message = started.message
+        let state = started.state
+        initiatorHandshake = consume state
         appendLog("→ handshake msg1 (\(message.count) bytes)")
         var packet = Data(capacity: PacketCodec.headerLength + message.count)
         packet.append(PacketCodec.encodeHeader(type: .handshake, counter: 0))
@@ -432,12 +434,11 @@ final class SecureChannelCore {
     }
 
     private func handleInitiatorHandshakeReply(_ body: Data) {
-        guard state == .handshake, let handshake = initiatorHandshake, transportKeys == nil else {
+        guard state == .handshake, transportKeys == nil, let handshake = initiatorHandshake.take() else {
             return
         }
         do {
             transportKeys = try handshake.receive(body).keys
-            initiatorHandshake = nil
             handshakePacket = nil
             handshakeRetryTask?.cancel()
             handshakeRetryTask = nil

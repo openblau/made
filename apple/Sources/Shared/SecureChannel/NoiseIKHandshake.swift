@@ -85,7 +85,14 @@ enum NoiseIK {
     // MARK: - Initiator
 
     /// State carried by the initiator between sending msg1 and receiving msg2.
-    struct Initiator {
+    struct Started: ~Copyable {
+        let state: Initiator
+        let message: Data
+
+        consuming func takeState() -> Initiator { state }
+    }
+
+    struct Initiator: ~Copyable {
         let staticKey: Curve25519.KeyAgreement.PrivateKey
         let responderStatic: Curve25519.KeyAgreement.PublicKey
         fileprivate let staticPublicRaw: Data
@@ -99,7 +106,7 @@ enum NoiseIK {
             staticKey: Curve25519.KeyAgreement.PrivateKey,
             responderStatic: Curve25519.KeyAgreement.PublicKey,
             payload: Data = Data()
-        ) throws -> (state: Initiator, message: Data) {
+        ) throws -> Started {
             let ephemeral = Curve25519.KeyAgreement.PrivateKey()
             var transcript = CryptoCore.Transcript(initialDigest: NoiseIK.initialProtocolDigest)
             var ck = NoiseIK.initialChainingKey
@@ -148,12 +155,12 @@ enum NoiseIK {
                 transcript: transcript,
                 chainingKey: ck
             )
-            return (state, message)
+            return Started(state: state, message: message)
         }
 
         /// Consume msg2 from the responder. Returns the derived transport keys
         /// plus any responder payload. Throws on auth failure.
-        func receive(_ message: Data) throws -> (keys: TransportKeys, payload: Data) {
+        consuming func receive(_ message: Data) throws -> (keys: TransportKeys, payload: Data) {
             var transcript = transcript
             var ck = chainingKey
 
@@ -194,7 +201,7 @@ enum NoiseIK {
     // MARK: - Responder
 
     /// State carried by the responder between receiving msg1 and sending msg2.
-    struct Responder {
+    struct Responder: ~Copyable {
         let staticKey: Curve25519.KeyAgreement.PrivateKey
         /// Initiator's authenticated static public key, recovered from msg1.
         let initiatorStatic: Curve25519.KeyAgreement.PublicKey
@@ -318,7 +325,7 @@ enum NoiseIK {
         }
 
         /// Build msg2 and derive the final transport keys.
-        func respond(payload: Data = Data()) throws -> (keys: TransportKeys, message: Data) {
+        consuming func respond(payload: Data = Data()) throws -> (keys: TransportKeys, message: Data) {
             var transcript = transcript
             var ck = chainingKey
 
