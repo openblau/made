@@ -606,3 +606,79 @@ extension DroneWorkerService {
         try? DroneFileSystem.writeAtomically(data, to: url, mode: 0o600)
     }
 }
+
+extension DroneWorkerService {
+    func handleToolAttach(_ attach: DroneToolAttachBody, context: DroneToolRequestContext, connectionID: DroneConnectionID) async throws {
+        let lease = context.lease
+        guard (replayTasks[connectionID]?.count ?? 0) < DroneLimits.maxConcurrentJobs else {
+            throw DroneProtocolError.resourceLimit
+        }
+        guard replayTasks[connectionID]?[context.requestID] == nil else { throw DroneProtocolError.invalidIdentifier }
+        if let history = toolHistories[attach.originalRequestID] {
+            guard attach.nextSequence <= UInt64(history.count) else { throw DroneProtocolError.invalidIdentifier }
+            try DroneToolWorkerAuthorization.authorizeReplay(storedLease: history.first?.lease, requestingLease: lease)
+            guard let original = toolOperations[attach.originalRequestID],
+                  let permission = Self.toolPermission(for: original) else { throw DroneProtocolError.unauthorized }
+            try toolLeases.authorizeReplay(permission: permission, lease: lease, now: Date().timeIntervalSince1970)
+            var offsets = DroneToolStreamOffsets()
+            for event in history.prefix(Int(attach.nextSequence)) {
+                guard case .toolOutput(let output) = event.body else { throw DroneProtocolError.malformedMessage }
+                offsets[output.stream] += UInt64(output.data.count)
+            }
+            guard offsets == attach.offsets else { throw DroneProtocolError.invalidState }
+            try await send(DroneEnvelope(kind: .toolAttached, requestID: context.requestID, lease: lease, idempotencyKey: context.idempotencyKey), on: connectionID)
+            trackReplay(context, operationID: attach.originalRequestID, on: connectionID) { worker in
+                for event in history.dropFirst(Int(attach.nextSequence)) {
+                    try Task.checkCancellation()
+                    try worker.toolLeases.authorizeReplay(permission: permission, lease: lease, now: Date().timeIntervalSince1970)
+                    try await worker.send(DroneEnvelope(
+                        kind: event.kind, requestID: event.requestID, sessionID: event.sessionID,
+                        lease: lease, idempotencyKey: event.idempotencyKey, body: event.body
+                    ), on: connectionID)
+                }
+            }
+        } else {
+            let replay = try await tools.attach(attach, context: context)
+            try toolLeases.authorizeReplay(permission: replay.permission, lease: lease, now: Date().timeIntervalSince1970)
+            try await send(DroneEnvelope(kind: .toolAttached, requestID: context.requestID, lease: lease, idempotencyKey: context.idempotencyKey), on: connectionID)
+            trackReplay(context, operationID: attach.originalRequestID, on: connectionID) { worker in
+                for try await event in replay.events {
+                    try Task.checkCancellation()
+                    try worker.toolLeases.authorizeReplay(permission: replay.permission, lease: lease, now: Date().timeIntervalSince1970)
+                    let response: DroneEnvelope = switch event {
+                    case .output(let output):
+                        DroneEnvelope(kind: .toolOutput, requestID: replay.originalRequestID, lease: lease, idempotencyKey: replay.idempotencyKey, body: .toolOutput(output))
+                    case .completed(let completion):
+                        DroneEnvelope(kind: .toolCompletion, requestID: replay.originalRequestID, lease: lease, idempotencyKey: replay.idempotencyKey, body: .toolCompletion(completion))
+                    }
+                    try await worker.send(response, on: connectionID)
+                }
+            }
+        }
+    }
+
+    func cancelReplayTasks(on connection: DroneConnectionID) {
+        guard let subscribers = replayTasks.removeValue(forKey: connection) else { return }
+        for task in subscribers.values { task.cancel() }
+    }
+
+    func trackReplay(
+        _ context: DroneToolRequestContext, operationID: UUID, on connection: DroneConnectionID,
+        deliver: @escaping @Sendable (isolated DroneWorkerService) async throws -> Void
+    ) {
+        replayTasks[connection, default: [:]][context.requestID] = Task {
+            defer {
+                replayTasks[connection]?.removeValue(forKey: context.requestID)
+                if replayTasks[connection]?.isEmpty == true { replayTasks.removeValue(forKey: connection) }
+            }
+            do {
+                try await deliver(self)
+            } catch {
+                guard !Task.isCancelled else { return }
+                try? await send(DroneEnvelope(
+                    kind: .error, requestID: operationID, body: .error(Self.makeErrorBody(error))
+                ), on: connection)
+            }
+        }
+    }
+}

@@ -149,6 +149,23 @@ final class DroneWorkerSupervisor {
         onUpdate(droneID)
     }
 
+    func refreshToolLease(_ lease: DroneToolLease, scope: DroneControllerPermissions) async throws -> DroneToolLeaseGrantedBody {
+        let generation = currentGeneration
+        let requestID = UUID()
+        let renewal = DroneToolLeaseRequestBody(workspaceID: lease.workspaceID, permissions: scope.canonicalToolNames)
+        let reply = try await performEnvelopeRequest(
+            DroneEnvelope(kind: .requestToolLease, requestID: requestID, body: .requestToolLease(renewal))
+        )
+        guard currentGeneration == generation else { throw DroneProtocolError.disconnected }
+        try reply.validate()
+        guard reply.requestID == requestID, reply.kind == .toolLeaseGranted,
+              case .toolLeaseGranted(let grant) = reply.body,
+              grant.lease.workspaceID == lease.workspaceID,
+              Set(grant.permissions) == Set(scope.canonicalToolNames)
+        else { throw DroneProtocolError.unauthorized }
+        return grant
+    }
+
     /// Sends a validated request-scoped envelope (such as `.benchmarkProbe` or fleet `.create`)
     /// over the currently authenticated Noise connection and awaits its correlated reply.
     func performEnvelopeRequest(
