@@ -722,7 +722,6 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         snapshot(try liveSession(sessionID, pairingID: pairingID))
     }
 
-    /// Inspects tracked server-side VT modes for diagnostics and tests.
     /// Same-UID control socket access leaves the active transport attachment and replay cursor intact.
     func captureLocal(_ id: DroneSessionID, format: String, trim: Bool, unwrap: Bool, lines: Int?, offset: UInt64?) async throws -> (text: String, next: UInt64, final: Bool) {
         guard let session = sessions[id], session.record.closedAt == nil else { throw DroneTerminalError.invalidState }
@@ -1013,7 +1012,8 @@ private extension DroneTerminalEngine {
         let replies = session.statuses.consume(data, scrub: scrubStatusText)
         for _ in 0..<replies { try? source.write(DroneOSCInterceptor.reply) }
         publishStatus(session, previous: previous)
-        let transformed = session.outputTap?.processOutput(data, sessionID: sessionID) ?? data
+        let display = session.statuses.displayBytes(data)
+        let transformed = session.outputTap?.processOutput(display, sessionID: sessionID) ?? display
         do {
             if !transformed.isEmpty {
                 try appendPreBuffered(transformed, to: session)

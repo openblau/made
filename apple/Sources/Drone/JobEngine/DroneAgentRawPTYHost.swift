@@ -215,13 +215,14 @@ extension DroneAgentSessionManager {
         }
         for _ in 0..<replies { try? source.write(DroneOSCInterceptor.reply) }
         scheduleStatus(&record, previous: revision)
+        let display = record.programStatus.displayBytes(data)
         let scrubbed: Data
         if let streaming = record.streamingScrubber {
-            scrubbed = data.isEmpty ? Data() : streaming.scrub(data)
-        } else if let outputScrubber, !data.isEmpty {
-            scrubbed = outputScrubber(data)
+            scrubbed = display.isEmpty ? Data() : streaming.scrub(display)
+        } else if let outputScrubber, !display.isEmpty {
+            scrubbed = outputScrubber(display)
         } else {
-            scrubbed = data
+            scrubbed = display
         }
         let accepted = record.scrollback.append(scrubbed, isFinal: false)
         record.syncSnapshotFromBuffer()

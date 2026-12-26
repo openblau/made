@@ -36,6 +36,37 @@ struct DroneOSCInterceptor: Sendable {
         }
     }
 
+    // Keep OSC metadata (including base64-encoded messages) out of replay and captures.
+    // Prefix lookahead is bounded to seven bytes and preserves other VT controls verbatim.
+    private static let statusPrefix = Array("\u{1b}]7501;".utf8)
+    private var prefixLength = 0
+    private var suppressStatus = false
+    private var sawEscape = false
+
+    mutating func displayBytes(_ data: Data) -> Data {
+        guard prefixLength != 0 || suppressStatus || data.contains(27) else { return data }
+        var output = Data()
+        output.reserveCapacity(data.count)
+        for byte in data {
+            if suppressStatus {
+                if byte == 7 || byte == 24 || byte == 26 || (sawEscape && byte == 92) {
+                    suppressStatus = false
+                }
+                sawEscape = byte == 27
+            } else if byte == Self.statusPrefix[prefixLength] {
+                prefixLength += 1
+                if prefixLength == Self.statusPrefix.count {
+                    prefixLength = 0; suppressStatus = true; sawEscape = false
+                }
+            } else {
+                output.append(contentsOf: Self.statusPrefix.prefix(prefixLength))
+                prefixLength = byte == 27 ? 1 : 0
+                if prefixLength == 0 { output.append(byte) }
+            }
+        }
+        return output
+    }
+
     mutating func consume(_ data: Data, scrub: (String) -> String) -> Int {
         var replies = 0
         for byte in data {

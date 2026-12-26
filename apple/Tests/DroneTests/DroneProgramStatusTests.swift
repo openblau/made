@@ -18,6 +18,16 @@ struct DroneProgramStatusTests {
         }
     }
 
+    @Test func displayFilterSeparatesPrivateRecordsFromOtherVTSequences() {
+        let publicBytes = report("0;build")
+        let raw = Data("head".utf8) + publicBytes + report("7501;state=blocked:msg=c2VjcmV0") + Data("tail".utf8)
+        for split in 0...raw.count {
+            var interceptor = DroneOSCInterceptor()
+            let filtered = interceptor.displayBytes(raw.prefix(split)) + interceptor.displayBytes(raw.dropFirst(split))
+            #expect(filtered == Data("head".utf8) + publicBytes + Data("tail".utf8))
+        }
+    }
+
     @Test func lifecycleAndCapabilityRepliesAreBounded() {
         var parser = DroneOSCInterceptor()
         let scrub: (String) -> String = { $0 }
