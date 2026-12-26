@@ -311,6 +311,8 @@ final class DroneStore {
                 records.remove(at: index)
             }
             supervisors.removeValue(forKey: id)
+            portForwards.handleRevoked(host: id)
+            LocalServerCatalog.shared.clearPorts(host: id)
             if let removedDiscoveryID { forgottenDiscoveryIDs.insert(removedDiscoveryID) }
             states.removeValue(forKey: id)
             diagnostics.removeValue(forKey: id)
@@ -531,8 +533,9 @@ final class DroneStore {
                 eventTasks.removeValue(forKey: id)?.cancel()
                 if client.capabilities.contains(DroneProtocol.eventsCapability) {
                     eventTasks[id] = Task { [weak self] in
-                        await client.observeMachineStatus(ports: { session, listeners in
+                        await client.observeMachineStatus(ports: { [weak self] session, listeners in
                             LocalServerCatalog.shared.updatePorts(host: id, session: session, listeners: listeners)
+                            self?.portForwards.updateDiscoveredPorts(host: id, session: session, listeners: listeners)
                         }) { [weak self] status in
                             guard let self, !Task.isCancelled, terminalClients[id] === client else { return }
                             handleMachineHeartbeat(id: id, heartbeat: DroneHeartbeatBody(status: status, activeJobId: status == .idle ? nil : activeJobIDs[id]), at: date())
@@ -544,6 +547,10 @@ final class DroneStore {
         case .offline, .unauthorized, .incompatible, .busy, .pairing, .connecting, .forgetting, .paused:
             let client = terminalClients.removeValue(forKey: id)
             Task { await client?.closeRequests() }
+            if case .unauthorized = supervisor.state {
+                portForwards.handleRevoked(host: id)
+                LocalServerCatalog.shared.clearPorts(host: id)
+            }
             if previousState?.isConnected == true {
                 handleDroneDisconnected(id: id)
             }
@@ -1251,11 +1258,14 @@ extension DroneStore {
             let now = date()
             upsertSchedulerNode(for: id, at: now)
             drainQueuedWork(now: now)
+            portForwards.handleConnected(host: id)
         }
     }
 
     private func handleDroneDisconnected(id: UUID) {
         eventTasks.removeValue(forKey: id)?.cancel()
+        portForwards.handleDisconnected(host: id)
+        LocalServerCatalog.shared.clearPorts(host: id)
         markBenchmarkInvalidatedOnReconnect(for: id)
         machineStatuses.removeValue(forKey: id)
         activeJobIDs.removeValue(forKey: id)

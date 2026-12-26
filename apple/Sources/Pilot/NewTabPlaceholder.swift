@@ -200,7 +200,11 @@ enum NewTabMenu {
     static func numbered(_ rows: [NewTabRow]) -> [NewTabRow] {
         var next = 1
         return rows.map { row in
-            guard row.shortcut == nil, !row.isHeader, case .open = row.action else { return row }
+            guard row.shortcut == nil, !row.isHeader else { return row }
+            switch row.action {
+            case .open, .forward: break
+            default: return row
+            }
             var row = row
             if next <= 9 { row.shortcut = String(next) }
             next += 1
@@ -501,7 +505,8 @@ final class NewTabLiveSource: NewTabContentSource {
                       serverIsLive: serverLiveness[server.port] == true, port: server.port,
                       action: .open(.browser(engine, server.url)))
         }
-        rows += serverCatalog.droneServers(root: serverRoot).map { server in
+        let remoteServers = serverCatalog.droneServers(root: serverRoot)
+        rows += remoteServers.map { server in
             NewTabRow(id: server.id, title: server.listener.processName + " · " + server.name, detail: "Drone · " + server.name,
                       serverIsLive: true, port: Int(server.listener.port), action: .forward(engine, server))
         }
@@ -510,9 +515,9 @@ final class NewTabLiveSource: NewTabContentSource {
         let message: NewTabMessage
         if serverRoot == nil {
             message = NewTabMessage(title: "Choose a workspace folder to find its sites.")
-        } else if servers == nil {
+        } else if servers == nil && remoteServers.isEmpty {
             message = NewTabMessage(title: "Looking for dev servers…", isLoading: true)
-        } else if servers?.isEmpty == true {
+        } else if (servers ?? []).isEmpty && remoteServers.isEmpty {
             message = NewTabMessage(title: "No dev servers found in this workspace.")
         } else {
             message = NewTabMessage(title: "Choose a server, or use its 1–9 shortcut.")

@@ -8,10 +8,11 @@ final class DronePortForwards {
 
     @MainActor private final class Entry {
         let id = UUID(), host: UUID
-        let target: DroneSessionPort
+        var target: DroneSessionPort
         let socket: NWListener
         let ipv6: Bool
         var callbackLease = false
+        var ephemeralIdle = false
         var expiry: Task<Void, Never>?
         var state = State.active, port: UInt16?
         var waiters: [CheckedContinuation<UInt16, Error>] = []
@@ -19,7 +20,8 @@ final class DronePortForwards {
 
         init(host: UUID, target: DroneSessionPort, local: UInt16?, ipv6: Bool) throws {
             self.ipv6 = ipv6
-            self.host = host; self.target = target
+            self.host = host
+            self.target = target
             let parameters = NWParameters.tcp
             let port = local.flatMap { NWEndpoint.Port(rawValue: $0) } ?? .any
             parameters.requiredLocalEndpoint = .hostPort(host: ipv6 ? .ipv6(.loopback) : .ipv4(.loopback), port: port)
@@ -37,22 +39,39 @@ final class DronePortForwards {
     private let queue = DispatchQueue(label: "app.blau.pilot.forward")
     private var banner: NSPanel?
     private var entries: [UUID: Entry] = [:]
+    var ephemeralIdleTTL: Duration = .seconds(300)
+    var openExternalURL: (URL) -> Void = { NSWorkspace.shared.open($0) }
+    var onOriginBanner: ((String) -> Void)?
+
     init(store: DroneStore) { self.store = store }
 
-    func open(host: UUID, target: DroneSessionPort, local: UInt16?, launchBrowser: Bool, callback: Bool = false, ipv6: Bool = false) async throws -> DroneJSON {
+    func open(
+        host: UUID,
+        target: DroneSessionPort,
+        local: UInt16?,
+        launchBrowser: Bool,
+        callback: Bool = false,
+        ephemeral: Bool = false,
+        ipv6: Bool = false
+    ) async throws -> DroneJSON {
         let entry: Entry
-        if let existing = entries.values.first(where: { $0.host == host && $0.target == target && $0.ipv6 == ipv6 && (local == nil || $0.port == local) }) {
+        if let existing = await reusableOrAdoptableEntry(host: host, target: target, local: local, ipv6: ipv6) {
+            existing.target = target
+            existing.state = .active
             entry = existing
         } else {
             guard entries.values.filter({ $0.host == host }).count < 16 else { throw DroneProtocolError.resourceLimit }
             entry = try Entry(host: host, target: target, local: local, ipv6: ipv6)
             entry.callbackLease = callback
+            entry.ephemeralIdle = callback || ephemeral
             entries[entry.id] = entry
             let id = entry.id
-            entry.socket.newConnectionHandler = { [weak self] connection in Task { @MainActor in
-                guard let self else { connection.cancel(); return }
-                self.accept(connection, id: id)
-            } }
+            entry.socket.newConnectionHandler = { [weak self] connection in
+                Task { @MainActor in
+                    guard let self else { connection.cancel(); return }
+                    self.accept(connection, id: id)
+                }
+            }
             entry.socket.stateUpdateHandler = { [weak self] state in Task { @MainActor in self?.changed(state, id: id) } }
             entry.socket.start(queue: queue)
             Task { [weak self] in
@@ -60,39 +79,79 @@ final class DronePortForwards {
                 if self?.entries[id]?.port == nil { self?.close(id) }
             }
         }
-        if !callback { entry.callbackLease = false; entry.expiry?.cancel() }
-        if entry.callbackLease { scheduleExpiry(entry) }
+        if !callback && !ephemeral {
+            entry.callbackLease = false
+            entry.ephemeralIdle = false
+            entry.expiry?.cancel()
+            entry.expiry = nil
+        } else {
+            if callback { entry.callbackLease = true }
+            if entry.ephemeralIdle { scheduleExpiry(entry) }
+        }
         let port: UInt16
         if let ready = entry.port { port = ready } else { port = try await withCheckedThrowingContinuation { entry.waiters.append($0) } }
-        if launchBrowser, let url = URL(string: "http://127.0.0.1:" + String(port) + "/") { NSWorkspace.shared.open(url) }
+        if launchBrowser, let url = URL(string: "http://127.0.0.1:" + String(port) + "/") { openExternalURL(url) }
         return entry.info
     }
 
+    private func reusableOrAdoptableEntry(
+        host: UUID, target: DroneSessionPort, local: UInt16?, ipv6: Bool
+    ) async -> Entry? {
+        if let exact = entries.values.first(where: {
+            $0.host == host && $0.target == target && $0.ipv6 == ipv6 && (local == nil || $0.port == local)
+        }) { return exact }
+        // Adopt an existing listener for the same session/port (e.g. dev server restarted with a new PID).
+        if let samePort = entries.values.first(where: {
+            $0.host == host && $0.target.sessionID == target.sessionID && $0.target.port == target.port
+                && $0.target.bindFamily == target.bindFamily && $0.ipv6 == ipv6 && (local == nil || $0.port == local)
+        }) { return samePort }
+        // Seamless same-machine orphan takeover on an explicit local port without EADDRINUSE.
+        if let local, let holder = entries.values.first(where: { $0.host == host && $0.ipv6 == ipv6 && $0.port == local }) {
+            if holder.state == .orphaned { return holder }
+            if let client = store.terminalClient(for: host) as? DroneRemoteTerminalClient {
+                let listeners = (try? await client.listeningPorts(session: holder.target.sessionID)) ?? []
+                if !listeners.contains(where: { $0.port == holder.target.port && $0.bindFamily == holder.target.bindFamily }) {
+                    holder.state = .orphaned
+                    return holder
+                }
+            }
+        }
+        return nil
+    }
+
     func openRequestedURL(_ url: URL, host: UUID, session: UUID) async {
-        guard let remote = store.terminalClient(for: host) as? DroneRemoteTerminalClient,
+        guard DroneBrowserURL.web(url.absoluteString) != nil,
+              let remote = store.terminalClient(for: host) as? DroneRemoteTerminalClient,
               let origin = store.records.first(where: { $0.id == host })?.name else { return }
+        let safeSummary = DroneBrowserURL.redactedSummary(url)
         do {
             var destination = url
             let callback = DroneBrowserURL.callback(in: url)
             if let local = Self.loopbackPort(url) != nil ? url : callback, let port = Self.loopbackPort(local) {
                 let listeners = try await remote.listeningPorts(session: session)
                 let ipv6 = ["::1", "[::1]"].contains(local.host?.lowercased())
-                guard let target = listeners.first(where: { $0.port == port && (!ipv6 || $0.bindFamily == "ipv6") }) else { throw DroneTransportError.remoteRejected }
+                guard let target = Self.matchingListener(for: local, in: listeners) else { throw DroneTransportError.remoteRejected }
                 if local == url {
-                    destination = try await forwardedURL(url, host: host, target: target)
+                    destination = try await forwardedURL(url, host: host, target: target, ephemeral: true)
                 } else {
                     // The provider registered this exact callback URI. Preserve
                     // its port and path while forwarding only its loopback socket.
-                    _ = try await open(host: host, target: target, local: port, launchBrowser: false, callback: true, ipv6: ipv6)
+                    _ = try await open(host: host, target: target, local: port, launchBrowser: false, callback: true, ephemeral: true, ipv6: ipv6)
                 }
             }
             guard store.terminalClient(for: host) != nil else { return }
+            store.supervisors[host]?.recordDiagnostic("browser open: " + safeSummary)
             showOrigin("Opened from " + origin)
-            NSWorkspace.shared.open(destination)
-        } catch { showOrigin("Could not open the browser request from " + origin) }
+            openExternalURL(destination)
+        } catch {
+            store.supervisors[host]?.recordDiagnostic("browser open rejected: " + safeSummary)
+            showOrigin("Could not open the browser request from " + origin)
+        }
     }
 
     private func showOrigin(_ text: String) {
+        onOriginBanner?(text)
+        guard NSApp != nil else { return }
         banner?.orderOut(nil)
         let label = NSTextField(labelWithString: text)
         label.font = .systemFont(ofSize: 13, weight: .medium)
@@ -102,7 +161,7 @@ final class DronePortForwards {
         panel.level = .floating
         label.frame = .init(x: 14, y: 10, width: width - 28, height: 18)
         panel.contentView?.addSubview(label)
-        if let frame = (NSApp.keyWindow?.screen ?? NSScreen.main)?.visibleFrame {
+        if let frame = (NSApp?.keyWindow?.screen ?? NSScreen.main)?.visibleFrame {
             panel.setFrameTopLeftPoint(.init(x: frame.maxX - width - 16, y: frame.maxY - 16))
         }
         panel.orderFrontRegardless()
@@ -116,17 +175,18 @@ final class DronePortForwards {
 
     private func scheduleExpiry(_ entry: Entry) {
         entry.expiry?.cancel()
+        let ttl = ephemeralIdleTTL
         entry.expiry = Task { [weak self, id = entry.id] in
-            do { try await Task.sleep(for: .seconds(300)) } catch { return }
+            do { try await Task.sleep(for: ttl) } catch { return }
             self?.close(id)
         }
     }
 
-    func forwardedURL(_ url: URL, host: UUID, target: DroneSessionPort) async throws -> URL {
+    func forwardedURL(_ url: URL, host: UUID, target: DroneSessionPort, ephemeral: Bool = false) async throws -> URL {
         guard var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               ["http", "https"].contains(components.scheme?.lowercased()), components.user == nil, components.password == nil,
               Self.loopbackPort(url) == target.port else { throw DroneProtocolError.malformedMessage }
-        let info = try await open(host: host, target: target, local: nil, launchBrowser: false)
+        let info = try await open(host: host, target: target, local: nil, launchBrowser: false, ephemeral: ephemeral)
         guard case .integer(let port) = info.fields?["local_port"] else { throw DroneProtocolError.invalidState }
         components.host = "127.0.0.1"
         components.port = Int(port)
@@ -143,15 +203,84 @@ final class DronePortForwards {
         return port
     }
 
-    func list(host: UUID?) async -> [DroneJSON] {
-        let selected = entries.values.filter { host == nil || $0.host == host }.sorted { $0.id.uuidString < $1.id.uuidString }
-        for entry in selected {
-            guard let client = store.terminalClient(for: entry.host) as? DroneRemoteTerminalClient else { entry.state = .away; continue }
-            do {
-                entry.state = try await client.listeningPorts(session: entry.target.sessionID).contains(entry.target) ? .active : .orphaned
-            } catch { entry.state = store.terminalClient(for: entry.host) == nil ? .away : .orphaned }
+    static func matchingListener(for url: URL, in listeners: [DroneSessionPort]) -> DroneSessionPort? {
+        guard let port = loopbackPort(url) else { return nil }
+        let host = URLComponents(url: url, resolvingAgainstBaseURL: false)?.host?.lowercased()
+        let requireIPv6 = host == "::1" || host == "[::1]"
+        if requireIPv6 {
+            return listeners.first(where: { $0.port == port && $0.bindFamily == "ipv6" })
         }
-        return selected.map(\.info)
+        return listeners.first(where: { $0.port == port && $0.bindFamily == "ipv4" })
+            ?? listeners.first(where: { $0.port == port })
+    }
+
+    func handleDisconnected(host: UUID) {
+        for entry in entries.values where entry.host == host {
+            entry.state = .away
+            for stream in entry.streams.values { stream.connection.cancel(); stream.task.cancel() }
+            entry.streams.removeAll()
+        }
+    }
+
+    func handleConnected(host: UUID) {
+        guard entries.values.contains(where: { $0.host == host }) else { return }
+        Task { [weak self] in await self?.reconcile(host: host) }
+    }
+
+    func handleRevoked(host: UUID) {
+        for id in Array(entries.keys) where entries[id]?.host == host { close(id) }
+    }
+
+    func updateDiscoveredPorts(host: UUID, session: UUID, listeners: [DroneSessionPort]) {
+        for entry in entries.values where entry.host == host && entry.target.sessionID == session {
+            if listeners.contains(entry.target) {
+                entry.state = .active
+            } else if let replacement = listeners.first(where: { $0.port == entry.target.port && $0.bindFamily == entry.target.bindFamily }) {
+                entry.target = replacement
+                entry.state = .active
+            } else {
+                entry.state = .orphaned
+            }
+        }
+    }
+
+    func reconcile(host: UUID) async {
+        let selected = entries.values.filter { $0.host == host }
+        guard !selected.isEmpty else { return }
+        guard let client = store.terminalClient(for: host) as? DroneRemoteTerminalClient else {
+            for entry in selected { entry.state = .away }
+            return
+        }
+        var cache: [UUID: [DroneSessionPort]] = [:]
+        for entry in selected {
+            let session = entry.target.sessionID
+            if cache[session] == nil {
+                do {
+                    cache[session] = try await client.listeningPorts(session: session)
+                } catch {
+                    entry.state = store.terminalClient(for: host) == nil ? .away : .orphaned
+                    continue
+                }
+            }
+            let listeners = cache[session] ?? []
+            if listeners.contains(entry.target) {
+                entry.state = .active
+            } else if let replacement = listeners.first(where: { $0.port == entry.target.port && $0.bindFamily == entry.target.bindFamily }) {
+                entry.target = replacement
+                entry.state = .active
+            } else {
+                entry.state = .orphaned
+            }
+        }
+    }
+
+    func list(host: UUID?, orphanedOnly: Bool = false) async -> [DroneJSON] {
+        let hosts = Set(entries.values.filter { host == nil || $0.host == host }.map(\.host))
+        for candidate in hosts { await reconcile(host: candidate) }
+        return entries.values
+            .filter { (host == nil || $0.host == host) && (!orphanedOnly || $0.state == .orphaned) }
+            .sorted { $0.id.uuidString < $1.id.uuidString }
+            .map(\.info)
     }
 
     func close(_ id: UUID, on host: UUID?) throws {
@@ -202,11 +331,13 @@ final class DronePortForwards {
                 let stream = try await client.openForward(to: entry.target)
                 let pipe = await DronePipe.resume(stream, after: .zero) { client }
                 entry.state = .active
-                if entry.callbackLease { scheduleExpiry(entry) }
+                if entry.ephemeralIdle { scheduleExpiry(entry) }
                 let exchanged = await Self.relay(connection, pipe: pipe)
                 await pipe.close(waiting: false)
                 if entry.callbackLease && exchanged { close(id) }
-            } catch { entry.state = store.terminalClient(for: entry.host) == nil ? .away : .orphaned }
+            } catch {
+                entry.state = store.terminalClient(for: entry.host) == nil ? .away : .orphaned
+            }
         }
         entry.streams[token] = (connection, task)
     }
@@ -241,7 +372,11 @@ final class DronePortForwards {
                             transferred = true
                             await pipe.acknowledge(through: piece.end)
                         }
-                        local.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .idempotent)
+                        try await withCheckedThrowingContinuation { (reply: CheckedContinuation<Void, Error>) in
+                            local.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { error in
+                                if let error { reply.resume(throwing: error) } else { reply.resume() }
+                            })
+                        }
                     } catch { local.cancel(); await pipe.close(waiting: false) }
                     return transferred
                 }

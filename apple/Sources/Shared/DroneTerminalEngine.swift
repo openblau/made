@@ -140,14 +140,8 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         guard let directory = localLaunch?.directory ?? workspaces[body.workspaceID],
               FileManager.default.fileExists(atPath: directory.path)
         else { throw DroneTerminalError.unauthorized }
-        let storedBody = DroneCreateBody(
-            workspaceID: body.workspaceID,
-            environment: [:],
-            columns: body.columns,
-            rows: body.rows,
-            pixelWidth: body.pixelWidth,
-            pixelHeight: body.pixelHeight
-        )
+        let storedBody = DroneCreateBody(workspaceID: body.workspaceID, environment: [:], columns: body.columns, rows: body.rows,
+                                         pixelWidth: body.pixelWidth, pixelHeight: body.pixelHeight)
         guard reserveCatalogSpace(
             Self.recordFootprintBytes + Self.environmentFootprint(body.environment)
                 + Self.createFootprintBytes,
@@ -156,10 +150,8 @@ actor DroneTerminalEngine: DroneTerminalServicing {
 
         let sessionID = DroneSessionID()
         var environment = localLaunch?.environment ?? terminalEnvironment(requested: body.environment)
-        let context = DroneEnvironmentPolicy.terminalContext(session: sessionID.rawValue, workspace: "ws:" + DroneEnvironmentPolicy.workspaceUUID(body.effectiveWorkspaceId).uuidString.lowercased(),
-                                                           host: ProcessInfo.processInfo.hostName, release: releaseDirectory, path: environment["PATH"])
-        environment.merge(context) { _, trusted in trusted }
-        if localLaunch == nil { DroneEnvironmentPolicy.configureBrowser(in: &environment, bin: context["DRONE_BIN_DIR"], requested: body.environment) }
+        applySessionContext(to: &environment, sessionID: sessionID, workspaceID: body.effectiveWorkspaceId,
+                            requested: body.environment, includeBrowser: localLaunch == nil)
         let name = Self.tmuxName(for: sessionID)
         let now = Date()
         let record = Record(
@@ -197,14 +189,8 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         ))
 
         let spec = DroneTerminalSessionLaunchSpec(
-            sessionID: sessionID,
-            tmuxName: name,
-            workingDirectory: directory.path,
-            environment: environment,
-            columns: body.columns,
-            rows: body.rows,
-            pixelWidth: body.pixelWidth,
-            pixelHeight: body.pixelHeight
+            sessionID: sessionID, tmuxName: name, workingDirectory: directory.path, environment: environment,
+            columns: body.columns, rows: body.rows, pixelWidth: body.pixelWidth, pixelHeight: body.pixelHeight
         )
         do {
             try await persistImmediate()
@@ -1139,6 +1125,17 @@ private extension DroneTerminalEngine {
         try await task.value
     }
 
+    private func applySessionContext(
+        to environment: inout [String: String], sessionID: DroneSessionID, workspaceID: String,
+        requested: [String: String], includeBrowser: Bool
+    ) {
+        let workspace = "ws:" + DroneEnvironmentPolicy.workspaceUUID(workspaceID).uuidString.lowercased()
+        let context = DroneEnvironmentPolicy.terminalContext(session: sessionID.rawValue, workspace: workspace,
+                                                             host: ProcessInfo.processInfo.hostName, release: releaseDirectory, path: environment["PATH"])
+        environment.merge(context) { _, trusted in trusted }
+        if includeBrowser { DroneEnvironmentPolicy.configureBrowser(in: &environment, bin: context["DRONE_BIN_DIR"], requested: requested) }
+    }
+
     private func launchPTY(for session: Session, isRecovery: Bool) async throws {
         guard !session.record.exited, session.record.closedAt == nil else {
             throw DroneTerminalError.invalidState
@@ -1147,6 +1144,9 @@ private extension DroneTerminalEngine {
               FileManager.default.fileExists(atPath: directory.path)
         else { throw DroneTerminalError.unauthorized }
         var environment = terminalEnvironment(requested: session.record.environment)
+        applySessionContext(to: &environment, sessionID: session.record.sessionID,
+                            workspaceID: session.record.workspaceID.uuidString,
+                            requested: session.record.environment, includeBrowser: session.record.localLaunchFingerprint == nil)
         var handoff: DroneResumeHandoff?
         if isRecovery, let raw = backend as? DroneRawPTYBackend, let resumeHooks {
             handoff = await resumeHooks.recover(session.record.sessionID, session.record.pairingID, directory.path, raw.shellExecutable)
@@ -1154,12 +1154,9 @@ private extension DroneTerminalEngine {
         }
         let resume = prepareResume(session.record.sessionID, directory: directory, environment: &environment)
         let spec = DroneTerminalSessionLaunchSpec(
-            sessionID: session.record.sessionID,
-            tmuxName: session.record.tmuxName,
-            workingDirectory: directory.path,
-            environment: environment,
-            columns: session.record.columns,
-            rows: session.record.rows
+            sessionID: session.record.sessionID, tmuxName: session.record.tmuxName,
+            workingDirectory: directory.path, environment: environment,
+            columns: session.record.columns, rows: session.record.rows
         )
         do {
             let pty = try await backend.startSession(spec, isRecovery: isRecovery)

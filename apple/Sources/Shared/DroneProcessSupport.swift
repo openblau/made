@@ -109,7 +109,12 @@ enum DronePortDiscovery {
             return address == 0 || address == 0x7f00_0001
         }
         return withUnsafeBytes(of: local.insi_laddr.ina_6) { octets in
-            octets.count == 16 && octets.dropLast().allSatisfy { $0 == 0 } && (octets.last == 0 || octets.last == 1)
+            guard octets.count == 16 else { return false }
+            let isAnyOrLoopback = octets.prefix(15).allSatisfy { $0 == 0 } && (octets[15] == 0 || octets[15] == 1)
+            let isMappedLoopback = octets.prefix(10).allSatisfy { $0 == 0 }
+                && octets[10] == 0xFF && octets[11] == 0xFF
+                && octets[12] == 127 && octets[13] == 0 && octets[14] == 0 && octets[15] == 1
+            return isAnyOrLoopback || isMappedLoopback
         }
     }
 

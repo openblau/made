@@ -138,11 +138,19 @@ enum DroneEnvironmentPolicy {
         return context
     }
 
-    static func configureBrowser(in environment: inout [String: String], bin: String?, requested: [String: String] = [:]) {
-        let worker = ProcessInfo.processInfo.environment
-        if let current = environment["BROWSER"] ?? requested["BROWSER"] ?? worker["BROWSER"] {
-            environment["BROWSER"] = current
-        } else if requested["DRONE_BROWSER"] != "off", worker["DRONE_BROWSER"] != "off",
+    static func configureBrowser(
+        in environment: inout [String: String],
+        bin: String?,
+        requested: [String: String] = [:],
+        workerEnvironment: [String: String] = ProcessInfo.processInfo.environment
+    ) {
+        let existing = [environment["BROWSER"], requested["BROWSER"], workerEnvironment["BROWSER"]]
+            .compactMap { $0 }.first { !$0.isEmpty }
+        if let existing {
+            environment["BROWSER"] = existing
+        } else if environment["DRONE_BROWSER"] != "off",
+                  requested["DRONE_BROWSER"] != "off",
+                  workerEnvironment["DRONE_BROWSER"] != "off",
                   let bin, FileManager.default.isExecutableFile(atPath: bin + "/drone-open") {
             environment["BROWSER"] = "drone-open"
         }
@@ -226,5 +234,16 @@ enum DroneBrowserURL {
         guard let values = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return nil }
         let callbacks = values.filter { names.contains($0.name.lowercased()) }.compactMap { $0.value.flatMap(web) }
         return callbacks.first { ["localhost", "127.0.0.1", "::1", "[::1]"].contains($0.host?.lowercased() ?? "") }
+    }
+
+    /// Returns a log-safe origin summary (`scheme://host[:port]`) with all path,
+    /// query parameters, fragments, and OAuth tokens stripped.
+    static func redactedSummary(_ url: URL) -> String {
+        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let scheme = parts.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = parts.host, !host.isEmpty else { return "<redacted>" }
+        let formattedHost = host.contains(":") ? "[\(host)]" : host
+        if let port = parts.port { return "\(scheme)://\(formattedHost):\(port)" }
+        return "\(scheme)://\(formattedHost)"
     }
 }

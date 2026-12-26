@@ -4,14 +4,17 @@ import AppKit
 final class BrowserStartPageViewController: NSViewController, NSTableViewDataSource, NSTableViewDelegate {
     let rootPath: String?
     let onSelect: (LocalServer) -> Void
+    let onSelectDrone: ((DroneDevServer) -> Void)?
     private let state: BrowserState
     private let table = BrowserStartPageTable()
     private let enginePicker = NSSegmentedControl()
     private let shortcuts = BrowserNativeUI.label("Press 1–9 to open a server", secondary: true)
     private let heading = BrowserNativeUI.label("Local Servers")
     private let zoomObservation = BrowserNativeObservation()
+    private let droneObservation = BrowserNativeObservation()
     private let status = BrowserNativeUI.label("Looking for dev servers…", secondary: true)
     private var servers: [LocalServer] = []
+    private var droneServers: [DroneDevServer] = []
     private var liveness: [Int: Bool] = [:]
     private var task: Task<Void, Never>?
     private var scanningDelayTask: Task<Void, Never>?
@@ -20,10 +23,16 @@ final class BrowserStartPageViewController: NSViewController, NSTableViewDataSou
     private var active = false
     private var selected = false
 
-    init(rootPath: String?, state: BrowserState, onSelect: @escaping (LocalServer) -> Void) {
+    init(
+        rootPath: String?,
+        state: BrowserState,
+        onSelect: @escaping (LocalServer) -> Void,
+        onSelectDrone: ((DroneDevServer) -> Void)? = nil
+    ) {
         self.rootPath = rootPath
         self.state = state
         self.onSelect = onSelect
+        self.onSelectDrone = onSelectDrone
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -104,6 +113,14 @@ final class BrowserStartPageViewController: NSViewController, NSTableViewDataSou
             self.table.rowHeight = 40 * PilotUIZoomController.shared.factor
             self.table.reloadData()
         }
+        droneObservation.start { [weak self] in
+            guard let self else { return }
+            let latest = LocalServerCatalog.shared.droneServers(root: self.rootPath)
+            guard latest != self.droneServers else { return }
+            self.droneServers = latest
+            self.updateEmptyStatus()
+            self.table.reloadData()
+        }
     }
 
     func setPresentation(isActive: Bool, isSelected: Bool) {
@@ -147,9 +164,29 @@ final class BrowserStartPageViewController: NSViewController, NSTableViewDataSou
         case "s": selectEngine(.webKit); return true
         case "c": selectEngine(.chromium); return true
         default:
-            guard let digit = StartPageKeyHandler.digit(for: event), digit <= servers.count else { return false }
-            onSelect(servers[digit - 1])
+            let total = servers.count + droneServers.count
+            guard let digit = StartPageKeyHandler.digit(for: event), digit <= total else { return false }
+            activateRow(digit - 1)
             return true
+        }
+    }
+
+    private func activateRow(_ row: Int) {
+        if servers.indices.contains(row) {
+            onSelect(servers[row])
+        } else {
+            let remoteIndex = row - servers.count
+            guard droneServers.indices.contains(remoteIndex) else { return }
+            let remote = droneServers[remoteIndex]
+            if let onSelectDrone {
+                onSelectDrone(remote)
+            } else {
+                Task { [weak self] in
+                    guard let self, let url = try? await remote.url() else { return }
+                    self.state.urlText = url.absoluteString
+                    self.state.navigate()
+                }
+            }
         }
     }
 
@@ -189,32 +226,61 @@ final class BrowserStartPageViewController: NSViewController, NSTableViewDataSou
         scanningDelayTask?.cancel()
         scanningDelayTask = nil
         hasScanned = true
-        status.isHidden = !discovered.isEmpty
-        shortcuts.isHidden = discovered.isEmpty
         servers = discovered
-        status.stringValue = discovered.isEmpty
-            ? "No dev servers found in this workspace. Start a local server, or enter a URL in the address bar."
-            : ""
+        droneServers = LocalServerCatalog.shared.droneServers(root: rootPath)
+        updateEmptyStatus()
         table.reloadData()
     }
 
-    func numberOfRows(in tableView: NSTableView) -> Int { servers.count }
+    private func updateEmptyStatus() {
+        let isEmpty = servers.isEmpty && droneServers.isEmpty
+        status.isHidden = !hasScanned || !isEmpty
+        shortcuts.isHidden = isEmpty
+        status.stringValue = isEmpty
+            ? "No dev servers found in this workspace. Start a local server, or enter a URL in the address bar."
+            : ""
+    }
+
+    func numberOfRows(in tableView: NSTableView) -> Int { servers.count + droneServers.count }
 
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
         PilotCardRowView(shape: .well, horizontalInset: PilotChooserLayout.sideInset, maximumWidth: PilotChooserLayout.preferredWidth)
     }
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-        guard servers.indices.contains(row) else { return nil }
-        let server = servers[row]
-        let name = BrowserNativeUI.label(server.name)
+        let titleText: String
+        let portNumber: Int
+        let live: Bool
+        let droneBadgeText: String?
+        let tooltip: String
+        let accessibilitySummary: String
+        if servers.indices.contains(row) {
+            let server = servers[row]
+            titleText = server.name
+            portNumber = server.port
+            live = liveness[server.port] == true
+            droneBadgeText = nil
+            tooltip = server.url.absoluteString
+            accessibilitySummary = "\(server.name), \(server.displayURL), \(live ? "listening" : "not listening")"
+        } else {
+            let remoteIndex = row - servers.count
+            guard droneServers.indices.contains(remoteIndex) else { return nil }
+            let remote = droneServers[remoteIndex]
+            titleText = remote.listener.processName
+            portNumber = Int(remote.listener.port)
+            live = true
+            droneBadgeText = "Drone · " + remote.name
+            tooltip = "Drone \(remote.name) — localhost:\(remote.listener.port)"
+            accessibilitySummary = "\(remote.listener.processName), Drone \(remote.name), port \(remote.listener.port), listening"
+        }
+        let name = BrowserNativeUI.label(titleText)
         name.font = PilotTypography.font(size: 13, weight: .medium)
         name.lineBreakMode = .byTruncatingTail
         name.maximumNumberOfLines = 1
         name.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        // One line: name, then the port, shortcut and live status at the trailing edge.
+        // One line: name, optional Drone provenance badge, then port, shortcut, and live status.
         let port = ServerPortBadge()
-        port.port = server.port
+        port.port = portNumber
         let spacer = NSView()
         spacer.setContentHuggingPriority(.init(1), for: .horizontal)
         let hotkey = NewTabKeyBadge()
@@ -223,12 +289,20 @@ final class BrowserStartPageViewController: NSViewController, NSTableViewDataSou
         hotkey.alphaValue = row < 9 ? 1 : 0
         hotkey.widthAnchor.constraint(equalToConstant: 24).isActive = true
         hotkey.heightAnchor.constraint(equalToConstant: 24).isActive = true
-        let live = liveness[server.port] == true
         let indicator = NSImageView(image: NSImage(systemSymbolName: "circle.fill", accessibilityDescription: live ? "Listening" : "Not listening") ?? NSImage())
         indicator.contentTintColor = live ? .systemGreen : .tertiaryLabelColor
         indicator.widthAnchor.constraint(equalToConstant: 10).isActive = true
         indicator.heightAnchor.constraint(equalToConstant: 10).isActive = true
-        let content = NSStackView(views: [name, spacer, port, hotkey, indicator])
+        var rowViews: [NSView] = [name]
+        if let droneBadgeText {
+            let badge = BrowserNativeUI.label(droneBadgeText, secondary: true)
+            badge.font = PilotTypography.font(size: 11, weight: .medium)
+            badge.lineBreakMode = .byTruncatingTail
+            badge.setContentHuggingPriority(.required, for: .horizontal)
+            rowViews.append(badge)
+        }
+        rowViews.append(contentsOf: [spacer, port, hotkey, indicator])
+        let content = NSStackView(views: rowViews)
         content.orientation = .horizontal
         content.alignment = .centerY
         content.distribution = .fill
@@ -236,8 +310,8 @@ final class BrowserStartPageViewController: NSViewController, NSTableViewDataSou
         content.setCustomSpacing(10, after: port)
         content.setCustomSpacing(12, after: hotkey)
         content.edgeInsets = NSEdgeInsets(top: 6, left: 20, bottom: 6, right: 18)
-        content.toolTip = server.url.absoluteString
-        content.setAccessibilityLabel("\(server.name), \(server.displayURL), \(live ? "listening" : "not listening")")
+        content.toolTip = tooltip
+        content.setAccessibilityLabel(accessibilitySummary)
         let cell = NSTableCellView()
         content.translatesAutoresizingMaskIntoConstraints = false
         cell.addSubview(content)
@@ -257,12 +331,12 @@ final class BrowserStartPageViewController: NSViewController, NSTableViewDataSou
     }
 
     @objc private func openSelected() {
-        guard servers.indices.contains(table.selectedRow) else { return }
-        onSelect(servers[table.selectedRow])
+        activateRow(table.selectedRow)
     }
 
     isolated deinit {
         zoomObservation.stop()
+        droneObservation.stop()
         task?.cancel()
         scanningDelayTask?.cancel()
     }

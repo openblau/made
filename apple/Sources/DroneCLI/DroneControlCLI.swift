@@ -314,8 +314,15 @@ extension DroneCLI {
     }
 
     func runForward(_ arguments: [String], paths: DronePaths) throws {
+        if arguments.contains("--help") || arguments.contains("-h") {
+            print("drone forward new|open SESSION [--drone ID|LABEL] [--port PORT] [--local-port PORT] [--json]")
+            print("drone forward ls [--drone ID|LABEL] [--orphaned] [--json]")
+            print("drone forward close ID|--orphaned [--drone ID|LABEL] [--json]")
+            return
+        }
         guard let verb = arguments.first, ["new", "open", "ls", "close"].contains(verb) else { throw DroneWorkerError.invalidArguments }
         var fields: [String: DroneJSON] = [:], position: String?
+        var quiet = false
         var index = 1
         while index < arguments.count {
             let word = arguments[index]; index += 1
@@ -328,9 +335,10 @@ extension DroneCLI {
                     fields[word == "--port" ? "port" : "local_port"] = .integer(Int64(port))
                 }
             case "--orphaned":
-                guard verb == "close" else { throw DroneWorkerError.invalidArguments }
+                guard verb == "close" || verb == "ls" else { throw DroneWorkerError.invalidArguments }
                 fields["orphaned"] = .bool(true)
             case "--json": continue
+            case "-q", "--quiet": quiet = true
             default:
                 guard position == nil, !word.hasPrefix("-") else { throw DroneWorkerError.invalidArguments }
                 position = word
@@ -347,7 +355,7 @@ extension DroneCLI {
         }
         let url = DroneControlV2.pilotFleetDirectory.appendingPathComponent("fleet.sock")
         try DroneControlClient(paths: paths, timeout: 10, endpoint: url).callV2(method: "forward." + verb, params: fields) {
-            try Self.printJSON($0, pretty: isatty(STDOUT_FILENO) == 1)
+            if !quiet { try Self.printJSON($0, pretty: isatty(STDOUT_FILENO) == 1) }
         }
     }
 
