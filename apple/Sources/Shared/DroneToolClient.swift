@@ -22,12 +22,18 @@ enum DroneToolClientError: Error, Equatable, Sendable {
 struct DroneToolClient: Sendable {
     let transport: any DroneToolTransport
     let lease: DroneToolLease
+    private let reconnect: (@Sendable () async throws -> DroneToolClient)?
+    private let maxReconnectAttempts: Int
+    private let reconnectDelay: Duration
 
     init(
         transport: any DroneToolTransport,
         lease: DroneToolLease,
         now: TimeInterval = Date().timeIntervalSince1970,
-        ttlSeconds: TimeInterval? = nil
+        ttlSeconds: TimeInterval? = nil,
+        maxReconnectAttempts: Int = DroneLimits.maxToolReconnectAttempts,
+        reconnectDelay: Duration = .milliseconds(200),
+        reconnect: (@Sendable () async throws -> DroneToolClient)? = nil
     ) throws {
         guard transport.capabilities.contains("tools.v1") else {
             throw DroneProtocolError.negotiationFailed
@@ -50,6 +56,9 @@ struct DroneToolClient: Sendable {
         )
         self.transport = transport
         self.lease = lease
+        self.maxReconnectAttempts = max(0, min(maxReconnectAttempts, DroneLimits.maxToolReconnectAttempts))
+        self.reconnectDelay = max(.zero, reconnectDelay)
+        self.reconnect = reconnect
     }
 
     func read(
@@ -117,6 +126,27 @@ struct DroneToolClient: Sendable {
         return try await performStreaming(
             request,
             outputLimit: diff.maxBytes,
+            onEvent: onEvent
+        )
+    }
+
+    func attach(
+        originalRequestID: UUID,
+        idempotencyKey: String,
+        nextSequence: UInt64,
+        offsets: DroneToolStreamOffsets,
+        outputLimit: Int = DroneLimits.maxToolOperationBytes,
+        onEvent: @Sendable (DroneToolEvent) async throws -> Void
+    ) async throws -> DroneToolCompletionBody {
+        let request = makeRequest(
+            kind: .toolAttach,
+            idempotencyKey: Self.makeIdempotencyKey(),
+            body: .toolAttach(DroneToolAttachBody(originalRequestID: originalRequestID, nextSequence: nextSequence, offsets: offsets))
+        )
+        return try await performStreaming(
+            request,
+            outputLimit: outputLimit,
+            originalKey: idempotencyKey,
             onEvent: onEvent
         )
     }
@@ -199,25 +229,42 @@ struct DroneToolClient: Sendable {
         )
     }
 
+    private func reconnected() async throws -> DroneToolClient {
+        try Task.checkCancellation()
+        guard let reconnect else { return self }
+        try await Task.sleep(for: reconnectDelay)
+        let replacement = try await reconnect()
+        try DroneToolWorkerAuthorization.authorizeReplay(storedLease: lease, requestingLease: replacement.lease)
+        return replacement
+    }
+
     private func performUnary(
         _ request: DroneEnvelope,
         expectedKind: DroneMessageKind
     ) async throws -> DroneEnvelope {
         try request.validate()
-        for attempt in 0 ... DroneLimits.maxToolReconnectAttempts {
+        for attempt in 0 ... maxReconnectAttempts {
             do {
-                let stream = try await transport.perform(request)
+                let client = attempt == 0 ? self : try await reconnected()
+                let request = client.makeRequest(
+                    kind: request.kind,
+                    idempotencyKey: request.idempotencyKey ?? "",
+                    body: request.body,
+                    requestID: try requireRequestID(request)
+                )
+                let stream = try await client.transport.perform(request)
                 var iterator = stream.makeAsyncIterator()
                 guard let response = try await iterator.next() else {
-                    throw DroneToolClientError.unexpectedResponse
+                    try Task.checkCancellation()
+                    throw DroneProtocolError.disconnected
                 }
-                try validate(response, matches: request)
+                try client.validate(response, matches: request)
                 guard response.kind == expectedKind,
                       try await iterator.next() == nil
                 else { throw DroneToolClientError.unexpectedResponse }
                 return response
             } catch let error as DroneProtocolError where error == .disconnected {
-                if attempt == DroneLimits.maxToolReconnectAttempts {
+                if attempt == maxReconnectAttempts {
                     throw DroneToolClientError.ambiguous(
                         requestID: try requireRequestID(request),
                         idempotencyKey: request.idempotencyKey ?? ""
@@ -231,24 +278,47 @@ struct DroneToolClient: Sendable {
     private func performStreaming(
         _ request: DroneEnvelope,
         outputLimit: Int,
+        originalKey: String? = nil,
         onEvent: @Sendable (DroneToolEvent) async throws -> Void
     ) async throws -> DroneToolCompletionBody {
         try request.validate()
-        let operationRequestID = try requireRequestID(request)
-        let operationKey = request.idempotencyKey ?? ""
+        let initialState: DroneToolStreamState
+        let operationRequestID: UUID
+        if case .toolAttach(let attach) = request.body {
+            operationRequestID = attach.originalRequestID
+            initialState = DroneToolStreamState(outputLimit: outputLimit, nextSequence: attach.nextSequence, offsets: attach.offsets)
+        } else {
+            operationRequestID = try requireRequestID(request)
+            initialState = DroneToolStreamState(outputLimit: outputLimit)
+        }
+        let operationKey = originalKey ?? request.idempotencyKey ?? ""
         let cancellationKey = Self.makeIdempotencyKey()
         return try await withTaskCancellationHandler {
-            var state = DroneToolStreamState(outputLimit: outputLimit)
+            var state = initialState
             var currentRequest = request
             var reconnectAttempts = 0
             while true {
                 do {
-                    let stream = try await transport.perform(currentRequest)
+                    try Task.checkCancellation()
+                    let client = reconnectAttempts == 0 ? self : try await reconnected()
+                    if reconnectAttempts > 0 {
+                        currentRequest = client.makeRequest(
+                            kind: .toolAttach,
+                            idempotencyKey: Self.makeIdempotencyKey(),
+                            body: .toolAttach(DroneToolAttachBody(
+                                originalRequestID: operationRequestID,
+                                nextSequence: state.nextSequence,
+                                offsets: state.offsets
+                            ))
+                        )
+                    }
+                    let stream = try await client.transport.perform(currentRequest)
                     var iterator = stream.makeAsyncIterator()
                     guard let accepted = try await iterator.next() else {
-                        throw DroneToolClientError.unexpectedResponse
+                        try Task.checkCancellation()
+                        throw DroneProtocolError.disconnected
                     }
-                    try validate(accepted, matches: currentRequest)
+                    try client.validate(accepted, matches: currentRequest)
                     let expectedHeader: DroneMessageKind = currentRequest.kind == .toolAttach
                         ? .toolAttached
                         : .toolAccepted
@@ -257,7 +327,7 @@ struct DroneToolClient: Sendable {
                     }
 
                     while let envelope = try await iterator.next() {
-                        try validate(
+                        try client.validate(
                             envelope,
                             requestID: operationRequestID,
                             idempotencyKey: operationKey
@@ -282,22 +352,15 @@ struct DroneToolClient: Sendable {
                     }
                     throw DroneProtocolError.disconnected
                 } catch let error as DroneProtocolError where error == .disconnected {
-                    guard reconnectAttempts < DroneLimits.maxToolReconnectAttempts else {
+                    try Task.checkCancellation()
+                    guard reconnectAttempts < maxReconnectAttempts else {
                         throw DroneToolClientError.ambiguous(
                             requestID: operationRequestID,
                             idempotencyKey: operationKey
                         )
                     }
                     reconnectAttempts += 1
-                    currentRequest = makeRequest(
-                        kind: .toolAttach,
-                        idempotencyKey: Self.makeIdempotencyKey(),
-                        body: .toolAttach(DroneToolAttachBody(
-                            originalRequestID: operationRequestID,
-                            nextSequence: state.nextSequence,
-                            offsets: state.offsets
-                        ))
-                    )
+
                 }
             }
         } onCancel: {
@@ -362,6 +425,12 @@ private struct DroneToolStreamState {
     private(set) var offsets = DroneToolStreamOffsets()
     private var receivedBytes = 0
     let outputLimit: Int
+
+    init(outputLimit: Int, nextSequence: UInt64 = 0, offsets: DroneToolStreamOffsets = DroneToolStreamOffsets()) {
+        self.outputLimit = outputLimit
+        self.nextSequence = nextSequence
+        self.offsets = offsets
+    }
 
     mutating func append(_ output: DroneToolOutputBody) throws {
         guard output.sequence == nextSequence,

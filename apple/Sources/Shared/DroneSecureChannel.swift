@@ -134,8 +134,6 @@ enum DroneHandshake {
             matchedKey
         )
     }
-
-
 }
 
 struct DroneSecureChannel {

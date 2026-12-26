@@ -407,12 +407,10 @@ final class DroneStore {
         guard case .connected(let peer) = states[id],
               let client = terminalClients[id]
         else { return nil }
-        var effectiveCapabilities = Set(peer.hello.capabilities)
-        effectiveCapabilities.insert("tools.v1")
         return DroneStoreToolTransport(
             droneID: id,
             controllerID: controllerID,
-            capabilities: effectiveCapabilities,
+            capabilities: Set(peer.hello.capabilities),
             client: client
         )
     }
@@ -424,7 +422,13 @@ final class DroneStore {
         return try DroneToolClient(
             transport: transport,
             lease: lease,
-            now: date().timeIntervalSince1970
+            now: date().timeIntervalSince1970,
+            reconnect: { @MainActor [weak self] in
+                guard let self, let current = self.toolTransport(for: id) else {
+                    throw DroneProtocolError.disconnected
+                }
+                return try DroneToolClient(transport: current, lease: lease, now: self.date().timeIntervalSince1970)
+            }
         )
     }
 
