@@ -128,10 +128,6 @@ enum RootPathSource: String, Codable {
     case manual
 }
 
-/// A terminal pane's persisted one-click command. This intentionally lives in
-/// UUID-keyed preferences rather than the versioned SwiftData graph: it is
-/// terminal UI state, and adding it must not force a migration of user notes
-/// and workspaces.
 enum PersistentTerminalSession {
     static var isAvailable: Bool { tmuxExecutablePath() != nil }
 
