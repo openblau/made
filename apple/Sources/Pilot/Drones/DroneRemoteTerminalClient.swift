@@ -39,6 +39,7 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
     private var resizeOperations: [UUID: ResizeOperation] = [:]
     nonisolated let takesPipeInputAhead: Bool
     private var flow = DronePipeFlow()
+    private var pipeAdmissions: Set<UUID> = []
     private var flowWaiters: [CheckedContinuation<Void, Never>] = []
     /// Where each pipe's unanswered pieces start.
     private var unanswered: [UUID: Set<UInt64>] = [:]
@@ -379,21 +380,22 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
         while !flow.allows(data.count), unanswered[id]?.min() != offset, !isClosed { await withCheckedContinuation { flowWaiters.append($0) } }
         let sent = ProcessInfo.processInfo.systemUptime
         let networkAdmission = capabilities.contains("flow.v1")
-        var reserved = true
+        let admission = UUID()
+        pipeAdmissions.insert(admission)
         flow.send(data.count, now: sent)
-        defer { if reserved { flow.lost(data.count) } }
+        defer {
+            if pipeAdmissions.remove(admission) != nil { flow.lost(data.count) }
+        }
         _ = try await request(
             kind: .input, sessionID: DroneSessionID(rawValue: id), body: .input(DroneInputBody(data: data, offset: offset)),
-            submitted: {
-                if networkAdmission && reserved {
-                    reserved = false
-                    self.flow.lost(data.count)
-                    self.wakeSenders()
+            submitted: { client in
+                if networkAdmission, client.pipeAdmissions.remove(admission) != nil {
+                    client.flow.lost(data.count)
+                    client.wakeSenders()
                 }
             }
         )
-        if reserved {
-            reserved = false
+        if pipeAdmissions.remove(admission) != nil {
             flow.answered(data.count, sent: sent, now: ProcessInfo.processInfo.systemUptime)
         }
     }
@@ -472,7 +474,7 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
         body: DroneEnvelope.Body = .empty,
         idempotencyKey: String? = nil,
         timeout: Duration = .seconds(DroneLimits.requestTimeout),
-        submitted: (() -> Void)? = nil
+        submitted: (@Sendable (isolated DroneRemoteTerminalClient) -> Void)? = nil
     ) async throws -> DroneEnvelope {
         guard !isClosed else { throw DroneTransportError.disconnected }
         let requestID = UUID()
@@ -499,7 +501,7 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
                             idempotencyKey: idempotencyKey,
                             body: body
                         ))
-                        submitted?()
+                        submitted?(self)
                     } catch {
                         failRequest(requestID, with: error)
                     }
