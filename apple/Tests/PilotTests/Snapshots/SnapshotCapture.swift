@@ -7,7 +7,7 @@ import Testing
 /// only this test process's fixture window, including occluded regions.
 @MainActor
 enum SnapshotCapture {
-    static func png(_ fixture: NSWindow, scale: Int = 2) async throws -> Data {
+    static func png(_ fixture: NSWindow, scale: Int = 2, includingChildren: Bool = false) async throws -> Data {
         // Ordering an attached sheet independently can interrupt presentation
         // or produce a fully transparent image. Capture its parent instead.
         let window = fixture.sheetParent ?? fixture
@@ -23,7 +23,7 @@ enum SnapshotCapture {
         while true {
             try await Task.sleep(for: .milliseconds(delay))
             do {
-                return try await capture(window, scale: scale)
+                return try await capture(window, scale: scale, includingChildren: includingChildren)
             } catch {
                 try Task.checkCancellation()
                 if delay >= 1_600 {
@@ -39,7 +39,7 @@ enum SnapshotCapture {
         window.orderBack(nil)
     }
 
-    private static func capture(_ window: NSWindow, scale: Int) async throws -> Data {
+    private static func capture(_ window: NSWindow, scale: Int, includingChildren: Bool) async throws -> Data {
         let content = try await SCShareableContent.currentProcess
         guard let target = content.windows.first(where: { $0.windowID == CGWindowID(window.windowNumber) }) else {
             throw SnapshotError.renderFailed("Missing fixture window")
@@ -55,7 +55,7 @@ enum SnapshotCapture {
         config.scalesToFit = true
         config.showsCursor = false
         config.ignoreShadowsSingleWindow = true
-        config.includeChildWindows = window.attachedSheet != nil
+        config.includeChildWindows = includingChildren || window.attachedSheet != nil
         let filter = SCContentFilter(desktopIndependentWindow: target)
         defer { withExtendedLifetime((content, filter, config)) {} }
         let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)

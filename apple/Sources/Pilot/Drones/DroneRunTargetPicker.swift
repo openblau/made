@@ -98,9 +98,11 @@ final class DroneRunTargetPicker: NSViewController, NSSearchFieldDelegate {
     private var updates: Task<Void, Never>?
 
     private let scale = CGFloat(PilotUIZoomController.shared.factor)
-    private var width: CGFloat { 270 * scale }
+    private var width: CGFloat { 280 * scale }
     private var rowHeight: CGFloat { 30 * scale }
-    private static let inset: CGFloat = 8
+    private static let inset: CGFloat = 10
+    /// Space between groups, and around the filter and the line.
+    private static let gap: CGFloat = 10
     private static let maximumListHeight: CGFloat = 440
 
     init(content: @escaping () -> DroneRunTargetList, onPick: @escaping (TerminalRunTarget) -> Void, onAdd: @escaping () -> Void) {
@@ -200,7 +202,8 @@ final class DroneRunTargetPicker: NSViewController, NSSearchFieldDelegate {
         headings = []
         var y: CGFloat = 0
         let headingHeight = 26 * scale
-        for section in list.sections {
+        for (index, section) in list.sections.enumerated() {
+            if index > 0 { y += Self.gap }
             let heading = DroneRunTargetRowView(heading: section.title, symbol: section.symbol)
             heading.frame = NSRect(x: Self.inset, y: y, width: width - 2 * Self.inset, height: headingHeight)
             document.addSubview(heading)
@@ -218,7 +221,6 @@ final class DroneRunTargetPicker: NSViewController, NSSearchFieldDelegate {
                 rowViews.append(view)
                 y += rowHeight
             }
-            y += 4
         }
         layOut(listHeight: list.sections.isEmpty ? rowHeight : y)
         empty.isHidden = !list.sections.isEmpty
@@ -232,13 +234,13 @@ final class DroneRunTargetPicker: NSViewController, NSSearchFieldDelegate {
         let textHeight = ceil(field.intrinsicContentSize.height)
         let textX = inset + DroneRunTargetRowView.textInset * scale - 2
         field.frame = NSRect(x: textX, y: inset + (32 * scale - textHeight) / 2, width: inset + inner - textX - 6, height: textHeight)
-        let top = fieldFrame.frame.maxY + 6
+        let top = fieldFrame.frame.maxY + Self.gap
         let shownHeight = min(listHeight, Self.maximumListHeight * scale)
         scroll.frame = NSRect(x: 0, y: top, width: width, height: shownHeight)
         document.frame = NSRect(x: 0, y: 0, width: width, height: listHeight)
-        empty.frame = NSRect(x: inset, y: top + 6, width: inner, height: rowHeight - 6)
-        line.frame = NSRect(x: inset + 8, y: scroll.frame.maxY + 3, width: inner - 16, height: 1)
-        addRow.frame = NSRect(x: inset, y: line.frame.maxY + 4, width: inner, height: rowHeight)
+        empty.frame = NSRect(x: inset, y: top + 6 * scale, width: inner, height: rowHeight - 6 * scale)
+        line.frame = NSRect(x: inset + 10, y: scroll.frame.maxY + Self.gap, width: inner - 20, height: 1)
+        addRow.frame = NSRect(x: inset, y: line.frame.maxY + Self.gap - 2, width: inner, height: rowHeight)
         let size = NSSize(width: width, height: addRow.frame.maxY + inset)
         view.frame.size = size
         preferredContentSize = size
