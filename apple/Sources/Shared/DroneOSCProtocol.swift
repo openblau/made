@@ -39,12 +39,13 @@ struct DroneOSCInterceptor: Sendable {
     // Keep OSC metadata (including base64-encoded messages) out of replay and captures.
     // Prefix lookahead is bounded to seven bytes and preserves other VT controls verbatim.
     private static let statusPrefix = Array("\u{1b}]7501;".utf8)
-    private var prefixLength = 0
+    private static let resumePrefix = Array("\u{1b}]7577;".utf8)
+    private var pendingPrefix: [UInt8] = []
     private var suppressStatus = false
     private var sawEscape = false
 
     mutating func displayBytes(_ data: Data) -> Data {
-        guard prefixLength != 0 || suppressStatus || data.contains(27) else { return data }
+        guard !pendingPrefix.isEmpty || suppressStatus || data.contains(27) else { return data }
         var output = Data()
         output.reserveCapacity(data.count)
         for byte in data {
@@ -53,21 +54,29 @@ struct DroneOSCInterceptor: Sendable {
                     suppressStatus = false
                 }
                 sawEscape = byte == 27
-            } else if byte == Self.statusPrefix[prefixLength] {
-                prefixLength += 1
-                if prefixLength == Self.statusPrefix.count {
-                    prefixLength = 0; suppressStatus = true; sawEscape = false
+            } else if !pendingPrefix.isEmpty || byte == 27 {
+                pendingPrefix.append(byte)
+                if pendingPrefix == Self.statusPrefix || pendingPrefix == Self.resumePrefix {
+                    pendingPrefix.removeAll(keepingCapacity: true)
+                    suppressStatus = true
+                    sawEscape = false
+                } else if !Self.statusPrefix.starts(with: pendingPrefix) && !Self.resumePrefix.starts(with: pendingPrefix) {
+                    if byte == 27 {
+                        output.append(contentsOf: pendingPrefix.dropLast())
+                        pendingPrefix = [27]
+                    } else {
+                        output.append(contentsOf: pendingPrefix)
+                        pendingPrefix.removeAll(keepingCapacity: true)
+                    }
                 }
             } else {
-                output.append(contentsOf: Self.statusPrefix.prefix(prefixLength))
-                prefixLength = byte == 27 ? 1 : 0
-                if prefixLength == 0 { output.append(byte) }
+                output.append(byte)
             }
         }
         return output
     }
 
-    mutating func consume(_ data: Data, scrub: (String) -> String) -> Int {
+    mutating func consume(_ data: Data, resume: (ArraySlice<UInt8>) -> Void = { _ in }, scrub: (String) -> String) -> Int {
         var replies = 0
         for byte in data {
             switch mode {
@@ -85,7 +94,7 @@ struct DroneOSCInterceptor: Sendable {
             case .discardEscape: mode = byte == 92 ? .text : (byte == 27 ? .discardEscape : .discard)
             case .osc:
                 if byte == 7 {
-                    if !oversized && bytes.count + 3 <= 4096 && finish(scrub: scrub) { replies = min(8, replies + 1) }
+                    if !oversized && bytes.count + 3 <= 4096 && finish(overhead: 3, resume: resume, scrub: scrub) { replies = min(8, replies + 1) }
                     mode = .text
                 } else if byte == 27 {
                     mode = .oscEscape
@@ -98,7 +107,7 @@ struct DroneOSCInterceptor: Sendable {
                 }
             case .oscEscape:
                 if byte == 92 {
-                    if !oversized && bytes.count + 4 <= 4096 && finish(scrub: scrub) { replies = min(8, replies + 1) }
+                    if !oversized && bytes.count + 4 <= 4096 && finish(overhead: 4, resume: resume, scrub: scrub) { replies = min(8, replies + 1) }
                     mode = .text
                 } else { oversized = true; mode = byte == 27 ? .oscEscape : .osc }
             }
@@ -136,7 +145,11 @@ struct DroneOSCInterceptor: Sendable {
         revision &+= 1
     }
 
-    private mutating func finish(scrub: (String) -> String) -> Bool {
+    private mutating func finish(overhead: Int, resume: (ArraySlice<UInt8>) -> Void, scrub: (String) -> String) -> Bool {
+        if bytes.starts(with: "7577;".utf8) {
+            if bytes.count + overhead <= 2048 { resume(bytes.dropFirst(5)) }
+            return false
+        }
         guard let raw = String(bytes: bytes, encoding: .ascii) else { return false }
         if raw == "7501;?" { return true }
         if raw == "133;A" || raw.hasPrefix("133;A;") { processEnded(); return false }

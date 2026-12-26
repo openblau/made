@@ -172,7 +172,7 @@ extension DroneAgentSessionManager {
                                                  startedAt: record.started, deadlineAt: deadline, cursor: .zero, earliestCursor: .zero, outputTruncated: false)
         sessions[record.jobID] = SessionRecord(snapshot: snapshot, controlEnvironment: environment, preserveEscapeSequences: record.preserveEscapes,
                                                finishedAt: state == .running ? nil : now(), scrollback: DroneAgentScrollbackBuffer(maxOutputBytes: outputLimit),
-                                               streamingScrubber: scrubberRegistry?.makeStreamingSession(), quotaReleased: state != .running)
+                                               streamingScrubber: scrubberRegistry?.makeStreamingSession(), resumeSessionID: nil, quotaReleased: state != .running)
         return state
     }
 }
