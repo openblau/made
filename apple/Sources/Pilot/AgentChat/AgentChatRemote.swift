@@ -54,7 +54,7 @@ enum AgentConversationFile {
         switch agent {
         case .claude: ("CLAUDE_CONFIG_DIR", ".claude")
         case .codex: ("CODEX_HOME", ".codex")
-        case .cursor, .kimi, .grok, .gemini: nil
+        case .cursor, .kimi, .grok, .gemini, .opencode: nil
         }
     }
 
@@ -84,7 +84,7 @@ enum AgentConversationFile {
             return parts.count == 5 && parts[0] == "sessions" && parts[1...3].allSatisfy { !$0.isEmpty && $0.allSatisfy(\.isNumber) }
                 && parts[4].hasPrefix("rollout-") && parts[4].hasSuffix("-\(id).jsonl")
                 && parts[4].utf8.count <= 255 && parts[4].dropLast(6).utf8.allSatisfy { $0 == 45 || isValidID(String(UnicodeScalar($0))) }
-        case .cursor, .kimi, .grok, .gemini:
+        case .cursor, .kimi, .grok, .gemini, .opencode:
             return false
         }
     }
