@@ -172,6 +172,7 @@ actor DroneWorkerService {
             workspaces: [workspaceID: workspace],
             stateDirectory: stateDirectory.appendingPathComponent("terminals", isDirectory: true),
             backendMode: DroneTerminalBackendMode.fromEnvironment(),
+            scrubStatusText: { scrubbers.snapshot().scrubber.scrubText($0) },
             releaseDirectory: paths?.current,
             outputTransformFactory: { _ in DroneTerminalSecretScrubberTransform(registry: scrubbers) }
         )
@@ -560,6 +561,7 @@ actor DroneWorkerService {
     func setOnListening(_ handler: @escaping @Sendable (UInt16) -> Void) { onListening = handler }
 
     func start(port: UInt16 = 0, bonjourInstanceID: String, bonjourMetadata: DroneBonjourMetadata = .empty) {
+        configureStatusSinks(terminals, agentSessionManager)
         guard !stopping else { return }
         listenerReady = false; listeningPort = nil
         if eventQueue == nil {
@@ -834,7 +836,9 @@ private extension DroneWorkerService {
                 sessionID, pairingID: pairingID, connectionID: connectionID.rawValue,
                 after: DroneTerminalCursor(sequence: body.afterSequence, offset: body.afterOffset)
             )
-            try await send(DroneEnvelope(kind: envelope.kind == .attach ? .attached : .reconnected, requestID: envelope.requestID, sessionID: sessionID), on: connectionID)
+            let status: DroneEnvelope.Body = negotiatedCapabilities[connectionID]?.contains("status.v1") == true
+                ? .programStatus(try await terminals.statusSnapshot(sessionID, pairingID: pairingID)) : .empty
+            try await send(DroneEnvelope(kind: envelope.kind == .attach ? .attached : .reconnected, requestID: envelope.requestID, sessionID: sessionID, body: status), on: connectionID)
             startOutputPump(connectionID: connectionID, sessionID: sessionID, pairingID: pairingID)
         case .input:
             guard let sessionID = envelope.sessionID, case .input(let body) = envelope.body else { throw DroneProtocolError.malformedMessage }
@@ -1115,7 +1119,10 @@ private extension DroneWorkerService {
             }
             agentSessions[sessionID]?.lostAttachment = nil
             agentSessions[sessionID]?.attachedConnectionID = connectionID
-            try await send(DroneEnvelope(kind: envelope.kind == .attach ? .attached : .reconnected, requestID: envelope.requestID, sessionID: sessionID), on: connectionID)
+            let status = negotiatedCapabilities[connectionID]?.contains("status.v1") == true
+                ? await agentManager.programStatus(jobId: session.jobId, controllerID: pairingID) : nil
+            try await send(DroneEnvelope(kind: envelope.kind == .attach ? .attached : .reconnected, requestID: envelope.requestID,
+                                         sessionID: sessionID, body: status.map(DroneEnvelope.Body.programStatus) ?? .empty), on: connectionID)
             let cursor = DroneTerminalCursor(sequence: body.afterSequence, offset: body.afterOffset)
             agentSessions[sessionID]?.acknowledgedCursor = cursor
             agentSessions[sessionID]?.sentCursor = cursor

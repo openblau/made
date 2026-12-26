@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import Synchronization
 
 extension Notification.Name {
     static let droneTerminalClientDidChange = Notification.Name("droneTerminalClientDidChange")
@@ -144,6 +145,7 @@ enum TerminalSessionInput: Equatable, Sendable {
 struct TerminalSessionRuntime: Sendable {
     let shellPID: pid_t?
     let cursorVisible: Bool
+    var programStatus: DroneProgramStatusSnapshot? = nil
 }
 
 protocol PilotTerminalSession: Sendable {
@@ -192,11 +194,16 @@ extension PilotTerminalSession {
     }
 }
 
+private final class LocalTerminalStatus: Sendable {
+    let snapshot = Mutex<DroneProgramStatusSnapshot?>(nil)
+}
+
 struct LocalTerminalSession: PilotTerminalSession {
     typealias CompanionInput = @MainActor (TerminalSessionInput) async -> Bool
 
     let identity: TerminalSessionIdentity
     let persistentSessionName: String
+    private let status = LocalTerminalStatus()
     private let companionInput: CompanionInput?
     private let workspaceID: UUID?
 
@@ -279,11 +286,18 @@ struct LocalTerminalSession: PilotTerminalSession {
         PersistentTerminalSession.currentDirectory(sessionName: persistentSessionName)
     }
 
-    func runtimeSnapshot() -> TerminalSessionRuntime? {
-        guard let runtime = PersistentTerminalSession.paneRuntime(sessionName: persistentSessionName) else {
-            return nil
+    func recordStatus(_ state: DroneProgramStatus.State?, progress: Int?) {
+        status.snapshot.withLock { previous in
+            let records = state.map { [DroneProgramStatus(id: "", state: $0, progress: progress)] } ?? []
+            previous = DroneProgramStatusSnapshot(revision: (previous?.revision ?? 0) &+ 1, records: records)
         }
-        return TerminalSessionRuntime(shellPID: runtime.shellPID, cursorVisible: runtime.cursorVisible)
+    }
+
+    func runtimeSnapshot() -> TerminalSessionRuntime? {
+        let semantic = status.snapshot.withLock { $0 }
+        let runtime = PersistentTerminalSession.paneRuntime(sessionName: persistentSessionName)
+        guard runtime != nil || semantic != nil else { return nil }
+        return TerminalSessionRuntime(shellPID: runtime?.shellPID, cursorVisible: runtime?.cursorVisible ?? true, programStatus: semantic)
     }
 
     func visibleContents() -> String? {
@@ -305,6 +319,7 @@ struct DroneTerminalSessionReference: Hashable, Sendable {
 
 protocol DroneTerminalClient: AnyObject, Sendable {
     var droneID: UUID { get }
+    func programStatus(for reference: DroneTerminalSessionReference) -> DroneProgramStatusSnapshot?
 
     func createTerminal(
         workingDirectory: String?,
@@ -331,6 +346,8 @@ protocol DroneTerminalClient: AnyObject, Sendable {
 }
 
 extension DroneTerminalClient {
+    func programStatus(for reference: DroneTerminalSessionReference) -> DroneProgramStatusSnapshot? { nil }
+
     func attachTerminal(_ reference: DroneTerminalSessionReference, after cursor: DroneTerminalCursor) async throws {
         try await attachTerminal(reference)
     }
@@ -762,7 +779,9 @@ final class DroneTerminalSession: PilotTerminalSession, @unchecked Sendable {
     }
 
     func runtimeSnapshot() -> TerminalSessionRuntime? {
-        TerminalSessionRuntime(shellPID: nil, cursorVisible: true)
+        guard !lock.withLock({ retired }) else { return nil }
+        let status = (try? reference()).flatMap { client.programStatus(for: $0) }
+        return TerminalSessionRuntime(shellPID: nil, cursorVisible: true, programStatus: status)
     }
 
     func visibleContents() -> String? {

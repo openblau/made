@@ -201,6 +201,7 @@ enum PersistentTerminalSession {
         "start-server", ";", "set-option", "-sq", "terminal-features[99]", "*:hyperlinks", ";",
     ]
     static let sessionOptions = [
+        ";", "set-option", "allow-passthrough", "on",
         ";", "set-option", "status", "off", ";", "set-option", "mouse", "on",
         ";", "set-environment", "-gu", "NO_COLOR", ";", "set-environment", "-u", "NO_COLOR",
         ";", "set-environment", "COLORTERM", "truecolor",

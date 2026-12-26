@@ -1,5 +1,25 @@
 import Foundation
 
+struct DroneSessionID: Codable, Hashable, Sendable {
+    let rawValue: UUID
+
+    init(rawValue: UUID = UUID()) {
+        self.rawValue = rawValue
+    }
+}
+
+struct DroneJobID: Codable, Hashable, Sendable {
+    let rawValue: UUID
+
+    init(rawValue: UUID = UUID()) {
+        self.rawValue = rawValue
+    }
+}
+
+enum DroneWorkspaceIDs {
+    static let `default` = UUID(uuidString: "00000000-0000-0000-0000-000000000001")!
+}
+
 // Message bodies for byte streams, session controls, and in-band tool-lease brokering (`leases.v1`).
 
 struct DroneActivityBody: Codable, Equatable, Sendable {
