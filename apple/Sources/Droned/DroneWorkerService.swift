@@ -68,6 +68,9 @@ actor DroneWorkerService {
         var harvestNotified = false
         var finalized = false
         var finalizationTask: Task<DroneHarvestArtifact?, Never>?
+        var acknowledgedCursor = DroneTerminalCursor.zero
+        var sentCursor = DroneTerminalCursor.zero
+        var lostAttachment: (connection: DroneConnectionID, expires: ContinuousClock.Instant)?
         var attachedConnectionID: DroneConnectionID?
         var monitorTask: Task<Void, Never>?
     }
@@ -665,13 +668,8 @@ private extension DroneWorkerService {
                     try? await grantController(peerID.rawValue, permissions: merged)
                 }
             }
-            if let previous = transport.consumeResumedGeneration(on: id),
-               controllerGrants[peerID.rawValue]?.contains(.terminal) == true {
-                let restored = await terminals.resumeAttachments(
-                    pairingID: peerID.rawValue, previous: previous.rawValue, replacement: id.rawValue
-                )
-                guard pairings[id] == peerID.rawValue, !revokedControllers.contains(peerID.rawValue) else { return }
-                for session in restored { startOutputPump(connectionID: id, sessionID: session, pairingID: peerID.rawValue) }
+            if let previous = transport.consumeResumedGeneration(on: id) {
+                await resumeAttachments(previous: previous, replacement: id, controllerID: peerID.rawValue)
             }
             sendMachineHeartbeat(on: id)
         case .pairingRequired(let request): approvals.pending[request.id] = request
@@ -681,9 +679,10 @@ private extension DroneWorkerService {
             approvals.remove(id: id.rawValue)
             negotiatedCapabilities.removeValue(forKey: id)
             if let pairingID = pairings.removeValue(forKey: id) {
-                outputPumps.cancel(connectionID: id); detachAgentSessions(for: id)
                 let retain = transport.shouldRetainAttachments(for: id)
-                await pipes.disconnect(id.rawValue)
+                outputPumps.cancel(connectionID: id)
+                detachAgentSessions(for: id, retainForResume: retain)
+                await pipes.disconnect(id.rawValue, retainForResume: retain)
                 await terminals.disconnect(pairingID: pairingID, connectionID: id.rawValue, retainForResume: retain)
             }
         case .failed(let id, let failure):
@@ -695,9 +694,10 @@ private extension DroneWorkerService {
             if id == nil && [.disconnected, .invalidRole, .invalidBonjourInstance].contains(failure) { listenerReady = false }
             if failure == .storage { storageHealthy = false }
             if let id, let pairingID = pairings.removeValue(forKey: id) {
-                outputPumps.cancel(connectionID: id); detachAgentSessions(for: id)
                 let retain = transport.shouldRetainAttachments(for: id)
-                await pipes.disconnect(id.rawValue)
+                outputPumps.cancel(connectionID: id)
+                detachAgentSessions(for: id, retainForResume: retain)
+                await pipes.disconnect(id.rawValue, retainForResume: retain)
                 await terminals.disconnect(pairingID: pairingID, connectionID: id.rawValue, retainForResume: retain)
             }
         }
@@ -1069,8 +1069,12 @@ private extension DroneWorkerService {
             if probe.snapshot.state != .running {
                 _ = await finalizeAgentSessionIfNeeded(sessionID: sessionID, terminalState: probe.snapshot.state)
             }
+            agentSessions[sessionID]?.lostAttachment = nil
             agentSessions[sessionID]?.attachedConnectionID = connectionID
             try await send(DroneEnvelope(kind: envelope.kind == .attach ? .attached : .reconnected, requestID: envelope.requestID, sessionID: sessionID), on: connectionID)
+            let cursor = DroneTerminalCursor(sequence: body.afterSequence, offset: body.afterOffset)
+            agentSessions[sessionID]?.acknowledgedCursor = cursor
+            agentSessions[sessionID]?.sentCursor = cursor
             startAgentOutputPump(
                 connectionID: connectionID, sessionID: sessionID, pairingID: pairingID,
                 startSequence: body.afterSequence, startByteOffset: body.afterOffset
@@ -1098,15 +1102,24 @@ private extension DroneWorkerService {
         case .resync:
             outputPumps.cancel(connectionID: connectionID, sessionID: sessionID)
             let snapshot = try await agentManager.snapshot(jobId: session.jobId, controllerID: pairingID)
+            agentSessions[sessionID]?.lostAttachment = nil
             agentSessions[sessionID]?.attachedConnectionID = connectionID
             try await send(DroneEnvelope(kind: .ack, requestID: envelope.requestID, sessionID: sessionID), on: connectionID)
+            let cursor = DroneTerminalCursor(sequence: 0, offset: snapshot.earliestCursor.byteOffset)
+            agentSessions[sessionID]?.acknowledgedCursor = cursor
+            agentSessions[sessionID]?.sentCursor = cursor
             startAgentOutputPump(
                 connectionID: connectionID, sessionID: sessionID, pairingID: pairingID,
                 startSequence: 0, startByteOffset: snapshot.earliestCursor.byteOffset
             )
         case .resize:
             try await send(DroneEnvelope(kind: .ack, requestID: envelope.requestID, sessionID: sessionID), on: connectionID)
-        case .acknowledge: break
+        case .acknowledge:
+            guard session.attachedConnectionID == connectionID, case .attach(let body) = envelope.body,
+                  body.afterSequence >= session.acknowledgedCursor.sequence, body.afterSequence <= session.sentCursor.sequence,
+                  body.afterOffset >= session.acknowledgedCursor.offset, body.afterOffset <= session.sentCursor.offset
+            else { throw DroneTerminalError.invalidCursor }
+            agentSessions[sessionID]?.acknowledgedCursor = DroneTerminalCursor(sequence: body.afterSequence, offset: body.afterOffset)
         default: throw DroneProtocolError.malformedMessage
         }
     }
@@ -1177,6 +1190,9 @@ private extension DroneWorkerService {
                             body: .output(DroneOutputBody(sequence: sequence, offset: chunk.startByteOffset, data: chunk.data, isFinal: chunk.isFinal))
                         ), on: connectionID)
                         sequence += 1
+                        if agentSessions[sessionID]?.attachedConnectionID == connectionID {
+                            agentSessions[sessionID]?.sentCursor = DroneTerminalCursor(sequence: sequence, offset: chunk.nextByteOffset)
+                        }
                     }
                     if chunk.isFinal {
                         if let artifact = await finalizeAgentSessionIfNeeded(sessionID: sessionID, terminalState: readResult.snapshot.state),
@@ -1243,8 +1259,32 @@ private extension DroneWorkerService {
         return artifact
     }
 
-    func detachAgentSessions(for connectionID: DroneConnectionID) {
+    func resumeAttachments(previous: DroneConnectionID, replacement: DroneConnectionID, controllerID: UUID) async {
+        if controllerGrants[controllerID]?.contains(.terminal) == true {
+            await pipes.resumeAttachments(controllerID: controllerID, previous: previous.rawValue, replacement: replacement.rawValue) { [weak self] in
+                try await self?.send($0, on: replacement)
+            }
+            let restored = await terminals.resumeAttachments(pairingID: controllerID, previous: previous.rawValue, replacement: replacement.rawValue)
+            guard pairings[replacement] == controllerID, !revokedControllers.contains(controllerID) else { return }
+            for session in restored { startOutputPump(connectionID: replacement, sessionID: session, pairingID: controllerID) }
+        }
+        guard controllerGrants[controllerID]?.contains(.agent) == true else { return }
+        for (id, session) in agentSessions where session.controllerID == controllerID {
+            let active = session.attachedConnectionID == previous
+            let lost = session.attachedConnectionID == nil && session.lostAttachment?.connection == previous
+                && (session.lostAttachment?.expires ?? .now) > .now
+            guard active || lost else { continue }
+            outputPumps.cancel(connectionID: previous, sessionID: id)
+            agentSessions[id]?.attachedConnectionID = replacement
+            agentSessions[id]?.lostAttachment = nil
+            startAgentOutputPump(connectionID: replacement, sessionID: id, pairingID: controllerID,
+                                 startSequence: session.acknowledgedCursor.sequence, startByteOffset: session.acknowledgedCursor.offset)
+        }
+    }
+
+    func detachAgentSessions(for connectionID: DroneConnectionID, retainForResume: Bool = false) {
         for sessionID in Array(agentSessions.keys) where agentSessions[sessionID]?.attachedConnectionID == connectionID {
+            agentSessions[sessionID]?.lostAttachment = retainForResume ? (connectionID, .now + .seconds(60)) : nil
             agentSessions[sessionID]?.attachedConnectionID = nil
         }
     }

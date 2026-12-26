@@ -41,6 +41,7 @@ actor DronePipeEngine {
         var pendingInputAcks = 0
         var isWriting = false
         var refusesInput = false
+        var lostAttachment: (connection: UUID, expires: ContinuousClock.Instant)?
         var connectionID: UUID?
         var delivery: Task<Void, Never>?
         var expiry: Task<Void, Never>?
@@ -93,6 +94,7 @@ actor DronePipeEngine {
             guard session.buffer.contains(cursor) else { throw DroneTerminalError.outputGap }
             detach(session)
             session.expiry?.cancel()
+            session.lostAttachment = nil
             session.connectionID = connectionID
             acknowledge(cursor, session)
             do { try await reply(.attached) } catch {
@@ -134,8 +136,27 @@ actor DronePipeEngine {
         }
     }
 
-    func disconnect(_ connectionID: UUID) {
-        for session in sessions.values where session.connectionID == connectionID { detach(session) }
+    func disconnect(_ connectionID: UUID, retainForResume: Bool = false) {
+        for session in sessions.values where session.connectionID == connectionID {
+            detach(session)
+            session.lostAttachment = retainForResume ? (connectionID, .now + .seconds(60)) : nil
+        }
+    }
+
+    func resumeAttachments(controllerID: UUID, previous: UUID, replacement: UUID, send: @escaping Send) {
+        for session in sessions.values where session.controllerID == controllerID {
+            let active = session.connectionID == previous
+            let lost = session.connectionID == nil && session.lostAttachment?.connection == previous
+                && (session.lostAttachment?.expires ?? .now) > .now
+            guard active || lost, session.buffer.contains(session.acknowledged) else { continue }
+            session.delivery?.cancel()
+            session.expiry?.cancel()
+            session.lostAttachment = nil
+            session.connectionID = replacement
+            let cursor = session.acknowledged
+            session.delivery = Task { await self.deliver(session, after: cursor, connectionID: replacement, send: send) }
+            session.wake()
+        }
     }
 
     /// Ends every program, or only those a controller may no longer run.
