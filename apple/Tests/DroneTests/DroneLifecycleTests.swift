@@ -213,7 +213,7 @@ final class DroneLifecycleTests: XCTestCase {
         #!/bin/sh
         for arg in "$@"; do
             if [ "$arg" = "display-message" ]; then
-                printf '0||1234|claude\\n'
+                printf '0||1234|124|claude\\n'
                 exit 0
             fi
             if [ "$arg" = "capture-pane" ]; then
@@ -233,6 +233,7 @@ final class DroneLifecycleTests: XCTestCase {
         let target = DroneAgentTmuxTarget(socketName: "test", socketPath: nil, sessionName: "sess")
         let status = try runner.paneStatus(target: target, environment: ["PATH": "/usr/bin:/bin"])
         XCTAssertTrue(status.isRunning)
+        XCTAssertEqual(status.serverPID, 124)
         XCTAssertEqual(status.panePID, 1234)
         let captured = try runner.captureScrollback(
             target: target, environment: ["PATH": "/usr/bin:/bin"],
