@@ -791,7 +791,8 @@ extension PersistentTerminalSession {
     /// A pane restored while collapsed has never mounted Ghostty. Create its
     /// shell only on an explicit run, leaving any surviving session untouched.
     static func prepareForFastCommand(
-        sessionName: String, workingDirectory: String, routing: [String: String] = [:]
+        sessionName: String, workingDirectory: String, routing: [String: String] = [:],
+        onStage: (@MainActor @Sendable (String) -> Void)? = nil
     ) async -> FastCommandPreparation? {
         guard let tmuxPath = tmuxExecutablePath() else { return nil }
         let executable = URL(fileURLWithPath: tmuxPath)
@@ -800,6 +801,7 @@ extension PersistentTerminalSession {
             timeout: .seconds(1), standardOutputLimit: 1024, standardErrorLimit: 4096,
             qualityOfService: .userInitiated
         )
+        await onStage?("probing tmux server")
         if (try? await ProcessRunner.run(probe)) != nil { return .existing }
         guard !Task.isCancelled else { return nil }
         let directory = workingDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -817,7 +819,9 @@ extension PersistentTerminalSession {
             environment: environment, timeout: .seconds(2), standardOutputLimit: 1024, standardErrorLimit: 4096,
             qualityOfService: .userInitiated
         )
+        await onStage?("creating tmux session")
         if (try? await ProcessRunner.run(create)) != nil { return .created }
+        await onStage?("checking tmux creation race")
         // A simultaneous reveal may have won the race to create this session.
         return (try? await ProcessRunner.run(probe)) == nil ? nil : .existing
     }
