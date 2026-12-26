@@ -215,7 +215,7 @@ enum ProtocolBenchmarks {
 
     private static func measurePacketCodec(into recorder: MetricRecorder) throws {
         let key = SymmetricKey(size: .bits256)
-        let baseNonce = deterministicBytes(count: 12)
+        let baseNonce = deterministicBytes(count: 12).withUnsafeBytes { BaseNonce($0) }
         var counter: UInt64 = 1
 
         for (label, size, ops) in [("64b", 64, 500), ("4kb", 4_096, 200), ("64kb", 65_536, 50)] {

@@ -63,6 +63,7 @@ SOURCES=(
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneSecretScrubber.swift"
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneProcessRunner.swift"
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneJobStore.swift"
+  "$APPLE_ROOT/Sources/Drone/JobEngine/DroneJobSidecarIndex.swift"
   "$APPLE_ROOT/Sources/Pilot/ProcessRunner.swift"
   "$APPLE_ROOT/Sources/Pilot/FuzzyMatcher.swift"
   "$APPLE_ROOT/Sources/Pilot/FileFinder.swift"

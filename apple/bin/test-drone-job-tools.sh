@@ -21,6 +21,7 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneJobModels.swift" \
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneWorkspace.swift" \
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneJobStore.swift" \
+  "$APPLE_ROOT/Sources/Drone/JobEngine/DroneJobSidecarIndex.swift" \
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneProcessRunner.swift" \
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneJobEngine.swift" \
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneJobToolEngine.swift" \
@@ -29,6 +30,7 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneWorkspaceSync.swift" \
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneAgentHarnessRegistry.swift" \
   "$APPLE_ROOT/Sources/Drone/JobEngine/DroneHarvestManager.swift" \
+  "$APPLE_ROOT/Sources/Drone/JobEngine/DroneHarvestStreamer.swift" \
   "$APPLE_ROOT/Tests/DroneJobToolProof/main.swift"
 
 "$BUILD_DIR/DroneJobToolProof"

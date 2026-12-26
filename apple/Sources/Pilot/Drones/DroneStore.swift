@@ -13,9 +13,6 @@ final class DroneStore {
         return DroneStore()
     }()
 
-    /// A fixture may reach the singleton from a menu or launcher before its
-    /// window supplies dependencies. Keep that path out of the user's registry,
-    /// Keychain, and Bonjour discovery as well.
     static func isolated() -> DroneStore {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("cockpit-fixture-\(UUID().uuidString)", isDirectory: true)
@@ -76,6 +73,7 @@ final class DroneStore {
     @ObservationIgnored private var harvestInsertionOrder: [String] = []
     @ObservationIgnored private var recoveryTask: Task<Void, Never>?
     @ObservationIgnored private var forgottenDiscoveryIDs: Set<String> = []
+    @ObservationIgnored private let networkMonitor = DroneNetworkMonitor()
     @ObservationIgnored private var isRunning = false
     @ObservationIgnored private var isRegistryReadOnly = false
 
@@ -194,11 +192,18 @@ final class DroneStore {
         supervisors.values.forEach { $0.start() }
         if discovery.isNetworkEnabled {
             discovery.start()
+            networkMonitor.start { [weak self] in
+                guard let self else { return }
+                for (id, supervisor) in self.supervisors where !self.forgettingIDs.contains(id) {
+                    supervisor.networkDidRecover()
+                }
+            }
         }
     }
 
     func stop() {
         isRunning = false
+        networkMonitor.stop()
         recoveryTask?.cancel()
         recoveryTask = nil
         discovery.stop()
@@ -411,12 +416,10 @@ final class DroneStore {
         guard case .connected(let peer) = states[id],
               let client = terminalClients[id]
         else { return nil }
-        var effectiveCapabilities = Set(peer.hello.capabilities)
-        effectiveCapabilities.insert("tools.v1")
         return DroneStoreToolTransport(
             droneID: id,
             controllerID: controllerID,
-            capabilities: effectiveCapabilities,
+            capabilities: Set(peer.hello.capabilities),
             client: client
         )
     }
@@ -428,7 +431,19 @@ final class DroneStore {
         return try DroneToolClient(
             transport: transport,
             lease: lease,
-            now: date().timeIntervalSince1970
+            now: date().timeIntervalSince1970,
+            reconnect: { @MainActor [weak self] request in
+                guard let self, let current = self.toolTransport(for: id) else {
+                    throw DroneProtocolError.disconnected
+                }
+                guard current.capabilities.contains(DroneProtocol.leasesCapability),
+                      let supervisor = self.supervisors[id],
+                      let scope = DroneToolLeaseRegistry.permission(for: request), !scope.isEmpty else {
+                    return try DroneToolClient(transport: current, lease: lease, now: self.date().timeIntervalSince1970)
+                }
+                let grant = try await supervisor.refreshToolLease(lease, scope: scope)
+                return try DroneToolClient(transport: current, lease: grant.lease, ttlSeconds: grant.ttlSeconds)
+            }
         )
     }
 
@@ -464,9 +479,9 @@ final class DroneStore {
             autoEnroll: autoEnroll,
             date: date,
             onUpdate: { [weak self] id in self?.publish(id) },
-            onEnvelope: { [weak self] id, envelope in
-                guard let client = self?.terminalClients[id] else { return }
-                Task { await client.handle(envelope) }
+            envelopeConsumer: { [weak self] id in
+                guard let client = self?.terminalClients[id] else { return nil }
+                return { envelope in await client.handle(envelope) }
             },
             onMachineHeartbeat: { [weak self] id, heartbeat, timestamp in
                 self?.handleMachineHeartbeat(id: id, heartbeat: heartbeat, at: timestamp)

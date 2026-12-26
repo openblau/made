@@ -12,6 +12,12 @@ struct ReplayWindow: Sendable {
     /// Safe upper bound for the dense bitmap (1 Mi counters = 128 KiB).
     static let maxSize: UInt64 = 1 << 20
 
+    enum Mode: Sendable {
+        case monotonicAEAD
+        case wrappingSerial
+    }
+
+    private let mode: Mode
     private let size: UInt64
     private let ringMask: UInt64
     private let isExactRingSize: Bool
@@ -20,7 +26,8 @@ struct ReplayWindow: Sendable {
     private var bits: [UInt64]
     private(set) var retainedCount = 0
 
-    init(size: UInt64 = ReplayWindow.defaultSize) {
+    init(size: UInt64 = ReplayWindow.defaultSize, mode: Mode = .monotonicAEAD) {
+        self.mode = mode
         precondition(size > 0 && size <= ReplayWindow.maxSize)
         self.size = size
         var ringCapacity = 64
@@ -36,11 +43,10 @@ struct ReplayWindow: Sendable {
     /// window state. Callers can reject replayed or too-old packets before
     /// AEAD decryption, then call `accept(_:)` only after authentication passes.
     func canAccept(_ counter: UInt64) -> Bool {
-        guard let high = highest else { return true }
+        guard let high = highest else { return permitsFirst(counter) }
         if counter == high { return false }
 
-        let forwardDistance = counter &- high
-        if forwardDistance < (UInt64.max / 2 + 1) { return true }
+        if isAhead(counter, of: high) { return true }
 
         let age = high &- counter
         if age >= size { return false }
@@ -51,6 +57,7 @@ struct ReplayWindow: Sendable {
     /// (and changes nothing) if it is a replay or below the window.
     mutating func accept(_ counter: UInt64) -> Bool {
         guard let high = highest else {
+            guard permitsFirst(counter) else { return false }
             highest = counter
             setBit(at: Int(counter & ringMask))
             return true
@@ -62,7 +69,7 @@ struct ReplayWindow: Sendable {
         // `counter` is ahead, including UInt64.max -> 0 rollover. A difference
         // of half the sequence space or more is treated as old.
         let forwardDistance = counter &- high
-        if forwardDistance < (UInt64.max / 2 + 1) {
+        if isAhead(counter, of: high) {
             let slot = Int(counter & ringMask)
             if forwardDistance == 1 {
                 if !isExactRingSize {
@@ -108,7 +115,7 @@ struct ReplayWindow: Sendable {
     func contains(_ counter: UInt64) -> Bool {
         guard let high = highest else { return false }
         if counter == high { return true }
-        if counter &- high < (UInt64.max / 2 + 1) { return false }
+        if isAhead(counter, of: high) { return false }
         let age = high &- counter
         return age < size && containsBit(at: Int(counter & ringMask))
     }
@@ -119,6 +126,17 @@ struct ReplayWindow: Sendable {
         retainedCount = 0
         for index in bits.indices {
             bits[index] = 0
+        }
+    }
+
+    private func permitsFirst(_ counter: UInt64) -> Bool {
+        mode == .wrappingSerial || counter <= UInt64.max - size
+    }
+
+    private func isAhead(_ counter: UInt64, of high: UInt64) -> Bool {
+        switch mode {
+        case .monotonicAEAD: counter > high
+        case .wrappingSerial: counter &- high < (UInt64.max / 2 + 1)
         }
     }
 

@@ -28,6 +28,7 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Shared/SecureChannel/ReplayWindow.swift" \
   "$APPLE_ROOT/Sources/Shared/SecureChannel/SecurePairingStore.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneLANTransport.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneLANConnectionState.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneTransportRoute.swift" \
   "$APPLE_ROOT/Tests/DroneReapprovalProof/main.swift"
 
