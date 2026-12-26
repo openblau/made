@@ -317,7 +317,7 @@ enum CommandRouteTools {
       open STDIN, "<", "/dev/null" unless $tty;
       POSIX::dup2(fileno $out_w, 1); POSIX::dup2(fileno($tty ? $out_w : $err_w), 2); POSIX::dup2(fileno $cwd_w, 8);
       for ($out, $out_w, $err, $err_w, $cwd, $cwd_w) { POSIX::close(fileno $_) unless fileno $_ == 8 }
-      if ($tty) { $ENV{TERM} = "xterm-256color"; $ENV{COLORTERM} = "truecolor";
+      if ($tty) { $ENV{TERM} = "xterm-256color"; $ENV{COLORTERM} //= "truecolor";
         exec "/usr/bin/script", "-q", "/dev/null", $shell, "-c", "stty rows $rows cols $cols 2>/dev/null\n$command\ncode=\$?; pwd -P >&8; exit \$code" }
       exec $shell, "-c", $command; exit 127;
     }
