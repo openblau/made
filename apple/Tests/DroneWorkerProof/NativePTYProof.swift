@@ -38,17 +38,23 @@ extension DroneWorkerProof {
 
         let secretToken = "sk-rex09-native-agent-secret-918273"
         let triggerFile = root.appendingPathComponent("native-agent-phase2.go")
+        let statusGo = root.appendingPathComponent("native-status.go")
+        let finishGo = root.appendingPathComponent("native-status-finish.go")
+        let message = Data(secretToken.utf8).base64EncodedString()
         let mockAgent = binDir.appendingPathComponent("claude")
         let script = """
         #!/bin/sh
         printf 'NATIVE_AGENT_P1\\n'
         printf 'SECRET_LEAK=%s\\n' "$ANTHROPIC_API_KEY"
         : > "\(root.appendingPathComponent("p1-ready").path)"
+        while [ ! -f "\(statusGo.path)" ]; do /bin/sleep 0.02; done
+        printf '\\033]7501;state=blocked:app=build:kind=question:msg=\(message)\\007'
         i=0
         while [ ! -f "\(triggerFile.path)" ] && [ "$i" -lt 200 ]; do
             /bin/sleep 0.02
             i=$((i + 1))
         done
+        while [ ! -f "\(finishGo.path)" ]; do /bin/sleep 0.02; done
         printf 'NATIVE_AGENT_P2_DONE\\n'
         exit 0
         """
@@ -143,6 +149,9 @@ extension DroneWorkerProof {
         // detach, trigger Phase 2, reattach at offset, and receive final output + clean exit.
         let outputCollector = NativeOutputCollector()
         observed.onEnvelope = { env in
+            if case .programStatus(let snapshot) = env.body {
+                outputCollector.observeStatus(snapshot, kind: env.kind)
+            }
             if env.kind == .output, case .output(let body) = env.body {
                 outputCollector.append(body)
             }
@@ -188,6 +197,16 @@ extension DroneWorkerProof {
         expect(phase1Text.contains("NATIVE_AGENT_P1"), "native agent phase 1 output missing: \(phase1Text)")
         expect(!phase1Text.contains(secretToken) && !phase1Text.contains("SECRET_LEAK"), "secret leaked in native agent phase 1")
 
+        try Data().write(to: statusGo)
+        for _ in 0..<250 {
+            if outputCollector.blockedReport != nil { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        guard let live = outputCollector.blockedReport, let entry = live.records.first(where: { $0.state == .blocked }) else {
+            throw ProofError.failed("The worker did not publish the agent's OSC status")
+        }
+        expect(entry.kind == .question && entry.message != secretToken, "Status leaked a resolved secret or lost the question kind")
+        expect(!outputCollector.text.contains("7501;"), "OSC status was forwarded into the Pilot display")
         let resumeOffset = outputCollector.nextOffset
         let detachReq = UUID()
         controller.send(DroneEnvelope(kind: .detach, requestID: detachReq, sessionID: agentSessionID), on: connID)
@@ -202,6 +221,13 @@ extension DroneWorkerProof {
             sessionID: agentSessionID,
             body: .attach(DroneAttachBody(afterSequence: outputCollector.chunkCount, afterOffset: resumeOffset))
         ), on: connID)
+        for _ in 0..<250 {
+            if outputCollector.reconnectReport == live { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        expect(outputCollector.reconnectReport == live, "Reconnect lost the blocked status record or revision")
+        try Data().write(to: finishGo)
+
         for _ in 0 ..< 250 {
             if outputCollector.sawFinal { break }
             try await Task.sleep(for: .milliseconds(20))
@@ -232,6 +258,18 @@ private final class NativeOutputCollector: @unchecked Sendable {
     private var nextByteOffset: UInt64 = 0
     private var count: UInt64 = 0
     private var finalSeen = false
+
+    private var liveStatus: DroneProgramStatusSnapshot?
+    private var attachedStatus: DroneProgramStatusSnapshot?
+    var blockedReport: DroneProgramStatusSnapshot? { lock.withLock { liveStatus } }
+    var reconnectReport: DroneProgramStatusSnapshot? { lock.withLock { attachedStatus } }
+
+    func observeStatus(_ status: DroneProgramStatusSnapshot, kind: DroneMessageKind) {
+        guard status.aggregate == .blocked else { return }
+        lock.withLock {
+            if kind == .terminalStatus { liveStatus = status } else if kind == .reconnected { attachedStatus = status }
+        }
+    }
 
     func append(_ body: DroneOutputBody) {
         lock.withLock {

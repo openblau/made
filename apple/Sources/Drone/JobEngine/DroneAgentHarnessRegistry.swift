@@ -975,7 +975,7 @@ struct DroneAgentTmuxRunner: DroneAgentTmuxControlling, Sendable {
         var args = ["-f", "/dev/null"] + target.baseArguments + [
             "start-server", ";", "set-option", "-g", "remain-on-exit", "on", ";",
             "set-option", "-g", "history-limit", String(boundedHistory), ";",
-            "set-option", "-g", "status", "off", ";", "set-option", "-g", "mouse", "on", ";",
+            "set-option", "-g", "allow-passthrough", "on", ";", "set-option", "-g", "status", "off", ";", "set-option", "-g", "mouse", "on", ";",
             "new-session", "-d", "-s", target.sessionName, "-c", escapeTmuxCommandArgument(workingDirectory),
             "-x", String(columns), "-y", String(rows),
             "--", "/usr/bin/env", "--", escapeTmuxCommandArgument(command.executable),
@@ -1212,6 +1212,8 @@ actor DroneAgentSessionManager {
         var snapshot: DroneAgentSessionSnapshot; let controlEnvironment: [String: String]
         let preserveEscapeSequences: Bool; var finishedAt: TimeInterval?
         var scrollback: DroneAgentScrollbackBuffer; let streamingScrubber: DroneActiveStreamingScrubber?
+        var programStatus = DroneOSCInterceptor()
+        var scheduledStatus: Task<Void, Never>?
         var quotaReleased: Bool
         mutating func syncSnapshotFromBuffer() {
             snapshot.cursor = scrollback.cursor; snapshot.earliestCursor = scrollback.earliestCursor
@@ -1225,6 +1227,7 @@ actor DroneAgentSessionManager {
     let outputScrubber: (@Sendable (Data) -> Data)?
     let scrubberRegistry: DroneActiveSecretScrubberRegistry?; let now: @Sendable () -> TimeInterval
     var sessions: [String: SessionRecord] = [:]
+    var statusSink: (@Sendable (String, UUID, DroneProgramStatusSnapshot) async -> Void)?
     var nativeSessions: [String: DroneAgentNativePTYSession] = [:]
     var outputWaiters: [String: [UUID: CheckedContinuation<Void, Never>]] = [:]
     var exitWaiters: [String: [UUID: CheckedContinuation<DroneAgentSessionState?, Never>]] = [:]

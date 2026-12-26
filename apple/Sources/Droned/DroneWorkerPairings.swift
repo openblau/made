@@ -725,6 +725,37 @@ extension DroneWorkerService {
 }
 
 extension DroneWorkerService {
+    func configureStatusSinks(_ terminals: DroneTerminalEngine, _ agentSessionManager: DroneAgentSessionManager?) {
+        Task { [terminals, agentSessionManager, weak self] in
+            await agentSessionManager?.setStatusSink { [weak self] job, pairing, snapshot in
+                await self?.sendAgentStatus(job, pairing: pairing, snapshot: snapshot)
+            }
+            await terminals.setStatusSink { [weak self] session, pairing, rawConnection, snapshot in
+                await self?.sendStatus(session, pairing: pairing, connection: DroneConnectionID(rawValue: rawConnection), snapshot: snapshot)
+            }
+        }
+    }
+
+    func sendAgentStatus(_ job: String, pairing: UUID, snapshot: DroneProgramStatusSnapshot) async {
+        guard let session = agentSessions.values.first(where: { $0.jobId == job && $0.controllerID == pairing }),
+              let connection = session.attachedConnectionID else { return }
+        await sendStatus(session.sessionID, pairing: pairing, connection: connection, snapshot: snapshot)
+    }
+
+    func sendStatus(_ id: DroneSessionID, pairing: UUID, connection: DroneConnectionID, snapshot: DroneProgramStatusSnapshot) async {
+        guard pairings[connection] == pairing, !revokedControllers.contains(pairing) else { return }
+        let permission: DroneControllerPermissions = agentSessions[id] == nil ? .terminal : .agent
+        guard controllerGrants[pairing]?.contains(permission) == true else { return }
+        await eventBus.publish("session.status", target: id.rawValue.uuidString, owner: pairing,
+                               payload: .object(["revision": .integer(Int64(clamping: snapshot.revision)),
+                                                 "state": snapshot.aggregate.map { .string($0.rawValue) } ?? .null,
+                                                 "count": .integer(Int64(snapshot.records.count))]))
+        guard negotiatedCapabilities[connection]?.contains("status.v1") == true else { return }
+        try? await send(DroneEnvelope(kind: .terminalStatus, sessionID: id, body: .programStatus(snapshot)), on: connection)
+    }
+}
+
+extension DroneWorkerService {
     // Reserved for same-UID Unix socket operations. The network admission path
     // rejects this ID, keeping local job handles separate from controller jobs.
     static let localJobOwner = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1))
@@ -996,4 +1027,20 @@ extension DroneWorkerService {
         try await terminals.sendLocal(id, parts: input)
         return .object(["id": .string("term:" + id.rawValue.uuidString.lowercased()), "sent": .bool(true)])
     }
+}
+
+final class DroneAgentJobOwnerRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var owners: [String: UUID] = [:]
+    private static let maxEntries = 256
+
+    func register(jobId: String, controllerID: UUID) {
+        lock.withLock {
+            if owners.count >= Self.maxEntries, owners[jobId] == nil, let first = owners.keys.first { owners.removeValue(forKey: first) }
+            owners[jobId] = controllerID
+        }
+    }
+    func remove(jobId: String) { lock.withLock { _ = owners.removeValue(forKey: jobId) } }
+    func removeAll() { lock.withLock { owners.removeAll() } }
+    func allows(jobId: String, controllerID: UUID) -> Bool { lock.withLock { owners[jobId] == controllerID } }
 }

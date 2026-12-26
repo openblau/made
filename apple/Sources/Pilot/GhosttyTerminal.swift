@@ -129,10 +129,18 @@ class GhosttyMetalView: NSView, CALayerDelegate {
 
         // Direct O(1) surface callbacks avoid global NotificationCenter broadcasts on
         // every 60-120 Hz terminal render frame.
+        let localSession = rendersRemote ? nil : pane.terminalSession as? LocalTerminalSession
         GhosttyRuntime.shared.registerSurface(
             UInt(bitPattern: surface),
             handlers: GhosttyRuntime.SurfaceHandlers(
                 isRemoteUntrusted: rendersRemote,
+                onProgramStatus: { [weak self] state, progress in
+                    Self.dispatchToMain {
+                        guard let self, self.surface != nil, let localSession,
+                              self.pane.terminalSession.identity == localSession.identity else { return }
+                        localSession.recordStatus(state, progress: progress)
+                    }
+                },
                 onNeedsDisplay: { [weak self] in Self.dispatchToMain { self?.needsDisplay = true } },
                 onWorkingDirectoryDidChange: { [weak self] pwd in
                     Self.dispatchToMain {
