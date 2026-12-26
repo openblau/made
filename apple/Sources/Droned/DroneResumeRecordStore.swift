@@ -34,6 +34,9 @@ final class DroneResumeRecordStore: @unchecked Sendable {
         let pairing: UUID
         let owner: DroneResumeOwner
     }
+    private let inboxLock = NSLock()
+    private var pending: [OwnerKey: @Sendable () -> Void] = [:]
+    private let pendingLimit = 256
     private var observedOwners = Set<OwnerKey>()
     private var missingSince: [OwnerKey: ContinuousClock.Instant] = [:]
     private var sweep: DispatchSourceTimer?
@@ -82,9 +85,31 @@ final class DroneResumeRecordStore: @unchecked Sendable {
 
     func submit(_ decision: DroneOSC7577Decision, session: DroneSessionID, pairing: UUID, leader: Int32, context: DroneResumeLaunchContext,
                 scrub: @escaping @Sendable (String) -> String, onFailure: @escaping @Sendable () -> Void) {
-        queue.async { [self] in
+        let owner: DroneResumeOwner
+        switch decision {
+        case .ignored: return
+        case .clear(let value), .rejected(let value), .command(let value, _, _): owner = value
+        }
+        let key = OwnerKey(session: session, pairing: pairing, owner: owner)
+        let work: @Sendable () -> Void = { [self] in
             do { try apply(decision, session: session, pairing: pairing, leader: leader, context: context, scrub: scrub, onFailure: onFailure) } catch { onFailure() }
         }
+        let admitted = inboxLock.withLock {
+            if pending[key] != nil {
+                pending[key] = work
+                return true
+            }
+            guard pending.count < pendingLimit else { return false }
+            pending[key] = work
+            queue.async { [self] in
+                let latest = inboxLock.withLock { pending.removeValue(forKey: key) }
+                latest?()
+            }
+            return true
+        }
+        // Apply backpressure only when every pending report belongs to a different owner.
+        // Dropping a clear here could leave a superseded command eligible for restoration.
+        if !admitted { queue.sync(execute: work) }
     }
 
     private func apply(_ decision: DroneOSC7577Decision, session: DroneSessionID, pairing: UUID, leader: Int32, context: DroneResumeLaunchContext,

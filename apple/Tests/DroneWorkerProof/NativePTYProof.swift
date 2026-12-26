@@ -334,7 +334,7 @@ extension DroneWorkerProof {
         exec /usr/bin/touch "$1"
         """
         try DroneFileSystem.writeAtomically(Data(script.utf8), to: executable, mode: 0o700)
-        let program = executable.resolvingSymlinksInPath().path
+        guard let program = DroneResumePolicy.canonical(executable.path) else { throw ProofError.failed("missing fixture executable") }
         let receipt = DroneResumeBootstrap(workspace: workspace.path, directory: workspace.path, configuration: config,
             reported: ["resume-fixture", "resumed-once"], assessment: .init(reason: nil, programPath: program, arguments: ["resumed-once"]))
         var env = try receipt.stage(in: root, shell: "/bin/zsh")
