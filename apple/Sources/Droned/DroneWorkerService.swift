@@ -107,6 +107,7 @@ actor DroneWorkerService {
             resolvedPairingStore = pairingStore ?? DronePairingStore(role: .worker)
             resolvedTransport = transport ?? DroneLANTransport(role: .worker)
         }
+        resolvedTransport.permitsControllerKey = { DevicePolicy.load(.drone).allows($0.base64EncodedString(), in: "allowed_controller_keys") }
         resolvedTransport.requiresTailnet = { DevicePolicy.load(.drone).requirements.contains("require_tailnet_only") }
         resolvedTransport.permitsEnrollment = { DevicePolicy.load(.drone).allows("allow_auto_enroll") }
         self.transport = resolvedTransport
@@ -1486,20 +1487,4 @@ private struct DroneTerminalSecretScrubberTransform: DroneTerminalOutputTransfor
     func refreshPolicy() -> Data { streaming.refreshPolicy() }
     func transformResyncSnapshot(_ data: Data) -> Data { streaming.scrubResyncSnapshot(data) }
     func finish() -> Data { streaming.finish() }
-}
-
-final class DroneAgentJobOwnerRegistry: @unchecked Sendable {
-    private let lock = NSLock()
-    private var owners: [String: UUID] = [:]
-    private static let maxEntries = 256
-
-    func register(jobId: String, controllerID: UUID) {
-        lock.withLock {
-            if owners.count >= Self.maxEntries, owners[jobId] == nil, let first = owners.keys.first { owners.removeValue(forKey: first) }
-            owners[jobId] = controllerID
-        }
-    }
-    func remove(jobId: String) { lock.withLock { _ = owners.removeValue(forKey: jobId) } }
-    func removeAll() { lock.withLock { owners.removeAll() } }
-    func allows(jobId: String, controllerID: UUID) -> Bool { lock.withLock { owners[jobId] == controllerID } }
 }
