@@ -46,9 +46,31 @@ struct DroneProgramResumeVerifier: Sendable {
         let digest = Array(hash.finalize())
         guard timingsafe_bcmp(digest, tag, digest.count) == 0 else { return .ignored }
 
+        var pid: Int32?
+        var timestamp: Int64?
+        var remaining = signed
+        while !remaining.isEmpty {
+            let end = remaining.firstIndex(of: 58) ?? remaining.endIndex
+            let pair = remaining[..<end]
+            if pair.starts(with: "pid=".utf8) {
+                guard pid == nil, let value = Self.positiveInteger(pair.dropFirst(4), as: Int32.self) else { return .ignored }
+                pid = value
+            } else if pair.starts(with: "time=".utf8) {
+                guard timestamp == nil, let value = Self.positiveInteger(pair.dropFirst(5), as: Int64.self) else { return .ignored }
+                timestamp = value
+            } else if pair.starts(with: "mac=".utf8) { return .ignored }
+            remaining = end == remaining.endIndex ? remaining[end...] : remaining[remaining.index(after: end)...]
+        }
+        guard let pid, let timestamp, now >= 60, now <= Int64.max - 60, ((now - 60)...(now + 60)).contains(timestamp),
+              let owner = ownerForPID(pid), owner.pid == pid, timestamp >= (clocks[owner] ?? 0) else { return .ignored }
+        if clocks[owner] == nil, clocks.count >= 4096 {
+            clocks = clocks.filter { $0.value >= now - 60 }
+            guard clocks.count < 4096 else { return .ignored }
+        }
+        // A rejected authenticated report retires its predecessor, including the predecessor's timestamp.
+        clocks[owner] = timestamp
         var fields: [String: String] = [:]
         var malformed = false
-        var ambiguousOwner = false
         for pair in signed.split(separator: 58, omittingEmptySubsequences: false) {
             guard let equals = pair.firstIndex(of: 61) else { malformed = true; continue }
             let key = pair[..<equals]
@@ -57,20 +79,11 @@ struct DroneProgramResumeVerifier: Sendable {
             let name = String(decoding: key, as: UTF8.self)
             if fields[name] != nil {
                 malformed = true
-                if name == "pid" || name == "time" { ambiguousOwner = true }
                 continue
             }
             if name == "mac" || !value.allSatisfy(Self.valueByte) { malformed = true }
             fields[name] = String(decoding: value, as: UTF8.self)
         }
-        guard !ambiguousOwner, let pid = Self.positiveInteger(fields["pid"], as: Int32.self),
-              let timestamp = Self.positiveInteger(fields["time"], as: Int64.self),
-              now >= 60, now <= Int64.max - 60, ((now - 60)...(now + 60)).contains(timestamp),
-              let owner = ownerForPID(pid), owner.pid == pid,
-              timestamp >= (clocks[owner] ?? 0) else { return .ignored }
-        // Bound the clocks independently of saved records, including cleared ones.
-        clocks = clocks.filter { $0.value >= now - 60 }
-        guard clocks[owner] != nil || clocks.count < 4096 else { return .ignored }
         guard !malformed else { return .rejected(owner) }
         if let need = fields["need"], !need.split(separator: ",", omittingEmptySubsequences: false).allSatisfy({ Self.keys.contains(String($0)) }) {
             return .rejected(owner)
@@ -82,7 +95,6 @@ struct DroneProgramResumeVerifier: Sendable {
         }
         if let clear = fields["clear"] {
             guard clear == "1", fields["argv"] == nil else { return .rejected(owner) }
-            clocks[owner] = timestamp
             return .clear(owner)
         }
         guard let raw = fields["argv"] else { return .rejected(owner) }
@@ -91,14 +103,20 @@ struct DroneProgramResumeVerifier: Sendable {
         let argv = parts.compactMap { Self.decode(String($0)) }
         guard argv.count == parts.count, let executable = argv.first, !executable.isEmpty,
               executable.hasPrefix("/") || (!executable.hasPrefix("-") && !executable.contains("/") && !executable.contains("\\")) else { return .rejected(owner) }
-        clocks[owner] = timestamp
         return .command(owner, argv: argv, cwd: cwd)
     }
 
-    private static func positiveInteger<T: FixedWidthInteger>(_ value: String?, as: T.Type) -> T? {
-        guard let value, let first = value.utf8.first, (49...57).contains(first),
-              value.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
-        return T(value)
+    private static func positiveInteger<T: FixedWidthInteger>(_ bytes: ArraySlice<UInt8>, as: T.Type) -> T? {
+        guard let first = bytes.first, (49...57).contains(first) else { return nil }
+        var result: T = 0
+        for byte in bytes {
+            guard (48...57).contains(byte) else { return nil }
+            let (scaled, scaleOverflow) = result.multipliedReportingOverflow(by: 10)
+            let (next, sumOverflow) = scaled.addingReportingOverflow(T(byte - 48))
+            guard !scaleOverflow, !sumOverflow else { return nil }
+            result = next
+        }
+        return result
     }
 
     private static func valueByte(_ byte: UInt8) -> Bool {

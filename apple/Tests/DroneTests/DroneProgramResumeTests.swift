@@ -24,8 +24,13 @@ final class DroneProgramResumeTests: XCTestCase {
         let malformed = report("pid=77:time=\(now):argv=YQ=:cwd=Lw==")
         XCTAssertEqual(verifier.inspect(malformed[...], now: now) { _ in nil }, .ignored)
         XCTAssertEqual(verifier.inspect(malformed[...], now: now) { _ in self.owner }, .rejected(owner))
+        let misplaced = report("pid=77:time=\(now + 1):mac=unexpected:clear=1")
+        XCTAssertEqual(verifier.inspect(misplaced[...], now: now) { _ in self.owner }, .ignored)
         let clear = report("pid=77:time=\(now):clear=1")
         XCTAssertEqual(verifier.inspect(clear[...], now: now) { _ in self.owner }, .clear(owner))
+        let newerMalformed = report("pid=77:time=\(now + 1):argv=!")
+        XCTAssertEqual(verifier.inspect(newerMalformed[...], now: now) { _ in self.owner }, .rejected(owner))
+        XCTAssertEqual(verifier.inspect(report(normal)[...], now: now) { _ in self.owner }, .ignored)
     }
 
     func testPolicyReconstructsOnlyAllowedArgumentsAndStripsDroppedValues() throws {
