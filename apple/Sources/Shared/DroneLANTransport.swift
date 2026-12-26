@@ -284,9 +284,9 @@ final class DroneLANTransport: @unchecked Sendable {
     private func submit(_ reservation: DroneSendReservation, state: ConnectionState) {
         let envelope = reservation.envelope
         let charge = envelope.creditCharge
-        let stream = envelope.sessionID?.rawValue ?? envelope.requestID
+        let stream = envelope.schedulingStream
         let followsPending = stream != nil && state.waitingSends.contains {
-            ($0.envelope.sessionID?.rawValue ?? $0.envelope.requestID) == stream
+            $0.envelope.schedulingStream == stream
         }
         if charge == nil && (!followsPending || envelope.kind == .windowUpdate) {
             sendLocked(envelope, state: state)
@@ -309,7 +309,7 @@ final class DroneLANTransport: @unchecked Sendable {
         for reservation in state.waitingSends {
             guard let charge = reservation.envelope.creditCharge else {
                 if reservation.isComplete { continue }
-                if let stream = reservation.envelope.sessionID?.rawValue ?? reservation.envelope.requestID, blocked.contains(stream) {
+                if let stream = reservation.envelope.schedulingStream, blocked.contains(stream) {
                     waiting.append(reservation)
                 } else {
                     sendLocked(reservation.envelope, state: state)
