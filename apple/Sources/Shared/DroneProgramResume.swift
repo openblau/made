@@ -157,12 +157,13 @@ struct DroneResumeLaunchContext: Sendable {
 
 struct DroneProgramResumeHooks: Sendable {
     let owner: @Sendable (Int32, Int32) -> DroneResumeOwner?
-    let tokenChanged: @Sendable (DroneSessionID, String?) -> Void
+    let tokenChanged: @Sendable (UUID, String?) -> Void
     let retire: @Sendable (DroneSessionID, UUID) async throws -> Void
     let report: @Sendable (DroneOSC7577Decision, DroneSessionID, UUID, Int32, DroneResumeLaunchContext) -> Void
 }
 
 final class DronePTYProgramResume: Sendable {
+    private let scrubberID = UUID()
     let session: DroneSessionID
     let hooks: DroneProgramResumeHooks
     let context: DroneResumeLaunchContext
@@ -170,7 +171,7 @@ final class DronePTYProgramResume: Sendable {
         self.session = session
         self.hooks = hooks
         self.context = context
-        hooks.tokenChanged(session, token)
+        hooks.tokenChanged(scrubberID, token)
     }
-    deinit { hooks.tokenChanged(session, nil) }
+    deinit { hooks.tokenChanged(scrubberID, nil) }
 }

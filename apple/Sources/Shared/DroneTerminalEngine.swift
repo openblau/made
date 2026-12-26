@@ -273,11 +273,8 @@ actor DroneTerminalEngine: DroneTerminalServicing {
             recovered: false,
             outputTap: outputTapFactory?(sessionID)
         )
-        if backendMode == .rawPTY, localLaunch == nil, let resumeHooks, let verifier = DroneProgramResumeVerifier() {
-            session.resumeVerifier = verifier
-            session.resumeRegistration = DronePTYProgramResume(session: sessionID, token: verifier.token, hooks: resumeHooks,
-                                                           context: .init(workspace: directory.path, searchPath: environment["PATH"] ?? ""))
-            environment["OSC7577_TOKEN"] = verifier.token
+        if localLaunch == nil, let resume = prepareResume(sessionID, directory: directory, environment: &environment) {
+            (session.resumeVerifier, session.resumeRegistration) = resume
         }
         sessions[sessionID] = session
         creates.append(CreateRecord(
@@ -1118,6 +1115,15 @@ private extension DroneTerminalEngine {
         scheduleDebouncedPersist()
     }
 
+    private func prepareResume(_ id: DroneSessionID, directory: URL, environment: inout [String: String])
+        -> (DroneProgramResumeVerifier, DronePTYProgramResume)? {
+        guard backendMode == .rawPTY, let resumeHooks, let verifier = DroneProgramResumeVerifier() else { return nil }
+        let registration = DronePTYProgramResume(session: id, token: verifier.token, hooks: resumeHooks,
+            context: .init(workspace: directory.path, searchPath: environment["PATH"] ?? ""))
+        environment["OSC7577_TOKEN"] = verifier.token
+        return (verifier, registration)
+    }
+
     private func startPTYIfNeeded(for session: Session, isRecovery: Bool) async throws {
         guard !session.isSimulated, session.pty == nil else { return }
         guard !session.record.exited, session.record.closedAt == nil else {
@@ -1126,11 +1132,13 @@ private extension DroneTerminalEngine {
         guard let directory = workspaces[session.record.workspaceID],
               FileManager.default.fileExists(atPath: directory.path)
         else { throw DroneTerminalError.unauthorized }
+        var environment = terminalEnvironment(requested: session.record.environment)
+        let resume = prepareResume(session.record.sessionID, directory: directory, environment: &environment)
         let spec = DroneTerminalSessionLaunchSpec(
             sessionID: session.record.sessionID,
             tmuxName: session.record.tmuxName,
             workingDirectory: directory.path,
-            environment: terminalEnvironment(requested: session.record.environment),
+            environment: environment,
             columns: session.record.columns,
             rows: session.record.rows
         )
@@ -1143,6 +1151,7 @@ private extension DroneTerminalEngine {
                 throw DroneTerminalError.invalidState
             }
             if session.pty == nil {
+                if let resume { (session.resumeVerifier, session.resumeRegistration) = resume }
                 attachPTY(pty, to: session)
             } else {
                 pty.close()

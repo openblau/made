@@ -47,8 +47,8 @@ final class DroneResumeRecordStore: @unchecked Sendable {
     }
 
     func hooks(scrubbers: DroneActiveSecretScrubberRegistry, audit: (@Sendable (String) -> Void)?) -> DroneProgramResumeHooks {
-        DroneProgramResumeHooks(owner: DroneResumeOwner.resolve, tokenChanged: { session, token in
-            let key = "resume-" + session.rawValue.uuidString
+        DroneProgramResumeHooks(owner: DroneResumeOwner.resolve, tokenChanged: { registration, token in
+            let key = "resume-" + registration.uuidString
             if let token {
                 scrubbers.register(DroneSecretScrubber(secretValues: [token]), for: key)
             } else { scrubbers.remove(for: key) }
