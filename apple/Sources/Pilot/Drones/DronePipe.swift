@@ -352,8 +352,9 @@ extension DronePipe {
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask {
                 while let data = await bridge.readInput() { try await self.write(data) }
-                if await self.client?.supportsHalfClose == true { try await self.finishInput() }
-                else if !waitsForRemote { await self.close() }
+                if await self.client?.supportsHalfClose == true {
+                    try await self.finishInput()
+                } else if !waitsForRemote { await self.close() }
             }
             group.addTask {
                 defer { bridge.close() }
