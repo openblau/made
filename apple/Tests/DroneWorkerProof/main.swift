@@ -1077,14 +1077,6 @@ extension DroneWorkerProof {
         return Set(names.filter { $0.hasSuffix(".json") && !$0.hasPrefix(".") })
     }
 
-    private static func expectProcessStopped(_ pid: Int32) async throws {
-        for _ in 0..<120 {
-            if kill(pid, 0) == -1 && errno == ESRCH { return }
-            try await Task.sleep(for: .milliseconds(25))
-        }
-        throw ProofError.failed("owned process survived cancellation/shutdown")
-    }
-
     static func connectController(service: DroneWorkerService, port: UInt16) async throws -> ProofController {
         let identity = DroneIdentityStore(role: .controller, storage: ProofPairingStorage())
         let controllerID = try identity.loadOrCreatePeerID().rawValue

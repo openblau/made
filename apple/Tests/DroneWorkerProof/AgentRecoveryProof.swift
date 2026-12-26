@@ -1,6 +1,14 @@
 import Foundation
 
 extension DroneWorkerProof {
+    static func expectProcessStopped(_ pid: Int32) async throws {
+        for _ in 0..<120 {
+            if kill(pid, 0) == -1 && errno == ESRCH { return }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        throw ProofError.failed("owned process survived cancellation/shutdown")
+    }
+
     static func verifyAgentRecovery(in root: URL, workspace: URL) async throws {
         let state = root.appendingPathComponent("recovery-fixture")
         let catalog = try DroneAgentRecoveryCatalog(directory: state)
