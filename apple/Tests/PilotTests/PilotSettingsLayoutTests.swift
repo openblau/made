@@ -100,7 +100,10 @@ struct PilotSettingsLayoutTests {
         defer { window.orderOut(nil); window.close() }
         controller.view.layoutSubtreeIfNeeded()
         let groups = descendants(controller.view).compactMap { $0 as? NativeSettingsGroupView }
-        #expect(groups.count == 4, "About, Setup, Identity & Keys, Chromium")
+        #expect(groups.count == 5, "About, Closing terminals, Setup, Identity & Keys, Chromium")
+        let labels = descendants(controller.view).compactMap { ($0 as? NSTextField)?.stringValue }
+        #expect(labels.contains("Confirm before closing"))
+        #expect(labels.contains("Reopen closed tabs for"))
         let icons = descendants(controller.view).compactMap { $0 as? NativeSettingsIconView }
         #expect(icons.count >= 12)
         #expect(icons.allSatisfy { $0.image != nil && $0.contentTintColor == .controlAccentColor })
