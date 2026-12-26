@@ -522,7 +522,7 @@ final class SecureChannelTests: XCTestCase {
     /// refused to send. Keys are now installed only in `.handshake`, so the
     /// early msg1 is ignored and the next retry completes the channel.
     @MainActor
-    func testHandshakeDuringHolePunchingDoesNotStrandResponder() async throws {
+    func testResponderAcceptsFirstHandshakeAfterSocketReadiness() async throws {
         let initiatorStatic = Curve25519.KeyAgreement.PrivateKey()
         let responderStatic = Curve25519.KeyAgreement.PrivateKey()
         let responderPort = SecureChannelCore.randomEphemeralPort()
@@ -568,11 +568,8 @@ final class SecureChannelTests: XCTestCase {
         defer { responder.disconnect() }
         responder.connect()
 
-        // The first hole-punch byte proves the responder's socket and receive
-        // loop are live while it is still in its 750 ms hole-punch window.
         try await waitUntil("responder hole-punch byte") { !peer.datagrams.isEmpty }
-        let stateWhenMsg1Sent = responder.state
-        XCTAssertEqual(stateWhenMsg1Sent, .holePunching)
+        XCTAssertEqual(responder.state, .handshake)
 
         let (initiator, msg1) = try NoiseIK.Initiator.start(
             staticKey: initiatorStatic,
@@ -582,13 +579,7 @@ final class SecureChannelTests: XCTestCase {
         msg1Packet.append(msg1)
         peer.send(msg1Packet)
 
-        try await waitUntil("responder leaves hole punching") {
-            responder.state != .holePunching
-        }
-
-        // The initiator's retry timer re-sends the identical msg1 packet.
-        peer.send(msg1Packet)
-        try await waitUntil("responder connects on the retried msg1") {
+        try await waitUntil("responder connects on the first msg1") {
             responder.state == .connected
         }
 
@@ -603,7 +594,7 @@ final class SecureChannelTests: XCTestCase {
             peer.datagrams
                 .compactMap { try? PacketCodec.parse($0) }
                 .first { $0.type == .handshake },
-            "responder must answer the retried msg1 with msg2"
+            "responder must answer the first msg1 with msg2"
         )
         let initiatorKeys = try initiator.receive(reply.ciphertextAndTag).keys
 
