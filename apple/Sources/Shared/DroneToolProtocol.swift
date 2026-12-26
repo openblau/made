@@ -632,7 +632,7 @@ struct DroneThroughputBenchmarkResult: Codable, Equatable, Sendable {
 }
 
 enum DroneBenchmarkConstants {
-    static let defaultTotalBytes = 64 * 1_024 * 1_024
+    static let defaultTotalBytes = 16 * 1_024 * 1_024
     static let defaultChunkBytes = 512 * 1_024
     static let maxTotalBytes = 64 * 1_024 * 1_024
     static let maxChunkBytes = 512 * 1_024

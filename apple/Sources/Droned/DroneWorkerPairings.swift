@@ -387,7 +387,7 @@ extension DroneWorkerService {
             guard controllerGrants[controller]?.contains(required) == true else { throw DroneProtocolError.disconnected }
         }
         try envelope.validate()
-        transport.send(envelope, on: connectionID)
+        try await transport.sendWhenWritable(envelope, on: connectionID)
     }
 
     static func toolPermission(for envelope: DroneEnvelope) -> DroneControllerPermissions? {
