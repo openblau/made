@@ -72,7 +72,8 @@ actor DronePipeEngine {
     private let configuration: Configuration
     private var sessions: [DroneSessionID: Session] = [:]
 
-    var activeCount: Int { sessions.values.count { !$0.outputFinished } }
+    private var running: Set<DroneSessionID> = []
+    var activeCount: Int { running.count }
 
     private let admit: @Sendable (DroneSessionID, String?) throws -> Void
     private let release: @Sendable (DroneSessionID) -> Void
@@ -188,9 +189,14 @@ actor DronePipeEngine {
         try admit(id, workspace)
         var committed = false
         defer { if !committed { release(id) } }
+        let process = try DronePipeProcess(command: command, directory: directory) { [weak self, release] in
+            release(id)
+            Task { await self?.didReap(id) }
+        }
+        running.insert(id)
         let session = Session(
             id: id, workspace: workspace, controllerID: controllerID, key: key, command: command,
-            process: try DronePipeProcess(command: command, directory: directory), configuration: configuration
+            process: process, configuration: configuration
         )
         sessions[session.id] = session
         committed = true
@@ -198,6 +204,8 @@ actor DronePipeEngine {
         Task { await self.collect(session) }
         return session.id
     }
+
+    private func didReap(_ id: DroneSessionID) { running.remove(id) }
 
     /// Reads the program's output for as long as the controller keeps up.
     private func collect(_ session: Session) async {
@@ -207,7 +215,6 @@ actor DronePipeEngine {
             while sessions[session.id] === session, isFull(session) { await wait(session) }
         }
         session.outputFinished = true
-        release(session.id)
         try? session.buffer.append(data: Data(), isFinal: true)
         session.wake()
     }
@@ -308,7 +315,7 @@ actor DronePipeEngine {
     }
 
     private func close(_ session: Session) {
-        if sessions.removeValue(forKey: session.id) != nil, !session.outputFinished { release(session.id) }
+        sessions.removeValue(forKey: session.id)
         session.delivery?.cancel()
         session.expiry?.cancel()
         session.process.close()
@@ -331,7 +338,7 @@ final class DronePipeProcess: @unchecked Sendable {
     private var closing = false
     private var reaped = false
 
-    init(command: String, directory: URL) throws {
+    init(command: String, directory: URL, onExit: @escaping @Sendable () -> Void) throws {
         var stdin: [Int32] = [-1, -1]
         var stdout: [Int32] = [-1, -1]
         guard Darwin.pipe(&stdin) == 0 else { throw DroneTerminalError.processFailed }
@@ -383,7 +390,10 @@ final class DronePipeProcess: @unchecked Sendable {
         pid = child
         input = stdin[1]
         output = stdout[0]
-        DroneProcessWorkerPool.io.submit { [self] in reap() }
+        DroneProcessWorkerPool.io.submit { [self] in
+            reap()
+            onExit()
+        }
     }
 
     /// The next output, or nil once the program is done with stdout.
