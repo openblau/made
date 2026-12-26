@@ -116,7 +116,7 @@ struct PilotSettingsLayoutTests {
         let headers = descendants(page).compactMap { $0 as? NSTextField }
             .filter { $0.font?.fontDescriptor.symbolicTraits.contains(.bold) == true }
             .map(\.stringValue)
-        #expect(headers == ["About", "Setup", "Identity & Keys", "Chromium"])
+        #expect(headers == ["About", "Closing terminals", "Setup", "Identity & Keys", "Chromium"])
     }
 
     @Test("General settings toggles Sparkle automatic update checks")
