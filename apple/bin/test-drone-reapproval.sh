@@ -10,6 +10,7 @@ xcrun swiftc \
   -swift-version 6 \
   -module-name DroneReapprovalProof \
   -o "$BUILD_DIR/DroneReapprovalProof" \
+  "$APPLE_ROOT/Sources/DroneSupport/DroneEnvironmentPolicy.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneProtocol.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneSessionMessages.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneToolProtocol.swift" \
@@ -26,6 +27,7 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Shared/SecureChannel/ReplayWindow.swift" \
   "$APPLE_ROOT/Sources/Shared/SecureChannel/SecurePairingStore.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneLANTransport.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneTransportRoute.swift" \
   "$APPLE_ROOT/Tests/DroneReapprovalProof/main.swift"
 
 "$BUILD_DIR/DroneReapprovalProof"

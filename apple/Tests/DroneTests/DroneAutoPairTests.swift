@@ -322,6 +322,253 @@ struct DroneAutoPairTests {
         #expect(failure == .timedOut)
     }
 
+    @Test func enrollmentV2TokenEnforcesExpiryHostBindingHKDFDerivationAndSingleUseLedger() throws {
+        let root = try makeTempDir("enroll-v2")
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let controllerID = DronePeerID()
+        let controllerKey = Curve25519.KeyAgreement.PrivateKey()
+        let fleetMasterKey = DronePairingAnnouncement.randomBytes(DroneFleetEnrollment.enrollmentKeyLength)
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let futureExpiry = now.addingTimeInterval(900)
+        let pastExpiry = now.addingTimeInterval(-60)
+
+        let boundA = try DroneFleetEnrollment.encodeV2Token(
+            controllerID: controllerID,
+            controllerPublicKey: controllerKey.publicKey,
+            fleetMasterKey: fleetMasterKey,
+            expiresAt: futureExpiry,
+            hostBinding: "Mini-Build-01.local."
+        )
+        let boundB = try DroneFleetEnrollment.encodeV2Token(
+            controllerID: controllerID,
+            controllerPublicKey: controllerKey.publicKey,
+            fleetMasterKey: fleetMasterKey,
+            expiresAt: futureExpiry,
+            hostBinding: "Mini-Build-02.local"
+        )
+        #expect(boundA.token.hasPrefix(DroneFleetEnrollment.tokenV2Prefix))
+        #expect(boundA.derivedEnrollmentKey != fleetMasterKey)
+        #expect(boundA.derivedEnrollmentKey != boundB.derivedEnrollmentKey)
+        #expect(boundA.hostBindingHash != boundB.hostBindingHash)
+
+        // Shared decoder succeeds on matching host (case-insensitive, trailing-dot normalized).
+        let decodedShared = try DroneFleetEnrollment.decodeToken(
+            boundA.token,
+            now: now,
+            expectedHostBindings: ["mini-build-01.local"]
+        )
+        #expect(decodedShared.version == 2)
+        #expect(decodedShared.controllerID == controllerID)
+        #expect(decodedShared.controllerPublicKey == controllerKey.publicKey.rawRepresentation)
+        #expect(decodedShared.enrollmentKey == boundA.derivedEnrollmentKey)
+        #expect(decodedShared.tokenID != nil)
+        #expect(decodedShared.hostBindingHash == boundA.hostBindingHash)
+
+        // Wrong host binding fails closed.
+        #expect(throws: DronePairingError.invalidAnnouncement) {
+            _ = try DroneFleetEnrollment.decodeV2Token(
+                boundA.token,
+                now: now,
+                expectedHostBindings: ["other-mac.local"]
+            )
+        }
+
+        // Expired v2 token fails closed in both Shared and DroneSupport parsers.
+        let expired = try DroneFleetEnrollment.encodeV2Token(
+            controllerID: controllerID,
+            controllerPublicKey: controllerKey.publicKey,
+            fleetMasterKey: fleetMasterKey,
+            expiresAt: pastExpiry
+        )
+        #expect(throws: DronePairingError.invalidAnnouncement) {
+            _ = try DroneFleetEnrollment.decodeV2Token(expired.token, now: now)
+        }
+        #expect(throws: DroneWorkerError.invalidArguments) {
+            _ = try DroneTrustedControllerParser.parseEnrollmentToken(
+                expired.token,
+                permissions: ["terminal", "jobs"],
+                now: now
+            )
+        }
+
+        // Single-use ledger persists mode 0600, rejects replay, and fails closed on host mismatch.
+        let store = DroneTrustedControllerStore(
+            fileURL: root.appendingPathComponent("config/trusted-controllers.json")
+        )
+        #expect(throws: DroneWorkerError.invalidArguments) {
+            _ = try store.enroll(
+                boundA.token,
+                permissions: ["terminal", "jobs"],
+                hostBindings: ["wrong-host.local"],
+                now: now
+            )
+        }
+        #expect(throws: DroneWorkerError.invalidArguments) {
+            _ = try store.enroll(
+                boundA.token,
+                permissions: ["terminal", "jobs"],
+                hostBindings: nil,
+                now: now
+            )
+        }
+        let enrolled = try store.enroll(
+            boundA.token,
+            permissions: ["terminal", "jobs"],
+            hostBindings: ["mini-build-01.local"],
+            now: now
+        )
+        #expect(enrolled.controllerID == controllerID.rawValue)
+        #expect(enrolled.enrollmentKeyData == boundA.derivedEnrollmentKey)
+        #expect(enrolled.enrollmentTokenID == decodedShared.tokenID)
+        #expect(DroneFileSystem.hasMode(store.fileURL, mode: 0o600))
+        #expect(DroneFileSystem.hasMode(store.consumedTokensFileURL, mode: 0o600))
+
+        // Replaying the same single-use v2 token fails closed.
+        #expect(throws: DroneWorkerError.invalidArguments) {
+            _ = try store.enroll(
+                boundA.token,
+                permissions: ["terminal", "jobs"],
+                hostBindings: ["mini-build-01.local"],
+                now: now.addingTimeInterval(5)
+            )
+        }
+
+        // After expiry, garbage collection removes expired ledger entries when a new token is consumed.
+        let afterExpiry = futureExpiry.addingTimeInterval(10)
+        let fresh = try DroneFleetEnrollment.encodeV2Token(
+            controllerID: controllerID,
+            controllerPublicKey: controllerKey.publicKey,
+            fleetMasterKey: fleetMasterKey,
+            expiresAt: afterExpiry.addingTimeInterval(600)
+        )
+        _ = try store.enroll(
+            fresh.token,
+            permissions: ["terminal", "jobs"],
+            hostBindings: ["mini-build-01.local"],
+            now: afterExpiry
+        )
+        let ledger = DroneConsumedEnrollmentTokenStore(fileURL: store.consumedTokensFileURL)
+        let activeEntries = try ledger.activeEntries(now: afterExpiry)
+        #expect(activeEntries.count == 1)
+        #expect(activeEntries.first?.tokenID != decodedShared.tokenID)
+    }
+
+    @Test func autoEnrollNeverSilentlyOverwritesExistingVerifiedPinWithoutRotationProof() async throws {
+        let controllerStorage = InMemoryPairingStorage()
+        let controllerIdentity = DroneIdentityStore(role: .controller, storage: controllerStorage)
+        let controllerPairings = DronePairingStore(role: .controller, storage: controllerStorage)
+        let controllerKey = try controllerIdentity.loadOrCreate()
+        let controllerID = try controllerIdentity.loadOrCreatePeerID()
+        let enrollmentKey = try DroneFleetEnrollmentKeyStore(storage: controllerStorage).loadOrCreate()
+
+        // Pair legitimately with Worker 1 so `controllerPairings` has a verified pin.
+        let worker1Storage = InMemoryPairingStorage()
+        let worker1Identity = DroneIdentityStore(role: .worker, storage: worker1Storage)
+        let worker1Key = try worker1Identity.loadOrCreate()
+        let workerPeer = DronePeerID()
+        try controllerPairings.approve(worker1Key.publicKey, for: workerPeer, replacing: nil)
+
+        // Worker 2 holds the compromised fleet enrollment key but a DIFFERENT static key and NO rotation proof.
+        let rogueWorkerStorage = InMemoryPairingStorage()
+        let rogueWorkerIdentity = DroneIdentityStore(role: .worker, storage: rogueWorkerStorage)
+        let rogueWorkerPairings = DronePairingStore(role: .worker, storage: rogueWorkerStorage)
+        let trusted = [DroneTrustedPeerPolicy(
+            controllerID: controllerID,
+            publicKey: controllerKey.publicKey,
+            enrollmentKey: enrollmentKey
+        )]
+        let rogueWorker = DroneLANTransport(
+            role: .worker,
+            identityStore: rogueWorkerIdentity,
+            pairingStore: rogueWorkerPairings,
+            trustedControllers: trusted
+        )
+        let controller = DroneLANTransport(
+            role: .controller,
+            identityStore: controllerIdentity,
+            pairingStore: controllerPairings
+        )
+        let rogueEvents = EventRecorder()
+        let controllerEvents = EventRecorder()
+        rogueWorker.onEvent = { rogueEvents.record($0) }
+        controller.onEvent = { controllerEvents.record($0) }
+        defer {
+            controller.stop()
+            rogueWorker.stop()
+        }
+
+        rogueWorker.startListening()
+        let roguePort = try await waitForValue { rogueEvents.listeningPort }
+        controller.autoEnroll(
+            peerID: workerPeer,
+            host: "127.0.0.1",
+            port: roguePort,
+            enrollmentKey: enrollmentKey
+        )
+        let failure = try await waitForValue { controllerEvents.lastFailure }
+        #expect(failure == .identityMismatch)
+        #expect(controllerEvents.connectedCount == 0)
+        // Existing verified pin MUST remain untouched.
+        #expect(try controllerPairings.pinnedKey(for: workerPeer)?.rawRepresentation == worker1Key.publicKey.rawRepresentation)
+
+        // Now Worker 1 legitimately rotates its static key and presents a BLAUDRONEPAIR3 rotation proof
+        // derived from `worker1Key` (proving possession of the prior static private key).
+        let rotatedWorkerStorage = InMemoryPairingStorage()
+        let rotatedWorkerIdentity = DroneIdentityStore(role: .worker, storage: rotatedWorkerStorage)
+        let rotatedWorkerPairings = DronePairingStore(role: .worker, storage: rotatedWorkerStorage)
+        let rotatedWorkerKey = try rotatedWorkerIdentity.loadOrCreate()
+        let rotatedWorker = DroneLANTransport(
+            role: .worker,
+            identityStore: rotatedWorkerIdentity,
+            pairingStore: rotatedWorkerPairings,
+            trustedControllers: trusted,
+            priorLocalKey: worker1Key
+        )
+        let rotatedEvents = EventRecorder()
+        rotatedWorker.onEvent = { rotatedEvents.record($0) }
+        defer { rotatedWorker.stop() }
+        rotatedWorker.startListening()
+        let rotatedPort = try await waitForValue { rotatedEvents.listeningPort }
+
+        controller.autoEnroll(
+            peerID: workerPeer,
+            host: "127.0.0.1",
+            port: rotatedPort,
+            enrollmentKey: enrollmentKey
+        )
+        let connectedID = try await waitForValue { controllerEvents.lastConnectedID }
+        #expect(controller.consumeVerifiedKeyRotation(for: connectedID))
+        #expect(try controllerPairings.pinnedKey(for: workerPeer)?.rawRepresentation == rotatedWorkerKey.publicKey.rawRepresentation)
+    }
+
+    @Test func trustedControllerStoreConcurrentFlockUpsertsNeverLoseEntries() async throws {
+        let root = try makeTempDir("trusted-flock")
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fileURL = root.appendingPathComponent("config/trusted-controllers.json")
+        let store = DroneTrustedControllerStore(fileURL: fileURL)
+
+        let records = (0 ..< 16).map { _ in
+            DroneTrustedControllerRecord(
+                controllerID: UUID(),
+                publicKeyBase64: Curve25519.KeyAgreement.PrivateKey().publicKey.rawRepresentation.base64EncodedString(),
+                permissions: ["terminal", "jobs"]
+            )
+        }
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for record in records {
+                group.addTask {
+                    _ = try store.upsert(record)
+                }
+            }
+            try await group.waitForAll()
+        }
+        let loaded = try store.load()
+        #expect(loaded.count == records.count)
+        #expect(Set(loaded.map(\.controllerID)) == Set(records.map(\.controllerID)))
+        #expect(DroneFileSystem.hasMode(fileURL, mode: 0o600))
+    }
+
     private func makeTempDir(_ name: String) throws -> URL {
         let dir = FileManager.default.temporaryDirectory
             .appendingPathComponent("drone-autopair-\(name)-\(UUID().uuidString)", isDirectory: true)

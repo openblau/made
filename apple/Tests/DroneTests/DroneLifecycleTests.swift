@@ -57,11 +57,159 @@ final class DroneLifecycleTests: XCTestCase {
         XCTAssertEqual(plist["KeepAlive"] as? [String: Bool], ["SuccessfulExit": false])
         XCTAssertEqual(plist["ThrottleInterval"] as? Int, 5)
         XCTAssertEqual(plist["ExitTimeOut"] as? Int, 10)
+        XCTAssertEqual(plist["ProcessType"] as? String, "Standard")
         XCTAssertEqual(plist["StandardOutPath"] as? String, "/dev/null")
-        XCTAssertEqual(plist["StandardErrorPath"] as? String, "/dev/null")
+        XCTAssertEqual(plist["StandardErrorPath"] as? String, DroneLaunchAgent.crashLogURL(paths: paths).path)
         XCTAssertFalse(plist.keys.contains("AbandonProcessGroup"))
         XCTAssertFalse(plist.keys.contains("UserName"))
         XCTAssertEqual(paths.daemonEnvironment["BLAU_DRONE_ROOT"], paths.root.path)
+    }
+
+    func testLaunchAgentCrashLogIsBoundedPrivateAndRejectsSymlinks() throws {
+        let paths = makePaths()
+        try paths.prepareWorkerDirectories()
+        let crashLog = DroneLaunchAgent.crashLogURL(paths: paths)
+        let oversized = Data(repeating: 0x58, count: paths.logLimit * 4)
+        try oversized.write(to: crashLog)
+        try DroneFileSystem.setMode(0o644, for: crashLog)
+        DroneLaunchAgent.prepareCrashLog(paths: paths)
+        XCTAssertTrue(DroneFileSystem.hasMode(crashLog, mode: 0o600))
+        let bounded = try Data(contentsOf: crashLog)
+        XCTAssertLessThanOrEqual(bounded.count, paths.logLimit)
+
+        // Symlink at crash log path must not overwrite outside target.
+        let outside = temporaryRoot.appendingPathComponent("outside-crash.txt")
+        try Data("do-not-touch".utf8).write(to: outside)
+        try FileManager.default.removeItem(at: crashLog)
+        XCTAssertEqual(symlink(outside.path, crashLog.path), 0)
+        DroneLaunchAgent.prepareCrashLog(paths: paths)
+        XCTAssertEqual(try Data(contentsOf: outside), Data("do-not-touch".utf8))
+    }
+
+    func testDroneProcessRunUsesTerminationHandlerAndEnforcesTimeout() throws {
+        let fastStart = ContinuousClock.now
+        let status = try DroneProcess.run(
+            executable: URL(fileURLWithPath: "/usr/bin/true"), arguments: [], timeout: 5
+        )
+        XCTAssertEqual(status, 0)
+        XCTAssertLessThan(fastStart.duration(to: .now), .seconds(2))
+
+        XCTAssertThrowsError(try DroneProcess.run(
+            executable: URL(fileURLWithPath: "/bin/sleep"), arguments: ["10"], timeout: 0.08
+        )) { error in
+            XCTAssertEqual(error as? DroneWorkerError, .processTimedOut)
+        }
+    }
+
+    func testUnifiedToolAndJobLimitsMatchAndTCCDisclaimApplies() {
+        let limits = DroneJobEngineLimits()
+        XCTAssertEqual(limits.maximumProcessTimeoutMilliseconds, Int(DroneLimits.maxToolTimeout * 1_000))
+        XCTAssertEqual(limits.maximumProcessOutputBytes, DroneLimits.maxToolOperationBytes)
+        XCTAssertEqual(limits.maximumProcessArguments, DroneLimits.maxToolArguments)
+        XCTAssertEqual(limits.maximumArgumentBytes, DroneLimits.maxToolArgumentBytes)
+        XCTAssertEqual(limits.maximumTotalArgumentBytes, DroneLimits.maxToolArgumentsBytes)
+        XCTAssertEqual(limits.maximumDiffPaths, DroneLimits.maxToolDiffPaths)
+        XCTAssertEqual(limits.maximumDiffContextLines, DroneLimits.maxToolDiffContextLines)
+        var attrs: posix_spawnattr_t?
+        XCTAssertEqual(posix_spawnattr_init(&attrs), 0)
+        defer { posix_spawnattr_destroy(&attrs) }
+        XCTAssertTrue(DroneProcessSpawnSecurity.isTCCDisclaimAvailable)
+        XCTAssertTrue(DroneProcessSpawnSecurity.applyTCCDisclaim(to: &attrs))
+    }
+
+    func testAgentSessionManagerOffloadsTmuxAndPreventsReentrantScrollbackOverwrite() async throws {
+        let binDir = temporaryRoot.appendingPathComponent("bin", isDirectory: true)
+        let workDir = temporaryRoot.appendingPathComponent("work", isDirectory: true)
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: workDir, withIntermediateDirectories: true)
+        let stubBin = binDir.appendingPathComponent("claude")
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: stubBin)
+        try DroneFileSystem.setMode(0o700, for: stubBin)
+
+        let tmux = GatedOffPoolTmuxStub()
+        let registry = try DroneAgentHarnessRegistry(searchPaths: [binDir.path])
+        let manager = try DroneAgentSessionManager(
+            registry: registry, quotaGate: try DroneAgentQuotaGate(), tmux: tmux
+        )
+        let controllerID = UUID()
+        let grant = DroneAgentGrantContext(controllerID: controllerID, grantedPermissions: .agent, expiresAt: nil)
+        let request = DroneAgentLaunchRequest(
+            jobId: "reentrant-job", workspaceId: "ws-reentrant", workingDirectory: workDir,
+            harnessName: "claude-code", templateVariables: ["prompt": "check"]
+        )
+        _ = try await manager.launch(request, grant: grant)
+        try await manager.sendInput(Data("ping\n".utf8), jobId: "reentrant-job", controllerID: controllerID, grant: grant)
+
+        // Start two concurrent refreshes while captureScrollback is gated.
+        let firstRefresh = Task {
+            try await manager.refreshAndReadScrollback(
+                jobId: "reentrant-job", controllerID: controllerID, grant: grant, afterByteOffset: 0
+            )
+        }
+        let secondRefresh = Task {
+            try await manager.refreshAndReadScrollback(
+                jobId: "reentrant-job", controllerID: controllerID, grant: grant, afterByteOffset: 0
+            )
+        }
+        XCTAssertTrue(tmux.waitForCaptureEntered(timeout: 3))
+        try await Task.sleep(for: .milliseconds(25))
+        // Cancel while refresh is suspended off the actor; cancel captures final output and transitions to `.cancelled`.
+        let cancelled = try await manager.cancel(jobId: "reentrant-job", controllerID: controllerID)
+        XCTAssertEqual(cancelled.state, .cancelled)
+        tmux.releaseCapture()
+
+        let read1 = try await firstRefresh.value
+        let read2 = try await secondRefresh.value
+        let finalSnapshot = try await manager.snapshot(jobId: "reentrant-job", controllerID: controllerID)
+        XCTAssertEqual(finalSnapshot.state, .cancelled)
+        XCTAssertEqual(read1.snapshot.state, .cancelled)
+        XCTAssertEqual(read2.snapshot.state, .cancelled)
+        // Concurrent refreshes must coalesce (1 refresh capture + 1 cancel capture = 2), and stale capture
+        // bytes must never overwrite the final cancelled scrollback.
+        XCTAssertEqual(tmux.captureCalls, 2)
+        XCTAssertEqual(String(decoding: read1.chunk.data, as: UTF8.self), "final-cancelled-output\n")
+        XCTAssertEqual(String(decoding: read2.chunk.data, as: UTF8.self), "final-cancelled-output\n")
+        XCTAssertTrue(tmux.allCallsRanOnWorkerPool, "Observed threads: \(tmux.observedThreadNames)")
+    }
+
+    func testAgentTmuxRunnerEventDrivenKqueueHandlesOutputAndTimeout() throws {
+        let fakeTmux = temporaryRoot.appendingPathComponent("fake-tmux")
+        let script = """
+        #!/bin/sh
+        for arg in "$@"; do
+            if [ "$arg" = "display-message" ]; then
+                printf '0||1234|claude\\n'
+                exit 0
+            fi
+            if [ "$arg" = "capture-pane" ]; then
+                printf 'line-1\\nline-2\\n'
+                exit 0
+            fi
+            if [ "$arg" = "send-keys" ]; then
+                exec /bin/sleep 5
+            fi
+        done
+        exit 0
+        """
+        try Data(script.utf8).write(to: fakeTmux)
+        try DroneFileSystem.setMode(0o700, for: fakeTmux)
+
+        let runner = try DroneAgentTmuxRunner(executable: fakeTmux.path, controlTimeoutSeconds: 1)
+        let target = DroneAgentTmuxTarget(socketName: "test", socketPath: nil, sessionName: "sess")
+        let status = try runner.paneStatus(target: target, environment: ["PATH": "/usr/bin:/bin"])
+        XCTAssertTrue(status.isRunning)
+        XCTAssertEqual(status.panePID, 1234)
+        let captured = try runner.captureScrollback(
+            target: target, environment: ["PATH": "/usr/bin:/bin"],
+            preserveEscapeSequences: false, outputLimit: 4_096
+        )
+        XCTAssertEqual(String(decoding: captured, as: UTF8.self), "line-1\nline-2\n")
+
+        let timeoutStart = ContinuousClock.now
+        XCTAssertThrowsError(try runner.interrupt(target: target, environment: ["PATH": "/usr/bin:/bin"])) { error in
+            XCTAssertEqual(error as? DroneAgentHarnessError, .tmuxLaunchFailed(status: -SIGTERM))
+        }
+        XCTAssertLessThan(timeoutStart.duration(to: .now), .seconds(3))
     }
 
     func testLogsRotateWithTwoBoundedPrivateGenerations() throws {
@@ -395,6 +543,51 @@ final class DroneLifecycleTests: XCTestCase {
         XCTAssertNil(DroneMachineIdentity.sanitizeDisplayName(" \n\t "))
     }
 
+    func testPOSIXPrivateFileReadsRejectSymlinksWorldReadableAndOversizedFiles() throws {
+        let privateDir = temporaryRoot.appendingPathComponent("posix-private", isDirectory: true)
+        try DroneFileSystem.ensurePrivateDirectory(privateDir)
+        let secretFile = privateDir.appendingPathComponent("secret.json")
+        let payload = Data("{\"ok\":true}".utf8)
+        try DroneFileSystem.writeAtomically(payload, to: secretFile, mode: 0o600)
+        XCTAssertTrue(DroneFileSystem.hasMode(secretFile, mode: 0o600))
+        XCTAssertEqual(try DroneFileSystem.readPrivateRegularFile(at: secretFile, maxBytes: 1_024), payload)
+
+        // Ensure no leftover temporary files remain after atomic rename.
+        let entries = try FileManager.default.contentsOfDirectory(atPath: privateDir.path)
+        XCTAssertEqual(entries, ["secret.json"])
+
+        // World-readable file is rejected fail-closed.
+        try DroneFileSystem.setMode(0o644, for: secretFile)
+        XCTAssertThrowsError(try DroneFileSystem.readPrivateRegularFile(at: secretFile, maxBytes: 1_024)) {
+            XCTAssertEqual($0 as? DroneWorkerError, .unsafeFile)
+        }
+        try DroneFileSystem.setMode(0o600, for: secretFile)
+
+        // Over-budget file is rejected fail-closed.
+        XCTAssertThrowsError(try DroneFileSystem.readPrivateRegularFile(at: secretFile, maxBytes: 4)) {
+            XCTAssertEqual($0 as? DroneWorkerError, .unsafeFile)
+        }
+
+        // Symlink fails atomically via O_NOFOLLOW.
+        let symlinkURL = privateDir.appendingPathComponent("link.json")
+        XCTAssertEqual(symlink(secretFile.path, symlinkURL.path), 0)
+        XCTAssertThrowsError(try DroneFileSystem.readPrivateRegularFile(at: symlinkURL, maxBytes: 1_024)) {
+            XCTAssertEqual($0 as? DroneWorkerError, .unsafeFile)
+        }
+
+        // Absent file returns nil.
+        XCTAssertNil(try DroneFileSystem.readPrivateRegularFile(
+            at: privateDir.appendingPathComponent("missing.json"),
+            maxBytes: 1_024
+        ))
+
+        // Advisory flock creates private 0600 lockfile and returns closure result.
+        let lockURL = privateDir.appendingPathComponent(".store.lock")
+        let lockedValue = try DroneFileSystem.withFileLock(at: lockURL, exclusive: true) { 42 }
+        XCTAssertEqual(lockedValue, 42)
+        XCTAssertTrue(DroneFileSystem.hasMode(lockURL, mode: 0o600))
+    }
+
     private func makePaths() -> DronePaths {
         DronePaths(environment: [
             "BLAU_DRONE_ROOT": temporaryRoot.appendingPathComponent("worker", isDirectory: true).path,
@@ -625,4 +818,59 @@ private final class FakeLaunchd: DroneLaunchdManaging {
         if failStop { throw DroneWorkerError.operationFailed }
         isLoaded = false
     }
+}
+
+private final class GatedOffPoolTmuxStub: DroneAgentTmuxControlling, @unchecked Sendable {
+    private let lock = NSLock()
+    private let captureEntered = DispatchSemaphore(value: 0)
+    private let captureGate = DispatchSemaphore(value: 0)
+    private var threadNames: [String] = []
+    private var captures = 0
+
+    var captureCalls: Int { lock.withLock { captures } }
+    var observedThreadNames: [String] { lock.withLock { threadNames } }
+    var allCallsRanOnWorkerPool: Bool {
+        lock.withLock {
+            !threadNames.isEmpty && threadNames.allSatisfy { $0.hasPrefix("app.blau.drone.io-worker-") }
+        }
+    }
+
+    func waitForCaptureEntered(timeout: TimeInterval) -> Bool {
+        captureEntered.wait(timeout: .now() + timeout) == .success
+    }
+
+    func releaseCapture() { captureGate.signal() }
+
+    private func recordThread() {
+        let name = Thread.current.name ?? ""
+        lock.withLock { threadNames.append(name) }
+    }
+
+    func launchDetached(
+        target: DroneAgentTmuxTarget, command: DroneResolvedAgentCommand, workingDirectory: String,
+        columns: UInt16, rows: UInt16, environment: [String: String], historyLimit: Int
+    ) throws { recordThread() }
+
+    func paneStatus(target: DroneAgentTmuxTarget, environment: [String: String]) throws -> DroneAgentTmuxPaneStatus {
+        recordThread()
+        return DroneAgentTmuxPaneStatus(isRunning: true, exitCode: nil, panePID: 4242, currentCommand: "claude")
+    }
+
+    func captureScrollback(
+        target: DroneAgentTmuxTarget, environment: [String: String],
+        preserveEscapeSequences: Bool, outputLimit: Int
+    ) throws -> Data {
+        recordThread()
+        let isFirst = lock.withLock { captures += 1; return captures == 1 }
+        if isFirst {
+            captureEntered.signal()
+            _ = captureGate.wait(timeout: .now() + 5)
+            return Data("stale-post-cancel-output\n".utf8)
+        }
+        return Data("final-cancelled-output\n".utf8)
+    }
+
+    func sendInput(_ data: Data, target: DroneAgentTmuxTarget, environment: [String: String]) throws { recordThread() }
+    func interrupt(target: DroneAgentTmuxTarget, environment: [String: String]) throws { recordThread() }
+    func terminate(target: DroneAgentTmuxTarget, environment: [String: String]) throws { recordThread() }
 }

@@ -162,6 +162,63 @@ enum DroneToolProof {
             try registry.authorize(request, controllerID: controllerID, now: 100)
             throw ProofError.failed("revoked lease accepted")
         } catch DroneProtocolError.unauthorized {}
+
+        // Partial stripPermissions narrows remaining permissions, revokes empty leases,
+        // and revokes >900s leases when `.agent` is stripped.
+        let multiLease = try registry.issue(
+            controllerID: controllerID, workspaceID: workspaceID,
+            permissions: [.files, .jobs], lifetime: 300, now: 100
+        )
+        let agentLongLease = try registry.issue(
+            controllerID: controllerID, workspaceID: workspaceID,
+            permissions: [.jobs, .agent], lifetime: 1_800, now: 100
+        )
+        let strippedAgent = registry.stripPermissions(.agent, for: controllerID, now: 100)
+        expect(strippedAgent.revokedLeaseIDs.contains(agentLongLease.id), "stripped long agent lease survived")
+        expect(!strippedAgent.revokedLeaseIDs.contains(multiLease.id), "unrelated lease was revoked")
+        let strippedJobs = registry.stripPermissions(.jobs, for: controllerID, now: 100)
+        expect(strippedJobs.narrowedLeaseIDs.contains(multiLease.id), "multi-permission lease was not narrowed")
+        let readAfterStrip = DroneEnvelope(
+            kind: .toolRead, requestID: UUID(), lease: multiLease,
+            idempotencyKey: UUID().uuidString,
+            body: .toolRead(DroneToolReadRequest(path: "fixture", maxBytes: 1))
+        )
+        try registry.authorize(readAfterStrip, controllerID: controllerID, now: 100)
+        let runAfterStrip = DroneEnvelope(
+            kind: .toolRun, requestID: UUID(), lease: multiLease,
+            idempotencyKey: UUID().uuidString,
+            body: .toolRun(DroneToolProcessRequest(executable: "swift"))
+        )
+        do {
+            try registry.authorize(runAfterStrip, controllerID: controllerID, now: 100)
+            throw ProofError.failed("stripped jobs permission still authorized toolRun")
+        } catch DroneProtocolError.unauthorized {}
+
+        // Replacing an owned lease works at the 16-lease per-controller cap, while foreign replacement fails.
+        let otherController = UUID()
+        let otherLease = try registry.issue(
+            controllerID: otherController, workspaceID: workspaceID,
+            permissions: .files, lifetime: 30, now: 100
+        )
+        do {
+            _ = try registry.issue(
+                controllerID: controllerID, workspaceID: workspaceID,
+                permissions: .files, lifetime: 30, now: 100, replacing: otherLease.id
+            )
+            throw ProofError.failed("foreign replaceLeaseID accepted")
+        } catch DroneProtocolError.unauthorized {}
+        expect(!registry.revoke(leaseID: otherLease.id, controllerID: controllerID), "foreign revoke succeeded")
+        expect(registry.revoke(leaseID: otherLease.id, controllerID: otherController), "owner revoke failed")
+
+        // Relative `ttlSeconds` protects DroneToolClient against Pilot/Drone wall-clock skew.
+        let skewedEngine = DroneFakeEngine(lease: multiLease, files: [:])
+        let skewedTransport = DroneFakeTransport(lease: multiLease, engine: skewedEngine)
+        _ = try DroneToolClient(
+            transport: skewedTransport,
+            lease: multiLease,
+            now: multiLease.expiresAt + 7_200,
+            ttlSeconds: 300
+        )
     }
 
     private static func verifyExpiredClientLease(lease: DroneToolLease) throws {

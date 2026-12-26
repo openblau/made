@@ -33,13 +33,13 @@ struct DroneToolLeaseRegistry: Sendable {
     static let maximumLifetime: TimeInterval = 900
     static let maximumAgentLifetime: TimeInterval = DroneLimits.maxAgentDurationSeconds
 
-    private struct Grant: Sendable {
+    struct Grant: Sendable {
         let lease: DroneToolLease
         let permissions: DroneControllerPermissions
     }
 
     let droneID: UUID
-    private var grants: [UUID: Grant] = [:]
+    var grants: [UUID: Grant] = [:]
 
     init(droneID: UUID) {
         self.droneID = droneID
@@ -993,20 +993,12 @@ enum DroneToolValidation {
 
     static func validate(read request: DroneToolReadRequest) throws {
         try validate(path: request.path)
-        guard (1 ... DroneLimits.maxToolReadBytes).contains(request.maxBytes) else {
-            throw DroneProtocolError.resourceLimit
-        }
-        if let offset = request.offset {
-            guard offset <= DroneLimits.maxToolReadOffset else {
-                throw DroneProtocolError.resourceLimit
-            }
-        }
+        guard (1 ... DroneLimits.maxToolReadBytes).contains(request.maxBytes) else { throw DroneProtocolError.resourceLimit }
+        if let offset = request.offset, offset > DroneLimits.maxToolReadOffset { throw DroneProtocolError.resourceLimit }
     }
 
     static func validate(readResult result: DroneToolReadResult) throws {
-        guard result.data.count <= DroneLimits.maxToolReadBytes else {
-            throw DroneProtocolError.resourceLimit
-        }
+        guard result.data.count <= DroneLimits.maxToolReadBytes else { throw DroneProtocolError.resourceLimit }
     }
 
     static func validate(edit request: DroneToolEditRequest) throws {
@@ -1016,53 +1008,60 @@ enum DroneToolValidation {
               request.newData.count <= DroneLimits.maxToolEditBytes
         else { throw DroneProtocolError.resourceLimit }
         if let digest = request.expectedSHA256 {
-            guard digest.count == 64, digest.allSatisfy({ $0.isHexDigit }) else {
-                throw DroneProtocolError.malformedMessage
-            }
+            guard digest.count == 64, digest.allSatisfy({ $0.isHexDigit }) else { throw DroneProtocolError.malformedMessage }
+        }
+    }
+
+    static func validate(
+        processArguments arguments: [String], maxArguments: Int = DroneLimits.maxToolArguments,
+        maxArgumentBytes: Int = DroneLimits.maxToolArgumentBytes, maxTotalBytes: Int = DroneLimits.maxToolArgumentsBytes
+    ) throws {
+        guard arguments.count <= maxArguments else { throw DroneProtocolError.resourceLimit }
+        var totalBytes = 0
+        for argument in arguments {
+            let count = argument.utf8.count
+            guard !argument.utf8.contains(0), count <= maxArgumentBytes else { throw DroneProtocolError.resourceLimit }
+            totalBytes += count
+            guard totalBytes <= maxTotalBytes else { throw DroneProtocolError.resourceLimit }
         }
     }
 
     static func validate(process request: DroneToolProcessRequest) throws {
         guard !request.executable.isEmpty,
               request.executable.utf8.count <= DroneLimits.maxToolExecutableBytes,
-              !request.executable.contains("/"), !request.executable.contains("\\"),
-              !request.executable.utf8.contains(0),
-              request.arguments.count <= DroneLimits.maxToolArguments,
-              request.arguments.allSatisfy({
-                  $0.utf8.count <= DroneLimits.maxToolArgumentBytes && !$0.utf8.contains(0)
-              }),
-              request.arguments.reduce(0, { $0 + $1.utf8.count }) <= DroneLimits.maxToolArgumentsBytes,
-              request.timeout.isFinite, request.timeout > 0,
-              request.timeout <= DroneLimits.maxToolTimeout,
+              !request.executable.contains("/"), !request.executable.contains("\\"), !request.executable.utf8.contains(0),
+              request.timeout.isFinite, request.timeout > 0, request.timeout <= DroneLimits.maxToolTimeout,
               (1 ... DroneLimits.maxToolOperationBytes).contains(request.outputLimit)
         else { throw DroneProtocolError.resourceLimit }
+        try validate(processArguments: request.arguments)
         try validate(optionalPath: request.workingDirectory)
         try DroneAuthorization.validateEnvironment(request.environment)
         try DroneAuthorization.validateEnvironmentReferences(request.envReferences)
     }
 
-    static func validate(diff request: DroneToolDiffRequest) throws {
-        guard request.paths.count <= DroneLimits.maxToolDiffPaths,
-              Set(request.paths).count == request.paths.count,
-              (0 ... DroneLimits.maxToolDiffContextLines).contains(request.contextLines),
-              (1 ... DroneLimits.maxToolOperationBytes).contains(request.maxBytes)
+    static func validate(
+        diffPaths paths: [String], contextLines: Int, maxBytes: Int,
+        maxPaths: Int = DroneLimits.maxToolDiffPaths,
+        maxContextLines: Int = DroneLimits.maxToolDiffContextLines,
+        maxOutputBytes: Int = DroneLimits.maxToolOperationBytes
+    ) throws {
+        guard paths.count <= maxPaths, Set(paths).count == paths.count,
+              (0 ... maxContextLines).contains(contextLines), (1 ... maxOutputBytes).contains(maxBytes)
         else { throw DroneProtocolError.resourceLimit }
-        for path in request.paths { try validate(path: path) }
+        for path in paths { try validate(path: path) }
+    }
+
+    static func validate(diff request: DroneToolDiffRequest) throws {
+        try validate(diffPaths: request.paths, contextLines: request.contextLines, maxBytes: request.maxBytes)
     }
 
     static func validate(output: DroneToolOutputBody) throws {
-        guard !output.data.isEmpty, output.data.count <= DroneLimits.maxOutputChunkBytes else {
-            throw DroneProtocolError.resourceLimit
-        }
+        guard !output.data.isEmpty, output.data.count <= DroneLimits.maxOutputChunkBytes else { throw DroneProtocolError.resourceLimit }
     }
 
     static func validate(completion: DroneToolCompletionBody) throws {
-        if completion.status == .cancelled, completion.exitCode != nil {
-            throw DroneProtocolError.malformedMessage
-        }
-        if let artifact = completion.harvestArtifact {
-            try validate(harvestArtifact: artifact)
-        }
+        if completion.status == .cancelled, completion.exitCode != nil { throw DroneProtocolError.malformedMessage }
+        if let artifact = completion.harvestArtifact { try validate(harvestArtifact: artifact) }
     }
 
     static func validate(workspaceId: String) throws {

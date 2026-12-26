@@ -4,6 +4,7 @@ import Foundation
 @main
 enum DroneCLIMain {
     static func main() {
+        umask(0o077)
         let arguments = Array(CommandLine.arguments.dropFirst())
         if arguments.isEmpty {
             print(DroneCLI.usage)
@@ -93,7 +94,7 @@ struct DroneCLI {
            drone grant <controller-uuid> <terminal,files,jobs,git,agent|all>
            drone revoke-grants <controller-uuid> <terminal,files,jobs,git,agent|all>
            drone grant-tools <controller-uuid> <workspace-uuid> <files,jobs,git,agent> <seconds:1-900|1-3600>
-           drone revoke <controller-uuid | --secrets>
+           drone revoke <controller-uuid [--revoke-secrets] | --secrets>
 
     New workers use ~/Developer/Drone and let a paired Pilot use terminals, jobs, files,
     and Git. Use --permissions to allow less, or to add agent. Pairing requires approval
@@ -292,14 +293,13 @@ struct DroneCLI {
             let verification = try store.addSecret(
                 name: name,
                 value: secretValue,
-                dronedBinaryPath: paths.installedDaemon.path,
                 verifyRoundTrip: true
             )
             _ = try? DroneControlClient(paths: paths, timeout: 5).registerSecretReference(name: name)
             print(
                 "stored secret reference \(verification.name) "
                     + "(service=\(verification.keychainService), verified=\(verification.verified), "
-                    + "acl=\(verification.aclBinaryPath))"
+                    + "access=\(verification.accessPolicy))"
             )
         case .list:
             let names = try store.listSecretReferences()
@@ -383,11 +383,21 @@ struct DroneCLI {
         var enrolledRecord: DroneTrustedControllerRecord?
         if let spec = options.resolvedTrustedControllerSpec() {
             try targetPaths.prepareWorkerDirectories()
-            let record = try parseUsage {
-                try DroneTrustedControllerParser.parseTrustedControllerSpec(spec, permissions: permissionsList)
+            let store = DroneTrustedControllerStore(paths: targetPaths)
+            if DroneTrustedControllerParser.isEnrollmentToken(spec) {
+                let hostBindings = DroneTrustedControllerParser.localHostBindingCandidates(
+                    identity: DroneMachineIdentity.current(configuredName: targetPaths.displayName)
+                )
+                enrolledRecord = try parseUsage {
+                    try store.enroll(spec, permissions: permissionsList, hostBindings: hostBindings)
+                }
+            } else {
+                let record = try parseUsage {
+                    try DroneTrustedControllerParser.parseTrustedControllerSpec(spec, permissions: permissionsList)
+                }
+                _ = try store.upsert(record)
+                enrolledRecord = record
             }
-            _ = try DroneTrustedControllerStore(paths: targetPaths).upsert(record)
-            enrolledRecord = record
         }
 
         try DroneInstaller(paths: targetPaths, launchd: launchd).install(source: sourceDirectory())
@@ -486,7 +496,6 @@ struct DroneCLI {
             let verified = try store.addSecret(
                 name: name,
                 value: value,
-                dronedBinaryPath: targetPaths.installedDaemon.path,
                 verifyRoundTrip: true
             )
             verifications.append(verified)
@@ -589,12 +598,24 @@ struct DroneCLI {
         } else {
             grants = DronePermissionsPolicy.defaultNames
         }
-        let record = try parseUsage {
-            requireEnrollmentToken
-                ? try DroneTrustedControllerParser.parseEnrollmentToken(options.spec, permissions: grants)
-                : try DroneTrustedControllerParser.parseTrustedControllerSpec(options.spec, permissions: grants)
+        let store = DroneTrustedControllerStore(paths: paths)
+        let record: DroneTrustedControllerRecord
+        if requireEnrollmentToken || DroneTrustedControllerParser.isEnrollmentToken(options.spec) {
+            let configuredName = paths.displayName
+                ?? DroneWorkspaceResolver.installedDisplayName(launchAgentURL: paths.launchAgent)
+            let hostBindings = DroneTrustedControllerParser.localHostBindingCandidates(
+                identity: DroneMachineIdentity.current(configuredName: configuredName)
+            )
+            record = try parseUsage {
+                try store.enroll(options.spec, permissions: grants, hostBindings: hostBindings)
+            }
+        } else {
+            let parsed = try parseUsage {
+                try DroneTrustedControllerParser.parseTrustedControllerSpec(options.spec, permissions: grants)
+            }
+            _ = try store.upsert(parsed)
+            record = parsed
         }
-        _ = try DroneTrustedControllerStore(paths: paths).upsert(record)
         let reloaded = (try? DroneControlClient(paths: paths, timeout: 5).reloadTrustedControllers()) != nil
         let verb = record.enrollmentKeyBase64 != nil ? "enrolled" : "trusted"
         let liveNote = reloaded ? " (applied to running worker)" : " (will apply when worker starts)"
@@ -809,12 +830,15 @@ struct DroneCLI {
         case "grant": print("granted")
         case "revoke-grants": print("grants revoked")
         case "revoke":
-            let removedSecrets = try DroneKeychainSecretStore(paths: paths).revokeAllSecrets()
-            _ = try? DroneControlClient(paths: paths, timeout: 5).revokeSecretReferences()
+            var removedCount = response.revokedSecretCount ?? 0
+            if request.revokeSecrets == true, response.revokedSecretCount == nil {
+                removedCount = try DroneKeychainSecretStore(paths: paths).revokeAllSecrets().count
+                _ = try? DroneControlClient(paths: paths, timeout: 5).revokeSecretReferences()
+            }
             print("revoked")
-            if !removedSecrets.isEmpty {
-                let label = removedSecrets.count == 1 ? "secret" : "secrets"
-                print("removed \(removedSecrets.count) keychain \(label)")
+            if removedCount > 0 {
+                let label = removedCount == 1 ? "secret" : "secrets"
+                print("removed \(removedCount) keychain \(label)")
             }
         default: throw DroneCLIUsageError.unknownCommand
         }

@@ -597,44 +597,7 @@ enum WalkiePaneSnapshotBuilder {
     }
 
     nonisolated static func stripANSIEscapes(_ text: String) -> String {
-        guard text.utf8.contains(0x1B) else { return text }
-        var output = ""
-        output.reserveCapacity(text.count)
-        let scalars = text.unicodeScalars
-        var index = scalars.startIndex
-        while index < scalars.endIndex {
-            let scalar = scalars[index]
-            if scalar.value == 0x1B {
-                index = scalars.index(after: index)
-                guard index < scalars.endIndex else { break }
-                let next = scalars[index]
-                if next == "[" {
-                    index = scalars.index(after: index)
-                    while index < scalars.endIndex {
-                        let value = scalars[index].value
-                        index = scalars.index(after: index)
-                        if value >= 0x40 && value <= 0x7E { break }
-                    }
-                } else if next == "]" {
-                    index = scalars.index(after: index)
-                    while index < scalars.endIndex {
-                        let current = scalars[index]
-                        index = scalars.index(after: index)
-                        if current.value == 0x07 { break }
-                        if current.value == 0x1B, index < scalars.endIndex, scalars[index] == "\\" {
-                            index = scalars.index(after: index)
-                            break
-                        }
-                    }
-                } else {
-                    index = scalars.index(after: index)
-                }
-                continue
-            }
-            output.unicodeScalars.append(scalar)
-            index = scalars.index(after: index)
-        }
-        return output
+        DroneTerminalOutputSanitizer.stripANSIEscapesAndBiDi(text)
     }
 
     private static func boundedInline(_ text: String, limit: Int) -> String {

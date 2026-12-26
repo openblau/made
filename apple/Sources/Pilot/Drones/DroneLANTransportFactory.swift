@@ -14,12 +14,19 @@ final class DroneLANTransportFactory: DroneTransportFactory {
         let peerID: DronePeerID
         let expectedIdentityFingerprint: String?
         let isAutoEnroll: Bool
+        let raceToken: UUID?
+        let isUpgradeProbe: Bool
         let continuation: CheckedContinuation<any DroneConnection, any Error>
         var requestedApproval = false
+    }
+    private struct AttemptFailure: Error {
+        let error: DroneTransportError
+        let stage: DroneConnectStage?
     }
     private var pendingConnections: [DroneConnectionID: PendingConnection] = [:]
     private var connections: [DroneConnectionID: DroneLANConnection] = [:]
     private(set) var lastResolvedEndpoints: [UUID: DroneResolvedEndpoint] = [:]
+    private var lastConnectStages: [UUID: DroneConnectStage] = [:]
 
     init(
         transport: DroneLANTransport? = nil,
@@ -41,6 +48,17 @@ final class DroneLANTransportFactory: DroneTransportFactory {
             pairingStore: store
         )
         let router = self.router
+        self.transport.onRouteUpdate = { id, _, snapshot in
+            router.deliverRouteUpdate(snapshot, for: id)
+        }
+        self.transport.onBetterPathAvailable = { id, _ in
+            router.deliverBetterPathAvailable(for: id)
+        }
+        self.transport.onFailureDiagnostic = { id, _, stage in
+            if let id, let stage {
+                router.recordFailureStage(stage, for: id)
+            }
+        }
         self.transport.onEvent = { [weak self] event in
             if case .envelope(let id, _, let envelope) = event {
                 router.deliver(envelope, for: id)
@@ -78,15 +96,41 @@ final class DroneLANTransportFactory: DroneTransportFactory {
         )
     }
 
+    func scopedFleetEnrollmentToken(
+        lifetime: TimeInterval = DroneFleetEnrollment.defaultV2Lifetime,
+        hostBinding: String? = nil,
+        now: Date = Date()
+    ) throws -> String {
+        guard let enrollmentKeyStore else { throw DroneTransportError.transportUnavailable }
+        guard lifetime.isFinite, lifetime > 0, lifetime <= DroneFleetEnrollment.maximumV2Lifetime else {
+            throw DronePairingError.invalidAnnouncement
+        }
+        let controllerID = try identityStore.loadOrCreatePeerID()
+        let localKey = try identityStore.loadOrCreate()
+        let fleetMasterKey = try enrollmentKeyStore.loadOrCreate()
+        let issued = try DroneFleetEnrollment.encodeV2Token(
+            controllerID: controllerID,
+            controllerPublicKey: localKey.publicKey,
+            fleetMasterKey: fleetMasterKey,
+            expiresAt: now.addingTimeInterval(lifetime),
+            hostBinding: hostBinding
+        )
+        return issued.token
+    }
+
     func activeFleetTag() -> String? {
         guard let enrollmentKeyStore, let key = try? enrollmentKeyStore.load() else { return nil }
         return DroneFleetEnrollment.fleetTag(for: key)
     }
 
+    func lastConnectStage(for droneID: UUID) -> DroneConnectStage? {
+        lastConnectStages[droneID]
+    }
+
     func resolveEndpoint(_ endpoint: DroneEndpoint) async throws -> DroneResolvedEndpoint? {
         guard case .hostPort(let host, let port) = endpoint else { return nil }
         let tailnetDomain: String? = if let tailscaleResolver {
-            await tailscaleResolver.tailnetDomain
+            await tailscaleResolver.resolvedTailnetDomain()
         } else {
             nil
         }
@@ -143,54 +187,105 @@ final class DroneLANTransportFactory: DroneTransportFactory {
 
         let peerID = DronePeerID(rawValue: request.droneID)
         let existingPin = try pairingStore.pinnedKey(for: peerID)
-        // Retire the old pending attempt before enqueueing its replacement.
+        let effectiveRaceToken: UUID? = (!request.requestPairing && !request.autoEnroll) ? request.raceToken : nil
+        let effectiveUpgrade = request.isUpgradeProbe && !request.requestPairing && !request.autoEnroll
+        // Retire stale pending attempts while allowing co-raced attempts sharing `raceToken`
+        // and preserving active connections during make-before-break upgrade probes.
         for (id, pending) in pendingConnections where pending.peerID == peerID {
+            if let effectiveRaceToken, pending.raceToken == effectiveRaceToken {
+                continue
+            }
+            if effectiveUpgrade, !pending.isUpgradeProbe {
+                continue
+            }
             cancel(id, error: CancellationError())
         }
         if let normalizedHostPort {
             lastResolvedEndpoints[request.droneID] = normalizedHostPort
-        } else {
+        } else if effectiveRaceToken == nil && !effectiveUpgrade {
             lastResolvedEndpoints.removeValue(forKey: request.droneID)
         }
         let fleetKey = try? enrollmentKeyStore?.load()
+        let activeTag = fleetKey.map { DroneFleetEnrollment.fleetTag(for: $0) }
+        let advertisedTag = request.bonjourFleetTag?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let matchesBonjourFleetTag = activeTag != nil && advertisedTag == activeTag
+
         if request.requestPairing {
-            return try await attempt(request, resolved: normalizedHostPort, mode: .pair)
+            return try await runAttempt(request, resolved: normalizedHostPort, mode: .pair)
         }
         if request.autoEnroll, existingPin == nil, let fleetKey {
-            return try await attempt(request, resolved: normalizedHostPort, mode: .autoEnroll(fleetKey))
+            return try await runAttempt(request, resolved: normalizedHostPort, mode: .autoEnroll(fleetKey))
         }
         guard let existingPin else {
-            return try await attempt(request, resolved: normalizedHostPort, mode: .pair)
+            guard effectiveRaceToken == nil, !effectiveUpgrade else { throw DroneTransportError.pairingRequired }
+            return try await runAttempt(request, resolved: normalizedHostPort, mode: .pair)
         }
         do {
-            return try await attempt(request, resolved: normalizedHostPort, mode: .connect)
-        } catch DroneTransportError.disconnected {
+            return try await attempt(
+                request,
+                resolved: normalizedHostPort,
+                mode: .connect,
+                raceToken: effectiveRaceToken,
+                isUpgradeProbe: effectiveUpgrade
+            )
+        } catch let failure as AttemptFailure {
             try Task.checkCancellation()
-            if request.expectedIdentityFingerprint == nil {
+            let error = failure.error
+            let isPostTCP = failure.stage == .noiseHandshake
+
+            let eligibleForAutoEnrollRecovery = isPostTCP && (
+                error == .unauthorized || error == .pairingRequired || (error == .disconnected && matchesBonjourFleetTag)
+            )
+
+            if request.expectedIdentityFingerprint == nil,
+               (error == .disconnected && isPostTCP) || error == .unauthorized || error == .pairingRequired {
                 // Pilot saves its pin on local approval. If the worker never confirmed,
-                // an ordinary reconnect closes before the first authenticated hello.
+                // an ordinary reconnect closes during the Noise handshake before hello.
                 // Offer one new two-sided approval, only for the original identity.
                 guard try pairingStore.pinnedKey(for: peerID)?.rawRepresentation == existingPin.rawRepresentation else {
                     throw DroneTransportError.identityMismatch
                 }
-                if let fleetKey, request.autoEnroll {
-                    return try await attempt(request, resolved: normalizedHostPort, mode: .autoEnroll(fleetKey))
+                if let fleetKey, request.autoEnroll, eligibleForAutoEnrollRecovery {
+                    return try await runAttempt(request, resolved: normalizedHostPort, mode: .autoEnroll(fleetKey))
                 }
-                return try await attempt(request, resolved: normalizedHostPort, mode: .pair)
+                return try await runAttempt(request, resolved: normalizedHostPort, mode: .pair)
             }
-            if let fleetKey {
-                // A verified Drone may have been reset and re-enrolled with our fleet
-                // token. Probe silently with BLAUDRONEPAIR2 (non-enrolled or rogue peers
-                // reject without prompting and without touching the saved pin).
+            // Speculative BLAUDRONEPAIR2 auto-enroll recovery is strictly gated to post-TCP
+            // auth/pairing errors (.unauthorized / .pairingRequired) or matching Bonjour
+            // fleetTag after TCP reached the peer — never on pre-TCP .disconnected.
+            // Only reconnect via BLAUDRONEPAIR2 when the peer keeps its pinned static
+            // identity or presents a valid prior-key-signed rotation proof. Never silently
+            // overwrite an existing verified pin or swallow `.identityMismatch`.
+            if let fleetKey, effectiveRaceToken == nil, !effectiveUpgrade, eligibleForAutoEnrollRecovery {
                 do {
-                    return try await attempt(request, resolved: normalizedHostPort, mode: .autoEnroll(fleetKey))
+                    return try await runAttempt(request, resolved: normalizedHostPort, mode: .autoEnroll(fleetKey))
                 } catch is CancellationError {
                     throw CancellationError()
+                } catch DroneTransportError.identityMismatch {
+                    throw DroneTransportError.identityMismatch
                 } catch {
-                    throw DroneTransportError.disconnected
+                    throw failure.error
                 }
             }
-            throw DroneTransportError.disconnected
+            throw error
+        }
+    }
+
+    private func runAttempt(
+        _ request: DroneTransportRequest,
+        resolved: DroneResolvedEndpoint?,
+        mode: AttemptMode
+    ) async throws -> any DroneConnection {
+        do {
+            return try await attempt(
+                request,
+                resolved: resolved,
+                mode: mode,
+                raceToken: nil,
+                isUpgradeProbe: false
+            )
+        } catch let failure as AttemptFailure {
+            throw failure.error
         }
     }
 
@@ -206,7 +301,11 @@ final class DroneLANTransportFactory: DroneTransportFactory {
     }
 
     private func attempt(
-        _ request: DroneTransportRequest, resolved: DroneResolvedEndpoint?, mode: AttemptMode
+        _ request: DroneTransportRequest,
+        resolved: DroneResolvedEndpoint?,
+        mode: AttemptMode,
+        raceToken: UUID?,
+        isUpgradeProbe: Bool
     ) async throws -> any DroneConnection {
         let peerID = DronePeerID(rawValue: request.droneID)
         let id = DroneConnectionID()
@@ -217,14 +316,17 @@ final class DroneLANTransportFactory: DroneTransportFactory {
                     return
                 }
                 pendingConnections[id] = PendingConnection(
-                    peerID: peerID, expectedIdentityFingerprint: request.expectedIdentityFingerprint,
+                    peerID: peerID,
+                    expectedIdentityFingerprint: request.expectedIdentityFingerprint,
                     isAutoEnroll: mode.isAutoEnroll,
+                    raceToken: raceToken,
+                    isUpgradeProbe: isUpgradeProbe,
                     continuation: continuation
                 )
                 switch request.endpoint {
                 case .hostPort:
                     guard let resolved, resolved.addressKind.usesNoiseTCPTransport else {
-                        cancel(id, error: DroneTransportError.connectionFailed)
+                        cancel(id, error: AttemptFailure(error: .connectionFailed, stage: .dnsResolution))
                         return
                     }
                     switch mode {
@@ -241,7 +343,9 @@ final class DroneLANTransportFactory: DroneTransportFactory {
                     case .connect:
                         transport.connect(
                             peerID: peerID, host: resolved.host, port: resolved.port,
-                            connectionID: id, hello: request.hello
+                            connectionID: id, hello: request.hello,
+                            raceToken: raceToken,
+                            allowsUpgradeOfReadyConnection: isUpgradeProbe
                         )
                     }
                 case .bonjour(let name, let type, let domain):
@@ -259,7 +363,9 @@ final class DroneLANTransportFactory: DroneTransportFactory {
                     case .connect:
                         transport.connect(
                             peerID: peerID, serviceName: name, type: type, domain: domain,
-                            connectionID: id, hello: request.hello
+                            connectionID: id, hello: request.hello,
+                            raceToken: raceToken,
+                            allowsUpgradeOfReadyConnection: isUpgradeProbe
                         )
                     }
                 }
@@ -271,6 +377,9 @@ final class DroneLANTransportFactory: DroneTransportFactory {
 
     private func cancel(_ id: DroneConnectionID, error: any Error) {
         guard let pending = pendingConnections.removeValue(forKey: id) else { return }
+        if let attemptFailure = error as? AttemptFailure, let stage = attemptFailure.stage {
+            lastConnectStages[pending.peerID.rawValue] = stage
+        }
         router.remove(id)
         transport.disconnect(id)
         pending.continuation.resume(throwing: error)
@@ -278,6 +387,7 @@ final class DroneLANTransportFactory: DroneTransportFactory {
 
     func revoke(droneID: UUID) async throws {
         lastResolvedEndpoints.removeValue(forKey: droneID)
+        lastConnectStages.removeValue(forKey: droneID)
         let peerID = DronePeerID(rawValue: droneID)
         for (id, pending) in pendingConnections where pending.peerID == peerID {
             cancel(id, error: DroneTransportError.revoked)
@@ -315,22 +425,38 @@ final class DroneLANTransportFactory: DroneTransportFactory {
                 guard let key = try pairingStore.pinnedKey(for: peerID) else {
                     throw DroneTransportError.unauthorized
                 }
+                let fingerprint = key.rawRepresentation.base64EncodedString()
+                let verifiedKeyRotation = transport.consumeVerifiedKeyRotation(for: id)
+                if let expected = pending.expectedIdentityFingerprint,
+                   expected != fingerprint,
+                   !verifiedKeyRotation {
+                    throw DroneTransportError.identityMismatch
+                }
                 let peer = DroneAuthenticatedPeer(
-                    identityFingerprint: key.rawRepresentation.base64EncodedString(),
+                    identityFingerprint: fingerprint,
                     hardware: DroneHardwarePresentation(
                         model: hello.hardwareModel ?? "",
                         processor: hello.processor ?? ""
                     ),
                     hello: hello,
-                    authenticatedViaFleetEnrollment: pending.isAutoEnroll
+                    authenticatedViaFleetEnrollment: pending.isAutoEnroll,
+                    verifiedKeyRotation: verifiedKeyRotation
                 )
                 try peer.validate()
+                if let expected = pending.expectedIdentityFingerprint,
+                   peer.identityFingerprint != expected,
+                   !pending.isAutoEnroll {
+                    throw DroneTransportError.identityMismatch
+                }
+                lastConnectStages.removeValue(forKey: peerID.rawValue)
                 let router = self.router
+                let initialRoute = transport.routeSnapshot(for: id)
                 let connection = DroneLANConnection(
                     transport: transport,
                     id: id,
                     peer: peer,
                     peerID: peerID,
+                    initialRouteSnapshot: initialRoute,
                     onClose: { [weak self] in
                         router.remove(id)
                         Task { @MainActor in self?.connections.removeValue(forKey: id) }
@@ -359,19 +485,25 @@ final class DroneLANTransportFactory: DroneTransportFactory {
             pendingConnections[id]?.requestedApproval = true
             onPairingRequest?(request)
         case .disconnected(let id, _):
+            let stage = router.takeFailureStage(for: id) ?? transport.failureStage(for: id)
             router.remove(id)
             connections[id]?.close()
             if let pending = pendingConnections.removeValue(forKey: id) {
+                if let stage {
+                    lastConnectStages[pending.peerID.rawValue] = stage
+                }
                 let issue: DroneTransportError = pending.requestedApproval ? .pairingRequired : .disconnected
-                pending.continuation.resume(throwing: issue)
+                pending.continuation.resume(throwing: AttemptFailure(error: issue, stage: stage))
             }
         case .failed(let id, let failure):
             // Listener/global events must not terminate unrelated controller attempts.
             guard let id else { return }
+            let stage = router.takeFailureStage(for: id) ?? transport.failureStage(for: id)
             router.remove(id)
             connections[id]?.close()
             let endedPairing = failure == .disconnected && pendingConnections[id]?.requestedApproval == true
-            cancel(id, error: endedPairing ? .pairingRequired : Self.error(for: failure))
+            let transportError = endedPairing ? .pairingRequired : Self.error(for: failure)
+            cancel(id, error: AttemptFailure(error: transportError, stage: stage))
         }
     }
 
@@ -383,24 +515,33 @@ final class DroneLANTransportFactory: DroneTransportFactory {
         case .peerRevoked: .revoked
         case .connectionLimit: .busy
         case .authentication: .unauthorized
+        case .identityMismatch: .identityMismatch
         case .timedOut: .timedOut
         case .disconnected: .disconnected
         }
     }
 }
 
-/// Lock-protected router so incoming `.envelope` events bypass `@MainActor`
+/// Lock-protected router so incoming `.envelope` and route events bypass `@MainActor`
 /// completely while preserving strict TCP FIFO ordering across connection setup.
 private final class ConnectionRouter: @unchecked Sendable {
     private static let maxPendingPerConnection = 256
     private let lock = NSLock()
     private var connections: [DroneConnectionID: DroneLANConnection] = [:]
     private var pendingEnvelopes: [DroneConnectionID: [DroneEnvelope]] = [:]
+    private var pendingRoutes: [DroneConnectionID: DroneTransportRouteSnapshot] = [:]
+    private var failureStages: [DroneConnectionID: DroneConnectStage] = [:]
 
     func register(_ connection: DroneLANConnection, for id: DroneConnectionID) {
-        let queued: [DroneEnvelope]? = lock.withLock {
+        let (queued, bufferedRoute): ([DroneEnvelope]?, DroneTransportRouteSnapshot?) = lock.withLock {
             connections[id] = connection
-            return pendingEnvelopes.removeValue(forKey: id)
+            return (
+                pendingEnvelopes.removeValue(forKey: id),
+                pendingRoutes.removeValue(forKey: id)
+            )
+        }
+        if let bufferedRoute {
+            connection.updateRoute(bufferedRoute)
         }
         if let queued {
             for envelope in queued {
@@ -413,6 +554,8 @@ private final class ConnectionRouter: @unchecked Sendable {
         lock.withLock {
             connections.removeValue(forKey: id)
             pendingEnvelopes.removeValue(forKey: id)
+            pendingRoutes.removeValue(forKey: id)
+            failureStages.removeValue(forKey: id)
         }
     }
 
@@ -428,6 +571,28 @@ private final class ConnectionRouter: @unchecked Sendable {
         }
         target?.receive(envelope)
     }
+
+    func deliverRouteUpdate(_ snapshot: DroneTransportRouteSnapshot, for id: DroneConnectionID) {
+        let target: DroneLANConnection? = lock.withLock {
+            if let connection = connections[id] { return connection }
+            pendingRoutes[id] = snapshot
+            return nil
+        }
+        target?.updateRoute(snapshot)
+    }
+
+    func deliverBetterPathAvailable(for id: DroneConnectionID) {
+        let target: DroneLANConnection? = lock.withLock { connections[id] }
+        target?.notifyBetterPathAvailable()
+    }
+
+    func recordFailureStage(_ stage: DroneConnectStage, for id: DroneConnectionID) {
+        lock.withLock { failureStages[id] = stage }
+    }
+
+    func takeFailureStage(for id: DroneConnectionID) -> DroneConnectStage? {
+        lock.withLock { failureStages.removeValue(forKey: id) }
+    }
 }
 
 private final class DroneLANConnection: DroneConnection, @unchecked Sendable {
@@ -438,24 +603,68 @@ private final class DroneLANConnection: DroneConnection, @unchecked Sendable {
     private let id: DroneConnectionID
     private let onClose: @Sendable () -> Void
     private let lock = NSLock()
+    private var currentRouteSnapshot: DroneTransportRouteSnapshot?
+    private var routeUpdateHandler: (@Sendable (DroneTransportRouteSnapshot) -> Void)?
+    private var betterPathHandler: (@Sendable () -> Void)?
     private var queue: [DroneEnvelope?] = []
     private var head = 0
     private var queuedCount = 0
     private var waiter: CheckedContinuation<DroneEnvelope, any Error>?
     private var closed = false
 
+    var routeSnapshot: DroneTransportRouteSnapshot? {
+        lock.withLock { currentRouteSnapshot }
+    }
+
     init(
         transport: DroneLANTransport,
         id: DroneConnectionID,
         peer: DroneAuthenticatedPeer,
         peerID: DronePeerID,
+        initialRouteSnapshot: DroneTransportRouteSnapshot? = nil,
         onClose: @escaping @Sendable () -> Void
     ) {
         self.transport = transport
         self.id = id
         self.peer = peer
         self.peerID = peerID
+        self.currentRouteSnapshot = initialRouteSnapshot
         self.onClose = onClose
+    }
+
+    func setOnRouteUpdate(_ handler: (@Sendable (DroneTransportRouteSnapshot) -> Void)?) {
+        let existing: DroneTransportRouteSnapshot? = lock.withLock {
+            guard !closed else { return nil }
+            routeUpdateHandler = handler
+            return currentRouteSnapshot
+        }
+        if let handler, let existing {
+            handler(existing)
+        }
+    }
+
+    func setOnBetterPathAvailable(_ handler: (@Sendable () -> Void)?) {
+        lock.withLock {
+            guard !closed else { return }
+            betterPathHandler = handler
+        }
+    }
+
+    func updateRoute(_ snapshot: DroneTransportRouteSnapshot) {
+        let handler: (@Sendable (DroneTransportRouteSnapshot) -> Void)? = lock.withLock {
+            guard !closed else { return nil }
+            currentRouteSnapshot = snapshot
+            return routeUpdateHandler
+        }
+        handler?(snapshot)
+    }
+
+    func notifyBetterPathAvailable() {
+        let handler: (@Sendable () -> Void)? = lock.withLock {
+            guard !closed else { return nil }
+            return betterPathHandler
+        }
+        handler?()
     }
 
     func send(_ envelope: DroneEnvelope) async throws {
@@ -506,6 +715,8 @@ private final class DroneLANConnection: DroneConnection, @unchecked Sendable {
         let (wasClosed, pending): (Bool, CheckedContinuation<DroneEnvelope, any Error>?) = lock.withLock {
             guard !closed else { return (true, nil) }
             closed = true
+            routeUpdateHandler = nil
+            betterPathHandler = nil
             queue.removeAll(keepingCapacity: false)
             head = 0
             queuedCount = 0

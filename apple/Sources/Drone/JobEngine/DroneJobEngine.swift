@@ -94,6 +94,24 @@ final class DroneJobEngine: @unchecked Sendable {
         return controls.count
     }
 
+    /// Instrumentation counters for verifying single-barrier launch persistence.
+    var storeJobCount: Int { store.jobCount }
+    var storeCanonicalWriteCount: Int { store.canonicalWriteCount }
+    var storeSidecarOpenCount: Int { store.sidecarOpenCount }
+    var storeSidecarBarrierFsyncCount: Int { store.sidecarBarrierFsyncCount }
+
+    func editReceipt(
+        controllerID: UUID,
+        idempotencyKey: String,
+        now currentTime: TimeInterval? = nil
+    ) -> DroneEditReceipt? {
+        store.editReceipt(controllerID: controllerID, idempotencyKey: idempotencyKey, now: currentTime)
+    }
+
+    func storeEditReceipt(_ receipt: DroneEditReceipt) throws {
+        try store.storeEditReceipt(receipt)
+    }
+
     func createJob(_ create: DroneJobCreate) throws -> DroneJobSnapshot {
         do {
             try DroneJobRequestValidator.validate(create, limits: limits)
@@ -138,6 +156,10 @@ final class DroneJobEngine: @unchecked Sendable {
         try store.snapshot(controllerID: controllerID, idempotencyKey: idempotencyKey)
     }
 
+    func snapshot(controllerID: UUID, toolRequestID: UUID) throws -> DroneJobSnapshot {
+        try store.snapshot(controllerID: controllerID, toolRequestID: toolRequestID)
+    }
+
     func events(
         id: DroneJobID,
         controllerID: UUID,
@@ -165,19 +187,20 @@ final class DroneJobEngine: @unchecked Sendable {
         return snapshot
     }
 
-    /// Stops accepting work immediately, then cancels and joins owned tasks.
+    /// Stops accepting work immediately, then cancels and reaps all owned
+    /// process groups in parallel off `DispatchQueue.global(qos: .utility)`.
     /// False means the bounded wait expired; durable state is never deleted.
     func shutdown(timeout: TimeInterval = 5) async -> Bool {
         let boundedTimeout = timeout.isFinite ? min(10, max(0, timeout)) : 5
         let deadline = ContinuousClock.now + .seconds(boundedTimeout)
-        return await withCheckedContinuation { continuation in
-            let active = beginShutdown()
-            DispatchQueue.global(qos: .utility).async { [self] in
-                // Do not wait on persistence here: a task may already be
-                // blocked in the store. It records cancellation when it exits.
-                for control in active.values { control.cancel() }
-                continuation.resume(returning: waitForShutdown(deadline: deadline))
-            }
+        let active = beginShutdown()
+        return await DroneProcessWorkerPool.io.runAsync { [self] in
+            // Do not wait on persistence here: a task may already be blocked
+            // in the store. Cancel every active group in parallel now; each
+            // job worker reaps its process group and persists cancellation
+            // concurrently on its own sharded lock.
+            for control in active.values { control.cancel() }
+            return waitForShutdown(deadline: deadline)
         }
     }
 
@@ -210,7 +233,7 @@ final class DroneJobEngine: @unchecked Sendable {
         )
         if stopping { control.cancel() }
         controls[id] = control
-        DispatchQueue.global(qos: .utility).async { [self] in
+        DroneProcessWorkerPool.jobs.submit { [self] in
             var deferredRelease = false
             defer {
                 if !deferredRelease {
@@ -408,8 +431,15 @@ final class DroneJobEngine: @unchecked Sendable {
                 control: control
             )
         case .gitDiff(let operation):
-            var arguments = ["--no-optional-locks", "diff", "--no-ext-diff", "--no-textconv"]
-            if let path = operation.relativePath { arguments += ["--", path] }
+            var arguments = [
+                "--no-optional-locks", "diff", "--no-ext-diff", "--no-textconv",
+                "-U\(operation.contextLines)",
+            ]
+            let paths = operation.effectiveRelativePaths
+            if !paths.isEmpty {
+                arguments.append("--")
+                arguments.append(contentsOf: paths)
+            }
             let process = DroneProcessOperation(
                 executablePath: gitExecutablePath,
                 arguments: arguments,
@@ -441,6 +471,8 @@ final class DroneJobEngine: @unchecked Sendable {
         outputScrubber: DroneSecretScrubber?,
         control: DroneProcessGroupControl
     ) throws -> ExecutionOutcome {
+        let overrideGrace = operation.cancellationGracePeriodMilliseconds.map { TimeInterval($0) / 1_000 }
+        control.configure(gracePeriod: overrideGrace, signal: operation.cancellationSignal.posixSignal)
         let outcome = try DroneProcessRunner.run(
             operation: operation,
             currentDirectory: directory,
@@ -546,7 +578,7 @@ final class DroneJobEngine: @unchecked Sendable {
                 workspaceID: request.workspaceID,
                 workspaceKey: request.workspaceKey
             )
-            if let path = operation.relativePath {
+            for path in operation.effectiveRelativePaths {
                 _ = try workspaces.resolve(
                     path,
                     workspaceID: request.workspaceID,
