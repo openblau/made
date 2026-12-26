@@ -558,6 +558,7 @@ enum DroneFileSystem {
     static func withFileLock<T>(
         at lockURL: URL,
         exclusive: Bool = true,
+        wait: Bool = true,
         body: () throws -> T
     ) throws -> T {
         let fd = Darwin.open(lockURL.path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0o600)
@@ -569,7 +570,7 @@ enum DroneFileSystem {
               info.st_uid == getuid(),
               Darwin.fchmod(fd, 0o600) == 0
         else { throw DroneWorkerError.unsafeFile }
-        let operation = exclusive ? LOCK_EX : LOCK_SH
+        let operation = (exclusive ? LOCK_EX : LOCK_SH) | (wait ? 0 : LOCK_NB)
         while droneSupportFlock(fd, operation) != 0 {
             if errno == EINTR { continue }
             throw DroneWorkerError.operationFailed
@@ -758,5 +759,37 @@ struct DroneInstallationSnapshot {
         }
         guard info.st_uid == getuid() else { throw DroneWorkerError.unsafeFile }
         return info
+    }
+}
+
+
+extension DronePaths {
+    var daemonLock: URL { runtime.appendingPathComponent("daemon.lock") }
+    var noRestoreRequest: URL { runtime.appendingPathComponent("no-restore-once") }
+
+    func consumeNoRestoreRequest() throws -> Bool {
+        guard let marker = try DroneFileSystem.readPrivateRegularFile(at: noRestoreRequest, maxBytes: 32) else { return false }
+        guard marker == Data("no-restore".utf8) else { throw DroneWorkerError.invalidArguments }
+        try FileManager.default.removeItem(at: noRestoreRequest)
+        return true
+    }
+
+    func discardSessionCatalogs() throws {
+        struct Header: Decodable { let schemaVersion: Int? }
+        let execution = state.appendingPathComponent("execution", isDirectory: true)
+        guard try DroneFileSystem.verifyPrivateDirectoryIfPresent(state),
+              try DroneFileSystem.verifyPrivateDirectoryIfPresent(execution) else { return }
+        let terminals = execution.appendingPathComponent("terminals", isDirectory: true)
+        var files = [execution.appendingPathComponent("agent-sessions.json"), execution.appendingPathComponent("resume-records.json")]
+        if try DroneFileSystem.verifyPrivateDirectoryIfPresent(terminals) { files.append(terminals.appendingPathComponent("terminals.json")) }
+        var disposable: [URL] = []
+        for file in files {
+            guard let bytes = try DroneFileSystem.readPrivateRegularFile(at: file, maxBytes: 64 * 1024 * 1024) else { continue }
+            if let header = try? JSONDecoder().decode(Header.self, from: bytes), let version = header.schemaVersion, version > 1 {
+                throw DroneWorkerError.unsupportedControlVersion
+            }
+            disposable.append(file)
+        }
+        for file in disposable { try FileManager.default.removeItem(at: file) }
     }
 }

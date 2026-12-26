@@ -10,13 +10,19 @@ enum DroneDaemonMain {
             print(DroneVersion.report)
             return
         }
-        guard CommandLine.arguments.count == 1 else {
-            FileHandle.standardError.write(Data("usage: droned [--version]\n".utf8))
+        let options = Array(CommandLine.arguments.dropFirst())
+        guard options.isEmpty || options == ["--restore=false"] else {
+            FileHandle.standardError.write(Data("usage: droned [--version | --restore=false]\n".utf8))
             exit(64)
         }
         do {
-            let daemon = try DroneDaemon()
-            try daemon.run()
+            let paths = DronePaths()
+            try paths.prepareWorkerDirectories()
+            try DroneFileSystem.withFileLock(at: paths.daemonLock) {
+                let requested = try paths.consumeNoRestoreRequest()
+                let daemon = try DroneDaemon(paths: paths, restore: options.isEmpty && !requested)
+                try daemon.run()
+            }
         } catch {
             FileHandle.standardError.write(Data("droned: startup failed\n".utf8))
             exit(1)
@@ -29,6 +35,7 @@ enum DroneDaemonMain {
 final class DroneDaemon {
     private let paths: DronePaths
     private let reloader: DroneConfigurationReloader
+    private let temporaryExecution: URL?
     private let log: DroneLog
     private let machineGate: DroneMachineStateGate
     private let secretStore: DroneKeychainSecretStore
@@ -38,12 +45,14 @@ final class DroneDaemon {
     private let workerService: DroneWorkerService?
     private var isStopping = false
 
-    init(paths fallback: DronePaths = DronePaths(), workerService suppliedService: DroneWorkerService? = nil) throws {
+    init(paths fallback: DronePaths = DronePaths(), restore: Bool = true, workerService suppliedService: DroneWorkerService? = nil) throws {
         let paths = try DroneWorkerConfiguration.load(from: fallback)?.applying(to: fallback) ?? fallback
         self.paths = paths
         log = DroneLog(paths: paths)
         try paths.prepareWorkerDirectories()
         try paths.validateSocketPath()
+        temporaryExecution = restore ? nil : paths.runtime.appendingPathComponent("safe-" + UUID().uuidString, isDirectory: true)
+        if let temporaryExecution { try DroneFileSystem.ensurePrivateDirectory(temporaryExecution) }
         if let suppliedService {
             workerService = suppliedService
             machineGate = suppliedService.machineGate
@@ -58,6 +67,7 @@ final class DroneDaemon {
                 workerService = try DroneWorkerService(
                     workspace: workspace,
                     stateDirectory: paths.state.appendingPathComponent("execution", isDirectory: true),
+                    recoveryDirectory: temporaryExecution,
                     permissions: Self.ceiling(paths.permissionsPolicy),
                     onAudit: log.record,
                     paths: paths,
@@ -76,6 +86,7 @@ final class DroneDaemon {
         // Handlers first: the control socket tells supervisors the daemon is
         // up, so a SIGTERM sent right after it appears must reach shutDown()
         // instead of the default action killing the process.
+        defer { if let temporaryExecution { try? FileManager.default.removeItem(at: temporaryExecution) } }
         installSignalHandlers()
         try startControlListener()
         if let workerService {

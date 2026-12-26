@@ -83,7 +83,7 @@ actor DroneWorkerService {
     var onAudit: (@Sendable (String) -> Void)?
 
     init(
-        workspace: URL, stateDirectory: URL, transport: DroneLANTransport? = nil, workerID: UUID? = nil,
+        workspace: URL, stateDirectory: URL, recoveryDirectory: URL? = nil, transport: DroneLANTransport? = nil, workerID: UUID? = nil,
         pairingStore: DronePairingStore? = nil, permissions: DroneControllerPermissions = [],
         onAudit: (@Sendable (String) -> Void)? = nil, paths: DronePaths? = nil,
         machineGate suppliedMachineGate: DroneMachineStateGate? = nil,
@@ -116,7 +116,8 @@ actor DroneWorkerService {
         self.pairingStore = resolvedPairingStore
         healthProbeDirectory = stateDirectory
         localReleaseDirectory = paths?.current
-        localTargetsURL = stateDirectory.appendingPathComponent("control-targets.json")
+        let sessionState = recoveryDirectory ?? stateDirectory
+        localTargetsURL = sessionState.appendingPathComponent("control-targets.json")
         localTargets = try DroneTargetResolution.load(from: localTargetsURL)
         permissionCeiling = permissions
         self.requireSyncBeforeCreate = requireSyncBeforeCreate
@@ -161,13 +162,13 @@ actor DroneWorkerService {
         let scrubbers = activeScrubbers
         terminals = try DroneTerminalEngine(
             workspaces: [workspaceID: workspace],
-            stateDirectory: stateDirectory.appendingPathComponent("terminals", isDirectory: true),
+            stateDirectory: sessionState.appendingPathComponent("terminals", isDirectory: true),
             backendMode: DroneTerminalBackendMode.fromEnvironment(),
             releaseDirectory: paths?.current,
             outputTransformFactory: { _ in DroneTerminalSecretScrubberTransform(registry: scrubbers) }
         )
         jobs = try DroneJobEngine(
-            stateURL: stateDirectory.appendingPathComponent("jobs", isDirectory: true),
+            stateURL: sessionState.appendingPathComponent("jobs", isDirectory: true),
             workspaces: workspaceRegistry,
             secretLookup: { try effectiveSecretStore.readSecret(name: $0) },
             harvestManager: harvest

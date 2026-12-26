@@ -103,6 +103,8 @@ struct DroneCLI {
                        [--enroll <token> | --trust-controller <uuid:pubkey>]
                        [--no-pair] [--yes] [--secrets] [--secret <NAME=VALUE|NAME>]
                        [--install-agent-tools | --skip-brew-bundle]
+           drone start|restart [--no-restore]
+           drone stop [--discard [--yes]]
            drone config reload
            drone upgrade [--if-idle | --graceful] [--wait] [--force]
            drone install [--workspace <dir>] [--permissions <list|all>] [--port <1-65535>] [--name <label>]
@@ -195,6 +197,35 @@ struct DroneCLI {
         case "capture", "send", "send-key": try runTerminalControl(command, arguments: tail, client: DroneControlClient(paths: paths))
         case "sessions", "describe", "label", "resolve":
             try runTargetCommand(command, arguments: tail, client: DroneControlClient(paths: paths))
+        case "start", "restart":
+            guard tail == ["--no-restore"] else {
+                guard tail.isEmpty else { throw DroneWorkerError.invalidArguments }
+                try runSimpleCommand(command, launchd: launchd)
+                return
+            }
+            try paths.prepareWorkerDirectories()
+            if command == "restart" { try launchd.stop() } else if try launchd.isLoaded {
+                print("already running")
+                return
+            }
+            try DroneFileSystem.writeAtomically(Data("no-restore".utf8), to: paths.noRestoreRequest, mode: 0o600)
+            do { try launchd.start() } catch {
+                _ = try? paths.consumeNoRestoreRequest()
+                throw error
+            }
+            print("safe-mode start requested")
+        case "stop" where tail.contains("--discard"):
+            guard tail == ["--discard"] || tail == ["--discard", "--yes"] || tail == ["--yes", "--discard"] else {
+                throw DroneWorkerError.invalidArguments
+            }
+            if !tail.contains("--yes") {
+                guard isatty(STDIN_FILENO) != 0 else { throw DroneCLIError("Use --yes to discard session snapshots without a terminal") }
+                guard promptLine("Stop Drone and discard saved sessions? [y/N] ")?.lowercased() == "y" else { print("cancelled"); return }
+            }
+            try launchd.stop()
+            try paths.prepareWorkerDirectories()
+            try DroneFileSystem.withFileLock(at: paths.daemonLock, wait: false) { try paths.discardSessionCatalogs() }
+            print("stopped and discarded saved sessions")
         case "config":
             guard tail.first == "reload" else { throw DroneWorkerError.invalidArguments }
             try runAPI(["call", "config.reload"] + Array(tail.dropFirst()), client: DroneControlClient(paths: paths))
