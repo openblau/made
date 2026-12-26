@@ -33,6 +33,7 @@ final class PilotPaneTab: NSView, NSDraggingSource, PilotAccessibilityRefreshabl
     var contextMenuProvider: (() -> NSMenu)?
     private let title = NSTextField(labelWithString: "")
     private let droneBadge = PaneDroneBadge()
+    private let hoverPreview = PaneHoverPreviewController()
     private let status = NSTextField(labelWithString: "")
     private let closeButton: ShellActionButton
     private let hideButton: ShellActionButton
@@ -139,6 +140,7 @@ final class PilotPaneTab: NSView, NSDraggingSource, PilotAccessibilityRefreshabl
         setAccessibilityElement(true)
         setAccessibilityRole(.button)
         PilotSharedDisplayObservers.registerAccessibility(self)
+        hoverPreview.bind(to: self, store: CommandRouter.shared.workspaceStore) { [weak pane] in pane }
         refresh()
     }
     required init?(coder: NSCoder) { nil }
