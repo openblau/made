@@ -735,6 +735,7 @@ targets:
       - Sources/Shared/DroneTerminalEngine.swift
       - Sources/Shared/DroneToolProtocol.swift
       - Sources/Shared/DroneSessionMessages.swift
+      - Sources/Shared/DroneOSCProtocol.swift
       - Sources/Shared/DroneGitBundleSync.swift
       - Sources/Shared/DroneThroughputBenchmark.swift
       - Sources/Shared/DroneFleetScheduler.swift
@@ -815,6 +816,7 @@ targets:
       - Sources/Shared/DroneTerminalEngine.swift
       - Sources/Shared/DroneToolProtocol.swift
       - Sources/Shared/DroneSessionMessages.swift
+      - Sources/Shared/DroneOSCProtocol.swift
       - Sources/Shared/DroneToolClient.swift
       - Sources/Shared/DroneGitBundleSync.swift
       - Sources/Shared/DroneThroughputBenchmark.swift

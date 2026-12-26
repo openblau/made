@@ -703,3 +703,16 @@ extension DroneWorkerService {
         }
     }
 }
+
+extension DroneWorkerService {
+    func sendAgentStatus(_ job: String, pairing: UUID, snapshot: DroneProgramStatusSnapshot) async {
+        guard let session = agentSessions.values.first(where: { $0.jobId == job && $0.controllerID == pairing }),
+              let connection = session.attachedConnectionID else { return }
+        await sendStatus(session.sessionID, pairing: pairing, connection: connection, snapshot: snapshot)
+    }
+
+    func sendStatus(_ id: DroneSessionID, pairing: UUID, connection: DroneConnectionID, snapshot: DroneProgramStatusSnapshot) async {
+        guard pairings[connection] == pairing, negotiatedCapabilities[connection]?.contains("status.v1") == true else { return }
+        try? await send(DroneEnvelope(kind: .terminalStatus, sessionID: id, body: .programStatus(snapshot)), on: connection)
+    }
+}

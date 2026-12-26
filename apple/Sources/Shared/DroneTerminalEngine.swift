@@ -78,6 +78,8 @@ actor DroneTerminalEngine: DroneTerminalServicing {
     fileprivate final class Session {
         var record: Record
         var buffer: DroneTerminalOutputBuffer
+        var statuses = DroneOSCInterceptor()
+        var pendingStatus: Task<Void, Never>?
         var vtTracker: DroneVTScreenTracker
         let outputTap: (any DronePTYOutputTap)?
         let isSimulated: Bool
@@ -126,6 +128,9 @@ actor DroneTerminalEngine: DroneTerminalServicing {
     private let catalogURL: URL
     private let catalogEncoder: JSONEncoder
     private let catalogWriter: DroneTerminalCatalogWriter
+    typealias StatusSink = @Sendable (DroneSessionID, UUID, UUID, DroneProgramStatusSnapshot) async -> Void
+    private var statusSink: StatusSink?
+    private let scrubStatusText: @Sendable (String) -> String
     private let outputTapFactory: DronePTYOutputTapFactory?
     /// Catalogs recovery moved aside instead of loading; nonzero is unhealthy storage.
     nonisolated let quarantinedCatalogCount: Int
@@ -145,6 +150,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         tmuxSocketName: String = "blau-drone",
         shellExecutable: String? = nil,
         configuration: DroneTerminalConfiguration = DroneTerminalConfiguration(),
+        scrubStatusText: @escaping @Sendable (String) -> String = { $0 },
         outputTransformFactory: DroneTerminalOutputTransformFactory? = nil,
         outputTapFactory: DronePTYOutputTapFactory? = nil
     ) throws {
@@ -173,6 +179,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         self.backendMode = backendMode
         self.configuration = configuration
         self.workspaces = workspaces.mapValues { $0.standardizedFileURL.resolvingSymlinksInPath() }
+        self.scrubStatusText = scrubStatusText
         self.outputTapFactory = Self.composeTapFactory(
             transformFactory: outputTransformFactory,
             tapFactory: outputTapFactory
@@ -415,6 +422,11 @@ actor DroneTerminalEngine: DroneTerminalServicing {
             throw DroneTerminalError.inputRateLimit
         }
         try requirePTY(session).write(data)
+        if data.contains(3) {
+            let previous = session.statuses.revision
+            session.statuses.processEnded()
+            publishStatus(session, previous: previous)
+        }
     }
 
     func readOutput(
@@ -881,6 +893,36 @@ private extension DroneTerminalEngine {
         session.streamTask = nil
     }
 
+    func setStatusSink(_ sink: @escaping StatusSink) { statusSink = sink }
+
+    func statusSnapshot(_ id: DroneSessionID, pairingID: UUID) throws -> DroneProgramStatusSnapshot {
+        guard let session = sessions[id], session.record.pairingID == pairingID else { throw DroneTerminalError.invalidSession }
+        return DroneProgramStatusSnapshot(revision: session.statuses.revision, records: session.statuses.snapshot)
+    }
+
+    private func publishStatus(_ session: Session, previous: UInt64) {
+        guard session.statuses.revision != previous, let attachment = session.attachment, let sink = statusSink else { return }
+        let snapshot = DroneProgramStatusSnapshot(revision: session.statuses.revision, records: session.statuses.snapshot)
+        // A progress tick replaces the queued update. Terminal and blocked
+        // transitions flush immediately; every delivery checks the attachment again.
+        let delay = snapshot.records.last?.state == .working
+        if delay && session.pendingStatus != nil { return }
+        session.pendingStatus?.cancel()
+        let id = session.record.sessionID
+        session.pendingStatus = Task { [weak self] in
+            if delay { do { try await Task.sleep(for: .milliseconds(125)) } catch { return } }
+            await self?.deliverStatus(id, connection: attachment.connectionID, sink: sink)
+        }
+    }
+
+    private func deliverStatus(_ id: DroneSessionID, connection: UUID, sink: StatusSink) async {
+        guard let session = sessions[id] else { return }
+        session.pendingStatus = nil
+        guard session.attachment?.connectionID == connection else { return }
+        await sink(id, session.record.pairingID, connection,
+                   DroneProgramStatusSnapshot(revision: session.statuses.revision, records: session.statuses.snapshot))
+    }
+
     private func receiveOutput(_ data: Data, sessionID: DroneSessionID, source: DronePTY) {
         guard let session = sessions[sessionID], session.pty === source,
               session.record.closedAt == nil, !session.record.exited
@@ -888,6 +930,10 @@ private extension DroneTerminalEngine {
         if session.attachment == nil {
             scheduleIdleCompaction(for: session)
         }
+        let previous = session.statuses.revision
+        let replies = session.statuses.consume(data, scrub: scrubStatusText)
+        for _ in 0..<replies { try? source.write(DroneOSCInterceptor.reply) }
+        publishStatus(session, previous: previous)
         let transformed = session.outputTap?.processOutput(data, sessionID: sessionID) ?? data
         do {
             if !transformed.isEmpty {
@@ -926,6 +972,9 @@ private extension DroneTerminalEngine {
               session.record.closedAt == nil, !session.record.exited
         else { return }
         cancelIdleCompaction(for: session)
+        let previous = session.statuses.revision
+        session.statuses.processEnded()
+        publishStatus(session, previous: previous)
         if let tail = session.outputTap?.finishOutput(sessionID: sessionID), !tail.isEmpty {
             try? appendPreBuffered(tail, to: session)
         }

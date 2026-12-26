@@ -83,6 +83,12 @@ extension DroneAgentSessionManager {
         }
         do {
             try host.pty.write(data)
+            if data.contains(3), var record = sessions[jobId] {
+                let revision = record.programStatus.revision
+                record.programStatus.processEnded()
+                scheduleStatus(&record, previous: revision)
+                sessions[jobId] = record
+            }
         } catch {
             throw DroneAgentHarnessError.tmuxLaunchFailed(status: -1)
         }
@@ -171,11 +177,44 @@ extension DroneAgentSessionManager {
         }
     }
 
+    func setStatusSink(_ sink: @escaping @Sendable (String, UUID, DroneProgramStatusSnapshot) async -> Void) {
+        statusSink = sink
+    }
+
+    func programStatus(jobId: String, controllerID: UUID) -> DroneProgramStatusSnapshot? {
+        guard let record = sessions[jobId], record.snapshot.controllerID == controllerID else { return nil }
+        return DroneProgramStatusSnapshot(revision: record.programStatus.revision, records: record.programStatus.snapshot)
+    }
+
+    private func scheduleStatus(_ record: inout SessionRecord, previous: UInt64) {
+        guard previous != record.programStatus.revision, statusSink != nil else { return }
+        let snapshot = DroneProgramStatusSnapshot(revision: record.programStatus.revision, records: record.programStatus.snapshot)
+        let delay = snapshot.aggregate == .working
+        if delay, record.scheduledStatus != nil { return }
+        record.scheduledStatus?.cancel()
+        let id = record.snapshot.jobId
+        let controller = record.snapshot.controllerID
+        record.scheduledStatus = Task {
+            if delay { try? await Task.sleep(for: .milliseconds(125)) }
+            guard !Task.isCancelled, let latest = programStatus(jobId: id, controllerID: controller) else { return }
+            sessions[id]?.scheduledStatus = nil
+            await statusSink?(id, controller, latest)
+        }
+    }
+
     func receiveNativeOutput(_ data: Data, jobId: String, source: DronePTY) async {
         guard var record = sessions[jobId],
               record.snapshot.state == .running,
               nativeSessions[jobId]?.pty === source
         else { return }
+        let revision = record.programStatus.revision
+        let replies = record.programStatus.consume(data) { value in
+            if let scrubberRegistry { return scrubberRegistry.snapshot().scrubber.scrubText(value) }
+            if let outputScrubber { return String(decoding: outputScrubber(Data(value.utf8)), as: UTF8.self) }
+            return value
+        }
+        for _ in 0..<replies { try? source.write(DroneOSCInterceptor.reply) }
+        scheduleStatus(&record, previous: revision)
         let scrubbed: Data
         if let streaming = record.streamingScrubber {
             scrubbed = data.isEmpty ? Data() : streaming.scrub(data)
@@ -204,6 +243,9 @@ extension DroneAgentSessionManager {
         } else {
             _ = record.scrollback.append(Data(), isFinal: true)
         }
+        let revision = record.programStatus.revision
+        record.programStatus.processEnded()
+        scheduleStatus(&record, previous: revision)
         record.snapshot.state = .exited
         record.snapshot.exitCode = exitCode
         record.finishedAt = now()
@@ -233,6 +275,9 @@ extension DroneAgentSessionManager {
         } else {
             _ = record.scrollback.append(Data(), isFinal: true)
         }
+        let revision = record.programStatus.revision
+        record.programStatus.processEnded()
+        scheduleStatus(&record, previous: revision)
         record.snapshot.state = terminalState
         record.finishedAt = now()
         record.quotaReleased = true
