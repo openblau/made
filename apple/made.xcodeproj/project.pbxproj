@@ -52,6 +52,7 @@
 		0AF3B095E3BC4FFB592C5745 /* Workspace.swift in Sources */ = {isa = PBXBuildFile; fileRef = 78F894A09A33E9EAE02EB8CF /* Workspace.swift */; };
 		0AFCF0E54B8A5420022B3169 /* PhoneControlTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 18FAF15AB0AC48C921E08281 /* PhoneControlTests.swift */; };
 		0B21B043713A6CF157186B40 /* DroneProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = 848BD10A11FFF6F9EB5E866E /* DroneProtocol.swift */; };
+		0B2C0FB7DCF11637EB9E67CF /* GhosttyViewport.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA5673E309C5D67C3F8E8CAD /* GhosttyViewport.swift */; };
 		0B42F474703F4C8B70841F5C /* JSONValue.swift in Sources */ = {isa = PBXBuildFile; fileRef = 514605E86F2C61B5CAB6BD97 /* JSONValue.swift */; };
 		0B8DA440EBB51CECBA955084 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = DE6FB9D0AE292074D40AF1AF /* Assets.xcassets */; };
 		0B9DA9C01CA6F536648DABE6 /* SetupProgress.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8E73674C4269EAED2D4745B /* SetupProgress.swift */; };
@@ -1672,6 +1673,7 @@
 		C9CE2FBBA7531EC7B7A75B02 /* RunnersDashboardSnapshot.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RunnersDashboardSnapshot.swift; sourceTree = "<group>"; };
 		CA0EF38BDA9C14A018BB3260 /* AgentChatDroneTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentChatDroneTests.swift; sourceTree = "<group>"; };
 		CA445776E69D1717EFE484D1 /* iphone-duo.usdz */ = {isa = PBXFileReference; lastKnownFileType = file.usdz; path = "iphone-duo.usdz"; sourceTree = "<group>"; };
+		CA5673E309C5D67C3F8E8CAD /* GhosttyViewport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GhosttyViewport.swift; sourceTree = "<group>"; };
 		CAE42DD2A0D6ED7CEEA7859D /* AgentChatTimelineCursor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgentChatTimelineCursor.swift; sourceTree = "<group>"; };
 		CAE76BCC8661C0796E3E8070 /* WorkspaceView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceView.swift; sourceTree = "<group>"; };
 		CBDAF42B76AC192ACDC98F47 /* iphone-17e-black.usdz */ = {isa = PBXFileReference; lastKnownFileType = file.usdz; path = "iphone-17e-black.usdz"; sourceTree = "<group>"; };
@@ -2475,6 +2477,7 @@
 				558B70C71B4C69DBF6C22A16 /* GhosttyMenuKeyEquivalentPolicy.swift */,
 				D0C9D883427F31C51E2CE318 /* GhosttyRuntime.swift */,
 				816C193307796EC2AFCFAE3E /* GhosttyTerminal.swift */,
+				CA5673E309C5D67C3F8E8CAD /* GhosttyViewport.swift */,
 				F4E07B6604A738BA24E6B2A4 /* GitHubStatusStore.swift */,
 				C49BE3995F68E7CF284D531B /* GitHubTasksStore.swift */,
 				6FB9DCB7C4FF99FDDF01BB19 /* GitStatus.swift */,
@@ -3987,6 +3990,7 @@
 				821D30018129130E03C04BE4 /* GhosttyMenuKeyEquivalentPolicy.swift in Sources */,
 				084814623442DF4F3BAE03CA /* GhosttyRuntime.swift in Sources */,
 				CAF154C293BCB0ECA66FE37B /* GhosttyTerminal.swift in Sources */,
+				0B2C0FB7DCF11637EB9E67CF /* GhosttyViewport.swift in Sources */,
 				9F4ED64BCD1002C89363BC31 /* GitHubStatusStore.swift in Sources */,
 				1AEA8BA19CC862B3ED8AD226 /* GitHubTasksStore.swift in Sources */,
 				38DCC055F9A4C36E89B20B0C /* GitStatus.swift in Sources */,

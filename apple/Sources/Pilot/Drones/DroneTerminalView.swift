@@ -234,8 +234,7 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
 
     func updateStreamDemand(_ demanded: Bool) {
         guard !active, !closed, isViewLoaded else { return }
-        if demanded, surfaceGrid != nil || surface == nil { presentation.start() }
-        else if !demanded { presentation.stop() }
+        if demanded, surfaceGrid != nil || surface == nil { presentation.start() } else if !demanded { presentation.stop() }
     }
 
     func focusPaneInput() {

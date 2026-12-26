@@ -86,8 +86,10 @@ final class TerminalRuntimeCache<Value: Sendable>: Sendable {
     private let load: @Sendable (String) async -> Value?
     private let clock: @Sendable () -> TimeInterval
 
+    convenience init() { self.init(load: { _ in nil }) }
+
     init(clock: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
-         load: @escaping @Sendable (String) async -> Value? = { _ in nil }) {
+         load: @escaping @Sendable (String) async -> Value?) {
         self.clock = clock
         self.load = load
     }

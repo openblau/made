@@ -138,8 +138,7 @@ final class DroneTerminalPresentation {
         let candidate = generation
         let session = provider.session(for: pane)
         let resized: Bool
-        if let remote = session as? DroneTerminalSession { resized = await remote.resize(grid) }
-        else { resized = await session.resize(columns: grid.columns, rows: grid.rows) }
+        if let remote = session as? DroneTerminalSession { resized = await remote.resize(grid) } else { resized = await session.resize(columns: grid.columns, rows: grid.rows) }
         return resized && isCurrent(candidate) && provider.isCurrent(session.identity, for: pane)
     }
 

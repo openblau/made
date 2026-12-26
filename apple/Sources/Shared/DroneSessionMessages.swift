@@ -684,3 +684,13 @@ enum DroneTerminalCompression {
         return result
     }
 }
+
+extension DroneEnvelope.Body {
+    func validateAttachment() throws {
+        switch self {
+        case .empty: return
+        case .attached(let snapshot): try snapshot.validate()
+        default: throw DroneProtocolError.malformedMessage
+        }
+    }
+}

@@ -524,8 +524,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
             }
         case .attached, .reconnected:
             try validateResponse(sessionRequired: true, idempotencyRequired: false)
-            if case .attached(let value) = body { try value.validate() }
-            else if body != .empty { throw DroneProtocolError.malformedMessage }
+            try body.validateAttachment()
         case .detached, .closed, .cancelled, .ack:
             try validateResponse(sessionRequired: true, idempotencyRequired: false)
             guard case .empty = body, idempotencyKey == nil else {
