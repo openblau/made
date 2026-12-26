@@ -352,9 +352,6 @@ extension DroneWorkerService {
         Task { await eventBus.publish("machine.changed", payload: .object([:])) }
         guard !pairings.isEmpty else { return }
         let snapshot = machineGate.heartbeatSnapshot()
-        let wireStatus: DroneMachineStatus = switch snapshot.status {
-        case .idle: .idle; case .busy: .busy; case .syncing: .syncing; case .draining: .draining
-        }
         let owners = Set(pairings.values)
         let status = snapshot.status.rawValue
         Task { [eventBus] in
@@ -362,10 +359,7 @@ extension DroneWorkerService {
                 await eventBus.publish("machine.changed", owner: owner, payload: .object(["status": .string(status)]))
             }
         }
-        let envelope = DroneEnvelope(
-            kind: .heartbeat,
-            body: .heartbeat(DroneHeartbeatBody(status: wireStatus, activeJobId: snapshot.activeJobId))
-        )
+        let envelope = currentMachineHeartbeatEnvelope()
         for (connectionID, controllerID) in pairings where !revokedControllers.contains(controllerID) {
             transport.send(envelope, on: connectionID)
         }
@@ -379,6 +373,18 @@ extension DroneWorkerService {
             }
             releaseMachineJobGate(jobId: id.uuidString)
         }
+    }
+
+    func acquireMachineJobGate(jobId: String, workspaceId: String) throws {
+        switch machineGate.tryBeginJob(jobId: jobId, workspaceId: workspaceId) {
+        case .success: broadcastMachineHeartbeat()
+        case .failure(let error): throw error
+        }
+    }
+
+    func beginWorkspaceAccess(_ id: UUID, _ workspace: String) throws {
+        _ = try machineGate.tryBeginWorkspaceAccess(id: id, workspaceId: workspace).get()
+        broadcastMachineHeartbeat()
     }
 
     func releaseMachineJobGate(jobId: String) {
@@ -725,6 +731,37 @@ extension DroneWorkerService {
 }
 
 extension DroneWorkerService {
+    func configureStatusSinks(_ terminals: DroneTerminalEngine, _ agentSessionManager: DroneAgentSessionManager?) {
+        Task { [terminals, agentSessionManager, weak self] in
+            await agentSessionManager?.setStatusSink { [weak self] job, pairing, snapshot in
+                await self?.sendAgentStatus(job, pairing: pairing, snapshot: snapshot)
+            }
+            await terminals.setStatusSink { [weak self] session, pairing, rawConnection, snapshot in
+                await self?.sendStatus(session, pairing: pairing, connection: DroneConnectionID(rawValue: rawConnection), snapshot: snapshot)
+            }
+        }
+    }
+
+    func sendAgentStatus(_ job: String, pairing: UUID, snapshot: DroneProgramStatusSnapshot) async {
+        guard let session = agentSessions.values.first(where: { $0.jobId == job && $0.controllerID == pairing }),
+              let connection = session.attachedConnectionID else { return }
+        await sendStatus(session.sessionID, pairing: pairing, connection: connection, snapshot: snapshot)
+    }
+
+    func sendStatus(_ id: DroneSessionID, pairing: UUID, connection: DroneConnectionID, snapshot: DroneProgramStatusSnapshot) async {
+        guard pairings[connection] == pairing, !revokedControllers.contains(pairing) else { return }
+        let permission: DroneControllerPermissions = agentSessions[id] == nil ? .terminal : .agent
+        guard controllerGrants[pairing]?.contains(permission) == true else { return }
+        await eventBus.publish("session.status", target: id.rawValue.uuidString, owner: pairing,
+                               payload: .object(["revision": .integer(Int64(clamping: snapshot.revision)),
+                                                 "state": snapshot.aggregate.map { .string($0.rawValue) } ?? .null,
+                                                 "count": .integer(Int64(snapshot.records.count))]))
+        guard negotiatedCapabilities[connection]?.contains("status.v1") == true else { return }
+        try? await send(DroneEnvelope(kind: .terminalStatus, sessionID: id, body: .programStatus(snapshot)), on: connection)
+    }
+}
+
+extension DroneWorkerService {
     // Reserved for same-UID Unix socket operations. The network admission path
     // rejects this ID, keeping local job handles separate from controller jobs.
     static let localJobOwner = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1))
@@ -995,5 +1032,96 @@ extension DroneWorkerService {
         }
         try await terminals.sendLocal(id, parts: input)
         return .object(["id": .string("term:" + id.rawValue.uuidString.lowercased()), "sent": .bool(true)])
+    }
+}
+
+final class DroneAgentJobOwnerRegistry: @unchecked Sendable {
+    private let lock = NSLock()
+    private var owners: [String: UUID] = [:]
+    private var finalized: [String] = []
+    private static let maxEntries = 256
+
+    func register(jobId: String, controllerID: UUID) {
+        lock.withLock {
+            finalized.removeAll { $0 == jobId }
+            owners[jobId] = controllerID
+            evictFinished()
+        }
+    }
+
+    func finalize(jobId: String) {
+        lock.withLock {
+            guard owners[jobId] != nil else { return }
+            finalized.removeAll { $0 == jobId }
+            finalized.append(jobId)
+            evictFinished()
+        }
+    }
+
+    func remove(jobId: String) {
+        lock.withLock { owners[jobId] = nil; finalized.removeAll { $0 == jobId } }
+    }
+
+    func removeAll() { lock.withLock { owners.removeAll(); finalized.removeAll() } }
+
+    func allows(jobId: String, controllerID: UUID) -> Bool {
+        lock.withLock {
+            guard owners[jobId] == controllerID else { return false }
+            if let index = finalized.firstIndex(of: jobId) { finalized.append(finalized.remove(at: index)) }
+            return true
+        }
+    }
+
+    private func evictFinished() {
+        while owners.count > Self.maxEntries, !finalized.isEmpty { owners[finalized.removeFirst()] = nil }
+    }
+}
+
+extension DroneWorkerService {
+    static func permissions(from names: [String]) -> DroneControllerPermissions {
+        var permissions: DroneControllerPermissions = []
+        if names.contains("terminal") { permissions.insert(.terminal) }
+        if names.contains("jobs") { permissions.insert(.jobs) }
+        if names.contains("files") { permissions.insert(.files) }
+        if names.contains("git") { permissions.insert(.git) }
+        if names.contains("agent") { permissions.insert(.agent) }
+        return permissions
+    }
+}
+
+struct DroneTerminalSecretScrubberTransform: DroneTerminalOutputTransforming {
+    private let streaming: DroneActiveStreamingScrubber
+    init(registry: DroneActiveSecretScrubberRegistry) { streaming = registry.makeStreamingSession() }
+    func transform(_ data: Data) -> Data { streaming.scrub(data) }
+    func refreshPolicy() -> Data { streaming.refreshPolicy() }
+    func transformResyncSnapshot(_ data: Data) -> Data { streaming.scrubResyncSnapshot(data) }
+    func finish() -> Data { streaming.finish() }
+}
+
+extension DroneWorkerService {
+    func startMachineHeartbeatLoop() {
+        machineHeartbeatTask?.cancel()
+        let interval = machineGate.heartbeatIntervalSeconds
+        machineHeartbeatTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(interval))
+                guard let self, !Task.isCancelled else { return }
+                await self.refreshTelemetry()
+                await self.broadcastMachineHeartbeat()
+            }
+        }
+    }
+
+    func sendMachineHeartbeat(on connectionID: DroneConnectionID) {
+        guard !stopping, let controllerID = pairings[connectionID], !revokedControllers.contains(controllerID) else { return }
+        transport.send(currentMachineHeartbeatEnvelope(), on: connectionID)
+    }
+
+    func currentMachineHeartbeatEnvelope(restarting: Bool? = nil) -> DroneEnvelope {
+        let snapshot = machineGate.heartbeatSnapshot()
+        let wireStatus: DroneMachineStatus = switch snapshot.status {
+        case .idle: .idle; case .busy: .busy; case .syncing: .syncing; case .draining: .draining
+        }
+        return DroneEnvelope(kind: .heartbeat, body: .heartbeat(DroneHeartbeatBody(status: wireStatus, activeJobId: snapshot.activeJobId, telemetry: telemetry, restarting: restarting)))
     }
 }

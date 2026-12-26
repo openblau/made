@@ -1,6 +1,10 @@
 #if os(macOS)
 import Foundation
 
+struct DroneAgentScrollbackReadResult: Equatable, Sendable {
+    let chunk: DroneAgentScrollbackChunk; let snapshot: DroneAgentSessionSnapshot
+}
+
 /// Per-session live native raw-PTY handle owned by `DroneAgentSessionManager`
 /// when running without legacy `tmux`. Streams coalesced PTY output directly
 /// and monitors process exit via `kqueue` (`EVFILT_PROC`/`NOTE_EXIT`).
@@ -35,15 +39,18 @@ extension DroneAgentSessionManager {
     ) async throws -> DronePTY {
         do {
             return try await DroneProcessWorkerPool.io.runAsync {
-                try DronePTY(
-                    executable: command.executable,
-                    arguments: command.arguments,
-                    workingDirectory: workingDirectory,
-                    argv0: command.executable,
-                    environment: launchEnvironment,
-                    columns: columns,
-                    rows: rows
-                )
+                let input = try command.standardInput.map { try DronePromptInput($0, keepName: false) }
+                return try withExtendedLifetime(input) {
+                    try DronePTY(
+                        executable: command.executable,
+                        arguments: command.arguments,
+                        workingDirectory: workingDirectory,
+                        argv0: command.executable,
+                        environment: launchEnvironment,
+                        columns: columns,
+                        rows: rows, standardInputFD: input?.descriptor
+                    )
+                }
             }
         } catch {
             throw DroneAgentHarnessError.tmuxLaunchFailed(status: -1)
@@ -83,6 +90,12 @@ extension DroneAgentSessionManager {
         }
         do {
             try host.pty.write(data)
+            if data.contains(3), var record = sessions[jobId] {
+                let revision = record.programStatus.revision
+                record.programStatus.processEnded()
+                scheduleStatus(&record, previous: revision)
+                sessions[jobId] = record
+            }
         } catch {
             throw DroneAgentHarnessError.tmuxLaunchFailed(status: -1)
         }
@@ -171,18 +184,52 @@ extension DroneAgentSessionManager {
         }
     }
 
+    func setStatusSink(_ sink: @escaping @Sendable (String, UUID, DroneProgramStatusSnapshot) async -> Void) {
+        statusSink = sink
+    }
+
+    func programStatus(jobId: String, controllerID: UUID) -> DroneProgramStatusSnapshot? {
+        guard let record = sessions[jobId], record.snapshot.controllerID == controllerID else { return nil }
+        return DroneProgramStatusSnapshot(revision: record.programStatus.revision, records: record.programStatus.snapshot)
+    }
+
+    private func scheduleStatus(_ record: inout SessionRecord, previous: UInt64) {
+        guard previous != record.programStatus.revision, statusSink != nil else { return }
+        let snapshot = DroneProgramStatusSnapshot(revision: record.programStatus.revision, records: record.programStatus.snapshot)
+        let delay = snapshot.aggregate == .working
+        if delay, record.scheduledStatus != nil { return }
+        record.scheduledStatus?.cancel()
+        let id = record.snapshot.jobId
+        let controller = record.snapshot.controllerID
+        record.scheduledStatus = Task {
+            if delay { try? await Task.sleep(for: .milliseconds(125)) }
+            guard !Task.isCancelled, let latest = programStatus(jobId: id, controllerID: controller) else { return }
+            sessions[id]?.scheduledStatus = nil
+            await statusSink?(id, controller, latest)
+        }
+    }
+
     func receiveNativeOutput(_ data: Data, jobId: String, source: DronePTY) async {
         guard var record = sessions[jobId],
               record.snapshot.state == .running,
               nativeSessions[jobId]?.pty === source
         else { return }
+        let revision = record.programStatus.revision
+        let replies = record.programStatus.consume(data) { value in
+            if let scrubberRegistry { return scrubberRegistry.snapshot().scrubber.scrubText(value) }
+            if let outputScrubber { return String(decoding: outputScrubber(Data(value.utf8)), as: UTF8.self) }
+            return value
+        }
+        for _ in 0..<replies { try? source.write(DroneOSCInterceptor.reply) }
+        scheduleStatus(&record, previous: revision)
+        let display = record.programStatus.displayBytes(data)
         let scrubbed: Data
         if let streaming = record.streamingScrubber {
-            scrubbed = data.isEmpty ? Data() : streaming.scrub(data)
-        } else if let outputScrubber, !data.isEmpty {
-            scrubbed = outputScrubber(data)
+            scrubbed = display.isEmpty ? Data() : streaming.scrub(display)
+        } else if let outputScrubber, !display.isEmpty {
+            scrubbed = outputScrubber(display)
         } else {
-            scrubbed = data
+            scrubbed = display
         }
         let accepted = record.scrollback.append(scrubbed, isFinal: false)
         record.syncSnapshotFromBuffer()
@@ -204,6 +251,9 @@ extension DroneAgentSessionManager {
         } else {
             _ = record.scrollback.append(Data(), isFinal: true)
         }
+        let revision = record.programStatus.revision
+        record.programStatus.processEnded()
+        scheduleStatus(&record, previous: revision)
         record.snapshot.state = .exited
         record.snapshot.exitCode = exitCode
         record.finishedAt = now()
@@ -233,6 +283,9 @@ extension DroneAgentSessionManager {
         } else {
             _ = record.scrollback.append(Data(), isFinal: true)
         }
+        let revision = record.programStatus.revision
+        record.programStatus.processEnded()
+        scheduleStatus(&record, previous: revision)
         record.snapshot.state = terminalState
         record.finishedAt = now()
         record.quotaReleased = true
@@ -404,6 +457,68 @@ extension DroneAgentSessionManager {
             await DroneProcessWorkerPool.io.runAsync { try? tmuxBackend.terminate(target: target, environment: env) }
         }
         if isTerminal { _ = await quotaGate.release(jobId: jobId) }
+    }
+}
+
+/// A one-shot owner-only prompt. Native PTYs receive an anonymous descriptor.
+/// A detached tmux server opens the named file in its child and unlinks it before exec.
+final class DronePromptInput {
+    let descriptor: Int32
+    let url: URL
+    private let keepName: Bool
+
+    init(_ data: Data, keepName: Bool) throws {
+        guard data.count <= DroneLimits.maxCommandTemplateTotalBytes else { throw DroneAgentHarnessError.invalidTemplateVariable("Prompt size") }
+        url = FileManager.default.temporaryDirectory.appendingPathComponent("blau-prompt-" + UUID().uuidString)
+        self.keepName = keepName
+        descriptor = Darwin.open(url.path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard descriptor >= 0 else { throw DroneAgentHarnessError.unsafeConfigurationFile }
+        do {
+            if !keepName, Darwin.unlink(url.path) != 0 { throw DroneAgentHarnessError.unsafeConfigurationFile }
+            try data.withUnsafeBytes { input in
+                var offset = 0
+                while offset < input.count {
+                    let count = Darwin.write(descriptor, input.baseAddress!.advanced(by: offset), input.count - offset)
+                    if count < 0 && errno == EINTR { continue }
+                    guard count > 0 else { throw DroneAgentHarnessError.unsafeConfigurationFile }
+                    offset += count
+                }
+            }
+            guard lseek(descriptor, 0, SEEK_SET) == 0 else { throw DroneAgentHarnessError.unsafeConfigurationFile }
+        } catch {
+            removeNamedFile()
+            throw error
+        }
+    }
+
+    deinit {
+        removeNamedFile()
+        if descriptor >= 0 { _ = Darwin.close(descriptor) }
+    }
+
+    private func removeNamedFile() {
+        guard keepName, descriptor >= 0 else { return }
+        var opened = stat()
+        var named = stat()
+        if fstat(descriptor, &opened) == 0, lstat(url.path, &named) == 0,
+           opened.st_dev == named.st_dev, opened.st_ino == named.st_ino { _ = Darwin.unlink(url.path) }
+    }
+
+    static func execWithInput(_ arguments: [String]) -> Never {
+        guard arguments.count >= 2, arguments[1].hasPrefix("/") else { _exit(64) }
+        let path = URL(fileURLWithPath: arguments[0]).standardizedFileURL
+        guard path.deletingLastPathComponent().resolvingSymlinksInPath().path == FileManager.default.temporaryDirectory.resolvingSymlinksInPath().path,
+              path.lastPathComponent.hasPrefix("blau-prompt-"), UUID(uuidString: String(path.lastPathComponent.dropFirst(12))) != nil
+        else { _exit(64) }
+        let fd = Darwin.open(path.path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW)
+        var info = stat()
+        guard fd >= 0, fstat(fd, &info) == 0, info.st_uid == getuid(), (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_mode & 0o777 == 0o600, info.st_nlink == 1, info.st_size <= DroneLimits.maxCommandTemplateTotalBytes,
+              Darwin.unlink(path.path) == 0, dup2(fd, STDIN_FILENO) >= 0 else { _exit(66) }
+        if fd != STDIN_FILENO { _ = Darwin.close(fd) }
+        var argv = arguments.dropFirst().map { strdup($0) } + [nil]
+        _ = execv(arguments[1], &argv)
+        _exit(126)
     }
 }
 #endif

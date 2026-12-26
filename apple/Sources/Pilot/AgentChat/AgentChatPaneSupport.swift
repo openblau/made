@@ -290,7 +290,7 @@ final class AgentChatTabBadge: NSView {
         ])
         let agent = AgentChatPaneStore.agent(for: paneID)
         label.stringValue = agent.displayName
-        tint = AgenticUseModelPalette.providerColor(for: agent.provider).withAlphaComponent(0.15)
+        tint = (agent.provider.map { AgenticUseModelPalette.providerColor(for: $0) } ?? NSColor.systemIndigo).withAlphaComponent(0.15)
         updateBackground()
         NotificationCenter.default.addObserver(self, selector: #selector(updateFont), name: .cockpitUIZoomDidChange, object: nil)
     }
@@ -309,7 +309,7 @@ final class AgentChatTabBadge: NSView {
             let session = AgentChatRegistry.shared.existingSession(for: paneID)
             let agent = session?.agent ?? AgentChatPaneStore.agent(for: paneID)
             label.stringValue = agent.displayName
-            tint = AgenticUseModelPalette.providerColor(for: agent.provider).withAlphaComponent(0.15)
+            tint = (agent.provider.map { AgenticUseModelPalette.providerColor(for: $0) } ?? NSColor.systemIndigo).withAlphaComponent(0.15)
             updateBackground()
             if session?.isWorking == true { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
         } onChange: { [weak self] in

@@ -18,6 +18,7 @@ final class DroneAppDelegate: NSObject, NSApplicationDelegate {
     private let popover = NSPopover()
     private let model = DroneMenuModel()
     private var settings: NSWindow?
+    private var screensSleeping = false
     private var firstCheck = true
     private var sweep: Task<Void, Never>?
     private var glyph: DroneMenuStatus.Glyph?
@@ -34,6 +35,9 @@ final class DroneAppDelegate: NSObject, NSApplicationDelegate {
             self, selector: #selector(motionChanged),
             name: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil
         )
+        let screens = NSWorkspace.shared.notificationCenter
+        screens.addObserver(self, selector: #selector(screenPowerChanged(_:)), name: NSWorkspace.screensDidSleepNotification, object: nil)
+        screens.addObserver(self, selector: #selector(screenPowerChanged(_:)), name: NSWorkspace.screensDidWakeNotification, object: nil)
         model.onUpdate = { [weak self] in
             guard let self else { return }
             updateItem()
@@ -92,6 +96,12 @@ final class DroneAppDelegate: NSObject, NSApplicationDelegate {
         window.makeKeyAndOrderFront(nil)
     }
 
+    @objc private func screenPowerChanged(_ notification: Notification) {
+        screensSleeping = notification.name == NSWorkspace.screensDidSleepNotification
+        glyph = nil
+        updateItem()
+    }
+
     @objc private func motionChanged() {
         glyph = nil
         updateItem()
@@ -107,7 +117,7 @@ final class DroneAppDelegate: NSObject, NSApplicationDelegate {
         glyph = status.glyph
         sweep?.cancel()
         item.button?.image = DroneRadar.image(status.glyph)
-        guard status.glyph == .sweeping, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        guard status.glyph == .sweeping, !screensSleeping, !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
         sweep = Task { [weak self] in
             var frame = 0
             while !Task.isCancelled {
@@ -132,6 +142,7 @@ final class DroneMenuModel {
     var onUpdate: (() -> Void)?
     @ObservationIgnored private var monitoring: Task<Void, Never>?
     private var expanded = false
+    private var consecutiveUnhealthy = 0
 
     func monitor(expanded: Bool = false) {
         self.expanded = expanded
@@ -141,17 +152,14 @@ final class DroneMenuModel {
             while !Task.isCancelled {
                 let snapshot = await worker.read()
                 guard !Task.isCancelled, let self else { return }
-                if status != snapshot {
-                    status = snapshot
-                    onUpdate?()
-                }
+                apply(snapshot)
                 if (snapshot.response?.controlAPIVersion ?? 1) >= 2 {
                     do {
-                        for try await _ in await worker.statusChanges() {
+                        for try await _ in await worker.statusChanges(includeTelemetry: expanded) {
                             guard !Task.isCancelled else { return }
                             let updated = await worker.read()
                             guard !Task.isCancelled else { return }
-                            if status != updated { status = updated; onUpdate?() }
+                            apply(updated)
                         }
                     } catch {
                         if Task.isCancelled { return }
@@ -163,6 +171,12 @@ final class DroneMenuModel {
                 } catch { return }
             }
         }
+    }
+
+    private func apply(_ snapshot: DroneMenuStatus) {
+        consecutiveUnhealthy = snapshot.phase == .unhealthy ? min(2, consecutiveUnhealthy + 1) : 0
+        guard snapshot.phase != .unhealthy || consecutiveUnhealthy >= 2 else { return }
+        if status != snapshot { status = snapshot; onUpdate?() }
     }
 
     func stopMonitoring() {
@@ -184,7 +198,7 @@ final class DroneMenuModel {
                 try await worker.perform(action)
                 onSuccess?()
             } catch DroneBootstrapError.brewNotFound {
-                self.error = "Worker installed, but Homebrew wasn’t found to bootstrap the 6 agent harnesses. Install Homebrew and try again."
+                self.error = "Worker installed, but Homebrew wasn’t found to bootstrap the agent harnesses. Install Homebrew and try again."
             } catch let bootstrapError as DroneBootstrapError {
                 self.error = "Worker installed, but \(DroneBootstrapErrorFormatter.describe(bootstrapError))."
             } catch {

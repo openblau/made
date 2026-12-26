@@ -792,7 +792,8 @@ extension PersistentTerminalSession {
         let executable = URL(fileURLWithPath: tmuxPath)
         let probe = ProcessInvocation(
             executableURL: executable, arguments: ["has-session", "-t", "=\(sessionName)"],
-            timeout: .seconds(1), standardOutputLimit: 1024, standardErrorLimit: 4096
+            timeout: .seconds(1), standardOutputLimit: 1024, standardErrorLimit: 4096,
+            qualityOfService: .userInitiated
         )
         if (try? await ProcessRunner.run(probe)) != nil { return .existing }
         guard !Task.isCancelled else { return nil }
@@ -808,7 +809,8 @@ extension PersistentTerminalSession {
                 + routing.sorted { $0.key < $1.key }.flatMap { ["-e", "\($0.key)=\($0.value)"] }
                 + sessionOptions,
             currentDirectoryURL: URL(fileURLWithPath: path, isDirectory: true),
-            environment: environment, timeout: .seconds(2), standardOutputLimit: 1024, standardErrorLimit: 4096
+            environment: environment, timeout: .seconds(2), standardOutputLimit: 1024, standardErrorLimit: 4096,
+            qualityOfService: .userInitiated
         )
         if (try? await ProcessRunner.run(create)) != nil { return .created }
         // A simultaneous reveal may have won the race to create this session.

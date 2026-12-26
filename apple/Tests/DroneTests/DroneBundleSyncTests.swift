@@ -7,6 +7,35 @@ import Testing
 struct DroneBundleSyncTests {
     // MARK: - Smoke #2: Full Bundle Sync
 
+    @Test func adoptedProcessesKeepIndependentReservationsWhileDraining() throws {
+        let gate = DroneMachineStateGate(maximumOperations: 2)
+        _ = gate.drain()
+        try gate.adoptExistingJob(jobId: "restored-one", workspaceId: "checkout-one")
+        try gate.adoptExistingJob(jobId: "restored-two", workspaceId: "checkout-two")
+        #expect(gate.tryBeginJob(jobId: "new-job", workspaceId: "checkout-three") == .failure(.draining))
+        #expect(gate.finishJob(jobId: "restored-one"))
+        #expect(gate.status == .busy)
+        #expect(gate.finishJob(jobId: "restored-two"))
+        #expect(gate.status == .draining)
+    }
+
+    @Test func workspaceAccessBlocksOnlyConflictingSyncUntilRelease() throws {
+        let gate = DroneMachineStateGate(maximumOperations: 5)
+        let workspace = UUID().uuidString
+        let fileAccess = UUID()
+        _ = try gate.tryBeginJob(jobId: "compile", workspaceId: workspace).get()
+        _ = try gate.tryBeginWorkspaceAccess(id: fileAccess, workspaceId: workspace.lowercased()).get()
+        _ = try gate.tryBeginSync(workspaceId: "independent").get()
+        #expect(throws: DroneMachineGateError.self) { try gate.tryBeginWorkspaceAccess(id: UUID(), workspaceId: "independent").get() }
+        #expect(gate.finishJob(jobId: "compile"))
+        #expect(throws: DroneMachineGateError.self) { try gate.tryBeginSync(workspaceId: workspace).get() }
+        #expect(gate.finishJob(jobId: fileAccess.uuidString))
+        _ = try gate.tryBeginSync(workspaceId: workspace).get()
+        #expect(gate.finishSync(workspaceId: workspace.lowercased()))
+        #expect(gate.finishSync(workspaceId: "independent"))
+        #expect(gate.status == .idle)
+    }
+
     @Test func smoke2FullBundleSyncPopulatesWorktreeRecordsSyncRefAndStripsRemotes() async throws {
         let fixture = try BundleSyncFixture.make()
         defer { fixture.cleanup() }

@@ -2,8 +2,6 @@
 import Darwin
 import Foundation
 
-// MARK: - Pre-Buffer PTY Output Tap Seam (`DRONE-REX-03`, `DRONE-REX-09`, `DRONE-REX-14`, `DRONE-REX-16`)
-
 /// Per-session pre-buffer output transformer executed inside `DroneTerminalEngine`
 /// strictly before `DroneTerminalOutputBuffer.append` assigns `(sequence, offset)`.
 /// Reusable across secret scrubbing (`DRONE-REX-03`) and terminal stream hooks
@@ -37,6 +35,8 @@ extension DroneTerminalOutputTransforming {
 }
 
 typealias DroneTerminalOutputTransformFactory = @Sendable (DroneSessionID) -> any DroneTerminalOutputTransforming
+
+// MARK: - Pre-Buffer PTY Output Tap Seam (`DRONE-REX-03`, `DRONE-REX-09`, `DRONE-REX-14`, `DRONE-REX-16`)
 
 /// Synchronous pre-buffer output tap executed in strict PTY read order
 /// immediately ahead of `DroneVTScreenTracker` and `DroneTerminalOutputBuffer.append`.
@@ -642,6 +642,44 @@ final class DroneTerminalCatalogWriter: @unchecked Sendable {
             } catch {
                 throw DroneTerminalError.persistenceFailed
             }
+        }
+    }
+}
+
+extension DroneTerminalEngine {
+    static func entryCount(in directory: URL) -> Int {
+        (try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ))?.count ?? 0
+    }
+
+    static func composeTapFactory(
+        transformFactory: DroneTerminalOutputTransformFactory?,
+        tapFactory: DronePTYOutputTapFactory?
+    ) -> DronePTYOutputTapFactory? {
+        switch (transformFactory, tapFactory) {
+        case (nil, nil):
+            return nil
+        case (let transform?, nil):
+            return { DroneTerminalOutputTransformTap(transform: transform($0)) }
+        case (nil, let tap?):
+            return tap
+        case (let transform?, let tap?):
+            return { sessionID in
+                DronePTYOutputTapChain(taps: [
+                    DroneTerminalOutputTransformTap(transform: transform(sessionID)),
+                    tap(sessionID),
+                ])
+            }
+        }
+    }
+
+    static func split(_ data: Data) -> [Data] {
+        guard !data.isEmpty else { return [] }
+        return stride(from: 0, to: data.count, by: DroneLimits.maxOutputChunkBytes).map {
+            data.subdata(in: $0 ..< min($0 + DroneLimits.maxOutputChunkBytes, data.count))
         }
     }
 }
