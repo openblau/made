@@ -1,5 +1,8 @@
+#if canImport(CryptoKit)
 import CryptoKit
-import Darwin
+#else
+import Crypto
+#endif
 import Foundation
 
 enum DroneJSON: Codable, Equatable, Sendable {
