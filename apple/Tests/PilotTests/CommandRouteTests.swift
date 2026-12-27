@@ -11,6 +11,10 @@ import Testing
         #expect(result.output == "from this macthe drone\n" && result.code == 3)
         #expect(result.errors.contains("Commands now run on mini"))
         #expect(world.mac.read("made.txt") == "made\n")
+        // The project is one lane, held on its Drone after the command ends.
+        let lanes = world.router.lanes.lanes
+        #expect(lanes.count == 1 && lanes.values.first?.name == "mini" && lanes.values.first?.running == 0)
+        #expect(lanes.keys.first?.hasSuffix("/" + world.mac.root.lastPathComponent) == true)
 
         // Full paths, the folder Claude continues in, and separate errors.
         let root = world.mac.root.path
@@ -261,7 +265,7 @@ import Testing
 
     private static func router(folder: URL, mac: LocalProject, target: CommandRouteTarget) -> CommandRouter {
         CommandRouter(folder: folder, environment: ["PATH": "/usr/bin:/bin", "HOME": mac.root.deletingLastPathComponent().path],
-                      endpoint: { _ in target.endpoint }, decide: { _ in .drone(target) })
+                      endpoint: { _ in target.endpoint }, decide: { _, _ in .drone(target) })
     }
 
     /// Pilot quits and opens again; commands running on the Drone carry on.
