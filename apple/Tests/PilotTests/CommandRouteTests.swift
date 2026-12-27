@@ -8,7 +8,7 @@ import Testing
         let world = try RouteWorld(); defer { world.shutDown() }
         world.mac.write("sub/here.txt", "from this mac")
 
-        var result = try await world.claude("test -z \"$COLORTERM\" || exit 9; cat sub/here.txt; echo $COLORTERM; echo made >made.txt; cd sub; exit 3")
+        var result = try await world.claude("test -z \"$WHERE\" || exit 9; cat sub/here.txt; echo $COLORTERM; echo made >made.txt; cd sub; exit 3")
         #expect(result.output == "from this macthe drone\n" && result.code == 3)
         #expect(result.errors.contains("Commands now run on mini"))
         #expect(world.mac.read("made.txt") == "made\n")
