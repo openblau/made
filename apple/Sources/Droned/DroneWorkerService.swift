@@ -1465,8 +1465,7 @@ extension DroneWorkerService {
     }
 
     func requiresSync(for body: DroneCreateBody) -> Bool {
-        requireSyncBeforeCreate || body.workspaceKey != nil
-            || syncManagedWorkspaces.contains(body.effectiveWorkspaceId)
+        requireSyncBeforeCreate || body.workspaceKey != nil || syncManagedWorkspaces.contains(body.effectiveWorkspaceId)
             || !workspaces.contains(workspaceID: body.workspaceID)
     }
 
@@ -1475,19 +1474,15 @@ extension DroneWorkerService {
     }
 }
 
-// MARK: - Machine Heartbeat, Terminal Pumps & Helpers
-
 private extension DroneWorkerService {
     func resizeInOrder(
         _ body: DroneResizeBody, requestID: UUID?, sessionID: DroneSessionID,
         connectionID: DroneConnectionID, pairingID: UUID
     ) async throws {
-        let key = DroneWorkerTerminalPumps.Key(connectionID: connectionID, sessionID: sessionID)
-        let id = UUID()
+        let key = DroneWorkerTerminalPumps.Key(connectionID: connectionID, sessionID: sessionID), id = UUID()
         let previous = resizeOperations[key]?.task
         let task = Task { [self] in
-            try? await previous?.value
-            try Task.checkCancellation()
+            try? await previous?.value; try Task.checkCancellation()
             try await terminals.resize(
                 columns: body.columns, rows: body.rows, pixelWidth: body.pixelWidth, pixelHeight: body.pixelHeight,
                 sessionID: sessionID, pairingID: pairingID, connectionID: connectionID.rawValue
