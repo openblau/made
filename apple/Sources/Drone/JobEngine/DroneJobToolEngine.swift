@@ -295,6 +295,10 @@ actor DroneJobToolEngine: DroneToolEngine {
         context: DroneToolRequestContext
     ) async throws -> AsyncThrowingStream<DroneToolEvent, Error> {
         try DroneToolValidation.validate(process: request)
+        if let key = request.workspaceKey, !jobs.workspaces.allowsHarvestAccess(workspaceKey: key, leaseWorkspaceID: context.lease.workspaceID) {
+            throw DroneProtocolError.unauthorized
+        }
+        if request.harvest != nil && harvestManager == nil { throw DroneProtocolError.invalidState }
         let executable = try resolveExecutable(request.executable)
         let operation = DroneProcessOperation(
             executablePath: executable,
@@ -310,7 +314,7 @@ actor DroneJobToolEngine: DroneToolEngine {
             key: key,
             context: context,
             environment: request.environment,
-            environmentReferences: request.envReferences
+            environmentReferences: request.envReferences, workspaceKey: request.workspaceKey, harvest: request.harvest
         )
         return stream(
             snapshot.id, key: key, context: context,
@@ -444,14 +448,16 @@ actor DroneJobToolEngine: DroneToolEngine {
         key: OperationKey,
         context: DroneToolRequestContext,
         environment: [String: String] = [:],
-        environmentReferences: [String: String]? = nil
+        environmentReferences: [String: String]? = nil, workspaceKey: String? = nil, harvest: DroneHarvestSpec? = nil
     ) throws -> DroneJobSnapshot {
-        let candidateRequest = request(
+        var candidateRequest = request(
             operation: operation,
             context: context,
             environment: environment,
             environmentReferences: environmentReferences
         )
+        candidateRequest.workspaceKey = workspaceKey
+        candidateRequest.harvest = harvest
         if var entry = operations[key] {
             if let existing = try? jobs.snapshot(id: entry.jobID, controllerID: context.lease.controllerID) {
                 guard existing.request.isIdempotentlyEquivalent(to: candidateRequest) else {

@@ -164,6 +164,8 @@ struct DroneToolProcessRequest: Codable, Equatable, Sendable {
     let envReferences: [String: String]?
     let timeout: TimeInterval
     let outputLimit: Int
+    let harvest: DroneHarvestSpec?
+    let workspaceKey: String?
 
     init(
         executable: String,
@@ -172,7 +174,8 @@ struct DroneToolProcessRequest: Codable, Equatable, Sendable {
         environment: [String: String] = [:],
         envReferences: [String: String]? = nil,
         timeout: TimeInterval = 300,
-        outputLimit: Int = DroneLimits.maxToolOperationBytes
+        outputLimit: Int = DroneLimits.maxToolOperationBytes,
+        harvest: DroneHarvestSpec? = nil, workspaceKey: String? = nil
     ) {
         self.executable = executable
         self.arguments = arguments
@@ -181,6 +184,8 @@ struct DroneToolProcessRequest: Codable, Equatable, Sendable {
         self.envReferences = envReferences
         self.timeout = timeout
         self.outputLimit = outputLimit
+        self.harvest = harvest
+        self.workspaceKey = workspaceKey
     }
 }
 
@@ -1042,6 +1047,8 @@ enum DroneToolValidation {
     }
 
     static func validate(process request: DroneToolProcessRequest) throws {
+        if let harvest = request.harvest { try validate(harvest: harvest) }
+        if let key = request.workspaceKey { try validate(workspaceId: key) }
         guard !request.executable.isEmpty,
               request.executable.utf8.count <= DroneLimits.maxToolExecutableBytes,
               !request.executable.contains("/"), !request.executable.contains("\\"), !request.executable.utf8.contains(0),
