@@ -231,8 +231,7 @@ struct TerminalRunTargetTests {
         ) -> DroneSmartCandidate {
             DroneSmartCandidate(id: Self.sampleIDs[name]!, name: name, isConnected: connected, status: status, jobs: jobs, cpu: cpu)
         }
-        // A gauge: the job count, in a ring filled to the CPU use. A Drone before
-        // 0.0.9 reports no CPU and keeps the plain count.
+        // Include a worker with no CPU sample alongside workers with telemetry.
         let first = drone("mini-m6-01", jobs: jobs, cpu: 40)
         return DroneRunTargetList(candidates: [
             first, drone("mini-m6-02", cpu: 0), drone("mini-m6-03", jobs: 12, cpu: 95),
@@ -281,7 +280,7 @@ struct TerminalRunTargetTests {
         jobs = 1
         picker.refresh()
         #expect(picker.rowViews[2] === row && row.row?.jobs == 1 && highlighted() == "Local")
-        #expect(row.accessibilityLabel() == "mini-m6-01, 1 job running, 42% CPU")
+        #expect(row.accessibilityLabel() == "mini-m6-01, 1 job running, 40% CPU")
         #expect(picker.rowViews[6].accessibilityLabel() == "mini-m6-05, 2 jobs running")
 
         let height = picker.preferredContentSize.height
