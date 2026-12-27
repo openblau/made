@@ -23,6 +23,14 @@ struct RoutedCommand: Codable, Sendable {
     var root: String, folder: String
     var isTerminal: Bool
     var pipeID: UUID
+    var scratch: DroneScratchpad?
+    var agentWorkspace: UUID?
+
+    var returnPaths: [(from: String, to: String)] {
+        var paths = [(from: folder, to: root)]
+        if let scratch, scratch.remote != folder { paths.append((scratch.remote, scratch.root)) }
+        return paths
+    }
     /// Whether the Drone has the whole command. Until then nothing has run.
     var isSent = false
     var output = Checkpoint()
@@ -120,7 +128,7 @@ enum RoutedCommandRelay {
         }
         defer { keys.cancel() }
 
-        let back = [(from: start.folder, to: start.root)]
+        let back = start.returnPaths
         var rewriters = ["O": PathRewriter(back, held: start.output.held["O"]), "R": PathRewriter(back, held: start.output.held["R"])]
         var shown = start.output.shown
         var repeated = position.shown.map { $0 > shown ? $0 - shown : 0 } ?? 0

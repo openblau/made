@@ -160,6 +160,66 @@ struct DroneFleetIntegrationTests {
         #expect(assignedDroneID == droneID)
     }
 
+    @Test("Connected Drone preserves cached CPU and job telemetry across scheduler node updates")
+    @MainActor
+    func connectedDronePreservesTelemetryAcrossSchedulerUpserts() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("drone-telemetry-cache-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let peer = DroneAuthenticatedPeer(
+            identityFingerprint: "fp-telemetry-cache",
+            hardware: .unknown,
+            hello: DroneHello(
+                supportedVersions: [DroneLimits.protocolVersion],
+                capabilities: DroneProtocol.supportedCapabilities,
+                selectedVersion: DroneLimits.protocolVersion
+            )
+        )
+        let connection = ScriptedDroneConnection(peer: peer)
+        let factory = SingleConnectionTransportFactory(connection: connection)
+        let persistence = DroneRegistryPersistence(url: tempDir.appendingPathComponent("drones.json"))
+        let store = DroneStore(
+            persistence: persistence,
+            transport: factory,
+            discovery: DroneDiscovery(allowsNetwork: false),
+            timing: DroneSupervisorTiming(heartbeatInterval: .seconds(60), heartbeatTimeout: .seconds(120)),
+            worktreeRegistry: DroneWorktreeRegistry(fileURL: tempDir.appendingPathComponent("worktrees.json")),
+            tailscaleResolver: DroneTailscaleResolver(storageURL: tempDir.appendingPathComponent("tailscale.json"))
+        )
+        let droneID = try store.addManual(name: "Mini-Telemetry", host: "100.64.0.22", port: "9443")
+        store.start()
+        defer { store.stop() }
+
+        for _ in 0 ..< 50 where store.states[droneID]?.isConnected != true {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(store.states[droneID]?.isConnected == true)
+
+        let telemetry = DroneFleetTelemetry(
+            cpuFraction: 0.42, memoryFraction: 0.5, availableMemoryBytes: 8_000_000_000,
+            workspaceFreeBytes: 20_000_000_000, stateFreeBytes: 20_000_000_000, thermalState: 0,
+            onACPower: true, activeJobs: 2, activeAgentJobs: 1, maxAgentSlots: 4,
+            liveTerminals: 1, attachedTerminals: 0, activePipes: 0, recentOutput: false
+        )
+        connection.enqueue(DroneEnvelope(
+            kind: .heartbeat,
+            body: .heartbeat(DroneHeartbeatBody(status: .busy, activeJobId: "job-1", telemetry: telemetry))
+        ))
+        for _ in 0 ..< 50 where store.fleetCPUPercent(on: droneID) != 42 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(store.fleetCPUPercent(on: droneID) == 42)
+        #expect(store.fleetRunningJobs(on: droneID) == 2)
+
+        // Capability updates and resume both call upsertSchedulerNode; cached telemetry must survive.
+        try store.updateDroneCapabilities(for: droneID, supportedHarnesses: ["claude-code"])
+        store.resumeDrone(droneID)
+        #expect(store.fleetCPUPercent(on: droneID) == 42)
+        #expect(store.fleetRunningJobs(on: droneID) == 2)
+    }
+
     @Test("A manually added Drone uses its pinned worker identity for tool leases")
     func manualFleetRecordAndWorkerIdentityAreIndependent() async throws {
         let recordID = UUID()

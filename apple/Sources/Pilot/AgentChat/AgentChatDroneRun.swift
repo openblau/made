@@ -24,6 +24,8 @@ final class AgentChatDroneRun: AgentChatRemote {
 
     private(set) var target: AgentChatDroneTarget
     var onActivity: ((String?) -> Void)?
+    private let googleSignIn: (@MainActor () async throws -> Void)?
+    private let subscription: @MainActor () -> DronePipe.Endpoint?
     private let paneID: UUID
     private let shell: DroneShell
     private let recordSync: (@Sendable (URL, String) async throws -> Void)?
@@ -47,6 +49,8 @@ final class AgentChatDroneRun: AgentChatRemote {
                 guard case .connected(let peer) = store.states[id] else { return nil }
                 return peer.hello.workerProfile
             },
+            googleSignIn: { try await DroneGoogleSignIn.authorize(id: id, store: store) },
+            subscription: { DroneSubscription.endpoint(for: id, store: store) },
             recordSync: { root, tip in try await store.recordProjectSync(root: root, tip: tip, droneID: id) }
         )
     }
@@ -55,11 +59,15 @@ final class AgentChatDroneRun: AgentChatRemote {
         paneID: UUID, target: AgentChatDroneTarget, endpoint: @escaping DronePipe.Endpoint,
         supportsPipes: @escaping @MainActor () -> Bool = { true },
         workerProfile: @escaping @MainActor () -> DroneWorkerProfile? = { nil },
+        googleSignIn: (@MainActor () async throws -> Void)? = nil,
+        subscription: @escaping @MainActor () -> DronePipe.Endpoint? = { nil },
         recordSync: (@Sendable (URL, String) async throws -> Void)? = nil,
         environment: @escaping @Sendable () async -> [String: String] = { await LoginShellEnvironment.shared.environment() },
         connectionTimeout: Duration = .seconds(15)
     ) {
         self.paneID = paneID
+        self.subscription = subscription
+        self.googleSignIn = googleSignIn
         self.target = target
         shell = DroneShell(endpoint: endpoint)
         self.supportsPipes = supportsPipes
@@ -70,7 +78,21 @@ final class AgentChatDroneRun: AgentChatRemote {
     }
 
     private func missingPrograms(for agent: ChatAgent) async throws -> String {
+        if agent == .gemini {
+            let status = try await shell.text(Script.inLoginEnvironment(DroneSubscription.setup(.agy)), timeout: .seconds(600))
+            if status == "signed-out", let googleSignIn { try await googleSignIn(); return "" }
+            guard status == "ready" else {
+                throw ChatAgentSetupIssue.drone(message: "Sign in to Antigravity on " + target.name + " with your Google subscription.",
+                                                command: "agy login --no-browser")
+            }
+            return ""
+        }
         let plan = agent.launchPlan
+        if let provider = DroneSubscription.Provider(rawValue: agent.rawValue), provider.controllerLogin, subscription() != nil {
+            let result = try await shell.text(Script.inLoginEnvironment(DroneSubscription.setup(provider)), timeout: .seconds(600))
+            guard result == "ready" else { return "missing " + provider.rawValue }
+            return try await shell.text(Script.missingPrograms(plan))
+        }
         guard let profile = workerProfile() else { return try await shell.text(Script.missingPrograms(plan)) }
         guard profile.harnesses.contains(agent.fleetHarness.rawValue) else {
             return "missing " + (plan.wrappedCLI?.name ?? plan.executableName)
@@ -118,6 +140,8 @@ final class AgentChatDroneRun: AgentChatRemote {
             guard directory.hasPrefix("/"), !directory.contains("\n") else {
                 throw Failure.explained("The project folder is missing on \(target.name).")
             }
+            onActivity?("Preparing project dependencies on \(target.name)…")
+            let setup = try await sync.prepareDependencies()
             var canResume = isHome
             if !isHome, let sessionID {
                 onActivity?("Copying the conversation to \(target.name)…")
@@ -125,7 +149,7 @@ final class AgentChatDroneRun: AgentChatRemote {
             }
             onActivity?("Starting \(agent.displayName) on \(target.name)…")
             return AgentChatRemoteLaunch(
-                configuration: try await startAgent(agent, directory: directory), workingDirectory: directory,
+                configuration: try await startAgent(agent, directory: directory, setup: setup), workingDirectory: directory,
                 canResume: canResume, notice: describe(changes)
             )
         }
@@ -137,6 +161,7 @@ final class AgentChatDroneRun: AgentChatRemote {
             onActivity?("Sending your changes to \(target.name)…")
             // An agent can keep working in the background after its turn.
             _ = try await sync.update()
+            _ = try await sync.prepareDependencies()
         }
     }
 
@@ -211,9 +236,19 @@ final class AgentChatDroneRun: AgentChatRemote {
     }
 
     /// Starts the agent and returns a local program whose stdin and stdout are the agent's.
-    private func startAgent(_ agent: ChatAgent, directory: String) async throws -> ACPConnection.LaunchConfiguration {
+    private func startAgent(_ agent: ChatAgent, directory: String, setup: DroneProjectSetup.Environment) async throws -> ACPConnection.LaunchConfiguration {
         await stopAgent()
-        let pipe = try await DronePipe.open(Script.agent(agent.launchPlan, directory: directory, paneID: paneID), endpoint: shell.endpoint)
+        let pipe: DronePipe
+        if let provider = DroneSubscription.Provider(rawValue: agent.rawValue), provider.controllerLogin, let authorized = subscription() {
+            let header = try DroneSubscription.header(await DroneSubscription.credential(provider))
+            let launch = DroneSubscription.launcher(provider: provider, executable: agent.launchPlan.executableName,
+                                                     arguments: agent.launchPlan.arguments, framed: true)
+            let script = Script.agent(agent.launchPlan, directory: directory, paneID: paneID, setup: setup, subscriptionLaunch: launch)
+            pipe = try await DronePipe.open(script, endpoint: authorized)
+            do { try await pipe.write(header); try await pipe.flush() } catch { await pipe.close(); throw error }
+        } else {
+            pipe = try await DronePipe.open(Script.agent(agent.launchPlan, directory: directory, paneID: paneID, setup: setup), endpoint: shell.endpoint)
+        }
         let bridge: DroneTerminalBridge
         do { bridge = try DroneTerminalBridge() } catch {
             await pipe.close()
@@ -339,23 +374,30 @@ extension AgentChatDroneRun {
 
         static func missingPrograms(_ plan: ChatAgent.LaunchPlan) -> String {
             let names = [plan.executableName] + (plan.wrappedCLI.map { [$0.name] } ?? [])
-            return inLoginEnvironment(names.map { "command -v \($0) >/dev/null || echo missing \($0)" }.joined(separator: "\n"))
+            let path = plan.wrappedCLI == nil ? "" : "export PATH=\"$HOME/\(DroneACPAdapters.binDirectory):$PATH\"\n"
+            return inLoginEnvironment(path + names.map { "command -v \($0) >/dev/null || echo missing \($0)" }.joined(separator: "\n"))
         }
 
         /// Pilot may have quit while the previous agent was still running;
         /// two of them must not work on one conversation.
-        static func agent(_ plan: ChatAgent.LaunchPlan, directory: String, paneID: UUID) -> String {
+        static func agent(_ plan: ChatAgent.LaunchPlan, directory: String, paneID: UUID, setup: DroneProjectSetup.Environment = .init(), subscriptionLaunch: String? = nil) -> String {
             let marker = "pilot-chat-\(paneID.uuidString.lowercased())"
             var run = "cd \(DroneShellCommand.quoted(directory)) || exit 1\n"
-            if plan.wrappedCLI != nil { run += "export PATH=\"$HOME/\(DroneACPAdapters.binDirectory):$PATH\"\n" }
-            if let cli = plan.wrappedCLI { run += "export \(cli.environmentKey)=\"$(command -v \(cli.name))\"\n" }
-            run += "exec " + ([plan.executableName] + plan.arguments).joined(separator: " ")
+            if let subscriptionLaunch {
+                run += setup.export + subscriptionLaunch
+            } else {
+                if plan.wrappedCLI != nil { run += "export PATH=\"$HOME/\(DroneACPAdapters.binDirectory):$PATH\"\n" }
+                if let cli = plan.wrappedCLI { run += "export \(cli.environmentKey)=\"$(command -v \(cli.name))\"\n" }
+                run += "agent=$(command -v \(plan.executableName)) || exit 127\n"
+                run += setup.export
+                run += "exec \"$agent\" " + plan.arguments.joined(separator: " ")
+            }
             return """
             : \(marker)
             for p in $(/bin/ps -axo pid=,command= | /usr/bin/awk -v own=$$ 'index($0, "/bin/sh -c : \(marker)") && $1 != own {print $1}'); do
               kill -TERM -- "-$p" 2>/dev/null
             done
-            """ + "\n" + inLoginEnvironment(run)
+            """ + "\n" + (subscriptionLaunch == nil ? inLoginEnvironment(run) : run)
         }
     }
 }

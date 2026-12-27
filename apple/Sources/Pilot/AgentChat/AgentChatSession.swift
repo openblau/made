@@ -899,6 +899,11 @@ final class AgentChatSession {
                 default: break
                 }
             }
+            if agent.routesCommands, remote == nil, !transcript.isReplaying, notification.sessionID != rootSessionID,
+               case .toolCall(let call) = notification.update, call.status != .completed, call.status != .failed,
+               let command = call.rawInput?.value?["command"]?.stringValue {
+                CommandRouter.shared.observeSubagent(pane: paneID, child: notification.sessionID, command: command)
+            }
             record(transcript.apply(notification, rootSessionID: rootSessionID, now: now()))
         case .request(let id, let method, let params):
             if method == ACP.Method.requestPermission {

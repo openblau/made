@@ -207,12 +207,15 @@ targets:
     platform: macOS
     productName: Pilot
     sources:
+      - path: ../packaging/install-drone.sh
+        buildPhase: resources
       - Sources/Pilot
       - Sources/DroneSupport/DroneVersion.swift
       - Sources/DroneSupport/DroneControlV2.swift
       - Sources/DroneSupport/DroneControlChannel.swift
       - Sources/DroneSupport/DroneHarnessCatalog.swift
       - Sources/DroneSupport/DroneEnvironmentPolicy.swift
+      - Sources/DroneSupport/DroneHostTelemetry.swift
       - Sources/DroneSupport/DevicePolicyCore.swift
       - path: Brand/Icons/Pilot.icon
         type: file

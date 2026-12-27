@@ -31,7 +31,14 @@ final class DroneCopyStatus {
 
 /// One project on one Drone, shared by every pane that works on it there.
 actor DroneProjectCopy {
-    typealias Place = (folder: String, changes: DroneProjectSync.Changes)
+    struct Place: Sendable {
+        let folder: String
+        let changes: DroneProjectSync.Changes
+        var setup = DroneProjectSetup.Environment()
+    }
+
+    private let installing = OSAllocatedUnfairLock(initialState: false)
+    nonisolated var isInstalling: Bool { installing.withLock { $0 } }
 
     /// Smaller amounts are not worth a progress message, nor a wait for Smart.
     static let largeBytes = 64 * 1_048_576
@@ -60,17 +67,29 @@ actor DroneProjectCopy {
 
     /// Updates the copy for one more command and returns its folder there, or
     /// nil when more than `limit` would have to be sent first.
-    func begin(limit: Int? = nil) async throws -> Place? {
+    func begin(limit: Int? = nil, relative: String = "", requireNode: Bool = false) async throws -> Place? {
         if limit != nil, isFilling || progress != nil { return nil }
         do {
-            return try await exclusively { try await $0.update(limit: limit) }
+            return try await exclusively { copy in
+                var place = try await copy.update(limit: limit)
+                let directory = URL(fileURLWithPath: copy.root)
+                if requireNode || DroneProjectSetup.needsSetup(at: directory, relative: relative) {
+                    copy.installing.withLock { $0 = true }
+                    defer { copy.installing.withLock { $0 = false } }
+                    place.setup = try await DroneProjectSetup.prepare(shell: copy.shell, folder: place.folder,
+                                                                     relative: relative, requireNode: requireNode)
+                }
+                return place
+            }
         } catch DroneProjectSync.Failure.tooLarge { return nil }
     }
 
     /// Brings back what the command changed. Always follows `begin`.
-    func end() async throws -> DroneProjectSync.Changes {
-        try await exclusively { try await $0.sync.pull() }
+    func end(requireSyncedWorkspace: Bool = false) async throws -> DroneProjectSync.Changes {
+        try await exclusively { try await $0.sync.pull(requireSyncedWorkspace: requireSyncedWorkspace) }
     }
+
+    func removeSyncedWorkspace() async throws { try await exclusively { try await $0.sync.removeCopy() } }
 
     /// Sends the project ahead of the commands that will need it.
     func fill() async {
@@ -88,7 +107,7 @@ actor DroneProjectCopy {
             guard answer.hasPrefix("/"), !answer.contains("\n") else { throw DroneProjectSync.Failure.copyFailed(String(answer.prefix(300))) }
             folder = answer
         }
-        return (folder ?? "", changes)
+        return Place(folder: folder ?? "", changes: changes)
     }
 
     private nonisolated func report(_ progress: DroneCopyProgress?) {
@@ -102,10 +121,14 @@ actor DroneProjectCopy {
     /// The Drone user's own login environment. It is kept in memory only.
     func loginEnvironment() async -> [Data] {
         if let environment, ContinuousClock.now - environment.date < .seconds(600) { return environment.values }
-        let output = try? await shell.output(CommandRouteTools.loginEnvironment, limit: 262_144, timeout: .seconds(15))
-        let values = (output ?? Data()).split(separator: 0).prefix(4_096).map { Data($0) }
+        let values = await Self.loginEnvironment(shell)
         if !values.isEmpty { environment = (values, .now) }
         return values
+    }
+
+    static func loginEnvironment(_ shell: DroneShell) async -> [Data] {
+        let output = try? await shell.output(CommandRouteTools.loginEnvironment, limit: 262_144, timeout: .seconds(15))
+        return (output ?? Data()).split(separator: 0).prefix(4_096).map { Data($0) }
     }
 
     /// One at a time, and always to the end: a command that is stopped while

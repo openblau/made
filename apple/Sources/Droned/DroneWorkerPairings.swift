@@ -1236,8 +1236,9 @@ extension DroneWorkerService {
         machineHeartbeatTask?.cancel()
         let interval = machineGate.heartbeatIntervalSeconds
         machineHeartbeatTask = Task { [weak self] in
+            await self?.refreshTelemetry()
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(interval))
+                do { try await Task.sleep(for: .seconds(interval)) } catch { return }
                 guard let self, !Task.isCancelled else { return }
                 await self.refreshTelemetry()
                 await self.broadcastMachineHeartbeat()

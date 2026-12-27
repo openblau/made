@@ -23,8 +23,10 @@ Options:
   -w, --workspace <dir>      Authorized workspace directory for Drone (default: ~/Developer/Drone)
   -p, --permissions <list>   What a paired Pilot can use (default: terminal,jobs,files,git; also accepts agent)
   -n, --name <label>         Display name advertised in Pilot (default: this Mac's Computer Name)
+      --pilot-agents         Prepare Claude, Codex, Kimi, Grok and the Pilot chat adapters (requires Homebrew)
       --install-agent-tools  Install the optional Homebrew agent tools
       --skip-brew-bundle     Skip agent tool installation and checks
+      --enroll <token>       Pair this Mini using the token from the Pilot controller
       --no-pair              Skip interactive Pilot pairing after install
   -y, --yes                  Accept defaults without prompting
       --no-brew              Download notarized Drone.zip directly instead of using Homebrew
@@ -110,6 +112,8 @@ PERMISSIONS=""
 DRONE_NAME=""
 AGENT_TOOLS=""
 NO_PAIR=0
+ENROLL_TOKEN=""
+PILOT_AGENTS=0
 ASSUME_YES=0
 NO_BREW=0
 PINNED_VERSION=""
@@ -147,10 +151,19 @@ while [ "$#" -gt 0 ]; do
       [ -n "$DRONE_NAME" ] || fail "Empty value for --name."
       shift
       ;;
+    --pilot-agents)
+      PILOT_AGENTS=1
+      shift
+      ;;
     --install-agent-tools|--skip-brew-bundle)
       [ -z "$AGENT_TOOLS" ] || fail "Choose one agent tool option."
       AGENT_TOOLS="$1"
       shift
+      ;;
+    --enroll)
+      require_value "$@"
+      ENROLL_TOKEN="$2"
+      shift 2
       ;;
     --no-pair)
       NO_PAIR=1
@@ -195,6 +208,7 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+if [ -n "$ENROLL_TOKEN" ] && [ "$NO_PAIR" -eq 1 ]; then fail "Choose --enroll or --no-pair."; fi
 check_macos
 
 DRONE_BIN=""
@@ -279,8 +293,34 @@ if [ "$INSTALLED_VIA_BREW" -eq 1 ]; then
   esac
 fi
 
+# Prepare the runtimes once, outside any project's workspace. Agent logins
+# remain with their provider, and this step never reads a credential.
+if [ "$PILOT_AGENTS" -eq 1 ]; then
+  PATH="$HOME/.local/bin:$HOME/.kimi-code/bin:$HOME/.grok/bin:$HOME/.bun/bin:$HOME/.npm-global/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+  export PATH
+  command -v brew >/dev/null 2>&1 || fail "--pilot-agents requires Homebrew."
+  if ! command -v npm >/dev/null 2>&1 || ! command -v node >/dev/null 2>&1; then
+    brew install node
+  fi
+  command -v claude >/dev/null 2>&1 || brew install --cask claude-code
+  command -v codex >/dev/null 2>&1 || brew install --cask codex
+  command -v kimi >/dev/null 2>&1 || brew install kimi-code
+  command -v grok >/dev/null 2>&1 || brew install --cask grok-build
+fi
+
 # Build setup arguments safely using the positional parameters.
 set -- setup
+if [ -n "$ENROLL_TOKEN" ]; then set -- "$@" --enroll "$ENROLL_TOKEN"; fi
+if [ "$PILOT_AGENTS" -eq 1 ]; then
+  # Current Drone installs its pinned adapters and verifies their archives.
+  # Older versions can run the same adapters from the user-local npm prefix.
+  if "$DRONE_BIN" --help 2>&1 | grep -q -- '--install-acp-adapters'; then
+    set -- "$@" --install-acp-adapters
+  else
+    npm install --global --prefix "$HOME/.npm-global" --ignore-scripts --no-audit --no-fund \
+      @agentclientprotocol/claude-agent-acp@0.101.0 @agentclientprotocol/codex-acp@2.5.0
+  fi
+fi
 if [ -n "$WORKSPACE" ]; then
   set -- "$@" --workspace "$WORKSPACE"
 fi
@@ -324,4 +364,11 @@ if [ "$INSTALLED_VIA_BREW" -eq 0 ]; then
         ;;
     esac
   fi
+fi
+
+
+if [ "$PILOT_AGENTS" -eq 1 ]; then
+  "$DRONE_BIN" doctor
+  printf '%s\n' "In Pilot → Settings → Drones, select Sync Agent Sign-Ins for this Mini."
+  printf '%s\n' "For terminal-only sign-in, use kimi login or grok login --device-auth."
 fi

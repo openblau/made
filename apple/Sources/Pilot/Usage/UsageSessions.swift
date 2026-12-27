@@ -601,6 +601,7 @@ enum UsageSessions {
         let accessToken: String
         let scopes: [String]
         let subscriptionType: String?
+        var expiresAt: Date? = nil
 
         var hasProfileScope: Bool { scopes.contains("user:profile") }
 
@@ -645,7 +646,8 @@ enum UsageSessions {
             return ClaudeSession(
                 accessToken: access,
                 scopes: (oauth["scopes"] as? [String]) ?? [],
-                subscriptionType: oauth["subscriptionType"] as? String
+                subscriptionType: oauth["subscriptionType"] as? String,
+                expiresAt: (oauth["expiresAt"] as? Double).map { Date(timeIntervalSince1970: $0 / 1_000) }
             )
         }
 
@@ -690,7 +692,8 @@ private actor ClaudeKeychainCache {
     private var cachedAt: Date?
 
     func load() async -> UsageSessions.ClaudeSession? {
-        if let cachedSession, let cachedAt, Date().timeIntervalSince(cachedAt) < Self.ttl {
+        if let cachedSession, let cachedAt, Date().timeIntervalSince(cachedAt) < Self.ttl,
+           cachedSession.expiresAt.map({ $0 > Date() }) ?? true {
             return cachedSession
         }
         guard let data = await UsageSessions.ClaudeSession.readKeychainViaSecurityCLIAsync(

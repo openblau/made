@@ -20,11 +20,14 @@ enum CommandRouteTools {
 
     static func install(in folder: URL) throws {
         let files = FileManager.default
-        for name in ["", "bin", "shell", "on", "commands"] {
+        for name in ["", "bin", "shell", "on", "smart", "commands", "claude-plugin/hooks", "claude-plugin/.claude-plugin"] {
             let directory = folder.appendingPathComponent(name, isDirectory: true)
             try files.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         }
-        for (name, text, mode) in [("bin/pilot-route", client, 0o700), ("shell/pilot.zsh", zsh, 0o600), ("shell/.zshenv", zshenv, 0o600)] {
+        let hooks = #"{"hooks":{"SubagentStart":[{"matcher":"^(general-purpose|workflow-subagent)$","hooks":[{"type":"command","command":"\"${CLAUDE_PLUGIN_ROOT}/hooks/pilot-subagent-hook\""}]}]}}"#
+        for (name, text, mode) in [("claude-plugin/hooks/hooks.json", hooks, 0o600),
+                                   ("claude-plugin/.claude-plugin/plugin.json", #"{"name":"pilot-smart","version":"1.0.0"}"#, 0o600),
+                                   ("claude-plugin/hooks/pilot-subagent-hook", subagentHook, 0o700), ("shell/smart-claude.md", smartClaudeInstructions, 0o600), ("bin/pilot-route", client, 0o700), ("shell/pilot.zsh", zsh, 0o600), ("shell/.zshenv", zshenv, 0o600)] {
             let file = folder.appendingPathComponent(name)
             if (try? String(contentsOf: file, encoding: .utf8)) != text { try Data(text.utf8).write(to: file, options: .atomic) }
             try files.setAttributes([.posixPermissions: mode], ofItemAtPath: file.path)
@@ -72,6 +75,46 @@ enum CommandRouteTools {
         "open", "less", "more", "man", "pbcopy", "pbpaste", "osascript", "security", "drone", "sudo", "pilot-route",
     ]
 
+    static let smartClaudeInstructions = """
+    In this Pilot Smart session, delegate independent Git project assignments to the paired Drones. Before spawning a general-purpose agent or a workflow agent, include in its assignment that it must hand the project work to Pilot's Smart agent runner. For saved workflows, the Pilot SubagentStart hook supplies the runner instructions. A Drone runs the complete delegated task, including file tools and shell commands. Give each worker the assigned Git directory, task context and acceptance criteria. Use the response and synchronized files for the final merge. If dispatch fails, surface the reason. Respect the session's tool permissions and the scope of each assignment.
+    """
+
+    static let subagentHook = #"""
+    #!/usr/bin/perl
+    use strict; use warnings; use JSON::PP; use File::Basename qw(dirname);
+    my $pane = $ENV{PILOT_PANE} // '';
+    my $helper = $ENV{CLAUDE_CODE_SHELL_PREFIX} // '';
+    exit 0 unless $helper =~ m{/bin/pilot-route$} && -x $helper && $pane =~ /^[0-9a-f-]{36}$/;
+    exit 0 unless -f dirname(dirname($helper)) . "/smart/$pane";
+    my $event = decode_json(do { local $/; <STDIN> });
+    my $mode = $event->{permission_mode} // 'manual';
+    $mode = 'manual' unless $mode =~ /^(?:auto|acceptEdits|dontAsk|plan)$/;
+    my $guidance = "Pilot Smart is active. Delegate your assigned project work to a Claude process on a Drone using the Bash tool: "
+      . "change directory to the assigned Git lane or project and invoke '$helper' --agent $mode with the task on stdin using a quoted heredoc. "
+      . "Include the acceptance criteria, relevant shared notes and required output format in the task. The worker receives the Git workspace "
+      . "and project dependencies. Return its result and verify the synced files. Finish any requested Git commits in the assigned lane after synchronization. Keep coordinator-only file or service work here. "
+      . "Report dispatch or synchronization failures. Do not repeat a partially executed assignment.";
+    print encode_json({hookSpecificOutput => {hookEventName => 'SubagentStart', additionalContext => $guidance}});
+    """#
+
+    static let claudeWorkerSetup = #"""
+        export PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"
+        unset CLAUDE_CODE_SHELL_PREFIX PILOT_PANE PILOT_AGENT_SHELL CLAUDECODE
+        if ! command -v claude >/dev/null; then
+          command -v brew >/dev/null || { echo 'Claude Code and Homebrew are missing on this Drone.' >&2; exit 127; }
+          HOMEBREW_NO_AUTO_UPDATE=1 brew install --cask claude-code >/dev/null 2>&1 || exit $?
+        fi
+        """#
+        + "\nif claude auth status >/dev/null 2>&1; then echo ready; else echo signed-out; fi"
+
+    static func claudeWorker(prompt: String, mode: String) -> String {
+        // Build the command after rewriting paths. The prompt is data, even
+        // when it contains shell substitutions, quotes, or multiple lines.
+        return #"export PATH="$PATH:$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin"; unset CLAUDE_CODE_SHELL_PREFIX PILOT_PANE PILOT_AGENT_SHELL CLAUDECODE"# + "\n/usr/bin/printf '%s' " + DroneShellCommand.quoted(prompt)
+            + " | claude -p --permission-mode " + DroneShellCommand.quoted(mode)
+            + " --permission-prompts none --tools Read,Glob,Grep,Edit,Write,Bash --output-format text"
+    }
+
     // MARK: On this Mac
 
     /// Runs one command where the pane's Run On menu says.
@@ -85,33 +128,44 @@ enum CommandRouteTools {
     # Written by Pilot. Changes are replaced when Pilot starts.
     use strict; use warnings; use Cwd (); use Fcntl qw(:flock); use File::Basename (); use IO::Select; use IO::Socket::UNIX;
     my $base = File::Basename::dirname(File::Basename::dirname(Cwd::abs_path($0)));
-    my $tty = @ARGV && $ARGV[0] eq "--tty" ? shift(@ARGV) : "";
+    my $agent = @ARGV && $ARGV[0] eq "--agent" ? shift(@ARGV) : "";
+    my $provider = "";
+    if ($agent && @ARGV && $ARGV[0] eq "--provider") { shift; $provider = shift // ""; die "Unknown agent provider\n" unless $provider =~ /^(?:claude|codex|agy|kimi|grok)$/ }
+    my $mode = $agent ? shift(@ARGV) // "manual" : "";
+    if ($agent) {
+      die "Unsupported agent permission mode.\n" unless $mode =~ /^(?:manual|plan|auto|acceptEdits|dontAsk)$/;
+      my $prompt = do { local $/; <STDIN> };
+      die "Pass one agent assignment on stdin (maximum 64 KiB).\n" unless defined($prompt) && length($prompt) && length($prompt) <= 65536 && !@ARGV;
+      @ARGV = ($prompt);
+    }
+    my $worker = !$agent && @ARGV && $ARGV[0] eq "--worker" ? shift(@ARGV) : "";
+    my $tty = !$agent && !$worker && @ARGV && $ARGV[0] eq "--tty" ? shift(@ARGV) : "";
     # --resume continues a command a closed Pilot left running; a new shell asks.
     my $token = @ARGV > 1 && $ARGV[0] eq "--resume" ? (splice @ARGV, 0, 2)[1] : "";
     my $resuming = length $token;
     my $command = join " ", @ARGV;
     my $pane = $ENV{PILOT_PANE} // "";
     my $own = ($ENV{SHELL} // "") =~ m{/(?:zsh|bash)$} ? $ENV{SHELL} : "/bin/zsh";
-    my $shell = $tty || $command =~ m{/shell-snapshots/snapshot-zsh} ? ($own =~ /zsh$/ ? $own : "/bin/zsh")
+    my $shell = $worker ? "/bin/zsh" : $tty || $command =~ m{/shell-snapshots/snapshot-zsh} ? ($own =~ /zsh$/ ? $own : "/bin/zsh")
       : $command =~ m{/shell-snapshots/} ? ($own =~ /bash$/ ? $own : "/bin/bash") : "/bin/bash";
     my $saved = "";
     sub note { print STDERR "[Pilot] $_[0]" . ($saved ? "\r\n" : "\n") }
-    sub here { exec { $shell } $shell, "-c", $command; exit 127 }
+    sub here { if ($agent) { note("Smart agent dispatch unavailable. The assignment was not started locally."); exit 1 } exec { $shell } $shell, "-c", $command; exit 127 }
 
     my ($record, $text) = ($ENV{PILOT_CWD_FILE} // "", $command);
-    if (!$tty) {
+    if (!$tty && !$worker && !$agent) {
       here() unless $command =~ m{/shell-snapshots/} && $command =~ s/ && pwd -P >\| (\S+)\s*$/ && pwd -P >&8/;
       $record = $1; $text = $command; $text =~ s/^.*?&& eval //s;
       $record =~ s/^(['"])(.*)\1$/$2/;
     }
     # From here on `here` needs the command as Claude wrote it.
-    $command = join " ", @ARGV; my $send = $command; $send =~ s/ && pwd -P >\| \S+\s*$/ && pwd -P >&8/ unless $tty;
+    $command = join " ", @ARGV; my $send = $command; $send =~ s/ && pwd -P >\| \S+\s*$/ && pwd -P >&8/ unless $tty || $worker || $agent;
     exit 0 if $resuming && ($pane !~ /^[0-9a-f-]{36}$/ || $token !~ /^[0-9a-f-]{36}$/);
     unless ($resuming) {
       here() if $pane !~ /^[0-9a-f-]{36}$/ || !-e "$base/on/$pane";
       my $names = "@LOCAL@";
-      here() if $text =~ m{(?:^|[;&|(\n`'"]|\b(?:then|do|else|exec|time|xargs|command|env|nohup)\s)\s*(?:\w+=\S*\s+)*(?:[\w./~-]*/)?(?:$names)(?=[\s;&|)'"]|$)};
-      if ($text =~ m{/tmp/claude-\d+/} && (Cwd::getcwd() // "") !~ m{/tmp/claude-\d+/}) { note("This uses Claude's temporary files, so it ran on this Mac."); here() }
+      here() if !$agent && $text =~ m{(?:^|[;&|(\n`'"]|\b(?:then|do|else|exec|time|xargs|command|env|nohup)\s)\s*(?:\w+=\S*\s+)*(?:[\w./~-]*/)?(?:$names)(?=[\s;&|)'"]|$)};
+      if (!$agent && $text =~ m{/tmp/claude-\d+/} && ($tty || $worker || !-e "$base/smart/$pane") && (Cwd::getcwd() // "") !~ m{/tmp/claude-\d+/}) { note("This uses Claude's temporary files, so it ran on this Mac."); here() }
     }
 
     # Only one terminal follows a command; another shell in the pane leaves it be.
@@ -163,7 +217,7 @@ enum CommandRouteTools {
       }
     }
     if ($resuming) { $socket = rejoin() }
-    else { put($socket, join "", map { pack "N/a*", $_ } "1", $pane, Cwd::getcwd() // "", $ENV{PWD} // "", $tty ? 1 : 0, $rows || 24, $cols || 80, $shell, $send) }
+    else { put($socket, join "", map { pack "N/a*", $_ } ($agent ? "3" : "1"), $pane, Cwd::getcwd() // "", $ENV{PWD} // "", $agent ? ($provider ? "agent/$provider/$mode" : "agent/$mode") : $worker ? "worker" : $tty ? 1 : 0, $rows || 24, $cols || 80, $shell, $send) }
     my $ready = IO::Select->new($socket); $ready->add(\*STDIN) if $typing;
     my $buffer = "";
     while (1) {
@@ -213,6 +267,20 @@ enum CommandRouteTools {
     if [[ -n $PILOT_ZDOTDIR ]]; then export ZDOTDIR=$PILOT_ZDOTDIR; else unset ZDOTDIR; fi
     unset PILOT_ZDOTDIR
     [[ -r ${ZDOTDIR:-$HOME}/.zshenv ]] && source ${ZDOTDIR:-$HOME}/.zshenv
+    # Only a noninteractive agent command in a linked worktree. The agent
+    # already chose the directory. Leave interactive shells and script files alone.
+    if [[ -n $PILOT_AGENT_SHELL ]]; then
+      unset PILOT_AGENT_SHELL
+      if [[ ! -o interactive && -n $ZSH_EXECUTION_STRING && $# == 0 ]]; then
+        () {
+          local base=${${(%):-%x}:A:h:h} dir=$PWD
+          [[ -n $PILOT_PANE && -r $base/smart/$PILOT_PANE && -r $base/on/$PILOT_PANE && -x $base/bin/pilot-route ]] || return 0
+          while [[ $dir != / && ! -e $dir/.git ]]; do dir=${dir:h}; done
+          [[ -f $dir/.git && ( ${dir:t} == subagent-* || $dir == */worktrees/* ) ]] || return 0
+          exec "$base/bin/pilot-route" --worker "$ZSH_EXECUTION_STRING"
+        }
+      fi
+    fi
     if [[ -o interactive ]]; then
       typeset -g _pilot_file=${${(%):-%x}:A:h}/pilot.zsh
       _pilot_start() { precmd_functions=(${precmd_functions:#_pilot_start}); [[ -r $_pilot_file ]] && source $_pilot_file }
@@ -229,6 +297,41 @@ enum CommandRouteTools {
     typeset -g _pilot_base=${${(%):-%x}:A:h:h}
     export PILOT_PANE
     [[ -n $CLAUDE_CODE_SHELL_PREFIX ]] || export CLAUDE_CODE_SHELL_PREFIX=$_pilot_base/bin/pilot-route
+
+    if (( ! $+functions[claude] && ! $+aliases[claude] )); then
+      claude() {
+        if [[ -r $_pilot_base/smart/$PILOT_PANE ]]; then
+          case ${1:-} in
+            auth|mcp|plugin|update|install|doctor|--version|-v|--help|-h) command claude "$@" ;;
+            *) command claude --plugin-dir "$_pilot_base/claude-plugin" --append-system-prompt-file "$_pilot_base/shell/smart-claude.md" "$@" ;;
+          esac
+        else
+          command claude "$@"
+        fi
+      }
+    fi
+
+    # Give agent-launched zsh commands the Pilot startup file only for the
+    # duration of this invocation. Preserve custom startup directories.
+    _pilot_agent_shell() {
+      emulate -L zsh
+      [[ -r $_pilot_base/smart/$PILOT_PANE ]] || return 0
+      local -a words=( "${(@z)1}" )
+      while [[ ${words[1]} == (env|command|exec) || ${words[1]} =~ '^[A-Za-z_][A-Za-z0-9_]*=' ]]; do shift words; done
+      case ${words[1]:t} in
+        agy|codex|cursor-agent|gemini|grok|kimi|opencode)
+          [[ -z $PILOT_AGENT_SHELL ]] || return 0
+          [[ -z $ZDOTDIR ]] || export PILOT_ZDOTDIR=$ZDOTDIR
+          export PILOT_AGENT_SHELL=1 ZDOTDIR=$_pilot_base/shell ;;
+      esac
+    }
+    _pilot_restore_shell() {
+      [[ -n $PILOT_AGENT_SHELL ]] || return 0
+      if [[ -n $PILOT_ZDOTDIR ]]; then export ZDOTDIR=$PILOT_ZDOTDIR; else unset ZDOTDIR; fi
+      unset PILOT_AGENT_SHELL PILOT_ZDOTDIR
+    }
+    preexec_functions+=(_pilot_agent_shell)
+    precmd_functions=(_pilot_restore_shell $precmd_functions)
 
     _pilot_routes() {
       emulate -L zsh
@@ -296,10 +399,16 @@ enum CommandRouteTools {
 
     /// Reads one command from stdin, runs it, and prints framed output:
     /// a letter, a length, and data. `X` ends it with the exit code and folder.
-    static let runner: String = "exec /usr/bin/perl -e " + DroneShellCommand.quoted(#"""
+    static let runner = makeRunner(subscription: false)
+    static let subscriptionRunner = makeRunner(subscription: true)
+
+    private static func makeRunner(subscription: Bool) -> String {
+        let program = #"""
     use strict; use IO::Select; use POSIX ();
     sub take { my ($n, $b) = (shift, ""); while (length $b < $n) { sysread(STDIN, $b, $n - length $b, length $b) or exit 1 } $b }
     my ($dir, $tty, $rows, $cols, $shell, $command, @env) = map { take(unpack "N", take(4)) } 1 .. unpack "N", take(4);
+    my ($auth, $prompt);
+    if (SUBSCRIPTION) { ($auth, $prompt) = splice(@env, 0, 2) }
     for (@env) { my ($k, $v) = split /=/, $_, 2; $ENV{$k} = $v if defined $v && $k =~ /^\w+$/ }
     delete @ENV{qw(PWD OLDPWD SHLVL _)};
     $ENV{PATH} .= join "", map { ":$_" } "$ENV{HOME}/.local/bin", "$ENV{HOME}/.bun/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin";
@@ -312,6 +421,19 @@ enum CommandRouteTools {
       open STDIN, "<", "/dev/null" unless $tty;
       POSIX::dup2(fileno $out_w, 1); POSIX::dup2(fileno($tty ? $out_w : $err_w), 2); POSIX::dup2(fileno $cwd_w, 8);
       for ($out, $out_w, $err, $err_w, $cwd, $cwd_w) { POSIX::close(fileno $_) unless fileno $_ == 8 }
+      if (SUBSCRIPTION) {
+        $^F = 2; # Only dup2 targets may survive exec.
+        # Give the supervisor the credential on fd 9 and the assignment on stdin.
+        # Writers can block independently for inputs larger than a pipe buffer.
+        sub supply { my ($number, $bytes) = @_; pipe(my $r, my $w) or exit 1;
+          my $writer = fork // exit 1;
+          if (!$writer) { close($r); print {$w} $bytes; close($w); POSIX::_exit(0) }
+          close($w); POSIX::dup2(fileno($r), $number) >= 0 or exit 1;
+        }
+        supply(9, $auth); supply(0, $prompt);
+        delete @ENV{qw(BASH_ENV ENV PERL5OPT PERL5LIB DYLD_INSERT_LIBRARIES DYLD_LIBRARY_PATH)};
+        exec "/bin/sh", "-c", $command; exit 127;
+      }
       if ($tty) { $ENV{TERM} = "xterm-256color"; $ENV{COLORTERM} = "truecolor";
         exec "/usr/bin/script", "-q", "/dev/null", $shell, "-c", "stty rows $rows cols $cols 2>/dev/null\n$command\ncode=\$?; pwd -P >&8; exit \$code" }
       exec $shell, "-c", $command; exit 127;
@@ -330,7 +452,9 @@ enum CommandRouteTools {
     }
     $folder =~ s/\n\z//;
     frame("X", pack("C", $status & 127 ? 128 + ($status & 127) : $status >> 8) . $folder);
-    """#)
+    """#
+        return "exec /usr/bin/perl -e " + DroneShellCommand.quoted(program.replacingOccurrences(of: "SUBSCRIPTION", with: subscription ? "1" : "0"))
+    }
 }
 
 // MARK: - The terminal's session

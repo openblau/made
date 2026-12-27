@@ -136,6 +136,11 @@ actor DroneProjectSync {
         return unreported
     }
 
+    func prepareDependencies() async throws -> DroneProjectSetup.Environment {
+        guard DroneProjectSetup.needsSetup(at: root, relative: subfolder) else { return .init() }
+        return try await DroneProjectSetup.prepare(shell: shell, folder: folder, relative: subfolder)
+    }
+
     // MARK: This Mac → Drone
 
     /// Makes the copy match this Mac. Call `pull` first when the Drone may
@@ -244,7 +249,13 @@ actor DroneProjectSync {
     // MARK: Drone → this Mac
 
     /// Merges the copy's changes into this Mac's files.
-    func pull() async throws -> Changes { try await pullChanges().changes }
+    func pull(requireSyncedWorkspace: Bool = false) async throws -> Changes {
+        let result = try await pullChanges()
+        if requireSyncedWorkspace, result.synced == nil {
+            throw Failure.copyFailed("The Drone workspace is missing or its synchronization record has changed.")
+        }
+        return result.changes
+    }
 
     private func pullChanges() async throws -> (changes: Changes, synced: Snapshot?, hasNewFiles: Bool) {
         guard let state = await localState(), let copy = try await readCopy(withHistory: true), copy.synced == state.sent
@@ -286,7 +297,27 @@ actor DroneProjectSync {
         return (Snapshot(commit: words[1], tree: words[2], parent: words[3] == "-" ? nil : words[3]), words[4])
     }
 
+    /// Multiple Drones may return edits to one checkout together. Serialize the
+    /// local snapshot, merge and apply sequence while transfers stay parallel.
+    private actor MergeQueue {
+        private var waiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+
+        func acquire(_ root: String) async {
+            if waiters[root] == nil { waiters[root] = []; return }
+            await withCheckedContinuation { waiters[root, default: []].append($0) }
+        }
+
+        func release(_ root: String) {
+            if waiters[root]?.isEmpty == false { waiters[root]?.removeFirst().resume() } else { waiters[root] = nil }
+        }
+    }
+
+    private static let merges = MergeQueue()
+
     private func merge(_ drone: String, base: String) async throws -> Changes {
+        await Self.merges.acquire(root.path)
+        defer { Task { await Self.merges.release(root.path) } }
+        try Task.checkCancellation()
         // Files saved here between the snapshot and the patch make the patch
         // refuse as a whole, so take a new snapshot and try again.
         for attempt in 1... {

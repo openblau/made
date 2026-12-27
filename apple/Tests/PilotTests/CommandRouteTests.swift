@@ -24,6 +24,412 @@ import Testing
         #expect(result.code != 0 && result.output.contains("here.txt"))
     }
 
+    @Test func smartDistributesConcurrentToolsAndReturnsBothEdits() async throws {
+        let world = try RouteWorld(isSmart: true); defer { world.shutDown() }
+        let other = try LocalDrone(); defer { other.shutDown() }
+        world.useFleet(other)
+        world.mac.write("base.txt", "base")
+        let first = Task { try await world.claude("echo one >one.txt; sleep 2; echo first") }
+        try await world.wait("first remote launch") { world.router.running.count == 1 }
+        let second = try await world.claude("echo two >two.txt; echo second")
+        let original = try await first.value
+        #expect(original.output == "first\n" && original.errors.contains("Commands now run on mini,"))
+        #expect(second.output == "second\n" && second.errors.contains("Commands now run on other,"))
+        #expect(world.mac.read("one.txt") == "one\n" && world.mac.read("two.txt") == "two\n")
+        try await world.wait("all reservations to clear") { world.router.activeDrones(for: world.pane).isEmpty }
+    }
+
+    @Test func smartRunsWholeAgentsAndCollectsTheirResults() async throws {
+        let world = try RouteWorld(isSmart: true); defer { world.shutDown() }
+        let other = try LocalDrone(); defer { other.shutDown() }
+        world.useFleet(other)
+        let harness = #"""
+        #!/bin/sh
+        if [ "$1" = auth ]; then exit 0; fi
+        read -r lane
+        cat > "$lane.txt"
+        test -f input.txt || exit 3
+        sleep 2
+        echo "answer $lane"
+        """#
+        for drone in [world.drone, other] {
+            let path = drone.home.appendingPathComponent("bin/claude")
+            try harness.write(to: path, atomically: false, encoding: .utf8)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: path.path)
+        }
+        world.mac.write("input.txt", "uncommitted")
+        let literal = #"quote ' $(touch unexpected) and $PWD"#
+        let first = Task { try await world.agent("one\n" + literal) }
+        try await world.wait("first remote subagent") { world.router.running.count == 1 }
+        let second = try await world.agent("two\n" + literal)
+        let original = try await first.value
+        #expect(original.code == 0 && original.output == "answer one\n", "\(original.errors)")
+        #expect(second.code == 0 && second.output == "answer two\n", "\(second.errors)")
+        #expect(original.errors.contains("subagent on mini") && second.errors.contains("subagent on other"))
+        #expect(world.mac.read("one.txt") == literal && world.mac.read("two.txt") == literal)
+        #expect(world.mac.read("unexpected") == nil)
+        world.choose(nil)
+        let stopped = try await world.agent("touch unexpected")
+        #expect(stopped.code != 0 && world.mac.read("unexpected") == nil)
+    }
+
+    @Test func concurrentAgentsOnOneDroneGetDifferentWorkingDirectories() async throws {
+        let world = try RouteWorld(isSmart: true); defer { world.shutDown() }
+        try world.tool("claude", """
+        if [ "$1" = auth ]; then exit 0; fi
+        destination=$(cat)
+        pwd -P > "$destination"
+        sleep 2
+        """)
+        world.mac.write("input", "work")
+        let first = Task { try await world.agent("first.txt") }
+        try await world.wait("first agent in its workspace") { world.router.running.count == 1 }
+        let second = try await world.agent("second.txt")
+        let original = try await first.value
+        #expect(original.code == 0 && second.code == 0)
+        let firstDirectory = try #require(world.mac.read("first.txt"))
+        let secondDirectory = try #require(world.mac.read("second.txt"))
+        #expect(firstDirectory != secondDirectory)
+    }
+
+    @Test func subscriptionReachesOnlyTheAgentAfterCheckout() async throws {
+        let world = try RouteWorld(isSmart: true); defer { world.shutDown() }
+        try world.useSubscription(.claude, script: """
+        if [ "$1" = auth ]; then exit 1; fi
+        [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ] || exit 2
+        [ "$(cat "/dev/fd/$CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR")" = subscription-fixture ] || exit 3
+        cat > assignment.txt
+        echo finished
+        """)
+        world.mac.write("input", "work")
+        let result = try await world.agent("write this assignment")
+        #expect(result.code == 0 && result.output == "finished\n", "\(result.errors)")
+        #expect(world.mac.read("assignment.txt") == "write this assignment")
+        #expect(!result.errors.contains("subscription-fixture"))
+    }
+
+    @Test func codexJobLoginOmitsRefreshAndApiKeysAndIsRemovedAtExit() async throws {
+        let world = try RouteWorld(isSmart: true); defer { world.shutDown() }
+        try world.useSubscription(.codex, script: """
+        [ -s "$CODEX_HOME/auth.json" ] || exit 2
+        [ "$(stat -f '%Lp' "$CODEX_HOME/auth.json")" = 600 ] || exit 3
+        printf '%s' "$CODEX_HOME" > login-path.txt
+        cat > assignment.txt
+        """)
+        let original = Data(#"{"OPENAI_API_KEY":"api-fixture","tokens":{"access_token":"access-fixture","id_token":"id-fixture","account_id":"account","refresh_token":"refresh-fixture"}}"#.utf8)
+        let projected = try DroneSubscription.project(original, for: .codex)
+        let json = String(decoding: projected, as: UTF8.self)
+        #expect(json.contains("access-fixture") && !json.contains("refresh-fixture") && !json.contains("api-fixture"))
+        world.mac.write("input", "work")
+        let result = try await world.agent("codex assignment", provider: "codex")
+        #expect(result.code == 0, "\(result.errors)")
+        #expect(world.mac.read("assignment.txt") == "codex assignment")
+        let path = try #require(world.mac.read("login-path.txt"))
+        #expect(!FileManager.default.fileExists(atPath: path))
+    }
+
+    @Test func kimiAndGrokReceiveSeparateTemporaryProfiles() async throws {
+        for provider in [DroneSubscription.Provider.kimi, .grok] {
+            let world = try RouteWorld(isSmart: true); defer { world.shutDown() }
+            let isKimi = provider == .kimi
+            let json = isKimi ? #"{"key":"kimi-code","login":{"access_token":"fixture"},"config":"test-config"}"#
+                : #"{"access_token":"fixture","issuer":"https://auth.x.ai","expires_in":300}"#
+            let file = isKimi ? "$KIMI_CODE_HOME/credentials/kimi-code.json" : "$GROK_HOME/pilot-login.json"
+            try world.useSubscription(provider, profile: Data(json.utf8), script: """
+            test -s "\(file)" || exit 2
+            test "$(stat -f '%Lp' "\(file)")" = 600 || exit 3
+            printf '%s' "\(isKimi ? "$KIMI_CODE_HOME" : "$GROK_HOME")" > profile.txt
+            cat > assignment.txt
+            """)
+            world.mac.write("input", "work")
+            let result = try await world.agent("one job", provider: provider.rawValue)
+            #expect(result.code == 0, "\(result.errors)")
+            #expect(world.mac.read("assignment.txt") == "one job")
+            let profile = try #require(world.mac.read("profile.txt"))
+            #expect(!FileManager.default.fileExists(atPath: profile))
+        }
+    }
+
+    @Test func privateProfileCleanupPreservesTheCLIExitStatus() async throws {
+        let world = try RouteWorld(isSmart: true); defer { world.shutDown() }
+        try world.useSubscription(.codex, script: "exit 23")
+        world.mac.write("input", "work")
+        let result = try await world.agent("one job", provider: "codex")
+        #expect(result.code == 23)
+    }
+
+    @Test func googleAssignmentsUseAntigravityAndItsOwnSubscription() async throws {
+        let world = try RouteWorld(isSmart: true); defer { world.shutDown() }
+        try world.useSubscription(.agy, script: """
+        if [ "$1" = login ] && [ "$2" = --status ]; then exit 0; fi
+        while [ "$#" -gt 0 ]; do
+          if [ "$1" = --print ]; then printf '%s' "$2" > agy-result.txt; exit 0; fi
+          shift
+        done
+        exit 4
+        """)
+        world.mac.write("input", "work")
+        let prompt = #"write the literal $(touch unexpected)"#
+        let result = try await world.agent(prompt, provider: "agy")
+        #expect(result.code == 0, "\(result.errors)")
+        #expect(world.mac.read("agy-result.txt") == prompt && world.mac.read("unexpected") == nil)
+    }
+
+    @Test func googleSignInTransfersOnlyTheCodeToTheOriginatingProcess() async throws {
+        let drone = try LocalDrone(); defer { drone.shutDown() }
+        let url = "https://accounts.google.com/o/oauth2/auth?redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=test"
+        let command = "printf '%s\\n' " + DroneShellCommand.quoted(url)
+            + "\nIFS= read -r code && [ \"$code\" = fixture-code ] && echo PILOT_AGY_SIGNED_IN"
+        try await DroneGoogleSignIn.exchange(endpoint: drone.endpoint, command: command) { request in
+            #expect(request.absoluteString == url)
+            return try DroneGoogleSignIn.authorizationCode("https://antigravity.google/oauth-callback?code=fixture-code&state=test", request: request)
+        }
+        #expect(try DroneGoogleSignIn.loginURL(in: Data(url.utf8)) == nil)
+        #expect(throws: DroneGoogleSignIn.Failure.self) {
+            try DroneGoogleSignIn.loginURL(in: Data((url.replacingOccurrences(of: "accounts.google.com", with: "example.com") + "\n").utf8))
+        }
+        let request = try #require(URL(string: url))
+        #expect(throws: DroneGoogleSignIn.Failure.self) {
+            try DroneGoogleSignIn.authorizationCode("https://antigravity.google/oauth-callback?code=x&state=wrong", request: request)
+        }
+    }
+
+    @Test func unsignedDroneIsSkippedBeforeTheAgentStarts() async throws {
+        let world = try RouteWorld(isSmart: true); defer { world.shutDown() }
+        let other = try LocalDrone(); defer { other.shutDown() }
+        world.useFleet(other)
+        try world.tool("claude", "exit 1")
+        let executable = other.home.appendingPathComponent("bin/claude")
+        try "#!/bin/sh\nif [ \"$1\" = auth ]; then exit 0; fi\ncat > result.txt\necho completed\n".write(to: executable, atomically: false, encoding: .utf8)
+        world.mac.write("input", "work")
+        let result = try await world.agent("one assignment")
+        #expect(result.code == 0 && result.output == "completed\n", "\(result.errors)")
+        #expect(result.errors.contains("subagent on other"))
+        #expect(world.mac.read("result.txt") == "one assignment")
+        #expect(world.router.activeDrones(for: world.pane).isEmpty)
+    }
+
+    @Test func smartSharesScratchResultsAcrossTwoDrones() async throws {
+        let world = try RouteWorld(isSmart: true); defer { world.shutDown() }
+        let other = try LocalDrone(); defer { other.shutDown() }
+        world.useFleet(other)
+        let pad = try world.scratch()
+        defer { try? FileManager.default.removeItem(at: pad.deletingLastPathComponent()) }
+        world.mac.write("base", "project")
+        try "from Mac".write(to: pad.appendingPathComponent("results/input"), atomically: true, encoding: .utf8)
+        try "hidden".write(to: pad.appendingPathComponent("unrelated"), atomically: true, encoding: .utf8)
+        try "http://localhost:3189".write(to: pad.appendingPathComponent("results/history.patch"), atomically: true, encoding: .utf8)
+        let first = Task { try await world.claude("T=\(pad.path); cat base >$T/results/one; sleep 3; echo $WHERE") }
+        try await world.wait("first scratch launch or fallback") { !world.router.running.isEmpty || LocalProject.read(pad, "results/one") != nil }
+        let second = try await world.claude("cd \(pad.path)/results; test ! -e ../unrelated && cp input two; echo $WHERE; pwd")
+        let original = try await first.value
+        #expect(original.output == "the drone\n" && original.code == 0, "\(original.errors)")
+        #expect(second.output == "the drone\n\(pad.path)/results\n" && second.code == 0, "\(second.errors)")
+        #expect(original.errors.contains("mini,") && second.errors.contains("other,"))
+        #expect(second.folder == pad.path + "/results")
+        #expect(LocalProject.read(pad, "results/one") == "project")
+        #expect(LocalProject.read(pad, "results/two") == "from Mac")
+        let third = try await world.claude("cat one two; echo $WHERE; echo done > three", in: pad.path + "/results")
+        #expect(third.output == "projectfrom Macthe drone\n" && third.code == 0, "\(third.errors)")
+        #expect(LocalProject.read(pad, "results/three") == "done\n")
+    }
+
+    @Test func scratchLimitsAndConcurrentLocalEdits() async throws {
+        let world = try RouteWorld(isSmart: true); defer { world.shutDown() }
+        let pad = try world.scratch()
+        defer { try? FileManager.default.removeItem(at: pad.deletingLastPathComponent()) }
+        let input = pad.appendingPathComponent("results/input")
+        try "before".write(to: input, atomically: true, encoding: .utf8)
+        let remote = Task { try await world.claude("echo remote > \(input.path); sleep 1") }
+        try await world.wait("scratch launch") { !world.router.running.isEmpty }
+        try "local".write(to: input, atomically: true, encoding: .utf8)
+        let result = try await remote.value
+        #expect(result.code != 0 && result.errors.contains("Local edits were kept"))
+        #expect(LocalProject.read(pad, "results/input") == "local")
+        try FileManager.default.createSymbolicLink(at: pad.appendingPathComponent("results/outside"), withDestinationURL: world.mac.root)
+        for path in ["\(pad.path)/results", "\(pad.path)/../outside", "\(pad.path)/.secret", "\(pad.path)/results http://localhost:8000"] {
+            let local = try await world.claude("echo \(path); echo $WHERE")
+            #expect(local.output.hasSuffix("this mac\n"))
+        }
+    }
+
+    @Test func dependenciesInstallOnceAndRefreshWhenInputsChange() async throws {
+        let world = try RouteWorld(isSmart: true); defer { world.shutDown() }
+        try world.tool("node", "echo v24.1.0")
+        try world.tool("npm", """
+        if [ "$1" = --version ]; then echo 11; exit; fi
+        echo "$1" >> "$HOME/installs"
+        mkdir -p node_modules/.bin node_modules/example
+        printf '#!/bin/sh\\necho ready\\n' > node_modules/.bin/example
+        chmod +x node_modules/.bin/example
+        """)
+        world.mac.write("package.json", #"{"dependencies":{"example":"1"}}"#)
+        world.mac.write("package-lock.json", "{}")
+        let first = try await world.claude("example")
+        #expect(first.code == 0 && first.output == "ready\n" && first.errors.contains("npm ci"), "\(first.errors)")
+        #expect(world.mac.read("node_modules/.bin/example") == nil)
+        world.mac.write("ordinary", "another change")
+        let cached = try await world.claude("example")
+        #expect(cached.output == "ready\n" && !cached.errors.contains("npm ci"))
+        #expect(LocalProject.read(world.drone.home, "installs") == "ci\n")
+        world.mac.write("package-lock.json", "{\"lockfileVersion\":3}")
+        let updated = try await world.claude("example")
+        #expect(updated.output == "ready\n" && updated.errors.contains("npm ci"))
+        #expect(LocalProject.read(world.drone.home, "installs") == "ci\nci\n")
+    }
+
+    @Test func failedInstallDoesNotStartJobOrCacheFailure() async throws {
+        let world = try RouteWorld(isSmart: true); defer { world.shutDown() }
+        try world.tool("node", "echo v24.1.0")
+        try world.tool("npm", """
+        if [ "$1" = --version ]; then echo 11; exit; fi
+        if [ ! -f "$HOME/retry" ]; then touch "$HOME/retry"; echo private-registry-secret; exit 23; fi
+        test "$1" = install && mkdir -p node_modules
+        """)
+        world.mac.write("package.json", "{}")
+        let first = try await world.claude("echo should-not-start > ran")
+        #expect(first.code != 0 && first.errors.contains("npm install failed") && !first.errors.contains("private-registry-secret"), "\(first.errors)")
+        #expect(world.mac.read("ran") == nil)
+        let again = try await world.claude("echo $WHERE")
+        #expect(again.code == 0 && again.output == "the drone\n", "\(again.errors)")
+    }
+
+    @Test func pythonSetupUsesWorkerVirtualEnvironment() async throws {
+        let world = try RouteWorld(); defer { world.shutDown() }
+        try world.tool("python3", """
+        test "$1" = -m && test "$2" = venv || exit 1
+        mkdir -p .venv/bin
+        printf '#!/bin/sh\\nif [ "$1" = -m ]; then echo pip > "$HOME/python-install"; else echo environment; fi\\n' > .venv/bin/python
+        chmod +x .venv/bin/python
+        """)
+        world.mac.write("tools/requirements.txt", "example==1")
+        let result = try await world.claude("python", in: "tools")
+        #expect(result.output == "environment\n" && result.code == 0, "\(result.errors)")
+        #expect(LocalProject.read(world.drone.home, "python-install") == "pip\n")
+        #expect(world.mac.read("tools/.venv/bin/python") == nil)
+    }
+
+    @Test(arguments: ["pnpm-lock.yaml", "bun.lock", "bun.lockb", "yarn.lock"])
+    func fleetInstallerHonorsLockfilesAndExcludesPackages(_ lock: String) throws {
+        let world = try RouteWorld(); defer { world.shutDown() }
+        let manager = String(lock.prefix(while: { $0 != "-" && $0 != "." }))
+        try world.tool("node", "echo v24.1.0")
+        try world.tool("npm", "exit 1")
+        try world.tool(manager, """
+        if [ "$1" = --version ]; then echo 1.0.0; exit; fi
+        printf '%s' "$*" > .git/arguments
+        mkdir -p node_modules/example && touch node_modules/example/installed
+        """)
+        world.mac.write(lock, "fixture")
+        world.mac.write("package.json", #"{"dependencies":{"example":"1"}}"#)
+        let request = DroneProjectSetup.request(workspace: UUID().uuidString.lowercased(), requireNode: false)
+        try DroneToolValidation.validate(process: request)
+        let arguments = request.arguments.map(DroneShellCommand.quoted).joined(separator: " ")
+        let result = world.mac.shell("PATH=\(DroneShellCommand.quoted(world.drone.home.path))/bin:$PATH /usr/bin/perl \(arguments)")
+        #expect(result.contains(manager + " install"), "\(result)")
+        #expect(world.mac.read(".git/arguments") == "install --frozen-lockfile")
+        #expect(world.mac.git("check-ignore node_modules/example/installed") == "node_modules/example/installed\n")
+    }
+
+    @Test func overlappingSetupSharesOneInstall() async throws {
+        let world = try RouteWorld(); defer { world.shutDown() }
+        let project = world.drone.workspace.appendingPathComponent("app")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        _ = LocalProject.shell("git init -q", in: project)
+        try "{}".write(to: project.appendingPathComponent("package.json"), atomically: true, encoding: .utf8)
+        try world.tool("node", "echo v24.1.0")
+        try world.tool("npm", """
+        if [ "$1" = --version ]; then echo 11; exit; fi
+        sleep 0.2
+        echo "$1" >> "$HOME/installs"
+        mkdir -p node_modules
+        """)
+        let shell = DroneShell(endpoint: world.drone.endpoint)
+        async let first = DroneProjectSetup.prepare(shell: shell, folder: "app")
+        async let second = DroneProjectSetup.prepare(shell: shell, folder: "app")
+        let results = try await [first, second]
+        #expect(results.flatMap(\.installed) == ["npm install"])
+        #expect(LocalProject.read(world.drone.home, "installs") == "install\n")
+    }
+
+    @Test func fleetSetupUsesBoundedArgumentsAndPortableNode() throws {
+        let workspace = UUID().uuidString.lowercased()
+        let request = DroneProjectSetup.request(workspace: workspace, requireNode: true)
+        try DroneToolValidation.validate(process: request)
+        #expect(request.workspaceKey == workspace && request.executable == "perl")
+        let node = "/Users/test/.nvm/versions/node/v24.1.0/bin/node"
+        #expect(DroneProjectSetup.portableCommand("exec \(node) app.js", home: "/Users/test") == "exec node app.js")
+        #expect(DroneProjectSetup.portableCommand(node, home: "/Users/other") == node)
+        #expect(DroneProjectSetup.needsNode(node))
+        let job = DroneProjectSetup.process(executable: "node", arguments: ["a; exit 76"], workspace: workspace,
+                                            harvest: nil, setup: .init(paths: ["/tmp/test tools"]))
+        try DroneToolValidation.validate(process: job)
+        #expect(job.arguments.last == "a; exit 76" && !job.arguments[1].contains("exit 76"))
+    }
+
+    @Test func smartUsesSeparateWorktreesAndKeepsTheirCaches() async throws {
+        let world = try RouteWorld(isSmart: true); defer { world.shutDown() }
+        let other = try LocalDrone(); defer { other.shutDown() }
+        world.useFleet(other)
+        world.mac.git("commit --allow-empty -qm start && git worktree add -q --detach ../subagent-test HEAD")
+        let root = try await world.claude("echo root")
+        let mark = world.folder.appendingPathComponent("smart/" + world.pane.uuidString.lowercased())
+        try Data().write(to: mark)
+        let child = try await world.agentShell("echo child >child.txt; echo $WHERE", in: "../subagent-test")
+        let again = try await world.agentShell("cat child.txt", in: "../subagent-test")
+        #expect(root.errors.contains("Commands now run on mini,"))
+        #expect(child.errors.contains("Commands now run on other,") && child.output == "the drone\n")
+        #expect(again.output == "child\n" && !again.errors.contains("Commands now run"))
+        #expect(world.mac.read("../subagent-test/child.txt") == "child\n" && world.mac.read("child.txt") == nil)
+    }
+
+    @Test func smartUsesTheEntireFleetBeforeReusingADrone() {
+        let pane = UUID(), candidates = (1...17).map { index in
+            DroneSmartCandidate(id: UUID(), name: "mini-\(index)", isConnected: true, status: .idle)
+        }
+        var pool = SmartCommandPool()
+        let tokens = candidates.map { _ in UUID() }
+        for token in tokens {
+            _ = pool.reserve(token, pane: pane, root: "/same", child: nil, isTerminal: false, home: candidates[0].id, candidates: candidates)
+        }
+        #expect(pool.drones(for: pane) == Set(candidates.map(\.id)))
+        for token in tokens { pool.release(token) }
+        #expect(pool.drones(for: pane).isEmpty)
+    }
+
+    @Test func smartChildAffinityAndCapacity() throws {
+        let home = UUID(), other = UUID(), pane = UUID(), first = UUID(), second = UUID()
+        var candidates = [DroneSmartCandidate(id: home, name: "home", isConnected: true, status: .idle, maxSlots: 1),
+                          DroneSmartCandidate(id: other, name: "other", isConnected: true, status: .idle, maxSlots: 1)]
+        var pool = SmartCommandPool()
+        let start = Date()
+        func pick(_ id: UUID, child: Int?, time: Date = start) -> UUID? {
+            pool.reserve(id, pane: pane, root: "/project", child: child, isTerminal: false, home: home, candidates: candidates, now: time)?.id
+        }
+        pool.observe(pane: pane, child: "review", command: "print 'one'", now: start)
+        let wrapped = "true && eval " + DroneShellCommand.quoted("print 'one'") + " < /dev/null && pwd -P >&8"
+        #expect(pool.child(for: wrapped, pane: UUID()) == nil)
+        let matched = pool.child(for: wrapped, pane: pane)
+        let child = try #require(matched)
+        #expect(pool.child(for: wrapped, pane: pane) == nil)
+        #expect(pick(first, child: nil) == home)
+        #expect(pick(second, child: child) == other)
+        #expect(pick(UUID(), child: 999) == nil)
+        pool.release(first)
+        pool.release(second)
+        #expect(pick(second, child: child) == other)
+        pool.release(second)
+        candidates[1].status = .draining
+        #expect(pick(first, child: child) == home)
+        pool.release(first)
+        candidates[1].status = .idle
+        candidates[0].availableSlots = 0
+        #expect(pick(first, child: child) == other)
+        pool.release(first)
+        candidates[0].availableSlots = 1
+        #expect(pick(first, child: child, time: start.addingTimeInterval(700)) == home)
+    }
+
     @Test func largeOutputArrivesUnchanged() async throws {
         let world = try RouteWorld(); defer { world.shutDown() }
         let result = try await world.claude("i=0; while [ $i -lt 40000 ]; do echo \"$PWD/$i\"; i=$((i+1)); done")
@@ -264,6 +670,31 @@ import Testing
                       endpoint: { _ in target.endpoint }, decide: { _ in .drone(target) })
     }
 
+    func useSubscription(_ provider: DroneSubscription.Provider, profile: Data = Data("subscription-fixture".utf8), script: String) throws {
+        let bin = drone.home.appendingPathComponent(".local/bin")
+        try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+        let file = bin.appendingPathComponent(provider.rawValue)
+        try ("#!/bin/sh\n" + script).write(to: file, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
+        router.stop()
+        let target = target
+        router = CommandRouter(folder: folder, environment: ["PATH": "/usr/bin:/bin", "HOME": mac.root.deletingLastPathComponent().path],
+                               endpoint: { _ in target.endpoint }, subscription: { _ in target.endpoint },
+                               credential: { _ in profile }, decide: { _ in .drone(target) })
+        try router.start()
+    }
+
+    func useFleet(_ other: LocalDrone) {
+        router.stop()
+        let home = target, second = UUID()
+        let candidates = [DroneSmartCandidate(id: home.id, name: home.name, isConnected: true, status: .idle),
+                          DroneSmartCandidate(id: second, name: "other", isConnected: true, status: .idle)]
+        router = CommandRouter(folder: folder, environment: ["PATH": "/usr/bin:/bin", "HOME": mac.root.deletingLastPathComponent().path],
+                               endpoint: { $0 == home.id ? home.endpoint : other.endpoint },
+                               candidates: { candidates }, decide: { _ in .drone(home) })
+        try? router.start()
+    }
+
     /// Pilot quits and opens again; commands running on the Drone carry on.
     func restartPilot() {
         router.stop()
@@ -302,6 +733,20 @@ import Testing
             + "|| true && eval \(DroneShellCommand.quoted(command)) < /dev/null && pwd -P >| \(record)"]
     }
 
+    func tool(_ name: String, _ script: String) throws {
+        let file = drone.home.appendingPathComponent("bin/" + name)
+        try ("#!/bin/sh\n" + script + "\n").write(to: file, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
+    }
+
+    func scratch() throws -> URL {
+        try Data().write(to: folder.appendingPathComponent("smart/" + pane.uuidString.lowercased()))
+        let path = URL(fileURLWithPath: "/private/tmp/claude-\(getuid())/s/\(UUID().uuidString)/scratchpad")
+        try FileManager.default.createDirectory(at: path.appendingPathComponent("results"), withIntermediateDirectories: true,
+                                                attributes: [.posixPermissions: 0o700])
+        return path
+    }
+
     func claude(_ command: String, in subfolder: String = "") async throws -> Result {
         let record = folder.appendingPathComponent("cwd-\(UUID().uuidString)")
         var result = try await route(bash(command, record: record.path), in: subfolder)
@@ -309,9 +754,32 @@ import Testing
         return result
     }
 
+    func agent(_ prompt: String, provider: String? = nil) async throws -> Result {
+        let input = Pipe(), output = Pipe(), errors = Pipe()
+        let process = try start(["--agent"] + (provider.map { ["--provider", $0] } ?? []) + ["manual"], input: input, output: output, errors: errors)
+        try input.fileHandleForWriting.write(contentsOf: Data(prompt.utf8))
+        try input.fileHandleForWriting.close()
+        return await collect(process, output: output, errors: errors)
+    }
+
     func route(_ arguments: [String], in subfolder: String = "") async throws -> Result {
         let output = Pipe(), errors = Pipe()
         return await collect(try start(arguments, in: subfolder, output: output, errors: errors), output: output, errors: errors)
+    }
+
+    func agentShell(_ command: String, in directory: String) async throws -> Result {
+        let process = Process(), output = Pipe(), errors = Pipe()
+        process.currentDirectoryURL = mac.root.appendingPathComponent(directory)
+        process.environment = ["PATH": "/usr/bin:/bin", "HOME": mac.root.deletingLastPathComponent().path, "WHERE": "this mac",
+                               "PILOT_PANE": pane.uuidString.lowercased(), "PILOT_AGENT_SHELL": "1",
+                               "ZDOTDIR": folder.appendingPathComponent("shell").path]
+        process.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        process.arguments = ["-c", command]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = output
+        process.standardError = errors
+        try process.run()
+        return await collect(process, output: output, errors: errors)
     }
 
     func collect(_ process: Process, output: Pipe, errors: Pipe) async -> Result {
@@ -334,7 +802,7 @@ import Testing
         let process = Process()
         process.executableURL = folder.appendingPathComponent("bin/pilot-route")
         process.arguments = arguments
-        process.currentDirectoryURL = mac.root.appendingPathComponent(subfolder)
+        process.currentDirectoryURL = subfolder.hasPrefix("/") ? URL(fileURLWithPath: subfolder) : mac.root.appendingPathComponent(subfolder)
         process.environment = ["PATH": "/usr/bin:/bin", "SHELL": "/bin/zsh", "WHERE": "this mac", "PILOT_PANE": pane.uuidString.lowercased(),
                                "HOME": mac.root.deletingLastPathComponent().path]
         process.standardInput = input ?? FileHandle.nullDevice

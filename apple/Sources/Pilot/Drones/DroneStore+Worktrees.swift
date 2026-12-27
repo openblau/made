@@ -1,6 +1,30 @@
 import Foundation
 
 extension DroneStore {
+    func fleetSlotCapacity(on id: UUID) -> Int? {
+        guard let node = fleetScheduler.node(for: id), node.telemetry != nil else { return nil }
+        return node.availableSlots
+    }
+
+    func fleetCPUPercent(on id: UUID) -> Int? {
+        guard states[id]?.isConnected == true, let node = fleetScheduler.node(for: id), node.isHeartbeatFresh() else { return nil }
+        if let fraction = node.telemetry?.cpuFraction { return Int((fraction * 100).rounded()) }
+        return cpuSamples.percent(on: id)
+    }
+
+    func startStatusMonitor() {
+        cpuSamples.startMonitoring { [weak self] in
+            guard let self else { return }
+            for record in records { refreshCPU(on: record.id, minInterval: .seconds(10)) }
+        }
+    }
+
+    func refreshCPU(on id: UUID, minInterval: Duration = .seconds(5)) {
+        guard supportsPipes(id), let node = fleetScheduler.node(for: id), node.isHeartbeatFresh(),
+              node.status != .draining, node.telemetry?.cpuFraction == nil else { return }
+        cpuSamples.request(id, endpoint: DroneRunTargets.endpoint(id, store: self), minInterval: minInterval)
+    }
+
     func fleetRunningJobs(on id: UUID) -> Int? { fleetScheduler.node(for: id)?.telemetry?.activeJobs }
 
     /// Drones before 0.0.7 cannot run a program with plain pipes.
