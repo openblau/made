@@ -82,11 +82,10 @@ treat local wall times as controlled GitHub-hosted runner timings.
   `-configuration Debug`, `CODE_SIGNING_ALLOWED=NO`, frozen SwiftPM lockfile
   resolution, and separate DerivedData from `apple-chromium-smoke` and release
   workflows.
-- **Current CI matrix architecture:** Since `#466`, `.github/workflows/ci.yml`
-  runs parallel `apple-check` lanes on the self-hosted Blau Mac mini cluster
-  (with per-runner `BLAU_DERIVED_DATA` and shared `BLAU_PILOT_DERIVED_DATA`
-  across Pilot shards) and runs `unit-plotter` on GitHub-hosted `xcode-27`
-  (`Xcode_27.2.app`) using serial `apple/bin/test.sh plotter`.
+- **Current CI matrix architecture:** All `apple-check` lanes run in parallel
+  on the self-hosted Blau Mac mini cluster. Each runner keeps its own
+  `BLAU_DERIVED_DATA` and shares `BLAU_PILOT_DERIVED_DATA` across Pilot shards.
+  `unit-plotter` runs Copilot tests on a dedicated iPad simulator per runner.
 
 ## Reproduce
 
