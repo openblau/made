@@ -241,6 +241,12 @@ targets:
     dependencies:
       - target: PilotWidgets
         embed: true
+      - target: PilotRemotePTYHelper
+        link: false
+        embed: true
+        copy:
+          destination: wrapper
+          subpath: Contents/Helpers
       - package: GhosttyKit
       - target: ChromiumKit
         embed: false
@@ -386,6 +392,14 @@ targets:
           - "$(TARGET_BUILD_DIR)/$(WRAPPER_NAME)/Contents/Frameworks/Sparkle.framework/Versions/Current/_CodeSignature/CodeResources"
         script: |
           "$SRCROOT/bin/embed-sparkle.sh"
+      - name: Sign Embedded Helpers
+        # Re-sign embedded command-line tools in Contents/Helpers without
+        # Xcode 27's synthetic com.apple.application-identifier entitlement.
+        basedOnDependencyAnalysis: false
+        inputFiles:
+          - "$(TARGET_BUILD_DIR)/$(WRAPPER_NAME)/Contents/Helpers/PilotRemotePTYHelper"
+        script: |
+          "$SRCROOT/bin/sign-pilot-helpers.sh"
       - name: Assemble Chromium Runtime
         basedOnDependencyAnalysis: false
         script: |
@@ -494,6 +508,7 @@ targets:
         excludes:
           - "DroneAgentDriver.swift"
           - "DroneGitBundleSync.swift"
+          - "DroneBundleLZFSE.swift"
           - "DronePTY.swift"
           - "DroneProcessSupport.swift"
           - "DroneTerminal.swift"
@@ -579,6 +594,7 @@ targets:
           - "DroneAgentDriver.swift"
           - "DroneFleetScheduler.swift"
           - "DroneGitBundleSync.swift"
+          - "DroneBundleLZFSE.swift"
           - "DroneLANTransport.swift"
           - "DroneLANConnectionState.swift"
           - "DroneTransportRoute.swift"
@@ -721,6 +737,32 @@ targets:
           ARCHS: "arm64 x86_64"
           ONLY_ACTIVE_ARCH: false
 
+  PilotRemotePTYHelper:
+    type: tool
+    platform: macOS
+    sources:
+      - Sources/PilotRemotePTYHelper
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.blau.pilot.remote-pty-helper
+        ENABLE_HARDENED_RUNTIME: true
+        SKIP_INSTALL: true
+      configs:
+        Release:
+          CODE_SIGN_STYLE: Automatic
+          CODE_SIGN_INJECT_BASE_ENTITLEMENTS: false
+          ENABLE_HARDENED_RUNTIME: true
+          ARCHS: "arm64 x86_64"
+          ONLY_ACTIVE_ARCH: false
+        # Embedded in the Chromium Pilot bundle, so it follows the same
+        # reviewed signing policy validate-chromium-archive.sh enforces.
+        Chromium:
+          CODE_SIGN_STYLE: Automatic
+          CODE_SIGN_INJECT_BASE_ENTITLEMENTS: false
+          ENABLE_HARDENED_RUNTIME: true
+          ARCHS: "arm64 x86_64"
+          ONLY_ACTIVE_ARCH: false
+
   Drone:
     type: tool
     platform: macOS
@@ -749,6 +791,7 @@ targets:
       - Sources/Shared/DroneOSCProtocol.swift
       - Sources/Shared/DroneProgramResume.swift
       - Sources/Shared/DroneGitBundleSync.swift
+      - Sources/Shared/DroneBundleLZFSE.swift
       - Sources/Shared/DroneThroughputBenchmark.swift
       - Sources/Shared/DroneFleetScheduler.swift
       - Sources/Shared/PeerSyncAuthentication.swift
@@ -835,6 +878,7 @@ targets:
       - Sources/Shared/DroneProgramResume.swift
       - Sources/Shared/DroneToolClient.swift
       - Sources/Shared/DroneGitBundleSync.swift
+      - Sources/Shared/DroneBundleLZFSE.swift
       - Sources/Shared/DroneThroughputBenchmark.swift
       - Sources/Shared/DroneFleetScheduler.swift
       - Sources/Shared/PeerSyncAuthentication.swift

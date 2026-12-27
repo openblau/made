@@ -24,6 +24,8 @@ extension DroneWorkerProof {
         } catch DroneRemoteTerminalError.remote("unauthorized") {}
 
         try await service.grantController(peer.controllerID, permissions: .terminal)
+        let footer = try await DronePipe.output(of: "cat; printf finished", input: Data("payload".utf8), timeout: .seconds(10), endpoint: { client })
+        expect(footer == Data("payloadfinished".utf8), "negotiated EOF lost child output after stdin closed")
         let bytes = Data((0 ..< 5_000_000).map { UInt8(truncatingIfNeeded: ($0 &* 2_654_435_761) >> 7) })
         let started = ContinuousClock.now
         let echoed = try await DronePipe.output(of: "head -c \(bytes.count)", input: bytes, limit: bytes.count, endpoint: { client })

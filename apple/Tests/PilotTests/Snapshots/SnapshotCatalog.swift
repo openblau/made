@@ -13,6 +13,7 @@ enum SnapshotScene: String, CaseIterable, Codable {
     case agenticUse = "agentic-use"
     case runners
     case mockups
+    case activity
     case actions
     case tasks
     case pullRequests = "pull-requests"
@@ -45,6 +46,7 @@ enum SnapshotScene: String, CaseIterable, Codable {
         case .agenticUse: .agenticUse
         case .runners: .runners
         case .mockups: .mockups
+        case .activity: .activity
         default: nil
         }
     }
@@ -59,6 +61,7 @@ enum SnapshotScene: String, CaseIterable, Codable {
         case .docker: "Local application stacks and container status"
         case .agenticUse: "Agent cost, token history, and cache savings"
         case .runners: "A mixed fleet of idle, busy, and offline runners"
+        case .activity: "Local and Drone jobs in the Orbit workspace"
         case .mockups: "An Orbit screenshot framed in a 3D iPhone mock-up"
         case .actions: "Workflow results alongside the project"
         case .tasks: "Project tasks alongside an agent session"

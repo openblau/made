@@ -1254,3 +1254,31 @@ extension View {
         modifier(DashboardSecondaryForeground())
     }
 }
+
+public struct DronesDashboardWidgetView: View {
+    @Environment(\.widgetFamily) private var family
+    let snapshot: DronesDashboardSnapshot?
+
+    public init(snapshot: DronesDashboardSnapshot?) { self.snapshot = snapshot }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Label("Drone fleet", systemImage: "server.rack").font(.headline)
+            if let snapshot {
+                Text("\(snapshot.online) online · \(snapshot.working) working").font(.subheadline)
+                Text("\(snapshot.activeJobs) active jobs · \(snapshot.readyHarvests) ready harvests")
+                    .font(.caption).foregroundStyle(.secondary)
+                ForEach(snapshot.rows.prefix(family == .systemSmall ? 1 : 4)) { row in
+                    HStack {
+                        Text(row.name).lineLimit(1)
+                        Spacer()
+                        Text(row.status.rawValue.capitalized).foregroundStyle(.secondary)
+                    }.font(.caption)
+                }
+            } else {
+                Text("Waiting for Pilot").font(.subheadline).foregroundStyle(.secondary)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}

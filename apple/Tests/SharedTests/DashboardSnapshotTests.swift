@@ -6,6 +6,34 @@ import Testing
 struct DashboardSnapshotTests {
     private let updatedAt = 1_792_900_000.0
 
+    @Test func companionMessagesRejectOversizedOrForgedPromptFields() throws {
+        let prompt = try #require(CompanionInteractivePrompt(kind: .choice, title: "Choose", detail: "", options: ["One", "Two"], expiresAt: 42))
+        let wire = try JSONEncoder().encode(SyncMessage.interactivePrompt(prompt))
+        guard case .interactivePrompt(let decoded) = try JSONDecoder().decode(SyncMessage.self, from: wire) else { Issue.record("Missing prompt"); return }
+        #expect(decoded == prompt)
+        let valid = try JSONEncoder().encode(prompt)
+        var object = try #require(JSONSerialization.jsonObject(with: valid) as? [String: Any])
+        object["options"] = Array(repeating: "choice", count: 33)
+        let oversized = try JSONSerialization.data(withJSONObject: object)
+        #expect(throws: DecodingError.self) { try JSONDecoder().decode(CompanionInteractivePrompt.self, from: oversized) }
+        #expect(CopilotSync.encode(.replyToPrompt(id: prompt.id, option: 32)) == nil)
+        let action = CopilotSync.Command.droneAction(.markDroneHarvestSeen(droneID: UUID(), jobID: UUID()))
+        #expect(CopilotSync.decodeCommand(try #require(CopilotSync.encode(action))) == action)
+    }
+
+    @Test func droneSnapshotsBoundRowsAndEscapedNames() throws {
+        let rows = (0..<15).map { _ in
+            DronesDashboardSnapshot.Row(id: UUID(), name: "\u{202e}" + String(repeating: "\\\"/", count: 75), status: .working, readyHarvestID: UUID())
+        }
+        let snapshot = DronesDashboardSnapshot(online: Int.max, working: Int.max, draining: Int.max, paused: Int.max, offline: Int.max,
+                                              activeJobs: Int.max, readyHarvests: Int.max, rows: rows, updatedAt: 1)
+        let data = try JSONEncoder().encode(snapshot)
+        #expect(data.count < 4096)
+        #expect(snapshot.rows.count == 8)
+        #expect(!snapshot.rows.contains { $0.name.contains("\u{202e}") })
+        #expect(try JSONDecoder().decode(DronesDashboardSnapshot.self, from: data) == snapshot)
+    }
+
     @Test("Actions reuse workflow runs, enforce bounds, and round-trip their activity projection")
     func actionsBoundsAndRoundTrip() throws {
         let workspaceID = UUID()
@@ -167,7 +195,8 @@ struct DashboardSnapshotTests {
 
     @Test("Family and widget identifiers remain stable")
     func stableIdentifiers() {
-        #expect(DashboardFamily.allCases.map(\.rawValue) == ["actions", "usage", "runners"])
+        #expect(DashboardFamily.allCases.map(\.rawValue) == ["actions", "usage", "runners", "drones"])
+        #expect(DashboardWidgetKind.drones == "app.blau.dashboard.drones")
         #expect(DashboardWidgetKind.actions == "app.blau.dashboard.actions")
         #expect(DashboardWidgetKind.usage == "app.blau.dashboard.usage")
         #expect(DashboardWidgetKind.runners == "app.blau.dashboard.runners")

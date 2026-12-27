@@ -41,7 +41,7 @@ actor DronePipeEngine {
         var waitingInputBytes = 0
         var pendingInputAcks = 0
         var isWriting = false
-        var outputFinished = false
+        var finalInputOffset: UInt64?
         var refusesInput = false
         var lostAttachment: (connection: UUID, expires: ContinuousClock.Instant)?
         var connectionID: UUID?
@@ -120,7 +120,18 @@ actor DronePipeEngine {
         case (.input, .input(let body)):
             guard let offset = body.offset else { throw DroneProtocolError.malformedMessage }
             guard session.pendingInputAcks < configuration.maximumWaitingInputPieces else { throw DroneTerminalError.resourceLimit }
-            let end = try enqueueInput(body.data, at: offset, to: session)
+            let (limit, overflow) = offset.addingReportingOverflow(UInt64(body.data.count))
+            guard !overflow, session.finalInputOffset.map({ limit <= $0 }) ?? true else { throw DroneTerminalError.invalidCursor }
+            if body.isFinal == true {
+                guard session.finalInputOffset.map({ $0 == limit }) ?? true, limit >= session.inputOffset,
+                      limit - session.inputOffset <= UInt64(configuration.maximumWaitingInputBytes),
+                      session.waitingInput.allSatisfy({ $0.key + UInt64($0.value.count) <= limit }) else { throw DroneTerminalError.invalidCursor }
+            }
+            let end = body.data.isEmpty ? limit : try enqueueInput(body.data, at: offset, to: session)
+            if body.isFinal == true {
+                session.finalInputOffset = end
+                if session.inputOffset == end { session.process.closeInput() }
+            }
             if deferInputAck {
                 // Let later offsets and stdout credits enter while the child is blocked on its pipes.
                 session.pendingInputAcks += 1
@@ -214,7 +225,6 @@ actor DronePipeEngine {
             session.wake()
             while sessions[session.id] === session, isFull(session) { await wait(session) }
         }
-        session.outputFinished = true
         try? session.buffer.append(data: Data(), isFinal: true)
         session.wake()
     }
@@ -281,7 +291,10 @@ actor DronePipeEngine {
             // The piece stays listed while it is written so a repeat waits too.
             session.waitingInput[session.inputOffset] = nil
             session.waitingInputBytes -= next.count
-            if written { session.inputOffset += UInt64(next.count) } else { session.refusesInput = true }
+            if written {
+                session.inputOffset += UInt64(next.count)
+                if session.finalInputOffset == session.inputOffset { session.process.closeInput() }
+            } else { session.refusesInput = true }
             session.wake()
         }
     }
@@ -336,6 +349,7 @@ final class DronePipeProcess: @unchecked Sendable {
     private let outputQueue = DispatchQueue(label: "app.blau.drone.pipe.output")
     private let lock = NSLock()
     private var closing = false
+    private var inputClosed = false
     private var reaped = false
 
     init(command: String, directory: URL, onExit: @escaping @Sendable () -> Void) throws {
@@ -438,6 +452,14 @@ final class DronePipeProcess: @unchecked Sendable {
         }
     }
 
+    func closeInput() {
+        let first = lock.withLock {
+            defer { inputClosed = true }
+            return !inputClosed
+        }
+        if first { inputQueue.async { [self] in Darwin.close(input) } }
+    }
+
     /// Ends stdin first so the program can finish on its own, then stops it
     /// and anything it started.
     func close() {
@@ -446,7 +468,7 @@ final class DronePipeProcess: @unchecked Sendable {
             return !closing
         }
         guard first else { return }
-        inputQueue.async { [self] in Darwin.close(input) }
+        closeInput()
         for (delay, signal) in [(1.0, SIGTERM), (3.0, SIGKILL)] {
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + delay) { [self] in signalGroup(signal) }
         }

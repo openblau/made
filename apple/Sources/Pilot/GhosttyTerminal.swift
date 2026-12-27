@@ -62,16 +62,17 @@ class GhosttyMetalView: NSView, CALayerDelegate {
     var currentWorkingDirectory: String { rendersRemote ? "" : pane.currentDirectory }
     let rendersRemote: Bool
     /// The grid Ghostty chose for the current size and font.
-    var onGridSizeChange: ((_ columns: UInt16, _ rows: UInt16) -> Void)?
-    private var reportedGrid: (columns: UInt16, rows: UInt16)?
+    var onGridSizeChange: ((DroneResizeBody) -> Void)?
+    var onRemoteFileDrop: (([URL]) -> Bool)?
+    private var reportedGrid: DroneResizeBody?
     private var markedTextStorage = NSMutableAttributedString()
     private var hasActivePreedit = false
 
     /// `remoteCommand` renders a Drone terminal: it replaces the pane's local
     /// session, and nothing the remote shell reports changes local pane state.
-    init(app: ghostty_app_t, pane: Pane, remoteCommand: String? = nil) {
+    init(app: ghostty_app_t, pane: Pane, remoteCommand: String? = nil, remoteSocket: String? = nil) {
         self.pane = pane
-        rendersRemote = remoteCommand != nil
+        rendersRemote = remoteCommand != nil || remoteSocket != nil
         super.init(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
         wantsLayer = true
         layer?.isOpaque = false
@@ -91,7 +92,9 @@ class GhosttyMetalView: NSView, CALayerDelegate {
         // pid files stale after relaunch. Workspace asks tmux for each pane's
         // root shell pid instead.
         let persistentSessionCommand: String?
-        if let remoteCommand {
+        if remoteSocket != nil {
+            persistentSessionCommand = nil
+        } else if let remoteCommand {
             persistentSessionCommand = remoteCommand
         } else {
             let bootstrap = pane.terminalSession.bootstrap(workingDirectory: persistedDirectory)
@@ -104,7 +107,9 @@ class GhosttyMetalView: NSView, CALayerDelegate {
         // directory to a tmux server that outlives Pilot would leave later
         // pane shells pointing at a deleted ZDOTDIR and skip the user's rc.
         var envVars: [(key: String, value: String)] = []
-        if persistentSessionCommand == nil, let zdotdir = Self.setupOSC7ZdotDir() {
+        if let remoteSocket {
+            envVars = [("PILOT_REMOTE_PTY_SOCKET", remoteSocket)]
+        } else if persistentSessionCommand == nil, let zdotdir = Self.setupOSC7ZdotDir() {
             envVars = [("ZDOTDIR", zdotdir), ("__PILOT_REAL_ZDOTDIR", NSHomeDirectory())]
         }
 
@@ -148,7 +153,10 @@ class GhosttyMetalView: NSView, CALayerDelegate {
                         self.pane.setCurrentDirectory(pwd)
                     }
                 },
-                onBellDidRing: { [weak self] in Self.dispatchToMain { self?.pane.incrementBellCount() } },
+                onBellDidRing: { [weak self] in Self.dispatchToMain {
+                    guard let self else { return }
+                    PaneTriageStore.shared.bell(self.pane.id, focused: self.window?.isKeyWindow == true && self.window?.firstResponder === self)
+                } },
                 onMouseShapeDidChange: { [weak self] shape in Self.dispatchToMain { self?.handleMouseShapeDidChange(shape) } },
                 onMouseOverLinkDidChange: { [weak self] url in Self.dispatchToMain { self?.handleMouseOverLinkDidChange(url) } },
                 onOpenURL: { [weak self] url, kind in Self.dispatchToMain { self?.handleOpenURL(url, kind: kind) } }
@@ -239,7 +247,9 @@ class GhosttyMetalView: NSView, CALayerDelegate {
         Self.blurOtherTerminalSurfaces(in: window, excluding: self)
         setSurfaceFocus(true)
         pane.workspace?.setFrontmostTerminalPaneID(pane.id)
-        return super.becomeFirstResponder()
+        let accepted = super.becomeFirstResponder()
+        if accepted, window?.isKeyWindow == true { PaneTriageStore.shared.didFocus(pane) }
+        return accepted
     }
 
     override func viewDidMoveToWindow() {
@@ -298,7 +308,10 @@ class GhosttyMetalView: NSView, CALayerDelegate {
 
     private func refreshSurfaceGeometry() {
         guard let surface else { return }
-        applySurfaceStyleIfNeeded(surface: surface)
+        if let screen = window?.screen, let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber {
+            ghostty_surface_set_display_id(surface, number.uint32Value)
+        }
+        if lastReportedSurfaceVisibility != false { applySurfaceStyleIfNeeded(surface: surface) }
         guard isPresentationActive, !isHidden, window != nil else { return }
         guard bounds.width >= 1, bounds.height >= 1 else { return }
 
@@ -313,7 +326,7 @@ class GhosttyMetalView: NSView, CALayerDelegate {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        if let surface { applySurfaceStyleIfNeeded(surface: surface) }
+        if let surface, lastReportedSurfaceVisibility != false { applySurfaceStyleIfNeeded(surface: surface) }
     }
 
     private func applySurfaceStyleIfNeeded(surface: ghostty_surface_t, initial: Bool = false) {
@@ -326,7 +339,6 @@ class GhosttyMetalView: NSView, CALayerDelegate {
         guard changed || (!initial && abs(fontSize - lastAppliedFontSizePoints) > 0.05) else { return }
         guard let updatedConfig = GhosttyRuntime.shared.updatedConfig(fontSize: fontSize, dark: dark) else { return }
         ghostty_surface_update_config(surface, updatedConfig)
-        ghostty_config_free(updatedConfig)
         lastAppliedFontSizePoints = fontSize
         lastAppliedDark = dark
         needsDisplay = true
@@ -403,6 +415,7 @@ class GhosttyMetalView: NSView, CALayerDelegate {
         guard visible != lastReportedSurfaceVisibility else { return }
         lastReportedSurfaceVisibility = visible
         ghostty_surface_set_occlusion(surface, visible)
+        if visible { applySurfaceStyleIfNeeded(surface: surface) }
     }
 
     private func tearDownWindowObservers() {
@@ -533,10 +546,13 @@ class GhosttyMetalView: NSView, CALayerDelegate {
     private func reportGridSize(_ surface: ghostty_surface_t) {
         guard let onGridSizeChange else { return }
         let size = ghostty_surface_size(surface)
-        guard size.columns > 0, size.rows > 0,
-              reportedGrid?.columns != size.columns || reportedGrid?.rows != size.rows else { return }
-        reportedGrid = (size.columns, size.rows)
-        onGridSizeChange(size.columns, size.rows)
+        guard size.columns > 0, size.rows > 0 else { return }
+        let grid = DroneResizeBody(columns: min(size.columns, DroneLimits.maxTerminalColumns),
+                                   rows: min(size.rows, DroneLimits.maxTerminalRows),
+                                   pixelWidth: UInt16(clamping: size.width_px), pixelHeight: UInt16(clamping: size.height_px))
+        guard reportedGrid != grid else { return }
+        reportedGrid = grid
+        onGridSizeChange(grid)
     }
 
     // Text accumulated during keyDown via insertText
@@ -1413,82 +1429,4 @@ extension GhosttyMetalView: @MainActor NSTextInputClient {
 
 extension Notification.Name {
     static let ghosttyUserZoomDidChange = Notification.Name("ghosttyUserZoomDidChange")
-}
-
-private func eventModifierFlags(mods: ghostty_input_mods_e) -> NSEvent.ModifierFlags {
-    var flags = NSEvent.ModifierFlags()
-    if mods.rawValue & GHOSTTY_MODS_SHIFT.rawValue != 0 { flags.insert(.shift) }
-    if mods.rawValue & GHOSTTY_MODS_CTRL.rawValue != 0 { flags.insert(.control) }
-    if mods.rawValue & GHOSTTY_MODS_ALT.rawValue != 0 { flags.insert(.option) }
-    if mods.rawValue & GHOSTTY_MODS_SUPER.rawValue != 0 { flags.insert(.command) }
-    return flags
-}
-
-private func ghosttyMods(_ flags: NSEvent.ModifierFlags) -> ghostty_input_mods_e {
-    var mods: UInt32 = GHOSTTY_MODS_NONE.rawValue
-    let rawFlags = flags.rawValue
-
-    if flags.contains(.shift) { mods |= GHOSTTY_MODS_SHIFT.rawValue }
-    if flags.contains(.control) { mods |= GHOSTTY_MODS_CTRL.rawValue }
-    if flags.contains(.option) { mods |= GHOSTTY_MODS_ALT.rawValue }
-    if flags.contains(.command) { mods |= GHOSTTY_MODS_SUPER.rawValue }
-    if flags.contains(.capsLock) { mods |= GHOSTTY_MODS_CAPS.rawValue }
-
-    if flags.contains(.shift), rawFlags & UInt(NX_DEVICERSHIFTKEYMASK) != 0 {
-        mods |= GHOSTTY_MODS_SHIFT_RIGHT.rawValue
-    }
-    if flags.contains(.control), rawFlags & UInt(NX_DEVICERCTLKEYMASK) != 0 {
-        mods |= GHOSTTY_MODS_CTRL_RIGHT.rawValue
-    }
-    if flags.contains(.option), rawFlags & UInt(NX_DEVICERALTKEYMASK) != 0 {
-        mods |= GHOSTTY_MODS_ALT_RIGHT.rawValue
-    }
-    if flags.contains(.command), rawFlags & UInt(NX_DEVICERCMDKEYMASK) != 0 {
-        mods |= GHOSTTY_MODS_SUPER_RIGHT.rawValue
-    }
-
-    return ghostty_input_mods_e(rawValue: mods)
-}
-
-private extension NSEvent {
-    func ghosttyKeyEvent(
-        _ action: ghostty_input_action_e,
-        translationMods: NSEvent.ModifierFlags? = nil
-    ) -> ghostty_input_key_s {
-        var key = ghostty_input_key_s()
-        key.action = action
-        key.keycode = UInt32(keyCode)
-        key.text = nil
-        key.composing = false
-
-        key.mods = ghosttyMods(modifierFlags)
-        key.consumed_mods = ghosttyMods((translationMods ?? modifierFlags).subtracting([.control, .command]))
-
-        if type == .keyDown || type == .keyUp,
-           let chars = characters(byApplyingModifiers: []),
-           let codepoint = chars.unicodeScalars.first {
-            key.unshifted_codepoint = codepoint.value
-        } else {
-            key.unshifted_codepoint = 0
-        }
-
-        return key
-    }
-
-    var ghosttyCharacters: String? {
-        guard let characters else { return nil }
-
-        if characters.count == 1,
-           let scalar = characters.unicodeScalars.first {
-            if scalar.value < 0x20 {
-                return self.characters(byApplyingModifiers: modifierFlags.subtracting(.control))
-            }
-
-            if scalar.value >= 0xF700 && scalar.value <= 0xF8FF {
-                return nil
-            }
-        }
-
-        return characters
-    }
 }

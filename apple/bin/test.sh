@@ -86,16 +86,32 @@ mobile_test() {
     command -v jq >/dev/null || { echo "jq is required to select a simulator." >&2; exit 1; }
     device="$(xcrun simctl list devices available --json | jq -r --arg family "$family" \
       --arg name "${BLAU_UNIT_SIMULATOR_NAME:-}" '
-      [.devices | to_entries[] | .key as $runtime | .value[] | select(.isAvailable)
+      [.devices | to_entries | sort_by(.key) | reverse | .[] | .key as $runtime | .value[] | select(.isAvailable)
        | . + {runtime: $runtime}] as $all
       | ($all | map(select(.name == $name)) | first) //
-        ($all | map(select(.name | startswith($family))) | (map(select(.state == "Booted")) + .) | first)
+        ($all | map(select(.name | startswith($family))) | (map(select(.state == "Booted")) + .) | first) //
+        ($all | map(select((.deviceTypeIdentifier // "") | contains($family))) | (map(select(.state == "Booted")) + .) | first)
       | select(. != null) | [.udid, .runtime, .deviceTypeIdentifier, .name, .state] | @tsv
     ')"
-    [[ -n "$device" ]] || { echo "No available $family simulator." >&2; exit 1; }
+    if [[ -z "$device" ]]; then
+      device="$(xcrun simctl list runtimes available --json | jq -r --arg family "$family" '
+        [.runtimes[]? | select(.isAvailable and (.platform == "iOS" or ((.name // "") | startswith("iOS"))))]
+        | sort_by(-((.supportedDeviceTypes // []) | length))
+        | [.[] | .identifier as $runtime
+           | (.supportedDeviceTypes // [])[]
+           | select(.productFamily == $family or ((.name // "") | startswith($family)))
+           | ["-", $runtime, .identifier, "-", "Shutdown"]]
+        | first // empty | @tsv
+      ')"
+    fi
+    if [[ -z "$device" ]]; then
+      echo "No available $family simulator." >&2
+      xcrun simctl list runtimes >&2 || true
+      exit 1
+    fi
     IFS=$'\t' read -r udid runtime device_type device_name state <<< "$device"
-    if [[ -n "${BLAU_UNIT_SIMULATOR_NAME:-}" && "$device_name" != "$BLAU_UNIT_SIMULATOR_NAME" ]]; then
-      udid="$(xcrun simctl create "$BLAU_UNIT_SIMULATOR_NAME" "$device_type" "$runtime")"
+    if [[ "$udid" == - || ( -n "${BLAU_UNIT_SIMULATOR_NAME:-}" && "$device_name" != "$BLAU_UNIT_SIMULATOR_NAME" ) ]]; then
+      udid="$(xcrun simctl create "${BLAU_UNIT_SIMULATOR_NAME:-made-$family}" "$device_type" "$runtime")"
       state=Shutdown
     fi
     if [[ -n "${BLAU_UNIT_SIMULATOR_NAME:-}" || ( "$SUITE" == unit-* && "$state" == Shutdown ) ]]; then

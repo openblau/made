@@ -139,6 +139,7 @@ final class DroneMenuModel {
     var status = DroneMenuStatus.checking
     var error: String?
     private(set) var busy = false
+    private(set) var waitingForIdle = false
     var onUpdate: (() -> Void)?
     @ObservationIgnored private var monitoring: Task<Void, Never>?
     private var expanded = false
@@ -184,17 +185,49 @@ final class DroneMenuModel {
         monitoring = nil
     }
 
-    func perform(_ action: DroneLocalWorker.Action, onSuccess: (() -> Void)? = nil) {
+    var activityDescription: String {
+        guard let response = status.response, let activity = response.activity else { return "Worker activity is unavailable." }
+        return "Connected Pilot Macs: " + String(response.controllers?.count ?? 0) + " · Active jobs: " + String(activity.runningJobs)
+            + " · Open terminals: " + String(activity.liveTerminals)
+    }
+
+    func cancelIdleWait() {
+        guard waitingForIdle else { return }
+        waitingForIdle = false
+    }
+
+    func perform(_ action: DroneLocalWorker.Action, afterDrain: Bool = false, onSuccess: (() -> Void)? = nil) {
         guard !busy else { return }
         stopMonitoring()
         busy = true
         error = nil
         Task {
             defer {
+                waitingForIdle = false
                 busy = false
                 monitor(expanded: expanded)
             }
             do {
+                if afterDrain {
+                    let wasDraining = status.response?.drainRequested == true
+                    waitingForIdle = true
+                    try await worker.perform(.control(DroneControlRequest(command: "drain-stop")))
+                    while waitingForIdle {
+                        let snapshot = await worker.read()
+                        apply(snapshot)
+                        guard let response = snapshot.response, response.drainRequested == true, let activity = response.activity else {
+                            error = "The worker stopped reporting a drain. The requested action was cancelled."
+                            return
+                        }
+                        if activity.runningJobs == 0 && activity.liveTerminals == 0 && response.machineStatus == .draining { break }
+                        try await Task.sleep(for: .seconds(1))
+                    }
+                    if !waitingForIdle {
+                        try await worker.perform(.control(DroneControlRequest(command: wasDraining ? "drain" : "resume")))
+                        return
+                    }
+                    waitingForIdle = false
+                }
                 try await worker.perform(action)
                 onSuccess?()
             } catch DroneBootstrapError.brewNotFound {
