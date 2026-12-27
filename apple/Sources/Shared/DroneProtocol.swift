@@ -90,7 +90,7 @@ enum DroneLimits {
     static let maxEnvironmentValueBytes = 4 * 1_024
     static let maxEnvironmentReferences = 16
     static let maxSecretReferenceNameBytes = 128
-    static let maxCapabilities = 32
+    static let maxCapabilities = 64
     static let maxCapabilityBytes = 64
     static let maxProtocolVersions = 8
     static let maxTerminalColumns: UInt16 = 500

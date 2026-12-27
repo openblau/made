@@ -121,7 +121,7 @@ contain keys or payloads.
 ## Version and capability negotiation
 
 The Noise initiator payload is a `DroneHello` containing at most eight
-`UInt16` versions and 32 capability strings (each at most 64 UTF-8 bytes). The
+`UInt16` versions and 64 capability strings (each at most 64 UTF-8 bytes). The
 worker selects the highest mutually supported version and returns it with the
 intersection of capabilities. No common version fails the handshake. Unknown
 capabilities are ignored; unknown message kinds or an unsupported envelope
