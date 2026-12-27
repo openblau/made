@@ -129,11 +129,19 @@ jobs:
         with:
           fetch-depth: 0
       - name: Prepare macOS runner (Xcode 27)
+        env:
+          BLAU_SOURCE_PACKAGES: ${{ matrix.runner == 'xcode-27' && format('{0}/apple/.ci-source-packages', github.workspace) || '' }}
         run: .github/scripts/prepare-macos-runner.sh 27
       - name: Verify supported toolchain
         run: |
           xcodebuild -version
           xcodebuild -version | grep -E '^Xcode 27\.'
+      - name: Cache SwiftPM checkouts on hosted Xcode 27
+        if: matrix.runner == 'xcode-27'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apple/.ci-source-packages
+          key: swiftpm-${{ runner.os }}-${{ runner.arch }}-xcode27-${{ hashFiles('apple/made.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'apple/Packages/GhosttyKit/Package.swift', 'apple/Packages/ChromiumKit/Package.swift', 'apple/Packages/ChromiumKit/cef-artifacts.json') }}
       - name: Lint changed Swift
         run: |
           if [[ -n "${{ github.base_ref }}" ]]; then
@@ -193,11 +201,19 @@ jobs:
         with:
           lfs: true
       - name: Prepare macOS runner (Xcode 27)
+        env:
+          BLAU_SOURCE_PACKAGES: ${{ matrix.runner == 'xcode-27' && format('{0}/apple/.ci-source-packages', github.workspace) || '' }}
         run: .github/scripts/prepare-macos-runner.sh 27
       - name: Verify supported toolchain
         run: |
           xcodebuild -version
           xcodebuild -version | grep -E '^Xcode 27\.'
+      - name: Cache SwiftPM checkouts on hosted Xcode 27
+        if: matrix.runner == 'xcode-27'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apple/.ci-source-packages
+          key: swiftpm-${{ runner.os }}-${{ runner.arch }}-xcode27-${{ hashFiles('apple/made.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'apple/Packages/GhosttyKit/Package.swift', 'apple/Packages/ChromiumKit/Package.swift', 'apple/Packages/ChromiumKit/cef-artifacts.json') }}
       - name: Identify the AirPlay helper toolchain
         if: matrix.lane == 'build' || startsWith(matrix.lane, 'unit-pilot')
         id: sdk
@@ -264,26 +280,36 @@ jobs:
         if: matrix.lane != 'build'
         env:
           LANE: ${{ matrix.lane }}
+          HOSTED_RUNNER: ${{ matrix.runner || '' }}
         run: |
-          if [[ "$LANE" == unit-* ]]; then
-            # SwiftPM and Xcode record absolute paths. Only this runner can
-            # reuse these products. Each scheme has its own build database.
-            xcode_build="$(xcodebuild -version | awk '/Build version/ {print $3}')"
-            BLAU_DERIVED_DATA="$(dirname "$BLAU_SOURCE_PACKAGES")/$GITHUB_REPOSITORY/unit-tests/$xcode_build"
-            export BLAU_DERIVED_DATA
-            # One job occupies a runner at a time. A Pilot shard scheduled
-            # here next can reuse the identical Pilot host and test bundle.
-            if [[ "$LANE" == unit-pilot-* ]]; then
-              export BLAU_PILOT_DERIVED_DATA="$BLAU_DERIVED_DATA/PilotTests"
-            fi
-            # Two agents on one mini share the same console user. Give each
-            # runner its own reusable simulator so parallel runs never install
-            # two versions of the same test host onto one device.
-            export BLAU_UNIT_SIMULATOR_NAME="made-$RUNNER_NAME-$LANE-$xcode_build"
-          fi
           started=$SECONDS
           status=0
-          .github/scripts/run-in-gui-session.sh apple/bin/test.sh "$LANE" || status=$?
+          if [[ "$HOSTED_RUNNER" == "xcode-27" ]]; then
+            # Ephemeral GitHub-hosted VMs own a single job and already have an
+            # Aqua session and pre-installed iPad simulator; avoid LaunchAgent
+            # wrapping and cold simctl create/boot.
+            export BLAU_SOURCE_PACKAGES="$GITHUB_WORKSPACE/apple/.ci-source-packages"
+            xcrun simctl list devices available | grep -i iPad | head -n 5 || true
+            apple/bin/test.sh plotter || status=$?
+          else
+            if [[ "$LANE" == unit-* ]]; then
+              # SwiftPM and Xcode record absolute paths. Only this runner can
+              # reuse these products. Each scheme has its own build database.
+              xcode_build="$(xcodebuild -version | awk '/Build version/ {print $3}')"
+              BLAU_DERIVED_DATA="$(dirname "$BLAU_SOURCE_PACKAGES")/$GITHUB_REPOSITORY/unit-tests/$xcode_build"
+              export BLAU_DERIVED_DATA
+              # One job occupies a runner at a time. A Pilot shard scheduled
+              # here next can reuse the identical Pilot host and test bundle.
+              if [[ "$LANE" == unit-pilot-* ]]; then
+                export BLAU_PILOT_DERIVED_DATA="$BLAU_DERIVED_DATA/PilotTests"
+              fi
+              # Two agents on one mini share the same console user. Give each
+              # runner its own reusable simulator so parallel runs never install
+              # two versions of the same test host onto one device.
+              export BLAU_UNIT_SIMULATOR_NAME="made-$RUNNER_NAME-$LANE-$xcode_build"
+            fi
+            .github/scripts/run-in-gui-session.sh apple/bin/test.sh "$LANE" || status=$?
+          fi
           elapsed=$((SECONDS - started))
           echo "Apple $LANE took ${elapsed}s including compilation (exit $status)." >> "$GITHUB_STEP_SUMMARY"
           if [[ "$LANE" == unit-* && "$elapsed" -ge 120 ]]; then
@@ -439,11 +465,19 @@ jobs:
         with:
           lfs: true
       - name: Prepare macOS runner (Xcode 27)
+        env:
+          BLAU_SOURCE_PACKAGES: ${{ matrix.runner == 'xcode-27' && format('{0}/apple/.ci-source-packages', github.workspace) || '' }}
         run: .github/scripts/prepare-macos-runner.sh 27
       - name: Verify supported toolchain
         run: |
           xcodebuild -version
           xcodebuild -version | grep -E '^Xcode 27\.'
+      - name: Cache SwiftPM checkouts on hosted Xcode 27
+        if: matrix.runner == 'xcode-27'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apple/.ci-source-packages
+          key: swiftpm-${{ runner.os }}-${{ runner.arch }}-xcode27-${{ hashFiles('apple/made.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'apple/Packages/GhosttyKit/Package.swift', 'apple/Packages/ChromiumKit/Package.swift', 'apple/Packages/ChromiumKit/cef-artifacts.json') }}
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
