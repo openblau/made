@@ -129,11 +129,14 @@ jobs:
         with:
           fetch-depth: 0
       - name: Prepare macOS runner (Xcode 27)
-        env:
-          BLAU_SOURCE_PACKAGES: ${{ matrix.runner == 'xcode-27' && format('{0}/apple/.ci-source-packages', github.workspace) || '' }}
+        # Keep GitHub-hosted xcode-27 on its default Xcode so DEVELOPER_DIR
+        # matches the VM's running CoreSimulatorService (switching to a newer
+        # minor Xcode via DEVELOPER_DIR hangs CoreSimulator/xcodebuild test).
+        if: matrix.runner != 'xcode-27'
         run: .github/scripts/prepare-macos-runner.sh 27
       - name: Verify supported toolchain
         run: |
+          xcode-select -p
           xcodebuild -version
           xcodebuild -version | grep -E '^Xcode 27\.'
       - name: Cache SwiftPM checkouts on hosted Xcode 27
@@ -201,11 +204,14 @@ jobs:
         with:
           lfs: true
       - name: Prepare macOS runner (Xcode 27)
-        env:
-          BLAU_SOURCE_PACKAGES: ${{ matrix.runner == 'xcode-27' && format('{0}/apple/.ci-source-packages', github.workspace) || '' }}
+        # Keep GitHub-hosted xcode-27 on its default Xcode so DEVELOPER_DIR
+        # matches the VM's running CoreSimulatorService (switching to a newer
+        # minor Xcode via DEVELOPER_DIR hangs CoreSimulator/xcodebuild test).
+        if: matrix.runner != 'xcode-27'
         run: .github/scripts/prepare-macos-runner.sh 27
       - name: Verify supported toolchain
         run: |
+          xcode-select -p
           xcodebuild -version
           xcodebuild -version | grep -E '^Xcode 27\.'
       - name: Cache SwiftPM checkouts on hosted Xcode 27
@@ -285,12 +291,14 @@ jobs:
           started=$SECONDS
           status=0
           if [[ "$HOSTED_RUNNER" == "xcode-27" ]]; then
-            # Ephemeral GitHub-hosted VMs own a single job and already have an
-            # Aqua session and pre-installed iPad simulator; avoid LaunchAgent
-            # wrapping and cold simctl create/boot.
+            # Ephemeral GitHub-hosted VMs own a single job on their native
+            # default Xcode and Aqua session; use the pre-installed iPad
+            # simulator directly with single-arch unit-plotter.
             export BLAU_SOURCE_PACKAGES="$GITHUB_WORKSPACE/apple/.ci-source-packages"
+            export BLAU_DERIVED_DATA="$RUNNER_TEMP/blau-apple-ci"
+            xcrun simctl list runtimes available
             xcrun simctl list devices available | grep -i iPad | head -n 5 || true
-            apple/bin/test.sh plotter || status=$?
+            apple/bin/test.sh unit-plotter || status=$?
           else
             if [[ "$LANE" == unit-* ]]; then
               # SwiftPM and Xcode record absolute paths. Only this runner can
@@ -465,11 +473,14 @@ jobs:
         with:
           lfs: true
       - name: Prepare macOS runner (Xcode 27)
-        env:
-          BLAU_SOURCE_PACKAGES: ${{ matrix.runner == 'xcode-27' && format('{0}/apple/.ci-source-packages', github.workspace) || '' }}
+        # Keep GitHub-hosted xcode-27 on its default Xcode so DEVELOPER_DIR
+        # matches the VM's running CoreSimulatorService (switching to a newer
+        # minor Xcode via DEVELOPER_DIR hangs CoreSimulator/xcodebuild test).
+        if: matrix.runner != 'xcode-27'
         run: .github/scripts/prepare-macos-runner.sh 27
       - name: Verify supported toolchain
         run: |
+          xcode-select -p
           xcodebuild -version
           xcodebuild -version | grep -E '^Xcode 27\.'
       - name: Cache SwiftPM checkouts on hosted Xcode 27
