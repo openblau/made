@@ -320,7 +320,16 @@ struct TerminalRunTargetTests {
         #expect([insets.top, insets.left, insets.bottom, insets.right].allSatisfy { $0 == 0 })
         #expect(picker.addRow.frame.minX == view.bounds.maxX - picker.addRow.frame.maxX)
         #expect(picker.addRow.frame.minX == view.bounds.maxY - picker.addRow.frame.maxY)
-        let png = try await SnapshotCapture.png(window, includingChildren: true)
+        // Capture the laid-out picker against an opaque window. Capturing the
+        // parent with its child popover adds transparent margins on CI displays.
+        popover.close()
+        popover.contentViewController = nil
+        window.isOpaque = true
+        window.backgroundColor = .windowBackgroundColor
+        window.contentViewController = picker
+        window.setContentSize(picker.preferredContentSize)
+        window.center()
+        let png = try await SnapshotCapture.png(window)
         Attachment.record(png, named: "run-target-dropdown-\(name.rawValue).png")
     }
 
