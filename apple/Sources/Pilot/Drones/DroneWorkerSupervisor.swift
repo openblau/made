@@ -748,6 +748,7 @@ private extension DroneWorkerSupervisor {
             diagnostics.record("authenticated and negotiated via \(endpoint.displayText)", at: date())
             updateResumptionState(from: connection.peer, at: connectedAt)
             attachConnectionCallbacks(connection, generation: candidate)
+            subscribeToPushEventsIfSupported(on: connection, generation: candidate)
             transition(.connected(connection.peer))
             try await supervise(connection, generation: candidate)
             throw DroneTransportError.disconnected
@@ -1148,6 +1149,7 @@ private extension DroneWorkerSupervisor {
         pendingRequests.activate(generation: promotedGeneration)
         updateResumptionState(from: replacement.peer, at: connectedAt)
         attachConnectionCallbacks(replacement, generation: promotedGeneration)
+        subscribeToPushEventsIfSupported(on: replacement, generation: promotedGeneration)
 
         runTask = Task { [weak self] in
             guard let self else { return }
@@ -1208,8 +1210,23 @@ private extension DroneWorkerSupervisor {
             diagnostics.record("harvest ready: \(artifact.jobId) (\(artifact.byteCount) bytes)", at: timestamp)
             onHarvestReady(droneID, artifact)
             onUpdate(droneID)
+        } else if envelope.kind == .event, case .event(let wireEvent) = envelope.body {
+            applyWireEvent(wireEvent, at: date())
         }
         onEnvelope?(droneID, envelope)
+    }
+
+    func notifyMachineHeartbeatFromEvent(_ heartbeat: DroneHeartbeatBody, at timestamp: Date) {
+        diagnostics.lastMachineHeartbeatAt = timestamp
+        lastMachineHeartbeatAt = timestamp
+        onMachineHeartbeat(droneID, heartbeat, timestamp)
+    }
+
+    func notifyHarvestReadyFromEvent(_ artifact: DroneHarvestArtifact, at timestamp: Date) {
+        latestHarvestArtifact = artifact
+        diagnostics.record("harvest ready: \(artifact.jobId) (\(artifact.byteCount) bytes)", at: timestamp)
+        onHarvestReady(droneID, artifact)
+        onUpdate(droneID)
     }
 
     func publishThrottledActivity(
@@ -1354,9 +1371,12 @@ private extension DroneWorkerSupervisor {
                         }
                         continue
                     }
-                    if envelope.kind == .heartbeat || envelope.kind == .harvestReady {
+                    if envelope.kind == .heartbeat || envelope.kind == .harvestReady || envelope.kind == .event {
                         clock.markPublished(generation: candidate, at: now)
                         await supervisor?.receiveMainActorControl(envelope, generation: candidate, at: now)
+                        if envelope.kind == .event {
+                            _ = await directSink.deliver(envelope, generation: candidate)
+                        }
                         continue
                     }
                     if shouldPublishActivity {

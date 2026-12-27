@@ -10,7 +10,7 @@ xcrun swiftc \
   -swift-version 6 \
   -o "$BUILD_DIR/drone" \
   "$APPLE_ROOT/Sources/DroneSupport/"*.swift \
-  "$APPLE_ROOT/Sources/DroneCLI/DroneCLI.swift"
+  "$APPLE_ROOT/Sources/DroneCLI/"*.swift
 
 xcrun swiftc \
   -parse-as-library \
@@ -18,6 +18,7 @@ xcrun swiftc \
   -module-name DroneFleetSmokeProof \
   -o "$BUILD_DIR/DroneFleetSmokeProof" \
   "$APPLE_ROOT/Sources/Shared/DroneProtocol.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneEventProtocol.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneSessionResume.swift" \
   "$APPLE_ROOT/Sources/Shared/DronePriorityMux.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneBinaryV2Codec.swift" \

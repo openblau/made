@@ -65,7 +65,7 @@ struct DroneLaunchd: DroneLaunchdManaging {
                 usleep(useconds_t(pause * 1_000_000))
             }
         }
-        try? FileManager.default.removeItem(at: paths.controlSocket)
+        paths.removeControlSockets()
     }
 
     func restart() throws {
@@ -151,7 +151,7 @@ struct DroneInstaller {
                 try FileManager.default.removeItem(at: item)
             }
         }
-        try? FileManager.default.removeItem(at: paths.controlSocket)
+        paths.removeControlSockets()
     }
 
     private func pruneReleases() {

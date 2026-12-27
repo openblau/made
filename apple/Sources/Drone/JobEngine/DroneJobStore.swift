@@ -296,6 +296,12 @@ final class DroneJobStore: @unchecked Sendable {
         }
     }
 
+    func allSnapshots() -> [DroneJobSnapshot] {
+        indexLock.withLock {
+            jobs.values.map(\.snapshot).sorted { $0.createdAt < $1.createdAt }
+        }
+    }
+
     func snapshot(id: DroneJobID, controllerID: UUID) throws -> DroneJobSnapshot {
         try indexLock.withLock { try authorizedJobLocked(id: id, controllerID: controllerID).snapshot }
     }

@@ -147,6 +147,79 @@ enum DroneEnvironmentPolicy {
         return environment
     }
 
+    /// Server-side Turn-0 context injected into Drone-backed and Pilot-hosted
+    /// terminals without widening remote controller environment allowlists.
+    struct Turn0Context: Equatable, Sendable {
+        let sessionID: String?
+        let workspace: String?
+        let host: String?
+        let binDirectory: String?
+
+        init(
+            sessionID: String? = nil,
+            workspace: String? = nil,
+            host: String? = nil,
+            binDirectory: String? = nil
+        ) {
+            self.sessionID = sessionID
+            self.workspace = workspace
+            self.host = host
+            self.binDirectory = binDirectory
+        }
+    }
+
+    /// Injects `DRONE_SESSION`, `DRONE_WORKSPACE`, `DRONE_HOST`, `DRONE_BIN_DIR`,
+    /// and prepends `DRONE_BIN_DIR` to `PATH` (deduplicated) strictly server-side.
+    static func injectTurn0Context(
+        _ context: Turn0Context,
+        into environment: inout [String: String]
+    ) {
+        if let sessionID = sanitizedTurn0Value(context.sessionID) {
+            environment["DRONE_SESSION"] = sessionID
+        }
+        if let workspace = sanitizedTurn0Value(context.workspace) {
+            environment["DRONE_WORKSPACE"] = workspace
+        }
+        if let host = sanitizedTurn0Value(context.host) {
+            environment["DRONE_HOST"] = host
+        }
+        if let binDirectory = sanitizedTurn0Value(context.binDirectory) {
+            environment["DRONE_BIN_DIR"] = binDirectory
+            let existing = environment["PATH"] ?? defaultPath
+            let segments = existing
+                .split(separator: ":", omittingEmptySubsequences: true)
+                .map(String.init)
+                .filter { $0 != binDirectory }
+            environment["PATH"] = ([binDirectory] + segments).joined(separator: ":")
+        }
+    }
+
+    /// Returns `true` when a plain `--env` value attempts to pass a Keychain/secret
+    /// reference token instead of using `--env-ref`.
+    static func looksLikeSecretReferenceValue(_ value: String) -> Bool {
+        let lower = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let forbiddenPrefixes = [
+            "keychain:",
+            "secret:",
+            "secret-ref:",
+            "secret_ref:",
+            "env-ref:",
+            "env_ref:",
+            "ref:",
+        ]
+        return forbiddenPrefixes.contains { lower.hasPrefix($0) }
+    }
+
+    private static func sanitizedTurn0Value(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.utf8.count <= 1_024,
+              !trimmed.utf8.contains(0)
+        else { return nil }
+        return trimmed
+    }
+
     private static func isASCIIStartByte(_ byte: UInt8, allowLowercase: Bool) -> Bool {
         (0x41 ... 0x5A).contains(byte)
             || (allowLowercase && (0x61 ... 0x7A).contains(byte))

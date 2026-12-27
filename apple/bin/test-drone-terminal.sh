@@ -12,6 +12,7 @@ xcrun swiftc \
   -o "$BUILD_DIR/DroneTerminalProof" \
   "$APPLE_ROOT/Sources/DroneSupport/DroneEnvironmentPolicy.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneProtocol.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneEventProtocol.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneSessionResume.swift" \
   "$APPLE_ROOT/Sources/Shared/DronePriorityMux.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneBinaryV2Codec.swift" \
@@ -27,6 +28,7 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Shared/DroneTmux.swift" \
   "$APPLE_ROOT/Sources/Shared/DronePTY.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneVTScreenTracker.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneVTScreenCapture.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneTerminalBackends.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneTerminalEngine.swift" \
   "$APPLE_ROOT/Tests/DroneTerminalProof/main.swift"

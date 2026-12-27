@@ -152,6 +152,89 @@ actor DroneLocalWorker {
         )
     }
 
+    /// Streams live `DroneMenuStatus` snapshots driven by Control API v2 `events.subscribe`
+    /// (`DroneEventBus`) as the single local status-push transport with zero polling loops
+    /// while connected. Falls back to bounded reconnect attempts only when `droned` is offline.
+    func statusUpdates(reconnectDelay: Duration = .seconds(2)) -> AsyncStream<DroneMenuStatus> {
+        let client = DroneControlV2Client(paths: paths)
+        return AsyncStream { continuation in
+            let task = Task { [weak self] in
+                guard let self else {
+                    continuation.finish()
+                    return
+                }
+                while !Task.isCancelled {
+                    let initial = await self.read()
+                    continuation.yield(initial)
+                    do {
+                        let stream = client.stream(
+                            method: "events.subscribe",
+                            params: [
+                                "topics": .array([
+                                    .string("machine.*"),
+                                    .string("pairing.*"),
+                                    .string("controller.*"),
+                                    .string("session.*"),
+                                    .string("job.*"),
+                                ]),
+                                "include_snapshot": .bool(true),
+                            ]
+                        )
+                        for try await frame in stream {
+                            guard !Task.isCancelled else { break }
+                            let updated = await self.statusFromEventFrame(frame)
+                            continuation.yield(updated)
+                        }
+                    } catch {
+                        // Daemon is stopped, restarting, or speaking v1; yield refreshed offline/v1
+                        // status and retry connecting to `events.subscribe` after a bounded pause.
+                    }
+                    guard !Task.isCancelled else { break }
+                    let offline = await self.read()
+                    continuation.yield(offline)
+                    do {
+                        try await Task.sleep(for: reconnectDelay)
+                    } catch {
+                        break
+                    }
+                }
+                continuation.finish()
+            }
+            continuation.onTermination = { _ in
+                task.cancel()
+            }
+        }
+    }
+
+    private func statusFromEventFrame(_ frame: DroneControlV2Response) -> DroneMenuStatus {
+        if frame.result?["type"]?.stringValue == "snapshot",
+           let statusObj = frame.result?["snapshot"]?["status"],
+           let data = try? JSONEncoder().encode(statusObj),
+           let decoded = try? JSONDecoder().decode(DroneControlResponse.self, from: data) {
+            return makeMenuStatus(from: decoded)
+        }
+        return read()
+    }
+
+    private func makeMenuStatus(from response: DroneControlResponse) -> DroneMenuStatus {
+        let installed = FileManager.default.fileExists(atPath: paths.launchAgent.path)
+        let workspace = DroneWorkspaceResolver.installedWorkspace(launchAgentURL: paths.launchAgent)
+        let permissions = DroneWorkspaceResolver.installedPermissionsPolicy(launchAgentURL: paths.launchAgent)
+            .flatMap { try? DronePermissionsPolicy.parse($0) } ?? []
+        let displayName = DroneWorkspaceResolver.installedDisplayName(launchAgentURL: paths.launchAgent)
+        let bootstrapRecord = try? DroneBootstrapRecord.load(from: paths.bootstrapManifest)
+        return DroneMenuStatus(
+            phase: DroneMenuStatus.phase(for: response),
+            installed: installed,
+            response: response,
+            workspace: workspace,
+            permissions: permissions,
+            displayName: displayName,
+            bootstrapped: bootstrapRecord?.isBootstrapped ?? false,
+            bootstrapHarnessCount: bootstrapRecord?.installedVersions.count ?? 0
+        )
+    }
+
     enum Action: Sendable {
         case configure(URL, [String], String? = nil, installAgentTools: Bool = false, enrollToken: String? = nil)
         case start, stop

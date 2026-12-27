@@ -189,7 +189,7 @@ grep -Fq "terminal,jobs" "$ROOT/LaunchAgents/$LABEL.plist"
 "$DRONE" uninstall >/dev/null
 wait_for_state stopped >/dev/null
 
-# Verify `drone install` rejects non-existent workspaces and invalid flags fail closed (exit 64).
+# Verify `drone install` rejects non-existent workspaces and invalid flags fail closed (exit 2).
 if "$DRONE" install --workspace "$BUILD_DIR/missing-workspace" >/dev/null 2>&1; then
   echo "drone install accepted a missing workspace directory" >&2
   exit 1
@@ -198,7 +198,7 @@ set +e
 "$DRONE" setup --unknown-flag >/dev/null 2>&1
 bad_flag_status=$?
 set -e
-[[ "$bad_flag_status" -eq 64 ]]
+[[ "$bad_flag_status" -eq 2 ]]
 
 # Verify install-drone.sh checksum verification, codesign enforcement, flag forwarding,
 # and ~/.local/bin symlink creation using a signed local release archive.

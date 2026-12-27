@@ -148,12 +148,53 @@ struct DroneTmux: Sendable {
         sessionName: String,
         environment: [String: String]
     ) throws -> Data {
+        try capturePane(
+            sessionName: sessionName,
+            preserveEscapeSequences: true,
+            joinWrappedLines: true,
+            startLine: nil,
+            environment: environment
+        )
+    }
+
+    func capturePane(
+        sessionName: String,
+        preserveEscapeSequences: Bool,
+        joinWrappedLines: Bool,
+        startLine: Int?,
+        environment: [String: String]
+    ) throws -> Data {
+        var args = ["capture-pane", "-p"]
+        if preserveEscapeSequences { args.append("-e") }
+        if joinWrappedLines { args.append("-J") }
+        if let startLine, startLine > 0 {
+            args.append(contentsOf: ["-S", "-\(startLine)"])
+        }
+        args.append(contentsOf: ["-t", sessionName])
         let result = try requireSuccess(
-            ["capture-pane", "-p", "-e", "-J", "-t", sessionName],
+            args,
             environment: environment,
             outputLimit: 1_048_576
         )
         return result.standardOutput
+    }
+
+    /// Sends an allowlisted tmux key name (`Enter`, `Tab`, `C-c`, etc.) without
+    /// ever permitting tmux command separator injection.
+    func sendSafeNamedKey(
+        _ tmuxKeyName: String,
+        sessionName: String,
+        environment: [String: String]
+    ) throws {
+        guard !tmuxKeyName.isEmpty,
+              tmuxKeyName.utf8.count <= 16,
+              tmuxKeyName.allSatisfy({
+                  $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" || $0 == "\\" || $0 == "]" || $0 == "^")
+              })
+        else { throw DroneTerminalError.malformedInput }
+        _ = try requireSuccess([
+            "send-keys", "-t", sessionName, "--", tmuxKeyName,
+        ], environment: environment)
     }
 
     var baseArguments: [String] { ["-f", "/dev/null", "-L", socketName] }

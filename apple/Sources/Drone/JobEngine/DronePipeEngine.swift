@@ -178,6 +178,32 @@ actor DronePipeEngine {
         for session in sessions.values where controllerID == nil || session.controllerID == controllerID { close(session) }
     }
 
+    struct LocalSummary: Equatable, Sendable {
+        let sessionID: DroneSessionID
+        let controllerID: UUID
+        let attached: Bool
+        let outputOffset: UInt64
+    }
+
+    func listLocalSummaries() -> [LocalSummary] {
+        sessions.values
+            .sorted { $0.id.rawValue.uuidString < $1.id.rawValue.uuidString }
+            .map { session in
+                LocalSummary(
+                    sessionID: session.id,
+                    controllerID: session.controllerID,
+                    attached: session.connectionID != nil,
+                    outputOffset: session.buffer.endCursor.offset
+                )
+            }
+    }
+
+    func closeLocal(_ sessionID: DroneSessionID) -> Bool {
+        guard let session = sessions[sessionID] else { return false }
+        close(session)
+        return true
+    }
+
     private func create(_ command: String, key: String, controllerID: UUID) throws -> DroneSessionID {
         let owned = sessions.values.filter { $0.controllerID == controllerID }
         if let existing = owned.first(where: { $0.key == key }) {

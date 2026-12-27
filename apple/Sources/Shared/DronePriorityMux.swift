@@ -96,7 +96,7 @@ extension DroneEnvelope {
              .toolRead, .toolEdit, .toolEditResult, .toolRun, .toolDiff,
              .toolAccepted, .toolCompletion, .toolCancelled, .toolAttach,
              .toolAttached, .toolSyncChunkAck, .toolSyncResult, .benchmarkAck,
-             .requestToolLease, .toolLeaseGranted:
+             .requestToolLease, .toolLeaseGranted, .eventSubscribe, .event:
             return .rpcEvents
         }
     }
@@ -160,7 +160,8 @@ extension DroneEnvelope {
         case .keepalive, .windowUpdate, .attach, .resize, .benchmarkAck, .toolSyncChunkAck,
              .toolSyncResult, .toolEditResult, .toolRead, .toolRun, .toolDiff,
              .toolCompletion, .toolAttach, .toolAttached, .toolCancel,
-             .create, .harvestReady, .requestToolLease, .toolLeaseGranted, .revokeLease:
+             .create, .harvestReady, .requestToolLease, .toolLeaseGranted, .revokeLease,
+             .eventSubscribe, .event:
             64
         }
         return payloadBytes + 128

@@ -21,6 +21,7 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
     private let toolRequests = ToolRequestRegistry()
     private let inboundMailbox: DroneEnvelopeMailbox
     private let creditReplenisher: FlowCreditReplenisher
+    let eventHub = DroneClientEventHub()
     private var onPassiveObservation: (@Sendable (Double?, Double?) -> Void)?
 
     private struct Subscription {
@@ -97,6 +98,7 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
 
     deinit {
         inboundMailbox.close()
+        eventHub.close()
         pendingRequests.failAll(error: DroneTransportError.disconnected)
         toolRequests.failAll(error: DroneTransportError.disconnected)
     }
@@ -357,6 +359,10 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
         guard !isClosed else { return }
         if envelope.kind == .windowUpdate, case .windowUpdate(let update) = envelope.body {
             handleWindowUpdate(update, sessionID: envelope.sessionID)
+            return
+        }
+        if envelope.kind == .event, case .event(let wireEvent) = envelope.body {
+            eventHub.publish(wireEvent)
             return
         }
         if envelope.kind.isTool, let requestID = envelope.requestID {
@@ -694,6 +700,7 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
     func closeRequests() {
         isClosed = true
         inboundMailbox.close()
+        eventHub.close()
         creditReplenisher.close()
         wakeSenders()
         for pipeID in Array(pipeStdinStates.keys) {

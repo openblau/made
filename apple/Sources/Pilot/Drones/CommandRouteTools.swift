@@ -21,8 +21,18 @@ enum CommandRouteTools {
         }
     }
 
-    /// What a new terminal's shell needs to load `pilot.zsh`.
-    static func environment(paneID: UUID, folder: URL = defaultFolder, base: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
+    /// What a new terminal's shell needs to load `pilot.zsh` plus Turn-0 Drone
+    /// context (`DRONE_SESSION`, `DRONE_HOST`, `DRONE_WORKSPACE`, `DRONE_BIN_DIR`,
+    /// and prepended `PATH`). Local `drone` commands remain pinned to `localPrograms`
+    /// so they never loop through `pilot-route`.
+    static func environment(
+        paneID: UUID,
+        folder: URL = defaultFolder,
+        base: [String: String] = ProcessInfo.processInfo.environment,
+        droneHost: String? = nil,
+        droneWorkspace: String? = nil,
+        droneBinDirectory: String? = nil
+    ) -> [String: String] {
         var result = wrapper(paneID: paneID, folder: folder, base: base)
         // Without the file, zsh would skip the user's own startup files.
         let shell = folder.appendingPathComponent("shell", isDirectory: true)
@@ -31,7 +41,43 @@ enum CommandRouteTools {
             result["ZDOTDIR"] = shell.path
             if let own = base["ZDOTDIR"], !own.isEmpty { result["PILOT_ZDOTDIR"] = own }
         }
+        let resolvedHost = droneHost
+            ?? base["DRONE_HOST"]
+            ?? Host.current().localizedName
+            ?? ProcessInfo.processInfo.hostName
+        let resolvedBinDir = droneBinDirectory
+            ?? base["DRONE_BIN_DIR"]
+            ?? defaultDroneBinDirectory(base: base)
+        var turn0Env: [String: String] = [:]
+        if let existingPath = base["PATH"], !existingPath.isEmpty {
+            turn0Env["PATH"] = existingPath
+        }
+        DroneEnvironmentPolicy.injectTurn0Context(
+            DroneEnvironmentPolicy.Turn0Context(
+                sessionID: base["DRONE_SESSION"] ?? "term:\(paneID.uuidString.lowercased())",
+                workspace: droneWorkspace ?? base["DRONE_WORKSPACE"],
+                host: resolvedHost,
+                binDirectory: resolvedBinDir
+            ),
+            into: &turn0Env
+        )
+        for (key, value) in turn0Env {
+            result[key] = value
+        }
         return result
+    }
+
+    static func defaultDroneBinDirectory(base: [String: String] = ProcessInfo.processInfo.environment) -> String {
+        if let root = base["BLAU_DRONE_ROOT"], !root.isEmpty {
+            return URL(fileURLWithPath: root, isDirectory: true)
+                .appendingPathComponent("current")
+                .path
+        }
+        let home = base["HOME"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? FileManager.default.homeDirectoryForCurrentUser
+        return home
+            .appendingPathComponent("Library/Application Support/app.blau.drone/current")
+            .path
     }
 
     /// What Claude Code needs to route its commands.
@@ -92,7 +138,7 @@ enum CommandRouteTools {
     $command = join " ", @ARGV; my $send = $command; $send =~ s/ && pwd -P >\| \S+\s*$/ && pwd -P >&8/ unless $tty;
     here() if $pane !~ /^[0-9a-f-]{36}$/ || !-e "$base/on/$pane";
     my $names = "@LOCAL@";
-    here() if $text =~ m{(?:^|[;&|(\n`'"]|\b(?:then|do|else|exec|time|xargs|command|env|nohup)\s)\s*(?:\w+=\S*\s+)*(?:[\w./~-]*/)?(?:$names)(?=[\s;&|)'"]|$)};
+    here() if $text =~ m{(?:^|[;&|(\n`'"]|\b(?:then|do|else|exec|time|xargs|command|env|nohup)\s)\s*(?:\w+=\S*\s+)*(?:"[^"]*/"|'[^']*/'|[\w./~-]*/)?(?:$names)(?=[\s;&|)'"]|$)};
     if ($text =~ m{/tmp/claude-\d+/} && (Cwd::getcwd() // "") !~ m{/tmp/claude-\d+/}) { note("This uses Claude's temporary files, so it ran on this Mac."); here() }
 
     my $socket = IO::Socket::UNIX->new(Peer => "$base/route");

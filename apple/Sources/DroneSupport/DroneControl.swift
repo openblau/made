@@ -513,13 +513,7 @@ struct DroneControlClient {
 
     func send(_ controlRequest: DroneControlRequest) throws -> DroneControlResponse {
         try controlRequest.validate()
-        try paths.validateSocketPath()
-        var info = stat()
-        guard lstat(paths.controlSocket.path, &info) == 0,
-              (info.st_mode & S_IFMT) == S_IFSOCK,
-              info.st_uid == getuid(),
-              info.st_mode & 0o077 == 0
-        else { throw DroneWorkerError.notInstalled }
+        let socketURL = try paths.discoverActiveControlSocket()
 
         let descriptor = socket(AF_UNIX, SOCK_STREAM, 0)
         guard descriptor >= 0 else { throw DroneWorkerError.operationFailed }
@@ -527,7 +521,7 @@ struct DroneControlClient {
         _ = fcntl(descriptor, F_SETFD, FD_CLOEXEC)
         try setTimeout(descriptor)
 
-        var address = try DroneUnixSocket.address(for: paths.controlSocket)
+        var address = try DroneUnixSocket.address(for: socketURL)
         let connected = withUnsafePointer(to: &address) { pointer in
             pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
                 connect(descriptor, socketAddress, socklen_t(MemoryLayout<sockaddr_un>.size))

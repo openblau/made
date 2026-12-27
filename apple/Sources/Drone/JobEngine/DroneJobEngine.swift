@@ -21,6 +21,8 @@ final class DroneJobEngine: @unchecked Sendable {
     private let processGroupMembers: DroneProcessGroupMembers
     private let secretLookup: (@Sendable (String) throws -> String)?
     private let harvestManager: DroneHarvestManager?
+    private var localJobEnvironments: [DroneJobID: [String: String]] = [:]
+    private let onJobLifecycle: (@Sendable (DroneJobSnapshot) -> Void)?
 
     /// `purgeInterval` bounds how long a finished record may outlive the
     /// idempotency lifetime (or its controller's revocation) on disk and in
@@ -36,7 +38,8 @@ final class DroneJobEngine: @unchecked Sendable {
         now: @escaping @Sendable () -> TimeInterval = { Date().timeIntervalSince1970 },
         processGroupMembers: @escaping DroneProcessGroupMembers = { DroneProcessTable.liveMembers(ofGroup: $0) },
         secretLookup: (@Sendable (String) throws -> String)? = nil,
-        harvestManager: DroneHarvestManager? = nil
+        harvestManager: DroneHarvestManager? = nil,
+        onJobLifecycle: (@Sendable (DroneJobSnapshot) -> Void)? = nil
     ) throws {
         guard limits.maximumJobsPerController > 0,
               limits.maximumConcurrentJobs > 0,
@@ -54,6 +57,7 @@ final class DroneJobEngine: @unchecked Sendable {
         self.gitExecutablePath = gitExecutablePath
         self.secretLookup = secretLookup
         self.harvestManager = harvestManager
+        self.onJobLifecycle = onJobLifecycle
         let store = try DroneJobStore(stateURL: stateURL, limits: limits, now: now)
         self.store = store
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
@@ -114,7 +118,14 @@ final class DroneJobEngine: @unchecked Sendable {
         try store.storeEditReceipt(receipt)
     }
 
-    func createJob(_ create: DroneJobCreate) throws -> DroneJobSnapshot {
+    func allSnapshots() -> [DroneJobSnapshot] {
+        store.allSnapshots()
+    }
+
+    func createJob(
+        _ create: DroneJobCreate,
+        localEnvironment: [String: String] = [:]
+    ) throws -> DroneJobSnapshot {
         do {
             try DroneJobRequestValidator.validate(create, limits: limits)
         } catch let error as DroneProtocolError {
@@ -129,7 +140,11 @@ final class DroneJobEngine: @unchecked Sendable {
         // Persistence may block. Never hold the lifecycle lock across it.
         let created = try store.create(create)
         if created.isNew {
+            onJobLifecycle?(created.snapshot)
             controlsLock.lock()
+            if !localEnvironment.isEmpty {
+                localJobEnvironments[created.snapshot.id] = localEnvironment
+            }
             startLocked(id: created.snapshot.id)
             controlsLock.unlock()
         }
@@ -268,6 +283,7 @@ final class DroneJobEngine: @unchecked Sendable {
             }
             do {
                 let snapshot = try store.beginExecution(id: id)
+                onJobLifecycle?(snapshot)
                 if snapshot.cancellationRequested { control.cancel() }
                 let outcome = try execute(job: snapshot, control: control, scrubber: &activeScrubber)
                 if outcome.state == .completed,
@@ -306,6 +322,9 @@ final class DroneJobEngine: @unchecked Sendable {
                                     processGroupSurvived: survived,
                                     harvestArtifact: artifact
                                 )
+                                if let finalSnap = try? store.snapshot(id: id, controllerID: snapshot.controllerID) {
+                                    onJobLifecycle?(finalSnap)
+                                }
                             } catch is CancellationError {
                                 try? store.finish(
                                     id: id,
@@ -314,6 +333,9 @@ final class DroneJobEngine: @unchecked Sendable {
                                     failure: nil,
                                     processGroupSurvived: survived
                                 )
+                                if let finalSnap = try? store.snapshot(id: id, controllerID: snapshot.controllerID) {
+                                    onJobLifecycle?(finalSnap)
+                                }
                             } catch {
                                 let sanitized = DroneJobFailureSanitizer.sanitize(
                                     error,
@@ -329,6 +351,9 @@ final class DroneJobEngine: @unchecked Sendable {
                                     ),
                                     processGroupSurvived: survived
                                 )
+                                if let finalSnap = try? store.snapshot(id: id, controllerID: snapshot.controllerID) {
+                                    onJobLifecycle?(finalSnap)
+                                }
                             }
                         }
                         harvestTasks[id] = harvestTask
@@ -354,6 +379,9 @@ final class DroneJobEngine: @unchecked Sendable {
                     failure: outcome.failure,
                     processGroupSurvived: control.processGroupSurvived
                 )
+                if let finalSnap = try? store.snapshot(id: id, controllerID: snapshot.controllerID) {
+                    onJobLifecycle?(finalSnap)
+                }
             } catch {
                 let failure: DroneJobFailure
                 if (error as? DroneJobError) == .secretResolutionFailed {
@@ -379,6 +407,10 @@ final class DroneJobEngine: @unchecked Sendable {
                     failure: failure,
                     processGroupSurvived: control.processGroupSurvived
                 )
+                if let controllerID = try? store.controllerID(for: id),
+                   let finalSnap = try? store.snapshot(id: id, controllerID: controllerID) {
+                    onJobLifecycle?(finalSnap)
+                }
             }
         }
     }
@@ -387,6 +419,7 @@ final class DroneJobEngine: @unchecked Sendable {
         controlsLock.lock()
         controls.removeValue(forKey: id)
         harvestTasks.removeValue(forKey: id)
+        localJobEnvironments.removeValue(forKey: id)
         controlsLock.broadcast()
         controlsLock.unlock()
     }
@@ -400,7 +433,13 @@ final class DroneJobEngine: @unchecked Sendable {
             return ExecutionOutcome(state: .cancelled, result: nil, failure: nil)
         }
         let id = job.id
-        let baseEnvironment = try DroneJobEnvironment.make(requested: job.request.environment)
+        var baseEnvironment = try DroneJobEnvironment.make(requested: job.request.environment)
+        let localOverrides: [String: String]? = controlsLock.withLock { localJobEnvironments[id] }
+        if let localOverrides {
+            for (key, value) in localOverrides {
+                baseEnvironment[key] = value
+            }
+        }
         switch job.request.operation {
         case .process(let operation):
             let directory = try workspaces.resolve(

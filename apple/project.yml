@@ -228,6 +228,7 @@ targets:
           - "DroneTerminalBackends.swift"
           - "DroneTerminalEngine.swift"
           - "DroneTmux.swift"
+          - "DroneVTScreenCapture.swift"
           - "DroneVTScreenTracker.swift"
           - "LiquidGlassStyles.swift"
           - "SettingsView.swift"
@@ -492,6 +493,7 @@ targets:
           - "DroneTerminalEngine.swift"
           - "DroneTmux.swift"
           - "DroneToolClient.swift"
+          - "DroneVTScreenCapture.swift"
           - "DroneVTScreenTracker.swift"
           - "EncodedVideoSample.swift"
           - "SecureChannel/SecureChannelResponder.swift"
@@ -570,6 +572,7 @@ targets:
           - "DroneAgentDriver.swift"
           - "DroneBenchmarkCache.swift"
           - "DroneBinaryV2Codec.swift"
+          - "DroneEventProtocol.swift"
           - "DroneFleetScheduler.swift"
           - "DroneGitBundleSync.swift"
           - "DroneLANTransport.swift"
@@ -589,6 +592,7 @@ targets:
           - "DroneTmux.swift"
           - "DroneToolClient.swift"
           - "DroneToolProtocol.swift"
+          - "DroneVTScreenCapture.swift"
           - "DroneVTScreenTracker.swift"
           - "DroneSessionMessages.swift"
           - "PeerSyncReliableSend.swift"
@@ -726,6 +730,7 @@ targets:
           - "DroneLaunchd.swift"
       - Sources/Drone/JobEngine
       - Sources/Shared/DroneProtocol.swift
+      - Sources/Shared/DroneEventProtocol.swift
       - Sources/Shared/DroneSessionResume.swift
       - Sources/Shared/DronePriorityMux.swift
       - Sources/Shared/DroneBinaryV2Codec.swift
@@ -739,6 +744,7 @@ targets:
       - Sources/Shared/DroneTmux.swift
       - Sources/Shared/DronePTY.swift
       - Sources/Shared/DroneVTScreenTracker.swift
+      - Sources/Shared/DroneVTScreenCapture.swift
       - Sources/Shared/DroneTerminalBackends.swift
       - Sources/Shared/DroneTerminalEngine.swift
       - Sources/Shared/DroneToolProtocol.swift
@@ -807,9 +813,16 @@ targets:
     sources:
       - Tests/DroneTests
       - Sources/DroneApp/DroneMenuStatus.swift
+      - path: Sources/Droned
+        excludes:
+          - "DroneDaemonMain.swift"
+      - path: Sources/DroneCLI
+        excludes:
+          - "DroneCLIMain.swift"
       - Sources/DroneSupport
       - Sources/Drone/JobEngine
       - Sources/Shared/DroneProtocol.swift
+      - Sources/Shared/DroneEventProtocol.swift
       - Sources/Shared/DroneSessionResume.swift
       - Sources/Shared/DronePriorityMux.swift
       - Sources/Shared/DroneBinaryV2Codec.swift
@@ -823,6 +836,7 @@ targets:
       - Sources/Shared/DroneTmux.swift
       - Sources/Shared/DronePTY.swift
       - Sources/Shared/DroneVTScreenTracker.swift
+      - Sources/Shared/DroneVTScreenCapture.swift
       - Sources/Shared/DroneTerminalBackends.swift
       - Sources/Shared/DroneTerminalEngine.swift
       - Sources/Shared/DroneToolProtocol.swift

@@ -52,6 +52,7 @@ enum DroneProtocol {
         "leases.v1",
         "pipe.v1",
         "pipe.v2",
+        "events.v1",
         DroneSessionResumeConstants.capability,
     ]
 
@@ -297,55 +298,16 @@ struct DroneHeartbeatBody: Codable, Equatable, Sendable {
 }
 
 enum DroneMessageKind: String, Codable, Sendable {
-    case create
-    case created
-    case attach
-    case attached
-    case input
-    case resize
-    case output
-    case detach
-    case detached
-    case close
-    case closed
-    case cancel
-    case cancelled
-    case reconnect
-    case reconnected
-    case acknowledge
-    case resync
-    case fastCommand
-    case activity
-    case activityReport
-    case workingDirectory
-    case workingDirectoryReport
-    case ack
-    case heartbeat
-    case windowUpdate
-    case error
-    case toolRead
-    case toolReadResult
-    case toolEdit
-    case toolEditResult
-    case toolRun
-    case toolDiff
-    case toolAccepted
-    case toolOutput
-    case toolCompletion
-    case toolCancel
-    case toolCancelled
-    case toolAttach
-    case toolAttached
-    case toolSync
-    case toolSyncChunkAck
-    case toolSyncResult
-    case benchmarkProbe
-    case benchmarkAck
-    case harvestReady
-    case requestToolLease
-    case toolLeaseGranted
-    case revokeLease
-    case leaseRevoked
+    case create, created, attach, attached, input, resize, output, detach, detached
+    case close, closed, cancel, cancelled, reconnect, reconnected, acknowledge, resync
+    case fastCommand, activity, activityReport, workingDirectory, workingDirectoryReport
+    case ack, heartbeat, windowUpdate, error
+    case toolRead, toolReadResult, toolEdit, toolEditResult, toolRun, toolDiff
+    case toolAccepted, toolOutput, toolCompletion, toolCancel, toolCancelled
+    case toolAttach, toolAttached, toolSync, toolSyncChunkAck, toolSyncResult
+    case benchmarkProbe, benchmarkAck, harvestReady
+    case requestToolLease, toolLeaseGranted, revokeLease, leaseRevoked
+    case eventSubscribe, event
 }
 
 /// Shared protocol allowing `DroneToolClient` (in `Sources/Shared`) to recognize
@@ -406,6 +368,8 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case requestToolLease(DroneToolLeaseRequestBody)
         case toolLeaseGranted(DroneToolLeaseGrantedBody)
         case revokeLease(DroneToolLeaseRevokeBody)
+        case eventSubscribe(DroneEventSubscribeBody)
+        case event(DroneWireEventBody)
     }
 
     let version: UInt16
@@ -485,6 +449,8 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case .requestToolLease: body = .requestToolLease(try container.decode(DroneToolLeaseRequestBody.self, forKey: .body))
         case .toolLeaseGranted: body = .toolLeaseGranted(try container.decode(DroneToolLeaseGrantedBody.self, forKey: .body))
         case .revokeLease: body = .revokeLease(try container.decode(DroneToolLeaseRevokeBody.self, forKey: .body))
+        case .eventSubscribe: body = .eventSubscribe(try container.decode(DroneEventSubscribeBody.self, forKey: .body))
+        case .event: body = .event(try container.decode(DroneWireEventBody.self, forKey: .body))
         case .heartbeat:
             let heartbeatContainer = try container.nestedContainer(keyedBy: DroneHeartbeatBody.CodingKeys.self, forKey: .body)
             if !heartbeatContainer.allKeys.isEmpty {
@@ -548,6 +514,8 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case .requestToolLease(let value): try container.encode(value, forKey: .body)
         case .toolLeaseGranted(let value): try container.encode(value, forKey: .body)
         case .revokeLease(let value): try container.encode(value, forKey: .body)
+        case .eventSubscribe(let value): try container.encode(value, forKey: .body)
+        case .event(let value): try container.encode(value, forKey: .body)
         }
     }
 
@@ -671,6 +639,8 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
             try validateTool()
         case .requestToolLease, .toolLeaseGranted, .revokeLease, .leaseRevoked:
             try validateLeaseBroker()
+        case .eventSubscribe, .event:
+            try validateEventEnvelope()
         }
     }
 

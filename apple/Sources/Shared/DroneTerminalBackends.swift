@@ -127,6 +127,28 @@ struct DroneTerminalSessionLaunchSpec: Sendable {
     let environment: [String: String]
     let columns: UInt16
     let rows: UInt16
+    let executableOverride: String?
+    let argumentsOverride: [String]?
+
+    init(
+        sessionID: DroneSessionID,
+        tmuxName: String,
+        workingDirectory: String,
+        environment: [String: String],
+        columns: UInt16,
+        rows: UInt16,
+        executableOverride: String? = nil,
+        argumentsOverride: [String]? = nil
+    ) {
+        self.sessionID = sessionID
+        self.tmuxName = tmuxName
+        self.workingDirectory = workingDirectory
+        self.environment = environment
+        self.columns = columns
+        self.rows = rows
+        self.executableOverride = executableOverride
+        self.argumentsOverride = argumentsOverride
+    }
 }
 
 struct DroneTerminalActivitySample: Equatable, Sendable {
@@ -173,6 +195,14 @@ protocol DroneTerminalBackend: Sendable {
 
     func captureExternalResyncSnapshot(
         sessionName: String,
+        environment: [String: String]
+    ) async throws -> Data?
+
+    func captureExternalPane(
+        sessionName: String,
+        preserveEscapeSequences: Bool,
+        joinWrappedLines: Bool,
+        lines: Int?,
         environment: [String: String]
     ) async throws -> Data?
 
@@ -309,7 +339,11 @@ struct DroneRawPTYBackend: DroneTerminalBackend {
         isRecovery _: Bool
     ) async throws -> DronePTY {
         let shell = shellExecutable
-        let shellName = URL(fileURLWithPath: shell).lastPathComponent
+        let executable = spec.executableOverride ?? shell
+        let arguments = spec.argumentsOverride ?? []
+        let argv0: String? = spec.executableOverride == nil
+            ? "-\(URL(fileURLWithPath: shell).lastPathComponent)"
+            : nil
         var env = spec.environment
         env["SHELL"] = shell
         if env["USER"] == nil { env["USER"] = NSUserName() }
@@ -317,10 +351,10 @@ struct DroneRawPTYBackend: DroneTerminalBackend {
         let launchEnv = env
         return try await DroneProcessWorkerPool.io.runAsync {
             try DronePTY(
-                executable: shell,
-                arguments: [],
+                executable: executable,
+                arguments: arguments,
                 workingDirectory: spec.workingDirectory,
-                argv0: "-\(shellName)",
+                argv0: argv0,
                 environment: launchEnv,
                 columns: spec.columns,
                 rows: spec.rows
@@ -369,6 +403,16 @@ struct DroneRawPTYBackend: DroneTerminalBackend {
 
     func captureExternalResyncSnapshot(
         sessionName _: String,
+        environment _: [String: String]
+    ) async throws -> Data? {
+        nil
+    }
+
+    func captureExternalPane(
+        sessionName _: String,
+        preserveEscapeSequences _: Bool,
+        joinWrappedLines _: Bool,
+        lines _: Int?,
         environment _: [String: String]
     ) async throws -> Data? {
         nil
@@ -513,6 +557,25 @@ struct DroneTmuxBackend: DroneTerminalBackend {
         let tmux = self.tmux
         return try await DroneProcessWorkerPool.io.runAsync {
             try tmux.captureVisibleOutput(sessionName: sessionName, environment: environment)
+        }
+    }
+
+    func captureExternalPane(
+        sessionName: String,
+        preserveEscapeSequences: Bool,
+        joinWrappedLines: Bool,
+        lines: Int?,
+        environment: [String: String]
+    ) async throws -> Data? {
+        let tmux = self.tmux
+        return try await DroneProcessWorkerPool.io.runAsync {
+            try tmux.capturePane(
+                sessionName: sessionName,
+                preserveEscapeSequences: preserveEscapeSequences,
+                joinWrappedLines: joinWrappedLines,
+                startLine: lines,
+                environment: environment
+            )
         }
     }
 

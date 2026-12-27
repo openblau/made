@@ -12,6 +12,7 @@ xcrun swiftc \
   -module-name DroneWorkerProof \
   -o "$BUILD_DIR/DroneWorkerProof" \
   "$APPLE_ROOT/Sources/Shared/DroneProtocol.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneEventProtocol.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneSessionResume.swift" \
   "$APPLE_ROOT/Sources/Shared/DronePriorityMux.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneBinaryV2Codec.swift" \
@@ -25,6 +26,7 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Shared/DroneTmux.swift" \
   "$APPLE_ROOT/Sources/Shared/DronePTY.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneVTScreenTracker.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneVTScreenCapture.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneTerminalBackends.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneTerminalEngine.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneModels.swift" \
@@ -32,6 +34,7 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneNetworkLifecycle.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DronePipeFlow.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneRemoteTerminalClient.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DroneClientEventHub.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DronePipe.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneTerminalBridge.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneTerminalOutputSanitizer.swift" \
@@ -57,6 +60,11 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Shared/SecureChannel/SecurePairingStore.swift" \
   "$APPLE_ROOT/Sources/DroneSupport/"*.swift \
   "$APPLE_ROOT/Sources/Drone/JobEngine/"*.swift \
+  "$APPLE_ROOT/Sources/Droned/DroneEventBus.swift" \
+  "$APPLE_ROOT/Sources/Droned/DroneControlServer.swift" \
+  "$APPLE_ROOT/Sources/Droned/DroneWorkerEvents.swift" \
+  "$APPLE_ROOT/Sources/Droned/DroneWorkerControlV2.swift" \
+  "$APPLE_ROOT/Sources/Droned/DroneWorkerControlV2Handlers.swift" \
   "$APPLE_ROOT/Sources/Droned/DroneWorkerPairings.swift" \
   "$APPLE_ROOT/Sources/Droned/DroneWorkerFlowControl.swift" \
   "$APPLE_ROOT/Sources/Droned/DroneWorkerInboundDispatcher.swift" \
@@ -73,7 +81,7 @@ xcrun swiftc \
 
 xcrun swiftc -parse-as-library -swift-version 6 -o "$BUILD_DIR/drone" \
   "$APPLE_ROOT/Sources/DroneSupport/"*.swift \
-  "$APPLE_ROOT/Sources/DroneCLI/DroneCLI.swift"
+  "$APPLE_ROOT/Sources/DroneCLI/"*.swift
 
 run_proof() {
   "$BUILD_DIR/DroneWorkerProof" "$@" --proof-cli "$BUILD_DIR/drone"

@@ -373,7 +373,11 @@ extension DroneWorkerService {
     }
 
     func releaseMachineJobGate(jobId: String) {
-        if machineGate.finishJob(jobId: jobId) { broadcastMachineHeartbeat() }
+        if machineGate.finishJob(jobId: jobId) {
+            broadcastMachineHeartbeat()
+            let status = machineGate.status
+            publishMachineStatusEvent(topic: status == .draining ? "machine.draining" : "machine.status")
+        }
     }
 
     func send(
@@ -386,7 +390,8 @@ extension DroneWorkerService {
         }
         if !envelope.kind.isTool && !envelope.kind.isLeaseBroker
             && envelope.kind != .error && envelope.kind != .heartbeat
-            && envelope.kind != .benchmarkAck && envelope.kind != .windowUpdate {
+            && envelope.kind != .benchmarkAck && envelope.kind != .windowUpdate
+            && envelope.kind != .event && envelope.kind != .eventSubscribe {
             let isAgent = envelope.sessionID.map { agentSessions[$0] != nil } ?? false
             let required: DroneControllerPermissions = (isAgent || envelope.kind == .harvestReady) ? .agent : .terminal
             guard controllerGrants[controller]?.contains(required) == true else { throw DroneProtocolError.disconnected }

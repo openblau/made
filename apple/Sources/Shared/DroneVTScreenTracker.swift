@@ -79,6 +79,11 @@ struct DroneVTScreenTracker: Sendable {
         case controlStringEscape
     }
 
+    struct ScrollbackRow: Equatable, Sendable {
+        let cells: [Cell]
+        let softWrapped: Bool
+    }
+
     static let maxCSIBytes = 128
     static let maxCSIParams = 16
     static let maxControlStringBytes = 4_096
@@ -86,6 +91,7 @@ struct DroneVTScreenTracker: Sendable {
     static let maxKittyStackDepth = 16
     static let maxPendingQueryResponses = 16
     static let maxPendingQueryBytes = 1_024
+    static let maxScrollbackRows = 4_000
 
     private(set) var columns: Int
     private(set) var rows: Int
@@ -99,6 +105,9 @@ struct DroneVTScreenTracker: Sendable {
 
     private var primaryCells: [Cell] = []
     private var alternateCells: [Cell]?
+    private var primaryRowWrapped: [Bool] = []
+    private var alternateRowWrapped: [Bool]?
+    private(set) var scrollbackRows: [ScrollbackRow] = []
     private var primarySaved = SavedCursor()
     private var alternateSaved = SavedCursor()
     private var kittyStack: [UInt8] = []
@@ -125,6 +134,7 @@ struct DroneVTScreenTracker: Sendable {
         self.rows = clampedRows
         scrollBottom = clampedRows - 1
         primaryCells = Array(repeating: .blank, count: clampedCols * clampedRows)
+        primaryRowWrapped = Array(repeating: false, count: clampedRows)
     }
 
     var estimatedBackingBytes: Int {
@@ -178,7 +188,9 @@ struct DroneVTScreenTracker: Sendable {
                 newColumns: targetCols,
                 newRows: targetRows
             )
+            alternateRowWrapped = Self.resizeWrappedFlags(alternateRowWrapped ?? [], newRows: targetRows)
         }
+        primaryRowWrapped = Self.resizeWrappedFlags(primaryRowWrapped, newRows: targetRows)
         columns = targetCols
         rows = targetRows
         scrollTop = 0
@@ -198,6 +210,9 @@ struct DroneVTScreenTracker: Sendable {
         }
         primaryCells.removeAll(keepingCapacity: false)
         alternateCells = nil
+        primaryRowWrapped.removeAll(keepingCapacity: false)
+        alternateRowWrapped = nil
+        scrollbackRows.removeAll(keepingCapacity: false)
         csiBuffer.removeAll(keepingCapacity: false)
         controlStringBuffer.removeAll(keepingCapacity: false)
         utf8Buffer.removeAll(keepingCapacity: false)
@@ -249,6 +264,8 @@ struct DroneVTScreenTracker: Sendable {
         isCompacted = false
         primaryCells = Array(repeating: .blank, count: columns * rows)
         alternateCells = nil
+        primaryRowWrapped = Array(repeating: false, count: rows)
+        alternateRowWrapped = nil
         cursorRow = 0
         cursorColumn = 0
         pendingWrap = false
@@ -264,11 +281,57 @@ struct DroneVTScreenTracker: Sendable {
         }
     }
 
+    /// Internal snapshot of active viewport rows (and optional scrollback rows)
+    /// for multi-format `DroneVTScreenCapture` rendering.
+    mutating func captureSnapshot() -> (
+        columns: Int,
+        rows: Int,
+        altScreen: Bool,
+        viewport: [ScrollbackRow],
+        scrollback: [ScrollbackRow]
+    ) {
+        ensureExpanded()
+        let grid = activeGrid
+        let wrappedFlags = activeRowWrapped
+        var viewport: [ScrollbackRow] = []
+        viewport.reserveCapacity(rows)
+        for row in 0 ..< rows {
+            let start = row * columns
+            let end = start + columns
+            let rowCells = Array(grid[start ..< end])
+            let wrapped = row < wrappedFlags.count ? wrappedFlags[row] : false
+            viewport.append(ScrollbackRow(cells: rowCells, softWrapped: wrapped))
+        }
+        return (columns, rows, modes.alternateScreen, viewport, scrollbackRows)
+    }
+
     private var activeGrid: [Cell] {
         if modes.alternateScreen, let alt = alternateCells {
             return alt
         }
         return primaryCells
+    }
+
+    private var activeRowWrapped: [Bool] {
+        if modes.alternateScreen, let alt = alternateRowWrapped {
+            return alt
+        }
+        return primaryRowWrapped
+    }
+
+    private mutating func setRowWrapped(_ wrapped: Bool, at row: Int) {
+        guard row >= 0, row < rows else { return }
+        if modes.alternateScreen {
+            if alternateRowWrapped == nil || alternateRowWrapped?.count != rows {
+                alternateRowWrapped = Array(repeating: false, count: rows)
+            }
+            alternateRowWrapped?[row] = wrapped
+        } else {
+            if primaryRowWrapped.count != rows {
+                primaryRowWrapped = Array(repeating: false, count: rows)
+            }
+            primaryRowWrapped[row] = wrapped
+        }
     }
 
     private mutating func withActiveGrid<T>(_ body: (inout [Cell]) -> T) -> T {
@@ -662,6 +725,7 @@ private extension DroneVTScreenTracker {
             if saveRestoreCursor { saveCursor() }
             modes.alternateScreen = true
             alternateCells = Array(repeating: .blank, count: columns * rows)
+            alternateRowWrapped = Array(repeating: false, count: rows)
             cursorRow = 0
             cursorColumn = 0
             pendingWrap = false
@@ -671,6 +735,7 @@ private extension DroneVTScreenTracker {
             guard modes.alternateScreen else { return }
             modes.alternateScreen = false
             alternateCells = nil
+            alternateRowWrapped = nil
             scrollTop = 0
             scrollBottom = rows - 1
             if saveRestoreCursor { restoreCursor() }
@@ -785,15 +850,17 @@ private extension DroneVTScreenTracker {
         if width == 0 { return }
         if pendingWrap {
             pendingWrap = false
+            setRowWrapped(true, at: cursorRow)
             cursorColumn = 0
-            lineFeed()
+            lineFeed(preserveSoftWrap: true)
         }
         if width == 2 && cursorColumn == columns - 1 && columns > 1 {
             if modes.autoWrap {
                 let pos = cursorRow * columns + cursorColumn
                 withActiveGrid { $0[pos] = .blank }
+                setRowWrapped(true, at: cursorRow)
                 cursorColumn = 0
-                lineFeed()
+                lineFeed(preserveSoftWrap: true)
             } else {
                 return
             }
@@ -833,8 +900,11 @@ private extension DroneVTScreenTracker {
         }
     }
 
-    private mutating func lineFeed() {
+    private mutating func lineFeed(preserveSoftWrap: Bool = false) {
         pendingWrap = false
+        if !preserveSoftWrap {
+            setRowWrapped(false, at: cursorRow)
+        }
         if cursorRow == scrollBottom {
             scrollUp(lines: 1, top: scrollTop, bottom: scrollBottom)
         } else if cursorRow < rows - 1 {
@@ -855,6 +925,17 @@ private extension DroneVTScreenTracker {
         let count = min(lines, bottom - top + 1)
         guard count > 0 else { return }
         let cols = columns
+        if !modes.alternateScreen && top == 0 && bottom == rows - 1 {
+            for row in 0 ..< count {
+                let start = row * cols
+                let rowCells = Array(primaryCells[start ..< (start + cols)])
+                let wrapped = row < primaryRowWrapped.count ? primaryRowWrapped[row] : false
+                scrollbackRows.append(ScrollbackRow(cells: rowCells, softWrapped: wrapped))
+            }
+            if scrollbackRows.count > Self.maxScrollbackRows {
+                scrollbackRows.removeFirst(scrollbackRows.count - Self.maxScrollbackRows)
+            }
+        }
         withActiveGrid { grid in
             if top + count <= bottom {
                 for row in top ... (bottom - count) {
@@ -869,6 +950,31 @@ private extension DroneVTScreenTracker {
                 let dst = row * cols
                 for col in 0 ..< cols { grid[dst + col] = .blank }
             }
+        }
+        shiftWrappedFlagsUp(count: count, top: top, bottom: bottom)
+    }
+
+    private mutating func shiftWrappedFlagsUp(count: Int, top: Int, bottom: Int) {
+        if modes.alternateScreen {
+            var flags = alternateRowWrapped ?? Array(repeating: false, count: rows)
+            if flags.count != rows {
+                flags = Array(repeating: false, count: rows)
+            }
+            if top + count <= bottom {
+                for row in top ... (bottom - count) {
+                    flags[row] = flags[row + count]
+                }
+            }
+            for row in (bottom - count + 1) ... bottom { flags[row] = false }
+            alternateRowWrapped = flags
+        } else {
+            if primaryRowWrapped.count != rows { primaryRowWrapped = Array(repeating: false, count: rows) }
+            if top + count <= bottom {
+                for row in top ... (bottom - count) {
+                    primaryRowWrapped[row] = primaryRowWrapped[row + count]
+                }
+            }
+            for row in (bottom - count + 1) ... bottom { primaryRowWrapped[row] = false }
         }
     }
 
@@ -1003,6 +1109,9 @@ private extension DroneVTScreenTracker {
         modes = DroneVTModes()
         primaryCells = Array(repeating: .blank, count: columns * rows)
         alternateCells = nil
+        primaryRowWrapped = Array(repeating: false, count: rows)
+        alternateRowWrapped = nil
+        scrollbackRows.removeAll(keepingCapacity: false)
         cursorRow = 0
         cursorColumn = 0
         pendingWrap = false
@@ -1185,6 +1294,14 @@ private extension DroneVTScreenTracker {
             }
         }
         return resized
+    }
+
+    private static func resizeWrappedFlags(_ old: [Bool], newRows: Int) -> [Bool] {
+        var result = Array(repeating: false, count: newRows)
+        for row in 0 ..< min(old.count, newRows) {
+            result[row] = old[row]
+        }
+        return result
     }
 
     private static func displayWidth(of scalar: UnicodeScalar) -> UInt8 {

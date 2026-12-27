@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import IOKit
@@ -193,6 +194,7 @@ struct DronePaths: Sendable {
     let launchAgent: URL
     let label: String
     let usesTestOverrides: Bool
+    let usesCustomHome: Bool
     let logLimit: Int
     var workspace: URL?
     var permissionsPolicy: String?
@@ -206,7 +208,13 @@ struct DronePaths: Sendable {
         listenPortOverride: UInt16? = nil,
         displayNameOverride: String? = nil
     ) {
-        let home = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+        let defaultHome = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+            .standardizedFileURL.resolvingSymlinksInPath()
+        let home = environment["HOME"]
+            .flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? defaultHome
+        let normalizedHome = home.standardizedFileURL.resolvingSymlinksInPath()
+        usesCustomHome = normalizedHome.path != defaultHome.path
         let overriddenRoot = environment["BLAU_DRONE_ROOT"].map {
             URL(fileURLWithPath: $0, isDirectory: true)
         }
@@ -256,6 +264,116 @@ struct DronePaths: Sendable {
 
     var controlSocket: URL {
         runtime.appendingPathComponent("control.sock")
+    }
+
+    /// Per-UID short runtime socket base directory under `/tmp` (`/tmp/blau-drone-<uid>`),
+    /// always well below the 104-byte `sockaddr_un.sun_path` limit regardless of `$HOME` length.
+    var shortRuntimeBaseDirectory: URL {
+        URL(fileURLWithPath: "/tmp/blau-drone-\(getuid())", isDirectory: true)
+    }
+
+    /// Short `0o700` runtime directory for this worker instance.
+    /// Production default uses `/tmp/blau-drone-<uid>`; isolated test roots / custom labels /
+    /// custom `$HOME` instances scope into `/tmp/blau-drone-<uid>/r-<hash12>` so concurrent
+    /// tests and long `$HOME` roots never collide or exceed 104 bytes.
+    var shortRuntimeDirectory: URL {
+        if !usesTestOverrides && !usesCustomHome && label == Self.productionLabel {
+            return shortRuntimeBaseDirectory
+        }
+        let digest = SHA256.hash(data: Data("\(root.standardizedFileURL.path)|\(label)".utf8))
+        let hex = digest.prefix(6).map { String(format: "%02x", $0) }.joined()
+        return shortRuntimeBaseDirectory.appendingPathComponent("r-\(hex)", isDirectory: true)
+    }
+
+    /// Short `sun_path`-safe control socket path (`/tmp/blau-drone-<uid>/control.sock` or scoped).
+    var shortControlSocket: URL {
+        shortRuntimeDirectory.appendingPathComponent("control.sock")
+    }
+
+    /// Primary control socket path bound by `droned`:
+    /// - Uses `paths.controlSocket` when `BLAU_DRONE_ROOT` is set and fits within `< 104` bytes
+    ///   (preserving isolated test-root contracts).
+    /// - Otherwise uses the short `0o700` runtime path `/tmp/blau-drone-<uid>/control.sock`
+    ///   (succeeding even when `$HOME` exceeds 40+ bytes).
+    var resolvedControlSocket: URL {
+        if usesTestOverrides, controlSocket.path.utf8.count < 104 {
+            return controlSocket
+        }
+        return shortControlSocket
+    }
+
+    /// Ordered control socket discovery candidates: primary resolved path first,
+    /// followed by `paths.controlSocket` (fallback to legacy socket location when `< 104` bytes)
+    /// and `shortControlSocket`.
+    var controlSocketDiscoveryCandidates: [URL] {
+        var candidates: [URL] = [resolvedControlSocket]
+        if controlSocket.path.utf8.count < 104,
+           !candidates.contains(where: { $0.path == controlSocket.path }) {
+            candidates.append(controlSocket)
+        }
+        if !candidates.contains(where: { $0.path == shortControlSocket.path }) {
+            candidates.append(shortControlSocket)
+        }
+        return candidates
+    }
+
+    /// Ensures the `0o700` `lstat`-verified parent directory hierarchy exists for `socketURL`.
+    func prepareControlSocketDirectory(for socketURL: URL) throws {
+        guard socketURL.path.utf8.count < 104 else { throw DroneWorkerError.unsafeFile }
+        let basePath = shortRuntimeBaseDirectory.standardizedFileURL.path
+        let socketPath = socketURL.standardizedFileURL.path
+        if socketPath.hasPrefix(basePath + "/") {
+            try DroneFileSystem.ensurePrivateDirectory(shortRuntimeBaseDirectory)
+        }
+        try DroneFileSystem.ensurePrivateDirectory(socketURL.deletingLastPathComponent())
+    }
+
+    /// Verifies with `lstat` (`O_NOFOLLOW`) that `socketURL` and its runtime parent directory
+    /// are private (`0o700` dir, `0o600` socket, `S_IFSOCK`, owned by `getuid()`, `< 104` bytes).
+    func verifyControlSocket(_ socketURL: URL) throws {
+        guard socketURL.path.utf8.count < 104 else { throw DroneWorkerError.unsafeFile }
+        let parent = socketURL.deletingLastPathComponent()
+        guard try DroneFileSystem.verifyPrivateDirectoryIfPresent(parent) else {
+            throw DroneWorkerError.notInstalled
+        }
+        let basePath = shortRuntimeBaseDirectory.standardizedFileURL.path
+        if parent.standardizedFileURL.path.hasPrefix(basePath + "/") {
+            guard try DroneFileSystem.verifyPrivateDirectoryIfPresent(shortRuntimeBaseDirectory) else {
+                throw DroneWorkerError.notInstalled
+            }
+        }
+        var info = stat()
+        guard lstat(socketURL.path, &info) == 0,
+              (info.st_mode & S_IFMT) == S_IFSOCK,
+              info.st_uid == getuid(),
+              info.st_mode & 0o077 == 0
+        else { throw DroneWorkerError.notInstalled }
+    }
+
+    /// Discovers the first live, `lstat`-verified control socket from `controlSocketDiscoveryCandidates`.
+    func discoverActiveControlSocket() throws -> URL {
+        var lastError: any Error = DroneWorkerError.notInstalled
+        for candidate in controlSocketDiscoveryCandidates {
+            do {
+                try verifyControlSocket(candidate)
+                return candidate
+            } catch {
+                lastError = error
+            }
+        }
+        throw lastError
+    }
+
+    /// Safely removes control socket files owned by this UID on stop/uninstall.
+    func removeControlSockets() {
+        for candidate in Set([controlSocket.path, resolvedControlSocket.path]) {
+            var info = stat()
+            if lstat(candidate, &info) == 0,
+               info.st_uid == getuid(),
+               (info.st_mode & S_IFMT) == S_IFSOCK || candidate == controlSocket.path {
+                try? FileManager.default.removeItem(atPath: candidate)
+            }
+        }
     }
 
     var installedCLI: URL {
@@ -431,19 +549,63 @@ struct DronePaths: Sendable {
         guard controlSocket.path.utf8.count < 104 else { throw DroneWorkerError.unsafeFile }
     }
 
+    func validateResolvedSocketPath() throws {
+        guard resolvedControlSocket.path.utf8.count < 104 else { throw DroneWorkerError.unsafeFile }
+    }
+
     func permissionsAreValid() -> Bool {
+        permissionIssues(includeControlSocket: false).isEmpty
+    }
+
+    func permissionIssues(includeControlSocket: Bool = true) -> [DronePathCheckIssue] {
+        var issues: [DronePathCheckIssue] = []
         let privateDirectories = [root, configuration, state, identity, pairings, runtime, logs, releases]
-        let optionalPrivateDirectories = [workspacesRoot, harvestStagingDirectory]
-        guard privateDirectories.allSatisfy({ DroneFileSystem.hasMode($0, mode: 0o700) }),
-              optionalPrivateDirectories.allSatisfy({
-                  !FileManager.default.fileExists(atPath: $0.path)
-                      || DroneFileSystem.hasMode($0, mode: 0o700)
-              }),
-              DroneFileSystem.hasMode(launchAgent, mode: 0o644),
-              DroneFileSystem.hasMode(installedCLI, mode: 0o755),
-              DroneFileSystem.hasMode(installedDaemon, mode: 0o755)
-        else { return false }
-        return true
+        for dir in privateDirectories {
+            if let issue = DroneFileSystem.checkMode(dir, expectedMode: 0o700, expectedType: S_IFDIR) {
+                issues.append(issue)
+            }
+        }
+        for dir in [workspacesRoot, harvestStagingDirectory] where FileManager.default.fileExists(atPath: dir.path) {
+            if let issue = DroneFileSystem.checkMode(dir, expectedMode: 0o700, expectedType: S_IFDIR) {
+                issues.append(issue)
+            }
+        }
+        if let issue = DroneFileSystem.checkMode(launchAgent, expectedMode: 0o644, expectedType: S_IFREG) {
+            issues.append(issue)
+        }
+        if let issue = DroneFileSystem.checkMode(installedCLI, expectedMode: 0o755, expectedType: S_IFREG) {
+            issues.append(issue)
+        }
+        if let issue = DroneFileSystem.checkMode(installedDaemon, expectedMode: 0o755, expectedType: S_IFREG) {
+            issues.append(issue)
+        }
+        if includeControlSocket {
+            let activeSocket = (try? discoverActiveControlSocket()) ?? resolvedControlSocket
+            let socketDir = activeSocket.deletingLastPathComponent()
+            if FileManager.default.fileExists(atPath: socketDir.path),
+               let issue = DroneFileSystem.checkMode(socketDir, expectedMode: 0o700, expectedType: S_IFDIR) {
+                issues.append(issue)
+            }
+            if FileManager.default.fileExists(atPath: activeSocket.path),
+               let issue = DroneFileSystem.checkMode(activeSocket, expectedMode: 0o600, expectedType: S_IFSOCK) {
+                issues.append(issue)
+            }
+        }
+        return issues
+    }
+}
+
+struct DronePathCheckIssue: Codable, Equatable, Sendable {
+    let path: String
+    let expectedMode: String
+    let actualMode: String?
+    let reason: String
+
+    private enum CodingKeys: String, CodingKey {
+        case path
+        case expectedMode = "expected_mode"
+        case actualMode = "actual_mode"
+        case reason
     }
 }
 
@@ -606,6 +768,60 @@ enum DroneFileSystem {
         var info = stat()
         guard lstat(url.path, &info) == 0, info.st_uid == getuid() else { return false }
         return info.st_mode & 0o7777 == mode
+    }
+
+    static func checkMode(
+        _ url: URL,
+        expectedMode: mode_t,
+        expectedType: mode_t? = nil
+    ) -> DronePathCheckIssue? {
+        let expectedString = String(format: "%04o", expectedMode)
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else {
+            let reason = errno == ENOENT ? "missing" : "unreadable"
+            return DronePathCheckIssue(
+                path: url.path,
+                expectedMode: expectedString,
+                actualMode: nil,
+                reason: reason
+            )
+        }
+        let actualMode = info.st_mode & 0o7777
+        let actualString = String(format: "%04o", actualMode)
+        let fileType = info.st_mode & S_IFMT
+        if fileType == S_IFLNK {
+            return DronePathCheckIssue(
+                path: url.path,
+                expectedMode: expectedString,
+                actualMode: actualString,
+                reason: "symlink"
+            )
+        }
+        if let expectedType, fileType != expectedType {
+            return DronePathCheckIssue(
+                path: url.path,
+                expectedMode: expectedString,
+                actualMode: actualString,
+                reason: "unexpected_file_type"
+            )
+        }
+        if info.st_uid != getuid() {
+            return DronePathCheckIssue(
+                path: url.path,
+                expectedMode: expectedString,
+                actualMode: actualString,
+                reason: "wrong_owner"
+            )
+        }
+        if actualMode != expectedMode {
+            return DronePathCheckIssue(
+                path: url.path,
+                expectedMode: expectedString,
+                actualMode: actualString,
+                reason: "mode_mismatch"
+            )
+        }
+        return nil
     }
 
     static func requireExecutable(_ url: URL) throws {

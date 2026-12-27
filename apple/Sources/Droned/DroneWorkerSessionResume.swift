@@ -312,6 +312,7 @@ extension DroneWorkerService {
             await terminals.refreshOutputTransforms()
         }
         if let artifact, agentSessions[sessionID]?.harvestNotified != true {
+            publishHarvestReadyEvent(artifact, controllerID: controllerID)
             let targetConn = agentSessions[sessionID]?.attachedConnectionID
                 ?? pairings.first(where: { $0.value == controllerID && !revokedControllers.contains($0.value) })?.key
             if let targetConn {

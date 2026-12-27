@@ -130,32 +130,29 @@ final class DroneMenuModel {
     var error: String?
     private(set) var busy = false
     var onUpdate: (() -> Void)?
-    @ObservationIgnored private var polling: Task<Void, Never>?
+    @ObservationIgnored private var monitoring: Task<Void, Never>?
     private var expanded = false
 
     func monitor(expanded: Bool = false) {
         self.expanded = expanded
         stopMonitoring()
         guard !busy else { return }
-        polling = Task { [weak self, worker] in
-            while !Task.isCancelled {
-                let snapshot = await worker.read()
+        let reconnectDelay: Duration = expanded ? .seconds(1) : .seconds(3)
+        monitoring = Task { [weak self, worker] in
+            let stream = await worker.statusUpdates(reconnectDelay: reconnectDelay)
+            for await snapshot in stream {
                 guard !Task.isCancelled, let self else { return }
                 if status != snapshot {
                     status = snapshot
                     onUpdate?()
                 }
-                let seconds = expanded ? 1 : (snapshot.response == nil ? 10 : 3)
-                do {
-                    try await Task.sleep(for: .seconds(seconds), tolerance: .milliseconds(200))
-                } catch { return }
             }
         }
     }
 
     func stopMonitoring() {
-        polling?.cancel()
-        polling = nil
+        monitoring?.cancel()
+        monitoring = nil
     }
 
     func perform(_ action: DroneLocalWorker.Action, onSuccess: (() -> Void)? = nil) {

@@ -12,6 +12,7 @@ xcrun swiftc \
   -o "$BUILD_DIR/DroneSupervisorProof" \
   "$APPLE_ROOT/Sources/DroneSupport/DroneEnvironmentPolicy.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneProtocol.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneEventProtocol.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneSessionResume.swift" \
   "$APPLE_ROOT/Sources/Shared/DronePriorityMux.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneBinaryV2Codec.swift" \
@@ -38,6 +39,7 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneTransport.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneNetworkLifecycle.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneWorkerSupervisor.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DroneSupervisorEvents.swift" \
   "$APPLE_ROOT/Tests/DroneSupervisorProof/main.swift"
 
 "$BUILD_DIR/DroneSupervisorProof"
