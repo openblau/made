@@ -293,12 +293,36 @@ jobs:
           if [[ "$HOSTED_RUNNER" == "xcode-27" ]]; then
             # Ephemeral GitHub-hosted VMs own a single job on their native
             # default Xcode and Aqua session; use the pre-installed iPad
-            # simulator directly with single-arch unit-plotter.
+            # simulator directly with single-arch unit-plotter and a bounded
+            # watchdog so any CoreSimulator/xcodebuild stall surfaces logs.
             export BLAU_SOURCE_PACKAGES="$GITHUB_WORKSPACE/apple/.ci-source-packages"
             export BLAU_DERIVED_DATA="$RUNNER_TEMP/blau-apple-ci"
-            xcrun simctl list runtimes available
-            xcrun simctl list devices available | grep -i iPad | head -n 5 || true
-            apple/bin/test.sh unit-plotter || status=$?
+            python3 - <<'PY' || status=$?
+          import os, signal, subprocess, sys
+          def run_info(cmd):
+              try:
+                  out = subprocess.check_output(cmd, text=True, stderr=subprocess.STDOUT, timeout=30)
+                  print(out, flush=True)
+              except Exception as e:
+                  print(f"info {cmd} failed: {e}", flush=True)
+          print("=== simctl runtimes ===", flush=True)
+          run_info(["xcrun", "simctl", "list", "runtimes", "available"])
+          print("=== simctl iPad devices ===", flush=True)
+          run_info(["bash", "-c", "xcrun simctl list devices available | grep -i iPad | head -n 10 || true"])
+          print("=== starting apple/bin/test.sh unit-plotter ===", flush=True)
+          proc = subprocess.Popen(["bash", "-x", "apple/bin/test.sh", "unit-plotter"], start_new_session=True)
+          try:
+              rc = proc.wait(timeout=600)
+              sys.exit(rc)
+          except subprocess.TimeoutExpired:
+              print("=== TIMEOUT (600s) — PROCESS TREE ===", flush=True)
+              run_info(["bash", "-c", "ps -ax -o pid,ppid,etime,state,command | grep -iE 'xcode|swift|simctl|Sim|Copilot|git|test\\.sh' | grep -v grep"])
+              print("=== SIMULATOR STATE ===", flush=True)
+              run_info(["xcrun", "simctl", "list", "devices", "booted"])
+              os.killpg(proc.pid, signal.SIGKILL)
+              proc.wait()
+              sys.exit(124)
+          PY
           else
             if [[ "$LANE" == unit-* ]]; then
               # SwiftPM and Xcode record absolute paths. Only this runner can
