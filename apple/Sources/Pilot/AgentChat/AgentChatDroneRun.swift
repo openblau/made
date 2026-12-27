@@ -79,7 +79,7 @@ final class AgentChatDroneRun: AgentChatRemote {
 
     private func missingPrograms(for agent: ChatAgent) async throws -> String {
         if agent == .gemini {
-            let status = try await shell.text(Script.inLoginEnvironment(DroneSubscription.setup(.agy)), timeout: .seconds(600))
+            let status = try await shell.text(DroneShellCommand.inLoginEnvironment(DroneSubscription.setup(.agy)), timeout: .seconds(600))
             if status == "signed-out", let googleSignIn { try await googleSignIn(); return "" }
             guard status == "ready" else {
                 throw ChatAgentSetupIssue.drone(message: "Sign in to Antigravity on " + target.name + " with your Google subscription.",
@@ -89,7 +89,7 @@ final class AgentChatDroneRun: AgentChatRemote {
         }
         let plan = agent.launchPlan
         if let provider = DroneSubscription.Provider(rawValue: agent.rawValue), provider.controllerLogin, subscription() != nil {
-            let result = try await shell.text(Script.inLoginEnvironment(DroneSubscription.setup(provider)), timeout: .seconds(600))
+            let result = try await shell.text(DroneShellCommand.inLoginEnvironment(DroneSubscription.setup(provider)), timeout: .seconds(600))
             guard result == "ready" else { return "missing " + provider.rawValue }
             return try await shell.text(Script.missingPrograms(plan))
         }
@@ -281,7 +281,7 @@ final class AgentChatDroneRun: AgentChatRemote {
         guard let found, let script = AgentConversationFile.receiveScript(
             agent, id: id, path: found.path, size: found.data.count, directory: directory
         ) else { return false }
-        let answer = try await shell.output(Script.inLoginEnvironment(script), input: found.data, timeout: .seconds(300))
+        let answer = try await shell.output(DroneShellCommand.inLoginEnvironment(script), input: found.data, timeout: .seconds(300))
         return String(decoding: answer, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) == "ok"
     }
 
@@ -290,7 +290,7 @@ final class AgentChatDroneRun: AgentChatRemote {
               let script = AgentConversationFile.sendScript(
                   agent, id: id, directory: sync.subfolder.isEmpty ? sync.folder : "\(sync.folder)/\(sync.subfolder)"
               ) else { return false }
-        let output = try await shell.output(Script.inLoginEnvironment(script), limit: AgentConversationFile.maximumBytes + 4_096,
+        let output = try await shell.output(DroneShellCommand.inLoginEnvironment(script), limit: AgentConversationFile.maximumBytes + 4_096,
                                             timeout: .seconds(300))
         return await Task.detached {
             guard let received = AgentConversationFile.parse(output, agent: agent, id: id) else { return false }
@@ -355,27 +355,10 @@ final class AgentChatDroneRun: AgentChatRemote {
 
 extension AgentChatDroneRun {
     enum Script {
-        /// Runs `script` with the environment a new terminal on the Drone gets,
-        /// where the user's PATH and agent settings are. The shell's startup
-        /// output and its use of stdin stay away from the script's own.
-        static func inLoginEnvironment(_ script: String) -> String {
-            let start = #"""
-            sub run { for (split /\0/, $_[0] // "") { my ($k, $v) = split /=/, $_, 2; $ENV{$k} = $v if defined $v && $k =~ /^\w+$/ }
-              $ENV{PATH} .= join "", map { ":$ENV{HOME}/$_" } qw(.local/bin .bun/bin .npm-global/bin .kimi-code/bin .grok/bin);
-              $ENV{PATH} .= ":/opt/homebrew/bin:/usr/local/bin"; open(STDIN, "<&3") or exit 1; exec "/bin/sh", "-c", $ARGV[0]; exit 1 }
-            $SIG{ALRM} = sub { run("") }; alarm 10; my $all = do { local $/; <STDIN> }; alarm 0; run($all);
-            """#
-            return """
-            exec 3<&0
-            "$SHELL" -l -i -c '/usr/bin/env -0 >&9' 9>&1 </dev/null >/dev/null 2>&1 | \
-            /usr/bin/perl -e \(DroneShellCommand.quoted(start)) \(DroneShellCommand.quoted(script))
-            """
-        }
-
         static func missingPrograms(_ plan: ChatAgent.LaunchPlan) -> String {
             let names = [plan.executableName] + (plan.wrappedCLI.map { [$0.name] } ?? [])
             let path = plan.wrappedCLI == nil ? "" : "export PATH=\"$HOME/\(DroneACPAdapters.binDirectory):$PATH\"\n"
-            return inLoginEnvironment(path + names.map { "command -v \($0) >/dev/null || echo missing \($0)" }.joined(separator: "\n"))
+            return DroneShellCommand.inLoginEnvironment(path + names.map { "command -v \($0) >/dev/null || echo missing \($0)" }.joined(separator: "\n"))
         }
 
         /// Pilot may have quit while the previous agent was still running;
@@ -397,7 +380,7 @@ extension AgentChatDroneRun {
             for p in $(/bin/ps -axo pid=,command= | /usr/bin/awk -v own=$$ 'index($0, "/bin/sh -c : \(marker)") && $1 != own {print $1}'); do
               kill -TERM -- "-$p" 2>/dev/null
             done
-            """ + "\n" + (subscriptionLaunch == nil ? inLoginEnvironment(run) : run)
+            """ + "\n" + (subscriptionLaunch == nil ? DroneShellCommand.inLoginEnvironment(run) : run)
         }
     }
 }

@@ -33,7 +33,7 @@ enum DroneGoogleSignIn {
         }
         let task = Task {
             let shell = DroneShell(endpoint: endpoint)
-            let setup = try await shell.text(AgentChatDroneRun.Script.inLoginEnvironment(DroneSubscription.setup(.agy)), timeout: .seconds(600))
+            let setup = try await shell.text(DroneShellCommand.inLoginEnvironment(DroneSubscription.setup(.agy)), timeout: .seconds(600))
             if setup == "ready" { return }
             guard setup == "signed-out" else { throw Failure.unavailable }
             let alert = NSAlert()

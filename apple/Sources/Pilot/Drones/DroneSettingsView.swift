@@ -281,7 +281,7 @@ final class DroneSettingsViewController: NSViewController {
             for provider in DroneSubscription.Provider.allCases where provider.controllerLogin {
                 do {
                     _ = try await DroneSubscription.credential(provider)
-                    let ready = try await shell.text(AgentChatDroneRun.Script.inLoginEnvironment(DroneSubscription.setup(provider)), timeout: .seconds(600))
+                    let ready = try await shell.text(DroneShellCommand.inLoginEnvironment(DroneSubscription.setup(provider)), timeout: .seconds(600))
                     results.append(provider.title + (ready == "ready" ? " · ready for job-scoped sign-in" : " · CLI setup failed on the Mini"))
                 } catch {
                     results.append(provider.title + " · " + error.localizedDescription)

@@ -58,7 +58,7 @@ enum DroneProjectSetup {
     ) async throws -> Environment {
         let args = [folder, relative, requireNode ? "1" : "0"].map(DroneShellCommand.quoted).joined(separator: " ")
         let script = "exec /usr/bin/perl -e " + DroneShellCommand.quoted(program) + " -- " + args
-        let output = try await shell.output(AgentChatDroneRun.Script.inLoginEnvironment(script),
+        let output = try await shell.output(DroneShellCommand.inLoginEnvironment(script),
                                             limit: 16_384, timeout: .seconds(900))
         return try receipt(output)
     }

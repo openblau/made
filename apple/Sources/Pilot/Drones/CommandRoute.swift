@@ -774,7 +774,7 @@ actor CommandRouteServer {
         let checking = Task {
             let setup = !shared && request.provider == .claude ? CommandRouteTools.claudeWorkerSetup
                 : DroneSubscription.setup(request.provider, installMissing: installMissing, workerLogin: !shared)
-            let script = AgentChatDroneRun.Script.inLoginEnvironment(setup)
+            let script = DroneShellCommand.inLoginEnvironment(setup)
             return (try? await DroneShell(endpoint: target.endpoint).text(script, timeout: .seconds(600))) ?? "unavailable"
         }
         workerChecks[key] = checking
