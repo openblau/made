@@ -452,3 +452,61 @@ HTTPS enforcement, and POST-only signaling request construction.
 Local control-sync and FrameLink pairing are covered separately by
 `PeerSyncAuthenticationTests` and `FrameLinkSecurityTests`; see
 `device-pairing-and-framelink.md` for those protocols and their revocation flow.
+
+---
+
+## 9. In-band zero-stall transport rekeying & two-tier Post-Quantum Cryptography (`DRONE-REX-24`)
+
+Long-lived Drone sessions and Noise IK channels layer two additional defenses
+over the pure-CryptoKit foundation while keeping 1-RTT connect latency and
+backward compatibility with existing 32-byte X25519 static pins:
+
+### In-band zero-stall symmetric rekeying (`PacketCodec` v2)
+
+- **Zeroized chaining key & ratcheting (`CryptoCore.rekey`):** `NoiseIK` holds
+  `chainingKey` in CryptoKit `SymmetricKey` (zeroized on deallocation). Each
+  transport direction (`initiatorToResponder`, `responderToInitiator`) ratchets
+  independently with `HKDF-SHA256(IKM = key, salt = baseNonce, info = "blau-p2p rekey v1" || direction || epochBE)`
+  to derive a fresh 32-byte key and 12-byte base nonce per epoch.
+- **`PacketCodec` v2 (`version = 0x02`):** Extends the clear AAD-authenticated
+  header by one flags byte (`version | type | flags | counter`), carrying a
+  1-bit `keyPhase` parity bit (`epoch & 1`), 3-bit negotiated `NoiseSuite`
+  identifier, and reserved zero bits alongside `.keyUpdate` (`0x05`). All 11
+  header bytes are authenticated as ChaChaPoly AAD while preserving `0x01`
+  backward compatibility for legacy peers.
+- **2-epoch grace window & thresholds (`TransportRekeyState`):** Soft rekey
+  triggers at configurable age / packet / byte thresholds (defaults: 120s,
+  `2^30` packets, or 1 GiB) without stalling active PTYs or RPCs. Receivers keep
+  strictly `(currentReceive, previousReceive)` with per-epoch monotonic
+  `ReplayWindow` state, perform pre-AEAD `canAccept` and post-AEAD `accept`,
+  commit a peer epoch advance only after AEAD authentication succeeds, and fail
+  closed well below `2^60` packets.
+
+### Two-tier Post-Quantum Cryptography & anti-downgrade
+
+- **Outer suite framing (`BLAUDRONEPQ1` / `NoiseSuite`):** A 14-byte outer
+  prefix (`"BLAUDRONEPQ1" || suite || flags`) is dispatched before
+  `DroneHandshake.accept` and mixed into the Noise transcript hash, breaking
+  the capability-negotiation deadlock while remaining backward-compatible with
+  raw v1 `msg1` records when classical fallback is permitted.
+- **Tier 1 (`Noise_IKpsk2`):** `Noise_IKpsk2_25519_ChaChaPoly_SHA256/blau-p2p-v2`
+  mixes a 32-byte per-pair symmetric PSK derived via HKDF-SHA256 from
+  `blau-drone-enroll-v2:` / enrollment secrets and persisted in hardened
+  `0600` `DroneFilePairingStorage`, providing 128-bit Grover-resistant HNDL
+  confidentiality across all OS versions with 0 extra handshake bytes and 0
+  extra RTTs.
+- **Tier 2 (`X25519 + ML-KEM-768`):**
+  `Noise_IKpsk2_25519+MLKEM768_ChaChaPoly_SHA256/blau-p2p-v2` runs Apple
+  CryptoKit `MLKEM768` strictly behind `#available(macOS 26, iOS 26, *)`,
+  carrying ephemeral `ek_I` (1,184 B) in `msg1` and `ct_R` (1,088 B) in `msg2`
+  (well within `DroneLimits.maxHandshakeBytes`), mixing the 32-byte ML-KEM
+  shared secret (plus optional PSK) into `chainingKey` and `transcript` before
+  `CryptoCore.splitTransport` with zero re-pairing of existing X25519 pins.
+- **Versioned key records & policy:** `DeviceIdentity.parsePeerPublicKey`,
+  `SecurePairingStore.peerKeyUpdate`, and `DroneTrustedControllerRecord` accept
+  canonical `v2:<alg>:<base64>` records (`v2:x25519:...`,
+  `v2:x25519+mlkem768:...`) alongside strict v1 32-byte X25519 pins.
+  `DronePostQuantumPolicy.requirePostQuantum` (and `BLAU_DRONE_REQUIRE_PQC`)
+  refuses classical fallback with zero silent downgrade; negotiated KEX and
+  `pqc` state surface in `DroneHello`, `drone status`, `drone controllers`, and
+  `drone doctor`.

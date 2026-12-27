@@ -574,6 +574,8 @@ targets:
           - "DroneGitBundleSync.swift"
           - "DroneLANTransport.swift"
           - "DroneLANTransportIO.swift"
+          - "DroneLANTransportPQC.swift"
+          - "DronePostQuantum.swift"
           - "DronePriorityMux.swift"
           - "DroneTransportRoute.swift"
           - "DronePTY.swift"
@@ -730,9 +732,11 @@ targets:
       - Sources/Shared/DronePriorityMux.swift
       - Sources/Shared/DroneBinaryV2Codec.swift
       - Sources/Shared/DroneSecureChannel.swift
+      - Sources/Shared/DronePostQuantum.swift
       - Sources/Shared/DronePairing.swift
       - Sources/Shared/DroneLANTransport.swift
       - Sources/Shared/DroneLANTransportIO.swift
+      - Sources/Shared/DroneLANTransportPQC.swift
       - Sources/Shared/DroneTransportRoute.swift
       - Sources/Shared/DroneTerminal.swift
       - Sources/Shared/DroneProcessSupport.swift
@@ -752,8 +756,10 @@ targets:
       - Sources/Shared/SecureChannel/DeviceIdentity.swift
       - Sources/Shared/SecureChannel/NoiseIKHandshake.swift
       - Sources/Shared/SecureChannel/PacketCodec.swift
+      - Sources/Shared/SecureChannel/PostQuantumSuite.swift
       - Sources/Shared/SecureChannel/ReplayWindow.swift
       - Sources/Shared/SecureChannel/SecurePairingStore.swift
+      - Sources/Shared/SecureChannel/TransportRekey.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.blau.drone
@@ -814,9 +820,11 @@ targets:
       - Sources/Shared/DronePriorityMux.swift
       - Sources/Shared/DroneBinaryV2Codec.swift
       - Sources/Shared/DroneSecureChannel.swift
+      - Sources/Shared/DronePostQuantum.swift
       - Sources/Shared/DronePairing.swift
       - Sources/Shared/DroneLANTransport.swift
       - Sources/Shared/DroneLANTransportIO.swift
+      - Sources/Shared/DroneLANTransportPQC.swift
       - Sources/Shared/DroneTransportRoute.swift
       - Sources/Shared/DroneTerminal.swift
       - Sources/Shared/DroneProcessSupport.swift
@@ -837,8 +845,10 @@ targets:
       - Sources/Shared/SecureChannel/DeviceIdentity.swift
       - Sources/Shared/SecureChannel/NoiseIKHandshake.swift
       - Sources/Shared/SecureChannel/PacketCodec.swift
+      - Sources/Shared/SecureChannel/PostQuantumSuite.swift
       - Sources/Shared/SecureChannel/ReplayWindow.swift
       - Sources/Shared/SecureChannel/SecurePairingStore.swift
+      - Sources/Shared/SecureChannel/TransportRekey.swift
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: app.blau.drone.tests

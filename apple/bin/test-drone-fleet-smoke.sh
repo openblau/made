@@ -37,8 +37,10 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Shared/SecureChannel/DeviceIdentity.swift" \
   "$APPLE_ROOT/Sources/Shared/SecureChannel/NoiseIKHandshake.swift" \
   "$APPLE_ROOT/Sources/Shared/SecureChannel/PacketCodec.swift" \
+  "$APPLE_ROOT/Sources/Shared/SecureChannel/PostQuantumSuite.swift" \
   "$APPLE_ROOT/Sources/Shared/SecureChannel/ReplayWindow.swift" \
   "$APPLE_ROOT/Sources/Shared/SecureChannel/SecurePairingStore.swift" \
+  "$APPLE_ROOT/Sources/Shared/SecureChannel/TransportRekey.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneModels.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneTransport.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneNetworkLifecycle.swift" \

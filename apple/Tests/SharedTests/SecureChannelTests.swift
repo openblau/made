@@ -273,10 +273,225 @@ final class SecureChannelTests: XCTestCase {
             key: keys.initiatorToResponderKey,
             baseNonce: keys.initiatorToResponderBaseNonce
         )
-        packet[0] = 0x02
+        packet[0] = 0x03
         XCTAssertThrowsError(try PacketCodec.parse(packet)) { error in
-            XCTAssertEqual(error as? PacketCodec.CodecError, .badVersion(0x02))
+            XCTAssertEqual(error as? PacketCodec.CodecError, .badVersion(0x03))
         }
+    }
+
+    func testPacketCodecV2HeaderAADKeyPhaseAndReservedBits() throws {
+        let keys = try completeHandshake().initiator
+        let packet = try PacketCodec.sealV2(
+            type: .reliableControl,
+            keyPhase: true,
+            suiteBits: NoiseSuite.ik25519MLKEM768.rawValue,
+            counter: 77,
+            plaintext: Data("v2-payload".utf8),
+            key: keys.initiatorToResponderKey,
+            baseNonce: keys.initiatorToResponderBaseNonce
+        )
+        let header = try PacketCodec.parseHeader(packet)
+        XCTAssertEqual(header.version, PacketCodec.v2Version)
+        XCTAssertEqual(header.type, .reliableControl)
+        XCTAssertTrue(header.keyPhase)
+        XCTAssertEqual(header.suiteBits, NoiseSuite.ik25519MLKEM768.rawValue)
+        XCTAssertEqual(header.counter, 77)
+        XCTAssertEqual(header.headerLength, PacketCodec.v2HeaderLength)
+
+        let opened = try PacketCodec.open(
+            packet,
+            key: keys.initiatorToResponderKey,
+            baseNonce: keys.initiatorToResponderBaseNonce
+        )
+        XCTAssertEqual(opened.plaintext, Data("v2-payload".utf8))
+
+        // Tampering with v2 flags (keyPhase or suite bits) must fail AEAD AAD.
+        var tamperedFlags = packet
+        tamperedFlags[2] ^= PacketCodec.v2FlagKeyPhase
+        XCTAssertThrowsError(try PacketCodec.open(
+            tamperedFlags,
+            key: keys.initiatorToResponderKey,
+            baseNonce: keys.initiatorToResponderBaseNonce
+        )) { XCTAssertEqual($0 as? PacketCodec.CodecError, .openFailed) }
+
+        // Setting reserved header bits must fail closed at parse time.
+        var reservedBits = packet
+        reservedBits[2] |= 0x80
+        XCTAssertThrowsError(try PacketCodec.parseHeader(reservedBits)) {
+            XCTAssertEqual($0 as? PacketCodec.CodecError, .malformedHeader)
+        }
+    }
+
+    func testCryptoCoreRekeyAndTransportRekeyTwoEpochGraceWindow() throws {
+        let keys = try completeHandshake().initiator
+        let r1 = CryptoCore.rekey(
+            key: keys.initiatorToResponderKey,
+            baseNonce: keys.initiatorToResponderBaseNonce,
+            epoch: 1,
+            direction: .initiatorToResponder
+        )
+        let r1OtherDir = CryptoCore.rekey(
+            key: keys.initiatorToResponderKey,
+            baseNonce: keys.initiatorToResponderBaseNonce,
+            epoch: 1,
+            direction: .responderToInitiator
+        )
+        let r2 = CryptoCore.rekey(
+            key: r1.key,
+            baseNonce: r1.baseNonce,
+            epoch: 2,
+            direction: .initiatorToResponder
+        )
+        XCTAssertNotEqual(r1.key, keys.initiatorToResponderKey)
+        XCTAssertNotEqual(r1.baseNonce, keys.initiatorToResponderBaseNonce)
+        XCTAssertNotEqual(r1.key, r1OtherDir.key)
+        XCTAssertNotEqual(r1.key, r2.key)
+
+        let policy = TransportRekeyPolicy(
+            softMaxAgeSeconds: 120,
+            softMaxPackets: 100,
+            softMaxBytes: 1 << 20,
+            hardMaxPacketsPerEpoch: 1_000,
+            hardMaxSessionPackets: 10_000
+        )
+        var sender = TransportRekeyState(
+            sendKey: keys.initiatorToResponderKey,
+            sendBaseNonce: PacketCodec.BaseNonce(keys.initiatorToResponderBaseNonce),
+            receiveKey: keys.responderToInitiatorKey,
+            receiveBaseNonce: PacketCodec.BaseNonce(keys.responderToInitiatorBaseNonce),
+            sendDirection: .initiatorToResponder,
+            receiveDirection: .responderToInitiator,
+            usesPacketV2: true,
+            suiteBits: NoiseSuite.ik25519Psk2.rawValue,
+            policy: policy,
+            now: 10
+        )
+        var receiver = TransportRekeyState(
+            sendKey: keys.responderToInitiatorKey,
+            sendBaseNonce: PacketCodec.BaseNonce(keys.responderToInitiatorBaseNonce),
+            receiveKey: keys.initiatorToResponderKey,
+            receiveBaseNonce: PacketCodec.BaseNonce(keys.initiatorToResponderBaseNonce),
+            sendDirection: .responderToInitiator,
+            receiveDirection: .initiatorToResponder,
+            usesPacketV2: true,
+            suiteBits: NoiseSuite.ik25519Psk2.rawValue,
+            policy: policy,
+            now: 10
+        )
+
+        // Epoch 0 packets: hold p0Late to simulate out-of-order arrival after epoch 1.
+        let p0First = try sender.sealPacket(type: .reliableControl, plaintext: Data("e0-0".utf8), now: 10)
+        let p0Late = try sender.sealPacket(type: .reliableControl, plaintext: Data("e0-1".utf8), now: 10)
+        XCTAssertEqual(try receiver.openPacket(p0First, now: 10).plaintext, Data("e0-0".utf8))
+
+        // Sender rotates to epoch 1 via .keyUpdate and sends epoch 1 data.
+        let keyUpdate1 = try sender.sealKeyUpdatePacket(now: 11)
+        let p1Data = try sender.sealPacket(type: .reliableControl, plaintext: Data("e1-1".utf8), now: 11)
+        let openedKU = try receiver.openPacket(keyUpdate1, now: 11)
+        XCTAssertEqual(openedKU.type, .keyUpdate)
+        XCTAssertEqual(openedKU.epoch, 1)
+        XCTAssertTrue(openedKU.didRotateReceiveEpoch)
+        XCTAssertTrue(openedKU.reciprocalRekeyNeeded)
+        XCTAssertEqual(receiver.receiveEpoch, 1)
+        XCTAssertEqual(receiver.previousReceiveEpoch, 0)
+        XCTAssertEqual(try receiver.openPacket(p1Data, now: 11).plaintext, Data("e1-1".utf8))
+
+        // Late epoch-0 packet still succeeds inside the 2-epoch grace window!
+        let openedLate = try receiver.openPacket(p0Late, now: 11)
+        XCTAssertEqual(openedLate.epoch, 0)
+        XCTAssertEqual(openedLate.plaintext, Data("e0-1".utf8))
+        // Replaying either epoch-0 packet is rejected!
+        XCTAssertThrowsError(try receiver.openPacket(p0Late, now: 11)) {
+            XCTAssertEqual($0 as? TransportRekeyError, .replayedPacket)
+        }
+        XCTAssertThrowsError(try receiver.openPacket(p0First, now: 11)) {
+            XCTAssertEqual($0 as? TransportRekeyError, .replayedPacket)
+        }
+    }
+
+    func testNoiseIKPsk2AndHybridMLKEM768HandshakesAndVersionedKeyRecords() throws {
+        let initiator = Curve25519.KeyAgreement.PrivateKey()
+        let responder = Curve25519.KeyAgreement.PrivateKey()
+        let psk = SymmetricKey(size: .bits256)
+        let wrongPSK = SymmetricKey(size: .bits256)
+
+        // Tier 1: Noise_IKpsk2 succeeds with matching PSK and 0 extra wire bytes vs classical.
+        let pskStart = try NoiseIK.Initiator.start(
+            staticKey: initiator,
+            responderStatic: responder.publicKey,
+            payload: Data("hi-psk".utf8),
+            suite: .ik25519Psk2,
+            psk: psk
+        )
+        let classicalStart = try NoiseIK.Initiator.start(
+            staticKey: initiator,
+            responderStatic: responder.publicKey,
+            payload: Data("hi-psk".utf8),
+            suite: .ik25519
+        )
+        XCTAssertEqual(pskStart.message.count, classicalStart.message.count)
+        let pskResp = try NoiseIK.Responder.receive(
+            staticKey: responder,
+            message: pskStart.message,
+            expectedInitiator: initiator.publicKey,
+            suite: .ik25519Psk2,
+            psk: psk
+        )
+        let (respKeys, msg2) = try pskResp.respond(payload: Data("ok-psk".utf8))
+        let (initKeys, respPayload) = try pskStart.receive(msg2)
+        XCTAssertEqual(initKeys, respKeys)
+        XCTAssertEqual(respPayload, Data("ok-psk".utf8))
+
+        // PSK mismatch fails closed.
+        let badStart = try NoiseIK.Initiator.start(
+            staticKey: initiator,
+            responderStatic: responder.publicKey,
+            suite: .ik25519Psk2,
+            psk: psk
+        )
+        let badResp = try NoiseIK.Responder.receive(
+            staticKey: responder,
+            message: badStart.message,
+            expectedInitiator: initiator.publicKey,
+            suite: .ik25519Psk2,
+            psk: wrongPSK
+        )
+        let (_, badMsg2) = try badResp.respond()
+        XCTAssertThrowsError(try badStart.receive(badMsg2)) {
+            XCTAssertEqual($0 as? NoiseIK.HandshakeError, .decryptFailed)
+        }
+
+        // Tier 2: Hybrid X25519 + ML-KEM-768 on macOS 26+ / iOS 26+.
+        if NoiseSuite.supportsMLKEM768 {
+            let pqStart = try NoiseIK.Initiator.start(
+                staticKey: initiator,
+                responderStatic: responder.publicKey,
+                payload: Data("hi-pq".utf8),
+                suite: .ik25519MLKEM768,
+                psk: psk
+            )
+            let pqResp = try NoiseIK.Responder.receive(
+                staticKey: responder,
+                message: pqStart.message,
+                expectedInitiator: initiator.publicKey,
+                suite: .ik25519MLKEM768,
+                psk: psk
+            )
+            let (pqRespKeys, pqMsg2) = try pqResp.respond(payload: Data("ok-pq".utf8))
+            let (pqInitKeys, pqPayload) = try pqStart.receive(pqMsg2)
+            XCTAssertEqual(pqInitKeys, pqRespKeys)
+            XCTAssertEqual(pqPayload, Data("ok-pq".utf8))
+        }
+
+        // Versioned v2:<alg>:<base64> key records alongside strict v1 pins.
+        let v2X25519 = VersionedPublicKeyRecord.encodeV2(x25519: responder.publicKey)
+        XCTAssertEqual(
+            DeviceIdentity.parsePeerPublicKey(v2X25519)?.rawRepresentation,
+            responder.publicKey.rawRepresentation
+        )
+        XCTAssertEqual(SecurePairingStore.peerKeyUpdate(for: "  \(v2X25519)\n"), .save(v2X25519))
+        XCTAssertEqual(SecurePairingStore.peerKeyUpdate(for: "v2:unknown:\(responder.publicKey.rawRepresentation.base64EncodedString())"), .rejectInvalid)
+        XCTAssertEqual(SecurePairingStore.peerKeyUpdate(for: "\(v2X25519)="), .rejectInvalid)
     }
 
     func testNonceXorIsUniquePerCounter() {

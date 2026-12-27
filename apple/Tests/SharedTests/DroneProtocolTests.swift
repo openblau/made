@@ -576,6 +576,108 @@ final class DroneProtocolTests: XCTestCase {
         }
     }
 
+    func testDroneHelloSecurityValidationAndRequirePostQuantumAntiDowngrade() throws {
+        // Unnegotiated hello must not carry negotiated KEX / postQuantum fields.
+        XCTAssertThrowsError(try DroneHello(negotiatedKex: "x25519+mlkem768").validate())
+        XCTAssertThrowsError(try DroneHello(postQuantum: true).validate())
+        // Inconsistent KEX / postQuantum combination must fail closed.
+        XCTAssertThrowsError(try DroneHello(
+            selectedVersion: 1,
+            negotiatedKex: "x25519",
+            postQuantum: true
+        ).validate())
+        XCTAssertThrowsError(try DroneHello(
+            selectedVersion: 1,
+            negotiatedKex: "x25519+mlkem768",
+            postQuantum: false
+        ).validate())
+        XCTAssertNoThrow(try DroneHello(
+            selectedVersion: 1,
+            negotiatedKex: "x25519+mlkem768",
+            postQuantum: true
+        ).validate())
+
+        let workerKey = Curve25519.KeyAgreement.PrivateKey()
+        let controllerKey = Curve25519.KeyAgreement.PrivateKey()
+
+        // Classical v1 handshake succeeds when requirePostQuantum is false, and fails when true.
+        let v1Start = try DroneHandshake.start(
+            localKey: controllerKey,
+            pinnedWorkerKey: workerKey.publicKey,
+            suite: .ik25519
+        )
+        XCTAssertFalse(NoiseSuiteWire.isPrefixed(v1Start.message))
+        XCTAssertThrowsError(try DroneHandshake.accept(
+            localKey: workerKey,
+            pinnedControllerKey: controllerKey.publicKey,
+            message: v1Start.message,
+            requirePostQuantum: true
+        )) { XCTAssertEqual($0 as? NoiseIK.HandshakeError, .postQuantumRequired) }
+
+        let v1Accepted = try DroneHandshake.accept(
+            localKey: workerKey,
+            pinnedControllerKey: controllerKey.publicKey,
+            message: v1Start.message,
+            requirePostQuantum: false
+        )
+        let v1Received = try v1Start.receive(v1Accepted.response)
+        XCTAssertEqual(v1Received.peerHello.negotiatedKex, "x25519")
+        XCTAssertEqual(v1Received.peerHello.postQuantum, false)
+
+        // In-band rekey + hard cap fail-closed on DroneSecureChannel.
+        let psk = SymmetricKey(size: .bits256)
+        let tightPolicy = TransportRekeyPolicy(
+            softMaxAgeSeconds: 120,
+            softMaxPackets: 2,
+            softMaxBytes: 1 << 20,
+            hardMaxPacketsPerEpoch: 4,
+            hardMaxSessionPackets: 6
+        )
+        let pskStart = try DroneHandshake.start(
+            localKey: controllerKey,
+            pinnedWorkerKey: workerKey.publicKey,
+            hello: DroneHello(capabilities: DroneProtocol.supportedCapabilities),
+            suite: .ik25519Psk2,
+            psk: psk,
+            rekeyPolicy: tightPolicy
+        )
+        let pskAccepted = try DroneHandshake.accept(
+            localKey: workerKey,
+            pinnedControllerKey: controllerKey.publicKey,
+            message: pskStart.message,
+            hello: DroneHello(capabilities: DroneProtocol.supportedCapabilities),
+            psk: psk,
+            requirePostQuantum: true,
+            rekeyPolicy: tightPolicy
+        )
+        var (clientChannel, pskHello) = try pskStart.receive(pskAccepted.response)
+        var workerChannel = pskAccepted.channel
+        XCTAssertEqual(pskHello.negotiatedKex, "x25519-psk2")
+        XCTAssertEqual(pskHello.postQuantum, true)
+        XCTAssertTrue(clientChannel.usesPacketV2)
+
+        for seq in 0..<6 {
+            let env = DroneEnvelope(
+                kind: .output,
+                sessionID: DroneSessionID(),
+                body: .output(DroneOutputBody(
+                    sequence: UInt64(seq),
+                    offset: UInt64(seq),
+                    data: Data("msg-\(seq)".utf8),
+                    isFinal: false
+                ))
+            )
+            let packet = try clientChannel.seal(env, now: 100)
+            XCTAssertEqual(try workerChannel.open(packet, now: 100), env)
+        }
+        XCTAssertGreaterThanOrEqual(clientChannel.sendEpoch, 2)
+        XCTAssertEqual(workerChannel.receiveEpoch, clientChannel.sendEpoch)
+        // 7th packet exceeds hardMaxSessionPackets (6) -> fail closed!
+        XCTAssertThrowsError(try clientChannel.seal(DroneEnvelope(kind: .heartbeat), now: 100)) {
+            XCTAssertEqual($0 as? DroneProtocolError, .rejectedRecord)
+        }
+    }
+
     private func makeCreate(idempotencyKey: String) -> DroneEnvelope {
         DroneEnvelope(
             kind: .create,

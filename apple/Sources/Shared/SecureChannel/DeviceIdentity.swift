@@ -181,22 +181,27 @@ enum DeviceIdentity {
         try? SecurePairingStore().loadPairedPeerPublicKey()
     }
 
-    /// Normalize a stored pin: `nil` unless it trims to a valid X25519 key.
+    /// Normalize a stored pin: `nil` unless it trims to a valid canonical v1
+    /// X25519 key or a versioned `v2:<alg>:<base64>` peer key record.
     static func pairedPeerPublicKey(_ stored: String?) -> String? {
         guard let trimmed = stored?.trimmingCharacters(in: .whitespacesAndNewlines),
-              parsePeerPublicKey(trimmed) != nil else { return nil }
+              parseVersionedPeerPublicKey(trimmed) != nil else { return nil }
         return trimmed
     }
 
-    /// Parse a peer's shared base64 public key back into a CryptoKit key, or
-    /// `nil` if the string isn't a valid 32-byte X25519 key.
+    /// Parse a peer's shared public key record into a versioned descriptor
+    /// supporting both canonical v1 32-byte X25519 base64 and `v2:<alg>:<base64>`.
+    static func parseVersionedPeerPublicKey(
+        _ raw: String,
+        requireCanonicalBase64: Bool = false
+    ) -> VersionedPublicKeyRecord? {
+        VersionedPublicKeyRecord.parse(raw, requireCanonicalBase64: requireCanonicalBase64)
+    }
+
+    /// Parse a peer's shared base64 public key (either canonical v1 32-byte
+    /// X25519 base64 or `v2:<alg>:<base64>`) into a CryptoKit X25519 public key.
     static func parsePeerPublicKey(_ base64: String) -> Curve25519.KeyAgreement.PublicKey? {
-        let trimmed = base64.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let data = Data(base64Encoded: trimmed),
-              data.count == NoiseIK.keyLength,
-              let key = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: data)
-        else { return nil }
-        return key
+        VersionedPublicKeyRecord.parse(base64)?.x25519PublicKey
     }
 
     // MARK: - Keychain

@@ -44,11 +44,15 @@ struct DroneHandshakeStrikeRegister: Sendable {
         indexByKey.reserveCapacity(min(capacity, 256))
     }
 
-    /// Extracts the clear 32-byte `e_I` prefix from a Noise IK `msg1` record.
+    /// Extracts the clear 32-byte `e_I` prefix from either a legacy raw Noise IK
+    /// `msg1` or a `BLAUDRONEPQ1`-prefixed v2/hybrid `msg1` record.
     static func initiatorEphemeralKey(fromHandshakeRecord record: Data) -> Data? {
-        guard record.count >= minimumMsg1Bytes else { return nil }
-        let start = record.startIndex
-        return Data(record[start ..< (start + NoiseIK.keyLength)])
+        guard let unwrapped = try? NoiseSuiteWire.unwrap(record) else { return nil }
+        let payload = unwrapped.payload
+        let extraHybridBytes = unwrapped.suite.isHybridMLKEM ? EphemeralMLKEM768.encapsulationKeyLength : 0
+        guard payload.count >= minimumMsg1Bytes + extraHybridBytes else { return nil }
+        let start = payload.startIndex
+        return Data(payload[start ..< (start + NoiseIK.keyLength)])
     }
 
     /// Returns `true` if `ephemeralKey` is currently recorded and unexpired.
@@ -609,65 +613,65 @@ extension DroneLANTransport {
             if state.isReadyIO {
                 switch state.streamDecoder.nextRecord(maxFrameLength: DroneLimits.maxFrameBytes) {
                 case .success(let record?):
-                    do {
-                        guard let envelope = try state.channel?.open(record),
-                              let peerID = state.readyPeerID
-                        else {
-                            abortFromIOQueue(state, failure: .authentication)
-                            return
-                        }
-                        let now = ContinuousClock.now
-                        state.keepaliveTracker.markInboundFrame(at: now)
-                        if envelope.defaultPriority == .interactive {
-                            let uptime = ProcessInfo.processInfo.systemUptime
-                            state.sendScheduler.noteInteractiveActivity(at: uptime)
-                            state.setRecommendedBulkChunkBytes(
-                                state.sendScheduler.recommendedBulkChunkBytes(at: uptime)
-                            )
-                        }
-                        if envelope.kind == .heartbeat, case .keepalive(let keepalive) = envelope.body {
-                            if let pingID = keepalive.pingID {
-                                let pong = DroneEnvelope(
-                                    kind: .heartbeat,
-                                    body: .keepalive(.pong(echoID: pingID, echoSentAtMicros: keepalive.sentAtMicros))
-                                )
-                                sendEnvelopeOnIOQueue(pong, priority: .criticalControl, state: state)
-                            }
-                            if let echoID = keepalive.echoID {
-                                if let sample = state.keepaliveTracker.rttTracker.recordEchoReceived(echoID: echoID, at: now) {
-                                    let uptime = ProcessInfo.processInfo.systemUptime
-                                    state.sendScheduler.updateLinkMetrics(
-                                        rttSeconds: sample.lastRTTMs / 1_000.0,
-                                        throughputBytesPerSec: nil
-                                    )
-                                    state.setRecommendedBulkChunkBytes(
-                                        state.sendScheduler.recommendedBulkChunkBytes(at: uptime)
-                                    )
-                                    state.bulkBackpressure.update(
-                                        outstandingBulkBytes: state.sendScheduler.outstandingBulkBytes,
-                                        sendWindowBytes: state.sendScheduler.sendWindowBytes
-                                    )
-                                    onRTTUpdate?(state.id, peerID, sample)
-                                }
-                                resolveLivenessProbesOnIOQueue(state, matchedEchoID: echoID)
-                            } else {
-                                resolveLivenessProbesOnIOQueue(state, matchedEchoID: nil)
-                            }
-                            if keepalive.closing == true, !state.isClosing() {
-                                emit(.envelope(id: state.id, peerID: peerID, envelope: envelope))
-                            }
-                        } else {
-                            resolveLivenessProbesOnIOQueue(state, matchedEchoID: nil)
-                            if !state.isClosing() {
-                                emit(.envelope(id: state.id, peerID: peerID, envelope: envelope))
-                            }
-                        }
-                    } catch let failure as DroneTransportFailure {
+                    let envelope: DroneEnvelope
+                    switch openInboundRecordOnIOQueue(record, state: state, connection: connection) {
+                    case .success(let decoded?):
+                        envelope = decoded
+                    case .success(nil):
+                        continue
+                    case .failure(let failure):
                         abortFromIOQueue(state, failure: failure)
                         return
-                    } catch {
-                        abortFromIOQueue(state, failure: .protocolViolation)
+                    }
+                    guard let peerID = state.readyPeerID else {
+                        abortFromIOQueue(state, failure: .authentication)
                         return
+                    }
+                    let now = ContinuousClock.now
+                    state.keepaliveTracker.markInboundFrame(at: now)
+                    if envelope.defaultPriority == .interactive {
+                        let uptime = ProcessInfo.processInfo.systemUptime
+                        state.sendScheduler.noteInteractiveActivity(at: uptime)
+                        state.setRecommendedBulkChunkBytes(
+                            state.sendScheduler.recommendedBulkChunkBytes(at: uptime)
+                        )
+                    }
+                    if envelope.kind == .heartbeat, case .keepalive(let keepalive) = envelope.body {
+                        if let pingID = keepalive.pingID {
+                            let pong = DroneEnvelope(
+                                kind: .heartbeat,
+                                body: .keepalive(.pong(echoID: pingID, echoSentAtMicros: keepalive.sentAtMicros))
+                            )
+                            sendEnvelopeOnIOQueue(pong, priority: .criticalControl, state: state)
+                        }
+                        if let echoID = keepalive.echoID {
+                            if let sample = state.keepaliveTracker.rttTracker.recordEchoReceived(echoID: echoID, at: now) {
+                                let uptime = ProcessInfo.processInfo.systemUptime
+                                state.sendScheduler.updateLinkMetrics(
+                                    rttSeconds: sample.lastRTTMs / 1_000.0,
+                                    throughputBytesPerSec: nil
+                                )
+                                state.setRecommendedBulkChunkBytes(
+                                    state.sendScheduler.recommendedBulkChunkBytes(at: uptime)
+                                )
+                                state.bulkBackpressure.update(
+                                    outstandingBulkBytes: state.sendScheduler.outstandingBulkBytes,
+                                    sendWindowBytes: state.sendScheduler.sendWindowBytes
+                                )
+                                onRTTUpdate?(state.id, peerID, sample)
+                            }
+                            resolveLivenessProbesOnIOQueue(state, matchedEchoID: echoID)
+                        } else {
+                            resolveLivenessProbesOnIOQueue(state, matchedEchoID: nil)
+                        }
+                        if keepalive.closing == true, !state.isClosing() {
+                            emit(.envelope(id: state.id, peerID: peerID, envelope: envelope))
+                        }
+                    } else {
+                        resolveLivenessProbesOnIOQueue(state, matchedEchoID: nil)
+                        if !state.isClosing() {
+                            emit(.envelope(id: state.id, peerID: peerID, envelope: envelope))
+                        }
                     }
                 case .success(nil):
                     if closeOnError || state.receivedEOFOnIOQueue {
@@ -754,8 +758,11 @@ extension DroneLANTransport {
               state.isReadyIO,
               state.ioConnection === connection,
               let item = state.sendScheduler.dequeueNextReadyToSend(now: now) {
+            guard sendKeyUpdateIfNeededOnIOQueue(state, connection: connection, now: now) else {
+                return
+            }
             do {
-                guard let framed = try state.channel?.sealFramed(item.envelope) else {
+                guard let framed = try state.channel?.sealFramed(item.envelope, now: now) else {
                     throw DroneProtocolError.unauthorized
                 }
                 let framedBytes = framed.count
@@ -834,6 +841,11 @@ extension DroneLANTransport {
         )
         timer.setEventHandler { [weak self, weak state] in
             guard let self, let state, !state.ioClosed, !state.isClosing() else { return }
+            if let connection = state.ioConnection {
+                guard self.sendKeyUpdateIfNeededOnIOQueue(state, connection: connection) else {
+                    return
+                }
+            }
             let statusProvider = self.currentMachineStatusProvider()
             let action = state.keepaliveTracker.evaluateTick(
                 now: .now,

@@ -386,6 +386,122 @@ struct DroneWorkerHealthSnapshot: Codable, Equatable, Sendable {
     let storageHealthy: Bool
 }
 
+/// Per-controller cryptographic transport summary exposed by `drone controllers`,
+/// `drone status`, and `drone doctor` (no secrets or keys).
+struct DroneControlControllerSession: Codable, Equatable, Sendable {
+    let controllerID: UUID
+    let kex: String
+    let postQuantum: Bool
+    let usesPreSharedKey: Bool?
+    let rekeyEpoch: UInt64?
+
+    private enum CodingKeys: String, CodingKey {
+        case controllerID = "controller_id"
+        case kex
+        case postQuantum = "post_quantum"
+        case usesPreSharedKey = "uses_psk"
+        case rekeyEpoch = "rekey_epoch"
+    }
+
+    init(
+        controllerID: UUID,
+        kex: String,
+        postQuantum: Bool,
+        usesPreSharedKey: Bool? = nil,
+        rekeyEpoch: UInt64? = nil
+    ) {
+        self.controllerID = controllerID
+        self.kex = kex
+        self.postQuantum = postQuantum
+        self.usesPreSharedKey = usesPreSharedKey
+        self.rekeyEpoch = rekeyEpoch
+    }
+}
+
+/// Transport PQC & KEX posture reported over the local owner control socket.
+struct DroneControlSecurityStatus: Codable, Equatable, Sendable {
+    let mlkem768Available: Bool
+    let requirePostQuantum: Bool
+    let negotiatedKex: String?
+    let postQuantumActive: Bool?
+    let activeSessions: [DroneControlControllerSession]?
+
+    private enum CodingKeys: String, CodingKey {
+        case mlkem768Available = "mlkem768_available"
+        case requirePostQuantum = "require_post_quantum"
+        case negotiatedKex = "negotiated_kex"
+        case postQuantumActive = "post_quantum_active"
+        case activeSessions = "active_sessions"
+    }
+
+    init(
+        mlkem768Available: Bool,
+        requirePostQuantum: Bool,
+        negotiatedKex: String? = nil,
+        postQuantumActive: Bool? = nil,
+        activeSessions: [DroneControlControllerSession]? = nil
+    ) {
+        self.mlkem768Available = mlkem768Available
+        self.requirePostQuantum = requirePostQuantum
+        self.negotiatedKex = negotiatedKex
+        self.postQuantumActive = postQuantumActive
+        self.activeSessions = activeSessions
+    }
+
+    static func hostBaseline(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> DroneControlSecurityStatus {
+        let mlkemAvailable: Bool
+        if #available(macOS 26, iOS 26, *) {
+            mlkemAvailable = true
+        } else {
+            mlkemAvailable = false
+        }
+        let rawRequire = (environment["BLAU_DRONE_REQUIRE_PQC"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        let required = rawRequire == "1" || rawRequire == "true" || rawRequire == "yes"
+        return DroneControlSecurityStatus(
+            mlkem768Available: mlkemAvailable,
+            requirePostQuantum: required
+        )
+    }
+
+    var renderedStatusLines: [String] {
+        let kexValue = negotiatedKex ?? (mlkem768Available ? "x25519+mlkem768" : "x25519-psk2")
+        let pqcState: String
+        if let postQuantumActive {
+            pqcState = postQuantumActive ? "active" : "classical"
+        } else {
+            pqcState = mlkem768Available ? "ready" : "psk_only"
+        }
+        return [
+            "kex=\(kexValue)",
+            "pqc=\(pqcState)",
+            "pqc_policy=\(requirePostQuantum ? "required" : "preferred")",
+            "pqc_mlkem768=\(mlkem768Available ? "available" : "unavailable")",
+        ]
+    }
+
+    var renderedDoctorLine: String {
+        if let postQuantumActive {
+            return "pqc_transport=\(postQuantumActive ? "ok" : "classical_only")"
+        }
+        return "pqc_transport=\(mlkem768Available ? "ok" : "psk_only")"
+    }
+
+    func renderedControllerLine(for controllerID: UUID) -> String {
+        guard let session = activeSessions?.first(where: { $0.controllerID == controllerID }) else {
+            return controllerID.uuidString
+        }
+        let pqcTag = session.postQuantum ? "on" : "off"
+        if let epoch = session.rekeyEpoch {
+            return "\(controllerID.uuidString) kex=\(session.kex) pqc=\(pqcTag) epoch=\(epoch)"
+        }
+        return "\(controllerID.uuidString) kex=\(session.kex) pqc=\(pqcTag)"
+    }
+}
+
 /// Local counters only. No terminal contents, commands or arguments leave the engines.
 struct DroneActivitySummary: Codable, Equatable, Sendable {
     let runningJobs: Int
@@ -417,6 +533,7 @@ struct DroneControlResponse: Codable, Equatable, Sendable {
     var secretReferences: [DroneSecretReferenceMetadata]?
     var revokedSecretCount: Int?
     var listeningPort: UInt16?
+    var security: DroneControlSecurityStatus?
 
     init(paths: DronePaths, workerHealth: DroneWorkerHealthSnapshot? = nil) {
         version = DroneVersion.control

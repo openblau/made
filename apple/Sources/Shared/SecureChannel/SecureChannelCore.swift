@@ -67,7 +67,11 @@ final class SecureChannelCore {
         identityChanges: DeviceIdentity.ChangeSource?,
         localPort: UInt16 = SecureChannelCore.randomEphemeralPort(),
         socketReadinessTimeout: Duration = .seconds(8),
-        handshakeSchedule: HandshakeRetrySchedule = HandshakeRetrySchedule()
+        handshakeSchedule: HandshakeRetrySchedule = HandshakeRetrySchedule(),
+        suite: NoiseSuite = .ik25519,
+        psk: SymmetricKey? = nil,
+        usesPacketV2: Bool = false,
+        rekeyPolicy: TransportRekeyPolicy = .default
     ) {
         self.role = role
         self.staticKey = staticKey
@@ -80,7 +84,11 @@ final class SecureChannelCore {
             peerStatic: peerStatic,
             localPort: localPort,
             socketReadinessTimeout: socketReadinessTimeout,
-            handshakeSchedule: handshakeSchedule
+            handshakeSchedule: handshakeSchedule,
+            suite: suite,
+            psk: psk,
+            usesPacketV2: usesPacketV2,
+            rekeyPolicy: rekeyPolicy
         ) { [weak self] event in
             Task { @MainActor [weak self] in
                 self?.apply(event)

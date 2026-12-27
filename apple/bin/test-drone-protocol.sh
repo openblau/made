@@ -23,14 +23,17 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Shared/DroneBenchmarkCache.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneFleetScheduler.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneSecureChannel.swift" \
+  "$APPLE_ROOT/Sources/Shared/DronePostQuantum.swift" \
   "$APPLE_ROOT/Sources/Shared/DronePairing.swift" \
   "$APPLE_ROOT/Sources/Shared/PeerSyncAuthentication.swift" \
   "$APPLE_ROOT/Sources/Shared/SecureChannel/CryptoCore.swift" \
   "$APPLE_ROOT/Sources/Shared/SecureChannel/DeviceIdentity.swift" \
   "$APPLE_ROOT/Sources/Shared/SecureChannel/NoiseIKHandshake.swift" \
   "$APPLE_ROOT/Sources/Shared/SecureChannel/PacketCodec.swift" \
+  "$APPLE_ROOT/Sources/Shared/SecureChannel/PostQuantumSuite.swift" \
   "$APPLE_ROOT/Sources/Shared/SecureChannel/ReplayWindow.swift" \
   "$APPLE_ROOT/Sources/Shared/SecureChannel/SecurePairingStore.swift" \
+  "$APPLE_ROOT/Sources/Shared/SecureChannel/TransportRekey.swift" \
   "$APPLE_ROOT/Tests/DroneProtocolProof/LoopbackSocket.swift" \
   "$APPLE_ROOT/Tests/DroneProtocolProof/ProofPairing.swift" \
   "$APPLE_ROOT/Tests/DroneProtocolProof/ProofServer.swift" \

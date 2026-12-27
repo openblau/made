@@ -28,6 +28,10 @@ final class SecureChannelEngine: @unchecked Sendable {
     private let localPort: UInt16
     private let socketReadinessTimeout: Duration
     private let handshakeSchedule: HandshakeRetrySchedule
+    private let suite: NoiseSuite
+    private let psk: SymmetricKey?
+    private let usesPacketV2: Bool
+    private let rekeyPolicy: TransportRekeyPolicy
     private let queue = DispatchQueue(label: "app.blau.secure-channel.engine", qos: .userInitiated)
     private let onEvent: @Sendable (Event) -> Void
 
@@ -45,11 +49,8 @@ final class SecureChannelEngine: @unchecked Sendable {
     private var handshakeDeadlineInstant: ContinuousClock.Instant?
     private var handshakeResponseCache = HandshakeResponseCache()
     private var transportKeys: TransportKeys?
-    private var sendBaseNonce: PacketCodec.BaseNonce?
-    private var receiveBaseNonce: PacketCodec.BaseNonce?
+    private var rekeyState: TransportRekeyState?
 
-    private var sendCounter: UInt64 = 0
-    private var replay = ReplayWindow(mode: .monotonicAEAD)
     private var messenger = ReliableMessenger()
     private var ackTracker = AckTracker()
     private var retransmitTimer: DispatchSourceTimer?
@@ -71,6 +72,10 @@ final class SecureChannelEngine: @unchecked Sendable {
         localPort: UInt16,
         socketReadinessTimeout: Duration,
         handshakeSchedule: HandshakeRetrySchedule,
+        suite: NoiseSuite = .ik25519,
+        psk: SymmetricKey? = nil,
+        usesPacketV2: Bool = false,
+        rekeyPolicy: TransportRekeyPolicy = .default,
         onEvent: @escaping @Sendable (Event) -> Void
     ) {
         self.role = role
@@ -81,6 +86,10 @@ final class SecureChannelEngine: @unchecked Sendable {
         self.localPort = localPort
         self.socketReadinessTimeout = socketReadinessTimeout
         self.handshakeSchedule = handshakeSchedule
+        self.suite = suite
+        self.psk = psk
+        self.usesPacketV2 = usesPacketV2 || suite != .ik25519
+        self.rekeyPolicy = rekeyPolicy
         self.onEvent = onEvent
     }
 
@@ -367,7 +376,9 @@ final class SecureChannelEngine: @unchecked Sendable {
     private func startInitiatorHandshakeLocked() throws {
         let started = try NoiseIK.Initiator.start(
             staticKey: staticKey,
-            responderStatic: peerStatic
+            responderStatic: peerStatic,
+            suite: suite,
+            psk: psk
         )
         initiatorHandshake = consume started.state
         emit(.log("→ handshake msg1 (\(started.message.count) bytes)"))
@@ -471,7 +482,9 @@ final class SecureChannelEngine: @unchecked Sendable {
             let responder = try NoiseIK.Responder.receive(
                 staticKey: staticKey,
                 message: body,
-                expectedInitiator: peerStatic
+                expectedInitiator: peerStatic,
+                suite: suite,
+                psk: psk
             )
             let (keys, message) = try responder.respond()
             var packet = PacketCodec.encodeHeader(type: .handshake, counter: 0)
@@ -494,8 +507,23 @@ final class SecureChannelEngine: @unchecked Sendable {
 
     private func installTransportKeysLocked(_ keys: TransportKeys) {
         transportKeys = keys
-        sendBaseNonce = PacketCodec.BaseNonce(role.sendKey(from: keys).nonce)
-        receiveBaseNonce = PacketCodec.BaseNonce(role.receiveKey(from: keys).nonce)
+        let sendDir: TransportDirection = role == .initiator ? .initiatorToResponder : .responderToInitiator
+        let recvDir: TransportDirection = role == .initiator ? .responderToInitiator : .initiatorToResponder
+        let send = role.sendKey(from: keys)
+        let receive = role.receiveKey(from: keys)
+        rekeyState = TransportRekeyState(
+            sendKey: send.key,
+            sendBaseNonce: PacketCodec.BaseNonce(send.nonce),
+            receiveKey: receive.key,
+            receiveBaseNonce: PacketCodec.BaseNonce(receive.nonce),
+            sendDirection: sendDir,
+            receiveDirection: recvDir,
+            usesPacketV2: usesPacketV2,
+            suiteBits: usesPacketV2 ? suite.rawValue : 0,
+            replayWindowSize: ReplayWindow.defaultSize,
+            policy: rekeyPolicy,
+            now: nowSeconds
+        )
     }
 
     // MARK: - Inbound / Outbound Data Plane
@@ -506,28 +534,24 @@ final class SecureChannelEngine: @unchecked Sendable {
 
         switch header.type {
         case .handshake:
-            handleHandshakeLocked(data[(data.startIndex + PacketCodec.headerLength)...])
-        case .reliableControl, .ack, .bestEffortBlob:
+            handleHandshakeLocked(data[(data.startIndex + header.headerLength)...])
+        case .reliableControl, .ack, .bestEffortBlob, .keyUpdate:
             guard stateMachine.state.isConnected,
                   let keys = transportKeys,
-                  let receiveBaseNonce
+                  rekeyState != nil
             else { return }
-            guard replay.canAccept(header.counter) else {
+            let opened: TransportRekeyState.OpenedPacket
+            do {
+                opened = try rekeyState!.openPacket(
+                    data,
+                    now: nowSeconds,
+                    allowCrossVersionV1: true
+                )
+            } catch TransportRekeyError.replayedPacket {
                 emit(.log("Dropped replayed packet (counter \(header.counter))."))
                 return
-            }
-            let receiveKey = role.receiveKey(from: keys).key
-            guard let plaintext = try? PacketCodec.openParsed(
-                data,
-                counter: header.counter,
-                key: receiveKey,
-                baseNonce: receiveBaseNonce
-            ) else {
+            } catch {
                 emit(.log("Dropped undecryptable packet."))
-                return
-            }
-            guard replay.accept(header.counter) else {
-                emit(.log("Dropped replayed packet (counter \(header.counter))."))
                 return
             }
             // First authenticated transport packet proves the peer received msg2;
@@ -535,7 +559,17 @@ final class SecureChannelEngine: @unchecked Sendable {
             if !handshakeResponseCache.isEmpty {
                 handshakeResponseCache.reset()
             }
-            dispatchLocked(type: header.type, plaintext: plaintext, keys: keys)
+            if opened.type == .keyUpdate {
+                emit(.log("↻ peer rotated transport keys (epoch \(opened.epoch))."))
+                if opened.reciprocalRekeyNeeded {
+                    sendKeyUpdateLocked()
+                }
+                return
+            }
+            if opened.reciprocalRekeyNeeded {
+                sendKeyUpdateLocked()
+            }
+            dispatchLocked(type: opened.type, plaintext: opened.plaintext, keys: keys)
         }
     }
 
@@ -565,9 +599,20 @@ final class SecureChannelEngine: @unchecked Sendable {
             }
         case .bestEffortBlob:
             emit(.log("← best-effort blob (\(plaintext.count) bytes)"))
-        case .handshake:
+        case .handshake, .keyUpdate:
             break
         }
+    }
+
+    private func sendKeyUpdateLocked() {
+        guard rekeyState?.usesPacketV2 == true else { return }
+        do {
+            if let packet = try rekeyState?.sealKeyUpdatePacket(now: nowSeconds) {
+                sendRawLocked(packet)
+            }
+        } catch TransportRekeyError.hardLimitExhausted {
+            failLocked("Transport packet counter exhausted; reconnect to rekey.")
+        } catch {}
     }
 
     private func transmitLocked(
@@ -575,20 +620,20 @@ final class SecureChannelEngine: @unchecked Sendable {
         plaintext: Data,
         keys: TransportKeys
     ) {
-        guard let sendBaseNonce else { return }
-        guard let counter = Self.nextSendCounter(&sendCounter) else {
-            failLocked("Transport packet counter exhausted; reconnect to rekey.")
-            return
+        _ = keys
+        guard rekeyState != nil else { return }
+        let now = nowSeconds
+        if rekeyState?.shouldSoftRekey(now: now) == true {
+            sendKeyUpdateLocked()
+            guard rekeyState != nil else { return }
         }
-        let sendKey = role.sendKey(from: keys).key
-        guard let packet = try? PacketCodec.seal(
-            type: type,
-            counter: counter,
-            plaintext: plaintext,
-            key: sendKey,
-            baseNonce: sendBaseNonce
-        ) else { return }
-        sendRawLocked(packet)
+        do {
+            if let packet = try rekeyState?.sealPacket(type: type, plaintext: plaintext, now: now) {
+                sendRawLocked(packet)
+            }
+        } catch TransportRekeyError.hardLimitExhausted {
+            failLocked("Transport packet counter exhausted; reconnect to rekey.")
+        } catch {}
     }
 
     private func sendAckLocked(msgID: UInt64, keys: TransportKeys) {
@@ -689,10 +734,7 @@ final class SecureChannelEngine: @unchecked Sendable {
         handshakePacket = nil
         handshakeResponseCache.reset()
         transportKeys = nil
-        sendBaseNonce = nil
-        receiveBaseNonce = nil
-        sendCounter = 0
-        replay.reset()
+        rekeyState = nil
         messenger = ReliableMessenger()
         ackTracker = AckTracker()
     }

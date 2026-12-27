@@ -377,6 +377,47 @@ actor DroneWorkerService {
 
     func connectedControllerIDs() -> [UUID] { Array(Set(pairings.values)).sorted { $0.uuidString < $1.uuidString } }
     func pairingProgress() -> [UUID: DronePairingProgress] { approvals.approved.mapValues(\.progress) }
+
+    func securityStatus() -> DroneControlSecurityStatus {
+        let snapshots = transport.activeSecuritySnapshots()
+        var byController: [UUID: DroneControlControllerSession] = [:]
+        for (connectionID, controllerID) in pairings {
+            guard let snapshot = snapshots[connectionID] else { continue }
+            let candidate = DroneControlControllerSession(
+                controllerID: controllerID,
+                kex: snapshot.kex,
+                postQuantum: snapshot.postQuantum,
+                usesPreSharedKey: snapshot.usesPreSharedKey,
+                rekeyEpoch: snapshot.activeEpoch
+            )
+            if let existing = byController[controllerID] {
+                if (!existing.postQuantum && candidate.postQuantum)
+                    || (existing.rekeyEpoch ?? 0) < (candidate.rekeyEpoch ?? 0) {
+                    byController[controllerID] = candidate
+                }
+            } else {
+                byController[controllerID] = candidate
+            }
+        }
+        let sessions = byController.values.sorted { $0.controllerID.uuidString < $1.controllerID.uuidString }
+        let negotiatedKex: String?
+        let pqcActive: Bool?
+        if let first = sessions.first {
+            let distinctKex = Set(sessions.map(\.kex)).sorted()
+            negotiatedKex = distinctKex.count == 1 ? first.kex : distinctKex.joined(separator: ",")
+            pqcActive = sessions.allSatisfy(\.postQuantum)
+        } else {
+            negotiatedKex = nil
+            pqcActive = nil
+        }
+        return DroneControlSecurityStatus(
+            mlkem768Available: NoiseSuite.supportsMLKEM768,
+            requirePostQuantum: transport.postQuantumPolicy.requirePostQuantum,
+            negotiatedKex: negotiatedKex,
+            postQuantumActive: pqcActive,
+            activeSessions: sessions.isEmpty ? nil : sessions
+        )
+    }
     func machineStateSnapshot() -> DroneMachineStateSnapshot { machineGate.snapshot() }
     func benchmarkSummary() -> DroneControlBenchmarkSummary? { latestBenchmarkSummary }
 

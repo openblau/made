@@ -2,6 +2,87 @@ import CryptoKit
 import Darwin
 import Foundation
 
+/// Parsed peer public key record for `DroneSupport` (independent of `Sources/Shared`),
+/// supporting strict canonical v1 32-byte X25519 base64 pins alongside versioned
+/// algorithm-tagged key records (`v2:<alg>:<base64>`).
+struct DroneTrustedPublicKeyRecord: Equatable, Hashable, Sendable {
+    static let x25519Algorithm = "x25519"
+    static let x25519MLKEM768Algorithm = "x25519+mlkem768"
+    static let x25519ByteCount = 32
+    static let mlkem768PublicKeyByteCount = 1_184
+
+    let version: UInt8
+    let algorithm: String
+    let x25519PublicKeyData: Data
+    let mlkem768PublicKeyData: Data?
+    let canonicalString: String
+
+    static func parse(
+        _ raw: String,
+        requireCanonicalBase64: Bool = false
+    ) -> DroneTrustedPublicKeyRecord? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if trimmed.hasPrefix("v2:") {
+            let parts = trimmed.split(separator: ":", omittingEmptySubsequences: false)
+            guard parts.count == 3, parts[0] == "v2" else { return nil }
+            let alg = String(parts[1])
+            let base64Part = String(parts[2])
+            guard !base64Part.isEmpty, let decoded = Data(base64Encoded: base64Part) else { return nil }
+            let canonicalBase64 = decoded.base64EncodedString()
+            if requireCanonicalBase64 && canonicalBase64 != base64Part { return nil }
+            switch alg {
+            case x25519Algorithm:
+                guard decoded.count == x25519ByteCount,
+                      (try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: decoded)) != nil
+                else { return nil }
+                return DroneTrustedPublicKeyRecord(
+                    version: 2,
+                    algorithm: alg,
+                    x25519PublicKeyData: decoded,
+                    mlkem768PublicKeyData: nil,
+                    canonicalString: "v2:\(alg):\(canonicalBase64)"
+                )
+            case x25519MLKEM768Algorithm:
+                guard decoded.count == x25519ByteCount + mlkem768PublicKeyByteCount else { return nil }
+                let x25519Raw = Data(decoded.prefix(x25519ByteCount))
+                let mlkemRaw = Data(decoded.dropFirst(x25519ByteCount))
+                guard (try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: x25519Raw)) != nil else {
+                    return nil
+                }
+                if #available(macOS 26, iOS 26, *) {
+                    guard (try? MLKEM768.PublicKey(rawRepresentation: mlkemRaw)) != nil else {
+                        return nil
+                    }
+                }
+                return DroneTrustedPublicKeyRecord(
+                    version: 2,
+                    algorithm: alg,
+                    x25519PublicKeyData: x25519Raw,
+                    mlkem768PublicKeyData: mlkemRaw,
+                    canonicalString: "v2:\(alg):\(canonicalBase64)"
+                )
+            default:
+                return nil
+            }
+        }
+        guard !trimmed.contains(":"),
+              let decoded = Data(base64Encoded: trimmed),
+              decoded.count == x25519ByteCount,
+              (try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: decoded)) != nil
+        else { return nil }
+        let canonicalBase64 = decoded.base64EncodedString()
+        if requireCanonicalBase64 && canonicalBase64 != trimmed { return nil }
+        return DroneTrustedPublicKeyRecord(
+            version: 1,
+            algorithm: x25519Algorithm,
+            x25519PublicKeyData: decoded,
+            mlkem768PublicKeyData: nil,
+            canonicalString: canonicalBase64
+        )
+    }
+}
+
 struct DroneTrustedControllerRecord: Codable, Equatable, Sendable {
     let controllerID: UUID
     let publicKeyBase64: String
@@ -29,12 +110,24 @@ struct DroneTrustedControllerRecord: Codable, Equatable, Sendable {
         self.hostBindingHashBase64 = hostBindingHashBase64
     }
 
+    var parsedPublicKeyRecord: DroneTrustedPublicKeyRecord? {
+        DroneTrustedPublicKeyRecord.parse(publicKeyBase64, requireCanonicalBase64: true)
+    }
+
     var publicKeyData: Data? {
-        guard let raw = Data(base64Encoded: publicKeyBase64),
-              raw.count == 32,
-              (try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: raw)) != nil
-        else { return nil }
-        return raw
+        parsedPublicKeyRecord?.x25519PublicKeyData
+    }
+
+    var mlkem768PublicKeyData: Data? {
+        parsedPublicKeyRecord?.mlkem768PublicKeyData
+    }
+
+    var keyAlgorithm: String? {
+        parsedPublicKeyRecord?.algorithm
+    }
+
+    var keyFormatVersion: UInt8? {
+        parsedPublicKeyRecord?.version
     }
 
     var enrollmentKeyData: Data? {
@@ -223,13 +316,11 @@ enum DroneTrustedControllerParser {
         let rawUUID = String(trimmed[..<colon]).trimmingCharacters(in: .whitespacesAndNewlines)
         let rawKey = String(trimmed[trimmed.index(after: colon)...]).trimmingCharacters(in: .whitespacesAndNewlines)
         guard let controllerID = UUID(uuidString: rawUUID),
-              let keyData = Data(base64Encoded: rawKey),
-              keyData.count == 32,
-              (try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: keyData)) != nil
+              let parsedKey = DroneTrustedPublicKeyRecord.parse(rawKey, requireCanonicalBase64: true)
         else { throw DroneWorkerError.invalidArguments }
         let record = DroneTrustedControllerRecord(
             controllerID: controllerID,
-            publicKeyBase64: keyData.base64EncodedString(),
+            publicKeyBase64: parsedKey.canonicalString,
             permissions: permissions,
             enrollmentKeyBase64: nil
         )

@@ -247,18 +247,20 @@ struct SecurePairingStore {
         case rejectInvalid
     }
 
-    /// Pure decision for persisting user-entered peer-key text. Only the
-    /// canonical base64 of a 32-byte X25519 key is saved: Foundation's
-    /// decoder tolerates some non-canonical text (e.g. surplus `=` padding),
-    /// which would be a pin that never string-matches the peer's announced
-    /// key, so it is rejected rather than stored.
+    /// Pure decision for persisting user-entered peer-key text. Accepts either
+    /// strict canonical base64 of a 32-byte X25519 key (v1) or a canonical
+    /// versioned algorithm-tagged key record (`v2:<alg>:<base64>`). Rejects
+    /// non-canonical padding or malformed text so pins always match unambiguously.
     static func peerKeyUpdate(for input: String) -> PeerKeyUpdate {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .clear }
-        guard let key = DeviceIdentity.parsePeerPublicKey(trimmed),
-              key.rawRepresentation.base64EncodedString() == trimmed
+        guard let record = DeviceIdentity.parseVersionedPeerPublicKey(
+            trimmed,
+            requireCanonicalBase64: true
+        ),
+        record.canonicalString == trimmed
         else { return .rejectInvalid }
-        return .save(trimmed)
+        return .save(record.canonicalString)
     }
 
     /// Applies ``peerKeyUpdate(for:)``: writes only a valid key, deletes on an

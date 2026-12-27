@@ -36,23 +36,14 @@ enum DroneProtocol {
     static let toolsV1Capability = "tools.v1"
     static let toolsV2Capability = "tools.v2"
     static let sessionResumeCapability = DroneSessionResumeConstants.capability
-    static let muxCapability = "mux.v1"
-    static let flowCapability = "flow.v1"
+    static let muxCapability = "mux.v1"; static let flowCapability = "flow.v1"
     static let binaryV2Capability = "binary.v2"
+    static let rekeyCapability = "rekey.v1"; static let postQuantumCapability = "pqc.v1"
     static let supportedCapabilities: [String] = [
-        "terminal.v1",
-        "terminal.v2",
-        "tools.v1",
-        "tools.v2",
-        "binary.v1",
-        "binary.v2",
-        "mux.v1",
-        "flow.v1",
-        "fleet.v1",
-        "leases.v1",
-        "pipe.v1",
-        "pipe.v2",
-        DroneSessionResumeConstants.capability,
+        "terminal.v1", "terminal.v2", "tools.v1", "tools.v2",
+        "binary.v1", "binary.v2", "mux.v1", "flow.v1",
+        "fleet.v1", "leases.v1", "pipe.v1", "pipe.v2",
+        DroneSessionResumeConstants.capability, "rekey.v1", "pqc.v1",
     ]
 
     static func isWorkerAdvertisedCapability(_ capability: String) -> Bool {
@@ -137,20 +128,26 @@ enum DroneLimits {
 
 struct DroneHello: Codable, Equatable, Sendable {
     static let maxDisplayNameBytes = 80; static let maxMetadataFieldBytes = 128
+    static let validNegotiatedKexValues: Set<String> = [
+        "x25519", "x25519-psk2", "x25519+mlkem768", "x25519+mlkem768+psk2",
+    ]
     let supportedVersions: [UInt16]; let capabilities: [String]; let selectedVersion: UInt16?
     let displayName: String?; let hostName: String?; let hardwareModel: String?; let processor: String?
     let resumptionToken: String?; let sessionResumed: Bool?
+    let negotiatedKex: String?; let postQuantum: Bool?
 
     init(
         supportedVersions: [UInt16] = [DroneLimits.protocolVersion], capabilities: [String] = ["terminal.v1"],
         selectedVersion: UInt16? = nil, displayName: String? = nil, hostName: String? = nil,
         hardwareModel: String? = nil, processor: String? = nil,
-        resumptionToken: String? = nil, sessionResumed: Bool? = nil
+        resumptionToken: String? = nil, sessionResumed: Bool? = nil,
+        negotiatedKex: String? = nil, postQuantum: Bool? = nil
     ) {
         self.supportedVersions = supportedVersions; self.capabilities = capabilities
         self.selectedVersion = selectedVersion; self.displayName = displayName
         self.hostName = hostName; self.hardwareModel = hardwareModel; self.processor = processor
         self.resumptionToken = resumptionToken; self.sessionResumed = sessionResumed
+        self.negotiatedKex = negotiatedKex; self.postQuantum = postQuantum
     }
 
     func validate() throws {
@@ -163,8 +160,12 @@ struct DroneHello: Codable, Equatable, Sendable {
                   Self.isValidMetadataField($0, maxBytes: Self.maxMetadataFieldBytes)
               }),
               resumptionToken.map(DroneSessionResumeAuthority.isValidTokenFormat) ?? true,
-              selectedVersion != nil || sessionResumed == nil
+              negotiatedKex.map(Self.validNegotiatedKexValues.contains) ?? true,
+              selectedVersion != nil || (sessionResumed == nil && negotiatedKex == nil && postQuantum == nil)
         else { throw DroneProtocolError.malformedMessage }
+        if let negotiatedKex, let postQuantum {
+            guard (negotiatedKex != "x25519") == postQuantum else { throw DroneProtocolError.malformedMessage }
+        }
         if let selectedVersion, !supportedVersions.contains(selectedVersion) {
             throw DroneProtocolError.negotiationFailed
         }

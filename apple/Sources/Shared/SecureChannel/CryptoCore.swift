@@ -8,8 +8,11 @@ import CryptoKit
 /// transport layers build on these helpers; this file deliberately knows
 /// nothing about packets, sockets, or the connection state machine.
 enum CryptoCore {
+    typealias Direction = TransportDirection
+
     private static let mixKeyLabel = Array("blau-p2p mixkey".utf8)
     private static let splitLabel = Array("blau-p2p split v1".utf8)
+    private static let rekeyLabel = Array("blau-p2p rekey v1".utf8)
     private static let emptySalt = Data()
 
     // MARK: - Transcript hashing
@@ -80,15 +83,15 @@ enum CryptoCore {
         try dhSecret(privateKey, publicKey).withUnsafeBytes { Data($0) }
     }
 
-    // MARK: - HKDF chaining
+    // MARK: - HKDF chaining (zeroized SymmetricKey chainingKey)
 
-    /// Mix a DH output directly from a `SharedSecret` into the running chaining
-    /// key without intermediate `Data` / `SymmetricKey` copies.
+    /// Mix a DH output directly from a `SharedSecret` into the zeroized
+    /// `SymmetricKey` chaining key without intermediate `Data` copies.
     static func mixKey(
-        chainingKey: Data,
+        chainingKey: SymmetricKey,
         sharedSecret: SharedSecret,
         transcript: SHA256Digest
-    ) -> (chainingKey: Data, messageKey: SymmetricKey) {
+    ) -> (chainingKey: SymmetricKey, messageKey: SymmetricKey) {
         let infoCount = mixKeyLabel.count + SHA256.byteCount
         let okm = withUnsafeTemporaryAllocation(byteCount: infoCount, alignment: 1) { buffer in
             mixKeyLabel.withUnsafeBytes { label in
@@ -97,27 +100,51 @@ enum CryptoCore {
             transcript.withUnsafeBytes { hash in
                 UnsafeMutableRawBufferPointer(rebasing: buffer[mixKeyLabel.count..<infoCount]).copyMemory(from: hash)
             }
-            return sharedSecret.hkdfDerivedSymmetricKey(
-                using: SHA256.self,
-                salt: chainingKey,
-                sharedInfo: UnsafeRawBufferPointer(buffer),
-                outputByteCount: 64
-            )
+            return chainingKey.withUnsafeBytes { salt in
+                sharedSecret.hkdfDerivedSymmetricKey(
+                    using: SHA256.self,
+                    salt: salt,
+                    sharedInfo: UnsafeRawBufferPointer(buffer),
+                    outputByteCount: 64
+                )
+            }
         }
         return splitMixKeyOutput(okm)
     }
 
-    /// Mix a DH output into the running chaining key, returning the next
-    /// chaining key plus a fresh AEAD key. This is the Noise `MixKey` step:
-    /// `(ck', k) = HKDF(ck, dh, info)` split into two 32-byte halves.
-    ///
-    /// The transcript hash is folded into `info` so the derived AEAD key is
-    /// authenticated against everything seen so far.
+    /// Mix a `SymmetricKey` (per-pair PSK for `Noise_IKpsk2` or ephemeral
+    /// `MLKEM768` shared secret) into the zeroized `SymmetricKey` chaining key.
     static func mixKey(
-        chainingKey: Data,
-        input: Data,
+        chainingKey: SymmetricKey,
+        inputKeyMaterial: SymmetricKey,
+        transcript: SHA256Digest
+    ) -> (chainingKey: SymmetricKey, messageKey: SymmetricKey) {
+        let infoCount = mixKeyLabel.count + SHA256.byteCount
+        let okm = withUnsafeTemporaryAllocation(byteCount: infoCount, alignment: 1) { buffer in
+            mixKeyLabel.withUnsafeBytes { label in
+                UnsafeMutableRawBufferPointer(rebasing: buffer[0..<mixKeyLabel.count]).copyMemory(from: label)
+            }
+            transcript.withUnsafeBytes { hash in
+                UnsafeMutableRawBufferPointer(rebasing: buffer[mixKeyLabel.count..<infoCount]).copyMemory(from: hash)
+            }
+            return chainingKey.withUnsafeBytes { salt in
+                HKDF<SHA256>.deriveKey(
+                    inputKeyMaterial: inputKeyMaterial,
+                    salt: salt,
+                    info: UnsafeRawBufferPointer(buffer),
+                    outputByteCount: 64
+                )
+            }
+        }
+        return splitMixKeyOutput(okm)
+    }
+
+    /// Mix a `SymmetricKey` into the zeroized chaining key using a `Data` transcript.
+    static func mixKey(
+        chainingKey: SymmetricKey,
+        inputKeyMaterial: SymmetricKey,
         transcript: Data
-    ) -> (chainingKey: Data, messageKey: SymmetricKey) {
+    ) -> (chainingKey: SymmetricKey, messageKey: SymmetricKey) {
         let infoCount = mixKeyLabel.count + transcript.count
         let okm = withUnsafeTemporaryAllocation(byteCount: infoCount, alignment: 1) { buffer in
             mixKeyLabel.withUnsafeBytes { label in
@@ -126,23 +153,119 @@ enum CryptoCore {
             transcript.withUnsafeBytes { hash in
                 UnsafeMutableRawBufferPointer(rebasing: buffer[mixKeyLabel.count..<infoCount]).copyMemory(from: hash)
             }
-            return HKDF<SHA256>.deriveKey(
-                inputKeyMaterial: SymmetricKey(data: input),
-                salt: chainingKey,
-                info: UnsafeRawBufferPointer(buffer),
-                outputByteCount: 64
-            )
+            return chainingKey.withUnsafeBytes { salt in
+                HKDF<SHA256>.deriveKey(
+                    inputKeyMaterial: inputKeyMaterial,
+                    salt: salt,
+                    info: UnsafeRawBufferPointer(buffer),
+                    outputByteCount: 64
+                )
+            }
         }
         return splitMixKeyOutput(okm)
     }
 
-    /// Final split: derive the two directional transport keys and their 96-bit
-    /// base nonces from the finished chaining key. Both static public keys and
-    /// the full transcript are bound into `info`, so a wrong static key on
-    /// either side produces different keys and the first transport (or the
-    /// handshake AEAD) fails to open — that is the authentication guarantee.
-    static func splitTransport(
+    /// Computes a non-invertible transcript commitment for a mixed secret
+    /// (PSK or ML-KEM-768 shared secret) so the secret is bound into both the
+    /// chaining key and the running handshake transcript without placing raw
+    /// secret bytes in the hash buffer.
+    static func secretTranscriptCommitment(
+        key: SymmetricKey,
+        domain: [UInt8],
+        transcript: SHA256Digest
+    ) -> Data {
+        var auth = HMAC<SHA256>(key: key)
+        auth.update(data: domain)
+        transcript.withUnsafeBytes { auth.update(data: $0) }
+        return Data(auth.finalize())
+    }
+
+    /// Backward-compatible `Data` chaining-key overload delegating to `SymmetricKey`.
+    static func mixKey(
         chainingKey: Data,
+        sharedSecret: SharedSecret,
+        transcript: SHA256Digest
+    ) -> (chainingKey: Data, messageKey: SymmetricKey) {
+        let mixed = mixKey(
+            chainingKey: SymmetricKey(data: chainingKey),
+            sharedSecret: sharedSecret,
+            transcript: transcript
+        )
+        return (mixed.chainingKey.withUnsafeBytes { Data($0) }, mixed.messageKey)
+    }
+
+    /// Mix a DH output into the running chaining key, returning the next
+    /// chaining key plus a fresh AEAD key.
+    static func mixKey(
+        chainingKey: Data,
+        input: Data,
+        transcript: Data
+    ) -> (chainingKey: Data, messageKey: SymmetricKey) {
+        let mixed = mixKey(
+            chainingKey: SymmetricKey(data: chainingKey),
+            inputKeyMaterial: SymmetricKey(data: input),
+            transcript: transcript
+        )
+        return (mixed.chainingKey.withUnsafeBytes { Data($0) }, mixed.messageKey)
+    }
+
+    /// In-band zero-stall symmetric transport ratcheting using HKDF-SHA256 label
+    /// `"blau-p2p rekey v1"`. Derives a fresh directional 256-bit ChaChaPoly key
+    /// and 96-bit base nonce for `epoch`, preserving forward secrecy across epochs.
+    static func rekey(
+        key: SymmetricKey,
+        baseNonce: Data,
+        epoch: UInt64,
+        direction: TransportDirection
+    ) -> (key: SymmetricKey, baseNonce: Data) {
+        precondition(baseNonce.count == 12, "base nonce must be 12 bytes")
+        let infoCount = rekeyLabel.count + 1 + MemoryLayout<UInt64>.size
+        let okm = withUnsafeTemporaryAllocation(byteCount: infoCount, alignment: 1) { buffer in
+            var offset = 0
+            rekeyLabel.withUnsafeBytes { src in
+                UnsafeMutableRawBufferPointer(rebasing: buffer[offset..<(offset + rekeyLabel.count)]).copyMemory(from: src)
+            }
+            offset += rekeyLabel.count
+            buffer.storeBytes(of: direction.rawValue, toByteOffset: offset, as: UInt8.self)
+            offset += 1
+            var epochBE = epoch.bigEndian
+            withUnsafeBytes(of: &epochBE) { src in
+                UnsafeMutableRawBufferPointer(rebasing: buffer[offset..<(offset + 8)]).copyMemory(from: src)
+            }
+            return HKDF<SHA256>.deriveKey(
+                inputKeyMaterial: key,
+                salt: baseNonce,
+                info: UnsafeRawBufferPointer(buffer),
+                outputByteCount: 44
+            )
+        }
+        return okm.withUnsafeBytes { raw in
+            let nextKey = SymmetricKey(data: UnsafeRawBufferPointer(rebasing: raw[0..<32]))
+            let nextNonce = Data(raw[32..<44])
+            return (nextKey, nextNonce)
+        }
+    }
+
+    /// Stack-`BaseNonce` overload of `rekey(key:baseNonce:epoch:direction:)`.
+    static func rekey(
+        key: SymmetricKey,
+        baseNonce: PacketCodec.BaseNonce,
+        epoch: UInt64,
+        direction: TransportDirection
+    ) -> (key: SymmetricKey, baseNonce: PacketCodec.BaseNonce) {
+        let rotated = rekey(
+            key: key,
+            baseNonce: baseNonce.rawBytes,
+            epoch: epoch,
+            direction: direction
+        )
+        return (rotated.key, PacketCodec.BaseNonce(rotated.baseNonce))
+    }
+
+    /// Final split from a zeroized `SymmetricKey` chaining key. Both static
+    /// public keys and the full transcript are bound into `info`.
+    static func splitTransport(
+        chainingKey: SymmetricKey,
         transcript: SHA256Digest,
         initiatorStaticRaw: Data,
         responderStaticRaw: Data
@@ -172,13 +295,27 @@ enum CryptoCore {
             }
             // 2 keys (32 each) + 2 base nonces (12 each) = 88 bytes.
             return HKDF<SHA256>.deriveKey(
-                inputKeyMaterial: SymmetricKey(data: chainingKey),
+                inputKeyMaterial: chainingKey,
                 salt: emptySalt,
                 info: UnsafeRawBufferPointer(buffer),
                 outputByteCount: 88
             )
         }
         return splitTransportOutput(okm)
+    }
+
+    static func splitTransport(
+        chainingKey: Data,
+        transcript: SHA256Digest,
+        initiatorStaticRaw: Data,
+        responderStaticRaw: Data
+    ) -> TransportKeys {
+        splitTransport(
+            chainingKey: SymmetricKey(data: chainingKey),
+            transcript: transcript,
+            initiatorStaticRaw: initiatorStaticRaw,
+            responderStaticRaw: responderStaticRaw
+        )
     }
 
     static func splitTransport(
@@ -218,9 +355,11 @@ enum CryptoCore {
         return splitTransportOutput(okm)
     }
 
-    private static func splitMixKeyOutput(_ okm: SymmetricKey) -> (chainingKey: Data, messageKey: SymmetricKey) {
+    private static func splitMixKeyOutput(
+        _ okm: SymmetricKey
+    ) -> (chainingKey: SymmetricKey, messageKey: SymmetricKey) {
         okm.withUnsafeBytes { raw in
-            let newCK = Data(raw[0..<32])
+            let newCK = SymmetricKey(data: UnsafeRawBufferPointer(rebasing: raw[0..<32]))
             let mk = SymmetricKey(data: UnsafeRawBufferPointer(rebasing: raw[32..<64]))
             return (newCK, mk)
         }
@@ -243,7 +382,7 @@ enum CryptoCore {
 }
 
 /// The two directional transport keys + base nonces produced by the handshake.
-struct TransportKeys: Equatable {
+struct TransportKeys: Equatable, Sendable {
     let initiatorToResponderKey: SymmetricKey
     let responderToInitiatorKey: SymmetricKey
     let initiatorToResponderBaseNonce: Data

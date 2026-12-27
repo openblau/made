@@ -535,5 +535,30 @@ final class DronePairingTests: XCTestCase {
         )
         let decodedAnnouncement = try DronePairingAnnouncement.decode(rotatedAnnouncement.encode())
         XCTAssertEqual(decodedAnnouncement, rotatedAnnouncement)
+
+        // Per-pair PSK derivation from blau-drone-enroll-v2: & persistence in DronePairingStore.
+        let pskFromToken = try DroneFleetEnrollment.derivePairPreSharedKey(
+            fromEnrollmentToken: issued.token,
+            workerPublicKey: newWorkerKey.publicKey,
+            workerID: workerID,
+            now: now,
+            expectedHostBindings: ["studio-m4.local"]
+        )
+        let pskDirect = try DroneFleetEnrollment.derivePairPreSharedKey(
+            enrollmentSecret: issued.derivedEnrollmentKey,
+            controllerPublicKey: controllerKey.publicKey.rawRepresentation,
+            workerPublicKey: newWorkerKey.publicKey.rawRepresentation,
+            controllerID: controllerID,
+            workerID: workerID
+        )
+        XCTAssertEqual(pskFromToken, pskDirect)
+
+        let pskStorage = MemoryStorage()
+        let pskStore = DronePairingStore(role: .worker, storage: pskStorage)
+        try pskStore.approve(controllerKey.publicKey, for: controllerID, replacing: nil)
+        try pskStore.storePreSharedKey(pskFromToken, for: controllerID)
+        XCTAssertEqual(try pskStore.preSharedKey(for: controllerID), pskFromToken)
+        try pskStore.revoke(controllerID)
+        XCTAssertNil(try pskStore.preSharedKey(for: controllerID))
     }
 }

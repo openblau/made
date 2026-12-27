@@ -616,6 +616,7 @@ final class DroneLANTransportFactory: DroneTransportFactory {
         case .peerRevoked: .revoked
         case .connectionLimit: .busy
         case .authentication: .unauthorized
+        case .postQuantumRequired: .incompatible
         case .identityMismatch: .identityMismatch
         case .timedOut: .timedOut
         case .disconnected: .disconnected

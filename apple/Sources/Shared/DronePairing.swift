@@ -94,6 +94,26 @@ struct DronePairingStore {
         "app.blau.drone.pairing.\(role.rawValue).\(peerID.rawValue.uuidString.lowercased())"
     }
 
+    func pskAccount(for peerID: DronePeerID) -> String {
+        "app.blau.drone.psk.\(role.rawValue).\(peerID.rawValue.uuidString.lowercased())"
+    }
+
+    func preSharedKey(for peerID: DronePeerID) throws -> SymmetricKey? {
+        guard let data = try storage.read(account: pskAccount(for: peerID)) else { return nil }
+        guard data.count == NoiseIK.pskLength else { throw DronePairingError.invalidIdentity }
+        return SymmetricKey(data: data)
+    }
+
+    func storePreSharedKey(_ key: SymmetricKey, for peerID: DronePeerID) throws {
+        guard key.bitCount == NoiseIK.pskLength * 8 else { throw DronePairingError.invalidIdentity }
+        let raw = key.withUnsafeBytes { Data($0) }
+        try storage.write(raw, account: pskAccount(for: peerID))
+    }
+
+    func deletePreSharedKey(for peerID: DronePeerID) throws {
+        try storage.delete(account: pskAccount(for: peerID))
+    }
+
     func pairedPeerIDs() throws -> [DronePeerID] {
         guard let data = try storage.read(account: indexAccount) else { return [] }
         guard let peerIDs = try? JSONDecoder().decode([DronePeerID].self, from: data),
@@ -149,6 +169,7 @@ struct DronePairingStore {
 
     func revoke(_ peerID: DronePeerID) throws {
         try storage.delete(account: account(for: peerID))
+        try storage.delete(account: pskAccount(for: peerID))
         let remaining = try pairedPeerIDs().filter { $0 != peerID }
         try writeIndex(remaining)
     }
@@ -988,22 +1009,23 @@ final class DroneFilePairingStorage: PairingSecretStoring, @unchecked Sendable {
             }
             if let indexData, let peerIDs = try? JSONDecoder().decode([DronePeerID].self, from: indexData) {
                 for peerID in peerIDs.prefix(DroneLimits.maxPairedWorkers) {
-                    let account = pairingStore.account(for: peerID)
-                    do {
-                        let fileURL = try resolvedURL(for: account)
-                        let directory = fileURL.deletingLastPathComponent()
-                        try ensurePrivateDirectory(directory)
-                        let alreadyPresent = try withFileLock(in: directory, exclusive: false) {
-                            try readPrivateFileIfPresentUnlocked(at: fileURL) != nil
-                        }
-                        if alreadyPresent { continue }
-                        if let legacyData = try legacyFallback.read(account: account) {
-                            try withFileLock(in: directory, exclusive: true) {
-                                try writePrivateFileAtomicallyUnlocked(legacyData, to: fileURL)
+                    for account in [pairingStore.account(for: peerID), pairingStore.pskAccount(for: peerID)] {
+                        do {
+                            let fileURL = try resolvedURL(for: account)
+                            let directory = fileURL.deletingLastPathComponent()
+                            try ensurePrivateDirectory(directory)
+                            let alreadyPresent = try withFileLock(in: directory, exclusive: false) {
+                                try readPrivateFileIfPresentUnlocked(at: fileURL) != nil
                             }
+                            if alreadyPresent { continue }
+                            if let legacyData = try legacyFallback.read(account: account) {
+                                try withFileLock(in: directory, exclusive: true) {
+                                    try writePrivateFileAtomicallyUnlocked(legacyData, to: fileURL)
+                                }
+                            }
+                        } catch {
+                            allSucceeded = false
                         }
-                    } catch {
-                        allSucceeded = false
                     }
                 }
             }

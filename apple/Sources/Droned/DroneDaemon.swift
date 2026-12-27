@@ -294,8 +294,10 @@ final class DroneDaemon {
                         status.controllers = await workerService.connectedControllerIDs()
                         status.pairingProgress = await workerService.pairingProgress()
                         status.activity = await workerService.activitySummary()
+                        status.security = await workerService.securityStatus()
                     }
                     if request.command == "status" {
+                        status.security = await workerService.securityStatus()
                         let synced = await workerService.syncedWorkspaceSummaries()
                         if !synced.isEmpty { status.syncedWorkspaces = synced }
                     }
@@ -304,6 +306,8 @@ final class DroneDaemon {
                     } else if request.command != "controllers" {
                         status.benchmarkSummary = await workerService.benchmarkSummary()
                     }
+                } else if request.command == "status" {
+                    status.security = DroneControlSecurityStatus.hostBaseline()
                 }
                 if request.command != "controllers", let bootstrapRecord = try? DroneBootstrapRecord.load(from: paths.bootstrapManifest) {
                     status.bootstrapState = bootstrapRecord.controlBootstrapState(

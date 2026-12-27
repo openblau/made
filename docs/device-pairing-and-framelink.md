@@ -160,3 +160,42 @@ there is no second connection and no change to pairing.
 
 Pairing state is stored with `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`
 and is never synchronized to another device or written to `UserDefaults`.
+
+## Follow-on PFS + PQC migration design (`PeerSyncAuthenticator` & `FrameLinkSecureSession`)
+
+While Pilot ↔ Drone and `SecureChannel` now ship ephemeral Noise IK PFS,
+in-band zero-stall symmetric transport rekeying, and two-tier PQC
+(`Noise_IKpsk2` + 1-RTT hybrid `X25519+ML-KEM-768`), the companion local-link
+transports (`PeerSyncAuthenticator` for Walkie ↔ Pilot Multipeer control sync
+and `FrameLinkSecureSession` for Pilot ↔ Copilot TCP mirroring and ink) still
+derive session keys from static-static X25519 DH plus nonces without ephemeral
+PFS or post-quantum KEX.
+
+The planned follow-on migration reuses the same pure-CryptoKit building blocks
+without breaking paired pins or adding round trips:
+
+1. **Shared versioned pin format (`v2:<alg>:<base64>`):** Both
+   `PeerSyncAuthenticator` and `FrameLinkPairingStore` already delegate key
+   parsing to `DeviceIdentity.parsePeerPublicKey`, so existing 32-byte X25519
+   Keychain pins remain valid and algorithm-tagged `v2:x25519:<base64>` /
+   `v2:x25519+mlkem768:<base64>` pins are accepted without re-pairing.
+2. **FrameLink v2 handshake (ephemeral X25519 + ML-KEM-768):** Introduce a
+   versioned record type (`0xF3` hello-v2) alongside `0xF0` hello-v1 carrying
+   an ephemeral X25519 public key `e` and (on `#available(macOS 26, iOS 26, *)`)
+   an ephemeral `MLKEM768` encapsulation key `ek` (1,184 B), answered by `0xF4`
+   proof-v2 carrying the responder ephemeral `e_R`, `MLKEM768` ciphertext `ct`
+   (1,088 B), and transcript-bound HMAC proof. Mixing `DH(e_A, e_B)` and the
+   32-byte `MLKEM768` shared secret with `DH(s_A, s_B)` before deriving
+   `sendKey`/`receiveKey` upgrades FrameLink to full PFS + NIST Level-3 HNDL
+   confidentiality in 1-RTT while retaining backward compatibility with v1
+   peers unless `requirePostQuantum` is enabled.
+3. **PeerSync v3 envelope (Multipeer control sync):** Extend
+   `PeerSyncAuthenticator` with a `v3` handshake frame carrying ephemeral
+   X25519 + `MLKEM768` key exchange (and optional per-pair PSK derived during
+   the verification-code pairing ceremony) before deriving directional session
+   keys and switching data frames onto `TransportRekeyState` (`PacketCodec` v2)
+   for bounded-epoch key rotation over long-lived Multipeer sessions.
+4. **Uniform anti-downgrade policy:** Bind the negotiated suite byte into both
+   protocols' transcript hashes and honor the same `requirePostQuantum` policy
+   gate so managed deployments can disable legacy static-DH handshakes
+   consistently across Drone, FrameLink, and PeerSync.

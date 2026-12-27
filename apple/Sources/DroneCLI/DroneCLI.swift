@@ -826,7 +826,13 @@ struct DroneCLI {
                   lease.expiresAt > Date().timeIntervalSince1970 else { throw DroneWorkerError.invalidResponse }
             print(String(decoding: try DroneControlCodec.encode(lease), as: UTF8.self))
         case "controllers":
-            for controller in response.controllers ?? [] { print(controller.uuidString) }
+            for controller in response.controllers ?? [] {
+                if let security = response.security {
+                    print(security.renderedControllerLine(for: controller))
+                } else {
+                    print(controller.uuidString)
+                }
+            }
         case "grant": print("granted")
         case "revoke-grants": print("grants revoked")
         case "revoke":
@@ -1165,6 +1171,8 @@ struct DroneStatusReport {
             lines.append("bootstrap=not_bootstrapped")
             lines.append("bootstrap_harnesses=0")
         }
+        let security = response?.security ?? DroneControlSecurityStatus.hostBaseline()
+        lines.append(contentsOf: security.renderedStatusLines)
         lines.append("secret_references=\(secretReferenceCount)")
         if let benchmark = response?.benchmarkSummary, !benchmark.isExpired() {
             lines.append("link_class=\(benchmark.linkClass)")
@@ -1202,6 +1210,7 @@ struct DroneDoctorReport {
     }
 
     var rendered: String {
+        let security = status.response?.security ?? DroneControlSecurityStatus.hostBaseline()
         var sections = [
             status.rendered,
             [
@@ -1209,6 +1218,7 @@ struct DroneDoctorReport {
                 "permissions=\(permissionsValid ? "ok" : "failed")",
                 "signatures=\(signaturesValid ? "ok" : "failed")",
                 "logs=\(logsBounded ? "bounded" : "unbounded")",
+                security.renderedDoctorLine,
             ].joined(separator: "\n"),
         ]
         if let bootstrapReport {

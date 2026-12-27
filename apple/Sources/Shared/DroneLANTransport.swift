@@ -19,6 +19,7 @@ enum DroneTransportFailure: Error, Equatable, DroneDisconnectRepresentableError 
     case connectionLimit
     case storage
     case authentication
+    case postQuantumRequired
     case identityMismatch
     case timedOut
     case protocolViolation
@@ -168,7 +169,9 @@ final class DroneLANTransport: @unchecked Sendable {
 
     private let role: DroneRole
     private let identityStore: DroneIdentityStore
-    private let pairingStore: DronePairingStore
+    let pairingStore: DronePairingStore
+    let postQuantumPolicy: DronePostQuantumPolicy
+    let rekeyPolicy: TransportRekeyPolicy
     let connectTimeout: TimeInterval
     private let regularNetworkTimeout: TimeInterval
     let keepaliveInterval: Duration
@@ -182,6 +185,7 @@ final class DroneLANTransport: @unchecked Sendable {
     )
     let diagnosticsLock = NSLock()
     var routeSnapshotsByID: [DroneConnectionID: DroneTransportRouteSnapshot] = [:]
+    var securitySnapshotsByID: [DroneConnectionID: DroneTransportSecuritySnapshot] = [:]
     private var failureStagesByID: [DroneConnectionID: DroneConnectStage] = [:]
     private var failureStageOrder: [DroneConnectionID] = []
     private static let maxRecordedFailureStages = 256
@@ -230,11 +234,15 @@ final class DroneLANTransport: @unchecked Sendable {
         listenerBackoff: DroneRestartBackoffPolicy = .default,
         sessionResumeAuthority: DroneSessionResumeAuthority? = nil,
         tailscaleHintProvider: (@Sendable (String) -> DroneTailscalePathHint?)? = DroneTailscalePathProbe.lookupHint,
-        priorLocalKey: Curve25519.KeyAgreement.PrivateKey? = nil
+        priorLocalKey: Curve25519.KeyAgreement.PrivateKey? = nil,
+        postQuantumPolicy: DronePostQuantumPolicy = .fromEnvironment(),
+        rekeyPolicy: TransportRekeyPolicy = .default
     ) {
         self.role = role
         self.identityStore = identityStore ?? DroneIdentityStore(role: role)
         self.pairingStore = pairingStore ?? DronePairingStore(role: role)
+        self.postQuantumPolicy = postQuantumPolicy
+        self.rekeyPolicy = rekeyPolicy
         self.advertisedHello = advertisedHello
         self.trustedControllers = trustedControllers
         self.connectTimeout = max(0.05, connectTimeout)
@@ -777,11 +785,21 @@ final class DroneLANTransport: @unchecked Sendable {
         localKey: Curve25519.KeyAgreement.PrivateKey,
         workerKey: Curve25519.KeyAgreement.PublicKey
     ) throws {
-        let started = try DroneHandshake.start(
-            localKey: localKey,
-            pinnedWorkerKey: workerKey,
-            hello: state.offeredHello
-        )
+        let params = try resolveOutboundHandshakeParametersLocked(for: state.peerID)
+        let started: DroneStartedHandshake
+        do {
+            started = try DroneHandshake.start(
+                localKey: localKey,
+                pinnedWorkerKey: workerKey,
+                hello: state.offeredHello,
+                suite: params.suite,
+                psk: params.psk,
+                requirePostQuantum: postQuantumPolicy.requirePostQuantum,
+                rekeyPolicy: rekeyPolicy
+            )
+        } catch NoiseIK.HandshakeError.postQuantumRequired {
+            throw DroneTransportFailure.postQuantumRequired
+        }
         state.pendingInitiator = consume started.pending
         state.phase = .awaitingNoiseResponse
         sendRecord(started.message, state: state)
@@ -890,6 +908,16 @@ final class DroneLANTransport: @unchecked Sendable {
             }
             self.revokedPeerIDs.remove(peerID)
             self.cachedPinnedControllers = nil
+            try self.persistAutoEnrollPreSharedKeyLocked(
+                enrollmentKey: enrollmentKey,
+                controllerPublicKey: localKey.publicKey.rawRepresentation,
+                workerPublicKey: candidate.publicKey.rawRepresentation,
+                controllerID: localPeerID,
+                workerID: candidate.senderID,
+                controllerNonce: localNonce,
+                workerNonce: candidate.nonce,
+                storagePeerID: peerID
+            )
             try self.startNoise(state, localKey: localKey, workerKey: candidate.publicKey)
             return false
 
@@ -897,7 +925,14 @@ final class DroneLANTransport: @unchecked Sendable {
             guard let pending = state.pendingInitiator.take() else {
                 throw DroneTransportFailure.authentication
             }
-            let received = try pending.receive(record)
+            let received: (channel: DroneSecureChannel, peerHello: DroneHello)
+            do {
+                received = try pending.receive(record)
+            } catch NoiseIK.HandshakeError.postQuantumRequired {
+                throw DroneTransportFailure.postQuantumRequired
+            } catch is NoiseIK.HandshakeError {
+                throw DroneTransportFailure.authentication
+            }
             didAuthenticate(state, channel: received.channel, hello: received.peerHello, responseRecord: nil)
             return true
 
@@ -960,6 +995,7 @@ final class DroneLANTransport: @unchecked Sendable {
         // Install `channel` exclusively on `state.ioQueue` (and enqueue msg2
         // ahead of any post-`.connected` application sends) before emitting `.connected`.
         let initialRoute = routeSnapshot(for: state.id)
+        updateSecuritySnapshot(channel.securitySnapshot, for: state.id)
         let channelBox = DroneSecureChannelTransferBox(channel)
         let supportsEcho = hello.capabilities.contains(DroneProtocol.sessionResumeCapability)
         let interval = keepaliveInterval
@@ -1037,6 +1073,7 @@ final class DroneLANTransport: @unchecked Sendable {
         requests = requests.filter { $0.value != state.id }
         diagnosticsLock.withLock {
             _ = routeSnapshotsByID.removeValue(forKey: state.id)
+            _ = securitySnapshotsByID.removeValue(forKey: state.id)
         }
         state.connection.stateUpdateHandler = nil
         state.connection.pathUpdateHandler = nil
@@ -1176,6 +1213,16 @@ private extension DroneLANTransport {
                 consumedEnrollmentTokenIDs.insert(tokenID)
             }
             let workerNonce = DronePairingAnnouncement.randomBytes(NoiseIK.keyLength)
+            try persistAutoEnrollPreSharedKeyLocked(
+                enrollmentKey: enrollmentKey,
+                controllerPublicKey: candidate.publicKey.rawRepresentation,
+                workerPublicKey: localKey.publicKey.rawRepresentation,
+                controllerID: candidate.senderID,
+                workerID: localPeerID,
+                controllerNonce: candidate.nonce,
+                workerNonce: workerNonce,
+                storagePeerID: candidate.senderID
+            )
             let responseProof = try DroneFleetEnrollment.responseProof(
                 enrollmentKey: enrollmentKey,
                 controllerNonce: candidate.nonce,
@@ -1280,6 +1327,7 @@ private extension DroneLANTransport {
             throw DroneTransportFailure.connectionLimit
         }
         let now = ProcessInfo.processInfo.systemUptime
+        _ = try validatePreHandshakeSuite(for: record)
         guard let ephemeralKey = DroneHandshakeStrikeRegister.initiatorEphemeralKey(fromHandshakeRecord: record) else {
             throw DroneTransportFailure.authentication
         }
@@ -1302,6 +1350,17 @@ private extension DroneLANTransport {
         )
         let resumeAuthority = currentSessionResumeAuthority()
         let connectionUUID = state.id.rawValue
+        let pairingStoreRef = pairingStore
+        func makePSKProvider(
+            _ pins: [(DronePeerID, Curve25519.KeyAgreement.PublicKey)]
+        ) -> (Curve25519.KeyAgreement.PublicKey) -> SymmetricKey? {
+            { matchedKey in
+                guard let matchedPeer = pins.first(where: {
+                    $0.1.rawRepresentation == matchedKey.rawRepresentation
+                })?.0 else { return nil }
+                return try? pairingStoreRef.preSharedKey(for: matchedPeer)
+            }
+        }
         func makePrepareResponseHello(
             _ pins: [(DronePeerID, Curve25519.KeyAgreement.PublicKey)]
         ) -> ((DroneHello, DroneHello, Curve25519.KeyAgreement.PublicKey) -> DroneHello)? {
@@ -1326,7 +1385,9 @@ private extension DroneLANTransport {
                     hardwareModel: negotiatedHello.hardwareModel,
                     processor: negotiatedHello.processor,
                     resumptionToken: outcome.issuedToken,
-                    sessionResumed: outcome.resumed
+                    sessionResumed: outcome.resumed,
+                    negotiatedKex: negotiatedHello.negotiatedKex,
+                    postQuantum: negotiatedHello.postQuantum
                 )
             }
         }
@@ -1336,6 +1397,9 @@ private extension DroneLANTransport {
                 pinnedControllerKeys: pinnedControllers.map(\.1),
                 message: record,
                 hello: advertisedHello,
+                pskProvider: makePSKProvider(pinnedControllers),
+                requirePostQuantum: postQuantumPolicy.requirePostQuantum,
+                rekeyPolicy: rekeyPolicy,
                 prepareResponseHello: makePrepareResponseHello(pinnedControllers)
             )
         } catch NoiseIK.HandshakeError.unauthorizedPeer where usedCache {
@@ -1346,8 +1410,15 @@ private extension DroneLANTransport {
                 pinnedControllerKeys: pinnedControllers.map(\.1),
                 message: record,
                 hello: advertisedHello,
+                pskProvider: makePSKProvider(pinnedControllers),
+                requirePostQuantum: postQuantumPolicy.requirePostQuantum,
+                rekeyPolicy: rekeyPolicy,
                 prepareResponseHello: makePrepareResponseHello(pinnedControllers)
             )
+        } catch NoiseIK.HandshakeError.postQuantumRequired {
+            throw DroneTransportFailure.postQuantumRequired
+        } catch is NoiseIK.HandshakeError {
+            throw DroneTransportFailure.authentication
         }
         guard let peerID = pinnedControllers.first(where: {
             $0.1.rawRepresentation == accepted.controllerKey.rawRepresentation
