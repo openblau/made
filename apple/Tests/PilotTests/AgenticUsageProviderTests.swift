@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 import XCTest
@@ -529,6 +530,7 @@ final class AgenticUsagePerformanceTests: XCTestCase {
     private struct Sample: Codable {
         let iteration: Int
         let elapsedMilliseconds: Double
+        let cpuMilliseconds: Double
         let parsedByteCount: Int?
         let recordCount: Int?
         let didCancel: Bool?
@@ -615,15 +617,26 @@ final class AgenticUsagePerformanceTests: XCTestCase {
         )
     }
 
+    private static func processCPUMilliseconds() -> Double {
+        var usage = rusage()
+        getrusage(RUSAGE_SELF, &usage)
+        let user = Double(usage.ru_utime.tv_sec) * 1_000 + Double(usage.ru_utime.tv_usec) / 1_000
+        let system = Double(usage.ru_stime.tv_sec) * 1_000 + Double(usage.ru_stime.tv_usec) / 1_000
+        return user + system
+    }
+
     private func measure(
         iteration: Int,
         operation: () async throws -> Observation
     ) async rethrows -> Sample {
         let start = ProcessInfo.processInfo.systemUptime
+        let cpuStart = Self.processCPUMilliseconds()
         let observation = try await operation()
+        let cpuElapsed = max(0, Self.processCPUMilliseconds() - cpuStart)
         return Sample(
             iteration: iteration,
             elapsedMilliseconds: (ProcessInfo.processInfo.systemUptime - start) * 1_000,
+            cpuMilliseconds: cpuElapsed,
             parsedByteCount: observation.parsedByteCount,
             recordCount: observation.recordCount,
             didCancel: observation.didCancel

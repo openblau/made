@@ -1,0 +1,10 @@
+revision=2d147af0733fb4fd62c4f199504ca964d54494a9
+mode=reuse
+build_only=1
+architecture=arm64
+runner_image=unknown
+ProductName:		macOS
+ProductVersion:		27.2.1
+BuildVersion:		26B131
+Xcode 27.2
+Build version 27B52

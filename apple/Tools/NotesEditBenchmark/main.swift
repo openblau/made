@@ -1,16 +1,19 @@
 import AppKit
+import Darwin
 import Foundation
 
-// Main-thread edit-latency profile for the Notes editor. Built by
-// apple/bin/benchmark-notes-editing.sh together with the editor's own sources
-// (MarkdownStyler, MultiCursorTextView, EnvMaskController, formatters), so it
-// measures the real edit path: insertText, the styler's storage delegate, the
-// secret-mask refresh with its gutter/tooltip updates, and the automatic
-// task/table reflows, optionally followed by a full layout pass. The view is
-// not on screen, so drawing is excluded.
+// Main-thread edit-latency profile for the Notes editor (GitHub issue #266).
+// Built by apple/bin/benchmark-notes-editing.sh together with the editor's own
+// sources (MarkdownStyler, MultiCursorTextView, EnvMaskController, formatters),
+// so it measures the real edit path: insertText, the styler's storage delegate,
+// the secret-mask refresh with its gutter/tooltip updates, and the automatic
+// task/table reflows, optionally followed by a full layout pass.
 //
-// Arguments: [label] [workload name] [all|small|long]. A workload name limits
-// the run to that workload and defaults to the long note.
+// Arguments: [label] [workload name] [all|small|long] [--windowed].
+// A workload name limits the run to that workload and defaults to the long note.
+// Passing --windowed (or MADE_NOTES_BENCH_WINDOWED=1) also runs a visible-window
+// AppKit profile exercising real NSWindow layout/display passes, IME marked-text
+// composition, multi-cursor split-into-lines, and undo/redo.
 
 _ = NSApplication.shared
 
@@ -21,15 +24,33 @@ final class Editor: NSObject, NSTextViewDelegate {
     let undo = UndoManager()
     let scrollView = MultiCursorTextView.scrollableTextView()
     let textView: MultiCursorTextView
+    let window: NSWindow?
     let handleSelectionChanges: Bool
     private(set) var selectionChangeCount = 0
 
-    init(_ text: String, handleSelectionChanges: Bool = false) {
+    init(_ text: String, handleSelectionChanges: Bool = false, windowed: Bool = false) {
         self.handleSelectionChanges = handleSelectionChanges
         textView = scrollView.documentView as! MultiCursorTextView
+        if windowed {
+            let win = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 900, height: 700),
+                styleMask: [.titled, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            win.isReleasedWhenClosed = false
+            window = win
+        } else {
+            window = nil
+        }
         super.init()
         undo.groupsByEvent = false
         scrollView.frame = NSRect(x: 0, y: 0, width: 900, height: 700)
+        if let window {
+            window.contentView = scrollView
+            window.orderBack(nil)
+            window.makeFirstResponder(textView)
+        }
         textView.delegate = self
         textView.isRichText = true
         textView.textStorage?.delegate = styler
@@ -46,6 +67,10 @@ final class Editor: NSObject, NSTextViewDelegate {
         textView.reorderCompletedTasks()
         textView.formatMarkdownTables(protectingCaret: false)
         #endif
+        if let window {
+            window.layoutIfNeeded()
+            window.displayIfNeeded()
+        }
         // Undo starts with the first measured keystroke, as in a fresh editor.
         textView.allowsUndo = true
     }
@@ -58,7 +83,12 @@ final class Editor: NSObject, NSTextViewDelegate {
         #else
         mask.refresh()
         #endif
+        #if NOTES_EDITOR_HAS_AUTO_REFLOWS
         textView.applyAutomaticReflows()
+        #else
+        textView.reorderCompletedTasks()
+        textView.formatMarkdownTables()
+        #endif
     }
 
     func textViewDidChangeSelection(_ notification: Notification) {
@@ -125,24 +155,45 @@ func padLabel(_ label: String, to width: Int = 12) -> String {
     label.count < width ? label.padding(toLength: width, withPad: " ", startingAt: 0) : label
 }
 
+struct SampleSeries {
+    let values: [Double]
+    private var sorted: [Double] { values.sorted() }
+    var median: Double {
+        let s = sorted
+        let middle = s.count / 2
+        return s.count.isMultiple(of: 2) ? (s[middle - 1] + s[middle]) / 2 : s[middle]
+    }
+    var mean: Double { values.reduce(0, +) / Double(values.count) }
+    var p95: Double {
+        let s = sorted
+        let rank = max(1, Int((Double(s.count) * 0.95).rounded(.up)))
+        return s[rank - 1]
+    }
+}
+
 struct Stats: CustomStringConvertible {
     let samples: [Double]
-    private var sortedSamples: [Double] { samples.sorted() }
-    var median: Double {
-        let sorted = sortedSamples
-        let middle = sorted.count / 2
-        return sorted.count.isMultiple(of: 2) ? (sorted[middle - 1] + sorted[middle]) / 2 : sorted[middle]
-    }
-    var mean: Double { samples.reduce(0, +) / Double(samples.count) }
-    var p95: Double {
-        let rank = max(1, Int((Double(samples.count) * 0.95).rounded(.up)))
-        return sortedSamples[rank - 1]
-    }
+    let cpuSamples: [Double]
+    var wall: SampleSeries { SampleSeries(values: samples) }
+    var cpu: SampleSeries { SampleSeries(values: cpuSamples) }
+    var median: Double { wall.median }
+    var mean: Double { wall.mean }
+    var p95: Double { wall.p95 }
+    // Keep exact summary line format parsed by bin/benchlib/suites.py.
     var description: String {
         String(format: "median %8.3f ms  mean %8.3f ms  p95 %8.3f ms  (n=%d)", median, mean, p95, samples.count)
     }
+    var cpuDescription: String {
+        String(
+            format: "cpu    median %8.3f ms  mean %8.3f ms  p95 %8.3f ms  (n=%d)",
+            cpu.median, cpu.mean, cpu.p95, cpuSamples.count
+        )
+    }
     var rawSamples: String {
         "samples ms [" + samples.map { String(format: "%.3f", $0) }.joined(separator: ", ") + "]"
+    }
+    var rawCpuSamples: String {
+        "cpu ms     [" + cpuSamples.map { String(format: "%.3f", $0) }.joined(separator: ", ") + "]"
     }
 }
 
@@ -151,9 +202,17 @@ func milliseconds(_ duration: Duration) -> Double {
     return Double(parts.seconds) * 1_000 + Double(parts.attoseconds) / 1e15
 }
 
+func measureTimed(_ body: () -> Void) -> (wallMs: Double, cpuMs: Double) {
+    let clock = ContinuousClock()
+    let cpuStart = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+    let elapsed = clock.measure { body() }
+    let cpuElapsed = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - cpuStart
+    return (milliseconds(elapsed), Double(cpuElapsed) / 1e6)
+}
+
 @MainActor
-func measure(_ workload: Workload, sections: Int, includeLayout: Bool) -> Stats {
-    let editor = Editor(note(sections: sections))
+func measure(_ workload: Workload, sections: Int, includeLayout: Bool, windowed: Bool = false) -> Stats {
+    let editor = Editor(note(sections: sections), windowed: windowed)
     let ns = editor.textView.string as NSString
     let targetSection = workload.targetFirstSection ? 1 : max(1, sections / 2)
     let marker = "## Section \(targetSection)\n"
@@ -162,26 +221,37 @@ func measure(_ workload: Workload, sections: Int, includeLayout: Bool) -> Stats 
     let anchor = ns.range(of: workload.anchor, range: NSRange(location: searchStart, length: ns.length - searchStart))
     precondition(anchor.location != NSNotFound, "anchor \(workload.anchor) missing")
     var location = anchor.location + workload.offset
-    let clock = ContinuousClock()
     if includeLayout, let container = editor.textView.textContainer {
         editor.textView.layoutManager?.ensureLayout(for: container)
     }
+    if windowed {
+        editor.textView.scrollRangeToVisible(NSRange(location: location, length: 0))
+        editor.window?.layoutIfNeeded()
+        editor.window?.displayIfNeeded()
+    }
     var samples: [Double] = []
+    var cpuSamples: [Double] = []
     for character in workload.typed {
         let typed = String(character)
         editor.undo.beginUndoGrouping()
-        let elapsed = clock.measure {
+        let (wallMs, cpuMs) = measureTimed {
             editor.textView.setSelectedRange(NSRange(location: location, length: 0))
             editor.textView.insertText(typed, replacementRange: NSRange(location: location, length: 0))
             if includeLayout, let container = editor.textView.textContainer {
                 editor.textView.layoutManager?.ensureLayout(for: container)
             }
+            if windowed {
+                editor.window?.layoutIfNeeded()
+                editor.window?.displayIfNeeded()
+            }
         }
         editor.undo.endUndoGrouping()
-        samples.append(milliseconds(elapsed))
+        samples.append(wallMs)
+        cpuSamples.append(cpuMs)
         location = editor.textView.selectedRange().location
     }
-    return Stats(samples: samples)
+    editor.window?.orderOut(nil)
+    return Stats(samples: samples, cpuSamples: cpuSamples)
 }
 
 /// Replaces `- [ ]` with `- [x]` on the top root task of a two-open-task group
@@ -221,9 +291,10 @@ func measureTaskToggle(sections: Int, includeLayout: Bool) -> Stats {
         editor.textView.layoutManager?.ensureLayout(for: container)
     }
 
-    let clock = ContinuousClock()
     var samples: [Double] = []
+    var cpuSamples: [Double] = []
     samples.reserveCapacity(16)
+    cpuSamples.reserveCapacity(16)
     for step in 0..<16 {
         let searchRange = sectionSearchRange()
         let openNeedle = step.isMultiple(of: 2)
@@ -237,7 +308,7 @@ func measureTaskToggle(sections: Int, includeLayout: Bool) -> Stats {
         let boxRange = NSRange(location: lineRange.location, length: 5)
 
         editor.undo.beginUndoGrouping()
-        let elapsed = clock.measure {
+        let (wallMs, cpuMs) = measureTimed {
             editor.textView.setSelectedRange(boxRange)
             editor.textView.insertText("- [x]", replacementRange: boxRange)
             if includeLayout, let container = editor.textView.textContainer {
@@ -245,7 +316,8 @@ func measureTaskToggle(sections: Int, includeLayout: Bool) -> Stats {
             }
         }
         editor.undo.endUndoGrouping()
-        samples.append(milliseconds(elapsed))
+        samples.append(wallMs)
+        cpuSamples.append(cpuMs)
 
         let postRange = sectionSearchRange()
         let nsAfter = editor.textView.string as NSString
@@ -269,7 +341,7 @@ func measureTaskToggle(sections: Int, includeLayout: Bool) -> Stats {
             editor.textView.layoutManager?.ensureLayout(for: container)
         }
     }
-    return Stats(samples: samples)
+    return Stats(samples: samples, cpuSamples: cpuSamples)
 }
 
 /// Moves the caret across 16 distinct locations spanning the note, alternating
@@ -319,12 +391,13 @@ func measureCaretMove(sections: Int) -> Stats {
 
     editor.textView.setSelectedRange(NSRange(location: ns.length, length: 0))
     let startCount = editor.selectionChangeCount
-    let clock = ContinuousClock()
     var samples: [Double] = []
+    var cpuSamples: [Double] = []
     samples.reserveCapacity(locations.count)
+    cpuSamples.reserveCapacity(locations.count)
     for location in locations {
         let beforeCount = editor.selectionChangeCount
-        let elapsed = clock.measure {
+        let (wallMs, cpuMs) = measureTimed {
             editor.textView.setSelectedRange(NSRange(location: location, length: 0))
             if editor.selectionChangeCount == beforeCount {
                 editor.textViewDidChangeSelection(
@@ -332,10 +405,11 @@ func measureCaretMove(sections: Int) -> Stats {
                 )
             }
         }
-        samples.append(milliseconds(elapsed))
+        samples.append(wallMs)
+        cpuSamples.append(cpuMs)
     }
     precondition(editor.selectionChangeCount - startCount == locations.count, "expected 16 selection updates")
-    return Stats(samples: samples)
+    return Stats(samples: samples, cpuSamples: cpuSamples)
 }
 
 /// Fresh editor cold open: constructs `Editor`, runs initial `styler.style`,
@@ -343,20 +417,22 @@ func measureCaretMove(sections: Int) -> Stats {
 @MainActor
 func measureInitialStyle(sections: Int) -> Stats {
     let text = note(sections: sections)
-    let clock = ContinuousClock()
     var samples: [Double] = []
+    var cpuSamples: [Double] = []
     samples.reserveCapacity(5)
+    cpuSamples.reserveCapacity(5)
     for _ in 0..<5 {
         autoreleasepool {
             var editor: Editor?
-            let elapsed = clock.measure {
+            let (wallMs, cpuMs) = measureTimed {
                 editor = Editor(text)
             }
             withExtendedLifetime(editor) {}
-            samples.append(milliseconds(elapsed))
+            samples.append(wallMs)
+            cpuSamples.append(cpuMs)
         }
     }
-    return Stats(samples: samples)
+    return Stats(samples: samples, cpuSamples: cpuSamples)
 }
 
 /// The Markdown styler alone: a bare text storage with the styler as its
@@ -374,31 +450,143 @@ func measureStylerOnly(sections: Int) -> Stats {
         of: "A quoted line for section",
         range: NSRange(location: sectionStart, length: ns.length - sectionStart)
     ).location
-    let clock = ContinuousClock()
     var samples: [Double] = []
+    var cpuSamples: [Double] = []
     for character in "typing in prose " {
-        let elapsed = clock.measure {
+        let (wallMs, cpuMs) = measureTimed {
             storage.replaceCharacters(in: NSRange(location: location, length: 0), with: String(character))
         }
-        samples.append(milliseconds(elapsed))
+        samples.append(wallMs)
+        cpuSamples.append(cpuMs)
         location += 1
     }
-    return Stats(samples: samples)
+    return Stats(samples: samples, cpuSamples: cpuSamples)
+}
+
+/// Visible-window native AppKit interactive profile: measures on-screen
+/// `NSWindow` keystroke + display pass, IME marked-text composition + commit,
+/// undo/redo, and multi-cursor split-into-lines on the long 120-section note.
+@MainActor
+func runWindowedInteractiveProfile(sections: Int) {
+    print("Windowed AppKit interactive profile (\(sections) sections):")
+    for workload in [workloads[0], workloads[1], workloads[2], workloads[4]] {
+        _ = measure(workload, sections: sections, includeLayout: false, windowed: true)
+        let stats = measure(workload, sections: sections, includeLayout: false, windowed: true)
+        print("  windowed     \(padLabel(workload.name)) \(stats)")
+        print("    \(stats.cpuDescription)")
+        print("    \(stats.rawSamples)")
+    }
+
+    // IME marked-text composition + commit + display pass
+    let editor = Editor(note(sections: sections), windowed: true)
+    let ns = editor.textView.string as NSString
+    let marker = "## Section \(max(1, sections / 2))\n"
+    let sectionStart = ns.range(of: marker).location
+    let anchor = ns.range(
+        of: "A quoted line for section",
+        range: NSRange(location: sectionStart, length: ns.length - sectionStart)
+    )
+    var loc = anchor.location
+    editor.textView.scrollRangeToVisible(NSRange(location: loc, length: 0))
+    editor.window?.layoutIfNeeded()
+    editor.window?.displayIfNeeded()
+
+    var imeWall: [Double] = []
+    var imeCpu: [Double] = []
+    var undoWall: [Double] = []
+    var undoCpu: [Double] = []
+    for step in 0..<8 {
+        let marked = "にほん"
+        let committed = "日本\(step)"
+        editor.undo.beginUndoGrouping()
+        let (w1, c1) = measureTimed {
+            editor.textView.setSelectedRange(NSRange(location: loc, length: 0))
+            editor.textView.setMarkedText(
+                marked,
+                selectedRange: NSRange(location: marked.utf16.count, length: 0),
+                replacementRange: NSRange(location: loc, length: 0)
+            )
+            precondition(editor.textView.hasMarkedText(), "expected active IME marked text")
+            editor.textView.insertText(committed, replacementRange: NSRange(location: NSNotFound, length: 0))
+            precondition(!editor.textView.hasMarkedText(), "expected committed IME text")
+            editor.window?.layoutIfNeeded()
+            editor.window?.displayIfNeeded()
+        }
+        editor.undo.endUndoGrouping()
+        imeWall.append(w1)
+        imeCpu.append(c1)
+
+        let (w2, c2) = measureTimed {
+            editor.undo.undo()
+            editor.window?.layoutIfNeeded()
+            editor.window?.displayIfNeeded()
+        }
+        undoWall.append(w2)
+        undoCpu.append(c2)
+        loc = anchor.location
+    }
+    let imeStats = Stats(samples: imeWall, cpuSamples: imeCpu)
+    let undoStats = Stats(samples: undoWall, cpuSamples: undoCpu)
+    print("  windowed     \(padLabel("ime+commit")) \(imeStats)")
+    print("    \(imeStats.cpuDescription)")
+    print("  windowed     \(padLabel("undo+display")) \(undoStats)")
+    print("    \(undoStats.cpuDescription)")
+
+    // Multi-cursor split-into-lines (Shift+Cmd+L) + display
+    let multiSpan = NSRange(location: sectionStart, length: min(200, ns.length - sectionStart))
+    var mcWall: [Double] = []
+    var mcCpu: [Double] = []
+    for _ in 0..<8 {
+        editor.textView.setSelectedRange(multiSpan)
+        let event = NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command, .shift],
+            timestamp: 0,
+            windowNumber: editor.window?.windowNumber ?? 0,
+            context: nil,
+            characters: "L",
+            charactersIgnoringModifiers: "l",
+            isARepeat: false,
+            keyCode: 37
+        )!
+        let (w, c) = measureTimed {
+            _ = editor.textView.performKeyEquivalent(with: event)
+            editor.window?.layoutIfNeeded()
+            editor.window?.displayIfNeeded()
+        }
+        mcWall.append(w)
+        mcCpu.append(c)
+    }
+    let mcStats = Stats(samples: mcWall, cpuSamples: mcCpu)
+    print("  windowed     \(padLabel("multi-cursor")) \(mcStats)")
+    print("    \(mcStats.cpuDescription)")
+    editor.window?.orderOut(nil)
 }
 
 @MainActor
 func run() {
-    let label = CommandLine.arguments.dropFirst().first ?? "build"
+    var args = Array(CommandLine.arguments.dropFirst())
+    var windowed = ProcessInfo.processInfo.environment["MADE_NOTES_BENCH_WINDOWED"] == "1"
+    if let idx = args.firstIndex(of: "--windowed") {
+        windowed = true
+        args.remove(at: idx)
+    }
+    let label = args.first ?? "build"
     print("Notes edit latency — \(label)")
-    let only = CommandLine.arguments.count > 2 ? CommandLine.arguments[2] : nil
+    let only = args.count > 1 ? args[1] : nil
     let allWorkloads = only == nil || only == "all"
-    let noteFilter = CommandLine.arguments.count > 3 ? CommandLine.arguments[3] : (allWorkloads ? "all" : "long")
-    let specialWorkloads = ["styler", "task toggle", "caret move", "initial style"]
+    let noteFilter = args.count > 2 ? args[2] : (allWorkloads ? "all" : "long")
+    let specialWorkloads = ["styler", "task toggle", "caret move", "initial style", "windowed"]
     precondition(
         allWorkloads || specialWorkloads.contains(only ?? "") || workloads.contains { $0.name == only },
         "unknown workload"
     )
     precondition(["all", "small", "long"].contains(noteFilter), "note size must be all, small, or long")
+    if only == "windowed" {
+        runWindowedInteractiveProfile(sections: noteFilter == "small" ? 1 : 120)
+        return
+    }
     let notes = [("small (1 section)", 1), ("long (120 sections)", 120)]
     for (name, sections) in notes where noteFilter == "all"
         || (noteFilter == "small" ? sections == 1 : sections == 120) {
@@ -408,6 +596,7 @@ func run() {
             _ = measureStylerOnly(sections: sections)
             let stats = measureStylerOnly(sections: sections)
             print("  styler only  prose        \(stats)")
+            print("    \(stats.cpuDescription)")
             print("    \(stats.rawSamples)")
         }
         for includeLayout in [false, true] {
@@ -416,12 +605,14 @@ func run() {
                 _ = measure(workload, sections: sections, includeLayout: includeLayout)
                 let stats = measure(workload, sections: sections, includeLayout: includeLayout)
                 print("  \(mode)  \(padLabel(workload.name)) \(stats)")
+                print("    \(stats.cpuDescription)")
                 print("    \(stats.rawSamples)")
             }
             if allWorkloads || only == "task toggle" {
                 _ = measureTaskToggle(sections: sections, includeLayout: includeLayout)
                 let stats = measureTaskToggle(sections: sections, includeLayout: includeLayout)
                 print("  \(mode)  \(padLabel("task toggle")) \(stats)")
+                print("    \(stats.cpuDescription)")
                 print("    \(stats.rawSamples)")
             }
         }
@@ -429,14 +620,19 @@ func run() {
             _ = measureCaretMove(sections: sections)
             let stats = measureCaretMove(sections: sections)
             print("  \(padLabel("caret move", to: 25)) \(stats)")
+            print("    \(stats.cpuDescription)")
             print("    \(stats.rawSamples)")
         }
         if allWorkloads || only == "initial style" {
             autoreleasepool { _ = Editor(note(sections: sections)) }
             let stats = measureInitialStyle(sections: sections)
             print("  \(padLabel("initial style", to: 25)) \(stats)")
+            print("    \(stats.cpuDescription)")
             print("    \(stats.rawSamples)")
         }
+    }
+    if windowed {
+        runWindowedInteractiveProfile(sections: noteFilter == "small" ? 1 : 120)
     }
 }
 
