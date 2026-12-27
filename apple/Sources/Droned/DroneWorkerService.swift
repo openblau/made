@@ -7,7 +7,7 @@ actor DroneWorkerService {
     private let telemetrySampler: DroneHostTelemetrySampler
     private(set) var telemetry: DroneFleetTelemetry?
     private let maxAgentSlots: Int
-    private let pipes: DronePipeEngine
+    let pipes: DronePipeEngine
     let workspaces: DroneWorkspaceRegistry
     let localReleaseDirectory: URL?
     let localTargetsURL: URL
@@ -37,7 +37,7 @@ actor DroneWorkerService {
     private var lastHealthProbe: (time: ContinuousClock.Instant, paired: Bool)?
     var storageHealthy: Bool
     var stopping = false
-    private var drainingForStop = false
+    private(set) var drainingForStop = false
     var revokedControllers = Set<UUID>()
     private(set) var permissionCeiling: DroneControllerPermissions
     private let grantStore: DroneControllerGrantStore
@@ -48,6 +48,8 @@ actor DroneWorkerService {
     private var trustedControllerGrants: [UUID: DroneControllerPermissions] = [:]
     private(set) var approvals = DroneWorkerPairings()
     var toolLeases: DroneToolLeaseRegistry
+    var connectingForwards: [UUID: Int] = [:]
+    var portWatches: [PortWatch: Task<Void, Never>] = [:]
     var pairings: [DroneConnectionID: UUID] = [:]
     var controllerTransports: [DroneConnectionID: DroneControllerTransport] = [:]
     var negotiatedCapabilities: [DroneConnectionID: Set<String>] = [:]
@@ -172,7 +174,7 @@ actor DroneWorkerService {
             }
         )
         let gate = machineGate
-        pipes = DronePipeEngine(directory: workspace, admit: { id, workspace in
+        pipes = DronePipeEngine(directory: workspace, releaseDirectory: paths?.current, admit: { id, workspace in
             let key = "pipe-" + id.rawValue.uuidString.lowercased()
             _ = try gate.tryBeginJob(jobId: key, workspaceId: workspace ?? key).get()
         }, release: { id in
@@ -626,6 +628,7 @@ actor DroneWorkerService {
         for controller in Set(pairings.values) { toolLeases.revoke(controllerID: controller) }
         approvals = DroneWorkerPairings(); controllerGrants.removeAll(); ceilingFollowers.removeAll()
         for connection in Array(replayTasks.keys) { cancelReplayTasks(on: connection) }
+        stopWatchingPorts()
         pairings.removeAll(); negotiatedCapabilities.removeAll(); controllerTransports.removeAll()
         for sessionID in Array(agentSessions.keys) {
             agentSessions[sessionID]?.monitorTask?.cancel(); agentSessions[sessionID]?.monitorTask = nil
@@ -674,6 +677,8 @@ private extension DroneWorkerService {
     func cleanupRevokedController(
         _ controllerID: UUID, operations: [DroneEnvelope], connections: [DroneConnectionID]
     ) async {
+        for connection in connections { stopWatchingPorts(connection: connection) }
+        stopWatchingPorts(controller: controllerID)
         await cancelRevokedOperations(operations)
         await revokeAgentSessions(for: controllerID)
         await pipes.closeAll(controllerID: controllerID)
@@ -695,6 +700,7 @@ private extension DroneWorkerService {
         if !operations.isEmpty { await cancelRevokedOperations(operations) }
         if !removed.intersection([.terminal, .files]).isEmpty { await uploads.retire(pairing: controllerID) }
         if removed.contains(.terminal) {
+            stopWatchingPorts(controller: controllerID)
             await pipes.closeAll(controllerID: controllerID)
             for connection in pairings.filter({ $0.value == controllerID }).map(\.key) {
                 outputPumps.cancel(connectionID: connection)
@@ -748,6 +754,7 @@ private extension DroneWorkerService {
             cancelReplayTasks(on: id)
             approvals.remove(id: id.rawValue)
             await eventBus.publish("pairing.changed", target: id.rawValue.uuidString, owner: nil, payload: .object([:]))
+            stopWatchingPorts(connection: id)
             controllerTransports.removeValue(forKey: id)
             negotiatedCapabilities.removeValue(forKey: id)
             eventStreams.removeValue(forKey: id)?.task.cancel()
@@ -763,6 +770,7 @@ private extension DroneWorkerService {
                 cancelReplayTasks(on: id)
                 approvals.remove(id: id.rawValue)
                 await eventBus.publish("pairing.changed", target: id.rawValue.uuidString, owner: nil, payload: .object([:]))
+                stopWatchingPorts(connection: id)
                 controllerTransports.removeValue(forKey: id)
                 negotiatedCapabilities.removeValue(forKey: id)
                 eventStreams.removeValue(forKey: id)?.task.cancel()
@@ -786,6 +794,8 @@ private extension DroneWorkerService {
             try enforceControlPolicy(envelope, controller: pairingID, connection: connectionID)
             if envelope.kind == .resumeRecords { return try await sendResumeRecords(envelope, pairing: pairingID, connection: connectionID) }
             if case .transfer = envelope.body { return try await handleFileTransfer(envelope, pairing: pairingID, connection: connectionID) }
+            if envelope.kind == .portForwardOpen { return try await openSessionForward(envelope, connection: connectionID, owner: pairingID) }
+            if envelope.kind == .ports { return try await sendSessionPorts(envelope, connection: connectionID, owner: pairingID) }
             if envelope.kind == .eventSubscribe {
                 try await subscribeToEvents(envelope, on: connectionID, owner: pairingID)
                 return
