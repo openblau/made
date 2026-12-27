@@ -6,6 +6,7 @@ enum DroneCLIMain {
     static func main() {
         umask(0o077)
         var arguments = Array(CommandLine.arguments.dropFirst())
+        if (CommandLine.arguments[0] as NSString).lastPathComponent == "drone-open" { arguments.insert("open-url", at: 0) }
         let globals = arguments.prefix { ["--json", "--quiet", "-q"].contains($0) }
         if !globals.isEmpty, let command = arguments.dropFirst(globals.count).first {
             arguments = [command] + globals + arguments.dropFirst(globals.count + 1)
@@ -124,6 +125,7 @@ struct DroneCLI {
            drone grant <controller-uuid> <terminal,files,jobs,git,agent|all>
            drone revoke-grants <controller-uuid> <terminal,files,jobs,git,agent|all>
            drone grant-tools <controller-uuid> <workspace-uuid> <files,jobs,git,agent> <seconds:1-900|1-3600>
+           drone forward new|open|ls|close [--drone ID|LABEL] [--port PORT] [--local-port PORT]
            drone fleet <status|sync|run|jobs|capture|cancel|harvest> [--drone ID|LABEL|smart] [--workspace DIR] [--wait] [--json]
            drone cp [-r] [--progress] [--drone ID|LABEL|smart] [--workspace KEY] <source> <destination>
            drone revoke <controller-uuid [--revoke-secrets] | --secrets>
@@ -148,7 +150,7 @@ struct DroneCLI {
 
     func run(arguments: [String]) throws {
         guard let command = arguments.first else { Swift.print(Self.usage); return }
-        let ownOutput = ["policy", "fleet", "cp", "api", "events", "run", "wait", "capture", "send", "send-key", "sessions", "describe", "label", "resolve", "resume-records"]
+        let ownOutput = ["policy", "fleet", "cp", "forward", "api", "events", "run", "wait", "capture", "send", "send-key", "sessions", "describe", "label", "resolve", "resume-records"]
         var args = Array(arguments.dropFirst())
         let beforeSeparator = args.prefix { $0 != "--" }
         if beforeSeparator.contains("--help") || beforeSeparator.contains("-h") {
@@ -191,15 +193,12 @@ struct DroneCLI {
         let launchd = DroneLaunchd(paths: paths)
         switch command {
         case "run": try runJob(tail, client: DroneControlClient(paths: paths))
-        case "wait":
-            if tail == ["--help"] { print("drone wait TARGET [--json] [-q]"); return }
-            let flags = ["--json", "--quiet", "-q"]
-            let targets = tail.filter { !flags.contains($0) }
-            guard targets.count == 1 else { throw DroneWorkerError.invalidArguments }
-            try waitJob(targets[0], json: tail.contains("--json"), quiet: tail.contains("-q") || tail.contains("--quiet"), client: DroneControlClient(paths: paths))
+        case "wait": try runWaitCommand(tail, paths: paths)
         case "capture", "send", "send-key": try runTerminalControl(command, arguments: tail, client: DroneControlClient(paths: paths))
         case "sessions", "describe", "label", "resolve", "resume-records":
             try runTargetCommand(command, arguments: tail, client: DroneControlClient(paths: paths))
+        case "open-url": try openBrowserURL(tail, paths: paths)
+        case "forward": try runForward(tail, paths: paths)
         case "fleet": try runFleet(tail, paths: paths)
         case "cp": try runCopy(tail, paths: paths)
         case "start", "restart":

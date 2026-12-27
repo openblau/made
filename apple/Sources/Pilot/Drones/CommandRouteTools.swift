@@ -181,9 +181,18 @@ enum CommandRouteTools {
     use strict; use IO::Select; use POSIX ();
     sub take { my ($n, $b) = (shift, ""); while (length $b < $n) { sysread(STDIN, $b, $n - length $b, length $b) or exit 1 } $b }
     my ($dir, $tty, $rows, $cols, $shell, $command, @env) = map { take(unpack "N", take(4)) } 1 .. unpack "N", take(4);
+    my ($drone_session, $drone_bin, $drone_browser) = ($ENV{DRONE_SESSION}, $ENV{DRONE_BIN_DIR}, $ENV{BROWSER});
     for (@env) { my ($k, $v) = split /=/, $_, 2; $ENV{$k} = $v if defined $v && $k =~ /^\w+$/ }
     delete @ENV{qw(PWD OLDPWD SHLVL _)};
     $ENV{PATH} .= join "", map { ":$_" } "$ENV{HOME}/.local/bin", "$ENV{HOME}/.bun/bin", "/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin";
+    if (defined $drone_session && length $drone_session) { $ENV{DRONE_SESSION} = $drone_session; }
+    if (defined $drone_bin && length $drone_bin) {
+      $ENV{DRONE_BIN_DIR} = $drone_bin;
+      $ENV{PATH} = "$drone_bin:$ENV{PATH}";
+    }
+    if (($ENV{DRONE_BROWSER} // "") eq "off" && defined $drone_browser && ($ENV{BROWSER} // "") eq $drone_browser) {
+      delete $ENV{BROWSER};
+    }
     sub frame { my ($b, $at) = ($_[0] . pack("N/a*", $_[1]), 0);
       while ($at < length $b) { my $n = syswrite(STDOUT, $b, length($b) - $at, $at); exit 1 unless $n; $at += $n } }
     unless (chdir $dir) { frame("R", "This folder is not in the copy on the Drone.\n"); frame("X", pack "C", 1); exit }

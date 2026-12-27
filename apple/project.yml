@@ -748,6 +748,41 @@ targets:
         Release:
           ARCHS: "arm64 x86_64"
           ONLY_ACTIVE_ARCH: false
+    postBuildScripts:
+      - name: Embed drone-open Helper
+        basedOnDependencyAnalysis: false
+        inputFiles:
+          - "$(TARGET_BUILD_DIR)/$(WRAPPER_NAME)/Contents/Helpers/drone"
+        outputFiles:
+          - "$(TARGET_BUILD_DIR)/$(WRAPPER_NAME)/Contents/Helpers/drone-open"
+        script: |
+          ln -sfn drone "$TARGET_BUILD_DIR/$WRAPPER_NAME/Contents/Helpers/drone-open"
+
+  PilotRemotePTYHelper:
+    type: tool
+    platform: macOS
+    sources:
+      - Sources/PilotRemotePTYHelper
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.blau.pilot.remote-pty-helper
+        ENABLE_HARDENED_RUNTIME: true
+        SKIP_INSTALL: true
+      configs:
+        Release:
+          CODE_SIGN_STYLE: Automatic
+          CODE_SIGN_INJECT_BASE_ENTITLEMENTS: false
+          ENABLE_HARDENED_RUNTIME: true
+          ARCHS: "arm64 x86_64"
+          ONLY_ACTIVE_ARCH: false
+        # Embedded in the Chromium Pilot bundle, so it follows the same
+        # reviewed signing policy validate-chromium-archive.sh enforces.
+        Chromium:
+          CODE_SIGN_STYLE: Automatic
+          CODE_SIGN_INJECT_BASE_ENTITLEMENTS: false
+          ENABLE_HARDENED_RUNTIME: true
+          ARCHS: "arm64 x86_64"
+          ONLY_ACTIVE_ARCH: false
 
   PilotRoute:
     type: tool

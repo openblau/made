@@ -64,11 +64,19 @@ actor DroneRemoteTerminalClient: DroneParkedTerminalClient, @preconcurrency Dron
         return stream
     }
 
-    func observeMachineStatus(_ update: @escaping @MainActor @Sendable (DroneMachineStatus) -> Void) async {
+    func observeMachineStatus(ports: @escaping @MainActor @Sendable (UUID, [DroneSessionPort]) -> Void = { _, _ in },
+                              _ update: @escaping @MainActor @Sendable (DroneMachineStatus) -> Void) async {
         do {
-            let stream = try await events(topics: ["machine.changed"])
+            let topics = capabilities.contains("ports.v1") ? ["machine.changed", "ports_changed"] : ["machine.changed"]
+            let stream = try await events(topics: topics)
             for try await event in stream {
                 guard !Task.isCancelled else { return }
+                if event.topic == "ports_changed", let target = event.target, let suffix = target.split(separator: ":").last,
+                   let session = UUID(uuidString: String(suffix)), let data = event.payload,
+                   let list = try? JSONDecoder().decode(DronePortList.self, from: data), (try? list.validate(session: session)) != nil {
+                    await ports(session, list.listeners)
+                    continue
+                }
                 guard event.topic == "machine.changed", let data = event.payload,
                       let message = try? JSONDecoder().decode([String: String].self, from: data),
                       let name = message["status"], let status = DroneMachineStatus(rawValue: name) else { continue }
@@ -130,7 +138,11 @@ actor DroneRemoteTerminalClient: DroneParkedTerminalClient, @preconcurrency Dron
     /// Where each pipe's unanswered pieces start.
     private var unanswered: [UUID: Set<UInt64>] = [:]
 
-    init(droneID: UUID, controllerID: UUID, connection: any DroneConnection) {
+    private let onClientURL: @MainActor @Sendable (UUID, URL) async -> Void
+
+    init(droneID: UUID, controllerID: UUID, connection: any DroneConnection,
+         onClientURL: @escaping @MainActor @Sendable (UUID, URL) async -> Void = { _, _ in }) {
+        self.onClientURL = onClientURL
         capabilities = Set(connection.peer.hello.capabilities)
         self.droneID = droneID
         supportsHalfClose = connection.peer.hello.capabilities.contains(DroneProtocol.pipeHalfCloseCapability)
@@ -225,6 +237,25 @@ actor DroneRemoteTerminalClient: DroneParkedTerminalClient, @preconcurrency Dron
             throw TerminalSessionFailure.remoteSessionMissing
         }
         return activity.isIdle ? .idle : .running
+    }
+
+    func openForward(to listener: DroneSessionPort) async throws -> UUID {
+        guard capabilities.contains("portForward.v1") else { throw DroneProtocolError.negotiationFailed }
+        let reply = try await request(kind: .portForwardOpen, sessionID: .init(rawValue: listener.sessionID), body: .forwardPort(listener))
+        guard reply.kind == .portForwardReady, let id = reply.sessionID else { throw DroneProtocolError.malformedMessage }
+        return id.rawValue
+    }
+
+    func listeningPorts(for reference: DroneTerminalSessionReference) async throws -> [DroneSessionPort] {
+        try validate(reference)
+        return try await listeningPorts(session: reference.sessionID)
+    }
+
+    func listeningPorts(session: UUID) async throws -> [DroneSessionPort] {
+        guard capabilities.contains("ports.v1") else { return [] }
+        let response = try await request(kind: .ports, sessionID: DroneSessionID(rawValue: session))
+        guard response.sessionID?.rawValue == session, case .ports(let list) = response.body else { throw DroneProtocolError.malformedMessage }
+        return list.listeners
     }
 
     func currentDirectory(for reference: DroneTerminalSessionReference) async throws -> String? {
@@ -459,6 +490,12 @@ actor DroneRemoteTerminalClient: DroneParkedTerminalClient, @preconcurrency Dron
     }
 
     func handle(_ envelope: DroneEnvelope) {
+        if envelope.kind == .clientUrlOpen {
+            guard !isClosed, capabilities.contains("portForward.v1"), let session = envelope.sessionID,
+                  case .clientURL(let text) = envelope.body, let url = DroneBrowserURL.web(text) else { return }
+            Task { await onClientURL(session.rawValue, url) }
+            return
+        }
         guard !isClosed else { return }
         if let feed = eventFeed, envelope.requestID == feed.id {
             switch envelope.body {

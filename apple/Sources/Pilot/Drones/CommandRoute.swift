@@ -88,12 +88,20 @@ struct PathRewriter {
 /// bounded project-copy/introduction caches, and warm `exec.v1` / fallback `DronePipe`
 /// relay completely off `@MainActor`.
 actor CommandRouteServer {
+    struct ActiveRoutedSession: Sendable {
+        var host: UUID
+        var hostName: String
+        var session: UUID
+        var root: String
+    }
+
     struct StateSnapshot: Sendable {
         var isRunning = false
         var generation: UInt64 = 0
         var running: [UUID: Int] = [:]
         var runningByPane: [UUID: Int] = [:]
         var lanes = DroneLanes()
+        var activeRoutedSessions: [UUID: [ActiveRoutedSession]] = [:]
         var connections = 0
     }
 
@@ -267,15 +275,17 @@ actor CommandRouteServer {
         }
     }
 
-    nonisolated func endListening() -> UInt64 {
+    nonisolated func endListening() -> (generation: UInt64, activeSessions: [UUID: [ActiveRoutedSession]]) {
         stateLock.withLock { state in
             state.isRunning = false
             state.generation &+= 1
             state.running.removeAll()
             state.runningByPane.removeAll()
             state.lanes = DroneLanes()
+            let previousSessions = state.activeRoutedSessions
+            state.activeRoutedSessions.removeAll()
             state.connections = 0
-            return state.generation
+            return (state.generation, previousSessions)
         }
     }
 
@@ -689,6 +699,36 @@ actor CommandRouteServer {
         )
     }
 
+    private func registerRoutedSession(
+        paneID: UUID, host: UUID, hostName: String, session: UUID, root: String, endpoint: @escaping DronePipe.Endpoint
+    ) async -> Task<Void, Never> {
+        stateLock.withLock { state in
+            state.activeRoutedSessions[paneID, default: []].append(
+                ActiveRoutedSession(host: host, hostName: hostName, session: session, root: root)
+            )
+        }
+        await MainActor.run {
+            LocalServerCatalog.shared.register(pane: paneID, host: host, session: session, root: root, hostName: hostName)
+        }
+        return Task {
+            if let remote = await endpoint() as? DroneRemoteTerminalClient,
+               let listeners = try? await remote.listeningPorts(session: session) {
+                await MainActor.run {
+                    LocalServerCatalog.shared.updatePorts(host: host, session: session, listeners: listeners)
+                }
+            }
+        }
+    }
+
+    private func unregisterRoutedSession(paneID: UUID, session: UUID, seedTask: Task<Void, Never>) {
+        seedTask.cancel()
+        stateLock.withLock { state in
+            state.activeRoutedSessions[paneID]?.removeAll { $0.session == session }
+            if state.activeRoutedSessions[paneID]?.isEmpty == true { state.activeRoutedSessions[paneID] = nil }
+        }
+        Task { @MainActor in LocalServerCatalog.shared.unregister(pane: paneID, session: session) }
+    }
+
     private func runWarm(
         _ request: Request, token: UUID, in copy: DroneProjectCopy, at place: DroneProjectCopy.Place,
         remoteFolder: String, rewrittenCommand: String, on target: CommandRouteTarget,
@@ -735,6 +775,11 @@ actor CommandRouteServer {
         from position: RoutedCommandPosition, typed: Data, framed: Bool, client: DroneSocketBridge
     ) async throws {
         let value = file.value
+        let portSeedTask = await registerRoutedSession(
+            paneID: value.paneID, host: target.id, hostName: target.name,
+            session: sessionID.rawValue, root: value.root, endpoint: target.endpoint
+        )
+        defer { unregisterRoutedSession(paneID: value.paneID, session: sessionID.rawValue, seedTask: portSeedTask) }
         var result: RoutedWarmExecRelay.Result?
         var failure: (any Error)?
         do {
@@ -776,6 +821,11 @@ actor CommandRouteServer {
     ) async throws {
         guard let pipe = command.pipe else { return }
         let file = command.file, value = file.value
+        let portSeedTask = await registerRoutedSession(
+            paneID: value.paneID, host: target.id, hostName: target.name,
+            session: pipe.id, root: value.root, endpoint: target.endpoint
+        )
+        defer { unregisterRoutedSession(paneID: value.paneID, session: pipe.id, seedTask: portSeedTask) }
         var result: Data?
         var failure: (any Error)?
         do {
@@ -1029,6 +1079,10 @@ final class CommandRouter {
     var lanes: DroneLanes { server.stateLock.withLock { $0.lanes } }
     var runningByPane: [UUID: Int] { server.stateLock.withLock { $0.runningByPane } }
 
+    func activeRoutedTargets(for paneID: UUID) -> [(host: UUID, session: UUID)] {
+        server.stateLock.withLock { ($0.activeRoutedSessions[paneID] ?? []).map { ($0.host, $0.session) } }
+    }
+
     init(
         folder: URL = CommandRouteTools.defaultFolder, environment: [String: String] = ProcessInfo.processInfo.environment,
         returnLimit: Duration = .seconds(60), endpoint: @escaping @MainActor (UUID) -> DronePipe.Endpoint = { _ in { nil } },
@@ -1069,7 +1123,10 @@ final class CommandRouter {
         self.listener = nil
         unlink(folder.appendingPathComponent("route").path)
         let routeServer = server
-        let stopGeneration = routeServer.endListening()
+        let (stopGeneration, activeSessions) = routeServer.endListening()
+        for (paneID, sessions) in activeSessions {
+            for entry in sessions { LocalServerCatalog.shared.unregister(pane: paneID, session: entry.session) }
+        }
         Task { await routeServer.stop(generation: stopGeneration) }
     }
 

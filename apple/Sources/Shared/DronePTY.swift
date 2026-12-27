@@ -19,6 +19,7 @@ final class DronePTY: @unchecked Sendable {
     private static let cttyBootstrapScript =
         #"exec <>"$1" >&0 2>&0; shift; name=$1; shift; exec -a "$name" -- "$@""#
 
+    let portDiscoveryRoot: DronePortDiscovery.ProcessIdentity?
     let childPID: pid_t
     var processGroupID: pid_t { childPID }
 
@@ -218,6 +219,7 @@ final class DronePTY: @unchecked Sendable {
 
         master = masterFD
         childPID = spawnedPID
+        portDiscoveryRoot = DronePortDiscovery.identify(spawnedPID)
         queue = DispatchQueue(label: "app.blau.drone.pty.\(spawnedPID)")
         readSource = DispatchSource.makeReadSource(fileDescriptor: masterFD, queue: queue)
         writeSource = DispatchSource.makeWriteSource(fileDescriptor: masterFD, queue: queue)

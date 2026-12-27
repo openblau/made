@@ -30,6 +30,7 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
     private static let renderCoalesceInterval: Duration = .milliseconds(16)
     private let restartButton = NSButton(title: "New Session", target: nil, action: nil)
     private let makeSurface: ((String) -> GhosttyMetalView?)?
+    private var discoverySession: UUID?
     private var surface: GhosttyMetalView?
     private var bridge: DroneSocketBridge?
     private var inputTask: Task<Void, Never>?
@@ -207,6 +208,26 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
         self.surface = surface
         surface.onRemoteFileDrop = { [weak self] urls in self?.upload(urls) ?? false }
         surface.onRemoteImagePaste = { [weak self] data, suffix in self?.uploadImage(data, suffix: suffix) ?? false }
+        surface.linkState.openResolvedURLHandler = { [weak self] url, kind in
+            guard let self, DronePortForwards.loopbackPort(url) != nil,
+                  let host = pane.terminalDestination.droneID, let session = pane.terminalRemoteSessionIDRaw.flatMap(UUID.init(uuidString:)) else {
+                return GhosttyTerminalLinkOpener.openResolvedURL(url, kind: kind)
+            }
+            Task {
+                guard let client = DroneStore.shared.terminalClient(for: host) as? DroneRemoteTerminalClient,
+                      let listeners = try? await client.listeningPorts(session: session),
+                      let listener = DronePortForwards.matchingListener(for: url, in: listeners),
+                      let forwarded = try? await DroneStore.shared.portForwards.forwardedURL(url, host: host, target: listener),
+                      let workspace = pane.workspace, !closed else { NSSound.beep(); return }
+                let browser = workspace.addBrowserPane(side: .right)
+                let state = browser.browserState ?? BrowserState(engine: .webKit)
+                browser.browserState = state
+                state.urlText = forwarded.absoluteString
+                state.navigate()
+                workspace.focusPane(browser)
+            }
+            return true
+        }
         surfaceGrid = nil
         surfaceHasConnected = false
         surface.onGridSizeChange = { [weak self] grid in
@@ -333,7 +354,23 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
             resizeCoordinator.cancel()
             lastDimensions = nil
         }
-        if presentation.isConnected { surfaceHasConnected = true }
+        if presentation.isConnected {
+            surfaceHasConnected = true
+            if let host = pane.terminalDestination.droneID, let session = pane.terminalRemoteSessionIDRaw.flatMap(UUID.init(uuidString:)),
+               discoverySession != session, let root = pane.workspace?.effectiveRootPath,
+               let client = DroneStore.shared.terminalClient(for: host) as? DroneRemoteTerminalClient {
+                discoverySession = session
+                LocalServerCatalog.shared.register(pane: pane.id, host: host, session: session, root: root, hostName: pane.terminalDestination.droneName ?? "Drone")
+                Task {
+                    if let ports = try? await client.listeningPorts(session: session) {
+                        LocalServerCatalog.shared.updatePorts(host: host, session: session, listeners: ports)
+                    }
+                }
+            }
+        } else if discoverySession != nil {
+            discoverySession = nil
+            LocalServerCatalog.shared.unregister(pane: pane.id)
+        }
         updateAccessHelp()
         // Not `isHidden`: the surface must keep its size to report its grid.
         surfaceContainer.alphaValue = surfaceHasConnected ? 1 : 0
@@ -620,6 +657,7 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
 
     func closePane() {
         uploadTask?.cancel()
+        LocalServerCatalog.shared.unregister(pane: pane.id)
         waitingObservation.stop()
         closed = true
         generation += 1

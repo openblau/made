@@ -151,6 +151,24 @@ public enum DroneEnvironmentPolicy {
         return context
     }
 
+    static func configureBrowser(
+        in environment: inout [String: String],
+        bin: String?,
+        requested: [String: String] = [:],
+        workerEnvironment: [String: String] = ProcessInfo.processInfo.environment
+    ) {
+        let existing = [environment["BROWSER"], requested["BROWSER"], workerEnvironment["BROWSER"]]
+            .compactMap { $0 }.first { !$0.isEmpty }
+        if let existing {
+            environment["BROWSER"] = existing
+        } else if environment["DRONE_BROWSER"] != "off",
+                  requested["DRONE_BROWSER"] != "off",
+                  workerEnvironment["DRONE_BROWSER"] != "off",
+                  let bin, FileManager.default.isExecutableFile(atPath: bin + "/drone-open") {
+            environment["BROWSER"] = "drone-open"
+        }
+    }
+
     /// Builds a minimal, sanitized child-process base environment without inheriting
     /// ambient daemon variables (never leaking `OSC7577_TOKEN`, loader vars, or secrets),
     /// merging only allowlisted standard variables from `requested`.
@@ -210,5 +228,35 @@ enum DroneTerminalBackendMode: String, Codable, Equatable, Sendable {
             return .legacyTmux
         }
         return .rawPTY
+    }
+}
+
+/// Web links requested by a paired shell are kept in memory only.
+enum DroneBrowserURL {
+    static func web(_ text: String) -> URL? {
+        guard !text.isEmpty, text.utf8.count <= 8192, !text.contains("\\"),
+              text.unicodeScalars.allSatisfy({ !CharacterSet.whitespacesAndNewlines.contains($0) && !CharacterSet.controlCharacters.contains($0) && !$0.properties.isDefaultIgnorableCodePoint }),
+              let parts = URLComponents(string: text), let scheme = parts.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = parts.host, !host.isEmpty, parts.user == nil, parts.password == nil,
+              parts.port.map({ (1...65535).contains($0) }) ?? true else { return nil }
+        return parts.url
+    }
+
+    static func callback(in url: URL) -> URL? {
+        let names: Set<String> = ["redirect_uri", "callback", "return_to"]
+        guard let values = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return nil }
+        let callbacks = values.filter { names.contains($0.name.lowercased()) }.compactMap { $0.value.flatMap(web) }
+        return callbacks.first { ["localhost", "127.0.0.1", "::1", "[::1]"].contains($0.host?.lowercased() ?? "") }
+    }
+
+    /// Returns a log-safe origin summary (`scheme://host[:port]`) with all path,
+    /// query parameters, fragments, and OAuth tokens stripped.
+    static func redactedSummary(_ url: URL) -> String {
+        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let scheme = parts.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = parts.host, !host.isEmpty else { return "<redacted>" }
+        let formattedHost = host.contains(":") ? "[\(host)]" : host
+        if let port = parts.port { return "\(scheme)://\(formattedHost):\(port)" }
+        return "\(scheme)://\(formattedHost)"
     }
 }

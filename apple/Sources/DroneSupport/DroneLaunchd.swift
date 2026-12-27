@@ -138,6 +138,7 @@ struct DroneInstaller {
         do {
             try FileManager.default.copyItem(at: sourceCLI, to: release.appendingPathComponent("drone"))
             try FileManager.default.copyItem(at: sourceDaemon, to: release.appendingPathComponent("droned"))
+            try FileManager.default.createSymbolicLink(atPath: release.appendingPathComponent("drone-open").path, withDestinationPath: "drone")
             try DroneFileSystem.setMode(0o755, for: release.appendingPathComponent("drone"))
             try DroneFileSystem.setMode(0o755, for: release.appendingPathComponent("droned"))
             let plist = try DroneLaunchAgent.encode(paths: paths)
