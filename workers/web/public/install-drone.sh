@@ -25,6 +25,8 @@ Options:
   -n, --name <label>         Display name advertised in Pilot (default: this Mac's Computer Name)
       --install-agent-tools  Install the optional Homebrew agent tools
       --skip-brew-bundle     Skip agent tool installation and checks
+      --user                 Install the Linux worker for the current user
+      --dry-run              Print the Linux installation plan without changing files
       --no-pair              Skip interactive Pilot pairing after install
   -y, --yes                  Accept defaults without prompting
       --no-brew              Download notarized Drone.zip directly instead of using Homebrew
@@ -114,9 +116,13 @@ ASSUME_YES=0
 NO_BREW=0
 PINNED_VERSION=""
 RELEASE_DIR=""
+DRY_RUN=0
+USER_INSTALL=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
+    --user) USER_INSTALL=1; shift ;;
+    --dry-run) DRY_RUN=1; shift ;;
     -w|--workspace)
       require_value "$@"
       WORKSPACE="$2"
@@ -195,6 +201,73 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 
+if [ "$(uname -s)" = Linux ]; then
+  case "$(uname -m)" in
+    x86_64) architecture=x86_64 ;;
+    aarch64|arm64) architecture=arm64 ;;
+    *) fail "Unsupported Linux architecture: $(uname -m)" ;;
+  esac
+  asset="Drone-linux-$architecture.tar.gz"
+  prefix="$HOME/.local"
+  unit_dir="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+  base_url="https://github.com/$RELEASE_REPO/releases/latest/download"
+  if [ -n "$PINNED_VERSION" ]; then base_url="https://github.com/$RELEASE_REPO/releases/download/v$PINNED_VERSION"; fi
+  source_dir="${RELEASE_DIR:-$base_url}"
+  printf 'Install %s/%s into %s/bin and user units into %s
+' "$source_dir" "$asset" "$prefix" "$unit_dir"
+  printf 'Enable blau-drone.socket for the current user
+'
+  if [ "$DRY_RUN" -eq 1 ]; then exit 0; fi
+  if [ -n "$WORKSPACE$PERMISSIONS$DRONE_NAME$AGENT_TOOLS" ]; then fail "The Linux installer accepts --user, --dry-run, --version, and --release-dir."; fi
+  umask 077
+  TMP_DIR=$(mktemp -d)
+  if [ -n "$RELEASE_DIR" ]; then
+    cp -- "$RELEASE_DIR/$asset" "$RELEASE_DIR/$asset.sha256" "$TMP_DIR/"
+  else
+    curl -fsSL --proto '=https' --tlsv1.2 "$base_url/$asset" -o "$TMP_DIR/$asset"
+    curl -fsSL --proto '=https' --tlsv1.2 "$base_url/$asset.sha256" -o "$TMP_DIR/$asset.sha256"
+  fi
+  expected=$(awk -v name="$asset" 'NF == 2 && ($2 == name || $2 == "*" name) {print $1}' "$TMP_DIR/$asset.sha256")
+  actual=$(sha256sum "$TMP_DIR/$asset" | awk '{print $1}')
+  [ "$expected" = "$actual" ] || fail "Checksum verification failed for $asset."
+  for member in drone droned blau-drone.service blau-drone.socket; do
+    tar -xOzf "$TMP_DIR/$asset" -- "$member" > "$TMP_DIR/$member"
+    [ -s "$TMP_DIR/$member" ] || fail "Missing release component $member."
+  done
+  mkdir -p "$prefix/share/blau-drone" "$prefix/bin" "$unit_dir"
+  release="$prefix/share/blau-drone/$actual"
+  if [ ! -d "$release" ]; then
+    staging=$(mktemp -d "$prefix/share/blau-drone/.install.XXXXXXXX")
+    install -m 0755 "$TMP_DIR/drone" "$TMP_DIR/droned" "$staging/"
+    install -m 0644 "$TMP_DIR/blau-drone.service" "$TMP_DIR/blau-drone.socket" "$staging/"
+    if ! mv -T "$staging" "$release"; then rm -rf "$staging"; [ -d "$release" ] || fail "Could not install release."; fi
+  fi
+  for member in drone droned blau-drone.service blau-drone.socket current; do
+    case "$member" in
+      current) target="$release"; directory="$prefix/share/blau-drone" ;;
+      drone|droned) target="$prefix/share/blau-drone/current/$member"; directory="$prefix/bin" ;;
+      *) target="$prefix/share/blau-drone/current/$member"; directory="$unit_dir" ;;
+    esac
+    link_dir=$(mktemp -d "$directory/.install.XXXXXXXX")
+    ln -s "$target" "$link_dir/link"
+    mv -Tf "$link_dir/link" "$directory/$member"
+    rmdir "$link_dir"
+  done
+  if command -v systemctl >/dev/null 2>&1 && systemctl --user show-environment >/dev/null 2>&1; then
+    systemctl --user daemon-reload
+    systemctl --user enable --now blau-drone.socket
+    if command -v loginctl >/dev/null 2>&1; then
+      linger_state=$(loginctl show-user "$(id -u)" --property=Linger --value 2>/dev/null || true)
+      if [ "$linger_state" = "no" ]; then
+        printf 'Note: user linger is disabled; run '\''loginctl enable-linger %s'\'' so SSH logout does not stop blau-drone.\n' "$(id -un)"
+      fi
+    fi
+  else
+    printf 'Installed into %s/bin; systemd --user bus unavailable, run '\''%s/bin/droned --foreground'\'' directly.\n' "$prefix" "$prefix"
+  fi
+  exit 0
+fi
+if [ "$USER_INSTALL" -eq 1 ] || [ "$DRY_RUN" -eq 1 ]; then fail "--user and --dry-run are Linux installer options."; fi
 check_macos
 
 DRONE_BIN=""

@@ -1,17 +1,26 @@
+#if canImport(CryptoKit)
 import CryptoKit
+#else
+import Crypto
+#endif
+#if os(Linux)
+import Dispatch
+import Glibc
+#else
 import Darwin
+#endif
 import Foundation
 
-enum DroneBrewPackageKind: String, Codable, Equatable, Hashable, Sendable {
+public enum DroneBrewPackageKind: String, Codable, Equatable, Hashable, Sendable {
     case brew
     case cask
 }
 
-struct DroneBootstrapEntry: Codable, Equatable, Hashable, Sendable {
-    let kind: DroneBrewPackageKind
-    let packageName: String
-    let binaryNames: [String]
-    let provider: String
+public struct DroneBootstrapEntry: Codable, Equatable, Hashable, Sendable {
+    public let kind: DroneBrewPackageKind
+    public let packageName: String
+    public let binaryNames: [String]
+    public let provider: String
 
     private enum CodingKeys: String, CodingKey {
         case kind
@@ -20,7 +29,7 @@ struct DroneBootstrapEntry: Codable, Equatable, Hashable, Sendable {
         case provider
     }
 
-    init(
+    public init(
         kind: DroneBrewPackageKind,
         packageName: String,
         binaryNames: [String],
@@ -32,34 +41,61 @@ struct DroneBootstrapEntry: Codable, Equatable, Hashable, Sendable {
         self.provider = provider
     }
 
-    var primaryBinary: String {
+    public var primaryBinary: String {
         binaryNames.first ?? packageName
     }
 
-    var brewfileDirective: String {
+    public var brewfileDirective: String {
         "\(kind.rawValue) \"\(packageName)\""
     }
 }
 
-enum DroneBootstrapManifest {
+public enum DroneBootstrapManifest {
     static let maxManifestFileBytes = 64 * 1_024
     static let maxBrewfileBytes = 64 * 1_024
     static let maxCommandOutputBytes = 1 * 1_024 * 1_024
     static let maxDiagnosticOutputBytes = 16 * 1_024
     static let maxVersionStringLength = 128
 
-    static let defaultBrewCandidates = [
+    #if os(Linux)
+    public static let defaultBrewCandidates = [
+        "/home/linuxbrew/.linuxbrew/bin/brew",
+        "/usr/local/bin/brew",
+    ]
+
+    public static var defaultFallbackSearchDirectories: [String] {
+        [
+            URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true).appendingPathComponent(".local/bin").path,
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+            "/home/linuxbrew/.linuxbrew/bin",
+        ]
+    }
+    #else
+    public static let defaultBrewCandidates = [
         "/opt/homebrew/bin/brew",
         "/usr/local/bin/brew",
     ]
 
-    static let defaultFallbackSearchDirectories = [
+    public static let defaultFallbackSearchDirectories = [
         "/opt/homebrew/bin",
         "/usr/local/bin",
     ]
+    #endif
+
+    public static func linuxFallbackSearchDirectories(home: URL) -> [String] {
+        [
+            home.appendingPathComponent(".local/bin").path,
+            "/usr/local/bin",
+            "/usr/bin",
+            "/bin",
+            "/home/linuxbrew/.linuxbrew/bin",
+        ]
+    }
 
     /// Canonical Drone node Brewfile manifest — exact byte-for-byte match to `packaging/drone/Brewfile`.
-    static let entries: [DroneBootstrapEntry] = DroneKnownHarness.allCases.map {
+    public static let entries: [DroneBootstrapEntry] = DroneKnownHarness.allCases.map {
         let item = $0.entry
         return DroneBootstrapEntry(kind: item.cask ? .cask : .brew, packageName: item.package, binaryNames: item.binaries, provider: item.provider)
     }
@@ -97,7 +133,7 @@ enum DroneBootstrapManifest {
         return hex
     }
 
-    static func defaultSearchPaths(
+    public static func defaultSearchPaths(
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> [String] {
         var result: [String] = []
@@ -115,6 +151,23 @@ enum DroneBootstrapManifest {
         return result
     }
 
+    /// Discovers installed agent harness binaries across platform search paths,
+    /// returning `[canonicalHarnessName: resolvedBinaryPath]`.
+    public static func discoverHarnesses(
+        in searchPaths: [String] = defaultSearchPaths()
+    ) -> [String: String] {
+        var discovered: [String: String] = [:]
+        for harness in DroneKnownHarness.allCases {
+            for binary in harness.entry.binaries {
+                if let path = locateExecutable(binary, in: searchPaths) {
+                    discovered[harness.rawValue] = path
+                    break
+                }
+            }
+        }
+        return discovered
+    }
+
     static func defaultRunnerEnvironment(
         base: [String: String] = ProcessInfo.processInfo.environment
     ) -> [String: String] {
@@ -124,7 +177,7 @@ enum DroneBootstrapManifest {
     }
 
     /// Locates an executable regular file (following symlinks) named `binary` across `searchPaths`.
-    static func locateExecutable(_ binary: String, in searchPaths: [String]) -> String? {
+    public static func locateExecutable(_ binary: String, in searchPaths: [String]) -> String? {
         guard isSafeBinaryName(binary) else { return nil }
         for directory in searchPaths {
             let trimmed = directory.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -272,6 +325,7 @@ struct DroneBootstrapRecord: Codable, Equatable, Sendable {
         bootstrappedAt != nil
     }
 
+    #if !SWIFT_PACKAGE
     func controlBootstrapState(brewfileCheckPassed: Bool) -> DroneControlBootstrapState {
         DroneControlBootstrapState(
             completed: isBootstrapped,
@@ -280,6 +334,7 @@ struct DroneBootstrapRecord: Codable, Equatable, Sendable {
             updatedAt: bootstrappedAt
         )
     }
+    #endif
 
     static func load(from url: URL) throws -> DroneBootstrapRecord? {
         var info = stat()
@@ -483,6 +538,7 @@ struct DroneBootstrapDoctorReport: Codable, Equatable, Sendable {
         brewBundleCheckPassed && allBinariesFound
     }
 
+    #if !SWIFT_PACKAGE
     var controlBootstrapState: DroneControlBootstrapState {
         DroneControlBootstrapState(
             completed: bootstrapRecord?.isBootstrapped ?? false,
@@ -491,6 +547,7 @@ struct DroneBootstrapDoctorReport: Codable, Equatable, Sendable {
             updatedAt: bootstrapRecord?.bootstrappedAt
         )
     }
+    #endif
 
     var rendered: String {
         var lines = [
@@ -802,6 +859,16 @@ struct DroneBootstrapper: Sendable {
         let existingRecord = try? loadBootstrapRecord()
 
         guard let resolvedBrew = resolveBrewPath(in: effectiveSearchPaths) else {
+            #if os(Linux)
+            return DroneBootstrapDoctorReport(
+                binaries: binaryStatuses,
+                brewPath: nil,
+                brewBundleCheckPassed: true,
+                brewBundleCheckExitCode: 0,
+                brewBundleCheckOutput: "homebrew optional on linux; harness discovery uses PATH",
+                bootstrapRecord: existingRecord
+            )
+            #else
             return DroneBootstrapDoctorReport(
                 binaries: binaryStatuses,
                 brewPath: nil,
@@ -810,6 +877,7 @@ struct DroneBootstrapper: Sendable {
                 brewBundleCheckOutput: "brew executable not found",
                 bootstrapRecord: existingRecord
             )
+            #endif
         }
 
         let checkOutcome = runBrewBundleCheck(
@@ -968,14 +1036,19 @@ struct DroneBootstrapper: Sendable {
     private func stagePrivateTemporaryFile(_ data: Data, at url: URL) -> Bool {
         let descriptor = open(url.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
         guard descriptor >= 0 else { return false }
-        defer { _ = Darwin.close(descriptor) }
+        defer { _ = close(descriptor) }
         guard fchmod(descriptor, 0o600) == 0 else { return false }
         guard !data.isEmpty else { return true }
-        do {
-            try DroneUnixSocket.writeAll(data, to: descriptor)
+        return data.withUnsafeBytes { bytes in
+            guard let base = bytes.baseAddress else { return false }
+            var written = 0
+            while written < data.count {
+                let count = write(descriptor, base.advanced(by: written), data.count - written)
+                if count < 0, errno == EINTR { continue }
+                guard count > 0 else { return false }
+                written += count
+            }
             return true
-        } catch {
-            return false
         }
     }
 }

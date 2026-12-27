@@ -800,6 +800,7 @@ targets:
       - Sources/Shared/PeerSyncAuthentication.swift
       - Sources/Shared/SecureChannel/CryptoCore.swift
       - Sources/Shared/SecureChannel/DeviceIdentity.swift
+      - Sources/Shared/SecureChannel/DroneCoreAPI.swift
       - Sources/Shared/SecureChannel/NoiseIKHandshake.swift
       - Sources/Shared/SecureChannel/PacketCodec.swift
       - Sources/Shared/SecureChannel/ReplayWindow.swift
@@ -886,6 +887,7 @@ targets:
       - Sources/Shared/PeerSyncAuthentication.swift
       - Sources/Shared/SecureChannel/CryptoCore.swift
       - Sources/Shared/SecureChannel/DeviceIdentity.swift
+      - Sources/Shared/SecureChannel/DroneCoreAPI.swift
       - Sources/Shared/SecureChannel/NoiseIKHandshake.swift
       - Sources/Shared/SecureChannel/PacketCodec.swift
       - Sources/Shared/SecureChannel/ReplayWindow.swift
