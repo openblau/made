@@ -204,11 +204,17 @@ jobs:
         with:
           lfs: true
       - name: Prepare macOS runner (Xcode 27)
-        # Keep GitHub-hosted xcode-27 on its default Xcode so DEVELOPER_DIR
-        # matches the VM's running CoreSimulatorService (switching to a newer
-        # minor Xcode via DEVELOPER_DIR hangs CoreSimulator/xcodebuild test).
         if: matrix.runner != 'xcode-27'
         run: .github/scripts/prepare-macos-runner.sh 27
+      - name: Select Xcode 27.2 on hosted Xcode 27
+        # The xcode-27 image defaults to Xcode 27.1 (whose iOS 27.1 runtime only
+        # ships iPhone Duo) while Xcode 27.3 RC has no 27.3 simulator runtime.
+        # Xcode 27.2 matches the installed iOS 27.2 iPad simulators and the minis.
+        if: matrix.runner == 'xcode-27'
+        run: |
+          if [[ -d /Applications/Xcode_27.2.app/Contents/Developer ]]; then
+            sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
+          fi
       - name: Verify supported toolchain
         run: |
           xcode-select -p
@@ -284,6 +290,7 @@ jobs:
       # testmanagerd from the console user's GUI session.
       - name: Run Apple test lane
         if: matrix.lane != 'build'
+        timeout-minutes: 20
         env:
           LANE: ${{ matrix.lane }}
           HOSTED_RUNNER: ${{ matrix.runner || '' }}
@@ -291,37 +298,58 @@ jobs:
           started=$SECONDS
           status=0
           if [[ "$HOSTED_RUNNER" == "xcode-27" ]]; then
-            # Ephemeral GitHub-hosted VMs own a single job on their native
-            # default Xcode and Aqua session; use the pre-installed iPad
-            # simulator directly with single-arch unit-plotter and a bounded
-            # watchdog so any CoreSimulator/xcodebuild stall surfaces logs.
+            # Ephemeral GitHub-hosted VMs own a single job on their Aqua session;
+            # run single-arch unit-plotter via file-backed I/O with a bounded
+            # watchdog so an orphaned CoreSimulator child can never pin stdout.
             export BLAU_SOURCE_PACKAGES="$GITHUB_WORKSPACE/apple/.ci-source-packages"
             export BLAU_DERIVED_DATA="$RUNNER_TEMP/blau-apple-ci"
             python3 - <<'PY' || status=$?
-          import os, signal, subprocess, sys
-          def run_info(cmd):
+          import os, signal, subprocess, sys, tempfile
+          def run_file(label, cmd, timeout_s):
+              print(f"=== {label} ===", flush=True)
+              fd, path = tempfile.mkstemp(prefix="plotter-", suffix=".log")
               try:
-                  out = subprocess.check_output(cmd, text=True, stderr=subprocess.STDOUT, timeout=30)
-                  print(out, flush=True)
-              except Exception as e:
-                  print(f"info {cmd} failed: {e}", flush=True)
-          print("=== simctl runtimes ===", flush=True)
-          run_info(["xcrun", "simctl", "list", "runtimes", "available"])
-          print("=== simctl iPad devices ===", flush=True)
-          run_info(["bash", "-c", "xcrun simctl list devices available | grep -i iPad | head -n 10 || true"])
-          print("=== starting apple/bin/test.sh unit-plotter ===", flush=True)
-          proc = subprocess.Popen(["bash", "-x", "apple/bin/test.sh", "unit-plotter"], start_new_session=True)
-          try:
-              rc = proc.wait(timeout=600)
-              sys.exit(rc)
-          except subprocess.TimeoutExpired:
-              print("=== TIMEOUT (600s) — PROCESS TREE ===", flush=True)
-              run_info(["bash", "-c", "ps -ax -o pid,ppid,etime,state,command | grep -iE 'xcode|swift|simctl|Sim|Copilot|git|test\\.sh' | grep -v grep"])
-              print("=== SIMULATOR STATE ===", flush=True)
-              run_info(["xcrun", "simctl", "list", "devices", "booted"])
-              os.killpg(proc.pid, signal.SIGKILL)
-              proc.wait()
-              sys.exit(124)
+                  with open(fd, "wb") as f:
+                      proc = subprocess.Popen(
+                          cmd,
+                          stdin=subprocess.DEVNULL,
+                          stdout=f,
+                          stderr=subprocess.STDOUT,
+                          start_new_session=True,
+                      )
+                      try:
+                          rc = proc.wait(timeout=timeout_s)
+                          timed_out = False
+                      except subprocess.TimeoutExpired:
+                          timed_out = True
+                          rc = 124
+                          try:
+                              os.killpg(proc.pid, signal.SIGKILL)
+                          except ProcessLookupError:
+                              pass
+                          try:
+                              proc.wait(timeout=5)
+                          except subprocess.TimeoutExpired:
+                              pass
+                  with open(path, "rb") as rf:
+                      data = rf.read().decode("utf-8", errors="replace")
+                  if data:
+                      print(data, end="" if data.endswith("\n") else "\n", flush=True)
+                  if timed_out:
+                      print(f"=== {label} TIMED OUT after {timeout_s}s ===", flush=True)
+                  return rc
+              finally:
+                  try:
+                      os.unlink(path)
+                  except OSError:
+                      pass
+          run_file("simctl runtimes", ["xcrun", "simctl", "list", "runtimes", "available"], 30)
+          run_file("simctl iPad devices", ["bash", "-c", "xcrun simctl list devices available | grep -iE 'iOS 27|iPad' | head -n 30 || true"], 30)
+          rc = run_file("apple/bin/test.sh unit-plotter", ["bash", "-x", "apple/bin/test.sh", "unit-plotter"], 600)
+          if rc != 0:
+              run_file("process snapshot", ["bash", "-c", "ps -ax -o pid,ppid,etime,state,command | grep -iE 'xcode|swift|simctl|Sim|Copilot|test\\.sh' | grep -v grep || true"], 15)
+              run_file("booted simulators", ["xcrun", "simctl", "list", "devices", "booted"], 15)
+          sys.exit(rc)
           PY
           else
             if [[ "$LANE" == unit-* ]]; then
@@ -497,22 +525,11 @@ jobs:
         with:
           lfs: true
       - name: Prepare macOS runner (Xcode 27)
-        # Keep GitHub-hosted xcode-27 on its default Xcode so DEVELOPER_DIR
-        # matches the VM's running CoreSimulatorService (switching to a newer
-        # minor Xcode via DEVELOPER_DIR hangs CoreSimulator/xcodebuild test).
-        if: matrix.runner != 'xcode-27'
         run: .github/scripts/prepare-macos-runner.sh 27
       - name: Verify supported toolchain
         run: |
-          xcode-select -p
           xcodebuild -version
           xcodebuild -version | grep -E '^Xcode 27\.'
-      - name: Cache SwiftPM checkouts on hosted Xcode 27
-        if: matrix.runner == 'xcode-27'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: apple/.ci-source-packages
-          key: swiftpm-${{ runner.os }}-${{ runner.arch }}-xcode27-${{ hashFiles('apple/made.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'apple/Packages/GhosttyKit/Package.swift', 'apple/Packages/ChromiumKit/Package.swift', 'apple/Packages/ChromiumKit/cef-artifacts.json') }}
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
