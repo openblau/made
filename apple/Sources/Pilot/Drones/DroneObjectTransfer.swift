@@ -1,31 +1,5 @@
 import Foundation
 
-/// How much of a project has reached a Drone.
-struct DroneCopyProgress: Equatable, Sendable {
-    var sent = 0
-    var total: Int
-    var started = ContinuousClock.now
-
-    /// 100 is left for the moment the files are in place.
-    var percent: Int { total > 0 ? min(99, sent * 100 / total) : 99 }
-
-    /// Bytes a second, once there is enough to go by.
-    func speed(at now: ContinuousClock.Instant = .now) -> Double? {
-        let seconds = (now - started) / .seconds(1)
-        return seconds >= 1 && sent > 0 ? Double(sent) / seconds : nil
-    }
-
-    func summary(at now: ContinuousClock.Instant = .now) -> String {
-        func size(_ bytes: Double) -> String { bytes >= 1e9 ? String(format: "%.1f GB", bytes / 1e9) : String(format: "%.0f MB", bytes / 1e6) }
-        var text = "\(percent)% of \(size(Double(total)))"
-        guard let speed = speed(at: now) else { return text }
-        text += ", \(size(speed))/s"
-        let left = Double(max(0, total - sent)) / speed
-        if left >= 90 { text += ", about \(Int((left / 60).rounded(.up))) min left" } else if left >= 1 { text += ", about \(Int(left.rounded(.up))) s left" }
-        return text
-    }
-}
-
 /// Sends a project's Git objects to its copy on a Drone.
 ///
 /// Like rsync, it sends only what the other side does not have. Unlike rsync,

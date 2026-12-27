@@ -16,6 +16,33 @@ final class DroneRegistryTests: XCTestCase {
         if let temporaryDirectory { try? FileManager.default.removeItem(at: temporaryDirectory) }
     }
 
+    @MainActor
+    func testFirstCompanionReplyDismissesPeersAndIgnoresDuplicates() throws {
+        let coordinator = CompanionPromptCoordinator()
+        let prompt = try XCTUnwrap(CompanionInteractivePrompt(kind: .choice, title: "Permission", detail: "", options: ["Allow", "Reject"],
+                                                             expiresAt: Date().addingTimeInterval(60).timeIntervalSince1970))
+        var published: [UUID] = []
+        var dismissed: [UUID] = []
+        var answered: [Int] = []
+        coordinator.onChange = { item, id in
+            if let item { published.append(item.id) }
+            if let id { dismissed.append(id) }
+        }
+        XCTAssertTrue(coordinator.present(prompt) { index in
+            answered.append(index)
+            XCTAssertFalse(coordinator.respond(id: prompt.id, option: 0))
+            return true
+        })
+        XCTAssertFalse(coordinator.respond(id: UUID(), option: 0))
+        XCTAssertFalse(coordinator.respond(id: prompt.id, option: 2))
+        XCTAssertTrue(coordinator.respond(id: prompt.id, option: 1))
+        XCTAssertFalse(coordinator.respond(id: prompt.id, option: 0))
+        XCTAssertEqual(published, [prompt.id])
+        XCTAssertEqual(dismissed, [prompt.id])
+        XCTAssertEqual(answered, [1])
+        XCTAssertTrue(coordinator.pending.isEmpty)
+    }
+
     func testPersistenceRestoresAndSortsFifteenDrones() throws {
         let persistence = DroneRegistryPersistence(url: temporaryDirectory.appendingPathComponent("drones.json"))
         let records = (0..<15).map { index in

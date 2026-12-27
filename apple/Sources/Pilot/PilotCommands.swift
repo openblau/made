@@ -78,6 +78,11 @@ final class PilotMenuController: NSObject, NSMenuDelegate {
         }) { [weak self] in
             if let window = self?.windowProvider() { window.closeSelectedPane() } else { self?.keyWindowProvider()?.performClose(nil) }
         })
+        file.addItem(ShellMenuItem("Reopen Closed Tab", key: "t", modifiers: [.command, .shift],
+                                   enabledWhen: { [weak self] in self?.windowProvider()?.closedPaneUndo.canReopen == true }) { [weak self] in
+            guard let window = self?.windowProvider() else { return }
+            Task { await window.closedPaneUndo.reopen(in: window) }
+        })
         file.addItem(ShellMenuItem("Close Window", key: "w", modifiers: [.command, .shift], enabledWhen: { [weak self] in self?.keyWindowProvider() != nil }) { [weak self] in self?.keyWindowProvider()?.performClose(nil) })
         file.addItem(ShellMenuItem("Close All Windows", key: "w", modifiers: [.command, .option, .shift]) {
             for window in NSApp.windows where window.isVisible && window.styleMask.contains(.closable) { window.performClose(nil) }
@@ -116,6 +121,11 @@ final class PilotMenuController: NSObject, NSMenuDelegate {
         }
         observeSidebarVisibility()
         view.addItem(.separator())
+        view.addItem(command("Back to Previous Pane", key: "[", modifiers: [.option, .command]) { $0.movePaneFocus(forward: false) })
+        view.addItem(command("Forward to Next Pane", key: "]", modifiers: [.option, .command]) { $0.movePaneFocus(forward: true) })
+        view.addItem(command("Mark as Unread", key: "u", modifiers: [.option, .command], requiresPane: true) { window in
+            if let pane = window.selectedPane { PaneTriageStore.shared.markUnread(pane.id) }
+        })
         let layout = submenu("Layout", in: view)
         layout.addItem(command("Focus or Restore Selected Pane", key: "f", modifiers: [.command, .shift], requiresPane: true) { window in
             if let pane = window.selectedPane { window.selectedWorkspace?.focusPane(pane); window.refresh(); window.focusSelectedPane() }
@@ -182,6 +192,7 @@ final class PilotMenuController: NSObject, NSMenuDelegate {
 
     private static func shortcut(for feature: SidebarFeature) -> (String, NSEvent.ModifierFlags) {
         switch feature {
+        case .activity: (".", .command)
         case .notes: ("0", .command)
         case .remoteDesktop: ("0", [.command, .shift])
         case .docker: ("0", [.command, .control])

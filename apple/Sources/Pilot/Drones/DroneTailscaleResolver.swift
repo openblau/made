@@ -639,7 +639,7 @@ actor DroneTailscaleResolver {
         return false
     }
 
-    private nonisolated static func validateTailnetDomain(_ domain: String) throws -> String {
+    nonisolated static func validateTailnetDomain(_ domain: String) throws -> String {
         var normalized = domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if normalized.hasSuffix(".") {
             normalized.removeLast()

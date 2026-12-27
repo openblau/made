@@ -37,6 +37,7 @@ public struct DashboardSnapshotStore: Sendable {
     private let actionsPath: String?
     private let usagePath: String?
     private let runnersPath: String?
+    private let dronesPath: String?
 
     public init(appGroup: String) {
         self.appGroup = appGroup
@@ -46,6 +47,7 @@ public struct DashboardSnapshotStore: Sendable {
         actionsPath = resolved.map { Self.nativePath($0.appendingPathComponent(DashboardFamily.actions.fileName).path) }
         usagePath = resolved.map { Self.nativePath($0.appendingPathComponent(DashboardFamily.usage.fileName).path) }
         runnersPath = resolved.map { Self.nativePath($0.appendingPathComponent(DashboardFamily.runners.fileName).path) }
+        dronesPath = resolved.map { Self.nativePath($0.appendingPathComponent(DashboardFamily.drones.fileName).path) }
     }
 
     public init(directory: URL) {
@@ -55,6 +57,7 @@ public struct DashboardSnapshotStore: Sendable {
         actionsPath = Self.nativePath(directory.appendingPathComponent(DashboardFamily.actions.fileName).path)
         usagePath = Self.nativePath(directory.appendingPathComponent(DashboardFamily.usage.fileName).path)
         runnersPath = Self.nativePath(directory.appendingPathComponent(DashboardFamily.runners.fileName).path)
+        dronesPath = Self.nativePath(directory.appendingPathComponent(DashboardFamily.drones.fileName).path)
     }
 
     private static func nativePath(_ path: String) -> String {
@@ -206,6 +209,7 @@ public struct DashboardSnapshotStore: Sendable {
         case .actions: actionsPath
         case .usage: usagePath
         case .runners: runnersPath
+        case .drones: dronesPath
         }
     }
 

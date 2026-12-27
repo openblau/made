@@ -26,6 +26,9 @@ struct DashboardSnapshotStoreTests {
         try store.write(actions, for: .actions)
         try store.write(usage, for: .usage)
         try store.write(runners, for: .runners)
+        let drones = DronesDashboardSnapshot(online: 1, working: 0, draining: 0, paused: 0, offline: 0, activeJobs: 0, readyHarvests: 0, rows: [], updatedAt: 400)
+        try store.write(drones, for: .drones)
+        #expect(store.read(DronesDashboardSnapshot.self, for: .drones) == drones)
 
         #expect(store.read(ActionsDashboardSnapshot.self, for: .actions) == actions)
         #expect(store.read(UsageDashboardSnapshot.self, for: .usage) == usage)

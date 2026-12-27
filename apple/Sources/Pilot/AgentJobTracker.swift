@@ -4,19 +4,15 @@ import Observation
 /// Where an agentic job stands from the user's point of view. The raw order
 /// is the Inbox's section order.
 enum AgentJobState: Int, CaseIterable, Sendable {
-    /// Blocked on the user, or idle at its prompt.
-    case waiting
-    /// A turn (or a background subagent) is running.
-    case working
-    /// A turn finished and its pane has not been looked at since.
-    case completed
+    case waiting, failed, completed, working, idle
 
-    /// The Inbox lists what needs the user first, then what is running.
-    static let inboxOrder: [AgentJobState] = [.waiting, .working, .completed]
+    static let inboxOrder = allCases
 
     var title: String {
         switch self {
         case .waiting: "Waiting for Input"
+        case .failed: "Failed"
+        case .idle: "Idle"
         case .working: "Working"
         case .completed: "Completed"
         }
@@ -30,6 +26,7 @@ struct AgentJobObservation: Equatable, Sendable {
         case idle
         /// The agent cannot continue without the user; the reason is shown.
         case blocked(String)
+        case failed(String), finished, inactive
     }
 
     let paneID: UUID
@@ -37,6 +34,10 @@ struct AgentJobObservation: Equatable, Sendable {
     let title: String
     let agentName: String
     let signal: Signal
+    var progress: Double? = nil
+    var fleetWorkspace: String? = nil
+    var droneName: String? = nil
+    var harvestReady = false
 }
 
 struct AgentJob: Equatable, Identifiable, Sendable {
@@ -50,15 +51,21 @@ struct AgentJob: Equatable, Identifiable, Sendable {
     var blocker: String?
     /// When the job entered `state`.
     var since: Date
+    var progress: Double? = nil
+    var fleetWorkspace: String? = nil
+    var droneName: String? = nil
+    var harvestReady = false
 
     var id: UUID { paneID }
     /// Counted on the Inbox switcher: blocked on the user, or finished unseen.
-    var needsAttention: Bool { state == .completed || blocker != nil }
+    var needsAttention: Bool { state == .completed || state == .failed || blocker != nil }
 
     var statusText: String {
         switch state {
         case .waiting: blocker ?? "Ready for input"
-        case .working: "Working"
+        case .failed: blocker ?? "Failed"
+        case .idle: "Idle"
+        case .working: progress.map { "Working · " + $0.formatted(.percent.precision(.fractionLength(0))) } ?? "Working"
         case .completed: "Finished"
         }
     }
@@ -75,6 +82,7 @@ struct AgentJobLedger {
     private struct Entry {
         var job: AgentJob
         var missingPolls = 0
+        var finishedSignal = false
     }
 
     private var entries: [UUID: Entry] = [:]
@@ -93,6 +101,9 @@ struct AgentJobLedger {
             switch observation.signal {
             case .working: state = .working
             case .blocked(let reason): state = .waiting; blocker = reason
+            case .failed(let reason): state = .failed; blocker = reason
+            case .inactive: state = .idle
+            case .finished: state = previousEntry?.finishedSignal == true ? previous?.state ?? .completed : .completed
             case .idle:
                 let finished = previous?.state == .working || previous?.state == .completed
                 state = finished ? .completed : .waiting
@@ -102,11 +113,13 @@ struct AgentJobLedger {
             let nextJob = AgentJob(
                 paneID: observation.paneID, workspaceID: observation.workspaceID, title: observation.title,
                 agentName: observation.agentName, state: state, blocker: blocker,
-                since: unchanged ? previous?.since ?? now : now
+                since: unchanged ? previous?.since ?? now : now, progress: state == .working ? observation.progress : nil, fleetWorkspace: observation.fleetWorkspace,
+                droneName: observation.droneName, harvestReady: observation.harvestReady
             )
             if previous != nextJob { isDirty = true }
-            if previous != nextJob || previousEntry?.missingPolls != 0 {
-                entries[observation.paneID] = Entry(job: nextJob)
+            let finishedSignal = observation.signal == .finished
+            if previous != nextJob || previousEntry?.missingPolls != 0 || previousEntry?.finishedSignal != finishedSignal {
+                entries[observation.paneID] = Entry(job: nextJob, finishedSignal: finishedSignal)
             }
         }
         for id in entries.keys where !seen.contains(id) {
@@ -172,6 +185,7 @@ struct AgentJobLedger {
 @Observable
 final class AgentJobTracker {
     private(set) var jobs: [AgentJob] = []
+    @ObservationIgnored var fleetObservations: (() -> [AgentJobObservation])?
     @ObservationIgnored private var ledger = AgentJobLedger()
 
     var attentionCount: Int { jobs.count(where: \.needsAttention) }
@@ -181,12 +195,17 @@ final class AgentJobTracker {
     func refresh(store: WorkspaceStore, now: Date = Date()) {
         var focused: UUID?
         if NSApp.isActive, store.isWorkspaceDetailVisible { focused = store.selectedWorkspace?.selectedPaneID }
+        refresh(store: store, focusedPaneID: focused, now: now)
+    }
+
+    func refresh(store: WorkspaceStore, focusedPaneID: UUID?, now: Date = Date()) {
         var collected: [AgentJobObservation] = []
         collected.reserveCapacity(store.workspaces.count * 2)
         for workspace in store.workspaces {
             Self.appendObservations(in: workspace, into: &collected)
         }
-        ingest(collected, focusedPaneID: focused, now: now)
+        if let fleetObservations { collected += fleetObservations() }
+        ingest(collected, focusedPaneID: focusedPaneID, now: now)
     }
 
     func ingest(_ observations: [AgentJobObservation], focusedPaneID: UUID?, now: Date = Date()) {
@@ -213,6 +232,20 @@ final class AgentJobTracker {
             let agentName: String
             switch pane.kind {
             case .terminal:
+                if let snapshot = TerminalSessionProvider.shared.existingSession(for: pane)?.runtimeSnapshot()?.programStatus,
+                   let status = snapshot.aggregate, let record = snapshot.records.first(where: { $0.state == status }) {
+                    let reading: AgentJobObservation.Signal = switch status {
+                    case .working: .working
+                    case .blocked: .blocked(record.message ?? "Waiting for input")
+                    case .error: .failed(record.message ?? "Failed")
+                    case .done: .finished
+                    case .idle: .inactive
+                    }
+                    result.append(AgentJobObservation(paneID: pane.id, workspaceID: workspace.id, title: pane.displayTitle,
+                        agentName: record.app ?? record.title ?? "Terminal", signal: reading,
+                        progress: record.progress.map { Double($0) / 100 }, droneName: pane.terminalDestination.droneName))
+                    continue
+                }
                 guard let status = pane.liveShellAgentStatus() else { continue }
                 // Without the viewport these agents' activity cannot be read
                 // yet; skipping the poll keeps the job's last known state.
@@ -240,7 +273,7 @@ final class AgentJobTracker {
         case .ready where session.pendingPermission != nil: .blocked("Needs approval")
         case .ready: session.hasBackgroundAgents ? .working : .idle
         case .needsSetup: .blocked("Needs setup")
-        case .failed: .blocked("Failed")
+        case .failed: .failed("Failed")
         }
     }
 }

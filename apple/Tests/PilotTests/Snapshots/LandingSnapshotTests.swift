@@ -5,7 +5,7 @@ import XCTest
 final class LandingSnapshotTests: XCTestCase {
     func testCatalogOptions() throws {
         let defaults = try SnapshotOptions(environment: [:])
-        XCTAssertEqual(defaults.scenes.count, 14)
+        XCTAssertEqual(defaults.scenes.count, 15)
         XCTAssertEqual(defaults.scenes.compactMap(\.selection), SidebarFeature.allCases.map(\.selection))
         XCTAssertEqual(defaults.appearances, ["light", "dark"])
         XCTAssertEqual(defaults.scale, 2)
@@ -88,6 +88,8 @@ final class LandingSnapshotTests: XCTestCase {
                                                        groups: RemoteDesktopGroups(defaults: fixtures.defaults), isLive: false)
                 case .docker: return DockerViewController(store: fixtures.docker)
                 case .runners: return RunnersViewController(store: fixtures.runners, defaults: fixtures.defaults, isLive: false)
+                case .activity:
+                    return WorkspaceSidebarViewController(store: fixtures.workspace, defaults: fixtures.defaults, isLive: false, activityOnly: true)
                 case .mockups: return MockupsViewController(defaults: fixtures.defaults)
                 case .agenticUse:
                     let controller = NSViewController()

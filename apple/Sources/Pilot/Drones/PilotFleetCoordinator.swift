@@ -65,6 +65,24 @@ final class PilotFleetCoordinator {
         }
     }
 
+    struct Activity: Sendable {
+        let id: UUID
+        let workspaceKey: String
+        let directory: URL
+        let title: String
+        let state: String
+        let droneID: UUID?
+        let harvestReady: Bool
+    }
+
+    var activity: [Activity] {
+        jobs.values.map { job in
+            Activity(id: job.id, workspaceKey: job.workspace, directory: job.repo,
+                     title: job.harness ?? job.argv.first ?? "Workspace sync",
+                     state: job.status, droneID: job.droneID, harvestReady: job.artifact.map { store.availableHarvests[$0.jobId] == $0 } ?? false)
+        }
+    }
+
     func stop() {
         server?.stop()
         server = nil
