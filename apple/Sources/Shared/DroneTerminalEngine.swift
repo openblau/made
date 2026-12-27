@@ -586,6 +586,12 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         )
     }
 
+    func uploadRoot(_ sessionID: DroneSessionID, pairingID: UUID) throws -> URL {
+        let session = try liveSession(sessionID, pairingID: pairingID)
+        guard let root = workspaces[session.record.workspaceID] else { throw DroneTerminalError.invalidState }
+        return root
+    }
+
     func workingDirectory(
         _ sessionID: DroneSessionID,
         pairingID: UUID
@@ -1444,19 +1450,9 @@ private extension DroneTerminalEngine {
         sessions.removeValue(forKey: session.record.sessionID)
         if session.record.closedAt == nil && !session.isSimulated {
             let environment = terminalEnvironment(requested: session.record.environment)
-            let name = session.record.tmuxName
-            let backend = self.backend
-            Task {
-                await backend.terminateSession(
-                    pty: pty,
-                    sessionName: name,
-                    environment: environment,
-                    waitForExit: false
-                )
-            }
-        } else {
-            pty?.close()
-        }
+            let name = session.record.tmuxName, backend = self.backend
+            Task { await backend.terminateSession(pty: pty, sessionName: name, environment: environment, waitForExit: false) }
+        } else { pty?.close() }
     }
 
     private func catalogFootprint(pairingID: UUID? = nil) -> Int {
@@ -1464,16 +1460,11 @@ private extension DroneTerminalEngine {
         for session in sessions.values where pairingID == nil || session.record.pairingID == pairingID {
             bytes += Self.footprint(of: session.record)
         }
-        for create in creates where pairingID == nil || create.pairingID == pairingID {
-            bytes += Self.footprint(of: create)
-        }
+        for create in creates where pairingID == nil || create.pairingID == pairingID { bytes += Self.footprint(of: create) }
         return bytes
     }
 
-    private var catalogBudget: Int {
-        configuration.maximumCatalogBytes - Self.catalogEnvelopeBytes
-    }
-
+    private var catalogBudget: Int { configuration.maximumCatalogBytes - Self.catalogEnvelopeBytes }
     private static let recordFootprintBytes = 640
     private static let createFootprintBytes = 512
     private static let catalogEnvelopeBytes = 1_024
@@ -1482,16 +1473,8 @@ private extension DroneTerminalEngine {
         environment.reduce(0) { $0 + 6 * ($1.key.utf8.count + $1.value.utf8.count) + 6 }
     }
 
-    private static func footprint(of record: Record) -> Int {
-        recordFootprintBytes + environmentFootprint(record.environment)
-    }
-
-    private static func footprint(of create: CreateRecord) -> Int {
-        createFootprintBytes + environmentFootprint(create.body.environment)
-    }
-
-    private static func isFinished(_ record: Record) -> Bool {
-        record.closedAt != nil || record.exited
-    }
+    private static func footprint(of record: Record) -> Int { recordFootprintBytes + environmentFootprint(record.environment) }
+    private static func footprint(of create: CreateRecord) -> Int { createFootprintBytes + environmentFootprint(create.body.environment) }
+    private static func isFinished(_ record: Record) -> Bool { record.closedAt != nil || record.exited }
 }
 #endif

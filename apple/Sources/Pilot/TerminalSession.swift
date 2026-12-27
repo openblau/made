@@ -986,6 +986,15 @@ final class DroneTerminalSession: PilotTerminalSession, @unchecked Sendable {
         return try await client.currentDirectory(for: reference())
     }
 
+    func uploadFile(_ url: URL, root: String) async throws -> String {
+        let target = try reference()
+        guard let remote = client as? DroneRemoteTerminalClient else { throw DroneProtocolError.negotiationFailed }
+        let id = DroneTransferCenter.ID(droneID: target.droneID)
+        return try await DroneTransferCenter.shared.track(id: id, kind: .upload, root: root, total: 0) { report in
+            try await remote.upload(url, to: target, progress: report)
+        }
+    }
+
     private func reference() throws -> DroneTerminalSessionReference {
         guard !lock.withLock({ retired }) else { throw TerminalSessionFailure.staleGeneration }
         guard let droneID = identity.ownership.droneID,

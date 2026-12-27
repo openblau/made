@@ -154,7 +154,24 @@ final class DronePipeEngineTests: XCTestCase {
         let early = Task { try await peer.input(Data("later".utf8), at: 5, id) }
         try await Task.sleep(for: .milliseconds(100))
         await engine.disconnect(peer.connection)
-        await assertThrows { try await early.value }
+        do {
+            try await early.value
+            XCTFail("Expected disconnected error")
+        } catch let error as DroneProtocolError {
+            XCTAssertEqual(error, .disconnected)
+        }
+    }
+
+    func testDeferredInputAckReportsRetryableDisconnectedErrorOnDisconnect() async throws {
+        let engine = DronePipeEngine(directory: directory)
+        let peer = Peer(engine, controller)
+        let id = try await peer.create("cat")
+        try await peer.attach(id)
+        try await peer.input(Data("later".utf8), at: 5, id, deferInputAck: true)
+        try await Task.sleep(for: .milliseconds(50))
+        await engine.disconnect(peer.connection)
+        try await wait { peer.lastError != nil }
+        XCTAssertEqual(peer.lastError, DroneErrorBody(code: "disconnected", retryable: true))
     }
 
     func testStopsReadingAProgramWhoseOutputIsNotUsed() async throws {
@@ -252,7 +269,9 @@ private final class Peer: @unchecked Sendable {
     private let lock = NSLock()
     private var received = Data()
     private var ackCount = 0
+    private var errorBody: DroneErrorBody?
     var inputAcks: Int { lock.withLock { ackCount } }
+    var lastError: DroneErrorBody? { lock.withLock { errorBody } }
     private var last = DroneTerminalCursor.zero
     private var finished = false
     private var createdID: DroneSessionID?
@@ -303,6 +322,7 @@ private final class Peer: @unchecked Sendable {
             try reply.validate()
             if reply.kind == .ack { lock.withLock { ackCount += 1 } }
             if reply.kind == .created { lock.withLock { createdID = reply.sessionID } }
+            if case .error(let body) = reply.body { lock.withLock { errorBody = body } }
             guard case .output(let chunk) = reply.body, let id = reply.sessionID else { return }
             lock.withLock {
                 XCTAssertEqual(chunk.offset, last.offset)

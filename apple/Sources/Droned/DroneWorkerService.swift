@@ -2,6 +2,7 @@ import Foundation
 
 actor DroneWorkerService {
     let transport: DroneLANTransport
+    let uploads: DroneFileTransferEngine
     let terminals: DroneTerminalEngine
     private let telemetrySampler: DroneHostTelemetrySampler
     private(set) var telemetry: DroneFleetTelemetry?
@@ -102,6 +103,7 @@ actor DroneWorkerService {
         requireSyncBeforeCreate: Bool = false,
         trustedControllerStore suppliedTrustedControllerStore: DroneTrustedControllerStore? = nil
     ) throws {
+        uploads = DroneFileTransferEngine(journalDirectory: paths?.state.appendingPathComponent("upload-receipts", isDirectory: true))
         var resolvedIdentityStore: DroneIdentityStore?
         let resolvedPairingStore: DronePairingStore
         let resolvedTransport: DroneLANTransport
@@ -586,6 +588,7 @@ actor DroneWorkerService {
     var lastPolicyDigest: String?
 
     func start(port: UInt16 = 0, bonjourInstanceID: String, bonjourMetadata: DroneBonjourMetadata = .empty) async {
+        do { try await uploads.recoverInterruptedWrites() } catch { onAudit?("uploads.stagingRecoveryFailed") }
         configureStatusSinks(terminals, agentSessionManager)
         await terminals.recoverParkedSessions()
         await adoptDetachedAgents()
@@ -679,6 +682,7 @@ private extension DroneWorkerService {
         await cancelRevokedOperations(operations)
         await revokeAgentSessions(for: controllerID)
         await pipes.closeAll(controllerID: controllerID)
+        await uploads.retire(pairing: controllerID)
         removeRevokedJobRecords(controllerID)
         for connection in connections { await terminals.disconnect(pairingID: controllerID, connectionID: connection.rawValue) }
     }
@@ -694,6 +698,7 @@ private extension DroneWorkerService {
         operations: [DroneEnvelope] = []
     ) async {
         if !operations.isEmpty { await cancelRevokedOperations(operations) }
+        if !removed.intersection([.terminal, .files]).isEmpty { await uploads.retire(pairing: controllerID) }
         if removed.contains(.terminal) {
             stopWatchingPorts(controller: controllerID)
             await pipes.closeAll(controllerID: controllerID)
@@ -788,6 +793,7 @@ private extension DroneWorkerService {
             if envelope.kind == .heartbeat { return }
             try enforceControlPolicy(envelope, controller: pairingID, connection: connectionID)
             if envelope.kind == .resumeRecords { return try await sendResumeRecords(envelope, pairing: pairingID, connection: connectionID) }
+            if case .transfer = envelope.body { return try await handleFileTransfer(envelope, pairing: pairingID, connection: connectionID) }
             if envelope.kind == .portForwardOpen { return try await openSessionForward(envelope, connection: connectionID, owner: pairingID) }
             if envelope.kind == .ports { return try await sendSessionPorts(envelope, connection: connectionID, owner: pairingID) }
             if envelope.kind == .eventSubscribe {
@@ -1459,8 +1465,7 @@ extension DroneWorkerService {
     }
 
     func requiresSync(for body: DroneCreateBody) -> Bool {
-        requireSyncBeforeCreate || body.workspaceKey != nil
-            || syncManagedWorkspaces.contains(body.effectiveWorkspaceId)
+        requireSyncBeforeCreate || body.workspaceKey != nil || syncManagedWorkspaces.contains(body.effectiveWorkspaceId)
             || !workspaces.contains(workspaceID: body.workspaceID)
     }
 
@@ -1469,19 +1474,15 @@ extension DroneWorkerService {
     }
 }
 
-// MARK: - Machine Heartbeat, Terminal Pumps & Helpers
-
 private extension DroneWorkerService {
     func resizeInOrder(
         _ body: DroneResizeBody, requestID: UUID?, sessionID: DroneSessionID,
         connectionID: DroneConnectionID, pairingID: UUID
     ) async throws {
-        let key = DroneWorkerTerminalPumps.Key(connectionID: connectionID, sessionID: sessionID)
-        let id = UUID()
+        let key = DroneWorkerTerminalPumps.Key(connectionID: connectionID, sessionID: sessionID), id = UUID()
         let previous = resizeOperations[key]?.task
         let task = Task { [self] in
-            try? await previous?.value
-            try Task.checkCancellation()
+            try? await previous?.value; try Task.checkCancellation()
             try await terminals.resize(
                 columns: body.columns, rows: body.rows, pixelWidth: body.pixelWidth, pixelHeight: body.pixelHeight,
                 sessionID: sessionID, pairingID: pairingID, connectionID: connectionID.rawValue
@@ -1493,5 +1494,4 @@ private extension DroneWorkerService {
         defer { if resizeOperations[key]?.id == id { resizeOperations.removeValue(forKey: key) } }
         try await task.value
     }
-
 }

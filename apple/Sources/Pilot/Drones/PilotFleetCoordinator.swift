@@ -49,9 +49,9 @@ final class PilotFleetCoordinator {
 
     func start(directory: URL = DroneControlV2.pilotFleetDirectory) throws {
         guard server == nil else { return }
-        let listener = PilotFleetControlServer(directory: directory) { [weak self] method, fields in
+        let listener = PilotFleetControlServer(directory: directory) { [weak self] method, fields, emit in
             guard let self else { throw CancellationError() }
-            return try await handle(method, fields)
+            return try await handle(method, fields, emit: emit)
         }
         try listener.start()
         server = listener
@@ -97,9 +97,13 @@ final class PilotFleetCoordinator {
         }
     }
 
-    private func handle(_ method: String, _ fields: [String: DroneJSON]) async throws -> DroneJSON {
+    private func handle(
+        _ method: String, _ fields: [String: DroneJSON], emit: @escaping PilotFleetControlServer.ProgressEmitter
+    ) async throws -> DroneJSON {
         let target = try drone(fields["drone"]?.text)
         switch method {
+        case "fleet.copy":
+            return try await copy(fields: fields, target: target, emit: emit)
         case "forward.ls": return .array(await forwards.list(host: target, orphanedOnly: fields["orphaned"] == .bool(true)))
         case "forward.close":
             if fields["orphaned"] == .bool(true) {
@@ -280,10 +284,16 @@ final class PilotFleetCoordinator {
         }
     }
 
-    private func remote(_ id: UUID) throws -> DroneRemoteTerminalClient {
+    func remote(_ id: UUID) throws -> DroneRemoteTerminalClient {
         guard let remote = store.terminalClient(for: id) as? DroneRemoteTerminalClient else { throw Self.failure("disconnected", "Drone is disconnected") }
         return remote
     }
+
+    func fleetFailure(_ code: String, _ message: String) -> DroneControlErrorEnvelope {
+        Self.failure(code, message)
+    }
+
+    var fleetStore: DroneStore { store }
 
     private func drone(_ text: String?) throws -> UUID? {
         guard let text, text != "smart" else { return nil }

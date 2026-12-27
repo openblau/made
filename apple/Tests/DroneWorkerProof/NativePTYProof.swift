@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 
@@ -323,6 +324,87 @@ private final class NativePTYSecretBroker: DroneKeychainSecretBrokering, @unchec
 }
 
 extension DroneWorkerProof {
+    static func verifyTerminalUpload(session: DroneTerminalSession, service: DroneWorkerService, controller: UUID, workspace: URL) async throws {
+        let name = "upload '" + UUID().uuidString.lowercased() + ".bin"
+        let source = workspace.deletingLastPathComponent().appendingPathComponent(name)
+        let data = Data((0..<(640 * 1024)).map { UInt8(truncatingIfNeeded: $0) })
+        try await verifyUploadQuotaAcrossRestarts()
+        try verifyCompressedFileChunk(Data(data.prefix(256 * 1024)))
+        try data.write(to: source)
+        defer { try? FileManager.default.removeItem(at: source) }
+        do {
+            _ = try await session.uploadFile(source, root: workspace.path)
+            throw ProofError.failed("terminal-only grant allowed a file upload")
+        } catch DroneRemoteTerminalError.remote { }
+        try await service.grantController(controller, permissions: [.terminal, .files])
+        let path = try await session.uploadFile(source, root: workspace.path)
+        try await service.grantController(controller, permissions: .terminal)
+        let uploaded = URL(fileURLWithPath: path)
+        guard uploaded.lastPathComponent == name, try Data(contentsOf: uploaded) == data else { throw ProofError.failed("uploaded bytes or name differed") }
+        try FileManager.default.removeItem(at: uploaded)
+        print("Terminal upload proof passed: authenticated grant enforcement and a three-chunk binary file round trip.")
+    }
+
+    private static func verifyUploadQuotaAcrossRestarts() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try DroneFileSystem.ensurePrivateDirectory(root)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let journal = root.appendingPathComponent("state", isDirectory: true)
+        let owner = DroneFileTransferEngine.Owner(pairing: UUID(), session: UUID())
+        let bytes = Data(repeating: 4, count: 8)
+        func put(_ engine: DroneFileTransferEngine, name: String, stash: Bool, directory: URL? = nil) async throws -> URL {
+            let id = try await engine.begin(owner: owner, root: root, directory: directory ?? root, stash: stash, name: name, bytes: Int64(bytes.count))
+            _ = try await engine.append(bytes, offset: 0, id: id, owner: owner)
+            return URL(fileURLWithPath: try await engine.finish(id: id, owner: owner, sha256: SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()))
+        }
+        func restart() -> DroneFileTransferEngine { DroneFileTransferEngine(journalDirectory: journal, quota: 16, freeFloor: 0) }
+        let first = try await put(restart(), name: "first.bin", stash: true)
+        let second = try await put(restart(), name: "second.bin", stash: true)
+        let durable = try await put(restart(), name: "in-project.bin", stash: false)
+        guard !FileManager.default.fileExists(atPath: first.path), FileManager.default.fileExists(atPath: second.path) else { throw ProofError.failed("wrong file evicted") }
+        try Data([9]).write(to: second, options: .atomic)
+        _ = try await put(restart(), name: "next.bin", stash: false)
+        let kept = try Data(contentsOf: second)
+        guard kept == Data([9]) else { throw ProofError.failed("user replacement was deleted") }
+        do {
+            _ = try await put(restart(), name: "over.bin", stash: false)
+            throw ProofError.failed("Quota reset on restart")
+        } catch DroneTerminalError.resourceLimit {}
+        try FileManager.default.removeItem(at: durable)
+        let again = try await put(restart(), name: "again.bin", stash: false)
+        try FileManager.default.removeItem(at: again)
+        let nested = root.appendingPathComponent("original", isDirectory: true)
+        let moved = root.appendingPathComponent("moved", isDirectory: true)
+        try DroneFileSystem.ensurePrivateDirectory(nested)
+        _ = try await put(restart(), name: "nested.bin", stash: false, directory: nested)
+        try FileManager.default.moveItem(at: nested, to: moved)
+        _ = try await put(restart(), name: "after-move.bin", stash: false)
+        guard try Data(contentsOf: moved.appendingPathComponent("nested.bin")) == bytes else {
+            throw ProofError.failed("moving an upload directory lost its file")
+        }
+        print("Quota survived six worker restarts. FIFO evicted the oldest stash, preserved a user replacement, and released removed project files.")
+    }
+
+    private static func verifyCompressedFileChunk(_ data: Data) throws {
+        let frame = DroneEnvelope(kind: .transferChunk, requestID: UUID(), sessionID: .init(rawValue: UUID()),
+                                  body: .transfer(.chunk(id: UUID(), offset: 5, data: data)))
+        let bytes = try DroneProtocolCodec.encodeNegotiated(frame, allowBinary: true)
+        guard bytes.count < data.count / 2, bytes[2] == 1,
+              try DroneProtocolCodec.decodeNegotiated(bytes, allowBinary: true) == frame else {
+            throw ProofError.failed("compressed transfer chunk did not round-trip")
+        }
+        var invalidLength = bytes
+        invalidLength[60] = 0x7f
+        var underreported = bytes
+        underreported[61] = 0
+        for invalid in [invalidLength, underreported, Data(bytes.dropLast()), bytes + Data("bvx$".utf8)] {
+            do {
+                _ = try DroneProtocolCodec.decodeNegotiated(invalid, allowBinary: true)
+                throw ProofError.failed("invalid compressed file chunk accepted")
+            } catch DroneProtocolError.malformedMessage { }
+        }
+    }
+
     static func verifyParkedTerminal(root: URL, workspace: URL) async throws {
         let workspaceID = UUID(), owner = UUID(), connection = UUID()
         let engine = try DroneTerminalEngine(workspaces: [workspaceID: workspace], stateDirectory: root.appendingPathComponent("parked-terminals"),

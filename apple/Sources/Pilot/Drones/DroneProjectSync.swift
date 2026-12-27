@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// Runs Pilot's own helper commands on one Drone.
@@ -157,11 +158,13 @@ actor DroneProjectSync {
         let batches = DroneObjectTransfer.batches(objects)
         let bytes = batches.reduce(0) { $0 + $1.bytes }
         if let limit, bytes > limit { throw Failure.tooLarge(bytes) }
-        // `sent` moves before the copy does and `base` goes with it, so an
-        // interrupted push is recognized and simply repeated.
+        try Task.checkCancellation()
+        try await DroneObjectTransfer(root: root, folder: folder, environment: environment, shell: shell).send(batches, report: report)
+        try Task.checkCancellation()
+        // `sent` moves only once all objects are stored and right before `checkOut`,
+        // so cancelling mid-transfer preserves the previous committed checkpoint.
         try await git(["update-ref", "-d", "\(refs)/base"])
         try await git(["update-ref", "\(refs)/sent", snapshot.commit])
-        try await DroneObjectTransfer(root: root, folder: folder, environment: environment, shell: shell).send(batches, report: report)
         let branch = try? await git(["symbolic-ref", "--short", "-q", "HEAD"])
         let answer = try await shell.text(
             Script.checkOut(folder: folder, commit: snapshot.commit, parent: snapshot.parent, branch: branch ?? "", newCommits: commits),
@@ -333,7 +336,41 @@ actor DroneProjectSync {
 
     private struct Files { var tree: String, parent: String? }
 
-    /// Everything Git does not ignore, committed or not, and the HEAD commit.
+    /// Opt-in gitignored overlay files listed in `<root>/.droneinclude` (one
+    /// project-relative path per line, e.g. `.env`). Refuses symlinks, absolute
+    /// paths, and `..` traversal; never touches the user's real Git index.
+    static func overlayPaths(in root: URL) -> [String] {
+        let canonicalRoot = root.standardizedFileURL.resolvingSymlinksInPath()
+        let manifest = canonicalRoot.appendingPathComponent(".droneinclude")
+        var info = stat()
+        guard lstat(manifest.path, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG,
+              info.st_size > 0, info.st_size <= 64 * 1_024,
+              let data = try? Data(contentsOf: manifest),
+              let text = String(data: data, encoding: .utf8) else { return [] }
+        let prefix = canonicalRoot.path.hasSuffix("/") ? canonicalRoot.path : canonicalRoot.path + "/"
+        var paths: [String] = []
+        var seen = Set<String>()
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty, !line.hasPrefix("#"), !line.hasPrefix("/"),
+                  !line.utf8.contains(0), line.utf8.count <= 512 else { continue }
+            let parts = line.split(separator: "/", omittingEmptySubsequences: false)
+            guard !parts.isEmpty, parts.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." && $0 != ".git" }) else { continue }
+            let normalized = parts.joined(separator: "/")
+            guard seen.insert(normalized).inserted else { continue }
+            let candidate = canonicalRoot.appendingPathComponent(normalized)
+            var fileStat = stat()
+            guard lstat(candidate.path, &fileStat) == 0, (fileStat.st_mode & S_IFMT) == S_IFREG else { continue }
+            let resolved = candidate.standardizedFileURL.resolvingSymlinksInPath()
+            guard resolved.path.hasPrefix(prefix) else { continue }
+            paths.append(normalized)
+            if paths.count >= 256 { break }
+        }
+        return paths
+    }
+
+    /// Everything Git does not ignore, committed or not, plus opt-in `.droneinclude`
+    /// overlays (such as `.env`), and the HEAD commit.
     private func takeFiles() async throws -> Files {
         let index = FileManager.default.temporaryDirectory.appendingPathComponent("pilot-drone-\(UUID().uuidString).index")
         defer { try? FileManager.default.removeItem(at: index) }
@@ -342,6 +379,10 @@ actor DroneProjectSync {
         try? FileManager.default.copyItem(at: gitDirectory.appendingPathComponent("index"), to: index)
         let own = ["GIT_INDEX_FILE": index.path]
         try await git(["-c", "core.looseCompression=1", "add", "-A", "--", "."], environment: own, timeout: Self.transferTimeout)
+        let overlays = Self.overlayPaths(in: root)
+        if !overlays.isEmpty {
+            try await git(["-c", "core.looseCompression=1", "add", "-f", "--"] + overlays, environment: own, timeout: Self.transferTimeout)
+        }
         async let parent = try? git(["rev-parse", "-q", "--verify", "HEAD^{commit}"])
         return Files(tree: try await git(["write-tree"], environment: own), parent: await parent)
     }

@@ -419,10 +419,19 @@ final class DroneRunTargetButton: NSPopUpButton, NSPopoverDelegate {
     /// What the button shows besides the percentage.
     private struct Face: Equatable { var title: String, symbol: String, isCopying: Bool, font: NSFont }
 
+    var activeTransfer: DroneTransferCenter.Entry? {
+        selection() == .local ? nil
+            : DroneTransferCenter.shared.entry(droneID: droneID(), folder: workspace()?.effectiveRootPath)
+    }
+
+    func cancelActiveTransfer() {
+        guard let entry = activeTransfer else { return }
+        DroneTransferCenter.shared.cancel(entry.id)
+    }
+
     @objc func refresh() {
         let (title, symbol) = presentation
-        let progress = selection() == .local ? nil
-            : DroneTransferCenter.shared.progress(droneID: droneID(), folder: workspace()?.effectiveRootPath)
+        let progress = activeTransfer?.progress
         let font = PilotTypography.font(size: 12, weight: .medium)
         // Only the digits change during a copy; the title stays where it is.
         let next = Face(title: showsTitle ? title : "", symbol: symbol, isCopying: showsTitle && progress != nil, font: font)
@@ -511,8 +520,10 @@ final class DroneRunTargetButton: NSPopUpButton, NSPopoverDelegate {
         if let popover { return popover.close() }
         let picker = DroneRunTargetPicker(
             content: { [weak self] in self?.list ?? DroneRunTargetList(sections: []) },
+            activeTransfer: { [weak self] in self?.activeTransfer },
             onPick: { [weak self] in self?.onPick($0) },
-            onAdd: { NSApp.sendAction(#selector(PilotAppDelegate.showDroneSettings(_:)), to: nil, from: nil) }
+            onAdd: { NSApp.sendAction(#selector(PilotAppDelegate.showDroneSettings(_:)), to: nil, from: nil) },
+            onCancelTransfer: { DroneTransferCenter.shared.cancel($0) }
         )
         let popover = Self.popover(showing: picker)
         popover.delegate = self

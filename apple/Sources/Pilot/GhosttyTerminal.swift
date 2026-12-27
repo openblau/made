@@ -60,10 +60,11 @@ class GhosttyMetalView: NSView, CALayerDelegate {
     var linkState = GhosttyTerminalLinkState()
     /// Relative links on a Drone never resolve against a folder on this Mac.
     var currentWorkingDirectory: String { rendersRemote ? "" : pane.currentDirectory }
+    var onRemoteFileDrop: (([URL]) -> Bool)?
+    var onRemoteImagePaste: ((Data, String) -> Bool)?
     let rendersRemote: Bool
     /// The grid Ghostty chose for the current size and font.
     var onGridSizeChange: ((DroneResizeBody) -> Void)?
-    var onRemoteFileDrop: (([URL]) -> Bool)?
     private var reportedGrid: DroneResizeBody?
     private var markedTextStorage = NSMutableAttributedString()
     private var hasActivePreedit = false
@@ -757,6 +758,17 @@ class GhosttyMetalView: NSView, CALayerDelegate {
 
     @objc func paste(_ sender: Any?) {
         if rendersRemote {
+            let board = NSPasteboard.general
+            let urls = TerminalDropText.fileURLs(from: board)
+            if !urls.isEmpty, let handler = onRemoteFileDrop, handler(urls) { return }
+            if board.string(forType: .string)?.isEmpty != false {
+                for (type, suffix) in [(NSPasteboard.PasteboardType.png, "png"), (.tiff, "tiff")] {
+                    if let data = board.data(forType: type), !data.isEmpty, data.count <= 64 * 1024 * 1024,
+                       let handler = onRemoteImagePaste, handler(data, suffix) {
+                        return
+                    }
+                }
+            }
             _ = pasteGeneralClipboardContents()
             return
         }
