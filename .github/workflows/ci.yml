@@ -129,22 +129,11 @@ jobs:
         with:
           fetch-depth: 0
       - name: Prepare macOS runner (Xcode 27)
-        # Keep GitHub-hosted xcode-27 on its default Xcode so DEVELOPER_DIR
-        # matches the VM's running CoreSimulatorService (switching to a newer
-        # minor Xcode via DEVELOPER_DIR hangs CoreSimulator/xcodebuild test).
-        if: matrix.runner != 'xcode-27'
         run: .github/scripts/prepare-macos-runner.sh 27
       - name: Verify supported toolchain
         run: |
-          xcode-select -p
           xcodebuild -version
           xcodebuild -version | grep -E '^Xcode 27\.'
-      - name: Cache SwiftPM checkouts on hosted Xcode 27
-        if: matrix.runner == 'xcode-27'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: apple/.ci-source-packages
-          key: swiftpm-${{ runner.os }}-${{ runner.arch }}-xcode27-${{ hashFiles('apple/made.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'apple/Packages/GhosttyKit/Package.swift', 'apple/Packages/ChromiumKit/Package.swift', 'apple/Packages/ChromiumKit/cef-artifacts.json') }}
       - name: Lint changed Swift
         run: |
           if [[ -n "${{ github.base_ref }}" ]]; then
@@ -290,7 +279,7 @@ jobs:
       # testmanagerd from the console user's GUI session.
       - name: Run Apple test lane
         if: matrix.lane != 'build'
-        timeout-minutes: 20
+        timeout-minutes: 25
         env:
           LANE: ${{ matrix.lane }}
           HOSTED_RUNNER: ${{ matrix.runner || '' }}
@@ -298,59 +287,12 @@ jobs:
           started=$SECONDS
           status=0
           if [[ "$HOSTED_RUNNER" == "xcode-27" ]]; then
-            # Ephemeral GitHub-hosted VMs own a single job on their Aqua session;
-            # run single-arch unit-plotter via file-backed I/O with a bounded
-            # watchdog so an orphaned CoreSimulator child can never pin stdout.
+            # Ephemeral 3-core GitHub-hosted VMs already run in an Aqua session
+            # and thrash if simulator boot overlaps compilation; use the serial
+            # build-for-testing -> test-without-building plotter suite instead.
             export BLAU_SOURCE_PACKAGES="$GITHUB_WORKSPACE/apple/.ci-source-packages"
             export BLAU_DERIVED_DATA="$RUNNER_TEMP/blau-apple-ci"
-            python3 - <<'PY' || status=$?
-          import os, signal, subprocess, sys, tempfile
-          def run_file(label, cmd, timeout_s):
-              print(f"=== {label} ===", flush=True)
-              fd, path = tempfile.mkstemp(prefix="plotter-", suffix=".log")
-              try:
-                  with open(fd, "wb") as f:
-                      proc = subprocess.Popen(
-                          cmd,
-                          stdin=subprocess.DEVNULL,
-                          stdout=f,
-                          stderr=subprocess.STDOUT,
-                          start_new_session=True,
-                      )
-                      try:
-                          rc = proc.wait(timeout=timeout_s)
-                          timed_out = False
-                      except subprocess.TimeoutExpired:
-                          timed_out = True
-                          rc = 124
-                          try:
-                              os.killpg(proc.pid, signal.SIGKILL)
-                          except ProcessLookupError:
-                              pass
-                          try:
-                              proc.wait(timeout=5)
-                          except subprocess.TimeoutExpired:
-                              pass
-                  with open(path, "rb") as rf:
-                      data = rf.read().decode("utf-8", errors="replace")
-                  if data:
-                      print(data, end="" if data.endswith("\n") else "\n", flush=True)
-                  if timed_out:
-                      print(f"=== {label} TIMED OUT after {timeout_s}s ===", flush=True)
-                  return rc
-              finally:
-                  try:
-                      os.unlink(path)
-                  except OSError:
-                      pass
-          run_file("simctl runtimes", ["xcrun", "simctl", "list", "runtimes", "available"], 30)
-          run_file("simctl iPad devices", ["bash", "-c", "xcrun simctl list devices available | grep -iE 'iOS 27|iPad' | head -n 30 || true"], 30)
-          rc = run_file("apple/bin/test.sh unit-plotter", ["bash", "-x", "apple/bin/test.sh", "unit-plotter"], 600)
-          if rc != 0:
-              run_file("process snapshot", ["bash", "-c", "ps -ax -o pid,ppid,etime,state,command | grep -iE 'xcode|swift|simctl|Sim|Copilot|test\\.sh' | grep -v grep || true"], 15)
-              run_file("booted simulators", ["xcrun", "simctl", "list", "devices", "booted"], 15)
-          sys.exit(rc)
-          PY
+            apple/bin/test.sh plotter || status=$?
           else
             if [[ "$LANE" == unit-* ]]; then
               # SwiftPM and Xcode record absolute paths. Only this runner can
