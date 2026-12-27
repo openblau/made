@@ -1,0 +1,11 @@
+[Unit]
+Description=Drone per-user control socket
+
+[Socket]
+ListenStream=%t/blau-drone/control.sock
+SocketMode=0600
+DirectoryMode=0700
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target
