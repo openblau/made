@@ -37,14 +37,12 @@ enum DroneSubscription {
         }
     }
 
-    static func key(id: UUID) -> String { "DroneSubscriptionPeer." + id.uuidString.lowercased() }
-
     @MainActor static func endpoint(for id: UUID, store: DroneStore = .shared) -> DronePipe.Endpoint? {
-        guard let fingerprint = UserDefaults.standard.string(forKey: key(id: id)),
+        guard let fingerprint = UserDefaults.standard.string(forKey: DroneStore.subscriptionPeerKey(id: id)),
               case .connected(let peer) = store.states[id], peer.identityFingerprint == fingerprint else { return nil }
         return {
             await MainActor.run {
-                guard UserDefaults.standard.string(forKey: key(id: id)) == fingerprint,
+                guard UserDefaults.standard.string(forKey: DroneStore.subscriptionPeerKey(id: id)) == fingerprint,
                       case .connected(let peer) = store.states[id], peer.identityFingerprint == fingerprint else { return nil }
                 return store.pipeClient(for: id)
             }

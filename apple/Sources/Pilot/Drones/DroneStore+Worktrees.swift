@@ -22,7 +22,11 @@ extension DroneStore {
     func refreshCPU(on id: UUID, minInterval: Duration = .seconds(5)) {
         guard supportsPipes(id), let node = fleetScheduler.node(for: id), node.isHeartbeatFresh(),
               node.status != .draining, node.telemetry?.cpuFraction == nil else { return }
-        cpuSamples.request(id, endpoint: DroneRunTargets.endpoint(id, store: self), minInterval: minInterval)
+        cpuSamples.request(id, endpoint: pipeEndpoint(for: id), minInterval: minInterval)
+    }
+
+    func pipeEndpoint(for id: UUID) -> DronePipe.Endpoint {
+        { [weak self] in await self?.pipeClient(for: id) }
     }
 
     func fleetRunningJobs(on id: UUID) -> Int? { fleetScheduler.node(for: id)?.telemetry?.activeJobs }

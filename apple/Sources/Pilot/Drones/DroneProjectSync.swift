@@ -2,19 +2,6 @@ import CryptoKit
 import Darwin
 import Foundation
 
-/// Runs Pilot's own helper commands on one Drone.
-struct DroneShell: Sendable {
-    let endpoint: DronePipe.Endpoint
-
-    func output(_ script: String, input: Data = Data(), limit: Int = 65_536, timeout: Duration = .seconds(60)) async throws -> Data {
-        try await DronePipe.output(of: script, input: input, limit: limit, timeout: timeout, endpoint: endpoint)
-    }
-
-    func text(_ script: String, timeout: Duration = .seconds(60)) async throws -> String {
-        String(decoding: try await output(script, timeout: timeout), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-}
-
 /// Keeps a Git project on this Mac and a copy of it on a Drone the same.
 ///
 /// `push` makes the copy match this Mac. `pull` merges what changed there into

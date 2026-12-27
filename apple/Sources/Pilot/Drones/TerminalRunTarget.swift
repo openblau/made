@@ -347,7 +347,7 @@ enum DroneRunTargets {
 
     /// The Drone's current connection, whenever it has one.
     static func endpoint(_ id: UUID, store: DroneStore = .shared) -> DronePipe.Endpoint {
-        { [weak store] in await store?.pipeClient(for: id) }
+        store.pipeEndpoint(for: id)
     }
 
     /// Other Drones Smart is using for a pane's worktrees right now.

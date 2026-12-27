@@ -496,3 +496,16 @@ extension DronePipe {
         try? await client?.closePipe(id)
     }
 }
+
+/// Runs Pilot's own helper commands on one Drone.
+struct DroneShell: Sendable {
+    let endpoint: DronePipe.Endpoint
+
+    func output(_ script: String, input: Data = Data(), limit: Int = 65_536, timeout: Duration = .seconds(60)) async throws -> Data {
+        try await DronePipe.output(of: script, input: input, limit: limit, timeout: timeout, endpoint: endpoint)
+    }
+
+    func text(_ script: String, timeout: Duration = .seconds(60)) async throws -> String {
+        String(decoding: try await output(script, timeout: timeout), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}

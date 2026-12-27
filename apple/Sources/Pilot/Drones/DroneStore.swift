@@ -52,6 +52,8 @@ final class DroneStore {
 
     @ObservationIgnored let benchmarkCache: DroneBenchmarkCache
     @ObservationIgnored let benchmarker: DroneThroughputBenchmarker
+    static func subscriptionPeerKey(id: UUID) -> String { "DroneSubscriptionPeer." + id.uuidString.lowercased() }
+
     @ObservationIgnored let cpuSamples = DroneCPUSamples()
     @ObservationIgnored let fleetScheduler: DroneFleetScheduler
     @ObservationIgnored let worktreeRegistry: DroneWorktreeRegistry
@@ -304,7 +306,7 @@ final class DroneStore {
         do {
             try await transport.revoke(droneID: id)
             pinRevoked = true
-            UserDefaults.standard.removeObject(forKey: DroneSubscription.key(id: id))
+            UserDefaults.standard.removeObject(forKey: DroneStore.subscriptionPeerKey(id: id))
             try mutateRegistry { records in
                 guard let index = records.firstIndex(where: { $0.id == id }) else {
                     throw DroneRegistryError.missingDrone

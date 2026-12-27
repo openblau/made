@@ -274,7 +274,7 @@ final class DroneSettingsViewController: NSViewController {
                 refresh()
                 return
             }
-            UserDefaults.standard.set(peer.identityFingerprint, forKey: DroneSubscription.key(id: id))
+            UserDefaults.standard.set(peer.identityFingerprint, forKey: DroneStore.subscriptionPeerKey(id: id))
             guard let endpoint = DroneSubscription.endpoint(for: id, store: store) else { return }
             let shell = DroneShell(endpoint: endpoint)
             var results: [String] = []
@@ -498,7 +498,7 @@ private final class NativeDroneRow: NSView {
         if let record = store.records.first(where: { $0.id == id }), let fingerprint = record.verifiedIdentityFingerprint {
             let item = NSMenuItem(title: "Use This Mac’s Agent Subscriptions", action: #selector(toggleSubscriptions), keyEquivalent: "")
             item.target = self
-            item.state = UserDefaults.standard.string(forKey: DroneSubscription.key(id: id)) == fingerprint ? .on : .off
+            item.state = UserDefaults.standard.string(forKey: DroneStore.subscriptionPeerKey(id: id)) == fingerprint ? .on : .off
             item.toolTip = "Allow this paired Mac to receive the provider login needed for a remote agent job."
             menu.insertItem(item, at: 3)
         }
@@ -515,7 +515,7 @@ private final class NativeDroneRow: NSView {
 
     @objc private func toggleSubscriptions() {
         guard let fingerprint = store.records.first(where: { $0.id == id })?.verifiedIdentityFingerprint else { return }
-        let key = DroneSubscription.key(id: id)
+        let key = DroneStore.subscriptionPeerKey(id: id)
         if UserDefaults.standard.string(forKey: key) == fingerprint {
             UserDefaults.standard.removeObject(forKey: key)
         } else {
