@@ -334,12 +334,6 @@ enum DroneWireErrorCode {
     static let workerRestarted = "workerRestarted"
 }
 
-enum DroneBundleCompression: String, Codable, Equatable, Hashable, Sendable {
-    case none
-    case zstd
-    case lzfse
-}
-
 struct DroneToolSyncRequest: Codable, Equatable, Sendable {
     let workspaceId: String
     let bundle: Data
@@ -352,9 +346,11 @@ struct DroneToolSyncRequest: Codable, Equatable, Sendable {
     let totalBytes: Int?
     let bundleSHA256: String?
     var windowed: Bool?
+    var cleanPolicy: DroneWorkspaceCleanPolicy
 
     private enum CodingKeys: String, CodingKey {
         case workspaceId = "workspace_id"
+        case cleanPolicy = "clean_policy"
         case bundle, windowed
         case tip
         case baseRef = "base_ref"
@@ -376,7 +372,7 @@ struct DroneToolSyncRequest: Codable, Equatable, Sendable {
         chunkIndex: Int = 0,
         totalChunks: Int = 1,
         totalBytes: Int? = nil,
-        bundleSHA256: String? = nil, windowed: Bool? = nil
+        bundleSHA256: String? = nil, windowed: Bool? = nil, cleanPolicy: DroneWorkspaceCleanPolicy = .preserveIgnored
     ) {
         self.workspaceId = workspaceId
         self.bundle = bundle
@@ -389,6 +385,7 @@ struct DroneToolSyncRequest: Codable, Equatable, Sendable {
         self.totalBytes = totalBytes
         self.bundleSHA256 = bundleSHA256
         self.windowed = windowed
+        self.cleanPolicy = cleanPolicy
     }
 
     init(from decoder: Decoder) throws {
@@ -402,6 +399,7 @@ struct DroneToolSyncRequest: Codable, Equatable, Sendable {
         chunkIndex = try container.decodeIfPresent(Int.self, forKey: .chunkIndex) ?? 0
         totalChunks = try container.decodeIfPresent(Int.self, forKey: .totalChunks) ?? 1
         totalBytes = try container.decodeIfPresent(Int.self, forKey: .totalBytes)
+        cleanPolicy = try container.decodeIfPresent(DroneWorkspaceCleanPolicy.self, forKey: .cleanPolicy) ?? .preserveIgnored
         windowed = try container.decodeIfPresent(Bool.self, forKey: .windowed)
         bundleSHA256 = try container.decodeIfPresent(String.self, forKey: .bundleSHA256)
     }
@@ -443,7 +441,7 @@ struct DroneToolSyncChunks: RandomAccessCollection, Sendable {
         return DroneToolSyncRequest(workspaceId: request.workspaceId, bundle: Data(request.bundle[start..<end]),
                                     tip: request.tip, baseRef: request.baseRef, compression: request.compression,
                                     transferId: transferID, chunkIndex: index, totalChunks: endIndex,
-                                    totalBytes: request.bundle.count, bundleSHA256: request.bundleSHA256)
+                                    totalBytes: request.bundle.count, bundleSHA256: request.bundleSHA256, cleanPolicy: request.cleanPolicy)
     }
 }
 struct DroneToolSyncChunkAck: Codable, Equatable, Sendable {
@@ -1255,6 +1253,7 @@ extension DroneProtocolCodec {
         if body.transferId != nil { flags |= (1 << 2) }
         if body.totalBytes != nil { flags |= (1 << 3) }
         if shaBytes != nil { flags |= (1 << 4) }
+        if body.cleanPolicy == .cleanAll { flags |= (1 << 7) }
         if body.windowed == true { flags |= (1 << 5) }
 
         var out = Data(
@@ -1296,7 +1295,7 @@ extension DroneProtocolCodec {
     }
 
     static func decodeBinaryToolSync(_ data: Data, b2: UInt8, b3: UInt8) throws -> DroneEnvelope {
-        guard b3 == 0, (b2 & ~UInt8(0x7F)) == 0, (b2 & 0x41) != 0x41 else { throw DroneProtocolError.malformedMessage }
+        guard b3 == 0, (b2 & 0x41) != 0x41 else { throw DroneProtocolError.malformedMessage }
         let base = data.startIndex
         var cursor = base + 4 + 16 + leaseBinaryBytes
         guard data.endIndex >= cursor + 2 else { throw DroneProtocolError.malformedMessage }
@@ -1356,7 +1355,8 @@ extension DroneProtocolCodec {
                 chunkIndex: chunkIndex,
                 totalChunks: totalChunks,
                 totalBytes: totalBytes,
-                bundleSHA256: bundleSHA256, windowed: b2 & (1 << 5) != 0 ? true : nil
+                bundleSHA256: bundleSHA256, windowed: b2 & (1 << 5) != 0 ? true : nil,
+                cleanPolicy: b2 & (1 << 7) != 0 ? .cleanAll : .preserveIgnored
             ))
         )
     }

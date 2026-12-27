@@ -20,9 +20,11 @@ enum DroneProtocol {
     /// Takes a pipe's input in larger pieces, many at once and in any order.
     static let pipeWindowCapability = "pipe.v2"
     static let pipeHalfCloseCapability = "pipe.v3"
+    static let syncCleanCapability = "toolSync.clean.v1"
     static let syncLZFSECapability = "toolSync.lzfse.v1"
     static let transferCapability = "transfer.v1"
     static let syncWindowCapability = "toolSync.window.v1"
+    static let execV1Capability = "exec.v1"
     static let harnessCapabilityPrefix = "harness:"
     static let toolsV1Capability = "tools.v1"
     static let toolsV2Capability = "tools.v2"
@@ -50,7 +52,7 @@ enum DroneProtocol {
         "pipe.v1",
         "pipe.v2",
         pipeHalfCloseCapability,
-        syncWindowCapability, syncLZFSECapability, transferCapability,
+        syncWindowCapability, syncLZFSECapability, syncCleanCapability, transferCapability, execV1Capability,
     ] + {
         if #available(macOS 26, iOS 26, watchOS 26, tvOS 26, visionOS 26, *) { return ["mlkem768.v1"] }
         return []
@@ -88,7 +90,7 @@ enum DroneLimits {
     static let maxEnvironmentValueBytes = 4 * 1_024
     static let maxEnvironmentReferences = 16
     static let maxSecretReferenceNameBytes = 128
-    static let maxCapabilities = 32
+    static let maxCapabilities = 64
     static let maxCapabilityBytes = 64
     static let maxProtocolVersions = 8
     static let maxTerminalColumns: UInt16 = 500
@@ -246,6 +248,7 @@ enum DroneMessageKind: String, Codable, Sendable {
     case windowUpdate
     case eventSubscribe, event
     case transferOpen, transferChunk, transferFinish, transferCancel, transferAck
+    case execStart, execStarted, execAttach, execInput, execResize, execOutput, execExited, execCancel, execClose, execProbe, execProbeResult
     case error
     case toolRead
     case toolReadResult
@@ -323,6 +326,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case toolCancel(DroneToolCancelBody)
         case toolSync(DroneToolSyncRequest)
         case transfer(DroneFileTransferMessage)
+        case exec(DroneExecMessage)
         case toolSyncChunkAck(DroneToolSyncChunkAck)
         case toolSyncResult(DroneToolSyncResult)
         case benchmarkProbe(DroneBenchmarkProbeRequest)
@@ -415,6 +419,8 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case .toolCancel: body = .toolCancel(try container.decode(DroneToolCancelBody.self, forKey: .body))
         case .toolSync: body = .toolSync(try container.decode(DroneToolSyncRequest.self, forKey: .body))
         case .transferOpen, .transferChunk, .transferFinish, .transferCancel, .transferAck: body = .transfer(try container.decode(DroneFileTransferMessage.self, forKey: .body))
+        case .execStart, .execStarted, .execAttach, .execInput, .execResize, .execOutput, .execExited, .execCancel, .execClose, .execProbe, .execProbeResult:
+            body = .exec(try container.decode(DroneExecMessage.self, forKey: .body))
         case .toolSyncChunkAck:
             body = .toolSyncChunkAck(try container.decode(DroneToolSyncChunkAck.self, forKey: .body))
         case .toolSyncResult: body = .toolSyncResult(try container.decode(DroneToolSyncResult.self, forKey: .body))
@@ -486,6 +492,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case .toolCancel(let value): try container.encode(value, forKey: .body)
         case .toolSync(let value): try container.encode(value, forKey: .body)
         case .transfer(let value): try container.encode(value, forKey: .body)
+        case .exec(let value): try container.encode(value, forKey: .body)
         case .toolSyncChunkAck(let value): try container.encode(value, forKey: .body)
         case .toolSyncResult(let value): try container.encode(value, forKey: .body)
         case .benchmarkProbe(let value): try container.encode(value, forKey: .body)
@@ -513,6 +520,8 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
 
         switch kind {
         case .transferOpen, .transferChunk, .transferFinish, .transferCancel, .transferAck: try validateFileTransfer()
+        case .execStart, .execStarted, .execAttach, .execInput, .execResize, .execOutput, .execExited, .execCancel, .execClose, .execProbe, .execProbeResult:
+            try validateExec()
         case .create:
             guard requestID != nil, sessionID == nil,
                   let idempotencyKey, Self.isValidIdempotencyKey(idempotencyKey),
@@ -798,6 +807,8 @@ enum DroneProtocolCodec {
         case toolSync = 6
         case benchmarkProbe = 7
         case transferChunk = 8
+        case execOutput = 9
+        case execInput = 10
     }
 
     static let leaseBinaryBytes = 88
@@ -806,6 +817,10 @@ enum DroneProtocolCodec {
         switch (envelope.kind, envelope.body) {
         case (.transferChunk, .transfer(.chunk(let id, let offset, let payload))):
             return encodeFileChunk(envelope, id: id, offset: offset, payload: payload)
+        case (.execOutput, .exec(.output(let output))):
+            return encodeExecOutput(envelope, output: output)
+        case (.execInput, .exec(.input(let input))):
+            return encodeExecInput(envelope, input: input)
         case (.output, .output(let body)):
             guard let sessionID = envelope.sessionID else { return nil }
             let compressed = compressTerminal ? DroneTerminalCompression.encode(body.data) : nil
@@ -1110,6 +1125,10 @@ enum DroneProtocolCodec {
 
         case .transferChunk:
             return try decodeFileChunk(data, flags: b2, reserved: b3)
+        case .execOutput:
+            return try decodeExecOutput(data, flags: b2, reserved: b3)
+        case .execInput:
+            return try decodeExecInput(data, flags: b2, reserved: b3)
         case .toolSync:
             return try decodeBinaryToolSync(data, b2: b2, b3: b3)
 
@@ -1379,96 +1398,5 @@ enum DroneWire {
             }
             return .success(records)
         }
-    }
-}
-
-struct DroneSessionStateMachine: Equatable {
-    enum State: Sendable {
-        case attached
-        case detached
-        case closed
-    }
-
-    enum Event {
-        case attach
-        case input
-        case resize
-        case detach
-        case close
-        case cancel
-        case disconnect
-        case reconnect
-    }
-
-    private(set) var state: State = .detached
-
-    mutating func apply(_ event: Event) throws {
-        switch event {
-        case .attach, .reconnect:
-            guard state != .closed else { throw DroneProtocolError.invalidState }
-            state = .attached
-        case .input, .resize:
-            guard state == .attached else { throw DroneProtocolError.invalidState }
-        case .detach:
-            guard state != .closed else { throw DroneProtocolError.invalidState }
-            state = .detached
-        case .disconnect:
-            if state == .attached { state = .detached }
-        case .cancel:
-            guard state != .closed else { throw DroneProtocolError.invalidState }
-        case .close:
-            state = .closed
-        }
-    }
-}
-
-struct DroneIdempotencyLedger {
-    private struct Entry {
-        let request: DroneEnvelope
-        let response: DroneEnvelope
-        let storedAt: TimeInterval
-    }
-
-    private var entries: [String: Entry] = [:]
-    let maximumEntries: Int
-    let lifetime: TimeInterval
-
-    init(
-        maximumEntries: Int = DroneLimits.maxIdempotencyEntries,
-        lifetime: TimeInterval = DroneLimits.idempotencyLifetime
-    ) {
-        self.maximumEntries = maximumEntries
-        self.lifetime = lifetime
-    }
-
-    var count: Int { entries.count }
-
-    mutating func response(for request: DroneEnvelope, now: TimeInterval) throws -> DroneEnvelope? {
-        guard request.kind == .create, let key = request.idempotencyKey,
-              let entry = entries[key]
-        else { return nil }
-        if now - entry.storedAt >= lifetime {
-            entries.removeValue(forKey: key)
-            return nil
-        }
-        guard entry.request == request else { throw DroneProtocolError.idempotencyConflict }
-        return entry.response
-    }
-
-    mutating func store(
-        request: DroneEnvelope,
-        response: DroneEnvelope,
-        now: TimeInterval
-    ) throws {
-        guard request.kind == .create, response.kind == .created,
-              let key = request.idempotencyKey
-        else { throw DroneProtocolError.malformedMessage }
-        if let existing = try self.response(for: request, now: now) {
-            guard existing == response else { throw DroneProtocolError.idempotencyConflict }
-            return
-        }
-        entries = entries.filter { now - $0.value.storedAt < lifetime }
-        guard entries.count < maximumEntries else { throw DroneProtocolError.resourceLimit }
-        entries[key] = Entry(request: request, response: response, storedAt: now)
     }
 }

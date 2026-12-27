@@ -61,7 +61,6 @@ extension DroneProjectSync {
               fi
             fi
             $G update-ref refs/blau/sent \(commit) || { echo 'The project did not arrive.'; exit 1; }
-            before=$(tree) && $G update-ref refs/blau/before "$($G commit-tree "$before" -m 'Before a Pilot copy')" || exit 1
             rm -f .git/blau-synced
             GIT_INDEX_FILE="$PWD/.git/blau-index" $G -c checkout.workers=0 read-tree --reset -u \(commit) || exit 1
             P=\(parent ?? "")
@@ -88,8 +87,13 @@ extension DroneProjectSync {
             cd "$F" 2>/dev/null && [ -s .git/blau-synced ] || { echo none; exit 0; }
             t=$(tree) || { echo "$t"; exit 1; }
             h=\(withHistory ? "$($G rev-parse -q --verify HEAD)" : "")
-            c=$($G commit-tree "$t" ${h:+-p "$h"} -m 'Drone snapshot') && $G update-ref refs/blau/result "$c" || exit 1
-            echo ok "$c" "$t" "${h:--}" "$(cat .git/blau-synced)"
+            synced=$(cat .git/blau-synced) || exit 1
+            c=$($G rev-parse -q --verify refs/blau/result) || c=$synced
+            if [ "$($G rev-parse "$c^{tree}" 2>/dev/null)" != "$t" ] || [ "$($G show -s --format=%P "$c" 2>/dev/null)" != "$h" ]; then
+              c=$($G commit-tree "$t" ${h:+-p "$h"} -m 'Drone snapshot') || exit 1
+            fi
+            $G update-ref refs/blau/result "$c" || exit 1
+            echo ok "$c" "$t" "${h:--}" "$synced"
             """
         }
 
@@ -104,6 +108,17 @@ extension DroneProjectSync {
               echo 'The copy has changes that are not on this Mac.'; exit 1
             }
             rm -rf -- "$F" && echo ok
+            """
+        }
+
+        /// Bounded idle object-store compaction on a Drone project copy.
+        static func maintenance(folder: String) -> String {
+            prelude(folder) + """
+            [ ! -L "$F" ] && cd "$F" 2>/dev/null && [ -d .git ] || exit 0
+            rm -f .git/objects/pack/tmp_*
+            M='git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=256 -c gc.autoPackLimit=16'
+            $M maintenance run --auto --quiet 2>/dev/null || $M gc --auto --quiet 2>/dev/null || true
+            echo ok
             """
         }
     }

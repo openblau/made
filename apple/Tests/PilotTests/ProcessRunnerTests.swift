@@ -181,8 +181,8 @@ struct ProcessRunnerTests {
         do {
             _ = try await ProcessRunner.run(ProcessInvocation(
                 executableURL: URL(fileURLWithPath: "/bin/sh"),
-                arguments: ["-c", "trap '' TERM; while :; do sleep 1; done"],
-                timeout: .milliseconds(100),
+                arguments: ["-c", "trap '' TERM; exec /bin/sleep 30"],
+                timeout: .seconds(1),
                 terminationGracePeriod: .milliseconds(100)
             ))
             Issue.record("Expected timeout")
@@ -192,7 +192,7 @@ struct ProcessRunnerTests {
                 return
             }
             #expect(result.termination == .signal(SIGKILL))
-            #expect(started.duration(to: .now) < .seconds(2))
+            #expect(started.duration(to: .now) < .seconds(3))
         }
     }
 

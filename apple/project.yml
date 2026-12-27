@@ -208,6 +208,8 @@ targets:
     productName: Pilot
     sources:
       - Sources/Pilot
+      - Sources/PilotRoute/ShellTokenizer.swift
+      - Sources/PilotRoute/RouteShell.swift
       - Sources/DroneSupport/DroneVersion.swift
       - Sources/DroneSupport/DroneControlV2.swift
       - Sources/DroneSupport/DroneControlChannel.swift
@@ -242,6 +244,12 @@ targets:
     dependencies:
       - target: PilotWidgets
         embed: true
+      - target: PilotRoute
+        link: false
+        embed: true
+        copy:
+          destination: wrapper
+          subpath: Contents/Helpers
       - target: PilotRemotePTYHelper
         link: false
         embed: true
@@ -399,6 +407,7 @@ targets:
         basedOnDependencyAnalysis: false
         inputFiles:
           - "$(TARGET_BUILD_DIR)/$(WRAPPER_NAME)/Contents/Helpers/PilotRemotePTYHelper"
+          - "$(TARGET_BUILD_DIR)/$(WRAPPER_NAME)/Contents/Helpers/pilot-route"
         script: |
           "$SRCROOT/bin/sign-pilot-helpers.sh"
       - name: Assemble Chromium Runtime
@@ -760,6 +769,39 @@ targets:
         ENABLE_HARDENED_RUNTIME: true
         SKIP_INSTALL: true
       configs:
+        Release:
+          CODE_SIGN_STYLE: Automatic
+          CODE_SIGN_INJECT_BASE_ENTITLEMENTS: false
+          ENABLE_HARDENED_RUNTIME: true
+          ARCHS: "arm64 x86_64"
+          ONLY_ACTIVE_ARCH: false
+        # Embedded in the Chromium Pilot bundle, so it follows the same
+        # reviewed signing policy validate-chromium-archive.sh enforces.
+        Chromium:
+          CODE_SIGN_STYLE: Automatic
+          CODE_SIGN_INJECT_BASE_ENTITLEMENTS: false
+          ENABLE_HARDENED_RUNTIME: true
+          ARCHS: "arm64 x86_64"
+          ONLY_ACTIVE_ARCH: false
+
+  PilotRoute:
+    type: tool
+    platform: macOS
+    productName: pilot-route
+    sources:
+      - Sources/PilotRoute
+    settings:
+      base:
+        PRODUCT_NAME: pilot-route
+        PRODUCT_BUNDLE_IDENTIFIER: app.blau.pilot.route
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/PilotRoute/RouteSignals.h
+        CODE_SIGN_INJECT_BASE_ENTITLEMENTS: false
+        ENABLE_HARDENED_RUNTIME: true
+        SKIP_INSTALL: true
+      configs:
+        Debug:
+          CODE_SIGN_STYLE: Automatic
+          CODE_SIGN_IDENTITY: "Apple Development"
         Release:
           CODE_SIGN_STYLE: Automatic
           CODE_SIGN_INJECT_BASE_ENTITLEMENTS: false

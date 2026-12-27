@@ -7,40 +7,91 @@ actor DroneProjectCopy {
 
     /// Smaller amounts are not worth a progress message, nor a wait for Smart.
     static let largeBytes = 64 * 1_048_576
+    private static let maintenanceSyncThreshold = 20
+    private static let maintenanceCooldown: Duration = .seconds(600)
+    private static let idleMaintenanceDelay: Duration = .seconds(30)
 
-    private let sync: DroneProjectSync
+    let sync: DroneProjectSync
     private let shell: DroneShell
     nonisolated let root: String
+    nonisolated var relativeCopyFolder: String { sync.folder }
     private let droneID: UUID
     private let current = OSAllocatedUnfairLock<DroneCopyProgress?>(initialState: nil)
+    private var readers: Set<UUID>
+    private var batchRemoteDirty = false
     private var folder: String?
     private var environment: (values: [Data], date: ContinuousClock.Instant)?
     private var isSyncing = false
     private var isFilling = false
     private var waiting: [(id: UUID, continuation: CheckedContinuation<Void, any Error>)] = []
+    private var syncsSinceMaintenance = 0
+    private var lastMaintenanceAt: ContinuousClock.Instant?
+    private var maintenanceTask: Task<Void, Never>?
 
-    init(sync: DroneProjectSync, shell: DroneShell, root: String, droneID: UUID) {
+    init(sync: DroneProjectSync, shell: DroneShell, root: String, droneID: UUID, restored: [UUID: String]) {
+        readers = Set(restored.keys)
+        folder = Set(restored.values).count == 1 ? restored.values.first : nil
         self.sync = sync
         self.shell = shell
         self.root = root
         self.droneID = droneID
     }
 
+    var isIdle: Bool { readers.isEmpty && !isSyncing && !isFilling }
+
     /// The large copy under way, if there is one.
     nonisolated var progress: DroneCopyProgress? { current.withLock { $0 } }
 
+    func stop() async {
+        maintenanceTask?.cancel()
+        maintenanceTask = nil
+        await sync.stopWatcher()
+    }
+
     /// Updates the copy for one more command and returns its folder there, or
     /// nil when more than `limit` would have to be sent first.
-    func begin(limit: Int? = nil) async throws -> Place? {
+    func begin(token: UUID, limit: Int? = nil) async throws -> Place? {
         if limit != nil, isFilling || progress != nil { return nil }
+        maintenanceTask?.cancel()
+        maintenanceTask = nil
         do {
-            return try await exclusively { try await $0.update(limit: limit) }
+            return try await exclusively { copy in
+                let place: Place
+                if copy.readers.isEmpty {
+                    copy.batchRemoteDirty = false
+                    place = try await copy.update(limit: limit)
+                } else {
+                    // Overlapping commands share the live checkout. Resetting its tree
+                    // here would remove files or change inputs of a running sibling.
+                    guard let folder = copy.folder else { throw DroneProjectSync.Failure.copyFailed("The active checkout could not be identified.") }
+                    place = (folder, DroneProjectSync.Changes())
+                }
+                copy.readers.insert(token)
+                return place
+            }
         } catch DroneProjectSync.Failure.tooLarge { return nil }
     }
 
     /// Brings back what the command changed. Always follows `begin`.
-    func end() async throws -> DroneProjectSync.Changes {
-        try await exclusively { try await $0.sync.pull() }
+    /// When `remoteGeneration` matches the clean baseline for every reader in the batch,
+    /// skips `sync.pull()` with zero git spawns.
+    func end(token: UUID, remoteGeneration: UInt64? = nil) async throws -> DroneProjectSync.Changes {
+        try await exclusively { copy in
+            guard copy.readers.remove(token) != nil else { return DroneProjectSync.Changes() }
+            let cleanGen = await copy.sync.lastRemoteGeneration
+            if remoteGeneration == nil || cleanGen == nil || remoteGeneration != cleanGen {
+                copy.batchRemoteDirty = true
+            }
+            guard copy.readers.isEmpty else { return DroneProjectSync.Changes() }
+            let changes: DroneProjectSync.Changes
+            if copy.batchRemoteDirty {
+                changes = try await copy.sync.pull()
+            } else {
+                changes = try await copy.sync.pull(remoteGeneration: remoteGeneration)
+            }
+            copy.scheduleIdleMaintenanceIfNeeded()
+            return changes
+        }
     }
 
     /// Sends the project ahead of the commands that will need it.
@@ -48,7 +99,35 @@ actor DroneProjectCopy {
         guard !isFilling else { return }
         isFilling = true
         defer { isFilling = false }
-        _ = try? await exclusively { try await $0.update(limit: nil) }
+        _ = try? await exclusively { copy in
+            if copy.readers.isEmpty { _ = try await copy.update(limit: nil) }
+        }
+    }
+
+    /// Runs bounded `git maintenance run --auto` / `git gc --auto` when the copy is idle.
+    func runIdleMaintenanceIfNeeded(force: Bool = false) async {
+        guard readers.isEmpty else { return }
+        if !force {
+            guard syncsSinceMaintenance >= Self.maintenanceSyncThreshold else { return }
+            if let last = lastMaintenanceAt, ContinuousClock.now - last < Self.maintenanceCooldown { return }
+        }
+        _ = try? await exclusively { copy in
+            guard copy.readers.isEmpty else { return }
+            await copy.sync.runMaintenance()
+            copy.syncsSinceMaintenance = 0
+            copy.lastMaintenanceAt = .now
+        }
+    }
+
+    private func scheduleIdleMaintenanceIfNeeded() {
+        guard syncsSinceMaintenance >= Self.maintenanceSyncThreshold else { return }
+        if let last = lastMaintenanceAt, ContinuousClock.now - last < Self.maintenanceCooldown { return }
+        maintenanceTask?.cancel()
+        maintenanceTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.idleMaintenanceDelay)
+            guard !Task.isCancelled else { return }
+            await self?.runIdleMaintenanceIfNeeded()
+        }
     }
 
     private func update(limit: Int?) async throws -> Place {
@@ -59,10 +138,15 @@ actor DroneProjectCopy {
                 update(progress.sent, progress.total)
             }
         }
+        syncsSinceMaintenance += 1
         if folder == nil {
-            let answer = try await shell.text("cd \(DroneShellCommand.quoted(sync.folder)) && pwd -P")
-            guard answer.hasPrefix("/"), !answer.contains("\n") else { throw DroneProjectSync.Failure.copyFailed(String(answer.prefix(300))) }
-            folder = answer
+            if let cached = await sync.lastSyncedCanonicalFolder {
+                folder = cached
+            } else {
+                let answer = try await shell.text("cd \(DroneShellCommand.quoted(sync.folder)) && pwd -P")
+                guard answer.hasPrefix("/"), !answer.contains("\n") else { throw DroneProjectSync.Failure.copyFailed(String(answer.prefix(300))) }
+                folder = answer
+            }
         }
         return (folder ?? "", changes)
     }
@@ -75,7 +159,12 @@ actor DroneProjectCopy {
     func loginEnvironment() async -> [Data] {
         if let environment, ContinuousClock.now - environment.date < .seconds(600) { return environment.values }
         let output = try? await shell.output(CommandRouteTools.loginEnvironment, limit: 262_144, timeout: .seconds(15))
-        let values = (output ?? Data()).split(separator: 0).prefix(4_096).map { Data($0) }
+        let values = (output ?? Data()).split(separator: 0).prefix(4_096).compactMap { field -> Data? in
+            guard let delimiter = field.firstIndex(of: 61),
+                  let name = String(data: field[..<delimiter], encoding: .utf8),
+                  DroneEnvironmentPolicy.allowedStandardEnvironmentNames.contains(name) else { return nil }
+            return Data(field)
+        }
         if !values.isEmpty { environment = (values, .now) }
         return values
     }

@@ -830,6 +830,16 @@ extension DroneEnvelope {
     }
 }
 
+enum DroneBundleCompression: String, Codable, Equatable, Hashable, Sendable {
+    case none
+    case zstd
+    case lzfse
+}
+
+enum DroneWorkspaceCleanPolicy: String, Codable, Sendable {
+    case preserveIgnored, cleanAll
+}
+
 struct DroneCloseBody: Codable, Equatable, Sendable {
     let undoableForSeconds: UInt16?
     var grace: UInt16 { min(600, undoableForSeconds ?? 0) }
@@ -1078,5 +1088,394 @@ extension DroneEnvelope {
             else { throw DroneProtocolError.malformedMessage }
         default: throw DroneProtocolError.malformedMessage
         }
+    }
+}
+
+// MARK: - Persistent Warm Remote Exec (`exec.v1`)
+
+enum DroneExecStream: UInt8, Codable, Equatable, Sendable {
+    case stdout = 1
+    case stderr = 2
+}
+
+struct DroneExecStartBody: Codable, Equatable, Sendable {
+    let workingDirectory: String
+    let copyFolder: String?
+    let shell: String
+    let command: String
+    let tty: Bool
+    let columns: UInt16
+    let rows: UInt16
+    let xpixel: UInt16
+    let ypixel: UInt16
+    let environment: [String: String]
+    let captureCWD: Bool
+
+    init(
+        workingDirectory: String,
+        copyFolder: String? = nil,
+        shell: String,
+        command: String,
+        tty: Bool,
+        columns: UInt16 = 80,
+        rows: UInt16 = 24,
+        xpixel: UInt16 = 0,
+        ypixel: UInt16 = 0,
+        environment: [String: String] = [:],
+        captureCWD: Bool = true
+    ) {
+        self.workingDirectory = workingDirectory
+        self.copyFolder = copyFolder
+        self.shell = shell
+        self.command = command
+        self.tty = tty
+        self.columns = columns
+        self.rows = rows
+        self.xpixel = xpixel
+        self.ypixel = ypixel
+        self.environment = environment
+        self.captureCWD = captureCWD
+    }
+}
+
+struct DroneExecStartedBody: Codable, Equatable, Sendable {
+    let workingDirectory: String
+    let copyRoot: String?
+}
+
+struct DroneExecAttachBody: Codable, Equatable, Sendable {
+    let afterSequence: UInt64
+    let inputOffset: UInt64?
+
+    init(afterSequence: UInt64, inputOffset: UInt64? = nil) {
+        self.afterSequence = afterSequence
+        self.inputOffset = inputOffset
+    }
+}
+
+struct DroneExecInputBody: Codable, Equatable, Sendable {
+    let data: Data
+    let offset: UInt64?
+    let isFinal: Bool?
+
+    init(data: Data, offset: UInt64? = nil, isFinal: Bool? = nil) {
+        self.data = data
+        self.offset = offset
+        self.isFinal = isFinal
+    }
+}
+
+struct DroneExecResizeBody: Codable, Equatable, Sendable {
+    let columns: UInt16
+    let rows: UInt16
+    let xpixel: UInt16
+    let ypixel: UInt16
+
+    init(columns: UInt16, rows: UInt16, xpixel: UInt16 = 0, ypixel: UInt16 = 0) {
+        self.columns = columns
+        self.rows = rows
+        self.xpixel = xpixel
+        self.ypixel = ypixel
+    }
+}
+
+struct DroneExecOutputBody: Codable, Equatable, Sendable {
+    let sequence: UInt64
+    let stream: DroneExecStream
+    let data: Data
+}
+
+struct DroneExecExitedBody: Codable, Equatable, Sendable {
+    let exitCode: Int32
+    let signal: Int32?
+    let cwd: String?
+    let dirtyGeneration: UInt64?
+
+    init(exitCode: Int32, signal: Int32? = nil, cwd: String? = nil, dirtyGeneration: UInt64? = nil) {
+        self.exitCode = exitCode
+        self.signal = signal
+        self.cwd = cwd
+        self.dirtyGeneration = dirtyGeneration
+    }
+}
+
+struct DroneExecProbeBody: Codable, Equatable, Sendable {
+    let folder: String
+}
+
+struct DroneExecProbeResultBody: Codable, Equatable, Sendable {
+    let canonicalFolder: String?
+    let syncedCommit: String?
+    let dirtyGeneration: UInt64
+
+    init(canonicalFolder: String?, syncedCommit: String?, dirtyGeneration: UInt64) {
+        self.canonicalFolder = canonicalFolder
+        self.syncedCommit = syncedCommit
+        self.dirtyGeneration = dirtyGeneration
+    }
+}
+
+enum DroneExecMessage: Codable, Equatable, Sendable {
+    case start(DroneExecStartBody)
+    case started(DroneExecStartedBody)
+    case attach(DroneExecAttachBody)
+    case input(DroneExecInputBody)
+    case resize(DroneExecResizeBody)
+    case output(DroneExecOutputBody)
+    case exited(DroneExecExitedBody)
+    case empty
+    case probe(DroneExecProbeBody)
+    case probeResult(DroneExecProbeResultBody)
+}
+
+extension DroneMessageKind {
+    var isExec: Bool {
+        switch self {
+        case .execStart, .execStarted, .execAttach, .execInput, .execResize,
+             .execOutput, .execExited, .execCancel, .execClose, .execProbe, .execProbeResult:
+            true
+        default:
+            false
+        }
+    }
+}
+
+extension DroneEnvelope {
+    private static let allowedExecShells: Set<String> = ["/bin/zsh", "/bin/bash", "/bin/sh"]
+    private static let maxExecCommandBytes = 256 * 1_024
+    private static let maxExecPathBytes = 4_096
+
+    func validateExec() throws {
+        guard lease == nil, idempotencyKey == nil, case .exec(let message) = body else {
+            throw DroneProtocolError.malformedMessage
+        }
+        switch (kind, message) {
+        case (.execStart, .start(let start)):
+            guard requestID != nil, sessionID == nil,
+                  !start.command.isEmpty, start.command.utf8.count <= Self.maxExecCommandBytes,
+                  !start.command.utf8.contains(0),
+                  Self.allowedExecShells.contains(start.shell),
+                  start.workingDirectory.utf8.count <= Self.maxExecPathBytes,
+                  !start.workingDirectory.utf8.contains(0)
+            else { throw DroneProtocolError.malformedMessage }
+            if let copyFolder = start.copyFolder {
+                try Self.validateRelativeExecFolder(copyFolder)
+            }
+            if !start.workingDirectory.isEmpty, !start.workingDirectory.hasPrefix("/") {
+                try Self.validateRelativeExecFolder(start.workingDirectory)
+            }
+            if start.tty {
+                try Self.validate(rows: start.rows, columns: start.columns)
+            }
+            try DroneAuthorization.validateEnvironment(start.environment)
+        case (.execStarted, .started(let started)):
+            guard requestID != nil, sessionID != nil,
+                  started.workingDirectory.hasPrefix("/"),
+                  started.workingDirectory.utf8.count <= Self.maxExecPathBytes,
+                  !started.workingDirectory.utf8.contains(0),
+                  started.copyRoot.map({ $0.hasPrefix("/") && $0.utf8.count <= Self.maxExecPathBytes && !$0.utf8.contains(0) }) ?? true
+            else { throw DroneProtocolError.malformedMessage }
+        case (.execAttach, .attach):
+            guard requestID != nil, sessionID != nil else { throw DroneProtocolError.malformedMessage }
+        case (.execInput, .input(let input)):
+            guard requestID != nil, sessionID != nil,
+                  input.data.count <= DroneLimits.maxInputBytes,
+                  !input.data.isEmpty || input.isFinal == true
+            else { throw DroneProtocolError.malformedMessage }
+        case (.execResize, .resize(let size)):
+            guard requestID != nil, sessionID != nil else { throw DroneProtocolError.malformedMessage }
+            try Self.validate(rows: size.rows, columns: size.columns)
+        case (.execOutput, .output(let output)):
+            guard requestID == nil, sessionID != nil,
+                  !output.data.isEmpty, output.data.count <= DroneLimits.maxOutputChunkBytes
+            else { throw DroneProtocolError.malformedMessage }
+        case (.execExited, .exited(let exited)):
+            guard requestID == nil, sessionID != nil,
+                  (0 ... 255).contains(exited.exitCode),
+                  exited.signal.map({ (1 ... 64).contains($0) }) ?? true,
+                  exited.cwd.map({ $0.utf8.count <= Self.maxExecPathBytes && !$0.utf8.contains(0) }) ?? true
+            else { throw DroneProtocolError.malformedMessage }
+        case (.execCancel, .empty), (.execClose, .empty):
+            guard requestID != nil, sessionID != nil else { throw DroneProtocolError.malformedMessage }
+        case (.execProbe, .probe(let probe)):
+            guard requestID != nil, sessionID == nil else { throw DroneProtocolError.malformedMessage }
+            try Self.validateRelativeExecFolder(probe.folder)
+        case (.execProbeResult, .probeResult(let result)):
+            guard requestID != nil, sessionID == nil,
+                  result.canonicalFolder.map({ $0.hasPrefix("/") && $0.utf8.count <= Self.maxExecPathBytes && !$0.utf8.contains(0) }) ?? true,
+                  result.syncedCommit.map({ ($0.utf8.count == 40 || $0.utf8.count == 64) && $0.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } }) ?? true
+            else { throw DroneProtocolError.malformedMessage }
+        default:
+            throw DroneProtocolError.malformedMessage
+        }
+    }
+
+    private static func validateRelativeExecFolder(_ path: String) throws {
+        guard !path.isEmpty, path.utf8.count <= maxExecPathBytes,
+              !path.hasPrefix("/"), !path.hasPrefix("~"), !path.contains("\\"),
+              !path.utf8.contains(0), !path.contains("//")
+        else { throw DroneProtocolError.malformedMessage }
+        let components = path.split(separator: "/", omittingEmptySubsequences: false)
+        guard !components.isEmpty, components.allSatisfy({ !$0.isEmpty && $0 != "." && $0 != ".." })
+        else { throw DroneProtocolError.malformedMessage }
+    }
+}
+
+extension DroneProtocolCodec {
+    static func encodeExecOutput(_ envelope: DroneEnvelope, output: DroneExecOutputBody) -> Data? {
+        guard let sessionID = envelope.sessionID else { return nil }
+        var out = Data(capacity: 28 + output.data.count)
+        out.append(binaryFrameMagic)
+        out.append(BinaryKind.execOutput.rawValue)
+        out.append(output.stream.rawValue)
+        out.append(0)
+        appendUUID(sessionID.rawValue, to: &out)
+        appendBE64(output.sequence, to: &out)
+        out.append(output.data)
+        return out
+    }
+
+    static func decodeExecOutput(_ data: Data, flags: UInt8, reserved: UInt8) throws -> DroneEnvelope {
+        guard reserved == 0, data.count > 28,
+              let stream = DroneExecStream(rawValue: flags)
+        else { throw DroneProtocolError.malformedMessage }
+        let base = data.startIndex
+        let payloadCount = data.count - 28
+        guard payloadCount <= DroneLimits.maxOutputChunkBytes else { throw DroneProtocolError.malformedMessage }
+        let sessionID = DroneSessionID(rawValue: readUUID(data, at: base + 4))
+        let sequence = readBE64(data, at: base + 20)
+        let payload = Data(data[(base + 28)...])
+        return DroneEnvelope(
+            kind: .execOutput,
+            sessionID: sessionID,
+            body: .exec(.output(DroneExecOutputBody(sequence: sequence, stream: stream, data: payload)))
+        )
+    }
+
+    static func encodeExecInput(_ envelope: DroneEnvelope, input: DroneExecInputBody) -> Data? {
+        guard let requestID = envelope.requestID, let sessionID = envelope.sessionID else { return nil }
+        let hasOffset = input.offset != nil
+        var out = Data(capacity: (hasOffset ? 44 : 36) + input.data.count)
+        out.append(binaryFrameMagic)
+        out.append(BinaryKind.execInput.rawValue)
+        out.append(hasOffset ? 1 : 0)
+        out.append(input.isFinal == true ? 1 : 0)
+        appendUUID(requestID, to: &out)
+        appendUUID(sessionID.rawValue, to: &out)
+        if let offset = input.offset { appendBE64(offset, to: &out) }
+        out.append(input.data)
+        return out
+    }
+
+    static func decodeExecInput(_ data: Data, flags: UInt8, reserved: UInt8) throws -> DroneEnvelope {
+        guard flags <= 1, reserved <= 1 else { throw DroneProtocolError.malformedMessage }
+        let headerBytes = flags == 1 ? 44 : 36
+        guard data.count >= headerBytes else { throw DroneProtocolError.malformedMessage }
+        let payloadCount = data.count - headerBytes
+        guard payloadCount > 0 || reserved == 1, payloadCount <= DroneLimits.maxInputBytes else {
+            throw DroneProtocolError.malformedMessage
+        }
+        let base = data.startIndex
+        let requestID = readUUID(data, at: base + 4)
+        let sessionID = DroneSessionID(rawValue: readUUID(data, at: base + 20))
+        let offset = flags == 1 ? readBE64(data, at: base + 36) : nil
+        let payload = Data(data[(base + headerBytes)...])
+        return DroneEnvelope(
+            kind: .execInput,
+            requestID: requestID,
+            sessionID: sessionID,
+            body: .exec(.input(DroneExecInputBody(data: payload, offset: offset, isFinal: reserved == 1 ? true : nil)))
+        )
+    }
+}
+
+struct DroneSessionStateMachine: Equatable {
+    enum State: Sendable {
+        case attached
+        case detached
+        case closed
+    }
+
+    enum Event {
+        case attach
+        case input
+        case resize
+        case detach
+        case close
+        case cancel
+        case disconnect
+        case reconnect
+    }
+
+    private(set) var state: State = .detached
+
+    mutating func apply(_ event: Event) throws {
+        switch event {
+        case .attach, .reconnect:
+            guard state != .closed else { throw DroneProtocolError.invalidState }
+            state = .attached
+        case .input, .resize:
+            guard state == .attached else { throw DroneProtocolError.invalidState }
+        case .detach:
+            guard state != .closed else { throw DroneProtocolError.invalidState }
+            state = .detached
+        case .disconnect:
+            if state == .attached { state = .detached }
+        case .cancel:
+            guard state != .closed else { throw DroneProtocolError.invalidState }
+        case .close:
+            state = .closed
+        }
+    }
+}
+
+struct DroneIdempotencyLedger {
+    private struct Entry {
+        let request: DroneEnvelope
+        let response: DroneEnvelope
+        let storedAt: TimeInterval
+    }
+
+    private var entries: [String: Entry] = [:]
+    let maximumEntries: Int
+    let lifetime: TimeInterval
+
+    init(
+        maximumEntries: Int = DroneLimits.maxIdempotencyEntries,
+        lifetime: TimeInterval = DroneLimits.idempotencyLifetime
+    ) {
+        self.maximumEntries = maximumEntries
+        self.lifetime = lifetime
+    }
+
+    var count: Int { entries.count }
+
+    mutating func response(for request: DroneEnvelope, now: TimeInterval) throws -> DroneEnvelope? {
+        guard request.kind == .create, let key = request.idempotencyKey,
+              let entry = entries[key]
+        else { return nil }
+        if now - entry.storedAt >= lifetime {
+            entries.removeValue(forKey: key)
+            return nil
+        }
+        guard entry.request == request else { throw DroneProtocolError.idempotencyConflict }
+        return entry.response
+    }
+
+    mutating func store(
+        request: DroneEnvelope,
+        response: DroneEnvelope,
+        now: TimeInterval
+    ) throws {
+        guard request.kind == .create, response.kind == .created,
+              let key = request.idempotencyKey
+        else { throw DroneProtocolError.malformedMessage }
+        if let existing = try self.response(for: request, now: now) {
+            guard existing == response else { throw DroneProtocolError.idempotencyConflict }
+            return
+        }
+        entries = entries.filter { now - $0.value.storedAt < lifetime }
+        guard entries.count < maximumEntries else { throw DroneProtocolError.resourceLimit }
+        entries[key] = Entry(request: request, response: response, storedAt: now)
     }
 }

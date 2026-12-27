@@ -14,6 +14,10 @@ fail() {
   exit 1
 }
 
+if [[ "${CODE_SIGNING_ALLOWED:-YES}" == "NO" ]]; then
+  exit 0
+fi
+
 for tool in codesign file find; do
   command -v "$tool" >/dev/null 2>&1 || fail "missing required tool: $tool"
 done
@@ -24,11 +28,12 @@ APP="${TARGET_BUILD_DIR:?}/${WRAPPER_NAME:?}"
 helpers="$APP/Contents/Helpers"
 [[ -d "$helpers" ]] || exit 0
 
-identity="${EXPANDED_CODE_SIGN_IDENTITY:--}"
+identity="${EXPANDED_CODE_SIGN_IDENTITY:-${CODE_SIGN_IDENTITY:--}}"
 [[ -n "$identity" ]] || identity=-
 timestamp_argument="--timestamp=none"
-if [[ "${BLAU_CHROMIUM_CODESIGN_TIMESTAMP:-NO}" == "YES" ||
-      "${ACTION:-}" == "install" ]]; then
+if [[ "$identity" != "-" &&
+      ( "${BLAU_CHROMIUM_CODESIGN_TIMESTAMP:-NO}" == "YES" ||
+        "${ACTION:-}" == "install" ) ]]; then
   timestamp_argument="--timestamp"
 fi
 
