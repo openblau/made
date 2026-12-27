@@ -148,11 +148,17 @@ jobs:
       fail-fast: false
       matrix:
         lane: [unit-pilot-media, unit-pilot-windows, unit-pilot-workspaces, unit-pilot-rest, unit-shared, unit-plotter, unit-drone, build, proof-transport, proof-execution, proof-worker, drone-launchd]
+        include:
+          - lane: unit-plotter
+            # Run CopilotTests on GitHub-hosted Xcode 27 where the full iOS
+            # Simulator runtime (with iPad device types) is installed.
+            runner: xcode-27
     needs: changes
     # Public repo: fork pull requests never run on the self-hosted minis.
     if: needs.changes.outputs.apple == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    # The Blau enterprise's Mac mini cluster; each job selects its Xcode.
-    runs-on: [self-hosted, macOS, ARM64, macmini]
+    # The Blau enterprise's Mac mini cluster (with unit-plotter on xcode-27);
+    # each job selects its Xcode.
+    runs-on: ${{ matrix.runner || fromJSON('["self-hosted", "macOS", "ARM64", "macmini"]') }}
     # A hung xcodebuild otherwise burns the 6-hour runner default (seen when a
     # deployment-target change stalled Network.framework-dependent tests).
     timeout-minutes: 90
