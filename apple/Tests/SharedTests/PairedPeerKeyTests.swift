@@ -86,6 +86,8 @@ struct PairedPeerKeyTests {
             key + "=",
             key + "==",
             "key: \(key)",
+            "v2:mlkem768:\(key)",
+            "v2:x25519:\(key)=",
         ]
     }
 
@@ -94,6 +96,8 @@ struct PairedPeerKeyTests {
         let key = Self.validKey()
         #expect(SecurePairingStore.peerKeyUpdate(for: key) == .save(key))
         #expect(SecurePairingStore.peerKeyUpdate(for: "  \(key)\n") == .save(key))
+        #expect(SecurePairingStore.peerKeyUpdate(for: "v2:x25519:" + key) == .save(key))
+        #expect(DeviceIdentity.pairedPeerPublicKey("v2:x25519:" + key) == key)
         for blank in ["", "   ", "\n\t "] {
             #expect(SecurePairingStore.peerKeyUpdate(for: blank) == .clear, "\(blank.debugDescription)")
         }

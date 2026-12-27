@@ -147,7 +147,24 @@ struct DronePairingStore {
         }
     }
 
+    func storePairKey(_ key: SymmetricKey, for peer: DronePeerID, local: Curve25519.KeyAgreement.PublicKey, remote: Curve25519.KeyAgreement.PublicKey) throws {
+        guard try pinnedKey(for: peer)?.rawRepresentation == remote.rawRepresentation, key.bitCount == 256 else { throw DronePairingError.pinChanged }
+        var record = local.rawRepresentation + remote.rawRepresentation
+        key.withUnsafeBytes { record.append(contentsOf: $0) }
+        defer { record.resetBytes(in: 0..<record.count) }
+        try storage.write(record, account: account(for: peer) + ".psk2")
+    }
+
+    func pairKey(for peer: DronePeerID, local: Curve25519.KeyAgreement.PublicKey, remote: Curve25519.KeyAgreement.PublicKey) throws -> SymmetricKey? {
+        guard var record = try storage.read(account: account(for: peer) + ".psk2") else { return nil }
+        defer { record.resetBytes(in: 0..<record.count) }
+        guard record.count == 96 else { throw DronePairingError.invalidIdentity }
+        guard record.prefix(64) == local.rawRepresentation + remote.rawRepresentation else { return nil }
+        return record.withUnsafeBytes { SymmetricKey(data: UnsafeRawBufferPointer(rebasing: $0[64..<96])) }
+    }
+
     func revoke(_ peerID: DronePeerID) throws {
+        try storage.delete(account: account(for: peerID) + ".psk2")
         try storage.delete(account: account(for: peerID))
         let remaining = try pairedPeerIDs().filter { $0 != peerID }
         try writeIndex(remaining)

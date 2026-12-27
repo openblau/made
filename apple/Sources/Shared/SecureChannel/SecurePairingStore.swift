@@ -255,10 +255,8 @@ struct SecurePairingStore {
     static func peerKeyUpdate(for input: String) -> PeerKeyUpdate {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .clear }
-        guard let key = DeviceIdentity.parsePeerPublicKey(trimmed),
-              key.rawRepresentation.base64EncodedString() == trimmed
-        else { return .rejectInvalid }
-        return .save(trimmed)
+        guard let key = DeviceIdentity.parsePeerPublicKey(trimmed) else { return .rejectInvalid }
+        return .save(key.rawRepresentation.base64EncodedString())
     }
 
     /// Applies ``peerKeyUpdate(for:)``: writes only a valid key, deletes on an

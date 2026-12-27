@@ -684,3 +684,24 @@ None substitutes for the physical matrix or adverse recovery checks in the
 rollout guide.
 
 Use `drone resume-records --drone ID|LABEL --json` to query a paired worker through Pilot. Pilot uses its authenticated session and the negotiated `programResume.v1` capability. The worker pages records for that pairing and returns only trust, process, and retry diagnostics. The local owner can use `drone resume-records --json` on the worker.
+
+### Upgraded connection negotiation
+
+Drone accepts the existing raw first flight for classical connections. An upgraded
+flight begins with the ASCII marker `BLAUDRONEPQ1` and a one-byte suite identifier.
+The pair-key variant carries no additional key material on the wire. The hybrid
+variant sends a fresh 1,184-byte encapsulation key and returns a 1,088-byte
+ciphertext in the response. Both variants use the same two handshake messages
+and continue to require the pinned X25519 peer identity.
+
+The worker derives the reported suite and PQC flag from the authenticated exchange.
+`drone status`, `drone controllers`, and `drone doctor` show one row per live
+connection. A managed requirement for an upgraded transport ends a classical
+connection. Pair-key records bind to both static public keys and are removed on
+revocation. Hybrid connections for existing manually paired hosts can use their
+static pins without an enrollment secret.
+
+Peers advertising `rekey.v1` use the v2 packet header and independent directional
+traffic epochs. Rotation accompanies the next application record. Each receiver
+keeps the current and immediately preceding epoch for late records. Packet
+counters continue across rotations. Older peers retain their v1 record format.

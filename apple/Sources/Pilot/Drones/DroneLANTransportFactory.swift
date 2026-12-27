@@ -185,7 +185,9 @@ final class DroneLANTransportFactory: DroneTransportFactory {
         }
 
         let policy = DevicePolicy.load(.pilot)
-        guard policy.allows("allow_remote_access"), !policy.requirements.contains("require_post_quantum"),
+        var request = request
+        if policy.requirements.contains("require_post_quantum") { request.hello.pqc = true }
+        guard policy.allows("allow_remote_access"),
               !request.requestPairing || policy.allows("allow_pairing"),
               !request.autoEnroll || policy.allows("allow_auto_enroll"),
               !policy.requirements.contains("require_tailnet_only") || normalizedHostPort?.addressKind.isTailscale == true,
