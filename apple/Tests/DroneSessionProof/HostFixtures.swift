@@ -42,6 +42,7 @@ enum TerminalFastCommandStore {
     static func executableCommand(from command: String) -> String? { fatalError("Local host fixture called") }
 }
 enum PersistentTerminalSession {
+    static func refreshWorkingAgentCount() async {}
     struct Runtime { let shellPID: pid_t?; let cursorVisible: Bool }
     static func hasPaneRuntimeSnapshot() -> Bool { fatalError("Local fallback") }
     static func bootstrapCommand(sessionName: String, workingDirectory: String?, paneID: UUID?, workspaceID: UUID?) -> String? { fatalError("Local fallback") }
@@ -55,4 +56,11 @@ enum PersistentTerminalSession {
     static func paneRuntime(sessionName: String) -> Runtime? { fatalError("Local fallback") }
     static func visibleContents(sessionName: String) -> String? { fatalError("Local fallback") }
     static func closeSession(sessionName: String) async -> Bool { fatalError("Local fallback") }
+}
+
+// The standalone host has no Pilot terminal panes or chat sessions.
+extension DroneStore {
+    func runningJobs(on id: UUID) -> Int {
+        fleetRunningJobs(on: id) ?? (activeJobIDs[id] == nil ? 0 : 1)
+    }
 }

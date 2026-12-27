@@ -52,6 +52,9 @@ final class DroneStore {
 
     @ObservationIgnored let benchmarkCache: DroneBenchmarkCache
     @ObservationIgnored let benchmarker: DroneThroughputBenchmarker
+    static func subscriptionPeerKey(id: UUID) -> String { "DroneSubscriptionPeer." + id.uuidString.lowercased() }
+
+    @ObservationIgnored let cpuSamples = DroneCPUSamples()
     @ObservationIgnored let fleetScheduler: DroneFleetScheduler
     @ObservationIgnored let worktreeRegistry: DroneWorktreeRegistry
     @ObservationIgnored let tailscaleResolver: DroneTailscaleResolver
@@ -198,6 +201,7 @@ final class DroneStore {
         guard !isRunning else { return }
         isRunning = true
         supervisors.values.forEach { $0.start() }
+        startStatusMonitor()
         if discovery.isNetworkEnabled {
             discovery.start()
             networkMonitor.start { [weak self] in
@@ -211,6 +215,7 @@ final class DroneStore {
 
     func stop() {
         isRunning = false
+        cpuSamples.stop()
         networkMonitor.stop()
         recoveryTask?.cancel()
         recoveryTask = nil
@@ -218,9 +223,7 @@ final class DroneStore {
         supervisors.values.forEach { $0.stop() }
     }
 
-    func startDiscovery() {
-        discovery.start()
-    }
+    func startDiscovery() { discovery.start() }
 
     func stopDiscovery() {
         // Keep background discovery active while the store is running so
@@ -229,9 +232,7 @@ final class DroneStore {
         discovery.stop()
     }
 
-    func clearForgottenDiscoverySuppression() {
-        forgottenDiscoveryIDs.removeAll()
-    }
+    func clearForgottenDiscoverySuppression() { forgottenDiscoveryIDs.removeAll() }
 
     @discardableResult
     func addManual(name: String, host: String, port: String) throws -> UUID {
@@ -289,6 +290,7 @@ final class DroneStore {
         fleetScheduler.removeNode(droneId: id)
         machineStatuses.removeValue(forKey: id)
         activeJobIDs.removeValue(forKey: id)
+        cpuSamples.remove(id)
         supervisors[id]?.retry(requestPairing: requestPairing)
     }
 
@@ -304,6 +306,7 @@ final class DroneStore {
         do {
             try await transport.revoke(droneID: id)
             pinRevoked = true
+            UserDefaults.standard.removeObject(forKey: DroneStore.subscriptionPeerKey(id: id))
             try mutateRegistry { records in
                 guard let index = records.firstIndex(where: { $0.id == id }) else {
                     throw DroneRegistryError.missingDrone
@@ -318,6 +321,7 @@ final class DroneStore {
             diagnostics.removeValue(forKey: id)
             machineStatuses.removeValue(forKey: id)
             activeJobIDs.removeValue(forKey: id)
+            cpuSamples.remove(id)
             nodeHarnesses.removeValue(forKey: id)
             nodeAgentGrants.removeValue(forKey: id)
             connectedGenerations.removeValue(forKey: id)
@@ -737,7 +741,8 @@ extension DroneStore {
         refreshBenchmarkIfNeeded: Bool = true,
         benchmarkProbeBytes: Int? = nil,
         maxLockRetries: Int = 5,
-        toolTransportProvider: ((UUID) -> (any DroneToolTransport)?)? = nil
+        toolTransportProvider: ((UUID) -> (any DroneToolTransport)?)? = nil,
+        prepareWorkspace: ((UUID, DroneToolLease) async throws -> Void)? = nil
     ) async throws -> DroneAgentOffloadOutcome {
         let createBody = job.createBody
         try DroneAuthorization.validateCreateFields(createBody)
@@ -783,6 +788,8 @@ extension DroneStore {
                         maxLockRetries: maxLockRetries,
                         toolTransport: toolTransportProvider?(droneID)
                     )
+                    try await prepareWorkspace?(droneID, lease)
+                    try Task.checkCancellation()
                     guard let supervisor = supervisors[droneID], states[droneID]?.isConnected == true else {
                         throw DroneFleetOffloadError.droneNotConnected(droneID)
                     }
@@ -1189,14 +1196,7 @@ extension DroneStore {
         return cancelled
     }
 
-    func fleetSlotCapacity(on id: UUID) -> Int? {
-        guard let node = fleetScheduler.node(for: id), node.telemetry != nil else { return nil }
-        return node.availableSlots
-    }
-
-    func rankedFleetNodes() -> [DroneFleetNodeSnapshot] {
-        fleetScheduler.rankedNodes(now: date())
-    }
+    func rankedFleetNodes() -> [DroneFleetNodeSnapshot] { fleetScheduler.rankedNodes(now: date()) }
 
     func eligibleIdleNodes(for request: DroneFleetWorkRequest? = nil) -> [DroneFleetNodeSnapshot] {
         fleetScheduler.eligibleIdleNodes(for: request, now: date())
@@ -1269,6 +1269,7 @@ extension DroneStore {
         markBenchmarkInvalidatedOnReconnect(for: id)
         machineStatuses.removeValue(forKey: id)
         activeJobIDs.removeValue(forKey: id)
+        cpuSamples.remove(id)
         fleetScheduler.removeNode(droneId: id)
         queuedWork = fleetScheduler.queuedItems(now: date())
     }
@@ -1287,6 +1288,8 @@ extension DroneStore {
             upsertSchedulerNode(for: id, at: timestamp)
         }
         try? fleetScheduler.updateHeartbeat(droneId: id, heartbeat: heartbeat, at: timestamp)
+
+        if isRunning { refreshCPU(on: id, minInterval: runningJobs(on: id) > 0 ? .seconds(5) : .seconds(10)) } else if runningJobs(on: id) > 0 { refreshCPU(on: id) }
 
         if let finishedJobId = previousJobId,
            heartbeat.activeJobId != finishedJobId || heartbeat.status == .idle,
@@ -1320,16 +1323,13 @@ extension DroneStore {
     private func upsertSchedulerNode(for id: UUID, at timestamp: Date) {
         guard let record = records.first(where: { $0.id == id }) else { return }
         let activeBenchmark = benchmarks[id].flatMap { $0.isExpired(now: timestamp) ? nil : $0 }
-        let snapshot = DroneFleetNodeSnapshot(
-            droneId: id,
-            hostname: record.fleetHostname,
-            status: machineStatuses[id] ?? .idle,
-            activeJobId: activeJobIDs[id],
-            benchmark: activeBenchmark,
-            lastHeartbeatAt: timestamp,
-            supportedHarnesses: nodeHarnesses[id] ?? [],
-            hasAgentGrant: nodeAgentGrants[id] ?? false
+        var snapshot = DroneFleetNodeSnapshot(
+            droneId: id, hostname: record.fleetHostname, status: machineStatuses[id] ?? .idle,
+            activeJobId: activeJobIDs[id], benchmark: activeBenchmark, lastHeartbeatAt: timestamp,
+            supportedHarnesses: nodeHarnesses[id] ?? [], hasAgentGrant: nodeAgentGrants[id] ?? false
         )
+        snapshot.telemetry = fleetScheduler.node(for: id)?.telemetry
+        snapshot.reservedWorkspaces = fleetScheduler.node(for: id)?.reservedWorkspaces
         try? fleetScheduler.upsertNode(snapshot)
     }
 

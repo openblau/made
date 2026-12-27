@@ -129,7 +129,14 @@ final class PilotFleetCoordinator {
             return try await forwards.open(host: host, target: listener, local: port("local_port"), launchBrowser: method == "forward.open")
         case "fleet.status":
             let nodes = store.rankedFleetNodes().filter { target == nil || $0.droneId == target }
-            return try JSONDecoder().decode(DroneJSON.self, from: JSONEncoder().encode(nodes))
+            return .array(try nodes.map { node in
+                let json = try JSONDecoder().decode(DroneJSON.self, from: JSONEncoder().encode(node))
+                guard case .object(var fields) = json else { return json }
+                store.refreshCPU(on: node.droneId)
+                fields["cpu_percent"] = store.fleetCPUPercent(on: node.droneId).map { .integer(Int64($0)) } ?? .null
+                fields["running_jobs"] = .integer(Int64(store.runningJobs(on: node.droneId)))
+                return .object(fields)
+            })
         case "fleet.resume-records":
             guard let target, case .integer(let offset) = fields["offset"], (0...8192).contains(offset) else {
                 throw Self.failure("invalid_params", "Specify a paired Drone and a valid record offset")
@@ -210,11 +217,20 @@ final class PilotFleetCoordinator {
             do {
                 let remote = try remote(host)
                 let harvest = job.patterns.isEmpty ? nil : DroneHarvestSpec(patterns: job.patterns, discardUnharvested: false)
+                let needsSetup = DroneProjectSetup.needsSetup(at: job.repo)
                 if let harness = job.harness {
                     let launch = DroneAgentJobRequest(id: job.id, repoURL: job.repo, workspaceKey: job.workspace,
                                                       harness: harness, commandTemplate: job.argv, harvest: harvest)
-                    let outcome = try await store.offloadAgentJob(launch, preferredDroneID: host, assignment: assignment,
-                                                                  leaseProvider: { _ in try await remote.fleetLease(permissions: ["git"]) })
+                    let outcome = try await store.offloadAgentJob(
+                        launch, preferredDroneID: host, assignment: assignment,
+                        leaseProvider: { [self] id in try await self.remote(id).fleetLease(permissions: needsSetup ? ["git", "jobs"] : ["git"]) },
+                        prepareWorkspace: { [self] id, lease in
+                            guard needsSetup else { return }
+                            job.status = "installing"
+                            let client = try DroneToolClient(transport: self.remote(id), lease: lease)
+                            _ = try await DroneProjectSetup.prepare(client: client, workspace: job.workspace, requireNode: false)
+                        }
+                    )
                     guard case .dispatched(let active) = outcome else { throw DroneTransportError.remoteRejected }
                     try Task.checkCancellation()
                     let ref = DroneTerminalSessionReference(droneID: host, sessionID: active.sessionID.rawValue, generation: 1)
@@ -232,10 +248,17 @@ final class PilotFleetCoordinator {
                 try Task.checkCancellation()
                 guard let executable = job.argv.first else { job.exitCode = 0; finish(job, status: "done"); return }
                 let client = try DroneToolClient(transport: remote, lease: lease)
+                let needsNode = DroneProjectSetup.needsNode(executable)
+                var setup = DroneProjectSetup.Environment()
+                if needsSetup || needsNode {
+                    job.status = "installing"
+                    setup = try await DroneProjectSetup.prepare(client: client, workspace: job.workspace, requireNode: needsNode)
+                    try Task.checkCancellation()
+                }
                 job.client = client
                 job.status = "running"
-                let process = DroneToolProcessRequest(executable: executable, arguments: Array(job.argv.dropFirst()),
-                                                      workspaceKey: job.workspace, harvest: harvest)
+                let process = DroneProjectSetup.process(executable: executable, arguments: Array(job.argv.dropFirst()),
+                                                        workspace: job.workspace, harvest: harvest, setup: setup)
                 let completed = try await client.run(process, operationID: job.id, idempotencyKey: job.id.uuidString, onEvent: { [weak self, id = job.id] event in
                     if case .output(let record) = event { await self?.append(record.data, jobID: id) }
                 })
@@ -243,6 +266,9 @@ final class PilotFleetCoordinator {
                 job.artifact = completed.harvestArtifact
                 finish(job, status: completed.status == .succeeded ? "done" : completed.status == .cancelled ? "cancelled" : "failed")
             } catch {
+                if let failure = error as? DroneProjectSetup.Failure {
+                    append(Data(failure.localizedDescription.utf8), jobID: job.id)
+                }
                 job.errorCode = Self.errorCode(error)
                 finish(job, status: Task.isCancelled ? "cancelled" : "failed")
             }
@@ -316,6 +342,7 @@ final class PilotFleetCoordinator {
              DroneFleetOffloadError.syncFailed(let code, _, _): return code
         case let error as DroneProtocolError: return String(describing: error)
         case let error as DroneTransportError: return String(describing: error)
+        case is DroneProjectSetup.Failure: return "dependency_setup_failed"
         case DroneGitBundleSyncError.zstdUnavailable: return "zstd_unavailable"
         case DroneGitBundleSyncError.gitCommandFailed: return "git_command_failed"
         case let error as DroneGitBundleSyncError: return error.wireErrorCode ?? "git_bundle_failed"

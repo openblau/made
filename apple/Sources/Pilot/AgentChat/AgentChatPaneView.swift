@@ -43,6 +43,7 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
             },
             droneID: { [weak self] in self?.session.remote?.target.id ?? self?.pane.runTargetDroneID },
             droneName: { [weak self] in self?.session.remote?.target.name ?? self?.pane.runTargetName },
+            paneID: pane.id,
             onPick: { [weak self] in self?.run(on: $0) }
         )
         button.setAccessibilityIdentifier("agent-chat.run-target")

@@ -42,6 +42,17 @@ final class DroneSettingsViewController: NSViewController {
         let copyAutoPair = NativeSettingsButton("Copy Setup Command") { [weak self] in self?.copyAutoPairCommand() }
         copyAutoPair.toolTip = "Copy a command that installs or updates Drone on another Mac, allows terminals, jobs, files, and Git, and pairs it "
             + "with this Pilot. It restarts an existing Drone. It contains a secret token."
+        let copyAgentSetup = NativeSettingsButton("Copy Agent Setup Command") { [weak self] in
+            guard let self else { return }
+            do {
+                Self.copy(try self.store.agentSetupCommand())
+                self.actionError = nil
+            } catch {
+                self.actionError = "Could not prepare the agent installer and pairing token."
+            }
+            self.refresh()
+        }
+        copyAgentSetup.toolTip = "Install Drone, Claude Code, Codex, Kimi, Grok and the chat adapters, then pair this Mini with Pilot."
         let rotateAutoPair = NativeSettingsButton("Rotate Token…") { [weak self] in self?.confirmRotateAutoPairToken() }
         rotateAutoPair.toolTip = "Invalidate previously copied enrollment tokens for new Drones."
         let update = AgentChatDroneRun.updateCommand
@@ -57,6 +68,7 @@ final class DroneSettingsViewController: NSViewController {
                 icon: "key.radiowaves.forward",
                 accessories: [copyAutoPair, rotateAutoPair]
             ),
+            NativeSettingsUI.formRow("Agent-Ready Mini", icon: "terminal", accessories: [copyAgentSetup]),
             NativeSettingsUI.formRow("Update a Drone", subtitle: updateLabel, icon: "arrow.down.circle", accessories: [copyUpdate]),
         ])
         let autoPairSection = NativeSettingsUI.group("Add or Update a Drone", box: autoPair)
@@ -115,6 +127,7 @@ final class DroneSettingsViewController: NSViewController {
                 let row = rows[record.id] ?? NativeDroneRow(
                     id: record.id, store: store,
                     rename: { [weak self] in self?.rename(id: record.id) },
+                    signIn: { [weak self] in self?.signIn(id: record.id) },
                     diagnostics: { [weak self] in self?.showDiagnostics(id: record.id) },
                     forget: { [weak self] in self?.forget(id: record.id) }
                 )
@@ -251,6 +264,36 @@ final class DroneSettingsViewController: NSViewController {
             } catch { return Self.describe(error) }
         }
         presentAsSheet(form)
+    }
+
+    private func signIn(id: UUID) {
+        Task {
+            guard case .connected(let peer) = store.states[id], let record = store.records.first(where: { $0.id == id }),
+                  record.verifiedIdentityFingerprint == peer.identityFingerprint else {
+                actionError = "Reconnect the paired Mini to sync its agent sign-ins."
+                refresh()
+                return
+            }
+            UserDefaults.standard.set(peer.identityFingerprint, forKey: DroneStore.subscriptionPeerKey(id: id))
+            guard let endpoint = DroneSubscription.endpoint(for: id, store: store) else { return }
+            let shell = DroneShell(endpoint: endpoint)
+            var results: [String] = []
+            for provider in DroneSubscription.Provider.allCases where provider.controllerLogin {
+                do {
+                    _ = try await DroneSubscription.credential(provider)
+                    let ready = try await shell.text(DroneShellCommand.inLoginEnvironment(DroneSubscription.setup(provider)), timeout: .seconds(600))
+                    results.append(provider.title + (ready == "ready" ? " · ready for job-scoped sign-in" : " · CLI setup failed on the Mini"))
+                } catch {
+                    results.append(provider.title + " · " + error.localizedDescription)
+                }
+            }
+            actionError = nil
+            refresh()
+            let alert = NSAlert()
+            alert.messageText = "Agent sign-ins on " + record.name
+            alert.informativeText = results.joined(separator: "\n")
+            if let window = view.window { _ = await alert.beginSheetModal(for: window) }
+        }
     }
 
     private func rename(id: UUID) {
@@ -399,7 +442,7 @@ private final class NativeDroneRow: NSView {
     private let actions: [() -> Void]
     private let menuItems: [NSMenuItem]
 
-    init(id: UUID, store: DroneStore, rename: @escaping () -> Void, diagnostics: @escaping () -> Void, forget: @escaping () -> Void) {
+    init(id: UUID, store: DroneStore, rename: @escaping () -> Void, signIn: @escaping () -> Void, diagnostics: @escaping () -> Void, forget: @escaping () -> Void) {
         self.id = id
         self.store = store
         actions = [{ store.retry(id: id) }, diagnostics, rename, forget, {
@@ -410,8 +453,8 @@ private final class NativeDroneRow: NSView {
             do {
                 if store.machineStatuses[id] == .draining { store.resumeDrone(id) } else { try store.markDroneDraining(id) }
             } catch { NSApp.presentError(error) }
-        }]
-        menuItems = ["Retry", "Diagnostics", "Rename…", "Forget and Revoke…", "Pause Connection", "Drain Worker"].map {
+        }, signIn]
+        menuItems = ["Retry", "Diagnostics", "Rename…", "Forget and Revoke…", "Pause Connection", "Drain Worker", "Sync Agent Sign-Ins…"].map {
             NSMenuItem(title: $0, action: #selector(NativeDroneRow.performMenuAction(_:)), keyEquivalent: "")
         }
         super.init(frame: .zero)
@@ -452,6 +495,13 @@ private final class NativeDroneRow: NSView {
         let menu = NSMenu()
         menu.autoenablesItems = false
         menuItems.forEach { $0.menu?.removeItem($0); menu.addItem($0) }
+        if let record = store.records.first(where: { $0.id == id }), let fingerprint = record.verifiedIdentityFingerprint {
+            let item = NSMenuItem(title: "Use This Mac’s Agent Subscriptions", action: #selector(toggleSubscriptions), keyEquivalent: "")
+            item.target = self
+            item.state = UserDefaults.standard.string(forKey: DroneStore.subscriptionPeerKey(id: id)) == fingerprint ? .on : .off
+            item.toolTip = "Allow this paired Mac to receive the provider login needed for a remote agent job."
+            menu.insertItem(item, at: 3)
+        }
         menu.insertItem(.separator(), at: 3)
         if action == .reconnect {
             // A previously verified Mac may have lost its approval. Keep
@@ -461,6 +511,16 @@ private final class NativeDroneRow: NSView {
             menu.insertItem(pair, at: 1)
         }
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: actionsButton.bounds.maxY + 4), in: actionsButton)
+    }
+
+    @objc private func toggleSubscriptions() {
+        guard let fingerprint = store.records.first(where: { $0.id == id })?.verifiedIdentityFingerprint else { return }
+        let key = DroneStore.subscriptionPeerKey(id: id)
+        if UserDefaults.standard.string(forKey: key) == fingerprint {
+            UserDefaults.standard.removeObject(forKey: key)
+        } else {
+            UserDefaults.standard.set(fingerprint, forKey: key)
+        }
     }
 
     @objc private func pairAgain() {
@@ -527,7 +587,7 @@ private final class NativeDroneRow: NSView {
         code.isHidden = code.stringValue.isEmpty
         status.isHidden = status.stringValue.isEmpty
         detail.isHidden = detail.stringValue.isEmpty
-        for index in [2, 3, 4] { menuItems[index].isEnabled = !forgetting }
+        for index in [2, 3, 4, 6] { menuItems[index].isEnabled = !forgetting }
         menuItems[0].isEnabled = !forgetting && !record.isPaused
         menuItems[4].title = record.isPaused ? "Resume Connection" : "Pause Connection"
         menuItems[5].title = machineStatus == .draining ? "Resume Worker" : "Drain Worker"

@@ -48,6 +48,7 @@ jobs:
             apple:
               - 'apple/**'
               - 'bin/test-unit.sh'
+              - '.github/scripts/prepare-ipad-runtime.sh'
               - '.github/workflows/ci.yml'
               - '.github/workflows/ghosttykit-bootstrap.yml'
               - '.github/workflows/chromiumkit-bootstrap.yml'
@@ -148,17 +149,10 @@ jobs:
       fail-fast: false
       matrix:
         lane: [unit-pilot-media, unit-pilot-windows, unit-pilot-workspaces, unit-pilot-rest, unit-shared, unit-plotter, unit-drone, build, proof-transport, proof-execution, proof-worker, drone-launchd]
-        include:
-          - lane: unit-plotter
-            # Run CopilotTests on GitHub-hosted Xcode 27 where the full iOS
-            # Simulator runtime (with iPad device types) is installed.
-            runner: xcode-27
     needs: changes
     # Public repo: fork pull requests never run on the self-hosted minis.
     if: needs.changes.outputs.apple == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    # The Blau enterprise's Mac mini cluster (with unit-plotter on xcode-27);
-    # each job selects its Xcode.
-    runs-on: ${{ matrix.runner || fromJSON('["self-hosted", "macOS", "ARM64", "macmini"]') }}
+    runs-on: [self-hosted, macOS, ARM64, macmini]
     # A hung xcodebuild otherwise burns the 6-hour runner default (seen when a
     # deployment-target change stalled Network.framework-dependent tests).
     timeout-minutes: 90
@@ -193,28 +187,15 @@ jobs:
         with:
           lfs: true
       - name: Prepare macOS runner (Xcode 27)
-        if: matrix.runner != 'xcode-27'
         run: .github/scripts/prepare-macos-runner.sh 27
-      - name: Select Xcode 27.2 on hosted Xcode 27
-        # The xcode-27 image defaults to Xcode 27.1 (whose iOS 27.1 runtime only
-        # ships iPhone Duo) while Xcode 27.3 RC has no 27.3 simulator runtime.
-        # Xcode 27.2 matches the installed iOS 27.2 iPad simulators and the minis.
-        if: matrix.runner == 'xcode-27'
-        run: |
-          if [[ -d /Applications/Xcode_27.2.app/Contents/Developer ]]; then
-            sudo xcode-select -s /Applications/Xcode_27.2.app/Contents/Developer
-          fi
       - name: Verify supported toolchain
         run: |
           xcode-select -p
           xcodebuild -version
           xcodebuild -version | grep -E '^Xcode 27\.'
-      - name: Cache SwiftPM checkouts on hosted Xcode 27
-        if: matrix.runner == 'xcode-27'
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: apple/.ci-source-packages
-          key: swiftpm-${{ runner.os }}-${{ runner.arch }}-xcode27-${{ hashFiles('apple/made.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'apple/Packages/GhosttyKit/Package.swift', 'apple/Packages/ChromiumKit/Package.swift', 'apple/Packages/ChromiumKit/cef-artifacts.json') }}
+      - name: Ensure iPad Simulator support
+        if: matrix.lane == 'unit-plotter'
+        run: .github/scripts/run-in-gui-session.sh .github/scripts/prepare-ipad-runtime.sh
       - name: Identify the AirPlay helper toolchain
         if: matrix.lane == 'build' || startsWith(matrix.lane, 'unit-pilot')
         id: sdk
@@ -282,36 +263,26 @@ jobs:
         timeout-minutes: 25
         env:
           LANE: ${{ matrix.lane }}
-          HOSTED_RUNNER: ${{ matrix.runner || '' }}
         run: |
           started=$SECONDS
           status=0
-          if [[ "$HOSTED_RUNNER" == "xcode-27" ]]; then
-            # Ephemeral 3-core GitHub-hosted VMs already run in an Aqua session
-            # and thrash if simulator boot overlaps compilation; use the serial
-            # build-for-testing -> test-without-building plotter suite instead.
-            export BLAU_SOURCE_PACKAGES="$GITHUB_WORKSPACE/apple/.ci-source-packages"
-            export BLAU_DERIVED_DATA="$RUNNER_TEMP/blau-apple-ci"
-            apple/bin/test.sh plotter || status=$?
-          else
-            if [[ "$LANE" == unit-* ]]; then
-              # SwiftPM and Xcode record absolute paths. Only this runner can
-              # reuse these products. Each scheme has its own build database.
-              xcode_build="$(xcodebuild -version | awk '/Build version/ {print $3}')"
-              BLAU_DERIVED_DATA="$(dirname "$BLAU_SOURCE_PACKAGES")/$GITHUB_REPOSITORY/unit-tests/$xcode_build"
-              export BLAU_DERIVED_DATA
-              # One job occupies a runner at a time. A Pilot shard scheduled
-              # here next can reuse the identical Pilot host and test bundle.
-              if [[ "$LANE" == unit-pilot-* ]]; then
-                export BLAU_PILOT_DERIVED_DATA="$BLAU_DERIVED_DATA/PilotTests"
-              fi
-              # Two agents on one mini share the same console user. Give each
-              # runner its own reusable simulator so parallel runs never install
-              # two versions of the same test host onto one device.
-              export BLAU_UNIT_SIMULATOR_NAME="made-$RUNNER_NAME-$LANE-$xcode_build"
+          if [[ "$LANE" == unit-* ]]; then
+            # SwiftPM and Xcode record absolute paths. Only this runner can
+            # reuse these products. Each scheme has its own build database.
+            xcode_build="$(xcodebuild -version | awk '/Build version/ {print $3}')"
+            BLAU_DERIVED_DATA="$(dirname "$BLAU_SOURCE_PACKAGES")/$GITHUB_REPOSITORY/unit-tests/$xcode_build"
+            export BLAU_DERIVED_DATA
+            # One job occupies a runner at a time. A Pilot shard scheduled
+            # here next can reuse the identical Pilot host and test bundle.
+            if [[ "$LANE" == unit-pilot-* ]]; then
+              export BLAU_PILOT_DERIVED_DATA="$BLAU_DERIVED_DATA/PilotTests"
             fi
-            .github/scripts/run-in-gui-session.sh apple/bin/test.sh "$LANE" || status=$?
+            # Two agents on one mini share the same console user. Give each
+            # runner its own reusable simulator so parallel runs never install
+            # two versions of the same test host onto one device.
+            export BLAU_UNIT_SIMULATOR_NAME="made-$RUNNER_NAME-$LANE-$xcode_build"
           fi
+          .github/scripts/run-in-gui-session.sh apple/bin/test.sh "$LANE" || status=$?
           elapsed=$((SECONDS - started))
           echo "Apple $LANE took ${elapsed}s including compilation (exit $status)." >> "$GITHUB_STEP_SUMMARY"
           if [[ "$LANE" == unit-* && "$elapsed" -ge 120 ]]; then
@@ -426,11 +397,7 @@ jobs:
     needs: [changes, chromium-runtime]
     # Public repo: fork pull requests never run on the self-hosted minis.
     if: needs.changes.outputs.apple == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    # Stays on GitHub-hosted Xcode 27 for now: Xcode 27.2 (the minis) refuses
-    # to ad-hoc sign Pilot's macOS App Group (group.app.blau.pilot) without
-    # a provisioning profile, and the archive validator checks Pilot's
-    # entitlements exactly. Move it to the minis once the group is settled.
-    runs-on: xcode-27
+    runs-on: [self-hosted, macOS, ARM64, macmini]
     permissions:
       attestations: read
       contents: read

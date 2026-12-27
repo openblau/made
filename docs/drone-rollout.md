@@ -68,7 +68,15 @@ terminal once the Drone allows it.
 To pair by comparing codes instead, run `drone setup` on the worker and choose
 **Pair** in Pilot.
 
-From this checkout, the installer also supports unattended setup.
+For an agent-ready Mini, use **Settings → Drones → Copy Agent Setup Command** and run it in Terminal on the Mini. The command includes the installer and pairs the worker with this Pilot. You can also run the installer directly from this checkout:
+
+```bash
+sh packaging/install-drone.sh --pilot-agents
+```
+
+Run it as the macOS user who will run Drone. It installs Drone and tmux, prepares Claude Code, Codex, Kimi Code and Grok Build and Node/npm for the Claude and Codex chat adapters, then starts the worker, offers pairing and runs `drone doctor`. For an already paired, idle Mini use `sh packaging/install-drone.sh --pilot-agents --yes --no-pair`. In Pilot, use **Sync Agent Sign-Ins** for a readiness check of these four CLIs and to authorize the paired Mini for job-scoped credentials.
+
+For a worker without the agent runtimes, the installer also supports unattended setup.
 
 ```bash
 sh packaging/install-drone.sh --no-pair --yes
@@ -273,8 +281,7 @@ or unmanaged shell loop.
    **Rescan** only refreshes discovery.
 
 Each Pilot/controller and worker has independent key material in
-Keychain-protected storage. No fleet-wide key exists. Private keys and provider credentials must not be copied between workers or to
-Pilot. Registry and Bonjour metadata are separate from command output. Treat
+Keychain-protected storage. No fleet-wide key exists. Pairing private keys stay on their originating Mac. Pilot can send a provider access credential to a worker specifically trusted for subscription jobs. Registry and Bonjour metadata are separate from command output. Treat
 job output and file/diff results as sensitive: arbitrary executed programs can
 print secrets, and bounded output is not automatic redaction.
 
@@ -284,14 +291,26 @@ The window toolbar has a **Run on** menu while a terminal or Agent Chat pane is
 selected: Local (the default), Smart, then every paired Drone. Offline and
 draining Drones are listed but cannot be chosen. Type to filter the list.
 
-The badge beside Local counts working agents in Pilot terminals and Agent Chat
-across workspaces. Each connected Drone shows the number of active chats and
-commands Pilot runs there, plus any fleet job the Drone reports. A local agent
-that sends a command to a Drone counts on this Mac, and the command counts on
-the Drone while it runs. Drones don’t report commands from other Macs.
+Local and each connected Drone show system-wide CPU use as a percentage inside
+the gauge. The arc fills and changes from green through yellow and orange to red
+as load rises. A dash means there’s no fresh measurement. Offline machines have
+no gauge. While Pilot is running, it keeps local CPU, local job counts, and
+connected Drones’ CPU cached in the background so the menu opens with current
+readings instead of starting empty, then refreshes every second while open.
+Pilot uses the worker’s heartbeat when available. On older Macs with pipe
+support, Pilot measures the change over one second with `iostat` every ten
+seconds in the background and at most every five seconds while the menu is
+open, a job is active, or a client requests `fleet.status`, discarding cached
+readings after 30 seconds or on disconnect. The first request before a reading
+completes can still return `null` for `cpu_percent`.
 
-The counts refresh once a second while the menu is open. Idle machines show
-zero. Offline machines have no badge.
+Active job counts appear as text and in each gauge’s tooltip. Local counts
+agents working in Pilot terminals and Agent Chat across workspaces. A Drone
+counts Smart assignments preparing a copy, routed commands, and working chats.
+Pilot uses the higher of the running count and the worker’s reported job count
+to avoid counting the same job twice. The `running_jobs` field in `fleet.status`
+matches the menu. A local agent sending work to a Drone counts locally while
+its command counts on the Drone.
 
 When a Drone sends fleet telemetry with its heartbeat, its count sits in a ring
 filled to its CPU use: green, then orange from 70%, red from 90%. Drones without
@@ -304,7 +323,7 @@ its `terminal` permission.
 - **Claude Code** started in the terminal stays signed in here and sends each
   Bash command to the chosen Mac. Its file tools, hooks, and MCP servers keep
   running here. The choice applies from the next command, also in the middle of a
-  conversation. No sign-in or Claude installation is needed on the Drone.
+  conversation. Shell routing uses the controller’s Claude sign-in. Whole-agent delegation in Smart starts Claude on the selected Drone. Its sign-in follows the subscription setting described below.
 - **Typed commands** in zsh go too, and are shown as `@drone 'command'`. A line
   that changes the shell itself, such as `export`, or that uses a shell function
   runs here. In bash only Claude's commands are routed.
@@ -316,10 +335,8 @@ its `terminal` permission.
   and need to be installed and signed in there. See
   [Running on a Drone](agent-chat.md#running-on-a-drone).
 
-`CommandRouter` handles one command in this order: send the project's current
-files, run the command, bring back what it changed, then report its output, exit
-code, and folder. When nothing changed, checking takes one request before the
-command and one after it. `DroneProjectSync` makes the copy, with the rules described for Agent Chat:
+`CommandRouter` sends the current files, prepares dependencies, runs the
+command, brings back changes, and reports the output, exit code, and folder. `DroneProjectSync` makes the copy, with the rules described for Agent Chat:
 ignored files such as `.env` and `node_modules` are not sent, and this Mac's
 version wins a conflict. Panes on the same project share one copy per Drone. It
 stays there for the next command and is not removed automatically.
@@ -335,9 +352,9 @@ terminal, in the chat, and next to the Drone's name in the **Run on** menu. A
 command that is stopped while it waits does not stop the copy.
 
 The project's path in a command, and in its output, is rewritten between the two
-Macs. Other files of this Mac do not exist on the Drone. Commands outside a Git
-project, and those that use Claude's temporary files, run here with a notice. If a
-Drone chosen by name is unavailable the command fails; it never runs here instead.
+Macs. Files outside the project generally remain on this Mac. Smart also supports
+Claude scratchpads as described below. If a Drone chosen by name is unavailable
+the command fails.
 If Pilot is not open, commands run here with a notice.
 
 A command that has started keeps running when Pilot quits. Its terminal, or the
@@ -357,9 +374,119 @@ is removed once the command's files are back on this Mac.
 - A Drone ends a program after 30 minutes without Pilot. A command that ended
   that way reports it, and its files still come back.
 
-Smart may use either Mac. While more than 64 MB still has to be copied, or when no
-Drone can be reached, commands run here with a notice, and move to the Drone once
-the copy is complete. A command that has started never moves or runs twice.
+### Preparing project dependencies
+
+Pilot runs `DroneProjectSetup` on the assigned Drone after syncing a checkout
+and before starting a routed command, remote chat, or fleet job. Remote chats
+check again at the start of each turn. Selecting a destination, warming a copy,
+and `fleet.sync` alone do not run installers. Shell routing uses the existing
+terminal permission. The separate `fleet.run` API needs a worker that grants
+the Git and jobs leases for dependency setup.
+
+| Project files | Automatic setup on the Drone |
+| --- | --- |
+| `package.json` with `package-lock.json` or `npm-shrinkwrap.json` | `npm ci` including development dependencies |
+| `package.json` without a lock or pinned manager | `npm install --no-package-lock` |
+| `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`, or `bun.lockb` with `package.json` | Install using the matching manager in frozen or immutable mode |
+| `pyproject.toml` with `uv.lock` | `uv sync --frozen` |
+| `requirements.txt` | Create a worker-local `.venv` and use pip to install the requirements |
+
+For JavaScript, Pilot checks the working directory and its ancestors up to
+the project root, preferring a locked project. An exact `packageManager` pin
+selects the manager. Missing package managers are installed under the Drone
+checkout's Git metadata. The worker uses an available Node runtime with npm
+or installs Node 24 through Homebrew. Numeric `.nvmrc` and `.node-version`
+entries request a major version. Provisioning supports majors 20, 22, 24,
+and 26 when Homebrew offers the matching formula. Python requirements need
+Python 3 with venv support. A missing uv can be installed through Homebrew.
+
+Each checkout serializes setup. A successful install records hashes in the
+worker's Git metadata. Changing a manifest, lockfile, or JavaScript tool
+version triggers a new install. An absent environment or missing direct
+JavaScript package can also trigger setup. Pilot excludes installed
+`node_modules` and `.venv` directories from the changes sent home. Setup
+has a 15-minute limit. An installer failure reports its step and exit code
+and the next job can try again.
+
+Run jobs only from projects you trust. Installers can execute package lifecycle
+scripts as the Drone user. They use the worker's network and package registry
+configuration. Dependency setup runs before Pilot sends any subscription credential. Keep local secrets and build outputs Git-ignored.
+External services, browser applications, and files outside the checkout must
+be available separately on the worker.
+
+### Subscription sign-in for agent jobs
+
+In **Settings → Drones**, open the paired Mini’s actions menu and enable **Use This Mac’s Agent Subscriptions**. Pilot binds the setting to that Mini’s verified identity. Changing the identity requires enabling the setting again. Disable it to stop forwarding credentials for new launches.
+
+- Smart assignments and remote chats for Claude, Codex, Kimi, and Grok can use the main Mac’s provider sign-in. Pilot sends the launch credential over its paired, Noise-encrypted pipe after project setup. The credential stays out of the command line, workspace sync, and Pilot’s job recovery record.
+- Smart accepts `pilot-route --agent --provider <cli> <mode>` with the assignment on stdin. The five CLI names are `claude`, `codex`, `agy`, `kimi` and `grok`. Codex, Kimi and Grok receive private temporary login directories. Grok obtains its subscription access token through its external-auth provider command. Pilot omits refresh tokens and API keys. Kimi and Grok can refresh expiring credentials on the main Mac before dispatch. An already-running job remains subject to the lifetime of its issued access token. Kimi tokens typically last 15 minutes. For longer uninterrupted Kimi sessions, sign in once on the worker with `kimi login` and use the worker’s own sign-in.
+- Google jobs run the Antigravity CLI. Smart installs the CLI if needed and checks `agy login --status` before placement. Starting a Google job on a signed-out Mini offers Google authorization. Pilot opens Google on the main Mac, accepts the authorization code or callback URL and delivers the code over the encrypted pipe. The Mini completes the exchange and keeps the renewable login in its own Keychain. Smart offers this sign-in when its available Minis are signed out. [Google’s Antigravity authentication guide](https://antigravity.google/docs/install/?tab=cli)
+- A trusted worker can access the credential while it runs the job. Ending the job removes its temporary login on normal exit or cancellation. Provider expiration and revocation determine how long a copied access token is usable.
+
+### Distributing subagent work
+
+Select **Smart** in **Run on**. Pilot assigns each eligible shell command before
+it starts copying files, so simultaneous commands can use different Drones.
+While several Drones are working, the toolbar and the Smart row show their count.
+Local and named destinations keep their existing behavior.
+
+- Claude Code uses the shell wrapper in both terminals and Agent Chat. Pilot
+  matches child-session tool calls to their shell commands when the chat
+  supplies both. A notification alone never starts a command. Overlapping
+  shell calls can spread out even when the agent supplies no child ID.
+- In a new Pilot zsh terminal, select Smart before starting `agy`, `codex`,
+  `cursor-agent`, `gemini`, `grok`, `kimi`, or `opencode`. Pilot routes
+  noninteractive `zsh -c` commands launched inside linked Git worktrees named
+  `subagent-*` or beneath a `worktrees` directory. Open a new terminal after
+  upgrading Pilot to load the shell integration. A shell that skips startup
+  files, uses another shell, or strips Pilot's environment stays outside this
+  integration.
+- New Smart Claude sessions launched from Pilot’s zsh integration load a
+  session-scoped SubagentStart hook. General-purpose and workflow subagents
+  receive instructions to hand their Git project assignment to
+  `pilot-route --agent <permission-mode>` on stdin. The local agent forwards
+  the assignment and returns the worker’s response. Each invocation reserves a
+  Drone, prepares a separate workspace and dependencies, and runs Claude there.
+  The worker uses its own execution environment and the configured subscription sign-in. File changes
+  are collected before the runner exits. Git conflicts produce a failure and
+  a recovery reference. Coordinator files outside the Git workspace must be
+  included as task context or handled by the local agent.
+- The parent agent keeps its session and credentials. Outside whole-agent delegation, Pilot distributes shell
+  work it receives. Private model calls, in-process file tools, and subagents
+  that never issue a routable command stay with the parent. A chat already
+  hosted on a Drone continues to run there.
+
+Claude shell commands in Smart can use one user-owned
+`/private/tmp/claude-<uid>/s/<session>/scratchpad` (also spelled `/tmp/…`).
+Pilot copies the top-level files and subdirectories named in the command or
+working directory into a private folder for that command. It recognizes simple
+shell assignments such as `T=/…/scratchpad` followed by `cd $T/results`. Each
+command has its own copy. Wait for a producer to finish before starting a
+command that reads its output. Commands cannot share live locks or services
+through these copies.
+
+Pilot keeps unrecognized temporary paths, mixed sessions, symlinks, hidden
+files, and selections exceeding 16 MiB or 2,048 entries local. Explicit
+loopback URLs in the command or selected script also keep the work local.
+Dynamically constructed paths, services, and dependencies outside the selection
+may be unavailable. On completion, Pilot checks the returned files against
+the original hashes before merging. A conflicting edit keeps the Mac’s file
+and reports the folder on the Drone. A return larger than 32 MiB also requires
+recovery there. Pilot never retries a started command locally.
+
+Smart considers connected workers with pipe support, fresh heartbeats when
+available, and spare capacity. It excludes draining workers. For new work it
+prefers available, lightly loaded Drones and spreads new worktrees across them.
+An idle worktree or recognized child keeps its preferred Drone for ten minutes
+so later commands can reuse build products. Concurrent agent commands in one
+checkout prefer different Drones. Each uses a separate copy, and Pilot merges
+their results one at a time with the conflict rules above.
+
+Smart ordinarily runs a command locally while more than 64 MB still needs to be
+copied. Recognized child commands and additional parallel agent commands wait
+for their copies so the first large build can run remotely. When no Drone is
+available, Smart runs locally with a notice. A started command never moves or
+runs twice.
 
 Pilot writes its helper to `~/.pilot` when it starts. `pilot-route` connects to a
 socket there that only this user can open. Any program running as this user can
@@ -584,4 +711,4 @@ Provider-neutral tool calls use the same lease-bound filesystem, process, and
 Git operations as the durable job engine. A future provider adapter should map
 its tools to `DroneToolClient`; it must not copy provider credentials to
 Pilot or another worker. Remote terminal agents use credentials already
-present on their selected Drone.
+present on their selected Drone. The separate subscription-enabled agent launches are described above.

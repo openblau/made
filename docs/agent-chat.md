@@ -20,7 +20,9 @@ Source: `apple/Sources/Pilot/AgentChat/`. Tests: `AgentChatTests`,
 | Grok   | `grok agent stdio`     | Native ACP. |
 | Gemini | `agy acp`              | Native ACP through Antigravity CLI. Sign in with `agy login` in a terminal. |
 
-Pilot never downloads or bundles the adapters. When one is missing, the pane
+For remote Google chats, Pilot prepares Antigravity CLI on the selected Drone and checks its subscription with `agy login --status`. Pilot opens Google in the main Mac’s browser to authorize a new Mini. Paste the code or callback URL into Pilot to finish. For Claude, Codex, Kimi and Grok, the paired Mini can use the main Mac’s subscription when enabled in Drone settings.
+
+For local chats, Pilot never downloads or bundles the adapters. When one is missing, the pane
 shows the exact pinned install command (`@agentclientprotocol/claude-agent-acp@0.101.0`,
 `@agentclientprotocol/codex-acp@2.5.0`, the versions Pilot was verified
 against). Pointing each adapter at the installed CLI keeps the chat on the same
@@ -614,6 +616,9 @@ move whenever no turn is running.
   them on the Drone separately. Submodules arrive empty and Git LFS files as
   pointers. A large first copy shows its progress and
   [continues after an interruption](drone-rollout.md).
+- **Dependencies.** Pilot [prepares project dependencies](drone-rollout.md#preparing-project-dependencies)
+  on the Drone before starting the agent and rechecks them before each turn.
+  A project’s package install scripts can run on the Drone.
 - **Turns.** Files changed here are sent before each message, and files changed
   there come back before the turn ends. They arrive as uncommitted changes; the
   branch, index, and stash are not touched. When both sides changed the same

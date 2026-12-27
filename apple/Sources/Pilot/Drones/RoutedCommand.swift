@@ -23,6 +23,14 @@ struct RoutedCommand: Codable, Sendable {
     var root: String, folder: String
     var isTerminal: Bool
     var pipeID: UUID
+    var scratch: DroneScratchpad?
+    var agentWorkspace: UUID?
+
+    var returnPaths: [(from: String, to: String)] {
+        var paths = [(from: folder, to: root)]
+        if let scratch, scratch.remote != folder { paths.append((scratch.remote, scratch.root)) }
+        return paths
+    }
     /// Whether this command runs over persistent warm `exec.v1` rather than legacy `DronePipe`.
     var isWarmExec: Bool
     /// Whether the Drone has the whole command. Until then nothing has run.
@@ -37,7 +45,7 @@ struct RoutedCommand: Codable, Sendable {
     init(
         paneID: UUID, droneID: UUID, droneName: String,
         root: String, folder: String, isTerminal: Bool,
-        pipeID: UUID, isWarmExec: Bool = false
+        pipeID: UUID, isWarmExec: Bool = false, scratch: DroneScratchpad? = nil, agentWorkspace: UUID? = nil
     ) {
         self.paneID = paneID
         self.droneID = droneID
@@ -45,13 +53,15 @@ struct RoutedCommand: Codable, Sendable {
         self.root = root
         self.folder = folder
         self.isTerminal = isTerminal
+        self.scratch = scratch
+        self.agentWorkspace = agentWorkspace
         self.pipeID = pipeID
         self.isWarmExec = isWarmExec
     }
 
     private enum CodingKeys: String, CodingKey {
         case paneID, droneID, droneName, root, folder, isTerminal, pipeID, isWarmExec
-        case isSent, output, inputBase, inputStart, inputEnd
+        case scratch, agentWorkspace, isSent, output, inputBase, inputStart, inputEnd
     }
 
     init(from decoder: Decoder) throws {
@@ -63,6 +73,8 @@ struct RoutedCommand: Codable, Sendable {
         folder = try c.decode(String.self, forKey: .folder)
         isTerminal = try c.decode(Bool.self, forKey: .isTerminal)
         pipeID = try c.decode(UUID.self, forKey: .pipeID)
+        scratch = try c.decodeIfPresent(DroneScratchpad.self, forKey: .scratch)
+        agentWorkspace = try c.decodeIfPresent(UUID.self, forKey: .agentWorkspace)
         isWarmExec = try c.decodeIfPresent(Bool.self, forKey: .isWarmExec) ?? false
         isSent = try c.decodeIfPresent(Bool.self, forKey: .isSent) ?? false
         output = try c.decodeIfPresent(Checkpoint.self, forKey: .output) ?? Checkpoint()
@@ -220,7 +232,7 @@ enum RoutedCommandRelay {
         }
         defer { keys.cancel() }
 
-        let back = [(from: start.folder, to: start.root)]
+        let back = start.returnPaths
         var rewriters = ["O": PathRewriter(back, held: start.output.held["O"]), "R": PathRewriter(back, held: start.output.held["R"])]
         var shown = start.output.shown
         var repeated = position.shown.map { $0 > shown ? $0 - shown : 0 } ?? 0

@@ -316,6 +316,10 @@ actor DroneJobToolEngine: DroneToolEngine {
         protocolVersion: DroneToolProtocolVersion
     ) async throws -> AsyncThrowingStream<DroneToolEvent, Error> {
         try DroneToolValidation.validate(process: request)
+        if let key = request.workspaceKey, !jobs.workspaces.allowsHarvestAccess(workspaceKey: key, leaseWorkspaceID: context.lease.workspaceID) {
+            throw DroneProtocolError.unauthorized
+        }
+        if request.harvest != nil && harvestManager == nil { throw DroneProtocolError.invalidState }
         if request.harvest?.compression == .zstd, protocolVersion != .v2 {
             throw DroneProtocolError.negotiationFailed
         }

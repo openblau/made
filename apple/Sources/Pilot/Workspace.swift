@@ -135,8 +135,8 @@ enum PersistentTerminalSession {
     /// once, so all the sidebar gauges and tab badges polling in the same tick
     /// share a single tmux query instead of one `display-message` per session.
     /// The cache holds a single entry for the whole server under this key.
-    private static let runtimeCacheKey = "all-panes"
-    private static let runtimeCache = TerminalRuntimeCache<[String: PaneRuntime]> { _ in
+    static let runtimeCacheKey = "all-panes"
+    static let runtimeCache = TerminalRuntimeCache<[String: PaneRuntime]> { _ in
         guard let tmuxPath = tmuxExecutablePath() else { return nil }
         return await loadAllPaneRuntimes(executable: URL(fileURLWithPath: tmuxPath))
     }
@@ -144,7 +144,7 @@ enum PersistentTerminalSession {
     /// `capture-pane` has no tmux-side cache, so viewport snapshots get the
     /// same TTL treatment as runtimes: at most one subprocess per second per
     /// session, shared by every poller reading agent activity.
-    private static let contentsCache = TerminalRuntimeCache<String> { sessionName in
+    static let contentsCache = TerminalRuntimeCache<String> { sessionName in
         await captureVisibleContents(sessionName: sessionName)
     }
     private static let tmuxCandidates = [
@@ -198,6 +198,7 @@ enum PersistentTerminalSession {
         guard let tmuxPath = tmuxExecutablePath() else { return false }
         runtimeCache.invalidate(runtimeCacheKey)
         contentsCache.invalidate(sessionName)
+        invalidateWorkingAgent(sessionName: sessionName)
         clearCachedActivity(sessionName: sessionName)
         do {
             let result = try await ProcessRunner.run(ProcessInvocation(
@@ -223,16 +224,6 @@ enum PersistentTerminalSession {
     /// parked at its input composer for agents that use the native cursor.
     static func paneRuntime(sessionName: String) -> PaneRuntime? {
         runtimeCache.snapshot(for: runtimeCacheKey)?[sessionName]
-    }
-
-    /// A routed command runs on its Drone, but the agent in the local
-    /// shell still works here. Include sessions in other workspaces too.
-    static func workingAgentCount() -> Int {
-        guard let runtimes = runtimeCache.snapshot(for: runtimeCacheKey) else { return 0 }
-        return runtimes.count { name, runtime in
-            LiveTerminalAgent.detect(under: runtime.shellPID, cursorVisible: runtime.cursorVisible,
-                                     contents: visibleContents(sessionName: name))?.activity == .running
-        }
     }
 
     /// Whether a fresh batched runtime snapshot exists right now. `false`

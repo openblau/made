@@ -23,11 +23,8 @@ jobs still deploy before deleting the old token.
 
 Every job in every workflow (CI, deploy, release, the ChromiumKit monitor, and
 the GhosttyKit and ChromiumKit bootstraps) runs on the Blau enterprise's
-**Mini Cluster** runner group, labels `[self-hosted, macOS, ARM64, macmini]`,
-except CI's `apple-chromium-smoke`. That job ad-hoc signs Pilot, and Xcode
-27.2 on the minis requires a provisioning profile for its
-`group.app.blau.pilot` App Group, so it stays on GitHub-hosted `xcode-27` for
-now. The repository must be selected in that group, and because
+**Mini Cluster** runner group with labels `[self-hosted, macOS, ARM64, macmini]`.
+The repository must be selected in that group, and because
 `openblau/made` is public, the group must allow public repositories (an
 enterprise setting).
 
@@ -38,6 +35,11 @@ system `/bin/bash` 3.2 and BSD userland; keep workflow shell portable to both.
   first. It picks the newest `/Applications/Xcode*.app` with that major version
   (27 for CI, releases, and the pinned CEF and GhosttyKit bootstraps) and fails
   with the installed list if none matches. Every mini needs Xcode 27.
+- **iPad simulators.** Before Copilot tests, `unit-plotter` checks whether
+  CoreSimulator has an iOS runtime that supports iPad. On minis with only the
+  iPhone Duo variant, `.github/scripts/prepare-ipad-runtime.sh` installs the
+  standard iOS 27.2 runtime (build `24B8117`) once per machine. The runners
+  share that runtime and each uses its own simulator.
 - **git-lfs.** The minis don't ship it, so every LFS checkout is preceded by
   an inline step that installs a pinned, SHA-256 verified `git-lfs` into
   `RUNNER_TEMP`. Bump the version and digest together. Workspaces persist

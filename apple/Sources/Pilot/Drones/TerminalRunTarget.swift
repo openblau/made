@@ -2,6 +2,7 @@ import AppKit
 import SwiftData
 
 extension Notification.Name {
+    static let smartCommandPlacementChanged = Notification.Name("smartCommandPlacementChanged")
     /// Posted with the pane ID after a terminal pane moves between this Mac
     /// and a Drone, or to another Drone.
     static let terminalDestinationDidChange = Notification.Name("terminalDestinationDidChange")
@@ -78,13 +79,16 @@ struct DroneSmartCandidate: Equatable {
     var lanes = 0
     var availableSlots: Int?
     var jobs = 0
-    /// The Drone's CPU use, 0–100, from its fleet telemetry. Shown, not ranked.
+    /// CPU percentage for the picker only. Smart routing uses job counts.
     var cpu: Int?
     /// A synced worktree for this project is recorded on the Drone.
     var hasProject = false
     var lastUsedForProject: Date?
     var lastUsed: Date?
     var fleetRank = Int.max
+    var maxSlots: Int?
+    var assignments = 0
+    var isHome = false
     var unavailableReason: String?
 
     static func choose(from candidates: [DroneSmartCandidate]) -> DroneSmartCandidate? {
@@ -95,6 +99,8 @@ struct DroneSmartCandidate: Equatable {
         if isFree != other.isFree { return isFree }
         if lanes != other.lanes { return lanes < other.lanes }
         if jobs != other.jobs { return jobs < other.jobs }
+        if assignments != other.assignments { return assignments < other.assignments }
+        if isHome != other.isHome { return isHome }
         if hasProject != other.hasProject { return hasProject }
         let project = (lastUsedForProject ?? .distantPast, other.lastUsedForProject ?? .distantPast)
         if project.0 != project.1 { return project.0 > project.1 }
@@ -160,10 +166,23 @@ extension DroneStore {
         }
     }
 
+    /// Only command routing requires a pipe. Chat agents may have other requirements.
+    func commandCandidates() -> [DroneSmartCandidate] {
+        smartCandidates(for: nil).filter { candidate in
+            supportsPipes(candidate.id) && (fleetScheduler.node(for: candidate.id)?.isHeartbeatFresh() ?? true)
+        }.map { candidate in
+            var result = candidate
+            result.maxSlots = fleetScheduler.node(for: candidate.id)?.telemetry?.maxAgentSlots
+            return result
+        }
+    }
+
     /// Commands and chats Pilot runs there, plus the fleet job reported by the Drone.
     func runningJobs(on id: UUID, router: CommandRouter = .shared, chats: AgentChatRegistry = .shared) -> Int {
         guard states[id]?.isConnected == true else { return 0 }
-        return max(router.running[id, default: 0] + chats.workingCount(on: id), fleetRunningJobs(on: id) ?? (activeJobIDs[id] == nil ? 0 : 1))
+        let starting = router.preparing.values.count { $0 == id }
+        let active = router.running[id, default: 0] + chats.workingCount(on: id)
+        return starting + max(active, fleetRunningJobs(on: id) ?? (activeJobIDs[id] == nil ? 0 : 1))
     }
 
     func canRun(on id: UUID) -> Bool {
@@ -290,7 +309,7 @@ enum DroneRunTargets {
     ) -> CommandRouteDecision {
         guard var route = TerminalRunTargetStore.route(paneID: paneID) else { return .local }
         let isSmart = TerminalRunTargetStore.isSmart(paneID: paneID)
-        if isSmart, !store.canRun(on: route.droneID) {
+        if isSmart, !store.canRun(on: route.droneID) || !store.supportsPipes(route.droneID) {
             let workspace = router.workspaceStore?.workspaces.first { $0.panes.contains(where: { $0.id == paneID }) }
             guard let choice = store.smartCandidate(for: workspace, router: router, now: now) else {
                 return .here("No Drone is available, so commands run on this Mac for now.")
@@ -328,7 +347,7 @@ enum DroneRunTargets {
 
     /// The Drone's current connection, whenever it has one.
     static func endpoint(_ id: UUID, store: DroneStore = .shared) -> DronePipe.Endpoint {
-        { [weak store] in await store?.pipeClient(for: id) }
+        store.pipeEndpoint(for: id)
     }
 
     /// Other Drones Smart is using for a pane's worktrees right now.
@@ -372,6 +391,7 @@ final class DroneRunTargetButton: NSPopUpButton, NSPopoverDelegate {
     private let store: DroneStore
     private let droneID: () -> UUID?
     private let droneName: () -> String?
+    private let paneID: UUID?
     private let workspace: () -> Workspace?
     private let laneDrones: () -> Int
     private var face: Face?
@@ -387,6 +407,7 @@ final class DroneRunTargetButton: NSPopUpButton, NSPopoverDelegate {
         selection: @escaping () -> TerminalRunTarget,
         droneID: @escaping () -> UUID? = { nil },
         droneName: @escaping () -> String? = { nil },
+        paneID: UUID? = nil,
         laneDrones: @escaping () -> Int = { 0 },
         onPick: @escaping (TerminalRunTarget) -> Void
     ) {
@@ -396,6 +417,7 @@ final class DroneRunTargetButton: NSPopUpButton, NSPopoverDelegate {
         self.selection = selection
         self.droneID = droneID
         self.droneName = droneName
+        self.paneID = paneID
         self.onPick = onPick
         super.init(frame: .zero, pullsDown: true)
         isBordered = false
@@ -408,6 +430,9 @@ final class DroneRunTargetButton: NSPopUpButton, NSPopoverDelegate {
         percentage.isHidden = true
         addSubview(percentage)
         refresh()
+        if paneID != nil {
+            NotificationCenter.default.addObserver(self, selector: #selector(placementChanged(_:)), name: .smartCommandPlacementChanged, object: nil)
+        }
         for name in [Notification.Name.terminalDestinationDidChange, .cockpitUIZoomDidChange, .droneCopyProgressDidChange] {
             NotificationCenter.default.addObserver(self, selector: #selector(refresh), name: name, object: nil)
         }
@@ -418,6 +443,17 @@ final class DroneRunTargetButton: NSPopUpButton, NSPopoverDelegate {
 
     /// What the button shows besides the percentage.
     private struct Face: Equatable { var title: String, symbol: String, isCopying: Bool, font: NSFont }
+
+    @objc private func placementChanged(_ change: Notification) {
+        if change.object as? UUID == paneID { refresh() }
+    }
+
+    private var smartDetail: String? {
+        guard let paneID, selection() == .smart else { return nil }
+        let ids = CommandRouter.shared.activeDrones(for: paneID)
+        if ids.count > 1 { return "\(ids.count) Drones" }
+        return store.records.first { ids.contains($0.id) }?.name
+    }
 
     var activeTransfer: DroneTransferCenter.Entry? {
         selection() == .local ? nil
@@ -487,7 +523,7 @@ final class DroneRunTargetButton: NSPopUpButton, NSPopoverDelegate {
     private var presentation: (title: String, symbol: String) {
         switch selection() {
         case .local: ("Local", "laptopcomputer")
-        case .smart: ("Smart · \(droneName() ?? "Drone")", "sparkles")
+        case .smart: ("Smart · \(smartDetail ?? droneName() ?? "Drone")", "sparkles")
         case .drone: (droneName() ?? "Drone", "macmini")
         }
     }
@@ -495,7 +531,11 @@ final class DroneRunTargetButton: NSPopUpButton, NSPopoverDelegate {
     // MARK: Dropdown
 
     var list: DroneRunTargetList {
-        DroneRunTargetList(store: store, workspace: workspace(), current: selection(), laneDrones: laneDrones())
+        var list = DroneRunTargetList(store: store, workspace: workspace(), current: selection(), laneDrones: laneDrones())
+        if let smartDetail, let section = list.sections.firstIndex(where: { $0.rows.first?.target == .smart }) {
+            list.sections[section].rows[0].detail = smartDetail
+        }
+        return list
     }
 
     private(set) var popover: NSPopover?

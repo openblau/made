@@ -77,12 +77,14 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneStore+Tailscale.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneTransferCenter.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneHarvestDownload.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DroneCPUSamples.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneStore.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneStore+Worktrees.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneWorktreeRegistry.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneTailscaleResolver.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DronePortForwards.swift" \
   "$APPLE_ROOT/Sources/Pilot/Browser/LocalServerScanner.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DroneProjectSetup.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/PilotFleetCoordinator.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/PilotFleetCopy.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/PilotFleetControlServer.swift" \

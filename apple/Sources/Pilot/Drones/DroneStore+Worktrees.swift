@@ -1,13 +1,35 @@
 import Foundation
 
 extension DroneStore {
-    func fleetRunningJobs(on id: UUID) -> Int? { fleetScheduler.node(for: id)?.telemetry?.activeJobs }
-
-    /// The Drone's CPU use, 0–100, while it is connected and reports telemetry.
-    func fleetCPUPercent(on id: UUID) -> Int? {
-        guard states[id]?.isConnected == true, let fraction = fleetScheduler.node(for: id)?.telemetry?.cpuFraction else { return nil }
-        return Int((fraction * 100).rounded())
+    func fleetSlotCapacity(on id: UUID) -> Int? {
+        guard let node = fleetScheduler.node(for: id), node.telemetry != nil else { return nil }
+        return node.availableSlots
     }
+
+    func fleetCPUPercent(on id: UUID) -> Int? {
+        guard states[id]?.isConnected == true, let node = fleetScheduler.node(for: id), node.isHeartbeatFresh() else { return nil }
+        if let fraction = node.telemetry?.cpuFraction { return Int((fraction * 100).rounded()) }
+        return cpuSamples.percent(on: id)
+    }
+
+    func startStatusMonitor() {
+        cpuSamples.startMonitoring { [weak self] in
+            guard let self else { return }
+            for record in records { refreshCPU(on: record.id, minInterval: .seconds(10)) }
+        }
+    }
+
+    func refreshCPU(on id: UUID, minInterval: Duration = .seconds(5)) {
+        guard supportsPipes(id), let node = fleetScheduler.node(for: id), node.isHeartbeatFresh(),
+              node.status != .draining, node.telemetry?.cpuFraction == nil else { return }
+        cpuSamples.request(id, endpoint: pipeEndpoint(for: id), minInterval: minInterval)
+    }
+
+    func pipeEndpoint(for id: UUID) -> DronePipe.Endpoint {
+        { [weak self] in await self?.pipeClient(for: id) }
+    }
+
+    func fleetRunningJobs(on id: UUID) -> Int? { fleetScheduler.node(for: id)?.telemetry?.activeJobs }
 
     /// Drones before 0.0.7 cannot run a program with plain pipes.
     func supportsPipes(_ id: UUID) -> Bool {

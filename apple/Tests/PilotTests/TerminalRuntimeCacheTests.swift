@@ -67,6 +67,37 @@ struct TerminalRuntimeCacheTests {
         #expect(cache.snapshot(for: "pane") == 99)
     }
 
+    @Test
+    func fetchWarmsCacheAndReusesFreshEntries() async {
+        let loader = Loader()
+        let clock = Clock()
+        let cache = TerminalRuntimeCache<Int>(clock: clock.now) { _ in await loader.load() }
+        async let first = cache.fetch(for: "pane", maxAge: 2)
+        await wait { await loader.count == 1 }
+        await loader.finish(0, value: 7)
+        #expect(await first == 7)
+        #expect(cache.snapshot(for: "pane") == 7)
+        // Subsequent fetch within maxAge returns immediately without spawning another load.
+        clock.advance(1.5)
+        #expect(await cache.fetch(for: "pane", maxAge: 2) == 7)
+        #expect(await loader.count == 1)
+        // Once past maxAge, fetch reloads and updates the cache.
+        clock.advance(1.0)
+        async let second = cache.fetch(for: "pane", maxAge: 2)
+        await wait { await loader.count == 2 }
+        await loader.finish(1, value: 11)
+        #expect(await second == 11)
+        #expect(cache.snapshot(for: "pane") == 11)
+        // Coalesces with an in-flight snapshot refresh instead of spawning a duplicate load.
+        clock.advance(1.5)
+        #expect(cache.snapshot(for: "pane") == 11)
+        await wait { await loader.count == 3 }
+        #expect(await cache.fetch(for: "pane", maxAge: 1) == 11)
+        #expect(await loader.count == 3)
+        await loader.finish(2, value: 13)
+        await wait { cache.snapshot(for: "pane") == 13 }
+    }
+
     @Test @MainActor
     func tmuxLookupHasDeadlineAndLeavesMainActorAvailable() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

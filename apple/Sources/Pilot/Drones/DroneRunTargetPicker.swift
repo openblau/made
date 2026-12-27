@@ -26,8 +26,11 @@ struct DroneRunTargetList: Equatable {
         var note: String?
         /// Only this Mac and connected Drones have a known count.
         var jobs: Int?
-        /// The Drone's CPU use, 0–100, from Drone 0.0.9 on.
         var cpu: Int?
+        var gaugeText: String? {
+            guard jobs != nil else { return nil }
+            return cpu.map { "\($0)%" } ?? "–"
+        }
         var isCurrent = false
         var isEnabled = true
     }
@@ -58,11 +61,12 @@ extension DroneRunTargetList {
         store: DroneStore, workspace: Workspace?, current: TerminalRunTarget, laneDrones: Int = 0,
         chats: AgentChatRegistry = .shared, terminalJobs: Int = PersistentTerminalSession.workingAgentCount()
     ) {
+        for record in store.records { store.refreshCPU(on: record.id) }
         self.init(candidates: store.smartCandidates(for: workspace, chats: chats),
-                  localJobs: terminalJobs + chats.workingCount(on: nil), current: current, laneDrones: laneDrones)
+                  localJobs: terminalJobs + chats.workingCount(on: nil), current: current, localCPU: store.cpuSamples.localPercent(), laneDrones: laneDrones)
     }
 
-    init(candidates: [DroneSmartCandidate], localJobs: Int, current: TerminalRunTarget, laneDrones: Int = 0) {
+    init(candidates: [DroneSmartCandidate], localJobs: Int, current: TerminalRunTarget, localCPU: Int? = nil, laneDrones: Int = 0) {
         let smart = DroneSmartCandidate.choose(from: candidates)
         let detail = smart.map { current == .smart && laneDrones > 0 ? "\($0.name) +\(laneDrones)" : $0.name }
         let drones = candidates.map { drone in
@@ -79,7 +83,7 @@ extension DroneRunTargetList {
         }
         sections = [
             Section(title: "This Mac", symbol: "laptopcomputer", rows: [
-                Row(target: .local, title: "Local", jobs: localJobs, isCurrent: current == .local),
+                Row(target: .local, title: "Local", jobs: localJobs, cpu: localCPU, isCurrent: current == .local),
             ]),
             Section(title: "Automatic", symbol: "sparkles", rows: [
                 Row(target: .smart, title: "Smart", detail: detail, note: smart == nil ? "No Drone Available" : nil,
@@ -125,7 +129,7 @@ final class DroneRunTargetPicker: NSViewController, NSSearchFieldDelegate {
 
     private let scale = CGFloat(PilotUIZoomController.shared.factor)
     private var width: CGFloat { 280 * scale }
-    private var rowHeight: CGFloat { 30 * scale }
+    private var rowHeight: CGFloat { 34 * scale }
     private static let inset: CGFloat = 10
     /// Space between groups, and around the filter and the line.
     private static let gap: CGFloat = 10
@@ -421,12 +425,11 @@ final class DroneRunTargetRowView: NSView {
             draw(symbol: name, size: (isHeading ? 12 : 13) * scale, color: text, centeredAt: 17 * scale)
         }
         var end = bounds.maxX - 10 * scale
-        if let jobs = row?.jobs, let cpu = row?.cpu {
-            end = drawGauge(jobs: jobs, cpu: cpu, endingAt: end, scale: scale) - 8 * scale
-        } else if let jobs = row?.jobs {
-            end = drawBadge(jobs > 99 ? "99+" : "\(jobs)", endingAt: end, scale: scale) - 8 * scale
+        if let label = row?.gaugeText {
+            end = drawGauge(label: label, cpu: row?.cpu, endingAt: end, scale: scale) - 8 * scale
         }
-        if let note = row?.note {
+        let activity = row?.jobs.flatMap { $0 > 0 ? ($0 == 1 ? "1 job" : "\($0) jobs") : nil }
+        if let note = row?.note ?? activity {
             let note = string(note, size: 11, color: quiet)
             let width = ceil(note.size().width)
             draw(note, in: NSRect(x: end - width, y: 0, width: width, height: bounds.height))
@@ -456,9 +459,9 @@ final class DroneRunTargetRowView: NSView {
                    from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
     }
 
-    /// The job count inside a ring filled to the Drone's CPU use. Returns where it starts.
-    private func drawGauge(jobs: Int, cpu: Int, endingAt end: CGFloat, scale: CGFloat) -> CGFloat {
-        let size = 22 * scale, line = 2.5 * scale
+    /// Arc length and the number inside it both show system-wide CPU use.
+    private func drawGauge(label value: String, cpu: Int?, endingAt end: CGFloat, scale: CGFloat) -> CGFloat {
+        let size = 30 * scale, line = 2.5 * scale
         let area = NSRect(x: end - size, y: (bounds.height - size) / 2, width: size, height: size)
         // The arc is drawn y-up, with its gap at the bottom; this view is flipped.
         let flip = AffineTransform(m11: 1, m12: 0, m21: 0, m22: -1, tX: 0, tY: 2 * area.midY)
@@ -472,30 +475,18 @@ final class DroneRunTargetRowView: NSView {
         }
         let onAccent = NSColor.alternateSelectedControlTextColor
         stroke(1, isHighlighted ? onAccent.withAlphaComponent(0.3) : NSColor.labelColor.withAlphaComponent(0.15))
-        let load: NSColor = cpu >= 90 ? .systemRed : cpu >= 70 ? .systemOrange : .systemGreen
-        stroke(Double(cpu) / 100, isHighlighted ? onAccent : load)
-        let label = NSAttributedString(string: jobs > 99 ? "99+" : "\(jobs)", attributes: [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: (jobs > 9 ? 8 : 10) * scale, weight: .semibold),
+        if let cpu {
+            let fraction = CGFloat(cpu) / 100
+            let hue = max(0, min(1, (0.96 - fraction) / 0.74)) / 3
+            let color = NSColor(hue: hue, saturation: 0.86, brightness: 0.83 + 0.15 * fraction, alpha: 1)
+            stroke(Double(fraction), color)
+        }
+        let label = NSAttributedString(string: value, attributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: (value.count == 4 ? 7.5 : 9) * scale, weight: .semibold),
             .foregroundColor: isHighlighted ? onAccent : NSColor.labelColor,
         ])
         let text = label.size()
         label.draw(at: NSPoint(x: area.midX - text.width / 2, y: area.midY - text.height / 2))
         return area.minX
-    }
-
-    /// Returns where the badge starts.
-    private func drawBadge(_ count: String, endingAt end: CGFloat, scale: CGFloat) -> CGFloat {
-        let onAccent = NSColor.alternateSelectedControlTextColor
-        let label = NSAttributedString(string: count, attributes: [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 11 * scale, weight: .semibold),
-            .foregroundColor: isHighlighted ? onAccent : NSColor.labelColor,
-        ])
-        let size = label.size(), height = 18 * scale
-        let width = max(height + 4 * scale, ceil(size.width) + 12 * scale)
-        let badge = NSRect(x: end - width, y: (bounds.height - height) / 2, width: width, height: height)
-        (isHighlighted ? onAccent.withAlphaComponent(0.25) : NSColor.labelColor.withAlphaComponent(0.12)).setFill()
-        NSBezierPath(roundedRect: badge, xRadius: height / 2, yRadius: height / 2).fill()
-        label.draw(at: NSPoint(x: badge.midX - size.width / 2, y: badge.midY - size.height / 2))
-        return badge.minX
     }
 }

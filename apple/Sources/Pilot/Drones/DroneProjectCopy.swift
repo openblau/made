@@ -3,7 +3,14 @@ import os
 
 /// One project on one Drone, shared by every pane that works on it there.
 actor DroneProjectCopy {
-    typealias Place = (folder: String, changes: DroneProjectSync.Changes)
+    struct Place: Sendable {
+        let folder: String
+        let changes: DroneProjectSync.Changes
+        var setup = DroneProjectSetup.Environment()
+    }
+
+    private let installing = OSAllocatedUnfairLock(initialState: false)
+    nonisolated var isInstalling: Bool { installing.withLock { $0 } }
 
     /// Smaller amounts are not worth a progress message, nor a wait for Smart.
     static let largeBytes = 64 * 1_048_576
@@ -50,13 +57,13 @@ actor DroneProjectCopy {
 
     /// Updates the copy for one more command and returns its folder there, or
     /// nil when more than `limit` would have to be sent first.
-    func begin(token: UUID, limit: Int? = nil) async throws -> Place? {
+    func begin(token: UUID, limit: Int? = nil, relative: String = "", requireNode: Bool = false) async throws -> Place? {
         if limit != nil, isFilling || progress != nil { return nil }
         maintenanceTask?.cancel()
         maintenanceTask = nil
         do {
             return try await exclusively { copy in
-                let place: Place
+                var place: Place
                 if copy.readers.isEmpty {
                     copy.batchRemoteDirty = false
                     place = try await copy.update(limit: limit)
@@ -64,9 +71,16 @@ actor DroneProjectCopy {
                     // Overlapping commands share the live checkout. Resetting its tree
                     // here would remove files or change inputs of a running sibling.
                     guard let folder = copy.folder else { throw DroneProjectSync.Failure.copyFailed("The active checkout could not be identified.") }
-                    place = (folder, DroneProjectSync.Changes())
+                    place = Place(folder: folder, changes: .init())
                 }
                 copy.readers.insert(token)
+                let directory = URL(fileURLWithPath: copy.root)
+                if requireNode || DroneProjectSetup.needsSetup(at: directory, relative: relative) {
+                    copy.installing.withLock { $0 = true }
+                    defer { copy.installing.withLock { $0 = false } }
+                    place.setup = try await DroneProjectSetup.prepare(shell: copy.shell, folder: place.folder,
+                                                                     relative: relative, requireNode: requireNode)
+                }
                 return place
             }
         } catch DroneProjectSync.Failure.tooLarge { return nil }
@@ -75,7 +89,7 @@ actor DroneProjectCopy {
     /// Brings back what the command changed. Always follows `begin`.
     /// When `remoteGeneration` matches the clean baseline for every reader in the batch,
     /// skips `sync.pull()` with zero git spawns.
-    func end(token: UUID, remoteGeneration: UInt64? = nil) async throws -> DroneProjectSync.Changes {
+    func end(token: UUID, remoteGeneration: UInt64? = nil, requireSyncedWorkspace: Bool = false) async throws -> DroneProjectSync.Changes {
         try await exclusively { copy in
             guard copy.readers.remove(token) != nil else { return DroneProjectSync.Changes() }
             let cleanGen = await copy.sync.lastRemoteGeneration
@@ -85,14 +99,16 @@ actor DroneProjectCopy {
             guard copy.readers.isEmpty else { return DroneProjectSync.Changes() }
             let changes: DroneProjectSync.Changes
             if copy.batchRemoteDirty {
-                changes = try await copy.sync.pull()
+                changes = try await copy.sync.pull(requireSyncedWorkspace: requireSyncedWorkspace)
             } else {
-                changes = try await copy.sync.pull(remoteGeneration: remoteGeneration)
+                changes = try await copy.sync.pull(remoteGeneration: remoteGeneration, requireSyncedWorkspace: requireSyncedWorkspace)
             }
             copy.scheduleIdleMaintenanceIfNeeded()
             return changes
         }
     }
+
+    func removeSyncedWorkspace() async throws { try await exclusively { try await $0.sync.removeCopy() } }
 
     /// Sends the project ahead of the commands that will need it.
     func fill() async {
@@ -148,7 +164,7 @@ actor DroneProjectCopy {
                 folder = answer
             }
         }
-        return (folder ?? "", changes)
+        return Place(folder: folder ?? "", changes: changes)
     }
 
     private nonisolated func report(_ progress: DroneCopyProgress?) {
@@ -158,15 +174,14 @@ actor DroneProjectCopy {
     /// The Drone user's own login environment. It is kept in memory only.
     func loginEnvironment() async -> [Data] {
         if let environment, ContinuousClock.now - environment.date < .seconds(600) { return environment.values }
-        let output = try? await shell.output(CommandRouteTools.loginEnvironment, limit: 262_144, timeout: .seconds(15))
-        let values = (output ?? Data()).split(separator: 0).prefix(4_096).compactMap { field -> Data? in
-            guard let delimiter = field.firstIndex(of: 61),
-                  let name = String(data: field[..<delimiter], encoding: .utf8),
-                  DroneEnvironmentPolicy.allowedStandardEnvironmentNames.contains(name) else { return nil }
-            return Data(field)
-        }
+        let values = await Self.loginEnvironment(shell)
         if !values.isEmpty { environment = (values, .now) }
         return values
+    }
+
+    static func loginEnvironment(_ shell: DroneShell) async -> [Data] {
+        let output = try? await shell.output(CommandRouteTools.loginEnvironment, limit: 262_144, timeout: .seconds(15))
+        return (output ?? Data()).split(separator: 0).prefix(4_096).map { Data($0) }
     }
 
     /// One at a time with cooperative cancellation while waiting or running,

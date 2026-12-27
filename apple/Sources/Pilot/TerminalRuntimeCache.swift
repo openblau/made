@@ -132,6 +132,43 @@ final class TerminalRuntimeCache<Value: Sendable>: Sendable {
         return value
     }
 
+    /// Returns a recent cached value or awaits one fresh load into the cache.
+    /// Intended for background warmups; synchronous UI paths use `snapshot(for:)`.
+    func fetch(for session: String, maxAge: TimeInterval = 1) async -> Value? {
+        let now = clock()
+        let (cached, requestID): (Value?, UInt64) = state.withLock { state in
+            if let index = state.indexByKey[session] {
+                if !state.slots[index].referenced {
+                    state.slots[index].referenced = true
+                }
+                let age = state.slots[index].completedAt.map { now - $0 } ?? .infinity
+                if age < maxAge {
+                    return (state.slots[index].value, 0)
+                }
+                if state.slots[index].requestID != 0 {
+                    return (age <= 3 ? state.slots[index].value : nil, 0)
+                }
+                let request = state.allocateRequestID()
+                state.slots[index].requestID = request
+                return (nil, request)
+            }
+            let request = state.allocateRequestID()
+            state.claimSlot(for: session, requestID: request)
+            return (nil, request)
+        }
+        guard requestID != 0 else { return cached }
+        let refreshed = await load(session)
+        let finishedAt = clock()
+        state.withLock { state in
+            guard let index = state.indexByKey[session],
+                  state.slots[index].requestID == requestID else { return }
+            state.slots[index].value = refreshed
+            state.slots[index].completedAt = finishedAt
+            state.slots[index].requestID = 0
+        }
+        return refreshed
+    }
+
     func invalidate(_ session: String) {
         state.withLock { state in
             guard let index = state.indexByKey.removeValue(forKey: session) else { return }

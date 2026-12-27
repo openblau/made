@@ -66,7 +66,7 @@ private final class RouteClient {
             guard socketFD >= 0 else { note("Pilot isn't open, so this ran on this Mac."); throw RouteEnd.local }
             let fields = [
                 "4", paneName, FileManager.default.currentDirectoryPath, ProcessInfo.processInfo.environment["PWD"] ?? "",
-                request.tty ? "1" : "0", String(size.rows), String(size.columns), String(size.xpixel), String(size.ypixel),
+                request.kind, String(size.rows), String(size.columns), String(size.xpixel), String(size.ypixel),
                 request.shell, request.command,
             ]
             guard let header = RouteIO.fields(fields), RouteIO.write(header, to: socketFD) else { throw RouteEnd.exit(1) }
@@ -198,7 +198,18 @@ private final class RouteClient {
 private func route() -> Int32 {
     let args = Array(CommandLine.arguments.dropFirst())
     if args.first == "--classify", args.count == 2 { return ShellTokenizer.requiresMac(args[1]) ? 0 : 1 }
-    let request = RouteInvocation(arguments: args, environment: ProcessInfo.processInfo.environment, executable: CommandLine.arguments[0])
+    var prompt: String?
+    if args.first == "--agent" {
+        var input = Data()
+        while input.count <= 65_536 {
+            let chunk = FileHandle.standardInput.readData(ofLength: min(8192, 65_537 - input.count))
+            if chunk.isEmpty { break }
+            input.append(chunk)
+        }
+        guard input.count <= 65_536, let value = String(data: input, encoding: .utf8), !value.isEmpty else { return 1 }
+        prompt = value
+    }
+    let request = RouteInvocation(arguments: args, environment: ProcessInfo.processInfo.environment, executable: CommandLine.arguments[0], agentPrompt: prompt)
     if args.drop(while: { $0 == "--tty" }).first == "--resume" && !request.wantsRemote { return 0 }
     if !request.wantsRemote { return request.runLocally() }
     let fd = route_signal_reader()

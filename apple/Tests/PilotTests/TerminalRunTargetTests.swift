@@ -8,6 +8,71 @@ import Testing
 @Suite("Terminal run targets", .serialized)
 @MainActor
 struct TerminalRunTargetTests {
+    @Test func cpuSamplesUseOnlyTheIntervalAndExpire() async throws {
+        let boot = "cpu load average\nus sy id 1m 5m 15m\n12 4 84 1 1 1\n"
+        #expect(DroneCPUSamples.parse(boot + "15 16 69 1 1 1") == 31)
+        #expect(DroneCPUSamples.parse(boot) == nil)
+        #expect(DroneCPUSamples.parse(boot + "0 0 101 1 1 1") == nil)
+        let drone = try LocalDrone(); defer { drone.shutDown() }
+        let samples = DroneCPUSamples(), id = UUID()
+        samples.request(id, endpoint: drone.endpoint)
+        let limit = ContinuousClock.now + .seconds(8)
+        while samples.percent(on: id) == nil, ContinuousClock.now < limit { try await Task.sleep(for: .milliseconds(100)) }
+        let percent = try #require(samples.percent(on: id))
+        #expect((0...100).contains(percent))
+        // Readings remain warm across normal background intervals and expire at 30s.
+        #expect(samples.percent(on: id, now: .now + .seconds(16)) == percent)
+        #expect(samples.percent(on: id, now: .now + .seconds(31)) == nil)
+        samples.remove(id)
+        #expect(samples.percent(on: id) == nil)
+    }
+
+    @Test("Local CPU stays cached across reopens instead of resetting to nil")
+    func localCPUCachesAcrossReopens() async throws {
+        let samples = DroneCPUSamples()
+        let start = ContinuousClock.now
+        #expect(samples.localPercent(now: start) == nil)
+        // Let real CPU ticks accumulate before taking the second sample.
+        try await Task.sleep(for: .milliseconds(50))
+        let second = start + .seconds(1)
+        let reading = try #require(samples.localPercent(now: second))
+        #expect((0...100).contains(reading))
+        // Opening the menu again 10s or 20s later keeps a cached reading instead of flashing empty.
+        #expect(samples.localPercent(now: second + .seconds(10)) != nil)
+        #expect(samples.localPercent(now: second + .seconds(20)) != nil)
+        // Readings older than the lifetime without a fresh delta expire.
+        #expect(samples.localPercent(now: second + .seconds(55)) == nil)
+        samples.stop()
+        #expect(samples.localPercent(now: second + .seconds(56)) == nil)
+    }
+
+    @Test("Local working terminal jobs stay cached when runtime or viewport snapshots are cold")
+    func workingAgentTrackerHoldsCachedCountsAcrossColdReads() {
+        var tracker = PersistentTerminalSession.WorkingAgentTracker()
+        let t0 = ContinuousClock.now
+        let runtimes: [String: PersistentTerminalSession.PaneRuntime] = [
+            "pilot-a": .init(shellPID: 100, cursorVisible: true),
+            "pilot-b": .init(shellPID: 200, cursorVisible: true),
+        ]
+        #expect(tracker.count(runtimes: nil, now: t0) { _, _ in nil } == 0)
+        #expect(tracker.count(runtimes: runtimes, now: t0 + .seconds(1)) { name, _ in name == "pilot-a" } == 1)
+
+        // Cold runtimeCache (nil) keeps the cached count while tmux refreshes.
+        #expect(tracker.count(runtimes: nil, now: t0 + .seconds(10)) { _, _ in nil } == 1)
+        // Cold contentsCache (detect returns nil) keeps that session's running state.
+        #expect(tracker.count(runtimes: runtimes, now: t0 + .seconds(12)) { name, _ in name == "pilot-a" ? nil : false } == 1)
+        // Closing a session or seeing the agent exit drops the count immediately.
+        tracker.invalidate(sessionName: "pilot-a")
+        #expect(tracker.count(runtimes: nil, now: t0 + .seconds(13)) { _, _ in nil } == 0)
+
+        #expect(tracker.count(runtimes: runtimes, now: t0 + .seconds(14)) { name, _ in name == "pilot-b" } == 1)
+        #expect(tracker.count(runtimes: runtimes, now: t0 + .seconds(15)) { _, _ in false } == 0)
+
+        // Cached counts expire after the fallback lifetime if tmux stays unavailable.
+        #expect(tracker.count(runtimes: runtimes, now: t0 + .seconds(16)) { name, _ in name == "pilot-b" } == 1)
+        #expect(tracker.count(runtimes: nil, now: t0 + .seconds(50)) { _, _ in nil } == 0)
+    }
+
     private func candidate(
         _ name: String, connected: Bool = true, status: DroneMachineStatus? = .idle, jobs: Int = 0, hasProject: Bool = false,
         project: TimeInterval? = nil, used: TimeInterval? = nil, rank: Int = .max
@@ -166,8 +231,7 @@ struct TerminalRunTargetTests {
         ) -> DroneSmartCandidate {
             DroneSmartCandidate(id: Self.sampleIDs[name]!, name: name, isConnected: connected, status: status, jobs: jobs, cpu: cpu)
         }
-        // A gauge: the job count, in a ring filled to the CPU use. A Drone before
-        // 0.0.9 reports no CPU and keeps the plain count.
+        // Include a worker with no CPU sample alongside workers with telemetry.
         let first = drone("mini-m6-01", jobs: jobs, cpu: 40)
         return DroneRunTargetList(candidates: [
             first, drone("mini-m6-02", cpu: 0), drone("mini-m6-03", jobs: 12, cpu: 95),
@@ -177,7 +241,7 @@ struct TerminalRunTargetTests {
     private static let sampleIDs = Dictionary(uniqueKeysWithValues: ["mini-m6-01", "mini-m6-02", "mini-m6-03", "mini-m6-04", "mini-m6-05", "mini-m4-01"]
         .map { ($0, UUID()) })
 
-    @Test("The Smart preview follows the same counts as the badges")
+    @Test("Smart ranks by jobs while gauges show CPU and hide offline readings")
     func smartPreview() {
         let rows = sampleList().rows
         #expect(rows.map(\.jobs) == [0, nil, 3, 0, 12, 0, 2, nil])
@@ -256,7 +320,16 @@ struct TerminalRunTargetTests {
         #expect([insets.top, insets.left, insets.bottom, insets.right].allSatisfy { $0 == 0 })
         #expect(picker.addRow.frame.minX == view.bounds.maxX - picker.addRow.frame.maxX)
         #expect(picker.addRow.frame.minX == view.bounds.maxY - picker.addRow.frame.maxY)
-        let png = try await SnapshotCapture.png(window, includingChildren: true)
+        // Capture the laid-out picker against an opaque window. Capturing the
+        // parent with its child popover adds transparent margins on CI displays.
+        popover.close()
+        popover.contentViewController = nil
+        window.isOpaque = true
+        window.backgroundColor = .windowBackgroundColor
+        window.contentViewController = picker
+        window.setContentSize(picker.preferredContentSize)
+        window.center()
+        let png = try await SnapshotCapture.png(window)
         Attachment.record(png, named: "run-target-dropdown-\(name.rawValue).png")
     }
 

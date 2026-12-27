@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Synchronization
 
 /// A CLI coding agent that Pilot flags in a terminal tab header while it owns
 /// the pane's pty. Detection walks the pane shell's descendants and inspects
@@ -384,5 +385,105 @@ struct LiveTerminalAgent: Equatable, Sendable {
         guard let agent = TerminalAgent.started(under: shellPID) else { return nil }
         let viewport = agent.needsVisibleTerminalContentsForActivity ? contents() : nil
         return Self(agent: agent, activity: agent.activity(cursorVisible: cursorVisible, visibleTerminalContents: viewport))
+    }
+}
+
+// MARK: - Working Agents in Persistent Sessions
+
+extension PersistentTerminalSession {
+    /// Holds each tmux session's last known working state and total count so a
+    /// cold runtime or viewport cache read does not reset the count to 0 while
+    /// tmux refreshes asynchronously.
+    struct WorkingAgentTracker: Sendable {
+        static let fallbackLifetime: Duration = .seconds(30)
+        private var cachedTotal: (at: ContinuousClock.Instant, count: Int)?
+        private var sessionRunning: [String: (at: ContinuousClock.Instant, running: Bool)] = [:]
+
+        mutating func count(
+            runtimes: [String: PaneRuntime]?,
+            now: ContinuousClock.Instant = .now,
+            detect: (String, PaneRuntime) -> Bool?
+        ) -> Int {
+            guard let runtimes else {
+                guard let cached = cachedTotal, now - cached.at < Self.fallbackLifetime else { return 0 }
+                return cached.count
+            }
+            let liveNames = Set(runtimes.keys)
+            sessionRunning = sessionRunning.filter { liveNames.contains($0.key) }
+            var total = 0
+            for (name, runtime) in runtimes {
+                if let running = detect(name, runtime) {
+                    sessionRunning[name] = (now, running)
+                    if running { total += 1 }
+                } else if let prior = sessionRunning[name], now - prior.at < Self.fallbackLifetime, prior.running {
+                    total += 1
+                }
+            }
+            cachedTotal = (now, total)
+            return total
+        }
+
+        mutating func invalidate(sessionName: String) {
+            if let removed = sessionRunning.removeValue(forKey: sessionName), removed.running,
+               let cached = cachedTotal {
+                cachedTotal = (cached.at, max(0, cached.count - 1))
+            }
+        }
+    }
+
+    private static let workingAgentTracker = Mutex(WorkingAgentTracker())
+
+    static func invalidateWorkingAgent(sessionName: String) {
+        workingAgentTracker.withLock { $0.invalidate(sessionName: sessionName) }
+    }
+
+    /// A routed command runs on its Drone, but the agent in the local
+    /// shell still works here. Include sessions in other workspaces too.
+    static func workingAgentCount() -> Int {
+        let runtimes = runtimeCache.snapshot(for: runtimeCacheKey)
+        var detected: [String: Bool] = [:]
+        if let runtimes {
+            detected.reserveCapacity(runtimes.count)
+            for (name, runtime) in runtimes {
+                guard let agent = TerminalAgent.started(under: runtime.shellPID) else {
+                    detected[name] = false
+                    continue
+                }
+                if agent.needsVisibleTerminalContentsForActivity {
+                    guard let contents = visibleContents(sessionName: name) else { continue }
+                    detected[name] = agent.activity(cursorVisible: runtime.cursorVisible, visibleTerminalContents: contents) == .running
+                } else {
+                    detected[name] = agent.activity(cursorVisible: runtime.cursorVisible, visibleTerminalContents: nil) == .running
+                }
+            }
+        }
+        return workingAgentTracker.withLock { tracker in
+            tracker.count(runtimes: runtimes) { name, _ in detected[name] }
+        }
+    }
+
+    /// Refreshes tmux runtimes and active-agent viewports off the UI hot path so
+    /// `workingAgentCount()` is already warm when the Run On menu opens.
+    static func refreshWorkingAgentCount() async {
+        guard isAvailable else { return }
+        guard let runtimes = await runtimeCache.fetch(for: runtimeCacheKey, maxAge: 2) else { return }
+        var detected: [String: Bool] = [:]
+        detected.reserveCapacity(runtimes.count)
+        for (name, runtime) in runtimes {
+            guard !Task.isCancelled else { return }
+            guard let agent = TerminalAgent.started(under: runtime.shellPID) else {
+                detected[name] = false
+                continue
+            }
+            if agent.needsVisibleTerminalContentsForActivity {
+                guard let contents = await contentsCache.fetch(for: name, maxAge: 2) else { continue }
+                detected[name] = agent.activity(cursorVisible: runtime.cursorVisible, visibleTerminalContents: contents) == .running
+            } else {
+                detected[name] = agent.activity(cursorVisible: runtime.cursorVisible, visibleTerminalContents: nil) == .running
+            }
+        }
+        workingAgentTracker.withLock { tracker in
+            _ = tracker.count(runtimes: runtimes) { name, _ in detected[name] }
+        }
     }
 }

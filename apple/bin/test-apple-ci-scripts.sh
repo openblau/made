@@ -29,6 +29,10 @@ if [[ "${1:-}" == -version ]]; then
   exit 0
 fi
 printf 'xcodebuild DISABLE_SWIFTLINT=%s %s\n' "${DISABLE_SWIFTLINT:-}" "$*" >> "$CI_TEST_LOG"
+if [[ "$1" == -downloadPlatform ]]; then
+  [[ -z "${CI_TEST_RUNTIME_DOWNLOAD:-}" ]] || cp "$CI_TEST_RUNTIME_DOWNLOAD" "$CI_TEST_RUNTIMES"
+  exit 0
+fi
 action="$1"
 derived=""
 scheme=""
@@ -460,6 +464,19 @@ reset_log
 expect_calls 1 '^xcrun simctl create ci-pad com\.apple\.CoreSimulator\.SimDeviceType\.iPad-Air com\.apple\.CoreSimulator\.SimRuntime\.iOS-27-2$'
 expect_calls 1 '^xcrun simctl boot 22222222-2222-2222-2222-222222222222$'
 expect_calls 1 '^xcrun simctl shutdown 22222222-2222-2222-2222-222222222222$'
+
+# A mini with only the iPhone variant needs the full runtime exactly once.
+# A successful download alone does not prove an iPad can be created.
+prepare_ipad="$APPLE_ROOT/../.github/scripts/prepare-ipad-runtime.sh"
+cp "$CI_TEST_RUNTIMES" "$work/ipad-runtime.json"
+printf '%s\n' '{"runtimes":[{"isAvailable":true,"platform":"iOS","supportedDeviceTypes":[{"productFamily":"iPhone"}]}]}' > "$CI_TEST_RUNTIMES"
+if HOME="$work/home" "$prepare_ipad" >/dev/null 2>&1; then
+  fail "iPhone-only runtime passed the iPad check"
+fi
+reset_log
+HOME="$work/home" CI_TEST_RUNTIME_DOWNLOAD="$work/ipad-runtime.json" "$prepare_ipad"
+HOME="$work/home" "$prepare_ipad"
+expect_calls 1 ' -downloadPlatform iOS -buildVersion 24B8117 -architectureVariant arm64$'
 
 # A failed build-for-testing never falls through to test-without-building,
 # and a stale description from an earlier run is not left to be executed.
@@ -978,9 +995,20 @@ status=0
   >/dev/null 2>&1 || status=$?
 [[ "$status" == 2 ]] || fail "check-committed with extra arguments exited $status, expected 2"
 
+# Require the Mac mini labels on every job, including matrix jobs.
+workflows="$APPLE_ROOT/../.github/workflows"
+ruby -ryaml - "$workflows" <<'RUBY'
+required = %w[self-hosted macOS ARM64 macmini]
+Dir.glob(File.join(ARGV.first, "*.{yml,yaml}")).each do |path|
+  YAML.safe_load(File.read(path)).fetch("jobs").each do |name, job|
+    next if (required - Array(job["runs-on"])).empty?
+    abort "#{File.basename(path)}: #{name} must run on the self-hosted Mac minis"
+  end
+end
+RUBY
+
 # Every workflow step that regenerates the project to verify it uses the check
 # above, never the tracked-files-only `git diff`.
-workflows="$APPLE_ROOT/../.github/workflows"
 if grep -n 'git diff --exit-code -- apple/made.xcodeproj' "$workflows"/*.yml; then
   fail "a workflow verifies apple/made.xcodeproj with git diff, which ignores new files"
 fi

@@ -2,19 +2,6 @@ import CryptoKit
 import Darwin
 import Foundation
 
-/// Runs Pilot's own helper commands on one Drone.
-struct DroneShell: Sendable {
-    let endpoint: DronePipe.Endpoint
-
-    func output(_ script: String, input: Data = Data(), limit: Int = 65_536, timeout: Duration = .seconds(60)) async throws -> Data {
-        try await DronePipe.output(of: script, input: input, limit: limit, timeout: timeout, endpoint: endpoint)
-    }
-
-    func text(_ script: String, timeout: Duration = .seconds(60)) async throws -> String {
-        String(decoding: try await output(script, timeout: timeout), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-}
-
 /// Keeps a Git project on this Mac and a copy of it on a Drone the same.
 ///
 /// `push` makes the copy match this Mac. `pull` merges what changed there into
@@ -211,6 +198,11 @@ actor DroneProjectSync {
         return unreported
     }
 
+    func prepareDependencies() async throws -> DroneProjectSetup.Environment {
+        guard DroneProjectSetup.needsSetup(at: root, relative: subfolder) else { return .init() }
+        return try await DroneProjectSetup.prepare(shell: shell, folder: folder, relative: subfolder)
+    }
+
     /// Runs bounded idle `git maintenance run --auto` / `git gc --auto` on the Drone copy.
     func runMaintenance() async {
         _ = try? await shell.text(Script.maintenance(folder: folder), timeout: .seconds(60))
@@ -388,8 +380,8 @@ actor DroneProjectSync {
     /// Merges the copy's changes into this Mac's files.
     /// When `remoteGeneration` matches the last clean remote generation (e.g. from `exec.v1`
     /// exit notification), skips remote `Script.snapshot` and local git completely.
-    func pull(remoteGeneration: UInt64? = nil) async throws -> Changes {
-        if let baseline = cleanBaseline {
+    func pull(remoteGeneration: UInt64? = nil, requireSyncedWorkspace: Bool = false) async throws -> Changes {
+        if !requireSyncedWorkspace, let baseline = cleanBaseline {
             if let remoteGeneration, remoteGeneration == baseline.remoteGeneration {
                 return Changes()
             }
@@ -401,6 +393,9 @@ actor DroneProjectSync {
             }
         }
         let pulled = try await pullChanges()
+        if requireSyncedWorkspace, pulled.synced == nil {
+            throw Failure.copyFailed("The Drone workspace is missing or its synchronization record has changed.")
+        }
         if pulled.hasNewFiles {
             cleanBaseline = nil
         } else if let synced = pulled.synced, var baseline = cleanBaseline, baseline.syncedCommit == synced.commit,
@@ -474,9 +469,29 @@ actor DroneProjectSync {
         }
     }
 
+    /// Multiple Drones may return edits to one checkout together. Serialize the
+    /// local snapshot, merge and apply sequence while transfers stay parallel.
+    private actor MergeQueue {
+        private var waiters: [String: [CheckedContinuation<Void, Never>]] = [:]
+
+        func acquire(_ root: String) async {
+            if waiters[root] == nil { waiters[root] = []; return }
+            await withCheckedContinuation { waiters[root, default: []].append($0) }
+        }
+
+        func release(_ root: String) {
+            if waiters[root]?.isEmpty == false { waiters[root]?.removeFirst().resume() } else { waiters[root] = nil }
+        }
+    }
+
+    private static let merges = MergeQueue()
+
     private func merge(_ drone: String, base: Snapshot) async throws -> Changes {
-        // Files saved here between the snapshot and apply make apply refuse,
-        // so take a new snapshot and try again.
+        await Self.merges.acquire(root.path)
+        defer { Task { await Self.merges.release(root.path) } }
+        try Task.checkCancellation()
+        // Files saved here between the snapshot and the patch make the patch
+        // refuse as a whole, so take a new snapshot and try again.
         for attempt in 1... {
             let files = try await takeFiles()
             // Skip creating a new loose commit when local files are unchanged since base.

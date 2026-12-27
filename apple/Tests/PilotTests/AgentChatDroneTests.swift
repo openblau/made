@@ -337,6 +337,7 @@ private final class World {
     func send(_ text: String) async throws {
         let previousReply = session.transcript.items.last { if case .assistant = $0.content { true } else { false } }?.id
         session.draft = text
+        try await wait("composer ready") { session.canSend }
         session.send()
         try await wait(text) {
             guard session.phase == .ready,

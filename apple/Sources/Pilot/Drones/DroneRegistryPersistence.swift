@@ -102,6 +102,18 @@ extension DroneStore {
         Self.autoPairCommand(token: try fleetEnrollmentToken())
     }
 
+    /// Include this build's installer so its options also work before the
+    /// updated script is published. The shell never expands the here-document.
+    func agentSetupCommand() throws -> String {
+        guard let url = Bundle.main.url(forResource: "install-drone", withExtension: "sh") else {
+            throw CocoaError(.fileNoSuchFile)
+        }
+        let installer = try String(contentsOf: url, encoding: .utf8)
+        let token = DroneShellCommand.quoted(try fleetEnrollmentToken())
+        return "sh -s -- --yes --pilot-agents --enroll " + token + " <<'PILOT_DRONE_INSTALLER'\n"
+            + installer + "\nPILOT_DRONE_INSTALLER\n"
+    }
+
     func fleetEnrollmentToken() throws -> String {
         let token = try transport.fleetEnrollmentToken()
         applyDiscoveredCandidates(discovery.candidates)
