@@ -35,6 +35,7 @@ let package = Package(
                 "DroneMachineState.swift",
                 "DroneTargetResolution.swift",
                 "DroneTrustedControllers.swift",
+                "PinnedPeerPublicKey.swift",
             ],
             sources: [
                 "DroneBootstrapManifest.swift",

@@ -12,6 +12,14 @@ extension DroneLANTransport {
 
     static let receiveBatchBytes = 262_144
 
+    func failureStageForCurrentPhase(_ state: ConnectionState, error: NWError) -> DroneConnectStage? {
+        switch state.phase {
+        case .connecting: Self.connectStage(for: error, current: state.connectStage)
+        case .ready: nil
+        default: .noiseHandshake
+        }
+    }
+
     enum Phase {
         case connecting
         case awaitingControllerPairing(
@@ -73,6 +81,7 @@ extension DroneLANTransport {
         let offeredHello: DroneHello
         var handshakeDeadline: DispatchWorkItem?
         var requestedApproval = false
+        var receivedCompactPSK = false
         var handledPairingAnnouncement = false
         var heartbeat: DispatchSourceTimer?
         var supportsResume = false
@@ -435,8 +444,9 @@ extension DroneLANTransport.ConnectionState {
 }
 
 extension DroneLANTransport {
-    func updatePolicyMetadata(managedBy: [String], digest: String) {
+    func updatePolicyMetadata(managedBy: [String], digest: String, requirePostQuantum: Bool = false) {
         queue.async { [weak self] in
+            self?.requiresPostQuantum = requirePostQuantum
             self?.advertisedHello.managedBy = Array(managedBy.prefix(4))
             self?.advertisedHello.policyDigest = digest
         }

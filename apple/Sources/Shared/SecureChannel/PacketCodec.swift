@@ -58,6 +58,28 @@ enum PacketCodec {
         withUnsafeBytes(of: &be) { data.append(contentsOf: $0) }
     }
 
+    struct PhaseHeader {
+        let phase: UInt8
+        let update: Bool
+        let counter: UInt64
+
+        static func parse(_ packet: Data) throws -> Self {
+            guard packet.count >= headerLength + tagLength else { throw CodecError.shortPacket }
+            return try packet.withUnsafeBytes { raw in
+                guard raw[0] == 2 else { throw CodecError.badVersion(raw[0]) }
+                let kind = raw[1] & 0x7f
+                guard kind == PacketType.reliableControl.rawValue || kind == 5 else { throw CodecError.unknownType(kind) }
+                return Self(phase: raw[1] >> 7, update: kind == 5, counter: UInt64(bigEndian: raw.loadUnaligned(fromByteOffset: 2, as: UInt64.self)))
+            }
+        }
+
+        func append(to data: inout Data) {
+            data.append(2)
+            data.append((phase << 7) | (update ? 5 : PacketType.reliableControl.rawValue))
+            withUnsafeBytes(of: counter.bigEndian) { data.append(contentsOf: $0) }
+        }
+    }
+
     // MARK: - Nonce
 
     /// `nonce = baseNonce XOR counter`. The 8-byte big-endian counter is XORed
@@ -81,10 +103,14 @@ enum PacketCodec {
         counter: UInt64,
         plaintext: Data,
         key: SymmetricKey,
-        baseNonce: BaseNonce
+        baseNonce: BaseNonce,
+        phaseHeader: PhaseHeader? = nil
     ) throws -> Data {
         var packet = Data(capacity: headerLength + plaintext.count + tagLength)
-        appendHeader(type: type, counter: counter, to: &packet)
+        if let phaseHeader {
+            guard phaseHeader.counter == counter, phaseHeader.phase <= 1, type == .reliableControl else { throw CodecError.openFailed }
+            phaseHeader.append(to: &packet)
+        } else { appendHeader(type: type, counter: counter, to: &packet) }
         let aeadNonce = try makeNonce(baseNonce: baseNonce, counter: counter)
         let box = try ChaChaPoly.seal(
             plaintext,
