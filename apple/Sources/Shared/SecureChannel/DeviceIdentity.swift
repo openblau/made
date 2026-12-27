@@ -184,19 +184,14 @@ enum DeviceIdentity {
     /// Normalize a stored pin: `nil` unless it trims to a valid X25519 key.
     static func pairedPeerPublicKey(_ stored: String?) -> String? {
         guard let trimmed = stored?.trimmingCharacters(in: .whitespacesAndNewlines),
-              parsePeerPublicKey(trimmed) != nil else { return nil }
-        return trimmed
+              let key = parsePeerPublicKey(trimmed) else { return nil }
+        return key.rawRepresentation.base64EncodedString()
     }
 
     /// Parse a peer's shared base64 public key back into a CryptoKit key, or
     /// `nil` if the string isn't a valid 32-byte X25519 key.
     static func parsePeerPublicKey(_ base64: String) -> Curve25519.KeyAgreement.PublicKey? {
-        let trimmed = base64.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let data = Data(base64Encoded: trimmed),
-              data.count == NoiseIK.keyLength,
-              let key = try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: data)
-        else { return nil }
-        return key
+        PinnedPeerPublicKey.x25519(base64.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
     // MARK: - Keychain

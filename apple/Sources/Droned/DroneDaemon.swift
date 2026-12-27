@@ -385,6 +385,9 @@ final class DroneDaemon {
                 if let workerService {
                     status.approvals = await workerService.approvalSummaries()
                     status.listeningPort = await workerService.listeningPort
+                    if request.command == "status" || request.command == "controllers" {
+                        status.controllerTransports = await workerService.activeTransportSummaries()
+                    }
                     if request.command == "controllers" {
                         status.controllers = await workerService.connectedControllerIDs()
                         status.pairingProgress = await workerService.pairingProgress()

@@ -30,6 +30,7 @@ done
 SOURCES=(
   "$APPLE_ROOT/Sources/Shared/SecureChannel/CryptoCore.swift"
   "$APPLE_ROOT/Sources/Shared/SecureChannel/SecurePairingStore.swift"
+  "$APPLE_ROOT/Sources/DroneSupport/PinnedPeerPublicKey.swift"
   "$APPLE_ROOT/Sources/Shared/SecureChannel/DeviceIdentity.swift"
   "$APPLE_ROOT/Sources/Shared/SecureChannel/NoiseIKHandshake.swift"
   "$APPLE_ROOT/Sources/Shared/SecureChannel/PacketCodec.swift"
