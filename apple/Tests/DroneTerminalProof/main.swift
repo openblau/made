@@ -167,6 +167,7 @@ enum DroneTerminalProof {
             workspace: workspace
         )
         try await provePreBufferOutputTapAndVTResync(root: root, workspaceID: workspaceID, workspace: workspace)
+        try await provePixelGeometryNoOpResizeAndOneRTTRecovery(root: root, workspaceID: workspaceID, workspace: workspace)
         try await proveLegacyTmuxFallbackAndHardening(root: root, workspaceID: workspaceID, workspace: workspace)
         try verifyQuarantinedCatalog(root: root, workspaceID: workspaceID, workspace: workspace)
         try await proveIdempotencyAllowanceIsPerPairing(root: root, workspaceID: workspaceID, workspace: workspace)
@@ -386,6 +387,174 @@ enum DroneTerminalProof {
                "VT resync snapshot missed alt-screen/content/DEC modes")
         try await engine.close(created.sessionID, pairingID: pairingID, connectionID: conn)
         await engine.shutdown()
+    }
+
+    private static func provePixelGeometryNoOpResizeAndOneRTTRecovery(
+        root: URL,
+        workspaceID: UUID,
+        workspace: URL
+    ) async throws {
+        // 1. Initial (columns, rows, xpixel, ypixel) propagation + strict no-op resize suppression.
+        let engine = try DroneTerminalEngine(
+            workspaces: [workspaceID: workspace],
+            stateDirectory: root.appendingPathComponent("rex10-geometry-state", isDirectory: true),
+            backendMode: .rawPTY,
+            tmuxExecutable: nil
+        )
+        let pairingID = UUID()
+        let connA = UUID()
+        let initialBody = DroneCreateBody(
+            workspaceID: workspaceID,
+            environment: ["HOME": root.path],
+            columns: 112,
+            rows: 34,
+            xpixel: 896,
+            ypixel: 544
+        )
+        let created = try await engine.create(
+            initialBody,
+            pairingID: pairingID,
+            idempotencyKey: "rex10-geometry-0001"
+        )
+        let attachResult = try await engine.attachWithResult(
+            created.sessionID,
+            pairingID: pairingID,
+            connectionID: connA,
+            after: .zero,
+            dimensions: DroneResizeBody(columns: 112, rows: 34, xpixel: 896, ypixel: 544),
+            resyncIfGapped: true
+        )
+        let firstAttached = attachResult.attachedBody
+        expect(!firstAttached.didResync && firstAttached.droppedBytes == 0, "fresh attach unexpectedly resynced")
+        expect(
+            firstAttached.columns == 112 && firstAttached.rows == 34
+                && firstAttached.xpixel == 896 && firstAttached.ypixel == 544,
+            "attachWithResult lost initial pixel geometry: \(firstAttached)"
+        )
+
+        let initialDiag = try await engine.geometryDiagnostics(for: created.sessionID, pairingID: pairingID)
+        expect(initialDiag.appliedResizes == 0, "matching attach size should emit 0 resizes, got \(initialDiag.appliedResizes)")
+        expect(initialDiag.ownerConnectionID == connA, "geometry owner connection not recorded")
+
+        // Verify the live PTY actually opened at 34x112 without any resize RPC.
+        try await engine.input(
+            Data("stty size\n".utf8),
+            sessionID: created.sessionID,
+            pairingID: pairingID,
+            connectionID: connA
+        )
+        _ = try await output(
+            containing: "34 112",
+            sessionID: created.sessionID,
+            pairingID: pairingID,
+            connectionID: connA,
+            engine: engine
+        )
+
+        // Identical cell+pixel resize is strictly suppressed (zero SIGWINCH / TIOCSWINSZ).
+        try await engine.resize(
+            columns: 112,
+            rows: 34,
+            xpixel: 896,
+            ypixel: 544,
+            sessionID: created.sessionID,
+            pairingID: pairingID,
+            connectionID: connA
+        )
+        let afterNoOp = try await engine.geometryDiagnostics(for: created.sessionID, pairingID: pairingID)
+        expect(afterNoOp.appliedResizes == 0, "no-op resize incremented appliedResizes")
+
+        // Pixel-only change applies once; repeating it is suppressed.
+        try await engine.resize(
+            columns: 112,
+            rows: 34,
+            xpixel: 904,
+            ypixel: 544,
+            sessionID: created.sessionID,
+            pairingID: pairingID,
+            connectionID: connA
+        )
+        try await engine.resize(
+            columns: 112,
+            rows: 34,
+            xpixel: 904,
+            ypixel: 544,
+            sessionID: created.sessionID,
+            pairingID: pairingID,
+            connectionID: connA
+        )
+        let afterPixel = try await engine.geometryDiagnostics(for: created.sessionID, pairingID: pairingID)
+        expect(
+            afterPixel.appliedResizes == 1 && afterPixel.dimensions.xpixel == 904 && afterPixel.dimensions.ypixel == 544,
+            "pixel resize did not apply once and suppress duplicate: \(afterPixel)"
+        )
+        try await engine.close(created.sessionID, pairingID: pairingID, connectionID: connA)
+        await engine.shutdown()
+
+        // 2. 1-RTT resyncIfGapped recovery with VT mode/screen restoration & scrubbed secrets.
+        var smallConfig = DroneTerminalConfiguration()
+        smallConfig.maximumScrollbackBytes = 4_096
+        let secret = "sk-rex10-resync-secret-554433"
+        let resyncEngine = try DroneTerminalEngine(
+            workspaces: [workspaceID: workspace],
+            stateDirectory: root.appendingPathComponent("rex10-resync-state", isDirectory: true),
+            backendMode: .rawPTY,
+            tmuxExecutable: nil,
+            configuration: smallConfig,
+            outputTapFactory: { _ in SecretMaskingProofTap(secret: secret) }
+        )
+        let simulated = try await resyncEngine.createSimulatedSession(workspaceID: workspaceID, pairingID: pairingID)
+        // Overflow the 4 KiB scrollback buffer so cursor (0, 0) hits outputGap.
+        let filler = Data(repeating: 0x58, count: 6_000)
+        try await resyncEngine.ingestPreBufferOutput(filler, sessionID: simulated.sessionID, pairingID: pairingID)
+        let vtState = "\u{1B}[?1049h\u{1B}[?2004hRESYNC_OK SECRET=\(secret)\r\n"
+        try await resyncEngine.ingestPreBufferOutput(
+            Data(vtState.utf8),
+            sessionID: simulated.sessionID,
+            pairingID: pairingID
+        )
+
+        // Legacy resyncIfGapped: false still throws .outputGap.
+        let connB = UUID()
+        do {
+            _ = try await resyncEngine.attachWithResult(
+                simulated.sessionID,
+                pairingID: pairingID,
+                connectionID: connB,
+                after: .zero,
+                resyncIfGapped: false
+            )
+            throw ProofError.failed("resyncIfGapped=false did not throw outputGap")
+        } catch DroneTerminalError.outputGap {}
+
+        // 1-RTT resyncIfGapped: true recovers directly and queues bounded VT restoration snapshot.
+        let recoveredResult = try await resyncEngine.attachWithResult(
+            simulated.sessionID,
+            pairingID: pairingID,
+            connectionID: connB,
+            after: .zero,
+            dimensions: DroneResizeBody(columns: 120, rows: 36, xpixel: 960, ypixel: 576),
+            resyncIfGapped: true
+        )
+        let recovered = recoveredResult.attachedBody
+        expect(recovered.didResync && recovered.droppedBytes > 0, "1-RTT resyncIfGapped did not report resync/droppedBytes")
+        expect(recovered.columns == 120 && recovered.rows == 36, "1-RTT attach did not apply requested dimensions")
+        let page = try await resyncEngine.readOutput(
+            simulated.sessionID,
+            pairingID: pairingID,
+            connectionID: connB,
+            maximumChunks: 16
+        )
+        let totalSnapshotBytes = page.chunks.reduce(0) { $0 + $1.data.count }
+        let snapshotText = String(decoding: page.chunks.reduce(into: Data()) { $0.append($1.data) }, as: UTF8.self)
+        expect(totalSnapshotBytes <= smallConfig.maximumScrollbackBytes, "resync snapshot exceeded maxScrollbackBytes")
+        expect(
+            snapshotText.contains("\u{1B}[?1049h") && snapshotText.contains("RESYNC_OK") && snapshotText.contains("\u{1B}[?2004h"),
+            "1-RTT resync snapshot missed VT state/content"
+        )
+        expect(!snapshotText.contains(secret), "1-RTT resync snapshot leaked scrubbed secret")
+        try await resyncEngine.close(simulated.sessionID, pairingID: pairingID, connectionID: connB)
+        await resyncEngine.shutdown()
     }
 
     private static func proveLegacyTmuxFallbackAndHardening(
@@ -844,5 +1013,19 @@ private final class ProofOSC7501Tap: DronePTYOutputTap, @unchecked Sendable {
         var stripped = text
         stripped.removeSubrange(start.lowerBound ... bel)
         return Data(stripped.utf8)
+    }
+}
+
+private final class SecretMaskingProofTap: DronePTYOutputTap, @unchecked Sendable {
+    private let secret: String
+
+    init(secret: String) {
+        self.secret = secret
+    }
+
+    func processOutput(_ data: Data, sessionID _: DroneSessionID) -> Data {
+        let text = String(decoding: data, as: UTF8.self)
+        guard text.contains(secret) else { return data }
+        return Data(text.replacingOccurrences(of: secret, with: "[REDACTED]").utf8)
     }
 }

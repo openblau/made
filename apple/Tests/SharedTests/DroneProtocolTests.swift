@@ -576,6 +576,319 @@ final class DroneProtocolTests: XCTestCase {
         }
     }
 
+    func testTerminalCompressV1NegotiationRatioBypassAndFailClosedBounds() throws {
+        XCTAssertTrue(DroneProtocol.supportedCapabilities.contains(DroneProtocol.terminalCompressV1Capability))
+
+        let workerKey = Curve25519.KeyAgreement.PrivateKey()
+        let controllerKey = Curve25519.KeyAgreement.PrivateKey()
+        let fullCaps = [
+            DroneProtocol.terminalV1Capability,
+            DroneProtocol.terminalV2Capability,
+            DroneProtocol.binaryCapability,
+            DroneProtocol.terminalCompressV1Capability,
+        ]
+        let started = try DroneHandshake.start(
+            localKey: controllerKey,
+            pinnedWorkerKey: workerKey.publicKey,
+            hello: DroneHello(capabilities: fullCaps)
+        )
+        let accepted = try DroneHandshake.accept(
+            localKey: workerKey,
+            pinnedControllerKey: controllerKey.publicKey,
+            message: started.message,
+            hello: DroneHello(capabilities: fullCaps)
+        )
+        let completed = try started.receive(accepted.response)
+        XCTAssertTrue(completed.peerHello.capabilities.contains(DroneProtocol.terminalCompressV1Capability))
+
+        var workerChannel = accepted.channel
+        var controllerChannel = completed.channel
+
+        // Repetitive build/test/ANSI output burst achieves >=60% wire-byte reduction
+        // while preserving exact uncompressed cursor coordinates.
+        let session = DroneSessionID()
+        let ansiBurst = Data(
+            String(
+                repeating: "\u{1B}[32m[PASS]\u{1B}[0m Compiling Pilot/TerminalSession.swift (0.12s)\r\n",
+                count: 256
+            ).utf8
+        )
+        let burstEnvelope = DroneEnvelope(
+            kind: .output,
+            sessionID: session,
+            body: .output(DroneOutputBody(
+                sequence: 7,
+                offset: 12_345,
+                data: ansiBurst,
+                isFinal: false
+            ))
+        )
+        let compressedWire = try DroneProtocolCodec.encodeNegotiated(
+            burstEnvelope,
+            allowBinary: true,
+            allowCompression: true
+        )
+        let rawWire = try DroneProtocolCodec.encodeNegotiated(
+            burstEnvelope,
+            allowBinary: true,
+            allowCompression: false
+        )
+        XCTAssertNotEqual(compressedWire[3], DroneOutputCompression.raw.rawValue)
+        XCTAssertLessThanOrEqual(
+            compressedWire.count * 100,
+            rawWire.count * 40,
+            "Expected >=60% wire-byte reduction, got \(compressedWire.count) vs \(rawWire.count)"
+        )
+        let sealedBurst = try workerChannel.seal(burstEnvelope)
+        let openedBurst = try controllerChannel.open(sealedBurst)
+        XCTAssertEqual(openedBurst, burstEnvelope)
+        if case .output(let decodedBody) = openedBurst.body {
+            XCTAssertEqual(decodedBody.sequence, 7)
+            XCTAssertEqual(decodedBody.offset, 12_345)
+            XCTAssertEqual(decodedBody.data.count, ansiBurst.count)
+        } else {
+            XCTFail("Expected .output body")
+        }
+
+        // Bypass <256 B keystroke echoes and incompressible random payloads.
+        let tinyEcho = DroneEnvelope(
+            kind: .output,
+            sessionID: session,
+            body: .output(DroneOutputBody(sequence: 8, offset: 99, data: Data("a".utf8), isFinal: false))
+        )
+        let tinyWire = try DroneProtocolCodec.encodeNegotiated(tinyEcho, allowBinary: true, allowCompression: true)
+        XCTAssertEqual(tinyWire[3], DroneOutputCompression.raw.rawValue)
+        XCTAssertEqual(
+            try DroneProtocolCodec.decodeNegotiated(tinyWire, allowBinary: true, allowCompression: true),
+            tinyEcho
+        )
+
+        var generator = DeterministicPRNG(seed: 0xDEAD_BEEF_CAFE_BABE)
+        var randomBytes = Data(capacity: 2_048)
+        for _ in 0 ..< 256 {
+            var next = generator.next()
+            withUnsafeBytes(of: &next) { randomBytes.append(contentsOf: $0) }
+        }
+        let randomEnvelope = DroneEnvelope(
+            kind: .output,
+            sessionID: session,
+            body: .output(DroneOutputBody(sequence: 9, offset: 100, data: randomBytes, isFinal: false))
+        )
+        let randomWire = try DroneProtocolCodec.encodeNegotiated(
+            randomEnvelope,
+            allowBinary: true,
+            allowCompression: true
+        )
+        XCTAssertEqual(randomWire[3], DroneOutputCompression.raw.rawValue)
+        XCTAssertEqual(
+            try DroneProtocolCodec.decodeNegotiated(randomWire, allowBinary: true, allowCompression: true),
+            randomEnvelope
+        )
+
+        // Direct LZ4 and ZLIB algorithm roundtrips.
+        for algo in [DroneOutputCompression.lz4, .zlib] {
+            let compressed = try XCTUnwrap(DroneTerminalOutputCodec.compress(ansiBurst, algorithm: algo))
+            let decompressed = try DroneTerminalOutputCodec.decompressBounded(
+                compressed,
+                expectedLength: ansiBurst.count,
+                algorithm: algo
+            )
+            XCTAssertEqual(decompressed, ansiBurst)
+        }
+
+        // Legacy peer without terminal.compress.v1 negotiates uncompressed binary framing
+        // and rejects any compressed frame (b3 != 0) fail-closed.
+        let legacyCaps = [DroneProtocol.terminalV1Capability, DroneProtocol.binaryCapability]
+        let legacyStart = try DroneHandshake.start(
+            localKey: controllerKey,
+            pinnedWorkerKey: workerKey.publicKey,
+            hello: DroneHello(capabilities: legacyCaps)
+        )
+        let legacyAccept = try DroneHandshake.accept(
+            localKey: workerKey,
+            pinnedControllerKey: controllerKey.publicKey,
+            message: legacyStart.message,
+            hello: DroneHello(capabilities: fullCaps)
+        )
+        let legacyDone = try legacyStart.receive(legacyAccept.response)
+        XCTAssertFalse(legacyDone.peerHello.capabilities.contains(DroneProtocol.terminalCompressV1Capability))
+        var legacyWorker = legacyAccept.channel
+        var legacyController = legacyDone.channel
+        XCTAssertEqual(try legacyController.open(try legacyWorker.seal(burstEnvelope)), burstEnvelope)
+        XCTAssertThrowsError(
+            try DroneProtocolCodec.decodeNegotiated(compressedWire, allowBinary: true, allowCompression: false)
+        )
+
+        // Unknown compression algorithm flag fails closed.
+        var badAlgo = compressedWire
+        badAlgo[3] = 0x03
+        XCTAssertThrowsError(
+            try DroneProtocolCodec.decodeNegotiated(badAlgo, allowBinary: true, allowCompression: true)
+        )
+
+        // Zero declared uncompressed length fails closed.
+        var zeroDeclared = compressedWire
+        let lengthOffset = 36
+        zeroDeclared[lengthOffset] = 0
+        zeroDeclared[lengthOffset + 1] = 0
+        zeroDeclared[lengthOffset + 2] = 0
+        zeroDeclared[lengthOffset + 3] = 0
+        XCTAssertThrowsError(
+            try DroneProtocolCodec.decodeNegotiated(zeroDeclared, allowBinary: true, allowCompression: true)
+        )
+
+        // Over-budget declared uncompressed length (> DroneLimits.maxOutputChunkBytes)
+        // fails closed BEFORE buffer allocation even on a tiny wire frame.
+        var bombHeader = compressedWire.prefix(lengthOffset + 4)
+        let overMax = UInt32(DroneLimits.maxOutputChunkBytes + 1).bigEndian
+        withUnsafeBytes(of: overMax) { bytes in
+            bombHeader.replaceSubrange(lengthOffset ..< (lengthOffset + 4), with: bytes)
+        }
+        bombHeader.append(contentsOf: [0x01, 0x02, 0x03, 0x04])
+        XCTAssertThrowsError(
+            try DroneProtocolCodec.decodeNegotiated(Data(bombHeader), allowBinary: true, allowCompression: true)
+        )
+
+        // Truncated stream and trailing garbage both fail closed.
+        XCTAssertThrowsError(
+            try DroneProtocolCodec.decodeNegotiated(
+                Data(compressedWire.dropLast(4)),
+                allowBinary: true,
+                allowCompression: true
+            )
+        )
+        var trailingGarbage = compressedWire
+        trailingGarbage.append(contentsOf: [0xAA, 0xBB])
+        XCTAssertThrowsError(
+            try DroneProtocolCodec.decodeNegotiated(trailingGarbage, allowBinary: true, allowCompression: true)
+        )
+
+        // Ratio bomb: payload actually expands to 4,096 bytes while header claims 512 bytes.
+        let real4K = Data(repeating: 0x41, count: 4_096)
+        let lz4Of4K = try XCTUnwrap(DroneTerminalOutputCodec.compress(real4K, algorithm: .lz4))
+        XCTAssertThrowsError(
+            try DroneTerminalOutputCodec.decompressBounded(lz4Of4K, expectedLength: 512, algorithm: .lz4)
+        )
+        let zlibOf4K = try XCTUnwrap(DroneTerminalOutputCodec.compress(real4K, algorithm: .zlib))
+        XCTAssertThrowsError(
+            try DroneTerminalOutputCodec.decompressBounded(zlibOf4K, expectedLength: 512, algorithm: .zlib)
+        )
+    }
+
+    func testCreateAttachResizePixelDimensionsAndAttachedBodyValidation() throws {
+        let workspaceID = UUID()
+        let sessionID = DroneSessionID()
+
+        let create = DroneEnvelope(
+            kind: .create,
+            requestID: UUID(),
+            idempotencyKey: "pixel-create-0001",
+            body: .create(DroneCreateBody(
+                workspaceID: workspaceID,
+                environment: ["TERM": "xterm-256color"],
+                columns: 120,
+                rows: 40,
+                xpixel: 1_920,
+                ypixel: 1_280
+            ))
+        )
+        XCTAssertEqual(try DroneProtocolCodec.decode(DroneProtocolCodec.encode(create)), create)
+
+        let maxPixelCreate = DroneEnvelope(
+            kind: .create,
+            requestID: UUID(),
+            idempotencyKey: "pixel-create-0002",
+            body: .create(DroneCreateBody(
+                workspaceID: workspaceID,
+                environment: [:],
+                columns: 120,
+                rows: 40,
+                xpixel: DroneLimits.maxTerminalPixelDimension,
+                ypixel: DroneLimits.maxTerminalPixelDimension
+            ))
+        )
+        XCTAssertNoThrow(try DroneProtocolCodec.encode(maxPixelCreate))
+
+        let overPixelCreate = DroneEnvelope(
+            kind: .create,
+            requestID: UUID(),
+            idempotencyKey: "pixel-create-0003",
+            body: .create(DroneCreateBody(
+                workspaceID: workspaceID,
+                environment: [:],
+                columns: 120,
+                rows: 40,
+                xpixel: DroneLimits.maxTerminalPixelDimension + 1,
+                ypixel: 800
+            ))
+        )
+        XCTAssertThrowsError(try DroneProtocolCodec.encode(overPixelCreate))
+
+        let attach = DroneEnvelope(
+            kind: .attach,
+            requestID: UUID(),
+            sessionID: sessionID,
+            body: .attach(DroneAttachBody(
+                afterSequence: 5,
+                afterOffset: 2_048,
+                columns: 132,
+                rows: 43,
+                xpixel: 2_112,
+                ypixel: 1_376,
+                resyncIfGapped: true
+            ))
+        )
+        XCTAssertEqual(try DroneProtocolCodec.decode(DroneProtocolCodec.encode(attach)), attach)
+
+        let resize = DroneEnvelope(
+            kind: .resize,
+            requestID: UUID(),
+            sessionID: sessionID,
+            body: .resize(DroneResizeBody(columns: 132, rows: 43, xpixel: 2_112, ypixel: 1_376))
+        )
+        XCTAssertEqual(try DroneProtocolCodec.decode(DroneProtocolCodec.encode(resize)), resize)
+
+        let attachedV2 = DroneEnvelope(
+            kind: .attached,
+            requestID: UUID(),
+            sessionID: sessionID,
+            body: .attached(DroneAttachedBody(
+                cursor: DroneAttachedBody.Cursor(sequence: 40, offset: 8_192),
+                didResync: true,
+                droppedBytes: 4_096,
+                columns: 132,
+                rows: 43,
+                xpixel: 2_112,
+                ypixel: 1_376
+            ))
+        )
+        XCTAssertEqual(try DroneProtocolCodec.decode(DroneProtocolCodec.encode(attachedV2)), attachedV2)
+
+        // Legacy v1 empty `.attached` response remains backward-compatible.
+        let legacyAttached = DroneEnvelope(
+            kind: .attached,
+            requestID: UUID(),
+            sessionID: sessionID,
+            body: .empty(DroneEmptyBody())
+        )
+        XCTAssertEqual(try DroneProtocolCodec.decode(DroneProtocolCodec.encode(legacyAttached)), legacyAttached)
+
+        // Inconsistent DroneAttachedBody (`didResync == false` with `droppedBytes > 0`) is rejected.
+        let invalidAttached = DroneEnvelope(
+            kind: .attached,
+            requestID: UUID(),
+            sessionID: sessionID,
+            body: .attached(DroneAttachedBody(
+                cursor: DroneAttachedBody.Cursor(sequence: 1, offset: 10),
+                didResync: false,
+                droppedBytes: 512,
+                columns: 80,
+                rows: 24
+            ))
+        )
+        XCTAssertThrowsError(try DroneProtocolCodec.encode(invalidAttached))
+    }
+
     private func makeCreate(idempotencyKey: String) -> DroneEnvelope {
         DroneEnvelope(
             kind: .create,
@@ -597,5 +910,18 @@ final class DroneProtocolTests: XCTestCase {
             sessionID: DroneSessionID(),
             idempotencyKey: request.idempotencyKey
         )
+    }
+}
+
+private struct DeterministicPRNG {
+    private var state: UInt64
+
+    init(seed: UInt64) {
+        self.state = seed
+    }
+
+    mutating func next() -> UInt64 {
+        state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+        return state ^ (state >> 29)
     }
 }

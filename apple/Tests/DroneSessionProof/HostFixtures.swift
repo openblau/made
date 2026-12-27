@@ -32,6 +32,7 @@ final class GhosttyMetalView {
     static func view(for paneID: UUID) -> GhosttyMetalView? { nil }
     func pasteText(_ text: String) {}
     func sendEnter() {}
+    func readVisibleViewportText() -> String? { nil }
 }
 
 enum TerminalProcessActivity: Sendable { case idle, running }

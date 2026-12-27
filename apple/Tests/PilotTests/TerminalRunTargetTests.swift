@@ -379,8 +379,8 @@ struct TerminalRunTargetTests {
         let provider = TerminalSessionProvider { _ in client }
         let pane = Pane(kind: .terminal, terminalDestination: .drone(droneID: client.droneID, name: "mini"))
         var surfaceView: GhosttyMetalView?
-        let controller = DroneTerminalViewController(pane: pane, provider: provider, makeSurface: { command in
-            surfaceView = GhosttyMetalView(app: app, pane: pane, remoteCommand: command)
+        let controller = DroneTerminalViewController(pane: pane, provider: provider, makeSurface: { launch in
+            surfaceView = GhosttyMetalView(app: app, pane: pane, remoteLaunch: launch)
             return surfaceView
         })
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 420), styleMask: [.titled],
@@ -437,7 +437,7 @@ struct TerminalRunTargetTests {
         let command = DroneStore.autoPairCommand(token: "secret-token")
         let controller = DroneTerminalViewController(pane: pane, provider: provider, setupCommand: { command },
                                                      accessRetryInterval: .milliseconds(200), makeSurface: {
-            surfaceView = GhosttyMetalView(app: app, pane: pane, remoteCommand: $0)
+            surfaceView = GhosttyMetalView(app: app, pane: pane, remoteLaunch: $0)
             return surfaceView
         })
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 420), styleMask: [.titled],

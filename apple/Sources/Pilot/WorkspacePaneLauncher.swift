@@ -25,6 +25,7 @@ enum PaneOpeningChoices {
 }
 
 extension Workspace {
+    @MainActor
     @discardableResult
     func addBrowserPane(engine: BrowserEngine = .webKit, side: Side) -> Pane {
         addPane(kind: .browser, side: side, browserEngine: engine)

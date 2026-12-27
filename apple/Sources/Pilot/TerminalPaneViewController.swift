@@ -3,13 +3,14 @@ import AppKit
 /// Presentation ownership is separate from the pane's persistent terminal
 /// session. Detaching this controller never closes tmux or a Drone session.
 @MainActor
-final class TerminalPaneViewController: NSViewController, PilotPanePresenting, PilotPaneClosing, PilotPaneInputFocusing {
+final class TerminalPaneViewController: NSViewController, PilotPanePresenting, PilotPaneStreamWindowControlling, PilotPaneClosing, PilotPaneInputFocusing {
     let pane: Pane
     var onSelect: (() -> Void)?
     private var terminalView: GhosttyMetalView?
     private var droneController: DroneTerminalViewController?
     private var active = false
     private var selected = false
+    private var streamWindowTier: TerminalPresentationTier = .dormant
     private var closed = false
     private let paneID: UUID
     private var installedOwnership: TerminalDestinationOwnership?
@@ -28,7 +29,7 @@ final class TerminalPaneViewController: NSViewController, PilotPanePresenting, P
         installDestination()
         // The Run On menu moves a live pane between this Mac and Drones.
         destinationObserver = NotificationCenter.default.addObserver(
-            forName: .terminalDestinationDidChange, object: nil, queue: nil
+            forName: .terminalDestinationDidChange, object: nil, queue: .main
         ) { [weak self] note in
             let paneID = note.object as? UUID
             MainActor.assumeIsolated {
@@ -58,12 +59,13 @@ final class TerminalPaneViewController: NSViewController, PilotPanePresenting, P
         runtime.userZoomFactor = PilotUIZoomController.shared.factor
         if destination.kind == .drone, destination.isValid {
             let pane = pane
-            let controller = DroneTerminalViewController(pane: pane, makeSurface: { command in
+            let controller = DroneTerminalViewController(pane: pane, makeSurface: { launchSpec in
                 guard let app = runtime.app else { return nil }
-                let terminal = GhosttyMetalView(app: app, pane: pane, remoteCommand: command)
+                let terminal = GhosttyMetalView(app: app, pane: pane, remoteLaunch: launchSpec)
                 return terminal.surface == nil ? nil : terminal
             })
             controller.onSelect = { [weak self] in self?.onSelect?() }
+            controller.setStreamWindowTier(streamWindowTier)
             droneController = controller
             addChild(controller)
             install(controller.view)
@@ -114,6 +116,15 @@ final class TerminalPaneViewController: NSViewController, PilotPanePresenting, P
         active = isActive
         selected = isSelected
         if isViewLoaded { applyPresentation() }
+    }
+
+    func setStreamWindowTier(_ tier: TerminalPresentationTier) {
+        streamWindowTier = tier
+        let effectiveTier: TerminalPresentationTier = pane.isCollapsed ? .dormant : tier
+        droneController?.setStreamWindowTier(effectiveTier)
+        if effectiveTier != .active {
+            terminalView?.setPresentationActive(false)
+        }
     }
 
     /// Explicit pane navigation focuses the destination's own input. A remote

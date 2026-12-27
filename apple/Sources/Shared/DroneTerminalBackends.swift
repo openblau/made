@@ -4,6 +4,53 @@ import Foundation
 
 // MARK: - Pre-Buffer PTY Output Tap Seam (`DRONE-REX-03`, `DRONE-REX-09`, `DRONE-REX-14`, `DRONE-REX-16`)
 
+/// Per-session pre-buffer output transformer executed inside `DroneTerminalEngine`
+/// strictly before `DroneTerminalOutputBuffer.append` assigns `(sequence, offset)`.
+/// Reusable across secret scrubbing (`DRONE-REX-03`) and terminal stream hooks
+/// (`DRONE-REX-09`, `DRONE-REX-14`) without breaking monotonic cursor offsets.
+protocol DroneTerminalOutputTransforming: Sendable {
+    func transform(_ data: Data) -> Data
+    func refreshPolicy() -> Data
+    func transformResyncSnapshot(_ data: Data) -> Data
+    func finish() -> Data
+}
+
+extension DroneTerminalOutputTransforming {
+    func refreshPolicy() -> Data { Data() }
+
+    func transformResyncSnapshot(_ data: Data) -> Data {
+        var output = transform(data)
+        let tail = finish()
+        if !tail.isEmpty { output.append(tail) }
+        return output
+    }
+}
+
+typealias DroneTerminalOutputTransformFactory = @Sendable (DroneSessionID) -> any DroneTerminalOutputTransforming
+
+enum DronePTYOutputTapComposer {
+    static func compose(
+        transformFactory: DroneTerminalOutputTransformFactory?,
+        tapFactory: DronePTYOutputTapFactory?
+    ) -> DronePTYOutputTapFactory? {
+        switch (transformFactory, tapFactory) {
+        case (nil, nil):
+            return nil
+        case (let transform?, nil):
+            return { DroneTerminalOutputTransformTap(transform: transform($0)) }
+        case (nil, let tap?):
+            return tap
+        case (let transform?, let tap?):
+            return { sessionID in
+                DronePTYOutputTapChain(taps: [
+                    DroneTerminalOutputTransformTap(transform: transform(sessionID)),
+                    tap(sessionID),
+                ])
+            }
+        }
+    }
+}
+
 /// Synchronous pre-buffer output tap executed in strict PTY read order
 /// immediately ahead of `DroneVTScreenTracker` and `DroneTerminalOutputBuffer.append`.
 /// Hosts `DRONE-REX-03`'s secret scrubber and exposes the exact seam consumed by
@@ -127,6 +174,28 @@ struct DroneTerminalSessionLaunchSpec: Sendable {
     let environment: [String: String]
     let columns: UInt16
     let rows: UInt16
+    let xpixel: UInt16
+    let ypixel: UInt16
+
+    init(
+        sessionID: DroneSessionID,
+        tmuxName: String,
+        workingDirectory: String,
+        environment: [String: String],
+        columns: UInt16,
+        rows: UInt16,
+        xpixel: UInt16 = 0,
+        ypixel: UInt16 = 0
+    ) {
+        self.sessionID = sessionID
+        self.tmuxName = tmuxName
+        self.workingDirectory = workingDirectory
+        self.environment = environment
+        self.columns = columns
+        self.rows = rows
+        self.xpixel = xpixel
+        self.ypixel = ypixel
+    }
 }
 
 struct DroneTerminalActivitySample: Equatable, Sendable {
@@ -148,6 +217,8 @@ protocol DroneTerminalBackend: Sendable {
         sessionName: String,
         columns: UInt16,
         rows: UInt16,
+        xpixel: UInt16,
+        ypixel: UInt16,
         environment: [String: String]
     ) async throws
 
@@ -323,7 +394,9 @@ struct DroneRawPTYBackend: DroneTerminalBackend {
                 argv0: "-\(shellName)",
                 environment: launchEnv,
                 columns: spec.columns,
-                rows: spec.rows
+                rows: spec.rows,
+                xpixel: spec.xpixel,
+                ypixel: spec.ypixel
             )
         }
     }
@@ -333,9 +406,11 @@ struct DroneRawPTYBackend: DroneTerminalBackend {
         sessionName _: String,
         columns: UInt16,
         rows: UInt16,
+        xpixel: UInt16,
+        ypixel: UInt16,
         environment _: [String: String]
     ) async throws {
-        try pty.resize(columns: columns, rows: rows)
+        try pty.resize(columns: columns, rows: rows, xpixel: xpixel, ypixel: ypixel)
     }
 
     func activity(
@@ -434,7 +509,9 @@ struct DroneTmuxBackend: DroneTerminalBackend {
                     arguments: tmux.attachArguments(sessionName: spec.tmuxName),
                     environment: spec.environment,
                     columns: spec.columns,
-                    rows: spec.rows
+                    rows: spec.rows,
+                    xpixel: spec.xpixel,
+                    ypixel: spec.ypixel
                 )
             } catch {
                 if !isRecovery {
@@ -450,9 +527,11 @@ struct DroneTmuxBackend: DroneTerminalBackend {
         sessionName: String,
         columns: UInt16,
         rows: UInt16,
+        xpixel: UInt16,
+        ypixel: UInt16,
         environment: [String: String]
     ) async throws {
-        try pty.resize(columns: columns, rows: rows)
+        try pty.resize(columns: columns, rows: rows, xpixel: xpixel, ypixel: ypixel)
         let tmux = self.tmux
         try await DroneProcessWorkerPool.io.runAsync {
             try tmux.resize(
@@ -606,6 +685,47 @@ final class DroneTerminalCatalogWriter: @unchecked Sendable {
                 throw DroneTerminalError.persistenceFailed
             }
         }
+    }
+}
+
+enum DroneTerminalCatalogStorage {
+    static func load<Catalog: Decodable>(
+        from url: URL,
+        quarantine: URL,
+        maximumBytes: Int,
+        validate: (Catalog) -> Bool
+    ) throws -> Catalog? {
+        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
+        if let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+           let size = attributes[.size] as? Int, size <= maximumBytes,
+           let data = try? Data(contentsOf: url),
+           let catalog = try? JSONDecoder().decode(Catalog.self, from: data),
+           validate(catalog) {
+            return catalog
+        }
+        do {
+            let destination = quarantine.appendingPathComponent(UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(
+                at: destination,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            try FileManager.default.moveItem(
+                at: url,
+                to: destination.appendingPathComponent(url.lastPathComponent)
+            )
+        } catch {
+            throw DroneTerminalError.persistenceFailed
+        }
+        return nil
+    }
+
+    static func entryCount(in directory: URL) -> Int {
+        (try? FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ))?.count ?? 0
     }
 }
 #endif

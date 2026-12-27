@@ -12,6 +12,7 @@ xcrun swiftc \
   -module-name DroneWorkerProof \
   -o "$BUILD_DIR/DroneWorkerProof" \
   "$APPLE_ROOT/Sources/Shared/DroneProtocol.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneTerminalCompression.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneSecureChannel.swift" \
   "$APPLE_ROOT/Sources/Shared/DronePairing.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneLANTransport.swift" \
@@ -34,6 +35,8 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneShellCommand.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/TerminalRunTargetStore.swift" \
   "$APPLE_ROOT/Sources/Pilot/TerminalSession.swift" \
+  "$APPLE_ROOT/Sources/Pilot/TerminalStreamWindow.swift" \
+  "$APPLE_ROOT/Sources/Pilot/DroneTerminalPresentation.swift" \
   "$APPLE_ROOT/Sources/Pilot/TerminalRuntimeCache.swift" \
   "$APPLE_ROOT/Tests/DroneSessionProof/HostFixtures.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneSessionMessages.swift" \

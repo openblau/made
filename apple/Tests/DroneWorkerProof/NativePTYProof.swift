@@ -27,6 +27,11 @@ extension DroneWorkerProof {
             /bin/sleep 0.02
             i=$((i + 1))
         done
+        j=0
+        while [ "$j" -lt 200 ]; do
+            printf '\\033[32mCOMPRESS_LINE_%03d\\033[0m\\n' "$j"
+            j=$((j + 1))
+        done
         printf 'NATIVE_AGENT_P2_DONE\\n'
         exit 0
         """
@@ -80,6 +85,7 @@ extension DroneWorkerProof {
             identityStore: controllerIdentity,
             pairingStore: DronePairingStore(role: .controller, storage: ProofPairingStorage())
         )
+        let transportEvents = NativeEventLog()
         controller.onEvent = { event in
             switch event {
             case .pairingRequired(let request):
@@ -89,6 +95,10 @@ extension DroneWorkerProof {
                 observed.set(connectionID: id)
             case .envelope(_, _, let envelope):
                 observed.record(envelope)
+            case .disconnected(_, let reason):
+                transportEvents.append("disconnected(\(String(describing: reason)))")
+            case .failed(_, let failure):
+                transportEvents.append("failed(\(failure))")
             default:
                 break
             }
@@ -110,9 +120,10 @@ extension DroneWorkerProof {
         let hello = negotiatedHello.get()
         expect(
             hello?.capabilities.contains(DroneProtocol.terminalV2Capability) == true
+                && hello?.capabilities.contains(DroneProtocol.terminalCompressV1Capability) == true
                 && hello?.capabilities.contains(DroneProtocol.terminalV1Capability) == true
                 && hello?.capabilities.contains(DroneProtocol.agentCapability) == true,
-            "worker did not negotiate terminal.v2 + terminal.v1 + agent.v1: \(hello?.capabilities ?? [])"
+            "worker did not negotiate terminal.v2 + terminal.compress.v1 + terminal.v1 + agent.v1: \(hello?.capabilities ?? [])"
         )
 
         try await service.grantController(controllerID, permissions: .allWithAgent)
@@ -187,14 +198,132 @@ extension DroneWorkerProof {
         let fullText = outputCollector.text
         expect(outputCollector.sawFinal, "native raw-PTY agent did not deliver final exit chunk event-driven")
         expect(fullText.contains("NATIVE_AGENT_P2_DONE"), "native agent phase 2 output missing: \(fullText)")
+        expect(
+            fullText.contains("COMPRESS_LINE_000") && fullText.contains("COMPRESS_LINE_199"),
+            "compressed live Noise IK stream dropped multi-KiB ANSI burst"
+        )
         expect(!fullText.contains(secretToken), "secret leaked in native agent stream")
 
         let closeReq = UUID()
         controller.send(DroneEnvelope(kind: .close, requestID: closeReq, sessionID: agentSessionID), on: connID)
         try await Task.sleep(for: .milliseconds(50))
+
+        try await verifyCompressedLiveShellStream(
+            controller: controller,
+            connID: connID,
+            observed: observed,
+            transportEvents: transportEvents,
+            service: service
+        )
         observed.onEnvelope = nil
         await service.stop()
     }
+
+    private static func verifyCompressedLiveShellStream(
+        controller: DroneLANTransport,
+        connID: DroneConnectionID,
+        observed: ProofObserved,
+        transportEvents: NativeEventLog,
+        service: DroneWorkerService
+    ) async throws {
+        // Verify live interactive raw-PTY terminal returns DroneAttachedBody with pixel geometry
+        // and streams compressed multi-KiB ANSI output cleanly over terminal.compress.v1.
+        let shellOutput = NativeOutputCollector()
+        let attachedBox = NativeAttachedBodyBox()
+        observed.onEnvelope = { env in
+            if env.kind == .output, case .output(let body) = env.body {
+                shellOutput.append(body)
+            } else if env.kind == .attached || env.kind == .reconnected,
+                      case .attached(let attached) = env.body {
+                attachedBox.record(attached)
+            }
+        }
+        let shellCreateReq = UUID()
+        controller.send(DroneEnvelope(
+            kind: .create,
+            requestID: shellCreateReq,
+            idempotencyKey: "rex10-compressed-shell-0001",
+            body: .create(DroneCreateBody(
+                workspaceID: DroneWorkspaceIDs.default,
+                environment: [:],
+                columns: 120,
+                rows: 36,
+                xpixel: 960,
+                ypixel: 576
+            ))
+        ), on: connID)
+        var shellSessionID: DroneSessionID?
+        for _ in 0 ..< 200 {
+            if let sid = observed.createdSession(requestID: shellCreateReq) { shellSessionID = sid; break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        guard let shellSessionID else {
+            await service.stop()
+            throw ProofError.failed("compressed shell session was not created")
+        }
+        controller.send(DroneEnvelope(
+            kind: .attach,
+            requestID: UUID(),
+            sessionID: shellSessionID,
+            body: .attach(DroneAttachBody(
+                afterSequence: 0,
+                afterOffset: 0,
+                columns: 120,
+                rows: 36,
+                xpixel: 960,
+                ypixel: 576,
+                resyncIfGapped: true
+            ))
+        ), on: connID)
+        for _ in 0 ..< 200 {
+            if attachedBox.latest != nil { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let shellAttached = attachedBox.latest
+        expect(
+            shellAttached?.columns == 120 && shellAttached?.rows == 36
+                && shellAttached?.xpixel == 960 && shellAttached?.ypixel == 576,
+            "terminal.v2 worker did not return DroneAttachedBody with pixel geometry: \(String(describing: shellAttached))"
+        )
+        // Verify pixel-bearing resize RPC succeeds cleanly over terminal.v2.
+        let resizeReq = UUID()
+        let ackReceived = NativeEventLog()
+        observed.onEnvelope = { env in
+            if env.kind == .ack, env.requestID == resizeReq {
+                ackReceived.append("ack")
+            }
+        }
+        controller.send(DroneEnvelope(
+            kind: .resize,
+            requestID: resizeReq,
+            sessionID: shellSessionID,
+            body: .resize(DroneResizeBody(columns: 132, rows: 43, xpixel: 1_056, ypixel: 688))
+        ), on: connID)
+        for _ in 0 ..< 200 {
+            if !ackReceived.snapshot().isEmpty { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        expect(
+            ackReceived.snapshot() == ["ack"],
+            "terminal.v2 pixel resize was not acknowledged (events=\(transportEvents.snapshot()))"
+        )
+        controller.send(DroneEnvelope(kind: .close, requestID: UUID(), sessionID: shellSessionID), on: connID)
+        try await Task.sleep(for: .milliseconds(50))
+    }
+}
+
+private final class NativeEventLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var entries: [String] = []
+    func append(_ entry: String) { lock.withLock { entries.append(entry) } }
+    func snapshot() -> [String] { lock.withLock { entries } }
+}
+
+private final class NativeAttachedBodyBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stored: DroneAttachedBody?
+    var latest: DroneAttachedBody? { lock.withLock { stored } }
+    func record(_ value: DroneAttachedBody) { lock.withLock { stored = value } }
 }
 
 private final class NativeHelloBox: @unchecked Sendable {

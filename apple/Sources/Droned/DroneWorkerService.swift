@@ -765,11 +765,28 @@ private extension DroneWorkerService {
         case .attach, .reconnect:
             guard let sessionID = envelope.sessionID, case .attach(let body) = envelope.body else { throw DroneProtocolError.malformedMessage }
             outputPumps.cancel(connectionID: connectionID, sessionID: sessionID)
-            _ = try await terminals.attach(
+            let isV2 = negotiatedCapabilities[connectionID]?.contains(DroneProtocol.terminalV2Capability) == true
+            let requestedSize: DroneResizeBody? = if let cols = body.columns, let rows = body.rows {
+                DroneResizeBody(columns: cols, rows: rows, xpixel: body.xpixel, ypixel: body.ypixel)
+            } else {
+                nil
+            }
+            let attached = try await terminals.attachWithResult(
                 sessionID, pairingID: pairingID, connectionID: connectionID.rawValue,
-                after: DroneTerminalCursor(sequence: body.afterSequence, offset: body.afterOffset)
+                after: DroneTerminalCursor(sequence: body.afterSequence, offset: body.afterOffset),
+                dimensions: requestedSize,
+                resyncIfGapped: isV2 && body.resyncIfGapped == true
             )
-            try await send(DroneEnvelope(kind: envelope.kind == .attach ? .attached : .reconnected, requestID: envelope.requestID, sessionID: sessionID), on: connectionID)
+            let responseBody: DroneEnvelope.Body = isV2 ? .attached(attached.attachedBody) : .empty
+            try await send(
+                DroneEnvelope(
+                    kind: envelope.kind == .attach ? .attached : .reconnected,
+                    requestID: envelope.requestID,
+                    sessionID: sessionID,
+                    body: responseBody
+                ),
+                on: connectionID
+            )
             startOutputPump(connectionID: connectionID, sessionID: sessionID, pairingID: pairingID)
         case .input:
             guard let sessionID = envelope.sessionID, case .input(let body) = envelope.body else { throw DroneProtocolError.malformedMessage }
@@ -1320,6 +1337,7 @@ extension DroneWorkerService {
             try Task.checkCancellation()
             try await terminals.resize(
                 columns: body.columns, rows: body.rows,
+                xpixel: body.xpixel, ypixel: body.ypixel,
                 sessionID: sessionID, pairingID: pairingID, connectionID: connectionID.rawValue
             )
             try Task.checkCancellation()

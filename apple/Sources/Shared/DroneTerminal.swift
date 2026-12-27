@@ -19,6 +19,56 @@ struct DroneTerminalCursor: Codable, Equatable, Sendable {
     var attachBody: DroneAttachBody {
         DroneAttachBody(afterSequence: sequence, afterOffset: offset)
     }
+
+    func attachBody(
+        dimensions: DroneResizeBody? = nil,
+        resyncIfGapped: Bool? = nil
+    ) -> DroneAttachBody {
+        DroneAttachBody(
+            afterSequence: sequence,
+            afterOffset: offset,
+            columns: dimensions?.columns,
+            rows: dimensions?.rows,
+            xpixel: dimensions?.xpixel,
+            ypixel: dimensions?.ypixel,
+            resyncIfGapped: resyncIfGapped
+        )
+    }
+}
+
+extension DroneAttachedBody {
+    var terminalCursor: DroneTerminalCursor {
+        DroneTerminalCursor(sequence: cursor.sequence, offset: cursor.offset)
+    }
+
+    var resizeBody: DroneResizeBody {
+        DroneResizeBody(columns: columns, rows: rows, xpixel: xpixel, ypixel: ypixel)
+    }
+
+    init(
+        cursor: DroneTerminalCursor,
+        didResync: Bool = false,
+        droppedBytes: UInt64 = 0,
+        columns: UInt16,
+        rows: UInt16,
+        xpixel: UInt16? = nil,
+        ypixel: UInt16? = nil
+    ) {
+        self.init(
+            cursor: Cursor(sequence: cursor.sequence, offset: cursor.offset),
+            didResync: didResync,
+            droppedBytes: droppedBytes,
+            columns: columns,
+            rows: rows,
+            xpixel: xpixel,
+            ypixel: ypixel
+        )
+    }
+}
+
+struct DroneTerminalAttachResult: Equatable, Sendable {
+    let snapshot: DroneTerminalSnapshot
+    let attachedBody: DroneAttachedBody
 }
 
 struct DroneTerminalConfiguration: Sendable {

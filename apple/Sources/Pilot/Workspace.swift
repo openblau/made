@@ -789,7 +789,9 @@ final class Pane {
         bellCount = 0
     }
 
-    func setCurrentDirectory(_ directory: String) {
+    @MainActor func setCurrentDirectory(_ directory: String) {
+        // Remote Drone sessions never mutate local `Pane.currentDirectory`.
+        guard terminalDestination.kind != .drone else { return }
         let trimmed = directory.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         // Don't persist uninteresting directories
@@ -820,22 +822,16 @@ final class Pane {
         _ = modelContext?.saveReporting(operation: "Binding Drone terminal session")
     }
 
-    var hasTerminalRuntimeSnapshot: Bool {
-        terminalSession.hasRuntimeSnapshot
-    }
+    @MainActor var hasTerminalRuntimeSnapshot: Bool { terminalSession.hasRuntimeSnapshot }
 
-    func liveShellPID() -> pid_t? {
+    @MainActor func liveShellPID() -> pid_t? {
         guard kind == .terminal else { return nil }
         return terminalSession.runtimeSnapshot()?.shellPID
     }
 
-    func liveShellAgent() -> TerminalAgent? {
-        guard let pid = liveShellPID() else { return nil }
-        return TerminalAgent.started(under: pid)
-    }
+    @MainActor func liveShellAgent() -> TerminalAgent? { liveShellPID().flatMap { TerminalAgent.started(under: $0) } }
 
-    @MainActor
-    func liveShellAgentStatus() -> LiveTerminalAgent? {
+    @MainActor func liveShellAgentStatus() -> LiveTerminalAgent? {
         guard kind == .terminal,
               let runtime = terminalSession.runtimeSnapshot(),
               let shellPID = runtime.shellPID else { return nil }
@@ -844,9 +840,8 @@ final class Pane {
     }
 
     /// Captures, without stopping, this pane's runtime while the model is live.
-    /// Deletions perform it only after their save succeeds: a rollback cannot
-    /// revive tmux, a fast command, an agent chat, or a capture session (#438).
-    func prepareRuntimeTeardown() -> PaneRuntimeTeardown {
+    /// Deletions perform it only after their save succeeds (#438).
+    @MainActor func prepareRuntimeTeardown() -> PaneRuntimeTeardown {
         PaneRuntimeTeardown(
             paneID: id, kind: kind, terminalSession: kind.isTerminalTool ? terminalSession : nil,
             parkedLocalSessionName: TerminalRunTargetStore.hasParkedLocalSession(paneID: id) ? persistentSessionName : nil
@@ -854,9 +849,7 @@ final class Pane {
     }
 
     /// Suspends window-bound resources without destroying terminal execution.
-    /// Local tmux stays attached on the next surface; a Drone detaches and keeps
-    /// its remote session available for restoration.
-    func suspendRuntimeResources() {
+    @MainActor func suspendRuntimeResources() {
         if kind.isTerminalTool {
             let session = terminalSession
             Task { await session.suspend() }
@@ -999,6 +992,7 @@ final class Workspace {
         self.frontmostTerminalPaneID = initialPane.id
     }
 
+    @MainActor
     @discardableResult
     func addPane(
         kind: PaneKind,
@@ -1050,6 +1044,7 @@ final class Workspace {
         return pane
     }
 
+    @MainActor
     @discardableResult
     func removePane(
         _ pane: Pane,
@@ -1305,17 +1300,17 @@ final class Workspace {
         _ = modelContext?.saveReporting()
     }
 
-    func syncDefaultRootPathIfNeeded(using pane: Pane? = nil) {
+    @MainActor func syncDefaultRootPathIfNeeded(using pane: Pane? = nil) {
         syncDefaultRootPathIfNeeded(using: pane, save: true)
     }
 
     /// Re-evaluates an automatic root as part of a larger pane-transfer
     /// transaction. The caller owns the single save/rollback for the move.
-    func syncDefaultRootPathForPaneTransfer() {
+    @MainActor func syncDefaultRootPathForPaneTransfer() {
         syncDefaultRootPathIfNeeded(using: nil, save: false)
     }
 
-    private func syncDefaultRootPathIfNeeded(using pane: Pane?, save: Bool) {
+    @MainActor private func syncDefaultRootPathIfNeeded(using pane: Pane?, save: Bool) {
         guard rootPathSource == .automatic else { return }
 
         guard let rootTrackingTerminalPane else {
@@ -1332,7 +1327,10 @@ final class Workspace {
             return
         }
 
-        let liveDirectory = rootTrackingTerminalPane.liveShellCurrentDirectory()?
+        // Remote Drone paths never touch local GitStatus or Workspace.rootPath.
+        guard rootTrackingTerminalPane.terminalDestination.kind != .drone else { return }
+
+        let liveDirectory = rootTrackingTerminalPane.localWorkingDirectory()?
             .trimmingCharacters(in: .whitespacesAndNewlines)
         let cachedDirectory = rootTrackingTerminalPane.currentDirectory
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1380,6 +1378,7 @@ final class Workspace {
         if let selectedPaneID,
            let selectedPane = sortedPanes.first(where: { $0.id == selectedPaneID }),
            selectedPane.kind == .terminal,
+           selectedPane.terminalDestination.kind != .drone,
            !selectedPane.isCollapsed {
             let directory = selectedPane.currentDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
             if !directory.isEmpty {
@@ -1388,7 +1387,8 @@ final class Workspace {
         }
 
         if let existingTerminal = sortedPanes.first(where: {
-            $0.kind == .terminal && !$0.currentDirectory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            $0.kind == .terminal && $0.terminalDestination.kind != .drone
+                && !$0.currentDirectory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }) {
             return existingTerminal.currentDirectory.trimmingCharacters(in: .whitespacesAndNewlines)
         }

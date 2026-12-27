@@ -16,6 +16,20 @@ struct DroneWorkingDirectoryBody: Codable, Equatable, Sendable {
 struct DroneResizeBody: Codable, Equatable, Sendable {
     let columns: UInt16
     let rows: UInt16
+    let xpixel: UInt16?
+    let ypixel: UInt16?
+
+    init(
+        columns: UInt16,
+        rows: UInt16,
+        xpixel: UInt16? = nil,
+        ypixel: UInt16? = nil
+    ) {
+        self.columns = columns
+        self.rows = rows
+        self.xpixel = xpixel
+        self.ypixel = ypixel
+    }
 }
 
 struct DroneEmptyBody: Codable, Equatable, Sendable {}
@@ -23,6 +37,80 @@ struct DroneEmptyBody: Codable, Equatable, Sendable {}
 struct DroneAttachBody: Codable, Equatable, Sendable {
     let afterSequence: UInt64
     let afterOffset: UInt64
+    let columns: UInt16?
+    let rows: UInt16?
+    let xpixel: UInt16?
+    let ypixel: UInt16?
+    let resyncIfGapped: Bool?
+
+    init(
+        afterSequence: UInt64,
+        afterOffset: UInt64,
+        columns: UInt16? = nil,
+        rows: UInt16? = nil,
+        xpixel: UInt16? = nil,
+        ypixel: UInt16? = nil,
+        resyncIfGapped: Bool? = nil
+    ) {
+        self.afterSequence = afterSequence
+        self.afterOffset = afterOffset
+        self.columns = columns
+        self.rows = rows
+        self.xpixel = xpixel
+        self.ypixel = ypixel
+        self.resyncIfGapped = resyncIfGapped
+    }
+}
+
+/// Optional capability-gated (`terminal.v2`) response body on `.attached` and
+/// `.reconnected`, enabling 1-RTT VT mode/screen restoration on cold attach or
+/// `outputGap` while keeping legacy `terminal.v1` `{}` empty responses intact.
+struct DroneAttachedBody: Codable, Equatable, Sendable {
+    struct Cursor: Codable, Equatable, Sendable {
+        let sequence: UInt64
+        let offset: UInt64
+
+        init(sequence: UInt64, offset: UInt64) {
+            self.sequence = sequence
+            self.offset = offset
+        }
+    }
+
+    let cursor: Cursor
+    let didResync: Bool
+    let droppedBytes: UInt64
+    let columns: UInt16
+    let rows: UInt16
+    let xpixel: UInt16?
+    let ypixel: UInt16?
+
+    enum CodingKeys: String, CodingKey {
+        case cursor
+        case didResync
+        case droppedBytes
+        case columns
+        case rows
+        case xpixel
+        case ypixel
+    }
+
+    init(
+        cursor: Cursor,
+        didResync: Bool = false,
+        droppedBytes: UInt64 = 0,
+        columns: UInt16,
+        rows: UInt16,
+        xpixel: UInt16? = nil,
+        ypixel: UInt16? = nil
+    ) {
+        self.cursor = cursor
+        self.didResync = didResync
+        self.droppedBytes = droppedBytes
+        self.columns = columns
+        self.rows = rows
+        self.xpixel = xpixel
+        self.ypixel = ypixel
+    }
 }
 
 struct DroneInputBody: Codable, Equatable, Sendable {
@@ -130,6 +218,47 @@ extension DroneMessageKind {
 }
 
 extension DroneEnvelope {
+    static func validatePixelDimensions(xpixel: UInt16?, ypixel: UInt16?) throws {
+        if let xpixel, xpixel > DroneLimits.maxTerminalPixelDimension {
+            throw DroneProtocolError.malformedMessage
+        }
+        if let ypixel, ypixel > DroneLimits.maxTerminalPixelDimension {
+            throw DroneProtocolError.malformedMessage
+        }
+    }
+
+    func validateAttachBody() throws {
+        guard case .attach(let value) = body else {
+            throw DroneProtocolError.malformedMessage
+        }
+        if value.columns != nil || value.rows != nil {
+            guard let columns = value.columns, let rows = value.rows else {
+                throw DroneProtocolError.malformedMessage
+            }
+            try Self.validate(rows: rows, columns: columns)
+        }
+        try Self.validatePixelDimensions(xpixel: value.xpixel, ypixel: value.ypixel)
+    }
+
+    func validateAttachedResponse() throws {
+        try validateResponse(sessionRequired: true, idempotencyRequired: false)
+        guard idempotencyKey == nil else { throw DroneProtocolError.malformedMessage }
+        switch body {
+        case .empty:
+            break
+        case .attached(let attached):
+            try Self.validate(rows: attached.rows, columns: attached.columns)
+            try Self.validatePixelDimensions(xpixel: attached.xpixel, ypixel: attached.ypixel)
+            if !attached.didResync {
+                guard attached.droppedBytes == 0 else {
+                    throw DroneProtocolError.malformedMessage
+                }
+            }
+        default:
+            throw DroneProtocolError.malformedMessage
+        }
+    }
+
     func validateLeaseBroker() throws {
         guard requestID != nil, sessionID == nil, lease == nil, idempotencyKey == nil else {
             throw DroneProtocolError.malformedMessage
@@ -321,10 +450,17 @@ final class DroneProtocolCoder {
         return envelope
     }
 
-    func encodeNegotiated(_ envelope: DroneEnvelope, allowBinary: Bool) throws -> Data {
+    func encodeNegotiated(
+        _ envelope: DroneEnvelope,
+        allowBinary: Bool,
+        allowCompression: Bool = false
+    ) throws -> Data {
         guard allowBinary else { return try encode(envelope) }
         try envelope.validate()
-        if let binary = try DroneProtocolCodec.encodeBinaryIfSupported(envelope) {
+        if let binary = try DroneProtocolCodec.encodeBinaryIfSupported(
+            envelope,
+            allowCompression: allowCompression
+        ) {
             guard binary.count <= DroneLimits.maxEnvelopeBytes else {
                 throw DroneProtocolError.messageTooLarge
             }
@@ -337,13 +473,20 @@ final class DroneProtocolCoder {
         return data
     }
 
-    func decodeNegotiated(_ data: Data, allowBinary: Bool) throws -> DroneEnvelope {
+    func decodeNegotiated(
+        _ data: Data,
+        allowBinary: Bool,
+        allowCompression: Bool = false
+    ) throws -> DroneEnvelope {
         guard !data.isEmpty else { throw DroneProtocolError.malformedMessage }
         guard data.count <= DroneLimits.maxEnvelopeBytes else {
             throw DroneProtocolError.messageTooLarge
         }
         if allowBinary, data[data.startIndex] == DroneProtocolCodec.binaryFrameMagic {
-            let envelope = try DroneProtocolCodec.decodeBinary(data)
+            let envelope = try DroneProtocolCodec.decodeBinary(
+                data,
+                allowCompression: allowCompression
+            )
             try envelope.validate()
             return envelope
         }

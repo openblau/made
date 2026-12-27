@@ -176,7 +176,7 @@ final class CommandRouter {
                 continue
             }
             _ = fcntl(descriptor, F_SETFL, 0)
-            let bridge = DroneTerminalBridge(connected: descriptor)
+            let bridge = DroneSocketBridge(connected: descriptor)
             let key = ObjectIdentifier(bridge)
             connections[key] = Task {
                 await self.serve(bridge)

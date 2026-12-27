@@ -11,6 +11,7 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
     /// Dynamically populated from the authenticated peer's negotiated `DroneHello.capabilities`.
     nonisolated let capabilities: Set<String>
     nonisolated let takesPipeInputAhead: Bool
+    nonisolated var supportsTerminalV2: Bool { capabilities.contains(DroneProtocol.terminalV2Capability) }
 
     private var isClosed = false
     private let connection: any DroneConnection
@@ -23,6 +24,7 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
         let token = UUID()
         let generation: UInt64
         let handler: @Sendable (DroneOutputBody) -> Bool
+        let onAttached: (@Sendable (DroneAttachedBody) -> Void)?
         var pendingAckCursor: DroneTerminalCursor?
         var unackedChunks = 0
         var unackedBytes = 0
@@ -81,13 +83,31 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
         generation: UInt64,
         requestID: UUID
     ) async throws -> UUID {
+        try await createTerminal(
+            workingDirectory: workingDirectory,
+            generation: generation,
+            requestID: requestID,
+            initialSize: nil
+        )
+    }
+
+    func createTerminal(
+        workingDirectory: String?,
+        generation: UInt64,
+        requestID: UUID,
+        initialSize: DroneResizeBody?
+    ) async throws -> UUID {
+        let columns = initialSize.map { min(max(1, $0.columns), DroneLimits.maxTerminalColumns) } ?? 80
+        let rows = initialSize.map { min(max(1, $0.rows), DroneLimits.maxTerminalRows) } ?? 24
         let response = try await request(
             kind: .create,
             body: .create(DroneCreateBody(
                 workspaceID: DroneWorkspaceIDs.default,
                 environment: [:],
-                columns: 80,
-                rows: 24
+                columns: columns,
+                rows: rows,
+                xpixel: initialSize?.xpixel,
+                ypixel: initialSize?.ypixel
             )),
             idempotencyKey: "terminal-\(requestID.uuidString)"
         )
@@ -102,12 +122,28 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
     }
 
     func attachTerminal(_ reference: DroneTerminalSessionReference, after cursor: DroneTerminalCursor) async throws {
+        _ = try await attachTerminal(reference, after: cursor, initialSize: nil, resyncIfGapped: false)
+    }
+
+    func attachTerminal(
+        _ reference: DroneTerminalSessionReference,
+        after cursor: DroneTerminalCursor,
+        initialSize: DroneResizeBody?,
+        resyncIfGapped: Bool
+    ) async throws -> DroneAttachedBody? {
         try validate(reference)
-        _ = try await request(
+        let response = try await request(
             kind: .attach,
             sessionID: DroneSessionID(rawValue: reference.sessionID),
-            body: .attach(cursor.attachBody)
+            body: .attach(cursor.attachBody(
+                dimensions: initialSize,
+                resyncIfGapped: resyncIfGapped && supportsTerminalV2 ? true : nil
+            ))
         )
+        if case .attached(let attached) = response.body {
+            return attached
+        }
+        return nil
     }
 
     func sendInput(_ data: Data, to reference: DroneTerminalSessionReference) async throws {
@@ -208,6 +244,16 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
     }
 
     func resize(columns: UInt16, rows: UInt16, for reference: DroneTerminalSessionReference) async throws {
+        try await resize(columns: columns, rows: rows, xpixel: nil, ypixel: nil, for: reference)
+    }
+
+    func resize(
+        columns: UInt16,
+        rows: UInt16,
+        xpixel: UInt16?,
+        ypixel: UInt16?,
+        for reference: DroneTerminalSessionReference
+    ) async throws {
         try validate(reference)
         let id = UUID()
         let previous = resizeOperations[reference.sessionID]?.task
@@ -217,7 +263,7 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
             let response = try await request(
                 kind: .resize,
                 sessionID: DroneSessionID(rawValue: reference.sessionID),
-                body: .resize(DroneResizeBody(columns: columns, rows: rows))
+                body: .resize(DroneResizeBody(columns: columns, rows: rows, xpixel: xpixel, ypixel: ypixel))
             )
             guard response.kind == .ack else { throw DroneTransportError.remoteRejected }
         }
@@ -228,6 +274,59 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
             }
         }
         try await task.value
+    }
+
+    /// Batches drain-coupled `.acknowledge` credits released by `DroneSurfaceTransport`
+    /// only after bytes have drained into the local Ghostty helper socket.
+    func acknowledgeTerminal(
+        _ cursor: DroneTerminalCursor,
+        for reference: DroneTerminalSessionReference
+    ) async {
+        guard !isClosed,
+              reference.droneID == droneID,
+              var subscription = subscriptions[reference.sessionID],
+              subscription.generation == reference.generation else { return }
+        let deltaBytes: Int
+        if let existing = subscription.pendingAckCursor {
+            guard cursor.sequence >= existing.sequence else { return }
+            deltaBytes = cursor.offset >= existing.offset ? Int(min(UInt64(Int.max), cursor.offset - existing.offset)) : 0
+            subscription.pendingAckCursor = cursor
+        } else {
+            deltaBytes = Self.ackByteBatchSize
+            subscription.pendingAckCursor = cursor
+        }
+        subscription.unackedChunks += 1
+        subscription.unackedBytes += deltaBytes
+        let shouldFlushNow = subscription.unackedChunks >= Self.ackChunkBatchSize
+            || subscription.unackedBytes >= Self.ackByteBatchSize
+        if shouldFlushNow {
+            subscription.ackFlushTask?.cancel()
+            subscription.ackFlushTask = nil
+            let token = subscription.token
+            let cursorToSend = subscription.pendingAckCursor
+            subscription.pendingAckCursor = nil
+            subscription.unackedChunks = 0
+            subscription.unackedBytes = 0
+            subscriptions[reference.sessionID] = subscription
+            if let cursorToSend {
+                await sendAcknowledge(
+                    cursorToSend,
+                    sessionID: DroneSessionID(rawValue: reference.sessionID),
+                    token: token
+                )
+            }
+        } else {
+            if subscription.ackFlushTask == nil {
+                let rawID = reference.sessionID
+                let token = subscription.token
+                subscription.ackFlushTask = Task { [weak self] in
+                    try? await Task.sleep(for: Self.ackFlushDelay)
+                    guard !Task.isCancelled else { return }
+                    await self?.flushPendingAck(for: rawID, expectedToken: token)
+                }
+            }
+            subscriptions[reference.sessionID] = subscription
+        }
     }
 
     func perform(
@@ -278,12 +377,24 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
         _ handler: @escaping @Sendable (DroneOutputBody) -> Bool,
         for reference: DroneTerminalSessionReference
     ) async {
+        await setOutputHandler(handler, onAttached: nil, for: reference)
+    }
+
+    func setOutputHandler(
+        _ handler: @escaping @Sendable (DroneOutputBody) -> Bool,
+        onAttached: (@Sendable (DroneAttachedBody) -> Void)?,
+        for reference: DroneTerminalSessionReference
+    ) async {
         guard !isClosed, reference.droneID == droneID,
               subscriptions[reference.sessionID] != nil || subscriptions.count < DroneLimits.maxLiveSessions,
               (subscriptions[reference.sessionID]?.generation ?? 0) <= reference.generation
         else { return }
         subscriptions[reference.sessionID]?.ackFlushTask?.cancel()
-        subscriptions[reference.sessionID] = Subscription(generation: reference.generation, handler: handler)
+        subscriptions[reference.sessionID] = Subscription(
+            generation: reference.generation,
+            handler: handler,
+            onAttached: onAttached
+        )
     }
 
     private func validate(_ reference: DroneTerminalSessionReference) throws {
@@ -364,6 +475,14 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
             pendingRequests.fail(requestID: requestID, error: error)
             return
         }
+        if envelope.kind == .attached || envelope.kind == .reconnected,
+           case .attached(let attachedBody) = envelope.body,
+           let sessionID = envelope.sessionID?.rawValue,
+           let onAttached = subscriptions[sessionID]?.onAttached {
+            // Deliver 1-RTT resync metadata synchronously inside the FIFO mailbox
+            // strictly before the first following `.output` frame is dequeued.
+            onAttached(attachedBody)
+        }
         guard let requestID = envelope.requestID else { return }
         pendingRequests.resolve(requestID: requestID, envelope: envelope)
     }
@@ -387,7 +506,7 @@ actor DroneRemoteTerminalClient: DroneTerminalClient, @preconcurrency DroneToolT
         _ id: UUID, after cursor: DroneTerminalCursor, handler: @escaping @Sendable (DroneOutputBody) -> Void
     ) async throws {
         guard !isClosed else { throw DroneTransportError.disconnected }
-        subscriptions[id] = Subscription(generation: 0) { handler($0); return false }
+        subscriptions[id] = Subscription(generation: 0, handler: { handler($0); return false }, onAttached: nil)
         _ = try await request(kind: .attach, sessionID: DroneSessionID(rawValue: id), body: .attach(cursor.attachBody))
     }
 

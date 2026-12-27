@@ -105,6 +105,8 @@ final class TerminalFastCommandToolbarActions: NSView {
     private var isRunningAction = false
     private var generation = 0
     private var shownRunSymbol = ""
+    private var appActiveObserver: NSObjectProtocol?
+    private let isAppActive: @MainActor () -> Bool
 
     /// While a process runs in the pane, the run button restarts it (the
     /// command already stops the active process first), so it shows restart.
@@ -116,8 +118,9 @@ final class TerminalFastCommandToolbarActions: NSView {
             : ("play.fill", "Run Fast Command", "Run \(command)")
     }
 
-    init(pane: Pane) {
+    init(pane: Pane, isAppActive: @escaping @MainActor () -> Bool = { NSApp?.isActive ?? true }) {
         self.pane = pane
+        self.isAppActive = isAppActive
         paneID = pane.id
         super.init(frame: NSRect(x: 0, y: 0, width: 60, height: 28))
         for button in [play, stopButton] {
@@ -205,18 +208,40 @@ final class TerminalFastCommandToolbarActions: NSView {
         generation += 1
         pollingTask?.cancel()
         pollingTask = nil
+        appActiveObserver.map(NotificationCenter.default.removeObserver)
+        appActiveObserver = nil
         guard window != nil else { return }
         refreshControls()
+        startActivityPolling()
+        appActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, self.window != nil else { return }
+                self.generation += 1
+                self.pollingTask?.cancel()
+                self.startActivityPolling()
+            }
+        }
+    }
+
+    private func startActivityPolling() {
         let request = generation
         pollingTask = Task { [weak self] in
             while !Task.isCancelled {
-                // Read each time: the pane can move to a Drone and back.
-                guard let session = self?.pane.terminalSession else { return }
-                let activity = await session.foregroundActivity(unavailableActivity: .idle)
                 guard let self, generation == request, window != nil else { return }
-                if self.activity != activity {
-                    self.activity = activity
-                    refreshControls()
+                // Gate fallback `.activity` polling (including remote Drone RPCs)
+                // on `NSApp.isActive` so backgrounded Pilot sends zero idle polls.
+                if self.isAppActive() {
+                    let session = self.pane.terminalSession
+                    let activity = await session.foregroundActivity(unavailableActivity: .idle)
+                    guard generation == request, window != nil else { return }
+                    if self.activity != activity {
+                        self.activity = activity
+                        refreshControls()
+                    }
                 }
                 do { try await Task.sleep(for: .seconds(1)) } catch { return }
             }
@@ -267,6 +292,7 @@ final class TerminalFastCommandToolbarActions: NSView {
 
     isolated deinit {
         pollingTask?.cancel()
+        appActiveObserver.map(NotificationCenter.default.removeObserver)
         NotificationCenter.default.removeObserver(self)
     }
 }
@@ -405,6 +431,7 @@ extension Workspace {
     }
 
     /// A workspace with no panes shows the New Tab page.
+    @MainActor
     @discardableResult
     func ensureNewTabWhenEmpty() -> Pane? {
         guard panes.isEmpty else { return nil }

@@ -236,6 +236,12 @@ targets:
     dependencies:
       - target: PilotWidgets
         embed: true
+      - target: PilotRemotePTYHelper
+        link: false
+        embed: true
+        copy:
+          destination: wrapper
+          subpath: Contents/Helpers
       - package: GhosttyKit
       - target: ChromiumKit
         embed: false
@@ -391,6 +397,39 @@ targets:
             "$TARGET_BUILD_DIR/$WRAPPER_NAME" \
             "$BUILT_PRODUCTS_DIR/PilotChromiumHelperTemplate.app" \
             "$EXPANDED_CODE_SIGN_IDENTITY"
+
+  PilotRemotePTYHelper:
+    type: tool
+    platform: macOS
+    productName: PilotRemotePTYHelper
+    sources:
+      - Sources/PilotRemotePTYHelper
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.blau.pilot.remote-pty-helper
+        PRODUCT_NAME: PilotRemotePTYHelper
+        MARKETING_VERSION: "1.0.0"
+        CURRENT_PROJECT_VERSION: 1
+        GENERATE_INFOPLIST_FILE: true
+        CODE_SIGN_INJECT_BASE_ENTITLEMENTS: false
+        SKIP_INSTALL: true
+      configs:
+        Debug:
+          CODE_SIGN_STYLE: Automatic
+          CODE_SIGN_IDENTITY: "Apple Development"
+        Release:
+          CODE_SIGN_STYLE: Automatic
+          CODE_SIGN_INJECT_BASE_ENTITLEMENTS: false
+          ENABLE_HARDENED_RUNTIME: true
+          ARCHS: "arm64 x86_64"
+          ONLY_ACTIVE_ARCH: false
+        Chromium:
+          CODE_SIGN_STYLE: Automatic
+          CODE_SIGN_INJECT_BASE_ENTITLEMENTS: false
+          ENABLE_HARDENED_RUNTIME: true
+          ARCHS: "arm64 x86_64"
+          ONLY_ACTIVE_ARCH: false
+          BLAU_CHROMIUM_CODESIGN_TIMESTAMP: YES
 
   PilotChromiumHelperTemplate:
     type: application
@@ -580,6 +619,7 @@ targets:
           - "DroneSecureChannel.swift"
           - "DroneTerminal.swift"
           - "DroneTerminalBackends.swift"
+          - "DroneTerminalCompression.swift"
           - "DroneTerminalEngine.swift"
           - "DroneThroughputBenchmark.swift"
           - "DroneTmux.swift"
@@ -722,6 +762,7 @@ targets:
           - "DroneLaunchd.swift"
       - Sources/Drone/JobEngine
       - Sources/Shared/DroneProtocol.swift
+      - Sources/Shared/DroneTerminalCompression.swift
       - Sources/Shared/DroneSecureChannel.swift
       - Sources/Shared/DronePairing.swift
       - Sources/Shared/DroneLANTransport.swift
@@ -802,6 +843,7 @@ targets:
       - Sources/DroneSupport
       - Sources/Drone/JobEngine
       - Sources/Shared/DroneProtocol.swift
+      - Sources/Shared/DroneTerminalCompression.swift
       - Sources/Shared/DroneSecureChannel.swift
       - Sources/Shared/DronePairing.swift
       - Sources/Shared/DroneLANTransport.swift

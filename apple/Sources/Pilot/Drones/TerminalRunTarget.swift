@@ -154,6 +154,7 @@ extension Pane {
     /// Moves this terminal to another destination. A local tmux session keeps
     /// running and is reattached when the pane returns to this Mac; a Drone
     /// session is closed. Callers confirm first when a Drone session is busy.
+    @MainActor
     @discardableResult
     func moveTerminal(
         to destination: TerminalDestination,
@@ -179,6 +180,7 @@ extension Pane {
     }
 
     /// Replaces a Drone session that has ended with a new shell on that Drone.
+    @MainActor
     func restartRemoteTerminal(provider: TerminalSessionProvider = .shared, defaults: UserDefaults = .standard) {
         guard terminalDestination.kind == .drone else { return }
         let session = provider.session(for: self)
@@ -188,6 +190,7 @@ extension Pane {
         NotificationCenter.default.post(name: .terminalDestinationDidChange, object: id)
     }
 
+    @MainActor
     private func startFreshRemoteSession(
         replacing session: any PilotTerminalSession, provider: TerminalSessionProvider, defaults: UserDefaults
     ) {

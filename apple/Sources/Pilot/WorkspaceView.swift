@@ -117,8 +117,36 @@ final class PilotPaneControllerCache {
     }
     private var controllers: [Key: NSViewController] = [:]
     private var currentKeys: [UUID: Key] = [:]
+    private var activeStreamPaneIDs: Set<UUID> = []
+    private var warmStreamPaneIDs: Set<UUID> = []
     var onCloseValidationFailure: ((UUID) -> Void)?
     var allControllers: [NSViewController] { Array(controllers.values) }
+
+    /// Applies the 3-tab sliding stream window (`[active - 1, active, active + 1]`)
+    /// across all retained pane controllers before workspace deactivation so
+    /// neighbor Drone panes stay warm while distant panes cleanly detach.
+    func applyStreamWindow(activePaneIDs: Set<UUID>, warmPaneIDs: Set<UUID>) {
+        activeStreamPaneIDs = activePaneIDs
+        warmStreamPaneIDs = warmPaneIDs.subtracting(activePaneIDs)
+        for (key, controller) in controllers {
+            guard let windowAware = controller as? PilotPaneStreamWindowControlling else { continue }
+            let tier: TerminalPresentationTier
+            if activeStreamPaneIDs.contains(key.paneID) {
+                tier = .active
+            } else if warmStreamPaneIDs.contains(key.paneID) {
+                tier = .warm
+            } else {
+                tier = .dormant
+            }
+            windowAware.setStreamWindowTier(tier)
+        }
+    }
+
+    func streamWindowTier(for paneID: UUID) -> TerminalPresentationTier {
+        if activeStreamPaneIDs.contains(paneID) { return .active }
+        if warmStreamPaneIDs.contains(paneID) { return .warm }
+        return .dormant
+    }
 
     func controller(for pane: Pane, rootPath: String?, factory: (Pane, String?) -> NSViewController) -> NSViewController {
         let key = Key(paneID: pane.id, kind: pane.kind)
@@ -134,6 +162,7 @@ final class PilotPaneControllerCache {
         }
         let controller = factory(pane, rootPath)
         controllers[key] = controller
+        (controller as? PilotPaneStreamWindowControlling)?.setStreamWindowTier(streamWindowTier(for: pane.id))
         (controller as? PilotPaneContextUpdating)?.updateContext(rootPath: rootPath)
         return controller
     }

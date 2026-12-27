@@ -173,6 +173,12 @@ final class GhosttyRuntime: @unchecked Sendable {
     private(set) var app: ghostty_app_t?
     private var baseConfig: ghostty_config_t?
     private(set) var baseFontSizePoints: CGFloat = 13.0
+    /// Finalized `ghostty_config_t` cache keyed by `(roundedFontSizeTenths, dark)`.
+    /// Accessed exclusively on `@MainActor`; freed in `deinit`.
+    private nonisolated(unsafe) var finalizedConfigCache: [GhosttySurfaceConfigCacheKey: ghostty_config_t] = [:]
+    private nonisolated(unsafe) var finalizedConfigOrder: [GhosttySurfaceConfigCacheKey] = []
+    private static let maxCachedSurfaceConfigs = 32
+    @MainActor private(set) var configCacheBuildCount = 0
     private let surfaceHandlers = Mutex<[UInt: SurfaceHandlers]>([:])
     private let remoteSurfacePolicyStorage = Mutex<any RemoteSurfacePolicy>(DefaultRemoteSurfacePolicy())
 
@@ -376,13 +382,41 @@ final class GhosttyRuntime: @unchecked Sendable {
         baseFontSizePoints * Self.displayModeFontScale(for: screen) * userZoomFactor
     }
 
-    func updatedConfig(fontSize: CGFloat, dark: Bool) -> ghostty_config_t? {
-        guard let baseConfig, let updatedConfig = ghostty_config_clone(baseConfig) else { return nil }
+    /// Returns a cached finalized `ghostty_config_t` owned by `GhosttyRuntime`
+    /// (callers MUST NOT call `ghostty_config_free`), avoiding per-pane temp `.conf`
+    /// disk writes across zoom and appearance changes.
+    @MainActor
+    func cachedSurfaceConfig(fontSize: CGFloat, dark: Bool) -> ghostty_config_t? {
+        let key = GhosttySurfaceConfigCacheKey(fontSize: fontSize, dark: dark)
+        if let cached = finalizedConfigCache[key] {
+            return cached
+        }
+        guard let built = buildFinalizedConfig(fontSizeText: key.formattedFontSize, dark: dark) else {
+            return nil
+        }
+        if finalizedConfigCache.count >= Self.maxCachedSurfaceConfigs,
+           let evictedKey = finalizedConfigOrder.first {
+            finalizedConfigOrder.removeFirst()
+            if let evicted = finalizedConfigCache.removeValue(forKey: evictedKey) {
+                ghostty_config_free(evicted)
+            }
+        }
+        finalizedConfigCache[key] = built
+        finalizedConfigOrder.append(key)
+        configCacheBuildCount += 1
+        return built
+    }
 
-        let size = String(format: "%.2f", fontSize)
+    func updatedConfig(fontSize: CGFloat, dark: Bool) -> ghostty_config_t? {
+        let key = GhosttySurfaceConfigCacheKey(fontSize: fontSize, dark: dark)
+        return buildFinalizedConfig(fontSizeText: key.formattedFontSize, dark: dark)
+    }
+
+    private func buildFinalizedConfig(fontSizeText: String, dark: Bool) -> ghostty_config_t? {
+        guard let baseConfig, let updatedConfig = ghostty_config_clone(baseConfig) else { return nil }
         guard let overridePath = Self.writeOverrideConfig(
             named: "ghostty-surface-\(UUID().uuidString)",
-            content: Self.terminalOverrideConfig(dark: dark) + "\nfont-size = \(size)\n"
+            content: Self.terminalOverrideConfig(dark: dark) + "\nfont-size = \(fontSizeText)\n"
         ) else {
             ghostty_config_free(updatedConfig)
             return nil
@@ -752,6 +786,11 @@ final class GhosttyRuntime: @unchecked Sendable {
     }
 
     deinit {
+        for config in finalizedConfigCache.values {
+            ghostty_config_free(config)
+        }
+        finalizedConfigCache.removeAll()
+        finalizedConfigOrder.removeAll()
         if let app { ghostty_app_free(app) }
         if let baseConfig { ghostty_config_free(baseConfig) }
     }

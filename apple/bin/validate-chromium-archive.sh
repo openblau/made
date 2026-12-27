@@ -312,6 +312,14 @@ airplay_helper="$APP/Contents/MacOS/PilotAirPlayReceiver"
 verify_signature "$airplay_helper" "AirPlay receiver" "$app_team"
 verify_exact_entitlements "$airplay_helper" "" "AirPlay receiver"
 printf '%s\n' "${airplay_helper#"$APP/"}" >> "$allowed_code"
+
+remote_pty_helper="$APP/Contents/Helpers/PilotRemotePTYHelper"
+[[ -x "$remote_pty_helper" ]] || fail "Remote PTY helper is missing"
+[[ "$(sorted_architectures "$remote_pty_helper")" == "arm64 x86_64" ]] ||
+  fail "Remote PTY helper is not universal"
+verify_signature "$remote_pty_helper" "Remote PTY helper" "$app_team"
+verify_exact_entitlements "$remote_pty_helper" "" "Remote PTY helper"
+printf '%s\n' "${remote_pty_helper#"$APP/"}" >> "$allowed_code"
 for source in uxplay.tar.gz libplist.tar.bz2 openssl.tar.gz main.cpp bounds.patch tests.cpp build-airplay-receiver.sh; do
   [[ -s "$APP/Contents/Resources/AirPlay/Sources/$source" ]] ||
     fail "AirPlay corresponding source is missing: $source"

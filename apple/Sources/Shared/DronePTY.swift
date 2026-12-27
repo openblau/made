@@ -55,6 +55,8 @@ final class DronePTY: @unchecked Sendable {
     private var exitWaiters: [UUID: CheckedContinuation<Int32?, Never>] = [:]
     private var postExitDrainScheduled = false
     private var blockingReapScheduled = false
+    private var lastWindowSize: (columns: UInt16, rows: UInt16, xpixel: UInt16, ypixel: UInt16)
+    private var appliedResizeCountStorage = 0
 
     private var writeQueue: [Data] = []
     private var writeQueueHead = 0
@@ -72,6 +74,8 @@ final class DronePTY: @unchecked Sendable {
         environment: [String: String],
         columns: UInt16,
         rows: UInt16,
+        xpixel: UInt16 = 0,
+        ypixel: UInt16 = 0,
         maxQueuedWriteBytes: Int = DronePTY.defaultMaxQueuedWriteBytes
     ) throws {
         var capturedContinuation: AsyncStream<Data>.Continuation?
@@ -86,6 +90,8 @@ final class DronePTY: @unchecked Sendable {
             environment: environment,
             columns: columns,
             rows: rows,
+            xpixel: xpixel,
+            ypixel: ypixel,
             maxQueuedWriteBytes: maxQueuedWriteBytes,
             callbackGated: false,
             outputStream: stream,
@@ -105,6 +111,8 @@ final class DronePTY: @unchecked Sendable {
         environment: [String: String],
         columns: UInt16,
         rows: UInt16,
+        xpixel: UInt16 = 0,
+        ypixel: UInt16 = 0,
         onOutput: @escaping @Sendable (DronePTY, Data) -> Void,
         onExit: @escaping @Sendable () -> Void
     ) throws {
@@ -117,6 +125,8 @@ final class DronePTY: @unchecked Sendable {
             environment: environment,
             columns: columns,
             rows: rows,
+            xpixel: xpixel,
+            ypixel: ypixel,
             maxQueuedWriteBytes: DronePTY.defaultMaxQueuedWriteBytes,
             callbackGated: true,
             outputStream: emptyStream,
@@ -134,6 +144,8 @@ final class DronePTY: @unchecked Sendable {
         environment: [String: String],
         columns: UInt16,
         rows: UInt16,
+        xpixel: UInt16,
+        ypixel: UInt16,
         maxQueuedWriteBytes: Int,
         callbackGated: Bool,
         outputStream: AsyncStream<Data>,
@@ -152,11 +164,19 @@ final class DronePTY: @unchecked Sendable {
         self.onOutputCallback = onOutput
         self.onExitCallback = onExit
         self.maxQueuedWriteBytes = max(DroneLimits.maxInputBytes, maxQueuedWriteBytes)
+        let clampedXPixel = min(xpixel, DroneLimits.maxTerminalPixelDimension)
+        let clampedYPixel = min(ypixel, DroneLimits.maxTerminalPixelDimension)
+        self.lastWindowSize = (columns, rows, clampedXPixel, clampedYPixel)
 
         var masterFD: Int32 = -1
         var slaveFD: Int32 = -1
         var slaveNameBuffer = [CChar](repeating: 0, count: 256)
-        var window = winsize(ws_row: rows, ws_col: columns, ws_xpixel: 0, ws_ypixel: 0)
+        var window = winsize(
+            ws_row: rows,
+            ws_col: columns,
+            ws_xpixel: clampedXPixel,
+            ws_ypixel: clampedYPixel
+        )
         guard openpty(&masterFD, &slaveFD, &slaveNameBuffer, nil, &window) == 0,
               masterFD >= 0, slaveFD >= 0
         else {
@@ -260,6 +280,10 @@ final class DronePTY: @unchecked Sendable {
         lock.withLock { readBuffer.capacity }
     }
 
+    var appliedResizeCount: Int {
+        lock.withLock { appliedResizeCountStorage }
+    }
+
     /// Executes a short non-blocking operation with the master FD while ensuring
     /// the FD cannot be closed concurrently.
     func withMasterDescriptor<T>(_ body: (Int32) -> T) -> T? {
@@ -295,13 +319,29 @@ final class DronePTY: @unchecked Sendable {
         }
     }
 
-    func resize(columns: UInt16, rows: UInt16) throws {
-        var window = winsize(ws_row: rows, ws_col: columns, ws_xpixel: 0, ws_ypixel: 0)
-        let result: Int32? = withMasterDescriptor { fd in
-            ioctl(fd, TIOCSWINSZ, &window)
+    func resize(columns: UInt16, rows: UInt16, xpixel: UInt16 = 0, ypixel: UInt16 = 0) throws {
+        let clampedX = min(xpixel, DroneLimits.maxTerminalPixelDimension)
+        let clampedY = min(ypixel, DroneLimits.maxTerminalPixelDimension)
+        let outcome: Result<Bool, DroneTerminalError> = lock.withLock {
+            guard !closed, !masterClosed else { return .failure(.processFailed) }
+            if lastWindowSize == (columns, rows, clampedX, clampedY) {
+                return .success(false)
+            }
+            var window = winsize(
+                ws_row: rows,
+                ws_col: columns,
+                ws_xpixel: clampedX,
+                ws_ypixel: clampedY
+            )
+            guard ioctl(master, TIOCSWINSZ, &window) == 0 else {
+                return .failure(.processFailed)
+            }
+            lastWindowSize = (columns, rows, clampedX, clampedY)
+            appliedResizeCountStorage += 1
+            return .success(true)
         }
-        guard result == 0 else {
-            throw DroneTerminalError.processFailed
+        if case .failure(let error) = outcome {
+            throw error
         }
     }
 

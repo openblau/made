@@ -13,6 +13,13 @@ protocol PilotPanePresenting: AnyObject {
     func updatePresentation(isActive: Bool, isSelected: Bool)
 }
 
+/// Coordinates 3-tab sliding stream window transitions (`.active` / `.warm` / `.dormant`)
+/// so neighbor Drone panes keep streams warm while distant panes detach cleanly.
+@MainActor
+protocol PilotPaneStreamWindowControlling: AnyObject {
+    func setStreamWindowTier(_ tier: TerminalPresentationTier)
+}
+
 /// Global pages can supply retained controls for the window's centered toolbar.
 @MainActor
 protocol PilotPageToolbarProviding: AnyObject {

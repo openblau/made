@@ -150,9 +150,11 @@ protocol PilotTerminalSession: Sendable {
     var identity: TerminalSessionIdentity { get }
     var destination: TerminalDestination { get }
     var hasRuntimeSnapshot: Bool { get }
+    var supportsTerminalV2: Bool { get }
 
     func bootstrap(workingDirectory: String?) -> TerminalSessionBootstrap
     func restore(workingDirectory: String?) async throws -> TerminalSessionRestoration
+    func restore(workingDirectory: String?, initialSize: DroneResizeBody?) async throws -> TerminalSessionRestoration
     func send(_ input: TerminalSessionInput) async -> Bool
     func sendCompanion(_ input: TerminalSessionInput) async -> Bool
     func runFastCommand(_ command: String) async -> Bool
@@ -162,16 +164,30 @@ protocol PilotTerminalSession: Sendable {
     func interrupt() async -> Bool
     func currentDirectory() async -> String?
     func currentDirectorySnapshot() -> String?
+    /// Local filesystem working directory on this Mac, or `nil` for remote Drone sessions.
+    func localWorkingDirectorySnapshot() -> String?
+    /// Display-only remote working directory on a Drone, or `nil` for local sessions.
+    func remoteWorkingDirectorySnapshot() -> String?
     func runtimeSnapshot() -> TerminalSessionRuntime?
     func visibleContents() -> String?
     func close() async -> Bool
     func suspend() async
     func resize(columns: UInt16, rows: UInt16) async -> Bool
+    func resize(columns: UInt16, rows: UInt16, xpixel: UInt16?, ypixel: UInt16?) async -> Bool
     func setOutputHandler(_ handler: @escaping @Sendable (String) -> Void) async
 }
 
 extension PilotTerminalSession {
+    var supportsTerminalV2: Bool { false }
+
+    func restore(workingDirectory: String?, initialSize _: DroneResizeBody?) async throws -> TerminalSessionRestoration {
+        try await restore(workingDirectory: workingDirectory)
+    }
+
     func resize(columns: UInt16, rows: UInt16) async -> Bool { false }
+    func resize(columns: UInt16, rows: UInt16, xpixel _: UInt16?, ypixel _: UInt16?) async -> Bool {
+        await resize(columns: columns, rows: rows)
+    }
     func setOutputHandler(_ handler: @escaping @Sendable (String) -> Void) async {}
 
     func sendCompanion(_ input: TerminalSessionInput) async -> Bool {
@@ -189,6 +205,14 @@ extension PilotTerminalSession {
 
     func currentDirectory() async -> String? {
         currentDirectorySnapshot()
+    }
+
+    func localWorkingDirectorySnapshot() -> String? {
+        destination.kind == .local ? currentDirectorySnapshot() : nil
+    }
+
+    func remoteWorkingDirectorySnapshot() -> String? {
+        destination.kind == .drone ? currentDirectorySnapshot() : nil
     }
 }
 
@@ -275,6 +299,14 @@ struct LocalTerminalSession: PilotTerminalSession {
         PersistentTerminalSession.currentDirectory(sessionName: persistentSessionName)
     }
 
+    func localWorkingDirectorySnapshot() -> String? {
+        currentDirectorySnapshot()
+    }
+
+    func remoteWorkingDirectorySnapshot() -> String? {
+        nil
+    }
+
     func runtimeSnapshot() -> TerminalSessionRuntime? {
         guard let runtime = PersistentTerminalSession.paneRuntime(sessionName: persistentSessionName) else {
             return nil
@@ -283,7 +315,13 @@ struct LocalTerminalSession: PilotTerminalSession {
     }
 
     func visibleContents() -> String? {
-        PersistentTerminalSession.visibleContents(sessionName: persistentSessionName)
+        if Thread.isMainThread,
+           let viewport = MainActor.assumeIsolated({
+               GhosttyMetalView.view(for: identity.paneID)?.readVisibleViewportText()
+           }) {
+            return viewport
+        }
+        return PersistentTerminalSession.visibleContents(sessionName: persistentSessionName)
     }
 
     func close() async -> Bool {
@@ -301,14 +339,27 @@ struct DroneTerminalSessionReference: Hashable, Sendable {
 
 protocol DroneTerminalClient: AnyObject, Sendable {
     var droneID: UUID { get }
+    var supportsTerminalV2: Bool { get }
 
     func createTerminal(
         workingDirectory: String?,
         generation: UInt64,
         requestID: UUID
     ) async throws -> UUID
+    func createTerminal(
+        workingDirectory: String?,
+        generation: UInt64,
+        requestID: UUID,
+        initialSize: DroneResizeBody?
+    ) async throws -> UUID
     func attachTerminal(_ reference: DroneTerminalSessionReference) async throws
     func attachTerminal(_ reference: DroneTerminalSessionReference, after cursor: DroneTerminalCursor) async throws
+    func attachTerminal(
+        _ reference: DroneTerminalSessionReference,
+        after cursor: DroneTerminalCursor,
+        initialSize: DroneResizeBody?,
+        resyncIfGapped: Bool
+    ) async throws -> DroneAttachedBody?
     func sendInput(_ data: Data, to reference: DroneTerminalSessionReference) async throws
     func foregroundActivity(
         for reference: DroneTerminalSessionReference
@@ -320,15 +371,56 @@ protocol DroneTerminalClient: AnyObject, Sendable {
     func close(_ reference: DroneTerminalSessionReference) async throws
     func resynchronize(_ reference: DroneTerminalSessionReference) async throws
     func resize(columns: UInt16, rows: UInt16, for reference: DroneTerminalSessionReference) async throws
+    func resize(
+        columns: UInt16,
+        rows: UInt16,
+        xpixel: UInt16?,
+        ypixel: UInt16?,
+        for reference: DroneTerminalSessionReference
+    ) async throws
+    func acknowledgeTerminal(
+        _ cursor: DroneTerminalCursor,
+        for reference: DroneTerminalSessionReference
+    ) async
     func setOutputHandler(
         _ handler: @escaping @Sendable (DroneOutputBody) -> Bool,
+        for reference: DroneTerminalSessionReference
+    ) async
+    func setOutputHandler(
+        _ handler: @escaping @Sendable (DroneOutputBody) -> Bool,
+        onAttached: (@Sendable (DroneAttachedBody) -> Void)?,
         for reference: DroneTerminalSessionReference
     ) async
 }
 
 extension DroneTerminalClient {
+    var supportsTerminalV2: Bool { false }
+
+    func createTerminal(
+        workingDirectory: String?,
+        generation: UInt64,
+        requestID: UUID,
+        initialSize _: DroneResizeBody?
+    ) async throws -> UUID {
+        try await createTerminal(
+            workingDirectory: workingDirectory,
+            generation: generation,
+            requestID: requestID
+        )
+    }
+
     func attachTerminal(_ reference: DroneTerminalSessionReference, after cursor: DroneTerminalCursor) async throws {
         try await attachTerminal(reference)
+    }
+
+    func attachTerminal(
+        _ reference: DroneTerminalSessionReference,
+        after cursor: DroneTerminalCursor,
+        initialSize _: DroneResizeBody?,
+        resyncIfGapped _: Bool
+    ) async throws -> DroneAttachedBody? {
+        try await attachTerminal(reference, after: cursor)
+        return nil
     }
 
     func resynchronize(_ reference: DroneTerminalSessionReference) async throws {
@@ -339,239 +431,32 @@ extension DroneTerminalClient {
         throw DroneRemoteTerminalError.remote(code: "remoteRejected")
     }
 
+    func resize(
+        columns: UInt16,
+        rows: UInt16,
+        xpixel _: UInt16?,
+        ypixel _: UInt16?,
+        for reference: DroneTerminalSessionReference
+    ) async throws {
+        try await resize(columns: columns, rows: rows, for: reference)
+    }
+
+    func acknowledgeTerminal(
+        _ cursor: DroneTerminalCursor,
+        for reference: DroneTerminalSessionReference
+    ) async {}
+
     func setOutputHandler(
         _ handler: @escaping @Sendable (DroneOutputBody) -> Bool,
         for reference: DroneTerminalSessionReference
     ) async {}
-}
 
-/// Retained across connection generations, never across destinations. Raw bytes
-/// preserve UTF-8 characters split over protocol records; rendered history is bounded
-/// in a 256 KiB ring buffer to avoid O(N) shifting and redundant UTF-8 decodes.
-final class DroneTerminalResumeState: @unchecked Sendable {
-    private static let maxBytes = 256 * 1_024
-
-    private let lock = NSLock()
-    private var storedSessionID: UUID?
-    private var storedCursor = DroneTerminalCursor.zero
-    private var outputSanitizer: DroneTerminalOutputSanitizer
-    private var storage = ContiguousArray<UInt8>()
-    private var head = 0
-    private var byteCount = 0
-    private var cachedDecoded: String?
-    private var awaitingSnapshot = false
-    private var displayIdentity: TerminalSessionIdentity?
-    private var outputHandler: (@Sendable (String) -> Void)?
-    private var rawOutputHandler: (@Sendable (Data) -> Void)?
-    private var scheduledPublishIdentity: TerminalSessionIdentity?
-
-    init(
-        sessionID: UUID?,
-        outputSanitizer: DroneTerminalOutputSanitizer = DroneTerminalOutputSanitizer()
-    ) {
-        storedSessionID = sessionID
-        self.outputSanitizer = outputSanitizer
-    }
-
-    var sessionID: UUID? { lock.withLock { storedSessionID } }
-    var cursor: DroneTerminalCursor { lock.withLock { storedCursor } }
-    var contents: String? {
-        lock.withLock { byteCount == 0 ? nil : decodeLocked() }
-    }
-
-    func activate(_ identity: TerminalSessionIdentity) {
-        lock.withLock { displayIdentity = identity }
-    }
-
-    func deactivate(_ identity: TerminalSessionIdentity) {
-        lock.withLock {
-            if displayIdentity == identity { displayIdentity = nil }
-        }
-    }
-
-    func setOutputHandler(_ handler: @escaping @Sendable (String) -> Void, identity: TerminalSessionIdentity) {
-        lock.withLock {
-            guard displayIdentity == identity else { return }
-            outputHandler = handler
-        }
-    }
-
-    /// Receives each accepted record's bytes in order, for a real terminal
-    /// renderer. Retained history is not replayed.
-    func setRawOutputHandler(_ handler: @escaping @Sendable (Data) -> Void, identity: TerminalSessionIdentity) {
-        lock.withLock {
-            guard displayIdentity == identity else { return }
-            rawOutputHandler = handler
-        }
-    }
-
-    func publishRaw(_ data: Data, identity: TerminalSessionIdentity) {
-        let handler = lock.withLock { displayIdentity == identity ? rawOutputHandler : nil }
-        handler?(data)
-    }
-
-    func publish(identity: TerminalSessionIdentity) {
-        let shouldSchedule: Bool = lock.withLock {
-            guard displayIdentity == identity, outputHandler != nil else { return false }
-            if scheduledPublishIdentity == identity { return false }
-            scheduledPublishIdentity = identity
-            return true
-        }
-        guard shouldSchedule else { return }
-        Task { @MainActor [weak self] in
-            let delivery = self?.lock.withLock { () -> (String, (@Sendable (String) -> Void))? in
-                guard let self else { return nil }
-                if self.scheduledPublishIdentity == identity {
-                    self.scheduledPublishIdentity = nil
-                }
-                guard self.displayIdentity == identity, let handler = self.outputHandler else { return nil }
-                return (self.decodeLocked(), handler)
-            }
-            if let (contents, handler) = delivery { handler(contents) }
-        }
-    }
-
-    func adopt(_ id: UUID) throws {
-        try lock.withLock {
-            guard storedSessionID == nil || storedSessionID == id else {
-                throw TerminalSessionFailure.remoteSessionConflict
-            }
-            storedSessionID = id
-        }
-    }
-
-    func resetForResynchronization() {
-        lock.withLock {
-            storedCursor = .zero
-            outputSanitizer.reset()
-            storage.removeAll(keepingCapacity: false)
-            head = 0
-            byteCount = 0
-            cachedDecoded = nil
-            awaitingSnapshot = true
-        }
-    }
-
-    func ingest(_ output: DroneOutputBody) -> Bool {
-        lock.withLock { ingestLocked(output) != nil }
-    }
-
-    /// Validates wire ordering, advances the wire cursor, sanitizes untrusted
-    /// remote PTY bytes off `@MainActor`, and stores the sanitized bytes.
-    /// Returns `nil` when `output` is duplicate or out of order.
-    func ingestSanitized(_ output: DroneOutputBody) -> Data? {
-        lock.withLock { ingestLocked(output) }
-    }
-
-    func append(_ output: DroneOutputBody) -> String? {
-        lock.withLock {
-            guard ingestLocked(output) != nil else { return nil }
-            return decodeLocked()
-        }
-    }
-
-    private func ingestLocked(_ output: DroneOutputBody) -> Data? {
-        if awaitingSnapshot {
-            storage.removeAll(keepingCapacity: true)
-            head = 0
-            byteCount = 0
-            awaitingSnapshot = false
-        } else {
-            guard output.sequence == storedCursor.sequence, output.offset == storedCursor.offset else { return nil }
-        }
-        // Advance the protocol cursor on raw wire bytes so reattach and ack
-        // offsets remain exact even when dangerous escapes are stripped.
-        storedCursor = DroneTerminalCursor(output: output)
-
-        let incoming = outputSanitizer.sanitize(output.data)
-        guard !incoming.isEmpty else { return incoming }
-        cachedDecoded = nil
-
-        let incomingCount = incoming.count
-        if incomingCount >= Self.maxBytes {
-            if storage.count != Self.maxBytes {
-                storage = ContiguousArray<UInt8>(repeating: 0, count: Self.maxBytes)
-            }
-            let skip = incomingCount - Self.maxBytes
-            incoming.withUnsafeBytes { srcRaw in
-                guard let srcBase = srcRaw.baseAddress else { return }
-                storage.withUnsafeMutableBytes { dstRaw in
-                    guard let dstBase = dstRaw.baseAddress else { return }
-                    dstBase.copyMemory(from: srcBase.advanced(by: skip), byteCount: Self.maxBytes)
-                }
-            }
-            head = 0
-            byteCount = Self.maxBytes
-        } else if incomingCount > 0 {
-            if storage.count < Self.maxBytes && head + byteCount + incomingCount <= Self.maxBytes {
-                // Fast linear growth before the 256 KiB ring fills.
-                storage.append(contentsOf: incoming)
-                byteCount += incomingCount
-            } else {
-                // Promote to fixed 256 KiB ring buffer in place.
-                if storage.count < Self.maxBytes {
-                    storage.append(contentsOf: repeatElement(0, count: Self.maxBytes - storage.count))
-                }
-                let overflow = byteCount + incomingCount - Self.maxBytes
-                if overflow > 0 {
-                    head = (head + overflow) % Self.maxBytes
-                    byteCount -= overflow
-                }
-                let writeStart = (head + byteCount) % Self.maxBytes
-                let firstPart = min(incomingCount, Self.maxBytes - writeStart)
-                let secondPart = incomingCount - firstPart
-                incoming.withUnsafeBytes { srcRaw in
-                    guard let srcBase = srcRaw.baseAddress else { return }
-                    storage.withUnsafeMutableBytes { dstRaw in
-                        guard let dstBase = dstRaw.baseAddress else { return }
-                        dstBase.advanced(by: writeStart).copyMemory(from: srcBase, byteCount: firstPart)
-                        if secondPart > 0 {
-                            dstBase.copyMemory(from: srcBase.advanced(by: firstPart), byteCount: secondPart)
-                        }
-                    }
-                }
-                byteCount += incomingCount
-            }
-        }
-
-        // Avoid beginning the retained viewport in the middle of a UTF-8 scalar.
-        let capacity = storage.count
-        if capacity > 0 {
-            while byteCount > 0, (storage[head] & 0xC0) == 0x80 {
-                head += 1
-                if head == capacity { head = 0 }
-                byteCount -= 1
-            }
-            if byteCount == 0 {
-                head = 0
-                if capacity < Self.maxBytes { storage.removeAll(keepingCapacity: true) }
-            }
-        }
-        return incoming
-    }
-
-    private func decodeLocked() -> String {
-        if let cachedDecoded { return cachedDecoded }
-        let decoded: String
-        if byteCount == 0 {
-            decoded = ""
-        } else if head + byteCount <= storage.count {
-            decoded = String(decoding: storage[head..<(head + byteCount)], as: UTF8.self)
-        } else {
-            let firstCount = storage.count - head
-            let secondCount = byteCount - firstCount
-            let linear = [UInt8](unsafeUninitializedCapacity: byteCount) { buffer, initializedCount in
-                storage.withUnsafeBytes { srcRaw in
-                    guard let srcBase = srcRaw.baseAddress, let dstBase = buffer.baseAddress else { return }
-                    UnsafeMutableRawPointer(dstBase).copyMemory(from: srcBase.advanced(by: head), byteCount: firstCount)
-                    UnsafeMutableRawPointer(dstBase.advanced(by: firstCount)).copyMemory(from: srcBase, byteCount: secondCount)
-                }
-                initializedCount = byteCount
-            }
-            decoded = String(decoding: linear, as: UTF8.self)
-        }
-        cachedDecoded = decoded
-        return decoded
+    func setOutputHandler(
+        _ handler: @escaping @Sendable (DroneOutputBody) -> Bool,
+        onAttached _: (@Sendable (DroneAttachedBody) -> Void)?,
+        for reference: DroneTerminalSessionReference
+    ) async {
+        await setOutputHandler(handler, for: reference)
     }
 }
 
@@ -580,20 +465,15 @@ final class DroneTerminalSession: PilotTerminalSession, @unchecked Sendable {
     private let client: any DroneTerminalClient
     private let lock = NSLock()
     private var retired = false
+    private var isAttached = false
+    private var drainCoupledOutput = false
+    private var lastAppliedRemoteSize: DroneResizeBody?
     private var closeTask: Task<Bool, Never>?
     let resumeState: DroneTerminalResumeState
     private var restoration: (id: UUID, task: Task<TerminalSessionRestoration, any Error>)?
     private let initialWorkingDirectory: String?
-    private lazy var directoryCache: TerminalRuntimeCache<String> = {
-        TerminalRuntimeCache<String> { [weak self] _ in
-            guard let self, let droneID = identity.ownership.droneID else { return nil }
-            do {
-                return try await self.currentDirectory(droneID: droneID)
-            } catch {
-                return nil
-            }
-        }
-    }()
+    /// Per-Drone shared runtime directory cache (`#324` hardening).
+    private(set) var directoryCache: TerminalRuntimeCache<String>!
 
     init(
         identity: TerminalSessionIdentity,
@@ -607,6 +487,14 @@ final class DroneTerminalSession: PilotTerminalSession, @unchecked Sendable {
         self.client = client
         initialWorkingDirectory = workingDirectory
         self.resumeState.activate(identity)
+        let cacheDroneID = identity.ownership.droneID ?? client.droneID
+        self.directoryCache = DroneDirectoryCachePool.shared.registerLoader(
+            for: identity.runtimeCacheKey,
+            droneID: cacheDroneID
+        ) { [weak self] in
+            guard let self, let droneID = self.identity.ownership.droneID else { return nil }
+            return try? await self.currentDirectory(droneID: droneID)
+        }
     }
 
     func uses(_ candidate: (any DroneTerminalClient)?) -> Bool {
@@ -616,7 +504,14 @@ final class DroneTerminalSession: PilotTerminalSession, @unchecked Sendable {
     func retire() {
         lock.withLock {
             retired = true
+            isAttached = false
             restoration?.task.cancel()
+        }
+        if let droneID = identity.ownership.droneID {
+            DroneDirectoryCachePool.shared.unregisterLoader(
+                for: identity.runtimeCacheKey,
+                droneID: droneID
+            )
         }
         resumeState.deactivate(identity)
     }
@@ -630,6 +525,8 @@ final class DroneTerminalSession: PilotTerminalSession, @unchecked Sendable {
     }
 
     var hasRuntimeSnapshot: Bool { true }
+    var supportsTerminalV2: Bool { client.supportsTerminalV2 }
+    var knownRemoteSize: DroneResizeBody? { lock.withLock { lastAppliedRemoteSize } }
 
     private var remoteSessionID: UUID? {
         resumeState.sessionID
@@ -640,15 +537,25 @@ final class DroneTerminalSession: PilotTerminalSession, @unchecked Sendable {
     }
 
     func startRestoring() {
-        Task { [weak self] in _ = try? await self?.restore(workingDirectory: nil) }
+        Task { [weak self] in _ = try? await self?.restore(workingDirectory: nil, initialSize: nil) }
     }
 
     func restore(workingDirectory: String?) async throws -> TerminalSessionRestoration {
+        try await restore(workingDirectory: workingDirectory, initialSize: nil)
+    }
+
+    func restore(
+        workingDirectory: String?,
+        initialSize: DroneResizeBody?
+    ) async throws -> TerminalSessionRestoration {
         let pending = try lock.withLock { () throws -> (id: UUID, task: Task<TerminalSessionRestoration, any Error>) in
             guard !retired else { throw TerminalSessionFailure.staleGeneration }
             if let restoration { return restoration }
             let pending = (id: UUID(), task: Task { [self] in
-                try await performRestore(workingDirectory: workingDirectory ?? initialWorkingDirectory)
+                try await performRestore(
+                    workingDirectory: workingDirectory ?? initialWorkingDirectory,
+                    initialSize: initialSize
+                )
             })
             restoration = pending
             return pending
@@ -657,41 +564,79 @@ final class DroneTerminalSession: PilotTerminalSession, @unchecked Sendable {
             return try await pending.task.value
         } catch {
             lock.withLock {
+                isAttached = false
                 if restoration?.id == pending.id { restoration = nil }
             }
             throw error
         }
     }
 
-    private func performRestore(workingDirectory: String?) async throws -> TerminalSessionRestoration {
+    private func performRestore(
+        workingDirectory: String?,
+        initialSize: DroneResizeBody?
+    ) async throws -> TerminalSessionRestoration {
         guard !lock.withLock({ retired }) else { throw TerminalSessionFailure.staleGeneration }
         guard client.droneID == identity.ownership.droneID else {
             throw TerminalSessionFailure.destinationChanged
         }
         let sessionID: UUID
+        let createdFresh: Bool
         if let remoteSessionID {
             sessionID = remoteSessionID
+            createdFresh = false
         } else {
             sessionID = try await client.createTerminal(
                 workingDirectory: workingDirectory,
                 generation: identity.generation,
-                requestID: TerminalRunTargetStore.requestID(paneID: identity.paneID)
+                requestID: TerminalRunTargetStore.requestID(paneID: identity.paneID),
+                initialSize: initialSize
             )
             try resumeState.adopt(sessionID)
+            createdFresh = true
         }
         let reference = try reference()
         await subscribe(reference)
+        let attachedBody: DroneAttachedBody?
         do {
-            try await client.attachTerminal(reference, after: resumeState.cursor)
+            attachedBody = try await client.attachTerminal(
+                reference,
+                after: resumeState.cursor,
+                initialSize: createdFresh ? nil : initialSize,
+                resyncIfGapped: client.supportsTerminalV2
+            )
         } catch {
             guard Self.isOutputGap(error) else { throw error }
             _ = try self.reference()
             resumeState.resetForResynchronization()
             resumeState.publish(identity: identity)
             try await client.resynchronize(reference)
+            attachedBody = nil
         }
         _ = try self.reference()
+        lock.withLock {
+            if !retired {
+                isAttached = true
+                if let attachedBody {
+                    lastAppliedRemoteSize = attachedBody.resizeBody
+                } else if createdFresh, let initialSize {
+                    lastAppliedRemoteSize = initialSize
+                }
+            }
+        }
         return TerminalSessionRestoration(identity: identity, remoteSessionID: sessionID)
+    }
+
+    private func handleAttachedMetadata(_ attached: DroneAttachedBody) {
+        let shouldApply: Bool = lock.withLock {
+            guard !retired else { return false }
+            lastAppliedRemoteSize = attached.resizeBody
+            return true
+        }
+        guard shouldApply else { return }
+        if attached.didResync {
+            resumeState.prepareForResync(cursor: attached.terminalCursor)
+            resumeState.publish(identity: identity)
+        }
     }
 
     private static func isOutputGap(_ error: any Error) -> Bool {
@@ -709,12 +654,38 @@ final class DroneTerminalSession: PilotTerminalSession, @unchecked Sendable {
         case .bytes(let bytes):
             data = bytes
         }
+        // Fast path once attached: send input directly with zero per-keystroke
+        // `restore()` await or task contention.
+        if let fastRef = attachedReferenceFastPath() {
+            do {
+                try await client.sendInput(data, to: fastRef)
+                return true
+            } catch {
+                lock.withLock { isAttached = false }
+                return false
+            }
+        }
         do {
-            _ = try await restore(workingDirectory: nil)
+            _ = try await restore(workingDirectory: nil, initialSize: nil)
             try await client.sendInput(data, to: reference())
             return true
         } catch {
             return false
+        }
+    }
+
+    private func attachedReferenceFastPath() -> DroneTerminalSessionReference? {
+        guard let sessionID = remoteSessionID,
+              let droneID = identity.ownership.droneID,
+              client.droneID == droneID
+        else { return nil }
+        return lock.withLock {
+            guard !retired, isAttached else { return nil }
+            return DroneTerminalSessionReference(
+                droneID: droneID,
+                sessionID: sessionID,
+                generation: identity.generation
+            )
         }
     }
 
@@ -740,7 +711,7 @@ final class DroneTerminalSession: PilotTerminalSession, @unchecked Sendable {
     func runFastCommand(_ command: String) async -> Bool {
         guard let command = TerminalFastCommandStore.executableCommand(from: command) else { return false }
         do {
-            _ = try await restore(workingDirectory: nil)
+            _ = try await restore(workingDirectory: nil, initialSize: nil)
             try await client.runFastCommand(command, for: reference())
             return true
         } catch {
@@ -757,48 +728,113 @@ final class DroneTerminalSession: PilotTerminalSession, @unchecked Sendable {
         directoryCache.snapshot(for: identity.runtimeCacheKey)
     }
 
+    func localWorkingDirectorySnapshot() -> String? {
+        nil
+    }
+
+    func remoteWorkingDirectorySnapshot() -> String? {
+        currentDirectorySnapshot()
+    }
+
     func runtimeSnapshot() -> TerminalSessionRuntime? {
         TerminalSessionRuntime(shellPID: nil, cursorVisible: true)
     }
 
     func visibleContents() -> String? {
-        resumeState.contents
+        if Thread.isMainThread,
+           let viewport = MainActor.assumeIsolated({
+               GhosttyMetalView.view(for: identity.paneID)?.readVisibleViewportText()
+           }) {
+            return viewport
+        }
+        return resumeState.contents
     }
 
     func setOutputHandler(_ handler: @escaping @Sendable (String) -> Void) async {
         guard !lock.withLock({ retired }) else { return }
+        lock.withLock { drainCoupledOutput = false }
         resumeState.setOutputHandler(handler, identity: identity)
         resumeState.publish(identity: identity)
     }
 
     func setRawOutputHandler(_ handler: @escaping @Sendable (Data) -> Void) {
         guard !lock.withLock({ retired }) else { return }
+        lock.withLock { drainCoupledOutput = false }
         resumeState.setRawOutputHandler(handler, identity: identity)
+    }
+
+    func setSurfaceRawOutputHandler(
+        _ handler: @escaping @Sendable (Data, DroneTerminalCursor) -> Void,
+        skipsFallbackBuffer: Bool = true,
+        drainCoupled: Bool = true
+    ) {
+        guard !lock.withLock({ retired }) else { return }
+        lock.withLock { drainCoupledOutput = drainCoupled }
+        resumeState.setRawOutputHandler(
+            handler,
+            skipsFallbackBuffer: skipsFallbackBuffer,
+            identity: identity
+        )
+    }
+
+    func acknowledgeDrained(_ cursor: DroneTerminalCursor) {
+        guard let ref = try? reference() else { return }
+        let activeClient = client
+        Task {
+            await activeClient.acknowledgeTerminal(cursor, for: ref)
+        }
     }
 
     private func subscribe(_ reference: DroneTerminalSessionReference) async {
         await client.setOutputHandler({ [weak self] output in
             self?.appendOutput(output) ?? false
+        }, onAttached: { [weak self] attached in
+            self?.handleAttachedMetadata(attached)
         }, for: reference)
     }
 
     private func appendOutput(_ output: DroneOutputBody) -> Bool {
-        let sanitized: Data? = lock.withLock {
-            guard !retired else { return nil }
-            return resumeState.ingestSanitized(output)
+        let state: (sanitized: Data?, drainCoupled: Bool) = lock.withLock {
+            guard !retired else { return (nil, false) }
+            return (resumeState.ingestSanitized(output), drainCoupledOutput)
         }
-        guard let sanitized else { return false }
+        guard let sanitized = state.sanitized else { return false }
+        let cursor = DroneTerminalCursor(output: output)
+        if state.drainCoupled {
+            // Always deliver to drain-coupled surface transport (even empty/final
+            // records) so drained `.acknowledge` credits stay exact.
+            resumeState.publishRaw(sanitized, cursor: cursor, identity: identity)
+            return false
+        }
         if !sanitized.isEmpty {
-            resumeState.publishRaw(sanitized, identity: identity)
+            resumeState.publishRaw(sanitized, cursor: cursor, identity: identity)
             resumeState.publish(identity: identity)
         }
         return true
     }
 
     func resize(columns: UInt16, rows: UInt16) async -> Bool {
+        await resize(columns: columns, rows: rows, xpixel: nil, ypixel: nil)
+    }
+
+    func resize(columns: UInt16, rows: UInt16, xpixel: UInt16?, ypixel: UInt16?) async -> Bool {
         do {
-            _ = try await restore(workingDirectory: nil)
-            try await client.resize(columns: columns, rows: rows, for: reference())
+            _ = try await restore(workingDirectory: nil, initialSize: nil)
+            try await client.resize(
+                columns: columns,
+                rows: rows,
+                xpixel: xpixel,
+                ypixel: ypixel,
+                for: reference()
+            )
+            lock.withLock {
+                lastAppliedRemoteSize = DroneResizeBody(
+                    columns: columns,
+                    rows: rows,
+                    xpixel: xpixel,
+                    ypixel: ypixel
+                )
+            }
             return true
         } catch {
             return false
@@ -809,15 +845,23 @@ final class DroneTerminalSession: PilotTerminalSession, @unchecked Sendable {
         let task = lock.withLock { () -> Task<Bool, Never> in
             if let closeTask { return closeTask }
             retired = true
+            isAttached = false
             let pending = restoration?.task
             pending?.cancel()
             let client = client
             let resumeState = resumeState
             let identity = identity
-            let cache = directoryCache
+            let cache = directoryCache!
             let task = Task<Bool, Never> {
                 if let pending { _ = try? await pending.value }
-                cache.invalidate(identity.runtimeCacheKey)
+                if let droneID = identity.ownership.droneID {
+                    DroneDirectoryCachePool.shared.unregisterLoader(
+                        for: identity.runtimeCacheKey,
+                        droneID: droneID
+                    )
+                } else {
+                    cache.invalidate(identity.runtimeCacheKey)
+                }
                 guard let sessionID = resumeState.sessionID else { return true }
                 guard let droneID = identity.ownership.droneID, client.droneID == droneID else { return false }
                 let reference = DroneTerminalSessionReference(
@@ -841,9 +885,13 @@ final class DroneTerminalSession: PilotTerminalSession, @unchecked Sendable {
     }
 
     func suspend() async {
-        guard let reference = try? reference() else { return }
-        lock.withLock { restoration = nil }
-        try? await client.detach(reference)
+        let ref = try? reference()
+        lock.withLock {
+            isAttached = false
+            restoration = nil
+        }
+        guard let ref else { return }
+        try? await client.detach(ref)
     }
 
     private func currentDirectory(droneID: UUID) async throws -> String? {
@@ -916,21 +964,36 @@ final class TerminalSessionProvider: @unchecked Sendable {
     private var records: [UUID: Record] = [:]
     private var generations: [UUID: UInt64] = [:]
     private var resumeStates: [UUID: DroneTerminalResumeState] = [:]
+    /// Active 3-tab demand window (`nil` when unmanaged, e.g. standalone unit tests).
+    private var demandWindowPaneIDs: Set<UUID>?
     private var droneClientResolver: DroneClientResolver
 
     init(droneClientResolver: @escaping DroneClientResolver = { _ in nil }) {
         self.droneClientResolver = droneClientResolver
         connectionObserver = NotificationCenter.default.addObserver(
-            forName: .droneTerminalClientDidChange, object: nil, queue: nil
+            forName: .droneTerminalClientDidChange, object: nil, queue: .main
         ) { [weak self] notification in
             guard let id = notification.object as? UUID else { return }
-            // DroneStore publishes client changes synchronously on the main actor.
             MainActor.assumeIsolated { self?.clientDidChange(droneID: id) }
         }
     }
 
     deinit {
         if let connectionObserver { NotificationCenter.default.removeObserver(connectionObserver) }
+    }
+
+    /// Updates the demand-gated 3-tab sliding stream window. When non-nil,
+    /// `replaceRemote` only auto-restores panes inside `paneIDs`.
+    func updateDemandWindow(paneIDs: Set<UUID>?) {
+        lock.withLock { demandWindowPaneIDs = paneIDs }
+    }
+
+    func isPaneInDemandWindow(_ paneID: UUID) -> Bool {
+        lock.withLock { isPaneInDemandWindowLocked(paneID) }
+    }
+
+    private func isPaneInDemandWindowLocked(_ paneID: UUID) -> Bool {
+        demandWindowPaneIDs?.contains(paneID) ?? true
     }
 
     @MainActor
@@ -950,14 +1013,14 @@ final class TerminalSessionProvider: @unchecked Sendable {
     private func replaceRemote(paneID: UUID, record: Record) {
         let resolver = lock.withLock { droneClientResolver }
         let client = record.destination.droneID.flatMap(resolver)
-        let generation = lock.withLock { () -> UInt64 in
+        let (generation, shouldAutoRestore) = lock.withLock { () -> (UInt64, Bool) in
             if let remote = record.session as? DroneTerminalSession {
                 resumeStates[paneID] = remote.resumeState
                 remote.retire()
             }
             let next = (generations[paneID] ?? 1) + 1
             generations[paneID] = next
-            return next
+            return (next, isPaneInDemandWindowLocked(paneID))
         }
         let identity = TerminalSessionIdentity(paneID: paneID, ownership: record.destination.ownership, generation: generation)
         let replacement: any PilotTerminalSession
@@ -973,13 +1036,16 @@ final class TerminalSessionProvider: @unchecked Sendable {
             records[paneID] = Record(destination: record.destination, session: replacement,
                                      workingDirectory: record.workingDirectory)
         }
-        (replacement as? DroneTerminalSession)?.startRestoring()
+        if shouldAutoRestore {
+            (replacement as? DroneTerminalSession)?.startRestoring()
+        }
     }
 
     func configure(droneClientResolver: @escaping DroneClientResolver) {
         lock.withLock { self.droneClientResolver = droneClientResolver }
     }
 
+    @MainActor
     func session(for pane: Pane) -> any PilotTerminalSession {
         let destination = pane.terminalDestination
         if let record = lock.withLock({ records[pane.id] }) {
@@ -1017,6 +1083,7 @@ final class TerminalSessionProvider: @unchecked Sendable {
         return makeSession(for: pane, destination: destination, generation: generation(for: pane.id))
     }
 
+    @MainActor
     func existingSession(for pane: Pane) -> (any PilotTerminalSession)? {
         let destination = pane.terminalDestination
         return lock.withLock {
@@ -1028,6 +1095,7 @@ final class TerminalSessionProvider: @unchecked Sendable {
         }
     }
 
+    @MainActor
     func reconnect(pane: Pane) -> any PilotTerminalSession {
         let destination = pane.terminalDestination
         _ = lock.withLock {
@@ -1046,6 +1114,7 @@ final class TerminalSessionProvider: @unchecked Sendable {
         return session(for: pane)
     }
 
+    @MainActor
     func isCurrent(_ identity: TerminalSessionIdentity, for pane: Pane) -> Bool {
         lock.withLock {
             records[pane.id]?.session.identity == identity
@@ -1066,10 +1135,17 @@ final class TerminalSessionProvider: @unchecked Sendable {
     }
 
     @MainActor
-    func restore(pane: Pane) async throws -> TerminalSessionRestoration {
+    func restore(
+        pane: Pane,
+        initialSize: DroneResizeBody? = nil
+    ) async throws -> TerminalSessionRestoration {
         let session = session(for: pane)
+        let workingDirectory = pane.terminalDestination.kind == .local ? pane.currentDirectory : nil
         do {
-            let restoration = try await session.restore(workingDirectory: pane.currentDirectory)
+            let restoration = try await session.restore(
+                workingDirectory: workingDirectory,
+                initialSize: initialSize
+            )
             try adopt(restoration.remoteSessionID, restoration: restoration, pane: pane, session: session)
             return restoration
         } catch {
@@ -1095,8 +1171,9 @@ final class TerminalSessionProvider: @unchecked Sendable {
         }
         guard let remoteSessionID else { return }
         try pane.adoptRemoteSessionID(remoteSessionID, identity: restoration.identity)
+        let localDir = pane.terminalDestination.kind == .local ? pane.currentDirectory : nil
         lock.withLock {
-            records[pane.id] = Record(destination: pane.terminalDestination, session: session, workingDirectory: pane.currentDirectory)
+            records[pane.id] = Record(destination: pane.terminalDestination, session: session, workingDirectory: localDir)
         }
     }
 
@@ -1108,6 +1185,7 @@ final class TerminalSessionProvider: @unchecked Sendable {
         }
     }
 
+    @MainActor
     private func makeSession(
         for pane: Pane,
         destination: TerminalDestination,
@@ -1118,6 +1196,7 @@ final class TerminalSessionProvider: @unchecked Sendable {
             ownership: destination.ownership,
             generation: generation
         )
+        let localWorkingDirectory = destination.kind == .local ? pane.currentDirectory : nil
         let session: any PilotTerminalSession
         if !destination.isValid {
             session = UnavailableTerminalSession(
@@ -1147,7 +1226,7 @@ final class TerminalSessionProvider: @unchecked Sendable {
                         remoteSessionID: destination.remoteSessionID,
                         client: client,
                         resumeState: lock.withLock { resumeStates[pane.id] },
-                        workingDirectory: pane.currentDirectory
+                        workingDirectory: nil
                     )
                 } else {
                     session = UnavailableTerminalSession(
@@ -1164,10 +1243,15 @@ final class TerminalSessionProvider: @unchecked Sendable {
                 )
             }
         }
-        lock.withLock {
-            records[pane.id] = Record(destination: destination, session: session, workingDirectory: pane.currentDirectory)
+        let shouldRestore = lock.withLock { () -> Bool in
+            records[pane.id] = Record(
+                destination: destination,
+                session: session,
+                workingDirectory: localWorkingDirectory
+            )
+            return resumeStates[pane.id] != nil && isPaneInDemandWindowLocked(pane.id)
         }
-        if lock.withLock({ resumeStates[pane.id] != nil }) {
+        if shouldRestore {
             (session as? DroneTerminalSession)?.startRestoring()
         }
         return session
@@ -1184,203 +1268,39 @@ extension Pane {
         )
     }
 
+    @MainActor
     var terminalSession: any PilotTerminalSession {
         TerminalSessionProvider.shared.session(for: self)
     }
 
+    @MainActor
     func visibleTerminalContents() -> String? {
         terminalSession.visibleContents()
     }
 
+    /// Local Mac working directory only; returns `nil` for remote Drone panes so
+    /// remote paths never leak into `GitDirtyStateCache` or `Workspace.rootPath`.
+    @MainActor
+    func localWorkingDirectory() -> String? {
+        guard kind == .terminal, terminalDestination.kind == .local else { return nil }
+        return terminalSession.localWorkingDirectorySnapshot()
+    }
+
+    /// Display-only remote working directory on a Drone; never used for local
+    /// filesystem/git resolution.
+    @MainActor
+    func remoteWorkingDirectory() -> String? {
+        guard kind == .terminal, terminalDestination.kind == .drone else { return nil }
+        return terminalSession.remoteWorkingDirectorySnapshot()
+    }
+
+    @MainActor
     func liveShellCurrentDirectory() -> String? {
-        guard kind == .terminal else { return nil }
-        return terminalSession.currentDirectorySnapshot()
+        localWorkingDirectory()
     }
 
     @MainActor
     func restoreTerminalSession() async throws -> TerminalSessionRestoration {
         try await TerminalSessionProvider.shared.restore(pane: self)
-    }
-}
-
-/// Presentation lifecycle shared by the transcript frontends. Client changes must
-/// retry the initial binding too, not only retain an already-installed callback.
-@Observable
-@MainActor
-final class DroneTerminalPresentation {
-    private(set) var contents = ""
-    private(set) var status = "Connecting…"
-    private(set) var isConnected = false
-    private(set) var isActive = false
-    /// The remote shell is gone, so reconnecting cannot bring it back.
-    private(set) var hasEnded = false
-    /// The Drone is reachable but its owner has not allowed terminals.
-    private(set) var needsTerminalAccess = false
-    @ObservationIgnored var onUpdate: (() -> Void)?
-    /// Set together by a real terminal renderer: raw bytes replace `contents`,
-    /// and `onBind` runs before the first byte of each connection.
-    @ObservationIgnored var onRawOutput: (@Sendable (Data) -> Void)?
-    @ObservationIgnored var onBind: (() -> Void)?
-    @ObservationIgnored var accessRetryInterval: Duration = .seconds(5)
-    @ObservationIgnored private let pane: Pane
-    @ObservationIgnored private let provider: TerminalSessionProvider
-    @ObservationIgnored private var observer: (any NSObjectProtocol)?
-    @ObservationIgnored private var task: Task<Void, Never>?
-    @ObservationIgnored private var generation: UInt64 = 0
-
-    init(pane: Pane, provider: TerminalSessionProvider = .shared) {
-        self.pane = pane
-        self.provider = provider
-        observer = NotificationCenter.default.addObserver(
-            forName: .droneTerminalClientDidChange, object: nil, queue: nil
-        ) { [weak self] notification in
-            guard let id = notification.object as? UUID else { return }
-            MainActor.assumeIsolated {
-                guard let self, self.isActive, self.pane.terminalDestination.droneID == id else { return }
-                self.rebind()
-            }
-        }
-    }
-
-    func start() {
-        guard !isActive else { return }
-        isActive = true
-        rebind()
-    }
-
-    func retry() {
-        if isActive { rebind() } else { start() }
-    }
-
-    func stop() {
-        isActive = false
-        generation &+= 1
-        task?.cancel()
-        task = nil
-        isConnected = false
-        onUpdate?()
-    }
-
-    /// `quietly` keeps the access instructions in place while checking again.
-    private func rebind(quietly: Bool = false) {
-        generation &+= 1
-        let candidate = generation
-        task?.cancel()
-        isConnected = false
-        hasEnded = false
-        if !quietly {
-            needsTerminalAccess = false
-            status = "Connecting…"
-            onUpdate?()
-        }
-        task = Task { [weak self] in
-            guard let self else { return }
-            do {
-                let restored = try await provider.restore(pane: pane)
-                guard isCurrent(candidate), provider.isCurrent(restored.identity, for: pane) else { return }
-                let session = provider.session(for: pane)
-                if let onRawOutput {
-                    onBind?()
-                    (session as? DroneTerminalSession)?.setRawOutputHandler(onRawOutput)
-                } else {
-                    contents = session.visibleContents() ?? ""
-                    await session.setOutputHandler { [weak self] updated in
-                        Task { @MainActor in
-                            guard let self, self.isActive, self.generation == candidate,
-                                  self.provider.isCurrent(restored.identity, for: self.pane) else { return }
-                            self.contents = updated
-                            self.onUpdate?()
-                        }
-                    }
-                }
-                guard isCurrent(candidate), provider.isCurrent(restored.identity, for: pane) else { return }
-                isConnected = true
-                needsTerminalAccess = false
-                status = "Connected"
-            } catch {
-                guard isCurrent(candidate) else { return }
-                hasEnded = Self.isEnded(error)
-                needsTerminalAccess = Self.isUnauthorized(error)
-                status = "Unavailable: \(Self.reason(for: error))"
-            }
-            if isCurrent(candidate) {
-                task = nil
-                onUpdate?()
-                if needsTerminalAccess { checkAccessLater() }
-            }
-        }
-    }
-
-    /// The Drone does not announce a new grant, so ask again while the pane waits.
-    private func checkAccessLater() {
-        let candidate = generation
-        task = Task { [weak self, accessRetryInterval] in
-            try? await Task.sleep(for: accessRetryInterval)
-            guard let self, !Task.isCancelled, isCurrent(candidate) else { return }
-            rebind(quietly: true)
-        }
-    }
-
-    func resize(columns: UInt16, rows: UInt16) async -> Bool {
-        guard isActive, isConnected else { return false }
-        let candidate = generation
-        let session = provider.session(for: pane)
-        let resized = await session.resize(columns: columns, rows: rows)
-        return resized && isCurrent(candidate) && provider.isCurrent(session.identity, for: pane)
-    }
-
-    /// Keys typed while disconnected are dropped, never held for a later shell.
-    func sendBytes(_ data: Data) async {
-        guard isActive, isConnected else { return }
-        _ = await provider.session(for: pane).send(.bytes(data))
-    }
-
-    private static func isEnded(_ error: any Error) -> Bool {
-        if case DroneRemoteTerminalError.remote(let code) = error {
-            return code == "invalidState" || code == "invalidSession"
-        }
-        return false
-    }
-
-    private static func isUnauthorized(_ error: any Error) -> Bool {
-        if case DroneRemoteTerminalError.remote("unauthorized") = error { return true }
-        return false
-    }
-
-    private static func reason(for error: any Error) -> String {
-        switch error {
-        case TerminalSessionFailure.droneUnavailable: return "this Drone is offline"
-        case DroneRemoteTerminalError.remote(let code):
-            switch code {
-            case "unauthorized": return "this Drone hasn't granted terminal access"
-            case "invalidState", "invalidSession": return "this session has ended"
-            case DroneWireErrorCode.droneDraining: return "this Drone is draining"
-            default: return code
-            }
-        default: return String(describing: error)
-        }
-    }
-
-    func send(_ command: String) async -> Bool {
-        guard isActive, isConnected, !command.isEmpty else { return false }
-        let candidate = generation
-        let session = provider.session(for: pane)
-        let sent = await session.send(.literal(command))
-        let entered = sent ? await session.send(.enter) : false
-        guard isCurrent(candidate), provider.isCurrent(session.identity, for: pane) else { return false }
-        if !entered {
-            status = "Input failed"
-            onUpdate?()
-        }
-        return entered
-    }
-
-    private func isCurrent(_ candidate: UInt64) -> Bool {
-        isActive && generation == candidate && !Task.isCancelled
-    }
-
-    isolated deinit {
-        task?.cancel()
-        if let observer { NotificationCenter.default.removeObserver(observer) }
     }
 }

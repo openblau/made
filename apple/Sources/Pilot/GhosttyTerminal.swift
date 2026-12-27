@@ -47,7 +47,7 @@ class GhosttyMetalView: NSView, CALayerDelegate {
     nonisolated(unsafe) private(set) var callbackSurface: ghostty_surface_t?
     private var windowObservers: [NSObjectProtocol] = []
     private var trackingArea: NSTrackingArea?
-    private let pane: Pane
+    let pane: Pane
     private var lastAppliedFontSizePoints: CGFloat = 0
     private var lastAppliedDark: Bool?
     private var lastAppliedSurfacePixelSize: CGSize = .zero
@@ -58,54 +58,48 @@ class GhosttyMetalView: NSView, CALayerDelegate {
     private var lastReportedSurfaceVisibility: Bool?
     private var deferredLeftMouseDown: DeferredLeftMouseDown?
     var linkState = GhosttyTerminalLinkState()
+    var renderState = GhosttySurfaceRenderState()
     /// Relative links on a Drone never resolve against a folder on this Mac.
     var currentWorkingDirectory: String { rendersRemote ? "" : pane.currentDirectory }
     let rendersRemote: Bool
-    /// The grid Ghostty chose for the current size and font.
-    var onGridSizeChange: ((_ columns: UInt16, _ rows: UInt16) -> Void)?
-    private var reportedGrid: (columns: UInt16, rows: UInt16)?
+    /// The exact `(columns, rows, xpixel, ypixel)` geometry Ghostty chose.
+    var onGridSizeChange: ((DroneResizeBody) -> Void)?
+    private var reportedGrid: DroneResizeBody?
     private var markedTextStorage = NSMutableAttributedString()
     private var hasActivePreedit = false
 
-    /// `remoteCommand` renders a Drone terminal: it replaces the pane's local
-    /// session, and nothing the remote shell reports changes local pane state.
-    init(app: ghostty_app_t, pane: Pane, remoteCommand: String? = nil) {
+    /// `remoteLaunch` or `remoteCommand` renders a Drone terminal: it replaces
+    /// the pane's local session, and nothing the remote shell reports changes
+    /// local pane state.
+    init(
+        app: ghostty_app_t,
+        pane: Pane,
+        remoteCommand: String? = nil,
+        remoteLaunch: GhosttyRemoteLaunchSpec? = nil
+    ) {
         self.pane = pane
-        rendersRemote = remoteCommand != nil
+        rendersRemote = remoteLaunch != nil || remoteCommand != nil
         super.init(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
         wantsLayer = true
         layer?.isOpaque = false
 
-        // Create the surface - Ghostty will set up Metal on the layer itself
         let rawDirectory = pane.currentDirectory
-        // Fall back to the user's home so new panes never inherit Pilot's own
-        // cwd (which could be whatever directory Pilot was launched from).
         let persistedDirectory = Self.validWorkingDirectory(from: rawDirectory) ?? NSHomeDirectory()
 
-        // Install OSC 7 hook silently via ZDOTDIR override.
-        // We create a temp .zshenv that installs the precmd hook, then restores
-        // the real ZDOTDIR so the user's normal config loads.
-        //
-        // Pane process discovery does not belong in this spawn environment.
-        // Persistent tmux sessions can outlive Pilot, which makes app-scoped
-        // pid files stale after relaunch. Workspace asks tmux for each pane's
-        // root shell pid instead.
         let persistentSessionCommand: String?
-        if let remoteCommand {
+        var envVars: [(key: String, value: String)] = []
+        if let remoteLaunch {
+            persistentSessionCommand = remoteLaunch.command
+            envVars = remoteLaunch.environment
+        } else if let remoteCommand {
             persistentSessionCommand = remoteCommand
         } else {
             let bootstrap = pane.terminalSession.bootstrap(workingDirectory: persistedDirectory)
             guard case .local(let command) = bootstrap else { return }
             persistentSessionCommand = command
-        }
-        // With tmux, Ghostty launches the attach command directly, so the
-        // user's shell starts once, inside tmux. The OSC 7 ZDOTDIR hook is
-        // only for the plain-shell fallback: handing its per-launch temp
-        // directory to a tmux server that outlives Pilot would leave later
-        // pane shells pointing at a deleted ZDOTDIR and skip the user's rc.
-        var envVars: [(key: String, value: String)] = []
-        if persistentSessionCommand == nil, let zdotdir = Self.setupOSC7ZdotDir() {
-            envVars = [("ZDOTDIR", zdotdir), ("__PILOT_REAL_ZDOTDIR", NSHomeDirectory())]
+            if persistentSessionCommand == nil, let zdotdir = Self.setupOSC7ZdotDir() {
+                envVars = [("ZDOTDIR", zdotdir), ("__PILOT_REAL_ZDOTDIR", NSHomeDirectory())]
+            }
         }
 
         let created = Self.makeSurface(
@@ -120,10 +114,9 @@ class GhosttyMetalView: NSView, CALayerDelegate {
         let surface = created.surface
         self.surface = surface
         self.callbackSurface = surface
-        // Record the font size already baked into `surfaceCfg` so the first layout
-        // does not write a redundant temp `.conf` file and rebuild the font atlas.
         self.lastAppliedFontSizePoints = created.fontSize
         lastAppliedDark = GhosttyRuntime.shared.initialDark
+        syncDisplayIDIfNeeded(surface: surface)
         applySurfaceStyleIfNeeded(surface: surface, initial: true)
         Self.registry[pane.id] = WeakView(self)
 
@@ -237,25 +230,13 @@ class GhosttyMetalView: NSView, CALayerDelegate {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         configureWindowObservers()
-        // Pane selection owns focus. Attaching a surface after a window move
-        // must not steal focus from the selected pane or a toolbar field.
-        //
-        // Call `requestSurfaceGeometryRefresh` directly (no outer
-        // `main.async`): the refresh itself already debounces onto the next
-        // run-loop tick. Adding a second async hop just delayed the moment
-        // Ghostty learned the view's actual screen, so the renderer could
-        // fire one or more frames using the surfaceCfg-derived
-        // (NSScreen.main) scale instead of the LG external's real scale.
+        if let surface { syncDisplayIDIfNeeded(surface: surface) }
         requestSurfaceGeometryRefresh()
     }
 
-    /// Backing properties change when the view's window moves to a screen
-    /// with a different `backingScaleFactor` (e.g. dragging a window from
-    /// a Retina built-in panel onto a 1x external LG). Without this hook
-    /// we'd only react via the `NSWindow.didChangeBackingProperties`
-    /// notification, which can lag the view's own callback.
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
+        if let surface { syncDisplayIDIfNeeded(surface: surface) }
         requestSurfaceGeometryRefresh()
     }
 
@@ -290,6 +271,7 @@ class GhosttyMetalView: NSView, CALayerDelegate {
 
     private func refreshSurfaceGeometry() {
         guard let surface else { return }
+        syncDisplayIDIfNeeded(surface: surface)
         applySurfaceStyleIfNeeded(surface: surface)
         guard isPresentationActive, !isHidden, window != nil else { return }
         guard bounds.width >= 1, bounds.height >= 1 else { return }
@@ -308,17 +290,31 @@ class GhosttyMetalView: NSView, CALayerDelegate {
         if let surface { applySurfaceStyleIfNeeded(surface: surface) }
     }
 
-    private func applySurfaceStyleIfNeeded(surface: ghostty_surface_t, initial: Bool = false) {
-        let fontSize = GhosttyRuntime.shared.terminalFontSize(for: window?.screen ?? NSScreen.main)
-        let dark = PilotAppearance.isDark(effectiveAppearance)
+    func applySurfaceStyleIfNeeded(surface: ghostty_surface_t, initial: Bool = false) {
+        let windowVisible = window?.occlusionState.contains(.visible) == true
+        if SurfaceRenderPolicy.shouldDeferStyleUpdate(
+            isInitial: initial,
+            isPresentationActive: isPresentationActive,
+            isHidden: isHidden,
+            isPreConnectHidden: renderState.isPreConnectHidden,
+            isWindowOccludedVisible: windowVisible
+        ) {
+            renderState.pendingStyleRefresh = true
+            return
+        }
+        renderState.pendingStyleRefresh = false
+        let fontSize = GhosttyRuntime.shared.terminalFontSize(for: window?.screen ?? Self.likelyTargetScreen())
+        let liveAppearance = initial
+            ? (window?.effectiveAppearance ?? NSApp.keyWindow?.effectiveAppearance ?? NSApp.effectiveAppearance)
+            : effectiveAppearance
+        let dark = PilotAppearance.isDark(liveAppearance)
         let changed = lastAppliedDark != dark
         if initial || changed {
             ghostty_surface_set_color_scheme(surface, dark ? GHOSTTY_COLOR_SCHEME_DARK : GHOSTTY_COLOR_SCHEME_LIGHT)
         }
         guard changed || (!initial && abs(fontSize - lastAppliedFontSizePoints) > 0.05) else { return }
-        guard let updatedConfig = GhosttyRuntime.shared.updatedConfig(fontSize: fontSize, dark: dark) else { return }
-        ghostty_surface_update_config(surface, updatedConfig)
-        ghostty_config_free(updatedConfig)
+        guard let cachedConfig = GhosttyRuntime.shared.cachedSurfaceConfig(fontSize: fontSize, dark: dark) else { return }
+        ghostty_surface_update_config(surface, cachedConfig)
         lastAppliedFontSizePoints = fontSize
         lastAppliedDark = dark
         needsDisplay = true
@@ -387,14 +383,21 @@ class GhosttyMetalView: NSView, CALayerDelegate {
         syncSurfaceOcclusion()
     }
 
-    /// Tells Ghostty whether this surface can be seen, so hidden workspaces and
-    /// occluded windows stop rendering (true = visible, as Ghostty's own app passes).
-    private func syncSurfaceOcclusion() {
+    /// Tells Ghostty whether this surface can be seen, so hidden workspaces,
+    /// pre-connect Drone surfaces, and occluded windows render 0 Metal frames.
+    func syncSurfaceOcclusion() {
         guard let surface else { return }
-        let visible = isPresentationActive && window?.occlusionState.contains(.visible) == true
+        let visible = SurfaceRenderPolicy.shouldRenderMetal(
+            isPresentationActive: isPresentationActive,
+            isPreConnectHidden: renderState.isPreConnectHidden,
+            isWindowOccludedVisible: window?.occlusionState.contains(.visible) == true
+        )
         guard visible != lastReportedSurfaceVisibility else { return }
         lastReportedSurfaceVisibility = visible
         ghostty_surface_set_occlusion(surface, visible)
+        if visible, renderState.pendingStyleRefresh {
+            applySurfaceStyleIfNeeded(surface: surface)
+        }
     }
 
     private func tearDownWindowObservers() {
@@ -523,12 +526,9 @@ class GhosttyMetalView: NSView, CALayerDelegate {
     }
 
     private func reportGridSize(_ surface: ghostty_surface_t) {
-        guard let onGridSizeChange else { return }
-        let size = ghostty_surface_size(surface)
-        guard size.columns > 0, size.rows > 0,
-              reportedGrid?.columns != size.columns || reportedGrid?.rows != size.rows else { return }
-        reportedGrid = (size.columns, size.rows)
-        onGridSizeChange(size.columns, size.rows)
+        guard let onGridSizeChange, let next = currentRemoteTerminalSize(), reportedGrid != next else { return }
+        reportedGrid = next
+        onGridSizeChange(next)
     }
 
     // Text accumulated during keyDown via insertText
@@ -891,6 +891,12 @@ class GhosttyMetalView: NSView, CALayerDelegate {
     override func mouseMoved(with event: NSEvent) {
         guard let surface else { return }
         let pt = mousePoint(event)
+        if shouldSuppressRemoteMouseMotion(
+            surface: surface, x: pt.x, y: pt.y,
+            modifierFlags: event.modifierFlags, pressedMouseButtons: NSEvent.pressedMouseButtons
+        ) {
+            return
+        }
         updateHoverLink(surface: surface, x: pt.x, y: pt.y, modifierFlags: event.modifierFlags)
     }
 
@@ -919,6 +925,12 @@ class GhosttyMetalView: NSView, CALayerDelegate {
            ) {
             active.didDrag = true
             linkState.activeLeftMouseDown = active
+        }
+        if shouldSuppressRemoteMouseMotion(
+            surface: surface, x: pt.x, y: pt.y,
+            modifierFlags: event.modifierFlags, pressedMouseButtons: NSEvent.pressedMouseButtons
+        ) {
+            return
         }
         ghostty_surface_mouse_pos(surface, pt.x, pt.y, mods(event))
     }
@@ -978,7 +990,8 @@ class GhosttyMetalView: NSView, CALayerDelegate {
     func ghosttyModsForLink(_ flags: NSEvent.ModifierFlags) -> ghostty_input_mods_e { ghosttyMods(flags) }
 
     private func setSurfaceFocus(_ isFocused: Bool) {
-        guard let surface else { return }
+        guard let surface, renderState.lastReportedSurfaceFocus != isFocused else { return }
+        renderState.lastReportedSurfaceFocus = isFocused
         ghostty_surface_set_focus(surface, isFocused)
     }
 
@@ -1098,13 +1111,15 @@ class GhosttyMetalView: NSView, CALayerDelegate {
 
         return expandedDirectory
     }
+}
 
+private extension GhosttyMetalView {
     /// Creates a temp directory with a .zshenv that installs an OSC 7 precmd
     /// hook, then restores the real ZDOTDIR so the user's normal config loads.
     /// This hook intentionally reports only the working directory. Runtime
     /// process identity comes from tmux and stays valid across an app restart.
     /// It never depends on an app-scoped pid file.
-    private nonisolated static func setupOSC7ZdotDir() -> String? {
+    nonisolated static func setupOSC7ZdotDir() -> String? {
         let dir = NSTemporaryDirectory() + "pilot-zsh-\(ProcessInfo.processInfo.processIdentifier)"
         try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
 
@@ -1138,7 +1153,7 @@ class GhosttyMetalView: NSView, CALayerDelegate {
     /// most likely host. Falls back to the global `NSScreen.main` only if
     /// nothing else is available.
     @MainActor
-    private static func likelyTargetScreen() -> NSScreen? {
+    static func likelyTargetScreen() -> NSScreen? {
         if let screen = NSApp.keyWindow?.screen { return screen }
         if let screen = NSApp.mainWindow?.screen { return screen }
         for window in NSApp.windows where window.isVisible {
@@ -1147,7 +1162,7 @@ class GhosttyMetalView: NSView, CALayerDelegate {
         return NSScreen.main
     }
 
-    private nonisolated static func makeSurface(
+    nonisolated static func makeSurface(
         app: ghostty_app_t,
         view: GhosttyMetalView,
         workingDirectory: String?,
@@ -1405,82 +1420,4 @@ extension GhosttyMetalView: @MainActor NSTextInputClient {
 
 extension Notification.Name {
     static let ghosttyUserZoomDidChange = Notification.Name("ghosttyUserZoomDidChange")
-}
-
-private func eventModifierFlags(mods: ghostty_input_mods_e) -> NSEvent.ModifierFlags {
-    var flags = NSEvent.ModifierFlags()
-    if mods.rawValue & GHOSTTY_MODS_SHIFT.rawValue != 0 { flags.insert(.shift) }
-    if mods.rawValue & GHOSTTY_MODS_CTRL.rawValue != 0 { flags.insert(.control) }
-    if mods.rawValue & GHOSTTY_MODS_ALT.rawValue != 0 { flags.insert(.option) }
-    if mods.rawValue & GHOSTTY_MODS_SUPER.rawValue != 0 { flags.insert(.command) }
-    return flags
-}
-
-private func ghosttyMods(_ flags: NSEvent.ModifierFlags) -> ghostty_input_mods_e {
-    var mods: UInt32 = GHOSTTY_MODS_NONE.rawValue
-    let rawFlags = flags.rawValue
-
-    if flags.contains(.shift) { mods |= GHOSTTY_MODS_SHIFT.rawValue }
-    if flags.contains(.control) { mods |= GHOSTTY_MODS_CTRL.rawValue }
-    if flags.contains(.option) { mods |= GHOSTTY_MODS_ALT.rawValue }
-    if flags.contains(.command) { mods |= GHOSTTY_MODS_SUPER.rawValue }
-    if flags.contains(.capsLock) { mods |= GHOSTTY_MODS_CAPS.rawValue }
-
-    if flags.contains(.shift), rawFlags & UInt(NX_DEVICERSHIFTKEYMASK) != 0 {
-        mods |= GHOSTTY_MODS_SHIFT_RIGHT.rawValue
-    }
-    if flags.contains(.control), rawFlags & UInt(NX_DEVICERCTLKEYMASK) != 0 {
-        mods |= GHOSTTY_MODS_CTRL_RIGHT.rawValue
-    }
-    if flags.contains(.option), rawFlags & UInt(NX_DEVICERALTKEYMASK) != 0 {
-        mods |= GHOSTTY_MODS_ALT_RIGHT.rawValue
-    }
-    if flags.contains(.command), rawFlags & UInt(NX_DEVICERCMDKEYMASK) != 0 {
-        mods |= GHOSTTY_MODS_SUPER_RIGHT.rawValue
-    }
-
-    return ghostty_input_mods_e(rawValue: mods)
-}
-
-private extension NSEvent {
-    func ghosttyKeyEvent(
-        _ action: ghostty_input_action_e,
-        translationMods: NSEvent.ModifierFlags? = nil
-    ) -> ghostty_input_key_s {
-        var key = ghostty_input_key_s()
-        key.action = action
-        key.keycode = UInt32(keyCode)
-        key.text = nil
-        key.composing = false
-
-        key.mods = ghosttyMods(modifierFlags)
-        key.consumed_mods = ghosttyMods((translationMods ?? modifierFlags).subtracting([.control, .command]))
-
-        if type == .keyDown || type == .keyUp,
-           let chars = characters(byApplyingModifiers: []),
-           let codepoint = chars.unicodeScalars.first {
-            key.unshifted_codepoint = codepoint.value
-        } else {
-            key.unshifted_codepoint = 0
-        }
-
-        return key
-    }
-
-    var ghosttyCharacters: String? {
-        guard let characters else { return nil }
-
-        if characters.count == 1,
-           let scalar = characters.unicodeScalars.first {
-            if scalar.value < 0x20 {
-                return self.characters(byApplyingModifiers: modifierFlags.subtracting(.control))
-            }
-
-            if scalar.value >= 0xF700 && scalar.value <= 0xF8FF {
-                return nil
-            }
-        }
-
-        return characters
-    }
 }

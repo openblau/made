@@ -14,20 +14,26 @@ struct DronePendingInitiator: ~Copyable {
         guard !message.isEmpty, message.count <= DroneLimits.maxHandshakeBytes else {
             throw DroneProtocolError.malformedMessage
         }
+        let offeredVersions = offeredHello.supportedVersions
+        let offeredCapabilities = offeredHello.capabilities
         let opened = try state.receive(message)
         let hello = try DroneProtocolCodec.decodeHello(opened.payload)
         guard hello.selectedVersion == DroneLimits.protocolVersion,
-              offeredHello.supportedVersions.contains(DroneLimits.protocolVersion)
+              offeredVersions.contains(DroneLimits.protocolVersion)
         else { throw DroneProtocolError.negotiationFailed }
-        let usesBinary = offeredHello.capabilities.contains("binary.v1")
+        let usesBinary = offeredCapabilities.contains("binary.v1")
             && hello.capabilities.contains("binary.v1")
+        let usesTerminalCompression = usesBinary
+            && offeredCapabilities.contains(DroneProtocol.terminalCompressV1Capability)
+            && hello.capabilities.contains(DroneProtocol.terminalCompressV1Capability)
         return (
             DroneSecureChannel(
                 sendKey: opened.keys.initiatorToResponderKey,
                 sendNonce: opened.keys.initiatorToResponderBaseNonce,
                 receiveKey: opened.keys.responderToInitiatorKey,
                 receiveNonce: opened.keys.responderToInitiatorBaseNonce,
-                usesBinaryFraming: usesBinary
+                usesBinaryFraming: usesBinary,
+                usesTerminalCompression: usesTerminalCompression
             ),
             hello
         )
@@ -129,13 +135,17 @@ enum DroneHandshake {
         guard responded.message.count <= DroneLimits.maxHandshakeBytes else {
             throw DroneProtocolError.messageTooLarge
         }
+        let usesBinary = negotiatedCapabilities.contains("binary.v1")
+        let usesTerminalCompression = usesBinary
+            && negotiatedCapabilities.contains(DroneProtocol.terminalCompressV1Capability)
         return (
             DroneSecureChannel(
                 sendKey: responded.keys.responderToInitiatorKey,
                 sendNonce: responded.keys.responderToInitiatorBaseNonce,
                 receiveKey: responded.keys.initiatorToResponderKey,
                 receiveNonce: responded.keys.initiatorToResponderBaseNonce,
-                usesBinaryFraming: negotiatedCapabilities.contains("binary.v1")
+                usesBinaryFraming: usesBinary,
+                usesTerminalCompression: usesTerminalCompression
             ),
             responded.message,
             peerHello,
@@ -150,6 +160,7 @@ struct DroneSecureChannel {
     private let receiveKey: SymmetricKey
     private let receiveBaseNonce: PacketCodec.BaseNonce
     private let usesBinaryFraming: Bool
+    private let usesTerminalCompression: Bool
     private let coder = DroneProtocolCoder()
     private var outboundCounter: UInt64 = 0
     private var replay = ReplayWindow(size: 4_096, mode: .monotonicAEAD)
@@ -159,18 +170,24 @@ struct DroneSecureChannel {
         sendNonce: Data,
         receiveKey: SymmetricKey,
         receiveNonce: Data,
-        usesBinaryFraming: Bool = false
+        usesBinaryFraming: Bool = false,
+        usesTerminalCompression: Bool = false
     ) {
         self.sendKey = sendKey
         self.sendBaseNonce = PacketCodec.BaseNonce(sendNonce)
         self.receiveKey = receiveKey
         self.receiveBaseNonce = PacketCodec.BaseNonce(receiveNonce)
         self.usesBinaryFraming = usesBinaryFraming
+        self.usesTerminalCompression = usesTerminalCompression
     }
 
     mutating func seal(_ envelope: DroneEnvelope) throws -> Data {
         guard outboundCounter != UInt64.max else { throw DroneProtocolError.rejectedRecord }
-        let plaintext = try coder.encodeNegotiated(envelope, allowBinary: usesBinaryFraming)
+        let plaintext = try coder.encodeNegotiated(
+            envelope,
+            allowBinary: usesBinaryFraming,
+            allowCompression: usesTerminalCompression
+        )
         let packet = try PacketCodec.seal(
             type: .reliableControl,
             counter: outboundCounter,
@@ -189,7 +206,11 @@ struct DroneSecureChannel {
     /// one pre-sized allocation, eliminating the extra outbound frame copy.
     mutating func sealFramed(_ envelope: DroneEnvelope) throws -> Data {
         guard outboundCounter != UInt64.max else { throw DroneProtocolError.rejectedRecord }
-        let plaintext = try coder.encodeNegotiated(envelope, allowBinary: usesBinaryFraming)
+        let plaintext = try coder.encodeNegotiated(
+            envelope,
+            allowBinary: usesBinaryFraming,
+            allowCompression: usesTerminalCompression
+        )
         guard let framed = try PacketCodec.sealLengthPrefixed(
             type: .reliableControl,
             counter: outboundCounter,
@@ -221,6 +242,10 @@ struct DroneSecureChannel {
         guard replay.accept(header.counter) else {
             throw DroneProtocolError.rejectedRecord
         }
-        return try coder.decodeNegotiated(plaintext, allowBinary: usesBinaryFraming)
+        return try coder.decodeNegotiated(
+            plaintext,
+            allowBinary: usesBinaryFraming,
+            allowCompression: usesTerminalCompression
+        )
     }
 }

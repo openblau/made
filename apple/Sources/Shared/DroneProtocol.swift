@@ -25,6 +25,7 @@ enum DroneProtocol {
     static let heartbeatTimeoutSeconds: TimeInterval = 30
     static let terminalV1Capability = "terminal.v1"
     static let terminalV2Capability = "terminal.v2"
+    static let terminalCompressV1Capability = "terminal.compress.v1"
     static let fleetCapability = "fleet.v1"
     static let leasesCapability = "leases.v1"
     static let agentCapability = "agent.v1"
@@ -38,6 +39,7 @@ enum DroneProtocol {
     static let supportedCapabilities: [String] = [
         "terminal.v1",
         "terminal.v2",
+        "terminal.compress.v1",
         "tools.v1",
         "tools.v2",
         "binary.v1",
@@ -92,6 +94,7 @@ enum DroneLimits {
     static let maxProtocolVersions = 8
     static let maxTerminalColumns: UInt16 = 500
     static let maxTerminalRows: UInt16 = 200
+    static let maxTerminalPixelDimension: UInt16 = 16_384
     static let maxToolReadBytes = 512 * 1_024
     static let maxToolReadOffset: UInt64 = 1_024 * 1_024 * 1_024
     static let maxToolEditBytes = 256 * 1_024
@@ -180,6 +183,8 @@ struct DroneCreateBody: Codable, Equatable, Sendable {
     let environment: [String: String]
     let columns: UInt16
     let rows: UInt16
+    let xpixel: UInt16?
+    let ypixel: UInt16?
     let workspaceKey: String?
     let envReferences: [String: String]?
     let harness: String?
@@ -195,6 +200,8 @@ struct DroneCreateBody: Codable, Equatable, Sendable {
         environment: [String: String],
         columns: UInt16,
         rows: UInt16,
+        xpixel: UInt16? = nil,
+        ypixel: UInt16? = nil,
         workspaceKey: String? = nil,
         envReferences: [String: String]? = nil,
         harness: String? = nil,
@@ -207,6 +214,8 @@ struct DroneCreateBody: Codable, Equatable, Sendable {
         self.environment = environment
         self.columns = columns
         self.rows = rows
+        self.xpixel = xpixel
+        self.ypixel = ypixel
         self.workspaceKey = workspaceKey
         self.envReferences = envReferences
         self.harness = harness
@@ -362,6 +371,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case empty
         case create(DroneCreateBody)
         case attach(DroneAttachBody)
+        case attached(DroneAttachedBody)
         case input(DroneInputBody)
         case fastCommand(DroneFastCommandBody)
         case activityReport(DroneActivityBody)
@@ -475,7 +485,10 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case .toolAttached:
             let attachedContainer = try container.nestedContainer(keyedBy: DroneToolAttachedBody.CodingKeys.self, forKey: .body)
             body = attachedContainer.allKeys.isEmpty ? .empty : .toolAttached(try container.decode(DroneToolAttachedBody.self, forKey: .body))
-        case .created, .attached, .detached, .closed, .cancelled, .reconnected,
+        case .attached, .reconnected:
+            let attachedContainer = try container.nestedContainer(keyedBy: DroneAttachedBody.CodingKeys.self, forKey: .body)
+            body = attachedContainer.allKeys.isEmpty ? .empty : .attached(try container.decode(DroneAttachedBody.self, forKey: .body))
+        case .created, .detached, .closed, .cancelled,
              .detach, .close, .cancel, .resync, .activity, .workingDirectory,
              .ack, .toolAccepted, .toolCancelled, .leaseRevoked:
             _ = try container.decode(DroneEmptyBody.self, forKey: .body)
@@ -495,6 +508,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         case .empty: try container.encode(DroneEmptyBody(), forKey: .body)
         case .create(let value): try container.encode(value, forKey: .body)
         case .attach(let value): try container.encode(value, forKey: .body)
+        case .attached(let value): try container.encode(value, forKey: .body)
         case .input(let value): try container.encode(value, forKey: .body)
         case .fastCommand(let value): try container.encode(value, forKey: .body)
         case .activityReport(let value): try container.encode(value, forKey: .body)
@@ -544,13 +558,14 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
                   case .create(let value) = body
             else { throw DroneProtocolError.malformedMessage }
             try Self.validate(rows: value.rows, columns: value.columns)
+            try Self.validatePixelDimensions(xpixel: value.xpixel, ypixel: value.ypixel)
             try DroneAuthorization.validateCreateFields(value)
         case .created:
             try validateResponse(sessionRequired: true, idempotencyRequired: true)
             guard case .empty = body else { throw DroneProtocolError.malformedMessage }
         case .attach, .reconnect, .acknowledge:
             try validateRequest(sessionRequired: true)
-            guard case .attach = body else { throw DroneProtocolError.malformedMessage }
+            try validateAttachBody()
         case .input:
             try validateRequest(sessionRequired: true)
             guard case .input(let value) = body,
@@ -569,6 +584,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
                 throw DroneProtocolError.malformedMessage
             }
             try Self.validate(rows: value.rows, columns: value.columns)
+            try Self.validatePixelDimensions(xpixel: value.xpixel, ypixel: value.ypixel)
         case .output:
             guard requestID == nil, sessionID != nil, idempotencyKey == nil,
                   case .output(let value) = body,
@@ -593,7 +609,9 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
             guard case .empty = body, idempotencyKey == nil else {
                 throw DroneProtocolError.malformedMessage
             }
-        case .attached, .reconnected, .detached, .closed, .cancelled, .ack:
+        case .attached, .reconnected:
+            try validateAttachedResponse()
+        case .detached, .closed, .cancelled, .ack:
             try validateResponse(sessionRequired: true, idempotencyRequired: false)
             guard case .empty = body, idempotencyKey == nil else {
                 throw DroneProtocolError.malformedMessage
@@ -651,7 +669,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         else { throw DroneProtocolError.malformedMessage }
     }
 
-    private func validateResponse(sessionRequired: Bool, idempotencyRequired: Bool) throws {
+    func validateResponse(sessionRequired: Bool, idempotencyRequired: Bool) throws {
         guard requestID != nil,
               !sessionRequired || sessionID != nil,
               !idempotencyRequired || idempotencyKey != nil
@@ -719,7 +737,7 @@ struct DroneEnvelope: Codable, Equatable, Sendable {
         }
     }
 
-    private static func validate(rows: UInt16, columns: UInt16) throws {
+    static func validate(rows: UInt16, columns: UInt16) throws {
         guard rows > 0, columns > 0,
               rows <= DroneLimits.maxTerminalRows,
               columns <= DroneLimits.maxTerminalColumns
@@ -748,12 +766,28 @@ enum DroneProtocolCodec {
     /// Encodes binary-heavy PTY and tool envelopes into compact framing when
     /// both peers negotiated `"binary.v1"`, falling back to JSON v1 for small
     /// control messages.
-    static func encodeNegotiated(_ envelope: DroneEnvelope, allowBinary: Bool) throws -> Data {
-        try DroneProtocolCoder().encodeNegotiated(envelope, allowBinary: allowBinary)
+    static func encodeNegotiated(
+        _ envelope: DroneEnvelope,
+        allowBinary: Bool,
+        allowCompression: Bool = false
+    ) throws -> Data {
+        try DroneProtocolCoder().encodeNegotiated(
+            envelope,
+            allowBinary: allowBinary,
+            allowCompression: allowCompression
+        )
     }
 
-    static func decodeNegotiated(_ data: Data, allowBinary: Bool) throws -> DroneEnvelope {
-        try DroneProtocolCoder().decodeNegotiated(data, allowBinary: allowBinary)
+    static func decodeNegotiated(
+        _ data: Data,
+        allowBinary: Bool,
+        allowCompression: Bool = false
+    ) throws -> DroneEnvelope {
+        try DroneProtocolCoder().decodeNegotiated(
+            data,
+            allowBinary: allowBinary,
+            allowCompression: allowCompression
+        )
     }
 
     static func encodeHello(_ hello: DroneHello) throws -> Data {
@@ -776,20 +810,18 @@ enum DroneProtocolCodec {
 
     static let leaseBinaryBytes = 88
 
-    static func encodeBinaryIfSupported(_ envelope: DroneEnvelope) throws -> Data? {
+    static func encodeBinaryIfSupported(
+        _ envelope: DroneEnvelope,
+        allowCompression: Bool = false
+    ) throws -> Data? {
         switch (envelope.kind, envelope.body) {
         case (.output, .output(let body)):
             guard let sessionID = envelope.sessionID else { return nil }
-            var out = Data(capacity: 36 + body.data.count)
-            out.append(binaryFrameMagic)
-            out.append(BinaryKind.output.rawValue)
-            out.append(body.isFinal ? 1 : 0)
-            out.append(0)
-            appendUUID(sessionID.rawValue, to: &out)
-            appendBE64(body.sequence, to: &out)
-            appendBE64(body.offset, to: &out)
-            out.append(body.data)
-            return out
+            return DroneTerminalOutputCodec.encodeBinaryOutput(
+                body,
+                sessionID: sessionID,
+                allowCompression: allowCompression
+            )
 
         case (.input, .input(let body)):
             guard let requestID = envelope.requestID, let sessionID = envelope.sessionID else { return nil }
@@ -895,7 +927,7 @@ enum DroneProtocolCodec {
         }
     }
 
-    static func decodeBinary(_ data: Data) throws -> DroneEnvelope {
+    static func decodeBinary(_ data: Data, allowCompression: Bool = false) throws -> DroneEnvelope {
         guard data.count >= 4 else { throw DroneProtocolError.malformedMessage }
         let base = data.startIndex
         guard data[base] == binaryFrameMagic,
@@ -906,24 +938,11 @@ enum DroneProtocolCodec {
 
         switch kind {
         case .output:
-            guard data.count >= 36, b2 <= 1, b3 == 0 else { throw DroneProtocolError.malformedMessage }
-            let payloadCount = data.count - 36
-            guard payloadCount <= DroneLimits.maxOutputChunkBytes else {
-                throw DroneProtocolError.malformedMessage
-            }
-            let sessionID = DroneSessionID(rawValue: readUUID(data, at: base + 4))
-            let sequence = readBE64(data, at: base + 20)
-            let offset = readBE64(data, at: base + 28)
-            let payload = Data(data[(base + 36)...])
-            return DroneEnvelope(
-                kind: .output,
-                sessionID: sessionID,
-                body: .output(DroneOutputBody(
-                    sequence: sequence,
-                    offset: offset,
-                    data: payload,
-                    isFinal: b2 == 1
-                ))
+            return try DroneTerminalOutputCodec.decodeBinaryOutput(
+                data,
+                b2: b2,
+                b3: b3,
+                allowCompression: allowCompression
             )
 
         case .input:

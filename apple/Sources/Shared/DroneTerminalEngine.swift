@@ -1,40 +1,6 @@
 #if os(macOS)
 import Foundation
 
-/// Per-session pre-buffer output transformer executed inside `DroneTerminalEngine`
-/// strictly before `DroneTerminalOutputBuffer.append` assigns `(sequence, offset)`.
-/// Reusable across secret scrubbing (`DRONE-REX-03`) and terminal stream hooks
-/// (`DRONE-REX-09`, `DRONE-REX-14`) without breaking monotonic cursor offsets.
-protocol DroneTerminalOutputTransforming: Sendable {
-    /// Transforms an incoming live PTY chunk in stream order. May return empty
-    /// `Data` while buffering an incomplete line, or shorter/longer `Data`.
-    func transform(_ data: Data) -> Data
-
-    /// Re-evaluates buffered partial output when an external policy changes
-    /// (such as active secret scrubbers starting or stopping).
-    func refreshPolicy() -> Data
-
-    /// Transforms a full visible-screen resynchronization capture and resets any
-    /// prior streaming partial-line state.
-    func transformResyncSnapshot(_ data: Data) -> Data
-
-    /// Flushes any remaining buffered bytes at PTY EOF before the final marker.
-    func finish() -> Data
-}
-
-extension DroneTerminalOutputTransforming {
-    func refreshPolicy() -> Data { Data() }
-
-    func transformResyncSnapshot(_ data: Data) -> Data {
-        var output = transform(data)
-        let tail = finish()
-        if !tail.isEmpty { output.append(tail) }
-        return output
-    }
-}
-
-typealias DroneTerminalOutputTransformFactory = @Sendable (DroneSessionID) -> any DroneTerminalOutputTransforming
-
 actor DroneTerminalEngine: DroneTerminalServicing {
     fileprivate struct Attachment {
         let pairingID: UUID
@@ -49,6 +15,8 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         let environment: [String: String]
         var columns: UInt16
         var rows: UInt16
+        var xpixel: UInt16?
+        var ypixel: UInt16?
         var cursor: DroneTerminalCursor
         let createdAt: Date
         var closedAt: Date?
@@ -85,6 +53,8 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         var streamTask: Task<Void, Never>?
         var idleCompactionTask: Task<Void, Never>?
         var attachment: Attachment?
+        var geometryOwnerConnectionID: UUID?
+        var appliedResizeCount = 0
         var acknowledgedCursor: DroneTerminalCursor
         var attachBaselineCursor: DroneTerminalCursor
         var sentCursor: DroneTerminalCursor
@@ -172,7 +142,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         self.backendMode = backendMode
         self.configuration = configuration
         self.workspaces = workspaces.mapValues { $0.standardizedFileURL.resolvingSymlinksInPath() }
-        self.outputTapFactory = Self.composeTapFactory(
+        self.outputTapFactory = DronePTYOutputTapComposer.compose(
             transformFactory: outputTransformFactory,
             tapFactory: outputTapFactory
         )
@@ -188,12 +158,13 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         encoder.outputFormatting = [.sortedKeys]
         catalogEncoder = encoder
         let quarantineURL = stateDirectory.appendingPathComponent("quarantine", isDirectory: true)
-        let catalog = try DroneTerminalEngine.loadCatalog(
+        let catalog = try DroneTerminalCatalogStorage.load(
             from: catalogURL,
             quarantine: quarantineURL,
-            maximumBytes: configuration.maximumCatalogBytes
-        )
-        quarantinedCatalogCount = DroneTerminalEngine.entryCount(in: quarantineURL)
+            maximumBytes: configuration.maximumCatalogBytes,
+            validate: Self.isTrusted
+        ) ?? Catalog()
+        quarantinedCatalogCount = DroneTerminalCatalogStorage.entryCount(in: quarantineURL)
         for record in catalog.records {
             sessions[record.sessionID] = Session(
                 record: record,
@@ -241,7 +212,9 @@ actor DroneTerminalEngine: DroneTerminalServicing {
             workspaceID: body.workspaceID,
             environment: [:],
             columns: body.columns,
-            rows: body.rows
+            rows: body.rows,
+            xpixel: body.xpixel,
+            ypixel: body.ypixel
         )
         guard reserveCatalogSpace(
             Self.recordFootprintBytes + Self.environmentFootprint(body.environment)
@@ -261,6 +234,8 @@ actor DroneTerminalEngine: DroneTerminalServicing {
             environment: body.environment,
             columns: body.columns,
             rows: body.rows,
+            xpixel: body.xpixel,
+            ypixel: body.ypixel,
             cursor: .zero,
             createdAt: now,
             closedAt: nil,
@@ -289,7 +264,9 @@ actor DroneTerminalEngine: DroneTerminalServicing {
             workingDirectory: directory.path,
             environment: environment,
             columns: body.columns,
-            rows: body.rows
+            rows: body.rows,
+            xpixel: body.xpixel ?? 0,
+            ypixel: body.ypixel ?? 0
         )
         do {
             try await persistImmediate()
@@ -328,24 +305,97 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         connectionID: UUID,
         after cursor: DroneTerminalCursor
     ) async throws -> DroneTerminalSnapshot {
+        try await attachWithResult(
+            sessionID,
+            pairingID: pairingID,
+            connectionID: connectionID,
+            after: cursor,
+            dimensions: nil,
+            resyncIfGapped: false
+        ).snapshot
+    }
+
+    /// Attaches to a live session, optionally applying exact `(columns, rows, xpixel, ypixel)`
+    /// geometry (with no-op suppression) and performing a 1-RTT server-synthesized VT
+    /// mode/screen resync when `resyncIfGapped` is `true` and the requested cursor fell
+    /// behind the scrollback ring or the session recovered from restart.
+    func attachWithResult(
+        _ sessionID: DroneSessionID,
+        pairingID: UUID,
+        connectionID: UUID,
+        after cursor: DroneTerminalCursor,
+        dimensions: DroneResizeBody? = nil,
+        resyncIfGapped: Bool = false
+    ) async throws -> DroneTerminalAttachResult {
         let session = try liveSession(sessionID, pairingID: pairingID)
-        guard !session.requiresResynchronization else { throw DroneTerminalError.outputGap }
-        _ = try session.buffer.replay(after: cursor)
+        let needsResync = session.requiresResynchronization || !session.buffer.contains(cursor)
+        if needsResync && !resyncIfGapped {
+            throw DroneTerminalError.outputGap
+        }
         try setAttachment(session, pairingID: pairingID, connectionID: connectionID)
         cancelIdleCompaction(for: session)
-        session.acknowledgedCursor = cursor
-        session.attachBaselineCursor = session.buffer.endCursor
-        session.sentCursor = cursor
-        session.isBackpressured = false
-        try await startPTYIfNeeded(for: session, isRecovery: false)
-        // Re-check after suspension: newly attached healthy clients always clear prior slow-reader stalls.
+        let wasRecovered = session.requiresResynchronization
+        try await startPTYIfNeeded(for: session, isRecovery: wasRecovered)
+
         guard let current = sessions[sessionID],
               current.attachment?.connectionID == connectionID,
               current.record.closedAt == nil, !current.record.exited
         else { throw DroneTerminalError.invalidState }
+
+        if let dimensions {
+            try await applyResizeIfChanged(
+                columns: dimensions.columns,
+                rows: dimensions.rows,
+                xpixel: dimensions.xpixel,
+                ypixel: dimensions.ypixel,
+                to: current,
+                sessionID: sessionID,
+                connectionID: connectionID
+            )
+            guard let refreshed = sessions[sessionID],
+                  refreshed.attachment?.connectionID == connectionID,
+                  refreshed.record.closedAt == nil, !refreshed.record.exited
+            else { throw DroneTerminalError.invalidState }
+        }
+
+        if needsResync {
+            let droppedBytes = current.buffer.endCursor.offset >= cursor.offset
+                ? current.buffer.endCursor.offset - cursor.offset
+                : 0
+            let (snap, resyncStartCursor) = try await performResynchronization(
+                on: current,
+                sessionID: sessionID,
+                connectionID: connectionID
+            )
+            let attached = DroneAttachedBody(
+                cursor: resyncStartCursor,
+                didResync: true,
+                droppedBytes: droppedBytes,
+                columns: snap.columns,
+                rows: snap.rows,
+                xpixel: current.record.xpixel,
+                ypixel: current.record.ypixel
+            )
+            return DroneTerminalAttachResult(snapshot: snap, attachedBody: attached)
+        }
+
+        current.acknowledgedCursor = cursor
+        current.attachBaselineCursor = current.buffer.endCursor
+        current.sentCursor = cursor
+        current.isBackpressured = false
         updateBackpressure(current)
         if !current.isBackpressured { current.pty?.resumeReading() }
-        return snapshot(current)
+        let snap = snapshot(current)
+        let attached = DroneAttachedBody(
+            cursor: snap.cursor,
+            didResync: false,
+            droppedBytes: 0,
+            columns: snap.columns,
+            rows: snap.rows,
+            xpixel: current.record.xpixel,
+            ypixel: current.record.ypixel
+        )
+        return DroneTerminalAttachResult(snapshot: snap, attachedBody: attached)
     }
 
     func resynchronize(
@@ -358,7 +408,22 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         cancelIdleCompaction(for: session)
         let wasRecovered = session.requiresResynchronization
         try await startPTYIfNeeded(for: session, isRecovery: wasRecovered)
+        guard let current = sessions[sessionID],
+              current.attachment?.connectionID == connectionID,
+              current.record.closedAt == nil, !current.record.exited
+        else { throw DroneTerminalError.invalidState }
+        return try await performResynchronization(
+            on: current,
+            sessionID: sessionID,
+            connectionID: connectionID
+        ).snapshot
+    }
 
+    private func performResynchronization(
+        on session: Session,
+        sessionID: DroneSessionID,
+        connectionID: UUID
+    ) async throws -> (snapshot: DroneTerminalSnapshot, startCursor: DroneTerminalCursor) {
         let rawVisible: Data
         if let external = try await backend.captureExternalResyncSnapshot(
             sessionName: session.record.tmuxName,
@@ -375,7 +440,10 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         else { throw DroneTerminalError.invalidState }
 
         let base = current.buffer.endCursor
-        let visible = current.outputTap?.processResyncSnapshot(rawVisible, sessionID: sessionID) ?? rawVisible
+        let scrubbed = current.outputTap?.processResyncSnapshot(rawVisible, sessionID: sessionID) ?? rawVisible
+        let visible = scrubbed.count > configuration.maximumScrollbackBytes
+            ? Data(scrubbed.suffix(configuration.maximumScrollbackBytes))
+            : scrubbed
         current.buffer = DroneTerminalOutputBuffer(
             baseCursor: base,
             maximumBytes: configuration.maximumScrollbackBytes,
@@ -393,7 +461,7 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         current.pty?.resumeReading()
         wakeOutputWaiters(for: sessionID)
         scheduleDebouncedPersist()
-        return snapshot(current)
+        return (snapshot(current), base)
     }
 
     func input(
@@ -504,28 +572,88 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         pairingID: UUID,
         connectionID: UUID
     ) async throws {
+        try await resize(
+            columns: columns,
+            rows: rows,
+            xpixel: nil,
+            ypixel: nil,
+            sessionID: sessionID,
+            pairingID: pairingID,
+            connectionID: connectionID
+        )
+    }
+
+    func resize(
+        columns: UInt16,
+        rows: UInt16,
+        xpixel: UInt16?,
+        ypixel: UInt16?,
+        sessionID: DroneSessionID,
+        pairingID: UUID,
+        connectionID: UUID
+    ) async throws {
         let session = try attachedSession(
             sessionID,
             pairingID: pairingID,
             connectionID: connectionID
         )
-        guard columns > 0, rows > 0,
-              columns <= DroneLimits.maxTerminalColumns,
-              rows <= DroneLimits.maxTerminalRows
-        else { throw DroneTerminalError.malformedInput }
-        let pty = try requirePTY(session)
-        let sessionName = session.record.tmuxName
-        let environment = terminalEnvironment(requested: session.record.environment)
-        try await backend.resize(
-            pty: pty,
-            sessionName: sessionName,
+        try await applyResizeIfChanged(
             columns: columns,
             rows: rows,
-            environment: environment
+            xpixel: xpixel,
+            ypixel: ypixel,
+            to: session,
+            sessionID: sessionID,
+            connectionID: connectionID
         )
+    }
+
+    private func applyResizeIfChanged(
+        columns: UInt16,
+        rows: UInt16,
+        xpixel: UInt16?,
+        ypixel: UInt16?,
+        to session: Session,
+        sessionID: DroneSessionID,
+        connectionID: UUID
+    ) async throws {
+        guard columns > 0, rows > 0,
+              columns <= DroneLimits.maxTerminalColumns,
+              rows <= DroneLimits.maxTerminalRows,
+              (xpixel ?? 0) <= DroneLimits.maxTerminalPixelDimension,
+              (ypixel ?? 0) <= DroneLimits.maxTerminalPixelDimension
+        else { throw DroneTerminalError.malformedInput }
+        if let owner = session.geometryOwnerConnectionID, owner != connectionID {
+            throw DroneTerminalError.unauthorized
+        }
+        let effectiveX = xpixel ?? 0
+        let effectiveY = ypixel ?? 0
+        if session.record.columns == columns,
+           session.record.rows == rows,
+           (session.record.xpixel ?? 0) == effectiveX,
+           (session.record.ypixel ?? 0) == effectiveY {
+            return
+        }
+        if !session.isSimulated {
+            let pty = try requirePTY(session)
+            let sessionName = session.record.tmuxName
+            let environment = terminalEnvironment(requested: session.record.environment)
+            try await backend.resize(
+                pty: pty,
+                sessionName: sessionName,
+                columns: columns,
+                rows: rows,
+                xpixel: effectiveX,
+                ypixel: effectiveY,
+                environment: environment
+            )
+        }
         guard let current = sessions[sessionID], current.record.closedAt == nil else { return }
         current.record.columns = columns
         current.record.rows = rows
+        current.record.xpixel = xpixel
+        current.record.ypixel = ypixel
+        current.appliedResizeCount += 1
         current.vtTracker.resize(columns: columns, rows: rows)
         scheduleDebouncedPersist()
     }
@@ -541,6 +669,9 @@ actor DroneTerminalEngine: DroneTerminalServicing {
                   attachment.connectionID == connectionID
             else { throw DroneTerminalError.unauthorized }
             session.attachment = nil
+            if session.geometryOwnerConnectionID == connectionID {
+                session.geometryOwnerConnectionID = nil
+            }
         }
         // Detaching immediately clears attached slow-reader backpressure so the
         // remote shell runs freely into the 8 MiB head-dropping scrollback ring.
@@ -556,6 +687,9 @@ actor DroneTerminalEngine: DroneTerminalServicing {
         for session in sessions.values where session.attachment?.pairingID == pairingID
             && session.attachment?.connectionID == connectionID {
             session.attachment = nil
+            if session.geometryOwnerConnectionID == connectionID {
+                session.geometryOwnerConnectionID = nil
+            }
             session.isBackpressured = false
             session.pty?.resumeReading()
             wakeOutputWaiters(for: session.record.sessionID)
@@ -696,6 +830,24 @@ actor DroneTerminalEngine: DroneTerminalServicing {
     /// Inspects tracked server-side VT modes for diagnostics and tests.
     func vtModes(for sessionID: DroneSessionID, pairingID: UUID) throws -> DroneVTModes {
         try liveSession(sessionID, pairingID: pairingID).vtTracker.modes
+    }
+
+    /// Diagnostic inspection of applied `TIOCSWINSZ` resizes and current geometry.
+    func geometryDiagnostics(
+        for sessionID: DroneSessionID,
+        pairingID: UUID
+    ) throws -> (dimensions: DroneResizeBody, appliedResizes: Int, ownerConnectionID: UUID?) {
+        let session = try liveSession(sessionID, pairingID: pairingID)
+        return (
+            DroneResizeBody(
+                columns: session.record.columns,
+                rows: session.record.rows,
+                xpixel: session.record.xpixel,
+                ypixel: session.record.ypixel
+            ),
+            session.appliedResizeCount,
+            session.geometryOwnerConnectionID
+        )
     }
 
     /// Compacts all detached live sessions immediately (releasing idle PTY read
@@ -931,7 +1083,9 @@ private extension DroneTerminalEngine {
             workingDirectory: directory.path,
             environment: terminalEnvironment(requested: session.record.environment),
             columns: session.record.columns,
-            rows: session.record.rows
+            rows: session.record.rows,
+            xpixel: session.record.xpixel ?? 0,
+            ypixel: session.record.ypixel ?? 0
         )
         do {
             let pty = try await backend.startSession(spec, isRecovery: isRecovery)
@@ -964,6 +1118,7 @@ private extension DroneTerminalEngine {
             throw DroneTerminalError.attachmentConflict
         }
         session.attachment = Attachment(pairingID: pairingID, connectionID: connectionID)
+        session.geometryOwnerConnectionID = connectionID
     }
 
     private func updateBackpressure(_ session: Session) {
@@ -1255,53 +1410,6 @@ private extension DroneTerminalEngine {
         )
     }
 
-    private static func composeTapFactory(
-        transformFactory: DroneTerminalOutputTransformFactory?,
-        tapFactory: DronePTYOutputTapFactory?
-    ) -> DronePTYOutputTapFactory? {
-        switch (transformFactory, tapFactory) {
-        case (nil, nil):
-            return nil
-        case (let transform?, nil):
-            return { DroneTerminalOutputTransformTap(transform: transform($0)) }
-        case (nil, let tap?):
-            return tap
-        case (let transform?, let tap?):
-            return { sessionID in
-                DronePTYOutputTapChain(taps: [
-                    DroneTerminalOutputTransformTap(transform: transform(sessionID)),
-                    tap(sessionID),
-                ])
-            }
-        }
-    }
-
-    private static func loadCatalog(from url: URL, quarantine: URL, maximumBytes: Int) throws -> Catalog {
-        guard FileManager.default.fileExists(atPath: url.path) else { return Catalog() }
-        if let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-           let size = attributes[.size] as? Int, size <= maximumBytes,
-           let data = try? Data(contentsOf: url),
-           let catalog = try? JSONDecoder().decode(Catalog.self, from: data),
-           isTrusted(catalog) {
-            return catalog
-        }
-        do {
-            let destination = quarantine.appendingPathComponent(UUID().uuidString, isDirectory: true)
-            try FileManager.default.createDirectory(
-                at: destination,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
-            try FileManager.default.moveItem(
-                at: url,
-                to: destination.appendingPathComponent(url.lastPathComponent)
-            )
-        } catch {
-            throw DroneTerminalError.persistenceFailed
-        }
-        return Catalog()
-    }
-
     private static func isTrusted(_ catalog: Catalog) -> Bool {
         guard (catalog.schemaVersion ?? 1) == Catalog.currentSchemaVersion else { return false }
         var sessionIDs = Set<DroneSessionID>()
@@ -1311,14 +1419,6 @@ private extension DroneTerminalEngine {
             else { return false }
         }
         return true
-    }
-
-    private static func entryCount(in directory: URL) -> Int {
-        (try? FileManager.default.contentsOfDirectory(
-            at: directory,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        ))?.count ?? 0
     }
 
     private static let recordFootprintBytes = 640

@@ -1,32 +1,43 @@
 import Darwin
 import Foundation
 
-/// Connects a Ghostty surface to a Drone terminal. Ghostty can only render a
-/// local child process, so its child is `nc` on a private Unix socket and this
-/// type owns the other end. Bytes pass through unchanged in both directions.
+/// Bidirectional Unix-domain socket bridge used by non-terminal pipe consumers
+/// (`DronePipe`, `CommandRoute`, `AgentChatDroneRun`, `DroneProjectSync`).
 ///
-/// The socket sits in a new 0700 directory, admits one connection from this
-/// user, and is unlinked as soon as that connection arrives.
-final class DroneTerminalBridge: @unchecked Sendable {
+/// Upgraded from 100ms `poll()` accept polling to event-driven `DispatchSourceRead`
+/// accept with a reusable read buffer (zero per-read 64 KiB heap allocations)
+/// while preserving `0700` `mkdtemp`, `FD_CLOEXEC`, `SO_NOSIGPIPE`,
+/// `getpeereid == getuid()`, single-connection admission, and immediate
+/// `unlink`/`rmdir` cleanup.
+final class DroneSocketBridge: @unchecked Sendable {
     enum Failure: Error { case unavailable }
 
     static let maximumPendingOutputBytes = 8 * 1_048_576
-    private static let connectTimeout: Duration = .seconds(30)
+    private static let connectTimeout: DispatchTimeInterval = .seconds(30)
 
-    /// What Ghostty runs in place of a shell. `raw` hands every key to the
-    /// Drone's own terminal instead of the local line discipline.
+    /// Legacy shell command retained only for compatibility with existing
+    /// standalone pipe tests; remote Ghostty panes use `DroneSurfaceTransport`
+    /// and signed `PilotRemotePTYHelper` directly.
     let command: String
-    /// The socket, for a program other than a Ghostty surface.
+    /// The socket path, for a local program connecting over `AF_UNIX`.
     let path: String
     private let directory: String
+    private let acceptQueue = DispatchQueue(label: "app.blau.pilot.drone-socket.accept")
     private let inputQueue = DispatchQueue(label: "app.blau.pilot.drone-terminal.input")
     private let outputQueue = DispatchQueue(label: "app.blau.pilot.drone-terminal.output")
     private let lock = NSLock()
     private let accepted = DispatchGroup()
+    private var listenerFD: Int32 = -1
+    private var acceptSource: DispatchSourceRead?
+    private var acceptTimer: DispatchSourceTimer?
+    private var acceptedLeft = false
+    private var cleanedDirectory = false
     private var connection: Int32 = -1
     private var closed = false
     private var pendingOutputBytes = 0
-    /// Accessed exclusively on `outputQueue` so terminal output sanitization
+    /// Reusable read buffer owned exclusively on `inputQueue`.
+    private var readBuffer: [UInt8] = []
+    /// Accessed exclusively on `outputQueue` so optional output sanitization
     /// stays off `@MainActor` while non-terminal pipe bridges pass raw bytes.
     private var outputSanitizer: DroneTerminalOutputSanitizer?
 
@@ -51,6 +62,12 @@ final class DroneTerminalBridge: @unchecked Sendable {
             bytes.withUnsafeBytes { target.copyMemory(from: $0) }
         }
         _ = fcntl(listener, F_SETFD, FD_CLOEXEC)
+        let flags = fcntl(listener, F_GETFL)
+        guard flags >= 0, fcntl(listener, F_SETFL, flags | O_NONBLOCK) >= 0 else {
+            Darwin.close(listener)
+            rmdir(directory)
+            throw Failure.unavailable
+        }
         let bound = withUnsafePointer(to: &address) {
             $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
                 Darwin.bind(listener, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
@@ -62,14 +79,9 @@ final class DroneTerminalBridge: @unchecked Sendable {
             rmdir(directory)
             throw Failure.unavailable
         }
+        listenerFD = listener
         accepted.enter()
-        inputQueue.async { [self] in
-            acceptConnection(from: listener)
-            Darwin.close(listener)
-            unlink(path)
-            rmdir(directory)
-            accepted.leave()
-        }
+        startAcceptSource(listener: listener)
     }
 
     /// Takes over a socket whose other end a local program already holds.
@@ -81,10 +93,27 @@ final class DroneTerminalBridge: @unchecked Sendable {
         command = ""
         path = ""
         directory = ""
+        cleanedDirectory = true
+        acceptedLeft = true
         connection = descriptor
         var on: Int32 = 1
         _ = setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
         _ = fcntl(descriptor, F_SETFD, FD_CLOEXEC)
+    }
+
+    deinit {
+        acceptTimer?.cancel()
+        acceptSource?.cancel()
+        if !cleanedDirectory {
+            if !path.isEmpty { unlink(path) }
+            if !directory.isEmpty { rmdir(directory) }
+        }
+        if !acceptedLeft {
+            accepted.leave()
+        }
+        if connection >= 0 {
+            _ = Darwin.close(connection)
+        }
     }
 
     var isClosed: Bool { lock.withLock { closed } }
@@ -105,7 +134,7 @@ final class DroneTerminalBridge: @unchecked Sendable {
         }
     }
 
-    /// Queues output in call order. A surface that stops reading closes the
+    /// Queues output in call order. A consumer that stops reading closes the
     /// bridge instead of letting output accumulate without bound.
     func write(_ data: Data) {
         guard !data.isEmpty else { return }
@@ -145,22 +174,35 @@ final class DroneTerminalBridge: @unchecked Sendable {
         close()
     }
 
-    /// The next keystrokes from the surface, or nil once it is gone. Reading
-    /// only on demand leaves a large paste in the socket until it can be sent.
+    /// The next bytes from the peer, or nil once it is gone. Reuses a single
+    /// buffer on `inputQueue` instead of allocating 64 KiB per read.
     func readInput(maximumBytes: Int = DroneLimits.maxInputBytes) async -> Data? {
         await withCheckedContinuation { continuation in
             inputQueue.async { [self] in
+                accepted.wait()
                 let descriptor = lock.withLock { closed ? -1 : connection }
-                var buffer = [UInt8](repeating: 0, count: maximumBytes)
+                let targetCapacity = max(1, maximumBytes)
+                if readBuffer.count < targetCapacity {
+                    readBuffer = [UInt8](repeating: 0, count: targetCapacity)
+                }
                 var count = -1
                 if descriptor >= 0 {
-                    repeat { count = Darwin.read(descriptor, &buffer, buffer.count) } while count < 0 && errno == EINTR
+                    repeat {
+                        count = readBuffer.withUnsafeMutableBytes { raw -> Int in
+                            guard let base = raw.baseAddress else { return -1 }
+                            return Darwin.read(descriptor, base, targetCapacity)
+                        }
+                    } while count < 0 && errno == EINTR
                 }
                 guard count > 0 else {
                     close()
                     return continuation.resume(returning: nil)
                 }
-                continuation.resume(returning: Data(buffer[0..<count]))
+                let data = readBuffer.withUnsafeBytes { raw -> Data in
+                    guard let base = raw.baseAddress else { return Data() }
+                    return Data(bytes: base, count: count)
+                }
+                continuation.resume(returning: data)
             }
         }
     }
@@ -169,39 +211,108 @@ final class DroneTerminalBridge: @unchecked Sendable {
         let descriptor: Int32? = lock.withLock {
             guard !closed else { return nil }
             closed = true
-            return connection
+            let fd = connection
+            connection = -1
+            return fd
+        }
+        acceptQueue.async { [weak self] in
+            self?.finishAcceptLocked()
         }
         guard let descriptor, descriptor >= 0 else { return }
         // Wake both queues, then release the descriptor after their last use.
         shutdown(descriptor, SHUT_RDWR)
-        outputQueue.async { [self] in inputQueue.async { Darwin.close(descriptor) } }
+        let inputQueue = self.inputQueue
+        outputQueue.async { [weak self] in
+            inputQueue.async { [weak self] in
+                self?.readBuffer.removeAll(keepingCapacity: false)
+                Darwin.close(descriptor)
+            }
+        }
     }
 
-    private func acceptConnection(from listener: Int32) {
-        let deadline = ContinuousClock.now + Self.connectTimeout
-        while !isClosed, ContinuousClock.now < deadline {
-            var waiting = pollfd(fd: listener, events: Int16(POLLIN), revents: 0)
-            guard poll(&waiting, 1, 100) > 0 else { continue }
-            let descriptor = accept(listener, nil, nil)
-            guard descriptor >= 0 else { continue }
+    private func startAcceptSource(listener: Int32) {
+        let socketPath = path
+        let dir = directory
+        let source = DispatchSource.makeReadSource(fileDescriptor: listener, queue: acceptQueue)
+        source.setEventHandler { [weak self] in
+            self?.handleAcceptReadable()
+        }
+        source.setCancelHandler { [weak self] in
+            Darwin.close(listener)
+            self?.listenerFD = -1
+            if !socketPath.isEmpty { unlink(socketPath) }
+            if !dir.isEmpty { rmdir(dir) }
+            self?.cleanedDirectory = true
+        }
+
+        let timer = DispatchSource.makeTimerSource(queue: acceptQueue)
+        timer.schedule(deadline: .now() + Self.connectTimeout)
+        timer.setEventHandler { [weak self] in
+            self?.close()
+        }
+
+        acceptSource = source
+        acceptTimer = timer
+        source.resume()
+        timer.resume()
+    }
+
+    private func handleAcceptReadable() {
+        guard listenerFD >= 0, !isClosed else {
+            finishAcceptLocked()
+            return
+        }
+        while !isClosed {
+            let descriptor = Darwin.accept(listenerFD, nil, nil)
+            if descriptor < 0 {
+                if errno == EINTR { continue }
+                return
+            }
             var user = uid_t.max
             var group = gid_t.max
             var on: Int32 = 1
-            guard getpeereid(descriptor, &user, &group) == 0, user == getuid(),
+            guard getpeereid(descriptor, &user, &group) == 0,
+                  user == getuid(),
                   setsockopt(descriptor, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size)) == 0 else {
                 Darwin.close(descriptor)
                 continue
             }
             _ = fcntl(descriptor, F_SETFD, FD_CLOEXEC)
+            // Ensure accepted socket is blocking for synchronous `read`/`write` on `inputQueue`/`outputQueue`.
+            let flags = fcntl(descriptor, F_GETFL)
+            if flags >= 0, (flags & O_NONBLOCK) != 0 {
+                _ = fcntl(descriptor, F_SETFL, flags & ~O_NONBLOCK)
+            }
             let adopted = lock.withLock {
                 guard !closed else { return false }
                 connection = descriptor
                 return true
             }
-            if !adopted { Darwin.close(descriptor) }
+            if !adopted {
+                Darwin.close(descriptor)
+            }
+            finishAcceptLocked()
             return
         }
-        close()
+    }
+
+    private func finishAcceptLocked() {
+        acceptTimer?.cancel()
+        acceptTimer = nil
+        acceptSource?.cancel()
+        acceptSource = nil
+        cleanupDirectoryLocked()
+        if !acceptedLeft {
+            acceptedLeft = true
+            accepted.leave()
+        }
+    }
+
+    private func cleanupDirectoryLocked() {
+        guard !cleanedDirectory else { return }
+        cleanedDirectory = true
+        if !path.isEmpty { unlink(path) }
+        if !directory.isEmpty { rmdir(directory) }
     }
 
     private func send(_ data: Data) -> Bool {
@@ -219,3 +330,6 @@ final class DroneTerminalBridge: @unchecked Sendable {
         }
     }
 }
+
+/// Source-compatibility alias for non-terminal pipe consumers and tests.
+typealias DroneTerminalBridge = DroneSocketBridge

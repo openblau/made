@@ -322,6 +322,37 @@ final class PilotWindowController: NSWindowController, NSWindowDelegate, NSToolb
             bodyController.release(stale)
         }
         let active = windowVisible && window?.occlusionState.contains(.visible) == true
+        // Update the 3-tab sliding stream window (`[active - 1, active, active + 1]`)
+        // BEFORE deactivating the previous workspace so neighbor Drone panes stay
+        // warm for 0-RTT switching while distant panes cleanly detach.
+        let streamWindow = TerminalStreamWindow.compute(
+            orderedWorkspaceIDs: presentedWorkspaces.map(\.id),
+            activeWorkspaceID: selectedWorkspace?.id,
+            isWindowActive: active
+        )
+        var activeStreamPaneIDs = Set<UUID>()
+        var warmStreamPaneIDs = Set<UUID>()
+        for candidate in presentedWorkspaces {
+            let tier = streamWindow.tier(for: candidate.id)
+            guard tier != .dormant else { continue }
+            for pane in candidate.panes where !pane.isCollapsed && !pane.isChoosingMode {
+                if tier == .active {
+                    activeStreamPaneIDs.insert(pane.id)
+                } else {
+                    warmStreamPaneIDs.insert(pane.id)
+                }
+            }
+        }
+        paneCache.applyStreamWindow(activePaneIDs: activeStreamPaneIDs, warmPaneIDs: warmStreamPaneIDs)
+        if surface == .main {
+            var demandPaneIDs = activeStreamPaneIDs.union(warmStreamPaneIDs)
+            if let extWorkspace = extensionController.selectedWorkspace {
+                for pane in extWorkspace.panes where !pane.isCollapsed && !pane.isChoosingMode {
+                    demandPaneIDs.insert(pane.id)
+                }
+            }
+            TerminalSessionProvider.shared.updateDemandWindow(paneIDs: demandPaneIDs)
+        }
         if let workspace = selectedWorkspace {
             if workspaceController?.workspace !== workspace {
                 workspaceController?.deactivate()
