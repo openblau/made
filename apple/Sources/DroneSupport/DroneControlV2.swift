@@ -1,11 +1,14 @@
+#if canImport(CryptoKit)
 import CryptoKit
-import Darwin
+#else
+import Crypto
+#endif
 import Foundation
 
-enum DroneJSON: Codable, Equatable, Sendable {
+public enum DroneJSON: Codable, Equatable, Sendable {
     case null, bool(Bool), string(String), integer(Int64), number(Double), array([Self]), object([String: Self])
 
-    init(from decoder: Decoder) throws {
+    public init(from decoder: Decoder) throws {
         let box = try decoder.singleValueContainer()
         if box.decodeNil() {
             self = .null
@@ -22,7 +25,7 @@ enum DroneJSON: Codable, Equatable, Sendable {
         } else { self = .object(try box.decode([String: Self].self)) }
     }
 
-    func encode(to encoder: Encoder) throws {
+    public func encode(to encoder: Encoder) throws {
         var box = encoder.singleValueContainer()
         switch self {
         case .null: try box.encodeNil()
@@ -35,15 +38,15 @@ enum DroneJSON: Codable, Equatable, Sendable {
         }
     }
 
-    static func from<T: Encodable>(_ object: T) throws -> Self {
+    public static func from<T: Encodable>(_ object: T) throws -> Self {
         try JSONDecoder().decode(Self.self, from: JSONEncoder().encode(object))
     }
 
-    var fields: [String: Self]? { if case .object(let fields) = self { return fields }; return nil }
-    var text: String? { if case .string(let text) = self { return text }; return nil }
+    public var fields: [String: Self]? { if case .object(let fields) = self { return fields }; return nil }
+    public var text: String? { if case .string(let text) = self { return text }; return nil }
 }
 
-struct DroneControlErrorEnvelope: Error, Codable, Sendable {
+public struct DroneControlErrorEnvelope: Error, Codable, Sendable {
     let code: String
     let message: String
     var retryable = false

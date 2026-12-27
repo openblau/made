@@ -1,4 +1,8 @@
+#if os(Linux)
+import Glibc
+#else
 import Darwin
+#endif
 import Foundation
 
 final class DroneLog: @unchecked Sendable {
@@ -31,11 +35,13 @@ final class DroneLog: @unchecked Sendable {
         let line = Data("\(timestampFormatter.string(from: Date())) \(safeEvent)\n".utf8)
         do {
             try prepareForWrite(line.count)
-            let descriptor = open(file.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0o600)
+            let descriptor = open(file.path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK, 0o600)
             guard descriptor >= 0 else { throw DroneWorkerError.operationFailed }
-            defer { _ = Darwin.close(descriptor) }
-            try DroneFileSystem.setMode(0o600, for: file)
-            try DroneUnixSocket.writeAll(line, to: descriptor)
+            defer { _ = close(descriptor) }
+            var metadata = stat()
+            guard fstat(descriptor, &metadata) == 0, metadata.st_uid == getuid(), (metadata.st_mode & S_IFMT) == S_IFREG,
+                  fchmod(descriptor, 0o600) == 0 else { throw DroneWorkerError.unsafeFile }
+            try FileHandle(fileDescriptor: descriptor, closeOnDealloc: false).write(contentsOf: line)
         } catch {
             return
         }
