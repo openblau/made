@@ -533,6 +533,17 @@ final class DroneWarmExecProcess: @unchecked Sendable {
         guard Darwin.pipe(&cwdPipe) == 0 else { throw DroneTerminalError.processFailed }
         _ = fcntl(cwdPipe[0], F_SETFD, FD_CLOEXEC)
         _ = fcntl(cwdPipe[1], F_SETFD, FD_CLOEXEC)
+        // Guarantee cwdPipe[1] is never FD 8: under POSIX_SPAWN_CLOEXEC_DEFAULT,
+        // adddup2(8, 8) is a no-op that leaves FD_CLOEXEC set and closes FD 8 on exec.
+        if cwdPipe[1] == 8 {
+            let moved = fcntl(cwdPipe[1], F_DUPFD_CLOEXEC, 9)
+            guard moved >= 9 else {
+                Darwin.close(cwdPipe[0]); Darwin.close(cwdPipe[1])
+                throw DroneTerminalError.processFailed
+            }
+            Darwin.close(cwdPipe[1])
+            cwdPipe[1] = moved
+        }
         _ = fcntl(cwdPipe[0], F_SETFL, O_NONBLOCK)
 
         if tty {
@@ -1041,10 +1052,10 @@ final class DroneWarmExecProcess: @unchecked Sendable {
         var actions: posix_spawn_file_actions_t?
         guard posix_spawn_file_actions_init(&actions) == 0 else { throw DroneTerminalError.processFailed }
         defer { posix_spawn_file_actions_destroy(&actions) }
-        guard posix_spawn_file_actions_adddup2(&actions, slaveFD, STDIN_FILENO) == 0,
-              posix_spawn_file_actions_adddup2(&actions, slaveFD, STDOUT_FILENO) == 0,
-              posix_spawn_file_actions_adddup2(&actions, slaveFD, STDERR_FILENO) == 0,
-              posix_spawn_file_actions_adddup2(&actions, cwdWriteFD, 8) == 0,
+        guard addDup2OrInherit(&actions, from: slaveFD, to: STDIN_FILENO) == 0,
+              addDup2OrInherit(&actions, from: slaveFD, to: STDOUT_FILENO) == 0,
+              addDup2OrInherit(&actions, from: slaveFD, to: STDERR_FILENO) == 0,
+              addDup2OrInherit(&actions, from: cwdWriteFD, to: 8) == 0,
               posix_spawn_file_actions_addchdir(&actions, workingDirectory) == 0
         else { throw DroneTerminalError.processFailed }
 
@@ -1082,14 +1093,20 @@ final class DroneWarmExecProcess: @unchecked Sendable {
         guard posix_spawn_file_actions_init(&actions) == 0 else { throw DroneTerminalError.processFailed }
         defer { posix_spawn_file_actions_destroy(&actions) }
         guard posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0) == 0,
-              posix_spawn_file_actions_adddup2(&actions, stdoutWriteFD, STDOUT_FILENO) == 0,
-              posix_spawn_file_actions_adddup2(&actions, stderrWriteFD, STDERR_FILENO) == 0,
-              posix_spawn_file_actions_adddup2(&actions, cwdWriteFD, 8) == 0,
+              addDup2OrInherit(&actions, from: stdoutWriteFD, to: STDOUT_FILENO) == 0,
+              addDup2OrInherit(&actions, from: stderrWriteFD, to: STDERR_FILENO) == 0,
+              addDup2OrInherit(&actions, from: cwdWriteFD, to: 8) == 0,
               posix_spawn_file_actions_addchdir(&actions, workingDirectory) == 0
         else { throw DroneTerminalError.processFailed }
 
         return try spawn(executable: shell, arguments: [shell, "-c", script],
                          fileActions: &actions, attributes: &attr, environment: environment)
+    }
+
+    private static func addDup2OrInherit(_ actions: inout posix_spawn_file_actions_t?, from src: Int32, to dst: Int32) -> Int32 {
+        src == dst
+            ? posix_spawn_file_actions_addinherit_np(&actions, dst)
+            : posix_spawn_file_actions_adddup2(&actions, src, dst)
     }
 
     private static func spawn(
