@@ -30,21 +30,27 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
     private static let renderCoalesceInterval: Duration = .milliseconds(16)
     private let restartButton = NSButton(title: "New Session", target: nil, action: nil)
     private let makeSurface: ((String) -> GhosttyMetalView?)?
+    private var discoverySession: UUID?
     private var surface: GhosttyMetalView?
-    private var bridge: DroneTerminalBridge?
+    private var bridge: DroneSocketBridge?
     private var inputTask: Task<Void, Never>?
+    private var uploadTask: Task<Void, Never>?
     private var surfaceGrid: DroneResizeBody?
     private var gridTask: Task<Void, Never>?
     private let surfaceContainer = NSView()
     /// Until a Drone connects, the surface shows only its local helper's login line.
     private var surfaceHasConnected = false
+    private let waitingCover = DroneWaitingCoverView()
+    private let waitingObservation = NativeSettingsObservation()
+    #if DEBUG
+    private var simulatedWaitingState: DroneWaitingCoverView.State?
+    #endif
     private let setupCommand: () throws -> String
     private var accessHelp: DroneTerminalAccessView?
     /// The worker's tmux client announced its modes when it started, before
     /// this surface existed. Set the ones it relies on, then ask for a redraw.
     private static let surfacePrologue = Data("\u{1B}[!p\u{1B}[?1049h\u{1B}[H\u{1B}[2J\u{1B}[?1000h\u{1B}[?1002h\u{1B}[?1006h\u{1B}[?2004h".utf8)
     /// The worker accepts 128 inputs a second; batch faster ones, such as mouse drags.
-    private static let inputInterval: Duration = .milliseconds(10)
     private static let gridSettleTime: Duration = .milliseconds(100)
 
     init(
@@ -154,6 +160,35 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
             scroll.isHidden = true
             commands.isHidden = true
         }
+        waitingCover.isHidden = true
+        waitingCover.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(waitingCover)
+        NSLayoutConstraint.activate([
+            waitingCover.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+            waitingCover.topAnchor.constraint(equalTo: header.bottomAnchor, constant: 12),
+            waitingCover.leadingAnchor.constraint(greaterThanOrEqualTo: container.leadingAnchor, constant: 6)
+        ])
+        waitingCover.retry = { [weak self] in self?.reconnect() }
+        waitingCover.resume = { [weak self] in
+            guard let self, let id = pane.terminalDestination.droneID else { return }
+            do {
+                try DroneStore.shared.resume(id: id)
+                reconnect()
+            } catch { waitingCover.show(.failed(error.localizedDescription)) }
+        }
+        waitingCover.diagnostics = { [weak self] in
+            guard let self, let id = pane.terminalDestination.droneID else { return }
+            presentAsSheet(DroneDiagnosticsViewController(store: .shared, id: id))
+        }
+        #if DEBUG
+        let simulation = NSMenu()
+        for title in ["Use live connection", "Simulate connecting", "Simulate reconnecting", "Simulate paused", "Simulate failure"] {
+            let item = simulation.addItem(withTitle: title, action: #selector(simulateWaiting(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = simulation.items.count - 1
+        }
+        nameLabel.menu = simulation
+        #endif
         NotificationCenter.default.addObserver(self, selector: #selector(updateFonts), name: .cockpitUIZoomDidChange, object: nil)
         updateFonts()
         updateControls()
@@ -161,37 +196,62 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
 
     private func installSurface() {
         guard let makeSurface,
-              let bridge = try? DroneTerminalBridge(outputSanitizer: DroneTerminalOutputSanitizer()) else {
+              let bridge = try? DroneSocketBridge(outputSanitizer: DroneTerminalOutputSanitizer()) else {
             return
         }
-        guard let surface = makeSurface(bridge.command) else { return bridge.close() }
+        guard let surface = makeSurface(bridge.path) else { return bridge.close() }
         inputTask?.cancel()
         gridTask?.cancel()
         self.surface?.dispose()
         self.surface?.removeFromSuperview()
         self.bridge = bridge
         self.surface = surface
+        surface.onRemoteFileDrop = { [weak self] urls in self?.upload(urls) ?? false }
+        surface.onRemoteImagePaste = { [weak self] data, suffix in self?.uploadImage(data, suffix: suffix) ?? false }
+        surface.linkState.openResolvedURLHandler = { [weak self] url, kind in
+            guard let self, DronePortForwards.loopbackPort(url) != nil,
+                  let host = pane.terminalDestination.droneID, let session = pane.terminalRemoteSessionIDRaw.flatMap(UUID.init(uuidString:)) else {
+                return GhosttyTerminalLinkOpener.openResolvedURL(url, kind: kind)
+            }
+            Task {
+                guard let client = DroneStore.shared.terminalClient(for: host) as? DroneRemoteTerminalClient,
+                      let listeners = try? await client.listeningPorts(session: session),
+                      let listener = DronePortForwards.matchingListener(for: url, in: listeners),
+                      let forwarded = try? await DroneStore.shared.portForwards.forwardedURL(url, host: host, target: listener),
+                      let workspace = pane.workspace, !closed else { NSSound.beep(); return }
+                let browser = workspace.addBrowserPane(side: .right)
+                let state = browser.browserState ?? BrowserState(engine: .webKit)
+                browser.browserState = state
+                state.urlText = forwarded.absoluteString
+                state.navigate()
+                workspace.focusPane(browser)
+            }
+            return true
+        }
         surfaceGrid = nil
         surfaceHasConnected = false
-        surface.onGridSizeChange = { [weak self] columns, rows in
-            self?.surfaceGridDidChange(columns: columns, rows: rows)
+        surface.onGridSizeChange = { [weak self] grid in
+            self?.surfaceGridDidChange(grid)
         }
         surfaceContainer.addSubview(surface)
         surface.cockpitPinToEdges(of: surfaceContainer)
         surface.setPresentationActive(active)
-        presentation.onRawOutput = { bridge.write($0) }
-        presentation.onBind = {
+        presentation.onDrainedOutput = { data, done in bridge.write(data, completion: done) }
+        presentation.onBind = { [weak self] in
             bridge.resetOutputSanitizer()
-            bridge.write(Self.surfacePrologue)
+            if self?.presentation.usesNativePTY != true { bridge.write(Self.surfacePrologue) }
         }
-        inputTask = Task { [weak self, presentation] in
+        inputTask = Task.detached { [weak self, presentation] in
             while let data = await bridge.readInput(), !Task.isCancelled {
                 await presentation.sendBytes(data)
-                try? await Task.sleep(for: Self.inputInterval)
             }
-            guard let self, !Task.isCancelled, !closed, self.bridge === bridge else { return }
-            refreshPresentation()
+            guard !Task.isCancelled else { return }
+            await self?.inputStreamEnded(bridge)
         }
+    }
+
+    private func inputStreamEnded(_ source: DroneSocketBridge) {
+        if !closed, bridge === source { refreshPresentation() }
     }
 
     @objc private func updateFonts() {
@@ -211,12 +271,16 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
 
     func updatePresentation(isActive: Bool, isSelected: Bool) {
         guard !closed else { return }
-        if active != isActive { generation += 1 }
+        if active != isActive {
+            generation += 1
+            waitingObservation.stop()
+            if isActive { waitingObservation.start { [weak self] in self?.refreshWaitingCover() } }
+        }
         active = isActive
-        surface?.setPresentationActive(isActive)
+        surface?.setPresentationActive(isActive && accessHelp == nil)
         if active {
             _ = view
-            presentation.start()
+            if surface == nil || surfaceGrid != nil { presentation.start() }
             refreshPresentation(immediateRender: true)
             if isSelected, let window = view.window,
                window.firstResponder == nil || window.firstResponder === window.contentView {
@@ -226,8 +290,14 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
             coalescedRenderTask?.cancel()
             coalescedRenderTask = nil
             resizeCoordinator.cancel()
-            presentation.stop()
+            updateControls()
+            if !TerminalSessionProvider.shared.wantsRemoteStream(for: pane.id) { presentation.stop() }
         }
+    }
+
+    func updateStreamDemand(_ demanded: Bool) {
+        guard !active, !closed, isViewLoaded else { return }
+        if demanded, surfaceGrid != nil || surface == nil { presentation.start() } else if !demanded { presentation.stop() }
     }
 
     func focusPaneInput() {
@@ -246,14 +316,20 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
     /// Ghostty reports a new size at once but resizes its screen up to 25 ms
     /// later. A local program learns the size after that; a Drone told sooner
     /// would redraw onto the old grid and leave stale, wrongly wrapped text.
-    private func surfaceGridDidChange(columns: UInt16, rows: UInt16) {
+    private func surfaceGridDidChange(_ grid: DroneResizeBody) {
+        guard !closed else { return }
+        surfaceGrid = grid
+        presentation.initialGrid = grid
+        if active { presentation.start() }
         gridTask?.cancel()
-        gridTask = Task { [weak self] in
-            try? await Task.sleep(for: Self.gridSettleTime)
-            guard let self, !Task.isCancelled, !closed else { return }
-            surfaceGrid = DroneResizeBody(columns: min(columns, DroneLimits.maxTerminalColumns),
-                                          rows: min(rows, DroneLimits.maxTerminalRows))
+        if presentation.usesNativePTY {
             resizeRemoteTerminal()
+        } else {
+            gridTask = Task { [weak self] in
+                try? await Task.sleep(for: Self.gridSettleTime)
+                guard let self, !Task.isCancelled, !closed else { return }
+                resizeRemoteTerminal()
+            }
         }
     }
 
@@ -278,17 +354,64 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
             resizeCoordinator.cancel()
             lastDimensions = nil
         }
-        if presentation.isConnected { surfaceHasConnected = true }
+        if presentation.isConnected {
+            surfaceHasConnected = true
+            if let host = pane.terminalDestination.droneID, let session = pane.terminalRemoteSessionIDRaw.flatMap(UUID.init(uuidString:)),
+               discoverySession != session, let root = pane.workspace?.effectiveRootPath,
+               let client = DroneStore.shared.terminalClient(for: host) as? DroneRemoteTerminalClient {
+                discoverySession = session
+                LocalServerCatalog.shared.register(pane: pane.id, host: host, session: session, root: root, hostName: pane.terminalDestination.droneName ?? "Drone")
+                Task {
+                    if let ports = try? await client.listeningPorts(session: session) {
+                        LocalServerCatalog.shared.updatePorts(host: host, session: session, listeners: ports)
+                    }
+                }
+            }
+        } else if discoverySession != nil {
+            discoverySession = nil
+            LocalServerCatalog.shared.unregister(pane: pane.id)
+        }
         updateAccessHelp()
         // Not `isHidden`: the surface must keep its size to report its grid.
-        surfaceContainer.alphaValue = surfaceHasConnected && accessHelp == nil ? 1 : 0
+        surfaceContainer.alphaValue = surfaceHasConnected ? 1 : 0
+        refreshWaitingCover()
+        surface?.setPresentationActive(active && accessHelp == nil)
         if active, surface == nil { scheduleRenderOutput(immediate: immediateRender) }
         updateControls()
         resizeRemoteTerminal()
     }
 
+    #if DEBUG
+    @objc private func simulateWaiting(_ sender: NSMenuItem) {
+        let states: [DroneWaitingCoverView.State?] = [nil, .connecting, .reconnecting(2), .paused, .failed("Connection timed out")]
+        guard states.indices.contains(sender.tag) else { return }
+        simulatedWaitingState = states[sender.tag]
+        refreshWaitingCover()
+    }
+    #endif
+
+    private func refreshWaitingCover() {
+        guard isViewLoaded, !closed, let host = pane.terminalDestination.droneID else { return }
+        #if DEBUG
+        if let simulatedWaitingState { waitingCover.show(simulatedWaitingState); return }
+        #endif
+        let connection = DroneStore.shared.states[host]
+        let state: DroneWaitingCoverView.State?
+        switch connection {
+        case .paused: state = .paused
+        case _ where presentation.hasEnded || (presentation.needsTerminalAccess && !surfaceHasConnected): state = nil
+        case .connecting(let attempt): state = surfaceHasConnected || attempt > 1 ? .reconnecting(attempt) : .connecting
+        case .offline(_, let attempt?): state = .reconnecting(attempt)
+        case _ where bridge?.isClosed == true: state = .failed("Display disconnected")
+        case _ where presentation.isConnected: state = nil
+        case _ where presentation.status == "Connecting…": state = surfaceHasConnected ? .reconnecting(1) : .connecting
+        default: state = .failed(presentation.status)
+        }
+        waitingCover.show(state)
+    }
+
     private func updateAccessHelp() {
-        guard presentation.needsTerminalAccess else {
+        guard presentation.needsTerminalAccess, !surfaceHasConnected else {
             accessHelp?.removeFromSuperview()
             accessHelp = nil
             return
@@ -333,11 +456,11 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
     /// makes the worker's tmux client redraw the whole screen.
     private func resizeRemoteToSurface() {
         guard active, presentation.isConnected, !closed, let grid = surfaceGrid, grid != lastDimensions else { return }
-        let needsRedraw = lastDimensions == nil && grid.rows > 1
+        let needsRedraw = !presentation.usesNativePTY && lastDimensions == nil && grid.rows > 1
         lastDimensions = grid
         resizeCoordinator.resize { [weak self, presentation] in
             if needsRedraw { _ = await presentation.resize(columns: grid.columns, rows: grid.rows - 1) }
-            let resized = await presentation.resize(columns: grid.columns, rows: grid.rows)
+            let resized = await presentation.resize(grid)
             guard let self, lastDimensions == grid, !resized else { return }
             lastDimensions = nil
         }
@@ -496,13 +619,53 @@ final class DroneTerminalViewController: NSViewController, PilotPanePresenting, 
         }
     }
 
+    private func upload(_ files: [URL], cleanup: URL? = nil) -> Bool {
+        guard !closed, uploadTask == nil, !files.isEmpty, files.count <= TerminalDropText.maxFileURLs,
+              let session = pane.terminalSession as? DroneTerminalSession else { return false }
+        let root = pane.currentDirectory
+        uploadTask = Task { [weak self] in
+            defer {
+                if let cleanup { try? FileManager.default.removeItem(at: cleanup) }
+                self?.uploadTask = nil
+            }
+            do {
+                var paths: [String] = []
+                for file in files { paths.append(try await session.uploadFile(file, root: root)) }
+                try Task.checkCancellation()
+                guard let self, !closed, pane.terminalSession.identity == session.identity else { return }
+                let text = paths.map(DroneShellCommand.quoted).joined(separator: " ")
+                guard await session.send(.literal(text)) else { throw DroneProtocolError.disconnected }
+            } catch is CancellationError { } catch {
+                guard let self, !closed else { return }
+                statusLabel.stringValue = "Upload failed. Check the Drone connection, file access, and free space."
+            }
+        }
+        return true
+    }
+
+    private func uploadImage(_ data: Data, suffix: String) -> Bool {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            let image = directory.appendingPathComponent("Screenshot." + suffix)
+            try data.write(to: image, options: .withoutOverwriting)
+            if upload([image], cleanup: directory) { return true }
+        } catch { statusLabel.stringValue = "Could not prepare the screenshot for upload." }
+        try? FileManager.default.removeItem(at: directory)
+        return false
+    }
+
     func closePane() {
+        uploadTask?.cancel()
+        LocalServerCatalog.shared.unregister(pane: pane.id)
+        waitingObservation.stop()
         closed = true
         generation += 1
         coalescedRenderTask?.cancel()
         coalescedRenderTask = nil
         resizeCoordinator.cancel()
         presentation.onUpdate = nil
+        presentation.onDrainedOutput = nil
         presentation.onRawOutput = nil
         presentation.onBind = nil
         presentation.stop()

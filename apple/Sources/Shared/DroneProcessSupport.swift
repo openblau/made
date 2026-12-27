@@ -27,6 +27,124 @@ enum DroneProcessSpawnSecurity {
     }
 }
 
+/// Enumerates only listeners beneath a child retained by the worker. Birth stamps
+/// and parent links must still match after reading the descriptors.
+enum DronePortDiscovery {
+    struct ProcessIdentity: Equatable, Sendable {
+        let pid: pid_t
+        let parent: pid_t
+        let seconds: UInt64
+        let microseconds: UInt64
+    }
+
+    struct Listener: Codable, Hashable, Sendable {
+        let sessionID: UUID
+        let port: UInt16
+        let bindFamily: String
+        let pid: pid_t
+        let processName: String
+    }
+
+    static func identify(_ pid: pid_t) -> ProcessIdentity? {
+        var info = proc_bsdinfo()
+        let bytes = Int32(MemoryLayout.size(ofValue: info))
+        guard pid > 0, proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, bytes) == bytes,
+              info.pbi_pid == UInt32(pid), info.pbi_uid == getuid(), info.pbi_ruid == getuid() else { return nil }
+        return .init(pid: pid, parent: pid_t(info.pbi_ppid), seconds: info.pbi_start_tvsec, microseconds: info.pbi_start_tvusec)
+    }
+
+    static func contains(_ child: ProcessIdentity, beneath root: ProcessIdentity) -> Bool {
+        var current = child
+        var visited: [ProcessIdentity] = []
+        for _ in 0..<256 {
+            guard identify(current.pid) == current else { return false }
+            visited.append(current)
+            if current == root { return visited.allSatisfy { identify($0.pid) == $0 } }
+            guard current.parent > 1, let parent = identify(current.parent), parent.pid != current.pid else { return false }
+            current = parent
+        }
+        return false
+    }
+
+    static func listeners(root: ProcessIdentity, session: UUID) -> [Listener] {
+        guard identify(root.pid) == root else { return [] }
+        var tree = [root.pid: root]
+        var queue = [root]
+        var offset = 0
+        var result = Set<Listener>()
+        var descriptorBudget = 4096
+        while offset < queue.count, descriptorBudget > 0, result.count < 64 {
+            let process = queue[offset]
+            offset += 1
+            guard identify(process.pid) == process else { continue }
+            let children = childIDs(process.pid, limit: 256 - queue.count)
+            for child in children where tree[child] == nil {
+                guard let identity = identify(child), identity.parent == process.pid else { continue }
+                tree[child] = identity
+                queue.append(identity)
+            }
+            let found = socketListeners(process.pid, session: session, budget: &descriptorBudget)
+            var node = process
+            var depth = 0
+            while identify(node.pid) == node {
+                if node == root { result.formUnion(found.prefix(64 - result.count)); break }
+                guard let parent = tree[node.parent], depth < queue.count else { break }
+                node = parent
+                depth += 1
+            }
+        }
+        return result.sorted { ($0.port, $0.pid, $0.bindFamily) < ($1.port, $1.pid, $1.bindFamily) }
+    }
+
+    private static func childIDs(_ pid: pid_t, limit: Int) -> [pid_t] {
+        guard limit > 0 else { return [] }
+        var buffer = [pid_t](repeating: 0, count: limit)
+        let count = buffer.withUnsafeMutableBytes { proc_listchildpids(pid, $0.baseAddress, Int32($0.count)) }
+        return Array(buffer.prefix(max(0, min(limit, Int(count)))).filter { $0 > 0 })
+    }
+
+    private static func reachableOnLoopback(_ local: in_sockinfo, family: Int32) -> Bool {
+        if family == AF_INET {
+            let address = UInt32(bigEndian: local.insi_laddr.ina_46.i46a_addr4.s_addr)
+            return address == 0 || address == 0x7f00_0001
+        }
+        return withUnsafeBytes(of: local.insi_laddr.ina_6) { octets in
+            guard octets.count == 16 else { return false }
+            let isAnyOrLoopback = octets.prefix(15).allSatisfy { $0 == 0 } && (octets[15] == 0 || octets[15] == 1)
+            let isMappedLoopback = octets.prefix(10).allSatisfy { $0 == 0 }
+                && octets[10] == 0xFF && octets[11] == 0xFF
+                && octets[12] == 127 && octets[13] == 0 && octets[14] == 0 && octets[15] == 1
+            return isAnyOrLoopback || isMappedLoopback
+        }
+    }
+
+    private static func socketListeners(_ pid: pid_t, session: UUID, budget: inout Int) -> [Listener] {
+        let capacity = min(512, budget)
+        var descriptors = [proc_fdinfo](repeating: proc_fdinfo(), count: capacity)
+        let bytes = descriptors.withUnsafeMutableBytes { proc_pidinfo(pid, PROC_PIDLISTFDS, 0, $0.baseAddress, Int32($0.count)) }
+        guard bytes > 0 else { return [] }
+        let count = min(capacity, Int(bytes) / MemoryLayout<proc_fdinfo>.stride)
+        budget -= count
+        var name = [UInt8](repeating: 0, count: 64)
+        _ = proc_name(pid, &name, UInt32(name.count))
+        let label = String(decoding: name.prefix { $0 != 0 }, as: UTF8.self)
+            .unicodeScalars.filter { !CharacterSet.controlCharacters.contains($0) && !$0.properties.isDefaultIgnorableCodePoint }
+        return descriptors.prefix(count).compactMap { descriptor in
+            guard descriptor.proc_fdtype == PROX_FDTYPE_SOCKET else { return nil }
+            var socket = socket_fdinfo()
+            let size = Int32(MemoryLayout.size(ofValue: socket))
+            guard proc_pidfdinfo(pid, descriptor.proc_fd, PROC_PIDFDSOCKETINFO, &socket, size) == size else { return nil }
+            let info = socket.psi
+            guard info.soi_kind == SOCKINFO_TCP, info.soi_protocol == IPPROTO_TCP,
+                  info.soi_family == AF_INET || info.soi_family == AF_INET6 else { return nil }
+            let tcp = info.soi_proto.pri_tcp
+            let port = UInt16(bigEndian: UInt16(truncatingIfNeeded: tcp.tcpsi_ini.insi_lport))
+            guard tcp.tcpsi_state == TSI_S_LISTEN, port > 0, reachableOnLoopback(tcp.tcpsi_ini, family: info.soi_family) else { return nil }
+            return Listener(sessionID: session, port: port, bindFamily: info.soi_family == AF_INET ? "ipv4" : "ipv6", pid: pid, processName: String(label))
+        }
+    }
+}
+
 /// Dedicated bounded OS thread pool for blocking process loops, file I/O,
 /// process-group reaping, and opt-in `tmux` control subprocesses, keeping them
 /// completely off both Swift's cooperative pool and `DispatchQueue.global(qos: .utility)`.

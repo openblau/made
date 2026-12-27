@@ -7,17 +7,20 @@ public struct DashboardTimelineEntry: TimelineEntry {
     public let actions: ActionsDashboardSnapshot?
     public let usage: UsageDashboardSnapshot?
     public let runners: RunnersDashboardSnapshot?
+    public let drones: DronesDashboardSnapshot?
 
     public init(
         date: Date,
         actions: ActionsDashboardSnapshot? = nil,
         usage: UsageDashboardSnapshot? = nil,
-        runners: RunnersDashboardSnapshot? = nil
+        runners: RunnersDashboardSnapshot? = nil,
+        drones: DronesDashboardSnapshot? = nil
     ) {
         self.date = date
         self.actions = actions
         self.usage = usage
         self.runners = runners
+        self.drones = drones
     }
 }
 
@@ -52,6 +55,8 @@ public struct DashboardTimelineProvider: TimelineProvider {
             return DashboardTimelineEntry(date: now, usage: store.read(UsageDashboardSnapshot.self, for: .usage))
         case .runners:
             return DashboardTimelineEntry(date: now, runners: store.read(RunnersDashboardSnapshot.self, for: .runners))
+        case .drones:
+            return DashboardTimelineEntry(date: now, drones: store.read(DronesDashboardSnapshot.self, for: .drones))
         }
     }
 }
@@ -136,6 +141,34 @@ public struct RunnersDashboardWidget: Widget {
         }
         .configurationDisplayName("GitHub Runners")
         .description("Enterprise runner fleet counts and status.")
+        .supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
+    }
+}
+
+public struct DronesDashboardWidget: Widget {
+    private let appGroup: String
+    private let urlScheme: String
+
+    public init() {
+        self.init(appGroup: DashboardSnapshotStore.pilotAppGroup, urlScheme: "cockpit")
+    }
+
+    public init(appGroup: String, urlScheme: String) {
+        self.appGroup = appGroup
+        self.urlScheme = urlScheme
+    }
+
+    public var body: some WidgetConfiguration {
+        StaticConfiguration(
+            kind: DashboardWidgetKind.drones,
+            provider: DashboardTimelineProvider(appGroup: appGroup, family: .drones)
+        ) { entry in
+            DronesDashboardWidgetView(snapshot: entry.drones)
+                .containerBackground(.background, for: .widget)
+                .widgetURL(URL(string: "\(urlScheme)://\(DashboardFamily.drones.urlPath)"))
+        }
+        .configurationDisplayName("Drone fleet")
+        .description("Paired Drone availability and ready harvests.")
         .supportedFamilies([.systemSmall, .systemMedium, .systemLarge])
     }
 }

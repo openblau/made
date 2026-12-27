@@ -113,6 +113,29 @@ struct AgenticUsageCancellationTests {
         #expect(deleted.records.count == 3)
     }
 
+    @Test("Cancelling an incremental single-file delta append preserves cached records for recovery")
+    func cancellationAtDeltaMergeKeepsCacheConsistent() async throws {
+        let root = try makeDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("claude/a/single.jsonl")
+        try write((1...10).map { Self.claude($0) }.joined(separator: "\n") + "\n", to: file)
+        let loader = AgenticUsageLoader(sources: sources(root))
+        let initial = try await loader.load()
+        #expect(initial.records.count == 10)
+
+        try append(Self.claude(11) + "\n", to: file)
+        await loader.setWillMergeHook { withUnsafeCurrentTask { $0?.cancel() } }
+        await #expect(throws: CancellationError.self) {
+            _ = try await Task { try await loader.load() }.value
+        }
+        await loader.setWillMergeHook(nil)
+
+        let recovered = try await loader.load()
+        #expect(recovered.changed)
+        #expect(recovered.records == (try await rescan(root)))
+        #expect(recovered.records.count == 11)
+    }
+
     // MARK: Store
 
     @Test("Progress from a superseded load is ignored")

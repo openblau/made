@@ -126,7 +126,7 @@ struct TerminalRunTargetTests {
             try? FileManager.default.removeItem(at: folder)
             TerminalRunTargetStore.remove(paneID: pane.id)
         }
-        let router = CommandRouter(folder: folder) { DroneRunTargets.decide(paneID: $0, store: store) }
+        let router = CommandRouter(folder: folder) { DroneRunTargets.decide(paneID: $0, root: $1, store: store) }
         try CommandRouteTools.install(in: folder)
         let mark = folder.appendingPathComponent("on/\(pane.id.uuidString.lowercased())").path
         #expect(pane.runTarget == .local)
@@ -226,24 +226,27 @@ struct TerminalRunTargetTests {
     }
 
     private func sampleList(jobs: Int = 3) -> DroneRunTargetList {
-        func drone(_ name: String, jobs: Int = 0, cpu: Int? = nil, status: DroneMachineStatus = .idle, connected: Bool = true) -> DroneSmartCandidate {
+        func drone(
+            _ name: String, jobs: Int = 0, cpu: Int? = nil, status: DroneMachineStatus = .idle, connected: Bool = true
+        ) -> DroneSmartCandidate {
             DroneSmartCandidate(id: Self.sampleIDs[name]!, name: name, isConnected: connected, status: status, jobs: jobs, cpu: cpu)
         }
-        let first = drone("mini-m6-01", jobs: jobs, cpu: 42)
+        // A gauge: the job count, in a ring filled to the CPU use. A Drone before
+        // 0.0.9 reports no CPU and keeps the plain count.
+        let first = drone("mini-m6-01", jobs: jobs, cpu: 40)
         return DroneRunTargetList(candidates: [
-            first, drone("mini-m6-02"), drone("mini-m6-03", jobs: 12, cpu: 76),
-            drone("mini-m6-04", cpu: 95, status: .draining), drone("mini-m4-01", cpu: 20, connected: false),
+            first, drone("mini-m6-02", cpu: 0), drone("mini-m6-03", jobs: 12, cpu: 95),
+            drone("mini-m6-04", status: .draining), drone("mini-m6-05", jobs: 2), drone("mini-m4-01", connected: false),
         ], localJobs: 0, current: .drone(first.id))
     }
-    private static let sampleIDs = Dictionary(uniqueKeysWithValues: ["mini-m6-01", "mini-m6-02", "mini-m6-03", "mini-m6-04", "mini-m4-01"]
+    private static let sampleIDs = Dictionary(uniqueKeysWithValues: ["mini-m6-01", "mini-m6-02", "mini-m6-03", "mini-m6-04", "mini-m6-05", "mini-m4-01"]
         .map { ($0, UUID()) })
 
     @Test("Smart ranks by jobs while gauges show CPU and hide offline readings")
     func smartPreview() {
         let rows = sampleList().rows
-        #expect(rows.map(\.jobs) == [0, nil, 3, 0, 12, 0, nil])
-        #expect(rows.map(\.cpu) == [nil, nil, 42, nil, 76, 95, nil])
-        #expect(rows.map(\.gaugeText) == ["–", nil, "42%", "–", "76%", "95%", nil])
+        #expect(rows.map(\.jobs) == [0, nil, 3, 0, 12, 0, 2, nil])
+        #expect(rows.map(\.cpu) == [nil, nil, 40, 0, 95, nil, nil, nil])
         #expect(rows[1].detail == "mini-m6-02")
         #expect(sampleList(jobs: 0).rows[1].detail == "mini-m6-01")
     }
@@ -260,15 +263,15 @@ struct TerminalRunTargetTests {
             picker.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification))
         }
         func highlighted() -> String? { picker.rowViews.first(where: \.isHighlighted)?.row?.title }
-        #expect(picker.rowViews.count == 7 && picker.headings.count == 4 && highlighted() == nil)
+        #expect(picker.rowViews.count == 8 && picker.headings.count == 4 && highlighted() == nil)
         #expect(picker.rowViews[0].accessibilityLabel() == "Local, 0 jobs running")
-        #expect(picker.rowViews[3].toolTip == "0 jobs running")
-        #expect(picker.rowViews[6].toolTip == nil)
+        #expect(picker.rowViews[3].toolTip == "0 jobs running, 0% CPU")
+        #expect(picker.rowViews[7].toolTip == nil)
         press(#selector(NSResponder.insertNewline(_:)))
         #expect(picked.isEmpty)
 
         // Drones that can't take a command are skipped.
-        for name in ["Local", "Smart", "mini-m6-01", "mini-m6-02", "mini-m6-03", nil, "Local"] {
+        for name in ["Local", "Smart", "mini-m6-01", "mini-m6-02", "mini-m6-03", "mini-m6-05", nil, "Local"] {
             press(#selector(NSResponder.moveDown(_:)))
             #expect(highlighted() == name)
             #expect(picker.addRow.isHighlighted == (name == nil))
@@ -279,6 +282,7 @@ struct TerminalRunTargetTests {
         picker.refresh()
         #expect(picker.rowViews[2] === row && row.row?.jobs == 1 && highlighted() == "Local")
         #expect(row.accessibilityLabel() == "mini-m6-01, 1 job running, 42% CPU")
+        #expect(picker.rowViews[6].accessibilityLabel() == "mini-m6-05, 2 jobs running")
 
         let height = picker.preferredContentSize.height
         type("M6 03")
@@ -326,14 +330,21 @@ struct TerminalRunTargetTests {
         let folder = NSTemporaryDirectory() + "pilot-\(UUID().uuidString)"
         let workspace = Workspace(name: "powder"); workspace.rootPath = folder
         let drone = "mini-\(UUID().uuidString.prefix(5))"
-        let button = DroneRunTargetButton(store: .isolated(), workspace: { workspace }, selection: { name == "Smart" ? .smart : .drone(UUID()) },
-                                          droneName: { drone }, onPick: { _ in })
+        let transfer = DroneTransferCenter.ID(droneID: UUID())
+        let button = DroneRunTargetButton(store: .isolated(), workspace: { workspace }, selection: { name == "Smart" ? .smart : .drone(transfer.droneID) },
+                                          droneID: { transfer.droneID }, droneName: { drone }, onPick: { _ in })
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 60), styleMask: [.borderless], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
-        defer { window.close(); DroneCopyStatus.shared.set(nil, drone: drone, root: folder) }
+        defer { window.close(); DroneTransferCenter.shared.finish(transfer) }
         window.contentView?.addSubview(button)
+        var sample = ContinuousClock.now
         func show(_ percent: Int?) -> NSRect {
-            DroneCopyStatus.shared.set(percent.map { DroneCopyProgress(sent: $0 * 1_000, total: 100_000) }, drone: drone, root: folder)
+            let center = DroneTransferCenter.shared
+            if let percent {
+                if center.active[transfer] == nil { center.begin(transfer, kind: .project, root: folder, total: 100_000) {} }
+                sample += .seconds(1)
+                center.update(transfer, sent: percent * 1_000, total: 100_000, at: sample)
+            } else { center.finish(transfer) }
             button.frame = NSRect(origin: NSPoint(x: 10, y: 20), size: button.intrinsicContentSize)
             button.layoutSubtreeIfNeeded()
             return button.percentage.frame
@@ -378,7 +389,7 @@ struct TerminalRunTargetTests {
         #expect(badge.isHiddenOrHasHiddenAncestor)
 
         let route = (droneID: UUID(), name: "mini-m6-01")
-        DroneRunTargets.apply(route, paneID: pane.id, router: CommandRouter { _ in .local })
+        DroneRunTargets.apply(route, paneID: pane.id, router: CommandRouter { _, _ in .local })
         resize(460)
         #expect(!badge.isHiddenOrHasHiddenAncestor && badge.stringValue == "mini-m6-01")
         #expect(title.stringValue == pane.tabTitle && tab.accessibilityLabel()?.contains("mini-m6-01") == true)
@@ -393,7 +404,7 @@ struct TerminalRunTargetTests {
         resize(260)
         #expect(status.isHidden && !badge.isHiddenOrHasHiddenAncestor && title.frame.width == whole)
 
-        DroneRunTargets.apply(nil, paneID: pane.id, router: CommandRouter { _ in .local })
+        DroneRunTargets.apply(nil, paneID: pane.id, router: CommandRouter { _, _ in .local })
         #expect(badge.isHiddenOrHasHiddenAncestor)
     }
 
@@ -420,9 +431,9 @@ struct TerminalRunTargetTests {
 
     @Test("The bridge carries bytes unchanged both ways and reports the far end closing")
     func bridgeRoundTrip() async throws {
-        let bridge = try DroneTerminalBridge()
+        let bridge = try DroneSocketBridge()
         defer { bridge.close() }
-        let path = try #require(bridge.command.split(separator: "'").last.map(String.init))
+        let path = bridge.path
         let directory = (path as NSString).deletingLastPathComponent
         let mode = try FileManager.default.attributesOfItem(atPath: directory)[.posixPermissions] as? Int
         #expect(mode == 0o700)
@@ -448,14 +459,14 @@ struct TerminalRunTargetTests {
     @Test("A Drone pane renders and drives a full-screen program at its own size")
     func liveRemoteSurface() async throws {
         guard MTLCreateSystemDefaultDevice() != nil, let tmux = PersistentTerminalSession.tmuxExecutablePath(),
-              let app = GhosttyRuntime.shared.app else { return }
+              let app = GhosttyRuntime.shared.remoteApp else { return }
         let client = try TmuxDroneClient(tmux: tmux)
         defer { client.shutDown() }
         let provider = TerminalSessionProvider { _ in client }
         let pane = Pane(kind: .terminal, terminalDestination: .drone(droneID: client.droneID, name: "mini"))
         var surfaceView: GhosttyMetalView?
         let controller = DroneTerminalViewController(pane: pane, provider: provider, makeSurface: { command in
-            surfaceView = GhosttyMetalView(app: app, pane: pane, remoteCommand: command)
+            surfaceView = GhosttyMetalView(app: app, pane: pane, remoteSocket: command)
             return surfaceView
         })
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 420), styleMask: [.titled],
@@ -502,7 +513,7 @@ struct TerminalRunTargetTests {
     @Test("A Drone that denies terminals shows how to allow them, then its terminal once allowed")
     func deniedTerminal() async throws {
         guard MTLCreateSystemDefaultDevice() != nil, let tmux = PersistentTerminalSession.tmuxExecutablePath(),
-              let app = GhosttyRuntime.shared.app else { return }
+              let app = GhosttyRuntime.shared.remoteApp else { return }
         let client = try TmuxDroneClient(tmux: tmux)
         defer { client.shutDown() }
         client.deniesTerminals = true
@@ -512,7 +523,7 @@ struct TerminalRunTargetTests {
         let command = DroneStore.autoPairCommand(token: "secret-token")
         let controller = DroneTerminalViewController(pane: pane, provider: provider, setupCommand: { command },
                                                      accessRetryInterval: .milliseconds(200), makeSurface: {
-            surfaceView = GhosttyMetalView(app: app, pane: pane, remoteCommand: $0)
+            surfaceView = GhosttyMetalView(app: app, pane: pane, remoteSocket: $0)
             return surfaceView
         })
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 760, height: 420), styleMask: [.titled],

@@ -1,12 +1,96 @@
 import CryptoKit
 import Foundation
 
+enum DroneNoiseSuite: UInt8, Sendable {
+    case ik25519 = 0
+    case ik25519Psk2 = 1
+    case ik25519MLKEM768 = 2
+
+    static let prefix = Data("BLAUDRONEPQ1".utf8)
+    var label: String {
+        switch self {
+        case .ik25519: NoiseIK.protocolLabel
+        case .ik25519Psk2: "Noise_IKpsk2_25519_ChaChaPoly_SHA256/blau-p2p-v2"
+        case .ik25519MLKEM768: "Noise_IKpsk2_25519+MLKEM768_ChaChaPoly_SHA256/blau-p2p-v2"
+        }
+    }
+
+    struct Flight {
+        let suite: DroneNoiseSuite
+        let header: Data
+        let kem: Data
+        let message: Data
+    }
+
+    static func header(_ suite: Self, kem: Data) -> Data {
+        if suite == .ik25519 { return Data() }
+        return prefix + Data([suite.rawValue]) + kem
+    }
+
+    static func parse(_ record: Data, initiator: Bool) throws -> Flight {
+        guard record.count <= DroneLimits.maxHandshakeBytes else { throw DroneProtocolError.messageTooLarge }
+        guard record.starts(with: prefix) else { return Flight(suite: .ik25519, header: Data(), kem: Data(), message: record) }
+        let tag = record.index(record.startIndex, offsetBy: prefix.count)
+        guard tag < record.endIndex, let suite = Self(rawValue: record[tag]), suite != .ik25519 else { throw DroneProtocolError.negotiationFailed }
+        let length = suite == .ik25519MLKEM768 ? (initiator ? 1184 : 1088) : 0
+        let payload = record.index(after: tag)
+        guard record.distance(from: payload, to: record.endIndex) >= length + NoiseIK.keyLength + PacketCodec.tagLength else { throw DroneProtocolError.malformedMessage }
+        let end = record.index(payload, offsetBy: length)
+        return Flight(suite: suite, header: record[..<end], kem: record[payload..<end], message: record[end...])
+    }
+
+    /// A pinned PSK handshake carries its suite in the unused high bit of the
+    /// four-byte handshake length. Both peers authenticate the expanded
+    /// canonical BLAUDRONEPQ1 header. Application record lengths stay unchanged.
+    static func compactPSKFrame(_ record: Data) throws -> Data {
+        let canonical = header(.ik25519Psk2, kem: Data())
+        guard record.starts(with: canonical), record.count <= DroneLimits.maxHandshakeBytes else {
+            throw DroneProtocolError.malformedMessage
+        }
+        var framed = try DroneWire.frame(Data(record.dropFirst(canonical.count)))
+        framed[framed.startIndex] |= 0x80
+        return framed
+    }
+
+    static func handshakeLength(_ prefix: Data) throws -> (bytes: Int, compactPSK: Bool) {
+        guard prefix.count == DroneWire.headerSize else { throw DroneProtocolError.malformedMessage }
+        var length = prefix
+        let compact = length[length.startIndex] & 0x80 != 0
+        length[length.startIndex] &= 0x7f
+        let bytes = try DroneWire.payloadLength(length)
+        let extra = compact ? header(.ik25519Psk2, kem: Data()).count : 0
+        guard bytes <= DroneLimits.maxHandshakeBytes - extra else { throw DroneProtocolError.messageTooLarge }
+        return (bytes, compact)
+    }
+
+    static func preferred(knownModern: Bool, knownHybrid: Bool, hasPairKey: Bool, required: Bool) throws -> Self {
+        if #available(macOS 26, iOS 26, tvOS 26, watchOS 26, visionOS 26, *), knownHybrid || (required && !hasPairKey) {
+            return .ik25519MLKEM768
+        }
+        if hasPairKey && (knownModern || required) { return .ik25519Psk2 }
+        guard !required else { throw DroneProtocolError.negotiationFailed }
+        return .ik25519
+    }
+
+    static func pairKey(enrollmentSecret: Data, initiator: Curve25519.KeyAgreement.PublicKey,
+                        responder: Curve25519.KeyAgreement.PublicKey) throws -> SymmetricKey {
+        guard enrollmentSecret.count == 32 else { throw DroneProtocolError.negotiationFailed }
+        return HKDF<SHA256>.deriveKey(inputKeyMaterial: SymmetricKey(data: enrollmentSecret), salt: Data("blau-drone-enroll-v2:".utf8),
+                                      info: initiator.rawRepresentation + responder.rawRepresentation, outputByteCount: 32)
+    }
+}
+
 final class DronePendingInitiator {
     private let lock = NSLock()
     private var state: NoiseIK.Initiator?
     private let offeredHello: DroneHello
+    private let suite: DroneNoiseSuite
+    private var supplemental: ((Data) throws -> [SymmetricKey])?
 
-    fileprivate init(state: consuming NoiseIK.Initiator, offeredHello: DroneHello) {
+    fileprivate init(state: consuming NoiseIK.Initiator, offeredHello: DroneHello, suite: DroneNoiseSuite,
+                     supplemental: ((Data) throws -> [SymmetricKey])?) {
+        self.suite = suite
+        self.supplemental = supplemental
         self.state = consume state
         self.offeredHello = offeredHello
     }
@@ -17,10 +101,19 @@ final class DronePendingInitiator {
         }
         lock.lock()
         let pending = state.take()
+        let derive = supplemental
+        supplemental = nil
         lock.unlock()
         guard let pending = consume pending else { throw DroneProtocolError.invalidState }
-        let opened = try pending.receive(message)
-        let hello = try DroneProtocolCodec.decodeHello(opened.payload)
+        let flight = try DroneNoiseSuite.parse(message, initiator: false)
+        guard flight.suite == suite else { throw DroneProtocolError.negotiationFailed }
+        let extra = try derive.map { try NoiseIK.SupplementalKeys(responseHeader: flight.header, material: $0(flight.kem)) }
+        let opened = try pending.receive(flight.message, extra: extra)
+        var hello = try DroneProtocolCodec.decodeHello(opened.payload)
+        if let reported = hello.keyExchange, reported != suite.label { throw DroneProtocolError.negotiationFailed }
+        if let pqc = hello.pqc, pqc != (suite != .ik25519) { throw DroneProtocolError.negotiationFailed }
+        hello.keyExchange = suite == .ik25519 ? nil : suite.label
+        hello.pqc = suite == .ik25519 ? nil : true
         guard hello.selectedVersion == DroneLimits.protocolVersion,
               offeredHello.supportedVersions.contains(DroneLimits.protocolVersion)
         else { throw DroneProtocolError.negotiationFailed }
@@ -33,8 +126,10 @@ final class DronePendingInitiator {
                 receiveKey: opened.keys.responderToInitiatorKey,
                 receiveNonce: opened.keys.responderToInitiatorBaseNonce,
                 usesBinaryFraming: usesBinary,
+                compressTerminal: offeredHello.capabilities.contains(DroneProtocol.terminalCompressionCapability) && hello.capabilities.contains(DroneProtocol.terminalCompressionCapability),
                 usesBinaryControl: offeredHello.capabilities.contains("binary.v2") && hello.capabilities.contains("binary.v2"),
-                usesMux: offeredHello.capabilities.contains(DroneProtocol.muxCapability) && hello.capabilities.contains(DroneProtocol.muxCapability)
+                usesMux: offeredHello.capabilities.contains(DroneProtocol.muxCapability) && hello.capabilities.contains(DroneProtocol.muxCapability),
+                rekeyDirection: offeredHello.capabilities.contains(DroneProtocol.rekeyCapability) && hello.capabilities.contains(DroneProtocol.rekeyCapability) ? .initiatorToResponder : nil
             ),
             hello
         )
@@ -45,22 +140,39 @@ enum DroneHandshake {
     static func start(
         localKey: Curve25519.KeyAgreement.PrivateKey,
         pinnedWorkerKey: Curve25519.KeyAgreement.PublicKey,
-        hello: DroneHello = DroneHello()
+        hello: DroneHello = DroneHello(), suite: DroneNoiseSuite = .ik25519, enrollmentSecret: Data? = nil, pairedKey: SymmetricKey? = nil
     ) throws -> (pending: DronePendingInitiator, message: Data) {
         try hello.validate()
         guard hello.selectedVersion == nil else { throw DroneProtocolError.negotiationFailed }
-        let started = try NoiseIK.Initiator.start(
-            staticKey: localKey,
-            responderStatic: pinnedWorkerKey,
-            payload: DroneProtocolCodec.encodeHello(hello)
-        )
-        guard started.message.count <= DroneLimits.maxHandshakeBytes else {
-            throw DroneProtocolError.messageTooLarge
+        let header: Data
+        let derive: ((Data) throws -> [SymmetricKey])?
+        switch suite {
+        case .ik25519:
+            header = Data()
+            derive = nil
+        case .ik25519Psk2:
+            guard let key = try pairedKey ?? enrollmentSecret.map({ try DroneNoiseSuite.pairKey(enrollmentSecret: $0, initiator: localKey.publicKey, responder: pinnedWorkerKey) })
+            else { throw DroneProtocolError.negotiationFailed }
+            header = DroneNoiseSuite.header(suite, kem: Data())
+            derive = { _ in [key] }
+        case .ik25519MLKEM768:
+            guard #available(macOS 26, iOS 26, tvOS 26, watchOS 26, visionOS 26, *) else { throw DroneProtocolError.negotiationFailed }
+            let key = try MLKEM768.PrivateKey.generate()
+            header = DroneNoiseSuite.header(suite, kem: key.publicKey.rawRepresentation)
+            let psk = try pairedKey ?? enrollmentSecret.map {
+                try DroneNoiseSuite.pairKey(enrollmentSecret: $0, initiator: localKey.publicKey, responder: pinnedWorkerKey)
+            }
+            derive = { ciphertext in
+                let kem = try key.decapsulate(ciphertext)
+                return psk.map { [kem, $0] } ?? [kem]
+            }
         }
-        return (
-            DronePendingInitiator(state: started.state, offeredHello: hello),
-            started.message
-        )
+        let prologue = suite == .ik25519 ? nil : NoiseIK.Prologue(label: suite.label, outerHeader: header)
+        let started = try NoiseIK.Initiator.start(staticKey: localKey, responderStatic: pinnedWorkerKey,
+                                                  payload: DroneProtocolCodec.encodeHello(hello), prologue: prologue)
+        let wire = header + started.message
+        guard wire.count <= DroneLimits.maxHandshakeBytes else { throw DroneProtocolError.messageTooLarge }
+        return (DronePendingInitiator(state: started.state, offeredHello: hello, suite: suite, supplemental: derive), wire)
     }
 
     static func accept(
@@ -83,6 +195,8 @@ enum DroneHandshake {
         pinnedControllerKeys: [Curve25519.KeyAgreement.PublicKey],
         message: Data,
         hello: DroneHello = DroneHello(),
+        requirePostQuantum: Bool = false, enrollmentSecret: (Curve25519.KeyAgreement.PublicKey) throws -> Data? = { _ in nil },
+        pairedKey: (Curve25519.KeyAgreement.PublicKey) throws -> SymmetricKey? = { _ in nil },
         prepareReply: (Curve25519.KeyAgreement.PublicKey, DroneHello, inout DroneHello) throws -> Void = { _, _, _ in }
     ) throws -> (
         channel: DroneSecureChannel,
@@ -97,13 +211,31 @@ enum DroneHandshake {
             throw NoiseIK.HandshakeError.unauthorizedPeer
         }
 
-        let responder = try NoiseIK.Responder.receive(
-            staticKey: localKey,
-            message: message,
-            allowedInitiators: pinnedControllerKeys
-        )
+        let flight = try DroneNoiseSuite.parse(message, initiator: true)
+        guard !requirePostQuantum || flight.suite != .ik25519 else { throw DroneProtocolError.negotiationFailed }
+        let prologue = flight.suite == .ik25519 ? nil : NoiseIK.Prologue(label: flight.suite.label, outerHeader: flight.header)
+        let responder = try NoiseIK.Responder.receive(staticKey: localKey, message: flight.message, allowedInitiators: pinnedControllerKeys, prologue: prologue)
         let matchedKey = responder.initiatorStatic
-        let peerHello = try DroneProtocolCodec.decodeHello(responder.initiatorPayload)
+        let extra: NoiseIK.SupplementalKeys?
+        switch flight.suite {
+        case .ik25519: extra = nil
+        case .ik25519Psk2:
+            guard let key = try pairedKey(matchedKey) ?? enrollmentSecret(matchedKey).map({
+                try DroneNoiseSuite.pairKey(enrollmentSecret: $0, initiator: matchedKey, responder: localKey.publicKey)
+            }) else { throw DroneProtocolError.negotiationFailed }
+            extra = .init(responseHeader: DroneNoiseSuite.header(flight.suite, kem: Data()), material: [key])
+        case .ik25519MLKEM768:
+            guard #available(macOS 26, iOS 26, tvOS 26, watchOS 26, visionOS 26, *) else { throw DroneProtocolError.negotiationFailed }
+            let result = try MLKEM768.PublicKey(rawRepresentation: flight.kem).encapsulate()
+            let psk = try pairedKey(matchedKey) ?? enrollmentSecret(matchedKey).map {
+                try DroneNoiseSuite.pairKey(enrollmentSecret: $0, initiator: matchedKey, responder: localKey.publicKey)
+            }
+            extra = .init(responseHeader: DroneNoiseSuite.header(flight.suite, kem: result.encapsulated),
+                          material: psk.map { [result.sharedSecret, $0] } ?? [result.sharedSecret])
+        }
+        var peerHello = try DroneProtocolCodec.decodeHello(responder.initiatorPayload)
+        peerHello.keyExchange = flight.suite == .ik25519 ? nil : flight.suite.label
+        peerHello.pqc = flight.suite == .ik25519 ? nil : true
         let responseHello = try peerHello.response()
         var commonCapabilities = Set(hello.capabilities).intersection(responseHello.capabilities)
         if commonCapabilities.contains(DroneProtocol.fleetCapability) {
@@ -124,13 +256,22 @@ enum DroneHandshake {
             processor: hello.processor,
             workerProfile: commonCapabilities.contains(DroneProtocol.fleetCapability) ? hello.workerProfile : nil
         )
+        negotiatedHello.pqc = peerHello.pqc
+        negotiatedHello.keyExchange = peerHello.keyExchange
         negotiatedHello.managedBy = hello.managedBy
         negotiatedHello.policyDigest = hello.policyDigest
         try prepareReply(matchedKey, peerHello, &negotiatedHello)
+        // Peers derive these audit fields from the authenticated suite. Sending
+        // them again would make the PSK reply larger than the classical reply.
+        if flight.suite == .ik25519Psk2 {
+            negotiatedHello.keyExchange = nil
+            negotiatedHello.pqc = nil
+        }
         let responded = try responder.respond(
-            payload: DroneProtocolCodec.encodeHello(negotiatedHello)
+            payload: DroneProtocolCodec.encodeHello(negotiatedHello), extra: extra
         )
-        guard responded.message.count <= DroneLimits.maxHandshakeBytes else {
+        let wire = (extra?.responseHeader ?? Data()) + responded.message
+        guard wire.count <= DroneLimits.maxHandshakeBytes else {
             throw DroneProtocolError.messageTooLarge
         }
         return (
@@ -140,10 +281,12 @@ enum DroneHandshake {
                 receiveKey: responded.keys.initiatorToResponderKey,
                 receiveNonce: responded.keys.initiatorToResponderBaseNonce,
                 usesBinaryFraming: negotiatedCapabilities.contains("binary.v1"),
+                compressTerminal: negotiatedCapabilities.contains(DroneProtocol.terminalCompressionCapability),
                 usesBinaryControl: negotiatedCapabilities.contains("binary.v2"),
-                usesMux: negotiatedCapabilities.contains(DroneProtocol.muxCapability)
+                usesMux: negotiatedCapabilities.contains(DroneProtocol.muxCapability),
+                rekeyDirection: negotiatedCapabilities.contains(DroneProtocol.rekeyCapability) ? .responderToInitiator : nil
             ),
-            responded.message,
+            wire,
             peerHello,
             matchedKey
         )
@@ -151,12 +294,36 @@ enum DroneHandshake {
 }
 
 struct DroneSecureChannel {
-    private let sendKey: SymmetricKey
-    private let sendNonce: BaseNonce
-    private let receiveKey: SymmetricKey
-    private let receiveNonce: BaseNonce
+    struct RekeyThresholds: Sendable {
+        var packets: UInt64 = 1 << 30
+        var bytes: UInt64 = 1 << 30
+        var age: Duration = .seconds(120)
+    }
+
+    private struct Epoch {
+        let key: SymmetricKey
+        let nonce: BaseNonce
+        let number: UInt64
+        let firstCounter: UInt64
+        var phase: UInt8 { UInt8(number & 1) }
+
+        func next(starting counter: UInt64, direction: CryptoCore.Direction) -> Self {
+            let next = CryptoCore.rekey(key: key, baseNonce: nonce, epoch: number + 1, direction: direction)
+            return Self(key: next.0, nonce: next.1, number: number + 1, firstCounter: counter)
+        }
+    }
+
+    private var sendingEpoch: Epoch
+    private var receivingEpoch: Epoch
+    private var previousEpoch: Epoch?
+    private let rekeyDirection: CryptoCore.Direction?
+    private var epochStarted = ContinuousClock.now
+    private var epochBytes: UInt64 = 0
+    var rekeyThresholds = RekeyThresholds()
+    private static let hardCounterLimit: UInt64 = 1 << 48
     private let coders = DroneProtocolCodec.LockedCoders()
     fileprivate let usesMux: Bool
+    private let compressTerminal: Bool
     private let usesBinaryControl: Bool
     private let usesBinaryFraming: Bool
     private var outboundCounter: UInt64 = 0
@@ -168,13 +335,15 @@ struct DroneSecureChannel {
         receiveKey: SymmetricKey,
         receiveNonce: BaseNonce,
         usesBinaryFraming: Bool = false,
+        compressTerminal: Bool = false,
         usesBinaryControl: Bool = false,
-        usesMux: Bool = false
+        usesMux: Bool = false,
+        rekeyDirection: CryptoCore.Direction? = nil
     ) {
-        self.sendKey = sendKey
-        self.sendNonce = sendNonce
-        self.receiveKey = receiveKey
-        self.receiveNonce = receiveNonce
+        sendingEpoch = Epoch(key: sendKey, nonce: sendNonce, number: 0, firstCounter: 0)
+        receivingEpoch = Epoch(key: receiveKey, nonce: receiveNonce, number: 0, firstCounter: 0)
+        self.rekeyDirection = rekeyDirection
+        self.compressTerminal = compressTerminal
         self.usesBinaryControl = usesBinaryControl
         self.usesBinaryFraming = usesBinaryFraming
         self.usesMux = usesMux
@@ -185,21 +354,27 @@ struct DroneSecureChannel {
     }
 
     fileprivate func encode(_ envelope: DroneEnvelope) throws -> Data {
-        try DroneProtocolCodec.encodeNegotiated(envelope, allowBinary: usesBinaryFraming, allowControl: usesBinaryControl, coders: coders)
+        try DroneProtocolCodec.encodeNegotiated(envelope, allowBinary: usesBinaryFraming, allowControl: usesBinaryControl, compressTerminal: compressTerminal, coders: coders)
     }
 
     fileprivate mutating func sealPayload(_ plaintext: Data) throws -> Data {
-        guard outboundCounter != UInt64.max else { throw DroneProtocolError.rejectedRecord }
-        let packet = try PacketCodec.seal(
-            type: .reliableControl,
-            counter: outboundCounter,
-            plaintext: plaintext,
-            key: sendKey,
-            baseNonce: sendNonce
-        )
-        guard packet.count <= DroneLimits.maxFrameBytes else {
-            throw DroneProtocolError.messageTooLarge
+        guard plaintext.count <= DroneLimits.maxEnvelopeBytes else { throw DroneProtocolError.messageTooLarge }
+        guard outboundCounter < Self.hardCounterLimit else { throw DroneProtocolError.rejectedRecord }
+        let now = ContinuousClock.now
+        let shouldRotate = outboundCounter > sendingEpoch.firstCounter &&
+            (outboundCounter - sendingEpoch.firstCounter >= rekeyThresholds.packets ||
+             epochBytes + UInt64(plaintext.count) > rekeyThresholds.bytes || now - epochStarted >= rekeyThresholds.age)
+        let epoch = rekeyDirection.flatMap { shouldRotate ? sendingEpoch.next(starting: outboundCounter, direction: $0) : nil } ?? sendingEpoch
+        let changed = epoch.number != sendingEpoch.number
+        let phase = rekeyDirection.map { _ in PacketCodec.PhaseHeader(phase: epoch.phase, update: changed, counter: outboundCounter) }
+        let packet = try PacketCodec.seal(type: .reliableControl, counter: outboundCounter, plaintext: plaintext,
+                                          key: epoch.key, baseNonce: epoch.nonce, phaseHeader: phase)
+        if changed {
+            sendingEpoch = epoch
+            epochStarted = now
+            epochBytes = 0
         }
+        if rekeyDirection != nil { epochBytes += UInt64(plaintext.count) }
         outboundCounter += 1
         return packet
     }
@@ -209,18 +384,36 @@ struct DroneSecureChannel {
     }
 
     fileprivate func decode(_ plaintext: Data) throws -> DroneEnvelope {
-        try DroneProtocolCodec.decodeNegotiated(plaintext, allowBinary: usesBinaryFraming, allowControl: usesBinaryControl, coders: coders)
+        try DroneProtocolCodec.decodeNegotiated(plaintext, allowBinary: usesBinaryFraming, allowControl: usesBinaryControl, compressTerminal: compressTerminal, coders: coders)
     }
 
     fileprivate mutating func openPayload(_ packet: Data) throws -> Data {
         guard packet.count <= DroneLimits.maxFrameBytes else {
             throw DroneProtocolError.messageTooLarge
         }
+        if let direction = rekeyDirection {
+            let header = try PacketCodec.PhaseHeader.parse(packet)
+            guard header.counter < Self.hardCounterLimit, replay.canAccept(header.counter) else { throw DroneProtocolError.rejectedRecord }
+            let epoch: Epoch
+            if header.update {
+                guard header.phase != receivingEpoch.phase, header.counter > receivingEpoch.firstCounter else { throw DroneProtocolError.rejectedRecord }
+                epoch = receivingEpoch.next(starting: header.counter, direction: direction.opposite)
+            } else if header.phase == receivingEpoch.phase && header.counter >= receivingEpoch.firstCounter {
+                epoch = receivingEpoch
+            } else if let previousEpoch, header.phase == previousEpoch.phase,
+                      header.counter >= previousEpoch.firstCounter && header.counter < receivingEpoch.firstCounter {
+                epoch = previousEpoch
+            } else { throw DroneProtocolError.rejectedRecord }
+            let plaintext = try PacketCodec.openParsed(packet, counter: header.counter, key: epoch.key, baseNonce: epoch.nonce)
+            guard replay.accept(header.counter) else { throw DroneProtocolError.rejectedRecord }
+            if header.update { previousEpoch = receivingEpoch; receivingEpoch = epoch }
+            return plaintext
+        }
         let header = try PacketCodec.parseHeader(packet)
-        guard header.type == .reliableControl, replay.canAccept(header.counter) else {
+        guard header.type == .reliableControl, header.counter < Self.hardCounterLimit, replay.canAccept(header.counter) else {
             throw DroneProtocolError.rejectedRecord
         }
-        let plaintext = try PacketCodec.openParsed(packet, counter: header.counter, key: receiveKey, baseNonce: receiveNonce)
+        let plaintext = try PacketCodec.openParsed(packet, counter: header.counter, key: receivingEpoch.key, baseNonce: receivingEpoch.nonce)
         guard replay.accept(header.counter) else { throw DroneProtocolError.rejectedRecord }
         return plaintext
     }

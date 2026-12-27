@@ -12,6 +12,8 @@ xcrun swiftc \
   -o "$BUILD_DIR/DroneSessionProof" \
   "$APPLE_ROOT/Sources/DroneSupport/DroneEnvironmentPolicy.swift" \
   "$APPLE_ROOT/Sources/DroneSupport/DevicePolicyCore.swift" \
+  "$APPLE_ROOT/Sources/DroneSupport/DroneVersion.swift" \
+  "$APPLE_ROOT/Sources/DroneSupport/DroneControlV2.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneProtocol.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneSecureChannel.swift" \
   "$APPLE_ROOT/Sources/Shared/DronePairing.swift" \
@@ -25,10 +27,12 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/DroneSupport/DroneHarnessCatalog.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneToolProtocol.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneGitBundleSync.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneBundleLZFSE.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneThroughputBenchmark.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneFleetScheduler.swift" \
   "$APPLE_ROOT/Sources/Shared/PeerSyncAuthentication.swift" \
   "$APPLE_ROOT/Sources/Shared/SecureChannel/CryptoCore.swift" \
+  "$APPLE_ROOT/Sources/DroneSupport/PinnedPeerPublicKey.swift" \
   "$APPLE_ROOT/Sources/Shared/SecureChannel/DeviceIdentity.swift" \
   "$APPLE_ROOT/Sources/Shared/SecureChannel/NoiseIKHandshake.swift" \
   "$APPLE_ROOT/Sources/Shared/SecureChannel/PacketCodec.swift" \
@@ -41,21 +45,27 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneDiscovery.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneRegistryPersistence.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneStore+Tailscale.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DronePortForwards.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Browser/LocalServerScanner.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneStore.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DroneTransferCenter.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DroneHarvestDownload.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneStore+Worktrees.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneWorktreeRegistry.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneTailscaleResolver.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DronePipeFlow.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneRemoteTerminalClient.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DronePipe.swift" \
-  "$APPLE_ROOT/Sources/Pilot/Drones/DroneTerminalBridge.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DroneSocketBridge.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneTerminalOutputSanitizer.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneShellCommand.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/TerminalRunTargetStore.swift" \
   "$APPLE_ROOT/Sources/Pilot/TerminalSession.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DroneTerminalPresentation.swift" \
   "$APPLE_ROOT/Sources/Pilot/TerminalRuntimeCache.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneToolClient.swift" \
   "$APPLE_ROOT/Tests/DroneSessionProof/HostFixtures.swift" \
+  "$APPLE_ROOT/Tests/DroneSessionProof/HarvestProof.swift" \
   "$APPLE_ROOT/Tests/DroneSessionProof/main.swift"
 
 "$BUILD_DIR/DroneSessionProof"

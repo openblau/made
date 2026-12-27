@@ -58,9 +58,9 @@ final class TerminalPaneViewController: NSViewController, PilotPanePresenting, P
         runtime.userZoomFactor = PilotUIZoomController.shared.factor
         if destination.kind == .drone, destination.isValid {
             let pane = pane
-            let controller = DroneTerminalViewController(pane: pane, makeSurface: { command in
-                guard let app = runtime.app else { return nil }
-                let terminal = GhosttyMetalView(app: app, pane: pane, remoteCommand: command)
+            let controller = DroneTerminalViewController(pane: pane, makeSurface: { socket in
+                guard let app = runtime.remoteApp else { return nil }
+                let terminal = GhosttyMetalView(app: app, pane: pane, remoteSocket: socket)
                 return terminal.surface == nil ? nil : terminal
             })
             controller.onSelect = { [weak self] in self?.onSelect?() }
@@ -70,6 +70,34 @@ final class TerminalPaneViewController: NSViewController, PilotPanePresenting, P
         } else if case .local = pane.terminalSession.bootstrap(workingDirectory: pane.currentDirectory) {
             if let app = runtime.app {
                 let terminal = GhosttyMetalView(app: app, pane: pane)
+                terminal.linkState.openResolvedURLHandler = { [weak self] url, kind in
+                    guard let self, DronePortForwards.loopbackPort(url) != nil else {
+                        return GhosttyTerminalLinkOpener.openResolvedURL(url, kind: kind)
+                    }
+                    let routed = CommandRouter.shared.activeRoutedTargets(for: pane.id)
+                    guard !routed.isEmpty else {
+                        return GhosttyTerminalLinkOpener.openResolvedURL(url, kind: kind)
+                    }
+                    Task { [weak self] in
+                        guard let self, !closed else { return }
+                        for (host, session) in routed {
+                            guard let client = DroneStore.shared.terminalClient(for: host) as? DroneRemoteTerminalClient,
+                                  let listeners = try? await client.listeningPorts(session: session),
+                                  let listener = DronePortForwards.matchingListener(for: url, in: listeners),
+                                  let forwarded = try? await DroneStore.shared.portForwards.forwardedURL(url, host: host, target: listener),
+                                  let workspace = pane.workspace, !closed else { continue }
+                            let browser = workspace.addBrowserPane(side: .right)
+                            let state = browser.browserState ?? BrowserState(engine: .webKit)
+                            browser.browserState = state
+                            state.urlText = forwarded.absoluteString
+                            state.navigate()
+                            workspace.focusPane(browser)
+                            return
+                        }
+                        _ = GhosttyTerminalLinkOpener.openResolvedURL(url, kind: kind)
+                    }
+                    return true
+                }
                 terminalView = terminal
                 install(terminal)
             } else {

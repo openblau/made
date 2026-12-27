@@ -299,6 +299,66 @@ final class DroneCLIConsole {
 }
 
 extension DroneCLI {
+    func runWaitCommand(_ tail: [String], paths: DronePaths) throws {
+        if tail == ["--help"] { print("drone wait TARGET [--json] [-q]"); return }
+        let flags = ["--json", "--quiet", "-q"]
+        let targets = tail.filter { !flags.contains($0) }
+        guard targets.count == 1 else { throw DroneWorkerError.invalidArguments }
+        try waitJob(targets[0], json: tail.contains("--json"), quiet: tail.contains("-q") || tail.contains("--quiet"), client: DroneControlClient(paths: paths))
+    }
+
+    func openBrowserURL(_ tail: [String], paths: DronePaths) throws {
+        guard tail.count == 1, DroneBrowserURL.web(tail[0]) != nil,
+              let session = ProcessInfo.processInfo.environment["DRONE_SESSION"] else { throw DroneWorkerError.invalidArguments }
+        try DroneControlClient(paths: paths).callV2(method: "browser.open", params: ["target": .string(session), "url": .string(tail[0])]) { _ in }
+    }
+
+    func runForward(_ arguments: [String], paths: DronePaths) throws {
+        if arguments.contains("--help") || arguments.contains("-h") {
+            print("drone forward new|open SESSION [--drone ID|LABEL] [--port PORT] [--local-port PORT] [--json]")
+            print("drone forward ls [--drone ID|LABEL] [--orphaned] [--json]")
+            print("drone forward close ID|--orphaned [--drone ID|LABEL] [--json]")
+            return
+        }
+        guard let verb = arguments.first, ["new", "open", "ls", "close"].contains(verb) else { throw DroneWorkerError.invalidArguments }
+        var fields: [String: DroneJSON] = [:], position: String?
+        var quiet = false
+        var index = 1
+        while index < arguments.count {
+            let word = arguments[index]; index += 1
+            switch word {
+            case "--port", "--local-port", "--drone":
+                guard index < arguments.count else { throw DroneWorkerError.invalidArguments }
+                let value = arguments[index]; index += 1
+                if word == "--drone" { fields["drone"] = .string(value) } else {
+                    guard ["new", "open"].contains(verb), let port = UInt16(value), port > 0 else { throw DroneWorkerError.invalidArguments }
+                    fields[word == "--port" ? "port" : "local_port"] = .integer(Int64(port))
+                }
+            case "--orphaned":
+                guard verb == "close" || verb == "ls" else { throw DroneWorkerError.invalidArguments }
+                fields["orphaned"] = .bool(true)
+            case "--json": continue
+            case "-q", "--quiet": quiet = true
+            default:
+                guard position == nil, !word.hasPrefix("-") else { throw DroneWorkerError.invalidArguments }
+                position = word
+            }
+        }
+        switch verb {
+        case "new", "open":
+            guard let position else { throw DroneWorkerError.invalidArguments }
+            fields["session"] = .string(position)
+        case "close":
+            guard (position != nil) != (fields["orphaned"] != nil) else { throw DroneWorkerError.invalidArguments }
+            if let position { fields["id"] = .string(position) }
+        default: guard position == nil else { throw DroneWorkerError.invalidArguments }
+        }
+        let url = DroneControlV2.pilotFleetDirectory.appendingPathComponent("fleet.sock")
+        try DroneControlClient(paths: paths, timeout: 10, endpoint: url).callV2(method: "forward." + verb, params: fields) {
+            if !quiet { try Self.printJSON($0, pretty: isatty(STDOUT_FILENO) == 1) }
+        }
+    }
+
     func runFleet(_ arguments: [String], paths: DronePaths) throws {
         if arguments.contains("--help") && !arguments.prefix(while: { $0 != "--help" }).contains("--") {
             print("drone fleet status|jobs [--drone ID|LABEL|smart] [--json]")
@@ -359,5 +419,60 @@ extension DroneCLI {
                 throw DroneCLIExit(code: code)
             }
         }
+    }
+
+    private enum CopyFinished: Error { case done }
+
+    func runCopy(_ arguments: [String], paths: DronePaths) throws {
+        if arguments.contains("--help") || arguments.contains("-h") {
+            print("drone cp [-r] [--progress] [--drone ID|LABEL|smart] [--workspace KEY] [--json] [-q] <source> <destination>")
+            print("  Remote paths use DRONE:PATH (or :PATH with --drone). Supports atomic file/directory copies including non-Git folders and .env.")
+            return
+        }
+        let spec = try DroneCopySpec.parse(arguments)
+        var fields: [String: DroneJSON] = [
+            "drone": .string(spec.drone),
+            "direction": .string(spec.direction.rawValue),
+            "source": .string(spec.direction == .push ? spec.localPath : spec.remotePath),
+            "destination": .string(spec.direction == .push ? spec.remotePath : spec.localPath),
+            "recursive": .bool(spec.recursive),
+            "progress": .bool(spec.progress),
+        ]
+        if let workspace = spec.workspace { fields["workspace"] = .string(workspace) }
+        let url = DroneControlV2.pilotFleetDirectory.appendingPathComponent("fleet.sock")
+        let client = DroneControlClient(paths: paths, timeout: 10, endpoint: url)
+        let stderrIsTTY = isatty(STDERR_FILENO) != 0
+        do {
+            try client.callV2(method: "fleet.copy", params: fields, streaming: spec.progress) { result in
+                if result.fields?["phase"]?.text == "progress" {
+                    guard !spec.quiet else { return }
+                    if spec.json {
+                        try Self.printJSON(result, pretty: false)
+                    } else if case .integer(let sent) = result.fields?["sent"],
+                              case .integer(let total) = result.fields?["total"],
+                              case .integer(let pct) = result.fields?["percent"] {
+                        let line = stderrIsTTY
+                            ? "\r\u{1B}[2K\(pct)% (\(sent)/\(total) bytes)"
+                            : "\(pct)% (\(sent)/\(total) bytes)\n"
+                        try FileHandle.standardError.write(contentsOf: Data(line.utf8))
+                    }
+                    return
+                }
+                if spec.progress && stderrIsTTY && !spec.json && !spec.quiet {
+                    try? FileHandle.standardError.write(contentsOf: Data("\r\u{1B}[2K".utf8))
+                }
+                if !spec.quiet {
+                    if spec.json {
+                        try Self.printJSON(result, pretty: isatty(STDOUT_FILENO) != 0)
+                    } else if let destination = result.fields?["destination"]?.text,
+                              case .integer(let files) = result.fields?["files"],
+                              case .integer(let bytes) = result.fields?["bytes"] {
+                        let unit = files == 1 ? "file" : "files"
+                        print("copied \(files) \(unit) (\(bytes) bytes) -> \(destination)")
+                    }
+                }
+                if spec.progress { throw CopyFinished.done }
+            }
+        } catch CopyFinished.done { return }
     }
 }

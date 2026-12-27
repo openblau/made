@@ -8,12 +8,14 @@ enum TerminalDropText {
     static let maxFileURLs = 64
     static let maxTextBytes = 1_024 * 1_024
 
-    static func text(from pasteboard: NSPasteboard) -> String? {
-        let urls = pasteboard.readObjects(
-            forClasses: [NSURL.self],
-            options: [.urlReadingFileURLsOnly: true]
-        ) as? [URL] ?? []
-        if let text = text(forFileURLs: urls) { return text }
+    static func fileURLs(from pasteboard: NSPasteboard) -> [URL] {
+        let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+        return Array(urls.lazy.filter(\.isFileURL).prefix(maxFileURLs))
+    }
+
+    static func text(from pasteboard: NSPasteboard, rendersRemote: Bool = false) -> String? {
+        let urls = fileURLs(from: pasteboard)
+        if !urls.isEmpty { return rendersRemote ? nil : text(forFileURLs: urls) }
         guard let string = pasteboard.string(forType: .string),
               !string.isEmpty,
               string.utf8.count <= maxTextBytes else { return nil }
@@ -57,13 +59,20 @@ extension GhosttyMetalView {
     }
 
     override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-        TerminalDropText.text(from: sender.draggingPasteboard) == nil ? [] : .copy
+        let pasteboard = sender.draggingPasteboard
+        if rendersRemote, !TerminalDropText.fileURLs(from: pasteboard).isEmpty { return onRemoteFileDrop == nil ? [] : .copy }
+        return TerminalDropText.text(from: pasteboard, rendersRemote: rendersRemote) == nil ? [] : .copy
     }
 
     /// Pastes dropped files as shell-escaped paths (or dropped text as-is)
     /// through the surface's paste path, so bracketed paste is honored.
     override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-        guard let text = TerminalDropText.text(from: sender.draggingPasteboard) else { return false }
+        let pasteboard = sender.draggingPasteboard
+        if rendersRemote {
+            let files = TerminalDropText.fileURLs(from: pasteboard)
+            if !files.isEmpty { return onRemoteFileDrop?(files) == true }
+        }
+        guard let text = TerminalDropText.text(from: pasteboard, rendersRemote: rendersRemote) else { return false }
         window?.makeFirstResponder(self)
         pasteText(text)
         return true

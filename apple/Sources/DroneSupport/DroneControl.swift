@@ -213,7 +213,7 @@ struct DroneControlRequest: Codable, Equatable, Sendable {
     func validate() throws {
         guard version == DroneVersion.control else { throw DroneWorkerError.unsupportedControlVersion }
         switch command {
-        case "status", "controllers", "drain", "resume", "secrets-list", "reload-trusted", "reload-config", "restart-hint":
+        case "status", "controllers", "drain", "drain-stop", "resume", "secrets-list", "reload-trusted", "reload-config", "restart-hint":
             guard hasNoOptionalArguments else { throw DroneWorkerError.invalidArguments }
         case "bench":
             guard requestID == nil, controllerID == nil, workspaceID == nil,
@@ -308,7 +308,7 @@ enum DroneOwnerCommand {
         guard let command = arguments.first else { throw DroneWorkerError.invalidArguments }
         let request: DroneControlRequest
         switch command {
-        case "controllers", "drain", "resume", "secrets-list":
+        case "controllers", "drain", "drain-stop", "resume", "secrets-list":
             guard arguments.count == 1 else { throw DroneWorkerError.invalidArguments }
             request = DroneControlRequest(command: command)
         case "bench":
@@ -394,6 +394,17 @@ struct DroneActivitySummary: Codable, Equatable, Sendable {
     let recentOutput: Bool
 }
 
+struct DroneControllerTransport: Codable, Equatable, Sendable {
+    let controllerID: UUID
+    let connectionID: UUID
+    let keyExchange: String
+    let pqc: Bool
+
+    var rendered: String {
+        "controller=\(controllerID.uuidString) connection=\(connectionID.uuidString) kex=\(keyExchange) pqc=\(pqc)"
+    }
+}
+
 struct DroneControlResponse: Codable, Equatable, Sendable {
     var policyDigest: String?
     var managedBy: [String]?
@@ -407,6 +418,7 @@ struct DroneControlResponse: Codable, Equatable, Sendable {
     var approvals: [DroneApprovalSummary]
     var socketActivated: Bool?
     var controllers: [UUID]?
+    var controllerTransports: [DroneControllerTransport]?
     var pairingProgress: [UUID: DronePairingProgress]?
     var activity: DroneActivitySummary?
     var toolLease: DroneControlToolLease?
@@ -561,7 +573,8 @@ struct DroneControlClient {
         let descriptor = try connectSocket()
         defer { lifetime?.unregister(); _ = Darwin.close(descriptor) }
         try lifetime?.register(descriptor)
-        if streaming || method == "job.wait" || method == "fleet.sync" || (method == "fleet.run" && params["wait"] == .bool(true)) {
+        if streaming || method == "job.wait" || method == "fleet.sync" || method == "fleet.copy"
+            || (method == "fleet.run" && params["wait"] == .bool(true)) {
             var noTimeout = timeval()
             guard setsockopt(descriptor, SOL_SOCKET, SO_RCVTIMEO, &noTimeout, socklen_t(MemoryLayout<timeval>.size)) == 0 else { throw DroneWorkerError.operationFailed }
         }

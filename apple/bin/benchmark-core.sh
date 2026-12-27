@@ -30,6 +30,7 @@ done
 SOURCES=(
   "$APPLE_ROOT/Sources/Shared/SecureChannel/CryptoCore.swift"
   "$APPLE_ROOT/Sources/Shared/SecureChannel/SecurePairingStore.swift"
+  "$APPLE_ROOT/Sources/DroneSupport/PinnedPeerPublicKey.swift"
   "$APPLE_ROOT/Sources/Shared/SecureChannel/DeviceIdentity.swift"
   "$APPLE_ROOT/Sources/Shared/SecureChannel/NoiseIKHandshake.swift"
   "$APPLE_ROOT/Sources/Shared/SecureChannel/PacketCodec.swift"
@@ -40,8 +41,10 @@ SOURCES=(
   "$APPLE_ROOT/Sources/DashboardShared/ActionsDashboardSnapshot.swift"
   "$APPLE_ROOT/Sources/DashboardShared/UsageDashboardSnapshot.swift"
   "$APPLE_ROOT/Sources/DashboardShared/RunnersDashboardSnapshot.swift"
+  "$APPLE_ROOT/Sources/DashboardShared/DronesDashboardSnapshot.swift"
   "$APPLE_ROOT/Sources/DashboardShared/DashboardSnapshotEnvelope.swift"
   "$APPLE_ROOT/Sources/DashboardShared/DashboardSnapshotStore.swift"
+  "$APPLE_ROOT/Sources/Shared/CompanionInteractivePrompt.swift"
   "$APPLE_ROOT/Sources/Shared/CopilotSync.swift"
   "$APPLE_ROOT/Sources/Shared/SyncMessages.swift"
   "$APPLE_ROOT/Sources/Shared/PeerSyncAuthentication.swift"

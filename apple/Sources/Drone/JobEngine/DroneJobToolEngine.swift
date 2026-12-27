@@ -41,6 +41,7 @@ actor DroneJobToolEngine: DroneToolEngine {
         let request: DroneToolEditRequest
     }
 
+    private let syncCommits: DroneSyncCommitReceipts
     private let jobs: DroneJobEngine
     private let syncEngine: DroneWorkspaceSyncEngine?
     private let harvestManager: DroneHarvestManager?
@@ -63,6 +64,7 @@ actor DroneJobToolEngine: DroneToolEngine {
         harvestManager: DroneHarvestManager? = nil,
         authorizeHarvestRead: HarvestReadAuthorizer? = nil
     ) {
+        self.syncCommits = DroneSyncCommitReceipts(capacity: maximumRetainedEntries)
         self.jobs = jobs
         self.syncEngine = syncEngine
         self.harvestManager = harvestManager
@@ -165,15 +167,22 @@ actor DroneJobToolEngine: DroneToolEngine {
 
     func syncChunk(
         _ request: DroneToolSyncRequest,
-        context: DroneToolRequestContext
+        context: DroneToolRequestContext, windowed: Bool = false
     ) async throws -> DroneWorkspaceSyncResponse {
         try validate(context)
         guard let syncEngine else { throw DroneProtocolError.invalidState }
-        let response = try await syncEngine.receiveChunk(request)
-        if case .completed = response {
-            await finishSyncPostProcessing(workspaceId: request.workspaceId, lease: context.lease)
+        let apply: @Sendable () async throws -> DroneWorkspaceSyncResponse = {
+            let response = try await syncEngine.receiveChunk(request, owner: context.lease.controllerID,
+                leaseWorkspace: context.lease.workspaceID, key: windowed ? context.idempotencyKey : nil)
+            if case .completed = response {
+                await self.finishSyncPostProcessing(workspaceId: request.workspaceId, lease: context.lease)
+            }
+            return response
         }
-        return response
+        if windowed, request.isChunked, request.isFinalChunk {
+            return try await syncCommits.commit(request, context: context, perform: apply)
+        }
+        return try await apply()
     }
 
     private func finishSyncPostProcessing(workspaceId: String, lease: DroneToolLease) async {
@@ -307,6 +316,10 @@ actor DroneJobToolEngine: DroneToolEngine {
         protocolVersion: DroneToolProtocolVersion
     ) async throws -> AsyncThrowingStream<DroneToolEvent, Error> {
         try DroneToolValidation.validate(process: request)
+        if let key = request.workspaceKey, !jobs.workspaces.allowsHarvestAccess(workspaceKey: key, leaseWorkspaceID: context.lease.workspaceID) {
+            throw DroneProtocolError.unauthorized
+        }
+        if request.harvest != nil && harvestManager == nil { throw DroneProtocolError.invalidState }
         if request.harvest?.compression == .zstd, protocolVersion != .v2 {
             throw DroneProtocolError.negotiationFailed
         }

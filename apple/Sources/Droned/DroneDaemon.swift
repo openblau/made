@@ -258,6 +258,8 @@ final class DroneDaemon {
             return
         }
 
+        var peerPID: pid_t = 0, peerSize = socklen_t(MemoryLayout<pid_t>.size)
+        let peer = getsockopt(client, SOL_LOCAL, LOCAL_PEERPID, &peerPID, &peerSize) == 0 ? DronePortDiscovery.identify(peerPID) : nil
         guard let channel = try? DroneControlChannel(client) else { _ = Darwin.close(client); return }
         Task { [workerService, paths, log, machineGate, secretStore, eventBus, reloader, socketActivated] in
             defer { channel.stop() }
@@ -278,7 +280,7 @@ final class DroneDaemon {
                         try await Self.captureTerminal(channel, params: call.params, id: call.id, worker: workerService, bus: eventBus)
                         return
                     }
-                    if let jobResult = try await Self.localJobCall(call.method, params: call.params, id: call.id, worker: workerService, channel: channel) {
+                    if let jobResult = try await Self.localJobCall(call.method, params: call.params, id: call.id, worker: workerService, channel: channel, peer: peer) {
                         try await channel.writeFrame(DroneControlV2.response(id: call.id, result: jobResult, seq: eventBus.seq, revision: eventBus.revision))
                         return
                     }
@@ -301,9 +303,9 @@ final class DroneDaemon {
                 switch request.command {
                 case "status", "controllers": break
                 case "restart-hint": try await workerService?.announceRestart()
-                case "drain":
+                case "drain", "drain-stop":
                     if let workerService {
-                        _ = await workerService.drain()
+                        _ = await workerService.drain(forStop: request.command == "drain-stop")
                     } else {
                         _ = machineGate.drain()
                         log.record("machine.draining")
@@ -385,6 +387,9 @@ final class DroneDaemon {
                 if let workerService {
                     status.approvals = await workerService.approvalSummaries()
                     status.listeningPort = await workerService.listeningPort
+                    if request.command == "status" || request.command == "controllers" {
+                        status.controllerTransports = await workerService.activeTransportSummaries()
+                    }
                     if request.command == "controllers" {
                         status.controllers = await workerService.connectedControllerIDs()
                         status.pairingProgress = await workerService.pairingProgress()
@@ -446,13 +451,24 @@ final class DroneDaemon {
         }
     }
 
-    private static func localJobCall(_ method: String, params: [String: DroneJSON], id: DroneJSON, worker: DroneWorkerService?, channel: DroneControlChannel) async throws -> DroneJSON? {
-        guard ["resume.records", "config.check", "terminal.send", "job.run", "job.wait", "target.resolve", "target.list", "target.describe", "target.label"].contains(method) else { return nil }
+    private static func localJobCall(_ method: String, params: [String: DroneJSON], id: DroneJSON, worker: DroneWorkerService?, channel: DroneControlChannel, peer: DronePortDiscovery.ProcessIdentity?) async throws -> DroneJSON? {
+        guard ["browser.open", "ports", "resume.records", "config.check", "terminal.send", "job.run", "job.wait", "target.resolve", "target.list", "target.describe", "target.label"].contains(method) else { return nil }
         guard let worker else { throw DroneControlErrorEnvelope(code: "execution_disabled", message: "The worker has no execution workspace") }
         if method == "resume.records" || method == "config.check" {
-            guard let resume = await worker.resumeStore else { throw DroneControlErrorEnvelope(code: "config_incomplete", message: "Resume storage is unavailable") }
+            guard let resume = worker.resumeStore else { throw DroneControlErrorEnvelope(code: "config_incomplete", message: "Resume storage is unavailable") }
             if method == "config.check" { return try await resume.configCheck() }
             return await resume.diagnostics()
+        }
+        if method == "browser.open" {
+            guard let peer, let target = params["target"]?.text, let text = params["url"]?.text else { throw DroneWorkerError.invalidArguments }
+            try await worker.openControllerURL(text, target: target, caller: peer)
+            return .bool(true)
+        }
+        if method == "ports" {
+            guard let selector = params["target"]?.text else { throw DroneWorkerError.invalidArguments }
+            let target = try await worker.localTarget(selector)
+            guard target.kind == .term || target.kind == .job || target.kind == .pipe else { throw DroneWorkerError.invalidArguments }
+            return try .from(await worker.discoveredPorts(session: .init(rawValue: target.uuid), owner: DroneWorkerService.localJobOwner))
         }
         if method == "terminal.send" { return try await worker.sendLocalTerminal(params: params) }
         if method == "job.run" {
@@ -489,7 +505,7 @@ final class DroneDaemon {
             let topic: String
             switch request.command {
             case "restart-hint": topic = "machine.restarting"
-            case "drain": topic = "machine.draining"
+            case "drain", "drain-stop": topic = "machine.draining"
             case "resume": topic = "machine.resumed"
             case "approve", "reject": topic = "pairing.changed"
             case "grant-tools": topic = "tool_lease.issued"

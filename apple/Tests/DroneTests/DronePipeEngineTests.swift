@@ -40,6 +40,27 @@ final class DronePipeEngineTests: XCTestCase {
         await fulfillment(of: [released], timeout: 8)
     }
 
+    func testHalfCloseWaitsForMissingInputAndSurvivesReplay() async throws {
+        let peer = Peer(DronePipeEngine(directory: directory), controller)
+        let id = try await peer.create("cat; printf eof")
+        try await peer.attach(id)
+        try await peer.input(Data(), at: 3, id, deferInputAck: true, final: true)
+        await assertThrows { try await peer.input(Data("late".utf8), at: 3, id) }
+        try await peer.input(Data("abc".utf8), at: 0, id)
+        try await peer.input(Data(), at: 3, id, final: true)
+        try await wait { peer.isFinished }
+        XCTAssertEqual(peer.output, Data("abceof".utf8))
+    }
+
+    func testHalfCloseNegotiatedFrameRoundTrips() throws {
+        let eof = DroneEnvelope(kind: .input, requestID: UUID(), sessionID: DroneSessionID(),
+                                body: .input(DroneInputBody(data: Data(), offset: 29, isFinal: true)))
+        for binary in [false, true] {
+            let bytes = try DroneProtocolCodec.encodeNegotiated(eof, allowBinary: binary)
+            XCTAssertEqual(try DroneProtocolCodec.decodeNegotiated(bytes, allowBinary: binary), eof)
+        }
+    }
+
     func testRunsInTheWorkspaceWithoutInheritedSignalSettings() async throws {
         let engine = DronePipeEngine(directory: directory)
         let peer = Peer(engine, controller)
@@ -133,7 +154,24 @@ final class DronePipeEngineTests: XCTestCase {
         let early = Task { try await peer.input(Data("later".utf8), at: 5, id) }
         try await Task.sleep(for: .milliseconds(100))
         await engine.disconnect(peer.connection)
-        await assertThrows { try await early.value }
+        do {
+            try await early.value
+            XCTFail("Expected disconnected error")
+        } catch let error as DroneProtocolError {
+            XCTAssertEqual(error, .disconnected)
+        }
+    }
+
+    func testDeferredInputAckReportsRetryableDisconnectedErrorOnDisconnect() async throws {
+        let engine = DronePipeEngine(directory: directory)
+        let peer = Peer(engine, controller)
+        let id = try await peer.create("cat")
+        try await peer.attach(id)
+        try await peer.input(Data("later".utf8), at: 5, id, deferInputAck: true)
+        try await Task.sleep(for: .milliseconds(50))
+        await engine.disconnect(peer.connection)
+        try await wait { peer.lastError != nil }
+        XCTAssertEqual(peer.lastError, DroneErrorBody(code: "disconnected", retryable: true))
     }
 
     func testStopsReadingAProgramWhoseOutputIsNotUsed() async throws {
@@ -231,7 +269,9 @@ private final class Peer: @unchecked Sendable {
     private let lock = NSLock()
     private var received = Data()
     private var ackCount = 0
+    private var errorBody: DroneErrorBody?
     var inputAcks: Int { lock.withLock { ackCount } }
+    var lastError: DroneErrorBody? { lock.withLock { errorBody } }
     private var last = DroneTerminalCursor.zero
     private var finished = false
     private var createdID: DroneSessionID?
@@ -263,8 +303,8 @@ private final class Peer: @unchecked Sendable {
         try await handle(DroneEnvelope(kind: .attach, requestID: UUID(), sessionID: id, body: .attach(cursor.attachBody)))
     }
 
-    func input(_ data: Data, at offset: UInt64, _ id: DroneSessionID, deferInputAck: Bool = false) async throws {
-        try await handle(DroneEnvelope(kind: .input, requestID: UUID(), sessionID: id, body: .input(DroneInputBody(data: data, offset: offset))), deferInputAck: deferInputAck)
+    func input(_ data: Data, at offset: UInt64, _ id: DroneSessionID, deferInputAck: Bool = false, final: Bool = false) async throws {
+        try await handle(DroneEnvelope(kind: .input, requestID: UUID(), sessionID: id, body: .input(DroneInputBody(data: data, offset: offset, isFinal: final ? true : nil))), deferInputAck: deferInputAck)
     }
 
     func acknowledge(_ id: DroneSessionID) async throws {
@@ -282,6 +322,7 @@ private final class Peer: @unchecked Sendable {
             try reply.validate()
             if reply.kind == .ack { lock.withLock { ackCount += 1 } }
             if reply.kind == .created { lock.withLock { createdID = reply.sessionID } }
+            if case .error(let body) = reply.body { lock.withLock { errorBody = body } }
             guard case .output(let chunk) = reply.body, let id = reply.sessionID else { return }
             lock.withLock {
                 XCTAssertEqual(chunk.offset, last.offset)

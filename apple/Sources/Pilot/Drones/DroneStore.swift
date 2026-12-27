@@ -26,9 +26,11 @@ final class DroneStore {
         )
     }
 
+    @ObservationIgnored lazy var portForwards = DronePortForwards(store: self)
     private(set) var records: [DroneRecord]
     private(set) var states: [UUID: DroneConnectionState] = [:]
     private(set) var diagnostics: [UUID: DroneDiagnostics] = [:]
+    @ObservationIgnored var pairingPromptChanged: ((DronePairingRequest?, UUID?) -> Void)?
     private(set) var pairingRequests: [UUID: DronePairingRequest] = [:]
     private(set) var awaitingWorkerApproval: [UUID: DronePairingRequest] = [:]
     private(set) var forgettingIDs: Set<UUID> = []
@@ -42,9 +44,10 @@ final class DroneStore {
     func acceptProjectSync(_ record: DroneWorktreeRecord) { worktreeRecords[record.workspaceId] = record }
     private(set) var worktreeRecoveryError: String?
     private(set) var queuedWork: [DroneFleetQueuedItem] = []
+    private(set) var harvestOrigins: [String: UUID] = [:]
     private(set) var availableHarvests: [String: DroneHarvestArtifact] = [:]
     private(set) var lastDrainRebalance: DroneFleetRebalanceResult?
-    private(set) var tailnetDomain: String?
+    var tailnetDomain: String?
     let discovery: DroneDiscovery
 
     @ObservationIgnored let benchmarkCache: DroneBenchmarkCache
@@ -63,7 +66,7 @@ final class DroneStore {
     @ObservationIgnored private let makeID: () -> UUID
     @ObservationIgnored private let controllerID: UUID
     @ObservationIgnored private let syncExecutor: DroneGitBundleSyncExecutor
-    @ObservationIgnored private var supervisors: [UUID: DroneWorkerSupervisor] = [:]
+    @ObservationIgnored private(set) var supervisors: [UUID: DroneWorkerSupervisor] = [:]
     @ObservationIgnored private var eventTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var terminalClients: [UUID: DroneRemoteTerminalClient] = [:]
     @ObservationIgnored private var nodeHarnesses: [UUID: Set<String>] = [:]
@@ -156,6 +159,7 @@ final class DroneStore {
             guard let self, case .connecting = states[request.peerID.rawValue] else { return }
             clearPairingRequests(for: request.peerID.rawValue)
             pairingRequests[request.id] = request
+            pairingPromptChanged?(request, nil)
         }
         discovery.onCandidatesChange = { [weak self] candidates in
             self?.applyDiscoveredCandidates(candidates)
@@ -175,11 +179,13 @@ final class DroneStore {
     private func clearPairingRequests(for id: UUID) {
         awaitingWorkerApproval.removeValue(forKey: id)
         guard pairingRequests.values.contains(where: { $0.peerID.rawValue == id }) else { return }
+        for request in pairingRequests.values where request.peerID.rawValue == id { pairingPromptChanged?(nil, request.id) }
         pairingRequests = pairingRequests.filter { $0.value.peerID.rawValue != id }
     }
 
     func resolvePairing(requestID: UUID, approved: Bool) {
         guard let request = pairingRequests.removeValue(forKey: requestID) else { return }
+        pairingPromptChanged?(nil, requestID)
         if approved { awaitingWorkerApproval[request.peerID.rawValue] = request }
         transport.resolvePairing(requestID: requestID, approved: approved)
     }
@@ -270,7 +276,7 @@ final class DroneStore {
     }
 
     func retry(id: UUID, requestPairing: Bool = false) {
-        guard !forgettingIDs.contains(id) else { return }
+        guard !forgettingIDs.contains(id), states[id] != .paused else { return }
         if requestPairing {
             switch states[id] {
             case .pairing, .offline, .unauthorized(.unauthorized), .unauthorized(.revoked): break
@@ -306,6 +312,8 @@ final class DroneStore {
                 records.remove(at: index)
             }
             supervisors.removeValue(forKey: id)
+            portForwards.handleRevoked(host: id)
+            LocalServerCatalog.shared.clearPorts(host: id)
             if let removedDiscoveryID { forgottenDiscoveryIDs.insert(removedDiscoveryID) }
             states.removeValue(forKey: id)
             diagnostics.removeValue(forKey: id)
@@ -487,7 +495,7 @@ final class DroneStore {
             }
         )
         supervisors[record.id] = supervisor
-        states[record.id] = initialState(for: record)
+        states[record.id] = record.isPaused ? .paused : initialState(for: record)
         diagnostics[record.id] = supervisor.diagnostics
     }
 
@@ -518,12 +526,19 @@ final class DroneStore {
             if terminalClients[id] == nil || generationChanged, let connection = supervisor.connection {
                 let previous = terminalClients.removeValue(forKey: id)
                 Task { await previous?.closeRequests() }
-                let client = DroneRemoteTerminalClient(droneID: id, controllerID: controllerID, connection: connection)
+                let browserGeneration = supervisor.currentGeneration
+                let client = DroneRemoteTerminalClient(droneID: id, controllerID: controllerID, connection: connection) { [weak self, weak supervisor] session, url in
+                    guard let self, let supervisor, supervisors[id] === supervisor, supervisor.currentGeneration == browserGeneration, supervisor.state.isConnected else { return }
+                    await portForwards.openRequestedURL(url, host: id, session: session)
+                }
                 terminalClients[id] = client
                 eventTasks.removeValue(forKey: id)?.cancel()
                 if client.capabilities.contains(DroneProtocol.eventsCapability) {
                     eventTasks[id] = Task { [weak self] in
-                        await client.observeMachineStatus { [weak self] status in
+                        await client.observeMachineStatus(ports: { [weak self] session, listeners in
+                            LocalServerCatalog.shared.updatePorts(host: id, session: session, listeners: listeners)
+                            self?.portForwards.updateDiscoveredPorts(host: id, session: session, listeners: listeners)
+                        }) { [weak self] status in
                             guard let self, !Task.isCancelled, terminalClients[id] === client else { return }
                             handleMachineHeartbeat(id: id, heartbeat: DroneHeartbeatBody(status: status, activeJobId: status == .idle ? nil : activeJobIDs[id]), at: date())
                         }
@@ -531,9 +546,13 @@ final class DroneStore {
                 }
             }
             handleDroneConnected(id: id, peer: peer, supervisor: supervisor)
-        case .offline, .unauthorized, .incompatible, .busy, .pairing, .connecting, .forgetting:
+        case .offline, .unauthorized, .incompatible, .busy, .pairing, .connecting, .forgetting, .paused:
             let client = terminalClients.removeValue(forKey: id)
             Task { await client?.closeRequests() }
+            if case .unauthorized = supervisor.state {
+                portForwards.handleRevoked(host: id)
+                LocalServerCatalog.shared.clearPorts(host: id)
+            }
             if previousState?.isConnected == true {
                 handleDroneDisconnected(id: id)
             }
@@ -577,7 +596,7 @@ final class DroneStore {
             records[index].lastKnownStatus = .busy
         case .pairing:
             records[index].lastKnownStatus = .pairing
-        case .connecting, .forgetting:
+        case .connecting, .forgetting, .paused:
             break
         }
         if records[index] != previous {
@@ -591,7 +610,7 @@ final class DroneStore {
         }
     }
 
-    private func mutateRegistry(_ mutation: (inout [DroneRecord]) throws -> Void) throws {
+    func mutateRegistry(_ mutation: (inout [DroneRecord]) throws -> Void) throws {
         guard !isRegistryReadOnly else { throw DroneRegistryError.persistenceUnavailable }
         var updated = records
         try mutation(&updated)
@@ -639,12 +658,13 @@ extension DroneStore {
             refreshIfNeeded: refreshBenchmarkIfNeeded && toolTransport == nil,
             probeBytes: benchmarkProbeBytes
         )
-        let compression = DroneBundleCompressionPolicy.compression(
+        let legacyCompression = DroneBundleCompressionPolicy.compression(
             for: benchmark,
             now: date(),
             droneAdvertised: droneAdvertisedCompression
         )
 
+        let compression: DroneBundleCompression = legacyCompression == .zstd && resolvedTransport.capabilities.contains(DroneProtocol.syncLZFSECapability) ? .lzfse : legacyCompression
         let droneHostname = record.fleetHostname
         let existingWorktree = try? await worktreeRegistry.record(for: workspaceId)
         let droneChanged = existingWorktree.map { $0.droneHostname != droneHostname } ?? false
@@ -673,11 +693,16 @@ extension DroneStore {
             let started = ContinuousClock.now
             let route = benchmarkKey(for: droneID)
             let generation = supervisors[droneID]?.currentGeneration
-            let (syncResult, attempts) = try await sendToolSyncWithLockRetry(
-                prepared: prepared, droneID: droneID, lease: lease, transport: resolvedTransport,
-                maxLockRetries: maxLockRetries, defaultLockRetryDelayMs: defaultLockRetryDelayMs,
-                maxLockRetryDelayMs: maxLockRetryDelayMs
-            )
+            let transfer = DroneTransferCenter.ID(droneID: droneID)
+            let (syncResult, attempts) = try await DroneTransferCenter.shared.track(
+                id: transfer, kind: .sync, root: repoURL.standardizedFileURL.path, total: prepared.wireBundleData.count
+            ) { update in
+                try await self.sendToolSyncWithLockRetry(
+                    prepared: prepared, droneID: droneID, lease: lease, transport: resolvedTransport,
+                    maxLockRetries: maxLockRetries, defaultLockRetryDelayMs: defaultLockRetryDelayMs,
+                    maxLockRetryDelayMs: maxLockRetryDelayMs, transferID: transfer.transferID, onProgress: update
+                )
+            }
             guard syncResult.tip == prepared.tip else {
                 throw DroneFleetOffloadError.tipMismatch(expected: prepared.tip, actual: syncResult.tip)
             }
@@ -835,14 +860,17 @@ extension DroneStore {
         transport: any DroneToolTransport,
         maxLockRetries: Int,
         defaultLockRetryDelayMs: Int,
-        maxLockRetryDelayMs: Int
+        maxLockRetryDelayMs: Int,
+        transferID: UUID,
+        onProgress: @Sendable (Int, Int) -> Void
     ) async throws -> (result: DroneToolSyncResult, attempts: Int) {
         let toolClient = try DroneToolClient(
             transport: transport,
             lease: lease,
             now: date().timeIntervalSince1970
         )
-        let request = prepared.makeSyncRequest()
+        let request = prepared.makeSyncRequest(transferId: prepared.wireBundleData.count > DroneLimits.maxSyncChunkBytes ? transferID : nil)
+        let idempotencyKey = DroneToolClient.makeIdempotencyKey()
         let cappedMaxAttempts = max(1, min(maxLockRetries, 32))
         var attempt = 0
 
@@ -852,7 +880,7 @@ extension DroneStore {
             do {
                 let result = try await toolClient.toolSync(
                     request,
-                    idempotencyKey: DroneToolClient.makeIdempotencyKey()
+                    idempotencyKey: idempotencyKey, onProgress: onProgress
                 )
                 return (result, attempt)
             } catch let error as DroneToolClientError {
@@ -949,6 +977,13 @@ extension DroneStore {
             }
         }
         return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+    }
+
+    func cancelBenchmark(for id: UUID) { benchmarkTasks[id]?.task.cancel() }
+
+    func addDiagnosticMark(_ text: String, to id: UUID) {
+        let mark = DroneDiagnosticEntry.markText(text)
+        if !mark.isEmpty { supervisors[id]?.recordDiagnostic(mark, category: .mark) }
     }
 
     private func measureBenchmark(
@@ -1221,11 +1256,14 @@ extension DroneStore {
             let now = date()
             upsertSchedulerNode(for: id, at: now)
             drainQueuedWork(now: now)
+            portForwards.handleConnected(host: id)
         }
     }
 
     private func handleDroneDisconnected(id: UUID) {
         eventTasks.removeValue(forKey: id)?.cancel()
+        portForwards.handleDisconnected(host: id)
+        LocalServerCatalog.shared.clearPorts(host: id)
         markBenchmarkInvalidatedOnReconnect(for: id)
         machineStatuses.removeValue(forKey: id)
         activeJobIDs.removeValue(forKey: id)
@@ -1323,11 +1361,14 @@ extension DroneStore {
 extension DroneStore {
     func registerHarvestArtifact(_ artifact: DroneHarvestArtifact, from droneID: UUID) throws {
         try DroneToolValidation.validate(harvestArtifact: artifact)
+        guard harvestOrigins[artifact.jobId] == nil || harvestOrigins[artifact.jobId] == droneID else { throw DroneFleetOffloadError.invalidHarvestArtifact }
+        harvestOrigins[artifact.jobId] = droneID
         if availableHarvests[artifact.jobId] == nil {
             harvestInsertionOrder.append(artifact.jobId)
             while harvestInsertionOrder.count > Self.maxAvailableHarvests {
                 let evicted = harvestInsertionOrder.removeFirst()
                 availableHarvests.removeValue(forKey: evicted)
+                harvestOrigins.removeValue(forKey: evicted)
             }
         }
         availableHarvests[artifact.jobId] = artifact
@@ -1364,54 +1405,25 @@ extension DroneStore {
         let transferStart = ContinuousClock.now
         let route = benchmarkKey(for: droneID)
         let generation = supervisors[droneID]?.currentGeneration
-        var archiveData = Data()
-        archiveData.reserveCapacity(min(artifact.byteCount, 1_048_576))
-        var offset: UInt64 = 0
-        let maxIterations = (effectiveMaxBytes / effectiveChunkBytes) + 2
-
-        for _ in 0 ..< maxIterations {
-            try Task.checkCancellation()
-            let page = try await toolClient.read(path: artifact.archivePath, maxBytes: effectiveChunkBytes, offset: offset)
-            if page.data.isEmpty, page.truncated { throw DroneFleetOffloadError.unexpectedResponse }
-            let (newCount, overflow) = archiveData.count.addingReportingOverflow(page.data.count)
-            guard !overflow, newCount <= effectiveMaxBytes else {
-                throw DroneFleetOffloadError.harvestArchiveTooLarge(bytes: overflow ? Int.max : newCount, limit: effectiveMaxBytes)
-            }
-            archiveData.append(page.data)
-            offset += UInt64(page.data.count)
-            if !page.truncated { break }
+        let result = try await DroneTransferCenter.shared.track(
+            id: .init(droneID: droneID), kind: .harvest, root: destinationURL?.deletingLastPathComponent().path ?? artifact.workspaceId, total: artifact.byteCount
+        ) { update in
+            try await DroneHarvestDownload.receive(artifact, client: toolClient, chunkBytes: effectiveChunkBytes, destination: destinationURL, onProgress: update)
         }
-
-        guard archiveData.count == artifact.byteCount else {
-            throw DroneFleetOffloadError.harvestSizeMismatch(expected: artifact.byteCount, actual: archiveData.count)
-        }
-        let transferDuration = transferStart.duration(to: .now)
-        let computedSHA = DroneGitBundleSyncValidation.sha256Hex(archiveData)
-        if let expectedSHA = artifact.sha256 {
-            let normalizedExpected = expectedSHA.lowercased()
-            guard computedSHA == normalizedExpected else {
-                throw DroneFleetOffloadError.harvestChecksumMismatch(expected: normalizedExpected, actual: computedSHA)
-            }
-        }
-
-        await recordTransfer(bytes: archiveData.count, since: transferStart, for: droneID, route: route, generation: generation, duration: transferDuration)
-        let savedURL: URL?
-        if let destinationURL {
-            let canonical = destinationURL.standardizedFileURL
-            try FileManager.default.createDirectory(at: canonical.deletingLastPathComponent(), withIntermediateDirectories: true)
-            try archiveData.write(to: canonical, options: .atomic)
-            _ = Darwin.chmod(canonical.path, 0o600)
-            savedURL = canonical
-        } else {
-            savedURL = nil
-        }
-
-        availableHarvests.removeValue(forKey: artifact.jobId)
-        harvestInsertionOrder.removeAll { $0 == artifact.jobId }
-        supervisors[droneID]?.recordDiagnostic("harvest fetched: \(artifact.jobId) (\(archiveData.count) bytes)")
+        await recordTransfer(bytes: result.data.count, since: transferStart, for: droneID, route: route,
+                             generation: generation, duration: transferStart.duration(to: .now))
+        dismissHarvest(artifact, from: droneID)
+        supervisors[droneID]?.recordDiagnostic("harvest fetched: \(artifact.jobId) (\(result.data.count) bytes)", category: .transfer)
         return DroneFetchedHarvest(
-            droneID: droneID, artifact: artifact, archiveData: archiveData, sha256: computedSHA, savedURL: savedURL
+            droneID: droneID, artifact: artifact, archiveData: result.data, sha256: result.digest, savedURL: result.destination
         )
+    }
+
+    func dismissHarvest(_ artifact: DroneHarvestArtifact, from droneID: UUID) {
+        guard harvestOrigins[artifact.jobId] == droneID, availableHarvests[artifact.jobId] == artifact else { return }
+        availableHarvests.removeValue(forKey: artifact.jobId)
+        harvestOrigins.removeValue(forKey: artifact.jobId)
+        harvestInsertionOrder.removeAll { $0 == artifact.jobId }
     }
 
     private func clearUnharvestedArtifacts(forWorkspace workspaceId: String) {
@@ -1420,6 +1432,7 @@ extension DroneStore {
             .map(\.jobId)
         for jobId in staleJobIDs {
             availableHarvests.removeValue(forKey: jobId)
+            harvestOrigins.removeValue(forKey: jobId)
         }
         if !staleJobIDs.isEmpty {
             let staleSet = Set(staleJobIDs)
@@ -1482,16 +1495,4 @@ extension DroneStore {
         return removed
     }
 
-}
-
-extension DroneStore {
-    func setTailnetDomain(_ domain: String?) async throws {
-        try await tailscaleResolver.setTailnetDomain(domain)
-        tailnetDomain = await tailscaleResolver.tailnetDomain
-    }
-
-    private func loadTailscaleConfiguration() async {
-        _ = try? await tailscaleResolver.loadSavedHosts()
-        tailnetDomain = await tailscaleResolver.tailnetDomain
-    }
 }

@@ -24,11 +24,19 @@ struct DroneUsageHistory: Codable, Equatable {
     private(set) var drones: [String: Date] = [:]
     private(set) var projects: [String: [String: Date]] = [:]
 
-    static func load(defaults: UserDefaults = .standard) -> DroneUsageHistory {
-        defaults.data(forKey: defaultsKey).flatMap { try? JSONDecoder().decode(Self.self, from: $0) } ?? .init()
+    @MainActor private static var cachedData: Data?
+    @MainActor private static var cached = DroneUsageHistory()
+
+    @MainActor static func load(defaults: UserDefaults = .standard) -> DroneUsageHistory {
+        let data = defaults.data(forKey: defaultsKey)
+        if data != cachedData {
+            cachedData = data
+            cached = data.flatMap { try? JSONDecoder().decode(Self.self, from: $0) } ?? .init()
+        }
+        return cached
     }
 
-    static func record(droneID: UUID, project: String?, at date: Date = Date(), defaults: UserDefaults = .standard) {
+    @MainActor static func record(droneID: UUID, project: String?, at date: Date = Date(), defaults: UserDefaults = .standard) {
         var history = load(defaults: defaults)
         history.record(droneID: droneID, project: project, at: date)
         if let data = try? JSONEncoder().encode(history) { defaults.set(data, forKey: defaultsKey) }
@@ -59,13 +67,16 @@ struct DroneUsageHistory: Codable, Equatable {
     private static func latest(_ uses: [String: Date]) -> Date { uses.values.max() ?? .distantPast }
 }
 
-/// Prefer the least loaded Drone in the best available status group.
-/// Break ties by project, recent use, then the fleet's speed ranking.
+/// Prefer the least loaded Drone in the best available status group: fewest
+/// of this Mac's lanes, then fewest jobs. Break ties by project, recent use,
+/// then the fleet's speed ranking.
 struct DroneSmartCandidate: Equatable {
     var id: UUID
     var name: String
     var isConnected: Bool
     var status: DroneMachineStatus?
+    /// Project folders this Mac has in use on the Drone.
+    var lanes = 0
     var availableSlots: Int?
     var jobs = 0
     /// CPU percentage for the picker only. Smart routing uses job counts.
@@ -78,6 +89,7 @@ struct DroneSmartCandidate: Equatable {
     var maxSlots: Int?
     var assignments = 0
     var isHome = false
+    var unavailableReason: String?
 
     static func choose(from candidates: [DroneSmartCandidate]) -> DroneSmartCandidate? {
         candidates.filter { $0.isConnected && $0.status != .draining && ($0.availableSlots ?? 1) > 0 }.min { $0.precedes($1) }
@@ -85,6 +97,7 @@ struct DroneSmartCandidate: Equatable {
 
     private func precedes(_ other: DroneSmartCandidate) -> Bool {
         if isFree != other.isFree { return isFree }
+        if lanes != other.lanes { return lanes < other.lanes }
         if jobs != other.jobs { return jobs < other.jobs }
         if assignments != other.assignments { return assignments < other.assignments }
         if isHome != other.isHome { return isHome }
@@ -105,18 +118,34 @@ struct DroneSmartCandidate: Equatable {
 @MainActor
 extension DroneStore {
     func smartCandidate(
-        for workspace: Workspace?, usage: DroneUsageHistory = .load(), router: CommandRouter = .shared
+        for workspace: Workspace?, usage: DroneUsageHistory = .load(), router: CommandRouter = .shared, now: Date = Date()
     ) -> DroneSmartCandidate? {
-        DroneSmartCandidate.choose(from: smartCandidates(for: workspace, usage: usage, router: router))
+        DroneSmartCandidate.choose(from: smartCandidates(for: workspace, usage: usage, router: router, now: now))
     }
 
     func smartCandidates(
-        for workspace: Workspace?, usage: DroneUsageHistory = .load(), router: CommandRouter = .shared, chats: AgentChatRegistry = .shared
+        for workspace: Workspace?, usage: DroneUsageHistory = .load(), router: CommandRouter = .shared,
+        chats: AgentChatRegistry = .shared, now: Date = Date()
     ) -> [DroneSmartCandidate] {
         let project = workspace?.effectiveRootPath
         let keys = Set([workspace?.id.uuidString.lowercased(), project.map { ($0 as NSString).lastPathComponent },
                         project.map { DroneEnvironmentPolicy.workspaceUUID($0).uuidString.lowercased() }]
             .compactMap { $0 })
+        return candidates(project: project, keys: keys, usage: usage, router: router, chats: chats, now: now)
+    }
+
+    /// The Drone for a new lane: a worktree or project folder no Drone has yet.
+    func smartCandidate(
+        forRoot root: String, usage: DroneUsageHistory = .load(), router: CommandRouter = .shared,
+        now: Date = Date(), eligible: (UUID) -> Bool = { _ in true }
+    ) -> DroneSmartCandidate? {
+        DroneSmartCandidate.choose(from: candidates(project: root, keys: [(root as NSString).lastPathComponent], usage: usage,
+                                                    router: router, chats: .shared, now: now).filter { eligible($0.id) })
+    }
+
+    private func candidates(
+        project: String?, keys: Set<String>, usage: DroneUsageHistory, router: CommandRouter, chats: AgentChatRegistry, now: Date
+    ) -> [DroneSmartCandidate] {
         let hosts = Set(worktreeRecords.filter { keys.contains($0.key) }.map(\.value.droneHostname))
         let ranks = Dictionary(rankedFleetNodes().enumerated().map { ($0.element.droneId, $0.offset) },
                                uniquingKeysWith: { first, _ in first })
@@ -125,13 +154,14 @@ extension DroneStore {
                 id: record.id, name: record.name,
                 isConnected: states[record.id]?.isConnected == true,
                 status: machineStatuses[record.id],
+                lanes: router.lanes.held(on: record.id, now: now),
                 availableSlots: fleetSlotCapacity(on: record.id),
                 jobs: runningJobs(on: record.id, router: router, chats: chats),
                 cpu: fleetCPUPercent(on: record.id),
                 hasProject: hosts.contains(record.fleetHostname),
                 lastUsedForProject: usage.lastUsed(record.id, project: project),
                 lastUsed: usage.lastUsed(record.id),
-                fleetRank: ranks[record.id] ?? .max
+                fleetRank: ranks[record.id] ?? .max, unavailableReason: states[record.id]?.pickerNote
             )
         }
     }
@@ -173,6 +203,8 @@ extension Pane {
         guard let id = TerminalRunTargetStore.route(paneID: id)?.droneID else { return .local }
         return TerminalRunTargetStore.isSmart(paneID: self.id) ? .smart : .drone(id)
     }
+
+    var runTargetDroneID: UUID? { terminalDestination.droneID ?? TerminalRunTargetStore.route(paneID: id)?.droneID }
 
     var runTargetName: String? { terminalDestination.droneName ?? TerminalRunTargetStore.route(paneID: id)?.name }
 
@@ -257,21 +289,40 @@ enum DroneRunTargets {
             DroneUsageHistory.record(droneID: route.droneID, project: pane.workspace?.effectiveRootPath)
             Task { await prepareShell(of: pane, name: route.name) }
         }
-        guard pane.terminalDestination.kind == .drone else { return commit() }
-        Task { await TerminalCloseConfirmation.perform(panes: [pane], confirm: confirmLeaving, action: commit) }
+        let endsSession = pane.terminalDestination.kind == .drone
+        let previous = TerminalRunTargetStore.route(paneID: pane.id)
+        let changingDrone = previous?.droneID != route?.droneID
+        let hasRoutedWork = router.runningByPane[pane.id, default: 0] > 0 || previous.map {
+            DroneTransferCenter.shared.activeCount(droneID: $0.droneID, folder: pane.currentDirectory) > 0
+        } == true
+        guard endsSession || (changingDrone && hasRoutedWork) else { return commit() }
+        Task {
+            let verb = endsSession ? "End Drone Session" : "Switch Run Target"
+            if await TerminalCloseConfirmation.approved(panes: [pane], verb: verb) { commit() }
+        }
     }
 
     /// Where one command from a pane goes, decided when it starts.
-    static func decide(paneID: UUID, store: DroneStore = .shared, router: CommandRouter = .shared) -> CommandRouteDecision {
+    /// `root` is the Git folder the command runs in, if it is in one.
+    static func decide(
+        paneID: UUID, root: String? = nil, store: DroneStore = .shared, router: CommandRouter = .shared, now: Date = Date()
+    ) -> CommandRouteDecision {
         guard var route = TerminalRunTargetStore.route(paneID: paneID) else { return .local }
         let isSmart = TerminalRunTargetStore.isSmart(paneID: paneID)
         if isSmart, !store.canRun(on: route.droneID) || !store.supportsPipes(route.droneID) {
             let workspace = router.workspaceStore?.workspaces.first { $0.panes.contains(where: { $0.id == paneID }) }
-            guard let choice = DroneSmartCandidate.choose(from: store.smartCandidates(for: workspace, router: router).filter { store.supportsPipes($0.id) }) else {
+            guard let choice = store.smartCandidate(for: workspace, router: router, now: now) else {
                 return .here("No Drone is available, so commands run on this Mac for now.")
             }
             route = (choice.id, choice.name)
             apply(route, paneID: paneID, router: router)
+        }
+        if isSmart, let root {
+            let canUse = { (id: UUID) in store.canRun(on: id) && store.supportsPipes(id) }
+            route = router.lanes.drone(for: root, paneID: paneID, home: route, now: now, canUse: canUse) {
+                store.smartCandidate(forRoot: root, router: router, now: now, eligible: canUse).map { ($0.id, $0.name) }
+            }
+            router.assignLane(root, to: route.droneID, name: route.name, paneID: paneID)
         }
         guard store.canRun(on: route.droneID) else {
             return .refused("\(route.name) isn't available. Choose another Mac under Run on, or Local.")
@@ -299,6 +350,13 @@ enum DroneRunTargets {
         { [weak store] in await store?.pipeClient(for: id) }
     }
 
+    /// Other Drones Smart is using for a pane's worktrees right now.
+    static func laneDrones(paneID: UUID, router: CommandRouter = .shared, now: Date = Date()) -> Int {
+        guard TerminalRunTargetStore.isSmart(paneID: paneID) else { return 0 }
+        let home = TerminalRunTargetStore.route(paneID: paneID)?.droneID
+        return Set(router.lanes.lanes(ofPane: paneID, now: now).map(\.droneID).filter { $0 != home }).count
+    }
+
     static func apply(_ route: (droneID: UUID, name: String)?, paneID: UUID, router: CommandRouter = .shared) {
         TerminalRunTargetStore.setRoute(route, paneID: paneID)
         router.setDestination(route?.name, paneID: paneID)
@@ -321,21 +379,6 @@ enum DroneRunTargets {
         await PersistentTerminalSession.setEnvironment("PILOT_PANE", pane.id.uuidString.lowercased(), sessionName: session.persistentSessionName)
     }
 
-    private static func confirmLeaving(_ panes: [Pane]) async -> Bool {
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = "End Drone Session?"
-        alert.informativeText = "A command may still be running on \(panes.first?.terminalDestination.droneName ?? "this Drone"). "
-            + "Moving this terminal ends it, and any work in progress may be lost."
-        alert.addButton(withTitle: "Cancel")
-        alert.addButton(withTitle: "End Session")
-        alert.buttons[0].keyEquivalent = "\r"
-        alert.buttons[1].hasDestructiveAction = true
-        if let window = NSApp.keyWindow {
-            return await alert.beginSheetModal(for: window) == .alertSecondButtonReturn
-        }
-        return alert.runModal() == .alertSecondButtonReturn
-    }
 }
 
 // MARK: - Menu
@@ -346,9 +389,11 @@ final class DroneRunTargetButton: NSPopUpButton, NSPopoverDelegate {
     var selection: () -> TerminalRunTarget
     var onPick: (TerminalRunTarget) -> Void
     private let store: DroneStore
+    private let droneID: () -> UUID?
     private let droneName: () -> String?
     private let paneID: UUID?
     private let workspace: () -> Workspace?
+    private let laneDrones: () -> Int
     private var face: Face?
     /// A copy ends before it would show 100%.
     let percentage = RollingNumberView(digits: 2, suffix: "%", font: PilotTypography.font(size: 12, weight: .medium))
@@ -360,13 +405,17 @@ final class DroneRunTargetButton: NSPopUpButton, NSPopoverDelegate {
         store: DroneStore = .shared,
         workspace: @escaping () -> Workspace?,
         selection: @escaping () -> TerminalRunTarget,
+        droneID: @escaping () -> UUID? = { nil },
         droneName: @escaping () -> String? = { nil },
         paneID: UUID? = nil,
+        laneDrones: @escaping () -> Int = { 0 },
         onPick: @escaping (TerminalRunTarget) -> Void
     ) {
         self.store = store
+        self.laneDrones = laneDrones
         self.workspace = workspace
         self.selection = selection
+        self.droneID = droneID
         self.droneName = droneName
         self.paneID = paneID
         self.onPick = onPick
@@ -406,10 +455,19 @@ final class DroneRunTargetButton: NSPopUpButton, NSPopoverDelegate {
         return store.records.first { ids.contains($0.id) }?.name
     }
 
+    var activeTransfer: DroneTransferCenter.Entry? {
+        selection() == .local ? nil
+            : DroneTransferCenter.shared.entry(droneID: droneID(), folder: workspace()?.effectiveRootPath)
+    }
+
+    func cancelActiveTransfer() {
+        guard let entry = activeTransfer else { return }
+        DroneTransferCenter.shared.cancel(entry.id)
+    }
+
     @objc func refresh() {
         let (title, symbol) = presentation
-        let progress = selection() == .local ? nil
-            : DroneCopyStatus.shared.progress(drone: droneName(), folder: workspace()?.effectiveRootPath)
+        let progress = activeTransfer?.progress
         let font = PilotTypography.font(size: 12, weight: .medium)
         // Only the digits change during a copy; the title stays where it is.
         let next = Face(title: showsTitle ? title : "", symbol: symbol, isCopying: showsTitle && progress != nil, font: font)
@@ -473,7 +531,7 @@ final class DroneRunTargetButton: NSPopUpButton, NSPopoverDelegate {
     // MARK: Dropdown
 
     var list: DroneRunTargetList {
-        var list = DroneRunTargetList(store: store, workspace: workspace(), current: selection())
+        var list = DroneRunTargetList(store: store, workspace: workspace(), current: selection(), laneDrones: laneDrones())
         if let smartDetail, let section = list.sections.firstIndex(where: { $0.rows.first?.target == .smart }) {
             list.sections[section].rows[0].detail = smartDetail
         }
@@ -502,8 +560,10 @@ final class DroneRunTargetButton: NSPopUpButton, NSPopoverDelegate {
         if let popover { return popover.close() }
         let picker = DroneRunTargetPicker(
             content: { [weak self] in self?.list ?? DroneRunTargetList(sections: []) },
+            activeTransfer: { [weak self] in self?.activeTransfer },
             onPick: { [weak self] in self?.onPick($0) },
-            onAdd: { NSApp.sendAction(#selector(PilotAppDelegate.showDroneSettings(_:)), to: nil, from: nil) }
+            onAdd: { NSApp.sendAction(#selector(PilotAppDelegate.showDroneSettings(_:)), to: nil, from: nil) },
+            onCancelTransfer: { DroneTransferCenter.shared.cancel($0) }
         )
         let popover = Self.popover(showing: picker)
         popover.delegate = self

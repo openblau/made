@@ -29,6 +29,7 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Shared/DronePairing.swift" \
   "$APPLE_ROOT/Sources/Shared/PeerSyncAuthentication.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneGitBundleSync.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneBundleLZFSE.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneThroughputBenchmark.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneFleetScheduler.swift" \
   "$APPLE_ROOT/Sources/Shared/SecureChannel/CryptoCore.swift" \

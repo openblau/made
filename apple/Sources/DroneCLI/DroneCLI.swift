@@ -6,6 +6,7 @@ enum DroneCLIMain {
     static func main() {
         umask(0o077)
         var arguments = Array(CommandLine.arguments.dropFirst())
+        if (CommandLine.arguments[0] as NSString).lastPathComponent == "drone-open" { arguments.insert("open-url", at: 0) }
         let globals = arguments.prefix { ["--json", "--quiet", "-q"].contains($0) }
         if !globals.isEmpty, let command = arguments.dropFirst(globals.count).first {
             arguments = [command] + globals + arguments.dropFirst(globals.count + 1)
@@ -124,7 +125,9 @@ struct DroneCLI {
            drone grant <controller-uuid> <terminal,files,jobs,git,agent|all>
            drone revoke-grants <controller-uuid> <terminal,files,jobs,git,agent|all>
            drone grant-tools <controller-uuid> <workspace-uuid> <files,jobs,git,agent> <seconds:1-900|1-3600>
+           drone forward new|open|ls|close [--drone ID|LABEL] [--port PORT] [--local-port PORT]
            drone fleet <status|sync|run|jobs|capture|cancel|harvest> [--drone ID|LABEL|smart] [--workspace DIR] [--wait] [--json]
+           drone cp [-r] [--progress] [--drone ID|LABEL|smart] [--workspace KEY] <source> <destination>
            drone revoke <controller-uuid [--revoke-secrets] | --secrets>
 
     New workers use ~/Developer/Drone and let a paired Pilot use terminals, jobs, files,
@@ -147,7 +150,7 @@ struct DroneCLI {
 
     func run(arguments: [String]) throws {
         guard let command = arguments.first else { Swift.print(Self.usage); return }
-        let ownOutput = ["policy", "fleet", "api", "events", "run", "wait", "capture", "send", "send-key", "sessions", "describe", "label", "resolve", "resume-records"]
+        let ownOutput = ["policy", "fleet", "cp", "forward", "api", "events", "run", "wait", "capture", "send", "send-key", "sessions", "describe", "label", "resolve", "resume-records"]
         var args = Array(arguments.dropFirst())
         let beforeSeparator = args.prefix { $0 != "--" }
         if beforeSeparator.contains("--help") || beforeSeparator.contains("-h") {
@@ -190,16 +193,14 @@ struct DroneCLI {
         let launchd = DroneLaunchd(paths: paths)
         switch command {
         case "run": try runJob(tail, client: DroneControlClient(paths: paths))
-        case "wait":
-            if tail == ["--help"] { print("drone wait TARGET [--json] [-q]"); return }
-            let flags = ["--json", "--quiet", "-q"]
-            let targets = tail.filter { !flags.contains($0) }
-            guard targets.count == 1 else { throw DroneWorkerError.invalidArguments }
-            try waitJob(targets[0], json: tail.contains("--json"), quiet: tail.contains("-q") || tail.contains("--quiet"), client: DroneControlClient(paths: paths))
+        case "wait": try runWaitCommand(tail, paths: paths)
         case "capture", "send", "send-key": try runTerminalControl(command, arguments: tail, client: DroneControlClient(paths: paths))
         case "sessions", "describe", "label", "resolve", "resume-records":
             try runTargetCommand(command, arguments: tail, client: DroneControlClient(paths: paths))
+        case "open-url": try openBrowserURL(tail, paths: paths)
+        case "forward": try runForward(tail, paths: paths)
         case "fleet": try runFleet(tail, paths: paths)
+        case "cp": try runCopy(tail, paths: paths)
         case "start", "restart":
             guard tail == ["--no-restore"] else {
                 guard tail.isEmpty else { throw DroneWorkerError.invalidArguments }
@@ -1051,7 +1052,11 @@ struct DroneCLI {
                   lease.expiresAt > Date().timeIntervalSince1970 else { throw DroneWorkerError.invalidResponse }
             print(String(decoding: try DroneControlCodec.encode(lease), as: UTF8.self))
         case "controllers":
-            for controller in response.controllers ?? [] { print(controller.uuidString) }
+            if let transports = response.controllerTransports {
+                for connection in transports { print(connection.rendered) }
+            } else {
+                for controller in response.controllers ?? [] { print(controller.uuidString) }
+            }
         case "grant": print("granted")
         case "revoke-grants": print("grants revoked")
         case "revoke":
@@ -1384,6 +1389,7 @@ struct DroneStatusReport {
             lines.append("version=\(response.workerVersion)")
             lines.append("protocol=\(response.protocolVersion)")
             lines.append("pid=\(response.processIdentifier)")
+            lines.append(contentsOf: response.controllerTransports?.map(\.rendered) ?? [])
             if response.executionEnabled {
                 lines.append("listener=\(response.workerHealth?.listenerReady == true ? "ready" : "unavailable")")
                 if let port = response.listeningPort, port > 0 {

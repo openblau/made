@@ -1,30 +1,5 @@
 import Foundation
-
-/// How much of a project has reached a Drone.
-struct DroneCopyProgress: Equatable, Sendable {
-    var sent = 0
-    var total: Int
-    var started = ContinuousClock.now
-
-    /// 100 is left for the moment the files are in place.
-    var percent: Int { total > 0 ? min(99, sent * 100 / total) : 99 }
-
-    /// Bytes a second, once there is enough to go by.
-    func speed(at now: ContinuousClock.Instant = .now) -> Double? {
-        let seconds = (now - started) / .seconds(1)
-        return seconds >= 1 && sent > 0 ? Double(sent) / seconds : nil
-    }
-
-    func summary(at now: ContinuousClock.Instant = .now) -> String {
-        func size(_ bytes: Double) -> String { bytes >= 1e9 ? String(format: "%.1f GB", bytes / 1e9) : String(format: "%.0f MB", bytes / 1e6) }
-        var text = "\(percent)% of \(size(Double(total)))"
-        guard let speed = speed(at: now) else { return text }
-        text += ", \(size(speed))/s"
-        let left = Double(max(0, total - sent)) / speed
-        if left >= 90 { text += ", about \(Int((left / 60).rounded(.up))) min left" } else if left >= 1 { text += ", about \(Int(left.rounded(.up))) s left" }
-        return text
-    }
-}
+import os
 
 /// Sends a project's Git objects to its copy on a Drone.
 ///
@@ -107,15 +82,23 @@ struct DroneObjectTransfer: Sendable {
 
     private func send(_ batch: Batch, _ counter: Counter) async throws {
         for attempt in 0... {
-            var counted = 0
+            let counted = OSAllocatedUnfairLock(initialState: 0)
             do {
                 return try await sendOnce(batch) { bytes in
-                    let step = min(bytes, batch.bytes - counted)
-                    counted += step
+                    let step = counted.withLock { current -> Int in
+                        let delta = min(max(0, bytes), max(0, batch.bytes - current))
+                        current += delta
+                        return delta
+                    }
                     counter.add(step)
                 }
             } catch {
-                counter.add(-counted)
+                let rollback = counted.withLock { current -> Int in
+                    let value = current
+                    current = 0
+                    return value
+                }
+                counter.add(-rollback)
                 if error is CancellationError || Task.isCancelled || attempt + 1 >= Self.attempts || Self.isFinal(error) { throw error }
                 try await pause(attempt)
             }
@@ -130,25 +113,25 @@ struct DroneObjectTransfer: Sendable {
         }
     }
 
-    private func sendOnce(_ batch: Batch, sent: @escaping (Int) -> Void) async throws {
+    private func sendOnce(_ batch: Batch, sent: @escaping @Sendable (Int) -> Void) async throws {
         let pack = try GitPack(batch, root: root, environment: environment)
         defer { pack.stop() }
         let isLoose = batch.ids.count < Self.looseObjects && batch.bytes < Self.batchBytes / 4
-        let pipe = try await DronePipe.open(DroneProjectSync.Script.receive(folder: folder, isLoose: isLoose), endpoint: shell.endpoint)
-        nonisolated(unsafe) let sent = sent
+        let pipe = try await DronePipe.open(
+            DroneProjectSync.Script.receive(folder: folder, isLoose: isLoose),
+            onInputAccepted: sent,
+            endpoint: shell.endpoint
+        )
         try await pipe.finish(stallingAfter: Self.stallLimit) {
-            var counted: UInt64 = 0
-            func count() async {
-                let accepted = await pipe.acceptedInput
-                sent(Int(accepted - counted))
-                counted = accepted
-            }
             while let data = await pack.read(await pipe.pieceBytes) {
                 try await pipe.write(data)
-                await count()
             }
             guard await pack.succeeded() else { throw DroneProjectSync.Failure.git("Git couldn't read all of the project's files.") }
-            try await pipe.flush()
+            if await pipe.supportsHalfClose {
+                try await pipe.finishInput()
+            } else {
+                try await pipe.flush()
+            }
             var answer = Data()
             while let data = try await pipe.read() {
                 answer.append(data)

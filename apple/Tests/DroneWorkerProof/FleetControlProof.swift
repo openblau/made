@@ -95,5 +95,48 @@ extension DroneWorkerProof {
         guard let liveID = running.fields?["id"]?.text else { throw ProofError.failed("fleet async run omitted ID") }
         let canceled = try await invoke(["cancel", liveID, "--json"])
         guard canceled.fields?["status"]?.text == "cancelled" else { throw ProofError.failed("fleet cancel did not finalize job") }
+        try await exerciseCopyCLI(cli: cli, home: home)
+    }
+
+    private static func exerciseCopyCLI(cli: String, home: URL) async throws {
+        let localDir = home.appendingPathComponent("non-git-bundle", isDirectory: true)
+        let nestedDir = localDir.appendingPathComponent("sub", isDirectory: true)
+        try FileManager.default.createDirectory(at: nestedDir, withIntermediateDirectories: true)
+        let envSource = localDir.appendingPathComponent(".env")
+        try Data("DRONE_CP_TEST=ok\n".utf8).write(to: envSource)
+        try Data(repeating: 0x33, count: 64 * 1024).write(to: nestedDir.appendingPathComponent("blob.bin"))
+
+        // Single-file push with --progress (including gitignored .env).
+        let pushEnv = try await runCLI(cli, arguments: ["cp", "--progress", "--json", envSource.path, "Fixture:.env"], root: home)
+        guard pushEnv.status == 0 else {
+            throw ProofError.failed("drone cp push .env failed: \(String(decoding: pushEnv.output, as: UTF8.self).prefix(300))")
+        }
+        // Directory copy without -r must fail pre-flight.
+        let missingR = try await runCLI(cli, arguments: ["cp", localDir.path, "Fixture:copied-dir"], root: home)
+        guard missingR.status != 0 else { throw ProofError.failed("drone cp directory without -r succeeded") }
+
+        // Recursive directory push of a non-Git folder.
+        let pushDir = try await runCLI(cli, arguments: ["cp", "-r", "--json", localDir.path, "Fixture:copied-dir"], root: home)
+        guard pushDir.status == 0 else {
+            throw ProofError.failed("drone cp -r push failed: \(String(decoding: pushDir.output, as: UTF8.self).prefix(300))")
+        }
+
+        // Pre-flight conflict: pushing a directory onto existing regular file .env must fail.
+        let conflict = try await runCLI(cli, arguments: ["cp", "-r", localDir.path, "Fixture:.env"], root: home)
+        guard conflict.status != 0 else { throw ProofError.failed("drone cp -r onto regular file succeeded") }
+
+        // Pull back single file & recursive directory and verify byte-for-byte integrity.
+        let pulledEnv = home.appendingPathComponent("pulled.env")
+        let pullFile = try await runCLI(cli, arguments: ["cp", "--drone", "Fixture", ":.env", pulledEnv.path], root: home)
+        guard pullFile.status == 0, try Data(contentsOf: pulledEnv) == Data("DRONE_CP_TEST=ok\n".utf8) else {
+            throw ProofError.failed("drone cp pull .env failed or differed")
+        }
+        let pulledDir = home.appendingPathComponent("pulled-dir", isDirectory: true)
+        let pullRecursive = try await runCLI(cli, arguments: ["cp", "-r", "Fixture:copied-dir", pulledDir.path], root: home)
+        guard pullRecursive.status == 0,
+              try Data(contentsOf: pulledDir.appendingPathComponent("sub/blob.bin")) == Data(repeating: 0x33, count: 64 * 1024) else {
+            throw ProofError.failed("drone cp -r pull failed or differed")
+        }
+        print("drone cp proof passed: atomic .env push/pull, -r non-Git directory round trip, --progress, and pre-flight conflict checks.")
     }
 }

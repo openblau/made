@@ -1,0 +1,46 @@
+{
+  "bytesPerProvider" : {
+    "claude" : 3500340,
+    "codex" : 3380378,
+    "grok" : 3576986,
+    "kimi" : 2408448
+  },
+  "corpusByteCount" : 12866152,
+  "recordCount" : 65536,
+  "recordsPerProvider" : 16384,
+  "samples" : [
+    {
+      "cpuMilliseconds" : 1.3869999999999436,
+      "didCancel" : true,
+      "elapsedMilliseconds" : 0.31520845368504524,
+      "iteration" : 1
+    },
+    {
+      "cpuMilliseconds" : 0.9480000000000359,
+      "didCancel" : true,
+      "elapsedMilliseconds" : 0.21729152649641037,
+      "iteration" : 2
+    },
+    {
+      "cpuMilliseconds" : 0.8559999999999945,
+      "didCancel" : true,
+      "elapsedMilliseconds" : 0.18812506459653378,
+      "iteration" : 3
+    },
+    {
+      "cpuMilliseconds" : 0.8279999999999745,
+      "didCancel" : true,
+      "elapsedMilliseconds" : 0.21175015717744827,
+      "iteration" : 4
+    },
+    {
+      "cpuMilliseconds" : 0.6450000000000387,
+      "didCancel" : true,
+      "elapsedMilliseconds" : 0.19275001250207424,
+      "iteration" : 5
+    }
+  ],
+  "sourceRevision" : "2d147af0733fb4fd62c4f199504ca964d54494a9",
+  "version" : 1,
+  "workload" : "cancellation"
+}

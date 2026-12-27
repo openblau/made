@@ -64,7 +64,8 @@ TOOL
 cat > "$work/tools/xcrun" <<'TOOL'
 #!/bin/bash
 printf 'xcrun %s\n' "$*" >> "$CI_TEST_LOG"
-if [[ "$1 $2" == "simctl list" ]]; then cat "$CI_TEST_DEVICES"; fi
+if [[ "$1 $2 $3" == "simctl list runtimes" ]]; then cat "${CI_TEST_RUNTIMES:-/dev/null}"; fi
+if [[ "$1 $2 $3" == "simctl list devices" ]]; then cat "$CI_TEST_DEVICES"; fi
 if [[ "$1 $2" == "simctl create" ]]; then echo 22222222-2222-2222-2222-222222222222; fi
 TOOL
 cat > "$work/apple/bin/app-icon-tool.swift" <<'TOOL'
@@ -86,6 +87,14 @@ TOOL
 cat > "$work/apple/bin/benchmark-core.sh" <<'TOOL'
 #!/bin/bash
 printf 'benchmark-core %s\n' "$*" >> "$CI_TEST_LOG"
+TOOL
+cat > "$work/apple/bin/benchmark-notes-editing.sh" <<'TOOL'
+#!/bin/bash
+printf 'benchmark-notes-editing %s\n' "$*" >> "$CI_TEST_LOG"
+TOOL
+cat > "$work/apple/bin/benchmark-agentic-usage-baseline.sh" <<'TOOL'
+#!/bin/bash
+printf 'benchmark-agentic-usage-baseline %s\n' "$*" >> "$CI_TEST_LOG"
 TOOL
 cat > "$work/apple/bin/check-annexb-parity.sh" <<'TOOL'
 #!/bin/bash
@@ -300,6 +309,8 @@ expect_calls 1 '^icons validate$'
 expect_calls 1 '^brand-symbols --check$'
 expect_calls 1 '^benchmark-annexb --typecheck$'
 expect_calls 1 '^benchmark-core --typecheck$'
+expect_calls 1 '^benchmark-notes-editing --typecheck$'
+expect_calls 1 '^benchmark-agentic-usage-baseline --typecheck$'
 expect_calls 1 '^annexb-parity --typecheck$'
 expect_calls 1 '^android-stream-live --typecheck$'
 expect_calls 1 '^runner-model verify$'
@@ -412,6 +423,14 @@ reset_log
 BLAU_UNIT_SIMULATOR_NAME=ci-phone "$work/apple/bin/test.sh" unit-shared
 expect_calls 0 '^xcrun simctl'
 
+# Standard iOS runtimes (e.g. iOS-27-2) take precedence over specialized
+# hardware-variant runtimes (e.g. iOS-27-2-iPhone19-4) that sort later by key.
+printf '%s\n' '{"devices":{"com.apple.CoreSimulator.SimRuntime.iOS-27-2":[{"isAvailable":true,"name":"iPhone 18 Pro","udid":"std-phone","deviceTypeIdentifier":"type","state":"Shutdown"}],"com.apple.CoreSimulator.SimRuntime.iOS-27-2-iPhone19-4":[{"isAvailable":true,"name":"iPhone Duo","udid":"duo-phone","deviceTypeIdentifier":"type","state":"Shutdown"}]}}' > "$CI_TEST_DEVICES"
+reset_log
+env -u IOS_SIMULATOR_UDID "$work/apple/bin/test.sh" shared
+expect_calls 1 '-scheme SharedTests -destination platform=iOS Simulator,id=std-phone '
+expect_calls 0 'duo-phone'
+
 # A cold auto-selected simulator boots while Xcode builds and is released at
 # the end. A developer's already-running device stays booted.
 printf '%s\n' '{"devices":{"runtime":[{"isAvailable":true,"name":"iPad","udid":"tablet","deviceTypeIdentifier":"type","state":"Shutdown"}]}}' > "$CI_TEST_DEVICES"
@@ -424,6 +443,23 @@ reset_log
 env -u IPAD_SIMULATOR_UDID "$work/apple/bin/test.sh" unit-plotter
 expect_calls 0 '^xcrun simctl boot'
 expect_calls 0 '^xcrun simctl shutdown'
+
+# When a runner has no default family-named simulator, fall back to another
+# runner's deviceType match or an available iOS runtime's supported device type.
+export CI_TEST_RUNTIMES="$work/runtimes.json"
+printf '%s\n' '{"devices":{"runtime":[{"isAvailable":true,"name":"made-runner-1-unit-plotter","udid":"other","deviceTypeIdentifier":"com.apple.CoreSimulator.SimDeviceType.iPad-Pro","state":"Shutdown"}]}}' > "$CI_TEST_DEVICES"
+reset_log
+(env -u IPAD_SIMULATOR_UDID BLAU_UNIT_SIMULATOR_NAME=ci-pad "$work/apple/bin/test.sh" unit-plotter)
+expect_calls 1 '^xcrun simctl create ci-pad com\.apple\.CoreSimulator\.SimDeviceType\.iPad-Pro runtime$'
+expect_calls 1 '^xcrun simctl boot 22222222-2222-2222-2222-222222222222$'
+expect_calls 1 '^xcrun simctl shutdown 22222222-2222-2222-2222-222222222222$'
+printf '%s\n' '{"devices":{}}' > "$CI_TEST_DEVICES"
+printf '%s\n' '{"runtimes":[{"isAvailable":true,"platform":"iOS","identifier":"com.apple.CoreSimulator.SimRuntime.iOS-27-2","supportedDeviceTypes":[{"productFamily":"iPad","name":"iPad Air","identifier":"com.apple.CoreSimulator.SimDeviceType.iPad-Air"}]}]}' > "$CI_TEST_RUNTIMES"
+reset_log
+(env -u IPAD_SIMULATOR_UDID BLAU_UNIT_SIMULATOR_NAME=ci-pad "$work/apple/bin/test.sh" unit-plotter)
+expect_calls 1 '^xcrun simctl create ci-pad com\.apple\.CoreSimulator\.SimDeviceType\.iPad-Air com\.apple\.CoreSimulator\.SimRuntime\.iOS-27-2$'
+expect_calls 1 '^xcrun simctl boot 22222222-2222-2222-2222-222222222222$'
+expect_calls 1 '^xcrun simctl shutdown 22222222-2222-2222-2222-222222222222$'
 
 # A failed build-for-testing never falls through to test-without-building,
 # and a stale description from an earlier run is not left to be executed.
@@ -588,6 +624,40 @@ awk -F '\t' '
 ' "$failed_evidence/commands.tsv" || fail "failed benchmark command was not recorded"
 awk -F '\t' '$1 == "build" { exit $7 == 1 ? 0 : 1 }' "$failed_evidence/totals.tsv" ||
   fail "failed benchmark phase total was not recorded"
+
+# --disjoint separates build-ci.sh and test.sh DerivedData roots for apples-to-apples
+# baseline vs reuse comparisons on the same revision.
+reset_log
+disjoint_evidence="$work/disjoint-benchmark"
+(
+  cd "$work"
+  "$work/apple/bin/benchmark-ci.sh" --disjoint "$disjoint_evidence"
+)
+expect_calls 10 '^xcodebuild '
+expect_calls 0 ' -quiet '
+canonical_disjoint="$(cd "$disjoint_evidence" && pwd)"
+[[ "$(grep -cF -- "-derivedDataPath $canonical_disjoint/derived-data-build/" "$CI_TEST_LOG" || true)" == 4 ]] ||
+  fail "disjoint benchmark did not isolate build DerivedData: $(cat "$CI_TEST_LOG")"
+[[ "$(grep -cF -- "-derivedDataPath $canonical_disjoint/derived-data-test/" "$CI_TEST_LOG" || true)" == 6 ]] ||
+  fail "disjoint benchmark did not isolate test DerivedData: $(cat "$CI_TEST_LOG")"
+grep -Fq 'mode=disjoint' "$disjoint_evidence/environment.txt" ||
+  fail "disjoint benchmark did not record mode=disjoint"
+
+# --build-only isolates compile counts across all 4 app builds and all 4 test
+# bundles without executing UI/runtime suites.
+reset_log
+build_only_evidence="$work/build-only-benchmark"
+(
+  cd "$work"
+  "$work/apple/bin/benchmark-ci.sh" --disjoint --build-only "$build_only_evidence"
+)
+expect_calls 8 '^xcodebuild '
+expect_calls 0 ' test '
+expect_calls 0 ' test-without-building '
+grep -Fq 'build_only=1' "$build_only_evidence/environment.txt" ||
+  fail "build-only benchmark did not record build_only=1"
+awk -F '\t' '$1 == "test-build" && $3 == 0 { ok = 1 } END { exit !ok }' "$build_only_evidence/steps.tsv" ||
+  fail "build-only benchmark did not record test-build step"
 
 # The Apple Release ordering guard (issue #421): GitHub's latest release, which
 # the website and Pilot's Sparkle feed follow, must be the highest semantic

@@ -39,18 +39,19 @@ final class PilotFleetCoordinator {
         }
     }
 
+    private let forwards: DronePortForwards
     private let store: DroneStore
     private var jobs: [UUID: Job] = [:]
     private var finalized: [UUID] = []
     private var server: PilotFleetControlServer?
 
-    init(store: DroneStore) { self.store = store }
+    init(store: DroneStore) { self.store = store; forwards = store.portForwards }
 
     func start(directory: URL = DroneControlV2.pilotFleetDirectory) throws {
         guard server == nil else { return }
-        let listener = PilotFleetControlServer(directory: directory) { [weak self] method, fields in
+        let listener = PilotFleetControlServer(directory: directory) { [weak self] method, fields, emit in
             guard let self else { throw CancellationError() }
-            return try await handle(method, fields)
+            return try await handle(method, fields, emit: emit)
         }
         try listener.start()
         server = listener
@@ -65,7 +66,26 @@ final class PilotFleetCoordinator {
         }
     }
 
+    struct Activity: Sendable {
+        let id: UUID
+        let workspaceKey: String
+        let directory: URL
+        let title: String
+        let state: String
+        let droneID: UUID?
+        let harvestReady: Bool
+    }
+
+    var activity: [Activity] {
+        jobs.values.map { job in
+            Activity(id: job.id, workspaceKey: job.workspace, directory: job.repo,
+                     title: job.harness ?? job.argv.first ?? "Workspace sync",
+                     state: job.status, droneID: job.droneID, harvestReady: job.artifact.map { store.availableHarvests[$0.jobId] == $0 } ?? false)
+        }
+    }
+
     func stop() {
+        forwards.stop()
         server?.stop()
         server = nil
         store.onWorkAssigned = nil
@@ -77,9 +97,36 @@ final class PilotFleetCoordinator {
         }
     }
 
-    private func handle(_ method: String, _ fields: [String: DroneJSON]) async throws -> DroneJSON {
+    private func handle(
+        _ method: String, _ fields: [String: DroneJSON], emit: @escaping PilotFleetControlServer.ProgressEmitter
+    ) async throws -> DroneJSON {
         let target = try drone(fields["drone"]?.text)
         switch method {
+        case "fleet.copy":
+            return try await copy(fields: fields, target: target, emit: emit)
+        case "forward.ls": return .array(await forwards.list(host: target, orphanedOnly: fields["orphaned"] == .bool(true)))
+        case "forward.close":
+            if fields["orphaned"] == .bool(true) {
+                await forwards.closeOrphans(host: target)
+            } else if let id = fields["id"]?.text.flatMap(UUID.init(uuidString:)) {
+                try forwards.close(id, on: target)
+            } else { throw Self.failure("invalid_params", "Choose a forward ID or --orphaned") }
+            return .bool(true)
+        case "forward.new", "forward.open":
+            let ready = store.records.filter { store.terminalClient(for: $0.id) != nil }
+            guard let host = target ?? (ready.count == 1 ? ready.first?.id : nil),
+                  let selector = fields["session"]?.text,
+                  let session = UUID(uuidString: selector.hasPrefix("term:") || selector.hasPrefix("pipe:") ? String(selector.dropFirst(5)) : selector.hasPrefix("job:") ? String(selector.dropFirst(4)) : selector)
+            else { throw Self.failure("invalid_params", "Choose a session UUID and a connected Drone") }
+            func port(_ key: String) throws -> UInt16? {
+                guard let field = fields[key] else { return nil }
+                guard case .integer(let raw) = field, let value = UInt16(exactly: raw), value > 0 else { throw Self.failure("invalid_params", "Invalid TCP port") }
+                return value
+            }
+            let desired = try port("port")
+            let discovered = try await remote(host).listeningPorts(session: session)
+            guard let listener = discovered.first(where: { desired == nil || $0.port == desired }) else { throw Self.failure("not_found", "No matching listener in this session") }
+            return try await forwards.open(host: host, target: listener, local: port("local_port"), launchBrowser: method == "forward.open")
         case "fleet.status":
             let nodes = store.rankedFleetNodes().filter { target == nil || $0.droneId == target }
             return .array(try nodes.map { node in
@@ -263,10 +310,16 @@ final class PilotFleetCoordinator {
         }
     }
 
-    private func remote(_ id: UUID) throws -> DroneRemoteTerminalClient {
+    func remote(_ id: UUID) throws -> DroneRemoteTerminalClient {
         guard let remote = store.terminalClient(for: id) as? DroneRemoteTerminalClient else { throw Self.failure("disconnected", "Drone is disconnected") }
         return remote
     }
+
+    func fleetFailure(_ code: String, _ message: String) -> DroneControlErrorEnvelope {
+        Self.failure(code, message)
+    }
+
+    var fleetStore: DroneStore { store }
 
     private func drone(_ text: String?) throws -> UUID? {
         guard let text, text != "smart" else { return nil }

@@ -268,6 +268,7 @@ extension DroneEnvelope {
             guard requestID != nil else { throw DroneProtocolError.malformedMessage }
             switch body {
             case .empty: break
+            case .attached(let snapshot): try snapshot.validate()
             case .programStatus(let snapshot): try snapshot.validate()
             default: throw DroneProtocolError.malformedMessage
             }

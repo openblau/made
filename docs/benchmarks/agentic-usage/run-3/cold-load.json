@@ -1,0 +1,51 @@
+{
+  "bytesPerProvider" : {
+    "claude" : 3500340,
+    "codex" : 3380378,
+    "grok" : 3576986,
+    "kimi" : 2408448
+  },
+  "corpusByteCount" : 12866152,
+  "recordCount" : 65536,
+  "recordsPerProvider" : 16384,
+  "samples" : [
+    {
+      "cpuMilliseconds" : 40.985000000000014,
+      "elapsedMilliseconds" : 23.333749966695905,
+      "iteration" : 1,
+      "parsedByteCount" : 12866152,
+      "recordCount" : 65536
+    },
+    {
+      "cpuMilliseconds" : 40.40599999999995,
+      "elapsedMilliseconds" : 22.80737506225705,
+      "iteration" : 2,
+      "parsedByteCount" : 12866152,
+      "recordCount" : 65536
+    },
+    {
+      "cpuMilliseconds" : 43.35400000000004,
+      "elapsedMilliseconds" : 24.096416542306542,
+      "iteration" : 3,
+      "parsedByteCount" : 12866152,
+      "recordCount" : 65536
+    },
+    {
+      "cpuMilliseconds" : 42.182000000000016,
+      "elapsedMilliseconds" : 23.489250103011727,
+      "iteration" : 4,
+      "parsedByteCount" : 12866152,
+      "recordCount" : 65536
+    },
+    {
+      "cpuMilliseconds" : 40.51499999999987,
+      "elapsedMilliseconds" : 22.98116683959961,
+      "iteration" : 5,
+      "parsedByteCount" : 12866152,
+      "recordCount" : 65536
+    }
+  ],
+  "sourceRevision" : "2d147af0733fb4fd62c4f199504ca964d54494a9",
+  "version" : 1,
+  "workload" : "cold-load"
+}

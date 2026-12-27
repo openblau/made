@@ -1,0 +1,23 @@
+{
+  "architecture": "arm64",
+  "configuration": "Debug with -O and whole-module optimization; hosted XCTest",
+  "cpu": "Apple M3 Max",
+  "hardware_model": "Mac15,8",
+  "iterations_per_workload": 5,
+  "load_after": [
+    27.1416015625,
+    17.00341796875,
+    16.32373046875
+  ],
+  "load_before": [
+    15.51806640625,
+    16.67041015625,
+    16.21728515625
+  ],
+  "macos": "27.2.1",
+  "macos_build": "26B131",
+  "memory_bytes": 137438953472,
+  "source_revision": "2d147af0733fb4fd62c4f199504ca964d54494a9",
+  "test_exit_status": 0,
+  "xcode": "Xcode 27.2\nBuild version 27B52"
+}

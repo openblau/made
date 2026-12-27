@@ -236,6 +236,7 @@ struct DroneToolAttachBody: Codable, Equatable, Sendable {
 
 struct DroneToolCancelBody: Codable, Equatable, Sendable {
     let operationRequestID: UUID
+    var syncTransfer: Bool?
 }
 
 enum DroneToolCompletionStatus: String, Codable, Sendable {
@@ -333,11 +334,6 @@ enum DroneWireErrorCode {
     static let workerRestarted = "workerRestarted"
 }
 
-enum DroneBundleCompression: String, Codable, Equatable, Hashable, Sendable {
-    case none
-    case zstd
-}
-
 struct DroneToolSyncRequest: Codable, Equatable, Sendable {
     let workspaceId: String
     let bundle: Data
@@ -349,10 +345,13 @@ struct DroneToolSyncRequest: Codable, Equatable, Sendable {
     let totalChunks: Int
     let totalBytes: Int?
     let bundleSHA256: String?
+    var windowed: Bool?
+    var cleanPolicy: DroneWorkspaceCleanPolicy
 
     private enum CodingKeys: String, CodingKey {
         case workspaceId = "workspace_id"
-        case bundle
+        case cleanPolicy = "clean_policy"
+        case bundle, windowed
         case tip
         case baseRef = "base_ref"
         case compression
@@ -373,7 +372,7 @@ struct DroneToolSyncRequest: Codable, Equatable, Sendable {
         chunkIndex: Int = 0,
         totalChunks: Int = 1,
         totalBytes: Int? = nil,
-        bundleSHA256: String? = nil
+        bundleSHA256: String? = nil, windowed: Bool? = nil, cleanPolicy: DroneWorkspaceCleanPolicy = .preserveIgnored
     ) {
         self.workspaceId = workspaceId
         self.bundle = bundle
@@ -385,6 +384,8 @@ struct DroneToolSyncRequest: Codable, Equatable, Sendable {
         self.totalChunks = totalChunks
         self.totalBytes = totalBytes
         self.bundleSHA256 = bundleSHA256
+        self.windowed = windowed
+        self.cleanPolicy = cleanPolicy
     }
 
     init(from decoder: Decoder) throws {
@@ -398,6 +399,8 @@ struct DroneToolSyncRequest: Codable, Equatable, Sendable {
         chunkIndex = try container.decodeIfPresent(Int.self, forKey: .chunkIndex) ?? 0
         totalChunks = try container.decodeIfPresent(Int.self, forKey: .totalChunks) ?? 1
         totalBytes = try container.decodeIfPresent(Int.self, forKey: .totalBytes)
+        cleanPolicy = try container.decodeIfPresent(DroneWorkspaceCleanPolicy.self, forKey: .cleanPolicy) ?? .preserveIgnored
+        windowed = try container.decodeIfPresent(Bool.self, forKey: .windowed)
         bundleSHA256 = try container.decodeIfPresent(String.self, forKey: .bundleSHA256)
     }
 
@@ -408,41 +411,39 @@ struct DroneToolSyncRequest: Codable, Equatable, Sendable {
         maxChunkBytes: Int = DroneLimits.maxSyncChunkBytes,
         transferId: UUID? = nil
     ) throws -> [DroneToolSyncRequest] {
-        guard (1 ... DroneLimits.maxSyncChunkBytes).contains(maxChunkBytes) else {
-            throw DroneProtocolError.resourceLimit
-        }
-        try DroneToolValidation.validate(syncTransfer: self)
-        if bundle.count <= maxChunkBytes {
-            return [self]
-        }
-        let resolvedTransferId = transferId ?? self.transferId ?? UUID()
-        let count = (bundle.count + maxChunkBytes - 1) / maxChunkBytes
-        guard count <= DroneLimits.maxSyncChunks else {
-            throw DroneProtocolError.resourceLimit
-        }
-        var chunks: [DroneToolSyncRequest] = []
-        chunks.reserveCapacity(count)
-        let baseIndex = bundle.startIndex
-        for index in 0 ..< count {
-            let start = baseIndex + index * maxChunkBytes
-            let end = min(start + maxChunkBytes, bundle.endIndex)
-            chunks.append(DroneToolSyncRequest(
-                workspaceId: workspaceId,
-                bundle: Data(bundle[start ..< end]),
-                tip: tip,
-                baseRef: baseRef,
-                compression: compression,
-                transferId: resolvedTransferId,
-                chunkIndex: index,
-                totalChunks: count,
-                totalBytes: bundle.count,
-                bundleSHA256: bundleSHA256
-            ))
-        }
-        return chunks
+        try Array(DroneToolSyncChunks(self, chunkBytes: maxChunkBytes, transferID: transferId))
     }
 }
 
+/// Generates only the current wire chunk, including when the caller holds a disk-mapped git bundle.
+struct DroneToolSyncChunks: RandomAccessCollection, Sendable {
+    let startIndex = 0
+    let endIndex: Int
+    private let request: DroneToolSyncRequest
+    private let chunkBytes: Int
+    private let transferID: UUID?
+
+    init(_ request: DroneToolSyncRequest, chunkBytes: Int, transferID: UUID? = nil) throws {
+        guard (1...DroneLimits.maxSyncChunkBytes).contains(chunkBytes) else { throw DroneProtocolError.resourceLimit }
+        try DroneToolValidation.validate(syncTransfer: request)
+        self.request = request
+        self.chunkBytes = chunkBytes
+        endIndex = Swift.max(1, (request.bundle.count + chunkBytes - 1) / chunkBytes)
+        guard endIndex <= DroneLimits.maxSyncChunks else { throw DroneProtocolError.resourceLimit }
+        self.transferID = transferID ?? request.transferId ?? UUID()
+    }
+
+    subscript(index: Int) -> DroneToolSyncRequest {
+        precondition(indices.contains(index))
+        if endIndex == 1 { return request }
+        let start = request.bundle.startIndex + index * chunkBytes
+        let end = Swift.min(start + chunkBytes, request.bundle.endIndex)
+        return DroneToolSyncRequest(workspaceId: request.workspaceId, bundle: Data(request.bundle[start..<end]),
+                                    tip: request.tip, baseRef: request.baseRef, compression: request.compression,
+                                    transferId: transferID, chunkIndex: index, totalChunks: endIndex,
+                                    totalBytes: request.bundle.count, bundleSHA256: request.bundleSHA256, cleanPolicy: request.cleanPolicy)
+    }
+}
 struct DroneToolSyncChunkAck: Codable, Equatable, Sendable {
     let transferId: UUID
     let chunkIndex: Int
@@ -1173,6 +1174,7 @@ enum DroneToolValidation {
     }
 
     static func validate(harvestArtifact artifact: DroneHarvestArtifact) throws {
+        guard artifact.compression != .lzfse else { throw DroneProtocolError.malformedMessage }
         try validate(workspaceId: artifact.workspaceId)
         guard (1 ... 128).contains(artifact.jobId.utf8.count),
               !artifact.jobId.utf8.contains(0),
@@ -1246,10 +1248,13 @@ extension DroneProtocolCodec {
               shaBytes == nil || shaBytes?.count == 64
         else { return nil }
         var flags: UInt8 = body.compression == .zstd ? 1 : 0
+        if body.compression == .lzfse { flags |= (1 << 6) }
         if baseRefBytes != nil { flags |= (1 << 1) }
         if body.transferId != nil { flags |= (1 << 2) }
         if body.totalBytes != nil { flags |= (1 << 3) }
         if shaBytes != nil { flags |= (1 << 4) }
+        if body.cleanPolicy == .cleanAll { flags |= (1 << 7) }
+        if body.windowed == true { flags |= (1 << 5) }
 
         var out = Data(
             capacity: 4 + 16 + leaseBinaryBytes + 2 + keyBytes.count + 2 + workspaceBytes.count
@@ -1290,7 +1295,7 @@ extension DroneProtocolCodec {
     }
 
     static func decodeBinaryToolSync(_ data: Data, b2: UInt8, b3: UInt8) throws -> DroneEnvelope {
-        guard b3 == 0, (b2 & ~UInt8(0x1F)) == 0 else { throw DroneProtocolError.malformedMessage }
+        guard b3 == 0, (b2 & 0x41) != 0x41 else { throw DroneProtocolError.malformedMessage }
         let base = data.startIndex
         var cursor = base + 4 + 16 + leaseBinaryBytes
         guard data.endIndex >= cursor + 2 else { throw DroneProtocolError.malformedMessage }
@@ -1309,7 +1314,7 @@ extension DroneProtocolCodec {
         let totalChunks = Int(readBE32(data, at: cursor + 4))
         cursor += 8
 
-        let compression: DroneBundleCompression = (b2 & 1) == 1 ? .zstd : .none
+        let compression: DroneBundleCompression = (b2 & 0x40) != 0 ? .lzfse : (b2 & 1) != 0 ? .zstd : .none
         let baseRef: String? = (b2 & (1 << 1)) != 0
             ? try readLengthPrefixedUTF8(data, cursor: &cursor, maxLength: 256)
             : nil
@@ -1350,7 +1355,8 @@ extension DroneProtocolCodec {
                 chunkIndex: chunkIndex,
                 totalChunks: totalChunks,
                 totalBytes: totalBytes,
-                bundleSHA256: bundleSHA256
+                bundleSHA256: bundleSHA256, windowed: b2 & (1 << 5) != 0 ? true : nil,
+                cleanPolicy: b2 & (1 << 7) != 0 ? .cleanAll : .preserveIgnored
             ))
         )
     }
@@ -1478,5 +1484,14 @@ extension DroneMessageKind {
         case .toolRead, .toolEdit, .toolRun, .toolDiff, .toolCancel, .toolAttach, .toolSync: true
         default: false
         }
+    }
+}
+
+extension DroneProtocol {
+    static func isWorkerAdvertisedCapability(_ capability: String) -> Bool {
+        if capability == agentCapability { return true }
+        guard capability.hasPrefix(harnessCapabilityPrefix) else { return false }
+        let name = String(capability.dropFirst(harnessCapabilityPrefix.count))
+        return (try? DroneToolValidation.validate(harness: name)) != nil
     }
 }

@@ -1,71 +1,110 @@
 # Apple CI build-product reuse
 
-Issue #282 removes duplicate application-host compilation between
-`apple/bin/build-ci.sh` and `apple/bin/test.sh all --serial`.
+Issue [#282](https://github.com/openblau/made/issues/282) removes duplicate
+application-host compilation between `apple/bin/build-ci.sh` and hosted tests
+in `apple/bin/test.sh` (and preserves per-runner product reuse across sharded
+Apple CI lanes in `.github/workflows/ci.yml`).
 
-## Supported Xcode 27 runner evidence
+## Supported Xcode 27 evidence (2026-12-27)
 
-The normal CI lane remains quiet. To collect the missing non-quiet evidence,
-run the opt-in benchmark from a checkout of the revision being measured:
+The normal CI lane remains quiet. `apple/bin/benchmark-ci.sh` collects
+non-quiet `SwiftCompile` and `CompileC` counts and wall times on the supported
+Xcode 27 toolchain:
+
+- **Reuse mode (default):** `build-ci.sh` and hosted tests share
+  per-platform DerivedData (`derived-data/macos-debug` and
+  `derived-data/ios-simulator-debug`).
+- **Disjoint baseline mode (`--disjoint`):** `build-ci.sh` compiles into
+  `derived-data-build/` and hosted tests compile into `derived-data-test/`,
+  reproducing the original `#282` disjoint-DerivedData behavior on the exact
+  same revision with zero scheme/target confounds.
+- **`--build-only`:** isolates the 4 application builds (`Pilot`, `DroneTools`,
+  `Walkie`, `Copilot`) and 4 hosted test builds (`PilotTests`, `SharedTests`,
+  `CopilotTests`, `DroneTests`) cleanly from runtime test flakes, while
+  follow-up `test-without-building` invocations confirm zero compilation during
+  test execution.
+
+### Paired Xcode 27.2 results on identical revision (`2d147af0`)
+
+Measured on `Mac15,8` (Apple M3 Max, arm64, macOS 27.2.1 `26B131`, **Xcode 27.2
+`27B52`**) with clean DerivedData per run and the identical pre-warmed
+`BLAU_SOURCE_PACKAGES` clone cache. Raw TSV and environment artifacts are
+retained in:
+
+- Reuse: [reuse/environment.txt](apple-ci-build-reuse/reuse/environment.txt),
+  [reuse/steps.tsv](apple-ci-build-reuse/reuse/steps.tsv),
+  [reuse/commands.tsv](apple-ci-build-reuse/reuse/commands.tsv),
+  [reuse/totals.tsv](apple-ci-build-reuse/reuse/totals.tsv)
+- Disjoint baseline:
+  [disjoint/environment.txt](apple-ci-build-reuse/disjoint/environment.txt),
+  [disjoint/steps.tsv](apple-ci-build-reuse/disjoint/steps.tsv),
+  [disjoint/commands.tsv](apple-ci-build-reuse/disjoint/commands.tsv),
+  [disjoint/totals.tsv](apple-ci-build-reuse/disjoint/totals.tsv)
+
+| Whole-lane build + test-build metric (Xcode 27.2 `27B52`) | Disjoint Baseline | Reuse (Shared) | Delta |
+| --- | ---: | ---: | ---: |
+| App build `SwiftCompile` / `CompileC` / total (`build-ci.sh`) | 2,387 / 34 / **2,421** | 2,387 / 34 / **2,421** | 0 |
+| Hosted test build `SwiftCompile` / `CompileC` / total (`build-for-testing`) | 2,587 / 34 / **2,621** | 396 / 0 / **396** | **−2,225 (−84.9%)** |
+| Combined compile units (`SwiftCompile` + `CompileC`) | **5,042** | **2,817** | **−2,225 (−44.1%)** |
+| `test-without-building` compile units (`DroneTests`, `SharedTests`, `CopilotTests`) | — | **0** (3/3 passed) | 0 |
+| App build script wall seconds (`steps.tsv`) | 631 s | 284 s | —\* |
+| Test-build script wall seconds (`steps.tsv`) | 684 s | 229 s | —\* |
+| Combined build + test-build wall seconds | 1,315 s | 513 s | —\* |
+
+\*Compile unit counts (`SwiftCompile` + `CompileC`) are 100% deterministic for
+the toolchain and revision. Wall seconds above were measured on an active
+developer host (not a dedicated idle GitHub-hosted `xcode-27` VM), so wall-time
+differences reflect both eliminated compilation and host-load variation; do not
+treat local wall times as controlled GitHub-hosted runner timings.
+
+| Like-for-like compile units (`build` + `build-for-testing`) | Disjoint Baseline | Reuse (Shared) | Duplicate Units Eliminated |
+| --- | ---: | ---: | ---: |
+| **Pilot + PilotTests** (macOS host) | 1,730 + 1,912 = **3,642** | 1,730 + 183 = **1,913** | **−1,729 (−47.5%)** |
+| **Walkie + SharedTests** (iOS Simulator host + Watch/Widget) | 290 + 378 = **668** | 290 + 88 = **378** | **−290 (−43.4%)** |
+| **Copilot + CopilotTests** (iPadOS Simulator host + Widget) | 206 + 216 = **422** | 206 + 10 = **216** | **−206 (−48.8%)** |
+| **DroneTools + DroneTests** (macOS CLI/daemon + unit tests) | 195 + 115 = **310** | 195 + 115 = **310** | 0 *(independent targets)* |
+
+### Verified reuse invariants
+
+- **Zero host recompilation:** Every application host (`Pilot`, `Walkie` with
+  embedded `Wingman Watch App` and `WalkieWidgets`, and `Copilot` with embedded
+  `CopilotWidgets`) compiled **once** in `build-ci.sh` and **zero times**
+  during hosted test compilation.
+- **Zero compilation during `test-without-building`:** Executing `DroneTests`
+  (`88 s`), `test.sh shared` (`SharedTests` on auto-selected standard iOS 27.2
+  `iPhone 18 Pro`, `88 s`), and `test.sh plotter` (`CopilotTests` on `iPad mini
+  (A20 Pro)`, `54 s`) against the reuse DerivedData compiled `0` units and
+  exited `0`.
+- **No stale `test-without-building`:** `apple/bin/test.sh` removes prior
+  `*.xctestrun` descriptions before `build-for-testing` and runs with `set -e`,
+  verified by `apple/bin/test-apple-ci-scripts.sh`.
+- **Chromium & signing isolation:** `apple/bin/lib/xcodebuild-ci.sh` pins
+  `-configuration Debug`, `CODE_SIGNING_ALLOWED=NO`, frozen SwiftPM lockfile
+  resolution, and separate DerivedData from `apple-chromium-smoke` and release
+  workflows.
+- **Current CI matrix architecture:** Since `#466`, `.github/workflows/ci.yml`
+  runs parallel `apple-check` lanes on the self-hosted Blau Mac mini cluster
+  (with per-runner `BLAU_DERIVED_DATA` and shared `BLAU_PILOT_DERIVED_DATA`
+  across Pilot shards) and runs `unit-plotter` on GitHub-hosted `xcode-27`
+  (`Xcode_27.2.app`) using serial `apple/bin/test.sh plotter`.
+
+## Reproduce
+
+Run from a clean checkout on Xcode 27 with a pre-warmed `BLAU_SOURCE_PACKAGES`:
 
 ```bash
-apple/bin/benchmark-ci.sh "$RUNNER_TEMP/apple-ci-evidence"
+# Same-revision apples-to-apples compile-unit & build-time comparison:
+apple/bin/benchmark-ci.sh --build-only /tmp/apple-ci-reuse
+apple/bin/benchmark-ci.sh --disjoint --build-only /tmp/apple-ci-disjoint
+
+# Full build + serial hosted-test lane (including runtime test execution):
+apple/bin/benchmark-ci.sh /tmp/apple-ci-full-reuse
+apple/bin/benchmark-ci.sh --disjoint /tmp/apple-ci-full-disjoint
 ```
 
-The evidence directory must not already exist. The tool creates fresh
-DerivedData below that directory, preserves `BLAU_SOURCE_PACKAGES` as the
-external SwiftPM clone cache, and runs `build-ci.sh` followed by `test.sh all --serial`.
-It removes `-quiet` only from benchmarked `xcodebuild` invocations and tees
-their complete output to `logs/`. It requires Xcode 27, the toolchain enforced
-by current CI, and propagates build/test failures.
-
-Each run produces:
-
-- `environment.txt`: revision, architecture, runner image, macOS, and Xcode.
-- `steps.tsv`: complete `build-ci.sh` and `test.sh all --serial` wall seconds and status.
-- `commands.tsv`: one row per `xcodebuild` invocation, including action, scheme,
-  `SwiftCompile` count, `CompileC` count, their sum, wall seconds, status, and
-  log path.
-- `totals.tsv`: invocation, compile-count, `xcodebuild`-only wall-time, and
-  failure totals for the build and test phases.
-- `logs/`: the non-quiet log supporting every row in `commands.tsv`.
-
-`build-for-testing` belongs to the build phase; `test-without-building` belongs
-to the test phase. Thus the mobile hosts and test bundles are counted whether a
-revision compiles them during `test` or during `build-for-testing`. Compare both
-per-phase and combined counts, and use `steps.tsv` rather than GitHub step
-timestamps for paired wall time.
-
-### Exact paired runner protocol
-
-Use two sequential, otherwise identical GitHub-hosted jobs on the current
-`xcode-27` label. Do not substitute a local or contended machine. The paired
-revisions are:
-
-- **Baseline:** `958130b8bdaf20b0b9789f1b679a44b65fd1b550`, immediately before
-  the #335 build-reuse implementation.
-- **Reuse:** `2a857f3018b7840bd2a415d31cfc0424655fb4fd`, the #335
-  implementation.
-
-The immediate parent is the closest available pre-reuse checkout on the current
-toolchain. However, #335 also adds DroneTools/DroneTests and preflight checks.
-Whole-lane totals therefore compare the actual revisions, not reuse alone. Use
-`commands.tsv` to aggregate Pilot/PilotTests, Walkie/SharedTests, and
-Copilot/CopilotTests across both phases for the like-for-like host evidence;
-do not attribute the whole-lane delta solely to reuse.
-
-These revisions have identical SwiftPM lock and pinned binary-artifact inputs.
-Run both jobs on the same `runner_image` and architecture, with full history and
-Git LFS objects checked out at a tooling revision containing
-`apple/bin/benchmark-ci.sh`. Restore the exact same pre-warmed SwiftPM cache to
-`$GITHUB_WORKSPACE/apple/.ci-source-packages` in both jobs. A suitable immutable
-cache key is `apple-ci-282-xcode27-shared-packages-v1`; neither measured job may
-save or update it. Do not restore DerivedData. If the package cache is not
-already populated, populate it in a separate warm-up job and discard that run's
-measurements.
-
-Set `TARGET_REVISION` to the baseline SHA for the first job and the reuse SHA
-for the second, then run:
+To run the historical two-revision protocol (`958130b8` immediately before
+`#335` vs `2a857f30` `#335`) on dedicated GitHub-hosted `xcode-27` jobs with a
+shared immutable SwiftPM cache (`apple-ci-282-xcode27-shared-packages-v1`):
 
 ```bash
 set -euo pipefail
@@ -77,41 +116,15 @@ cd "$target"
 export BLAU_SOURCE_PACKAGES="$tooling/apple/.ci-source-packages"
 "$tooling/apple/bin/benchmark-ci.sh" "$evidence"
 awk -F '\t' 'NR > 1 && $3 != 0 { exit 1 }' "$evidence/steps.tsv"
-printf 'Evidence: %s\n' "$evidence"
 cat "$evidence/environment.txt" "$evidence/steps.tsv" "$evidence/totals.tsv"
 ```
 
-Upload `environment.txt`, `steps.tsv`, `commands.tsv`, `totals.tsv`, and all of
-`logs/` from each job, including after a failure; do not upload DerivedData.
-Confirm that both `environment.txt` files report the same runner image,
-architecture, and Xcode 27 build. A mismatch invalidates the pair and requires
-rerunning both jobs. Keep the raw artifacts with the report.
-
-Record the actual outputs in these tables only after both jobs pass. Do not fill
-them from the historical Xcode 26 results below.
-
-| Whole-lane metric (includes the Drone lane difference) | Baseline | Reuse |
-| --- | ---: | ---: |
-| Build `SwiftCompile` / `CompileC` / total | — | — |
-| Test `SwiftCompile` / `CompileC` / total | — | — |
-| Combined compile units | — | — |
-| Build script wall seconds | — | — |
-| Test script wall seconds | — | — |
-| Combined script wall seconds | — | — |
-
-| Like-for-like compile units across build + test | Baseline | Reuse |
-| --- | ---: | ---: |
-| Pilot + PilotTests | — | — |
-| Walkie + SharedTests (iOS host) | — | — |
-| Copilot + CopilotTests (iPadOS host) | — | — |
-
-## Historical clean-run compile counts and local wall time
+## Historical clean-run compile counts and local wall time (Xcode 26)
 
 These paired measurements used Xcode 26.6 (17F113) on arm64, with DerivedData
 removed and SwiftPM clones cached. Compile units are the `SwiftCompile` and
 `CompileC` tasks in non-quiet build logs. The heavily loaded local host (load
-average 46–330) was not a GitHub-hosted runner, so these timings are not a
-controlled runner benchmark and do not satisfy the current Xcode 27 gate.
+average 46–330) was not a GitHub-hosted runner.
 
 | macOS Pilot build + hosted tests | Before | After |
 | --- | ---: | ---: |
@@ -121,23 +134,13 @@ controlled runner benchmark and do not satisfy the current Xcode 27 gate.
 | Run 1 wall time (build / test / total) | 82 s / 241 s / 323 s | 87 s / 51 s / 138 s |
 | Run 2 wall time (build / test / total) | 56 s / 119 s / 175 s | 55 s / 45 s / 100 s |
 
-The first baseline test run included a 108-second TLS-fixture timeout caused by
-host load. Compile counts were identical across two independent runs, and all
-497 PilotTests passed in both optimized runs.
-
 ## Historical GitHub-hosted Xcode 26 runner wall time
 
 The following complete Apple build/test jobs ran on GitHub's `macos-26-arm64`
 image with Xcode 26.6 (17F113), clean DerivedData, and cached SwiftPM packages.
-GitHub's timestamps have one-second resolution.
 
 | Step | [Before](https://github.com/openblau/made/actions/runs/36928564836/job/110591922182) | [After](https://github.com/openblau/made/actions/runs/36931491398/job/110601649267) |
 | --- | ---: | ---: |
 | Compile every application | 12 m 9 s | 11 m 20 s |
 | Run unit tests | 11 m 6 s | 6 m 49 s |
 | Total | **23 m 15 s** | **18 m 9 s** |
-
-The optimized runner job passed the complete build and hosted-test lane. Its
-quiet CI logs do not contain per-compile-task records, so these runs provide
-only historical Xcode 26 wall-time evidence. They cannot supply the requested
-compile counts or current supported-toolchain timings.

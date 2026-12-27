@@ -31,6 +31,8 @@ struct RoutedCommand: Codable, Sendable {
         if let scratch, scratch.remote != folder { paths.append((scratch.remote, scratch.root)) }
         return paths
     }
+    /// Whether this command runs over persistent warm `exec.v1` rather than legacy `DronePipe`.
+    var isWarmExec: Bool
     /// Whether the Drone has the whole command. Until then nothing has run.
     var isSent = false
     var output = Checkpoint()
@@ -39,6 +41,47 @@ struct RoutedCommand: Codable, Sendable {
     /// The last keys sent. The Drone may or may not have taken them.
     var inputStart: UInt64 = 0
     var inputEnd: UInt64 = 0
+
+    init(
+        paneID: UUID, droneID: UUID, droneName: String,
+        root: String, folder: String, isTerminal: Bool,
+        pipeID: UUID, isWarmExec: Bool = false, scratch: DroneScratchpad? = nil, agentWorkspace: UUID? = nil
+    ) {
+        self.paneID = paneID
+        self.droneID = droneID
+        self.droneName = droneName
+        self.root = root
+        self.folder = folder
+        self.isTerminal = isTerminal
+        self.scratch = scratch
+        self.agentWorkspace = agentWorkspace
+        self.pipeID = pipeID
+        self.isWarmExec = isWarmExec
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case paneID, droneID, droneName, root, folder, isTerminal, pipeID, isWarmExec
+        case scratch, agentWorkspace, isSent, output, inputBase, inputStart, inputEnd
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        paneID = try c.decode(UUID.self, forKey: .paneID)
+        droneID = try c.decode(UUID.self, forKey: .droneID)
+        droneName = try c.decode(String.self, forKey: .droneName)
+        root = try c.decode(String.self, forKey: .root)
+        folder = try c.decode(String.self, forKey: .folder)
+        isTerminal = try c.decode(Bool.self, forKey: .isTerminal)
+        pipeID = try c.decode(UUID.self, forKey: .pipeID)
+        scratch = try c.decodeIfPresent(DroneScratchpad.self, forKey: .scratch)
+        agentWorkspace = try c.decodeIfPresent(UUID.self, forKey: .agentWorkspace)
+        isWarmExec = try c.decodeIfPresent(Bool.self, forKey: .isWarmExec) ?? false
+        isSent = try c.decodeIfPresent(Bool.self, forKey: .isSent) ?? false
+        output = try c.decodeIfPresent(Checkpoint.self, forKey: .output) ?? Checkpoint()
+        inputBase = try c.decodeIfPresent(UInt64.self, forKey: .inputBase) ?? 0
+        inputStart = try c.decodeIfPresent(UInt64.self, forKey: .inputStart) ?? 0
+        inputEnd = try c.decodeIfPresent(UInt64.self, forKey: .inputEnd) ?? 0
+    }
 }
 
 /// A `RoutedCommand` in `~/.pilot/commands`. The name tells a new shell in the
@@ -108,7 +151,67 @@ struct RoutedCommandPosition: Sendable {
     var confirmed: UInt64?
 }
 
-/// Passes one command's output and keys between its terminal and the Drone.
+/// Decodes framed (`'I'` input / `'W'` resize) or legacy raw bytes from `pilot-route`.
+struct RoutedClientStream {
+    enum Event: Sendable {
+        case input(Data)
+        case resize(DroneExecResizeBody)
+    }
+
+    private let client: DroneSocketBridge
+    private let framed: Bool
+    private var buffer: Data
+
+    init(client: DroneSocketBridge, framed: Bool, initial: Data) {
+        self.client = client
+        self.framed = framed
+        self.buffer = initial
+    }
+
+    mutating func next() async throws -> Event? {
+        if !framed {
+            if !buffer.isEmpty {
+                let data = buffer
+                buffer = Data()
+                return .input(data)
+            }
+            guard let more = await client.readInput() else { return nil }
+            return .input(more)
+        }
+        while true {
+            if buffer.count >= 5 {
+                let kind = buffer[buffer.startIndex]
+                let length = buffer.withUnsafeBytes { Int(UInt32(bigEndian: $0.loadUnaligned(fromByteOffset: 1, as: UInt32.self))) }
+                guard length <= RoutedCommandRelay.maximumFrameBytes else { throw RoutedCommandRelay.Failure.malformed }
+                if buffer.count >= 5 + length {
+                    let payload = Data(buffer.dropFirst(5).prefix(length))
+                    buffer = Data(buffer.dropFirst(5 + length))
+                    switch kind {
+                    case 73: // "I"
+                        if !payload.isEmpty { return .input(payload) }
+                    case 87: // "W"
+                        guard payload.count == 8 else { throw RoutedCommandRelay.Failure.malformed }
+                        let rows = payload.withUnsafeBytes { UInt16(bigEndian: $0.loadUnaligned(fromByteOffset: 0, as: UInt16.self)) }
+                        let cols = payload.withUnsafeBytes { UInt16(bigEndian: $0.loadUnaligned(fromByteOffset: 2, as: UInt16.self)) }
+                        let xpixel = payload.withUnsafeBytes { UInt16(bigEndian: $0.loadUnaligned(fromByteOffset: 4, as: UInt16.self)) }
+                        let ypixel = payload.withUnsafeBytes { UInt16(bigEndian: $0.loadUnaligned(fromByteOffset: 6, as: UInt16.self)) }
+                        guard rows > 0, cols > 0, rows <= DroneLimits.maxTerminalRows, cols <= DroneLimits.maxTerminalColumns else {
+                            continue
+                        }
+                        return .resize(DroneExecResizeBody(columns: cols, rows: rows, xpixel: xpixel, ypixel: ypixel))
+                    default:
+                        throw RoutedCommandRelay.Failure.malformed
+                    }
+                    continue
+                }
+            }
+            guard let more = await client.readInput() else { return nil }
+            buffer.append(more)
+        }
+    }
+}
+
+/// Passes one command's output and keys between its terminal and a legacy `DronePipe`.
 enum RoutedCommandRelay {
     enum Failure: Error { case malformed }
 
@@ -119,11 +222,12 @@ enum RoutedCommandRelay {
     /// Returns the command's `X` record, or nil when the program here went
     /// away first, which stops the command.
     static func run(
-        _ pipe: DronePipe, _ file: RoutedCommandFile, from position: RoutedCommandPosition, typed: Data, client: DroneTerminalBridge
+        _ pipe: DronePipe, _ file: RoutedCommandFile, from position: RoutedCommandPosition,
+        typed: Data, framed: Bool = false, client: DroneSocketBridge
     ) async throws -> Data? {
         let start = file.value
         let keys = Task {
-            try await passKeys(pipe, file, from: position, typed: typed, client: client)
+            try await passKeys(pipe, file, from: position, typed: typed, framed: framed, client: client)
             if !Task.isCancelled { await pipe.close() }
         }
         defer { keys.cancel() }
@@ -187,7 +291,8 @@ enum RoutedCommandRelay {
     /// Sends one piece at a time and confirms it, so a command that returns
     /// knows which keys to send again. Reading is also how its end is noticed.
     private static func passKeys(
-        _ pipe: DronePipe, _ file: RoutedCommandFile, from position: RoutedCommandPosition, typed: Data, client: DroneTerminalBridge
+        _ pipe: DronePipe, _ file: RoutedCommandFile, from position: RoutedCommandPosition,
+        typed: Data, framed: Bool, client: DroneSocketBridge
     ) async throws {
         let command = file.value
         var next = position.confirmed == command.inputEnd ? command.inputEnd : command.inputStart
@@ -196,12 +301,16 @@ enum RoutedCommandRelay {
         let doubtful = Int(command.inputEnd - next)
         var sizes = position.confirmed == nil ? Array(repeating: 1, count: doubtful) : doubtful > 0 ? [doubtful] : []
         await pipe.continueInput(at: command.inputBase + next)
-        var waiting = typed
+        var stream = RoutedClientStream(client: client, framed: framed, initial: typed)
+        var waiting = Data()
         while true {
             let wanted = sizes.first ?? 1
             while waiting.count < wanted {
-                guard let more = await client.readInput() else { return }
-                waiting.append(more)
+                guard let event = try await stream.next() else { return }
+                switch event {
+                case .input(let more): waiting.append(more)
+                case .resize: continue // Legacy DronePipe runner has no resize channel.
+                }
             }
             let piece = Data(waiting.prefix(sizes.first ?? DroneLimits.maxInputBytes))
             waiting = Data(waiting.dropFirst(piece.count))
@@ -216,11 +325,129 @@ enum RoutedCommandRelay {
         }
     }
 
-    static func send(_ kind: String, _ data: Data, to client: DroneTerminalBridge) async {
+    static func send(_ kind: String, _ data: Data, to client: DroneSocketBridge) async {
         _ = await client.writeAll(Data(kind.utf8) + length(data.count) + data)
     }
 
     static func length(_ count: Int) -> Data {
         withUnsafeBytes(of: UInt32(count).bigEndian) { Data($0) }
+    }
+}
+
+/// Passes one command's output, keystrokes, and `SIGWINCH` resizes over persistent `exec.v1`.
+enum RoutedWarmExecRelay {
+    enum Event: Sendable {
+        case output(DroneExecOutputBody)
+        case exited(DroneExecExitedBody)
+    }
+
+    struct Result: Sendable {
+        let exitCode: UInt8
+        let cwd: String?
+        let dirtyGeneration: UInt64?
+    }
+
+    static func run(
+        sessionID: DroneSessionID,
+        stream: AsyncStream<Event>,
+        remoteClient: any DronePipeClient,
+        file: RoutedCommandFile,
+        from position: RoutedCommandPosition,
+        typed: Data,
+        framed: Bool,
+        client: DroneSocketBridge
+    ) async throws -> Result? {
+        let start = file.value
+        let keys = Task {
+            try await passClientEvents(
+                sessionID: sessionID, remoteClient: remoteClient, file: file,
+                from: position, typed: typed, framed: framed, client: client
+            )
+            if !Task.isCancelled {
+                try? await remoteClient.cancelWarmExec(sessionID)
+            }
+        }
+        defer { keys.cancel() }
+
+        let back = [(from: start.folder, to: start.root)]
+        var rewriters: [DroneExecStream: PathRewriter] = [
+            .stdout: PathRewriter(back, held: start.output.held["O"]),
+            .stderr: PathRewriter(back, held: start.output.held["R"]),
+        ]
+        var shown = start.output.shown
+        var repeated = position.shown.map { $0 > shown ? $0 - shown : 0 } ?? 0
+        func pass(_ streamKind: DroneExecStream, _ text: Data) async {
+            shown += UInt64(text.count)
+            let known = min(repeated, UInt64(text.count))
+            repeated -= known
+            let new = Data(text.dropFirst(Int(known)))
+            if !new.isEmpty {
+                await RoutedCommandRelay.send(streamKind == .stdout ? "O" : "R", new, to: client)
+            }
+        }
+
+        var lastSequence = start.output.cursor.sequence
+        var sinceCheckpoint = 0
+        for await event in stream {
+            switch event {
+            case .output(let chunk):
+                guard chunk.sequence >= lastSequence else { continue }
+                lastSequence = chunk.sequence + 1
+                let rewritten = rewriters[chunk.stream]?.rewrite(chunk.data) ?? chunk.data
+                await pass(chunk.stream, rewritten)
+                sinceCheckpoint += chunk.data.count
+                if sinceCheckpoint >= 256 * 1_024 {
+                    sinceCheckpoint = 0
+                    let checkpoint = RoutedCommand.Checkpoint(
+                        cursor: DroneTerminalCursor(sequence: lastSequence, offset: 0),
+                        skip: 0,
+                        held: ["O": rewriters[.stdout]?.held ?? Data(), "R": rewriters[.stderr]?.held ?? Data()],
+                        shown: shown
+                    )
+                    file.update { $0.output = checkpoint }
+                }
+            case .exited(let exited):
+                for kind in [DroneExecStream.stdout, .stderr] {
+                    await pass(kind, rewriters[kind]?.rewrite(Data(), isLast: true) ?? Data())
+                }
+                let code = UInt8(clamping: max(0, min(exited.exitCode, 255)))
+                return Result(exitCode: code, cwd: exited.cwd, dirtyGeneration: exited.dirtyGeneration)
+            }
+        }
+        if client.isPeerGone { return nil }
+        throw DronePipe.Failure.closed
+    }
+
+    private static func passClientEvents(
+        sessionID: DroneSessionID,
+        remoteClient: any DronePipeClient,
+        file: RoutedCommandFile,
+        from position: RoutedCommandPosition,
+        typed: Data,
+        framed: Bool,
+        client: DroneSocketBridge
+    ) async throws {
+        let command = file.value
+        var next = position.confirmed == command.inputEnd ? command.inputEnd : command.inputStart
+        var stream = RoutedClientStream(client: client, framed: framed, initial: typed)
+        while let event = try await stream.next() {
+            switch event {
+            case .resize(let size):
+                guard command.isTerminal else { continue }
+                try? await remoteClient.resizeWarmExec(size, to: sessionID)
+            case .input(let data):
+                guard command.isTerminal, !data.isEmpty else { continue }
+                var rest = data[...]
+                while !rest.isEmpty {
+                    let piece = Data(rest.prefix(DroneLimits.maxInputBytes))
+                    rest = rest.dropFirst(piece.count)
+                    let from = next, to = next + UInt64(piece.count)
+                    file.update { $0.inputStart = from; $0.inputEnd = to }
+                    try await remoteClient.sendWarmExecInput(piece, at: from, isFinal: nil, to: sessionID)
+                    next = to
+                    await RoutedCommandRelay.send("A", withUnsafeBytes(of: to.bigEndian) { Data($0) }, to: client)
+                }
+            }
+        }
     }
 }

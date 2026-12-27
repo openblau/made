@@ -1,5 +1,20 @@
 import AppKit
 
+extension DroneConnectionState {
+    var pickerNote: String? {
+        switch self {
+        case .paused: "Paused"
+        case .connecting: "Connecting…"
+        case .unauthorized, .pairing: "Needs approval"
+        case .incompatible: "Incompatible"
+        case .offline(_, .some): "Reconnecting…"
+        case .busy: "Busy"
+        case .forgetting: "Forgetting…"
+        case .offline, .connected: nil
+        }
+    }
+}
+
 /// What the Run On list shows, apart from how it is drawn.
 struct DroneRunTargetList: Equatable {
     struct Row: Equatable {
@@ -40,18 +55,20 @@ struct DroneRunTargetList: Equatable {
 }
 
 extension DroneRunTargetList {
+    /// `laneDrones` counts the other Drones Smart is using for this terminal's worktrees.
     @MainActor
     init(
-        store: DroneStore, workspace: Workspace?, current: TerminalRunTarget,
+        store: DroneStore, workspace: Workspace?, current: TerminalRunTarget, laneDrones: Int = 0,
         chats: AgentChatRegistry = .shared, terminalJobs: Int = PersistentTerminalSession.workingAgentCount()
     ) {
         for record in store.records { store.refreshCPU(on: record.id) }
         self.init(candidates: store.smartCandidates(for: workspace, chats: chats),
-                  localJobs: terminalJobs + chats.workingCount(on: nil), current: current, localCPU: store.cpuSamples.localPercent())
+                  localJobs: terminalJobs + chats.workingCount(on: nil), current: current, localCPU: store.cpuSamples.localPercent(), laneDrones: laneDrones)
     }
 
-    init(candidates: [DroneSmartCandidate], localJobs: Int, current: TerminalRunTarget, localCPU: Int? = nil) {
+    init(candidates: [DroneSmartCandidate], localJobs: Int, current: TerminalRunTarget, localCPU: Int? = nil, laneDrones: Int = 0) {
         let smart = DroneSmartCandidate.choose(from: candidates)
+        let detail = smart.map { current == .smart && laneDrones > 0 ? "\($0.name) +\(laneDrones)" : $0.name }
         let drones = candidates.map { drone in
             let note: String? = switch drone.status {
             case .busy where drone.jobs == 0: "Busy"
@@ -60,7 +77,7 @@ extension DroneRunTargetList {
             default: nil
             }
             return Row(target: .drone(drone.id), title: drone.name,
-                       note: drone.isConnected ? note : nil, jobs: drone.isConnected ? drone.jobs : nil,
+                       note: drone.isConnected ? note : drone.unavailableReason, jobs: drone.isConnected ? drone.jobs : nil,
                        cpu: drone.isConnected ? drone.cpu : nil,
                        isCurrent: current == .drone(drone.id), isEnabled: drone.isConnected && drone.status != .draining)
         }
@@ -69,7 +86,7 @@ extension DroneRunTargetList {
                 Row(target: .local, title: "Local", jobs: localJobs, cpu: localCPU, isCurrent: current == .local),
             ]),
             Section(title: "Automatic", symbol: "sparkles", rows: [
-                Row(target: .smart, title: "Smart", detail: smart?.name, note: smart == nil ? "No Drone Available" : nil,
+                Row(target: .smart, title: "Smart", detail: detail, note: smart == nil ? "No Drone Available" : nil,
                     isCurrent: current == .smart, isEnabled: smart != nil),
             ]),
             Section(title: "Drones", symbol: "macmini", rows: drones.filter { $0.jobs != nil }),
@@ -82,8 +99,10 @@ extension DroneRunTargetList {
 @MainActor
 final class DroneRunTargetPicker: NSViewController, NSSearchFieldDelegate {
     private let content: () -> DroneRunTargetList
+    private let activeTransfer: () -> DroneTransferCenter.Entry?
     private let onPick: (TerminalRunTarget) -> Void
     private let onAdd: () -> Void
+    private let onCancelTransfer: (DroneTransferCenter.ID) -> Void
     var onDismiss: () -> Void = {}
 
     let field = NSSearchField()
@@ -95,12 +114,18 @@ final class DroneRunTargetPicker: NSViewController, NSSearchFieldDelegate {
     private let line = NSBox()
     private(set) var rowViews: [DroneRunTargetRowView] = []
     private(set) var headings: [NSView] = []
+    private(set) lazy var cancelTransferRow = DroneRunTargetRowView(title: "Cancel Transfer", symbol: "xmark.circle") { [weak self] in
+        guard let self, let entry = self.activeTransfer() else { return }
+        self.onDismiss()
+        self.onCancelTransfer(entry.id)
+    }
     private(set) lazy var addRow = DroneRunTargetRowView(title: "Add a Drone…", symbol: "plus.circle") { [weak self] in
         self?.onDismiss()
         self?.onAdd()
     }
     private var shown: DroneRunTargetList?
-    private var updates: Task<Void, Never>?
+    private var showingCancelTransfer = false
+    private let observation = NativeSettingsObservation()
 
     private let scale = CGFloat(PilotUIZoomController.shared.factor)
     private var width: CGFloat { 280 * scale }
@@ -110,10 +135,18 @@ final class DroneRunTargetPicker: NSViewController, NSSearchFieldDelegate {
     private static let gap: CGFloat = 10
     private static let maximumListHeight: CGFloat = 440
 
-    init(content: @escaping () -> DroneRunTargetList, onPick: @escaping (TerminalRunTarget) -> Void, onAdd: @escaping () -> Void) {
+    init(
+        content: @escaping () -> DroneRunTargetList,
+        activeTransfer: @escaping () -> DroneTransferCenter.Entry? = { nil },
+        onPick: @escaping (TerminalRunTarget) -> Void,
+        onAdd: @escaping () -> Void,
+        onCancelTransfer: @escaping (DroneTransferCenter.ID) -> Void = { DroneTransferCenter.shared.cancel($0) }
+    ) {
         self.content = content
+        self.activeTransfer = activeTransfer
         self.onPick = onPick
         self.onAdd = onAdd
+        self.onCancelTransfer = onCancelTransfer
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -161,39 +194,41 @@ final class DroneRunTargetPicker: NSViewController, NSSearchFieldDelegate {
         empty.textColor = .secondaryLabelColor
         empty.alignment = .center
         line.boxType = .separator
+        cancelTransferRow.onHover = { [weak self] in self?.highlight($0) }
+        cancelTransferRow.setAccessibilityIdentifier("run-target.cancel-transfer")
+        cancelTransferRow.isHidden = true
         addRow.onHover = { [weak self] in self?.highlight($0) }
         addRow.setAccessibilityIdentifier("run-target.add")
-        for item in [fieldFrame, filterIcon, field, scroll, empty, line, addRow] { view.addSubview(item) }
+        for item in [fieldFrame, filterIcon, field, scroll, empty, line, cancelTransferRow, addRow] { view.addSubview(item) }
         refresh()
     }
 
     override func viewDidAppear() {
         super.viewDidAppear()
         view.window?.makeFirstResponder(field)
-        // Job counts change while the list is open.
-        updates = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
-                guard !Task.isCancelled else { return }
-                self?.refresh()
-            }
-        }
+        observation.start { [weak self] in self?.refresh() }
     }
 
     override func viewWillDisappear() {
         super.viewWillDisappear()
-        updates?.cancel()
-        updates = nil
+        observation.stop()
     }
 
     // MARK: Content
 
     func refresh() {
+        let transfer = activeTransfer()
+        let wantsCancel = transfer != nil
+        cancelTransferRow.toolTip = transfer.map { "Cancel active transfer (\($0.progress.summary()))" }
+        cancelTransferRow.setAccessibilityLabel(transfer.map { "Cancel Transfer, \($0.progress.summary())" } ?? "Cancel Transfer")
         let next = content().filtered(by: field.stringValue)
-        guard next != shown else { return }
+        guard next != shown || wantsCancel != showingCancelTransfer else { return }
         let isSameList = shown?.sections.map(\.title) == next.sections.map(\.title) && shown?.rows.map(\.target) == next.rows.map(\.target)
+        let cancelChanged = wantsCancel != showingCancelTransfer
+        showingCancelTransfer = wantsCancel
+        cancelTransferRow.isHidden = !wantsCancel
         shown = next
-        if isSameList {
+        if isSameList && !cancelChanged {
             for (view, row) in zip(rowViews, next.rows) { view.show(row) }
             return
         }
@@ -245,7 +280,14 @@ final class DroneRunTargetPicker: NSViewController, NSSearchFieldDelegate {
         document.frame = NSRect(x: 0, y: 0, width: width, height: listHeight)
         empty.frame = NSRect(x: inset, y: top + 6 * scale, width: inner, height: rowHeight - 6 * scale)
         line.frame = NSRect(x: inset + 10, y: scroll.frame.maxY + Self.gap, width: inner - 20, height: 1)
-        addRow.frame = NSRect(x: inset, y: line.frame.maxY + Self.gap - 2, width: inner, height: rowHeight)
+        var footerY = line.frame.maxY + Self.gap - 2
+        if showingCancelTransfer {
+            cancelTransferRow.frame = NSRect(x: inset, y: footerY, width: inner, height: rowHeight)
+            footerY = cancelTransferRow.frame.maxY
+        } else {
+            cancelTransferRow.frame = .zero
+        }
+        addRow.frame = NSRect(x: inset, y: footerY, width: inner, height: rowHeight)
         let size = NSSize(width: width, height: addRow.frame.maxY + inset)
         view.frame.size = size
         preferredContentSize = size
@@ -253,10 +295,16 @@ final class DroneRunTargetPicker: NSViewController, NSSearchFieldDelegate {
 
     // MARK: Pointer and keyboard
 
-    private var choices: [DroneRunTargetRowView] { rowViews.filter(\.isEnabled) + [addRow] }
+    private var footerChoices: [DroneRunTargetRowView] {
+        showingCancelTransfer ? [cancelTransferRow, addRow] : [addRow]
+    }
+
+    private var choices: [DroneRunTargetRowView] { rowViews.filter(\.isEnabled) + footerChoices }
 
     private func highlight(_ row: DroneRunTargetRowView?) {
-        for view in rowViews + [addRow] where view.isHighlighted != (view === row) { view.isHighlighted = view === row }
+        for view in rowViews + [cancelTransferRow, addRow] where view.isHighlighted != (view === row) {
+            view.isHighlighted = view === row
+        }
     }
 
     private func moveHighlight(by step: Int) {
@@ -264,7 +312,7 @@ final class DroneRunTargetPicker: NSViewController, NSSearchFieldDelegate {
         let index = choices.firstIndex { $0.isHighlighted }.map { ($0 + step + choices.count) % choices.count }
         let row = choices[index ?? (step > 0 ? 0 : choices.count - 1)]
         highlight(row)
-        if row !== addRow { document.scrollToVisible(row.frame.insetBy(dx: 0, dy: -rowHeight)) }
+        if row !== addRow && row !== cancelTransferRow { document.scrollToVisible(row.frame.insetBy(dx: 0, dy: -rowHeight)) }
         NSAccessibility.post(element: row, notification: .focusedUIElementChanged)
     }
 

@@ -1,0 +1,192 @@
+{
+  "bytesPerProvider" : {
+    "claude" : 3500340,
+    "codex" : 6729696,
+    "grok" : 3576986,
+    "kimi" : 2408448
+  },
+  "corpusByteCount" : 16215470,
+  "incrementalAPI" : false,
+  "label" : "baseline-4f9997c-run-1",
+  "recordCount" : 65536,
+  "recordsPerProvider" : 16384,
+  "sourceRoot" : "\/private\/tmp\/made-baseline-4f9997c\/apple",
+  "workloads" : [
+    {
+      "medianCpuMs" : 674.9599999999999,
+      "medianWallMs" : 259.1890001203865,
+      "p95CpuMs" : 760.7870000000003,
+      "p95WallMs" : 269.61566670797765,
+      "samples" : [
+        {
+          "cpuMilliseconds" : 674.9599999999999,
+          "elapsedMilliseconds" : 264.11904161795974,
+          "iteration" : 1,
+          "parsedByteCount" : 16215470,
+          "recordCount" : 65536
+        },
+        {
+          "cpuMilliseconds" : 702.2879999999998,
+          "elapsedMilliseconds" : 252.83383345231414,
+          "iteration" : 2,
+          "parsedByteCount" : 16215470,
+          "recordCount" : 65536
+        },
+        {
+          "cpuMilliseconds" : 671.3250000000003,
+          "elapsedMilliseconds" : 259.1890001203865,
+          "iteration" : 3,
+          "parsedByteCount" : 16215470,
+          "recordCount" : 65536
+        },
+        {
+          "cpuMilliseconds" : 760.7870000000003,
+          "elapsedMilliseconds" : 269.61566670797765,
+          "iteration" : 4,
+          "parsedByteCount" : 16215470,
+          "recordCount" : 65536
+        },
+        {
+          "cpuMilliseconds" : 668.5430000000001,
+          "elapsedMilliseconds" : 245.9692917764187,
+          "iteration" : 5,
+          "parsedByteCount" : 16215470,
+          "recordCount" : 65536
+        }
+      ],
+      "workload" : "cold-load"
+    },
+    {
+      "medianCpuMs" : 11.375999999999294,
+      "medianWallMs" : 11.390625033527613,
+      "p95CpuMs" : 11.550000000000182,
+      "p95WallMs" : 11.557833524420857,
+      "samples" : [
+        {
+          "cpuMilliseconds" : 11.375999999999294,
+          "elapsedMilliseconds" : 11.390625033527613,
+          "iteration" : 1,
+          "parsedByteCount" : 0,
+          "recordCount" : 65536
+        },
+        {
+          "cpuMilliseconds" : 11.332000000000335,
+          "elapsedMilliseconds" : 11.326541658490896,
+          "iteration" : 2,
+          "parsedByteCount" : 0,
+          "recordCount" : 65536
+        },
+        {
+          "cpuMilliseconds" : 11.225999999999658,
+          "elapsedMilliseconds" : 11.230791686102748,
+          "iteration" : 3,
+          "parsedByteCount" : 0,
+          "recordCount" : 65536
+        },
+        {
+          "cpuMilliseconds" : 11.550000000000182,
+          "elapsedMilliseconds" : 11.557833524420857,
+          "iteration" : 4,
+          "parsedByteCount" : 0,
+          "recordCount" : 65536
+        },
+        {
+          "cpuMilliseconds" : 11.417000000000371,
+          "elapsedMilliseconds" : 11.409416794776917,
+          "iteration" : 5,
+          "parsedByteCount" : 0,
+          "recordCount" : 65536
+        }
+      ],
+      "workload" : "unchanged-refresh"
+    },
+    {
+      "medianCpuMs" : 89.52600000000075,
+      "medianWallMs" : 90.17441654577851,
+      "p95CpuMs" : 103.02400000000125,
+      "p95WallMs" : 103.24870841577649,
+      "samples" : [
+        {
+          "cpuMilliseconds" : 93.0019999999995,
+          "elapsedMilliseconds" : 94.75112496875226,
+          "iteration" : 1,
+          "parsedByteCount" : 2408595,
+          "recordCount" : 65537
+        },
+        {
+          "cpuMilliseconds" : 103.02400000000125,
+          "elapsedMilliseconds" : 103.24870841577649,
+          "iteration" : 2,
+          "parsedByteCount" : 2408742,
+          "recordCount" : 65538
+        },
+        {
+          "cpuMilliseconds" : 89.52600000000075,
+          "elapsedMilliseconds" : 90.17441654577851,
+          "iteration" : 3,
+          "parsedByteCount" : 2408889,
+          "recordCount" : 65539
+        },
+        {
+          "cpuMilliseconds" : 86.97699999999986,
+          "elapsedMilliseconds" : 87.12741662748158,
+          "iteration" : 4,
+          "parsedByteCount" : 2409036,
+          "recordCount" : 65540
+        },
+        {
+          "cpuMilliseconds" : 81.44999999999982,
+          "elapsedMilliseconds" : 81.569500034675,
+          "iteration" : 5,
+          "parsedByteCount" : 2409183,
+          "recordCount" : 65541
+        }
+      ],
+      "workload" : "small-append"
+    },
+    {
+      "medianCpuMs" : 648.4330000000009,
+      "medianWallMs" : 228.1039583031088,
+      "p95CpuMs" : 731.5190000000002,
+      "p95WallMs" : 266.4782083593309,
+      "samples" : [
+        {
+          "cpuMilliseconds" : 711.1939999999995,
+          "didCancel" : true,
+          "elapsedMilliseconds" : 266.4782083593309,
+          "iteration" : 1,
+          "recordCount" : 65536
+        },
+        {
+          "cpuMilliseconds" : 648.4330000000009,
+          "didCancel" : true,
+          "elapsedMilliseconds" : 228.1039583031088,
+          "iteration" : 2,
+          "recordCount" : 65536
+        },
+        {
+          "cpuMilliseconds" : 626.3989999999994,
+          "didCancel" : true,
+          "elapsedMilliseconds" : 222.98241662792861,
+          "iteration" : 3,
+          "recordCount" : 65536
+        },
+        {
+          "cpuMilliseconds" : 731.5190000000002,
+          "didCancel" : true,
+          "elapsedMilliseconds" : 249.75587497465312,
+          "iteration" : 4,
+          "recordCount" : 65536
+        },
+        {
+          "cpuMilliseconds" : 639.6449999999986,
+          "didCancel" : true,
+          "elapsedMilliseconds" : 225.43491679243743,
+          "iteration" : 5,
+          "recordCount" : 65536
+        }
+      ],
+      "workload" : "cancellation"
+    }
+  ]
+}

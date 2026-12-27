@@ -121,7 +121,7 @@ contain keys or payloads.
 ## Version and capability negotiation
 
 The Noise initiator payload is a `DroneHello` containing at most eight
-`UInt16` versions and 32 capability strings (each at most 64 UTF-8 bytes). The
+`UInt16` versions and 64 capability strings (each at most 64 UTF-8 bytes). The
 worker selects the highest mutually supported version and returns it with the
 intersection of capabilities. No common version fails the handshake. Unknown
 capabilities are ignored; unknown message kinds or an unsupported envelope
@@ -129,9 +129,12 @@ version fail validation and close the connection after an authenticated
 protocol error when one can be sent.
 
 Version 1 is the only version defined here. `DroneProtocol.supportedCapabilities`
-advertises `terminal.v1`, `tools.v1`, `binary.v1`, `fleet.v1`, `leases.v1`, `pipe.v1`, and `pipe.v2`. When both
+advertises `terminal.v1`, `terminal.v2`, `tools.v1`, `tools.v2`, `binary.v1`,
+`binary.v2`, `fleet.v1`, `leases.v1`, `events.v1`, `ports.v1`, `portForward.v1`,
+`mux.v1`, `flow.v1`, `pipe.v1`, `pipe.v2`, `pipe.v3`, `toolSync.clean.v1`,
+`transfer.v1`, and `exec.v1`. When both
 peers negotiate `binary.v1`, binary-heavy envelopes (`output`, `input`,
-`toolOutput`, `toolReadResult`, `toolEdit`, `toolSync`, and `benchmarkProbe`)
+`toolOutput`, `toolReadResult`, `toolEdit`, `toolSync`, `benchmarkProbe`, `transferChunk`, `execOutput`, and `execInput`)
 use compact binary framing prefixed with magic byte `0x01`, while smaller
 control envelopes stay canonical JSON. New optional capabilities and new
 message kinds require a negotiated capability; changing the meaning or retry
@@ -191,6 +194,17 @@ Swift schema is `DroneEnvelope`; the required shape is:
 | `requestToolLease` | `workspaceID`, `permissions` (`files`, `jobs`, `git`, `agent`, or `["all"]` excluding `agent`), optional `lifetimeSeconds`, optional `replaceLeaseID` | request ID; requires negotiated `leases.v1`; must not carry an input `lease` |
 | `toolLeaseGranted` | worker-minted `DroneToolLease` (`expiresAt`), canonical granted `permissions`, and relative `ttlSeconds` | request ID; worker-owned issuance response |
 | `revokeLease` / `leaseRevoked` | optional `leaseID` or `workspaceID` (or empty for all caller leases) / empty body | request ID; revokes caller-owned tool leases and cancels dependent active operations |
+| `execStart` / `execStarted` | working directory, optional `copyFolder`, allowlisted shell (`/bin/zsh`, `/bin/bash`, `/bin/sh`), bounded command, `tty`, `(columns, rows, xpixel, ypixel)`, allowlisted environment, `captureCWD` / resolved working directory and optional `copyRoot` | request ID; requires negotiated `exec.v1`, `.terminal` grant, and non-draining state |
+| `execAttach` / `ack` | `afterSequence`, optional `inputOffset` | request ID + session ID; replays retained `execOutput` chunks after reconnect |
+| `execInput` / `ack` | bounded stdin bytes (`<= 64 KiB`), optional `offset`, optional `isFinal` | request ID + session ID; binary-framed under `binary.v1` |
+| `execResize` / `ack` | `columns`, `rows`, `xpixel`, `ypixel` | request ID + session ID; updates remote PTY `TIOCSWINSZ` |
+| `execOutput` | `sequence`, `stream` (`stdout`/`stderr`), bounded bytes (`<= 64 KiB`) | session stream; no request ID; binary-framed under `binary.v1` |
+| `execExited` | `exitCode`, optional `signal`, optional `cwd`, optional `dirtyGeneration` | session stream; emitted after draining stdout, stderr, and CWD pipe |
+| `execCancel` / `execClose` | empty body / `ack` | request ID + session ID; signals and reaps process group or releases session |
+| `execProbe` / `execProbeResult` | relative `folder` / optional `canonicalFolder`, optional `syncedCommit`, `dirtyGeneration` | request ID; O(1) remote dirty-generation check with zero git spawns |
+| `ports` / `portsResult` | empty / `DronePortList` (`[(sessionID, port, bindFamily, pid, processName)]`, max 64) | request + session; requires negotiated `ports.v1` and `terminal` grant (plus `jobs` for job targets) |
+| `portForwardOpen` / `portForwardReady` | `DroneSessionPort` / empty (assigned stream session ID) | request + session; requires negotiated `portForward.v1` and `terminal` grant; worker re-verifies PID birth stamp and ownership |
+| `clientUrlOpen` | validated `http://` or `https://` URL string (`<= 8,192` bytes, no userinfo/control chars) | session only (worker → controller); requires negotiated `portForward.v1` and caller ancestry inside the owned session |
 
 `DroneProtocolCodec` is the authority for field requirements. `DroneWire` and
 `DroneSecureChannel` enforce bounds before JSON decoding or state mutation.
@@ -226,6 +240,63 @@ sessions and uses the existing messages:
   last received cursor continues it on a new connection.
 - A controller can have 32 pipes. `close`, revoking the permission or the
   controller, and stopping the worker end the program's whole process group.
+
+### Session Port Discovery (`ports.v1`), Multiplexed TCP Forwarding (`portForward.v1`), & `$BROWSER=drone-open`
+
+1. **Native child-process port discovery (`ports.v1`):** `droned` inspects child
+   process trees of active controller-owned terminals, routed pipes, and jobs
+   using native macOS `proc_listchildpids`, `proc_pidinfo(PROC_PIDLISTFDS)`, and
+   `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)` (`SOCKINFO_TCP` in `TSI_S_LISTEN` on
+   loopback or wildcard addresses, zero `lsof` spawns). Ownership, parent
+   ancestry, and process birth stamps (`pbi_start_tvsec` / `pbi_start_tvusec`)
+   are re-verified after reading file descriptors. Calling the `ports` RPC
+   returns the bounded listener list `(sessionID, port, bindFamily, pid,
+   processName)` and starts a 250 ms-debounced watcher (capped at 16 per
+   controller and 64 total) that pushes `ports_changed` events over `events.v1`
+   whenever the session's listeners change or the session ends.
+
+2. **Multiplexed remote-to-local TCP forwarding (`portForward.v1`):** Pilot
+   binds local forwarding listeners strictly to `127.0.0.1` or `::1` loopback
+   (never `0.0.0.0`, and zero reverse `-R` Pilot-to-Drone forwarding). Each
+   accepted loopback TCP connection sends `portForwardOpen` over the existing
+   pinned Noise IK channel; `droned` re-verifies controller ownership, non-draining
+   state, PID birth stamp, and loopback reachability before connecting a
+   `DroneForwardSocket` to the session's local listener and returning
+   `portForwardReady` with a multiplexed pipe stream ID. Both sides enforce
+   per-controller caps of 16 active forwarded listeners and 64 concurrent tunneled
+   streams. Far-side EOF and RST propagate immediately via half-close
+   (`pipe.v3`) and stream cancellation so local browsers never hang. Pilot
+   tracks a 3-state tunnel lifecycle (`active`, `away`, `orphaned`), marks
+   tunnels `away` on disconnect while preserving their local listener, adopts
+   same-machine orphaned or restarted-PID tunnels on reconnect without
+   `EADDRINUSE`, and tears down all tunnels synchronously on controller
+   revocation or forget.
+
+3. **`$BROWSER=drone-open` and `clientUrlOpen`:** `DroneApp/Contents/Helpers`
+   and installed Drone releases ship `drone-open` (symlinked to `drone`) on
+   `DRONE_BIN_DIR` `PATH`. Drone PTYs and warm routed commands inject
+   `BROWSER=drone-open` unless `BROWSER` is already set or `DRONE_BROWSER=off`.
+   Invoking `drone-open <url>` sends local `browser.open` to `droned`, which
+   verifies the caller's process ancestry beneath `DRONE_SESSION` and emits
+   `clientUrlOpen` to the owning paired Pilot. Both sides enforce strict
+   `http://`/`https://`-only URL validation (rejecting `file://`, `javascript:`,
+   `data:`, custom schemes, credentials, backslashes, and control characters).
+   Pilot detects direct loopback targets and OAuth callback query parameters
+   (`redirect_uri`, `callback`, `return_to`), opens an ephemeral
+   `portForward.v1` tunnel to that session's discovered callback port, displays
+   a Drone origin banner, opens the URL in the browser, and automatically tears
+   down the tunnel after callback completion or a 5-minute idle TTL. All
+   diagnostics and logs record only the redacted `scheme://host[:port]` origin
+   with query strings and OAuth tokens stripped.
+
+4. **Pilot browser integration and `drone forward` CLI:** Discovered session dev
+   servers appear in `LocalServerCatalog`, New Tab, and the browser start page
+   with Drone provenance badges. Cmd-clicking `http(s)://localhost:<port>` in
+   either a remote Drone or Drone-routed `GhosttyMetalView` allocates or reuses
+   a local forward and opens it in Pilot's embedded browser. The CLI provides
+   `drone forward new|open <session> [--drone ID|LABEL] [--port PORT] [--local-port PORT]`,
+   `drone forward ls [--drone ID|LABEL] [--orphaned]`, and
+   `drone forward close <id>|--orphaned [--drone ID|LABEL]`.
 
 ## Lifecycle and state transitions
 
@@ -325,6 +396,7 @@ These are worker/controller protocol requirements, not UI hints:
 | Throughput benchmark probe | 64 MiB default/max total probe, 256 KiB default / 512 KiB max chunk, up to 2,048 chunks; 24-hour TTL or invalidated on reconnect |
 | Agent harness jobs (`agent` grant) | separate quota bucket: 4 concurrent default (16 ceiling), 3,600 s duration default (14,400 s ceiling), 4 GiB memory default (64 GiB ceiling), 16 MiB output default (64 MiB ceiling); tool lease max lifetime 3,600 s |
 | Harvest packaging | at most 64 relative/glob patterns, 1,024 included paths, and 64 MiB tar archive (`toolRead` offset capped at 1 GiB) |
+| Port discovery & forwarding (`ports.v1` / `portForward.v1`) | max 64 discovered listeners per session, 16 active port watches / forwarded listeners and 64 concurrent tunneled streams per controller, loopback-only (`127.0.0.1` / `::1`), 5-minute max ephemeral OAuth tunnel idle TTL |
 
 Only `HOME`, `LANG`, `LC_ALL`, `PATH`, `TERM`, `COLORTERM`, and `TMPDIR` may be
 requested directly in `environment`. The worker may further restrict or replace
@@ -621,3 +693,37 @@ None substitutes for the physical matrix or adverse recovery checks in the
 rollout guide.
 
 Use `drone resume-records --drone ID|LABEL --json` to query a paired worker through Pilot. Pilot uses its authenticated session and the negotiated `programResume.v1` capability. The worker pages records for that pairing and returns only trust, process, and retry diagnostics. The local owner can use `drone resume-records --json` on the worker.
+
+## Workspace cleanup during sync
+
+Workers supporting `toolSync.clean.v1` preserve gitignored files by default when refreshing a worktree. Git removes other untracked files and directories (`git clean -ffd`), and the applier also removes any `.drone-uploads/` staging directory inside the worktree even if ignored. A controller can request `clean_policy: "cleanAll"` (`git clean -ffdx`) on a negotiated connection to remove ignored files as well. Every chunk in a transfer must specify the same policy. Binary tool-sync frames use bit 7 for clean-all. Older workers retain their existing cleanup behavior.
+
+## Persistent warm remote execution (`exec.v1`)
+
+When both peers negotiate `exec.v1` in `DroneHello`, Pilot routes terminal and agent commands directly to `DroneWarmExecEngine` without spawning `/usr/bin/script`, remote Perl, or cold `DronePipe` lifecycles:
+
+- **Authorization and gating:** Every `exec.*` envelope requires the `.terminal` permission grant and negotiated `exec.v1`. `execStart` rejects requests when the worker is draining. All session operations (`execAttach`, `execInput`, `execResize`, `execCancel`, `execClose`) enforce `controllerID` ownership.
+- **Direct process execution:** Interactive (`tty: true`) commands allocate a PTY via `openpty` with initial `(rows, columns, xpixel, ypixel)` and `posix_spawn` the allowlisted shell with `POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT`, TCC responsibility disclaiming, and FD 8 CWD capture. Non-TTY commands use `POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT` with separate stdout, stderr, and CWD pipes. Process exit is driven by `DISPATCH_SOURCE_TYPE_PROC` (`kqueue` `EVFILT_PROC`/`NOTE_EXIT`), and teardown uses PID-reuse-safe process-group reaping (`SIGHUP`/`SIGTERM` followed by `SIGKILL`).
+- **Live resize and memory-only environment:** `pilot-route` forwards `SIGWINCH` as in-band `"W"` `(rows, cols, xpixel, ypixel)` frames to `CommandRouteServer`, which sends `execResize` to update remote PTY `TIOCSWINSZ`. The worker's login shell environment is cached strictly in memory (600 s TTL, 256 KiB / 4,096-entry cap, allowlisted keys only, stripping `PWD`, `OLDPWD`, `SHLVL`, and `_`).
+- **Clean-tree fast path and fallback:** `execProbe` flushes the copy's FSEvents watcher and reads `.git/blau-synced` directly without spawning Git, letting Pilot skip `takeFiles()`, `Script.snapshot`, and `Script.checkOut` when local and remote generations are clean. Against older workers that do not advertise `exec.v1`, Pilot falls back automatically to `DronePipe` and the Perl runner.
+
+### Upgraded connection negotiation
+
+Drone accepts the existing raw first flight for classical connections. An upgraded
+flight begins with the ASCII marker `BLAUDRONEPQ1` and a one-byte suite identifier.
+The pair-key variant carries no additional key material on the wire. The hybrid
+variant sends a fresh 1,184-byte encapsulation key and returns a 1,088-byte
+ciphertext in the response. Both variants use the same two handshake messages
+and continue to require the pinned X25519 peer identity.
+
+The worker derives the reported suite and PQC flag from the authenticated exchange.
+`drone status`, `drone controllers`, and `drone doctor` show one row per live
+connection. A managed requirement for an upgraded transport ends a classical
+connection. Pair-key records bind to both static public keys and are removed on
+revocation. Hybrid connections for existing manually paired hosts can use their
+static pins without an enrollment secret.
+
+Peers advertising `rekey.v1` use the v2 packet header and independent directional
+traffic epochs. Rotation accompanies the next application record. Each receiver
+keeps the current and immediately preceding epoch for late records. Packet
+counters continue across rotations. Older peers retain their v1 record format.

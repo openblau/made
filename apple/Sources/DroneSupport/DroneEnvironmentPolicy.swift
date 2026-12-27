@@ -1,22 +1,30 @@
+#if canImport(CryptoKit)
 import CryptoKit
+#else
+import Crypto
+#endif
 import Foundation
 
 /// Single source of truth for environment variable validation, forbidden loader/runtime
 /// denylisting, and sanitized child-process base environment construction across
 /// `DroneAuthorization`, `DroneKeychainSecretValidation`, `DroneSpawnEnvironmentBuilder`,
 /// `DroneTerminalEngine`, `DroneAgentHarnessRegistry`, and `DroneJobEnvironment`.
-enum DroneEnvironmentPolicy {
-    static let maxEnvironmentNameBytes = 64
-    static let maxSecretReferenceNameBytes = 128
-    static let maxEnvironmentReferences = 16
+public enum DroneEnvironmentPolicy {
+    public static let maxEnvironmentNameBytes = 64
+    public static let maxSecretReferenceNameBytes = 128
+    public static let maxEnvironmentReferences = 16
 
-    static let defaultPath = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-    static let defaultLang = "en_US.UTF-8"
-    static let defaultTerm = "xterm-256color"
-    static let defaultColorTerm = "truecolor"
+    #if os(Linux)
+    public static let defaultPath = "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    #else
+    public static let defaultPath = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+    #endif
+    public static let defaultLang = "en_US.UTF-8"
+    public static let defaultTerm = "xterm-256color"
+    public static let defaultColorTerm = "truecolor"
 
     /// Non-secret environment variables accepted in remote create/job requests.
-    static let allowedStandardEnvironmentNames: Set<String> = [
+    public static let allowedStandardEnvironmentNames: Set<String> = [
         "HOME", "LANG", "LC_ALL", "PATH", "TERM", "COLORTERM", "TMPDIR",
     ]
 
@@ -87,7 +95,7 @@ enum DroneEnvironmentPolicy {
 
     /// Validates a target environment variable name for remote/Keychain secret binding:
     /// strict uppercase POSIX identifier, not in the standard allowlist, and not forbidden.
-    static func isValidSecretEnvironmentVariableName(
+    public static func isValidSecretEnvironmentVariableName(
         _ name: String,
         maxBytes: Int = maxEnvironmentNameBytes
     ) -> Bool {
@@ -102,7 +110,7 @@ enum DroneEnvironmentPolicy {
     }
 
     /// Validates a Keychain secret reference identifier (`^[A-Za-z0-9][A-Za-z0-9._-]*$`, no `..`).
-    static func isValidSecretReferenceName(
+    public static func isValidSecretReferenceName(
         _ reference: String,
         maxBytes: Int = maxSecretReferenceNameBytes
     ) -> Bool {
@@ -126,10 +134,15 @@ enum DroneEnvironmentPolicy {
         return bytes.withUnsafeBytes { UUID(uuid: $0.loadUnaligned(as: uuid_t.self)) }
     }
 
-    static func terminalContext(session: UUID, kind: String = "term", workspace: String?, host: String, release: URL?, path: String?) -> [String: String] {
+    public static func terminalContext(session: UUID, kind: String = "term", workspace: String?, host: String, release: URL?, path: String?) -> [String: String] {
         var context = ["DRONE_SESSION": kind + ":" + session.uuidString.lowercased(), "DRONE_HOST": host]
         if let workspace { context["DRONE_WORKSPACE"] = workspace }
-        let current = release ?? URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true).appendingPathComponent("Library/Application Support/app.blau.drone/current")
+        #if os(Linux)
+        let defaultCurrent = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true).appendingPathComponent(".local/share/blau-drone/current")
+        #else
+        let defaultCurrent = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true).appendingPathComponent("Library/Application Support/app.blau.drone/current")
+        #endif
+        let current = release ?? defaultCurrent
         let directory = current.resolvingSymlinksInPath()
         if FileManager.default.isExecutableFile(atPath: directory.appendingPathComponent("drone").path) {
             context["DRONE_BIN_DIR"] = directory.path
@@ -138,10 +151,28 @@ enum DroneEnvironmentPolicy {
         return context
     }
 
+    static func configureBrowser(
+        in environment: inout [String: String],
+        bin: String?,
+        requested: [String: String] = [:],
+        workerEnvironment: [String: String] = ProcessInfo.processInfo.environment
+    ) {
+        let existing = [environment["BROWSER"], requested["BROWSER"], workerEnvironment["BROWSER"]]
+            .compactMap { $0 }.first { !$0.isEmpty }
+        if let existing {
+            environment["BROWSER"] = existing
+        } else if environment["DRONE_BROWSER"] != "off",
+                  requested["DRONE_BROWSER"] != "off",
+                  workerEnvironment["DRONE_BROWSER"] != "off",
+                  let bin, FileManager.default.isExecutableFile(atPath: bin + "/drone-open") {
+            environment["BROWSER"] = "drone-open"
+        }
+    }
+
     /// Builds a minimal, sanitized child-process base environment without inheriting
     /// ambient daemon variables (never leaking `OSC7577_TOKEN`, loader vars, or secrets),
     /// merging only allowlisted standard variables from `requested`.
-    static func sanitizedBaseEnvironment(
+    public static func sanitizedBaseEnvironment(
         requested: [String: String],
         includeTerm: Bool = false,
         includeColorTerm: Bool = false,
@@ -197,5 +228,35 @@ enum DroneTerminalBackendMode: String, Codable, Equatable, Sendable {
             return .legacyTmux
         }
         return .rawPTY
+    }
+}
+
+/// Web links requested by a paired shell are kept in memory only.
+enum DroneBrowserURL {
+    static func web(_ text: String) -> URL? {
+        guard !text.isEmpty, text.utf8.count <= 8192, !text.contains("\\"),
+              text.unicodeScalars.allSatisfy({ !CharacterSet.whitespacesAndNewlines.contains($0) && !CharacterSet.controlCharacters.contains($0) && !$0.properties.isDefaultIgnorableCodePoint }),
+              let parts = URLComponents(string: text), let scheme = parts.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = parts.host, !host.isEmpty, parts.user == nil, parts.password == nil,
+              parts.port.map({ (1...65535).contains($0) }) ?? true else { return nil }
+        return parts.url
+    }
+
+    static func callback(in url: URL) -> URL? {
+        let names: Set<String> = ["redirect_uri", "callback", "return_to"]
+        guard let values = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems else { return nil }
+        let callbacks = values.filter { names.contains($0.name.lowercased()) }.compactMap { $0.value.flatMap(web) }
+        return callbacks.first { ["localhost", "127.0.0.1", "::1", "[::1]"].contains($0.host?.lowercased() ?? "") }
+    }
+
+    /// Returns a log-safe origin summary (`scheme://host[:port]`) with all path,
+    /// query parameters, fragments, and OAuth tokens stripped.
+    static func redactedSummary(_ url: URL) -> String {
+        guard let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let scheme = parts.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              let host = parts.host, !host.isEmpty else { return "<redacted>" }
+        let formattedHost = host.contains(":") ? "[\(host)]" : host
+        if let port = parts.port { return "\(scheme)://\(formattedHost):\(port)" }
+        return "\(scheme)://\(formattedHost)"
     }
 }

@@ -100,7 +100,10 @@ struct PilotSettingsLayoutTests {
         defer { window.orderOut(nil); window.close() }
         controller.view.layoutSubtreeIfNeeded()
         let groups = descendants(controller.view).compactMap { $0 as? NativeSettingsGroupView }
-        #expect(groups.count == 4, "About, Setup, Identity & Keys, Chromium")
+        #expect(groups.count == 5, "About, Closing terminals, Setup, Identity & Keys, Chromium")
+        let labels = descendants(controller.view).compactMap { ($0 as? NSTextField)?.stringValue }
+        #expect(labels.contains("Confirm before closing"))
+        #expect(labels.contains("Reopen closed tabs for"))
         let icons = descendants(controller.view).compactMap { $0 as? NativeSettingsIconView }
         #expect(icons.count >= 12)
         #expect(icons.allSatisfy { $0.image != nil && $0.contentTintColor == .controlAccentColor })
@@ -113,7 +116,7 @@ struct PilotSettingsLayoutTests {
         let headers = descendants(page).compactMap { $0 as? NSTextField }
             .filter { $0.font?.fontDescriptor.symbolicTraits.contains(.bold) == true }
             .map(\.stringValue)
-        #expect(headers == ["About", "Setup", "Identity & Keys", "Chromium"])
+        #expect(headers == ["About", "Closing terminals", "Setup", "Identity & Keys", "Chromium"])
     }
 
     @Test("General settings toggles Sparkle automatic update checks")

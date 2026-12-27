@@ -363,27 +363,35 @@ actor AgenticUsageLoader {
         }
 
         // Try delta-only merge (O(Δ log N)) before falling back to full rebuild.
-        if canDeltaMerge,
-           Self.canSafelyDeltaMerge(outcomes: outcomes, existingRecords: lastRecords ?? [], filesCount: files.count, lastFilePath: lastFilePath) {
-            willMerge?()
-            try Task.checkCancellation()
-            // Move actor-owned buffers out before mutating so refcount stays 1 (no 65k CoW copy).
-            var merged = lastRecords ?? []
-            lastRecords = nil
-            var dedupBest = lastDedupBest ?? Self.buildDedupIndex(from: merged)
-            lastDedupBest = nil
-            applyDeltaMerge(outcomes: outcomes, into: &merged, dedupBest: &dedupBest)
-            commitCacheUpdates(outcomes: outcomes, livePaths: livePaths, droppedDeletedFiles: false)
-            lastRecords = merged
-            lastDedupBest = dedupBest
-            if cacheChanged { cacheDirty = true }
-            scheduleCacheSave()
-            var skippedLineCount = 0
-            for entry in cache.values { skippedLineCount += entry.totalSkippedLineCount }
-            return LoadResult(
-                records: merged, fileCount: files.count, unreadableFileCount: unreadableCount,
-                skippedLineCount: skippedLineCount, parsedByteCount: parsedByteCount
-            )
+        if canDeltaMerge {
+            let existing = lastRecords ?? []
+            var dedupBest = try lastDedupBest ?? Self.buildDedupIndex(from: existing)
+            if Self.canSafelyDeltaMerge(
+                outcomes: outcomes,
+                existingRecords: existing,
+                dedupBest: dedupBest,
+                filesCount: files.count,
+                lastFilePath: lastFilePath
+            ) {
+                willMerge?()
+                try Task.checkCancellation()
+                // Move actor-owned buffers out before mutating so refcount stays 1 (no 65k CoW copy).
+                var merged = lastRecords ?? []
+                lastRecords = nil
+                lastDedupBest = nil
+                applyDeltaMerge(outcomes: outcomes, into: &merged, dedupBest: &dedupBest)
+                commitCacheUpdates(outcomes: outcomes, livePaths: livePaths, droppedDeletedFiles: false)
+                lastRecords = merged
+                lastDedupBest = dedupBest
+                if cacheChanged { cacheDirty = true }
+                scheduleCacheSave()
+                var skippedLineCount = 0
+                for entry in cache.values { skippedLineCount += entry.totalSkippedLineCount }
+                return LoadResult(
+                    records: merged, fileCount: files.count, unreadableFileCount: unreadableCount,
+                    skippedLineCount: skippedLineCount, parsedByteCount: parsedByteCount
+                )
+            }
         }
 
         return try fullRebuild(
@@ -493,6 +501,7 @@ actor AgenticUsageLoader {
     private nonisolated static func canSafelyDeltaMerge(
         outcomes: [ParseOutcome],
         existingRecords: [AgenticUsageRecord],
+        dedupBest: [String: (timestamp: Date, outputTokens: Int)],
         filesCount: Int,
         lastFilePath: String?
     ) -> Bool {
@@ -506,6 +515,12 @@ actor AgenticUsageLoader {
             case .unreadable: return false
             }
             for rec in newRecords {
+                if let key = rec.dedupKey,
+                   let existing = dedupBest[key],
+                   existing.outputTokens == rec.outputTokens {
+                    // Path order breaks equal-outputTokens ties in fullRebuild.
+                    return false
+                }
                 let idx = upperBound(existingRecords, timestamp: rec.timestamp)
                 if idx > 0 && existingRecords[idx - 1].timestamp == rec.timestamp {
                     return false
@@ -1375,9 +1390,10 @@ extension AgenticUsageLoader {
 
     private nonisolated static func buildDedupIndex(
         from records: [AgenticUsageRecord]
-    ) -> [String: (timestamp: Date, outputTokens: Int)] {
+    ) throws -> [String: (timestamp: Date, outputTokens: Int)] {
         var best = [String: (timestamp: Date, outputTokens: Int)](minimumCapacity: records.count / 2)
-        for record in records {
+        for (index, record) in records.enumerated() {
+            if index.isMultiple(of: 4096) { try Task.checkCancellation() }
             if let key = record.dedupKey {
                 best[key] = (record.timestamp, record.outputTokens)
             }
