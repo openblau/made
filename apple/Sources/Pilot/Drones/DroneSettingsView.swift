@@ -44,8 +44,12 @@ final class DroneSettingsViewController: NSViewController {
             + "with this Pilot. It restarts an existing Drone. It contains a secret token."
         let copyAgentSetup = NativeSettingsButton("Copy Agent Setup Command") { [weak self] in
             guard let self else { return }
-            do { Self.copy(try self.store.agentSetupCommand()); self.actionError = nil }
-            catch { self.actionError = "Could not prepare the agent installer and pairing token." }
+            do {
+                Self.copy(try self.store.agentSetupCommand())
+                self.actionError = nil
+            } catch {
+                self.actionError = "Could not prepare the agent installer and pairing token."
+            }
             self.refresh()
         }
         copyAgentSetup.toolTip = "Install Drone, Claude Code, Codex, Kimi, Grok and the chat adapters, then pair this Mini with Pilot."

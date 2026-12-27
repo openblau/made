@@ -1102,7 +1102,11 @@ actor CommandRouteServer {
         if let failure { throw failure }
     }
 
-    // MARK: Cached Git Root & Bounded Project Copies
+}
+
+// MARK: - Cached Git Roots and Project Copies
+
+extension CommandRouteServer {
 
     func resolveGitRoot(of folder: String) async throws -> String? {
         if var cached = rootCache[folder] {
@@ -1199,6 +1203,11 @@ actor CommandRouteServer {
         }
     }
 
+}
+
+// MARK: - Command Protocol
+
+extension CommandRouteServer {
     private static func paths(root: String, request: Request, home: String?) -> [String] {
         var paths = [root]
         let relative = request.folder.dropFirst(root.count)
