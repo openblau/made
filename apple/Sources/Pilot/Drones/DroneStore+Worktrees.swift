@@ -3,12 +3,6 @@ import Foundation
 extension DroneStore {
     func fleetRunningJobs(on id: UUID) -> Int? { fleetScheduler.node(for: id)?.telemetry?.activeJobs }
 
-    /// The Drone's CPU use, 0–100, while it is connected and reports telemetry.
-    func fleetCPUPercent(on id: UUID) -> Int? {
-        guard states[id]?.isConnected == true, let fraction = fleetScheduler.node(for: id)?.telemetry?.cpuFraction else { return nil }
-        return Int((fraction * 100).rounded())
-    }
-
     /// Drones before 0.0.7 cannot run a program with plain pipes.
     func supportsPipes(_ id: UUID) -> Bool {
         guard case .connected(let peer) = states[id] else { return false }
