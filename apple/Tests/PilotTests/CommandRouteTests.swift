@@ -8,7 +8,7 @@ import Testing
         let world = try RouteWorld(); defer { world.shutDown() }
         world.mac.write("sub/here.txt", "from this mac")
 
-        var result = try await world.claude("test -z \"$WHERE\" || exit 9; cat sub/here.txt; echo $COLORTERM; echo made >made.txt; cd sub; exit 3")
+        var result = try await world.claude("test -z \"$COLORTERM\" || exit 9; cat sub/here.txt; echo $COLORTERM; echo made >made.txt; cd sub; exit 3")
         #expect(result.output == "from this macthe drone\n" && result.code == 3)
         #expect(result.errors.contains("Commands now run on mini"))
         #expect(world.mac.read("made.txt") == "made\n")
@@ -224,9 +224,9 @@ import Testing
         try "from Mac".write(to: pad.appendingPathComponent("results/input"), atomically: true, encoding: .utf8)
         try "hidden".write(to: pad.appendingPathComponent("unrelated"), atomically: true, encoding: .utf8)
         try "http://localhost:3189".write(to: pad.appendingPathComponent("results/history.patch"), atomically: true, encoding: .utf8)
-        let first = Task { try await world.claude("T=\(pad.path); cat base >$T/results/one; sleep 3; echo $WHERE") }
+        let first = Task { try await world.claude("T=\(pad.path); cat base >$T/results/one; sleep 3; echo $COLORTERM") }
         try await world.wait("first scratch launch or fallback") { !world.router.running.isEmpty || LocalProject.read(pad, "results/one") != nil }
-        let second = try await world.claude("cd \(pad.path)/results; test ! -e ../unrelated && cp input two; echo $WHERE; pwd")
+        let second = try await world.claude("cd \(pad.path)/results; test ! -e ../unrelated && cp input two; echo $COLORTERM; pwd")
         let original = try await first.value
         #expect(original.output == "the drone\n" && original.code == 0, "\(original.errors)")
         #expect(second.output == "the drone\n\(pad.path)/results\n" && second.code == 0, "\(second.errors)")
@@ -234,7 +234,7 @@ import Testing
         #expect(second.folder == pad.path + "/results")
         #expect(LocalProject.read(pad, "results/one") == "project")
         #expect(LocalProject.read(pad, "results/two") == "from Mac")
-        let third = try await world.claude("cat one two; echo $WHERE; echo done > three", in: pad.path + "/results")
+        let third = try await world.claude("cat one two; echo $COLORTERM; echo done > three", in: pad.path + "/results")
         #expect(third.output == "projectfrom Macthe drone\n" && third.code == 0, "\(third.errors)")
         #expect(LocalProject.read(pad, "results/three") == "done\n")
     }
@@ -253,7 +253,7 @@ import Testing
         #expect(LocalProject.read(pad, "results/input") == "local")
         try FileManager.default.createSymbolicLink(at: pad.appendingPathComponent("results/outside"), withDestinationURL: world.mac.root)
         for path in ["\(pad.path)/results", "\(pad.path)/../outside", "\(pad.path)/.secret", "\(pad.path)/results http://localhost:8000"] {
-            let local = try await world.claude("echo \(path); echo $WHERE")
+            let local = try await world.claude("echo \(path); echo $COLORTERM")
             #expect(local.output.hasSuffix("this mac\n"))
         }
     }
@@ -295,7 +295,7 @@ import Testing
         let first = try await world.claude("echo should-not-start > ran")
         #expect(first.code != 0 && first.errors.contains("npm install failed") && !first.errors.contains("private-registry-secret"), "\(first.errors)")
         #expect(world.mac.read("ran") == nil)
-        let again = try await world.claude("echo $WHERE")
+        let again = try await world.claude("echo $COLORTERM")
         #expect(again.code == 0 && again.output == "the drone\n", "\(again.errors)")
     }
 
@@ -380,7 +380,7 @@ import Testing
         let root = try await world.claude("echo root")
         let mark = world.folder.appendingPathComponent("smart/" + world.pane.uuidString.lowercased())
         try Data().write(to: mark)
-        let child = try await world.agentShell("echo child >child.txt; echo $WHERE", in: "../subagent-test")
+        let child = try await world.agentShell("echo child >child.txt; echo $COLORTERM", in: "../subagent-test")
         let again = try await world.agentShell("cat child.txt", in: "../subagent-test")
         #expect(root.errors.contains("Commands now run on mini,"))
         #expect(child.errors.contains("Commands now run on other,") && child.output == "the drone\n")
@@ -952,7 +952,7 @@ import Testing
     func agentShell(_ command: String, in directory: String) async throws -> Result {
         let process = Process(), output = Pipe(), errors = Pipe()
         process.currentDirectoryURL = mac.root.appendingPathComponent(directory)
-        process.environment = ["PATH": "/usr/bin:/bin", "HOME": mac.root.deletingLastPathComponent().path, "WHERE": "this mac",
+        process.environment = ["PATH": "/usr/bin:/bin", "HOME": mac.root.deletingLastPathComponent().path, "COLORTERM": "this mac",
                                "PILOT_PANE": pane.uuidString.lowercased(), "PILOT_AGENT_SHELL": "1",
                                "ZDOTDIR": folder.appendingPathComponent("shell").path]
         process.executableURL = URL(fileURLWithPath: "/bin/zsh")
