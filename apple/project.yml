@@ -224,6 +224,7 @@ targets:
           - "DashboardColors.xcassets"
           - "DashboardPresentation.swift"
           - "DashboardWidgets.swift"
+      - Sources/DroneSupport/PinnedPeerPublicKey.swift
       - path: Sources/Shared
         # Audio capture + on-device speech transcription live on Walkie —
         # Pilot just receives the finished text over the sync channel.
@@ -511,6 +512,7 @@ targets:
       - path: Sources/DashboardShared
         excludes:
           - "DashboardWidgets.swift"
+      - Sources/DroneSupport/PinnedPeerPublicKey.swift
       - path: Sources/Shared
         # Exclude daemon/terminal/video-sample sources unused by Walkie and
         # its SharedTests host bundle (also drops CoreMedia direct import).
@@ -594,6 +596,7 @@ targets:
       - path: Sources/DashboardShared
         excludes:
           - "DashboardWidgets.swift"
+      - Sources/DroneSupport/PinnedPeerPublicKey.swift
       - path: Sources/Shared
         # Copilot mirrors + draws over FrameLink; exclude audio transcription,
         # MultipeerConnectivity peer sync, Drone daemon/client code, and the

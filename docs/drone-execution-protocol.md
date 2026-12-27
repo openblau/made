@@ -642,3 +642,24 @@ When both peers negotiate `exec.v1` in `DroneHello`, Pilot routes terminal and a
 - **Direct process execution:** Interactive (`tty: true`) commands allocate a PTY via `openpty` with initial `(rows, columns, xpixel, ypixel)` and `posix_spawn` the allowlisted shell with `POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT`, TCC responsibility disclaiming, and FD 8 CWD capture. Non-TTY commands use `POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT` with separate stdout, stderr, and CWD pipes. Process exit is driven by `DISPATCH_SOURCE_TYPE_PROC` (`kqueue` `EVFILT_PROC`/`NOTE_EXIT`), and teardown uses PID-reuse-safe process-group reaping (`SIGHUP`/`SIGTERM` followed by `SIGKILL`).
 - **Live resize and memory-only environment:** `pilot-route` forwards `SIGWINCH` as in-band `"W"` `(rows, cols, xpixel, ypixel)` frames to `CommandRouteServer`, which sends `execResize` to update remote PTY `TIOCSWINSZ`. The worker's login shell environment is cached strictly in memory (600 s TTL, 256 KiB / 4,096-entry cap, allowlisted keys only, stripping `PWD`, `OLDPWD`, `SHLVL`, and `_`).
 - **Clean-tree fast path and fallback:** `execProbe` flushes the copy's FSEvents watcher and reads `.git/blau-synced` directly without spawning Git, letting Pilot skip `takeFiles()`, `Script.snapshot`, and `Script.checkOut` when local and remote generations are clean. Against older workers that do not advertise `exec.v1`, Pilot falls back automatically to `DronePipe` and the Perl runner.
+
+### Upgraded connection negotiation
+
+Drone accepts the existing raw first flight for classical connections. An upgraded
+flight begins with the ASCII marker `BLAUDRONEPQ1` and a one-byte suite identifier.
+The pair-key variant carries no additional key material on the wire. The hybrid
+variant sends a fresh 1,184-byte encapsulation key and returns a 1,088-byte
+ciphertext in the response. Both variants use the same two handshake messages
+and continue to require the pinned X25519 peer identity.
+
+The worker derives the reported suite and PQC flag from the authenticated exchange.
+`drone status`, `drone controllers`, and `drone doctor` show one row per live
+connection. A managed requirement for an upgraded transport ends a classical
+connection. Pair-key records bind to both static public keys and are removed on
+revocation. Hybrid connections for existing manually paired hosts can use their
+static pins without an enrollment secret.
+
+Peers advertising `rekey.v1` use the v2 packet header and independent directional
+traffic epochs. Rotation accompanies the next application record. Each receiver
+keeps the current and immediately preceding epoch for late records. Packet
+counters continue across rotations. Older peers retain their v1 record format.

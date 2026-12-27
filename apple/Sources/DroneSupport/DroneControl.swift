@@ -394,6 +394,17 @@ struct DroneActivitySummary: Codable, Equatable, Sendable {
     let recentOutput: Bool
 }
 
+struct DroneControllerTransport: Codable, Equatable, Sendable {
+    let controllerID: UUID
+    let connectionID: UUID
+    let keyExchange: String
+    let pqc: Bool
+
+    var rendered: String {
+        "controller=\(controllerID.uuidString) connection=\(connectionID.uuidString) kex=\(keyExchange) pqc=\(pqc)"
+    }
+}
+
 struct DroneControlResponse: Codable, Equatable, Sendable {
     var policyDigest: String?
     var managedBy: [String]?
@@ -407,6 +418,7 @@ struct DroneControlResponse: Codable, Equatable, Sendable {
     var approvals: [DroneApprovalSummary]
     var socketActivated: Bool?
     var controllers: [UUID]?
+    var controllerTransports: [DroneControllerTransport]?
     var pairingProgress: [UUID: DronePairingProgress]?
     var activity: DroneActivitySummary?
     var toolLease: DroneControlToolLease?

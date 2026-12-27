@@ -1053,7 +1053,11 @@ struct DroneCLI {
                   lease.expiresAt > Date().timeIntervalSince1970 else { throw DroneWorkerError.invalidResponse }
             print(String(decoding: try DroneControlCodec.encode(lease), as: UTF8.self))
         case "controllers":
-            for controller in response.controllers ?? [] { print(controller.uuidString) }
+            if let transports = response.controllerTransports {
+                for connection in transports { print(connection.rendered) }
+            } else {
+                for controller in response.controllers ?? [] { print(controller.uuidString) }
+            }
         case "grant": print("granted")
         case "revoke-grants": print("grants revoked")
         case "revoke":
@@ -1386,6 +1390,7 @@ struct DroneStatusReport {
             lines.append("version=\(response.workerVersion)")
             lines.append("protocol=\(response.protocolVersion)")
             lines.append("pid=\(response.processIdentifier)")
+            lines.append(contentsOf: response.controllerTransports?.map(\.rendered) ?? [])
             if response.executionEnabled {
                 lines.append("listener=\(response.workerHealth?.listenerReady == true ? "ready" : "unavailable")")
                 if let port = response.listeningPort, port > 0 {

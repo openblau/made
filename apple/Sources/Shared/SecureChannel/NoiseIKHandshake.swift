@@ -35,7 +35,34 @@ enum NoiseIK {
     static let keyLength = 32
 
     private static let initialProtocolDigest = SHA256.hash(data: Data(protocolLabel.utf8))
-    private static let initialChainingKey = Data(initialProtocolDigest)
+    private static let initialChainingKey = SymmetricKey(data: initialProtocolDigest)
+
+    struct Prologue {
+        let label: String
+        let outerHeader: Data
+    }
+
+    struct SupplementalKeys {
+        let responseHeader: Data
+        let material: [SymmetricKey]
+    }
+
+    private static func initialize(_ prologue: Prologue?) -> (CryptoCore.Transcript, SymmetricKey) {
+        guard let prologue else { return (CryptoCore.Transcript(initialDigest: initialProtocolDigest), initialChainingKey) }
+        var transcript = CryptoCore.Transcript(protocolLabel: prologue.label)
+        let chainingKey = SymmetricKey(data: transcript.hash)
+        transcript.mix(prologue.outerHeader)
+        return (transcript, chainingKey)
+    }
+
+    private static func completeMix(_ result: (chainingKey: SymmetricKey, messageKey: SymmetricKey), with extra: SupplementalKeys?,
+                                    transcript: inout CryptoCore.Transcript) -> (chainingKey: SymmetricKey, messageKey: SymmetricKey) {
+        guard let extra else { return result }
+        transcript.mix(extra.responseHeader)
+        return extra.material.reduce(result) { current, key in
+            CryptoCore.mixKey(chainingKey: current.chainingKey, inputKeyMaterial: key, transcript: transcript.digest)
+        }
+    }
 
     // A throwaway all-zero nonce is safe here: each handshake AEAD uses a
     // freshly derived one-time key (HKDF output is unique per handshake), so the
@@ -99,17 +126,16 @@ enum NoiseIK {
         fileprivate let responderStaticRaw: Data
         fileprivate let ephemeral: Curve25519.KeyAgreement.PrivateKey
         fileprivate var transcript: CryptoCore.Transcript
-        fileprivate var chainingKey: Data
+        fileprivate var chainingKey: SymmetricKey
 
         /// Build msg1. Returns the handshake state plus the wire bytes to send.
         static func start(
             staticKey: Curve25519.KeyAgreement.PrivateKey,
             responderStatic: Curve25519.KeyAgreement.PublicKey,
-            payload: Data = Data()
+            payload: Data = Data(), prologue: Prologue? = nil
         ) throws -> Started {
             let ephemeral = Curve25519.KeyAgreement.PrivateKey()
-            var transcript = CryptoCore.Transcript(initialDigest: NoiseIK.initialProtocolDigest)
-            var ck = NoiseIK.initialChainingKey
+            var (transcript, ck) = NoiseIK.initialize(prologue)
 
             let staticPublicRaw = staticKey.publicKey.rawRepresentation
             let responderStaticRaw = responderStatic.rawRepresentation
@@ -160,7 +186,7 @@ enum NoiseIK {
 
         /// Consume msg2 from the responder. Returns the derived transport keys
         /// plus any responder payload. Throws on auth failure.
-        consuming func receive(_ message: Data) throws -> (keys: TransportKeys, payload: Data) {
+        consuming func receive(_ message: Data, extra: SupplementalKeys? = nil) throws -> (keys: TransportKeys, payload: Data) {
             var transcript = transcript
             var ck = chainingKey
 
@@ -181,7 +207,8 @@ enum NoiseIK {
 
             // se = DH(s_I, e_R) — matches responder's DH(e_R, s_I).
             let se = try CryptoCore.dhSecret(staticKey, eR)
-            let m2 = CryptoCore.mixKey(chainingKey: ck, sharedSecret: se, transcript: transcript.digest)
+            let exchange = CryptoCore.mixKey(chainingKey: ck, sharedSecret: se, transcript: transcript.digest)
+            let m2 = NoiseIK.completeMix(exchange, with: extra, transcript: &transcript)
             ck = m2.chainingKey
 
             let sealed = message[(base + keyLength)...]
@@ -213,7 +240,7 @@ enum NoiseIK {
         fileprivate let ephemeral: Curve25519.KeyAgreement.PrivateKey
         fileprivate let initiatorEphemeral: Curve25519.KeyAgreement.PublicKey
         fileprivate var transcript: CryptoCore.Transcript
-        fileprivate var chainingKey: Data
+        fileprivate var chainingKey: SymmetricKey
 
         /// Consume msg1. Recovers and authenticates the initiator's static key
         /// and payload. Throws on auth failure (e.g. the initiator used the
@@ -249,7 +276,7 @@ enum NoiseIK {
         static func receive<Keys: Collection>(
             staticKey: Curve25519.KeyAgreement.PrivateKey,
             message: Data,
-            allowedInitiators: Keys
+            allowedInitiators: Keys, prologue: Prologue? = nil
         ) throws -> Responder where Keys.Element == Curve25519.KeyAgreement.PublicKey {
             guard !allowedInitiators.isEmpty else {
                 throw HandshakeError.unauthorizedPeer
@@ -260,8 +287,7 @@ enum NoiseIK {
                 throw HandshakeError.malformedMessage
             }
 
-            var transcript = CryptoCore.Transcript(initialDigest: NoiseIK.initialProtocolDigest)
-            var ck = NoiseIK.initialChainingKey
+            var (transcript, ck) = NoiseIK.initialize(prologue)
             let staticPublicRaw = staticKey.publicKey.rawRepresentation
 
             // Symmetric with the initiator: bind this responder's own static
@@ -325,7 +351,7 @@ enum NoiseIK {
         }
 
         /// Build msg2 and derive the final transport keys.
-        consuming func respond(payload: Data = Data()) throws -> (keys: TransportKeys, message: Data) {
+        consuming func respond(payload: Data = Data(), extra: SupplementalKeys? = nil) throws -> (keys: TransportKeys, message: Data) {
             var transcript = transcript
             var ck = chainingKey
 
@@ -339,7 +365,8 @@ enum NoiseIK {
 
             // se = DH(e_R, s_I).
             let se = try CryptoCore.dhSecret(ephemeral, initiatorStatic)
-            let m2 = CryptoCore.mixKey(chainingKey: ck, sharedSecret: se, transcript: transcript.digest)
+            let exchange = CryptoCore.mixKey(chainingKey: ck, sharedSecret: se, transcript: transcript.digest)
+            let m2 = NoiseIK.completeMix(exchange, with: extra, transcript: &transcript)
             ck = m2.chainingKey
 
             var message = Data(capacity: keyLength + payload.count + PacketCodec.tagLength)

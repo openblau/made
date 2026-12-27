@@ -30,11 +30,7 @@ struct DroneTrustedControllerRecord: Codable, Equatable, Sendable {
     }
 
     var publicKeyData: Data? {
-        guard let raw = Data(base64Encoded: publicKeyBase64),
-              raw.count == 32,
-              (try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: raw)) != nil
-        else { return nil }
-        return raw
+        PinnedPeerPublicKey.x25519(publicKeyBase64)?.rawRepresentation
     }
 
     var enrollmentKeyData: Data? {
@@ -223,9 +219,7 @@ enum DroneTrustedControllerParser {
         let rawUUID = String(trimmed[..<colon]).trimmingCharacters(in: .whitespacesAndNewlines)
         let rawKey = String(trimmed[trimmed.index(after: colon)...]).trimmingCharacters(in: .whitespacesAndNewlines)
         guard let controllerID = UUID(uuidString: rawUUID),
-              let keyData = Data(base64Encoded: rawKey),
-              keyData.count == 32,
-              (try? Curve25519.KeyAgreement.PublicKey(rawRepresentation: keyData)) != nil
+              let keyData = PinnedPeerPublicKey.x25519(rawKey)?.rawRepresentation
         else { throw DroneWorkerError.invalidArguments }
         let record = DroneTrustedControllerRecord(
             controllerID: controllerID,

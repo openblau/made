@@ -93,6 +93,7 @@ actor CommandRouteServer {
         var generation: UInt64 = 0
         var running: [UUID: Int] = [:]
         var runningByPane: [UUID: Int] = [:]
+        var lanes = DroneLanes()
         var connections = 0
     }
 
@@ -157,8 +158,9 @@ actor CommandRouteServer {
     nonisolated let folder: URL
     nonisolated let stateLock = OSAllocatedUnfairLock<StateSnapshot>(initialState: StateSnapshot())
     private let recordSync: (@Sendable (URL, String, UUID) async throws -> Void)?
-    private let decide: @Sendable (UUID) async -> CommandRouteDecision
+    private let decide: @Sendable (UUID, String?) async -> CommandRouteDecision
     private let endpoint: @Sendable (UUID) async -> DronePipe.Endpoint
+    /// How long an agent's command may take to come back before it is ended.
     private let returnLimit: Duration
     private let environment: [String: String]
 
@@ -178,7 +180,7 @@ actor CommandRouteServer {
         returnLimit: Duration,
         endpoint: @escaping @Sendable (UUID) async -> DronePipe.Endpoint,
         recordSync: (@Sendable (URL, String, UUID) async throws -> Void)?,
-        decide: @escaping @Sendable (UUID) async -> CommandRouteDecision
+        decide: @escaping @Sendable (UUID, String?) async -> CommandRouteDecision
     ) {
         self.folder = folder
         self.environment = environment
@@ -271,6 +273,7 @@ actor CommandRouteServer {
             state.generation &+= 1
             state.running.removeAll()
             state.runningByPane.removeAll()
+            state.lanes = DroneLanes()
             state.connections = 0
             return state.generation
         }
@@ -303,6 +306,7 @@ actor CommandRouteServer {
             guard state.generation == generation else { return }
             state.running.removeAll()
             state.runningByPane.removeAll()
+            state.lanes = DroneLanes()
             state.connections = 0
         }
     }
@@ -333,6 +337,7 @@ actor CommandRouteServer {
     }
 
     func forget(paneID: UUID) {
+        stateLock.withLock { $0.lanes.forget(paneID: paneID) }
         for (token, command) in waiting where command.file.value.paneID == paneID {
             Task { await self.end(token) }
         }
@@ -345,12 +350,22 @@ actor CommandRouteServer {
         }
     }
 
-    private func count(_ change: Int, on id: UUID, paneID: UUID) {
+    /// Keeps a project folder's commands on one Drone while it is in use.
+    nonisolated func assignLane(_ root: String, to droneID: UUID, name: String, paneID: UUID) {
+        stateLock.withLock { $0.lanes.assign(root, to: droneID, name: name, pane: paneID, now: Date()) }
+    }
+
+    private func count(_ change: Int, on id: UUID, paneID: UUID, name: String, root: String) {
         stateLock.withLock { state in
             let paneCount = state.runningByPane[paneID, default: 0] + change
             state.runningByPane[paneID] = paneCount > 0 ? paneCount : nil
             let next = state.running[id, default: 0] + change
             state.running[id] = next > 0 ? next : nil
+            if change > 0 {
+                state.lanes.began(root, on: id, name: name, now: Date())
+            } else {
+                state.lanes.ended(root, on: id, now: Date())
+            }
         }
     }
 
@@ -372,7 +387,7 @@ actor CommandRouteServer {
 
     private func wait(for file: RoutedCommandFile) {
         let command = file.value, token = file.token
-        count(1, on: command.droneID, paneID: command.paneID)
+        count(1, on: command.droneID, paneID: command.paneID, name: command.droneName, root: command.root)
         Task {
             let ep = await endpoint(command.droneID)
             if command.isWarmExec {
@@ -452,7 +467,7 @@ actor CommandRouteServer {
         }
         _ = try? await copy(of: value.root, on: await target(of: value))?.end(token: command.file.token)
         command.file.remove()
-        count(-1, on: value.droneID, paneID: value.paneID)
+        count(-1, on: value.droneID, paneID: value.paneID, name: value.droneName, root: value.root)
     }
 
     private func target(of command: RoutedCommand) async -> CommandRouteTarget {
@@ -536,8 +551,9 @@ actor CommandRouteServer {
             }
             return
         }
+        let root = try? await resolveGitRoot(of: request.folder)
         let target: CommandRouteTarget
-        switch await decide(request.paneID) {
+        switch await decide(request.paneID, root) {
         case .local:
             return await Self.send("L", Data(), to: client)
         case .here(let reason):
@@ -548,7 +564,7 @@ actor CommandRouteServer {
             target = chosen
         }
         do {
-            guard let copy = try await copy(of: request.folder, on: target) else {
+            guard let root, let copy = try await copy(of: request.folder, root: root, on: target) else {
                 return await Self.send("L", Data("This folder isn't in a Git project, so this ran on this Mac.".utf8), to: client)
             }
             let token = UUID()
@@ -655,7 +671,7 @@ actor CommandRouteServer {
             paneID: request.paneID, droneID: target.id, droneName: target.name, root: copy.root, folder: place.folder,
             isTerminal: request.isTerminal, pipeID: pipe.id, isWarmExec: false
         ), token: token, in: commands)
-        count(1, on: target.id, paneID: file.value.paneID)
+        count(1, on: target.id, paneID: file.value.paneID, name: target.name, root: copy.root)
         await Self.send("S", Data("\(file.token.uuidString.lowercased()) 0 0".utf8), to: client)
         let header = Self.encode(fields)
         do {
@@ -704,7 +720,7 @@ actor CommandRouteServer {
         )
         record.isSent = true
         let file = RoutedCommandFile(record, token: token, in: commands)
-        count(1, on: target.id, paneID: file.value.paneID)
+        count(1, on: target.id, paneID: file.value.paneID, name: target.name, root: copy.root)
         await Self.send("S", Data("\(file.token.uuidString.lowercased()) 0 0".utf8), to: client)
         try await followWarm(
             file: file, sessionID: sessionID, stream: stream, remoteClient: remoteClient,
@@ -749,7 +765,7 @@ actor CommandRouteServer {
             await Self.send("X", exitPayload, to: client)
         }
         file.remove()
-        count(-1, on: target.id, paneID: file.value.paneID)
+        count(-1, on: target.id, paneID: file.value.paneID, name: target.name, root: value.root)
         try? await remoteClient.closeWarmExec(sessionID)
         if let failure { throw failure }
     }
@@ -786,7 +802,7 @@ actor CommandRouteServer {
             await Self.send("X", result, to: client)
         }
         file.remove()
-        count(-1, on: target.id, paneID: file.value.paneID)
+        count(-1, on: target.id, paneID: file.value.paneID, name: target.name, root: value.root)
         await pipe.close(waiting: false)
         if let failure { throw failure }
     }
@@ -839,8 +855,13 @@ actor CommandRouteServer {
     }
 
     private func copy(of folder: String, on target: CommandRouteTarget) async throws -> DroneProjectCopy? {
-        let shell = DroneShell(endpoint: target.endpoint)
         guard let root = try await resolveGitRoot(of: folder) else { return nil }
+        return try await copy(of: folder, root: root, on: target)
+    }
+
+    private func copy(of folder: String, root: String, on target: CommandRouteTarget) async throws -> DroneProjectCopy? {
+        guard folder == root || folder.hasPrefix(root + "/") else { return nil }
+        let shell = DroneShell(endpoint: target.endpoint)
         let key = target.id.uuidString + root
         if var existing = copies[key] {
             existing.lastUsed = .now
@@ -996,7 +1017,7 @@ final class CommandRouter {
     weak var workspaceStore: WorkspaceStore?
     static let shared = CommandRouter(endpoint: { DroneRunTargets.endpoint($0) }, recordSync: { directory, tip, droneID in
         try await DroneStore.shared.recordProjectSync(root: directory, tip: tip, droneID: droneID)
-    }) { DroneRunTargets.decide(paneID: $0) }
+    }) { DroneRunTargets.decide(paneID: $0, root: $1) }
 
     let folder: URL
     let server: CommandRouteServer
@@ -1005,13 +1026,14 @@ final class CommandRouter {
 
     var isIdle: Bool { server.stateLock.withLock { $0.connections == 0 } }
     var running: [UUID: Int] { server.stateLock.withLock { $0.running } }
+    var lanes: DroneLanes { server.stateLock.withLock { $0.lanes } }
     var runningByPane: [UUID: Int] { server.stateLock.withLock { $0.runningByPane } }
 
     init(
         folder: URL = CommandRouteTools.defaultFolder, environment: [String: String] = ProcessInfo.processInfo.environment,
         returnLimit: Duration = .seconds(60), endpoint: @escaping @MainActor (UUID) -> DronePipe.Endpoint = { _ in { nil } },
         recordSync: (@Sendable (URL, String, UUID) async throws -> Void)? = nil,
-        decide: @escaping @MainActor (UUID) async -> CommandRouteDecision
+        decide: @escaping @MainActor (UUID, String?) async -> CommandRouteDecision
     ) {
         self.folder = folder
         server = CommandRouteServer(
@@ -1020,8 +1042,13 @@ final class CommandRouter {
             returnLimit: returnLimit,
             endpoint: { id in await MainActor.run { endpoint(id) } },
             recordSync: recordSync,
-            decide: { paneID in await decide(paneID) }
+            decide: { paneID, root in await decide(paneID, root) }
         )
+    }
+
+    /// Keeps a project folder's commands on one Drone while it is in use.
+    func assignLane(_ root: String, to droneID: UUID, name: String, paneID: UUID) {
+        server.assignLane(root, to: droneID, name: name, paneID: paneID)
     }
 
     func start() throws {

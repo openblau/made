@@ -9,6 +9,7 @@ enum DroneProtocol {
     static let terminalCompressionCapability = "terminal.compress.v1"
     static let fleetCapability = "fleet.v1"
     static let eventsCapability = "events.v1"
+    static let rekeyCapability = "rekey.v1"
     static let muxCapability = "mux.v1"
     static let sessionResumeCapability = "sessionResume.v1"
     static let keepaliveCapability = "keepalive.v1"
@@ -43,6 +44,8 @@ enum DroneProtocol {
         keepaliveCapability,
         sessionResumeCapability,
         muxCapability,
+        rekeyCapability,
+        "pqc.v1",
         eventsCapability,
         "flow.v1",
         "binary.v2",
@@ -50,7 +53,10 @@ enum DroneProtocol {
         "pipe.v2",
         pipeHalfCloseCapability,
         syncWindowCapability, syncLZFSECapability, syncCleanCapability, transferCapability, execV1Capability,
-    ]
+    ] + {
+        if #available(macOS 26, iOS 26, watchOS 26, tvOS 26, visionOS 26, *) { return ["mlkem768.v1"] }
+        return []
+    }()
 }
 
 enum DroneLimits {
@@ -128,6 +134,8 @@ struct DroneHello: Codable, Equatable, Sendable {
     var resumeToken: Data?
     var workerProfile: DroneWorkerProfile?
     static let maxDisplayNameBytes = 80; static let maxMetadataFieldBytes = 128
+    var keyExchange: String?
+    var pqc: Bool?
     var managedBy: [String]?
     var policyDigest: String?
     let supportedVersions: [UInt16]; let capabilities: [String]; let selectedVersion: UInt16?
@@ -145,7 +153,8 @@ struct DroneHello: Codable, Equatable, Sendable {
     }
 
     func validate() throws {
-        guard managedBy.map({ $0.count <= 4 && $0.allSatisfy { Self.isValidMetadataField($0, maxBytes: 256) } }) ?? true,
+        guard keyExchange.map({ Self.isValidMetadataField($0, maxBytes: 96) }) ?? true,
+              managedBy.map({ $0.count <= 4 && $0.allSatisfy { Self.isValidMetadataField($0, maxBytes: 256) } }) ?? true,
               policyDigest.map({ $0.utf8.count == 64 && $0.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } }) ?? true
         else { throw DroneProtocolError.malformedMessage }
         try workerProfile?.validate()
