@@ -772,6 +772,32 @@ targets:
           ARCHS: "arm64 x86_64"
           ONLY_ACTIVE_ARCH: false
 
+  PilotRemotePTYHelper:
+    type: tool
+    platform: macOS
+    sources:
+      - Sources/PilotRemotePTYHelper
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.blau.pilot.remote-pty-helper
+        ENABLE_HARDENED_RUNTIME: true
+        SKIP_INSTALL: true
+      configs:
+        Release:
+          CODE_SIGN_STYLE: Automatic
+          CODE_SIGN_INJECT_BASE_ENTITLEMENTS: false
+          ENABLE_HARDENED_RUNTIME: true
+          ARCHS: "arm64 x86_64"
+          ONLY_ACTIVE_ARCH: false
+        # Embedded in the Chromium Pilot bundle, so it follows the same
+        # reviewed signing policy validate-chromium-archive.sh enforces.
+        Chromium:
+          CODE_SIGN_STYLE: Automatic
+          CODE_SIGN_INJECT_BASE_ENTITLEMENTS: false
+          ENABLE_HARDENED_RUNTIME: true
+          ARCHS: "arm64 x86_64"
+          ONLY_ACTIVE_ARCH: false
+
   Drone:
     type: tool
     platform: macOS
