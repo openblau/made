@@ -406,6 +406,38 @@ struct AgenticUsageIncrementalTests {
         #expect(deleted.records.isEmpty)
         #expect(deleted.fileCount == 0)
     }
+
+    @Test("Cross-file deduplication ties on an earlier file match a full rescan")
+    func crossFileDedupTieMatchesFullScan() async throws {
+        let root = try makeRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fileA = root.appendingPathComponent("a.jsonl")
+        let fileB = root.appendingPathComponent("b.jsonl")
+        let initialA = """
+        {"type":"assistant","requestId":"req_init","timestamp":"2026-08-14T09:00:00.000Z","message":{"id":"msg_init","model":"claude-opus-5","usage":{"input_tokens":10,"output_tokens":5}}}
+        """
+        let recordB = """
+        {"type":"assistant","requestId":"req_dup","timestamp":"2026-08-14T10:00:00.000Z","message":{"id":"msg_dup","model":"claude-opus-5","usage":{"input_tokens":20,"output_tokens":40}}}
+        """
+        try write(initialA + "\n", to: fileA)
+        try write(recordB + "\n", to: fileB)
+
+        let loader = AgenticUsageLoader(sources: [source(root, provider: .claude)])
+        let first = try await loader.load()
+        #expect(first.records.count == 2)
+
+        // Append a record with the same dedupKey and equal outputTokens to the
+        // earlier-path file (different inputTokens/timestamp). A full scan lets
+        // path order win on equal outputTokens; incremental merge must match.
+        let tiedRecordA = """
+        {"type":"assistant","requestId":"req_dup","timestamp":"2026-08-14T10:05:00.000Z","message":{"id":"msg_dup","model":"claude-opus-5","usage":{"input_tokens":99,"output_tokens":40}}}
+        """
+        let appendedBytes = try append(tiedRecordA + "\n", to: fileA)
+        let second = try await loader.load()
+        #expect(second.parsedByteCount == appendedBytes)
+        #expect(second.records == (try await fullScan(root, provider: .claude)))
+        #expect(second.records.last?.inputTokens == 99)
+    }
 }
 
 @Suite("Agentic use chart hover snapping")

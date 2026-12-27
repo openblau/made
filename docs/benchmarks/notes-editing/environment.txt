@@ -1,0 +1,16 @@
+recorded_utc=2026-12-27T11:30:03Z
+current_revision=2d147af0733fb4fd62c4f199504ca964d54494a9
+baseline_revision=4f9997cdd7ac2a5747a59891017ada29c9fc1e13
+hardware_model=Mac15,8
+cpu=Apple M3 Max
+cores=16
+memory_bytes=137438953472
+ProductName:		macOS
+ProductVersion:		27.2.1
+BuildVersion:		26B131
+Xcode 27.2
+Build version 27B52
+Apple Swift version 6.4.2 (swiftlang-6.4.2.1.9 clang-2100.4.1.1)
+Target: arm64-apple-macosx27.2.0
+load_before={ 20.61 10.05 7.77 }
+load_after={ 11.81 20.09 17.09 }

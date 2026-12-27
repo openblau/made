@@ -86,7 +86,9 @@ mobile_test() {
     command -v jq >/dev/null || { echo "jq is required to select a simulator." >&2; exit 1; }
     device="$(xcrun simctl list devices available --json | jq -r --arg family "$family" \
       --arg name "${BLAU_UNIT_SIMULATOR_NAME:-}" '
-      [.devices | to_entries | sort_by(.key) | reverse | .[] | .key as $runtime | .value[] | select(.isAvailable)
+      [.devices | to_entries
+       | sort_by([(.key | test("SimRuntime\\.iOS-[0-9]+-[0-9]+$")), .key]) | reverse
+       | .[] | .key as $runtime | .value[] | select(.isAvailable)
        | . + {runtime: $runtime}] as $all
       | ($all | map(select(.name == $name)) | first) //
         ($all | map(select(.name | startswith($family))) | (map(select(.state == "Booted")) + .) | first) //

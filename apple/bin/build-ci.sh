@@ -9,6 +9,8 @@ python3 "$APPLE_ROOT/bin/check-cockpit-ui-boundary.py"
 python3 "$APPLE_ROOT/bin/make-brand-symbols.py" --check
 "$APPLE_ROOT/bin/benchmark-annexb.sh" --typecheck
 "$APPLE_ROOT/bin/benchmark-core.sh" --typecheck
+"$APPLE_ROOT/bin/benchmark-notes-editing.sh" --typecheck
+"$APPLE_ROOT/bin/benchmark-agentic-usage-baseline.sh" --typecheck
 "$APPLE_ROOT/bin/check-annexb-parity.sh" --typecheck
 "$APPLE_ROOT/bin/check-android-stream-live.sh" --typecheck
 "$APPLE_ROOT/bin/fetch-runner-model.sh" verify

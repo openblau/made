@@ -1,0 +1,125 @@
+Source root: /private/tmp/made-issue-263/apple
+Notes edit latency — current-run-1
+small (1 section): 438 UTF-16 units
+  styler only  prose        median    0.045 ms  mean    0.053 ms  p95    0.149 ms  (n=16)
+    cpu    median    0.045 ms  mean    0.053 ms  p95    0.139 ms  (n=16)
+    samples ms [0.045, 0.043, 0.042, 0.042, 0.043, 0.043, 0.043, 0.044, 0.045, 0.045, 0.047, 0.047, 0.050, 0.048, 0.149, 0.069]
+  edit         prose        median    0.274 ms  mean    0.330 ms  p95    0.945 ms  (n=16)
+    cpu    median    0.274 ms  mean    0.330 ms  p95    0.933 ms  (n=16)
+    samples ms [0.945, 0.467, 0.313, 0.281, 0.272, 0.272, 0.282, 0.272, 0.277, 0.274, 0.271, 0.269, 0.269, 0.273, 0.272, 0.276]
+  edit         table cell   median    0.277 ms  mean    0.333 ms  p95    0.778 ms  (n=16)
+    cpu    median    0.277 ms  mean    0.332 ms  p95    0.780 ms  (n=16)
+    samples ms [0.778, 0.447, 0.381, 0.323, 0.277, 0.271, 0.284, 0.269, 0.276, 0.276, 0.270, 0.274, 0.275, 0.275, 0.340, 0.313]
+  edit         task text    median    0.264 ms  mean    0.348 ms  p95    0.740 ms  (n=16)
+    cpu    median    0.265 ms  mean    0.348 ms  p95    0.733 ms  (n=16)
+    samples ms [0.689, 0.270, 0.255, 0.246, 0.256, 0.248, 0.249, 0.251, 0.252, 0.258, 0.740, 0.537, 0.377, 0.337, 0.308, 0.293]
+  edit         fenced code  median    0.263 ms  mean    0.292 ms  p95    0.697 ms  (n=16)
+    cpu    median    0.264 ms  mean    0.292 ms  p95    0.698 ms  (n=16)
+    samples ms [0.697, 0.268, 0.259, 0.254, 0.250, 0.250, 0.252, 0.254, 0.278, 0.257, 0.262, 0.285, 0.271, 0.264, 0.280, 0.283]
+  edit         fence delim  median    0.777 ms  mean    0.690 ms  p95    0.995 ms  (n=3)
+    cpu    median    0.779 ms  mean    0.691 ms  p95    0.996 ms  (n=3)
+    samples ms [0.777, 0.299, 0.995]
+  edit         section1 prose median    0.283 ms  mean    0.340 ms  p95    0.890 ms  (n=16)
+    cpu    median    0.283 ms  mean    0.339 ms  p95    0.892 ms  (n=16)
+    samples ms [0.890, 0.352, 0.320, 0.276, 0.274, 0.354, 0.298, 0.277, 0.281, 0.282, 0.275, 0.276, 0.271, 0.284, 0.283, 0.439]
+  edit         task toggle  median    0.614 ms  mean    0.683 ms  p95    1.220 ms  (n=16)
+    cpu    median    0.615 ms  mean    0.681 ms  p95    1.204 ms  (n=16)
+    samples ms [0.623, 0.595, 0.593, 0.860, 0.657, 0.613, 0.608, 0.847, 0.638, 0.615, 0.611, 0.610, 0.592, 0.596, 1.220, 0.648]
+  edit+layout  prose        median    0.291 ms  mean    0.308 ms  p95    0.458 ms  (n=16)
+    cpu    median    0.289 ms  mean    0.308 ms  p95    0.463 ms  (n=16)
+    samples ms [0.458, 0.316, 0.349, 0.302, 0.272, 0.291, 0.342, 0.281, 0.303, 0.273, 0.275, 0.273, 0.339, 0.291, 0.282, 0.283]
+  edit+layout  table cell   median    0.273 ms  mean    0.304 ms  p95    0.502 ms  (n=16)
+    cpu    median    0.274 ms  mean    0.304 ms  p95    0.503 ms  (n=16)
+    samples ms [0.282, 0.262, 0.260, 0.257, 0.252, 0.253, 0.254, 0.256, 0.264, 0.346, 0.372, 0.502, 0.354, 0.321, 0.319, 0.312]
+  edit+layout  task text    median    0.256 ms  mean    0.255 ms  p95    0.269 ms  (n=16)
+    cpu    median    0.256 ms  mean    0.255 ms  p95    0.269 ms  (n=16)
+    samples ms [0.252, 0.269, 0.243, 0.243, 0.243, 0.244, 0.255, 0.251, 0.249, 0.259, 0.266, 0.259, 0.257, 0.258, 0.262, 0.265]
+  edit+layout  fenced code  median    0.274 ms  mean    0.291 ms  p95    0.472 ms  (n=16)
+    cpu    median    0.275 ms  mean    0.291 ms  p95    0.461 ms  (n=16)
+    samples ms [0.317, 0.275, 0.262, 0.258, 0.251, 0.253, 0.256, 0.256, 0.276, 0.265, 0.328, 0.278, 0.273, 0.283, 0.472, 0.356]
+  edit+layout  fence delim  median    0.254 ms  mean    0.442 ms  p95    0.822 ms  (n=3)
+    cpu    median    0.254 ms  mean    0.443 ms  p95    0.822 ms  (n=3)
+    samples ms [0.250, 0.254, 0.822]
+  edit+layout  section1 prose median    0.305 ms  mean    0.297 ms  p95    0.321 ms  (n=16)
+    cpu    median    0.307 ms  mean    0.298 ms  p95    0.321 ms  (n=16)
+    samples ms [0.304, 0.282, 0.270, 0.269, 0.266, 0.263, 0.275, 0.303, 0.307, 0.312, 0.318, 0.309, 0.321, 0.317, 0.315, 0.320]
+  edit+layout  task toggle  median    0.618 ms  mean    0.650 ms  p95    0.860 ms  (n=16)
+    cpu    median    0.619 ms  mean    0.648 ms  p95    0.852 ms  (n=16)
+    samples ms [0.654, 0.617, 0.669, 0.744, 0.860, 0.714, 0.742, 0.635, 0.619, 0.589, 0.592, 0.590, 0.590, 0.596, 0.603, 0.582]
+  caret move                median    0.075 ms  mean    0.075 ms  p95    0.103 ms  (n=16)
+    cpu    median    0.075 ms  mean    0.075 ms  p95    0.104 ms  (n=16)
+    samples ms [0.063, 0.057, 0.087, 0.101, 0.085, 0.064, 0.103, 0.056, 0.090, 0.056, 0.089, 0.054, 0.086, 0.053, 0.101, 0.055]
+  initial style             median    1.040 ms  mean    1.161 ms  p95    1.484 ms  (n=5)
+    cpu    median    1.041 ms  mean    1.162 ms  p95    1.485 ms  (n=5)
+    samples ms [1.484, 1.238, 1.040, 1.013, 1.031]
+long (120 sections): 54791 UTF-16 units
+  styler only  prose        median    0.268 ms  mean    0.274 ms  p95    0.344 ms  (n=16)
+    cpu    median    0.269 ms  mean    0.274 ms  p95    0.347 ms  (n=16)
+    samples ms [0.344, 0.287, 0.268, 0.267, 0.262, 0.275, 0.268, 0.266, 0.270, 0.274, 0.268, 0.268, 0.262, 0.271, 0.259, 0.272]
+  edit         prose        median    0.616 ms  mean    1.451 ms  p95   13.474 ms  (n=16)
+    cpu    median    0.616 ms  mean    1.448 ms  p95   13.447 ms  (n=16)
+    samples ms [13.474, 0.897, 0.627, 0.585, 0.565, 0.842, 0.701, 0.604, 0.587, 0.586, 0.575, 0.566, 0.569, 0.694, 0.669, 0.668]
+  edit         table cell   median    0.697 ms  mean    1.643 ms  p95   15.057 ms  (n=16)
+    cpu    median    0.698 ms  mean    1.634 ms  p95   14.937 ms  (n=16)
+    samples ms [15.057, 1.093, 0.762, 0.701, 0.669, 0.652, 0.966, 0.770, 0.718, 0.675, 0.686, 0.676, 0.817, 0.668, 0.682, 0.692]
+  edit         task text    median    0.673 ms  mean    1.569 ms  p95   14.195 ms  (n=16)
+    cpu    median    0.674 ms  mean    1.567 ms  p95   14.177 ms  (n=16)
+    samples ms [14.195, 0.957, 0.965, 0.745, 0.700, 0.675, 0.671, 0.654, 0.658, 0.861, 0.742, 0.667, 0.645, 0.658, 0.661, 0.649]
+  edit         fenced code  median    0.549 ms  mean    1.409 ms  p95   13.398 ms  (n=16)
+    cpu    median    0.549 ms  mean    1.405 ms  p95   13.345 ms  (n=16)
+    samples ms [13.398, 0.977, 0.632, 0.619, 0.592, 0.559, 0.539, 0.549, 0.536, 0.542, 0.540, 0.542, 0.541, 0.549, 0.544, 0.889]
+  edit         fence delim  median   14.658 ms  mean   13.889 ms  p95   25.484 ms  (n=3)
+    cpu    median   14.628 ms  mean   13.863 ms  p95   25.433 ms  (n=3)
+    samples ms [14.658, 1.526, 25.484]
+  edit         section1 prose median    0.673 ms  mean    0.990 ms  p95    5.205 ms  (n=16)
+    cpu    median    0.674 ms  mean    0.989 ms  p95    5.194 ms  (n=16)
+    samples ms [5.205, 0.871, 0.673, 0.669, 0.640, 0.629, 0.650, 0.631, 0.631, 0.675, 0.622, 0.674, 0.680, 1.048, 0.838, 0.707]
+  edit         task toggle  median    1.418 ms  mean    1.548 ms  p95    2.220 ms  (n=16)
+    cpu    median    1.420 ms  mean    1.545 ms  p95    2.201 ms  (n=16)
+    samples ms [1.806, 1.426, 1.379, 1.376, 1.358, 1.342, 1.376, 2.102, 1.445, 1.348, 1.330, 1.704, 1.579, 1.570, 2.220, 1.411]
+  edit+layout  prose        median    0.951 ms  mean    1.060 ms  p95    1.436 ms  (n=16)
+    cpu    median    0.952 ms  mean    1.044 ms  p95    1.397 ms  (n=16)
+    samples ms [1.215, 0.929, 0.866, 0.847, 0.839, 0.833, 0.840, 1.124, 1.405, 1.436, 1.308, 0.972, 0.910, 1.436, 1.078, 0.929]
+  edit+layout  table cell   median    0.732 ms  mean    0.781 ms  p95    1.327 ms  (n=16)
+    cpu    median    0.732 ms  mean    0.781 ms  p95    1.323 ms  (n=16)
+    samples ms [1.327, 0.884, 0.783, 0.756, 0.734, 0.727, 0.724, 0.722, 0.718, 0.719, 0.744, 0.729, 0.735, 0.738, 0.728, 0.726]
+  edit+layout  task text    median    0.550 ms  mean    0.586 ms  p95    0.831 ms  (n=16)
+    cpu    median    0.550 ms  mean    0.587 ms  p95    0.825 ms  (n=16)
+    samples ms [0.751, 0.561, 0.535, 0.521, 0.535, 0.519, 0.526, 0.538, 0.516, 0.525, 0.831, 0.712, 0.596, 0.590, 0.567, 0.562]
+  edit+layout  fenced code  median    0.520 ms  mean    0.555 ms  p95    0.772 ms  (n=16)
+    cpu    median    0.521 ms  mean    0.555 ms  p95    0.775 ms  (n=16)
+    samples ms [0.772, 0.568, 0.531, 0.512, 0.518, 0.518, 0.516, 0.519, 0.588, 0.704, 0.519, 0.516, 0.519, 0.524, 0.533, 0.521]
+  edit+layout  fence delim  median    1.421 ms  mean   23.662 ms  p95   68.511 ms  (n=3)
+    cpu    median    1.425 ms  mean   23.414 ms  p95   67.762 ms  (n=3)
+    samples ms [1.421, 1.054, 68.511]
+  edit+layout  section1 prose median    0.533 ms  mean    0.554 ms  p95    0.813 ms  (n=16)
+    cpu    median    0.534 ms  mean    0.555 ms  p95    0.816 ms  (n=16)
+    samples ms [0.813, 0.583, 0.547, 0.553, 0.562, 0.534, 0.530, 0.524, 0.525, 0.539, 0.515, 0.523, 0.519, 0.529, 0.533, 0.533]
+  edit+layout  task toggle  median    1.409 ms  mean    1.537 ms  p95    2.296 ms  (n=16)
+    cpu    median    1.404 ms  mean    1.531 ms  p95    2.290 ms  (n=16)
+    samples ms [1.677, 1.360, 2.296, 1.459, 1.332, 1.290, 1.560, 1.354, 1.342, 1.729, 1.308, 1.286, 1.304, 1.597, 1.782, 1.909]
+  caret move                median    0.093 ms  mean    0.099 ms  p95    0.165 ms  (n=16)
+    cpu    median    0.094 ms  mean    0.099 ms  p95    0.168 ms  (n=16)
+    samples ms [0.165, 0.094, 0.101, 0.085, 0.092, 0.082, 0.100, 0.082, 0.101, 0.083, 0.100, 0.085, 0.132, 0.086, 0.102, 0.087]
+  initial style             median   62.804 ms  mean   62.254 ms  p95   73.670 ms  (n=5)
+    cpu    median   62.702 ms  mean   62.046 ms  p95   73.309 ms  (n=5)
+    samples ms [66.062, 73.670, 62.804, 57.032, 51.703]
+Windowed AppKit interactive profile (120 sections):
+  windowed     prose        median    0.786 ms  mean    0.889 ms  p95    1.483 ms  (n=16)
+    cpu    median    0.787 ms  mean    0.889 ms  p95    1.485 ms  (n=16)
+    samples ms [1.388, 0.864, 0.853, 0.751, 0.750, 0.756, 1.027, 1.483, 0.888, 0.808, 0.782, 0.782, 0.758, 0.774, 0.790, 0.761]
+  windowed     table cell   median    0.952 ms  mean    0.971 ms  p95    1.768 ms  (n=16)
+    cpu    median    0.953 ms  mean    0.969 ms  p95    1.771 ms  (n=16)
+    samples ms [1.768, 1.193, 0.957, 0.779, 0.760, 0.733, 1.140, 0.977, 1.041, 0.993, 0.948, 0.810, 0.967, 0.886, 0.815, 0.775]
+  windowed     task text    median    0.923 ms  mean    1.037 ms  p95    1.985 ms  (n=16)
+    cpu    median    0.924 ms  mean    1.037 ms  p95    1.990 ms  (n=16)
+    samples ms [1.985, 1.068, 0.951, 0.913, 0.908, 0.886, 0.871, 0.895, 0.910, 1.007, 1.374, 1.132, 0.943, 0.928, 0.918, 0.909]
+  windowed     fence delim  median    2.221 ms  mean   12.593 ms  p95   34.128 ms  (n=3)
+    cpu    median    2.222 ms  mean   12.574 ms  p95   34.069 ms  (n=3)
+    samples ms [2.221, 1.430, 34.128]
+  windowed     ime+commit   median    1.545 ms  mean    4.254 ms  p95   22.672 ms  (n=8)
+    cpu    median    1.537 ms  mean    3.659 ms  p95   17.926 ms  (n=8)
+  windowed     undo+display median    0.759 ms  mean    0.811 ms  p95    1.027 ms  (n=8)
+    cpu    median    0.755 ms  mean    0.810 ms  p95    1.028 ms  (n=8)
+  windowed     multi-cursor median    0.047 ms  mean    0.051 ms  p95    0.071 ms  (n=8)
+    cpu    median    0.047 ms  mean    0.051 ms  p95    0.072 ms  (n=8)

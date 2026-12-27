@@ -1,0 +1,14 @@
+phase	action	scheme	swift_compile	compile_c	compile_units	wall_seconds	status	log
+build	build	Pilot	1696	34	1730	133	0	logs/001-build-Pilot.log
+build	build	DroneTools	195	0	195	26	0	logs/001-build-DroneTools.log
+build	build	Walkie	290	0	290	54	0	logs/001-build-Walkie.log
+build	build	Copilot	206	0	206	31	0	logs/001-build-Copilot.log
+build	build-for-testing	PilotTests	183	0	183	89	0	logs/001-build-for-testing-PilotTests.log
+build	build-for-testing	SharedTests	88	0	88	51	0	logs/001-build-for-testing-SharedTests.log
+build	build-for-testing	CopilotTests	10	0	10	20	0	logs/001-build-for-testing-CopilotTests.log
+build	build-for-testing	DroneTests	115	0	115	69	0	logs/001-build-for-testing-DroneTests.log
+test	test-without-building	DroneTests	0	0	0	88	0	logs/001-test-without-building-DroneTests.log
+build	build-for-testing	SharedTests	0	0	0	5	0	logs/002-build-for-testing-SharedTests.log
+test	test-without-building	SharedTests	0	0	0	88	0	logs/001-test-without-building-SharedTests.log
+build	build-for-testing	CopilotTests	0	0	0	8	0	logs/002-build-for-testing-CopilotTests.log
+test	test-without-building	CopilotTests	0	0	0	54	0	logs/001-test-without-building-CopilotTests.log
