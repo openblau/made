@@ -146,11 +146,11 @@ struct RoutedClientStream {
         case resize(DroneExecResizeBody)
     }
 
-    private let client: DroneTerminalBridge
+    private let client: DroneSocketBridge
     private let framed: Bool
     private var buffer: Data
 
-    init(client: DroneTerminalBridge, framed: Bool, initial: Data) {
+    init(client: DroneSocketBridge, framed: Bool, initial: Data) {
         self.client = client
         self.framed = framed
         self.buffer = initial
@@ -211,7 +211,7 @@ enum RoutedCommandRelay {
     /// away first, which stops the command.
     static func run(
         _ pipe: DronePipe, _ file: RoutedCommandFile, from position: RoutedCommandPosition,
-        typed: Data, framed: Bool = false, client: DroneTerminalBridge
+        typed: Data, framed: Bool = false, client: DroneSocketBridge
     ) async throws -> Data? {
         let start = file.value
         let keys = Task {
@@ -280,7 +280,7 @@ enum RoutedCommandRelay {
     /// knows which keys to send again. Reading is also how its end is noticed.
     private static func passKeys(
         _ pipe: DronePipe, _ file: RoutedCommandFile, from position: RoutedCommandPosition,
-        typed: Data, framed: Bool, client: DroneTerminalBridge
+        typed: Data, framed: Bool, client: DroneSocketBridge
     ) async throws {
         let command = file.value
         var next = position.confirmed == command.inputEnd ? command.inputEnd : command.inputStart
@@ -313,7 +313,7 @@ enum RoutedCommandRelay {
         }
     }
 
-    static func send(_ kind: String, _ data: Data, to client: DroneTerminalBridge) async {
+    static func send(_ kind: String, _ data: Data, to client: DroneSocketBridge) async {
         _ = await client.writeAll(Data(kind.utf8) + length(data.count) + data)
     }
 
@@ -343,7 +343,7 @@ enum RoutedWarmExecRelay {
         from position: RoutedCommandPosition,
         typed: Data,
         framed: Bool,
-        client: DroneTerminalBridge
+        client: DroneSocketBridge
     ) async throws -> Result? {
         let start = file.value
         let keys = Task {
@@ -413,7 +413,7 @@ enum RoutedWarmExecRelay {
         from position: RoutedCommandPosition,
         typed: Data,
         framed: Bool,
-        client: DroneTerminalBridge
+        client: DroneSocketBridge
     ) async throws {
         let command = file.value
         var next = position.confirmed == command.inputEnd ? command.inputEnd : command.inputStart

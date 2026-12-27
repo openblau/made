@@ -64,7 +64,8 @@ TOOL
 cat > "$work/tools/xcrun" <<'TOOL'
 #!/bin/bash
 printf 'xcrun %s\n' "$*" >> "$CI_TEST_LOG"
-if [[ "$1 $2" == "simctl list" ]]; then cat "$CI_TEST_DEVICES"; fi
+if [[ "$1 $2 $3" == "simctl list runtimes" ]]; then cat "${CI_TEST_RUNTIMES:-/dev/null}"; fi
+if [[ "$1 $2 $3" == "simctl list devices" ]]; then cat "$CI_TEST_DEVICES"; fi
 if [[ "$1 $2" == "simctl create" ]]; then echo 22222222-2222-2222-2222-222222222222; fi
 TOOL
 cat > "$work/apple/bin/app-icon-tool.swift" <<'TOOL'
@@ -424,6 +425,23 @@ reset_log
 env -u IPAD_SIMULATOR_UDID "$work/apple/bin/test.sh" unit-plotter
 expect_calls 0 '^xcrun simctl boot'
 expect_calls 0 '^xcrun simctl shutdown'
+
+# When a runner has no default family-named simulator, fall back to another
+# runner's deviceType match or an available iOS runtime's supported device type.
+export CI_TEST_RUNTIMES="$work/runtimes.json"
+printf '%s\n' '{"devices":{"runtime":[{"isAvailable":true,"name":"made-runner-1-unit-plotter","udid":"other","deviceTypeIdentifier":"com.apple.CoreSimulator.SimDeviceType.iPad-Pro","state":"Shutdown"}]}}' > "$CI_TEST_DEVICES"
+reset_log
+(env -u IPAD_SIMULATOR_UDID BLAU_UNIT_SIMULATOR_NAME=ci-pad "$work/apple/bin/test.sh" unit-plotter)
+expect_calls 1 '^xcrun simctl create ci-pad com\.apple\.CoreSimulator\.SimDeviceType\.iPad-Pro runtime$'
+expect_calls 1 '^xcrun simctl boot 22222222-2222-2222-2222-222222222222$'
+expect_calls 1 '^xcrun simctl shutdown 22222222-2222-2222-2222-222222222222$'
+printf '%s\n' '{"devices":{}}' > "$CI_TEST_DEVICES"
+printf '%s\n' '{"runtimes":[{"isAvailable":true,"platform":"iOS","identifier":"com.apple.CoreSimulator.SimRuntime.iOS-27-2","supportedDeviceTypes":[{"productFamily":"iPad","name":"iPad Air","identifier":"com.apple.CoreSimulator.SimDeviceType.iPad-Air"}]}]}' > "$CI_TEST_RUNTIMES"
+reset_log
+(env -u IPAD_SIMULATOR_UDID BLAU_UNIT_SIMULATOR_NAME=ci-pad "$work/apple/bin/test.sh" unit-plotter)
+expect_calls 1 '^xcrun simctl create ci-pad com\.apple\.CoreSimulator\.SimDeviceType\.iPad-Air com\.apple\.CoreSimulator\.SimRuntime\.iOS-27-2$'
+expect_calls 1 '^xcrun simctl boot 22222222-2222-2222-2222-222222222222$'
+expect_calls 1 '^xcrun simctl shutdown 22222222-2222-2222-2222-222222222222$'
 
 # A failed build-for-testing never falls through to test-without-building,
 # and a stale description from an earlier run is not left to be executed.

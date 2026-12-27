@@ -7,5 +7,6 @@ struct PilotWidgetsBundle: WidgetBundle {
         ActionsDashboardWidget(appGroup: DashboardSnapshotStore.pilotAppGroup, urlScheme: "cockpit")
         UsageDashboardWidget(appGroup: DashboardSnapshotStore.pilotAppGroup, urlScheme: "cockpit")
         RunnersDashboardWidget(appGroup: DashboardSnapshotStore.pilotAppGroup, urlScheme: "cockpit")
+        DronesDashboardWidget(appGroup: DashboardSnapshotStore.pilotAppGroup, urlScheme: "cockpit")
     }
 }

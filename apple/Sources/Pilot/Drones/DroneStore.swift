@@ -29,6 +29,7 @@ final class DroneStore {
     private(set) var records: [DroneRecord]
     private(set) var states: [UUID: DroneConnectionState] = [:]
     private(set) var diagnostics: [UUID: DroneDiagnostics] = [:]
+    @ObservationIgnored var pairingPromptChanged: ((DronePairingRequest?, UUID?) -> Void)?
     private(set) var pairingRequests: [UUID: DronePairingRequest] = [:]
     private(set) var awaitingWorkerApproval: [UUID: DronePairingRequest] = [:]
     private(set) var forgettingIDs: Set<UUID> = []
@@ -42,9 +43,10 @@ final class DroneStore {
     func acceptProjectSync(_ record: DroneWorktreeRecord) { worktreeRecords[record.workspaceId] = record }
     private(set) var worktreeRecoveryError: String?
     private(set) var queuedWork: [DroneFleetQueuedItem] = []
+    private(set) var harvestOrigins: [String: UUID] = [:]
     private(set) var availableHarvests: [String: DroneHarvestArtifact] = [:]
     private(set) var lastDrainRebalance: DroneFleetRebalanceResult?
-    private(set) var tailnetDomain: String?
+    var tailnetDomain: String?
     let discovery: DroneDiscovery
 
     @ObservationIgnored let benchmarkCache: DroneBenchmarkCache
@@ -62,7 +64,7 @@ final class DroneStore {
     @ObservationIgnored private let makeID: () -> UUID
     @ObservationIgnored private let controllerID: UUID
     @ObservationIgnored private let syncExecutor: DroneGitBundleSyncExecutor
-    @ObservationIgnored private var supervisors: [UUID: DroneWorkerSupervisor] = [:]
+    @ObservationIgnored private(set) var supervisors: [UUID: DroneWorkerSupervisor] = [:]
     @ObservationIgnored private var eventTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var terminalClients: [UUID: DroneRemoteTerminalClient] = [:]
     @ObservationIgnored private var nodeHarnesses: [UUID: Set<String>] = [:]
@@ -155,6 +157,7 @@ final class DroneStore {
             guard let self, case .connecting = states[request.peerID.rawValue] else { return }
             clearPairingRequests(for: request.peerID.rawValue)
             pairingRequests[request.id] = request
+            pairingPromptChanged?(request, nil)
         }
         discovery.onCandidatesChange = { [weak self] candidates in
             self?.applyDiscoveredCandidates(candidates)
@@ -174,11 +177,13 @@ final class DroneStore {
     private func clearPairingRequests(for id: UUID) {
         awaitingWorkerApproval.removeValue(forKey: id)
         guard pairingRequests.values.contains(where: { $0.peerID.rawValue == id }) else { return }
+        for request in pairingRequests.values where request.peerID.rawValue == id { pairingPromptChanged?(nil, request.id) }
         pairingRequests = pairingRequests.filter { $0.value.peerID.rawValue != id }
     }
 
     func resolvePairing(requestID: UUID, approved: Bool) {
         guard let request = pairingRequests.removeValue(forKey: requestID) else { return }
+        pairingPromptChanged?(nil, requestID)
         if approved { awaitingWorkerApproval[request.peerID.rawValue] = request }
         transport.resolvePairing(requestID: requestID, approved: approved)
     }
@@ -271,7 +276,7 @@ final class DroneStore {
     }
 
     func retry(id: UUID, requestPairing: Bool = false) {
-        guard !forgettingIDs.contains(id) else { return }
+        guard !forgettingIDs.contains(id), states[id] != .paused else { return }
         if requestPairing {
             switch states[id] {
             case .pairing, .offline, .unauthorized(.unauthorized), .unauthorized(.revoked): break
@@ -485,7 +490,7 @@ final class DroneStore {
             }
         )
         supervisors[record.id] = supervisor
-        states[record.id] = initialState(for: record)
+        states[record.id] = record.isPaused ? .paused : initialState(for: record)
         diagnostics[record.id] = supervisor.diagnostics
     }
 
@@ -529,7 +534,7 @@ final class DroneStore {
                 }
             }
             handleDroneConnected(id: id, peer: peer, supervisor: supervisor)
-        case .offline, .unauthorized, .incompatible, .busy, .pairing, .connecting, .forgetting:
+        case .offline, .unauthorized, .incompatible, .busy, .pairing, .connecting, .forgetting, .paused:
             let client = terminalClients.removeValue(forKey: id)
             Task { await client?.closeRequests() }
             if previousState?.isConnected == true {
@@ -575,7 +580,7 @@ final class DroneStore {
             records[index].lastKnownStatus = .busy
         case .pairing:
             records[index].lastKnownStatus = .pairing
-        case .connecting, .forgetting:
+        case .connecting, .forgetting, .paused:
             break
         }
         if records[index] != previous {
@@ -589,7 +594,7 @@ final class DroneStore {
         }
     }
 
-    private func mutateRegistry(_ mutation: (inout [DroneRecord]) throws -> Void) throws {
+    func mutateRegistry(_ mutation: (inout [DroneRecord]) throws -> Void) throws {
         guard !isRegistryReadOnly else { throw DroneRegistryError.persistenceUnavailable }
         var updated = records
         try mutation(&updated)
@@ -953,6 +958,13 @@ extension DroneStore {
             }
         }
         return try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+    }
+
+    func cancelBenchmark(for id: UUID) { benchmarkTasks[id]?.task.cancel() }
+
+    func addDiagnosticMark(_ text: String, to id: UUID) {
+        let mark = DroneDiagnosticEntry.markText(text)
+        if !mark.isEmpty { supervisors[id]?.recordDiagnostic(mark, category: .mark) }
     }
 
     private func measureBenchmark(
@@ -1334,11 +1346,14 @@ extension DroneStore {
 extension DroneStore {
     func registerHarvestArtifact(_ artifact: DroneHarvestArtifact, from droneID: UUID) throws {
         try DroneToolValidation.validate(harvestArtifact: artifact)
+        guard harvestOrigins[artifact.jobId] == nil || harvestOrigins[artifact.jobId] == droneID else { throw DroneFleetOffloadError.invalidHarvestArtifact }
+        harvestOrigins[artifact.jobId] = droneID
         if availableHarvests[artifact.jobId] == nil {
             harvestInsertionOrder.append(artifact.jobId)
             while harvestInsertionOrder.count > Self.maxAvailableHarvests {
                 let evicted = harvestInsertionOrder.removeFirst()
                 availableHarvests.removeValue(forKey: evicted)
+                harvestOrigins.removeValue(forKey: evicted)
             }
         }
         availableHarvests[artifact.jobId] = artifact
@@ -1382,12 +1397,18 @@ extension DroneStore {
         }
         await recordTransfer(bytes: result.data.count, since: transferStart, for: droneID, route: route,
                              generation: generation, duration: transferStart.duration(to: .now))
-        availableHarvests.removeValue(forKey: artifact.jobId)
-        harvestInsertionOrder.removeAll { $0 == artifact.jobId }
-        supervisors[droneID]?.recordDiagnostic("harvest fetched: \(artifact.jobId) (\(result.data.count) bytes)")
+        dismissHarvest(artifact, from: droneID)
+        supervisors[droneID]?.recordDiagnostic("harvest fetched: \(artifact.jobId) (\(result.data.count) bytes)", category: .transfer)
         return DroneFetchedHarvest(
             droneID: droneID, artifact: artifact, archiveData: result.data, sha256: result.digest, savedURL: result.destination
         )
+    }
+
+    func dismissHarvest(_ artifact: DroneHarvestArtifact, from droneID: UUID) {
+        guard harvestOrigins[artifact.jobId] == droneID, availableHarvests[artifact.jobId] == artifact else { return }
+        availableHarvests.removeValue(forKey: artifact.jobId)
+        harvestOrigins.removeValue(forKey: artifact.jobId)
+        harvestInsertionOrder.removeAll { $0 == artifact.jobId }
     }
 
     private func clearUnharvestedArtifacts(forWorkspace workspaceId: String) {
@@ -1396,6 +1417,7 @@ extension DroneStore {
             .map(\.jobId)
         for jobId in staleJobIDs {
             availableHarvests.removeValue(forKey: jobId)
+            harvestOrigins.removeValue(forKey: jobId)
         }
         if !staleJobIDs.isEmpty {
             let staleSet = Set(staleJobIDs)
@@ -1458,16 +1480,4 @@ extension DroneStore {
         return removed
     }
 
-}
-
-extension DroneStore {
-    func setTailnetDomain(_ domain: String?) async throws {
-        try await tailscaleResolver.setTailnetDomain(domain)
-        tailnetDomain = await tailscaleResolver.tailnetDomain
-    }
-
-    private func loadTailscaleConfiguration() async {
-        _ = try? await tailscaleResolver.loadSavedHosts()
-        tailnetDomain = await tailscaleResolver.tailnetDomain
-    }
 }

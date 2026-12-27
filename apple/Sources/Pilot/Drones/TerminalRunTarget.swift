@@ -23,11 +23,19 @@ struct DroneUsageHistory: Codable, Equatable {
     private(set) var drones: [String: Date] = [:]
     private(set) var projects: [String: [String: Date]] = [:]
 
-    static func load(defaults: UserDefaults = .standard) -> DroneUsageHistory {
-        defaults.data(forKey: defaultsKey).flatMap { try? JSONDecoder().decode(Self.self, from: $0) } ?? .init()
+    @MainActor private static var cachedData: Data?
+    @MainActor private static var cached = DroneUsageHistory()
+
+    @MainActor static func load(defaults: UserDefaults = .standard) -> DroneUsageHistory {
+        let data = defaults.data(forKey: defaultsKey)
+        if data != cachedData {
+            cachedData = data
+            cached = data.flatMap { try? JSONDecoder().decode(Self.self, from: $0) } ?? .init()
+        }
+        return cached
     }
 
-    static func record(droneID: UUID, project: String?, at date: Date = Date(), defaults: UserDefaults = .standard) {
+    @MainActor static func record(droneID: UUID, project: String?, at date: Date = Date(), defaults: UserDefaults = .standard) {
         var history = load(defaults: defaults)
         history.record(droneID: droneID, project: project, at: date)
         if let data = try? JSONEncoder().encode(history) { defaults.set(data, forKey: defaultsKey) }
@@ -72,6 +80,7 @@ struct DroneSmartCandidate: Equatable {
     var lastUsedForProject: Date?
     var lastUsed: Date?
     var fleetRank = Int.max
+    var unavailableReason: String?
 
     static func choose(from candidates: [DroneSmartCandidate]) -> DroneSmartCandidate? {
         candidates.filter { $0.isConnected && $0.status != .draining && ($0.availableSlots ?? 1) > 0 }.min { $0.precedes($1) }
@@ -122,7 +131,7 @@ extension DroneStore {
                 hasProject: hosts.contains(record.fleetHostname),
                 lastUsedForProject: usage.lastUsed(record.id, project: project),
                 lastUsed: usage.lastUsed(record.id),
-                fleetRank: ranks[record.id] ?? .max
+                fleetRank: ranks[record.id] ?? .max, unavailableReason: states[record.id]?.pickerNote
             )
         }
     }
@@ -237,8 +246,17 @@ enum DroneRunTargets {
             DroneUsageHistory.record(droneID: route.droneID, project: pane.workspace?.effectiveRootPath)
             Task { await prepareShell(of: pane, name: route.name) }
         }
-        guard pane.terminalDestination.kind == .drone else { return commit() }
-        Task { await TerminalCloseConfirmation.perform(panes: [pane], confirm: confirmLeaving, action: commit) }
+        let endsSession = pane.terminalDestination.kind == .drone
+        let previous = TerminalRunTargetStore.route(paneID: pane.id)
+        let changingDrone = previous?.droneID != route?.droneID
+        let hasRoutedWork = router.runningByPane[pane.id, default: 0] > 0 || previous.map {
+            DroneTransferCenter.shared.activeCount(droneID: $0.droneID, folder: pane.currentDirectory) > 0
+        } == true
+        guard endsSession || (changingDrone && hasRoutedWork) else { return commit() }
+        Task {
+            let verb = endsSession ? "End Drone Session" : "Switch Run Target"
+            if await TerminalCloseConfirmation.approved(panes: [pane], verb: verb) { commit() }
+        }
     }
 
     /// Where one command from a pane goes, decided when it starts.
@@ -301,21 +319,6 @@ enum DroneRunTargets {
         await PersistentTerminalSession.setEnvironment("PILOT_PANE", pane.id.uuidString.lowercased(), sessionName: session.persistentSessionName)
     }
 
-    private static func confirmLeaving(_ panes: [Pane]) async -> Bool {
-        let alert = NSAlert()
-        alert.alertStyle = .warning
-        alert.messageText = "End Drone Session?"
-        alert.informativeText = "A command may still be running on \(panes.first?.terminalDestination.droneName ?? "this Drone"). "
-            + "Moving this terminal ends it, and any work in progress may be lost."
-        alert.addButton(withTitle: "Cancel")
-        alert.addButton(withTitle: "End Session")
-        alert.buttons[0].keyEquivalent = "\r"
-        alert.buttons[1].hasDestructiveAction = true
-        if let window = NSApp.keyWindow {
-            return await alert.beginSheetModal(for: window) == .alertSecondButtonReturn
-        }
-        return alert.runModal() == .alertSecondButtonReturn
-    }
 }
 
 // MARK: - Menu
@@ -372,10 +375,19 @@ final class DroneRunTargetButton: NSPopUpButton, NSPopoverDelegate {
     /// What the button shows besides the percentage.
     private struct Face: Equatable { var title: String, symbol: String, isCopying: Bool, font: NSFont }
 
+    var activeTransfer: DroneTransferCenter.Entry? {
+        selection() == .local ? nil
+            : DroneTransferCenter.shared.entry(droneID: droneID(), folder: workspace()?.effectiveRootPath)
+    }
+
+    func cancelActiveTransfer() {
+        guard let entry = activeTransfer else { return }
+        DroneTransferCenter.shared.cancel(entry.id)
+    }
+
     @objc func refresh() {
         let (title, symbol) = presentation
-        let progress = selection() == .local ? nil
-            : DroneTransferCenter.shared.progress(droneID: droneID(), folder: workspace()?.effectiveRootPath)
+        let progress = activeTransfer?.progress
         let font = PilotTypography.font(size: 12, weight: .medium)
         // Only the digits change during a copy; the title stays where it is.
         let next = Face(title: showsTitle ? title : "", symbol: symbol, isCopying: showsTitle && progress != nil, font: font)
@@ -464,8 +476,10 @@ final class DroneRunTargetButton: NSPopUpButton, NSPopoverDelegate {
         if let popover { return popover.close() }
         let picker = DroneRunTargetPicker(
             content: { [weak self] in self?.list ?? DroneRunTargetList(sections: []) },
+            activeTransfer: { [weak self] in self?.activeTransfer },
             onPick: { [weak self] in self?.onPick($0) },
-            onAdd: { NSApp.sendAction(#selector(PilotAppDelegate.showDroneSettings(_:)), to: nil, from: nil) }
+            onAdd: { NSApp.sendAction(#selector(PilotAppDelegate.showDroneSettings(_:)), to: nil, from: nil) },
+            onCancelTransfer: { DroneTransferCenter.shared.cancel($0) }
         )
         let popover = Self.popover(showing: picker)
         popover.delegate = self

@@ -8,6 +8,7 @@ enum SidebarSelection: Hashable {
     case docker
     case agenticUse
     case runners
+    case activity
     case mockups
     case workspace(UUID)
 }

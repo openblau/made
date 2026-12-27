@@ -269,6 +269,12 @@ final class CopilotStore {
 
     // MARK: - Commands
 
+    func respond(to prompt: CompanionInteractivePrompt, option: Int) {
+        guard isConnected, state.prompts?.contains(prompt) == true, prompt.expiresAt > Date().timeIntervalSince1970,
+              prompt.options.indices.contains(option) else { return }
+        link.sendCommand(.replyToPrompt(id: prompt.id, option: option))
+    }
+
     func refreshInspector() { link.sendCommand(.refreshInspector) }
     func setPinned(_ workspace: CopilotSync.Workspace, _ pinned: Bool) {
         link.sendCommand(.setPinned(workspaceID: workspace.id, isPinned: pinned))
@@ -313,7 +319,8 @@ final class CopilotStore {
         rebuildIndices()
         reconcileSelection()
         if hadSelection != (selectedWorkspace != nil) { sendSubscription() }
-        schedulePersist(next)
+        let cache = CopilotSync.State(workspaces: next.workspaces, sidebar: next.sidebar, jobs: next.jobs, cockpitWorkspaceID: next.cockpitWorkspaceID)
+        schedulePersist(cache)
         var delta: Change = .state
         if selectedWorkspaceID != previousSelection { delta.insert(.selection) }
         changed(delta)
@@ -423,7 +430,10 @@ final class CopilotStore {
 
             if connected != isConnected {
                 isConnected = connected
-                if !connected { inspector = nil }
+                if !connected {
+                    inspector = nil
+                    state = .init(workspaces: state.workspaces, sidebar: state.sidebar, jobs: state.jobs, cockpitWorkspaceID: state.cockpitWorkspaceID)
+                }
                 delta.insert(.connection)
             }
             if nextUsage != usage {

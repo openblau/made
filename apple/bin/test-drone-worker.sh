@@ -29,15 +29,17 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Pilot/Drones/DronePipeFlow.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneRemoteTerminalClient.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DronePipe.swift" \
-  "$APPLE_ROOT/Sources/Pilot/Drones/DroneTerminalBridge.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DroneSocketBridge.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneTerminalOutputSanitizer.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneShellCommand.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/TerminalRunTargetStore.swift" \
   "$APPLE_ROOT/Sources/Pilot/TerminalSession.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DroneTerminalPresentation.swift" \
   "$APPLE_ROOT/Sources/Pilot/TerminalRuntimeCache.swift" \
   "$APPLE_ROOT/Tests/DroneSessionProof/HostFixtures.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneSessionMessages.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneOSCProtocol.swift" \
+  "$APPLE_ROOT/Sources/Shared/DroneProgramResume.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneToolProtocol.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneGitBundleSync.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneBundleLZFSE.swift" \
@@ -56,6 +58,8 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Drone/JobEngine/"*.swift \
   "$APPLE_ROOT/Sources/Droned/DroneWorkerEventQueue.swift" \
   "$APPLE_ROOT/Sources/Droned/DroneWorkerPairings.swift" \
+  "$APPLE_ROOT/Sources/Droned/DroneResumeRecordStore.swift" \
+  "$APPLE_ROOT/Sources/Droned/DroneResumeBootstrap.swift" \
   "$APPLE_ROOT/Sources/Droned/DroneWorkerAgentRecovery.swift" \
   "$APPLE_ROOT/Sources/Droned/DroneWorkerWarmExec.swift" \
   "$APPLE_ROOT/Sources/Droned/DroneWorkerService.swift" \
@@ -77,6 +81,7 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneWorktreeRegistry.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneTailscaleResolver.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/PilotFleetCoordinator.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/PilotFleetCopy.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/PilotFleetControlServer.swift" \
   "$APPLE_ROOT/Tests/DroneWorkerProof/FleetControlProof.swift" \
   "$APPLE_ROOT/Tests/DroneWorkerProof/main.swift"

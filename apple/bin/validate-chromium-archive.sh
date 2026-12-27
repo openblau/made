@@ -317,13 +317,20 @@ for source in uxplay.tar.gz libplist.tar.bz2 openssl.tar.gz main.cpp bounds.patc
     fail "AirPlay corresponding source is missing: $source"
 done
 
-native_helper="$APP/Contents/Helpers/pilot-route"
-[[ -x "$native_helper" ]] || fail "Routed command helper is missing"
-[[ "$(sorted_architectures "$native_helper")" == "arm64 x86_64" ]] ||
-  fail "Routed command helper is not universal"
-verify_signature "$native_helper" "Routed command helper" "$app_team"
-verify_exact_entitlements "$native_helper" "" "Routed command helper"
-printf '%s\n' "${native_helper#"$APP/"}" >> "$allowed_code"
+for helper_spec in \
+  "pilot-route:Routed command helper" \
+  "PilotRemotePTYHelper:Remote PTY helper"
+do
+  helper_name="${helper_spec%%:*}"
+  helper_label="${helper_spec#*:}"
+  native_helper="$APP/Contents/Helpers/$helper_name"
+  [[ -x "$native_helper" ]] || fail "$helper_label is missing"
+  [[ "$(sorted_architectures "$native_helper")" == "arm64 x86_64" ]] ||
+    fail "$helper_label is not universal"
+  verify_signature "$native_helper" "$helper_label" "$app_team"
+  verify_exact_entitlements "$native_helper" "" "$helper_label"
+  printf '%s\n' "${native_helper#"$APP/"}" >> "$allowed_code"
+done
 
 widgets_extension="$APP/Contents/PlugIns/PilotWidgets.appex"
 widgets_binary="$widgets_extension/Contents/MacOS/PilotWidgets"

@@ -13,12 +13,17 @@ final class SoftwareUpdateAction: NSObject, NSMenuItemValidation {
     init(updater: SPUUpdater) {
         self.updater = updater
         super.init()
+        let policyChanges = NotificationCenter.default.publisher(for: PilotDevicePolicySnapshot.changed)
+            .map { _ in false }
         subscription = updater.publisher(for: \.canCheckForUpdates)
+            .merge(with: policyChanges)
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] enabled in
+            .sink { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.buttons.forEach { $0.isEnabled = enabled }
-                    self?.menuItems.forEach { $0.isEnabled = enabled }
+                    guard let self else { return }
+                    let enabled = self.canCheckForUpdates
+                    for button in self.buttons { button.isEnabled = enabled }
+                    for item in self.menuItems { item.isEnabled = enabled }
                 }
             }
     }
@@ -26,22 +31,27 @@ final class SoftwareUpdateAction: NSObject, NSMenuItemValidation {
     func makeMenuItem() -> NSMenuItem {
         let item = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "")
         item.target = self
-        item.isEnabled = updater.canCheckForUpdates
+        item.isEnabled = canCheckForUpdates
         menuItems.append(item)
         return item
     }
 
     func makeButton() -> NSButton {
         let button = NativeSettingsButton("Check for Updates…") { [weak self] in self?.checkForUpdates() }
-        button.isEnabled = updater.canCheckForUpdates
+        button.isEnabled = canCheckForUpdates
         buttons.append(button)
         return button
     }
 
-    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool { updater.canCheckForUpdates }
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool { canCheckForUpdates }
+
+    private var canCheckForUpdates: Bool { updater.canCheckForUpdates && PilotDevicePolicySnapshot.shared.allows("allow_auto_update") }
 
     @objc private func checkForUpdates() {
-        guard updater.canCheckForUpdates else { return }
-        updater.checkForUpdates()
+        guard canCheckForUpdates else { return }
+        Task { @MainActor [weak self] in
+            guard let self, await PilotDevicePolicySnapshot.shared.current().allows("allow_auto_update"), updater.canCheckForUpdates else { return }
+            updater.checkForUpdates()
+        }
     }
 }

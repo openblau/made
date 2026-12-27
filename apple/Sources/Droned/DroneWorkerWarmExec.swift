@@ -31,7 +31,7 @@ extension DroneWorkerService {
             try? await previous?.value
             try Task.checkCancellation()
             try await terminals.resize(
-                columns: body.columns, rows: body.rows,
+                columns: body.columns, rows: body.rows, pixelWidth: body.pixelWidth, pixelHeight: body.pixelHeight,
                 sessionID: sessionID, pairingID: pairingID, connectionID: connectionID.rawValue
             )
             try Task.checkCancellation()

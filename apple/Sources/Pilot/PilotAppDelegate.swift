@@ -226,8 +226,17 @@ final class PilotAppDelegate: NSObject, NSApplicationDelegate {
         guard let application else { completion(true); return }
         let finish: @MainActor (Bool) -> Void = { approved in
             guard approved else { completion(false); return }
-            application.commitPendingEdits()
-            completion(application.modelContainer.mainContext.saveReporting(operation: "Saving Pilot before quit"))
+            Task { @MainActor in
+                let workspaces = application.store.workspaces
+                let panes = workspaces.flatMap(\.panes)
+                let details = TerminalCloseConfirmation.fleetDetails(store: .shared)
+                guard await TerminalCloseConfirmation.approved(panes: panes, extraDetails: details, verb: "Quit Pilot") else {
+                    completion(false)
+                    return
+                }
+                application.commitPendingEdits()
+                completion(application.modelContainer.mainContext.saveReporting(operation: "Saving Pilot before quit"))
+            }
         }
         let prepareExtension: @MainActor (Bool) -> Void = { approved in
             guard approved else { completion(false); return }

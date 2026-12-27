@@ -48,9 +48,9 @@ final class PilotFleetCoordinator {
 
     func start(directory: URL = DroneControlV2.pilotFleetDirectory) throws {
         guard server == nil else { return }
-        let listener = PilotFleetControlServer(directory: directory) { [weak self] method, fields in
+        let listener = PilotFleetControlServer(directory: directory) { [weak self] method, fields, emit in
             guard let self else { throw CancellationError() }
-            return try await handle(method, fields)
+            return try await handle(method, fields, emit: emit)
         }
         try listener.start()
         server = listener
@@ -62,6 +62,24 @@ final class PilotFleetCoordinator {
             guard let self else { return }
             let job = jobs.values.first { $0.droneID == host && ($0.terminal?.sessionID.uuidString.caseInsensitiveCompare(artifact.jobId) == .orderedSame || $0.id.uuidString.caseInsensitiveCompare(artifact.jobId) == .orderedSame) }
             job?.artifact = artifact
+        }
+    }
+
+    struct Activity: Sendable {
+        let id: UUID
+        let workspaceKey: String
+        let directory: URL
+        let title: String
+        let state: String
+        let droneID: UUID?
+        let harvestReady: Bool
+    }
+
+    var activity: [Activity] {
+        jobs.values.map { job in
+            Activity(id: job.id, workspaceKey: job.workspace, directory: job.repo,
+                     title: job.harness ?? job.argv.first ?? "Workspace sync",
+                     state: job.status, droneID: job.droneID, harvestReady: job.artifact.map { store.availableHarvests[$0.jobId] == $0 } ?? false)
         }
     }
 
@@ -77,12 +95,28 @@ final class PilotFleetCoordinator {
         }
     }
 
-    private func handle(_ method: String, _ fields: [String: DroneJSON]) async throws -> DroneJSON {
+    private func handle(
+        _ method: String, _ fields: [String: DroneJSON], emit: @escaping PilotFleetControlServer.ProgressEmitter
+    ) async throws -> DroneJSON {
         let target = try drone(fields["drone"]?.text)
         switch method {
+        case "fleet.copy":
+            return try await copy(fields: fields, target: target, emit: emit)
         case "fleet.status":
             let nodes = store.rankedFleetNodes().filter { target == nil || $0.droneId == target }
             return try JSONDecoder().decode(DroneJSON.self, from: JSONEncoder().encode(nodes))
+        case "fleet.resume-records":
+            guard let target, case .integer(let offset) = fields["offset"], (0...8192).contains(offset) else {
+                throw Self.failure("invalid_params", "Specify a paired Drone and a valid record offset")
+            }
+            let page = try await remote(target).resumeRecords(offset: Int(offset))
+            let records = page.records.map { hint in
+                DroneJSON.object(["session": .string(hint.session.uuidString.lowercased()), "pid": .integer(Int64(hint.pid)),
+                                  "trusted": .bool(hint.trusted), "already_tried": .bool(hint.alreadyTried),
+                                  "untrusted_reason": hint.untrustedReason.map(DroneJSON.string) ?? .null,
+                                  "restart_skip": hint.restartSkip.map(DroneJSON.string) ?? .null])
+            }
+            return .object(["records": .array(records), "next_offset": page.nextOffset.map { .integer(Int64($0)) } ?? .null])
         case "fleet.jobs":
             return .array(jobs.values.filter { target == nil || $0.droneID == target }.sorted { $0.id.uuidString < $1.id.uuidString }.map { $0.describe() })
         case "fleet.run", "fleet.sync":
@@ -225,10 +259,16 @@ final class PilotFleetCoordinator {
         }
     }
 
-    private func remote(_ id: UUID) throws -> DroneRemoteTerminalClient {
+    func remote(_ id: UUID) throws -> DroneRemoteTerminalClient {
         guard let remote = store.terminalClient(for: id) as? DroneRemoteTerminalClient else { throw Self.failure("disconnected", "Drone is disconnected") }
         return remote
     }
+
+    func fleetFailure(_ code: String, _ message: String) -> DroneControlErrorEnvelope {
+        Self.failure(code, message)
+    }
+
+    var fleetStore: DroneStore { store }
 
     private func drone(_ text: String?) throws -> UUID? {
         guard let text, text != "smart" else { return nil }

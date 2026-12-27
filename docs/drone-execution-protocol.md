@@ -628,6 +628,8 @@ a terminal. The full worker proof exercises a real terminal and agent cycle.
 None substitutes for the physical matrix or adverse recovery checks in the
 rollout guide.
 
+Use `drone resume-records --drone ID|LABEL --json` to query a paired worker through Pilot. Pilot uses its authenticated session and the negotiated `programResume.v1` capability. The worker pages records for that pairing and returns only trust, process, and retry diagnostics. The local owner can use `drone resume-records --json` on the worker.
+
 ## Workspace cleanup during sync
 
 Workers supporting `toolSync.clean.v1` preserve gitignored files by default when refreshing a worktree. Git removes other untracked files and directories (`git clean -ffd`), and the applier also removes any `.drone-uploads/` staging directory inside the worktree even if ignored. A controller can request `clean_policy: "cleanAll"` (`git clean -ffdx`) on a negotiated connection to remove ignored files as well. Every chunk in a transfer must specify the same policy. Binary tool-sync frames use bit 7 for clean-all. Older workers retain their existing cleanup behavior.

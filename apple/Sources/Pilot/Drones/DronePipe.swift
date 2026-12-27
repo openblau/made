@@ -108,13 +108,24 @@ actor DronePipe {
     private var inputClosing = false
     private var inputInFlight = 0
     private(set) var acceptedInput: UInt64 = 0
+    private var inputAcceptedHandler: (@Sendable (Int) -> Void)?
     /// When the program last took input or printed something.
     private var lastActivity = ContinuousClock.now
 
-    static func open(_ command: String, readerAcknowledges: Bool = false, endpoint: @escaping Endpoint) async throws -> DronePipe {
+    static func open(
+        _ command: String,
+        readerAcknowledges: Bool = false,
+        onInputAccepted: (@Sendable (Int) -> Void)? = nil,
+        endpoint: @escaping Endpoint
+    ) async throws -> DronePipe {
         guard let client = await endpoint() else { throw Failure.unavailable }
         let id = try await client.createPipe(command, key: "pipe-\(UUID().uuidString)")
-        let pipe = DronePipe(id: id, readerAcknowledges: readerAcknowledges, endpoint: endpoint)
+        let pipe = DronePipe(
+            id: id,
+            readerAcknowledges: readerAcknowledges,
+            onInputAccepted: onInputAccepted,
+            endpoint: endpoint
+        )
         await pipe.start()
         return pipe
     }
@@ -127,9 +138,15 @@ actor DronePipe {
         return pipe
     }
 
-    private init(id: UUID, readerAcknowledges: Bool, endpoint: @escaping Endpoint) {
+    private init(
+        id: UUID,
+        readerAcknowledges: Bool,
+        onInputAccepted: (@Sendable (Int) -> Void)? = nil,
+        endpoint: @escaping Endpoint
+    ) {
         self.id = id
         self.readerAcknowledges = readerAcknowledges
+        self.inputAcceptedHandler = onInputAccepted
         self.endpoint = endpoint
     }
 
@@ -173,6 +190,13 @@ actor DronePipe {
 
     /// The size of input the Drone takes at once.
     var pieceBytes: Int { client?.takesPipeInputAhead == true ? DroneLimits.maxPipeInputBytes : DroneLimits.maxInputBytes }
+
+    /// Whether the connected peer negotiated `pipe.v3` stdin EOF half-close.
+    var supportsHalfClose: Bool { client?.supportsHalfClose == true }
+
+    func setOnInputAccepted(_ handler: (@Sendable (Int) -> Void)?) {
+        inputAcceptedHandler = handler
+    }
 
     /// Returns once all of `data` is on its way. A Drone that takes input
     /// ahead holds some of it for the program; `flush` waits for the program.
@@ -231,6 +255,7 @@ actor DronePipe {
         do {
             try await send(chunk, at: offset)
             acceptedInput += UInt64(chunk.count)
+            inputAcceptedHandler?(chunk.count)
         } catch { _ = fail(error) }
         inputInFlight -= chunk.count
         lastActivity = .now
@@ -279,6 +304,7 @@ actor DronePipe {
 
     private static func isTransient(_ error: any Error) -> Bool {
         if error as? DroneProtocolError == .disconnected { return true }
+        if case DroneRemoteTerminalError.remote(let code) = error, code == "disconnected" { return true }
         guard let transport = error as? DroneTransportError else { return false }
         switch transport {
         case .transportUnavailable, .connectionFailed, .timedOut, .disconnected, .heartbeatTimedOut: return true
@@ -391,7 +417,7 @@ extension DronePipe {
 
     /// Joins the program to a local one until either of them ends. With
     /// `waitsForRemote`, only the program on the Drone decides that.
-    func join(_ bridge: DroneTerminalBridge, waitsForRemote: Bool = false, maximumOutput: Int = .max) async throws {
+    func join(_ bridge: DroneSocketBridge, waitsForRemote: Bool = false, maximumOutput: Int = .max) async throws {
         defer { bridge.close() }
         try await withThrowingTaskGroup(of: Void.self) { group in
             group.addTask {

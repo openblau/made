@@ -114,6 +114,7 @@ struct DroneCLI {
            drone untrust <controller-uuid>
            drone trusted
            drone secrets <add <name> [value] | list | remove <name> | verify [name]>
+           drone policy [check] [--json]
            drone doctor [--skip-brew-check | --brewfile <path>]
            drone doctor --bench [--local | --host <host> [--port <port>]] [--bytes <n>]
            drone drain [--wait]
@@ -124,6 +125,7 @@ struct DroneCLI {
            drone revoke-grants <controller-uuid> <terminal,files,jobs,git,agent|all>
            drone grant-tools <controller-uuid> <workspace-uuid> <files,jobs,git,agent> <seconds:1-900|1-3600>
            drone fleet <status|sync|run|jobs|capture|cancel|harvest> [--drone ID|LABEL|smart] [--workspace DIR] [--wait] [--json]
+           drone cp [-r] [--progress] [--drone ID|LABEL|smart] [--workspace KEY] <source> <destination>
            drone revoke <controller-uuid [--revoke-secrets] | --secrets>
 
     New workers use ~/Developer/Drone and let a paired Pilot use terminals, jobs, files,
@@ -146,7 +148,7 @@ struct DroneCLI {
 
     func run(arguments: [String]) throws {
         guard let command = arguments.first else { Swift.print(Self.usage); return }
-        let ownOutput = ["fleet", "api", "events", "run", "wait", "capture", "send", "send-key", "sessions", "describe", "label", "resolve"]
+        let ownOutput = ["policy", "fleet", "cp", "api", "events", "run", "wait", "capture", "send", "send-key", "sessions", "describe", "label", "resolve", "resume-records"]
         var args = Array(arguments.dropFirst())
         let beforeSeparator = args.prefix { $0 != "--" }
         if beforeSeparator.contains("--help") || beforeSeparator.contains("-h") {
@@ -155,7 +157,7 @@ struct DroneCLI {
             } else { Swift.print(Self.commandHelp(command)) }
             return
         }
-        if ownOutput.contains(command) { try runCommand(arguments: arguments); return }
+        if ownOutput.contains(command) || (command == "config" && args.first == "check") { try runCommand(arguments: arguments); return }
         let quiet = beforeSeparator.contains("-q") || beforeSeparator.contains("--quiet")
         let json = beforeSeparator.contains("--json")
         let split = args.firstIndex(of: "--") ?? args.endIndex
@@ -196,9 +198,10 @@ struct DroneCLI {
             guard targets.count == 1 else { throw DroneWorkerError.invalidArguments }
             try waitJob(targets[0], json: tail.contains("--json"), quiet: tail.contains("-q") || tail.contains("--quiet"), client: DroneControlClient(paths: paths))
         case "capture", "send", "send-key": try runTerminalControl(command, arguments: tail, client: DroneControlClient(paths: paths))
-        case "sessions", "describe", "label", "resolve":
+        case "sessions", "describe", "label", "resolve", "resume-records":
             try runTargetCommand(command, arguments: tail, client: DroneControlClient(paths: paths))
         case "fleet": try runFleet(tail, paths: paths)
+        case "cp": try runCopy(tail, paths: paths)
         case "start", "restart":
             guard tail == ["--no-restore"] else {
                 guard tail.isEmpty else { throw DroneWorkerError.invalidArguments }
@@ -229,6 +232,11 @@ struct DroneCLI {
             try DroneFileSystem.withFileLock(at: paths.daemonLock, wait: false) { try paths.discardSessionCatalogs() }
             print("stopped and discarded saved sessions")
         case "config":
+            if tail == ["--help"] { print("drone config check|reload [--json]"); return }
+            if tail.first == "check" {
+                try runTargetCommand(command, arguments: tail, client: DroneControlClient(paths: paths))
+                return
+            }
             guard tail.first == "reload" else { throw DroneWorkerError.invalidArguments }
             try runAPI(["call", "config.reload"] + Array(tail.dropFirst()), client: DroneControlClient(paths: paths))
         case "api": try runAPI(tail, client: DroneControlClient(paths: paths))
@@ -278,6 +286,7 @@ struct DroneCLI {
         case "secrets":
             let secretsCommand = try parseUsage { try DroneSecretsCommand.parse(tail) }
             try runSecretsCommand(secretsCommand)
+        case "policy": try runPolicy(tail)
         case "doctor":
             let options = try parseUsage { try DroneDoctorOptions.parse(tail) }
             try runDoctorCommand(options: options, launchd: launchd)
@@ -381,6 +390,27 @@ struct DroneCLI {
         print("drain_requested=false")
     }
 
+    private func runPolicy(_ arguments: [String]) throws {
+        if arguments == ["--help"] { print("drone policy [check] [--json] [-q]"); return }
+        let options = arguments.filter { !["--json", "--quiet", "-q"].contains($0) }
+        guard options.isEmpty || options == ["check"] else { throw DroneCLIUsageError.unexpectedArguments }
+        let policy = DevicePolicy.load(.drone)
+        if arguments.contains("--json") {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            encoder.keyEncodingStrategy = .convertToSnakeCase
+            Swift.print(String(decoding: try encoder.encode(policy), as: UTF8.self))
+        } else if !arguments.contains("--quiet") && !arguments.contains("-q") {
+            for store in policy.stores { print("\(store.health.rawValue)  \(store.source) (\(store.scope))") }
+            for (key, feature) in policy.features.sorted(by: { $0.key < $1.key }) {
+                let detail = feature.allowed ? "allowed" : "locked by " + feature.lockedBy.joined(separator: ", ")
+                print("\(key)  \(detail)")
+            }
+            if !policy.managedBy.isEmpty { print("Managed by " + policy.managedBy.joined(separator: ", ")) }
+        }
+        if policy.isUntrusted { throw DroneCLIExit(code: 1) }
+    }
+
     private func runDoctorCommand(options: DroneDoctorOptions, launchd: DroneLaunchd) throws {
         if options.runBenchmark {
             let result = try runBenchmark(options: options)
@@ -388,11 +418,14 @@ struct DroneCLI {
             return
         }
         let report = doctor(launchd: launchd, options: options)
-        console.value = .object(["status": try report.status.json(), "healthy": .bool(report.healthy), "socket_healthy": .bool(report.socketHealthy),
+        let policy = DevicePolicy.load(.drone)
+        console.value = .object(["policy_digest": .string(policy.digest), "managed_by": .array(policy.managedBy.map(DroneJSON.string)),
+                                 "status": try report.status.json(), "healthy": .bool(report.healthy), "socket_healthy": .bool(report.socketHealthy),
                                  "permissions_valid": .bool(report.permissionsValid), "path_findings": try .from(paths.permissionFindings()),
                                  "signatures_valid": .bool(report.signaturesValid), "logs_bounded": .bool(report.logsBounded),
                                  "bootstrap": try .from(report.bootstrapReport)])
         print(report.rendered)
+        print("Device policy " + policy.digest + (policy.managedBy.isEmpty ? "" : " · " + policy.managedBy.joined(separator: ", ")))
         if !report.healthy { throw DroneCLIExit(code: 2) }
     }
 

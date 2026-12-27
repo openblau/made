@@ -7,6 +7,18 @@ import Testing
 struct DroneBundleSyncTests {
     // MARK: - Smoke #2: Full Bundle Sync
 
+    @Test func adoptedProcessesKeepIndependentReservationsWhileDraining() throws {
+        let gate = DroneMachineStateGate(maximumOperations: 2)
+        _ = gate.drain()
+        try gate.adoptExistingJob(jobId: "restored-one", workspaceId: "checkout-one")
+        try gate.adoptExistingJob(jobId: "restored-two", workspaceId: "checkout-two")
+        #expect(gate.tryBeginJob(jobId: "new-job", workspaceId: "checkout-three") == .failure(.draining))
+        #expect(gate.finishJob(jobId: "restored-one"))
+        #expect(gate.status == .busy)
+        #expect(gate.finishJob(jobId: "restored-two"))
+        #expect(gate.status == .draining)
+    }
+
     @Test func nativeCompressionRejectsTruncatedFramesAndBoundsDecodedOutput() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
@@ -25,18 +37,6 @@ struct DroneBundleSyncTests {
         #expect(!FileManager.default.fileExists(atPath: decoded.path))
         try DroneBundleLZFSE.transform(wire, writingTo: decoded, encode: false, maximumBytes: data.count)
         #expect(try Data(contentsOf: decoded) == data)
-    }
-
-    @Test func adoptedProcessesKeepIndependentReservationsWhileDraining() throws {
-        let gate = DroneMachineStateGate(maximumOperations: 2)
-        _ = gate.drain()
-        try gate.adoptExistingJob(jobId: "restored-one", workspaceId: "checkout-one")
-        try gate.adoptExistingJob(jobId: "restored-two", workspaceId: "checkout-two")
-        #expect(gate.tryBeginJob(jobId: "new-job", workspaceId: "checkout-three") == .failure(.draining))
-        #expect(gate.finishJob(jobId: "restored-one"))
-        #expect(gate.status == .busy)
-        #expect(gate.finishJob(jobId: "restored-two"))
-        #expect(gate.status == .draining)
     }
 
     @Test func workspaceAccessBlocksOnlyConflictingSyncUntilRelease() throws {

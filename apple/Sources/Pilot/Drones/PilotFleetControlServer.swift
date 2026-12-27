@@ -4,7 +4,8 @@ import Foundation
 /// Local control of a user's paired workers. The listener owns its directory
 /// lock until every accepted channel has been stopped and the socket retired.
 final class PilotFleetControlServer: @unchecked Sendable {
-    typealias Handler = @MainActor @Sendable (String, [String: DroneJSON]) async throws -> DroneJSON
+    typealias ProgressEmitter = @Sendable (DroneJSON) async throws -> Void
+    typealias Handler = @MainActor @Sendable (String, [String: DroneJSON], @escaping ProgressEmitter) async throws -> DroneJSON
     private let queue = DispatchQueue(label: "app.blau.pilot.fleet-control")
     private let url: URL
     private let handler: Handler
@@ -86,7 +87,10 @@ final class PilotFleetControlServer: @unchecked Sendable {
             let value = try JSONDecoder().decode(DroneJSON.self, from: frame)
             id = value.fields?["id"] ?? .null
             let request = try DroneControlV2.request(value, validate: PilotFleetControlMethods.validate)
-            let operation = Task { try await handler(request.method, request.params) }
+            let emit: ProgressEmitter = { [self] payload in
+                try await self.reply(payload, id: request.id, channel: channel, failed: false)
+            }
+            let operation = Task { try await handler(request.method, request.params, emit) }
             channel.onDisconnect { operation.cancel() }
             let result = try await operation.value
             try await reply(result, id: request.id, channel: channel, failed: false)
@@ -106,9 +110,10 @@ final class PilotFleetControlServer: @unchecked Sendable {
 
 enum PilotFleetControlMethods {
     static let parameters: [String: Set<String>] = [
-        "fleet.status": ["drone"], "fleet.sync": ["drone", "workspace"], "fleet.jobs": ["drone"],
+        "fleet.resume-records": ["drone", "offset"], "fleet.status": ["drone"], "fleet.sync": ["drone", "workspace"], "fleet.jobs": ["drone"],
         "fleet.run": ["drone", "workspace", "argv", "harness", "wait", "patterns"],
         "fleet.capture": ["drone", "job"], "fleet.cancel": ["drone", "job"], "fleet.harvest": ["drone", "job", "destination"],
+        "fleet.copy": ["drone", "source", "destination", "direction", "recursive", "progress", "workspace"],
     ]
 
     static func validate(_ method: String, _ values: [String: DroneJSON]) throws {

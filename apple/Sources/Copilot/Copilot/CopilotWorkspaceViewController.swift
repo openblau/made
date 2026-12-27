@@ -359,8 +359,8 @@ final class CopilotPaneView: UIView {
         }
         titleLabel.text = pane.title
         closeButton.isHidden = !canClose
-        detailLabel.text = pane.detail
-        detailLabel.isHidden = pane.detail == nil
+        detailLabel.text = [pane.droneName, pane.droneStatus, pane.detail].compactMap { $0 }.joined(separator: " · ")
+        detailLabel.isHidden = detailLabel.text?.isEmpty != false
         if let job {
             statusLabel.text = "\(job.agentName) · \(job.statusText)"
             let tint = CopilotSidebarViewController.tint(for: job)

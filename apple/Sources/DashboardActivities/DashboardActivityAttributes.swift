@@ -42,3 +42,17 @@ public struct RunnersDashboardActivityAttributes: ActivityAttributes {
         URL(string: "\(urlScheme)://\(DashboardFamily.runners.urlPath)")
     }
 }
+
+public struct DronesDashboardActivityAttributes: ActivityAttributes {
+    public typealias ContentState = DronesDashboardSnapshot
+
+    public let urlScheme: String
+
+    public init(urlScheme: String) {
+        self.urlScheme = DashboardBound.string(urlScheme, max: 32)
+    }
+
+    public var deepLink: URL? {
+        URL(string: "\(urlScheme)://\(DashboardFamily.drones.urlPath)")
+    }
+}

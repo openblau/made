@@ -17,6 +17,7 @@ enum DroneDaemonMain {
             return
         }
         let options = Array(CommandLine.arguments.dropFirst())
+        if options.count == 2, options[0] == "--resume-bootstrap" { DroneResumeBootstrap.run(options[1]) }
         guard options.isEmpty || options == ["--restore=false"] else {
             FileHandle.standardError.write(Data("usage: droned [--version | --restore=false]\n".utf8))
             exit(64)
@@ -300,9 +301,9 @@ final class DroneDaemon {
                 switch request.command {
                 case "status", "controllers": break
                 case "restart-hint": try await workerService?.announceRestart()
-                case "drain":
+                case "drain", "drain-stop":
                     if let workerService {
-                        _ = await workerService.drain()
+                        _ = await workerService.drain(forStop: request.command == "drain-stop")
                     } else {
                         _ = machineGate.drain()
                         log.record("machine.draining")
@@ -446,8 +447,13 @@ final class DroneDaemon {
     }
 
     private static func localJobCall(_ method: String, params: [String: DroneJSON], id: DroneJSON, worker: DroneWorkerService?, channel: DroneControlChannel) async throws -> DroneJSON? {
-        guard ["terminal.send", "job.run", "job.wait", "target.resolve", "target.list", "target.describe", "target.label"].contains(method) else { return nil }
+        guard ["resume.records", "config.check", "terminal.send", "job.run", "job.wait", "target.resolve", "target.list", "target.describe", "target.label"].contains(method) else { return nil }
         guard let worker else { throw DroneControlErrorEnvelope(code: "execution_disabled", message: "The worker has no execution workspace") }
+        if method == "resume.records" || method == "config.check" {
+            guard let resume = await worker.resumeStore else { throw DroneControlErrorEnvelope(code: "config_incomplete", message: "Resume storage is unavailable") }
+            if method == "config.check" { return try await resume.configCheck() }
+            return await resume.diagnostics()
+        }
         if method == "terminal.send" { return try await worker.sendLocalTerminal(params: params) }
         if method == "job.run" {
             let key: String
@@ -483,7 +489,7 @@ final class DroneDaemon {
             let topic: String
             switch request.command {
             case "restart-hint": topic = "machine.restarting"
-            case "drain": topic = "machine.draining"
+            case "drain", "drain-stop": topic = "machine.draining"
             case "resume": topic = "machine.resumed"
             case "approve", "reject": topic = "pairing.changed"
             case "grant-tools": topic = "tool_lease.issued"
