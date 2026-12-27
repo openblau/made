@@ -102,6 +102,7 @@ struct NewTabRow: Equatable {
     enum Action: Equatable {
         case push(NewTabPage)
         case open(NewTabChoice)
+        case forward(BrowserEngine, DroneDevServer)
         case selectWorkspace(UUID)
         case createWorkspace
         case revealInFinder
@@ -199,7 +200,11 @@ enum NewTabMenu {
     static func numbered(_ rows: [NewTabRow]) -> [NewTabRow] {
         var next = 1
         return rows.map { row in
-            guard row.shortcut == nil, !row.isHeader, case .open = row.action else { return row }
+            guard row.shortcut == nil, !row.isHeader else { return row }
+            switch row.action {
+            case .open, .forward: break
+            default: return row
+            }
             var row = row
             if next <= 9 { row.shortcut = String(next) }
             next += 1
@@ -500,14 +505,19 @@ final class NewTabLiveSource: NewTabContentSource {
                       serverIsLive: serverLiveness[server.port] == true, port: server.port,
                       action: .open(.browser(engine, server.url)))
         }
+        let remoteServers = serverCatalog.droneServers(root: serverRoot)
+        rows += remoteServers.map { server in
+            NewTabRow(id: server.id, title: server.listener.processName + " · " + server.name, detail: "Drone · " + server.name,
+                      serverIsLive: true, port: Int(server.listener.port), action: .forward(engine, server))
+        }
         rows.append(NewTabRow(id: "start", title: "Open a URL", detail: "Enter an address", symbol: "globe",
                              shortcut: "0", action: .open(.browser(engine, nil))))
         let message: NewTabMessage
         if serverRoot == nil {
             message = NewTabMessage(title: "Choose a workspace folder to find its sites.")
-        } else if servers == nil {
+        } else if servers == nil && remoteServers.isEmpty {
             message = NewTabMessage(title: "Looking for dev servers…", isLoading: true)
-        } else if servers?.isEmpty == true {
+        } else if (servers ?? []).isEmpty && remoteServers.isEmpty {
             message = NewTabMessage(title: "No dev servers found in this workspace.")
         } else {
             message = NewTabMessage(title: "Choose a server, or use its 1–9 shortcut.")
@@ -769,6 +779,12 @@ final class PilotNewTabView: NSView {
         switch row.action {
         case .push(let page):
             push(page)
+        case .forward(let engine, let server):
+            Task { [weak self] in
+                guard let self, let url = try? await server.url(), pane.applyOpeningChoice(.browser(engine, url)) else { return }
+                source.deactivate()
+                onChange?()
+            }
         case .open(let choice):
             guard pane.applyOpeningChoice(choice) else { return }
             source.deactivate()

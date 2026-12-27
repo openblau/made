@@ -1148,6 +1148,8 @@ extension DroneWorkerService {
         try Task.checkCancellation()
         guard pairings[connection] == owner, !revokedControllers.contains(owner) else { throw DroneProtocolError.disconnected }
         let grants = controllerGrants[owner] ?? []
+        if event.topic == "ports_changed",
+           !grants.contains(.terminal) || (event.target?.hasPrefix("job:") == true && !grants.contains(.jobs)) { return }
         if event.topic.hasPrefix("session."), grants.intersection([.terminal, .agent]).isEmpty { return }
         if event.topic.hasPrefix("job."), !grants.contains(.jobs) { return }
         if event.topic == "harvest.ready", !grants.contains(.agent) { return }

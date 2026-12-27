@@ -139,12 +139,25 @@ final class BrowserPaneViewController: NSViewController, PilotPanePresenting, Pi
                 self.startPage = nil
             }
             if startPage == nil {
-                let controller = BrowserStartPageViewController(rootPath: rootPath, state: state) { [weak self] server in
-                    guard let self else { return }
-                    self.onSelect()
-                    self.state.urlText = server.url.absoluteString
-                    self.state.navigate()
-                }
+                let controller = BrowserStartPageViewController(
+                    rootPath: rootPath,
+                    state: state,
+                    onSelect: { [weak self] server in
+                        guard let self else { return }
+                        self.onSelect()
+                        self.state.urlText = server.url.absoluteString
+                        self.state.navigate()
+                    },
+                    onSelectDrone: { [weak self] server in
+                        guard let self else { return }
+                        self.onSelect()
+                        Task { [weak self] in
+                            guard let self, let url = try? await server.url() else { return }
+                            self.state.urlText = url.absoluteString
+                            self.state.navigate()
+                        }
+                    }
+                )
                 startPage = controller
                 addChild(controller)
                 append(controller.view)

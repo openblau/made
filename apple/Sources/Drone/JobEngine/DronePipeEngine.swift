@@ -31,7 +31,7 @@ actor DronePipeEngine {
         let key: String
         let command: String
         let workspace: String?
-        let process: DronePipeProcess
+        let process: any DronePipeBackend
         var buffer: DroneTerminalOutputBuffer
         var acknowledged = DroneTerminalCursor.zero
         /// Everything before this has been taken by the program.
@@ -44,12 +44,13 @@ actor DronePipeEngine {
         var finalInputOffset: UInt64?
         var refusesInput = false
         var lostAttachment: (connection: UUID, expires: ContinuousClock.Instant)?
+        var forwardConnection: UUID?
         var connectionID: UUID?
         var delivery: Task<Void, Never>?
         var expiry: Task<Void, Never>?
         var waiters: [CheckedContinuation<Void, Never>] = []
 
-        init(id: DroneSessionID, workspace: String?, controllerID: UUID, key: String, command: String, process: DronePipeProcess, configuration: Configuration) {
+        init(id: DroneSessionID, workspace: String?, controllerID: UUID, key: String, command: String, process: any DronePipeBackend, configuration: Configuration) {
             self.id = id
             self.workspace = workspace
             self.controllerID = controllerID
@@ -69,6 +70,7 @@ actor DronePipeEngine {
     }
 
     private let directory: URL
+    private let releaseDirectory: URL?
     private let configuration: Configuration
     private var sessions: [DroneSessionID: Session] = [:]
 
@@ -78,13 +80,22 @@ actor DronePipeEngine {
     private let admit: @Sendable (DroneSessionID, String?) throws -> Void
     private let release: @Sendable (DroneSessionID) -> Void
 
-    init(directory: URL, configuration: Configuration = Configuration(),
+    init(directory: URL, releaseDirectory: URL? = nil, configuration: Configuration = Configuration(),
          admit: @escaping @Sendable (DroneSessionID, String?) throws -> Void = { _, _ in },
          release: @escaping @Sendable (DroneSessionID) -> Void = { _ in }) {
         self.admit = admit
         self.release = release
         self.directory = directory
+        self.releaseDirectory = releaseDirectory
         self.configuration = configuration
+    }
+
+    func portOwner(_ id: DroneSessionID) -> UUID? { sessions[id]?.controllerID }
+
+    func liveProcessGroup(id: DroneSessionID, controllerID: UUID) throws -> DroneProcessGroupRecord? {
+        guard let session = sessions[id] else { throw DroneTerminalError.invalidSession }
+        guard session.controllerID == controllerID else { throw DroneTerminalError.unauthorized }
+        return running.contains(id) ? session.process.processGroup : nil
     }
 
     func owns(_ envelope: DroneEnvelope) -> Bool {
@@ -99,6 +110,7 @@ actor DronePipeEngine {
         }
         guard let id = envelope.sessionID, let session = sessions[id], session.controllerID == controllerID
         else { throw DroneTerminalError.invalidSession }
+        if let generation = session.forwardConnection, generation != connectionID { throw DroneTerminalError.unauthorized }
         func reply(_ kind: DroneMessageKind) async throws {
             try await send(DroneEnvelope(kind: kind, requestID: envelope.requestID, sessionID: id))
         }
@@ -162,6 +174,7 @@ actor DronePipeEngine {
     }
 
     func disconnect(_ connectionID: UUID, retainForResume: Bool = false) {
+        for session in sessions.values where session.forwardConnection == connectionID { close(session) }
         for session in sessions.values where session.connectionID == connectionID {
             detach(session)
             session.lostAttachment = retainForResume ? (connectionID, .now + .seconds(60)) : nil
@@ -189,6 +202,28 @@ actor DronePipeEngine {
         for session in sessions.values where controllerID == nil || session.controllerID == controllerID { close(session) }
     }
 
+    func forwardCount(owner: UUID) -> Int {
+        sessions.values.filter { $0.controllerID == owner && $0.forwardConnection != nil }.count
+    }
+
+    func discardForward(_ id: DroneSessionID, owner: UUID, generation: UUID) {
+        if let session = sessions[id], session.controllerID == owner, session.forwardConnection == generation { close(session) }
+    }
+
+    func openForward(_ socket: DroneForwardSocket, listener: DroneSessionPort, owner: UUID, generation: UUID) throws -> DroneSessionID {
+        let live = sessions.values.filter { $0.controllerID == owner && $0.forwardConnection != nil }
+        let target = listener.sessionID.uuidString + "/" + listener.bindFamily + "/" + String(listener.port)
+        let listeners = Set(live.map(\.key))
+        guard live.count < 64, listeners.contains(target) || listeners.count < 16 else { throw DroneTerminalError.resourceLimit }
+        let id = DroneSessionID()
+        let session = Session(id: id, workspace: nil, controllerID: owner, key: target, command: "", process: socket, configuration: configuration)
+        session.forwardConnection = generation
+        sessions[id] = session
+        expireUnlessAttached(session)
+        Task { await self.collect(session) }
+        return id
+    }
+
     private func create(_ command: String, key: String, workspace: String?, controllerID: UUID) throws -> DroneSessionID {
         let owned = sessions.values.filter { $0.controllerID == controllerID }
         if let existing = owned.first(where: { $0.key == key }) {
@@ -200,7 +235,7 @@ actor DronePipeEngine {
         try admit(id, workspace)
         var committed = false
         defer { if !committed { release(id) } }
-        let process = try DronePipeProcess(command: command, directory: directory) { [weak self, release] in
+        let process = try DronePipeProcess(command: command, directory: directory, sessionID: id.rawValue, releaseDirectory: releaseDirectory) { [weak self, release] in
             release(id)
             Task { await self?.didReap(id) }
         }
@@ -294,7 +329,10 @@ actor DronePipeEngine {
             if written {
                 session.inputOffset += UInt64(next.count)
                 if session.finalInputOffset == session.inputOffset { session.process.closeInput() }
-            } else { session.refusesInput = true }
+            } else {
+                session.refusesInput = true
+                if session.forwardConnection != nil { session.process.close() }
+            }
             session.wake()
         }
     }
@@ -341,7 +379,8 @@ actor DronePipeEngine {
 }
 
 /// A shell command in its own process group, with pipes for stdin and stdout.
-final class DronePipeProcess: @unchecked Sendable {
+final class DronePipeProcess: DronePipeBackend, @unchecked Sendable {
+    let processGroup: DroneProcessGroupRecord?
     private let pid: pid_t
     private let input: Int32
     private let output: Int32
@@ -352,7 +391,7 @@ final class DronePipeProcess: @unchecked Sendable {
     private var inputClosed = false
     private var reaped = false
 
-    init(command: String, directory: URL, onExit: @escaping @Sendable () -> Void) throws {
+    init(command: String, directory: URL, sessionID: UUID? = nil, releaseDirectory: URL? = nil, onExit: @escaping @Sendable () -> Void) throws {
         var stdin: [Int32] = [-1, -1]
         var stdout: [Int32] = [-1, -1]
         guard Darwin.pipe(&stdin) == 0 else { throw DroneTerminalError.processFailed }
@@ -393,7 +432,16 @@ final class DronePipeProcess: @unchecked Sendable {
         ))
         DroneProcessSpawnSecurity.applyTCCDisclaim(to: &attributes)
         let arguments = ["/bin/sh", "-c", command].map { strdup($0) }
-        let environment = Self.environment().map { strdup("\($0.key)=\($0.value)") }
+        var childEnvironment = Self.environment()
+        if let sessionID {
+            let context = DroneEnvironmentPolicy.terminalContext(
+                session: sessionID, kind: "pipe", workspace: nil,
+                host: ProcessInfo.processInfo.hostName, release: releaseDirectory, path: childEnvironment["PATH"]
+            )
+            childEnvironment.merge(context) { _, trusted in trusted }
+            DroneEnvironmentPolicy.configureBrowser(in: &childEnvironment, bin: context["DRONE_BIN_DIR"])
+        }
+        let environment = childEnvironment.map { strdup("\($0.key)=\($0.value)") }
         defer { (arguments + environment).forEach { free($0) } }
         var child: pid_t = 0
         guard posix_spawn(&child, "/bin/sh", &actions, &attributes, arguments + [nil], environment + [nil]) == 0 else {
@@ -401,6 +449,7 @@ final class DronePipeProcess: @unchecked Sendable {
             Darwin.close(stdout[0])
             throw DroneTerminalError.processFailed
         }
+        processGroup = DroneProcessGroupRecord.capture(leader: child)
         pid = child
         input = stdin[1]
         output = stdout[0]

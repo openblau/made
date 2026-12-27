@@ -30,6 +30,44 @@ struct DroneActivityBody: Codable, Equatable, Sendable {
     let lastOutputTimestamp: Double?
 }
 
+struct DroneSessionPort: Codable, Equatable, Hashable, Sendable {
+    let sessionID: UUID
+    let port: UInt16
+    let bindFamily: String
+    let pid: Int32
+    let processName: String
+}
+
+struct DronePortList: Codable, Equatable, Sendable {
+    let listeners: [DroneSessionPort]
+
+    init(_ listeners: [DroneSessionPort]) { self.listeners = listeners }
+
+    init(from decoder: Decoder) throws {
+        var list = try decoder.unkeyedContainer()
+        var items: [DroneSessionPort] = []
+        while !list.isAtEnd {
+            guard items.count < 64 else { throw DroneProtocolError.messageTooLarge }
+            items.append(try list.decode(DroneSessionPort.self))
+        }
+        listeners = items
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var list = encoder.unkeyedContainer()
+        for item in listeners { try list.encode(item) }
+    }
+
+    func validate(session: UUID?) throws {
+        guard let session, listeners.count <= 64, Set(listeners).count == listeners.count, listeners.allSatisfy({
+            $0.sessionID == session && $0.port > 0 && $0.pid > 0 && ["ipv4", "ipv6"].contains($0.bindFamily) &&
+                $0.processName.utf8.count <= 192 && $0.processName.unicodeScalars.allSatisfy { scalar in
+                    !CharacterSet.controlCharacters.contains(scalar) && !scalar.properties.isDefaultIgnorableCodePoint
+                }
+        }) else { throw DroneProtocolError.malformedMessage }
+    }
+}
+
 struct DroneWorkingDirectoryBody: Codable, Equatable, Sendable {
     let path: String
 }
@@ -845,6 +883,38 @@ extension DroneEnvelope {
                   case .resumeRecordsResult(let page) = body, page.records.count <= 48,
                   page.nextOffset.map({ (1...8192).contains($0) }) ?? true else { throw DroneProtocolError.malformedMessage }
             for record in page.records { try record.validate() }
+        default: throw DroneProtocolError.malformedMessage
+        }
+    }
+}
+
+extension DroneEnvelope {
+    func validateSessionPortQuery() throws {
+        switch kind {
+        case .clientUrlOpen:
+            guard sessionID != nil, requestID == nil, idempotencyKey == nil, lease == nil,
+                  case .clientURL(let text) = body, DroneBrowserURL.web(text) != nil else { throw DroneProtocolError.malformedMessage }
+        case .portForwardOpen:
+            try validateRequest(sessionRequired: true)
+            guard case .forwardPort(let listener) = body, idempotencyKey == nil else { throw DroneProtocolError.malformedMessage }
+            try DronePortList([listener]).validate(session: sessionID?.rawValue)
+        case .portsResult:
+            try validateResponse(sessionRequired: true, idempotencyRequired: false)
+            guard case .ports(let list) = body else { throw DroneProtocolError.malformedMessage }
+            try list.validate(session: sessionID?.rawValue)
+        case .activityReport:
+            try validateResponse(sessionRequired: true, idempotencyRequired: false)
+            guard case .activityReport(let value) = body, value.shellPID > 0,
+                  !value.command.isEmpty, value.command.utf8.count <= 256,
+                  !value.command.utf8.contains(0),
+                  value.lastOutputTimestamp?.isFinite != false
+            else { throw DroneProtocolError.malformedMessage }
+        case .workingDirectoryReport:
+            try validateResponse(sessionRequired: true, idempotencyRequired: false)
+            guard case .workingDirectoryReport(let value) = body,
+                  !value.path.isEmpty, value.path.utf8.count <= 4 * 1_024,
+                  !value.path.utf8.contains(0)
+            else { throw DroneProtocolError.malformedMessage }
         default: throw DroneProtocolError.malformedMessage
         }
     }

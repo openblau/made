@@ -12,6 +12,7 @@ xcrun swiftc \
   -o "$BUILD_DIR/DroneSessionProof" \
   "$APPLE_ROOT/Sources/DroneSupport/DroneEnvironmentPolicy.swift" \
   "$APPLE_ROOT/Sources/DroneSupport/DevicePolicyCore.swift" \
+  "$APPLE_ROOT/Sources/DroneSupport/DroneControlV2.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneProtocol.swift" \
   "$APPLE_ROOT/Sources/Shared/DroneSecureChannel.swift" \
   "$APPLE_ROOT/Sources/Shared/DronePairing.swift" \
@@ -43,6 +44,8 @@ xcrun swiftc \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneDiscovery.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneRegistryPersistence.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneStore+Tailscale.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Drones/DronePortForwards.swift" \
+  "$APPLE_ROOT/Sources/Pilot/Browser/LocalServerScanner.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneStore.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneTransferCenter.swift" \
   "$APPLE_ROOT/Sources/Pilot/Drones/DroneHarvestDownload.swift" \

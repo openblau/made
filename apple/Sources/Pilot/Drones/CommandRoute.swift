@@ -132,6 +132,11 @@ final class CommandRouter {
     /// Which Drone each project folder's commands go to, for Smart.
     private(set) var lanes = DroneLanes()
     private(set) var runningByPane: [UUID: Int] = [:]
+    private var activeRoutedSessions: [UUID: [(host: UUID, hostName: String, session: UUID, root: String)]] = [:]
+
+    func activeRoutedTargets(for paneID: UUID) -> [(host: UUID, session: UUID)] {
+        (activeRoutedSessions[paneID] ?? []).map { ($0.host, $0.session) }
+    }
 
     init(
         folder: URL = CommandRouteTools.defaultFolder, environment: [String: String] = ProcessInfo.processInfo.environment,
@@ -189,6 +194,10 @@ final class CommandRouter {
         running = [:]
         lanes = DroneLanes()
         runningByPane = [:]
+        for (paneID, sessions) in activeRoutedSessions {
+            for entry in sessions { LocalServerCatalog.shared.unregister(pane: paneID, session: entry.session) }
+        }
+        activeRoutedSessions = [:]
     }
 
     private var commands: URL { folder.appendingPathComponent("commands", isDirectory: true) }
@@ -461,6 +470,20 @@ final class CommandRouter {
         from position: RoutedCommandPosition, typed: Data, client: DroneSocketBridge
     ) async throws {
         let pipe = command.pipe, file = command.file, value = file.value
+        activeRoutedSessions[value.paneID, default: []].append((host: target.id, hostName: target.name, session: pipe.id, root: value.root))
+        LocalServerCatalog.shared.register(pane: value.paneID, host: target.id, session: pipe.id, root: value.root, hostName: target.name)
+        let portSeedTask = Task {
+            if let remote = await target.endpoint() as? DroneRemoteTerminalClient,
+               let listeners = try? await remote.listeningPorts(session: pipe.id) {
+                LocalServerCatalog.shared.updatePorts(host: target.id, session: pipe.id, listeners: listeners)
+            }
+        }
+        defer {
+            portSeedTask.cancel()
+            activeRoutedSessions[value.paneID]?.removeAll { $0.session == pipe.id }
+            if activeRoutedSessions[value.paneID]?.isEmpty == true { activeRoutedSessions[value.paneID] = nil }
+            LocalServerCatalog.shared.unregister(pane: value.paneID, session: pipe.id)
+        }
         var result: Data?
         var failure: (any Error)?
         do {
