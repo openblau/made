@@ -36,7 +36,7 @@ final class DroneSettingsIntegrationTests: XCTestCase {
 
         let selected = try XCTUnwrap(store.records.first)
         let actionItems = try menuItems(for: selected.name, in: controller)
-        XCTAssertEqual(actionItems.map(\.title), ["Retry", "Diagnostics", "Rename…", "Forget and Revoke…", "Pause Connection", "Drain Worker"])
+        XCTAssertEqual(actionItems.map(\.title), ["Retry", "Diagnostics", "Rename…", "Forget and Revoke…", "Pause Connection", "Drain Worker", "Sync Agent Sign-Ins…"])
 
         try perform("Retry", for: selected.name, in: controller)
         var completed = await waitUntil { transport.connectedIDs == [selected.id] }
