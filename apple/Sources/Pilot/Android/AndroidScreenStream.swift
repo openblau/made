@@ -3,6 +3,7 @@ import CoreMedia
 import Darwin
 import Foundation
 import OSLog
+import Synchronization
 
 /// How one screenrecord invocation ended.
 enum AndroidStreamExit: Sendable {
@@ -14,14 +15,16 @@ enum AndroidStreamExit: Sendable {
 }
 
 /// One `adb exec-out screenrecord` invocation: owns the child Process, drains
-/// its stdout through `H264AnnexBAssembler` on a dedicated reader task, builds
-/// AVCC `CMSampleBuffer`s, enqueues them into the display layer (with
-/// backpressure), and tees every sample to the recorder callback. The restart
-/// loop lives in `AndroidDeviceSession`; this type never respawns itself.
+/// its stdout directly through `H264AnnexBAssembler` on a dedicated reader
+/// thread (zero per-`read(2)` queue-sync overhead), builds AVCC
+/// `CMSampleBuffer`s, enqueues them into the display layer (with backpressure),
+/// and tees every sample to the recorder callback. The restart loop lives in
+/// `AndroidDeviceSession`; this type never respawns itself.
 ///
-/// `@unchecked Sendable`: all mutable state is confined to `stateQueue`; the
-/// display-layer renderer's `enqueue` is the supported off-main sink (the
-/// `SimulatorFramebuffer` isolation pattern).
+/// `@unchecked Sendable`: lifecycle state (`process`, handles, `stderrTail`,
+/// `exitReported`) is confined to `stateQueue`; all H.264 parser and sample
+/// builder state lives exclusively on the dedicated reader thread; `stopFlag`
+/// is an atomic visibility signal between them.
 final class AndroidScreenStream: @unchecked Sendable {
     struct Configuration {
         var adbURL: URL
@@ -38,8 +41,13 @@ final class AndroidScreenStream: @unchecked Sendable {
         var epoch: ContinuousClock.Instant
     }
 
-    private let layer: AVSampleBufferDisplayLayer
+    private struct UncheckedRenderer: @unchecked Sendable {
+        let value: AVSampleBufferVideoRenderer
+    }
+
+    private let renderer: UncheckedRenderer
     private let onFormat: @Sendable (CMVideoFormatDescription, CGSize) -> Void
+    private let onDimensionsChanged: (@Sendable (H264AnnexBAssembler.VideoDimensions) -> Void)?
     private let onSample: @Sendable (CMSampleBuffer, Bool) -> Void
     /// Fired when the display path needs a sync frame it cannot get from the
     /// stream soon (screenrecord's keyframe interval is ~10 s): the session
@@ -50,42 +58,38 @@ final class AndroidScreenStream: @unchecked Sendable {
 
     private let stateQueue = DispatchQueue(label: "app.blau.pilot.android.stream", qos: .userInteractive)
     private let logger = Logger(subsystem: "app.blau.pilot.android", category: "stream")
+    /// Lock-free stop/exit signal read by the dedicated reader thread on every
+    /// chunk and poll wakeup instead of crossing `stateQueue.sync`.
+    private let stopFlag = Atomic<Bool>(false)
 
     private var process: Process?
     private var stdoutHandle: FileHandle?
     private var stderrHandle: FileHandle?
-    private var assembler = H264AnnexBAssembler()
-    private var formatDescription: CMVideoFormatDescription?
-    private var awaitingIDR = false
-    /// Set after a backpressure drop or renderer flush: the decoder is missing
-    /// references, so non-IDR frames are skipped until the next sync frame.
-    private var awaitingDisplayIDR = false
-    /// Tracks whether a quiet spell flushed the assembler's tail; the next
-    /// bytes show whether that tail was really the end of a frame.
-    private var idleTail = IdleTailResync()
     private var stopped = false
     private var exitReported = false
     private var startedAt: ContinuousClock.Instant?
-    private var epoch: ContinuousClock.Instant?
     /// Bounded stderr tail for failure diagnostics; never parsed for control.
     private var stderrTail = Data()
     private static let stderrTailLimit = 4 * 1_024
     /// How often an idle stdout reader checks whether the stream has exited.
     private static let readerPollMilliseconds: Int32 = 250
-    /// How long the pipe must stay quiet before the buffered tail counts as a
-    /// whole frame. Well above the gaps inside one frame's delivery, and only
-    /// paid by the last frame before the screen goes still.
-    private static let idleFlushMilliseconds: Int32 = 100
+    /// How long the pipe must stay quiet before a buffered trailing NAL unit
+    /// is flushed as a settled frame (~1 frame at 60 Hz instead of stalling
+    /// 100 ms on every screen settle).
+    static let idleFlushMilliseconds: Int32 = 16
 
+    @MainActor
     init(
         layer: AVSampleBufferDisplayLayer,
         onFormat: @escaping @Sendable (CMVideoFormatDescription, CGSize) -> Void,
+        onDimensionsChanged: (@Sendable (H264AnnexBAssembler.VideoDimensions) -> Void)? = nil,
         onSample: @escaping @Sendable (CMSampleBuffer, Bool) -> Void,
         onNeedsSync: @escaping @Sendable () -> Void,
         onExit: @escaping @Sendable (AndroidStreamExit, Duration, String) -> Void
     ) {
-        self.layer = layer
+        self.renderer = UncheckedRenderer(value: layer.sampleBufferRenderer)
         self.onFormat = onFormat
+        self.onDimensionsChanged = onDimensionsChanged
         self.onSample = onSample
         self.onNeedsSync = onNeedsSync
         self.onExit = onExit
@@ -94,7 +98,6 @@ final class AndroidScreenStream: @unchecked Sendable {
     func start(configuration: Configuration) {
         stateQueue.async { [self] in
             guard process == nil, !stopped else { return }
-            epoch = configuration.epoch
             startedAt = ContinuousClock.now
 
             let child = AdbBridge.makeScreenStreamProcess(
@@ -158,11 +161,8 @@ final class AndroidScreenStream: @unchecked Sendable {
             //
             // The thread owns a duplicate descriptor, so the handle closing
             // in reportExit can never hand it a reused descriptor number. It
-            // exits on EOF, or within one poll interval of reportExit if a
-            // child that never wrote is wedged, so it never leaks.
-            //
-            // A quiet spell after data flushes the assembler's buffered tail
-            // (see `flushIdleTail`).
+            // owns `H264AnnexBAssembler` and sample assembly exclusively,
+            // avoiding any `stateQueue.sync` hop per read.
             //
             // F_DUPFD_CLOEXEC, not dup(2): a plain dup clears close-on-exec,
             // so any child spawned without Foundation's descriptor scrub (a
@@ -172,58 +172,32 @@ final class AndroidScreenStream: @unchecked Sendable {
             guard descriptor >= 0 else {
                 // Without a reader nobody drains the child; stop it and say
                 // why instead of reporting a zero-length clean exit.
-                poison("Couldn't read the video stream (\(String(cString: strerror(errno)))).")
+                poisonOnStateQueue("Couldn't read the video stream (\(String(cString: strerror(errno)))).")
                 return
             }
-            let reader = Thread { [weak self] in
-                defer { close(descriptor) }
-                var buffer = [UInt8](repeating: 0, count: 64 * 1_024)
-                var readiness = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
-                var tailPending = false
-                while true {
-                    let timeout = tailPending ? Self.idleFlushMilliseconds : Self.readerPollMilliseconds
-                    let ready = poll(&readiness, 1, timeout)
-                    if ready < 0, errno == EINTR { continue }
-                    guard ready >= 0 else { break }
-                    guard let self else { return }
-                    if ready == 0 {
-                        if tailPending {
-                            tailPending = false
-                            if self.stateQueue.sync(execute: { self.flushIdleTail(); return self.exitReported }) {
-                                return
-                            }
-                            continue
-                        }
-                        if self.stateQueue.sync(execute: { self.exitReported }) { return }
-                        continue
-                    }
-                    let bytesRead = buffer.withUnsafeMutableBytes { bytes in
-                        Darwin.read(descriptor, bytes.baseAddress, bytes.count)
-                    }
-                    if bytesRead < 0, errno == EINTR { continue }
-                    guard bytesRead > 0 else { break }
-                    let chunk = Data(buffer[0..<bytesRead])
-                    // Stop as soon as the exit is reported (a poisoned chunk,
-                    // or the termination backstop), not only when the pipe
-                    // goes quiet: a writer that keeps the pipe busy must not
-                    // feed frames from a stream the session has replaced.
-                    if self.stateQueue.sync(execute: { self.consume(chunk); return self.exitReported }) {
-                        return
-                    }
-                    tailPending = true
-                }
-                guard let self else { return }
-                self.stateQueue.async { self.handleEOF() }
+            startReaderThread(descriptor: descriptor, epoch: configuration.epoch)
+        }
+    }
+
+    /// Test seam: drive the real reader thread and idle-flush pipeline from a
+    /// caller-provided pipe descriptor without launching `adb`.
+    func startForTesting(readingFrom descriptor: Int32, epoch: ContinuousClock.Instant = .now) {
+        let duplicated = fcntl(descriptor, F_DUPFD_CLOEXEC, 0)
+        guard duplicated >= 0 else { return }
+        stateQueue.async { [self] in
+            guard !stopped else {
+                close(duplicated)
+                return
             }
-            reader.name = "app.blau.pilot.android.stream-reader"
-            reader.qualityOfService = .userInitiated
-            reader.start()
+            startedAt = ContinuousClock.now
+            startReaderThread(descriptor: duplicated, epoch: epoch)
         }
     }
 
     /// Terminate the child. The exit callback still fires (generation-checked
     /// by the session), reporting `.ended`.
     func stop() {
+        stopFlag.store(true, ordering: .releasing)
         stateQueue.async { [self] in
             stopped = true
             if let process, process.isRunning {
@@ -238,48 +212,98 @@ final class AndroidScreenStream: @unchecked Sendable {
         }
     }
 
-    // MARK: - Reader path (stateQueue)
+    // MARK: - Dedicated reader thread (owns parser & sample assembly)
 
-    private func consume(_ chunk: Data) {
-        guard !stopped, !exitReported else { return }
-        if idleTail.shouldResync(beforeFeeding: chunk) {
-            // The quiet spell fell inside a NAL unit, so the frame just
-            // shown was cut short. Drop the rest of it (a fresh assembler
-            // skips to the next start code) and resync on a keyframe.
-            logger.info("idle-flushed frame was incomplete; resyncing")
-            assembler = H264AnnexBAssembler()
-            requestSyncFrame()
+    private func startReaderThread(descriptor: Int32, epoch: ContinuousClock.Instant) {
+        let renderer = self.renderer
+        let onFormat = self.onFormat
+        let onDimensionsChanged = self.onDimensionsChanged
+        let onSample = self.onSample
+        let onNeedsSync = self.onNeedsSync
+        let logger = self.logger
+
+        let reader = Thread { [weak self] in
+            defer { close(descriptor) }
+            var buffer = [UInt8](repeating: 0, count: 64 * 1_024)
+            var readiness = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+            var pipeline = ReaderPipeline(
+                epoch: epoch,
+                renderer: renderer,
+                onFormat: onFormat,
+                onDimensionsChanged: onDimensionsChanged,
+                onSample: onSample,
+                onNeedsSync: onNeedsSync,
+                logger: logger
+            )
+            var tailPending = false
+            while true {
+                guard let self, !self.stopFlag.load(ordering: .acquiring) else { return }
+                let timeout = tailPending ? Self.idleFlushMilliseconds : Self.readerPollMilliseconds
+                let ready = poll(&readiness, 1, timeout)
+                if ready < 0, errno == EINTR { continue }
+                guard ready >= 0 else { break }
+                guard !self.stopFlag.load(ordering: .acquiring) else { return }
+                if ready == 0 {
+                    if tailPending {
+                        tailPending = false
+                        if let reason = pipeline.flushIdleTail() {
+                            self.poisonFromReader(reason)
+                            return
+                        }
+                    }
+                    continue
+                }
+                let bytesRead = buffer.withUnsafeMutableBytes { bytes in
+                    Darwin.read(descriptor, bytes.baseAddress, bytes.count)
+                }
+                if bytesRead < 0, errno == EINTR { continue }
+                guard bytesRead > 0 else { break }
+                guard !self.stopFlag.load(ordering: .acquiring) else { return }
+                let poisonReason = buffer.withUnsafeBytes { raw in
+                    pipeline.consume(UnsafeRawBufferPointer(rebasing: raw.prefix(bytesRead)))
+                }
+                if let poisonReason {
+                    self.poisonFromReader(poisonReason)
+                    return
+                }
+                tailPending = pipeline.hasBufferedTail
+            }
+            guard let self else { return }
+            if !self.stopFlag.load(ordering: .acquiring) {
+                pipeline.flushEOF()
+            }
+            self.stateQueue.async { self.reportExit(.ended) }
         }
-        do {
-            try handle(events: assembler.feed(chunk))
-        } catch {
-            poison("The device sent an invalid video stream (\(error)).")
-        }
+        reader.name = "app.blau.pilot.android.stream-reader"
+        reader.qualityOfService = .userInitiated
+        reader.start()
     }
 
-    /// The assembler emits a NAL unit only when the next start code arrives,
-    /// so the newest frame always waited for the following one. screenrecord
-    /// sends nothing while the screen is still, which left the settled frame
-    /// after every change (and the first keyframe of a static screen, so a
-    /// blank pane) undisplayed. When the pipe goes quiet, the buffered tail is
-    /// the end of the last frame: emit it.
-    private func flushIdleTail() {
-        guard !stopped, !exitReported else { return }
-        do {
-            let events = try idleTail.flushIdleTail(of: &assembler)
-            guard !events.isEmpty else { return }
-            try handle(events: events)
-        } catch {
-            poison("The device sent an invalid video stream (\(error)).")
+    private func poisonFromReader(_ reason: String) {
+        stopFlag.store(true, ordering: .releasing)
+        stateQueue.async { [self] in
+            poisonOnStateQueue(reason)
         }
     }
 
     /// Whether a chunk opens with an Annex-B start code (00 00 01 or
     /// 00 00 00 01), counting a chunk of only zeros as a split start code.
     static func beginsWithStartCode(_ chunk: Data) -> Bool {
-        let head = Array(chunk.prefix(4))
-        if head.starts(with: [0, 0, 1]) || head.starts(with: [0, 0, 0, 1]) { return true }
-        return head.count < 4 && head.allSatisfy { $0 == 0 }
+        chunk.withUnsafeBytes(beginsWithStartCode)
+    }
+
+    static func beginsWithStartCode(_ chunk: UnsafeRawBufferPointer) -> Bool {
+        let count = chunk.count
+        guard count > 0, let base = chunk.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+            return true
+        }
+        if count >= 3, base[0] == 0, base[1] == 0, base[2] == 1 { return true }
+        if count >= 4, base[0] == 0, base[1] == 0, base[2] == 0, base[3] == 1 { return true }
+        if count < 4 {
+            for index in 0..<count where base[index] != 0 { return false }
+            return true
+        }
+        return false
     }
 
     /// The idle-flush resync rule, kept pure so tests drive it against the
@@ -307,23 +331,17 @@ final class AndroidScreenStream: @unchecked Sendable {
         /// idle-flushed tail was cut short — reset the assembler and request
         /// a sync frame.
         mutating func shouldResync(beforeFeeding chunk: Data) -> Bool {
+            chunk.withUnsafeBytes { shouldResync(beforeFeeding: $0) }
+        }
+
+        mutating func shouldResync(beforeFeeding chunk: UnsafeRawBufferPointer) -> Bool {
             guard tailFlushed else { return false }
             tailFlushed = false
             return !AndroidScreenStream.beginsWithStartCode(chunk)
         }
     }
 
-    private func handleEOF() {
-        guard !stopped else {
-            reportExit(.ended)
-            return
-        }
-        // Emit whatever frame is still buffered, then report.
-        if let events = try? assembler.flushTrailing() {
-            try? handle(events: events)
-        }
-        reportExit(.ended)
-    }
+    // MARK: - Lifecycle (stateQueue)
 
     private func handleTermination() {
         // EOF on stdout is the primary exit signal (it fires after the pipe
@@ -334,8 +352,9 @@ final class AndroidScreenStream: @unchecked Sendable {
         }
     }
 
-    private func poison(_ reason: String) {
+    private func poisonOnStateQueue(_ reason: String) {
         logger.error("stream poisoned: \(reason, privacy: .public)")
+        stopFlag.store(true, ordering: .releasing)
         stopped = true
         if let process, process.isRunning {
             process.terminate()
@@ -346,8 +365,9 @@ final class AndroidScreenStream: @unchecked Sendable {
     private func reportExit(_ exit: AndroidStreamExit) {
         guard !exitReported else { return }
         exitReported = true
+        stopFlag.store(true, ordering: .releasing)
         // Detach the stderr source and close stdout. The stdout reader reads
-        // its own descriptor and notices `exitReported` on its next poll, so
+        // its own descriptor and notices `stopFlag` on its next poll, so
         // a wedged child never leaks the thread.
         stderrHandle?.readabilityHandler = nil
         stderrHandle = nil
@@ -359,96 +379,161 @@ final class AndroidScreenStream: @unchecked Sendable {
         onExit(exit, runtime, diagnostics)
     }
 
-    // MARK: - Events → CoreMedia (stateQueue)
+    // MARK: - Reader-thread-exclusive parser & decoder pipeline
 
-    private func handle(events: [H264AnnexBAssembler.Event]) throws {
-        for event in events {
-            switch event {
-            case .parameterSets(let sps, let pps):
-                guard let format = Self.makeFormatDescription(sps: sps, pps: pps) else {
-                    poison("The device sent unparseable video parameters.")
-                    return
-                }
-                let dimensions = CMVideoFormatDescriptionGetDimensions(format)
-                guard (16...8_192).contains(dimensions.width), (16...8_192).contains(dimensions.height) else {
-                    poison("The device reported an implausible video size.")
-                    return
-                }
-                formatDescription = format
-                // After a configuration change, drop VCL data until the paired
-                // IDR so the decoder never references frames it didn't decode.
-                awaitingIDR = true
-                onFormat(format, CGSize(width: Int(dimensions.width), height: Int(dimensions.height)))
-            case .accessUnit(let data, let isIDR):
-                guard let formatDescription else { continue }
-                if awaitingIDR {
-                    guard isIDR else { continue }
-                    awaitingIDR = false
-                }
-                guard let sample = makeSampleBuffer(data: data, isIDR: isIDR, format: formatDescription) else {
-                    continue
-                }
-                enqueue(sample, isIDR: isIDR)
-                onSample(sample, isIDR)
-            }
-        }
-    }
+    private struct ReaderPipeline {
+        let epoch: ContinuousClock.Instant
+        let renderer: UncheckedRenderer
+        let onFormat: @Sendable (CMVideoFormatDescription, CGSize) -> Void
+        let onDimensionsChanged: (@Sendable (H264AnnexBAssembler.VideoDimensions) -> Void)?
+        let onSample: @Sendable (CMSampleBuffer, Bool) -> Void
+        let onNeedsSync: @Sendable () -> Void
+        let logger: Logger
 
-    private func enqueue(_ sample: CMSampleBuffer, isIDR: Bool) {
-        let renderer = layer.sampleBufferRenderer
-        if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
-            renderer.flush()
-            requestSyncFrame()
-        }
-        // After any drop or flush the decoder is missing references; feeding
-        // it non-IDR frames would decode against frames it never saw. Wait
-        // for the next sync frame.
-        if awaitingDisplayIDR {
-            guard isIDR else { return }
-            awaitingDisplayIDR = false
-        }
-        // Backpressure: never queue unboundedly against a stalled renderer.
-        // Non-IDR frames are droppable; an IDR is the recovery point, so make
-        // room for it instead.
-        if !renderer.isReadyForMoreMediaData {
-            guard isIDR else {
+        var assembler = H264AnnexBAssembler()
+        var idleTail = IdleTailResync()
+        var formatDescription: CMVideoFormatDescription?
+        var awaitingIDR = false
+        /// Set after a backpressure drop or renderer flush: the decoder is missing
+        /// references, so non-IDR frames are skipped until the next sync frame.
+        var awaitingDisplayIDR = false
+
+        var hasBufferedTail: Bool { assembler.hasBufferedTail }
+
+        mutating func consume(_ chunk: UnsafeRawBufferPointer) -> String? {
+            if idleTail.shouldResync(beforeFeeding: chunk) {
+                // The quiet spell fell inside a NAL unit, so the frame just
+                // shown was cut short. Drop the rest of it (a fresh assembler
+                // skips to the next start code) and resync on a keyframe.
+                logger.info("idle-flushed frame was incomplete; resyncing")
+                assembler = H264AnnexBAssembler()
                 requestSyncFrame()
-                return
             }
-            renderer.flush()
+            do {
+                let events = try assembler.feed(chunk)
+                if let changedDimensions = assembler.consumeDimensionChange() {
+                    onDimensionsChanged?(changedDimensions)
+                }
+                return handle(events: events)
+            } catch {
+                return "The device sent an invalid video stream (\(error))."
+            }
         }
-        renderer.enqueue(sample)
-    }
 
-    /// Gate the display on the next sync frame AND ask the session for one:
-    /// waiting passively would freeze the mirror for up to screenrecord's
-    /// ~10 s keyframe interval, while a stream restart delivers an IDR fast.
-    private func requestSyncFrame() {
-        guard !awaitingDisplayIDR else { return }
-        awaitingDisplayIDR = true
-        onNeedsSync()
-    }
+        /// The assembler emits a NAL unit only when the next start code arrives,
+        /// so the newest frame always waited for the following one. screenrecord
+        /// sends nothing while the screen is still, which left the settled frame
+        /// after every change (and the first keyframe of a static screen, so a
+        /// blank pane) undisplayed. When the pipe goes quiet, the buffered tail is
+        /// the end of the last frame: emit it.
+        mutating func flushIdleTail() -> String? {
+            do {
+                let events = try idleTail.flushIdleTail(of: &assembler)
+                if let changedDimensions = assembler.consumeDimensionChange() {
+                    onDimensionsChanged?(changedDimensions)
+                }
+                guard !events.isEmpty else { return nil }
+                return handle(events: events)
+            } catch {
+                return "The device sent an invalid video stream (\(error))."
+            }
+        }
 
-    private func makeSampleBuffer(data: Data, isIDR: Bool, format: CMVideoFormatDescription) -> CMSampleBuffer? {
-        guard let epoch else { return nil }
+        mutating func flushEOF() {
+            if let events = try? assembler.flushTrailing() {
+                if let changedDimensions = assembler.consumeDimensionChange() {
+                    onDimensionsChanged?(changedDimensions)
+                }
+                _ = handle(events: events)
+            }
+        }
 
-        // PTS = host arrival time against the per-connection epoch: monotonic
-        // across restarts (recorder continuity), and screenrecord emits no
-        // B-frames so decode order == display order.
-        let elapsed = epoch.duration(to: .now)
-        let nanoseconds = elapsed.components.seconds * 1_000_000_000
-            + elapsed.components.attoseconds / 1_000_000_000
-        let timing = CMSampleTimingInfo(
-            duration: .invalid,
-            presentationTimeStamp: CMTime(value: nanoseconds, timescale: 1_000_000_000),
-            decodeTimeStamp: .invalid
-        )
-        return try? EncodedVideoSample.make(
-            payload: data,
-            format: format,
-            timing: timing,
-            attachments: .displayImmediately(isSync: isIDR)
-        )
+        private mutating func handle(events: [H264AnnexBAssembler.Event]) -> String? {
+            for event in events {
+                switch event {
+                case .parameterSets(let sps, let pps):
+                    guard let format = AndroidScreenStream.makeFormatDescription(sps: sps, pps: pps) else {
+                        return "The device sent unparseable video parameters."
+                    }
+                    let dimensions = CMVideoFormatDescriptionGetDimensions(format)
+                    guard (16...8_192).contains(dimensions.width), (16...8_192).contains(dimensions.height) else {
+                        return "The device reported an implausible video size."
+                    }
+                    formatDescription = format
+                    // After a configuration change, drop VCL data until the paired
+                    // IDR so the decoder never references frames it didn't decode.
+                    awaitingIDR = true
+                    onFormat(format, CGSize(width: Int(dimensions.width), height: Int(dimensions.height)))
+                case .accessUnit(let data, let isIDR):
+                    guard let formatDescription else { continue }
+                    if awaitingIDR {
+                        guard isIDR else { continue }
+                        awaitingIDR = false
+                    }
+                    guard let sample = makeSampleBuffer(data: data, isIDR: isIDR, format: formatDescription) else {
+                        continue
+                    }
+                    enqueue(sample, isIDR: isIDR)
+                    onSample(sample, isIDR)
+                }
+            }
+            return nil
+        }
+
+        private mutating func enqueue(_ sample: CMSampleBuffer, isIDR: Bool) {
+            let renderer = self.renderer.value
+            if renderer.status == .failed || renderer.requiresFlushToResumeDecoding {
+                renderer.flush()
+                requestSyncFrame()
+            }
+            // After any drop or flush the decoder is missing references; feeding
+            // it non-IDR frames would decode against frames it never saw. Wait
+            // for the next sync frame.
+            if awaitingDisplayIDR {
+                guard isIDR else { return }
+                awaitingDisplayIDR = false
+            }
+            // Backpressure: never queue unboundedly against a stalled renderer.
+            // Non-IDR frames are droppable; an IDR is the recovery point, so make
+            // room for it instead.
+            if !renderer.isReadyForMoreMediaData {
+                guard isIDR else {
+                    requestSyncFrame()
+                    return
+                }
+                renderer.flush()
+            }
+            renderer.enqueue(sample)
+        }
+
+        /// Gate the display on the next sync frame AND ask the session for one:
+        /// waiting passively would freeze the mirror for up to screenrecord's
+        /// ~10 s keyframe interval, while a stream restart delivers an IDR fast.
+        private mutating func requestSyncFrame() {
+            guard !awaitingDisplayIDR else { return }
+            awaitingDisplayIDR = true
+            onNeedsSync()
+        }
+
+        private func makeSampleBuffer(data: Data, isIDR: Bool, format: CMVideoFormatDescription) -> CMSampleBuffer? {
+            // PTS = host arrival time against the per-connection epoch: monotonic
+            // across restarts (recorder continuity), and screenrecord emits no
+            // B-frames so decode order == display order.
+            let elapsed = epoch.duration(to: .now)
+            let nanoseconds = elapsed.components.seconds * 1_000_000_000
+                + elapsed.components.attoseconds / 1_000_000_000
+            let timing = CMSampleTimingInfo(
+                duration: .invalid,
+                presentationTimeStamp: CMTime(value: nanoseconds, timescale: 1_000_000_000),
+                decodeTimeStamp: .invalid
+            )
+            return try? EncodedVideoSample.make(
+                payload: data,
+                format: format,
+                timing: timing,
+                attachments: .displayImmediately(isSync: isIDR)
+            )
+        }
     }
 
     private static func makeFormatDescription(sps: Data, pps: Data) -> CMVideoFormatDescription? {
@@ -473,5 +558,4 @@ final class AndroidScreenStream: @unchecked Sendable {
             }
         }
     }
-
 }

@@ -77,6 +77,13 @@ final class RemoteDesktopSession {
 
     private(set) var status: RemoteConnectionStatus = .idle
     private(set) var credentialRejected = false
+    /// Set when the manager disconnects a live session after the hidden-tab
+    /// idle grace period so focusing the tab again seamlessly reconnects.
+    /// Cleared on explicit disconnect, remote failure, or reconnect.
+    private(set) var shouldReconnectOnForeground = false
+    /// Whether the most recent connect attempt supplied a non-empty password.
+    /// Tracks only a boolean — never retains the credential itself.
+    private(set) var hadPasswordAtConnect = false
 
     /// Bumped whenever the framebuffer identity changes (created, resized, or
     /// torn down) so a mounted `RemoteDesktopViewer` knows its view is stale.
@@ -158,36 +165,64 @@ final class RemoteDesktopSession {
         return keyboardInput.pasteText(text, localChangeCount: localChangeCount, heldModifiers: heldModifiers)
     }
 
+    /// Build RoyalVNCKit settings for Standard VNC vs High Performance mode.
+    ///
+    /// - Standard VNC (`isHighPerformanceEnabled == false`): event-driven
+    ///   rendering (`useDisplayLink: false`, avoiding idle 60–120 Hz Metal
+    ///   blits when the remote screen is static) and `.default` Tight-first
+    ///   encodings.
+    /// - High Performance (`isHighPerformanceEnabled == true`): display-link
+    ///   paced rendering (`useDisplayLink: true`) and ZRLE-first encoding order
+    ///   for low-latency tile decoding during rapid motion.
+    ///
+    /// Both modes stay at 24-bit color: RoyalVNCKit silently drops Tight and
+    /// ZRLE below depth-24 and falls back to per-pixel color conversion.
+    static func makeConnectionSettings(
+        host: String,
+        port: Int,
+        isClipboardRedirectionEnabled: Bool,
+        isHighPerformanceEnabled: Bool
+    ) -> VNCConnection.Settings {
+        let frameEncodings: [VNCFrameEncodingType] = isHighPerformanceEnabled
+            ? [.zrle, .tight, .zlib, .hextile, .coRRE, .rre]
+            : .default
+        return VNCConnection.Settings(
+            isDebugLoggingEnabled: false,
+            hostname: host,
+            port: UInt16(clamping: port),
+            isShared: true,
+            isScalingEnabled: true,
+            useDisplayLink: isHighPerformanceEnabled,
+            inputMode: .forwardKeyboardShortcutsEvenIfInUseLocally,
+            isClipboardRedirectionEnabled: isClipboardRedirectionEnabled,
+            colorDepth: .depth24Bit,
+            frameEncodings: frameEncodings
+        )
+    }
+
     func connect(
         host: String,
         port: Int,
         username: String,
         password: String,
         savePasswordOnSuccess: Bool,
-        isClipboardRedirectionEnabled: Bool
+        isClipboardRedirectionEnabled: Bool,
+        isHighPerformanceEnabled: Bool = false
     ) {
         teardown(resettingStatusTo: nil)
         credentialRejected = false
+        shouldReconnectOnForeground = false
+        hadPasswordAtConnect = !password.isEmpty
 
         self.password = password
         shouldSavePassword = savePasswordOnSuccess
         attempt += 1
 
-        let settings = VNCConnection.Settings(
-            isDebugLoggingEnabled: false,
-            hostname: host,
-            port: UInt16(clamping: port),
-            isShared: true,
-            isScalingEnabled: true,
-            useDisplayLink: true,
-            inputMode: .forwardKeyboardShortcutsEvenIfInUseLocally,
+        let settings = Self.makeConnectionSettings(
+            host: host,
+            port: port,
             isClipboardRedirectionEnabled: isClipboardRedirectionEnabled,
-            // 24-bit, not 16-bit: RoyalVNCKit silently drops the Tight and ZRLE
-            // encodings below depth-24 and falls back to per-pixel colour
-            // conversion, so "thousands of colours" costs *more* bandwidth and
-            // CPU than millions. Verified in the encoder source, not assumed.
-            colorDepth: .depth24Bit,
-            frameEncodings: .default
+            isHighPerformanceEnabled: isHighPerformanceEnabled
         )
 
         // A fresh relay per attempt: its credentials are set at construction and
@@ -233,7 +268,27 @@ final class RemoteDesktopSession {
     /// Drop the socket but keep the session object, so the tab stays and the
     /// connect form comes back clean.
     func disconnect() {
+        shouldReconnectOnForeground = false
+        hadPasswordAtConnect = false
         teardown(resettingStatusTo: .idle)
+    }
+
+    /// Drop a backgrounded session's socket after the idle grace period while
+    /// marking it for seamless auto-reconnect when the user returns to the tab.
+    func disconnectForBackgroundIdle() {
+        let wasLive = isLive
+        let usedPassword = hadPasswordAtConnect
+        teardown(resettingStatusTo: .idle)
+        shouldReconnectOnForeground = wasLive
+        hadPasswordAtConnect = usedPassword
+    }
+
+    /// Consume the foreground auto-reconnect marker once handled.
+    @discardableResult
+    func consumeReconnectOnForeground() -> Bool {
+        guard shouldReconnectOnForeground else { return false }
+        shouldReconnectOnForeground = false
+        return true
     }
 
     /// `VNCCAFramebufferView.init` makes *itself* the connection's delegate and
@@ -312,6 +367,7 @@ final class RemoteDesktopSession {
     private func teardown(resettingStatusTo newStatus: RemoteConnectionStatus?) {
         // Invalidate in-flight callbacks before dropping the connection.
         attempt += 1
+        shouldReconnectOnForeground = false
         keyboardInput.endSession()
         connectionTimeoutTask?.cancel()
         connectionTimeoutTask = nil
@@ -455,10 +511,15 @@ final class RemoteDesktopSessionManager {
     /// RoyalVNCKit drives its own framebuffer-update request loop internally
     /// (each received update immediately requests the next) and exposes no way
     /// to withhold those requests, so a backgrounded session keeps streaming
-    /// whether or not anything is drawing it. Truly pausing one needs a fork.
-    /// Until then, ageing idle sessions out bounds the cost while keeping
-    /// ordinary back-and-forth tabbing instant.
-    static let backgroundGracePeriod: TimeInterval = 5 * 60
+    /// whether or not anything is drawing it. Ageing idle sessions out after
+    /// 30 seconds caps background bandwidth and decode CPU while keeping quick
+    /// back-and-forth tab switches instant — and focusing a reaped tab
+    /// automatically reconnects.
+    static let backgroundGracePeriod: TimeInterval = 30
+
+    /// Cadence for checking whether hidden sessions have aged past
+    /// `backgroundGracePeriod`.
+    static let idleSweepInterval: Duration = .seconds(10)
 
     private var sessions: [UUID: RemoteDesktopSession] = [:]
     @ObservationIgnored private var sweepTask: Task<Void, Never>?
@@ -493,12 +554,21 @@ final class RemoteDesktopSessionManager {
                 session.backgroundedAt = now
             }
         }
-        startSweeping()
+        if hasBackgroundedLiveSessions {
+            startSweeping()
+        } else {
+            sweepTask?.cancel()
+            sweepTask = nil
+        }
     }
 
     /// Drop a session entirely — the connection is gone, not just hidden.
     func endSession(for id: UUID) {
         sessions.removeValue(forKey: id)?.disconnect()
+        if !hasBackgroundedLiveSessions {
+            sweepTask?.cancel()
+            sweepTask = nil
+        }
     }
 
     func endAllSessions() {
@@ -509,24 +579,38 @@ final class RemoteDesktopSessionManager {
     }
 
     /// Disconnect sessions that have been backgrounded past the grace period.
-    /// The session object survives so its tab keeps working; only the socket
-    /// goes. Exposed (with injectable clock) so the sweep is testable.
+    /// The session object survives so its tab keeps working and automatically
+    /// reconnects when focused again; only the socket goes. Exposed (with
+    /// injectable clock) so the sweep is testable.
     func reapIdleSessions(now: Date = Date(), gracePeriod: TimeInterval = backgroundGracePeriod) {
         for session in sessions.values {
             guard session.isLive,
                   let backgroundedAt = session.backgroundedAt,
                   now.timeIntervalSince(backgroundedAt) >= gracePeriod else { continue }
-            session.disconnect()
+            session.disconnectForBackgroundIdle()
         }
     }
 
+    private var hasBackgroundedLiveSessions: Bool {
+        sessions.values.contains { $0.isLive && $0.backgroundedAt != nil }
+    }
+
     private func startSweeping() {
-        guard sweepTask == nil else { return }
+        guard sweepTask == nil, hasBackgroundedLiveSessions else { return }
+        let interval = Self.idleSweepInterval
         sweepTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(60))
+                do {
+                    try await Task.sleep(for: interval)
+                } catch {
+                    return
+                }
                 guard let self else { return }
                 self.reapIdleSessions()
+                if !self.hasBackgroundedLiveSessions {
+                    self.sweepTask = nil
+                    return
+                }
             }
         }
     }
