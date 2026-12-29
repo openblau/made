@@ -70,147 +70,6 @@ public enum FrameLink {
         parameters.includePeerToPeer = true
         return parameters
     }
-
-    /// Incremental, overflow-safe decoder for the TCP length prefix. A bad
-    /// prefix poisons the connection immediately; callers must disconnect
-    /// rather than wait for an attacker-selected allocation size.
-    struct StreamDecoder {
-        enum Violation: Error, Equatable {
-            case bufferLimit
-            case invalidLength
-        }
-
-        private(set) var buffer = Data()
-        let maxPayloadBytes: Int
-        let maxBufferedBytes: Int
-
-        init(maxPayloadBytes: Int, receiveSlack: Int = 1 << 16) {
-            self.maxPayloadBytes = max(1, maxPayloadBytes)
-            let (sum, overflow) = self.maxPayloadBytes.addingReportingOverflow(receiveSlack)
-            self.maxBufferedBytes = overflow ? self.maxPayloadBytes : sum
-        }
-
-        mutating func append(_ incoming: Data) -> Result<[Data], Violation> {
-            let (newCount, overflow) = buffer.count.addingReportingOverflow(incoming.count)
-            guard !overflow, newCount <= maxBufferedBytes else {
-                buffer.removeAll(keepingCapacity: false)
-                return .failure(.bufferLimit)
-            }
-
-            // Fast path when no partial frame is buffered: parse straight out of
-            // `incoming` without copying into `buffer`, or pre-reserve the exact
-            // validated frame length once on the first chunk of a large frame.
-            if buffer.isEmpty, incoming.count >= FrameLink.headerSize {
-                let firstRawLength = Self.readUInt32(incoming, offset: 0)
-                guard firstRawLength > 0,
-                      let firstLength = Int(exactly: firstRawLength),
-                      firstLength <= maxPayloadBytes else {
-                    return .failure(.invalidLength)
-                }
-                let (firstTotal, firstOverflow) = FrameLink.headerSize.addingReportingOverflow(firstLength)
-                guard !firstOverflow else {
-                    return .failure(.invalidLength)
-                }
-                if incoming.count == firstTotal {
-                    let start = incoming.startIndex + FrameLink.headerSize
-                    return .success([incoming[start ..< incoming.endIndex]])
-                }
-                if incoming.count < firstTotal {
-                    buffer.reserveCapacity(min(firstTotal, maxBufferedBytes))
-                    buffer.append(incoming)
-                    return .success([])
-                }
-
-                var packets: [Data] = []
-                var offset = 0
-                let incomingCount = incoming.count
-                let incomingBase = incoming.startIndex
-                while incomingCount - offset >= FrameLink.headerSize {
-                    let rawLength = Self.readUInt32(incoming, offset: offset)
-                    guard rawLength > 0,
-                          let length = Int(exactly: rawLength),
-                          length <= maxPayloadBytes else {
-                        return .failure(.invalidLength)
-                    }
-                    let (total, totalOverflow) = FrameLink.headerSize.addingReportingOverflow(length)
-                    guard !totalOverflow else {
-                        return .failure(.invalidLength)
-                    }
-                    guard incomingCount - offset >= total else {
-                        buffer.reserveCapacity(min(total, maxBufferedBytes))
-                        break
-                    }
-                    let start = incomingBase + offset + FrameLink.headerSize
-                    packets.append(incoming.subdata(in: start ..< (start + length)))
-                    offset += total
-                }
-                if offset < incomingCount {
-                    buffer.append(incoming[(incomingBase + offset) ..< incoming.endIndex])
-                }
-                return .success(packets)
-            }
-
-            buffer.append(incoming)
-
-            var packets: [Data] = []
-            var offset = 0
-            let bufferCount = buffer.count
-            let bufferBase = buffer.startIndex
-            while bufferCount - offset >= FrameLink.headerSize {
-                let rawLength = Self.readUInt32(buffer, offset: offset)
-                guard rawLength > 0,
-                      let length = Int(exactly: rawLength),
-                      length <= maxPayloadBytes else {
-                    buffer.removeAll(keepingCapacity: false)
-                    return .failure(.invalidLength)
-                }
-                let (total, totalOverflow) = FrameLink.headerSize.addingReportingOverflow(length)
-                guard !totalOverflow else {
-                    buffer.removeAll(keepingCapacity: false)
-                    return .failure(.invalidLength)
-                }
-                guard bufferCount - offset >= total else {
-                    if offset == 0 {
-                        let target = min(total, maxBufferedBytes)
-                        if buffer.count < target {
-                            buffer.reserveCapacity(target)
-                        }
-                    }
-                    break
-                }
-                if offset == 0 && total == bufferCount {
-                    var completed = Data()
-                    swap(&buffer, &completed)
-                    let start = completed.startIndex + FrameLink.headerSize
-                    return .success([completed[start ..< completed.endIndex]])
-                }
-                let start = bufferBase + offset + FrameLink.headerSize
-                packets.append(buffer.subdata(in: start ..< (start + length)))
-                offset += total
-            }
-
-            if offset == bufferCount {
-                buffer.removeAll(keepingCapacity: true)
-            } else if offset > 0 {
-                buffer.removeSubrange(bufferBase ..< (bufferBase + offset))
-            }
-            return .success(packets)
-        }
-
-        mutating func reset() {
-            buffer.removeAll(keepingCapacity: true)
-        }
-
-        private static func readUInt32(_ data: Data, offset: Int) -> UInt32 {
-            data.withUnsafeBytes { raw in
-                var value: UInt32 = 0
-                withUnsafeMutableBytes(of: &value) { dst in
-                    dst.copyMemory(from: UnsafeRawBufferPointer(rebasing: raw[offset ..< (offset + 4)]))
-                }
-                return UInt32(bigEndian: value)
-            }
-        }
-    }
 }
 
 // MARK: - Sender (macOS / Pilot)
@@ -220,7 +79,13 @@ public enum FrameLink {
 /// disconnecting at any time; the listener keeps running and restarts itself if
 /// it ever fails.
 public final class FrameSender: @unchecked Sendable {
+    private static let maxControlInFlight = 4
+    private static let defaultPeerInactivityTimeout: TimeInterval = 12
+    private static let defaultProbeInterval: TimeInterval = 1
+
     private let queue = DispatchQueue(label: "app.blau.framelink.sender")
+    private let peerInactivityTimeout: TimeInterval
+    private let probeInterval: TimeInterval
     private var listener: NWListener?
     private var connections: [ObjectIdentifier: ConnectionState] = [:]
     private var running = false
@@ -272,7 +137,14 @@ public final class FrameSender: @unchecked Sendable {
     /// installed on its center and reloads through its loader even with an
     /// ephemeral identity. `nil` observes `DeviceIdentity.ChangeSource.stored`
     /// unless the identity is ephemeral.
-    init(usesEphemeralIdentity: Bool, identityChanges: DeviceIdentity.ChangeSource?) {
+    init(
+        usesEphemeralIdentity: Bool,
+        identityChanges: DeviceIdentity.ChangeSource?,
+        peerInactivityTimeout: TimeInterval = FrameSender.defaultPeerInactivityTimeout,
+        probeInterval: TimeInterval = FrameSender.defaultProbeInterval
+    ) {
+        self.peerInactivityTimeout = max(0.05, peerInactivityTimeout)
+        self.probeInterval = max(0.02, probeInterval)
         let isTesting = usesEphemeralIdentity
             || ProcessInfo.processInfo.environment.keys.contains("XCTestConfigurationFilePath")
         localKey = isTesting
@@ -311,9 +183,7 @@ public final class FrameSender: @unchecked Sendable {
             self.listener?.cancel()
             self.listener = nil
             for state in self.connections.values {
-                state.authenticationDeadline?.cancel()
-                state.sendWatchdog?.cancel()
-                state.sendWatchdog = nil
+                self.cancelTimers(for: state)
                 state.connection.cancel()
             }
             self.connections.removeAll()
@@ -334,9 +204,7 @@ public final class FrameSender: @unchecked Sendable {
             self.trustedPeerPublicKey = nil
             try? self.pairingStore.revoke()
             for state in self.connections.values {
-                state.authenticationDeadline?.cancel()
-                state.sendWatchdog?.cancel()
-                state.sendWatchdog = nil
+                self.cancelTimers(for: state)
                 state.security.revokePeer()
                 state.connection.cancel()
             }
@@ -381,9 +249,7 @@ public final class FrameSender: @unchecked Sendable {
         localKey = key
         let hadAuthenticatedClient = connections.values.contains { $0.security.isAuthenticated }
         for state in connections.values {
-            state.authenticationDeadline?.cancel()
-            state.sendWatchdog?.cancel()
-            state.sendWatchdog = nil
+            cancelTimers(for: state)
             state.connection.cancel()
         }
         connections.removeAll()
@@ -440,20 +306,30 @@ public final class FrameSender: @unchecked Sendable {
         }
         queue.async { [weak self] in
             guard let self, !self.connections.isEmpty else { return }
+            if case .sample(let sample) = mediaPacket {
+                let headerPrefix = FrameProtocol.encodeSampleHeader(sample)
+                guard !headerPrefix.isEmpty else { return }
+                self.broadcastTCP(sample.data, headerPrefix: headerPrefix, kind: kind)
+                return
+            }
             let packet = FrameLink.encode(mediaPacket)
             self.broadcastTCP(packet, kind: kind)
         }
     }
 
     @discardableResult
-    private func broadcastTCP(_ packet: Data, kind: FrameSendQueue.Kind) -> Bool {
-        guard !packet.isEmpty, !connections.isEmpty else { return false }
+    private func broadcastTCP(
+        _ packet: Data,
+        headerPrefix: Data = Data(),
+        kind: FrameSendQueue.Kind
+    ) -> Bool {
+        guard !connections.isEmpty, !packet.isEmpty || !headerPrefix.isEmpty else { return false }
         if connections.count == 1, let (id, state) = connections.first {
-            return deliverTCP(packet, kind: kind, to: id, state: state)
+            return deliverTCP(packet, headerPrefix: headerPrefix, kind: kind, to: id, state: state)
         }
         var delivered = false
         for (id, state) in Array(connections) {
-            if deliverTCP(packet, kind: kind, to: id, state: state) {
+            if deliverTCP(packet, headerPrefix: headerPrefix, kind: kind, to: id, state: state) {
                 delivered = true
             }
         }
@@ -462,6 +338,7 @@ public final class FrameSender: @unchecked Sendable {
 
     private func deliverTCP(
         _ packet: Data,
+        headerPrefix: Data = Data(),
         kind: FrameSendQueue.Kind,
         to id: ObjectIdentifier,
         state: ConnectionState
@@ -469,12 +346,14 @@ public final class FrameSender: @unchecked Sendable {
         guard state.connection.state == .ready && state.security.isAuthenticated else { return false }
         let accepted = state.outbound.enqueue(
             packet,
+            headerPrefix: headerPrefix,
             kind: kind,
             now: Date().timeIntervalSinceReferenceDate
         )
+        if state.outbound.takeKeyframeRequest() {
+            onKeyframeRequested?()
+        }
         guard accepted else {
-            // Recovery/control traffic could not fit even after stale delta
-            // eviction. This client is irrecoverably behind; isolate it.
             rejectConnection(id, state: state)
             return false
         }
@@ -484,44 +363,72 @@ public final class FrameSender: @unchecked Sendable {
     }
 
     private func pumpOutbound(for id: ObjectIdentifier, state: ConnectionState) {
-        guard connections[id] === state,
+        while connections[id] === state,
               state.connection.state == .ready,
-              state.security.isAuthenticated,
-              !state.sendInFlight,
-              let item = state.outbound.dequeue() else { return }
-        guard let framed = state.security.sealFramed(item.payload), !framed.isEmpty else {
-            rejectConnection(id, state: state)
-            return
-        }
-
-        state.sendInFlight = true
-        let startedAt = Date().timeIntervalSinceReferenceDate
-        state.sendStartedAt = startedAt
-        armSendWatchdogIfNeeded(for: id, state: state)
-        // `state.connection` is already started on `self.queue`, so the
-        // completion runs directly on `queue` without an extra async hop.
-        state.connection.send(content: framed, completion: .contentProcessed { [weak self, weak state] error in
-            guard let self, let state,
-                  self.connections[id] === state else { return }
-            state.sendInFlight = false
-            state.sendStartedAt = nil
-            state.lastSendLatencyMs = max(
-                0,
-                (Date().timeIntervalSinceReferenceDate - startedAt) * 1_000
-            )
-            if error != nil {
-                self.rejectConnection(id, state: state)
+              state.security.isAuthenticated {
+            let nextItem: FrameSendQueue.Item?
+            if state.controlInFlight < Self.maxControlInFlight,
+               let control = state.outbound.dequeueControl() {
+                nextItem = control
+            } else if state.mediaInFlight == 0,
+                      let media = state.outbound.dequeue() {
+                nextItem = media
+            } else {
+                break
+            }
+            guard let item = nextItem else { break }
+            guard let parts = state.security.sealParts(
+                prefix: item.headerPrefix,
+                payload: item.payload
+            ) else {
+                rejectConnection(id, state: state)
                 return
             }
-            if item.kind.isFrame { self.countFrameSent() }
-            self.emitTransportMetrics(for: state)
-            self.pumpOutbound(for: id, state: state)
-        })
+
+            let isControl = item.kind == .control
+            if isControl {
+                state.controlInFlight += 1
+            } else {
+                state.mediaInFlight += 1
+            }
+            state.nextSendToken &+= 1
+            let token = state.nextSendToken
+            let startedAt = Date().timeIntervalSinceReferenceDate
+            state.inFlightStartTimes.append((token, startedAt))
+            armSendWatchdogIfNeeded(for: id, state: state)
+
+            let completion = NWConnection.SendCompletion.contentProcessed { [weak self, weak state] error in
+                guard let self, let state, self.connections[id] === state else { return }
+                if isControl {
+                    state.controlInFlight = max(0, state.controlInFlight - 1)
+                } else {
+                    state.mediaInFlight = max(0, state.mediaInFlight - 1)
+                }
+                if let idx = state.inFlightStartTimes.firstIndex(where: { $0.token == token }) {
+                    state.inFlightStartTimes.remove(at: idx)
+                }
+                let latencyMs = max(0, (Date().timeIntervalSinceReferenceDate - startedAt) * 1_000)
+                if !isControl || state.mediaInFlight == 0 {
+                    state.lastSendLatencyMs = latencyMs
+                }
+                if error != nil {
+                    self.rejectConnection(id, state: state)
+                    return
+                }
+                if item.kind.isFrame { self.countFrameSent() }
+                self.emitTransportMetrics(for: state)
+                self.pumpOutbound(for: id, state: state)
+            }
+            state.connection.batch {
+                state.connection.send(content: parts.header, completion: .idempotent)
+                if !parts.ciphertext.isEmpty {
+                    state.connection.send(content: parts.ciphertext, completion: .idempotent)
+                }
+                state.connection.send(content: parts.tag, completion: completion)
+            }
+        }
     }
 
-    // `contentProcessed` can otherwise remain pending indefinitely for a
-    // wedged peer. One coalesced watchdog per connection enforces the 2s send
-    // ceiling without scheduling a fresh timer closure on every video frame.
     private func armSendWatchdogIfNeeded(for id: ObjectIdentifier, state: ConnectionState) {
         guard state.sendWatchdog == nil else { return }
         scheduleSendWatchdog(for: id, state: state, after: 2)
@@ -532,8 +439,7 @@ public final class FrameSender: @unchecked Sendable {
             guard let self, let state else { return }
             state.sendWatchdog = nil
             guard self.connections[id] === state,
-                  state.sendInFlight,
-                  let startedAt = state.sendStartedAt else { return }
+                  let startedAt = state.inFlightStartTimes.first?.startedAt else { return }
             let elapsed = Date().timeIntervalSinceReferenceDate - startedAt
             if elapsed >= 2 {
                 frameLinkLog.error("FrameSender: disconnecting stalled client send")
@@ -646,9 +552,9 @@ public final class FrameSender: @unchecked Sendable {
                 )
                 self.receiveNext(from: id)
             case .failed, .cancelled:
-                self.connections[id]?.authenticationDeadline?.cancel()
-                self.connections[id]?.sendWatchdog?.cancel()
-                self.connections[id]?.sendWatchdog = nil
+                if let existing = self.connections[id] {
+                    self.cancelTimers(for: existing)
+                }
                 let wasAuthenticated = self.connections[id]?.security.isAuthenticated == true
                 self.connections.removeValue(forKey: id)
                 if self.pendingPairing?.id == id {
@@ -721,6 +627,8 @@ public final class FrameSender: @unchecked Sendable {
                 didAuthenticateClient(id: id, state: state)
 
             case .plaintext(let payload):
+                state.lastInboundActivity = Date().timeIntervalSinceReferenceDate
+                state.consecutiveMissedProbes = 0
                 processInboundPacket(payload, from: id, state: state)
             }
         }
@@ -801,21 +709,30 @@ public final class FrameSender: @unchecked Sendable {
         guard connections[id] === state else { return }
         state.authenticationDeadline?.cancel()
         state.authenticationDeadline = nil
+        state.lastInboundActivity = Date().timeIntervalSinceReferenceDate
+        state.consecutiveMissedProbes = 0
         frameLinkLog.log("FrameSender: Copilot identity authenticated")
         onClientCountChanged?(1)
-        // A freshly authenticated client needs a keyframe to decode.
         onClientConnected?()
-        for (id, state) in connections where state.security.isAuthenticated {
-            scheduleProbe(for: id, state: state)
-        }
+        scheduleProbe(for: id, state: state)
     }
 
     private func scheduleProbe(for id: ObjectIdentifier, state: ConnectionState) {
         guard connections[id] === state, state.security.isAuthenticated else { return }
+        let now = Date().timeIntervalSinceReferenceDate
+        let idleSeconds = now - state.lastInboundActivity
+        if idleSeconds >= peerInactivityTimeout {
+            frameLinkLog.error("FrameSender: disconnecting dead peer after \(idleSeconds, format: .fixed(precision: 1), privacy: .public)s without inbound traffic")
+            rejectConnection(id, state: state, recordInvalid: false)
+            return
+        }
+        let expiredCount = state.probes.values.count(where: { now - $0 >= 5 })
+        if expiredCount > 0 {
+            state.consecutiveMissedProbes += expiredCount
+            state.probes = state.probes.filter { now - $0.value < 5 }
+        }
         state.nextProbe &+= 1
         let nonce = state.nextProbe
-        let now = Date().timeIntervalSinceReferenceDate
-        state.probes = state.probes.filter { now - $0.value < 5 }
         state.probes[nonce] = now
         guard state.outbound.enqueue(
             FrameLink.encode(.ping(nonce)),
@@ -826,10 +743,14 @@ public final class FrameSender: @unchecked Sendable {
             return
         }
         pumpOutbound(for: id, state: state)
-        queue.asyncAfter(deadline: .now() + 1) { [weak self, weak state] in
+        state.probeWork?.cancel()
+        let work = DispatchWorkItem { [weak self, weak state] in
             guard let self, let state else { return }
+            state.probeWork = nil
             self.scheduleProbe(for: id, state: state)
         }
+        state.probeWork = work
+        queue.asyncAfter(deadline: .now() + probeInterval, execute: work)
     }
 
     private func scheduleAuthenticationDeadline(
@@ -850,16 +771,22 @@ public final class FrameSender: @unchecked Sendable {
         queue.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
+    private func cancelTimers(for state: ConnectionState) {
+        state.authenticationDeadline?.cancel()
+        state.authenticationDeadline = nil
+        state.sendWatchdog?.cancel()
+        state.sendWatchdog = nil
+        state.probeWork?.cancel()
+        state.probeWork = nil
+    }
+
     private func rejectConnection(
         _ id: ObjectIdentifier,
         state: ConnectionState,
         recordInvalid: Bool = true
     ) {
         let wasAuthenticated = state.security.isAuthenticated
-        state.authenticationDeadline?.cancel()
-        state.authenticationDeadline = nil
-        state.sendWatchdog?.cancel()
-        state.sendWatchdog = nil
+        cancelTimers(for: state)
         connections.removeValue(forKey: id)
         state.connection.cancel()
         if pendingPairing?.id == id {
@@ -879,14 +806,19 @@ public final class FrameSender: @unchecked Sendable {
         let connection: NWConnection
         var decoder = FrameLink.StreamDecoder(maxPayloadBytes: FrameLink.maxSecureRecordBytes)
         var security: FrameLinkSecureSession
-        var outbound = FrameSendQueue()
-        var sendInFlight = false
-        var sendStartedAt: TimeInterval?
+        var outbound = FrameSendQueue(enforceGOPCoherence: true)
+        var mediaInFlight = 0
+        var controlInFlight = 0
+        var nextSendToken: UInt64 = 0
+        var inFlightStartTimes: [(token: UInt64, startedAt: TimeInterval)] = []
         var sendWatchdog: DispatchWorkItem?
         var lastSendLatencyMs: Double = 0
         var smoothedRTTMs: Double = 0
+        var lastInboundActivity: TimeInterval = Date().timeIntervalSinceReferenceDate
+        var consecutiveMissedProbes = 0
         var nextProbe: UInt64 = 0
         var probes: [UInt64: TimeInterval] = [:]
+        var probeWork: DispatchWorkItem?
         var authenticationDeadline: DispatchWorkItem?
 
         init(connection: NWConnection, security: FrameLinkSecureSession) {
@@ -1135,21 +1067,26 @@ public final class FrameReceiver: @unchecked Sendable {
     }
 
     private func enqueueOutboundLocked(_ packet: Data) {
-        // An empty packet is an encode failure; never queue it in place of a
-        // real one (it would also evict a queued packet).
         guard !packet.isEmpty else { return }
-        guard connection?.state == .ready,
-              let framed = security.sealFramed(packet), !framed.isEmpty else {
+        guard let connection, connection.state == .ready,
+              let parts = security.sealParts(packet) else {
             pendingOutbound.append(packet)
             if pendingOutbound.count > 16 {
                 pendingOutbound.removeFirst(pendingOutbound.count - 16)
             }
             return
         }
-        connection?.send(
-            content: framed,
-            completion: .contentProcessed { _ in }
-        )
+        sendSealedParts(parts, over: connection)
+    }
+
+    private func sendSealedParts(_ parts: FrameLinkSecureSession.SealedParts, over connection: NWConnection) {
+        connection.batch {
+            connection.send(content: parts.header, completion: .idempotent)
+            if !parts.ciphertext.isEmpty {
+                connection.send(content: parts.ciphertext, completion: .idempotent)
+            }
+            connection.send(content: parts.tag, completion: .contentProcessed { _ in })
+        }
     }
 
     private func startBrowserLocked() {
@@ -1457,15 +1394,12 @@ public final class FrameReceiver: @unchecked Sendable {
     }
 
     private func flushPendingOutbound() {
-        guard connection?.state == .ready, security.isAuthenticated else { return }
+        guard let connection, connection.state == .ready, security.isAuthenticated else { return }
         let packets = pendingOutbound
         pendingOutbound.removeAll()
         for packet in packets {
-            guard let framed = security.sealFramed(packet), !framed.isEmpty else { continue }
-            connection?.send(
-                content: framed,
-                completion: .contentProcessed { _ in }
-            )
+            guard let parts = security.sealParts(packet) else { continue }
+            sendSealedParts(parts, over: connection)
         }
     }
 

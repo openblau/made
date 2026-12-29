@@ -64,17 +64,121 @@ struct ScreenMirrorBitrateTests {
         #expect(selectedID == nil)
     }
 
-    @Test("First congestion report never raises the initial bitrate")
+    @Test("First congestion report steps down below initial and clamps at 2 Mbps floor")
     func firstCongestionReportDoesNotIncreaseBitrate() {
         let initial = StreamBitratePolicy.initial
-        let next = StreamBitratePolicy.next(
+        var bitrate = StreamBitratePolicy.next(
             current: initial,
-            feedback: FrameProtocol.LinkFeedback(lossPct: 8, rttMs: 200, queueDepth: 8)
+            feedback: FrameProtocol.LinkFeedback(lossPct: 8, rttMs: 200, queueDepth: 3)
         )
 
+        #expect(StreamBitratePolicy.minimum == 2_000_000)
         #expect(initial >= StreamBitratePolicy.minimum)
-        #expect(next <= initial)
-        #expect(next == StreamBitratePolicy.minimum)
+        #expect(bitrate < initial)
+
+        // Sustained congestion smoothly reaches the 2 Mbps floor.
+        for _ in 0..<6 {
+            bitrate = StreamBitratePolicy.next(
+                current: bitrate,
+                feedback: FrameProtocol.LinkFeedback(lossPct: 2, rttMs: 100, queueDepth: 2)
+            )
+        }
+        #expect(bitrate == StreamBitratePolicy.minimum)
+    }
+
+    @Test("ABR steps down on queueDepth >= 2, RTT >= 60ms, loss > 0, or sendLatency >= 25ms")
+    func bitrateStepsDownOnRealCongestionSignals() {
+        let current = 12_000_000
+        #expect(StreamBitratePolicy.next(
+            current: current,
+            feedback: FrameProtocol.LinkFeedback(lossPct: 0, rttMs: 10, queueDepth: 2)
+        ) < current)
+        #expect(StreamBitratePolicy.next(
+            current: current,
+            feedback: FrameProtocol.LinkFeedback(lossPct: 0, rttMs: 60, queueDepth: 0)
+        ) < current)
+        #expect(StreamBitratePolicy.next(
+            current: current,
+            feedback: FrameProtocol.LinkFeedback(lossPct: 0.25, rttMs: 10, queueDepth: 0)
+        ) < current)
+        #expect(StreamBitratePolicy.next(
+            current: current,
+            feedback: FrameProtocol.LinkFeedback(lossPct: 0, rttMs: 10, queueDepth: 0),
+            sendLatencyMs: 25
+        ) < current)
+    }
+
+    @Test("ABR never ramps up while FPS is throttled or RTT/sendLatency/queue are elevated")
+    func bitrateNeverRampsUpWhileDegraded() {
+        let current = 10_000_000
+        let cleanFeedback = FrameProtocol.LinkFeedback(lossPct: 0, rttMs: 10, queueDepth: 0)
+
+        #expect(StreamBitratePolicy.next(
+            current: current,
+            feedback: cleanFeedback,
+            sendLatencyMs: 5,
+            isFrameRateThrottled: true
+        ) == current)
+        #expect(StreamBitratePolicy.next(
+            current: current,
+            feedback: FrameProtocol.LinkFeedback(lossPct: 0, rttMs: 45, queueDepth: 0),
+            sendLatencyMs: 5
+        ) == current)
+        #expect(StreamBitratePolicy.next(
+            current: current,
+            feedback: cleanFeedback,
+            sendLatencyMs: 20
+        ) == current)
+        #expect(StreamBitratePolicy.next(
+            current: current,
+            feedback: FrameProtocol.LinkFeedback(lossPct: 0, rttMs: 10, queueDepth: 1),
+            sendLatencyMs: 5
+        ) == current)
+        // Only a genuinely clean, unthrottled link ramps upward.
+        #expect(StreamBitratePolicy.next(
+            current: current,
+            feedback: cleanFeedback,
+            sendLatencyMs: 5,
+            isFrameRateThrottled: false
+        ) > current)
+    }
+
+    @Test("Encoder timing keeps a 2-second GOP and accurate frame duration across FPS tiers")
+    func encoderTimingTracksFrameRate() {
+        #expect(StreamEncoderTimingPolicy.maxKeyFrameInterval(for: 60) == 120)
+        #expect(StreamEncoderTimingPolicy.maxKeyFrameInterval(for: 30) == 60)
+        #expect(StreamEncoderTimingPolicy.maxKeyFrameInterval(for: 20) == 40)
+        #expect(StreamEncoderTimingPolicy.frameDuration(for: 60) == CMTime(value: 1, timescale: 60))
+        #expect(StreamEncoderTimingPolicy.frameDuration(for: 30) == CMTime(value: 1, timescale: 30))
+        #expect(StreamEncoderTimingPolicy.frameDuration(for: 20) == CMTime(value: 1, timescale: 20))
+
+        let limits = StreamEncoderTimingPolicy.dataRateLimits(forBitrate: 8_000_000)
+        #expect(limits.count == 2)
+        #expect(limits[0].intValue == 1_500_000)
+        #expect(limits[1].doubleValue == 1.0)
+    }
+
+    @Test("Retina capture dimensions multiply points by backing scale factor up to 4K wide")
+    func retinaCaptureDimensionsScaleAndClamp() {
+        let retina = ScreenMirrorCaptureDimensions.pixelSize(
+            forPointFrame: CGRect(x: 0, y: 0, width: 1_440, height: 900),
+            backingScaleFactor: 2
+        )
+        #expect(retina.width == 2_880)
+        #expect(retina.height == 1_800)
+
+        let clamped = ScreenMirrorCaptureDimensions.pixelSize(
+            forPointFrame: CGRect(x: 0, y: 0, width: 2_560, height: 1_440),
+            backingScaleFactor: 2
+        )
+        #expect(clamped.width == 3_840)
+        #expect(clamped.height == 2_160)
+    }
+
+    @Test("Default widget snapshot settings emit 640px once per 60 seconds")
+    func snapshotDefaultsMatchWidgetCadence() {
+        #expect(SnapshotGate.defaultInterval == 60)
+        #expect(SnapshotGate.defaultPixelSize == 640)
     }
 
     @Test("Rejected forced frame restores the keyframe request for its replacement")
