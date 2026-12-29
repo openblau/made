@@ -1,6 +1,64 @@
 import CryptoKit
 import Foundation
 @preconcurrency import MultipeerConnectivity
+import os
+
+/// Bounded FIFO outbox with monotonic IDs and TTL eviction for queueable sync
+/// actions and finalized transcripts captured during transient disconnects.
+struct PeerSyncOutbox: Sendable {
+    static let defaultMaxItems = 16
+    static let defaultTTL: TimeInterval = 300
+
+    struct Entry: Sendable {
+        let id: UInt64
+        let enqueuedAt: Date
+        let message: SyncMessage
+    }
+
+    let maxItems: Int
+    let ttl: TimeInterval
+    private var nextID: UInt64 = 1
+    private(set) var entries: [Entry] = []
+
+    init(maxItems: Int = defaultMaxItems, ttl: TimeInterval = defaultTTL) {
+        self.maxItems = max(1, maxItems)
+        self.ttl = max(1, ttl)
+    }
+
+    var count: Int { entries.count }
+    var isEmpty: Bool { entries.isEmpty }
+
+    @discardableResult
+    mutating func enqueue(_ message: SyncMessage, now: Date = Date()) -> UInt64 {
+        pruneExpired(now: now)
+        let id = nextID
+        nextID &+= 1
+        if entries.count >= maxItems {
+            entries.removeFirst(entries.count - maxItems + 1)
+        }
+        entries.append(Entry(id: id, enqueuedAt: now, message: message))
+        return id
+    }
+
+    mutating func pruneExpired(now: Date = Date()) {
+        entries.removeAll { now.timeIntervalSince($0.enqueuedAt) > ttl }
+    }
+
+    mutating func peek(now: Date = Date()) -> Entry? {
+        pruneExpired(now: now)
+        return entries.first
+    }
+
+    @discardableResult
+    mutating func removeFirst() -> Entry? {
+        guard !entries.isEmpty else { return nil }
+        return entries.removeFirst()
+    }
+
+    mutating func removeAll() {
+        entries.removeAll(keepingCapacity: true)
+    }
+}
 
 /// The MCSession operations the sync handshake drives. `MCSession` is the
 /// production transport; tests inject a recorder so they run the real
@@ -30,7 +88,23 @@ final class PeerSyncService: NSObject, @unchecked Sendable {
     private(set) var statusText = "Idle"
     private(set) var pairingRequest: PeerSyncPairingRequest?
 
-    @ObservationIgnored var onReceive: (@MainActor (SyncMessage) -> Void)?
+    /// Thread-safe mirror of authenticated session state updated synchronously
+    /// on `transportQueue` so background WatchConnectivity handlers never race
+    /// `@MainActor` UI propagation.
+    var isAuthenticatedConnected: Bool {
+        authenticatedConnectedLock.withLock { $0 }
+    }
+
+    @ObservationIgnored var onReceive: (@MainActor (SyncMessage) -> Void)? {
+        didSet {
+            guard onReceive != nil else { return }
+            DispatchQueue.main.async { [weak self] in
+                self?.flushPendingReceivedOnMain()
+            }
+        }
+    }
+    @ObservationIgnored var onConnectedChange: (@MainActor (Bool) -> Void)?
+    @ObservationIgnored var onTransportConnectedChange: (@Sendable (Bool) -> Void)?
 
     private let role: Role
     private let peerID: MCPeerID
@@ -43,18 +117,26 @@ final class PeerSyncService: NSObject, @unchecked Sendable {
     private let discoversPeers: Bool
     private let authenticationDeadline: TimeInterval
     private let reconnectDelay: TimeInterval
+    private let heartbeatInterval: TimeInterval
+    private let heartbeatTimeout: TimeInterval
     private let encoder = JSONEncoder()
     private let decoder = JSONDecoder()
     private let transportQueue = DispatchQueue(
         label: "app.blau.peersync.transport",
         qos: .userInitiated
     )
+    @ObservationIgnored private let authenticatedConnectedLock = OSAllocatedUnfairLock(initialState: false)
+    @ObservationIgnored private let pendingReceiveLock = OSAllocatedUnfairLock<[SyncMessage]>(initialState: [])
     @ObservationIgnored private var advertiser: MCNearbyServiceAdvertiser?
     @ObservationIgnored private var browser: MCNearbyServiceBrowser?
     @ObservationIgnored private var reconnectWork: DispatchWorkItem?
     @ObservationIgnored private var pairingTimeoutWork: DispatchWorkItem?
     @ObservationIgnored private var authenticationTimeoutWork: DispatchWorkItem?
+    @ObservationIgnored private var heartbeatTimer: DispatchSourceTimer?
+    @ObservationIgnored private var heartbeatNonce: UInt64 = 0
+    @ObservationIgnored private var lastPeerActivity: ContinuousClock.Instant?
     @ObservationIgnored private var earlyFrames = PeerSyncEarlyFrameBuffer<MCPeerID>()
+    @ObservationIgnored private var outbox = PeerSyncOutbox()
     @ObservationIgnored private var running = false
     @ObservationIgnored private var authenticator: PeerSyncAuthenticator
     @ObservationIgnored private var pendingPairing: PendingPairing?
@@ -69,6 +151,7 @@ final class PeerSyncService: NSObject, @unchecked Sendable {
     private static let identityDiscoveryKey = "identity"
     private static let invitationTimeout: TimeInterval = 60
     private static let pairingTimeout: TimeInterval = 45
+    private static let maxPendingReceivedMessages = 32
     /// Deadline for the sync hello/ready exchange after `.connected`. Pairing
     /// approval happens before the invitation is accepted, so this covers only
     /// the automatic handshake; a stalled one is torn down and retried (#430).
@@ -82,6 +165,8 @@ final class PeerSyncService: NSObject, @unchecked Sendable {
     /// hello would change the wire protocol both apps speak.
     static let authenticationTimeout: TimeInterval = 10
     static let defaultReconnectDelay: TimeInterval = 2
+    static let defaultHeartbeatInterval: TimeInterval = 5
+    static let defaultHeartbeatTimeout: TimeInterval = 15
 
     private struct InvitationContext: Codable {
         let publicKey: String
@@ -135,7 +220,9 @@ final class PeerSyncService: NSObject, @unchecked Sendable {
             ),
             identityChanges: identityChanges ?? (isTesting ? nil : .stored),
             authenticationDeadline: PeerSyncService.authenticationTimeout,
-            reconnectDelay: PeerSyncService.defaultReconnectDelay
+            reconnectDelay: PeerSyncService.defaultReconnectDelay,
+            heartbeatInterval: PeerSyncService.defaultHeartbeatInterval,
+            heartbeatTimeout: PeerSyncService.defaultHeartbeatTimeout
         )
     }
 
@@ -152,6 +239,8 @@ final class PeerSyncService: NSObject, @unchecked Sendable {
         transport: any PeerSyncSessionTransport,
         authenticationTimeout: TimeInterval,
         reconnectDelay: TimeInterval,
+        heartbeatInterval: TimeInterval = PeerSyncService.defaultHeartbeatInterval,
+        heartbeatTimeout: TimeInterval = PeerSyncService.defaultHeartbeatTimeout,
         identityChanges: DeviceIdentity.ChangeSource? = nil
     ) {
         let peerID = MCPeerID(displayName: displayName)
@@ -164,7 +253,9 @@ final class PeerSyncService: NSObject, @unchecked Sendable {
             authenticator: authenticator,
             identityChanges: identityChanges,
             authenticationDeadline: authenticationTimeout,
-            reconnectDelay: reconnectDelay
+            reconnectDelay: reconnectDelay,
+            heartbeatInterval: heartbeatInterval,
+            heartbeatTimeout: heartbeatTimeout
         )
     }
 
@@ -177,7 +268,9 @@ final class PeerSyncService: NSObject, @unchecked Sendable {
         authenticator: PeerSyncAuthenticator,
         identityChanges: DeviceIdentity.ChangeSource?,
         authenticationDeadline: TimeInterval,
-        reconnectDelay: TimeInterval
+        reconnectDelay: TimeInterval,
+        heartbeatInterval: TimeInterval,
+        heartbeatTimeout: TimeInterval
     ) {
         self.role = role
         self.identityChanges = identityChanges
@@ -188,6 +281,8 @@ final class PeerSyncService: NSObject, @unchecked Sendable {
         self.authenticator = authenticator
         self.authenticationDeadline = authenticationDeadline
         self.reconnectDelay = reconnectDelay
+        self.heartbeatInterval = heartbeatInterval
+        self.heartbeatTimeout = heartbeatTimeout
         super.init()
         session.delegate = self
         if let center = self.identityChanges?.center {
@@ -201,6 +296,9 @@ final class PeerSyncService: NSObject, @unchecked Sendable {
     }
 
     deinit {
+        heartbeatTimer?.setEventHandler(handler: nil)
+        heartbeatTimer?.cancel()
+        heartbeatTimer = nil
         if let identityObserver, let center = identityChanges?.center {
             center.removeObserver(identityObserver)
         }
@@ -209,6 +307,15 @@ final class PeerSyncService: NSObject, @unchecked Sendable {
     func start() {
         transportQueue.async { [weak self] in
             self?.startTransport()
+        }
+    }
+
+    /// Starts discovery if not already running, preserving any connection
+    /// pre-warmed at launch without tearing it down.
+    func startIfNeeded() {
+        transportQueue.async { [weak self] in
+            guard let self, !self.running else { return }
+            self.startTransport()
         }
     }
 
@@ -222,6 +329,22 @@ final class PeerSyncService: NSObject, @unchecked Sendable {
         transportQueue.async { [weak self] in
             guard let self, let data = try? message.encodeWire(using: self.encoder) else { return }
             self.sendAuthenticated(data, mode: reliable ? .reliable : .unreliable)
+        }
+    }
+
+    /// Sends immediately when authenticated and connected; otherwise retains the
+    /// message in the bounded outbox (max 16 items, 5-minute TTL) to deliver in
+    /// monotonic order as soon as the session re-authenticates.
+    func sendOrQueue(_ message: SyncMessage) {
+        transportQueue.async { [weak self] in
+            guard let self else { return }
+            if self.outbox.isEmpty,
+               let data = try? message.encodeWire(using: self.encoder),
+               self.sendAuthenticated(data, mode: .reliable) {
+                return
+            }
+            self.outbox.enqueue(message)
+            self.flushOutboxOnQueue()
         }
     }
 
@@ -331,7 +454,9 @@ final class PeerSyncService: NSObject, @unchecked Sendable {
         pairingTimeoutWork = nil
         authenticationTimeoutWork?.cancel()
         authenticationTimeoutWork = nil
+        stopHeartbeat()
         earlyFrames.removeAll()
+        pendingReceiveLock.withLock { $0.removeAll(keepingCapacity: true) }
         advertiser?.stopAdvertisingPeer()
         advertiser = nil
         browser?.stopBrowsingForPeers()
@@ -342,11 +467,7 @@ final class PeerSyncService: NSObject, @unchecked Sendable {
         activePeer = nil
         activePeerList.removeAll(keepingCapacity: true)
         authenticator.resetSession()
-        DispatchQueue.main.async { [weak self] in
-            self?.isConnected = false
-            self?.statusText = "Stopped"
-            self?.pairingRequest = nil
-        }
+        publishConnectionState(false, status: "Stopped", clearPairing: true)
     }
 
     /// Debounced reconnection — cancels any pending restart before scheduling a new one.
@@ -369,7 +490,7 @@ final class PeerSyncService: NSObject, @unchecked Sendable {
     @discardableResult
     private func sendAuthenticated(_ data: Data, mode: MCSessionSendDataMode) -> Bool {
         guard let activePeer, !activePeerList.isEmpty,
-              transport === session || transport.connectedPeers.contains(activePeer),
+              transport.connectedPeers.contains(activePeer),
               let envelope = authenticator.sealMessage(data) else { return false }
         do {
             try transport.send(envelope, toPeers: activePeerList, with: mode)
@@ -377,6 +498,141 @@ final class PeerSyncService: NSObject, @unchecked Sendable {
         } catch {
             updateStatus("Could not send to Pilot: \(error.localizedDescription)")
             return false
+        }
+    }
+
+    private func flushOutboxOnQueue() {
+        guard authenticator.isAuthenticated,
+              let activePeer, !activePeerList.isEmpty,
+              transport.connectedPeers.contains(activePeer) else { return }
+        let now = Date()
+        while let next = outbox.peek(now: now) {
+            guard let data = try? next.message.encodeWire(using: encoder) else {
+                _ = outbox.removeFirst()
+                continue
+            }
+            guard sendAuthenticated(data, mode: .reliable) else { break }
+            _ = outbox.removeFirst()
+        }
+    }
+
+    private func startHeartbeat(for peerID: MCPeerID) {
+        stopHeartbeat()
+        guard running,
+              authenticator.supportsHeartbeat,
+              heartbeatInterval > 0,
+              heartbeatTimeout > 0 else { return }
+        lastPeerActivity = .now
+        let timer = DispatchSource.makeTimerSource(queue: transportQueue)
+        let interval = DispatchTimeInterval.milliseconds(max(1, Int((heartbeatInterval * 1_000).rounded())))
+        timer.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(50))
+        timer.setEventHandler { [weak self] in
+            self?.handleHeartbeatTick(for: peerID)
+        }
+        heartbeatTimer = timer
+        timer.resume()
+    }
+
+    private func stopHeartbeat() {
+        heartbeatTimer?.setEventHandler(handler: nil)
+        heartbeatTimer?.cancel()
+        heartbeatTimer = nil
+        lastPeerActivity = nil
+    }
+
+    private func handleHeartbeatTick(for peerID: MCPeerID) {
+        guard running,
+              activePeer == peerID,
+              authenticator.isAuthenticated else {
+            stopHeartbeat()
+            return
+        }
+        guard transport.connectedPeers.contains(peerID) else {
+            tearDownDeadConnection(with: peerID)
+            return
+        }
+        if let lastActivity = lastPeerActivity,
+           lastActivity.duration(to: .now) >= .milliseconds(Int64((heartbeatTimeout * 1_000).rounded())) {
+            tearDownDeadConnection(with: peerID)
+            return
+        }
+        heartbeatNonce &+= 1
+        guard let ping = authenticator.sealPing(heartbeatNonce) else { return }
+        do {
+            try transport.send(ping, toPeers: activePeerList, with: .reliable)
+        } catch {
+            if !transport.connectedPeers.contains(peerID) {
+                tearDownDeadConnection(with: peerID)
+            }
+        }
+    }
+
+    private func tearDownDeadConnection(with peerID: MCPeerID) {
+        stopHeartbeat()
+        authenticationTimeoutWork?.cancel()
+        authenticationTimeoutWork = nil
+        activePeer = nil
+        activePeerList.removeAll(keepingCapacity: true)
+        authenticator.resetSession()
+        earlyFrames.removeAll()
+        pendingReceiveLock.withLock { $0.removeAll(keepingCapacity: true) }
+        transport.cancelConnectPeer(peerID)
+        transport.disconnect()
+        publishConnectionState(false, status: "Sync connection timed out; reconnecting")
+        scheduleReconnect()
+    }
+
+    private func publishConnectionState(_ connected: Bool, status: String, clearPairing: Bool = false) {
+        let previous = authenticatedConnectedLock.withLock { state -> Bool in
+            let prior = state
+            state = connected
+            return prior
+        }
+        if previous != connected {
+            onTransportConnectedChange?(connected)
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            let changed = self.isConnected != connected
+            self.isConnected = connected
+            self.statusText = status
+            if clearPairing {
+                self.pairingRequest = nil
+            }
+            if changed {
+                self.onConnectedChange?(connected)
+            }
+        }
+    }
+
+    private func deliverReceivedMessage(_ message: SyncMessage) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if let handler = self.onReceive {
+                self.flushPendingReceivedOnMain()
+                handler(message)
+            } else {
+                self.pendingReceiveLock.withLock { pending in
+                    if pending.count >= Self.maxPendingReceivedMessages {
+                        pending.removeFirst(pending.count - Self.maxPendingReceivedMessages + 1)
+                    }
+                    pending.append(message)
+                }
+            }
+        }
+    }
+
+    @MainActor
+    private func flushPendingReceivedOnMain() {
+        guard let handler = onReceive else { return }
+        let queued = pendingReceiveLock.withLock { pending -> [SyncMessage] in
+            guard !pending.isEmpty else { return [] }
+            let copy = pending
+            pending.removeAll(keepingCapacity: true)
+            return copy
+        }
+        for message in queued {
+            handler(message)
         }
     }
 
@@ -495,20 +751,19 @@ final class PeerSyncService: NSObject, @unchecked Sendable {
     }
 
     private func tearDownStalledHandshake(with peerID: MCPeerID) {
+        stopHeartbeat()
         authenticationTimeoutWork?.cancel()
         authenticationTimeoutWork = nil
         activePeer = nil
         activePeerList.removeAll(keepingCapacity: true)
         authenticator.resetSession()
         earlyFrames.removeAll()
+        pendingReceiveLock.withLock { $0.removeAll(keepingCapacity: true) }
         // `cancelConnectPeer` alone may not drop an already-connected peer.
         // The session carries only the active peer, so disconnect it all.
         transport.cancelConnectPeer(peerID)
         transport.disconnect()
-        DispatchQueue.main.async { [weak self] in
-            self?.isConnected = false
-            self?.statusText = "Sync authentication timed out; reconnecting"
-        }
+        publishConnectionState(false, status: "Sync authentication timed out; reconnecting")
         scheduleReconnect()
     }
 
@@ -585,15 +840,14 @@ private extension PeerSyncService {
         case .notConnected:
             earlyFrames.discard(peerID)
             if activePeer == peerID {
+                stopHeartbeat()
                 authenticationTimeoutWork?.cancel()
                 authenticationTimeoutWork = nil
                 activePeer = nil
                 activePeerList.removeAll(keepingCapacity: true)
                 authenticator.resetSession()
-                DispatchQueue.main.async { [weak self] in
-                    self?.isConnected = false
-                    self?.statusText = "Disconnected from \(peerID.displayName)"
-                }
+                pendingReceiveLock.withLock { $0.removeAll(keepingCapacity: true) }
+                publishConnectionState(false, status: "Disconnected from \(peerID.displayName)")
             }
             scheduleReconnect()
 
@@ -620,12 +874,19 @@ private extension PeerSyncService {
         case .authenticated:
             authenticationTimeoutWork?.cancel()
             authenticationTimeoutWork = nil
-            DispatchQueue.main.async { [weak self] in
-                self?.isConnected = true
-                self?.statusText = "Connected securely to \(peerID.displayName)"
-            }
+            startHeartbeat(for: peerID)
+            publishConnectionState(true, status: "Connected securely to \(peerID.displayName)")
+            flushOutboxOnQueue()
+
+        case .pingResponse(let pong):
+            lastPeerActivity = .now
+            sendRaw(pong, to: peerID)
+
+        case .pong:
+            lastPeerActivity = .now
 
         case .message(let payload):
+            lastPeerActivity = .now
             guard authenticator.isAuthenticated,
                   let message = try? SyncMessage.decodeWire(payload, using: decoder) else {
                 updateStatus("Rejected invalid sync message")
@@ -633,9 +894,7 @@ private extension PeerSyncService {
             }
             // MCSession's reliable messages arrive on our serial transport
             // queue. Preserve that order all the way to the UI command handler.
-            DispatchQueue.main.async { [weak self] in
-                self?.onReceive?(message)
-            }
+            deliverReceivedMessage(message)
         }
     }
 }
@@ -690,7 +949,10 @@ extension PeerSyncService: MCNearbyServiceBrowserDelegate {
                 for: peerID,
                 status: "Lost Pilot sync peer \(peerID.displayName)"
             )
-            self.scheduleReconnect()
+            // Keep the active browser running instead of tearing it down on
+            // unrelated Bonjour expirations; `MCNearbyServiceBrowser` keeps
+            // scanning automatically, and dead active sessions are caught by
+            // `notConnected` and the v2 heartbeat.
         }
     }
 

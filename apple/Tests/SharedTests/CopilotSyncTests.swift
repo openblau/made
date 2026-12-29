@@ -47,7 +47,8 @@ final class CopilotSyncTests: XCTestCase {
     func testEveryCommandRoundtrips() {
         let commands: [CopilotSync.Command] = [
             .setMirroring(false), .subscribeInspector(workspaceID: workspaceID, tab: .tasks),
-            .subscribeInspector(workspaceID: nil, tab: .usage), .refreshInspector, .markJobSeen(paneID: paneID),
+            .subscribeInspector(workspaceID: nil, tab: .usage), .refreshInspector, .requestFullState,
+            .markJobSeen(paneID: paneID),
             .setPinned(workspaceID: workspaceID, isPinned: true), .renameWorkspace(workspaceID: workspaceID, name: "site"),
             .addPane(workspaceID: workspaceID, kind: .agentChat), .closePane(workspaceID: workspaceID, paneID: paneID),
             .sendIssuePrompt(workspaceID: workspaceID, issueNumber: 431),
@@ -126,5 +127,121 @@ final class CopilotSyncTests: XCTestCase {
         let text = try XCTUnwrap(String(data: data, encoding: .utf8)).replacingOccurrences(of: "\"terminal\"", with: "\"hologram\"")
         let state = try XCTUnwrap(CopilotSync.decodeState(Data(text.utf8)))
         XCTAssertEqual(state.workspaces[0].panes[0].kind, .other)
+    }
+
+    func testStateDeltaEncodesSmallSingleFieldUpdateAndAppliesCleanly() throws {
+        let logID = UUID()
+        let workspaces = (0..<20).map { index in
+            CopilotSync.Workspace(
+                id: UUID(),
+                name: "project-\(index)",
+                isPinned: index == 0,
+                branch: "main",
+                badgeCount: 0,
+                openTaskCount: index,
+                hasRepository: true,
+                panes: [
+                    .init(id: UUID(), kind: .terminal, title: "Terminal", detail: "~/Developer/project-\(index)")
+                ]
+            )
+        }
+        let base = CopilotSync.State(
+            workspaces: workspaces,
+            sidebar: workspaces.dropFirst().map { .workspace($0.id) },
+            jobs: [],
+            cockpitWorkspaceID: workspaces.first?.id,
+            revision: 1,
+            stateLogID: logID
+        )
+        var updatedWorkspaces = workspaces
+        updatedWorkspaces[5] = CopilotSync.Workspace(
+            id: workspaces[5].id,
+            name: workspaces[5].name,
+            isPinned: false,
+            branch: "feat/delta",
+            badgeCount: 3,
+            openTaskCount: 5,
+            hasRepository: true,
+            panes: workspaces[5].panes
+        )
+        let target = CopilotSync.State(
+            workspaces: updatedWorkspaces,
+            sidebar: base.sidebar,
+            jobs: [],
+            cockpitWorkspaceID: workspaces.first?.id,
+            revision: 2,
+            stateLogID: logID
+        )
+
+        let delta = CopilotSync.State.makeDelta(
+            from: base,
+            to: target,
+            baseRevision: 1,
+            nextRevision: 2,
+            stateLogID: logID
+        )
+        let deltaData = try XCTUnwrap(CopilotSync.encode(delta))
+        XCTAssertLessThanOrEqual(deltaData.count, 1_536, "single-workspace delta must stay <= 1.5 KiB")
+
+        let decodedDelta = try XCTUnwrap(CopilotSync.decodeState(deltaData))
+        let merged = try XCTUnwrap(base.applying(decodedDelta))
+        XCTAssertEqual(merged, target)
+
+        // Mismatched base revision or session log returns nil so Copilot requests a full state.
+        let wrongLogDelta = CopilotSync.State.makeDelta(
+            from: base,
+            to: target,
+            baseRevision: 1,
+            nextRevision: 2,
+            stateLogID: UUID()
+        )
+        XCTAssertNil(base.applying(wrongLogDelta))
+        let skippedRevDelta = CopilotSync.State.makeDelta(
+            from: base,
+            to: target,
+            baseRevision: 2,
+            nextRevision: 3,
+            stateLogID: logID
+        )
+        XCTAssertNil(base.applying(skippedRevDelta))
+    }
+
+    func testInspectorPerSectionUpdateMergesWithoutResendingOtherLists() throws {
+        let initial = CopilotSync.Inspector(
+            workspaceID: workspaceID,
+            repositoryName: "made",
+            actions: .init(rows: [
+                .init(id: 1, name: "CI", title: "initial", branch: "main", status: "completed",
+                      conclusion: "success", duration: "1m", elapsed: "1m ago", url: "https://example.com/1", actor: "joe")
+            ], hasLoaded: true),
+            tasks: .init(rows: [
+                .init(number: 556, title: "Delta sync", url: "https://example.com/556",
+                      assignees: ["joe"], age: "2m ago", createdAt: 1_800_000_000)
+            ], hasLoaded: true),
+            pullRequests: .init(rows: [
+                .init(number: 99, title: "Perf PR", url: "https://example.com/99",
+                      state: "OPEN", isDraft: false, author: "joe", branch: "perf", elapsed: "5m ago")
+            ], hasLoaded: true)
+        )
+        let actionsOnlyPatch = CopilotSync.Inspector(
+            workspaceID: workspaceID,
+            repositoryName: "made",
+            actions: .init(rows: [
+                .init(id: 2, name: "CI", title: "updated", branch: "main", status: "in_progress",
+                      conclusion: "", duration: "10s", elapsed: "now", url: "https://example.com/2", actor: "joe")
+            ], hasLoaded: true),
+            sections: [.actions]
+        )
+        let wire = try XCTUnwrap(CopilotSync.encode(actionsOnlyPatch))
+        let decodedPatch = try XCTUnwrap(CopilotSync.decodeInspector(wire))
+        XCTAssertEqual(decodedPatch.sections, [.actions])
+        XCTAssertTrue(decodedPatch.tasks.rows.isEmpty)
+        XCTAssertTrue(decodedPatch.pullRequests.rows.isEmpty)
+
+        let merged = initial.applying(decodedPatch)
+        XCTAssertEqual(merged.actions.rows.map(\.id), [2])
+        XCTAssertEqual(merged.tasks, initial.tasks)
+        XCTAssertEqual(merged.pullRequests, initial.pullRequests)
+        XCTAssertNil(merged.sections)
     }
 }

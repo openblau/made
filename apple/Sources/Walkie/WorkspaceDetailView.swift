@@ -137,7 +137,8 @@ struct WorkspaceDetailView: View {
                         ForEach(panes) { pane in
                             WalkiePaneSurfaceView(
                                 pane: pane,
-                                hasLiveDetail: detailSnapshot?.workspaceID == workspace.id,
+                                hasLiveDetail: detailSnapshot?.workspaceID == workspace.id
+                                    && (pane.kind != .terminal || pane.terminalText != nil),
                                 isPeerConnected: isPeerConnected
                             )
                             .padding(.horizontal, LiquidGlassMetrics.Spacing.medium)

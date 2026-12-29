@@ -1,3 +1,6 @@
+#if canImport(AVFAudio)
+import AVFAudio
+#endif
 import Foundation
 import Testing
 @testable import Walkie
@@ -494,6 +497,81 @@ struct WalkieTalkieTests {
         #expect(PanelSwipeResolver.targetIndex(
             currentIndex: 2, count: 3, translation: -150, predictedEndTranslation: -220, containerWidth: width
         ) == 2)
+    }
+
+    @Test("finalized transcript still delivers when start announcement failed during jitter (#560)")
+    func decoupledFromDidAnnounce() async throws {
+        let harness = WalkieHarness()
+        harness.startSendResult = WalkieGate<Bool>()
+        let controller = harness.makeController()
+        let workspaceID = UUID()
+
+        controller.beginRecording(workspaceID: workspaceID, allowRestrictedNetwork: false)
+        await harness.startEntered.wait()
+        harness.startResult.resolve(true)
+        try await waitForWalkie { harness.startedRecordingID != nil }
+        let recordingID = try #require(harness.startedRecordingID)
+
+        // Start announcement fails during transient jitter, then link recovers before release.
+        harness.startSendResult?.resolve(false)
+        await drainWalkieTasks()
+        harness.startSendResult = nil
+
+        controller.endRecording()
+        await harness.finishEntered.wait()
+        harness.finishResult.resolve("deploy staging")
+        try await waitForWalkie { controller.phase == .idle }
+
+        #expect(controller.transcript == "deploy staging")
+        #expect(controller.statusMessage?.contains("Sent to Pilot") == true)
+        #expect(harness.events == [
+            .start(workspaceID, recordingID),
+            .start(workspaceID, recordingID),
+            .stop(workspaceID, recordingID),
+            .speech(workspaceID, recordingID, "deploy staging"),
+        ])
+    }
+
+    @Test("transcript completed across a transient disconnect queues in outbox and flushes on reconnect (#560)")
+    func offlineTranscriptOutboxFlushesOnReconnect() async throws {
+        let harness = WalkieHarness()
+        let controller = harness.makeController()
+        let workspaceID = UUID()
+        try await harness.startRecording(controller, workspaceID: workspaceID)
+        let recordingID = try #require(harness.startedRecordingID)
+
+        // Simulate 3-second Wi-Fi drop while user finishes speaking and releases button.
+        harness.connected = false
+        controller.connectionLost()
+        #expect(controller.phase == .recording)
+
+        controller.endRecording()
+        await harness.finishEntered.wait()
+        harness.finishResult.resolve("run swift test")
+        try await waitForWalkie { controller.phase == .idle }
+        #expect(controller.pendingOutboxCount == 1)
+        #expect(!harness.events.contains(.speech(workspaceID, recordingID, "run swift test")))
+
+        // Reconnect flushes the queued transcript reliably in monotonic order.
+        harness.connected = true
+        let delivered = await controller.flushOutbox()
+        #expect(delivered == 1)
+        #expect(controller.pendingOutboxCount == 0)
+        #expect(harness.events.contains(.speech(workspaceID, recordingID, "run swift test")))
+
+        // After flush, reliable execution pins to the exact recordingID.
+        let executed = await controller.executeReliably(workspaceID: workspaceID)
+        #expect(executed)
+        #expect(harness.events.last == .execute(workspaceID, recordingID))
+    }
+
+    @Test("recording audio session configuration includes mixWithOthers (#560)")
+    func recordingAudioSessionMixesWithOthers() {
+        #if canImport(AVFAudio) && os(iOS)
+        #expect(WalkieRecordingAudioSession.recordingOptions.contains(.mixWithOthers))
+        #expect(WalkieRecordingAudioSession.recordingOptions.contains(.allowBluetoothHFP))
+        #expect(WalkieRecordingAudioSession.recordingOptions.contains(.defaultToSpeaker))
+        #endif
     }
 }
 

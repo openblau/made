@@ -51,10 +51,16 @@ final class WatchSessionDelegate: NSObject, WCSessionDelegate, @unchecked Sendab
     }
 
     @MainActor
-    private func updateReachability(_ isReachable: Bool) {
+    func updateReachability(_ isReachable: Bool) {
+        let wasReachable = self.isReachable
         if self.isReachable != isReachable { self.isReachable = isReachable }
-        if !isReachable, !deliveryState.isInFlight, deliveryStatus != "Walkie unavailable" {
-            deliveryStatus = "Walkie unavailable"
+        guard !deliveryState.isInFlight else { return }
+        if !isReachable {
+            if deliveryStatus != "Walkie unavailable" {
+                deliveryStatus = "Walkie unavailable"
+            }
+        } else if !wasReachable || deliveryStatus == "Walkie unavailable" {
+            deliveryStatus = "Ready"
         }
     }
 
@@ -218,12 +224,6 @@ struct WingmanApp: App {
     var body: some Scene {
         WindowGroup {
             ContentView(sessionDelegate: sessionDelegate, isDemoMode: isDemoMode)
-                .task {
-                    guard !isDemoMode, WCSession.isSupported() else { return }
-                    await StartupBenchmarkProbe.waitForFirstFrameCommit()
-                    guard !Task.isCancelled else { return }
-                    WCSession.default.activate()
-                }
                 .onAppear {
                     StartupBenchmarkProbe.shared.mark("root_appear")
                     StartupBenchmarkProbe.shared.markFirstFrame(app: "Wingman")
@@ -237,12 +237,14 @@ struct WingmanApp: App {
         _sessionDelegate = State(initialValue: delegate)
 
         // Demo mode: skip activating the live WatchConnectivity session
-        // so the app renders fixture content with no real peer. Guarded
-        // so a normal launch (no arg) activates the session after Frame 1.
+        // so the app renders fixture content with no real peer.
         let isDemoMode = UserDefaults.standard.bool(forKey: "demoMode")
         self.isDemoMode = isDemoMode
         if !isDemoMode, WCSession.isSupported() {
             WCSession.default.delegate = delegate
+            DispatchQueue.global(qos: .userInitiated).async {
+                WCSession.default.activate()
+            }
         }
     }
 }

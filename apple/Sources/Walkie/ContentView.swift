@@ -128,7 +128,12 @@ struct ContentView: View {
         let transcription = TranscriptionService(deferInitialization: true)
         _transcription = State(initialValue: transcription)
         _walkie = State(initialValue: WalkieTalkie(
-            start: { await transcription.start(allowRestrictedNetwork: $0) },
+            start: {
+                #if canImport(AVFAudio) && os(iOS)
+                WalkieRecordingAudioSession.configureForRecording(activate: true)
+                #endif
+                return await transcription.start(allowRestrictedNetwork: $0)
+            },
             finish: {
                 await transcription.stop()
                 return transcription.combinedText
@@ -137,7 +142,8 @@ struct ContentView: View {
                 guard let service = syncStore.service else { return false }
                 return await service.sendReliably(message)
             },
-            isConnected: { syncStore.service?.isConnected == true }
+            isConnected: { syncStore.service?.isConnected == true },
+            outboxStorageURL: demoMode ? nil : WalkieTalkie.defaultOutboxURL
         ))
     }
 
@@ -263,7 +269,7 @@ struct ContentView: View {
                     activities: activities,
                     connected: isPeerConnected,
                     selectedFamily: $dashboardFamily,
-                    performDroneAction: { action in syncService?.send(.droneAction(action)) }
+                    performDroneAction: { action in syncService?.sendOrQueue(.droneAction(action)) }
                 )
             }
         }
@@ -289,7 +295,7 @@ struct ContentView: View {
             }
             await StartupBenchmarkProbe.waitForFirstFrameCommit()
             guard !Task.isCancelled else { return }
-            startLiveServices()
+            await startLiveServices()
         }
         .onChange(of: volumeObserver.tapEventID) {
             handleVolumeTaps(volumeObserver.consumeTapDirections())
@@ -317,8 +323,18 @@ struct ContentView: View {
                 }
             }
             if !demoMode {
-                syncService?.send(.observeWorkspace(ObserveWorkspace(workspaceID: observedID)))
+                syncService?.send(.observeWorkspace(ObserveWorkspace(
+                    workspaceID: observedID,
+                    focusedPaneID: drilledPaneID
+                )))
             }
+        }
+        .onChange(of: drilledPaneID) { _, nextPaneID in
+            guard !demoMode, let observedID = navigationPath.last else { return }
+            syncService?.send(.observeWorkspace(ObserveWorkspace(
+                workspaceID: observedID,
+                focusedPaneID: nextPaneID
+            )))
         }
         .onChange(of: watchDelegate.isWatchReachable) {
             sendDeviceStatus()
@@ -327,7 +343,9 @@ struct ContentView: View {
             if !connected { companionPrompts.removeAll() }
             watchDelegate.updatePilotConnected(connected)
             guard connected else {
-                walkie.interrupt()
+                // Keep any active foreground hold-to-talk recording alive across
+                // transient Wi-Fi drops so its finalized transcript queues cleanly.
+                walkie.connectionLost()
                 return
             }
             sendDeviceStatus()
@@ -335,8 +353,14 @@ struct ContentView: View {
             let identity = ensureSecureIdentity()
             identity.refreshPeer()
             identity.announce()
+            Task {
+                _ = await walkie.flushOutbox()
+            }
             if let observedID = navigationPath.last {
-                syncService?.send(.observeWorkspace(ObserveWorkspace(workspaceID: observedID)))
+                syncService?.send(.observeWorkspace(ObserveWorkspace(
+                    workspaceID: observedID,
+                    focusedPaneID: drilledPaneID
+                )))
             }
         }
         .onChange(of: scenePhase) {
@@ -492,15 +516,22 @@ struct ContentView: View {
         return created
     }
 
-    private func startLiveServices() {
+    private func startLiveServices() async {
         dashboard.loadInitialSnapshotsIfNeeded()
         _ = ensureDashboardActivities()
         let identity = ensureSecureIdentity()
-        let service = syncStore.ensureService()
-        watchDelegate.syncService = service
-        watchDelegate.updatePilotConnected(service.isConnected)
+        let service = await syncStore.ensureServiceAsync() ?? syncStore.ensureService()
+        watchDelegate.attachSyncService(service)
+        watchDelegate.dictationEnterHandler = { [walkie] in
+            await MainActor.run {
+                walkie.hasActiveDictationSession
+            } ? await walkie.executeReliably(workspaceID: nil) : nil
+        }
         setupSync(service: service, identity: identity)
         transcription.refreshCachedModelStateIfNeeded()
+        if service.isConnected {
+            _ = await walkie.flushOutbox()
+        }
     }
 
     /// Shared by the banner's Cancel and the storage sheet's, which covers
@@ -755,7 +786,9 @@ struct ContentView: View {
                 if navigationPath.isEmpty, selectedID != nextSelectedID {
                     selectedID = nextSelectedID
                 }
-                buildMonitor.receive(state.workflowRuns ?? [])
+                if let workflowRuns = state.workflowRuns {
+                    buildMonitor.receive(workflowRuns)
+                }
                 dashboard.receive(
                     actions: state.actionsDashboard,
                     usage: state.usageDashboard,
@@ -770,22 +803,51 @@ struct ContentView: View {
             case .interactivePromptReply, .droneAction: break
             case .workspaceDetail(let snapshot):
                 if navigationPath.last == snapshot.workspaceID {
-                    workspaceDetail = snapshot
+                    let merged = Self.mergeWorkspaceDetail(existing: workspaceDetail, incoming: snapshot)
+                    workspaceDetail = merged
                     if drilledPaneID == nil
-                        || !snapshot.panes.contains(where: { $0.id == drilledPaneID }) {
-                        drilledPaneID = snapshot.selectedPaneID ?? snapshot.panes.first?.id
+                        || !merged.panes.contains(where: { $0.id == drilledPaneID }) {
+                        drilledPaneID = merged.selectedPaneID ?? merged.panes.first?.id
                     }
                 }
             case .buildRunUpdate(let run):
                 buildMonitor.receive(run)
             case .deviceKey(let announce):
                 identity.receive(announce)
-            case .selectWorkspace, .selectTab, .observeWorkspace, .deviceStatus, .mouseMove, .mouseClick,
+            case .selectWorkspace, .selectTab, .observeWorkspace, .deviceStatus, .mouseMove, .mouseScroll, .mouseClick,
                  .voiceRecord, .transcribedSpeech, .terminalInput, .executeTranscript, .followBuild, .unfollowBuild:
                 break
             }
         }
-        service.start()
+        service.startIfNeeded()
+    }
+
+    private static func mergeWorkspaceDetail(
+        existing: WorkspaceDetailSnapshot?,
+        incoming: WorkspaceDetailSnapshot
+    ) -> WorkspaceDetailSnapshot {
+        guard incoming.isDelta == true,
+              let existing,
+              existing.workspaceID == incoming.workspaceID else {
+            return WorkspaceDetailSnapshot(
+                workspaceID: incoming.workspaceID,
+                workspaceName: incoming.workspaceName,
+                selectedPaneID: incoming.selectedPaneID,
+                panes: incoming.panes
+            )
+        }
+        let updatesByID = Dictionary(uniqueKeysWithValues: incoming.panes.map { ($0.id, $0) })
+        var mergedPanes = existing.panes.map { updatesByID[$0.id] ?? $0 }
+        let existingIDs = Set(existing.panes.map(\.id))
+        for pane in incoming.panes where !existingIDs.contains(pane.id) {
+            mergedPanes.append(pane)
+        }
+        return WorkspaceDetailSnapshot(
+            workspaceID: incoming.workspaceID,
+            workspaceName: incoming.workspaceName,
+            selectedPaneID: incoming.selectedPaneID,
+            panes: mergedPanes
+        )
     }
 
     /// Populates the workspace list and detail snapshots with representative
