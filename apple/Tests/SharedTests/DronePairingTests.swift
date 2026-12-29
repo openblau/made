@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import Network
 import XCTest
 
 @testable import Walkie
@@ -535,5 +536,340 @@ final class DronePairingTests: XCTestCase {
         )
         let decodedAnnouncement = try DronePairingAnnouncement.decode(rotatedAnnouncement.encode())
         XCTAssertEqual(decodedAnnouncement, rotatedAnnouncement)
+    }
+
+    // MARK: - Loopback Transport Performance & Flow Control (#547, #548, #554)
+
+    /// Transparent loopback TCP proxy that counts framed encrypted wire records in each direction.
+    private final class CountingLoopbackRelay: @unchecked Sendable {
+        private let queue = DispatchQueue(label: "app.blau.tests.counting-relay")
+        private let listener: NWListener
+        private let lock = NSLock()
+        private var sockets: [NWConnection] = []
+        private var clientToServerCount = 0
+        private var serverToClientCount = 0
+
+        var clientToServerRecords: Int { lock.withLock { clientToServerCount } }
+        var serverToClientRecords: Int { lock.withLock { serverToClientCount } }
+
+        init(targetPort: UInt16) throws {
+            listener = try NWListener(using: .tcp, on: .any)
+            listener.newConnectionHandler = { [weak self] client in
+                guard let self else { client.cancel(); return }
+                let server = NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: targetPort)!, using: .tcp)
+                self.lock.withLock { self.sockets.append(contentsOf: [client, server]) }
+                client.start(queue: self.queue)
+                server.start(queue: self.queue)
+                self.pipe(from: client, to: server, decoder: Locked(DroneWire.StreamDecoder()), isClientToServer: true)
+                self.pipe(from: server, to: client, decoder: Locked(DroneWire.StreamDecoder()), isClientToServer: false)
+            }
+        }
+
+        func start() throws -> UInt16 {
+            let sem = DispatchSemaphore(value: 0)
+            let result = Locked<Result<UInt16, any Error>?>(nil)
+            listener.stateUpdateHandler = { [self] state in
+                switch state {
+                case .ready:
+                    if let port = listener.port?.rawValue, port != 0 {
+                        listener.stateUpdateHandler = nil
+                        result.set(.success(port))
+                        sem.signal()
+                    }
+                case .failed(let error):
+                    listener.stateUpdateHandler = nil
+                    result.set(.failure(error))
+                    sem.signal()
+                default: break
+                }
+            }
+            listener.start(queue: queue)
+            guard sem.wait(timeout: .now() + 5) == .success, let value = result.get() else {
+                throw DroneTransportFailure.timedOut
+            }
+            return try value.get()
+        }
+
+        func resetCounts() {
+            lock.withLock {
+                clientToServerCount = 0
+                serverToClientCount = 0
+            }
+        }
+
+        func stop() {
+            queue.sync {
+                listener.cancel()
+                let active = lock.withLock { () -> [NWConnection] in
+                    defer { sockets.removeAll() }
+                    return sockets
+                }
+                active.forEach { $0.cancel() }
+            }
+        }
+
+        private func pipe(
+            from source: NWConnection,
+            to destination: NWConnection,
+            decoder: Locked<DroneWire.StreamDecoder>,
+            isClientToServer: Bool
+        ) {
+            source.receive(minimumIncompleteLength: 1, maximumLength: 262_144) { [weak self] data, _, ended, error in
+                guard let self, let data, !data.isEmpty, error == nil else { destination.cancel(); return }
+                var count = 0
+                decoder.update { stream in
+                    if case .success(let records) = stream.append(data) { count = records.count }
+                }
+                if count > 0 {
+                    self.lock.withLock {
+                        if isClientToServer {
+                            self.clientToServerCount += count
+                        } else {
+                            self.serverToClientCount += count
+                        }
+                    }
+                }
+                destination.send(content: data, completion: .contentProcessed { sendError in
+                    if ended || sendError != nil {
+                        destination.cancel()
+                    } else {
+                        self.pipe(from: source, to: destination, decoder: decoder, isClientToServer: isClientToServer)
+                    }
+                })
+            }
+        }
+    }
+
+    private func makePairedLoopbackTransports(
+        throughRelay: Bool = false
+    ) throws -> (
+        worker: DroneLANTransport,
+        controller: DroneLANTransport,
+        workerConn: DroneConnectionID,
+        controllerConn: DroneConnectionID,
+        relay: CountingLoopbackRelay?,
+        workerEvents: Locked<[DroneEnvelope]>,
+        controllerEvents: Locked<[DroneEnvelope]>,
+        onWorkerEnvelope: Locked<(@Sendable (DroneEnvelope) -> Void)?>,
+        onControllerEnvelope: Locked<(@Sendable (DroneEnvelope) -> Void)?>
+    ) {
+        let workerStorage = MemoryStorage()
+        let controllerStorage = MemoryStorage()
+        let workerIdentity = DroneIdentityStore(role: .worker, storage: workerStorage)
+        let workerPairings = DronePairingStore(role: .worker, storage: workerStorage)
+        let controllerIdentity = DroneIdentityStore(role: .controller, storage: controllerStorage)
+        let controllerPairings = DronePairingStore(role: .controller, storage: controllerStorage)
+        let workerKey = try workerIdentity.loadOrCreate()
+        let controllerKey = try controllerIdentity.loadOrCreate()
+        let peerID = DronePeerID()
+        let controllerID = try controllerIdentity.loadOrCreatePeerID()
+        try workerPairings.approve(controllerKey.publicKey, for: controllerID, replacing: nil)
+        try controllerPairings.approve(workerKey.publicKey, for: peerID, replacing: nil)
+
+        let worker = DroneLANTransport(
+            role: .worker, identityStore: workerIdentity, pairingStore: workerPairings, tailscaleHintProvider: nil
+        )
+        let controller = DroneLANTransport(
+            role: .controller, identityStore: controllerIdentity, pairingStore: controllerPairings, tailscaleHintProvider: nil
+        )
+        let listening = expectation(description: "listening")
+        let connected = expectation(description: "both connected")
+        connected.expectedFulfillmentCount = 2
+        let port = Locked<UInt16?>(nil)
+        let workerConn = Locked<DroneConnectionID?>(nil)
+        let controllerConn = Locked<DroneConnectionID?>(nil)
+        let workerEvents = Locked<[DroneEnvelope]>([])
+        let controllerEvents = Locked<[DroneEnvelope]>([])
+        let onWorkerEnvelope = Locked<(@Sendable (DroneEnvelope) -> Void)?>(nil)
+        let onControllerEnvelope = Locked<(@Sendable (DroneEnvelope) -> Void)?>(nil)
+
+        worker.onEvent = { event in
+            switch event {
+            case .listening(let bound):
+                port.set(bound)
+                listening.fulfill()
+            case .connected(let id, _, _):
+                workerConn.set(id)
+                connected.fulfill()
+            case .envelope(_, _, let envelope):
+                workerEvents.update { $0.append(envelope) }
+                onWorkerEnvelope.get()?(envelope)
+            default: break
+            }
+        }
+        controller.onEvent = { event in
+            switch event {
+            case .connected(let id, _, _):
+                controllerConn.set(id)
+                connected.fulfill()
+            case .envelope(_, _, let envelope):
+                controllerEvents.update { $0.append(envelope) }
+                onControllerEnvelope.get()?(envelope)
+            default: break
+            }
+        }
+        worker.startListening()
+        wait(for: [listening], timeout: 5)
+        let workerPort = try XCTUnwrap(port.get())
+        let relay = throughRelay ? try CountingLoopbackRelay(targetPort: workerPort) : nil
+        let targetPort = try relay?.start() ?? workerPort
+        controller.connect(peerID: peerID, host: "127.0.0.1", port: targetPort)
+        wait(for: [connected], timeout: 5)
+        return (
+            worker, controller,
+            try XCTUnwrap(workerConn.get()),
+            try XCTUnwrap(controllerConn.get()),
+            relay, workerEvents, controllerEvents, onWorkerEnvelope, onControllerEnvelope
+        )
+    }
+
+    func testLoopbackWindowUpdateCoalescingEmitsAtMostTwoUpdatesForHundredSmallOutputs() throws {
+        let pair = try makePairedLoopbackTransports(throughRelay: true)
+        defer { pair.controller.stop(); pair.worker.stop(); pair.relay?.stop() }
+        let relay = try XCTUnwrap(pair.relay)
+        relay.resetCounts()
+
+        let session = DroneSessionID()
+        let receivedAll = expectation(description: "received 100 outputs")
+        let count = Locked(0)
+        pair.onControllerEnvelope.set { envelope in
+            if envelope.kind == .output {
+                count.update { value in
+                    value += 1
+                    if value == 100 { receivedAll.fulfill() }
+                }
+            }
+        }
+
+        let chunk = Data(repeating: 0x61, count: 128)
+        for index in 0..<100 {
+            pair.worker.send(DroneEnvelope(
+                kind: .output,
+                sessionID: session,
+                body: .output(DroneOutputBody(sequence: UInt64(index), offset: UInt64(index * 128), data: chunk, isFinal: false))
+            ), on: pair.workerConn)
+        }
+        wait(for: [receivedAll], timeout: 5)
+        // Wait past the 40 ms coalescing timer so the single coalesced .windowUpdate flushes.
+        Thread.sleep(forTimeInterval: 0.15)
+        let updatesSent = relay.clientToServerRecords
+        XCTAssertGreaterThanOrEqual(updatesSent, 1)
+        XCTAssertLessThanOrEqual(updatesSent, 2, "Expected <= 2 coalesced .windowUpdate frames, saw \(updatesSent)")
+    }
+
+    func testLoopbackControlFramesBypassCreditBlockedWaitingSendsAndSurviveLargeBursts() async throws {
+        let pair = try makePairedLoopbackTransports()
+        defer { pair.controller.stop(); pair.worker.stop() }
+        pair.worker.consumerReturnsCredit = true
+
+        let session = DroneSessionID()
+        let chunk = Data(repeating: 0x42, count: 256 * 1_024)
+        let pipeInputsReceived = expectation(description: "8 chunks fill 2 MiB streamLimit")
+        let pipeCount = Locked(0)
+        let cancelReceived = expectation(description: "cancel bypassed credit-blocked waitingSends")
+        let closeReceived = expectation(description: "close bypassed credit-blocked waitingSends")
+
+        pair.onWorkerEnvelope.set { envelope in
+            switch envelope.kind {
+            case .input:
+                pipeCount.update { value in
+                    value += 1
+                    if value == 8 { pipeInputsReceived.fulfill() }
+                }
+            case .cancel: cancelReceived.fulfill()
+            case .close: closeReceived.fulfill()
+            default: break
+            }
+        }
+
+        // Fill the entire 2 MiB flow.v1 stream window without returning credits.
+        for index in 0..<8 {
+            try await pair.controller.sendWhenWritable(DroneEnvelope(
+                kind: .input,
+                requestID: UUID(),
+                sessionID: session,
+                body: .input(DroneInputBody(data: chunk, offset: UInt64(index * chunk.count)))
+            ), on: pair.controllerConn)
+        }
+        await fulfillment(of: [pipeInputsReceived], timeout: 5)
+
+        // Submit a 9th pipe chunk that blocks in waitingSends because credits are exhausted.
+        let blockedSend = Task {
+            try await pair.controller.sendWhenWritable(DroneEnvelope(
+                kind: .input,
+                requestID: UUID(),
+                sessionID: session,
+                body: .input(DroneInputBody(data: chunk, offset: UInt64(8 * chunk.count)))
+            ), on: pair.controllerConn)
+        }
+        try await Task.sleep(for: .milliseconds(25))
+
+        // .cancel and .close on the SAME credit-starved session must bypass waitingSends immediately.
+        let started = ContinuousClock.now
+        try await pair.controller.sendWhenWritable(DroneEnvelope(kind: .cancel, requestID: UUID(), sessionID: session), on: pair.controllerConn)
+        try await pair.controller.sendWhenWritable(DroneEnvelope(kind: .close, requestID: UUID(), sessionID: session), on: pair.controllerConn)
+        await fulfillment(of: [cancelReceived, closeReceived], timeout: 2)
+        XCTAssertLessThan(started.duration(to: .now), .milliseconds(500))
+        blockedSend.cancel()
+
+        // Parallel burst of 350 envelopes (> legacy 256 cap) must succeed without fatal disconnect.
+        let burstDone = expectation(description: "350 parallel burst envelopes delivered")
+        let burstCount = Locked(0)
+        pair.onWorkerEnvelope.set { envelope in
+            if envelope.kind == .ack {
+                burstCount.update { value in
+                    value += 1
+                    if value == 350 { burstDone.fulfill() }
+                }
+            }
+        }
+        for _ in 0..<350 {
+            try await pair.controller.sendWhenWritable(
+                DroneEnvelope(kind: .ack, requestID: UUID(), sessionID: session),
+                on: pair.controllerConn
+            )
+        }
+        await fulfillment(of: [burstDone], timeout: 5)
+    }
+
+    func testLoopbackLastValidRecordOnlyUpdatesOnAuthenticatedInboundRecords() async throws {
+        let pair = try makePairedLoopbackTransports()
+        defer { pair.controller.stop(); pair.worker.stop() }
+        pair.worker.consumerReturnsCredit = true
+
+        let initial = try XCTUnwrap(pair.controller.lastValidRecordTimestamp(for: pair.controllerConn))
+        let session = DroneSessionID()
+        let outboundDelivered = expectation(description: "worker received outbound envelopes")
+        let receivedCount = Locked(0)
+        pair.onWorkerEnvelope.set { envelope in
+            if envelope.kind == .ack {
+                receivedCount.update { value in
+                    value += 1
+                    if value == 5 { outboundDelivered.fulfill() }
+                }
+            }
+        }
+
+        try await Task.sleep(for: .milliseconds(20))
+        for _ in 0..<5 {
+            try await pair.controller.sendWhenWritable(
+                DroneEnvelope(kind: .ack, requestID: UUID(), sessionID: session),
+                on: pair.controllerConn
+            )
+        }
+        await fulfillment(of: [outboundDelivered], timeout: 5)
+        try await Task.sleep(for: .milliseconds(20))
+        let afterOutbound = try XCTUnwrap(pair.controller.lastValidRecordTimestamp(for: pair.controllerConn))
+        XCTAssertEqual(afterOutbound, initial, "Outbound .contentProcessed must not bump lastValidRecord")
+
+        // An authenticated inbound record from the worker MUST advance lastValidRecord.
+        let inboundDelivered = expectation(description: "controller received authenticated inbound record")
+        pair.onControllerEnvelope.set { envelope in
+            if envelope.kind == .ack { inboundDelivered.fulfill() }
+        }
+        pair.worker.send(DroneEnvelope(kind: .ack, requestID: UUID(), sessionID: session), on: pair.workerConn)
+        await fulfillment(of: [inboundDelivered], timeout: 5)
+        let afterInbound = try XCTUnwrap(pair.controller.lastValidRecordTimestamp(for: pair.controllerConn))
+        XCTAssertGreaterThan(afterInbound, initial)
     }
 }

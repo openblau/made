@@ -5,6 +5,7 @@ protocol DronePipeClient: AnyObject, Sendable {
     /// The Drone takes large pieces of input, many at once. Drones before
     /// 0.0.8 take one small piece at a time.
     var takesPipeInputAhead: Bool { get }
+    var pipeInputWindowBytes: Int { get }
     var supportsHalfClose: Bool { get }
     var supportsWarmExec: Bool { get }
     func finishPipeInput(at offset: UInt64, to id: UUID) async throws
@@ -37,6 +38,7 @@ protocol DronePipeClient: AnyObject, Sendable {
 }
 
 extension DronePipeClient {
+    var pipeInputWindowBytes: Int { takesPipeInputAhead ? DroneLimits.maxPipeWindowBytes : 0 }
     var supportsHalfClose: Bool { false }
     var supportsWarmExec: Bool { false }
     func finishPipeInput(at offset: UInt64, to id: UUID) async throws { throw DroneProtocolError.negotiationFailed }
@@ -244,7 +246,7 @@ actor DronePipe {
         try await send(Data(), at: inputOffset, final: true)
     }
 
-    private var windowBytes: Int { client?.takesPipeInputAhead == true ? DroneLimits.maxPipeWindowBytes : 0 }
+    private var windowBytes: Int { client?.pipeInputWindowBytes ?? 0 }
 
     private func checkUsable() throws {
         try Task.checkCancellation()

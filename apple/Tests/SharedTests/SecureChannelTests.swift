@@ -291,6 +291,93 @@ final class SecureChannelTests: XCTestCase {
         XCTAssertEqual(n1[11], base[11] ^ 0x01)
     }
 
+    func testSealPartsMatchesSealByteForByteForV1AndPhaseHeaderV2() throws {
+        let keys = try completeHandshake().initiator
+        let sizes = [0, 1, 64, 4_096, 65_536]
+        let types: [PacketCodec.PacketType] = [.handshake, .reliableControl, .ack, .bestEffortBlob]
+
+        for (index, size) in sizes.enumerated() {
+            let plaintext = Data((0..<size).map { UInt8(($0 &+ index &* 31) & 0xFF) })
+            let type = types[index % types.count]
+            let counter = UInt64(index) + 42
+
+            let sealed = try PacketCodec.seal(
+                type: type,
+                counter: counter,
+                plaintext: plaintext,
+                key: keys.initiatorToResponderKey,
+                baseNonce: keys.initiatorToResponderBaseNonce
+            )
+            let parts = try PacketCodec.sealParts(
+                type: type,
+                counter: counter,
+                plaintext: plaintext,
+                key: keys.initiatorToResponderKey,
+                baseNonce: keys.initiatorToResponderBaseNonce
+            )
+            XCTAssertEqual(parts.header.count, PacketCodec.headerLength)
+            XCTAssertEqual(parts.ciphertext.count, plaintext.count)
+            XCTAssertEqual(parts.tag.count, PacketCodec.tagLength)
+
+            var reassembled = Data()
+            reassembled.append(parts.header)
+            reassembled.append(parts.ciphertext)
+            reassembled.append(parts.tag)
+            XCTAssertEqual(reassembled, sealed)
+
+            let opened = try PacketCodec.open(
+                reassembled,
+                key: keys.initiatorToResponderKey,
+                baseNonce: keys.initiatorToResponderBaseNonce
+            )
+            XCTAssertEqual(opened.type, type)
+            XCTAssertEqual(opened.counter, counter)
+            XCTAssertEqual(opened.plaintext, plaintext)
+        }
+
+        // PhaseHeader v2 (rekey.v1) parity across phases 0/1 and update flags false/true.
+        for phase: UInt8 in [0, 1] {
+            for update in [false, true] {
+                let counter = UInt64(phase) * 100 + (update ? 7 : 3)
+                let plaintext = Data(repeating: 0x5A, count: 16_384)
+                let header = PacketCodec.PhaseHeader(phase: phase, update: update, counter: counter)
+                let sealed = try PacketCodec.seal(
+                    type: .reliableControl,
+                    counter: counter,
+                    plaintext: plaintext,
+                    key: keys.responderToInitiatorKey,
+                    baseNonce: keys.responderToInitiatorBaseNonce,
+                    phaseHeader: header
+                )
+                let parts = try PacketCodec.sealParts(
+                    type: .reliableControl,
+                    counter: counter,
+                    plaintext: plaintext,
+                    key: keys.responderToInitiatorKey,
+                    baseNonce: keys.responderToInitiatorBaseNonce,
+                    phaseHeader: header
+                )
+                var reassembled = Data()
+                reassembled.append(parts.header)
+                reassembled.append(parts.ciphertext)
+                reassembled.append(parts.tag)
+                XCTAssertEqual(reassembled, sealed)
+
+                let parsed = try PacketCodec.PhaseHeader.parse(reassembled)
+                XCTAssertEqual(parsed.phase, phase)
+                XCTAssertEqual(parsed.update, update)
+                XCTAssertEqual(parsed.counter, counter)
+                let opened = try PacketCodec.openParsed(
+                    reassembled,
+                    counter: parsed.counter,
+                    key: keys.responderToInitiatorKey,
+                    baseNonce: keys.responderToInitiatorBaseNonce
+                )
+                XCTAssertEqual(opened, plaintext)
+            }
+        }
+    }
+
     // MARK: - Replay window
 
     func testReplayWindowRejectsReplayedAndOldCounters() {

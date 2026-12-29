@@ -97,7 +97,61 @@ enum PacketCodec {
 
     // MARK: - Seal / Open
 
+    private static func makeHeader(
+        type: PacketType,
+        counter: UInt64,
+        phaseHeader: PhaseHeader?
+    ) throws -> Data {
+        var header = Data(capacity: headerLength)
+        if let phaseHeader {
+            guard phaseHeader.counter == counter, phaseHeader.phase <= 1, type == .reliableControl else {
+                throw CodecError.openFailed
+            }
+            phaseHeader.append(to: &header)
+        } else {
+            appendHeader(type: type, counter: counter, to: &header)
+        }
+        return header
+    }
+
+    private static func sealCombined(
+        plaintext: Data,
+        key: SymmetricKey,
+        nonce: ChaChaPoly.Nonce,
+        header: Data
+    ) throws -> Data {
+        try ChaChaPoly.seal(
+            plaintext,
+            using: key,
+            nonce: nonce,
+            authenticating: header
+        ).combined
+    }
+
+    /// Seal a plaintext into scatter-gather wire parts (`header`, `ciphertext`, `tag`)
+    /// without copying `box.ciphertext` and `box.tag` into a second contiguous buffer.
+    static func sealParts(
+        type: PacketType,
+        counter: UInt64,
+        plaintext: Data,
+        key: SymmetricKey,
+        baseNonce: BaseNonce,
+        phaseHeader: PhaseHeader? = nil
+    ) throws -> (header: Data, ciphertext: Data, tag: Data) {
+        let header = try makeHeader(type: type, counter: counter, phaseHeader: phaseHeader)
+        let aeadNonce = try makeNonce(baseNonce: baseNonce, counter: counter)
+        let box = try ChaChaPoly.seal(
+            plaintext,
+            using: key,
+            nonce: aeadNonce,
+            authenticating: header
+        )
+        return (header: header, ciphertext: box.ciphertext, tag: box.tag)
+    }
+
     /// Seal a plaintext into a complete on-wire packet.
+    /// Reuses CryptoKit's `SealedBox.combined` allocation (`nonce(12) | ciphertext | tag(16)`)
+    /// in place to avoid a second full-payload heap allocation.
     static func seal(
         type: PacketType,
         counter: UInt64,
@@ -106,20 +160,40 @@ enum PacketCodec {
         baseNonce: BaseNonce,
         phaseHeader: PhaseHeader? = nil
     ) throws -> Data {
-        var packet = Data(capacity: headerLength + plaintext.count + tagLength)
-        if let phaseHeader {
-            guard phaseHeader.counter == counter, phaseHeader.phase <= 1, type == .reliableControl else { throw CodecError.openFailed }
-            phaseHeader.append(to: &packet)
-        } else { appendHeader(type: type, counter: counter, to: &packet) }
+        let header = try makeHeader(type: type, counter: counter, phaseHeader: phaseHeader)
         let aeadNonce = try makeNonce(baseNonce: baseNonce, counter: counter)
-        let box = try ChaChaPoly.seal(
-            plaintext,
-            using: key,
+        let bodyCount = plaintext.count + tagLength
+        var packet = try sealCombined(
+            plaintext: plaintext,
+            key: key,
             nonce: aeadNonce,
-            authenticating: packet
+            header: header
         )
-        packet.append(box.ciphertext)
-        packet.append(box.tag)
+        let nonceLength = 12
+        guard packet.count == nonceLength + bodyCount else {
+            let parts = try sealParts(
+                type: type,
+                counter: counter,
+                plaintext: plaintext,
+                key: key,
+                baseNonce: baseNonce,
+                phaseHeader: phaseHeader
+            )
+            var fallback = Data(capacity: headerLength + bodyCount)
+            fallback.append(parts.header)
+            fallback.append(parts.ciphertext)
+            fallback.append(parts.tag)
+            return fallback
+        }
+        packet.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            memmove(base.advanced(by: headerLength), base.advanced(by: nonceLength), bodyCount)
+            header.withUnsafeBytes { headerRaw in
+                guard let headerBase = headerRaw.baseAddress else { return }
+                memcpy(base, headerBase, headerLength)
+            }
+        }
+        packet.count = headerLength + bodyCount
         return packet
     }
 
