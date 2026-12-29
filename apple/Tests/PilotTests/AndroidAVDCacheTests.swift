@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Testing
 @testable import Pilot
@@ -63,5 +64,64 @@ struct AndroidAVDCacheTests {
         )
         #expect(attempts == 2)
         #expect(second == ["emulator-5554": "Pixel_7_API_34"])
+    }
+
+    @Test
+    func rotationPollPolicyBacksOffInSteadyStateAndPausesWhenHidden() {
+        var policy = AndroidDeviceSession.RotationPollPolicy()
+        #expect(policy.currentIntervalSeconds == 2)
+        policy.recordUnchanged()
+        #expect(policy.currentIntervalSeconds == 3)
+        policy.recordUnchanged()
+        #expect(policy.currentIntervalSeconds == 4)
+        policy.recordUnchanged()
+        #expect(policy.currentIntervalSeconds == 5)
+        policy.recordUnchanged()
+        #expect(policy.currentIntervalSeconds == 5)
+
+        policy.recordChange()
+        #expect(policy.currentIntervalSeconds == 2)
+
+        #expect(AndroidDeviceSession.RotationPollPolicy.shouldPoll(status: .streaming, isSuspended: false, isAppHidden: false))
+        #expect(!AndroidDeviceSession.RotationPollPolicy.shouldPoll(status: .streaming, isSuspended: true, isAppHidden: false))
+        #expect(!AndroidDeviceSession.RotationPollPolicy.shouldPoll(status: .streaming, isSuspended: false, isAppHidden: true))
+        #expect(!AndroidDeviceSession.RotationPollPolicy.shouldPoll(status: .connecting("Pixel"), isSuspended: false, isAppHidden: false))
+        #expect(!AndroidDeviceSession.RotationPollPolicy.shouldPoll(status: .failed("err"), isSuspended: false, isAppHidden: false))
+    }
+
+    @Test
+    func spsDimensionChangeReconcilesOrientationImmediately() {
+        let phoneNatural = CGSize(width: 1_080, height: 2_400)
+        // Portrait stream while portrait rotation -> no change.
+        #expect(AndroidDeviceSession.reconciledRotationForStreamDimensions(
+            currentRotation: 0,
+            naturalSize: phoneNatural,
+            streamDimensions: CGSize(width: 720, height: 1_600)
+        ) == nil)
+        // Landscape stream while portrait rotation -> flips immediately to landscape (1).
+        #expect(AndroidDeviceSession.reconciledRotationForStreamDimensions(
+            currentRotation: 0,
+            naturalSize: phoneNatural,
+            streamDimensions: CGSize(width: 1_600, height: 720)
+        ) == 1)
+        // Portrait stream while landscape rotation -> flips immediately back to portrait (0).
+        #expect(AndroidDeviceSession.reconciledRotationForStreamDimensions(
+            currentRotation: 1,
+            naturalSize: phoneNatural,
+            streamDimensions: CGSize(width: 720, height: 1_600)
+        ) == 0)
+
+        // Landscape-natural tablet (rotation 0 = landscape).
+        let tabletNatural = CGSize(width: 2_560, height: 1_600)
+        #expect(AndroidDeviceSession.reconciledRotationForStreamDimensions(
+            currentRotation: 0,
+            naturalSize: tabletNatural,
+            streamDimensions: CGSize(width: 1_600, height: 1_000)
+        ) == nil)
+        #expect(AndroidDeviceSession.reconciledRotationForStreamDimensions(
+            currentRotation: 0,
+            naturalSize: tabletNatural,
+            streamDimensions: CGSize(width: 1_000, height: 1_600)
+        ) == 1)
     }
 }

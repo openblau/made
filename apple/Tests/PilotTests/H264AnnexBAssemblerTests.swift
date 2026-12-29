@@ -1,4 +1,8 @@
+import AVFoundation
+import CoreMedia
+import Darwin
 import Foundation
+import Synchronization
 import Testing
 import XCTest
 @testable import Pilot
@@ -708,6 +712,208 @@ extension H264AnnexBAssemblerTests {
         #expect(throws: H264AnnexBAssembler.ParseError.leadingGarbageExceeded) {
             _ = try resyncedAssembler.feed(Data(repeating: 0xAB, count: H264AnnexBAssembler.maxLeadingGarbage + 1))
         }
+    }
+
+    @Test
+    func idleFlushDelayIsAtMost20Milliseconds() {
+        #expect(AndroidScreenStream.idleFlushMilliseconds >= 16)
+        #expect(AndroidScreenStream.idleFlushMilliseconds <= 20)
+    }
+
+    @Test
+    func realPipeFlushesSettledTrailingFrameWithinIdleBudget() async throws {
+        // Real x264 32x48 portrait SPS, PPS, and IDR keyframe.
+        let portraitSPS = try #require(Data(base64Encoded: "Z0LACtonsBEAAAMAAQAAAwA8jxImoA=="))
+        let portraitPPS = try #require(Data(base64Encoded: "aM4PyA=="))
+        let portraitIDR = try #require(Data(base64Encoded: "ZYiEOhGKAAIY8cAAQPY4AAh5SddddeA="))
+
+        var fds: [Int32] = [-1, -1]
+        try #require(Darwin.pipe(&fds) == 0)
+        let readFD = fds[0]
+        let writeFD = fds[1]
+        defer {
+            close(readFD)
+            close(writeFD)
+        }
+
+        let sampleArrived = Atomic<Bool>(false)
+        let sampleIsIDR = Atomic<Bool>(false)
+        let screenStream = await MainActor.run {
+            let layer = AVSampleBufferDisplayLayer()
+            return AndroidScreenStream(
+                layer: layer,
+                onFormat: { _, _ in },
+                onSample: { _, isIDR in
+                    sampleIsIDR.store(isIDR, ordering: .releasing)
+                    sampleArrived.store(true, ordering: .releasing)
+                },
+                onNeedsSync: {},
+                onExit: { _, _, _ in }
+            )
+        }
+        defer { screenStream.stop() }
+        screenStream.startForTesting(readingFrom: readFD)
+
+        // Write a complete burst with NO trailing start code and keep writeFD
+        // open (no EOF) so only the idle-flush timer can emit the IDR frame.
+        let payload = stream([portraitSPS, portraitPPS, portraitIDR])
+        let written = payload.withUnsafeBytes { raw in
+            Darwin.write(writeFD, raw.baseAddress, raw.count)
+        }
+        #expect(written == payload.count)
+
+        let start = ContinuousClock.now
+        let deadline = start.advanced(by: .milliseconds(90))
+        while !sampleArrived.load(ordering: .acquiring), ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        let elapsed = start.duration(to: .now)
+        let didArrive = sampleArrived.load(ordering: .acquiring)
+        let wasIDR = sampleIsIDR.load(ordering: .acquiring)
+        #expect(didArrive, "Settled frame must flush well before old 100 ms stall (elapsed: \(elapsed))")
+        #expect(wasIDR)
+    }
+
+    @Test
+    func parsesSPSDimensionsAcrossProfilesAndCropping() throws {
+        // Real x264 Baseline SPS NALUs verified against CoreMedia.
+        let portraitSPS = try #require(Data(base64Encoded: "Z0LACtonsBEAAAMAAQAAAwA8jxImoA=="))
+        let landscapeSPS = try #require(Data(base64Encoded: "Z0LACto1sBEAAAMAAQAAAwA8jxImoA=="))
+        let pps = try #require(Data(base64Encoded: "aM4PyA=="))
+
+        for (sps, expected) in [
+            (portraitSPS, H264AnnexBAssembler.VideoDimensions(width: 32, height: 48)),
+            (landscapeSPS, H264AnnexBAssembler.VideoDimensions(width: 48, height: 32)),
+        ] {
+            #expect(H264AnnexBAssembler.parseSPSDimensions(sps) == expected)
+            var format: CMVideoFormatDescription?
+            let status = sps.withUnsafeBytes { spsRaw in
+                pps.withUnsafeBytes { ppsRaw in
+                    let pointers = [
+                        spsRaw.bindMemory(to: UInt8.self).baseAddress!,
+                        ppsRaw.bindMemory(to: UInt8.self).baseAddress!,
+                    ]
+                    let sizes = [sps.count, pps.count]
+                    return CMVideoFormatDescriptionCreateFromH264ParameterSets(
+                        allocator: kCFAllocatorDefault,
+                        parameterSetCount: 2,
+                        parameterSetPointers: pointers,
+                        parameterSetSizes: sizes,
+                        nalUnitHeaderLength: 4,
+                        formatDescriptionOut: &format
+                    )
+                }
+            }
+            #expect(status == noErr)
+            let cmDims = CMVideoFormatDescriptionGetDimensions(try #require(format))
+            #expect(Int(cmDims.width) == expected.width)
+            #expect(Int(cmDims.height) == expected.height)
+        }
+
+        // High-profile (profile_idc = 100) 1920x1080 SPS: 120x68 MBs (1920x1088)
+        // with 4:2:0 bottom crop = 4 (4 * 2 = 8 px cropped -> 1920x1080).
+        let highProfile1080p = makeSyntheticHighProfileSPS(
+            widthInMbsMinus1: 119,
+            heightInMapUnitsMinus1: 67,
+            cropBottom: 4
+        )
+        #expect(
+            H264AnnexBAssembler.parseSPSDimensions(highProfile1080p)
+                == H264AnnexBAssembler.VideoDimensions(width: 1_920, height: 1_080)
+        )
+
+        // Malformed / non-SPS / truncated inputs must fail safely with nil.
+        #expect(H264AnnexBAssembler.parseSPSDimensions(Data()) == nil)
+        #expect(H264AnnexBAssembler.parseSPSDimensions(Data([0x68, 0xCE, 0x01, 0xA8])) == nil)
+        #expect(H264AnnexBAssembler.parseSPSDimensions(Data([0x67, 0x42, 0xC0])) == nil)
+        #expect(H264AnnexBAssembler.parseSPSDimensions(Data([0xE7, 0x42, 0xC0, 0x1E, 0xFF])) == nil)
+    }
+
+    @Test
+    func assemblerDetectsSPSDimensionChangeImmediatelyOnOrientationFlip() throws {
+        let portraitSPS = try #require(Data(base64Encoded: "Z0LACtonsBEAAAMAAQAAAwA8jxImoA=="))
+        let landscapeSPS = try #require(Data(base64Encoded: "Z0LACto1sBEAAAMAAQAAAwA8jxImoA=="))
+        let pps = try #require(Data(base64Encoded: "aM4PyA=="))
+
+        var assembler = H264AnnexBAssembler()
+        _ = try assembler.feed(stream([portraitSPS, pps, idrSlice]))
+        #expect(assembler.currentDimensions == H264AnnexBAssembler.VideoDimensions(width: 32, height: 48))
+        #expect(assembler.consumeDimensionChange() == nil, "Initial SPS establishes baseline rather than a change")
+
+        // Byte-identical SPS resend must not fire a spurious change.
+        _ = try assembler.feed(stream([portraitSPS, pps]))
+        #expect(assembler.consumeDimensionChange() == nil)
+
+        // Rotated landscape SPS arrives (even before PPS finishes!): detected immediately.
+        _ = try assembler.feed(stream([landscapeSPS]) + startCode4)
+        #expect(assembler.currentDimensions == H264AnnexBAssembler.VideoDimensions(width: 48, height: 32))
+        #expect(assembler.consumeDimensionChange() == H264AnnexBAssembler.VideoDimensions(width: 48, height: 32))
+        #expect(assembler.consumeDimensionChange() == nil, "Dimension change is consumed once")
+    }
+
+    private func makeSyntheticHighProfileSPS(
+        widthInMbsMinus1: UInt32,
+        heightInMapUnitsMinus1: UInt32,
+        cropBottom: UInt32
+    ) -> Data {
+        var bits: [UInt8] = []
+        func appendBits(_ value: UInt32, count: Int) {
+            for shift in stride(from: count - 1, through: 0, by: -1) {
+                bits.append(UInt8((value >> shift) & 1))
+            }
+        }
+        func appendUE(_ value: UInt32) {
+            let code = value + 1
+            let bitLength = UInt32.bitWidth - code.leadingZeroBitCount
+            for _ in 0..<(bitLength - 1) { bits.append(0) }
+            appendBits(code, count: bitLength)
+        }
+
+        appendBits(100, count: 8)   // profile_idc = High
+        appendBits(0, count: 8)     // constraints
+        appendBits(40, count: 8)    // level_idc = 4.0
+        appendUE(0)                 // seq_parameter_set_id
+        appendUE(1)                 // chroma_format_idc = 4:2:0
+        appendUE(0)                 // bit_depth_luma_minus8
+        appendUE(0)                 // bit_depth_chroma_minus8
+        appendBits(0, count: 1)     // qpprime_y_zero_transform_bypass_flag
+        appendBits(0, count: 1)     // seq_scaling_matrix_present_flag
+        appendUE(0)                 // log2_max_frame_num_minus4
+        appendUE(2)                 // pic_order_cnt_type = 2
+        appendUE(1)                 // max_num_ref_frames
+        appendBits(0, count: 1)     // gaps_in_frame_num_value_allowed_flag
+        appendUE(widthInMbsMinus1)
+        appendUE(heightInMapUnitsMinus1)
+        appendBits(1, count: 1)     // frame_mbs_only_flag = 1
+        appendBits(1, count: 1)     // direct_8x8_inference_flag
+        appendBits(cropBottom > 0 ? 1 : 0, count: 1) // frame_cropping_flag
+        if cropBottom > 0 {
+            appendUE(0)             // left
+            appendUE(0)             // right
+            appendUE(0)             // top
+            appendUE(cropBottom)    // bottom
+        }
+        appendBits(0, count: 1)     // vui_parameters_present_flag
+        appendBits(1, count: 1)     // rbsp_stop_one_bit
+
+        var bytes: [UInt8] = [0x67]
+        var index = 0
+        var zeroCount = 0
+        while index < bits.count {
+            var byte: UInt8 = 0
+            for bit in 0..<8 {
+                byte <<= 1
+                if index + bit < bits.count { byte |= bits[index + bit] }
+            }
+            if zeroCount == 2, byte <= 3 {
+                bytes.append(0x03)
+                zeroCount = 0
+            }
+            bytes.append(byte)
+            zeroCount = (byte == 0) ? (zeroCount + 1) : 0
+            index += 8
+        }
+        return Data(bytes)
     }
 }
 
