@@ -23,10 +23,16 @@ struct AgentChatGalleryTests {
     // MARK: - Palette, glyphs, status dots
 
     @Test("Palette text tokens meet 4.5:1 on their surfaces in light and dark")
-    func paletteContrast() {
+    func paletteContrast() throws {
         for pair in AgentChatPalette.textPairs {
+            let foreground = AgentChatPalette.color(pair.text)
+            let background = AgentChatPalette.color(pair.surface)
             for dark in [false, true] {
-                let ratio = AgentChatPalette.contrastRatio(pair.text, on: pair.surface, dark: dark)
+                let text = try #require(hex(foreground, dark: dark))
+                let surface = try #require(hex(background, dark: dark))
+                #expect(text == (dark ? pair.text.dark : pair.text.light))
+                #expect(surface == (dark ? pair.surface.dark : pair.surface.light))
+                let ratio = AgentChatPalette.contrastRatio(text, surface)
                 #expect(ratio >= 4.5, "\(pair.name) (\(dark ? "dark" : "light")) is \(ratio):1")
             }
         }

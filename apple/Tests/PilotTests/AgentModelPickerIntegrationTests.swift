@@ -159,6 +159,54 @@ struct AgentModelPickerIntegrationTests {
         #expect(snapshot.currentModelID == harness.session.config?.model?.currentID)
     }
 
+    @Test("Agent startup stays centered in split panes and leaves the conversation untouched")
+    func startupPresentation() async throws {
+        let harness = try Harness(.kimi, holdingSessionNew: true)
+        defer { harness.close() }
+        let controller = harness.controller
+        let views = Harness.descendants(of: controller.view)
+        let spinner = try #require(views.first { $0.accessibilityIdentifier() == "agent-chat.starting" } as? NSProgressIndicator)
+        let label = try #require(views.compactMap { $0 as? NSTextField }.first { $0.stringValue == "Starting Kimi…" })
+        #expect(spinner.accessibilityLabel() == label.stringValue)
+        #expect(controller.timeline.rows.isEmpty)
+        #expect(!harness.composer.isEditable)
+        for width in [200, 720] {
+            harness.window.setContentSize(NSSize(width: width, height: 600))
+            harness.layout()
+            let transcript = controller.transcriptScroll
+            for view in [spinner, label] {
+                let frame = transcript.convert(view.bounds, from: view)
+                #expect(!view.isHiddenOrHasHiddenAncestor && !frame.isEmpty)
+                #expect(transcript.bounds.contains(frame))
+                #expect(abs(frame.midX - transcript.bounds.midX) < 1)
+                #expect(abs(frame.midY - transcript.bounds.midY) < 48)
+            }
+            if let path = ProcessInfo.processInfo.environment["MADE_TOOL_REVIEW_OUTPUT"] {
+                let output = URL(fileURLWithPath: path)
+                try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+                try await SnapshotCapture.writeBoth(harness.window, to: output, name: "agent-startup-\(width)")
+            }
+        }
+        harness.files.release(.kimi)
+        try await harness.waitUntil { harness.composer.isEditable }
+        #expect(spinner.isHiddenOrHasHiddenAncestor)
+        #expect(label.stringValue.hasPrefix("Ask Kimi about "))
+        #expect(controller.timeline.rows.isEmpty)
+
+        harness.session.draft = "Hello"
+        harness.session.send()
+        try await harness.waitUntil { harness.session.phase == .ready && !controller.timeline.rows.isEmpty }
+        let history = controller.timeline.rows.map(\.id)
+        try harness.files.hold(.kimi)
+        harness.session.restart()
+        try await harness.waitUntil { !harness.composer.isEditable }
+        #expect(controller.timeline.rows.map(\.id) == history)
+        #expect(spinner.isHiddenOrHasHiddenAncestor)
+        #expect(!controller.transcriptScroll.isHidden)
+        harness.files.release(.kimi)
+        try await harness.waitUntil { harness.composer.isEditable }
+    }
+
     @Test("Opened while the running agent starts, the picker says it is loading, then lists the models once ready")
     func pickerOpenedWhileStartingRefreshesWhenReady() async throws {
         let harness = try Harness(.cursor, holdingSessionNew: true)

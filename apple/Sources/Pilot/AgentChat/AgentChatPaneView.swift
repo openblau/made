@@ -54,12 +54,14 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
     private let attachmentStrip = AgentChatAttachmentStrip()
     private let composerStatus = NSTextField(wrappingLabelWithString: "")
     private let modelLabel = NSTextField(labelWithString: "")
-    private let spinner = NSProgressIndicator()
+    private let composerSpinner = NSProgressIndicator()
     private let composer = AgentChatComposerTextView()
     private let composerScroll = NSScrollView()
     private let composerCard = AgentChatComposerCard()
     private let composerSpacer = NSView()
     private let sendButton = AgentChatSendButton()
+    private let emptyState = NSStackView()
+    private let startupSpinner = NSProgressIndicator()
     private let emptyPrompt = NSTextField(wrappingLabelWithString: "")
     private var composerHeight: NSLayoutConstraint?
     private var approvalHeight: NSLayoutConstraint?
@@ -224,13 +226,13 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         modelLabel.lineBreakMode = .byTruncatingTail
         modelLabel.textColor = AgentChatPalette.color(.textMuted)
         modelLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        spinner.style = .spinning
-        spinner.controlSize = .small
-        spinner.isDisplayedWhenStopped = false
+        composerSpinner.style = .spinning
+        composerSpinner.controlSize = .small
+        composerSpinner.isDisplayedWhenStopped = false
         stopButton.target = self
         stopButton.action = #selector(stopClicked)
         stopButton.isHidden = true
-        let controls = NSStackView(views: [attachmentButton, modelLabel, composerSpacer, spinner, conversationMenuButton,
+        let controls = NSStackView(views: [attachmentButton, modelLabel, composerSpacer, composerSpinner, conversationMenuButton,
                                            modelPicker.trigger, stopButton, sendButton])
         controls.orientation = .horizontal
         controls.alignment = .centerY
@@ -309,14 +311,18 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
     }
 
     private func configureSetup() {
+        startupSpinner.style = .spinning
+        startupSpinner.isDisplayedWhenStopped = false
+        startupSpinner.setAccessibilityIdentifier("agent-chat.starting")
         emptyPrompt.font = PilotTypography.font(size: 17, weight: .medium)
-        emptyPrompt.textColor = AgentChatPalette.color(.textMuted)
         emptyPrompt.alignment = .center
-        setupStack.orientation = .vertical
-        setupStack.alignment = .centerX
-        setupStack.spacing = 12
-        setupStack.isHidden = true
-        for child in [emptyPrompt, setupStack] {
+        emptyState.addArrangedSubview(startupSpinner)
+        emptyState.addArrangedSubview(emptyPrompt)
+        for child in [emptyState, setupStack] {
+            child.orientation = .vertical
+            child.alignment = .centerX
+            child.spacing = 12
+            child.isHidden = true
             child.translatesAutoresizingMaskIntoConstraints = false
             transcriptArea.addSubview(child)
             NSLayoutConstraint.activate([
@@ -475,7 +481,7 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         let compact = composerCard.bounds.width < 240 * scale
         composerSpacer.isHidden = compact
         autoApproveControl.update(compact: compact)
-        spinner.isHidden = compact || (session.phase != .starting && session.phase != .prompting)
+        composerSpinner.isHidden = compact || !showsComposerProgress
         if compactComposer != compact {
             compactComposer = compact
             composerControls?.spacing = compact ? 4 : 8
@@ -530,9 +536,11 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         modelLabel.toolTip = session.modelName
         attachmentStrip.update(session.attachments)
         attachmentStrip.isHidden = session.attachments.isEmpty
+        let starting = session.phase == .starting ? "Starting \(session.agent.displayName)…" : nil
+        let restartStatus = session.transcript.items.isEmpty ? nil : starting
         let status = session.composerError ?? (session.isImportingAttachments ? "Adding attachments…"
             : session.isPreparingPrompt ? "Preparing attachments…" : session.isChangingModel ? "Changing model…"
-            : remoteStatus ?? "")
+            : remoteStatus ?? restartStatus ?? "")
         if displayedTarget != session.remote?.target {
             displayedTarget = session.remote?.target
             runTargetButton.refresh()
@@ -540,9 +548,8 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         composerStatus.stringValue = status
         composerStatus.textColor = AgentChatPalette.color(session.composerError == nil ? .textMuted : .failure)
         composerStatus.isHidden = status.isEmpty
-        let running = session.phase == .starting || session.phase == .prompting
-        if running { spinner.startAnimation(nil) } else { spinner.stopAnimation(nil) }
-        spinner.toolTip = session.phase == .starting ? "Starting \(session.agent.displayName)…" : "Working…"
+        if showsComposerProgress { composerSpinner.startAnimation(nil) } else { composerSpinner.stopAnimation(nil) }
+        composerSpinner.toolTip = restartStatus ?? "Working…"
         composer.isEditable = (session.phase == .ready || session.phase == .prompting) && !session.isPreparingPrompt
         if composer.isEditable, wantsComposerFocus, let window = view.window {
             wantsComposerFocus = false
@@ -558,13 +565,34 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
             composer.string = session.draft
         }
         updateRunControls()
-        let directory = session.workingDirectory.map { ($0 as NSString).lastPathComponent } ?? "this workspace"
-        emptyPrompt.stringValue = "Ask \(session.agent.displayName) about \(directory)"
-        emptyPrompt.isHidden = session.phase != .ready || !session.transcript.items.isEmpty
+        updateEmptyState(starting: starting)
         updateComposerLayout()
         renderPhase()
         renderApproval(force: false)
         renderTimeline()
+    }
+
+    /// Keep progress out of the conversation. As soon as replay supplies
+    /// history, move the status to the composer so the messages stay readable.
+    private var showsComposerProgress: Bool {
+        session.isTurnRunning || (session.phase == .starting && !session.transcript.items.isEmpty)
+    }
+
+    private func updateEmptyState(starting: String?) {
+        emptyState.isHidden = !session.transcript.items.isEmpty || (starting == nil && session.phase != .ready)
+        startupSpinner.isHidden = emptyState.isHidden || starting == nil
+        if let starting, !emptyState.isHidden {
+            startupSpinner.setAccessibilityLabel(starting)
+            startupSpinner.startAnimation(nil)
+            emptyPrompt.stringValue = starting
+            emptyPrompt.textColor = AgentChatPalette.color(.textPrimary)
+        } else {
+            startupSpinner.stopAnimation(nil)
+            guard !emptyState.isHidden else { return }
+            let directory = session.workingDirectory.map { ($0 as NSString).lastPathComponent } ?? "this workspace"
+            emptyPrompt.stringValue = "Ask \(session.agent.displayName) about \(directory)"
+            emptyPrompt.textColor = AgentChatPalette.color(.textMuted)
+        }
     }
 
     /// A Drone keeps a turn going while its connection is down.
@@ -607,15 +635,12 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         let transcript = session.transcript
         let now = session.now()
         let repository = session.workingDirectory.map { ($0 as NSString).lastPathComponent }
-        let starting = session.phase == .starting ? "Starting \(session.agent.displayName)…" : nil
         func project() -> [AgentTimelineRow] {
-            var rows = AgentTimeline.project(
+            AgentTimeline.project(
                 items: transcript.items, isTurnRunning: session.isTurnRunning, acknowledgedSettles: timeline.acknowledgedSettles,
                 now: now, isReplaying: transcript.isReplaying, stepInput: { transcript.stepDetails[$0]?.rawInput?.value },
                 childStats: { transcript.stepStats(of: $0) }, repositoryName: repository
             )
-            if let starting { rows.append(.notice(AgentChatItem(id: "starting", content: .notice(starting)))) }
-            return rows
         }
         var rows = project()
         if timeline.acknowledgeSettles(in: rows) { rows = project() }
@@ -674,7 +699,7 @@ final class AgentChatPaneViewController: NSViewController, PilotPanePresenting, 
         case .failed(let message):
             failureStack.isHidden = false
             let error = label(redactInline(message), size: 12)
-            error.textColor = .systemRed
+            error.textColor = AgentChatPalette.color(.failure)
             failureStack.addArrangedSubview(error)
             failureStack.addArrangedSubview(AgentChatActionButton(title: "Restart") { [weak self] in self?.session.restart() })
         default: break
