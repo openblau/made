@@ -93,11 +93,42 @@ int drone_pipe_spawn(
 );
 
 /* Cross-platform POSIX TCP sockets (LAN + Tailscale, IPv4/IPv6) */
+#define DRONE_TCP_RECV_MAX_CHUNK (256u * 1024u)
+#define DRONE_TCP_IOV_MAX 16u
+
+enum {
+    DRONE_POLL_IN  = 1u << 0,
+    DRONE_POLL_OUT = 1u << 1,
+    DRONE_POLL_ERR = 1u << 2,
+    DRONE_POLL_HUP = 1u << 3
+};
+
+struct drone_poll_entry {
+    int fd;
+    uint16_t events;
+    uint16_t revents;
+};
+
+struct drone_iovec {
+    const void *base;
+    size_t len;
+};
+
 int drone_tcp_listen(const char *host, uint16_t port, uint16_t *bound_port);
 int drone_tcp_accept(int listen_fd, int timeout_ms);
+int drone_tcp_accept_nonblock(int listen_fd);
 int drone_tcp_connect(const char *host, uint16_t port, int timeout_ms);
+int drone_tcp_set_nonblock(int fd, int nonblock);
+int drone_tcp_get_keepalive(int fd, int *out_idle, int *out_intvl, int *out_cnt);
 int drone_tcp_send_all(int fd, const void *data, size_t size, int timeout_ms);
+ssize_t drone_tcp_send_vectored(int fd, const struct drone_iovec *iovs, size_t iov_count);
+int drone_tcp_send_vectored_all(int fd, const struct drone_iovec *iovs, size_t iov_count, int timeout_ms);
+ssize_t drone_tcp_recv_some(int fd, void *data, size_t max_size);
 int drone_tcp_recv_exact(int fd, void *data, size_t size, int timeout_ms);
+int drone_poll_wait(struct drone_poll_entry *entries, size_t count, int timeout_ms);
+int drone_wakeup_pipe_open(int *read_fd, int *write_fd);
+void drone_wakeup_pipe_signal(int write_fd);
+void drone_wakeup_pipe_drain(int read_fd);
 void drone_tcp_close(int fd);
 
 #endif
