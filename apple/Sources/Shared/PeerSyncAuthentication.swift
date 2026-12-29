@@ -59,12 +59,16 @@ struct PeerSyncAuthenticator {
         case hello = 1
         case ready = 2
         case message = 3
+        case ping = 4
+        case pong = 5
     }
 
     enum Opened: Equatable {
         case helloResponse(Data)
         case authenticated
         case message(Data)
+        case pingResponse(Data)
+        case pong(UInt64)
     }
 
     private struct Envelope: Codable {
@@ -75,6 +79,57 @@ struct PeerSyncAuthenticator {
         let sessionID: Data
         let payload: Data
         let tag: Data
+    }
+
+    private final class ScratchBuffer {
+        let pointer: UnsafeMutableRawPointer
+
+        init(byteCount: Int) {
+            pointer = UnsafeMutableRawPointer.allocate(byteCount: max(1, byteCount), alignment: 16)
+        }
+
+        deinit {
+            pointer.deallocate()
+        }
+    }
+
+    private final class CompressionPool: @unchecked Sendable {
+        static let shared = CompressionPool()
+        private static let maxPooled = 4
+
+        private let lock = NSLock()
+        private var encodeScratch: [ScratchBuffer] = []
+        private var decodeScratch: [ScratchBuffer] = []
+
+        func withEncodeScratch<Result>(_ body: (UnsafeMutableRawPointer) -> Result) -> Result {
+            let buffer = lock.withLock {
+                encodeScratch.popLast()
+                    ?? ScratchBuffer(byteCount: compression_encode_scratch_buffer_size(COMPRESSION_LZFSE))
+            }
+            defer {
+                lock.withLock {
+                    if encodeScratch.count < Self.maxPooled {
+                        encodeScratch.append(buffer)
+                    }
+                }
+            }
+            return body(buffer.pointer)
+        }
+
+        func withDecodeScratch<Result>(_ body: (UnsafeMutableRawPointer) -> Result) -> Result {
+            let buffer = lock.withLock {
+                decodeScratch.popLast()
+                    ?? ScratchBuffer(byteCount: compression_decode_scratch_buffer_size(COMPRESSION_LZFSE))
+            }
+            defer {
+                lock.withLock {
+                    if decodeScratch.count < Self.maxPooled {
+                        decodeScratch.append(buffer)
+                    }
+                }
+            }
+            return body(buffer.pointer)
+        }
     }
 
     private final class CoderPool: @unchecked Sendable {
@@ -128,6 +183,10 @@ struct PeerSyncAuthenticator {
     private var replay = ReplayWindow(size: 4_096)
     private var peerUsesV1 = false
     private(set) var isAuthenticated = false
+
+    var supportsHeartbeat: Bool {
+        isAuthenticated && !peerUsesV1
+    }
 
     var localPublicKeyBase64: String {
         localPublicKeyBase64Cached
@@ -197,6 +256,15 @@ struct PeerSyncAuthenticator {
         let sequence = outboundSequence
         outboundSequence &+= 1
         return seal(kind: .message, sessionID: sessionID, payload: payload, sequence: sequence)
+    }
+
+    mutating func sealPing(_ nonce: UInt64) -> Data? {
+        guard supportsHeartbeat, let sessionID else { return nil }
+        let sequence = outboundSequence
+        outboundSequence &+= 1
+        var encodedNonce = nonce.bigEndian
+        let payload = withUnsafeBytes(of: &encodedNonce) { Data($0) }
+        return sealV2(kind: .ping, sessionID: sessionID, payload: payload, sequence: sequence)
     }
 
     mutating func open(_ data: Data) -> Opened? {
@@ -337,6 +405,12 @@ struct PeerSyncAuthenticator {
                   let currentSessionID = sessionID,
                   replay.canAccept(sequence) else { return nil }
             expectedSessionID = currentSessionID
+        case .ping, .pong:
+            guard isAuthenticated,
+                  let currentSessionID = sessionID,
+                  body.count == 8,
+                  replay.canAccept(sequence) else { return nil }
+            expectedSessionID = currentSessionID
         }
 
         let mac = Self.computeV2MAC(
@@ -388,6 +462,23 @@ struct PeerSyncAuthenticator {
             }
             guard replay.accept(sequence) else { return nil }
             return .message(payload)
+
+        case .ping:
+            guard let currentSessionID = sessionID,
+                  replay.accept(sequence) else { return nil }
+            let responseSequence = outboundSequence
+            outboundSequence &+= 1
+            guard let pong = sealV2(
+                kind: .pong,
+                sessionID: currentSessionID,
+                payload: Data(body),
+                sequence: responseSequence
+            ) else { return nil }
+            return .pingResponse(pong)
+
+        case .pong:
+            guard replay.accept(sequence) else { return nil }
+            return .pong(Self.readUInt64(body, offset: 0))
         }
     }
 
@@ -482,6 +573,9 @@ struct PeerSyncAuthenticator {
                   envelope.payload.count <= Self.maxMessageBytes,
                   replay.accept(envelope.sequence) else { return nil }
             return .message(envelope.payload)
+
+        case .ping, .pong:
+            return nil
         }
     }
 
@@ -555,29 +649,30 @@ struct PeerSyncAuthenticator {
         guard payload.count > 4,
               let uncompressedLength = UInt32(exactly: payload.count) else { return nil }
         let maxCompressedBytes = payload.count - 4
-        var scratch = Data(count: maxCompressedBytes)
-        let written = payload.withUnsafeBytes { srcRaw -> Int in
-            guard let srcBase = srcRaw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-            return scratch.withUnsafeMutableBytes { dstRaw -> Int in
-                guard let dstBase = dstRaw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-                return compression_encode_buffer(
-                    dstBase,
-                    maxCompressedBytes,
-                    srcBase,
-                    payload.count,
-                    nil,
-                    COMPRESSION_LZFSE
-                )
+        var output = Data(count: payload.count)
+        var encodedLength = uncompressedLength.bigEndian
+        withUnsafeBytes(of: &encodedLength) { lengthBytes in
+            output.replaceSubrange(0..<4, with: lengthBytes)
+        }
+        let written = CompressionPool.shared.withEncodeScratch { scratchPointer in
+            payload.withUnsafeBytes { srcRaw -> Int in
+                guard let srcBase = srcRaw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                return output.withUnsafeMutableBytes { dstRaw -> Int in
+                    guard let dstBase = dstRaw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                    return compression_encode_buffer(
+                        dstBase.advanced(by: 4),
+                        maxCompressedBytes,
+                        srcBase,
+                        payload.count,
+                        scratchPointer,
+                        COMPRESSION_LZFSE
+                    )
+                }
             }
         }
         guard written > 0, written < maxCompressedBytes else { return nil }
-        var result = Data(capacity: 4 + written)
-        var encodedLength = uncompressedLength.bigEndian
-        withUnsafeBytes(of: &encodedLength) { result.append(contentsOf: $0) }
-        scratch.withUnsafeBytes { raw in
-            result.append(contentsOf: raw.prefix(written))
-        }
-        return result
+        output.count = 4 + written
+        return output
     }
 
     private static func decompressPayload(_ body: Data) -> Data? {
@@ -591,18 +686,20 @@ struct PeerSyncAuthenticator {
         // truncate a stream whose true output exceeds `expectedLength`.
         let capacity = expectedLength + 1
         var output = Data(count: capacity)
-        let decoded = compressed.withUnsafeBytes { srcRaw -> Int in
-            guard let srcBase = srcRaw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-            return output.withUnsafeMutableBytes { dstRaw -> Int in
-                guard let dstBase = dstRaw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
-                return compression_decode_buffer(
-                    dstBase,
-                    capacity,
-                    srcBase,
-                    compressed.count,
-                    nil,
-                    COMPRESSION_LZFSE
-                )
+        let decoded = CompressionPool.shared.withDecodeScratch { scratchPointer in
+            compressed.withUnsafeBytes { srcRaw -> Int in
+                guard let srcBase = srcRaw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                return output.withUnsafeMutableBytes { dstRaw -> Int in
+                    guard let dstBase = dstRaw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+                    return compression_decode_buffer(
+                        dstBase,
+                        capacity,
+                        srcBase,
+                        compressed.count,
+                        scratchPointer,
+                        COMPRESSION_LZFSE
+                    )
+                }
             }
         }
         guard decoded == expectedLength else { return nil }

@@ -9,10 +9,9 @@ import Observation
 /// identifier; each is looked up in the live store and ignored if it is gone.
 @MainActor
 final class CopilotReplicaPublisher {
-    private struct CachedTaskAge {
-        let date: Date?
-        var formatted: String
-        var formattedAt: TimeInterval
+    private struct CachedTaskTimestamp {
+        let createdAtEpoch: Double?
+        let initialAge: String
     }
 
     private let store: WorkspaceStore
@@ -22,8 +21,12 @@ final class CopilotReplicaPublisher {
     private let gitStore = RepositoryStore()
     private let tasksStore = GitHubTasksStore()
 
-    private var timer: Timer?
+    private(set) var isRunning = false
+    private var safetyTimer: Timer?
+    private var debounceTask: Task<Void, Never>?
     private var lastState: CopilotSync.State?
+    private var stateLogID = UUID()
+    private var stateRevision: UInt64 = 0
     private var lastInspector: CopilotSync.Inspector?
     private var subscription: (workspaceID: UUID, tab: CopilotSync.InspectorTab)?
 
@@ -32,7 +35,6 @@ final class CopilotReplicaPublisher {
     private var actionsDirty = true
     private var tasksDirty = true
     private var pullRequestsDirty = true
-    private var hasChoosingPanes = false
     private var knownWorkspaceIDs: Set<UUID> = []
     private var cachedBranchTargets: [WorkspaceBranchStore.Target] = []
     private var lastBranchesRefreshAt: TimeInterval = 0
@@ -41,16 +43,15 @@ final class CopilotReplicaPublisher {
     private var cachedActions: CopilotSync.Listing<CopilotSync.ActionRun> = .init()
     private var cachedTasks: CopilotSync.Listing<CopilotSync.Issue> = .init()
     private var cachedPullRequests: CopilotSync.Listing<CopilotSync.PullRequest> = .init()
-    private var taskAgeCache: [String: CachedTaskAge] = [:]
-    private var lastTaskAgeRefreshAt: TimeInterval = 0
+    private var taskTimestampCache: [String: CachedTaskTimestamp] = [:]
 
-    /// How often state is checked and, if dirty and changed, sent.
-    static let publishInterval: TimeInterval = 1
+    /// Debounce window coalescing burst `@Observable` mutations into one delta.
+    static let debounceInterval: Duration = .milliseconds(180)
+    /// Slow safety reconcile for non-observable state (branch refresh & choosing panes).
+    static let safetyReconcileInterval: TimeInterval = 15
     /// Matches `WorkspaceBranchStore`'s refresh cadence.
     private static let branchRefreshInterval: TimeInterval = 20
-    /// Refresh cached relative issue ages without re-parsing ISO timestamps every second.
-    private static let taskAgeRefreshInterval: TimeInterval = 30
-    private static let maxCachedTaskAges = 256
+    private static let maxCachedTaskTimestamps = 256
 
     init(store: WorkspaceStore,
          send: @escaping (FrameLink.Packet) -> Void,
@@ -60,35 +61,50 @@ final class CopilotReplicaPublisher {
         self.terminalView = terminalView
     }
 
-    var isRunning: Bool { timer != nil }
+    isolated deinit {
+        debounceTask?.cancel()
+        safetyTimer?.invalidate()
+    }
 
-    /// A Copilot authenticated: send everything, then keep it current.
+    /// A Copilot authenticated: send a fresh full snapshot, then push
+    /// observation-driven debounced deltas.
     func start() {
         lastState = nil
+        stateLogID = UUID()
+        stateRevision = 0
         lastInspector = nil
         observationGeneration += 1
         stateDirty = true
         actionsDirty = true
         tasksDirty = true
         pullRequestsDirty = true
-        guard timer == nil else { publish(); return }
-        timer = Timer.scheduledTimer(withTimeInterval: Self.publishInterval, repeats: true) { [weak self] _ in
-            Task { @MainActor in self?.publish() }
+        debounceTask?.cancel()
+        debounceTask = nil
+        if !isRunning {
+            isRunning = true
+            safetyTimer = Timer.scheduledTimer(withTimeInterval: Self.safetyReconcileInterval, repeats: true) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.safetyReconcile()
+                }
+            }
         }
         publish()
     }
 
     func stop() {
-        timer?.invalidate()
-        timer = nil
+        isRunning = false
+        debounceTask?.cancel()
+        debounceTask = nil
+        safetyTimer?.invalidate()
+        safetyTimer = nil
         observationGeneration += 1
         lastState = nil
+        stateRevision = 0
         lastInspector = nil
         stateDirty = true
         actionsDirty = true
         tasksDirty = true
         pullRequestsDirty = true
-        hasChoosingPanes = false
         knownWorkspaceIDs.removeAll()
         cachedBranchTargets.removeAll()
         lastBranchesRefreshAt = 0
@@ -96,20 +112,53 @@ final class CopilotReplicaPublisher {
         cachedActions = .init()
         cachedTasks = .init()
         cachedPullRequests = .init()
-        taskAgeCache.removeAll()
-        lastTaskAgeRefreshAt = 0
+        taskTimestampCache.removeAll()
         setSubscription(nil)
         branches.stop()
     }
 
     // MARK: - Publishing
 
-    func promptsChanged() { stateDirty = true; if isRunning { publish() } }
+    func promptsChanged() { stateDirty = true; if isRunning { publishImmediately() } }
+
+    private func scheduleDebouncedPublish() {
+        guard isRunning, debounceTask == nil else { return }
+        let generation = observationGeneration
+        debounceTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: Self.debounceInterval)
+            guard let self, !Task.isCancelled, self.isRunning, self.observationGeneration == generation else { return }
+            self.debounceTask = nil
+            self.publish()
+        }
+    }
+
+    private func publishImmediately() {
+        debounceTask?.cancel()
+        debounceTask = nil
+        publish()
+    }
+
+    private func safetyReconcile() {
+        guard isRunning else { return }
+        let now = Date().timeIntervalSinceReferenceDate
+        if !cachedBranchTargets.isEmpty, now - lastBranchesRefreshAt >= Self.branchRefreshInterval {
+            lastBranchesRefreshAt = now
+            branches.refresh(cachedBranchTargets)
+        }
+        // Reconcile any non-observable state (such as `isChoosingMode`) at 15 s
+        // cadence instead of blindly rebuilding every second.
+        if store.workspaces.contains(where: { $0.panes.contains(where: \.isChoosingMode) }) {
+            stateDirty = true
+        }
+        if stateDirty || actionsDirty || tasksDirty || pullRequestsDirty {
+            publish()
+        }
+    }
 
     private func publish() {
         guard isRunning else { return }
         let now = Date().timeIntervalSinceReferenceDate
-        if stateDirty || hasChoosingPanes || lastState == nil {
+        if stateDirty || lastState == nil {
             rebuildState(now: now)
         } else if !cachedBranchTargets.isEmpty, now - lastBranchesRefreshAt >= Self.branchRefreshInterval {
             lastBranchesRefreshAt = now
@@ -118,7 +167,7 @@ final class CopilotReplicaPublisher {
 
         if let subscription {
             if knownWorkspaceIDs.contains(subscription.workspaceID) {
-                publishInspectorIfNeeded(workspaceID: subscription.workspaceID, now: now)
+                publishInspectorIfNeeded(workspaceID: subscription.workspaceID)
             } else {
                 setSubscription(nil)
             }
@@ -147,18 +196,18 @@ final class CopilotReplicaPublisher {
             Task { @MainActor [weak self] in
                 guard let self, self.isRunning, self.observationGeneration == generation else { return }
                 self.stateDirty = true
+                self.scheduleDebouncedPublish()
             }
         }
 
         knownWorkspaceIDs = Set(workspaces.map(\.id))
-        hasChoosingPanes = workspaces.contains { $0.panes.contains(where: \.isChoosingMode) }
         cachedBranchTargets = workspaces.compactMap { workspace in
             workspace.effectiveRootPath.map { WorkspaceBranchStore.Target(id: workspace.id, rootPath: $0) }
         }
         lastBranchesRefreshAt = now
         branches.refresh(cachedBranchTargets)
 
-        // Avoid resending full State when only Pilot's selected workspace changed
+        // Avoid resending when only Pilot's selected workspace changed
         // (Copilot maintains its own workspace selection once initialized).
         let prompts = CompanionPromptCoordinator.shared.pending
         if let previous = lastState,
@@ -169,20 +218,36 @@ final class CopilotReplicaPublisher {
             return
         }
 
-        let state = CopilotSync.State(
+        let nextRevision = stateRevision &+ 1
+        let fullState = CopilotSync.State(
             workspaces: built.workspaces,
             sidebar: built.sidebar,
             jobs: built.jobs,
-            cockpitWorkspaceID: store.selectedWorkspaceID, prompts: prompts.isEmpty ? nil : prompts
+            cockpitWorkspaceID: store.selectedWorkspaceID,
+            prompts: prompts.isEmpty ? nil : prompts,
+            revision: nextRevision,
+            stateLogID: stateLogID
         )
-        lastState = state
-        send(.kneeboardState(state))
+
+        if let previous = lastState {
+            let deltaPacket = CopilotSync.State.makeDelta(
+                from: previous,
+                to: fullState,
+                baseRevision: stateRevision,
+                nextRevision: nextRevision,
+                stateLogID: stateLogID
+            )
+            lastState = fullState
+            stateRevision = nextRevision
+            send(.kneeboardState(deltaPacket))
+        } else {
+            lastState = fullState
+            stateRevision = nextRevision
+            send(.kneeboardState(fullState))
+        }
     }
 
-    private func publishInspectorIfNeeded(workspaceID: UUID, now: TimeInterval) {
-        if !cachedTasks.rows.isEmpty, now - lastTaskAgeRefreshAt >= Self.taskAgeRefreshInterval {
-            tasksDirty = true
-        }
+    private func publishInspectorIfNeeded(workspaceID: UUID) {
         guard actionsDirty || tasksDirty || pullRequestsDirty || lastInspector == nil else { return }
 
         let generation = observationGeneration
@@ -195,20 +260,21 @@ final class CopilotReplicaPublisher {
                 Task { @MainActor [weak self] in
                     guard let self, self.isRunning, self.observationGeneration == generation else { return }
                     self.actionsDirty = true
+                    self.scheduleDebouncedPublish()
                 }
             }
         }
         if tasksDirty || lastInspector == nil {
             tasksDirty = false
-            lastTaskAgeRefreshAt = now
             withObservationTracking {
                 cachedTasks = Self.tasksListing(from: tasksStore) { task in
-                    self.cachedTaskAge(for: task, now: now)
+                    self.cachedTaskTimestamp(for: task)
                 }
             } onChange: { [weak self] in
                 Task { @MainActor [weak self] in
                     guard let self, self.isRunning, self.observationGeneration == generation else { return }
                     self.tasksDirty = true
+                    self.scheduleDebouncedPublish()
                 }
             }
         }
@@ -221,41 +287,65 @@ final class CopilotReplicaPublisher {
                 Task { @MainActor [weak self] in
                     guard let self, self.isRunning, self.observationGeneration == generation else { return }
                     self.pullRequestsDirty = true
+                    self.scheduleDebouncedPublish()
                 }
             }
         }
 
-        let inspector = CopilotSync.Inspector(
+        let fullInspector = CopilotSync.Inspector(
             workspaceID: workspaceID,
             repositoryName: cachedRepoName,
             actions: cachedActions,
             tasks: cachedTasks,
             pullRequests: cachedPullRequests
         )
-        if inspector != lastInspector {
-            lastInspector = inspector
-            send(.kneeboardInspector(inspector))
+        guard fullInspector != lastInspector else { return }
+
+        if let previous = lastInspector, previous.workspaceID == workspaceID {
+            var changedSections: [CopilotSync.InspectorSection] = []
+            if fullInspector.actions != previous.actions { changedSections.append(.actions) }
+            if fullInspector.tasks != previous.tasks { changedSections.append(.tasks) }
+            if fullInspector.pullRequests != previous.pullRequests { changedSections.append(.pullRequests) }
+
+            lastInspector = fullInspector
+            if !changedSections.isEmpty, changedSections.count < CopilotSync.InspectorSection.allCases.count {
+                let partial = CopilotSync.Inspector(
+                    workspaceID: workspaceID,
+                    repositoryName: cachedRepoName,
+                    actions: changedSections.contains(.actions) ? cachedActions : .init(),
+                    tasks: changedSections.contains(.tasks) ? cachedTasks : .init(),
+                    pullRequests: changedSections.contains(.pullRequests) ? cachedPullRequests : .init(),
+                    sections: changedSections
+                )
+                send(.kneeboardInspector(partial))
+                return
+            }
+            send(.kneeboardInspector(fullInspector))
+            return
         }
+
+        lastInspector = fullInspector
+        send(.kneeboardInspector(fullInspector))
     }
 
-    private func cachedTaskAge(for task: GitHubTask, now: TimeInterval) -> String {
+    private func cachedTaskTimestamp(for task: GitHubTask) -> CachedTaskTimestamp {
         let createdAt = task.createdAt
-        guard !createdAt.isEmpty else { return "" }
-        if var cached = taskAgeCache[createdAt] {
-            if now - cached.formattedAt >= Self.taskAgeRefreshInterval, let date = cached.date {
-                cached.formatted = RelativeTime.string(from: date)
-                cached.formattedAt = now
-                taskAgeCache[createdAt] = cached
-            }
-            return cached.formatted
+        guard !createdAt.isEmpty else {
+            return CachedTaskTimestamp(createdAtEpoch: nil, initialAge: "")
         }
-        if taskAgeCache.count >= Self.maxCachedTaskAges {
-            taskAgeCache.removeAll(keepingCapacity: true)
+        if let cached = taskTimestampCache[createdAt] {
+            return cached
+        }
+        if taskTimestampCache.count >= Self.maxCachedTaskTimestamps {
+            taskTimestampCache.removeAll(keepingCapacity: true)
         }
         let parsed = RelativeTime.parseISODate(createdAt)
-        let formatted = parsed.map(RelativeTime.string(from:)) ?? createdAt
-        taskAgeCache[createdAt] = CachedTaskAge(date: parsed, formatted: formatted, formattedAt: now)
-        return formatted
+        let entry = CachedTaskTimestamp(
+            createdAtEpoch: parsed?.timeIntervalSince1970,
+            initialAge: parsed.map(RelativeTime.string(from:)) ?? createdAt
+        )
+        taskTimestampCache[createdAt] = entry
+        return entry
     }
 
     static func state(store: WorkspaceStore, branches: [UUID: String], jobs: [AgentJob]) -> CopilotSync.State {
@@ -355,7 +445,13 @@ final class CopilotReplicaPublisher {
             workspaceID: workspaceID,
             repositoryName: git.repoPath.isEmpty ? nil : git.repositoryName,
             actions: actionsListing(from: git),
-            tasks: tasksListing(from: tasks, age: \.age),
+            tasks: tasksListing(from: tasks) { task in
+                let parsed = task.createdAt.isEmpty ? nil : RelativeTime.parseISODate(task.createdAt)
+                return CachedTaskTimestamp(
+                    createdAtEpoch: parsed?.timeIntervalSince1970,
+                    initialAge: task.age
+                )
+            },
             pullRequests: pullRequestsListing(from: git)
         )
     }
@@ -377,13 +473,15 @@ final class CopilotReplicaPublisher {
 
     private static func tasksListing(
         from tasks: GitHubTasksStore,
-        age: (GitHubTask) -> String
+        timestamp: (GitHubTask) -> CachedTaskTimestamp
     ) -> CopilotSync.Listing<CopilotSync.Issue> {
         .init(
             rows: tasks.tasks.prefix(CopilotSync.maxInspectorRows).map {
-                CopilotSync.Issue(
+                let stamp = timestamp($0)
+                return CopilotSync.Issue(
                     number: $0.number, title: $0.title, url: $0.url,
-                    assignees: $0.assignees.map(\.login), age: age($0)
+                    assignees: $0.assignees.map(\.login), age: stamp.initialAge,
+                    createdAt: stamp.createdAtEpoch
                 )
             },
             isLoading: tasks.isLoading,
@@ -434,6 +532,9 @@ final class CopilotReplicaPublisher {
             case .usage:
                 return
             }
+        case .requestFullState:
+            lastState = nil
+            stateDirty = true
         case .markJobSeen(let paneID):
             store.agentJobs.markSeen(paneID)
             stateDirty = true
@@ -464,7 +565,7 @@ final class CopilotReplicaPublisher {
             terminal.sendEnter()
             return
         }
-        publish()
+        publishImmediately()
     }
 
     static func issuePrompt(number: Int) -> String {
@@ -492,8 +593,7 @@ final class CopilotReplicaPublisher {
         guard let next, let root = workspace(next.workspaceID)?.effectiveRootPath, !root.isEmpty else {
             gitStore.stopWatching()
             tasksStore.load(directory: nil)
-            taskAgeCache.removeAll()
-            lastTaskAgeRefreshAt = 0
+            taskTimestampCache.removeAll()
             // A workspace without a repository still gets an (empty) answer.
             if let next, workspace(next.workspaceID) != nil {
                 gitStore.repoPath = ""
@@ -503,8 +603,7 @@ final class CopilotReplicaPublisher {
             return
         }
         if root != previousRepoPath {
-            taskAgeCache.removeAll()
-            lastTaskAgeRefreshAt = 0
+            taskTimestampCache.removeAll()
         }
         let tab: InspectorTab = switch next.tab {
         case .actions: .actions

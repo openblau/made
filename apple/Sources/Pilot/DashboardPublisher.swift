@@ -155,6 +155,9 @@ final class DashboardPublisher {
 
     private(set) var envelope = DashboardSnapshotEnvelope()
     var onEnvelopeChange: ((DashboardSnapshotEnvelope) -> Void)?
+    /// Notified whenever any family's snapshot updates so Walkie sync can
+    /// react without polling on a 1 Hz timer.
+    var onAnyFamilyChanged: (() -> Void)?
 
     init(
         actionWatcher: WorkspaceActionWatcher,
@@ -203,9 +206,7 @@ final class DashboardPublisher {
         observeRunners()
         observeDrones()
         suppressEnvelopeNotification = false
-        if envelope != previousEnvelope {
-            onEnvelopeChange?(envelope)
-        }
+        emitChangedFamilies(from: previousEnvelope, to: envelope)
     }
 
     func stop() {
@@ -292,9 +293,22 @@ final class DashboardPublisher {
         publishUsage()
         publishRunners()
         suppressEnvelopeNotification = false
-        if envelope != previousEnvelope {
-            onEnvelopeChange?(envelope)
-        }
+        emitChangedFamilies(from: previousEnvelope, to: envelope)
+    }
+
+    private func emitChangedFamilies(
+        from previous: DashboardSnapshotEnvelope,
+        to current: DashboardSnapshotEnvelope
+    ) {
+        guard current != previous else { return }
+        let delta = DashboardSnapshotEnvelope(
+            actions: current.actions != previous.actions ? current.actions : nil,
+            usage: current.usage != previous.usage ? current.usage : nil,
+            runners: current.runners != previous.runners ? current.runners : nil,
+            drones: current.drones != previous.drones ? current.drones : nil
+        )
+        onEnvelopeChange?(delta)
+        onAnyFamilyChanged?()
     }
 
     private func publishActions() {
@@ -314,7 +328,8 @@ final class DashboardPublisher {
             runners: envelope.runners, drones: envelope.drones
         )
         if !suppressEnvelopeNotification {
-            onEnvelopeChange?(envelope)
+            onEnvelopeChange?(DashboardSnapshotEnvelope(actions: nextActions))
+            onAnyFamilyChanged?()
         }
     }
 
@@ -338,7 +353,8 @@ final class DashboardPublisher {
             runners: envelope.runners, drones: envelope.drones
         )
         if !suppressEnvelopeNotification {
-            onEnvelopeChange?(envelope)
+            onEnvelopeChange?(DashboardSnapshotEnvelope(usage: nextUsage))
+            onAnyFamilyChanged?()
         }
     }
 
@@ -377,7 +393,10 @@ final class DashboardPublisher {
         let next = snapshot(Date().timeIntervalSince1970)
         guard persistValue(next, for: .drones) else { return }
         envelope = DashboardSnapshotEnvelope(actions: envelope.actions, usage: envelope.usage, runners: envelope.runners, drones: next)
-        if !suppressEnvelopeNotification { onEnvelopeChange?(envelope) }
+        if !suppressEnvelopeNotification {
+            onEnvelopeChange?(DashboardSnapshotEnvelope(drones: next))
+            onAnyFamilyChanged?()
+        }
     }
 
     private func publishRunners() {
@@ -394,7 +413,8 @@ final class DashboardPublisher {
             runners: nextRunners, drones: envelope.drones
         )
         if !suppressEnvelopeNotification {
-            onEnvelopeChange?(envelope)
+            onEnvelopeChange?(DashboardSnapshotEnvelope(runners: nextRunners))
+            onAnyFamilyChanged?()
         }
     }
 
