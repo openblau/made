@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import ScreenCaptureKit
 import CoreGraphics
@@ -246,11 +247,12 @@ final class ScreenMirror {
             prepared = try await captureSource.makeStream(
                 mainWindowID: { self.mainWindowID },
                 configuration: { frame in
-                    let aspect = frame.height > 0 ? frame.width / frame.height : 16.0 / 9.0
-                    // Capture at native window resolution, capped at 4K wide.
-                    let nativeWidth = max(1, Int((frame.width).rounded()))
-                    let width = min(self.targetWidth, nativeWidth)
-                    let height = max(1, Int((Double(width) / aspect).rounded()))
+                    let scale = self.backingScaleFactor(forWindowID: self.mainWindowID, cgFrame: frame)
+                    let (width, height) = ScreenMirrorCaptureDimensions.pixelSize(
+                        forPointFrame: frame,
+                        backingScaleFactor: scale,
+                        maxWidth: self.targetWidth
+                    )
                     pendingWidth = width
                     pendingHeight = height
                     return self.makeConfiguration(width: width, height: height)
@@ -293,6 +295,30 @@ final class ScreenMirror {
         captureWidth = pendingWidth
         captureHeight = pendingHeight
         self.stream = stream
+    }
+
+    private func backingScaleFactor(forWindowID windowID: CGWindowID?, cgFrame: CGRect) -> CGFloat {
+        if let windowID,
+           let appWindow = NSApp?.window(withWindowNumber: Int(windowID)) {
+            let scale = appWindow.screen?.backingScaleFactor ?? appWindow.backingScaleFactor
+            if scale.isFinite, scale > 0 { return scale }
+        }
+        let screens = NSScreen.screens
+        if let primary = screens.first {
+            let primaryHeight = primary.frame.height
+            let appKitFrame = CGRect(
+                x: cgFrame.minX,
+                y: primaryHeight - cgFrame.maxY,
+                width: cgFrame.width,
+                height: cgFrame.height
+            )
+            if let owning = screens.max(by: { lhs, rhs in
+                lhs.frame.intersection(appKitFrame).area < rhs.frame.intersection(appKitFrame).area
+            }), !owning.frame.intersection(appKitFrame).isNull {
+                return max(1, owning.backingScaleFactor)
+            }
+        }
+        return max(1, NSScreen.main?.backingScaleFactor ?? 1)
     }
 
     /// Builds a capture configuration for the current ``captureChroma``. 4:4:4
@@ -421,21 +447,75 @@ private final class ScreenCaptureKitMirrorSource: ScreenMirrorCaptureSource {
 
 // MARK: - Stream output handler
 
+enum ScreenMirrorCaptureDimensions {
+    static let maxWidth = 3_840
+
+    /// Scales a window's point frame by the owning screen's backing scale
+    /// factor so Retina displays capture native pixels (clamped to 4K wide)
+    /// with even dimensions for clean 4:2:0/4:4:4 HEVC macroblocks.
+    static func pixelSize(
+        forPointFrame frame: CGRect,
+        backingScaleFactor: CGFloat,
+        maxWidth: Int = maxWidth
+    ) -> (width: Int, height: Int) {
+        let scale = backingScaleFactor.isFinite && backingScaleFactor > 0 ? backingScaleFactor : 1
+        let aspect = frame.height > 0 ? frame.width / frame.height : 16.0 / 9.0
+        let nativePixelWidth = max(2, Int((frame.width * scale).rounded()))
+        let clampedWidth = min(maxWidth, nativePixelWidth)
+        let clampedHeight = max(2, Int((Double(clampedWidth) / aspect).rounded()))
+        let evenWidth = clampedWidth >= 2 ? (clampedWidth & ~1) : clampedWidth
+        let evenHeight = clampedHeight >= 2 ? (clampedHeight & ~1) : clampedHeight
+        return (max(2, evenWidth), max(2, evenHeight))
+    }
+}
+
+enum StreamEncoderTimingPolicy {
+    static let gopDurationSeconds = 2
+    static let peakRateMultiplier = 1.5
+
+    static func expectedFrameRate(for targetFrameRate: Double) -> Int32 {
+        max(1, Int32(targetFrameRate.rounded()))
+    }
+
+    static func maxKeyFrameInterval(for targetFrameRate: Double) -> Int {
+        Int(expectedFrameRate(for: targetFrameRate)) * gopDurationSeconds
+    }
+
+    static func frameDuration(for targetFrameRate: Double) -> CMTime {
+        CMTime(value: 1, timescale: expectedFrameRate(for: targetFrameRate))
+    }
+
+    /// VideoToolbox `DataRateLimits` pair `[bytesPerSecond, 1.0]` capping IDR
+    /// bursts at 1.5x the average bitrate.
+    static func dataRateLimits(forBitrate bitrate: Int) -> [NSNumber] {
+        let peakBytesPerSecond = max(1, Int((Double(bitrate) / 8.0 * peakRateMultiplier).rounded()))
+        return [NSNumber(value: peakBytesPerSecond), NSNumber(value: 1.0)]
+    }
+}
+
 enum StreamBitratePolicy {
-    static let minimum = 12_000_000
+    static let minimum = 2_000_000
     static let maximum = 35_000_000
     static let initial = 12_000_000
 
     static func next(
         current: Int,
-        feedback: FrameProtocol.LinkFeedback
+        feedback: FrameProtocol.LinkFeedback,
+        sendLatencyMs: Double = 0,
+        isFrameRateThrottled: Bool = false
     ) -> Int {
         let stepped: Int
-        if feedback.lossPct >= 5.0 || feedback.queueDepth >= 8 {
-            stepped = current - 4_000_000
-        } else if feedback.lossPct >= 1.0 || feedback.queueDepth >= 4 {
-            stepped = current - 2_000_000
-        } else if feedback.lossPct < 0.5 && feedback.queueDepth <= 1 {
+        if feedback.lossPct >= 5.0 || feedback.queueDepth >= 3
+            || feedback.rttMs >= 150 || sendLatencyMs >= 60 {
+            stepped = min(current - 4_000_000, Int((Double(current) * 0.65).rounded()))
+        } else if feedback.lossPct > 0 || feedback.queueDepth >= 2
+            || feedback.rttMs >= 60 || sendLatencyMs >= 25 {
+            stepped = min(current - 2_000_000, Int((Double(current) * 0.85).rounded()))
+        } else if !isFrameRateThrottled
+            && feedback.lossPct == 0
+            && feedback.queueDepth == 0
+            && feedback.rttMs < 35
+            && sendLatencyMs < 15 {
             stepped = current + 2_000_000
         } else {
             stepped = current
@@ -471,6 +551,9 @@ struct KeyframeRequestLatch {
 /// never accumulate retained capture buffers from SCStream's shallow pool.
 /// Mutated only on the encoder's state queue.
 struct SnapshotGate {
+    static let defaultInterval: Double = 60
+    static let defaultPixelSize: CGFloat = 640
+
     let interval: Double
     private(set) var isInFlight = false
     private var lastAdmittedPTS: CMTime = .invalid
@@ -543,15 +626,19 @@ fileprivate final class StreamOutput: NSObject, SCStreamDelegate, SCStreamOutput
     /// client connected, or a keyframe was explicitly requested).
     private var keyframeRequest = KeyframeRequestLatch()
 
-    // Adaptive bitrate. Start conservative; ramp up when loss is low. Floor is
-    // kept high so terminal/code text stays crisp.
+    // Adaptive bitrate. Start crisp and step smoothly down to 2 Mbps under
+    // congestion without ramping back up while FPS or RTT is degraded.
     private var currentBitrate = StreamBitratePolicy.initial
     /// Throttles bitrate changes so we don't thrash the encoder on every report.
     private var lastBitrateChange: TimeInterval = 0
+    private var lastSendLatencyMs: Double = 0
+    private var lastRTTMs: Double = 0
 
     private let frameRate: Int32 = 60
-    /// ~2 seconds at 60fps.
-    private let maxKeyFrameInterval = 120
+
+    private var isFrameRateThrottled: Bool {
+        targetFrameRate < Double(frameRate)
+    }
 
     /// Invoked when the stream stops unexpectedly so the owner can recover.
     var onStop: (() -> Void)?
@@ -561,9 +648,9 @@ fileprivate final class StreamOutput: NSObject, SCStreamDelegate, SCStreamOutput
     /// thread-safe, so `snapshotQueue` can render with it while `stateQueue`
     /// keeps encoding.
     private let ciContext = CIContext(options: [.cacheIntermediates: false])
-    /// Throttles snapshots to one every few seconds — a widget only needs a
-    /// recent still — and to one render in flight.
-    private var snapshotGate = SnapshotGate(interval: 7)
+    /// Throttles snapshots to once per minute (matching Copilot's 60 s widget
+    /// cadence) and to one render in flight.
+    private var snapshotGate = SnapshotGate(interval: SnapshotGate.defaultInterval)
     /// Renders the snapshot off `stateQueue` so the CoreImage downscale + JPEG
     /// encode (5-20 ms on a large frame) cannot stall frame admission, encode
     /// submission, or encoded-sample emission, which all serialize there.
@@ -571,8 +658,9 @@ fileprivate final class StreamOutput: NSObject, SCStreamDelegate, SCStreamOutput
         label: "app.blau.screenmirror.snapshot",
         qos: .utility
     )
-    /// Downscaled width for the snapshot JPEG (aspect preserved).
-    private let snapshotWidth: CGFloat = 720
+    /// Downscaled max pixel dimension for the widget JPEG (matches Copilot's
+    /// 640px widget cap so Copilot can store it directly without re-encoding).
+    private let snapshotMaxPixelSize: CGFloat = SnapshotGate.defaultPixelSize
 
     init(sender: FrameSender) {
         self.sender = sender
@@ -598,11 +686,17 @@ fileprivate final class StreamOutput: NSObject, SCStreamDelegate, SCStreamOutput
         }
     }
 
-    /// Adaptive bitrate controller. Steps `AverageBitRate` with hysteresis
-    /// based on the receiver's reported loss / queue depth.
+    /// Adaptive bitrate controller. Steps `AverageBitRate` and `DataRateLimits`
+    /// with hysteresis based on loss, RTT, send latency, and queue depth.
     func applyLinkFeedback(_ feedback: FrameProtocol.LinkFeedback) {
         stateQueue.async { [weak self] in
-            self?.adjustBitrateLocked(for: feedback)
+            guard let self else { return }
+            let merged = FrameProtocol.LinkFeedback(
+                lossPct: feedback.lossPct,
+                rttMs: max(feedback.rttMs, self.lastRTTMs),
+                queueDepth: feedback.queueDepth
+            )
+            self.adjustBitrateLocked(for: merged, sendLatencyMs: self.lastSendLatencyMs)
         }
     }
 
@@ -611,23 +705,48 @@ fileprivate final class StreamOutput: NSObject, SCStreamDelegate, SCStreamOutput
             guard let self else { return }
             let dropped = metrics.droppedFrames > self.lastTransportDropCount
             self.lastTransportDropCount = metrics.droppedFrames
+            self.lastSendLatencyMs = metrics.sendLatencyMs
+            self.lastRTTMs = metrics.rttMs
 
+            let newFrameRate: Double
             if dropped || metrics.queuedFrames >= 3
                 || metrics.sendLatencyMs >= 80 || metrics.rttMs >= 180 {
-                self.targetFrameRate = 20
+                newFrameRate = 20
             } else if metrics.queuedFrames > 0
                 || metrics.sendLatencyMs >= 30 || metrics.rttMs >= 90 {
-                self.targetFrameRate = 30
+                newFrameRate = 30
             } else {
-                self.targetFrameRate = 60
+                newFrameRate = 60
             }
+            self.updateTargetFrameRateLocked(newFrameRate)
 
-            self.adjustBitrateLocked(for: FrameProtocol.LinkFeedback(
-                lossPct: dropped ? 8 : 0,
-                rttMs: metrics.rttMs,
-                queueDepth: metrics.queuedFrames
-            ))
+            self.adjustBitrateLocked(
+                for: FrameProtocol.LinkFeedback(
+                    lossPct: dropped ? 8 : 0,
+                    rttMs: metrics.rttMs,
+                    queueDepth: metrics.queuedFrames
+                ),
+                sendLatencyMs: metrics.sendLatencyMs
+            )
         }
+    }
+
+    private func updateTargetFrameRateLocked(_ newFrameRate: Double) {
+        guard newFrameRate != targetFrameRate else { return }
+        targetFrameRate = newFrameRate
+        guard let compressionSession else { return }
+        let expectedFPS = StreamEncoderTimingPolicy.expectedFrameRate(for: targetFrameRate)
+        let maxGOP = StreamEncoderTimingPolicy.maxKeyFrameInterval(for: targetFrameRate)
+        VTSessionSetProperty(
+            compressionSession,
+            key: kVTCompressionPropertyKey_ExpectedFrameRate,
+            value: expectedFPS as CFNumber
+        )
+        VTSessionSetProperty(
+            compressionSession,
+            key: kVTCompressionPropertyKey_MaxKeyFrameInterval,
+            value: maxGOP as CFNumber
+        )
     }
 
     // MARK: - SCStream delegate / output
@@ -699,15 +818,15 @@ fileprivate final class StreamOutput: NSObject, SCStreamDelegate, SCStreamOutput
     /// Always on `snapshotQueue`.
     private func renderSnapshot(_ pixelBuffer: CVPixelBuffer) {
         var image = CIImage(cvPixelBuffer: pixelBuffer)
-        let width = image.extent.width
-        if width > snapshotWidth, width > 0 {
-            let scale = snapshotWidth / width
+        let maxDim = max(image.extent.width, image.extent.height)
+        if maxDim > snapshotMaxPixelSize, maxDim > 0 {
+            let scale = snapshotMaxPixelSize / maxDim
             image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
         }
         guard let jpeg = ciContext.jpegRepresentation(
             of: image,
             colorSpace: CGColorSpaceCreateDeviceRGB(),
-            options: [:]
+            options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.78]
         ) else { return }
         sender.send(jpeg)
     }
@@ -730,9 +849,10 @@ fileprivate final class StreamOutput: NSObject, SCStreamDelegate, SCStreamOutput
             return
         }
 
+        let activeFPS = StreamEncoderTimingPolicy.expectedFrameRate(for: targetFrameRate)
         let pts = presentationTimeStamp.isValid
             ? presentationTimeStamp
-            : CMTime(value: ptsIndex, timescale: frameRate)
+            : CMTime(value: ptsIndex, timescale: activeFPS)
         ptsIndex += 1
 
         let wasForced = keyframeRequest.takeForSubmission()
@@ -748,7 +868,7 @@ fileprivate final class StreamOutput: NSObject, SCStreamDelegate, SCStreamOutput
             compressionSession,
             imageBuffer: pixelBuffer,
             presentationTimeStamp: pts,
-            duration: CMTime(value: 1, timescale: frameRate),
+            duration: StreamEncoderTimingPolicy.frameDuration(for: targetFrameRate),
             frameProperties: frameProperties,
             sourceFrameRefcon: nil,
             infoFlagsOut: &infoFlags
@@ -836,11 +956,13 @@ fileprivate final class StreamOutput: NSObject, SCStreamDelegate, SCStreamOutput
             VTSessionSetProperty(session, key: key, value: value) == noErr
         }
 
+        let expectedFPS = StreamEncoderTimingPolicy.expectedFrameRate(for: targetFrameRate)
+        let maxGOP = StreamEncoderTimingPolicy.maxKeyFrameInterval(for: targetFrameRate)
         var ok = set(kVTCompressionPropertyKey_RealTime, kCFBooleanTrue)
             && set(kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)
-            && set(kVTCompressionPropertyKey_ExpectedFrameRate, frameRate as CFNumber)
+            && set(kVTCompressionPropertyKey_ExpectedFrameRate, expectedFPS as CFNumber)
             && set(kVTCompressionPropertyKey_AverageBitRate, currentBitrate as CFNumber)
-            && set(kVTCompressionPropertyKey_MaxKeyFrameInterval, maxKeyFrameInterval as CFNumber)
+            && set(kVTCompressionPropertyKey_MaxKeyFrameInterval, maxGOP as CFNumber)
 
         // Pin the profile only for the safe 4:2:0 path. There is no public
         // HEVC 4:4:4 (Rext) profile-level constant, so for 4:4:4 we let
@@ -855,21 +977,34 @@ fileprivate final class StreamOutput: NSObject, SCStreamDelegate, SCStreamOutput
             return nil
         }
 
+        // Best-effort peak data-rate ceiling to bound IDR spikes without
+        // failing session creation if a particular profile rejects it.
+        _ = set(
+            kVTCompressionPropertyKey_DataRateLimits,
+            StreamEncoderTimingPolicy.dataRateLimits(forBitrate: currentBitrate) as CFArray
+        )
+
         VTCompressionSessionPrepareToEncodeFrames(session)
         return session
     }
 
     // MARK: - Adaptive bitrate (always on `stateQueue`)
 
-    private func adjustBitrateLocked(for feedback: FrameProtocol.LinkFeedback) {
+    private func adjustBitrateLocked(
+        for feedback: FrameProtocol.LinkFeedback,
+        sendLatencyMs: Double
+    ) {
         let now = Date().timeIntervalSinceReferenceDate
         // Hysteresis: don't restep the bitrate more than ~twice a second.
         guard now - lastBitrateChange >= 0.5 else { return }
 
         let previous = currentBitrate
-        // React to loss / deep queues by backing off; ramp up when the link is
-        // clean. Steps are coarse to avoid oscillation.
-        let next = StreamBitratePolicy.next(current: currentBitrate, feedback: feedback)
+        let next = StreamBitratePolicy.next(
+            current: currentBitrate,
+            feedback: feedback,
+            sendLatencyMs: sendLatencyMs,
+            isFrameRateThrottled: isFrameRateThrottled
+        )
         guard next != previous else { return }
 
         currentBitrate = next
@@ -880,8 +1015,13 @@ fileprivate final class StreamOutput: NSObject, SCStreamDelegate, SCStreamOutput
                 key: kVTCompressionPropertyKey_AverageBitRate,
                 value: currentBitrate as CFNumber
             )
+            VTSessionSetProperty(
+                compressionSession,
+                key: kVTCompressionPropertyKey_DataRateLimits,
+                value: StreamEncoderTimingPolicy.dataRateLimits(forBitrate: currentBitrate) as CFArray
+            )
         }
-        frameLinkLog.log("ScreenMirror: bitrate -> \(self.currentBitrate, privacy: .public) bps (loss \(feedback.lossPct, privacy: .public)%, queue \(feedback.queueDepth, privacy: .public))")
+        frameLinkLog.log("ScreenMirror: bitrate -> \(self.currentBitrate, privacy: .public) bps (loss \(feedback.lossPct, privacy: .public)%, rtt \(feedback.rttMs, privacy: .public)ms, queue \(feedback.queueDepth, privacy: .public))")
     }
 
     // MARK: - Encoded output (called on VideoToolbox's callback thread)

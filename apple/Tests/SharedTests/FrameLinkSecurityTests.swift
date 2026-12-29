@@ -217,6 +217,282 @@ final class FrameLinkSecurityTests: XCTestCase {
         XCTAssertEqual(receiverKey, try base64(vault.loadOrCreate()))
     }
 
+    func testSealPartsMatchesSealFramedAndTwoPartSamplePrefixParity() throws {
+        let pilotKey = Curve25519.KeyAgreement.PrivateKey()
+        let plotterKey = Curve25519.KeyAgreement.PrivateKey()
+        let pilotPub = base64(pilotKey)
+        let plotterPub = base64(plotterKey)
+
+        var pilotParts = FrameLinkSecureSession(localKey: pilotKey, trustedPeerPublicKey: plotterPub)
+        var pilotFramed = FrameLinkSecureSession(localKey: pilotKey, trustedPeerPublicKey: plotterPub)
+        var plotterA = FrameLinkSecureSession(localKey: plotterKey, trustedPeerPublicKey: pilotPub)
+        var plotterB = FrameLinkSecureSession(localKey: plotterKey, trustedPeerPublicKey: pilotPub)
+        try authenticateTrusted(&pilotParts, &plotterA, pilotNonce: 0x51, plotterNonce: 0x62)
+        try authenticateTrusted(&pilotFramed, &plotterB, pilotNonce: 0x51, plotterNonce: 0x62)
+
+        let sample = FrameProtocol.VideoSample(
+            frameID: 77,
+            isKeyFrame: true,
+            data: Data((0..<4_096).map { UInt8(truncatingIfNeeded: $0 &* 31) })
+        )
+        let fullEncoded = FrameProtocol.encode(.sample(sample))
+        let prefix = FrameProtocol.encodeSampleHeader(sample)
+
+        // Scatter-gather two-part encryption must produce byte-for-byte
+        // identical framed wire output to contiguous `sealFramed`.
+        let parts = try XCTUnwrap(pilotParts.sealParts(prefix: prefix, payload: sample.data))
+        let expectedFramed = try XCTUnwrap(pilotFramed.sealFramed(fullEncoded))
+        var assembled = Data()
+        assembled.append(parts.header)
+        assembled.append(parts.ciphertext)
+        assembled.append(parts.tag)
+        XCTAssertEqual(assembled, expectedFramed)
+
+        var decoder = FrameLink.StreamDecoder(maxPayloadBytes: FrameLink.maxSecureRecordBytes)
+        let records = try decoder.append(assembled).get()
+        XCTAssertEqual(records.count, 1)
+        guard case .plaintext(let opened)? = plotterA.receive(records[0]) else {
+            return XCTFail("expected decrypted plaintext")
+        }
+        XCTAssertEqual(FrameProtocol.decode(opened), .sample(sample))
+
+        // Unframed `sealParts(..., includeTCPFrameHeader: false)` matches `seal`.
+        let control = FrameProtocol.encode(.ping(123_456))
+        let unframedParts = try XCTUnwrap(pilotParts.sealParts(control, includeTCPFrameHeader: false))
+        let expectedRecord = try XCTUnwrap(pilotFramed.seal(control))
+        XCTAssertEqual(unframedParts.header + unframedParts.ciphertext + unframedParts.tag, expectedRecord)
+        XCTAssertEqual(plotterA.receive(expectedRecord), .plaintext(control))
+    }
+
+    func testLZFSECompressesLargeDashboardAndAnnotationAndDecodesRawJSON() throws {
+        // Large annotation (~5,000 points) compresses well (> 70% shrinkage) and round-trips.
+        let strokes = (0..<100).map { strokeIndex in
+            AnnotationStroke(
+                color: AnnotationColor(red: 1, green: 0.25, blue: 0, alpha: 1),
+                width: 0.005,
+                points: (0..<50).map { pointIndex in
+                    AnnotationPoint(
+                        x: Double(strokeIndex * 50 + pointIndex) / 5_000.0,
+                        y: Double(pointIndex) / 50.0
+                    )
+                }
+            )
+        }
+        let annotationMessage = AnnotationMessage.replaceDrawing(AnnotationDrawing(strokes: strokes))
+        let rawAnnotationJSON = try JSONEncoder().encode(annotationMessage)
+        let encodedAnnotation = FrameProtocol.encode(.annotation(seq: 42, message: annotationMessage))
+        XCTAssertEqual(encodedAnnotation[encodedAnnotation.startIndex + 5], FrameProtocol.lzfseMagic)
+        XCTAssertLessThan(encodedAnnotation.count, rawAnnotationJSON.count / 4)
+        XCTAssertEqual(FrameProtocol.decode(encodedAnnotation), .annotation(seq: 42, message: annotationMessage))
+
+        // Backward compatibility: raw uncompressed JSON annotation still decodes.
+        var rawAnnotationPacket = Data([FrameProtocol.Kind.annotation.rawValue])
+        var seqBE = UInt32(42).bigEndian
+        withUnsafeBytes(of: &seqBE) { rawAnnotationPacket.append(contentsOf: $0) }
+        rawAnnotationPacket.append(rawAnnotationJSON)
+        XCTAssertEqual(FrameProtocol.decode(rawAnnotationPacket), .annotation(seq: 42, message: annotationMessage))
+
+        // Large dashboard snapshot (> 1 KiB) compresses and round-trips.
+        let runs = (0..<20).map { index in
+            ActionsDashboardRun(
+                workspaceName: "made",
+                repository: "openblau/made",
+                runID: index + 1,
+                branch: "main",
+                workflow: "Apple CI",
+                title: "Verify FrameLink performance #\(index)",
+                status: "completed",
+                conclusion: "success",
+                startedAt: 1_765_000_000,
+                finishedAt: 1_765_000_300
+            )
+        }
+        let envelope = DashboardSnapshotEnvelope(
+            actions: ActionsDashboardSnapshot(updatedAt: 1_765_000_000, runs: runs)
+        )
+        let rawDashboardJSON = try JSONEncoder().encode(envelope)
+        let encodedDashboard = FrameProtocol.encode(.dashboard(envelope))
+        XCTAssertEqual(encodedDashboard[encodedDashboard.startIndex + 1], FrameProtocol.lzfseMagic)
+        XCTAssertLessThan(encodedDashboard.count, rawDashboardJSON.count / 3)
+        XCTAssertEqual(FrameProtocol.decode(encodedDashboard), .dashboard(envelope))
+
+        // Backward compatibility: raw uncompressed JSON dashboard still decodes.
+        var rawDashboardPacket = Data([FrameProtocol.Kind.dashboard.rawValue])
+        rawDashboardPacket.append(rawDashboardJSON)
+        XCTAssertEqual(FrameProtocol.decode(rawDashboardPacket), .dashboard(envelope))
+    }
+
+    func testLZFSEDecompressionBombsAndMalformedHeadersAreRejected() {
+        func dashboardPacket(declaredSize: UInt32, body: Data) -> Data {
+            var packet = Data([FrameProtocol.Kind.dashboard.rawValue, FrameProtocol.lzfseMagic])
+            var sizeLE = declaredSize.littleEndian
+            withUnsafeBytes(of: &sizeLE) { packet.append(contentsOf: $0) }
+            packet.append(body)
+            return packet
+        }
+
+        func annotationPacket(declaredSize: UInt32, body: Data) -> Data {
+            var packet = Data([FrameProtocol.Kind.annotation.rawValue])
+            var seqBE = UInt32(1).bigEndian
+            withUnsafeBytes(of: &seqBE) { packet.append(contentsOf: $0) }
+            packet.append(FrameProtocol.lzfseMagic)
+            var sizeLE = declaredSize.littleEndian
+            withUnsafeBytes(of: &sizeLE) { packet.append(contentsOf: $0) }
+            packet.append(body)
+            return packet
+        }
+
+        // Declared size above ceiling or zero must fail before allocation.
+        XCTAssertNil(FrameProtocol.decode(dashboardPacket(declaredSize: UInt32(FrameProtocol.maxDashboardBytes + 1), body: Data([0x01]))))
+        XCTAssertNil(FrameProtocol.decode(dashboardPacket(declaredSize: UInt32.max, body: Data([0x01]))))
+        XCTAssertNil(FrameProtocol.decode(dashboardPacket(declaredSize: 0, body: Data([0x01]))))
+        XCTAssertNil(FrameProtocol.decode(annotationPacket(declaredSize: UInt32(FrameProtocol.maxAnnotationBytes + 1), body: Data([0x01]))))
+        XCTAssertNil(FrameProtocol.decode(annotationPacket(declaredSize: UInt32.max, body: Data([0x01]))))
+        XCTAssertNil(FrameProtocol.decode(Data([FrameProtocol.Kind.dashboard.rawValue, FrameProtocol.lzfseMagic, 0x10])))
+
+        // Lying-header bomb: take a real compressed dashboard (~6 KB) and
+        // forge a tiny declared uncompressed size (16 bytes).
+        let runs = (0..<20).map { index in
+            ActionsDashboardRun(
+                workspaceName: "made",
+                repository: "openblau/made",
+                runID: index + 1,
+                branch: "main",
+                workflow: "CI",
+                title: "Run \(index)",
+                status: "completed",
+                conclusion: "success"
+            )
+        }
+        let validCompressed = FrameProtocol.encode(.dashboard(
+            DashboardSnapshotEnvelope(actions: ActionsDashboardSnapshot(updatedAt: 1, runs: runs))
+        ))
+        XCTAssertEqual(validCompressed[validCompressed.startIndex + 1], FrameProtocol.lzfseMagic)
+        let lzfseBody = Data(validCompressed.dropFirst(6))
+        XCTAssertNil(FrameProtocol.decode(dashboardPacket(declaredSize: 16, body: lzfseBody)))
+    }
+
+    func testFrameSendQueueGOPCoherenceAndControlPriority() {
+        var queue = FrameSendQueue(maximumFrames: 2, maximumBytes: 10_240, enforceGOPCoherence: true)
+        XCTAssertTrue(queue.enqueue(Data([0x10]), kind: .keyFrame, now: 0))
+        XCTAssertTrue(queue.enqueue(Data([0x11]), kind: .deltaFrame, now: 1))
+        XCTAssertFalse(queue.droppingUntilKeyFrame)
+        XCTAssertFalse(queue.takeKeyframeRequest())
+
+        // Queue is at `maximumFrames == 2`. Next delta tail-drops, marks the
+        // GOP broken, and latches a single immediate keyframe request.
+        XCTAssertTrue(queue.enqueue(Data([0x12]), kind: .deltaFrame, now: 2))
+        XCTAssertTrue(queue.droppingUntilKeyFrame)
+        XCTAssertTrue(queue.takeKeyframeRequest())
+        XCTAssertFalse(queue.takeKeyframeRequest(), "latch must clear once consumed")
+
+        // Further P-frames in the broken GOP are dropped without re-triggering.
+        XCTAssertTrue(queue.enqueue(Data([0x13]), kind: .deltaFrame, now: 3))
+        XCTAssertFalse(queue.takeKeyframeRequest())
+        XCTAssertEqual(queue.droppedFrames, 2)
+        XCTAssertEqual(queue.items.map(\.payload), [Data([0x10]), Data([0x11])])
+
+        // Control packet jumps ahead of queued video frames on dequeue.
+        XCTAssertTrue(queue.enqueue(Data([0xC1]), kind: .control, now: 4))
+        XCTAssertTrue(queue.enqueue(Data([0xC2]), kind: .control, now: 5))
+        XCTAssertEqual(queue.dequeueControl()?.payload, Data([0xC1]))
+        XCTAssertEqual(queue.dequeue()?.payload, Data([0xC2]))
+
+        // Next IDR keyframe clears `droppingUntilKeyFrame` and resumes deltas.
+        XCTAssertTrue(queue.enqueue(Data([0x20]), kind: .keyFrame, now: 6))
+        XCTAssertFalse(queue.droppingUntilKeyFrame)
+        XCTAssertTrue(queue.enqueue(Data([0x21]), kind: .deltaFrame, now: 7))
+        XCTAssertEqual(queue.items.map(\.payload), [Data([0x20]), Data([0x21])])
+
+        // Control needing space evicts orphaned deltas in the broken GOP and
+        // signals a keyframe request.
+        var tightQueue = FrameSendQueue(
+            maximumFrames: 3,
+            maximumBytes: 1_024,
+            maximumItems: 2,
+            enforceGOPCoherence: true
+        )
+        XCTAssertTrue(tightQueue.enqueue(Data([0x31]), kind: .deltaFrame, now: 1))
+        XCTAssertTrue(tightQueue.enqueue(Data([0x32]), kind: .deltaFrame, now: 2))
+        XCTAssertTrue(tightQueue.enqueue(Data([0xCC]), kind: .control, now: 3))
+        XCTAssertTrue(tightQueue.droppingUntilKeyFrame)
+        XCTAssertTrue(tightQueue.takeKeyframeRequest())
+        XCTAssertEqual(tightQueue.items.map(\.kind), [.control])
+    }
+
+    func testStreamDecoderBurstAndReadOffsetCompaction() throws {
+        var decoder = FrameLink.StreamDecoder(maxPayloadBytes: 512, receiveSlack: 256)
+        var burst = Data()
+        for index in 0..<64 {
+            burst.append(FrameLink.frame(Data(repeating: UInt8(index), count: 8)))
+        }
+        // Append split across an arbitrary boundary so both buffered and
+        // compaction paths execute cleanly.
+        let split = 17
+        let first = try decoder.append(burst.prefix(split)).get()
+        let second = try decoder.append(burst.dropFirst(split)).get()
+        let all = first + second
+        XCTAssertEqual(all.count, 64)
+        for (index, payload) in all.enumerated() {
+            XCTAssertEqual(payload, Data(repeating: UInt8(index), count: 8))
+        }
+        XCTAssertTrue(decoder.buffer.isEmpty)
+    }
+
+    func testDeadPeerIsDisconnectedAfterInactivityTimeout() async throws {
+        let sender = FrameSender(
+            usesEphemeralIdentity: true,
+            identityChanges: nil,
+            peerInactivityTimeout: 0.35,
+            probeInterval: 0.08
+        )
+        let clientCounts = ClientCountRecorder()
+        sender.onClientCountChanged = { clientCounts.record($0) }
+        let pairing = PairingEvents()
+        sender.onPairingRequestChanged = { pairing.record($0 != nil) }
+
+        let peerSocket = try LoopbackTCPPeer()
+        defer { peerSocket.stop() }
+        let endpoint = try await peerSocket.endpoint()
+        sender.adoptForTesting(NWConnection(to: endpoint, using: FrameLink.tcpParameters()))
+
+        // Complete mutual authentication, then go completely silent.
+        try await waitUntil("sender hello") { peerSocket.receivedByteCount >= 4 + FrameLinkSecureSession.helloBytes }
+        var peer = FrameLinkSecureSession(localKey: Curve25519.KeyAgreement.PrivateKey())
+        let peerHello = try XCTUnwrap(peer.begin())
+        peerSocket.send(FrameLink.frame(peerHello))
+        try await waitUntil("pairing prompt") { pairing.events == [true] }
+        sender.resolvePairingRequest(approved: true)
+
+        var peerDecoder = FrameLink.StreamDecoder(maxPayloadBytes: FrameLink.maxSecureRecordBytes)
+        var proofSent = false
+        try await waitUntil("peer receives hello + proof") {
+            let received = peerSocket.drainReceived()
+            if !received.isEmpty, case .success(let records) = peerDecoder.append(received) {
+                for record in records {
+                    switch peer.receive(record) {
+                    case .pairingRequired(let req):
+                        if let approved = peer.approvePending(publicKey: req.publicKey) {
+                            peerSocket.send(FrameLink.frame(approved.proof))
+                            proofSent = true
+                        }
+                    case .send(let response):
+                        peerSocket.send(FrameLink.frame(response))
+                        proofSent = true
+                    default:
+                        break
+                    }
+                }
+            }
+            return proofSent && clientCounts.values.contains(1)
+        }
+
+        // Now send zero inbound traffic; sender must disconnect the dead peer.
+        try await waitUntil("dead peer disconnected") {
+            peerSocket.isClosedByPeer && clientCounts.values.last == 0
+        }
+    }
+
     private func base64(_ key: Curve25519.KeyAgreement.PrivateKey) -> String {
         key.publicKey.rawRepresentation.base64EncodedString()
     }
@@ -282,6 +558,17 @@ private final class PairingEvents: @unchecked Sendable {
     }
 }
 
+private final class ClientCountRecorder: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [Int] = []
+
+    var values: [Int] { lock.withLock { recorded } }
+
+    func record(_ count: Int) {
+        lock.withLock { recorded.append(count) }
+    }
+}
+
 /// A loopback TCP socket standing in for the other FrameLink device: it
 /// records how many bytes arrive and whether the endpoint under test closed
 /// the connection (#429).
@@ -292,6 +579,7 @@ private final class LoopbackTCPPeer: @unchecked Sendable {
     private var port: NWEndpoint.Port?
     private var accepted: NWConnection?
     private var received = 0
+    private var receivedBuffer = Data()
     private var closed = false
 
     init() throws {
@@ -315,6 +603,14 @@ private final class LoopbackTCPPeer: @unchecked Sendable {
 
     var receivedByteCount: Int { lock.withLock { received } }
     var isClosedByPeer: Bool { lock.withLock { closed } }
+
+    func drainReceived() -> Data {
+        lock.withLock {
+            let data = receivedBuffer
+            receivedBuffer.removeAll(keepingCapacity: true)
+            return data
+        }
+    }
 
     /// The loopback address, once the listener is ready.
     func endpoint() async throws -> NWEndpoint {
@@ -348,7 +644,10 @@ private final class LoopbackTCPPeer: @unchecked Sendable {
             [weak self] data, _, isComplete, error in
             guard let self else { return }
             if let data, !data.isEmpty {
-                self.lock.withLock { self.received += data.count }
+                self.lock.withLock {
+                    self.received += data.count
+                    self.receivedBuffer.append(data)
+                }
             }
             if isComplete || error != nil {
                 self.lock.withLock { self.closed = true }
